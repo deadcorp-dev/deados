@@ -11,6 +11,7 @@ mod comdlg;
 pub use comdlg::{CommDlgExtendedError, GetOpenFileNameW, OpenFileName};
 mod edit;
 mod listbox;
+mod listview;
 use core::arch::asm;
 core::arch::global_asm!(include_str!("stack.S"));
 use deados_abi as abi;
@@ -19,9 +20,10 @@ mod formatted;
 mod menu;
 mod messagebox;
 pub use menu::{
-    AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DeleteMenu, DestroyMenu,
-    EnableMenuItem, EndMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetSubMenu, IsMenu,
-    LoadMenuIndirectW, LoadMenuW, RemoveMenu, TrackParameters, TrackPopupMenu, TrackPopupMenuEx,
+    AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DeleteMenu, DestroyMenu, DrawMenuBar,
+    EnableMenuItem, EndMenu, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetSubMenu,
+    IsMenu, LoadMenuIndirectW, LoadMenuW, RemoveMenu, SetMenu, TrackParameters, TrackPopupMenu,
+    TrackPopupMenuEx,
 };
 mod modal;
 pub use messagebox::MessageBoxW;
@@ -78,7 +80,6 @@ pub use window_query::{
 };
 pub mod process;
 mod snapshot;
-pub use snapshot::{CreateToolhelp32Snapshot, GetSystemTimes, GlobalMemoryStatusEx, OpenProcess, Process32FirstW, Process32NextW};
 pub use abi::Size;
 pub use abi::{Message, Point, Rect};
 pub use files::{
@@ -90,7 +91,9 @@ pub use heap::{
     GetProcessHeap, HeapAlloc, HeapFree, HeapReAlloc, HeapSetInformation, HeapSize,
     NtAllocateVirtualMemory, NtFreeVirtualMemory, VirtualAlloc, VirtualFree,
 };
-pub use modules::{FreeLibrary, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryExW};
+pub use modules::{
+    FreeLibrary, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+};
 pub use ntdll::{NtClose, NtOpenKey, NtQueryKey, NtQueryValueKey, OsVersionInfo, RtlGetVersion};
 pub use process::{
     CreateProcessW, ExpandEnvironmentStringsW, FreeEnvironmentStringsW, GetCommandLineW,
@@ -99,6 +102,10 @@ pub use process::{
     SetEnvironmentVariableW, SetStdHandle, Sleep, TerminateProcess,
 };
 pub use process::{GetExitCodeProcess, WaitForSingleObject};
+pub use snapshot::{
+    CreateToolhelp32Snapshot, GetProcessTimes, GetSystemTimes, GlobalMemoryStatusEx,
+    K32GetPerformanceInfo, K32GetProcessMemoryInfo, OpenProcess, Process32FirstW, Process32NextW,
+};
 pub type Handle = usize;
 pub type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 pub const WM_CREATE: u32 = 1;
@@ -227,6 +234,8 @@ struct Window {
     procedure: Option<WindowProc>,
     parent: Handle,
     control_id: Handle,
+    menu: Handle,
+    menu_selected: i32,
     style: u32,
     font: Handle,
     brush: Handle,
@@ -255,6 +264,8 @@ impl Window {
         procedure: None,
         parent: 0,
         control_id: 0,
+        menu: 0,
+        menu_selected: -1,
         style: 0,
         font: 0,
         brush: 0,
@@ -354,6 +365,7 @@ pub unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         0 => value as u32 as i32,
         1 => (value >> 32) as i32,
         4 => abi::CAPTION_HEIGHT,
+        15 => abi::MENU_BAR_HEIGHT,
         2 | 3 | 9 | 10 => 16,
         20 | 21 => abi::CAPTION_BUTTON_WIDTH,
         5 | 6 => 1,
@@ -447,10 +459,12 @@ pub unsafe extern "system" fn CreateWindowExW(
 ) -> Handle {
     let class_selector = class;
     if style & 0x40000000 == 0 && menu != 0 {
-        unsafe {
-            SetLastError(50);
+        if let Err(error) = menu::bar::can_attach(menu) {
+            unsafe {
+                SetLastError(error);
+            }
+            return 0;
         }
-        return 0;
     }
     unsafe {
         controls::register_builtin(class);
@@ -530,6 +544,8 @@ pub unsafe extern "system" fn CreateWindowExW(
                     procedure: class.procedure,
                     parent,
                     control_id: if style & 0x40000000 != 0 { menu } else { 0 },
+                    menu: 0,
+                    menu_selected: -1,
                     style,
                     font: 0,
                     brush: class.brush,
@@ -543,6 +559,15 @@ pub unsafe extern "system" fn CreateWindowExW(
                     extra,
                     extra_bytes: class.window_extra,
                 });
+            }
+            if style & 0x40000000 == 0 && menu != 0 {
+                if let Err(error) = unsafe { menu::bar::attach(id, menu, false) } {
+                    unsafe {
+                        window::destroy(id, false);
+                        SetLastError(error);
+                    }
+                    return 0;
+                }
             }
             let callback = class.procedure.unwrap();
             use crate::window::Creation;
@@ -605,6 +630,9 @@ pub unsafe extern "system" fn DefWindowProcW(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    if let Some(result) = unsafe { menu::bar::nonclient(window, message, wparam, lparam) } {
+        return result;
+    }
     match message {
         0x104 if wparam == 115 && lparam & (1 << 29) != 0 => {
             let mut root = window;
@@ -879,15 +907,24 @@ pub unsafe extern "system" fn TranslateMessage(message: *const Message) -> i32 {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DispatchMessageW(message: *const Message) -> isize {
     let message = unsafe { &*message };
+    if unsafe { menu::bar::key(message) } {
+        return 0;
+    }
     if let Some(proc) = unsafe { procedure(message.window as Handle) } {
-        unsafe {
+        let result = unsafe {
             proc(
                 message.window as Handle,
                 message.message,
                 message.wparam as usize,
                 message.lparam as isize,
             )
+        };
+        if message.message == WM_PAINT && unsafe { GetMenu(message.window as Handle) } != 0 {
+            unsafe {
+                DrawMenuBar(message.window as Handle);
+            }
         }
+        result
     } else {
         0
     }
@@ -901,8 +938,9 @@ pub unsafe extern "system" fn PostQuitMessage(status: i32) {
     };
     native(abi::POST, (&raw const message) as u64, 0, 0);
 }
-/// The current profile has one GUI thread per process. Cross-process posting
-/// and broadcast require queue routing and marshalling and remain unsupported.
+/// Each process owns one GUI queue. For foreign top-level windows the
+/// interactive kernel admits only a pointer-free WM_CLOSE request. Broadcast
+/// and other cross-process messages remain unsupported.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn PostMessageW(
     window: Handle,
@@ -914,7 +952,10 @@ pub unsafe extern "system" fn PostMessageW(
         unsafe { SetLastError(50) };
         return 0;
     }
-    if window != 0 && unsafe { window_record(window) }.is_none() {
+    let foreign = window != 0 && unsafe { window_record(window) }.is_none();
+    if foreign
+        && (window_query::query(window).is_none() || message != WM_CLOSE || wp != 0 || lp != 0)
+    {
         unsafe { SetLastError(1400) };
         return 0;
     }
@@ -934,7 +975,7 @@ pub unsafe extern "system" fn PostMessageW(
         ..Message::default()
     };
     if native(abi::POST, (&raw const packet) as u64, 0, 0) != 1 {
-        unsafe { SetLastError(1816) };
+        unsafe { SetLastError(if foreign { 5 } else { 1816 }) };
         return 0;
     }
     1

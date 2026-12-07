@@ -161,6 +161,63 @@ impl World {
         result
     }
 
+    fn query_accounting(
+        &mut self,
+        caller: usize,
+        handle: u64,
+        out: u64,
+        memory: bool,
+    ) -> Result<u32, u32> {
+        self.account_cpu(1);
+        let own = self.process_refs[caller].as_ref().unwrap();
+        let reference = if handle == u64::MAX {
+            own
+        } else {
+            let book = self.processes.inspect(own).unwrap().handles();
+            let h = Handle::from_raw(u32::try_from(handle).map_err(|_| 6u32)?);
+            let access = book.granted_access(h).map_err(|_| 6u32)?;
+            if access & (0x400 | 0x1000) == 0 {
+                return Err(5);
+            }
+            book.reference(h, 0).map_err(|_| 6u32)?
+        };
+        let a = self
+            .processes
+            .inspect(reference)
+            .map_err(|_| 6u32)?
+            .accounting;
+        if memory {
+            let values = [
+                u64::from(a.faults),
+                a.peak_resident_pages as u64 * 4096,
+                a.resident_pages as u64 * 4096,
+                0,
+                0,
+                0,
+                0,
+                a.private_pages as u64 * 4096,
+                a.peak_private_pages as u64 * 4096,
+            ];
+            self.write(caller, out, &values).map_err(|_| 998u32)?;
+        } else {
+            let convert = |ticks| {
+                (u128::from(ticks) * 10_000_000 / u128::from(self.clock.frequency())) as u64
+            };
+            self.write(
+                caller,
+                out,
+                &[
+                    a.created,
+                    a.exited,
+                    convert(a.kernel_ticks),
+                    convert(a.user_ticks),
+                ],
+            )
+            .map_err(|_| 998u32)?;
+        }
+        Ok(1)
+    }
+
     pub(crate) fn snapshot_call(
         &mut self,
         caller: usize,
@@ -173,6 +230,7 @@ impl World {
             0 => self.take_snapshot(caller, a),
             1 | 2 => self.snapshot_entry(caller, a, b, operation == 1),
             3 => self.open_process_by_id(caller, a, b, c),
+            4 | 5 => self.query_accounting(caller, a, b, operation == 5),
             _ => Err(50),
         };
         match result {

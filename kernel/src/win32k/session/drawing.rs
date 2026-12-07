@@ -25,10 +25,40 @@ pub(super) struct DeviceContext {
     id: u32,
     pub owner: u32,
     pub window: u32,
+    pub menu: bool,
     pub font: u32,
     pub text_color: u32,
     pub background_color: u32,
     pub background_mode: u32,
+}
+
+impl DeviceContext {
+    pub(super) fn geometry(self, window: Window) -> (usize, usize, deados_abi::Rect) {
+        let (left, top, right, bottom) = window.insets();
+        if self.menu {
+            (
+                left,
+                top - deados_abi::MENU_BAR_HEIGHT as usize,
+                deados_abi::Rect {
+                    left: 0,
+                    top: 0,
+                    right: window.width as i32 - (left + right) as i32,
+                    bottom: deados_abi::MENU_BAR_HEIGHT,
+                },
+            )
+        } else {
+            (
+                left,
+                top,
+                deados_abi::Rect {
+                    left: 0,
+                    top: 0,
+                    right: window.width as i32 - (left + right) as i32,
+                    bottom: window.height as i32 - (top + bottom) as i32,
+                },
+            )
+        }
+    }
 }
 
 impl Session<'_> {
@@ -51,12 +81,22 @@ impl Session<'_> {
             id,
             owner,
             window,
+            menu: false,
             font: SYSTEM_FONT.id,
             text_color: 0,
             background_color: 0xffffff,
             background_mode: 2,
         });
         Ok(id)
+    }
+    pub fn acquire_menu_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
+        if !self.windows[self.index(owner, window)?].unwrap().menu_bar {
+            return Err(Error::Geometry);
+        }
+        let dc = self.acquire_dc(owner, window)?;
+        let index = self.dc_index(owner, dc)?;
+        self.contexts[index].as_mut().unwrap().menu = true;
+        Ok(dc)
     }
     pub fn release_dc(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
         let index = self.dc_index(owner, dc)?;

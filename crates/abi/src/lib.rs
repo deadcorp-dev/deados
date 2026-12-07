@@ -25,6 +25,7 @@ pub const ERROR_MODE_SERVICE: u64 = 0x1005;
 pub const PROCESS_SNAPSHOT_SERVICE: u64 = 0x1006;
 pub const SYSTEM_TIMES_SERVICE: u64 = 0x1007;
 pub const MEMORY_STATUS_SERVICE: u64 = 0x1008;
+pub const PERFORMANCE_INFO_SERVICE: u64 = 0x1009;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ProcessSnapshotEntry {
@@ -137,6 +138,8 @@ pub const ENUM_WINDOWS: u64 = 53;
 pub const WINDOW_INFO: u64 = 54;
 pub const FOREGROUND_WINDOW: u64 = 55;
 pub const SET_FOREGROUND_WINDOW: u64 = 56;
+pub const SET_MENU_BAR: u64 = 57;
+pub const MENU_DC: u64 = 58;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WindowInfo {
@@ -168,6 +171,7 @@ pub struct MoveWindow {
 }
 pub const FRAME_BORDER: i32 = 3;
 pub const CAPTION_HEIGHT: i32 = 19;
+pub const MENU_BAR_HEIGHT: i32 = 19;
 pub const CAPTION_BUTTON_WIDTH: i32 = 18;
 /// ReactOS classic system colors (stockobj.c); RGB, not COLORREF.
 /// See licenses/reactos/NOTICE.md for the source revision and attribution.

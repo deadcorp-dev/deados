@@ -20,34 +20,42 @@ pub unsafe extern "system" fn InitCommonControlsEx(controls: *const InitCommonCo
         unsafe { SetLastError(87) };
         return 0;
     }
-    if unsafe { (*controls).classes } != 8 {
+    let classes = unsafe { (*controls).classes };
+    if classes == 0 || classes & !9 != 0 {
         unsafe { SetLastError(50) };
         return 0;
     }
+    if classes & 8 != 0 && !unsafe { register() } {
+        return 0;
+    }
+    if classes & 1 != 0 && !unsafe { crate::listview::register() } {
+        return 0;
+    }
+    1
+}
+unsafe fn register() -> bool {
     for index in 0..16 {
         let class = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
         if class.procedure.is_some() && unsafe { equal(class.name.as_ptr(), CLASS.as_ptr()) } {
-            return 1;
+            return true;
         }
     }
-    i32::from(
-        unsafe {
-            RegisterClassExW(&WindowClass {
-                size: core::mem::size_of::<WindowClass>() as u32,
-                style: 8,
-                procedure: Some(procedure),
-                class_extra: 0,
-                window_extra: 8,
-                instance: GetModuleHandleW(ptr::null()),
-                icon: 0,
-                cursor: 0,
-                background: GetSysColorBrush(15),
-                menu_name: ptr::null(),
-                class_name: CLASS.as_ptr(),
-                small_icon: 0,
-            })
-        } != 0,
-    )
+    (unsafe {
+        RegisterClassExW(&WindowClass {
+            size: core::mem::size_of::<WindowClass>() as u32,
+            style: 8,
+            procedure: Some(procedure),
+            class_extra: 0,
+            window_extra: 8,
+            instance: GetModuleHandleW(ptr::null()),
+            icon: 0,
+            cursor: 0,
+            background: GetSysColorBrush(15),
+            menu_name: ptr::null(),
+            class_name: CLASS.as_ptr(),
+            small_icon: 0,
+        })
+    } != 0)
 }
 unsafe fn geometry(dc: Handle, tabs: &Tabs, height: i32) -> Vec<Rect> {
     let mut x = 2;

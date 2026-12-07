@@ -1,4 +1,4 @@
-//! Performance page: live CPU utilization and physical RAM history.
+//! Performance page: live CPU utilization and system commit history.
 //! Graphs use the classic black/green palette; no fabricated samples.
 use crate::State;
 use alloc::{format, string::String, vec};
@@ -8,7 +8,9 @@ const HISTORY: usize = 114;
 pub struct Statistics {
     previous: Option<[u64; 3]>,
     pub cpu: Option<u32>,
-    pub memory: Option<(u64, u64)>,
+    pub info: Option<PerformanceInformation>,
+    pub interval: Option<u64>,
+    kernel_history: [Option<u32>; HISTORY],
     cpu_history: [Option<u32>; HISTORY],
     memory_history: [Option<u32>; HISTORY],
 }
@@ -17,7 +19,9 @@ impl Statistics {
         Self {
             previous: None,
             cpu: None,
-            memory: None,
+            info: None,
+            interval: None,
+            kernel_history: [None; HISTORY],
             cpu_history: [None; HISTORY],
             memory_history: [None; HISTORY],
         }
@@ -29,30 +33,46 @@ impl Statistics {
                 FileTime::default(),
                 FileTime::default(),
             );
+            let mut kernel_percent = None;
+            self.interval = None;
             if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
                 let times = [idle.ticks(), kernel.ticks(), user.ticks()];
-                self.cpu = self.previous.and_then(|prev| {
+                let delta = self.previous.and_then(|prev| {
                     let idle = times[0].checked_sub(prev[0])?;
-                    let total = times[1]
-                        .checked_sub(prev[1])?
-                        .checked_add(times[2].checked_sub(prev[2])?)?;
-                    (total != 0 && idle <= total)
-                        .then(|| ((u128::from(total - idle) * 100) / u128::from(total)) as u32)
+                    let kernel = times[1].checked_sub(prev[1])?;
+                    let user = times[2].checked_sub(prev[2])?;
+                    let total = kernel.checked_add(user)?;
+                    (total != 0 && idle <= kernel)
+                        .then_some((total, kernel - idle))
+                        .map(|(total, kernel)| (total, kernel, user))
+                });
+                self.interval = delta.map(|v| v.0);
+                self.cpu = delta.map(|(total, kernel, user)| {
+                    ((u128::from(kernel + user) * 100) / u128::from(total)) as u32
+                });
+                kernel_percent = delta.map(|(total, kernel, _)| {
+                    ((u128::from(kernel) * 100) / u128::from(total)) as u32
                 });
                 self.previous = Some(times);
             } else {
                 self.previous = None;
                 self.cpu = None;
             }
-            let mut mem: MemoryStatus = core::mem::zeroed();
-            mem.size = size_of::<MemoryStatus>() as u32;
-            self.memory = (GlobalMemoryStatusEx(&mut mem) != 0
-                && mem.available_physical <= mem.total_physical)
-                .then_some((mem.total_physical, mem.available_physical));
+            let mut info = PerformanceInformation::default();
+            self.info =
+                (K32GetPerformanceInfo(&mut info, size_of::<PerformanceInformation>() as u32) != 0
+                    && info.commit_limit != 0
+                    && info.page_size != 0
+                    && info.physical_available <= info.physical_total)
+                    .then_some(info);
             self.cpu_history.rotate_left(1);
+            self.kernel_history.rotate_left(1);
             self.memory_history.rotate_left(1);
             self.cpu_history[HISTORY - 1] = self.cpu;
-            self.memory_history[HISTORY - 1] = self.memory.map(|_| mem.load.min(100));
+            self.kernel_history[HISTORY - 1] = kernel_percent;
+            self.memory_history[HISTORY - 1] = self
+                .info
+                .map(|p| (p.commit_total * 100 / p.commit_limit).min(100) as u32);
         }
     }
 }
@@ -99,6 +119,16 @@ unsafe fn group(dc: Handle, title: &str, r: Rect) {
             rect(r.left, r.top + 6, r.right - r.left, r.bottom - r.top - 6),
             false,
         );
+        outline(
+            dc,
+            rect(
+                r.left + 1,
+                r.top + 7,
+                r.right - r.left - 2,
+                r.bottom - r.top - 8,
+            ),
+            true,
+        );
         label(
             dc,
             title,
@@ -114,6 +144,8 @@ unsafe fn graph(
     area: Rect,
     percent: Option<u32>,
     values: Option<&[Option<u32>; HISTORY]>,
+    secondary: Option<&[Option<u32>; HISTORY]>,
+    readout: Option<&str>,
 ) {
     let w = (area.right - area.left - 4).max(1) as usize;
     let h = (area.bottom - area.top - 4).max(1) as usize;
@@ -137,6 +169,20 @@ unsafe fn graph(
                 }
             }
             previous = value;
+        }
+        if let Some(values) = secondary {
+            let mut previous = None;
+            for x in 0..w {
+                let value =
+                    values[x * HISTORY / w].map(|v| (h - 1) * (100 - v.min(100) as usize) / 100);
+                if let Some(y) = value {
+                    let prior = previous.unwrap_or(y);
+                    for row in prior.min(y)..=prior.max(y) {
+                        pixels[row * w + x] = 0xff0000;
+                    }
+                }
+                previous = value;
+            }
         }
     } else if let Some(value) = percent {
         let bars = (h.saturating_sub(15)) / 3;
@@ -172,7 +218,7 @@ unsafe fn graph(
         if values.is_none() {
             label(
                 dc,
-                &percent.map_or(String::from("N/A"), |v| format!("{v}%")),
+                readout.unwrap_or(&percent.map_or(String::from("N/A"), |v| format!("{v}%"))),
                 rect(area.left + 3, area.bottom - 17, w as i32 - 2, 14),
                 rgb(0, 255, 0),
                 0,
@@ -191,16 +237,17 @@ pub unsafe fn paint(window: Handle, state: &State) {
         let mut client = Rect::default();
         GetClientRect(window, &mut client);
         face(dc, client, 15);
-        let font = CreateFontIndirectW(&LogFont::new(-11, 400, "Tahoma"));
+        let font = SendMessageW(window, 0x31, 0, 0) as Handle;
         if !font.is_null() {
             let old = SelectObject(dc, font);
-            let width = client.right - 20;
-            let panel = (width / 4).max(65);
-            let x = 10;
-            let right = x + panel + 12;
-            let full = client.right - right - 10;
+            // The resource uses 8-point shell-dialog units; these offsets
+            // match the classic two-column page at the initial 96-DPI size.
+            let x = 21;
+            let panel = 89;
+            let right = x + panel + 13;
+            let full = (client.right - right - 19).max(110);
             let top = 36;
-            let gh = ((client.bottom - 98) / 4).clamp(62, 100);
+            let gh = ((client.bottom - 222) / 2).clamp(64, 100);
             group(dc, "CPU Usage", rect(x, top, panel, gh));
             group(dc, "CPU Usage History", rect(right, top, full, gh));
             group(dc, "MEM Usage", rect(x, top + gh + 8, panel, gh));
@@ -212,133 +259,114 @@ pub unsafe fn paint(window: Handle, state: &State) {
             let stat = &state.statistics;
             graph(
                 dc,
-                rect(x + 8, top + 17, panel - 16, gh - 25),
+                rect(x + 9, top + 17, panel - 18, gh - 25),
                 stat.cpu,
+                None,
+                None,
                 None,
             );
             graph(
                 dc,
-                rect(right + 8, top + 17, full - 16, gh - 25),
+                rect(right + 10, top + 17, full - 20, gh - 25),
                 None,
                 Some(&stat.cpu_history),
+                state.kernel_times.then_some(&stat.kernel_history),
+                None,
             );
-            let mem = stat.memory.map(|(total, free)| {
-                if total == 0 {
-                    0
-                } else {
-                    ((total - free) * 100 / total) as u32
-                }
+            let mem = stat
+                .info
+                .map(|p| (p.commit_total * 100 / p.commit_limit).min(100) as u32);
+            let mem_label = stat.info.map_or(String::from("N/A"), |p| {
+                format!("{} MB", p.commit_total * p.page_size / 1048576)
             });
             graph(
                 dc,
-                rect(x + 8, top + gh + 25, panel - 16, gh - 25),
+                rect(x + 9, top + gh + 25, panel - 18, gh - 25),
                 mem,
                 None,
+                None,
+                Some(&mem_label),
             );
             graph(
                 dc,
-                rect(right + 8, top + gh + 25, full - 16, gh - 25),
+                rect(right + 10, top + gh + 25, full - 20, gh - 25),
                 None,
                 Some(&stat.memory_history),
+                None,
+                None,
             );
-            let y = top + 2 * gh + 20;
-            let half = (client.right - 30) / 2;
-            group(dc, "Totals", rect(x, y, half, 64));
-            group(dc, "Physical Memory (K)", rect(x + half + 10, y, half, 64));
-            let props = [
-                ("Handles", String::from("N/A")),
+            let y = top + 2 * gh + 18;
+            let half = (client.right - 2 * x - 13) / 2;
+            let right = x + half + 13;
+            let info = stat.info;
+            let count = |f: fn(PerformanceInformation) -> u32| info.map(|p| f(p) as u64);
+            let kb = |f: fn(PerformanceInformation) -> usize| {
+                info.map(|p| (f(p) * p.page_size / 1024) as u64)
+            };
+            for (xx, yy, title, fields) in [
                 (
-                    "Processes",
-                    if state.available {
-                        format!("{}", state.rows.len())
-                    } else {
-                        String::from("N/A")
-                    },
+                    x,
+                    y,
+                    "Totals",
+                    [
+                        ("Handles", count(|p| p.handle_count)),
+                        ("Threads", count(|p| p.thread_count)),
+                        ("Processes", count(|p| p.process_count)),
+                    ],
                 ),
                 (
-                    "Threads",
-                    if state.available {
-                        format!("{}", state.rows.iter().map(|row| row.2).sum::<u32>())
-                    } else {
-                        String::from("N/A")
-                    },
+                    right,
+                    y,
+                    "Physical Memory (K)",
+                    [
+                        ("Total", kb(|p| p.physical_total)),
+                        ("Available", kb(|p| p.physical_available)),
+                        ("System Cache", kb(|p| p.system_cache)),
+                    ],
                 ),
-            ];
-            for (i, (name, value)) in props.iter().enumerate() {
-                let yy = y + 17 + i as i32 * 15;
-                label(
-                    dc,
-                    name,
-                    rect(x + 7, yy, half / 2, 13),
-                    GetSysColor(18),
-                    GetSysColor(15),
-                    0,
-                );
-                label(
-                    dc,
-                    value,
-                    rect(x + half / 2, yy, half / 2 - 7, 13),
-                    GetSysColor(18),
-                    GetSysColor(15),
-                    DT_RIGHT,
-                );
-            }
-            for (i, (name, value)) in [
-                ("Total", stat.memory.map(|v| v.0)),
-                ("Available", stat.memory.map(|v| v.1)),
-                ("System Cache", None),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let xx = x + half + 10;
-                let yy = y + 17 + i as i32 * 15;
-                label(
-                    dc,
-                    name,
-                    rect(xx + 6, yy, half / 2, 13),
-                    GetSysColor(18),
-                    GetSysColor(15),
-                    0,
-                );
-                label(
-                    dc,
-                    &value.map_or(String::from("N/A"), |v| format!("{}", v / 1024)),
-                    rect(xx + half / 2, yy, half / 2 - 7, 13),
-                    GetSysColor(18),
-                    GetSysColor(15),
-                    DT_RIGHT,
-                );
-            }
-            let y = y + 68;
-            group(dc, "Commit Charge (K)", rect(x, y, half, 64));
-            group(dc, "Kernel Memory (K)", rect(x + half + 10, y, half, 64));
-            for (column, fields) in [
-                (x, ["Total", "Limit", "Peak"]),
-                (x + half + 10, ["Total", "Paged", "Nonpaged"]),
+                (
+                    x,
+                    y + 69,
+                    "Commit Charge (K)",
+                    [
+                        ("Total", kb(|p| p.commit_total)),
+                        ("Limit", kb(|p| p.commit_limit)),
+                        ("Peak", kb(|p| p.commit_peak)),
+                    ],
+                ),
+                (
+                    right,
+                    y + 69,
+                    "Kernel Memory (K)",
+                    [
+                        ("Total", kb(|p| p.kernel_total)),
+                        ("Paged", kb(|p| p.kernel_paged)),
+                        ("Nonpaged", kb(|p| p.kernel_nonpaged)),
+                    ],
+                ),
             ] {
-                for (i, name) in fields.into_iter().enumerate() {
-                    let yy = y + 17 + i as i32 * 15;
+                group(dc, title, rect(xx, yy, half, 65));
+                for (i, (name, number)) in fields.into_iter().enumerate() {
+                    let y = yy + 15 + i as i32 * 15;
                     label(
                         dc,
                         name,
-                        rect(column + 6, yy, half / 2, 13),
+                        rect(xx + 7, y, half - 14, 14),
                         GetSysColor(18),
                         GetSysColor(15),
                         0,
                     );
                     label(
                         dc,
-                        "N/A",
-                        rect(column + half / 2, yy, half / 2 - 7, 13),
-                        GetSysColor(17),
+                        &number.map_or(String::from("N/A"), |v| format!("{v}")),
+                        rect(xx + half / 2, y, half / 2 - 8, 14),
+                        GetSysColor(18),
                         GetSysColor(15),
                         DT_RIGHT,
                     );
                 }
             }
             SelectObject(dc, old);
-            DeleteObject(font);
         }
         EndPaint(window, &ps);
     }

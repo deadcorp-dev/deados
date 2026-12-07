@@ -376,6 +376,9 @@ pub unsafe extern "system" fn IsDialogMessageW(window: Handle, message: *mut Mes
         target = record.parent;
         related = target == window;
     }
+    if related && unsafe { crate::menu::bar::key(&msg) } {
+        return 1;
+    }
     if !related || !matches!(msg.message, 0x100 | 0x106) {
         return 0;
     }
@@ -430,9 +433,7 @@ unsafe fn construct(
     parent: Handle,
     index: usize,
 ) -> Result<Handle, u32> {
-    if !matches!(template.menu, Value::Empty)
-        || !matches!(template.class, Value::Empty | Value::Ordinal(0x8002))
-    {
+    if !matches!(template.class, Value::Empty | Value::Ordinal(0x8002)) {
         return Err(50);
     }
     let font = if let Some(spec) = template.font {
@@ -487,32 +488,53 @@ unsafe fn construct(
     let horizontal = ((metrics.width / 26 + 1) / 2).max(1);
     let vertical = metrics.height.max(1);
     let width = scale(template.rect[2], horizontal, 4)? + 2 * abi::FRAME_BORDER;
-    let height =
-        scale(template.rect[3], vertical, 8)? + 2 * abi::FRAME_BORDER + abi::CAPTION_HEIGHT;
+    let height = scale(template.rect[3], vertical, 8)?
+        + 2 * abi::FRAME_BORDER
+        + abi::CAPTION_HEIGHT
+        + if matches!(template.menu, Value::Empty) {
+            0
+        } else {
+            abi::MENU_BAR_HEIGHT
+        };
     let mut x = scale(template.rect[0], horizontal, 4)?;
     let mut y = scale(template.rect[1], vertical, 8)?;
     if template.style & 0x800 != 0 {
         x = (unsafe { GetSystemMetrics(0) } - width) / 2;
         y = (unsafe { GetSystemMetrics(1) } - height) / 2;
     }
+    let title = text(template.title)?;
+    let menu = match template.menu {
+        Value::Empty => 0,
+        Value::Ordinal(id) => unsafe { LoadMenuW(instance, id as usize as *const u16) },
+        Value::Text(name) => unsafe { LoadMenuW(instance, name) },
+    };
+    if !matches!(template.menu, Value::Empty) && menu == 0 {
+        return Err(unsafe { GetLastError() });
+    }
     let window = unsafe {
         CreateWindowExW(
             template.exstyle | 1 | 0x10000,
             CLASS.as_ptr(),
-            text(template.title)?,
+            title,
             template.style & !0x10000000,
             x,
             y,
             width,
             height,
             parent,
-            0,
+            menu,
             instance,
             (index + 1) as *const c_void,
         )
     };
     if window == 0 {
-        return Err(unsafe { GetLastError() });
+        let error = unsafe { GetLastError() };
+        if menu != 0 && unsafe { IsMenu(menu) } != 0 {
+            unsafe {
+                DestroyMenu(menu);
+            }
+        }
+        return Err(error);
     }
     for item in &template.items[..template.count] {
         let child = unsafe {

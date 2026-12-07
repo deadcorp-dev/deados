@@ -15,6 +15,7 @@ pub unsafe extern "system" fn DrawTextW(
     const NO_CLIP: u32 = 0x100;
     const CALC_RECT: u32 = 0x400;
     const NO_PREFIX: u32 = 0x800;
+    const END_ELLIPSIS: u32 = 0x8000;
     const HIDE_PREFIX: u32 = 0x100000;
     const PREFIX_ONLY: u32 = 0x200000;
     const ADMITTED: u32 = 0x1
@@ -25,6 +26,7 @@ pub unsafe extern "system" fn DrawTextW(
         | NO_CLIP
         | CALC_RECT
         | NO_PREFIX
+        | END_ELLIPSIS
         | HIDE_PREFIX
         | PREFIX_ONLY;
     // Other formatting contracts need their own layout implementation.
@@ -53,7 +55,7 @@ pub unsafe extern "system" fn DrawTextW(
     }
     let mut decoded = [0u16; 512];
     let mut underline = None;
-    let (text, count) = if format & NO_PREFIX != 0 {
+    let (mut text, mut count) = if format & NO_PREFIX != 0 {
         (text, count)
     } else {
         let input = if count == 0 {
@@ -102,6 +104,50 @@ pub unsafe extern "system" fn DrawTextW(
         return if count == 0 { 0 } else { size.height };
     }
     let width = i64::from(area.right) - i64::from(area.left);
+    let mut shortened = [0u16; 512];
+    if format & END_ELLIPSIS != 0 && i64::from(size.width) > width && count != 0 {
+        let dots = [46u16; 3];
+        let mut dot_extent = Size::default();
+        if unsafe { GetTextExtentPoint32W(dc, dots.as_ptr(), 3, &mut dot_extent) } == 0 {
+            return 0;
+        }
+        let input = unsafe { core::slice::from_raw_parts(text, count) };
+        let mut prefix = 0usize;
+        if width >= i64::from(dot_extent.width) {
+            let mut lo = 0usize;
+            let mut hi = count.min(509);
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                let mut extent = Size::default();
+                if unsafe { GetTextExtentPoint32W(dc, text, mid as i32, &mut extent) } == 0 {
+                    return 0;
+                }
+                if i64::from(extent.width) + i64::from(dot_extent.width) <= width {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            prefix = lo;
+            if prefix > 0
+                && prefix < count
+                && (0xd800..=0xdbff).contains(&input[prefix - 1])
+                && (0xdc00..=0xdfff).contains(&input[prefix])
+            {
+                prefix -= 1;
+            }
+        }
+        shortened[..prefix].copy_from_slice(&input[..prefix]);
+        shortened[prefix..prefix + 3].copy_from_slice(&dots);
+        if underline.is_some_and(|at| at >= prefix) {
+            underline = None;
+        }
+        text = shortened.as_ptr();
+        count = prefix + 3;
+        if unsafe { GetTextExtentPoint32W(dc, text, count as i32, &mut size) } == 0 {
+            return 0;
+        }
+    }
     let height = i64::from(area.bottom) - i64::from(area.top);
     let x = i64::from(area.left)
         + match format & 3 {

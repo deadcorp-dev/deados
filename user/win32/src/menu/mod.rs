@@ -1,5 +1,7 @@
 //! Shared USER menu objects, resource loading and interaction.
+pub(crate) mod bar;
 mod popup;
+pub use bar::{DrawMenuBar, GetMenu, SetMenu};
 mod template;
 use crate::*;
 use alloc::vec::Vec;
@@ -25,6 +27,7 @@ pub(super) struct Menu {
     pub window: Handle,
     pub owner: Handle,
     pub popup: bool,
+    pub attached: Handle,
 }
 struct Slot {
     generation: u32,
@@ -63,13 +66,18 @@ pub(super) fn snapshot(handle: Handle) -> Result<Menu, u32> {
 }
 pub(super) fn edit<T>(handle: Handle, change: impl FnOnce(&mut Menu) -> T) -> Result<T, u32> {
     let index = slot(handle)?;
-    let (result, window) = {
+    let (result, window, attached) = {
         let slot = unsafe { &mut *(&raw mut MENUS).cast::<Slot>().add(index) };
         let menu = slot.value.as_mut().unwrap();
-        (change(menu), menu.window)
+        (change(menu), menu.window, menu.attached)
     };
     if window != 0 {
         unsafe { InvalidateRect(window, core::ptr::null(), 0) };
+    }
+    if attached != 0 {
+        unsafe {
+            DrawMenuBar(attached);
+        }
     }
     Ok(result)
 }
@@ -83,6 +91,7 @@ fn create(popup: bool) -> Result<Handle, u32> {
                 window: 0,
                 owner: 0,
                 popup,
+                attached: 0,
             });
             return Ok(encode(index, slot.generation));
         }
@@ -150,7 +159,7 @@ fn append(menu: Handle, mut item: Item) -> Result<(), u32> {
     }
     if item.submenu != 0 {
         let child = snapshot(item.submenu)?;
-        if child.parent != 0 {
+        if child.parent != 0 || child.attached != 0 {
             return Err(87);
         }
         let mut parent = menu;
@@ -355,6 +364,12 @@ pub unsafe extern "system" fn DeleteMenu(menu: Handle, item: u32, flags: u32) ->
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DestroyMenu(menu: Handle) -> i32 {
     let result = (|| -> Result<(), u32> {
+        let attached = snapshot(menu)?.attached;
+        if attached != 0 && unsafe { window_record(attached) }.is_some() {
+            if unsafe { SetMenu(attached, 0) } == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+        }
         let index = slot(menu)?;
         let owned = {
             let slot = unsafe { &mut *(&raw mut MENUS).cast::<Slot>().add(index) };
@@ -365,7 +380,7 @@ pub unsafe extern "system" fn DestroyMenu(menu: Handle) -> i32 {
         if owned.parent != 0 {
             let _ = edit(owned.parent, |m| m.items.retain(|i| i.submenu != menu));
         }
-        if owned.window != 0 {
+        if owned.window != 0 && unsafe { window_record(owned.window) }.is_some() {
             unsafe { DestroyWindow(owned.window) };
         }
         for item in owned.items {

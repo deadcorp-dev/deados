@@ -6,7 +6,13 @@ impl Window {
         if self.caption {
             (
                 self.border,
-                self.border + deados_abi::CAPTION_HEIGHT as usize,
+                self.border
+                    + deados_abi::CAPTION_HEIGHT as usize
+                    + if self.menu_bar {
+                        deados_abi::MENU_BAR_HEIGHT as usize
+                    } else {
+                        0
+                    },
                 self.border,
                 self.border,
             )
@@ -498,7 +504,26 @@ impl Session<'_> {
                     }
                     let origin = self.origin(window);
                     let (left, top, _, _) = window.insets();
+                    let menu_top = origin.1 + window.border as i32 + deados_abi::CAPTION_HEIGHT;
                     if captured.is_none()
+                        && window.menu_bar
+                        && self.pointer.1 >= menu_top
+                        && self.pointer.1 < menu_top + deados_abi::MENU_BAR_HEIGHT
+                        && self.pointer.0 >= origin.0 + window.border as i32
+                        && self.pointer.0 < origin.0 + window.width as i32 - window.border as i32
+                    {
+                        let position = (u64::from(self.pointer.1 as u16) << 16)
+                            | u64::from(self.pointer.0 as u16);
+                        if down || up {
+                            self.send(
+                                window,
+                                if down { 0xa1 } else { 0xa2 },
+                                5,
+                                position as i64,
+                                0,
+                            )?;
+                        }
+                    } else if captured.is_none()
                         && window.caption
                         && self.pointer.1 < origin.1 + top as i32
                     {

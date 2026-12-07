@@ -141,6 +141,7 @@ unsafe extern "system" {
     pub fn PostMessageW(window: Handle, message: u32, wp: usize, lp: isize) -> i32;
     pub fn AppendMenuW(menu: Handle, flags: u32, item: usize, title: *const u16) -> i32;
     pub fn SetMenu(window: Handle, menu: Handle) -> i32;
+    pub fn DrawMenuBar(window: Handle) -> i32;
     pub fn CheckMenuItem(menu: Handle, item: u32, flags: u32) -> u32;
     pub fn GetMenu(window: Handle) -> Handle;
     pub fn GetFocus() -> Handle;

@@ -164,7 +164,7 @@ def verify(root):
         'winver': {'ShellAboutW', 'ExitProcess'},
         'explorer': {'CreateWindowExW', 'DrawTextW', 'LoadMenuW', 'GetSubMenu', 'TrackPopupMenu', 'DestroyMenu', 'DialogBoxIndirectParamW', 'NtShutdownSystem'},
         'run': {'SHRunDialogW', 'GetCommandLineW', 'ExitProcess'},
-        'taskmgr': {'InitCommonControlsEx', 'DialogBoxParamW', 'CreateToolhelp32Snapshot', 'Process32FirstW', 'Process32NextW', 'GetSystemTimes', 'GlobalMemoryStatusEx'},
+        'taskmgr': {'InitCommonControlsEx', 'DialogBoxParamW', 'CreateToolhelp32Snapshot', 'Process32FirstW', 'Process32NextW', 'GetSystemTimes', 'GetProcessTimes', 'K32GetProcessMemoryInfo', 'K32GetPerformanceInfo', 'GetMenu', 'SetMenu', 'LoadMenuW'},
     }
     for program, functions in required.items():
         image = Image(output/(program+'.exe'))

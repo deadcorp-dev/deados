@@ -1,17 +1,192 @@
-// Initial Task Manager pages follow the ReactOS dialog layout at 96 DPI.
-// See licenses/reactos/NOTICE.md. Common controls and dialogs are shared.
+// Classic Task Manager resources. ReactOS layout/menu reference:
+// licenses/reactos/NOTICE.md. Unsupported operations are disabled.
 LANGUAGE 9, 1
+200 MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New Task (Run...)", 1001
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit Task Manager", 1002
+    END
+    POPUP "&Options"
+    BEGIN
+        MENUITEM "&Always On Top", 1010, GRAYED
+        MENUITEM "&Minimize On Use", 1011, CHECKED
+        MENUITEM "&Hide When Minimized", 1012, GRAYED
+    END
+    POPUP "&View"
+    BEGIN
+        MENUITEM "&Refresh Now", 1020
+        POPUP "&Update Speed"
+        BEGIN
+            MENUITEM "&High", 1021
+            MENUITEM "&Normal", 1022, CHECKED
+            MENUITEM "&Low", 1023
+            MENUITEM "&Paused", 1024
+        END
+        MENUITEM SEPARATOR
+        MENUITEM "Lar&ge Icons", 1030, GRAYED
+        MENUITEM "S&mall Icons", 1031, GRAYED
+        MENUITEM "&Details", 1032, CHECKED
+    END
+    POPUP "&Windows"
+    BEGIN
+        MENUITEM "Tile &Horizontally", 1040, GRAYED
+        MENUITEM "Tile &Vertically", 1041, GRAYED
+        MENUITEM "&Minimize", 1042
+        MENUITEM "Ma&ximize", 1043
+        MENUITEM "&Cascade", 1044, GRAYED
+        MENUITEM "&Bring To Front", 1045
+    END
+    POPUP "Sh&ut Down"
+    BEGIN
+        MENUITEM "Stand &By", 1050, GRAYED
+        MENUITEM "&Hibernate", 1051, GRAYED
+        MENUITEM "T&urn Off", 1052
+        MENUITEM "&Restart", 1053
+        MENUITEM "&Log Off", 1054, GRAYED
+        MENUITEM "&Switch User", 1055, GRAYED
+        MENUITEM "Loc&k Computer", 1056, GRAYED
+        MENUITEM "&Disconnect", 1057, GRAYED
+        MENUITEM "&Eject Computer", 1058, GRAYED
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "Task Manager &Help Topics", 1060, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "&About Task Manager", 1061
+    END
+END
+201 MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New Task (Run...)", 1001
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit Task Manager", 1002
+    END
+    POPUP "&Options"
+    BEGIN
+        MENUITEM "&Always On Top", 1010, GRAYED
+        MENUITEM "&Minimize On Use", 1011, CHECKED
+        MENUITEM "&Hide When Minimized", 1012, GRAYED
+    END
+    POPUP "&View"
+    BEGIN
+        MENUITEM "&Refresh Now", 1020
+        POPUP "&Update Speed"
+        BEGIN
+            MENUITEM "&High", 1021
+            MENUITEM "&Normal", 1022, CHECKED
+            MENUITEM "&Low", 1023
+            MENUITEM "&Paused", 1024
+        END
+        MENUITEM SEPARATOR
+        MENUITEM "Select &Columns...", 1025
+    END
+    POPUP "Sh&ut Down"
+    BEGIN
+        MENUITEM "Stand &By", 1050, GRAYED
+        MENUITEM "&Hibernate", 1051, GRAYED
+        MENUITEM "T&urn Off", 1052
+        MENUITEM "&Restart", 1053
+        MENUITEM "&Log Off", 1054, GRAYED
+        MENUITEM "&Switch User", 1055, GRAYED
+        MENUITEM "Loc&k Computer", 1056, GRAYED
+        MENUITEM "&Disconnect", 1057, GRAYED
+        MENUITEM "&Eject Computer", 1058, GRAYED
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "Task Manager &Help Topics", 1060, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "&About Task Manager", 1061
+    END
+END
+202 MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New Task (Run...)", 1001
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit Task Manager", 1002
+    END
+    POPUP "&Options"
+    BEGIN
+        MENUITEM "&Always On Top", 1010, GRAYED
+        MENUITEM "&Minimize On Use", 1011, CHECKED
+        MENUITEM "&Hide When Minimized", 1012, GRAYED
+    END
+    POPUP "&View"
+    BEGIN
+        MENUITEM "&Refresh Now", 1020
+        POPUP "&Update Speed"
+        BEGIN
+            MENUITEM "&High", 1021
+            MENUITEM "&Normal", 1022, CHECKED
+            MENUITEM "&Low", 1023
+            MENUITEM "&Paused", 1024
+        END
+        MENUITEM SEPARATOR
+        POPUP "&CPU History"
+        BEGIN
+            MENUITEM "&One Graph, All CPUs", 1026, CHECKED
+            MENUITEM "One Graph &Per CPU", 1028
+        END
+        MENUITEM "&Show Kernel Times", 1027
+    END
+    POPUP "Sh&ut Down"
+    BEGIN
+        MENUITEM "Stand &By", 1050, GRAYED
+        MENUITEM "&Hibernate", 1051, GRAYED
+        MENUITEM "T&urn Off", 1052
+        MENUITEM "&Restart", 1053
+        MENUITEM "&Log Off", 1054, GRAYED
+        MENUITEM "&Switch User", 1055, GRAYED
+        MENUITEM "Loc&k Computer", 1056, GRAYED
+        MENUITEM "&Disconnect", 1057, GRAYED
+        MENUITEM "&Eject Computer", 1058, GRAYED
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "Task Manager &Help Topics", 1060, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "&About Task Manager", 1061
+    END
+END
+
 100 DIALOGEX 0, 0, 264, 246
 STYLE 0x80CF08C0
 CAPTION "Task Manager"
+MENU 200
 FONT 8, "MS Shell Dlg", 400, 0, 1
 BEGIN
     CONTROL "", 10, "SysTabControl32", 0x50010000, 4, 4, 256, 13
-    CONTROL "", 20, "ListBox", 0x50A10001, 7, 30, 250, 175, 0x200
-    CONTROL "Image Name / PID / Threads", 21, "Static", 0x50000080, 7, 20, 250, 9
-    CONTROL "&End Process", 22, "Button", 0x50010000, 134, 210, 60, 14
+    CONTROL "", 20, "SysListView32", 0x5001000D, 7, 22, 250, 183, 0x200
+    CONTROL "", 21, "SysListView32", 0x4001000D, 7, 22, 250, 183, 0x200
+    CONTROL "&Switch To", 22, "Button", 0x50010000, 134, 210, 60, 14
     CONTROL "&New Task...", 23, "Button", 0x50010000, 197, 210, 60, 14
+    CONTROL "&End Task", 27, "Button", 0x50010000, 71, 210, 60, 14
     CONTROL "", 24, "Static", 0x50000080, 3, 231, 58, 12, 0x200
     CONTROL "", 25, "Static", 0x50000080, 62, 231, 47, 12, 0x200
     CONTROL "", 26, "Static", 0x50000080, 110, 231, 150, 12, 0x200
+END
+
+101 DIALOGEX 0, 0, 170, 143
+STYLE 0x80C808C0
+CAPTION "Select Columns"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "Select the columns that will appear", 30, "Static", 0x50000000, 7, 7, 155, 10
+    CONTROL "on the Processes page.", 38, "Static", 0x50000000, 7, 17, 155, 10
+    CONTROL "&PID (Process Identifier)", 31, "Button", 0x50010003, 8, 30, 148, 10
+    CONTROL "&CPU Usage", 32, "Button", 0x50010003, 8, 42, 148, 10
+    CONTROL "CPU &Time", 33, "Button", 0x50010003, 8, 54, 148, 10
+    CONTROL "&Memory Usage", 34, "Button", 0x50010003, 8, 66, 148, 10
+    CONTROL "&Peak Memory Usage", 35, "Button", 0x50010003, 8, 78, 148, 10
+    CONTROL "Page &Faults", 36, "Button", 0x50010003, 8, 90, 148, 10
+    CONTROL "Thread &Count", 37, "Button", 0x50010003, 8, 102, 148, 10
+    CONTROL "OK", 1, "Button", 0x50010001, 54, 122, 50, 14
+    CONTROL "Cancel", 2, "Button", 0x50010000, 112, 122, 50, 14
 END

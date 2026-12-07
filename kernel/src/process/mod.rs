@@ -1,9 +1,9 @@
 //! Process identity, primary security, handle book, and image lifetime.
 mod image;
 pub mod modules;
+pub mod shared_data;
 pub mod stack;
 pub mod startup;
-pub mod shared_data;
 use crate::{
     objects::{HandleTable, Secured},
     security::{Descriptor, GenericMapping, Token, check_access},
@@ -38,6 +38,27 @@ pub enum Error {
     Security(crate::security::Error),
 }
 
+/// Accounting is retained with the process object, including after exit.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Accounting {
+    pub created: u64,
+    pub exited: u64,
+    pub kernel_ticks: u64,
+    pub user_ticks: u64,
+    pub faults: u32,
+    pub resident_pages: usize,
+    pub peak_resident_pages: usize,
+    pub private_pages: usize,
+    pub peak_private_pages: usize,
+}
+impl Accounting {
+    pub fn mapped(&mut self, resident: usize, private: usize) {
+        self.resident_pages = resident;
+        self.private_pages = private;
+        self.peak_resident_pages = self.peak_resident_pages.max(resident);
+        self.peak_private_pages = self.peak_private_pages.max(private);
+    }
+}
 #[derive(Debug)]
 pub struct Process<'s, 'f, const H: usize = 64> {
     id: ProcessId,
@@ -48,6 +69,7 @@ pub struct Process<'s, 'f, const H: usize = 64> {
     dacl: Option<&'f [u8]>,
     parent: Option<ProcessId>,
     error_mode: u32,
+    pub accounting: Accounting,
 }
 const MAPPING: GenericMapping = GenericMapping {
     read: 0x20410,
@@ -97,6 +119,7 @@ impl<'s, 'f, const H: usize> Process<'s, 'f, H> {
             dacl,
             parent: None,
             error_mode: 0,
+            accounting: Accounting::default(),
         })
     }
     pub fn id(&self) -> ProcessId {

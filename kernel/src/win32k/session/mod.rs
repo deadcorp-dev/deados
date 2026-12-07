@@ -7,9 +7,9 @@ use crate::{
     },
 };
 use deados_abi::{Create, Message, Rect};
+mod drawing;
 mod hierarchy;
 mod placement;
-mod drawing;
 use drawing::DeviceContext;
 const WINDOWS: usize = 64;
 #[derive(Clone, Copy)]
@@ -22,6 +22,7 @@ struct Window {
     height: u32,
     caption: bool,
     caption_active: bool,
+    menu_bar: bool,
     minimized: bool,
     maximized: bool,
     restore: Option<Rect>,
@@ -44,7 +45,13 @@ struct Window {
     surface_color: u32,
 }
 #[derive(Clone, Copy)]
-struct Timer { owner:u32, window:u32, id:u64, milliseconds:u64, due:u64 }
+struct Timer {
+    owner: u32,
+    window: u32,
+    id: u64,
+    milliseconds: u64,
+    due: u64,
+}
 #[derive(Clone, Copy)]
 struct Queued {
     owner: u32,
@@ -157,10 +164,17 @@ mod tests {
     fn selected_font_has_a_restorable_default_and_survives_deferred_deletion() {
         session(|gui| {
             let id = window(gui, 1, 0);
-            let font = gui.create_font(1, &deados_abi::LogicalFont {
-                height: -16, weight: 400, charset: 1,
-                ..deados_abi::LogicalFont::default()
-            }).unwrap();
+            let font = gui
+                .create_font(
+                    1,
+                    &deados_abi::LogicalFont {
+                        height: -16,
+                        weight: 400,
+                        charset: 1,
+                        ..deados_abi::LogicalFont::default()
+                    },
+                )
+                .unwrap();
             let dc = gui.acquire_dc(1, id).unwrap();
             let previous = gui.select_font(1, dc, font).unwrap();
             assert_ne!(previous, 0, "SelectObject must return a real default font");
@@ -208,10 +222,17 @@ mod tests {
             let id = window(gui, 1, 0);
             let a = gui.acquire_dc(1, id).unwrap();
             let b = gui.acquire_dc(1, id).unwrap();
-            let font = gui.create_font(1, &deados_abi::LogicalFont {
-                height: -16, weight: 400, charset: 1,
-                ..deados_abi::LogicalFont::default()
-            }).unwrap();
+            let font = gui
+                .create_font(
+                    1,
+                    &deados_abi::LogicalFont {
+                        height: -16,
+                        weight: 400,
+                        charset: 1,
+                        ..deados_abi::LogicalFont::default()
+                    },
+                )
+                .unwrap();
             let stock = gui.select_font(1, a, font).unwrap();
             assert_eq!(gui.select_font(1, b, font), Ok(stock));
             gui.delete_gdi(1, font).unwrap();
@@ -303,6 +324,142 @@ mod tests {
         }
         messages
     }
+    #[test]
+    fn menu_band_changes_client_and_child_origins_without_exposing_caption_pixels() {
+        session(|gui| {
+            let root = window(gui, 1, 10);
+            let child = gui
+                .create(
+                    1,
+                    Create {
+                        x: 2,
+                        y: 3,
+                        width: 20,
+                        height: 10,
+                        style: 0x40000000,
+                        parent: root as u64,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            let before = gui.client_rect(1, root).unwrap();
+            let position = gui.window_rect(1, child).unwrap();
+            let dc = gui.acquire_dc(1, root).unwrap();
+            assert!(gui.set_menu_bar(1, root, true).is_err());
+            gui.release_dc(1, dc).unwrap();
+            assert!(gui.set_menu_bar(2, root, true).is_err());
+            gui.set_menu_bar(1, root, true).unwrap();
+            assert_eq!(
+                gui.client_rect(1, root).unwrap().bottom,
+                before.bottom - deados_abi::MENU_BAR_HEIGHT
+            );
+            assert_eq!(
+                gui.window_rect(1, child).unwrap().top,
+                position.top + deados_abi::MENU_BAR_HEIGHT
+            );
+            let title = caption_pixel(gui, 1, root);
+            let dc = gui.acquire_menu_dc(1, root).unwrap();
+            gui.fill(
+                1,
+                dc,
+                Rect {
+                    left: -100,
+                    top: -100,
+                    right: 500,
+                    bottom: 500,
+                },
+                0x80000005,
+            )
+            .unwrap();
+            assert_eq!(caption_pixel(gui, 1, root), title);
+            assert!(gui.set_menu_bar(1, root, false).is_err());
+            gui.release_dc(1, dc).unwrap();
+            gui.show(1, root, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            let y = 20 + deados_abi::FRAME_BORDER + deados_abi::CAPTION_HEIGHT + 2;
+            gui.input(pointer(
+                (20 - gui.pointer.0) as i16,
+                (gui.pointer.1 - y) as i16,
+                1,
+            ))
+            .unwrap();
+            gui.input(pointer(0, 0, 0)).unwrap();
+            let messages: std::vec::Vec<_> = core::iter::from_fn(|| gui.receive(1)).collect();
+            assert!(messages.iter().any(|m| m.message == 0xa1 && m.wparam == 5));
+            assert!(messages.iter().any(|m| m.message == 0xa2 && m.wparam == 5));
+            gui.set_menu_bar(1, root, false).unwrap();
+            assert_eq!(gui.client_rect(1, root).unwrap().bottom, before.bottom);
+            assert_eq!(gui.window_rect(1, child).unwrap().top, position.top);
+            assert!(gui.acquire_menu_dc(1, root).is_err());
+        });
+    }
+
+    #[test]
+    fn menu_focus_keeps_owner_active_and_foreign_task_actions_are_limited() {
+        session(|gui| {
+            let root = window(gui, 1, 10);
+            let other = window(gui, 2, 120);
+            gui.show(1, root, 5).unwrap();
+            gui.show(2, other, 4).unwrap();
+            dispatch_caption_defaults(gui, 1);
+            let popup = gui
+                .create(
+                    1,
+                    Create {
+                        x: 11,
+                        y: 51,
+                        width: 60,
+                        height: 32,
+                        parent: root as u64,
+                        style: 0x80000000,
+                        exstyle: 0x08000000,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.show(1, popup, 4).unwrap();
+            gui.set_focus_inline(1, popup).unwrap();
+            assert_eq!((gui.active, gui.focus), (root, popup));
+            assert!(
+                dispatch_caption_defaults(gui, 1)
+                    .iter()
+                    .all(|m| m.message != 0x86 || m.wparam != 0)
+            );
+            gui.set_focus_inline(1, root).unwrap();
+            gui.show(1, popup, 0).unwrap();
+            assert!(gui.show_from(99, other, 6).is_err());
+            assert!(gui.show_from(1, other, 0).is_err());
+            gui.show_from(1, other, 6).unwrap();
+            assert_eq!(gui.window_information(other).unwrap().minimized, 1);
+            gui.show_from(1, other, 9).unwrap();
+            assert_eq!(gui.window_information(other).unwrap().minimized, 0);
+            gui.set_foreground_window(2, root).unwrap();
+            let message = Message {
+                window: other as u64,
+                message: 0x10,
+                ..Message::default()
+            };
+            assert!(gui.post(99, message).is_err());
+            assert!(
+                gui.post(
+                    1,
+                    Message {
+                        message: 0x0c,
+                        ..message
+                    }
+                )
+                .is_err()
+            );
+            gui.post(1, message).unwrap();
+            assert!(
+                core::iter::from_fn(|| gui.receive(2))
+                    .any(|m| m.window == other as u64 && m.message == 0x10)
+            );
+        });
+    }
+
     #[test]
     fn cold_dialog_focus_and_show_preserve_inactive_caption_until_pointer_activation() {
         session(|gui| {
@@ -1419,7 +1576,27 @@ impl<'a> Session<'a> {
             return Err(Error::Handle);
         }
         if message.window != 0 {
-            self.index(owner, message.window as u32)?;
+            let id = message.window as u32;
+            if let Err(error) = self.index(owner, id) {
+                // The interactive foreground thread can request a normal
+                // close of another top-level window. No cross-process pointers
+                // or arbitrary posted messages are admitted.
+                if message.message != 0x10
+                    || message.wparam != 0
+                    || message.lparam != 0
+                    || (owner != self.foreground_owner && owner != self.last_input_owner)
+                {
+                    return Err(error);
+                }
+                let target = self
+                    .windows
+                    .iter()
+                    .flatten()
+                    .find(|w| w.id == id && !w.child && !w.no_activate)
+                    .copied()
+                    .ok_or(Error::Handle)?;
+                return self.send(target, 0x10, 0, 0, 0);
+            }
         }
         self.enqueue(owner, message)
     }
@@ -1503,6 +1680,7 @@ impl<'a> Session<'a> {
             height: create.height as u32,
             caption,
             caption_active: false,
+            menu_bar: false,
             minimized: false,
             maximized: false,
             restore: None,
@@ -1559,6 +1737,27 @@ impl<'a> Session<'a> {
         crate::win32k::user::frame::additional_edges(&mut surface, caption, border, client_edge);
         self.windows[index] = Some(window);
         Ok(id)
+    }
+    /// Public interactive top-level minimize/maximize/restore, including an
+    /// application owned by another visible desktop process. Other visibility
+    /// operations remain exclusively owned by the creating process.
+    pub fn show_from(&mut self, caller: u32, id: u32, show: u32) -> Result<bool, Error> {
+        if self.index(caller, id).is_ok() {
+            return self.show(caller, id, show);
+        }
+        if !matches!(show, 3 | 6 | 9)
+            || (caller != self.foreground_owner && caller != self.last_input_owner)
+        {
+            return Err(Error::Owner);
+        }
+        let window = self
+            .windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == id && !w.child && !w.no_activate && w.visible)
+            .copied()
+            .ok_or(Error::Handle)?;
+        self.show(window.owner, id, show)
     }
     pub fn show(&mut self, owner: u32, id: u32, show: u32) -> Result<bool, Error> {
         let index = self.index(owner, id)?;
@@ -1751,7 +1950,16 @@ impl<'a> Session<'a> {
             return Err(Error::Handle);
         }
         let root = self.root_window(window);
-        if self.active != root.id {
+        // An owned nonactivating popup may temporarily take keyboard focus
+        // without making its owner's caption inactive (menu tracking).
+        let keep_active = root.no_activate
+            && root.parent != 0
+            && self
+                .windows
+                .iter()
+                .flatten()
+                .any(|w| w.id == self.active && w.owner == root.owner);
+        if !keep_active && self.active != root.id {
             self.cancel_close()?;
             let previous_active = self.active;
             if let Some(old) = self
@@ -1997,6 +2205,50 @@ impl<'a> Session<'a> {
         self.activate(self.windows[self.index(window.owner, id)?].unwrap())?;
         Ok(true)
     }
+    /// Attach a USER-owned single-row menu band without changing outer size.
+    /// Client DCs and child origins are shifted together; menu DCs can draw
+    /// only inside the band and never over captions or client contents.
+    pub fn set_menu_bar(&mut self, owner: u32, id: u32, attached: bool) -> Result<(), Error> {
+        let index = self.index(owner, id)?;
+        let mut window = self.windows[index].unwrap();
+        if window.child || !window.caption || window.client_edge {
+            return Err(Error::Geometry);
+        }
+        if window.menu_bar == attached {
+            return Ok(());
+        }
+        let (_, top, _, bottom) = window.insets();
+        if attached && window.height as usize <= top + bottom + deados_abi::MENU_BAR_HEIGHT as usize
+        {
+            return Err(Error::Geometry);
+        }
+        // Outstanding client DC coordinates cannot silently change under a
+        // drawing owner. Attach/detach before acquiring a new drawing context.
+        if self.contexts.iter().flatten().any(|dc| dc.window == id) {
+            return Err(Error::Geometry);
+        }
+        window.menu_bar = attached;
+        self.windows[index] = Some(window);
+        let y = window.border + deados_abi::CAPTION_HEIGHT as usize;
+        let mut surface = Surface::new(
+            &mut self.arena[window.offset..window.offset + window.bytes],
+            window.width,
+            window.height,
+            window.width as usize * 4,
+        )
+        .map_err(|_| Error::Geometry)?;
+        fill_rect(
+            &mut surface,
+            DrawRect {
+                left: window.border as i32,
+                top: y as i32,
+                right: window.width as i32 - window.border as i32,
+                bottom: (y + deados_abi::MENU_BAR_HEIGHT as usize) as i32,
+            },
+            deados_abi::SYSTEM_COLORS_RGB[4],
+        );
+        Ok(())
+    }
     pub fn client_rect(&self, owner: u32, id: u32) -> Result<Rect, Error> {
         let window = self.windows[self.index(owner, id)?].unwrap();
         let (left, top, right, bottom) = window.insets();
@@ -2162,8 +2414,7 @@ impl<'a> Session<'a> {
         } else {
             self.object(owner, brush, 2)?.value
         };
-        let (left, top, _, _) = w.insets();
-        let client = self.client_rect(owner, dc.window)?;
+        let (left, top, client) = dc.geometry(w);
         let start = w.offset + top * w.width as usize * 4 + left * 4;
         let mut surface = Surface::new(
             &mut self.arena[start..w.offset + w.bytes],
@@ -2185,8 +2436,8 @@ impl<'a> Session<'a> {
         Ok(())
     }
     pub fn text(&mut self, owner: u32, id: u32, x: i32, y: i32, text: &[u16]) -> Result<(), Error> {
-        let (dc, _) = self.dc_window(owner, id)?;
-        self.text_clipped(owner, id, x, y, text, self.client_rect(owner, dc.window)?)
+        let (dc, w) = self.dc_window(owner, id)?;
+        self.text_clipped(owner, id, x, y, text, dc.geometry(w).2)
     }
     pub fn text_clipped(
         &mut self,
@@ -2202,8 +2453,7 @@ impl<'a> Session<'a> {
         }
         let (dc, w) = self.dc_window(owner, id)?;
         let selection = self.object(owner, dc.font, 1)?.value;
-        let (left, top, _, _) = w.insets();
-        let client = self.client_rect(owner, dc.window)?;
+        let (left, top, client) = dc.geometry(w);
         let start = w.offset + top * w.width as usize * 4 + left * 4;
         let mut underlying = Surface::new(
             &mut self.arena[start..w.offset + w.bytes],
@@ -2315,8 +2565,7 @@ impl<'a> Session<'a> {
     }
     pub fn focus_rect(&mut self, owner: u32, id: u32, rect: Rect) -> Result<(), Error> {
         let (dc, w) = self.dc_window(owner, id)?;
-        let client = self.client_rect(owner, dc.window)?;
-        let (left, top, _, _) = w.insets();
+        let (left, top, client) = dc.geometry(w);
         let start = w.offset + (top * w.width as usize + left) * 4;
         let mut surface = Surface::new(
             &mut self.arena[start..w.offset + w.bytes],
@@ -2356,11 +2605,19 @@ impl<'a> Session<'a> {
         let selection = self.object(owner, dc.font, 1)?.value;
         self.font.extent(text, selection).ok_or(Error::Font)
     }
-    pub fn text_decoration(&self,owner:u32,id:u32)->Result<deados_abi::TextDecoration,Error> {
-        let (dc,_)=self.dc_window(owner,id)?;
-        let selection=self.object(owner,dc.font,1)?.value;
-        let (underline,thickness)=self.font.underline(selection).ok_or(Error::Font)?;
-        Ok(deados_abi::TextDecoration {underline,thickness,color:color(dc.text_color)})
+    pub fn text_decoration(
+        &self,
+        owner: u32,
+        id: u32,
+    ) -> Result<deados_abi::TextDecoration, Error> {
+        let (dc, _) = self.dc_window(owner, id)?;
+        let selection = self.object(owner, dc.font, 1)?.value;
+        let (underline, thickness) = self.font.underline(selection).ok_or(Error::Font)?;
+        Ok(deados_abi::TextDecoration {
+            underline,
+            thickness,
+            color: color(dc.text_color),
+        })
     }
     pub fn blit_row(
         &mut self,
@@ -2374,8 +2631,7 @@ impl<'a> Session<'a> {
             return Err(Error::Geometry);
         }
         let (dc, w) = self.dc_window(owner, id)?;
-        let client = self.client_rect(owner, dc.window)?;
-        let (left, top, _, _) = w.insets();
+        let (left, top, client) = dc.geometry(w);
         let start = w.offset + top * w.width as usize * 4 + left * 4;
         let mut surface = Surface::new(
             &mut self.arena[start..w.offset + w.bytes],
@@ -2408,9 +2664,19 @@ impl<'a> Session<'a> {
             return Err(Error::Geometry);
         }
         self.index(owner, id)?;
-        let index=self.timers.iter().position(|t|t.is_some_and(|t|t.owner==owner && t.window==id && t.id==timer))
-            .or_else(||self.timers.iter().position(Option::is_none)).ok_or(Error::Capacity)?;
-        self.timers[index]=Some(Timer {owner,window:id,id:timer,milliseconds,due:now.saturating_add(milliseconds)});
+        let index = self
+            .timers
+            .iter()
+            .position(|t| t.is_some_and(|t| t.owner == owner && t.window == id && t.id == timer))
+            .or_else(|| self.timers.iter().position(Option::is_none))
+            .ok_or(Error::Capacity)?;
+        self.timers[index] = Some(Timer {
+            owner,
+            window: id,
+            id: timer,
+            milliseconds,
+            due: now.saturating_add(milliseconds),
+        });
         Ok(timer.max(1))
     }
     pub fn tick(&mut self, now: u64) {
@@ -2433,9 +2699,17 @@ impl<'a> Session<'a> {
         }
     }
     pub fn kill_timer(&mut self, owner: u32, id: u32, timer: u64) -> Result<bool, Error> {
-        self.index(owner,id)?;
-        match self.timers.iter().position(|t|t.is_some_and(|t|t.owner==owner && t.window==id && t.id==timer)) {
-            Some(index)=>{self.timers[index]=None;Ok(true)},None=>Ok(false)
+        self.index(owner, id)?;
+        match self
+            .timers
+            .iter()
+            .position(|t| t.is_some_and(|t| t.owner == owner && t.window == id && t.id == timer))
+        {
+            Some(index) => {
+                self.timers[index] = None;
+                Ok(true)
+            }
+            None => Ok(false),
         }
     }
 }

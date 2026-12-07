@@ -45,6 +45,11 @@ pub(crate) fn insets(record: Window) -> (i32, i32) {
                 abi::CAPTION_HEIGHT
             } else {
                 0
+            }
+            + if record.menu != 0 {
+                abi::MENU_BAR_HEIGHT
+            } else {
+                0
             },
     )
 }
@@ -215,6 +220,9 @@ pub unsafe extern "system" fn MoveWindow(
         SendMessageW(window, 0x47, 0, &position as *const _ as isize);
         if packet.repaint != 0 && window_record(window).is_some() {
             SendMessageW(window, 0xf, 0, 0);
+            if GetMenu(window) != 0 {
+                DrawMenuBar(window);
+            }
         }
         1
     }
@@ -356,6 +364,9 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
     let Some(record) = (unsafe { window_record(window) }) else {
         return 1;
     };
+    unsafe {
+        crate::menu::bar::release_window(window);
+    }
     let result = native(abi::DESTROY, window as u64, 0, 0);
     unsafe {
         change_window(window, |record| *record = Window::EMPTY);

@@ -77,6 +77,30 @@ pub struct ProcessMemory {
     pub peak_pagefile: usize,
 }
 
+/// PERFORMANCE_INFORMATION (PSAPI).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PerformanceInformation {
+    pub size: u32,
+    pub commit_total: usize,
+    pub commit_limit: usize,
+    pub commit_peak: usize,
+    pub physical_total: usize,
+    pub physical_available: usize,
+    pub system_cache: usize,
+    pub kernel_total: usize,
+    pub kernel_paged: usize,
+    pub kernel_nonpaged: usize,
+    pub page_size: usize,
+    pub handle_count: u32,
+    pub process_count: u32,
+    pub thread_count: u32,
+}
+const _: () = assert!(
+    size_of::<PerformanceInformation>() == 104
+        && core::mem::offset_of!(PerformanceInformation, commit_total) == 8
+        && core::mem::offset_of!(PerformanceInformation, handle_count) == 88
+);
 /// MEMORYSTATUSEX.
 #[repr(C)]
 pub struct MemoryStatus {

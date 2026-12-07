@@ -418,6 +418,14 @@ impl<const N: usize> AddressSpace<N> {
     pub fn page_count(&self) -> usize {
         self.pages.iter().flatten().count()
     }
+    /// Independently owned resident backing, excluding shared system pages.
+    pub fn private_page_count(&self) -> usize {
+        self.pages
+            .iter()
+            .flatten()
+            .filter(|m| matches!(m.frame, Backing::Private(_)))
+            .count()
+    }
     /// Stop hardware translation before reborrowing the permanent table pool.
     /// The architecture supplies its exact retained physical association.
     pub fn edit<R>(
@@ -602,7 +610,13 @@ mod tests {
         second
             .retire(&mut memory, &mut Cpu { refuse: false })
             .unwrap();
-        assert_eq!(memory.statistics(), before);
+        assert_eq!(
+            memory.statistics(),
+            crate::memory::physical::Statistics {
+                peak_allocated_pages: 1,
+                ..before
+            }
+        );
     }
     #[test]
     fn dynamic_commit_rolls_back_failure_and_reclaims_only_owned_range_after_retirement() {
@@ -748,7 +762,13 @@ mod tests {
         space
             .retire(&mut memory, &mut Cpu { refuse: false })
             .unwrap();
-        assert_eq!(memory.statistics(), before);
+        assert_eq!(
+            memory.statistics(),
+            crate::memory::physical::Statistics {
+                peak_allocated_pages: 3,
+                ..before
+            }
+        );
     }
     impl RootRetirement for Cpu {
         fn retire(&mut self, root: u64) -> Result<(), SpaceError> {
@@ -794,7 +814,13 @@ mod tests {
         space
             .retire(&mut memory, &mut Cpu { refuse: false })
             .unwrap();
-        assert_eq!(memory.statistics(), before);
+        assert_eq!(
+            memory.statistics(),
+            crate::memory::physical::Statistics {
+                peak_allocated_pages: 2,
+                ..before
+            }
+        );
     }
     #[test]
     fn dropping_a_failed_detached_build_returns_every_staged_page() {
@@ -822,6 +848,12 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(memory.statistics(), before);
+        assert_eq!(
+            memory.statistics(),
+            crate::memory::physical::Statistics {
+                peak_allocated_pages: 2,
+                ..before
+            }
+        );
     }
 }

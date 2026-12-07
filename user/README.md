@@ -292,9 +292,11 @@ resolution; unsupported admitted options must report failure rather than fake
 success. Expand the DLL implementation behind the existing ABI as support grows.
 
 The current menus support text, separators, checks, disabled/default items and
-popup tracking. Menu bars, class menu resources, bitmap/owner-drawn items and
-right-to-left layout are not implemented. Non-child CreateWindowExW with an
-attached menu and RegisterClassExW with a class menu fail with error 50. Menu
+popup tracking and single-row captioned window menu bars (SetMenu/GetMenu,
+DrawMenuBar and dialog MENU resources), with mouse and keyboard navigation.
+Class menu resources, bitmap/owner-drawn items, wrapping menu bars and
+right-to-left layout remain unsupported. RegisterClassExW with a class menu
+fails with error 50. Menu
 objects are bounded to 64 per process; template parsing permits 256 items and
 32 nested levels. The current classic theme follows ReactOS settings with DeadOS branding.
 It is not a claim of pixel parity with every Windows theme.
@@ -302,8 +304,9 @@ It is not a claim of pixel parity with every Windows theme.
 The session has one GUI thread per process. Window timers work while hidden
 or disabled, have independent IDs and reset when replaced; timer callbacks and
 thread timers remain unsupported. PostMessageW currently supports the current
-process's window/thread queue; cross-process routing and broadcast remain
-unsupported. English is the current resource-language fallback. Shared icon
+process's window/thread queue and a foreground-authorized pointer-free WM_CLOSE
+request to a foreign top-level window. General cross-process routing and
+broadcast remain unsupported. English is the current resource-language fallback. Shared icon
 objects and non-null caller HICON support in About/Run remain unimplemented.
 
 
@@ -322,7 +325,9 @@ to them on a captured button click; it does not maintain a kernel app-name list.
 USER32 now exposes selected EnumWindows, GetWindowThreadProcessId, GetWindow
 (GW_OWNER), GetForegroundWindow, SetForegroundWindow, IsIconic and foreign
 caption text/visibility. Activation is limited to the foreground/last-input
-owner in the current single session. A minimized window remains enumerable and
+owner in the current single session. Interactive ShowWindow minimize, maximize
+and restore use the same permission for foreign top-level windows. A minimized
+window remains enumerable and
 visible in the style sense, while its surface is omitted from composition.
 COMCTL32 exports InitCommonControlsEx for the text-only single-row tab class;
 other common controls, tooltips and additional tab styles are not implemented.
@@ -338,13 +343,21 @@ commit availability is bounded by the no-pagefile allocator and the caller's
 mapping capacity, and virtual availability by its real reservation table.
 The physical memory graph displays actual used RAM, not a simulated commit graph.
 
-Task Manager is an ordinary `taskmgr.exe` PE with its own dialog resource,
-Applications, Processes and Performance pages, Switch To, New Task and confirmed
-End Process. It consumes the standard shared providers. System-wide commit peak,
-pool/cache and handle counters, per-process CPU and working-set statistics,
-full list-view report controls, menu bars, process priority/affinity and the
-remaining ReactOS Task Manager commands are not yet implemented. Unavailable
-performance values are labeled N/A instead of inventing numbers.
+Task Manager is an ordinary `taskmgr.exe` PE with resource menus for each page,
+two shared COMCTL32 report list views, selectable process columns, sorting,
+Switch To, End Task, New Task, confirmed End Process, update-speed and CPU
+history controls. K32GetPerformanceInfo reports the allocator's actual
+physical pages/commit/peak, open handles and live processes/threads.
+GetProcessTimes tracks scheduled CPU time and creation/exit times on the
+retained process object; K32GetProcessMemoryInfo tracks resident, privately
+backed and peak pages and page faults. The current single-CPU no-pagefile
+profile eagerly maps pages and has no separately managed NT pools/file cache;
+those pool/cache counters are zero. Unavailable queries are labeled N/A.
+Report views currently support single-selection text columns, column widths,
+and vertical/horizontal scrolling; icon modes, multiple selection,
+owner-data/owner-draw and header images remain unsupported. Task Manager
+shows active titled windows, but hung-window diagnostics, process
+priority/affinity, task tiling and session/logon/tray actions remain unsupported.
 
 `user/tests/taskmgr_services.rs` is an ordinary native/guest PE probe for
 snapshot cursor/close and lifetime, child process identity and exit, monotonic

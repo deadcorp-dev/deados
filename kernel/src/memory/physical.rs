@@ -23,6 +23,7 @@ pub enum Error {
 pub struct Statistics {
     pub free_pages: usize,
     pub allocated_pages: usize,
+    pub peak_allocated_pages: usize,
     pub address_limit: u64,
 }
 
@@ -63,6 +64,7 @@ pub struct PhysicalMemory<'a> {
     hint: usize,
     free: usize,
     allocated: usize,
+    peak_allocated: usize,
     ram_pages: usize,
     shared: [Option<SharedRecord>; 16],
 }
@@ -99,6 +101,7 @@ impl<'a> PhysicalMemory<'a> {
             hint: 0,
             free: 0,
             allocated: 0,
+            peak_allocated: 0,
             ram_pages: 0,
             shared: [None; 16],
         };
@@ -194,6 +197,7 @@ impl<'a> PhysicalMemory<'a> {
             self.bits[index] |= 1u64 << bit;
             self.free -= 1;
             self.allocated += 1;
+            self.peak_allocated = self.peak_allocated.max(self.allocated);
             self.hint = index;
             return Ok(Frame {
                 address: ((index * 64 + bit) as u64) * PAGE_BYTES,
@@ -231,6 +235,7 @@ impl<'a> PhysicalMemory<'a> {
         Statistics {
             free_pages: self.free,
             allocated_pages: self.allocated,
+            peak_allocated_pages: self.peak_allocated,
             address_limit: (self.bits.len() as u64) * 64 * PAGE_BYTES,
         }
     }
@@ -406,7 +411,13 @@ mod tests {
         assert!(owner.owns_shared(&other));
         assert_eq!(owner.statistics().allocated_pages, 1);
         owner.release_shared(other).unwrap();
-        assert_eq!(owner.statistics(), before);
+        assert_eq!(
+            owner.statistics(),
+            super::Statistics {
+                peak_allocated_pages: 1,
+                ..before
+            }
+        );
     }
     #[test]
     fn pages_never_include_partial_firmware_or_boot_reservations() {
@@ -447,7 +458,13 @@ mod tests {
         let (error, frame) = second.release(frame).unwrap_err();
         assert_eq!(error, Error::ForeignFrame);
         first.release(frame).unwrap();
-        assert_eq!(first.statistics(), before);
+        assert_eq!(
+            first.statistics(),
+            super::Statistics {
+                peak_allocated_pages: 1,
+                ..before
+            }
+        );
         assert_eq!(first.allocate().unwrap().address(), address);
     }
 }

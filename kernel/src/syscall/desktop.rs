@@ -49,6 +49,8 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             | abi::TRACK_POPUP
             | abi::CLOSE_ENABLED
             | abi::WINDOW_INFO
+            | abi::SET_MENU_BAR
+            | abi::MENU_DC
             | abi::SET_FOREGROUND_WINDOW
             | abi::CAPTION_ACTIVE
             | abi::CLOSE
@@ -59,6 +61,17 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         return Err(());
     }
     let value = match op {
+        abi::SET_MENU_BAR => {
+            if b > 1 {
+                return Err(());
+            }
+            world
+                .gui
+                .set_menu_bar(owner, a as u32, b != 0)
+                .map_err(|_| ())?;
+            1
+        }
+        abi::MENU_DC => world.gui.acquire_menu_dc(owner, a as u32).map_err(|_| ())? as u64,
         abi::ENUM_WINDOWS => {
             world.write(slot, a, &world.gui.enumerate_windows())?;
             1
@@ -297,7 +310,10 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             u64::from(world.gui.enable(owner, a as u32, b != 0).map_err(|_| ())?)
         }
         abi::SHOW => {
-            let previous = world.gui.show(owner, a as u32, b as u32).map_err(|_| ())?;
+            let previous = world
+                .gui
+                .show_from(owner, a as u32, b as u32)
+                .map_err(|_| ())?;
             world.gui.present(&mut world.display, &mut world.cursor);
             let _ = writeln!(
                 Serial::emergency(),
@@ -339,9 +355,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             world.gui.post(owner, message).map_err(|_| ())?;
             1
         }
-        abi::BEGIN_PAINT => {
-            world.gui.acquire_dc(owner, a as u32).map_err(|_| ())? as u64
-        }
+        abi::BEGIN_PAINT => world.gui.acquire_dc(owner, a as u32).map_err(|_| ())? as u64,
         abi::END_PAINT => {
             world.gui.release_dc(owner, b as u32).map_err(|_| ())?;
             world.gui.present(&mut world.display, &mut world.cursor);

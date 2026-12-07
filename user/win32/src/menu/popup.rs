@@ -606,6 +606,13 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
         0x200 => {
             let x = i32::from(lp as i16);
             let y = i32::from((lp >> 16) as i16);
+            let mut bounds = Rect::default();
+            unsafe {
+                GetWindowRect(window, &mut bounds);
+            }
+            if super::bar::switch_at(bounds.left + x, bounds.top + y) {
+                return 0;
+            }
             if let Ok(menu) = snapshot(current.menu) {
                 let direction = if y < PADDING && current.scroll > 0 {
                     -1
@@ -709,6 +716,8 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
                         .unwrap_or(false)
                     {
                         unsafe { activate(pointer) };
+                    } else if current.parent.is_null() {
+                        super::bar::switch_step(1);
                     }
                 }
                 27 => unsafe {
@@ -717,6 +726,9 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
                         t.back = !t.parent.is_null();
                     })
                 },
+                37 if current.parent.is_null() => {
+                    super::bar::switch_step(-1);
+                }
                 37 if !current.parent.is_null() => unsafe {
                     update(pointer, |t| {
                         t.done = true;
@@ -892,7 +904,7 @@ unsafe fn track(
             unsafe {
                 let name: [u16; 7] = abi::ascii_wide("#32768\0");
                 let window = CreateWindowExW(
-                    0,
+                    0x08000000,
                     name.as_ptr(),
                     ptr::null(),
                     0x80000000,

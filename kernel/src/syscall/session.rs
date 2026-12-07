@@ -29,6 +29,11 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
     frame.flags = (frame.flags & 0x0000_0000_0024_0cd5) | 0x202;
     world.scheduler.current_context_mut().unwrap().registers = frame;
     match frame.rax {
+        abi::PERFORMANCE_INFO_SERVICE => {
+            let data = world.performance_info();
+            let result = world.write(slot, frame.r10, &data).is_ok();
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+        }
         abi::MEMORY_STATUS_SERVICE => {
             let data = world.memory_status(slot);
             let result = world.write(slot, frame.r10, &data).is_ok();

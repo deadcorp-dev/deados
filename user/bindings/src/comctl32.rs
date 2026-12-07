@@ -1,4 +1,4 @@
-//! COMCTL32 ABI for the selected tab-control profile.
+//! COMCTL32 ABI for selected tab and list-view controls.
 use crate::Handle;
 #[repr(C)]
 pub struct InitCommonControls {
@@ -40,3 +40,103 @@ pub const TCM_GETCURSEL: u32 = 0x130b;
 pub const TCM_SETCURSEL: u32 = 0x130c;
 pub const TCN_SELCHANGE: u32 = (-551i32) as u32;
 pub const TCN_SELCHANGING: u32 = (-552i32) as u32;
+
+/// LVCOLUMNW as exposed by the NT 10 SDK (AMD64).
+#[repr(C)]
+pub struct ListColumn {
+    pub mask: u32,
+    pub format: i32,
+    pub width: i32,
+    pub text: *mut u16,
+    pub text_max: i32,
+    pub subitem: i32,
+    pub image: i32,
+    pub order: i32,
+    pub minimum_width: i32,
+    pub default_width: i32,
+    pub ideal_width: i32,
+}
+/// LVITEMW, including the Vista-and-later fields. Providers must only read
+/// fields selected by mask; the public record does not contain private data.
+#[repr(C)]
+pub struct ListItem {
+    pub mask: u32,
+    pub item: i32,
+    pub subitem: i32,
+    pub state: u32,
+    pub state_mask: u32,
+    pub text: *mut u16,
+    pub text_max: i32,
+    pub image: i32,
+    pub parameter: isize,
+    pub indent: i32,
+    pub group_id: i32,
+    pub columns: u32,
+    pub column_indices: *mut u32,
+    pub column_formats: *mut i32,
+    pub group: i32,
+}
+#[repr(C)]
+pub struct ListNotification {
+    pub header: NotifyHeader,
+    pub item: i32,
+    pub subitem: i32,
+    pub new_state: u32,
+    pub old_state: u32,
+    pub changed: u32,
+    pub point: crate::Point,
+    pub parameter: isize,
+}
+/// NMITEMACTIVATE, used by click and activation notifications.
+#[repr(C)]
+pub struct ListActivation {
+    pub notification: ListNotification,
+    pub key_flags: u32,
+}
+const _: () = assert!(
+    size_of::<ListActivation>() == 72 && core::mem::offset_of!(ListActivation, key_flags) == 64
+);
+const _: () = assert!(
+    size_of::<ListColumn>() == 56
+        && core::mem::offset_of!(ListColumn, text) == 16
+        && size_of::<ListItem>() == 88
+        && core::mem::offset_of!(ListItem, text) == 24
+        && core::mem::offset_of!(ListItem, parameter) == 40
+        && core::mem::offset_of!(ListItem, column_formats) == 72
+        && size_of::<ListNotification>() == 64
+        && core::mem::offset_of!(ListNotification, parameter) == 56
+);
+pub const ICC_LISTVIEW_CLASSES: u32 = 1;
+pub const LVCF_FMT: u32 = 1;
+pub const LVCF_WIDTH: u32 = 2;
+pub const LVCF_TEXT: u32 = 4;
+pub const LVCF_SUBITEM: u32 = 8;
+pub const LVIF_TEXT: u32 = 1;
+pub const LVIF_PARAM: u32 = 4;
+pub const LVIF_STATE: u32 = 8;
+pub const LVIS_FOCUSED: u32 = 1;
+pub const LVIS_SELECTED: u32 = 2;
+pub const LVNI_SELECTED: isize = 2;
+pub const LVS_EX_FULLROWSELECT: u32 = 0x20;
+pub const LVM_GETITEMCOUNT: u32 = 0x1004;
+pub const LVM_DELETEITEM: u32 = 0x1008;
+pub const LVM_DELETEALLITEMS: u32 = 0x1009;
+pub const LVM_GETNEXTITEM: u32 = 0x100c;
+pub const LVM_ENSUREVISIBLE: u32 = 0x1013;
+pub const LVM_DELETECOLUMN: u32 = 0x101c;
+pub const LVM_GETCOLUMNWIDTH: u32 = 0x101d;
+pub const LVM_SETCOLUMNWIDTH: u32 = 0x101e;
+pub const LVM_SETITEMSTATE: u32 = 0x102b;
+pub const LVM_GETITEMSTATE: u32 = 0x102c;
+pub const LVM_GETSELECTEDCOUNT: u32 = 0x1032;
+pub const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1036;
+pub const LVM_GETEXTENDEDLISTVIEWSTYLE: u32 = 0x1037;
+pub const LVM_GETITEMW: u32 = 0x104b;
+pub const LVM_SETITEMW: u32 = 0x104c;
+pub const LVM_INSERTITEMW: u32 = 0x104d;
+pub const LVM_GETCOLUMNW: u32 = 0x105f;
+pub const LVM_INSERTCOLUMNW: u32 = 0x1061;
+pub const LVM_GETITEMTEXTW: u32 = 0x1073;
+pub const LVM_SETITEMTEXTW: u32 = 0x1074;
+pub const LVN_ITEMCHANGED: u32 = (-101i32) as u32;
+pub const LVN_COLUMNCLICK: u32 = (-108i32) as u32;

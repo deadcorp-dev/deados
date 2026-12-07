@@ -156,3 +156,124 @@ pub unsafe extern "system" fn GlobalMemoryStatusEx(
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetProcessTimes(
+    process: Handle,
+    created: *mut deados_bindings::FileTime,
+    exited: *mut deados_bindings::FileTime,
+    kernel: *mut deados_bindings::FileTime,
+    user: *mut deados_bindings::FileTime,
+) -> i32 {
+    let mut times = [0u64; 4];
+    if [created, exited, kernel, user].iter().any(|p| p.is_null()) {
+        unsafe {
+            SetLastError(87);
+        }
+        return 0;
+    }
+    if let Err(error) = call(4, process as u64, times.as_mut_ptr() as u64, 0) {
+        unsafe {
+            SetLastError(error);
+        }
+        return 0;
+    }
+    for (pointer, time) in [created, exited, kernel, user].into_iter().zip(times) {
+        unsafe {
+            pointer.write(deados_bindings::FileTime {
+                low: time as u32,
+                high: (time >> 32) as u32,
+            });
+        }
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32GetProcessMemoryInfo(
+    process: Handle,
+    output: *mut deados_bindings::ProcessMemory,
+    size: u32,
+) -> i32 {
+    use deados_bindings::ProcessMemory;
+    // Only PROCESS_MEMORY_COUNTERS is implemented; EX/EX2 have extra output fields.
+    if size > core::mem::size_of::<ProcessMemory>() as u32 {
+        unsafe {
+            SetLastError(50);
+        }
+        return 0;
+    }
+    if output.is_null() || size < core::mem::size_of::<ProcessMemory>() as u32 {
+        unsafe {
+            SetLastError(87);
+        }
+        return 0;
+    }
+    let mut data = [0u64; 9];
+    if let Err(error) = call(5, process as u64, data.as_mut_ptr() as u64, 0) {
+        unsafe {
+            SetLastError(error);
+        }
+        return 0;
+    }
+    unsafe {
+        output.write(ProcessMemory {
+            size: core::mem::size_of::<ProcessMemory>() as u32,
+            page_faults: data[0] as u32,
+            peak_working_set: data[1] as usize,
+            working_set: data[2] as usize,
+            peak_paged_pool: data[3] as usize,
+            paged_pool: data[4] as usize,
+            peak_nonpaged_pool: data[5] as usize,
+            nonpaged_pool: data[6] as usize,
+            pagefile: data[7] as usize,
+            peak_pagefile: data[8] as usize,
+        });
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32GetPerformanceInfo(
+    output: *mut deados_bindings::PerformanceInformation,
+    size: u32,
+) -> i32 {
+    use deados_bindings::PerformanceInformation;
+    if output.is_null() || size < core::mem::size_of::<PerformanceInformation>() as u32 {
+        unsafe {
+            SetLastError(87);
+        }
+        return 0;
+    }
+    let mut data = [0u64; 13];
+    let mut result = abi::PERFORMANCE_INFO_SERVICE;
+    unsafe {
+        asm!("syscall", inlateout("rax") result, in("r10") data.as_mut_ptr(),
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    if result != 1 {
+        unsafe {
+            SetLastError(998);
+        }
+        return 0;
+    }
+    unsafe {
+        output.write(PerformanceInformation {
+            size: core::mem::size_of::<PerformanceInformation>() as u32,
+            commit_total: data[0] as usize,
+            commit_limit: data[1] as usize,
+            commit_peak: data[2] as usize,
+            physical_total: data[3] as usize,
+            physical_available: data[4] as usize,
+            system_cache: data[5] as usize,
+            kernel_total: data[6] as usize,
+            kernel_paged: data[7] as usize,
+            kernel_nonpaged: data[8] as usize,
+            page_size: data[9] as usize,
+            handle_count: data[10] as u32,
+            process_count: data[11] as u32,
+            thread_count: data[12] as u32,
+        });
+    }
+    1
+}

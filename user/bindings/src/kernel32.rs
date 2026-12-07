@@ -2,8 +2,8 @@
 use core::ffi::c_void;
 
 use crate::{
-    FileTime, FindData, Handle, MemoryStatus, ProcessEntry, ProcessInformation, ProcessMemory,
-    StartupInfo, SystemTime,
+    FileTime, FindData, Handle, MemoryStatus, PerformanceInformation, ProcessEntry,
+    ProcessInformation, ProcessMemory, StartupInfo, SystemTime,
 };
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -224,6 +224,7 @@ unsafe extern "system" {
     pub fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     pub fn K32GetProcessMemoryInfo(process: Handle, info: *mut ProcessMemory, size: u32) -> i32;
     pub fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    pub fn K32GetPerformanceInfo(info: *mut PerformanceInformation, size: u32) -> i32;
     pub fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
     pub fn GetModuleFileNameW(module: Handle, path: *mut u16, maximum: u32) -> u32;
     pub fn QueryFullProcessImageNameW(

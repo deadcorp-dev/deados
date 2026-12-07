@@ -19,6 +19,12 @@ pub(super) unsafe fn recover_page_fault(fault: arch::faults::PageFault) -> bool 
         return false;
     };
     let slot = current.slot;
+    let a = &mut world
+        .processes
+        .inspect_mut(world.process_refs[slot].as_ref().unwrap())
+        .unwrap()
+        .accounting;
+    a.faults = a.faults.saturating_add(1);
     let task = world.task(slot);
     let space = task.space.as_ref().unwrap();
     let root = space.root();

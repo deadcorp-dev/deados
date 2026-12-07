@@ -121,6 +121,7 @@ pub(crate) struct World {
     cpu_times: [u64; 3], // idle, kernel excluding idle, user, in TSC ticks
     cpu_mode: usize,
     cpu_since: u64,
+    cpu_slot: Option<usize>,
     power: Manager,
     sleep: Option<SleepState>,
 }
@@ -249,6 +250,7 @@ pub(crate) unsafe fn run(
         cpu_times: [0; 3],
         cpu_mode: 1,
         cpu_since: 0,
+        cpu_slot: None,
         power: Manager::default(),
         sleep,
     };
@@ -427,13 +429,20 @@ impl World {
         // The published task retains this exact pool until final teardown.
         let tables = unsafe { &mut *(&raw mut TABLES).cast::<Tables>().add(slot) };
         let physical = (&raw mut tables.0) as u64;
-        task.space.as_mut().unwrap().edit(
+        let result = task.space.as_mut().unwrap().edit(
             &mut tables.0,
             physical,
             &mut self.memory,
             &mut Physical,
             action,
-        )
+        );
+        let space = task.space.as_ref().unwrap();
+        self.processes
+            .inspect_mut(self.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .accounting
+            .mapped(space.page_count(), space.private_page_count());
+        result
     }
     pub(crate) fn read<T: Copy>(&self, slot: usize, address: u64) -> Result<T, ()> {
         let mut output = MaybeUninit::<T>::uninit();
@@ -633,6 +642,10 @@ impl World {
                 return Err(8);
             }
         };
+        process.accounting.created = self.clock.file_time().unwrap_or(0) as u64;
+        process
+            .accounting
+            .mapped(space.page_count(), space.private_page_count());
         let pid = process.id().raw();
         if let Some(parent) = parent {
             process
@@ -883,6 +896,17 @@ impl World {
         Ok(())
     }
     pub(crate) fn exit(&mut self, slot: usize, status: i32) {
+        self.account_cpu(1);
+        if self.cpu_slot == Some(slot) {
+            self.cpu_slot = None;
+        }
+        let accounting = &mut self
+            .processes
+            .inspect_mut(self.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .accounting;
+        accounting.exited = self.clock.file_time().unwrap_or(0) as u64;
+        accounting.mapped(0, 0);
         self.gui.remove_owner(self.pids[slot]);
         self.gui.present(&mut self.display, &mut self.cursor);
         while let Some(handle) = self
@@ -1090,8 +1114,29 @@ impl World {
     // public API, while these private counters remain disjoint.
     pub(crate) fn account_cpu(&mut self, mode: usize) {
         let now = self.clock.performance_count();
-        self.cpu_times[self.cpu_mode] =
-            self.cpu_times[self.cpu_mode].saturating_add(now.saturating_sub(self.cpu_since));
+        let elapsed = now.saturating_sub(self.cpu_since);
+        self.cpu_times[self.cpu_mode] = self.cpu_times[self.cpu_mode].saturating_add(elapsed);
+        if let Some(slot) = self.cpu_slot {
+            if let Some(reference) = &self.process_refs[slot] {
+                let a = &mut self.processes.inspect_mut(reference).unwrap().accounting;
+                if self.cpu_mode == 1 {
+                    a.kernel_ticks = a.kernel_ticks.saturating_add(elapsed);
+                }
+                if self.cpu_mode == 2 {
+                    a.user_ticks = a.user_ticks.saturating_add(elapsed);
+                }
+            }
+        }
+        if mode == 0 {
+            self.cpu_slot = None;
+        }
+        if mode == 2 {
+            self.cpu_slot = self
+                .scheduler
+                .current_context_mut()
+                .ok()
+                .map(|task| task.slot);
+        }
         self.cpu_since = now;
         self.cpu_mode = mode;
     }
@@ -1114,6 +1159,31 @@ impl World {
             commit_available as u64 * 4096,
             virtual_total,
             virtual_total.saturating_sub(task.regions.reserved_bytes()),
+        ]
+    }
+    pub(crate) fn performance_info(&self) -> [u64; 13] {
+        let stats = self.memory.statistics();
+        let live = self.threads.iter().flatten().count() as u64;
+        // The initial no-pagefile kernel commits physical frames eagerly.
+        // It has no separately managed file cache or pageable/nonpageable
+        // NT pool allocator; those counters are zero, not estimates.
+        [
+            stats.allocated_pages as u64,
+            (stats.allocated_pages + stats.free_pages) as u64,
+            stats.peak_allocated_pages as u64,
+            self.memory.ram_pages() as u64,
+            stats.free_pages as u64,
+            0,
+            0,
+            0,
+            0,
+            4096,
+            self.processes
+                .bodies()
+                .map(|p| p.handles().len() as u64)
+                .sum(),
+            live,
+            live,
         ]
     }
     pub(crate) fn system_times(&mut self) -> [u64; 3] {
