@@ -27,8 +27,8 @@ pub use menu::{
 };
 mod modal;
 pub use messagebox::MessageBoxW;
-mod tab;
 mod statusbar;
+mod tab;
 pub use tab::InitCommonControlsEx;
 mod template;
 pub use controls::{GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW};
@@ -634,6 +634,9 @@ pub unsafe extern "system" fn DefWindowProcW(
     if let Some(result) = unsafe { menu::bar::nonclient(window, message, wparam, lparam) } {
         return result;
     }
+    if let Some(result) = unsafe { window::nonclient_sizing(window, message, wparam, lparam) } {
+        return result;
+    }
     match message {
         0x104 if wparam == 115 && lparam & (1 << 29) != 0 => {
             let mut root = window;
@@ -672,7 +675,6 @@ pub unsafe extern "system" fn DefWindowProcW(
         0x47 => unsafe { window::position_changed(window, lparam) },
         0x83 => unsafe { window::calculate_client(window, wparam, lparam) },
         0x0c | 0x0d | 0x0e => unsafe { controls::text_message(window, message, wparam, lparam) },
-        0x84 => 1,
         0x86 => {
             (native(
                 abi::CAPTION_ACTIVE,
@@ -963,7 +965,7 @@ pub unsafe extern "system" fn PostMessageW(
     // Asynchronous system messages carrying pointers cannot outlive caller data.
     if matches!(
         message,
-        0x0c | 0x0d | 0x24 | 0x46 | 0x47 | 0x4a | 0x81 | 0x83
+        0x0c | 0x0d | 0x24 | 0x46 | 0x47 | 0x4a | 0x81 | 0x83 | 0x214
     ) {
         unsafe { SetLastError(87) };
         return 0;

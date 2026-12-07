@@ -1058,7 +1058,11 @@ impl World {
             }
             match self.gui.input_at(event, self.clock.milliseconds()) {
                 Ok(true) => self.gui.present(&mut self.display, &mut self.cursor),
-                Ok(false) => {}
+                Ok(false) => {
+                    let _ = self
+                        .cursor
+                        .set_shape(&mut self.display, self.gui.cursor_shape());
+                }
                 Err(error) => {
                     let _ = writeln!(Serial::emergency(), "deados: input refused error={error:?}");
                 }

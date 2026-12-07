@@ -237,6 +237,7 @@ pub unsafe fn paint(window: Handle, state: &State) {
         let mut client = Rect::default();
         GetClientRect(window, &mut client);
         face(dc, client, 15);
+        super::paint_page_frame(dc, client);
         let font = SendMessageW(window, 0x31, 0, 0) as Handle;
         if !font.is_null() {
             let old = SelectObject(dc, font);
@@ -247,7 +248,7 @@ pub unsafe fn paint(window: Handle, state: &State) {
             let right = x + panel + 13;
             let full = (client.right - right - 19).max(110);
             let top = 36;
-            let gh = ((client.bottom - 222) / 2).clamp(64, 100);
+            let gh = ((client.bottom - 222) / 2).max(64);
             group(dc, "CPU Usage", rect(x, top, panel, gh));
             group(dc, "CPU Usage History", rect(right, top, full, gh));
             group(dc, "MEM Usage", rect(x, top + gh + 8, panel, gh));

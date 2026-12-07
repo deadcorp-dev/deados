@@ -27,6 +27,7 @@ struct Window {
     maximized: bool,
     restore: Option<Rect>,
     size_buttons: u32,
+    resizable: bool,
     border: usize,
     client_edge: bool,
     system_menu: bool,
@@ -114,6 +115,7 @@ pub struct Session<'a> {
     width: u32,
     height: u32,
     drag: Option<(u32, i32, i32)>,
+    resize_press: Option<(u32, u32)>,
     close_press: Option<(u32, bool)>,
     size_press: Option<(u32, u32, bool)>,
     popup: Option<(u32, u32)>,
@@ -1431,6 +1433,61 @@ mod tests {
         });
     }
     #[test]
+    fn sizing_border_routes_nonclient_drag_and_clears_tracking_on_cancel() {
+        use crate::win32k::user::Shape;
+        session(|gui| {
+            let id = gui
+                .create(
+                    1,
+                    Create {
+                        x: 80,
+                        y: 40,
+                        width: 80,
+                        height: 64,
+                        style: 0x00c40000,
+                        ..Create::default()
+                    },
+                    &[65],
+                )
+                .unwrap();
+            gui.show(1, id, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            gui.input(pointer(-79, 79, 0)).unwrap();
+            assert_eq!(gui.cursor_shape(), Shape::SizeNwse);
+            gui.input(pointer(0, 0, 1)).unwrap();
+            assert_eq!(gui.resize_press, Some((id, 13)));
+            gui.input(pointer(-30, 20, 1)).unwrap();
+            assert_eq!(gui.cursor_shape(), Shape::SizeNwse);
+            gui.input(pointer(0, 0, 0)).unwrap();
+            assert_eq!(gui.resize_press, None);
+            assert_eq!(gui.cursor_shape(), Shape::Arrow);
+            let gestures: std::vec::Vec<_> = core::iter::from_fn(|| gui.receive(1))
+                .filter(|m| matches!(m.message, 0xa0..=0xa2))
+                .map(|m| (m.message, m.wparam, m.lparam))
+                .collect();
+            assert_eq!(
+                gestures,
+                [
+                    (0xa1, 13, 41 << 16 | 81),
+                    (0xa0, 13, 21 << 16 | 51),
+                    (0xa2, 13, 21 << 16 | 51)
+                ]
+            );
+            gui.input(pointer(30, -20, 1)).unwrap();
+            let Event::Key(mut escape) = key() else {
+                unreachable!()
+            };
+            escape.virtual_key = 27;
+            escape.character = None;
+            gui.input(Event::Key(escape)).unwrap();
+            assert!(gui.resize_press.is_none());
+            assert!(core::iter::from_fn(|| gui.receive(1)).any(|m| m.message == 0x1f));
+            gui.input(pointer(0, 0, 0)).unwrap();
+            gui.enable(1, id, false).unwrap();
+            assert_eq!(gui.cursor_shape(), Shape::Arrow);
+        });
+    }
+    #[test]
     fn focus_returns_to_visible_owner_and_caption_drag_retains_the_grab_offset() {
         session(|gui| {
             let first = window(gui, 1, 10);
@@ -1674,6 +1731,7 @@ impl<'a> Session<'a> {
             width,
             height,
             drag: None,
+            resize_press: None,
             close_press: None,
             size_press: None,
             popup: None,
@@ -1959,6 +2017,7 @@ impl<'a> Session<'a> {
             maximized: false,
             restore: None,
             size_buttons: if child { 0 } else { create.style & 0x00030000 },
+            resizable: !child && caption && create.style & 0x00040000 != 0,
             border,
             client_edge,
             system_menu: create.style & 0x00080000 != 0,
@@ -2037,6 +2096,11 @@ impl<'a> Session<'a> {
     }
     pub fn show(&mut self, owner: u32, id: u32, show: u32) -> Result<bool, Error> {
         let index = self.index(owner, id)?;
+        if matches!(show, 0 | 2 | 3 | 6 | 7)
+            && self.resize_press.is_some_and(|(pressed, _)| pressed == id)
+        {
+            self.cancel_resize()?;
+        }
         let mut window = self.windows[index].unwrap();
         let previous = window.visible;
         let size_changed = match show {
@@ -2371,6 +2435,9 @@ impl<'a> Session<'a> {
         if self.drag.is_some_and(|(drag, _, _)| drag == id) {
             self.drag = None;
         }
+        if self.resize_press.is_some_and(|(pressed, _)| pressed == id) {
+            self.resize_press = None;
+        }
         let mut write = 0;
         for read in 0..self.queued {
             if self.queue[read].is_some_and(|q| q.message.window != id as u64) {
@@ -2600,6 +2667,9 @@ impl<'a> Session<'a> {
         }
         if self.drag.is_some_and(|(drag, _, _)| drag == id) {
             self.drag = None;
+        }
+        if !enabled && self.resize_press.is_some_and(|(pressed, _)| pressed == id) {
+            self.cancel_resize()?;
         }
         self.send(window, 0xa, u64::from(enabled), 0, 0)?;
         if !enabled {

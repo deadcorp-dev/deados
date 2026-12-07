@@ -8,6 +8,7 @@
 #![no_std]
 
 pub mod classic;
+pub mod desktop;
 mod start;
 mod wordmark;
 

@@ -22,7 +22,7 @@
 ## Overview
 
 DeadOS targets compatibility with Microsoft's NT 10 kernel and Windows
-applications. Version **0.1.2** boots to a desktop and includes:
+applications. Version **0.1.3** boots to a desktop and includes:
 
 | Component | Current capabilities |
 | --- | --- |

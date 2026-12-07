@@ -121,6 +121,52 @@ impl Session<'_> {
             bottom: bounds.bottom - b as i32,
         }
     }
+    fn top_at(&self, point: (i32, i32)) -> Option<Window> {
+        self.windows
+            .iter()
+            .flatten()
+            .filter(|w| !w.child && w.visible && !w.minimized && contains(self.bounds(**w), point))
+            .max_by_key(|w| self.stack_key(**w))
+            .copied()
+    }
+    fn resize_hit(&self, window: Window) -> u32 {
+        if !window.resizable || window.maximized || !self.input_enabled(window) {
+            return 0;
+        }
+        let origin = self.origin(window);
+        deados_abi::sizing_hit(
+            window.width as i32,
+            window.height as i32,
+            window.border as i32,
+            self.pointer.0 - origin.0,
+            self.pointer.1 - origin.1,
+        )
+    }
+    pub fn cursor_shape(&self) -> crate::win32k::user::Shape {
+        use crate::win32k::user::Shape;
+        if let Some((_, hit)) = self.resize_press {
+            return Shape::from_hit(hit);
+        }
+        if self.capture != 0
+            || self.drag.is_some()
+            || self.close_press.is_some()
+            || self.size_press.is_some()
+        {
+            return Shape::Arrow;
+        }
+        Shape::from_hit(self.top_at(self.pointer).map_or(0, |w| self.resize_hit(w)))
+    }
+    pub(super) fn cancel_resize(&mut self) -> Result<(), Error> {
+        if let Some((id, _)) = self.resize_press.take() {
+            if let Some(window) = self.windows.iter().flatten().find(|w| w.id == id).copied() {
+                self.send(window, 0x1f, 0, 0, 0)?;
+            }
+        }
+        Ok(())
+    }
+    fn screen_pointer(&self) -> i64 {
+        ((u64::from(self.pointer.1 as u16) << 16) | u64::from(self.pointer.0 as u16)) as i64
+    }
     pub fn window_rect(&self, owner: u32, id: u32) -> Result<Rect, Error> {
         Ok(self.bounds(self.windows[self.index(owner, id)?].unwrap()))
     }
@@ -197,6 +243,7 @@ impl Session<'_> {
     fn set_capture_delivery(&mut self, owner: u32, id: u32, inline: bool) -> Result<u32, Error> {
         self.index(owner, id)?;
         self.cancel_close()?;
+        self.cancel_resize()?;
         let previous = self.get_capture(owner);
         if self.capture != id {
             if let Some(old) = self
@@ -287,6 +334,7 @@ impl Session<'_> {
     }
     pub fn present(&mut self, display: &mut impl Pixels, cursor: &mut Cursor) {
         let _ = cursor.hide(display);
+        let _ = cursor.set_shape(display, self.cursor_shape());
         let screen = Rect {
             left: 0,
             top: 0,
@@ -489,6 +537,25 @@ impl Session<'_> {
                     self.buttons = p.buttons;
                     return Ok(changed);
                 }
+                if let Some((id, hit)) = self.resize_press {
+                    if let Some(window) =
+                        self.windows.iter().flatten().find(|w| w.id == id).copied()
+                    {
+                        if !self.visible(window) || !self.input_enabled(window) || window.maximized
+                        {
+                            self.cancel_resize()?;
+                        } else if up {
+                            self.resize_press = None;
+                            self.send(window, 0xa2, u64::from(hit), self.screen_pointer(), 0)?;
+                        } else if self.pointer != previous {
+                            self.send(window, 0xa0, u64::from(hit), self.screen_pointer(), 0)?;
+                        }
+                    } else {
+                        self.resize_press = None;
+                    }
+                    self.buttons = p.buttons;
+                    return Ok(changed);
+                }
                 let captured = self
                     .windows
                     .iter()
@@ -496,17 +563,7 @@ impl Session<'_> {
                     .find(|w| w.id == self.capture && self.visible(**w) && self.input_enabled(**w))
                     .copied();
                 let hit = self
-                    .windows
-                    .iter()
-                    .flatten()
-                    .filter(|w| {
-                        !w.child
-                            && w.visible
-                            && !w.minimized
-                            && contains(self.bounds(**w), self.pointer)
-                    })
-                    .max_by_key(|w| self.stack_key(**w))
-                    .copied()
+                    .top_at(self.pointer)
                     .map(|w| self.hit_child(w, self.pointer));
                 if let Some(window) = captured.or(hit) {
                     if !self.input_enabled(window) {
@@ -537,7 +594,17 @@ impl Session<'_> {
                     let origin = self.origin(window);
                     let (left, top, _, _) = window.insets();
                     let menu_top = origin.1 + window.border as i32 + deados_abi::CAPTION_HEIGHT;
-                    if captured.is_none()
+                    let sizing = if captured.is_none() {
+                        self.resize_hit(window)
+                    } else {
+                        0
+                    };
+                    if sizing != 0 {
+                        if down {
+                            self.send(window, 0xa1, u64::from(sizing), self.screen_pointer(), 0)?;
+                            self.resize_press = Some((window.id, sizing));
+                        }
+                    } else if captured.is_none()
                         && window.menu_bar
                         && self.pointer.1 >= menu_top
                         && self.pointer.1 < menu_top + deados_abi::MENU_BAR_HEIGHT
@@ -687,9 +754,12 @@ impl Session<'_> {
                 }
                 if key.pressed
                     && key.virtual_key == 27
-                    && (self.close_press.is_some() || self.size_press.is_some())
+                    && (self.close_press.is_some()
+                        || self.size_press.is_some()
+                        || self.resize_press.is_some())
                 {
                     self.cancel_close()?;
+                    self.cancel_resize()?;
                     return Ok(true);
                 }
                 let alt_before = self.keys[18];
@@ -753,6 +823,7 @@ impl Session<'_> {
                 self.buttons = 0;
                 self.keys.fill(false);
                 self.drag = None;
+                self.cancel_resize()?;
             }
         }
         Ok(changed)

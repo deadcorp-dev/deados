@@ -1,4 +1,4 @@
-# DeadOS 0.1.2
+# DeadOS 0.1.3
 
 Copyright (c) 2026 Patrik Nilsson.
 

@@ -111,6 +111,12 @@ unsafe fn draw(window: Handle, tabs: &Tabs) {
                 if (tabs.selected == Some(i)) != selected {
                     continue;
                 }
+                // Only the selected tab joins the page; inactive tabs stop
+                // just above the top edge of the page frame.
+                let r = &Rect {
+                    bottom: r.bottom - i32::from(!selected),
+                    ..*r
+                };
                 FillRect(dc, r, GetSysColorBrush(15));
                 FillRect(
                     dc,

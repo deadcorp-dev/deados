@@ -37,6 +37,12 @@ and pane borders and spacing follow `dll/win32/comctl32/status.c` (Wine/ReactOS,
 LGPL-2.1-or-later). DeadOS uses its own Rust status bar control.
 The size grip's Marlett bitmaps are covered by `Marlett.txt`.
 
+The monochrome edge/corner sizing cursors are trimmed from
+`win32ss/user/user32/resources/ocr_sizewe.cur`, `ocr_sizens.cur`,
+`ocr_sizenwse.cur` and `ocr_sizenesw.cur` at the same revision (ReactOS
+GPL-2.0-or-later; see upstream COPYING). Their hotspots are preserved; the
+Rust cursor surface owner is DeadOS's implementation.
+
 The classic Start menu labels/layout reference
 `base/shell/explorer/lang/en-US.rc` (LGPL-2.1-or-later; English resource
 translator Thomas Weidenmueller, 2006-2007), and Run's dialog geometry

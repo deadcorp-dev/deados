@@ -195,15 +195,6 @@ pub unsafe extern "system" fn DrawMenuBar(window: Handle) -> i32 {
             bottom: abi::MENU_BAR_HEIGHT,
         };
         FillRect(dc, &bounds, GetSysColorBrush(4));
-        // The shared classic face meets the client at a one-pixel highlight.
-        FillRect(
-            dc,
-            &Rect {
-                top: bounds.bottom - 1,
-                ..bounds
-            },
-            GetSysColorBrush(20),
-        );
         for (i, (item, r)) in menu.items.iter().zip(rects).enumerate() {
             let selected = record.menu_selected == i as i32;
             let disabled = item.flags & DISABLED != 0;

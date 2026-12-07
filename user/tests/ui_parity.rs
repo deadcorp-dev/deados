@@ -153,6 +153,31 @@ unsafe fn statusbar(root: Handle, instance: Handle) {
         require(DestroyWindow(bar) != 0, 45);
     }
 }
+unsafe fn sizing_hits(root: Handle) {
+    unsafe {
+        let mut r = Rect::default();
+        require(GetWindowRect(root, &mut r) != 0, 46);
+        let mx = (r.left + r.right) / 2;
+        let my = (r.top + r.bottom) / 2;
+        for (code, (x, y, hit)) in [
+            (r.left + 1, my, 10),
+            (r.right - 2, my, 11),
+            (mx, r.top + 1, 12),
+            (r.left + 1, r.top + 1, 13),
+            (r.right - 2, r.top + 1, 14),
+            (mx, r.bottom - 2, 15),
+            (r.left + 1, r.bottom - 2, 16),
+            (r.right - 2, r.bottom - 2, 17),
+            (mx, my, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let packed = (x as u16 as u32 | ((y as u16 as u32) << 16)) as isize;
+            require(SendMessageW(root, 0x84, 0, packed) == hit, 47 + code as u32);
+        }
+    }
+}
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> ! {
     unsafe {
@@ -210,6 +235,7 @@ pub extern "system" fn start() -> ! {
         );
         require(IsZoomed(root) == 0, 26);
         ShowWindow(root, 4);
+        sizing_hits(root);
         require(SetTimer(root, 1, 100, None) != 0, 27);
         require(
             TrackPopupMenu(MENU, 0x100, 25, 45, 0, root, null()) == 0,

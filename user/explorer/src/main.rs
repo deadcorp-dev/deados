@@ -13,6 +13,7 @@ extern crate alloc;
 extern crate deados_startup;
 
 mod clock;
+mod desktop;
 mod menu;
 mod paint;
 mod shutdown;
@@ -296,6 +297,11 @@ pub extern "system" fn start() -> ! {
             ExitProcess(1)
         }
         let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        // Create shell icons before other normal windows, without activation
+        // or a taskbar entry. The desktop work area stays below applications.
+        if !desktop::create(instance, height - HEIGHT) {
+            ExitProcess(3);
+        }
         // The taskbar occupies the topmost band without stealing foreground
         // activation, so clicking an active task can actually minimize it.
         let window = CreateWindowExW(

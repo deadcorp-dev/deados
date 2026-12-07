@@ -1,6 +1,7 @@
 use crate::win32k::gdi::Pixels;
 const WIDTH: usize = 12;
 const HEIGHT: usize = 18;
+const MAX_PIXELS: usize = 21 * 21;
 const ARROW: [[u8; WIDTH]; HEIGHT] = [
     *b"X           ",
     *b"XX          ",
@@ -21,6 +22,98 @@ const ARROW: [[u8; WIDTH]; HEIGHT] = [
     *b"      X..X  ",
     *b"       XX   ",
 ];
+// Cropped 1-bpp sizing cursors from the pinned ReactOS resource files.
+// Their original hot spots are retained relative to the trimmed ink.
+// See licenses/reactos/NOTICE.md.
+const SIZE_WE: [&[u8]; 11] = [
+    b"     .         .     ",
+    b"    ..         ..    ",
+    b"   .X.         .X.   ",
+    b"  .XX.         .XX.  ",
+    b" .XXX...........XXX. ",
+    b".XXXXXXXXXXXXXXXXXXX.",
+    b" .XXX...........XXX. ",
+    b"  .XX.         .XX.  ",
+    b"   .X.         .X.   ",
+    b"    ..         ..    ",
+    b"     .         .     ",
+];
+const SIZE_NS: [&[u8]; 21] = [
+    b"     .     ",
+    b"    .X.    ",
+    b"   .XXX.   ",
+    b"  .XXXXX.  ",
+    b" .XXXXXXX. ",
+    b".....X.....",
+    b"    .X.    ",
+    b"    .X.    ",
+    b"    .X.    ",
+    b"    .X.    ",
+    b"    .X.    ",
+    b"    .X.    ",
+    b"    .X.    ",
+    b"    .X.    ",
+    b"    .X.    ",
+    b".....X.....",
+    b" .XXXXXXX. ",
+    b"  .XXXXX.  ",
+    b"   .XXX.   ",
+    b"    .X.    ",
+    b"     .     ",
+];
+const SIZE_NWSE: [&[u8]; 15] = [
+    b"........       ",
+    b".XXXXX.        ",
+    b".XXXX.         ",
+    b".XXX..         ",
+    b".XX.X..        ",
+    b".X...X..       ",
+    b"..  ..X..      ",
+    b".    ..X..    .",
+    b"      ..X..  ..",
+    b"       ..X...X.",
+    b"        ..X.XX.",
+    b"         ..XXX.",
+    b"         .XXXX.",
+    b"        .XXXXX.",
+    b"       ........",
+];
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shape {
+    Arrow,
+    SizeWe,
+    SizeNs,
+    SizeNwse,
+    SizeNesw,
+}
+impl Shape {
+    pub fn from_hit(hit: u32) -> Self {
+        match hit {
+            10 | 11 => Self::SizeWe,
+            12 | 15 => Self::SizeNs,
+            13 | 17 => Self::SizeNwse,
+            14 | 16 => Self::SizeNesw,
+            _ => Self::Arrow,
+        }
+    }
+    fn geometry(self) -> (usize, usize, i32, i32) {
+        match self {
+            Self::Arrow => (WIDTH, HEIGHT, 0, 0),
+            Self::SizeWe => (21, 11, 10, 5),
+            Self::SizeNs => (11, 21, 5, 10),
+            Self::SizeNwse | Self::SizeNesw => (15, 15, 7, 7),
+        }
+    }
+    fn ink(self, x: usize, y: usize) -> u8 {
+        match self {
+            Self::Arrow => ARROW[y][x],
+            Self::SizeWe => SIZE_WE[y][x],
+            Self::SizeNs => SIZE_NS[y][x],
+            Self::SizeNwse => SIZE_NWSE[y][x],
+            Self::SizeNesw => SIZE_NWSE[14 - y][x],
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Mode,
@@ -32,7 +125,8 @@ pub struct Cursor {
     x: u32,
     y: u32,
     visible: bool,
-    under: [Option<u32>; WIDTH * HEIGHT],
+    shape: Shape,
+    under: [Option<u32>; MAX_PIXELS],
 }
 impl Cursor {
     pub fn new(width: u32, height: u32) -> Result<Self, Error> {
@@ -45,7 +139,8 @@ impl Cursor {
             x: width / 2,
             y: height / 2,
             visible: false,
-            under: [None; WIDTH * HEIGHT],
+            shape: Shape::Arrow,
+            under: [None; MAX_PIXELS],
         })
     }
     pub fn position(&self) -> (u32, u32) {
@@ -63,10 +158,13 @@ impl Cursor {
         if !self.visible {
             return Ok(());
         }
-        for row in 0..HEIGHT {
-            for column in 0..WIDTH {
-                if let Some(pixel) = self.under[row * WIDTH + column] {
-                    surface.write(self.x + column as u32, self.y + row as u32, pixel);
+        let (width, height, hx, hy) = self.shape.geometry();
+        for row in 0..height {
+            for column in 0..width {
+                if let Some(pixel) = self.under[row * width + column] {
+                    let x = self.x as i32 + column as i32 - hx;
+                    let y = self.y as i32 + row as i32 - hy;
+                    surface.write(x as u32, y as u32, pixel);
                 }
             }
         }
@@ -78,19 +176,34 @@ impl Cursor {
         if self.visible {
             return Ok(());
         }
-        for (row, line) in ARROW.iter().enumerate() {
-            for (column, shape) in line.iter().enumerate() {
-                let x = self.x + column as u32;
-                let y = self.y + row as u32;
-                self.under[row * WIDTH + column] = surface.read(x, y);
-                match shape {
-                    b'X' => surface.write(x, y, 0),
-                    b'.' => surface.write(x, y, 0xffffff),
-                    _ => {}
+        let (width, height, hx, hy) = self.shape.geometry();
+        self.under.fill(None);
+        for row in 0..height {
+            for column in 0..width {
+                let ink = self.shape.ink(column, row);
+                let x = self.x as i32 + column as i32 - hx;
+                let y = self.y as i32 + row as i32 - hy;
+                if ink != b' ' && x >= 0 && y >= 0 {
+                    if let Some(pixel) = surface.read(x as u32, y as u32) {
+                        self.under[row * width + column] = Some(pixel);
+                        surface.write(x as u32, y as u32, if ink == b'X' { 0 } else { 0xffffff });
+                    }
                 }
             }
         }
         self.visible = true;
+        Ok(())
+    }
+    pub fn set_shape(&mut self, surface: &mut impl Pixels, shape: Shape) -> Result<(), Error> {
+        self.mode(surface)?;
+        if self.shape != shape {
+            let visible = self.visible;
+            self.hide(surface)?;
+            self.shape = shape;
+            if visible {
+                self.show(surface)?;
+            }
+        }
         Ok(())
     }
     pub fn move_relative(
@@ -136,6 +249,44 @@ mod tests {
             Ok((31, 0))
         );
         assert_eq!(surface.read(16, 16), Some(0x123456));
+        cursor.hide(&mut surface).unwrap();
+        for y in 0..32 {
+            for x in 0..32 {
+                assert_eq!(surface.read(x, y), Some(0x123456));
+            }
+        }
+    }
+    #[test]
+    fn changing_resize_shapes_preserves_hotspot_and_clipped_underlay() {
+        let mut bytes = [0; 32 * 32 * 4];
+        let mut surface = Surface::new(&mut bytes, 32, 32, 128).unwrap();
+        fill_rect(
+            &mut surface,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 32,
+            },
+            0x123456,
+        );
+        let mut cursor = Cursor::new(32, 32).unwrap();
+        cursor.show(&mut surface).unwrap();
+        for shape in [
+            Shape::SizeWe,
+            Shape::SizeNs,
+            Shape::SizeNwse,
+            Shape::SizeNesw,
+            Shape::Arrow,
+        ] {
+            cursor.set_shape(&mut surface, shape).unwrap();
+            assert_eq!(cursor.position(), (16, 16));
+            assert_eq!(surface.read(16, 16), Some(0));
+        }
+        cursor.move_relative(&mut surface, -100, -100).unwrap();
+        cursor.set_shape(&mut surface, Shape::SizeWe).unwrap();
+        cursor.move_relative(&mut surface, 100, 100).unwrap();
+        cursor.set_shape(&mut surface, Shape::SizeNs).unwrap();
         cursor.hide(&mut surface).unwrap();
         for y in 0..32 {
             for x in 0..32 {

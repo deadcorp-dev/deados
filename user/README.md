@@ -324,6 +324,9 @@ strike coverage falls back to the original outlines, not a substituted bitmap.
 Other outline sizes remain antialiased and unhinted.
 The shared nonclient owner paints and hit-tests caption gradients and system
 buttons, including minimize/maximize/restore for windows requesting those styles.
+Restored captioned WS_THICKFRAME windows support the four classic sizing
+cursors, edge/corner tracking, application minimum/maximum limits and
+WM_SIZE-driven live layout. Escape cancels the sizing gesture.
 The current desktop work area reserves the one-row (28-pixel) shell taskbar.
 Explorer enumerates actual visible, titled, unowned top-level windows and
 switches to/restores or minimizes the active one on a captured button click.
@@ -338,6 +341,10 @@ thread hotkeys and multiple registrations with the same HWND/id are not yet
 implemented. Task buttons currently use an original generic window glyph;
 per-window icon retrieval, real notification-area icons and shell namespace/
 logon management remain unsupported.
+Explorer owns an initial nonactivating desktop icon column (My Computer,
+Network and Recycle Bin), with single-click selection and double-click
+activation. My Computer checks the local C: volume; file browsing, network
+namespace and recycle storage are not implemented yet.
 
 USER32 now exposes selected EnumWindows, GetWindowThreadProcessId, GetWindow
 (GW_OWNER), GetForegroundWindow, SetForegroundWindow, IsIconic and foreign

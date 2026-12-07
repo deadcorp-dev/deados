@@ -31,6 +31,79 @@ const COLUMNS: [(&str, i32); 8] = [
     ("Threads", 65),
 ];
 static mut REFRESHING: bool = false;
+const PAGE_MARGIN: i32 = 6;
+const TAB_TOP: i32 = 6;
+const TAB_HEIGHT: i32 = 21;
+const PAGE_BOTTOM_MARGIN: i32 = 25;
+
+// The dialog owns the contents of the tab page. The shared tab strip paints
+// its top edge; these sides/bottom continue that edge around the page.
+unsafe fn paint_page_frame(dc: Handle, client: Rect) {
+    let r = Rect {
+        left: PAGE_MARGIN,
+        top: TAB_TOP + TAB_HEIGHT,
+        right: client.right - PAGE_MARGIN,
+        bottom: client.bottom - PAGE_BOTTOM_MARGIN,
+    };
+    if r.right - r.left < 4 || r.bottom - r.top < 4 {
+        return;
+    }
+    unsafe {
+        for (area, color) in [
+            (
+                Rect {
+                    right: r.left + 1,
+                    ..r
+                },
+                20,
+            ),
+            (
+                Rect {
+                    left: r.left + 1,
+                    right: r.left + 2,
+                    bottom: r.bottom - 1,
+                    ..r
+                },
+                22,
+            ),
+            (
+                Rect {
+                    left: r.right - 1,
+                    ..r
+                },
+                21,
+            ),
+            (
+                Rect {
+                    left: r.right - 2,
+                    right: r.right - 1,
+                    bottom: r.bottom - 1,
+                    ..r
+                },
+                16,
+            ),
+            (
+                Rect {
+                    top: r.bottom - 1,
+                    ..r
+                },
+                21,
+            ),
+            (
+                Rect {
+                    left: r.left + 1,
+                    right: r.right - 1,
+                    top: r.bottom - 2,
+                    bottom: r.bottom - 1,
+                    ..r
+                },
+                16,
+            ),
+        ] {
+            FillRect(dc, &area, GetSysColorBrush(color));
+        }
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 struct ProcessRow {
     pid: u32,
@@ -683,10 +756,19 @@ unsafe fn layout(window: Handle, page: usize) {
         let mut client = Rect::default();
         GetClientRect(window, &mut client);
         let (w, h) = (client.right, client.bottom);
+        // Hidden report pages do not need a full-sized backing surface.
+        // Reclaim their area before growing the visible page on resize;
+        // retained list records remain intact when a different tab opens.
+        for (index, id) in [(0, APPS), (1, PROCESSES)] {
+            if page != index {
+                MoveWindow(child(window, id), 10, 33, 80, 32, 0);
+            }
+        }
+        if page < 2 && w > 20 && h > 96 {
+            MoveWindow(list(window, page), 10, 33, w - 20, h - 96, 1);
+        }
         for (id, x, y, cx, cy) in [
-            (10, 6, 6, w - 12, 21),
-            (APPS, 10, 33, w - 20, h - 96),
-            (PROCESSES, 10, 33, w - 20, h - 96),
+            (10, PAGE_MARGIN, TAB_TOP, w - 2 * PAGE_MARGIN, TAB_HEIGHT),
             (END_TASK, w - 280, h - 58, 90, 23),
             (
                 END,
@@ -882,6 +964,7 @@ unsafe extern "system" fn dialog(window: Handle, msg: u32, wp: usize, lp: isize)
                     let mut client = Rect::default();
                     GetClientRect(window, &mut client);
                     FillRect(dc, &client, GetSysColorBrush(15));
+                    paint_page_frame(dc, client);
                     EndPaint(window, &paint);
                 }
                 1

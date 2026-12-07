@@ -32,6 +32,175 @@ struct ClientCalculation {
     rectangles: [Rect; 3],
     position: *mut Position,
 }
+#[derive(Clone, Copy)]
+struct Resize {
+    window: Handle,
+    hit: usize,
+    origin: Point,
+    outer: Rect,
+    minimum: Point,
+    maximum: Point,
+}
+// The current process has a single GUI dispatch thread. USER's kernel
+// owner routes the entire nonclient gesture to the original HWND.
+static mut RESIZING: Option<Resize> = None;
+
+fn screen_point(lp: isize) -> Point {
+    Point {
+        x: lp as i16 as i32,
+        y: (lp >> 16) as i16 as i32,
+    }
+}
+
+unsafe fn sizing_target(window: Handle) -> Option<Rect> {
+    unsafe {
+        let record = window_record(window)?;
+        if record.style & (0x40000000 | 0x00040000 | WS_CAPTION) != (0x00040000 | WS_CAPTION)
+            || IsZoomed(window) != 0
+            || IsIconic(window) != 0
+        {
+            return None;
+        }
+        let mut bounds = Rect::default();
+        (GetWindowRect(window, &mut bounds) != 0).then_some(bounds)
+    }
+}
+
+unsafe fn hit_test(window: Handle, lp: isize) -> isize {
+    unsafe {
+        let mut bounds = Rect::default();
+        if GetWindowRect(window, &mut bounds) == 0 {
+            return 0;
+        }
+        let p = screen_point(lp);
+        if p.x < bounds.left || p.x >= bounds.right || p.y < bounds.top || p.y >= bounds.bottom {
+            return 0;
+        }
+        if sizing_target(window).is_some() {
+            let border = window_record(window).map_or(abi::FRAME_BORDER, |r| insets(r).0);
+            let hit = abi::sizing_hit(
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                border,
+                p.x - bounds.left,
+                p.y - bounds.top,
+            );
+            if hit != 0 {
+                return hit as isize;
+            }
+        }
+        1
+    }
+}
+
+unsafe fn update_resize(drag: Resize, point: Point) {
+    unsafe {
+        if sizing_target(drag.window).is_none() {
+            return;
+        }
+        let dx = point.x - drag.origin.x;
+        let dy = point.y - drag.origin.y;
+        let mut next = drag.outer;
+        let width = drag.outer.right - drag.outer.left;
+        let height = drag.outer.bottom - drag.outer.top;
+        if matches!(drag.hit, 10 | 13 | 16) {
+            next.left = next.right - (width - dx).clamp(drag.minimum.x, drag.maximum.x);
+        } else if matches!(drag.hit, 11 | 14 | 17) {
+            next.right = next.left + (width + dx).clamp(drag.minimum.x, drag.maximum.x);
+        }
+        if matches!(drag.hit, 12 | 13 | 14) {
+            next.top = next.bottom - (height - dy).clamp(drag.minimum.y, drag.maximum.y);
+        } else if matches!(drag.hit, 15 | 16 | 17) {
+            next.bottom = next.top + (height + dy).clamp(drag.minimum.y, drag.maximum.y);
+        }
+        // WM_SIZING receives the WMSZ_* edge and a writable screen RECT.
+        SendMessageW(drag.window, 0x214, drag.hit - 9, (&raw mut next) as isize);
+        let mut current = Rect::default();
+        if GetWindowRect(drag.window, &mut current) != 0
+            && (current.left, current.top, current.right, current.bottom)
+                != (next.left, next.top, next.right, next.bottom)
+        {
+            MoveWindow(
+                drag.window,
+                next.left,
+                next.top,
+                next.right.saturating_sub(next.left),
+                next.bottom.saturating_sub(next.top),
+                1,
+            );
+        }
+    }
+}
+
+pub(crate) unsafe fn nonclient_sizing(
+    window: Handle,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+) -> Option<isize> {
+    unsafe {
+        if msg == 0x84 {
+            return Some(hit_test(window, lp));
+        }
+        if msg == 0xa1 && (10..=17).contains(&wp) {
+            let outer = sizing_target(window)?;
+            let mut limits = deados_bindings::MinMaxInfo {
+                minimum_track_size: deados_bindings::Point { x: 120, y: 80 },
+                maximum_track_size: deados_bindings::Point {
+                    x: GetSystemMetrics(0),
+                    y: GetSystemMetrics(1),
+                },
+                ..deados_bindings::MinMaxInfo::default()
+            };
+            SendMessageW(window, 0x24, 0, (&raw mut limits) as isize);
+            if sizing_target(window).is_none() {
+                return Some(0);
+            }
+            let minimum = Point {
+                x: limits.minimum_track_size.x.clamp(32, 8192),
+                y: limits.minimum_track_size.y.clamp(48, 8192),
+            };
+            RESIZING = Some(Resize {
+                window,
+                hit: wp,
+                origin: screen_point(lp),
+                outer,
+                minimum,
+                maximum: Point {
+                    x: limits.maximum_track_size.x.clamp(minimum.x, 8192),
+                    y: limits.maximum_track_size.y.clamp(minimum.y, 8192),
+                },
+            });
+            SendMessageW(window, 0x231, 0, 0);
+            return Some(0);
+        }
+        let drag = RESIZING.filter(|drag| drag.window == window)?;
+        match msg {
+            0xa0 => update_resize(drag, screen_point(lp)),
+            0xa2 => {
+                RESIZING = None;
+                update_resize(drag, screen_point(lp));
+                SendMessageW(window, 0x232, 0, 0);
+            }
+            0x1f => {
+                RESIZING = None;
+                if sizing_target(window).is_some() && IsWindowVisible(window) != 0 {
+                    MoveWindow(
+                        window,
+                        drag.outer.left,
+                        drag.outer.top,
+                        drag.outer.right - drag.outer.left,
+                        drag.outer.bottom - drag.outer.top,
+                        1,
+                    );
+                }
+                SendMessageW(window, 0x232, 0, 0);
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}
 pub(crate) fn insets(record: Window) -> (i32, i32) {
     let border = if record.style & WS_CAPTION == WS_CAPTION {
         abi::FRAME_BORDER
@@ -366,6 +535,9 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
     };
     unsafe {
         crate::menu::bar::release_window(window);
+        if RESIZING.is_some_and(|drag| drag.window == window) {
+            RESIZING = None;
+        }
     }
     let result = native(abi::DESTROY, window as u64, 0, 0);
     unsafe {

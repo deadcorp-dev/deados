@@ -175,6 +175,38 @@ pub const FRAME_BORDER: i32 = 3;
 pub const CAPTION_HEIGHT: i32 = 19;
 pub const MENU_BAR_HEIGHT: i32 = 19;
 pub const CAPTION_BUTTON_WIDTH: i32 = 18;
+/// Hit-test the sizing band of a restored, resizable top-level window.
+/// Coordinates are outer-window relative; corner zones extend along the
+/// border without consuming the caption buttons or client contents.
+pub fn sizing_hit(width: i32, height: i32, border: i32, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || x >= width || y >= height || border <= 0 {
+        return 0;
+    }
+    let corner = 16;
+    let left = x < border;
+    let right = x >= width - border;
+    let top = y < border;
+    let bottom = y >= height - border;
+    if (top && x < corner) || (left && y < corner) {
+        13
+    } else if (top && x >= width - corner) || (right && y < corner) {
+        14
+    } else if (bottom && x < corner) || (left && y >= height - corner) {
+        16
+    } else if (bottom && x >= width - corner) || (right && y >= height - corner) {
+        17
+    } else if left {
+        10
+    } else if right {
+        11
+    } else if top {
+        12
+    } else if bottom {
+        15
+    } else {
+        0
+    }
+}
 /// ReactOS classic system colors (stockobj.c); RGB, not COLORREF.
 /// See licenses/reactos/NOTICE.md for the source revision and attribution.
 pub const SYSTEM_COLORS_RGB: [u32; 31] = [
