@@ -1,0 +1,12 @@
+[package]
+name = "deados-bindings"
+description = "NT/Win32 ABI types and ordinary PE import declarations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+doctest = false

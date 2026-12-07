@@ -1,0 +1,42 @@
+# Wine-derived code
+
+The files listed below adapt the Wine project at commit
+`4e9b98f157d13c5a8c86a0eeaf239e1f25553018`.
+
+| DeadOS file | Original source / scope | Original copyright |
+| --- | --- | --- |
+| `kernel/src/process/startup.rs` | `include/winternl.h` and `include/winnt.h`: selected win64 PEB/TEB/NT_TIB field declarations and offsets; DeadOS owns page placement and supplied state | the Wine project |
+| `crates/parameters/src/wine.rs` | `dlls/ntdll/env.c`: `alloc_process_params`, `append_unicode_string`, explicit-input portion of `RtlCreateProcessParametersEx`; `include/winternl.h`: AMD64 parameter declarations | 1996, 1998 Alexandre Julliard; 2003 Eric Pouech; the Wine project |
+| `user/msvcrt/src/seh.rs` | `dlls/ntdll/unwind.c`: AMD64 `__C_specific_handler` | 1999, 2005, 2019, 2024 Alexandre Julliard; 2021 Martin Storsjö |
+| `user/win32/src/unwind/dispatch.rs` | `dlls/ntdll/signal_x86_64.c`: targeted `RtlUnwindEx` flow; existing DeadOS restore validation/assembly retained | 1999, 2005 Alexandre Julliard |
+| `user/msvcrt/src/lib.rs` | `dlls/msvcrt/data.c`: `_initterm` and `_initterm_e` only; remaining state/lifecycle code is project-owned | 2000 Jon Griffiths |
+| `user/winver/src/main.rs` | `programs/winver/winver.c`: thin ShellAbout caller pattern, using DeadOS branding and freestanding Unicode startup | 1997 Marcel Baur |
+
+Upstream source: [env.c](https://github.com/wine-mirror/wine/blob/4e9b98f157d13c5a8c86a0eeaf239e1f25553018/dlls/ntdll/env.c),
+[winternl.h](https://github.com/wine-mirror/wine/blob/4e9b98f157d13c5a8c86a0eeaf239e1f25553018/include/winternl.h),
+[winnt.h](https://github.com/wine-mirror/wine/blob/4e9b98f157d13c5a8c86a0eeaf239e1f25553018/include/winnt.h).
+
+The originals are licensed LGPL-2.1-or-later. For these adapted copies, DeadOS
+elects GPL-3.0-or-later under LGPL-2.1 section 3. The current adapted code is
+distributed under the root `LICENSE`; the original LGPL text is retained in
+`COPYING.LIB`. This election does not relicense the separately packaged fonts
+or change the licenses of upstream Wine.
+
+Changes: Rust conversion, checked caller-owned storage instead of heap allocation,
+explicit supplied strings/environment, fixed-width AMD64 pointer slots and bounded
+validation. Environment inheritance and native directory handles are not
+implemented. Process parameters use the published Wine header size.
+
+Rust adaptations Copyright (c) 2026 Patrik Nilsson.
+
+Exception adaptations retain the bounded DeadOS AMD64 profile: checked RVAs,
+real callbacks and targeted unwinds, without Wine's host builtin handler chain,
+ARM/ARM64EC dispatch or collided/exit unwind machinery. CRT constructor loops
+use Rust optional function pointers and omit Wine tracing. Winver omits
+Wine's version lookup and common-controls initialization.
+
+Additional originals:
+[unwind.c](https://github.com/wine-mirror/wine/blob/4e9b98f157d13c5a8c86a0eeaf239e1f25553018/dlls/ntdll/unwind.c),
+[signal_x86_64.c](https://github.com/wine-mirror/wine/blob/4e9b98f157d13c5a8c86a0eeaf239e1f25553018/dlls/ntdll/signal_x86_64.c),
+[data.c](https://github.com/wine-mirror/wine/blob/4e9b98f157d13c5a8c86a0eeaf239e1f25553018/dlls/msvcrt/data.c),
+[winver.c](https://github.com/wine-mirror/wine/blob/4e9b98f157d13c5a8c86a0eeaf239e1f25553018/programs/winver/winver.c).

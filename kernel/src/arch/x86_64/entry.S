@@ -1,0 +1,126 @@
+/* Copyright (c) 2026 Patrik Nilsson. Multiboot2 CPU entry and bootstrap
+ * translation belong here; device and startup policy are Rust subsystem code. */
+.section .multiboot,"a"
+.balign 8
+header:
+.long 0xe85250d6, 0, header_end-header
+.long -(0xe85250d6 + (header_end-header))
+.short 1, 1
+.long 28
+.long 1, 6, 8, 14, 15
+.long 0
+.short 5, 0
+.long 20
+.long 1024, 768, 32
+.long 0
+.short 0, 0
+.long 8
+header_end:
+
+.section .text.boot,"ax"
+.code32
+.global _start
+_start:
+    cli
+    cld
+    mov ebp, eax
+    mov esi, ebx
+    lea edi, [__bss_start]
+    mov ecx, offset __bss_end
+    sub ecx, edi
+    xor eax, eax
+    rep stosb
+    lea esp, [stack_top]
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb failed
+    mov eax, 0x80000001
+    cpuid
+    mov eax, edx
+    and eax, (1<<29)|(1<<20)
+    cmp eax, (1<<29)|(1<<20)
+    jne failed
+    lea eax, [pdpt]
+    or eax, 3
+    mov [pml4], eax
+    xor ecx, ecx
+1:
+    mov eax, ecx
+    shl eax, 12
+    add eax, offset directories
+    or eax, 3
+    mov [pdpt + ecx*8], eax
+    inc ecx
+    cmp ecx, 4
+    jne 1b
+    xor ecx, ecx
+2:
+    mov eax, ecx
+    shl eax, 21
+    or eax, 0x83
+    mov [directories + ecx*8], eax
+    inc ecx
+    cmp ecx, 2048
+    jne 2b
+    lea eax, [pml4]
+    mov cr3, eax
+    mov eax, cr4
+    and eax, ~((1<<12)|(1<<16)|(1<<17))
+    or eax, (1<<5)|(1<<9)|(1<<10)
+    mov cr4, eax
+    mov ecx, 0xc0000080
+    rdmsr
+    or eax, (1<<8)|(1<<11)
+    wrmsr
+    lgdt [gdt_pointer]
+    mov eax, cr0
+    and eax, ~((1<<2)|(1<<3))
+    or eax, (1<<31)|(1<<16)|(1<<1)
+    mov cr0, eax
+    .byte 0xea
+    .long start64
+    .short 8
+failed:
+    mov dx, 0xf4
+    mov eax, 0x12
+    out dx, eax
+3:  hlt
+    jmp 3b
+.code64
+start64:
+    mov ax, 16
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    xor eax, eax
+    mov fs, ax
+    mov gs, ax
+    lea rsp, [rip + stack_top]
+    mov edi, ebp
+    mov esi, esi
+    xor ebp, ebp
+    fninit
+    call kernel_main
+    ud2
+.section .rodata,"a"
+.balign 8
+gdt:
+.quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
+gdt_end:
+gdt_pointer:
+.short gdt_end-gdt-1
+.long gdt
+.section .bss,"aw",@nobits
+.balign 4096
+.global boot_root
+boot_root:
+pml4: .skip 4096
+pdpt: .skip 4096
+.global boot_directories
+boot_directories:
+directories: .skip 16384
+.balign 4096
+/* Boot constructs the bounded process/mapping owners before publishing them. */
+stack_bottom: .skip 2097152
+stack_top:

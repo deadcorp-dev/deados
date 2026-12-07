@@ -1,0 +1,464 @@
+//! Serialized process heap over real, non-executable private VM allocations.
+use crate::{Handle, SetLastError, ntdll};
+use core::{
+    arch::asm,
+    ffi::c_void,
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VirtualAlloc(
+    address: *mut c_void,
+    count: usize,
+    kind: u32,
+    protection: u32,
+) -> *mut c_void {
+    let mut base = address;
+    let mut bytes = count;
+    let status =
+        unsafe { NtAllocateVirtualMemory(usize::MAX, &mut base, 0, &mut bytes, kind, protection) };
+    if status >= 0 {
+        base
+    } else {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+        ptr::null_mut()
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VirtualFree(address: *mut c_void, count: usize, kind: u32) -> i32 {
+    let mut base = address;
+    let mut bytes = count;
+    let status = unsafe { NtFreeVirtualMemory(usize::MAX, &mut base, &mut bytes, kind) };
+    if status >= 0 {
+        1
+    } else {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+        0
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtAllocateVirtualMemory(
+    process: Handle,
+    base: *mut *mut c_void,
+    zero_bits: usize,
+    bytes: *mut usize,
+    kind: u32,
+    protection: u32,
+) -> i32 {
+    unsafe {
+        ntdll::invoke(
+            0x18,
+            process as u64,
+            base as u64,
+            zero_bits as u64,
+            bytes as u64,
+            kind as u64,
+            protection as u64,
+        )
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtFreeVirtualMemory(
+    process: Handle,
+    base: *mut *mut c_void,
+    bytes: *mut usize,
+    kind: u32,
+) -> i32 {
+    unsafe {
+        ntdll::invoke(
+            0x1e,
+            process as u64,
+            base as u64,
+            bytes as u64,
+            kind as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[repr(C, align(16))]
+struct Heap {
+    first: usize,
+    cookie: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Segment {
+    bytes: usize,
+    next: usize,
+    cookie: usize,
+    reserved: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Block {
+    bytes: usize,
+    requested: usize,
+    cookie: usize,
+    busy: usize,
+}
+const SEGMENT: usize = size_of::<Segment>();
+const HEADER: usize = size_of::<Block>();
+const COOKIE: usize = 0x4845415044454144;
+static LOCK: AtomicBool = AtomicBool::new(false);
+static TERMINATE_ON_CORRUPTION: AtomicBool = AtomicBool::new(false);
+static mut HEAP: Heap = Heap {
+    first: 0,
+    cookie: COOKIE,
+};
+struct Guard;
+impl Guard {
+    fn enter() -> Self {
+        while LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        LOCK.store(false, Ordering::Release);
+    }
+}
+fn handle() -> Handle {
+    (&raw mut HEAP) as Handle
+}
+fn needed(bytes: usize) -> Option<usize> {
+    bytes
+        .max(1)
+        .checked_add(15)
+        .map(|n| n & !15)?
+        .checked_add(HEADER)
+}
+fn corrupted<T>() -> Option<T> {
+    if TERMINATE_ON_CORRUPTION.load(Ordering::Acquire) {
+        unsafe {
+            ntdll::NtTerminateProcess(usize::MAX, 0xc0000374u32 as i32);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    None
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn HeapSetInformation(
+    heap: Handle,
+    class: u32,
+    information: *const c_void,
+    length: usize,
+) -> i32 {
+    if heap != 0 && heap != handle() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    match class {
+        1 if information.is_null() && length == 0 => {
+            TERMINATE_ON_CORRUPTION.store(true, Ordering::Release);
+            1
+        }
+        0 | 3 => {
+            unsafe { SetLastError(50) };
+            0
+        } // LFH/optimization are not supplied by this heap.
+        _ => {
+            unsafe { SetLastError(87) };
+            0
+        }
+    }
+}
+unsafe fn segment(address: usize) -> Option<Segment> {
+    let value = unsafe { (address as *const Segment).read() };
+    let valid = value.cookie == COOKIE ^ address
+        && value.bytes >= SEGMENT + HEADER + 16
+        && value.bytes & 4095 == 0
+        && address.checked_add(value.bytes).is_some();
+    if valid { Some(value) } else { corrupted() }
+}
+unsafe fn block(address: usize, end: usize) -> Option<Block> {
+    if address.checked_add(HEADER).is_none_or(|next| next > end) {
+        return corrupted();
+    }
+    let value = unsafe { (address as *const Block).read() };
+    let valid = value.cookie == COOKIE ^ address
+        && value.bytes >= HEADER + 16
+        && value.bytes & 15 == 0
+        && value.busy <= 1
+        && value.requested <= value.bytes - HEADER
+        && address
+            .checked_add(value.bytes)
+            .is_some_and(|next| next <= end);
+    if valid { Some(value) } else { corrupted() }
+}
+unsafe fn write_block(address: usize, bytes: usize, requested: usize, busy: bool) {
+    unsafe {
+        (address as *mut Block).write(Block {
+            bytes,
+            requested,
+            cookie: COOKIE ^ address,
+            busy: usize::from(busy),
+        });
+    }
+}
+unsafe fn split(address: usize, value: Block, span: usize, requested: usize) {
+    let tail = value.bytes - span;
+    if tail >= HEADER + 16 {
+        unsafe {
+            write_block(address + span, tail, 0, false);
+            write_block(address, span, requested, true);
+        }
+    } else {
+        unsafe {
+            write_block(address, value.bytes, requested, true);
+        }
+    }
+}
+unsafe fn allocate(bytes: usize, zero: bool) -> *mut c_void {
+    if unsafe { HEAP.cookie } != COOKIE {
+        return corrupted().unwrap_or(ptr::null_mut());
+    }
+    let Some(span) = needed(bytes) else {
+        return ptr::null_mut();
+    };
+    let mut current = unsafe { (&raw const HEAP).read().first };
+    let mut segments = 0;
+    for _ in 0..256 {
+        if current == 0 {
+            break;
+        }
+        segments += 1;
+        let Some(segment) = (unsafe { segment(current) }) else {
+            return ptr::null_mut();
+        };
+        let end = current + segment.bytes;
+        let mut cursor = current + SEGMENT;
+        while cursor < end {
+            let Some(value) = (unsafe { block(cursor, end) }) else {
+                return ptr::null_mut();
+            };
+            if value.busy == 0 && value.bytes >= span {
+                unsafe {
+                    split(cursor, value, span, bytes);
+                    let output = (cursor + HEADER) as *mut c_void;
+                    if zero {
+                        crate::memset(output, 0, bytes);
+                    }
+                    return output;
+                }
+            }
+            cursor += value.bytes;
+        }
+        current = segment.next;
+    }
+    if current != 0 {
+        return corrupted().unwrap_or(ptr::null_mut());
+    }
+    if segments == 256 {
+        return ptr::null_mut();
+    }
+    let Some(mut region_bytes) = span
+        .checked_add(SEGMENT)
+        .and_then(|n| n.checked_add(65535))
+        .map(|n| n & !65535)
+    else {
+        return ptr::null_mut();
+    };
+    let mut base = ptr::null_mut();
+    if unsafe { NtAllocateVirtualMemory(usize::MAX, &mut base, 0, &mut region_bytes, 0x3000, 4) }
+        < 0
+    {
+        return ptr::null_mut();
+    }
+    let address = base as usize;
+    unsafe {
+        (base as *mut Segment).write(Segment {
+            bytes: region_bytes,
+            next: HEAP.first,
+            cookie: COOKIE ^ address,
+            reserved: 0,
+        });
+        HEAP.first = address;
+        write_block(address + SEGMENT, region_bytes - SEGMENT, 0, false);
+        let value = block(address + SEGMENT, address + region_bytes).unwrap();
+        split(address + SEGMENT, value, span, bytes);
+        // Fresh committed pages are zeroed by the memory owner.
+        (address + SEGMENT + HEADER) as *mut c_void
+    }
+}
+unsafe fn locate(address: usize) -> Option<(usize, usize, Block)> {
+    if unsafe { HEAP.cookie } != COOKIE {
+        return corrupted();
+    }
+    let mut current = unsafe { (&raw const HEAP).read().first };
+    for _ in 0..256 {
+        if current == 0 {
+            return None;
+        }
+        let segment = unsafe { segment(current) }?;
+        let end = current + segment.bytes;
+        if address >= current + SEGMENT + HEADER && address < end {
+            let mut cursor = current + SEGMENT;
+            while cursor < end {
+                let value = unsafe { block(cursor, end) }?;
+                if cursor + HEADER == address {
+                    return if value.busy != 0 {
+                        Some((current, cursor, value))
+                    } else {
+                        corrupted()
+                    };
+                }
+                cursor += value.bytes;
+            }
+            return None;
+        }
+        current = segment.next;
+    }
+    if current != 0 { corrupted() } else { None }
+}
+unsafe fn release(address: usize) -> bool {
+    let Some((segment_base, cursor, value)) = (unsafe { locate(address) }) else {
+        return false;
+    };
+    unsafe {
+        write_block(cursor, value.bytes, 0, false);
+        let Some(segment) = segment(segment_base) else {
+            return false;
+        };
+        let end = segment_base + segment.bytes;
+        let mut cursor = segment_base + SEGMENT;
+        while cursor < end {
+            let Some(mut value) = block(cursor, end) else {
+                return false;
+            };
+            while value.busy == 0 && cursor + value.bytes < end {
+                let Some(next) = block(cursor + value.bytes, end) else {
+                    return false;
+                };
+                if next.busy != 0 {
+                    break;
+                }
+                value.bytes += next.bytes;
+                write_block(cursor, value.bytes, 0, false);
+            }
+            cursor += value.bytes;
+        }
+    }
+    true
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetProcessHeap() -> Handle {
+    let heap = handle();
+    unsafe {
+        let peb: usize;
+        asm!("mov {}, gs:[0x60]", out(reg)peb, options(nostack, readonly, preserves_flags));
+        ((peb + 0x30) as *mut Handle).write(heap);
+    }
+    heap
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void {
+    if heap != handle() || flags & !9 != 0 {
+        return ptr::null_mut();
+    }
+    let _guard = Guard::enter();
+    unsafe { allocate(bytes, flags & 8 != 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn HeapFree(heap: Handle, flags: u32, memory: *mut c_void) -> i32 {
+    if heap != handle() || flags & !1 != 0 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if memory.is_null() {
+        return 1;
+    }
+    let _guard = Guard::enter();
+    if unsafe { release(memory as usize) } {
+        1
+    } else {
+        unsafe { SetLastError(87) };
+        0
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn HeapSize(heap: Handle, flags: u32, memory: *const c_void) -> usize {
+    if heap != handle() || flags & !1 != 0 {
+        return usize::MAX;
+    }
+    let _guard = Guard::enter();
+    unsafe { locate(memory as usize) }.map_or(usize::MAX, |(_, _, value)| value.requested)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn HeapReAlloc(
+    heap: Handle,
+    flags: u32,
+    memory: *mut c_void,
+    bytes: usize,
+) -> *mut c_void {
+    if heap != handle() || flags & !0x19 != 0 {
+        return ptr::null_mut();
+    }
+    let _guard = Guard::enter();
+    let Some((segment_base, cursor, original)) = (unsafe { locate(memory as usize) }) else {
+        return ptr::null_mut();
+    };
+    let Some(span) = needed(bytes) else {
+        return ptr::null_mut();
+    };
+    let mut available = original.bytes;
+    let end = segment_base + unsafe { segment(segment_base) }.unwrap().bytes;
+    while available < span && cursor + available < end {
+        let Some(next) = (unsafe { block(cursor + available, end) }) else {
+            return ptr::null_mut();
+        };
+        if next.busy != 0 {
+            break;
+        }
+        available += next.bytes;
+    }
+    if available >= span {
+        unsafe {
+            split(
+                cursor,
+                Block {
+                    bytes: available,
+                    ..original
+                },
+                span,
+                bytes,
+            );
+            if flags & 8 != 0 && bytes > original.requested {
+                crate::memset(
+                    (memory as *mut u8).add(original.requested).cast(),
+                    0,
+                    bytes - original.requested,
+                );
+            }
+        }
+        return memory;
+    }
+    if flags & 0x10 != 0 {
+        return ptr::null_mut();
+    }
+    let replacement = unsafe { allocate(bytes, false) };
+    if !replacement.is_null() {
+        unsafe {
+            crate::memcpy(replacement, memory, original.requested.min(bytes));
+            if flags & 8 != 0 && bytes > original.requested {
+                crate::memset(
+                    (replacement as *mut u8).add(original.requested).cast(),
+                    0,
+                    bytes - original.requested,
+                );
+            }
+            release(memory as usize);
+        }
+    }
+    replacement
+}

@@ -1,0 +1,286 @@
+//! The versioned private transport between the selected Win32 provider and
+//! kernel services. Public application entry points retain Win32 signatures.
+#![no_std]
+pub const fn ascii_wide<const N: usize>(text: &str) -> [u16; N] {
+    let bytes = text.as_bytes();
+    assert!(bytes.len() == N);
+    let mut output = [0; N];
+    let mut i = 0;
+    while i < N {
+        assert!(bytes[i] <= 127);
+        output[i] = bytes[i] as u16;
+        i += 1;
+    }
+    output
+}
+pub const GUI_SERVICE: u64 = 0x1000;
+pub const FILE_REPLACE_SERVICE: u64 = 0x1001;
+pub const TICK_SERVICE: u64 = 0x1002;
+pub const MODULE_SERVICE: u64 = 0x1003;
+// Clock values only: operation 0 UTC FILETIME, 1 performance count, 2 frequency.
+pub const CLOCK_SERVICE: u64 = 0x1004;
+// Current-process error-mode state: operation 0 read, 1 replace, returning old.
+pub const ERROR_MODE_SERVICE: u64 = 0x1005;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ModuleRequest {
+    // 0 handle, 1 load, 2 export, 3 release; 4 checked mapped RVA range,
+    // 5 PE metadata (ordinal 0..15 directories, 16 size, 17 entry);
+    // 6 next callback (flags 0 attach, 1 detach; name points to ModuleInitialization),
+    // 7 acknowledge callback (module, flags success), 8 finish/abort transaction
+    // (flags 0 commit, 1 rollback), 9 begin process detach, 10 loader phase;
+    // 11 mapped module containing the address in name (zero when absent).
+    pub operation: u32,
+    pub flags: u32,
+    pub module: u64,
+    pub name: u64,
+    pub units: u32,
+    pub ordinal: u32,
+    pub output: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ModuleInitialization {
+    pub module: u64,
+    pub entry: u64,
+    pub reason: u32,
+    pub static_load: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FilePath {
+    pub address: u64,
+    pub units: u32,
+    pub reserved: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileReplace {
+    pub version: u32,
+    pub flags: u32,
+    pub destination: FilePath,
+    pub source: FilePath,
+    pub backup: FilePath,
+    pub reserved: u64,
+}
+const _: () = assert!(core::mem::size_of::<FileReplace>() == 64);
+pub const SCREEN: u64 = 0;
+pub const CREATE: u64 = 1;
+pub const SHOW: u64 = 2;
+pub const DESTROY: u64 = 3;
+pub const RECEIVE: u64 = 4;
+pub const POST: u64 = 5;
+pub const BEGIN_PAINT: u64 = 6;
+pub const END_PAINT: u64 = 7;
+pub const FILL: u64 = 8;
+pub const TEXT: u64 = 9;
+pub const CLIENT_RECT: u64 = 10;
+pub const SPAWN: u64 = 11;
+pub const CLOSE: u64 = 12;
+pub const IMAGE_BASE: u64 = 13;
+pub const INVALIDATE: u64 = 14;
+pub const CREATE_FONT: u64 = 15;
+pub const SELECT_FONT: u64 = 16;
+pub const CREATE_BRUSH: u64 = 17;
+pub const DELETE_OBJECT: u64 = 18;
+pub const TEXT_COLOR: u64 = 19;
+pub const CLOCK: u64 = 20;
+pub const TIMER: u64 = 21;
+pub const POWER: u64 = 22;
+pub const ADJUST_PRIVILEGE: u64 = 23;
+pub const BLIT: u64 = 24;
+pub const TEXT_EXTENT: u64 = 25;
+pub const ENABLE_WINDOW: u64 = 26;
+pub const GET_FOCUS: u64 = 27;
+pub const SET_FOCUS: u64 = 28;
+pub const GET_CAPTURE: u64 = 29;
+pub const SET_CAPTURE: u64 = 30;
+pub const RELEASE_CAPTURE: u64 = 31;
+pub const KEY_STATE: u64 = 32;
+pub const WINDOW_RECT: u64 = 33;
+pub const BACKGROUND_COLOR: u64 = 34;
+pub const BACKGROUND_MODE: u64 = 35;
+pub const FONT_EXTENT: u64 = 36;
+pub const SET_TITLE: u64 = 37;
+pub const FOCUS_RECT: u64 = 38;
+pub const TEXT_CLIPPED: u64 = 39;
+pub const IS_VISIBLE: u64 = 40;
+pub const CLIPBOARD_READ: u64 = 41;
+pub const CLIPBOARD_WRITE: u64 = 42;
+pub const KILL_TIMER: u64 = 43;
+pub const MOVE_WINDOW: u64 = 44;
+pub const TRACK_POPUP: u64 = 45;
+pub const CLOSE_ENABLED: u64 = 46;
+/// DefWindowProc WM_NCACTIVATE: owned HWND, active boolean, redraw boolean.
+pub const CAPTION_ACTIVE: u64 = 47;
+pub const GET_DC: u64 = 48;
+pub const RELEASE_DC: u64 = 49;
+pub const STOCK_OBJECT: u64 = 50;
+pub const CURRENT_OBJECT: u64 = 51;
+/// Selected font underline geometry and current text color for USER layout.
+pub const TEXT_DECORATION: u64 = 52;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TextDecoration {
+    pub underline: i32,
+    pub thickness: i32,
+    pub color: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoveWindow {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub repaint: u32,
+}
+pub const FRAME_BORDER: i32 = 3;
+pub const CAPTION_HEIGHT: i32 = 19;
+pub const CAPTION_BUTTON_WIDTH: i32 = 18;
+/// Authored default session palette, in RGB. GetSysColor exposes COLORREF.
+pub const SYSTEM_COLORS_RGB: [u32; 31] = [
+    0xc8c8c8, 0x3a6ea5, 0x99b4d1, 0xbfcddb, 0xf0f0f0, 0xffffff, 0x646464, 0, 0, 0, 0xb4b4b4,
+    0xf4f7fc, 0xababab, 0x0078d7, 0xffffff, 0xf0f0f0, 0xa0a0a0, 0x6d6d6d, 0, 0, 0xffffff, 0x696969,
+    0xe3e3e3, 0, 0xffffe1, 0, 0x0066cc, 0xb9d1ea, 0xd7e4f2, 0x3399ff, 0xf0f0f0,
+];
+pub fn system_color(index: u32) -> u32 {
+    let rgb = SYSTEM_COLORS_RGB.get(index as usize).copied().unwrap_or(0);
+    (rgb & 0xff) << 16 | rgb & 0xff00 | (rgb >> 16) & 0xff
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Size {
+    pub width: i32,
+    pub height: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogicalFont {
+    pub height: i32,
+    pub width: i32,
+    pub escapement: i32,
+    pub orientation: i32,
+    pub weight: i32,
+    pub italic: u8,
+    pub underline: u8,
+    pub strikeout: u8,
+    pub charset: u8,
+    pub output_precision: u8,
+    pub clip_precision: u8,
+    pub quality: u8,
+    pub pitch_family: u8,
+    pub face: [u16; 32],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Blit {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub bottom_up: u32,
+    pub pixels: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemTime {
+    pub year: u16,
+    pub month: u16,
+    pub weekday: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+    pub milliseconds: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Message {
+    pub window: u64,
+    pub message: u32,
+    pub padding: u32,
+    pub wparam: u64,
+    pub lparam: i64,
+    pub time: u32,
+    pub point: Point,
+    pub private: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Create {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub style: u32,
+    pub exstyle: u32,
+    pub title: u64,
+    pub title_units: u32,
+    pub background: u32,
+    pub parent: u64,
+    pub class_style: u32,
+    pub reserved: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Text {
+    pub x: i32,
+    pub y: i32,
+    pub text: u64,
+    pub units: u32,
+    pub reserved: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClippedText {
+    pub text: Text,
+    pub clip: Rect,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fill {
+    pub rect: Rect,
+    pub brush: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spawn {
+    pub application: u64,
+    pub application_units: u32,
+    pub flags: u32,
+    pub command: u64,
+    pub command_units: u32,
+    pub reserved: u32,
+    pub directory: u64,
+    pub directory_units: u32,
+    pub reserved2: u32,
+    pub environment: u64,
+    pub environment_units: u32,
+    pub reserved3: u32,
+    pub output: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spawned {
+    pub process: u64,
+    pub thread: u64,
+    pub pid: u32,
+    pub tid: u32,
+}

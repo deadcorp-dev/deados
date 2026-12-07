@@ -1,0 +1,68 @@
+// Authored compatibility fixtures. Constants follow the published Win32 ABI.
+LANGUAGE 0, 0
+STRINGTABLE
+BEGIN
+    1 "Neutral"
+    2 "A\0B"
+    17 "Second block"
+END
+
+101 DIALOGEX 0, 0, 100, 40
+STYLE 0x80C800C0
+CAPTION "Resource dialog"
+FONT 9, "System", 400, 0, 1
+BEGIN
+    DEFPUSHBUTTON "OK", 1, 25, 16, 50, 14
+END
+
+102 MENU
+BEGIN
+    POPUP "&Tools"
+    BEGIN
+        MENUITEM "&Run...", 201
+        MENUITEM SEPARATOR
+        MENUITEM "&About...", 202
+    END
+END
+
+103 MENUEX
+BEGIN
+    POPUP "Extended", 77
+    BEGIN
+        MENUITEM "Checked", 65537, 0, 8
+        MENUITEM "Disabled", 65538, 0, 3
+    END
+END
+
+"MixedCase" RCDATA
+BEGIN
+    0x1234, 0x5678
+END
+
+LANGUAGE 9, 1
+STRINGTABLE
+BEGIN
+    1 "English"
+END
+
+LANGUAGE 12, 1
+STRINGTABLE
+BEGIN
+    1 "French"
+END
+201 RCDATA
+BEGIN
+    0x40c
+END
+
+LANGUAGE 17, 0
+202 RCDATA
+BEGIN
+    0x11
+END
+
+LANGUAGE 17, 1
+202 RCDATA
+BEGIN
+    0x411
+END

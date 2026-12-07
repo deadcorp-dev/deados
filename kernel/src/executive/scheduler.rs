@@ -1,0 +1,376 @@
+use crate::{
+    objects::{ObjectStore, Reference},
+    process::{Process, ProcessId, State as ProcessState},
+};
+use core::sync::atomic::{AtomicU32, Ordering};
+static NEXT_TID: AtomicU32 = AtomicU32::new(8);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ThreadId(u32);
+impl ThreadId {
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadState {
+    Ready,
+    Running,
+    Waiting(u64),
+    Terminated(i32),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Capacity,
+    Identity,
+    Priority,
+    NotFound,
+    Running,
+    State,
+    Order,
+    Objects(crate::objects::Error),
+    Process(crate::process::Error),
+}
+#[derive(Debug)]
+struct Thread<C> {
+    id: ThreadId,
+    process: ProcessId,
+    reference: Reference,
+    context: C,
+    state: ThreadState,
+    priority: u8,
+    order: u64,
+}
+#[derive(Debug)]
+pub struct Dispatch<'a, C> {
+    pub thread: ThreadId,
+    pub process: ProcessId,
+    pub context: &'a mut C,
+}
+#[derive(Debug)]
+pub struct Reaped<C, P> {
+    pub context: C,
+    pub exit_status: i32,
+    pub final_process: Option<P>,
+}
+#[derive(Debug)]
+pub struct Scheduler<C, const N: usize> {
+    threads: [Option<Thread<C>>; N],
+    current: Option<ThreadId>,
+    order: u64,
+}
+impl<C, const N: usize> Default for Scheduler<C, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<C, const N: usize> Scheduler<C, N> {
+    pub fn new() -> Self {
+        Self {
+            threads: core::array::from_fn(|_| None),
+            current: None,
+            order: 0,
+        }
+    }
+    fn index(&self, id: ThreadId) -> Result<usize, Error> {
+        self.threads
+            .iter()
+            .position(|v| v.as_ref().is_some_and(|t| t.id == id))
+            .ok_or(Error::NotFound)
+    }
+    pub fn state(&self, id: ThreadId) -> Result<ThreadState, Error> {
+        Ok(self.threads[self.index(id)?]
+            .as_ref()
+            .expect("live thread")
+            .state)
+    }
+    pub fn current(&self) -> Option<ThreadId> {
+        self.current
+    }
+    pub fn current_context_mut(&mut self) -> Result<&mut C, Error> {
+        let index = self.index(self.current.ok_or(Error::State)?)?;
+        Ok(&mut self.threads[index]
+            .as_mut()
+            .expect("running thread")
+            .context)
+    }
+    pub fn context(&self, id: ThreadId) -> Result<&C, Error> {
+        Ok(&self.threads[self.index(id)?]
+            .as_ref()
+            .expect("live thread")
+            .context)
+    }
+    pub fn context_mut(&mut self, id: ThreadId) -> Result<&mut C, Error> {
+        let index = self.index(id)?;
+        Ok(&mut self.threads[index].as_mut().expect("live thread").context)
+    }
+    pub fn spawn<const P: usize, const H: usize>(
+        &mut self,
+        processes: &mut ObjectStore<Process<'_, '_, H>, P>,
+        process: &Reference,
+        context: C,
+        priority: u8,
+    ) -> Result<ThreadId, (Error, C)> {
+        if priority > 31 {
+            return Err((Error::Priority, context));
+        }
+        let Some(index) = self.threads.iter().position(|v| v.is_none()) else {
+            return Err((Error::Capacity, context));
+        };
+        let Some(next_order) = self.order.checked_add(1) else {
+            return Err((Error::Order, context));
+        };
+        let body = match processes.inspect(process) {
+            Ok(body) => body,
+            Err(error) => return Err((Error::Objects(error), context)),
+        };
+        if !matches!(body.state(), ProcessState::Created | ProcessState::Active) {
+            return Err((Error::State, context));
+        }
+        let pid = body.id();
+        let mut current = NEXT_TID.load(Ordering::Relaxed);
+        let id = loop {
+            let Some(next) = current.checked_add(4) else {
+                return Err((Error::Identity, context));
+            };
+            match NEXT_TID.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break ThreadId(current),
+                Err(actual) => current = actual,
+            }
+        };
+        let reference = match processes.retain(process) {
+            Ok(value) => value,
+            Err(error) => return Err((Error::Objects(error), context)),
+        };
+        // The exclusive store loan and preflight retain the same live body.
+        processes
+            .inspect_mut(process)
+            .expect("preflighted process")
+            .activate()
+            .expect("preflighted process state");
+        self.threads[index] = Some(Thread {
+            id,
+            process: pid,
+            reference,
+            context,
+            state: ThreadState::Ready,
+            priority,
+            order: self.order,
+        });
+        self.order = next_order;
+        Ok(id)
+    }
+    pub fn dispatch(&mut self) -> Result<Option<Dispatch<'_, C>>, Error> {
+        if self.current.is_some() {
+            return Err(Error::Running);
+        }
+        let index = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                t.as_ref()
+                    .filter(|t| t.state == ThreadState::Ready)
+                    .map(|t| (i, t))
+            })
+            .max_by(|(_, a), (_, b)| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| b.order.cmp(&a.order))
+            })
+            .map(|(i, _)| i);
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let thread = self.threads[index].as_mut().expect("selected ready thread");
+        thread.state = ThreadState::Running;
+        self.current = Some(thread.id);
+        Ok(Some(Dispatch {
+            thread: thread.id,
+            process: thread.process,
+            context: &mut thread.context,
+        }))
+    }
+    pub fn yield_current(&mut self) -> Result<(), Error> {
+        let id = self.current.ok_or(Error::State)?;
+        let index = self.index(id)?;
+        let next = self.order.checked_add(1).ok_or(Error::Order)?;
+        let thread = self.threads[index].as_mut().expect("current thread");
+        thread.state = ThreadState::Ready;
+        thread.order = self.order;
+        self.order = next;
+        self.current = None;
+        Ok(())
+    }
+    pub fn wait_current(&mut self, key: u64) -> Result<(), Error> {
+        let id = self.current.ok_or(Error::State)?;
+        let index = self.index(id)?;
+        self.threads[index].as_mut().expect("current thread").state = ThreadState::Waiting(key);
+        self.current = None;
+        Ok(())
+    }
+    pub fn wake(&mut self, key: u64) -> Result<usize, Error> {
+        let count = self
+            .threads
+            .iter()
+            .flatten()
+            .filter(|t| t.state == ThreadState::Waiting(key))
+            .count();
+        self.order.checked_add(count as u64).ok_or(Error::Order)?;
+        for thread in self
+            .threads
+            .iter_mut()
+            .flatten()
+            .filter(|t| t.state == ThreadState::Waiting(key))
+        {
+            thread.state = ThreadState::Ready;
+            thread.order = self.order;
+            self.order += 1;
+        }
+        Ok(count)
+    }
+    pub fn terminate<const P: usize, const H: usize>(
+        &mut self,
+        processes: &mut ObjectStore<Process<'_, '_, H>, P>,
+        id: ThreadId,
+        status: i32,
+    ) -> Result<(), Error> {
+        let index = self.index(id)?;
+        let thread = self.threads[index].as_ref().expect("live thread");
+        if matches!(thread.state, ThreadState::Terminated(_)) {
+            return Err(Error::State);
+        }
+        let body = processes
+            .inspect(&thread.reference)
+            .map_err(Error::Objects)?;
+        if body.id() != thread.process || matches!(body.state(), ProcessState::Exited(_)) {
+            return Err(Error::State);
+        }
+        let last = self
+            .threads
+            .iter()
+            .flatten()
+            .filter(|t| {
+                t.process == thread.process && !matches!(t.state, ThreadState::Terminated(_))
+            })
+            .count()
+            == 1;
+        if last {
+            let body = processes
+                .inspect_mut(&thread.reference)
+                .map_err(Error::Objects)?;
+            if !matches!(body.state(), ProcessState::Exiting(_)) {
+                body.begin_exit(status).map_err(Error::Process)?;
+            }
+            if body.handles().is_empty() {
+                body.finish_exit().map_err(Error::Process)?;
+            }
+        }
+        self.threads[index].as_mut().expect("live thread").state = ThreadState::Terminated(status);
+        if self.current == Some(id) {
+            self.current = None;
+        }
+        Ok(())
+    }
+    pub fn finish_process<const P: usize, const H: usize>(
+        &mut self,
+        processes: &mut ObjectStore<Process<'_, '_, H>, P>,
+        process: &Reference,
+    ) -> Result<(), Error> {
+        let body = processes.inspect(process).map_err(Error::Objects)?;
+        if self
+            .threads
+            .iter()
+            .flatten()
+            .any(|t| t.process == body.id() && !matches!(t.state, ThreadState::Terminated(_)))
+        {
+            return Err(Error::Running);
+        }
+        processes
+            .inspect_mut(process)
+            .map_err(Error::Objects)?
+            .finish_exit()
+            .map_err(Error::Process)
+    }
+    /// Return the actual context and, if this was the last reference, the whole
+    /// process owner. No image, handle book or memory resource is silently freed.
+    pub fn reap<'s, 'f, const P: usize, const H: usize>(
+        &mut self,
+        processes: &mut ObjectStore<Process<'s, 'f, H>, P>,
+        id: ThreadId,
+    ) -> Result<Reaped<C, Process<'s, 'f, H>>, Error> {
+        let index = self.index(id)?;
+        let thread = self.threads[index].as_ref().expect("live thread");
+        let ThreadState::Terminated(status) = thread.state else {
+            return Err(Error::State);
+        };
+        processes
+            .inspect(&thread.reference)
+            .map_err(Error::Objects)?;
+        let thread = self.threads[index]
+            .take()
+            .expect("validated terminated thread");
+        let final_process = processes
+            .release(thread.reference)
+            .expect("validated retained process reference");
+        Ok(Reaped {
+            context: thread.context,
+            exit_status: status,
+            final_process,
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        process::{UnboundImage, fixtures},
+        security::{Sid, Token},
+    };
+    #[test]
+    fn priority_wait_and_exit_keep_exact_process_references_until_reaping() {
+        let source = fixtures::executable();
+        let mut storage = [0; 0x2000];
+        let image = UnboundImage::prepare(&source, &mut storage, 0x140000000)
+            .unwrap()
+            .bind(&mut [], |_, _| panic!())
+            .unwrap();
+        let process = Process::<4>::new(image, Token::new(Sid::LOCAL_SYSTEM, 0, 1), None).unwrap();
+        let mut processes = ObjectStore::<_, 2>::new().unwrap();
+        let owner = processes.create(process).unwrap();
+        let mut scheduler = Scheduler::<u64, 4>::new();
+        let low = scheduler.spawn(&mut processes, &owner, 0x1000, 3).unwrap();
+        let high = scheduler.spawn(&mut processes, &owner, 0x2000, 9).unwrap();
+        assert_eq!(processes.statistics().references, 3);
+        assert_eq!(scheduler.dispatch().unwrap().unwrap().thread, high);
+        scheduler.wait_current(7).unwrap();
+        assert_eq!(scheduler.wake(8), Ok(0));
+        assert_eq!(scheduler.dispatch().unwrap().unwrap().thread, low);
+        scheduler.yield_current().unwrap();
+        assert_eq!(scheduler.wake(7), Ok(1));
+        assert_eq!(scheduler.dispatch().unwrap().unwrap().thread, high);
+        processes.release(owner).unwrap();
+        scheduler.terminate(&mut processes, high, 1).unwrap();
+        assert!(
+            scheduler
+                .reap(&mut processes, high)
+                .unwrap()
+                .final_process
+                .is_none()
+        );
+        assert_eq!(scheduler.dispatch().unwrap().unwrap().thread, low);
+        scheduler.terminate(&mut processes, low, 42).unwrap();
+        let retired = scheduler.reap(&mut processes, low).unwrap();
+        assert_eq!(retired.context, 0x1000);
+        assert_eq!(
+            retired.final_process.unwrap().state(),
+            ProcessState::Exited(42)
+        );
+        assert_eq!(processes.statistics().objects, 0);
+        assert_eq!(scheduler.state(high), Err(Error::NotFound));
+    }
+}

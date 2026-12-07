@@ -1,0 +1,176 @@
+//! The boot handoff donates immutable modules to one filesystem namespace.
+//! The loader and registry consume files from this volume rather than each
+//! interpreting physical module ranges and inventing independent file owners.
+use deados_bootinfo::BootInfo;
+use deados_kernel::io::{Basic, Volume};
+// Boot DLLs, ordinary data files and writable names share one namespace budget.
+pub(crate) const NAMESPACE_NODES: usize = 256;
+pub(crate) type SystemVolume = Volume<'static, NAMESPACE_NODES>;
+pub(crate) const ROOT: &str = "\\Device\\BootVolume";
+// Boot mounts once and donates these names for the filesystem's lifetime.
+// Each admitted PE uses a distinct slot; no published name is mutated.
+static mut PE_NAMES: [[u16; 128]; 64] = [[0; 128]; 64];
+pub(crate) const PROGRAMS: [&str; 6] = [
+    "\\Device\\BootVolume\\Windows\\System32\\explorer.exe",
+    "\\Device\\BootVolume\\Windows\\System32\\run.exe",
+    "\\Device\\BootVolume\\Windows\\System32\\winver.exe",
+    "\\Device\\BootVolume\\Windows\\System32\\registry-probe.exe",
+    "\\Device\\BootVolume\\Windows\\System32\\process-probe.exe",
+    "\\Device\\BootVolume\\Windows\\System32\\provider-probe.exe",
+];
+pub(crate) const HIVES: [&str; 2] = [
+    "\\Device\\BootVolume\\Windows\\System32\\Config\\SOFTWARE",
+    "\\Device\\BootVolume\\Windows\\System32\\Config\\SYSTEM",
+];
+pub(crate) const FONTS: [&str; 8] = [
+    "\\Device\\BootVolume\\Windows\\Fonts\\selawk.ttf",
+    "\\Device\\BootVolume\\Windows\\Fonts\\selawkb.ttf",
+    "\\Device\\BootVolume\\Windows\\Fonts\\selawkl.ttf",
+    "\\Device\\BootVolume\\Windows\\Fonts\\selawksl.ttf",
+    "\\Device\\BootVolume\\Windows\\Fonts\\selawksb.ttf",
+    "\\Device\\BootVolume\\Windows\\Fonts\\tahoma.ttf",
+    "\\Device\\BootVolume\\Windows\\Fonts\\tahomabd.ttf",
+    "\\Device\\BootVolume\\Windows\\Fonts\\system.ttf",
+];
+macro_rules! path {
+    ($text:expr) => {{
+        static PATH: [u16; ($text).len()] = deados_abi::ascii_wide($text);
+        &PATH[..]
+    }};
+}
+pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
+    let mut volume = SystemVolume::new(path!(ROOT)).expect("boot-volume identity");
+    for (name, path) in [
+        ("registry-SOFTWARE", path!(HIVES[0])),
+        ("registry-SYSTEM", path!(HIVES[1])),
+        ("font-selawk.ttf", path!(FONTS[0])),
+        ("font-selawkb.ttf", path!(FONTS[1])),
+        ("font-selawkl.ttf", path!(FONTS[2])),
+        ("font-selawksl.ttf", path!(FONTS[3])),
+        ("font-selawksb.ttf", path!(FONTS[4])),
+        ("font-system.ttf", path!(FONTS[7])),
+        ("font-tahoma.ttf", path!(FONTS[5])),
+        ("font-tahomabd.ttf", path!(FONTS[6])),
+    ] {
+        let Some(module) = boot.modules().find(|m| m.command == name) else {
+            continue;
+        };
+        assert!(boot.usable_range(module.start, module.end - module.start));
+        // SAFETY: the boot owner validates a retained immutable module in RAM;
+        // PhysicalMemory reserves it for the complete filesystem/loader loan.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                module.start as *const u8,
+                (module.end - module.start) as usize,
+            )
+        };
+        volume
+            .add_file(
+                path,
+                bytes,
+                Basic {
+                    times: [0; 4],
+                    attributes: 0x21,
+                },
+            )
+            .expect("declared boot file");
+    }
+    // Executables and DLLs are ordinary declared boot files. Adding another PE
+    // to the manifest does not require an application-specific kernel branch.
+    let names: &'static mut [[u16; 128]; 64] = unsafe { &mut *(&raw mut PE_NAMES) };
+    let mut names = names.iter_mut();
+    for module in boot.modules() {
+        let name = module.command;
+        if let Some(relative) = name.strip_prefix("file:/") {
+            if relative.is_empty()
+                || relative.split('/').any(|p| {
+                    p.is_empty()
+                        || matches!(p, "." | "..")
+                        || !p
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+                })
+            {
+                continue;
+            }
+            let path = names.next().expect("boot file name capacity");
+            let count = ROOT.len() + 1 + relative.len();
+            assert!(count <= path.len());
+            for (out, byte) in path.iter_mut().zip(
+                ROOT.bytes()
+                    .chain(core::iter::once(b'\\'))
+                    .chain(relative.bytes().map(|b| if b == b'/' { b'\\' } else { b })),
+            ) {
+                *out = u16::from(byte);
+            }
+            assert!(boot.usable_range(module.start, module.end - module.start));
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    module.start as *const u8,
+                    (module.end - module.start) as usize,
+                )
+            };
+            volume
+                .add_file(
+                    &path[..count],
+                    bytes,
+                    Basic {
+                        times: [0; 4],
+                        attributes: 0x21,
+                    },
+                )
+                .expect("declared boot data");
+            continue;
+        }
+        if !name
+            .as_bytes()
+            .get(name.len().saturating_sub(4)..)
+            .is_some_and(|suffix| {
+                suffix.eq_ignore_ascii_case(b".dll") || suffix.eq_ignore_ascii_case(b".exe")
+            })
+        {
+            continue;
+        }
+        let Ok(name) = deados_kernel::process::modules::ModuleName::new(name) else {
+            continue;
+        };
+        const PREFIX: &str = "\\Device\\BootVolume\\Windows\\System32\\";
+        let path = names.next().expect("boot PE name capacity");
+        let count = PREFIX.len() + name.as_str().len();
+        assert!(count <= path.len());
+        for (out, byte) in path
+            .iter_mut()
+            .zip(PREFIX.bytes().chain(name.as_str().bytes()))
+        {
+            *out = u16::from(byte);
+        }
+        assert!(boot.usable_range(module.start, module.end - module.start));
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                module.start as *const u8,
+                (module.end - module.start) as usize,
+            )
+        };
+        volume
+            .add_file(
+                &path[..count],
+                bytes,
+                Basic {
+                    times: [0; 4],
+                    attributes: 0x21,
+                },
+            )
+            .expect("declared boot PE");
+    }
+    volume
+}
+pub(crate) fn lookup(volume: &SystemVolume, path: &str) -> Option<&'static [u8]> {
+    let mut units = [0; 160];
+    if path.len() > units.len() || !path.is_ascii() {
+        return None;
+    }
+    for (unit, byte) in units.iter_mut().zip(path.bytes()) {
+        *unit = byte as u16;
+    }
+    volume.immutable_bytes(volume.lookup(None, &units[..path.len()], false).ok()?)
+}

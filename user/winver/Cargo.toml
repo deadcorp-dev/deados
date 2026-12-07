@@ -1,0 +1,13 @@
+[package]
+name = "deados-winver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+win32 = {package="deados-bindings", path="../bindings"}
+deados-startup = {path="../startup"}
+[[bin]]
+name = "winver"
+path = "src/main.rs"
+test = false

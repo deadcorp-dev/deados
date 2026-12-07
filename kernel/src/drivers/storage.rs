@@ -1,0 +1,121 @@
+//! Primary-master ATA PIO for the selected legacy IDE guest controller.
+use crate::arch::{in8, in16, out8, out16};
+use deados_kernel::io::storage::{Block, Error, SECTOR};
+pub(crate) struct Ata {
+    sectors: u64,
+}
+impl Ata {
+    /// The caller grants exclusive primary IDE task-file/control ports on the
+    /// sole CPU. No DMA, IRQ handler, firmware or second driver may use them.
+    pub(crate) unsafe fn probe() -> Result<Self, Error> {
+        unsafe {
+            out8(0x3f6, 2);
+            out8(0x1f6, 0xa0);
+        }
+        Self::delay();
+        if matches!(unsafe { in8(0x1f7) }, 0 | 255) {
+            return Err(Error::Absent);
+        }
+        Self::wait(false)?;
+        unsafe {
+            for port in 0x1f2..=0x1f5 {
+                out8(port, 0);
+            }
+            out8(0x1f7, 0xec);
+        }
+        Self::wait(true)?;
+        let mut words = [0u16; 256];
+        for word in &mut words {
+            *word = unsafe { in16(0x1f0) };
+        }
+        Self::wait(false)?;
+        if words[0] & 0x8000 != 0
+            || words[49] & (1 << 9) == 0
+            || words[83] & (1 << 12) == 0
+            || words[106] & (1 << 14) != 0
+                && words[106] & (1 << 15) == 0
+                && words[106] & (1 << 12) != 0
+        {
+            return Err(Error::Unsupported);
+        }
+        let sectors = u64::from(words[60]) | (u64::from(words[61]) << 16);
+        if sectors == 0 || sectors > 1 << 28 {
+            return Err(Error::Unsupported);
+        }
+        Ok(Self { sectors })
+    }
+    fn delay() {
+        for _ in 0..4 {
+            let _ = unsafe { in8(0x3f6) };
+        }
+    }
+    fn wait(data: bool) -> Result<(), Error> {
+        for _ in 0..2_000_000 {
+            let status = unsafe { in8(0x1f7) };
+            if matches!(status, 0 | 255) {
+                return Err(Error::Absent);
+            }
+            if status & 0x80 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if status & 0x21 != 0 {
+                return Err(Error::Device);
+            }
+            if (status & 8 != 0) == data {
+                return Ok(());
+            }
+        }
+        Err(Error::Timeout)
+    }
+    fn command(&mut self, sector: u64, command: u8) -> Result<(), Error> {
+        if sector >= self.sectors {
+            return Err(Error::Range);
+        }
+        Self::wait(false)?;
+        unsafe {
+            out8(0x1f6, 0xe0 | ((sector >> 24) as u8 & 15));
+        }
+        Self::delay();
+        unsafe {
+            out8(0x1f2, 1);
+            out8(0x1f3, sector as u8);
+            out8(0x1f4, (sector >> 8) as u8);
+            out8(0x1f5, (sector >> 16) as u8);
+            out8(0x1f7, command);
+        }
+        Self::delay();
+        Self::wait(true)
+    }
+}
+impl Block for Ata {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+    fn read(&mut self, sector: u64, output: &mut [u8; SECTOR]) -> Result<(), Error> {
+        self.command(sector, 0x20)?;
+        for pair in output.chunks_exact_mut(2) {
+            pair.copy_from_slice(&unsafe { in16(0x1f0) }.to_le_bytes());
+        }
+        Self::delay();
+        Self::wait(false)
+    }
+    fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
+        self.command(sector, 0x30)?;
+        for pair in input.chunks_exact(2) {
+            unsafe {
+                out16(0x1f0, u16::from_le_bytes(pair.try_into().unwrap()));
+            }
+        }
+        Self::delay();
+        Self::wait(false)
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        Self::wait(false)?;
+        unsafe {
+            out8(0x1f7, 0xe7);
+        }
+        Self::delay();
+        Self::wait(false)
+    }
+}

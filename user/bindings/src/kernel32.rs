@@ -1,0 +1,235 @@
+//! kernel32.dll.
+use core::ffi::c_void;
+
+use crate::{
+    FileTime, FindData, Handle, MemoryStatus, ProcessEntry, ProcessInformation, ProcessMemory,
+    StartupInfo, SystemTime,
+};
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn SetUnhandledExceptionFilter(
+        filter: Option<crate::ExceptionFilter>,
+    ) -> Option<crate::ExceptionFilter>;
+    pub fn UnhandledExceptionFilter(exception: *mut crate::ExceptionPointers) -> i32;
+    pub fn GetErrorMode() -> u32;
+    pub fn SetErrorMode(mode: u32) -> u32;
+    pub fn GetCurrentProcess() -> Handle;
+    pub fn GetStartupInfoW(output: *mut StartupInfo);
+    pub fn Sleep(milliseconds: u32);
+    pub fn FindResourceW(module: Handle, name: *const u16, kind: *const u16) -> Handle;
+    pub fn FindResourceExW(
+        module: Handle,
+        kind: *const u16,
+        name: *const u16,
+        language: u16,
+    ) -> Handle;
+    pub fn LoadResource(module: Handle, resource: Handle) -> Handle;
+    pub fn LockResource(resource: Handle) -> *const c_void;
+    pub fn SizeofResource(module: Handle, resource: Handle) -> u32;
+    pub fn GetModuleHandleW(name: *const u16) -> Handle;
+    pub fn ExitProcess(code: u32) -> !;
+    pub fn GetLocalTime(time: *mut SystemTime);
+    pub fn GetSystemTime(time: *mut SystemTime);
+    pub fn GetSystemTimeAsFileTime(time: *mut FileTime);
+    pub fn FileTimeToSystemTime(input: *const FileTime, output: *mut SystemTime) -> i32;
+    pub fn SystemTimeToFileTime(input: *const SystemTime, output: *mut FileTime) -> i32;
+    pub fn FileTimeToLocalFileTime(input: *const FileTime, output: *mut FileTime) -> i32;
+    pub fn QueryPerformanceCounter(value: *mut i64) -> i32;
+    pub fn QueryPerformanceFrequency(value: *mut i64) -> i32;
+    pub fn GetTickCount() -> u32;
+    pub fn GetTimeZoneInformation(output: *mut crate::TimeZoneInformation) -> u32;
+    pub fn GetDateFormatW(
+        locale: u32,
+        flags: u32,
+        date: *const SystemTime,
+        format: *const u16,
+        output: *mut u16,
+        count: i32,
+    ) -> i32;
+    pub fn GetTimeFormatW(
+        locale: u32,
+        flags: u32,
+        time: *const SystemTime,
+        format: *const u16,
+        output: *mut u16,
+        count: i32,
+    ) -> i32;
+    pub fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *const c_void,
+        thread_attributes: *const c_void,
+        inherit_handles: i32,
+        flags: u32,
+        environment: *const c_void,
+        directory: *const u16,
+        startup: *const StartupInfo,
+        information: *mut ProcessInformation,
+    ) -> i32;
+    pub fn CloseHandle(handle: Handle) -> i32;
+    pub fn GetCommandLineW() -> *const u16;
+    pub fn GetLastError() -> u32;
+    pub fn SetLastError(error: u32);
+    pub fn GetProcessHeap() -> Handle;
+    pub fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
+    pub fn HeapFree(heap: Handle, flags: u32, address: *mut c_void) -> i32;
+    pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+    pub fn GetProcAddress(module: Handle, symbol: *const u8) -> *const c_void;
+    pub fn FreeLibrary(module: Handle) -> i32;
+    pub fn ExpandEnvironmentStringsW(source: *const u16, dest: *mut u16, size: u32) -> u32;
+    pub fn GetFileAttributesW(path: *const u16) -> u32;
+    pub fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        sharing: u32,
+        security: *const c_void,
+        disposition: u32,
+        attributes: u32,
+        template: Handle,
+    ) -> Handle;
+    pub fn ReadFile(
+        file: Handle,
+        data: *mut c_void,
+        length: u32,
+        read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    pub fn WriteFile(
+        file: Handle,
+        data: *const c_void,
+        length: u32,
+        written: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    pub fn GetFileSizeEx(file: Handle, size: *mut i64) -> i32;
+    pub fn FlushFileBuffers(file: Handle) -> i32;
+    pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    pub fn ReplaceFileW(
+        replaced: *const u16,
+        replacement: *const u16,
+        backup: *const u16,
+        flags: u32,
+        exclude: *mut c_void,
+        reserved: *mut c_void,
+    ) -> i32;
+    pub fn DeleteFileW(path: *const u16) -> i32;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn GetTickCount64() -> u64;
+    pub fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32;
+    pub fn GetEnvironmentVariableW(name: *const u16, value: *mut u16, size: u32) -> u32;
+    pub fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
+    pub fn GetEnvironmentStringsW() -> *mut u16;
+    pub fn FreeEnvironmentStringsW(block: *mut u16) -> i32;
+    pub fn GetStdHandle(kind: u32) -> Handle;
+    pub fn SetStdHandle(kind: u32, handle: Handle) -> i32;
+    pub fn HeapSetInformation(
+        heap: Handle,
+        class: u32,
+        information: *const c_void,
+        length: usize,
+    ) -> i32;
+    pub fn GetConsoleMode(console: Handle, mode: *mut u32) -> i32;
+    pub fn SetConsoleMode(console: Handle, mode: u32) -> i32;
+    pub fn ReadConsoleW(
+        console: Handle,
+        data: *mut u16,
+        length: u32,
+        read: *mut u32,
+        input_control: *mut c_void,
+    ) -> i32;
+    pub fn WriteConsoleW(
+        console: Handle,
+        data: *const u16,
+        length: u32,
+        written: *mut u32,
+        reserved: *mut c_void,
+    ) -> i32;
+    pub fn SetConsoleTitleW(title: *const u16) -> i32;
+    pub fn GetConsoleScreenBufferInfo(console: Handle, information: *mut c_void) -> i32;
+    pub fn SetConsoleCursorPosition(console: Handle, position: u32) -> i32;
+    pub fn FillConsoleOutputCharacterW(
+        console: Handle,
+        character: u16,
+        length: u32,
+        position: u32,
+        written: *mut u32,
+    ) -> i32;
+    pub fn FillConsoleOutputAttribute(
+        console: Handle,
+        attribute: u16,
+        length: u32,
+        position: u32,
+        written: *mut u32,
+    ) -> i32;
+    pub fn GetCurrentDirectoryW(size: u32, path: *mut u16) -> u32;
+    pub fn SetCurrentDirectoryW(path: *const u16) -> i32;
+    pub fn FindFirstFileW(pattern: *const u16, data: *mut FindData) -> Handle;
+    pub fn FindNextFileW(search: Handle, data: *mut FindData) -> i32;
+    pub fn FindClose(search: Handle) -> i32;
+    pub fn RemoveDirectoryW(path: *const u16) -> i32;
+    pub fn CopyFileW(source: *const u16, destination: *const u16, fail_if_exists: i32) -> i32;
+    pub fn SetFilePointerEx(file: Handle, offset: i64, position: *mut i64, origin: u32) -> i32;
+    pub fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    pub fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
+    pub fn ReleaseMutex(mutex: Handle) -> i32;
+    pub fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+    pub fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+    pub fn MultiByteToWideChar(
+        page: u32,
+        flags: u32,
+        source: *const u8,
+        bytes: i32,
+        target: *mut u16,
+        units: i32,
+    ) -> i32;
+    pub fn WideCharToMultiByte(
+        page: u32,
+        flags: u32,
+        source: *const u16,
+        units: i32,
+        target: *mut u8,
+        bytes: i32,
+        default_character: *const u8,
+        used_default: *mut i32,
+    ) -> i32;
+    pub fn GetACP() -> u32;
+    pub fn GlobalLock(memory: Handle) -> *mut c_void;
+    pub fn GlobalUnlock(memory: Handle) -> i32;
+    pub fn GlobalSize(memory: Handle) -> usize;
+    pub fn CompareStringOrdinal(
+        first: *const u16,
+        first_len: i32,
+        second: *const u16,
+        second_len: i32,
+        ignore_case: i32,
+    ) -> i32;
+    pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+    pub fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
+    pub fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
+    pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    pub fn TerminateProcess(process: Handle, code: u32) -> i32;
+    pub fn IsProcessCritical(process: Handle, critical: *mut i32) -> i32;
+    pub fn GetProcessTimes(
+        process: Handle,
+        created: *mut FileTime,
+        ended: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    pub fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    pub fn K32GetProcessMemoryInfo(process: Handle, info: *mut ProcessMemory, size: u32) -> i32;
+    pub fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    pub fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+    pub fn GetModuleFileNameW(module: Handle, path: *mut u16, maximum: u32) -> u32;
+    pub fn QueryFullProcessImageNameW(
+        process: Handle,
+        flags: u32,
+        path: *mut u16,
+        chars: *mut u32,
+    ) -> i32;
+}

@@ -1,0 +1,308 @@
+# User application contracts
+
+These are the current user-mode services for DeadOS's NT 10 compatibility
+attempt, not a complete implementation of the Windows API.
+
+Applications are ordinary PE executables importing NT/Win32 DLLs. A program
+owns its content, resources, commands and application state. Shared providers
+own controls, input, dialog lifetime and Shell services. Extend a provider when
+an API is missing; do not make every application implement a substitute.
+
+## Rust support is optional
+
+- `deados-bindings` contains ABI types and raw DLL imports. It is `no_std` and
+  supplies no allocator, panic handler, runtime initialization or entry point.
+- `deados-helpers` adds optional Rust conveniences such as strings and command
+  parsing. It does not choose the application's allocator or startup policy.
+- `deados-startup` is an explicit choice for the current freestanding Rust
+  programs: process-heap allocation, stack probing and abort-on-panic behavior.
+- `deados-runtime` implements the exported services. Conventional DLL providers
+  expose their own PE export tables and forward implemented names to it. The
+  remaining static test clients share implementation through `deados-win32`.
+
+An application built in another language needs the public DLL ABI, not these
+Rust crates. Rust applications using another runtime may use the bindings
+without linking DeadOS's allocator and panic handler.
+
+## Resources and service ownership
+
+Author dialogs, strings and menus in `.rc` files. The build compiles them to COFF
+resource objects with GNU windres and links each object into its owning PE.
+Load resources from that module. Keep resource identifiers local to the module;
+do not give the kernel a list of application names or special layouts.
+
+USER32 owns resource and indirect dialogs, Button, Static, Edit, ComboBox and
+ListBox behavior. COMDLG32 owns the file picker. SHELL32 owns About and Run,
+including their dialog resources and localizable strings. About's project
+branding is shared provider artwork. The project Winver only calls ShellAboutW.
+
+The conventional Shell32 RunFileDlg entry is exported at ordinal 61. It uses
+the caller's owner, directory, title, description and flags. It does not read
+the calling executable's command line to invent an initial command. The thin
+Run executable parses its own argument tail and supplies it explicitly through
+DeadOS's `SHRunDialogW` options extension. That extension returns 1 for launch,
+0 for cancellation, and -1 for failure with GetLastError. Owner validation,
+history, environment expansion, quoting, launch errors and Browse remain in
+the shared service.
+
+USER32 loads standard MENU and MENUEX resources into owned menu objects.
+Explorer loads its own Start menu and calls TrackPopupMenu, then handles the
+returned command. Shared menu code owns rendering, keyboard/mouse handling,
+submenus, selection notifications, focus and lifetime. Keep app-specific
+actions out of that implementation.
+
+## DLL initialization belongs to the loader
+
+The kernel captures and maps the complete image graph. The first user-mode
+entry is the owned NTDLL `DeadosProcessStart` bootstrap, which initializes DLLs
+in dependency order before calling the executable's actual PE entry. This is
+an internal DeadOS loader contract, not an implementation of a differently
+shaped Windows entry-point signature. It applies to every admitted NT/Win32
+process, independently of its executable name.
+
+LoadLibraryExW runs actual DLL entry callbacks before returning a new handle.
+Repeated retained loads do not repeat initialization. Final FreeLibrary calls
+detach in reverse initialization order before unmapping. Failed dynamic
+initialization returns error 1114 and rolls back the new graph while retaining
+existing references and state. A failed static process attach exits with
+status C0000142 without entering the application or running a detach pass.
+ExitProcess notifies DLLs before handle and mapping cleanup; NtTerminateProcess
+ends the process directly. Authored native/guest traces check these differences.
+
+The private module transport and statically linked verification clients move
+together; applications should use the stable DLL contracts. Loader callbacks
+are serialized. Loading or freeing another DLL from a callback is unsupported
+and reports error 50. TLS directories, delay imports and new-thread callbacks
+remain outside the current profile.
+
+## Stack growth and selected C runtime contracts
+
+Each thread retains its PE reservation and initial commitment separately. A
+user-mode nonpresent read/write of the next adjacent stack page can commit one
+zeroed RW/NX page and update TEB.StackLimit before retrying the instruction.
+Recovery saves every general register, FPU/SIMD state and interrupted flags.
+Growth retains an inaccessible bottom page. Skipped-page, protection, execute,
+foreign-stack and exhausted-reservation faults do not enter this recovery path.
+General user exception dispatch and user-created PAGE_GUARD mappings are not
+implemented by this stack mechanism. Syscall buffers must already be committed.
+
+The owned msvcrt DLL exposes actual writable `_commode`, `_fmode` and
+`_wcmdln` data in its own mapped image. It has a genuine DLL
+entry that initializes `_wcmdln` from this process's command line before client
+entry and clears it during detach. The raw zero defaults for the two mode
+globals match the selected native legacy msvcrt contract, tested with a fresh
+authored PE. CRT stream/file functions are not yet exported.
+
+`_initterm` invokes non-null constructors in the caller's half-open table.
+`_initterm_e` also stops and returns the first nonzero initializer result.
+The provider shares the existing real `memset`. `__wgetmainargs` builds actual
+wide argument arrays, with legacy MSVCRT program-name and doubled-quote rules.
+It expands real wildcard matches, including quoted patterns and directories,
+keeps unmatched patterns, and preserves each path prefix. Sorting follows the
+file provider's selected ASCII case-insensitive namespace. Repeated calls
+replace argv and retain the owned first-call environment snapshot. Returned
+arrays are NUL-terminated pointer tables; allocation failures report errno.
+The startup descriptor sets the queryable new-handler mode. CRT malloc/new
+and their failure-handler policies are not yet exported.
+
+`atexit` and `_onexit` own a fallible, heap-backed callback queue. Full cleanup
+runs it in reverse registration order and accepts registrations during a
+callback. `_cexit` returns; `exit` then invokes ordinary process exit. Quick
+cleanup suppresses callbacks during later DLL detach while retaining them for
+a later explicit full cleanup. `_c_exit` returns; `_exit` terminates. Direct
+Win32 ExitProcess can run pending CRT callbacks during CRT DLL detach,
+after other DLLs have received detach notifications. Authored native/guest
+traces check the different observable states and actual exit codes.
+
+CRT objects and code live in their own DLL. It imports ordinary Kernel32 heap,
+file and environment APIs; it shares the process heap with its clients. Final
+FreeLibrary runs pending callbacks before unmapping; a subsequent load starts
+with fresh mode/error data and initialized command-line state. Its arguments,
+environment snapshot and callback queue are released by CRT detach. USER/Shell
+and core loader state remain with their providers. Authored native/guest tests
+check retained references, final release and reload without a static CRT import.
+
+GetEnvironmentStringsW returns an independently allocated snapshot which remains
+valid across environment changes, and FreeEnvironmentStringsW releases it. CRT
+startup uses those ABI calls rather than private process-parameter access.
+See [the CRT provider](msvcrt/README.md) for its build and ownership boundary.
+CRT buffered streams and general C/C++ exception contracts remain unimplemented.
+These conventional DLL contracts are independent of opt-in Rust startup helpers.
+
+## Current compatibility profile
+
+GetModuleFileNameW returns the actual retained module path, including the main
+executable, with bounded output and native truncation errors. The current
+namespace reports canonical DOS paths for the mounted C drive.
+
+LoadLibraryExW supports exclusive raw-data (0x40) and image-resource (0x60) views
+in a distinct kernel catalogue. ResourceFile accepts PE32 and PE32+ data layouts;
+normal executable admission remains AMD64-only. Views have real read-only NX
+pages, retained file identity, independent handles and explicit unload/exit
+cleanup. They neither resolve imports nor invoke DLL entry. They are excluded
+from GetModuleHandle/GetProcAddress and return error 126 for module-file-name
+queries. Nonexclusive resource flags remain unsupported rather than inheriting
+different sharing behavior silently. A view is bounded to 1 MiB and each
+process can hold 16 views.
+
+The shared resource loader supports RC Config v1 association and en-US MUI
+satellites beside their language-neutral module. It checks the main association
+checksum and language, follows declared localized resource types, retains
+satellites until actual owner unload and clears stale/negative cache state.
+LoadResource/SizeofResource accept the original language-neutral handle for a
+redirected resource. Native/guest tests cover returned pointers, independent
+data views, final release/reload, missing files, bad association and native
+service-checksum acceptance. Other UI languages and the complete Windows MUI
+preference/install policy remain outside the selected profile.
+
+An empty PE relocation directory permits movement when no fixups are declared.
+IMAGE_FILE_RELOCS_STRIPPED instead requires the preferred address; a dynamic
+DLL collision reports error 487. Authored native tests reserve the preferred
+address to distinguish these cases. No caller filename selects loader behavior.
+
+VirtualAlloc/VirtualFree call the same genuine NT reservation/commit/decommit/
+release services used by the process heap. Their supported flags/protections
+follow that service's documented profile; errors retain native status mappings.
+They do not imply VirtualProtect or additional page protections are implemented.
+
+HeapSetInformation supports irreversible HeapEnableTerminationOnCorruption for
+the process heap, including the null-heap process policy form. Detected invalid
+heap metadata or an exact double free terminates with STATUS_HEAP_CORRUPTION
+after enabling it. Ordinary allocation exhaustion still returns failure. This
+profile starts with the policy disabled; it does not claim every Windows heap
+implementation's defaults, LFH, heap optimization or WER integration.
+
+GetStdHandle and SetStdHandle read and update the real process parameters.
+Replacing a value neither duplicates nor closes a handle. File APIs still
+validate the selected handle; custom child handle inheritance is not implied.
+
+The CRT owns app/error policy and callback state in its own DLL. The legacy
+default diagnostic sink follows the executable's PE subsystem, independently
+of the retained __set_app_type startup value. _set_error_mode can select real
+stderr writes or the shared User32 MessageBox through ordinary DLL imports.
+_amsg_exit emits an authored numeric diagnostic and exits with status 255;
+abort emits its diagnostic and exits with status 3. Both skip atexit callbacks
+and perform ordinary DLL detach. The decorated terminate/set_terminate exports
+retain and invoke the actual callback, falling back to abort when it returns.
+Native and guest traces check callback order, exit status, stderr bytes and
+DLL lifetime. The diagnostic wording is authored DeadOS content.
+
+sqrt computes real results, including signed zero and nonfinite values. For a
+negative argument, __setusermatherr's callback receives an actual _exception
+record and can replace its result. A zero callback return sets domain errno;
+a nonzero return retains the callback's errno. This is selected math support,
+not a full math library.
+
+The legacy signal/_XcptFilter contracts retain real per-exception callback
+actions. Default and unmapped cases continue the search; ignore and handled
+cases can continue execution. Callback resets, floating subcodes, nested public
+exception-pointer state and final DLL unload/reload are tested against native
+Windows. abort invokes a registered SIGABRT callback before its fallback error
+path. Asynchronous console events, raise and new user threads remain unsupported.
+
+__C_specific_handler uses the public C scope-table format for filters and
+finally callbacks. A positive filter result performs an actual targeted unwind
+and resumes the catch block with the native sign-extended exception code.
+The CRT calls public NT RtlUnwindEx; the NT provider owns stack walking and
+context restoration. The selected RtlRestoreContext contract restores full
+AMD64 integer/control and x87/SIMD state in the current code/stack selectors.
+Partial/debug/extended contexts, longjmp and C++ unwind consolidation are
+explicitly unsupported. RtlUnwindEx supports a non-null target frame; exit,
+collided and nested unwind dispatch are not claimed. Malformed metadata and
+unsupported dispositions terminate explicitly. Direct C-scope calls and actual
+catch/finally transfers do not establish general CPU-fault exception dispatch.
+
+RtlCaptureContext captures the caller's x64 integer/control and floating-point
+state, including all XMM registers. RtlLookupFunctionEntry searches the actual
+mapped image's PE exception directory, including dynamically loaded DLLs; an
+unloaded image no longer supplies an entry. Dynamic function-table registration
+and unwind history caching are not implemented.
+
+RtlVirtualUnwind interprets validated version-1 x64 metadata: partial prologues,
+small/large allocations, frame registers, integer/XMM saves, machine frames and
+chained unwind data. It recognizes epilogue suffixes and supported tail jumps,
+restores actual caller registers/stack state, publishes the corresponding save
+locations and returns handler/data addresses for the requested handler kind.
+Authored native/guest probes also check the native FAR integer-pointer and RET
+immediate behaviors. Malformed or unsupported metadata terminates this profile
+with STATUS_BAD_FUNCTION_TABLE; it does not report a successful unwind.
+Unwind v2/v3 and general user exception raising/dispatch remain unsupported.
+
+SetUnhandledExceptionFilter retains and returns the actual per-process callback.
+UnhandledExceptionFilter invokes it with the caller's supplied exception/context,
+honors its continuation/handler result, and uses the shared error dialog for
+default handling unless the process mode suppresses it. Kernel-owned error modes
+are inherited by child processes; callback addresses are not inherited. The x64
+profile ignores the architecture-dependent alignment-fixup mode. Direct helper
+tests do not establish CPU-fault dispatch, debugger attachment or general SEH.
+
+Core process contracts expose the actual process/thread IDs, current-process
+pseudo handle and retained startup metadata. Sleep yields or waits through the
+scheduler, including an infinite wait. TerminateProcess checks an owned process
+handle and its termination right, retires the target and signals its waiters;
+it skips DLL detach notifications. Authored native/guest probes check self and
+external termination, actual exit codes, waiting and invalid handles.
+CreateProcessW still rejects non-default startup options; GetStartupInfoW does
+not imply those options are supported yet.
+
+The selected PC profile interprets CMOS as UTC and has a UTC local time zone,
+without daylight-saving transitions. A calibrated TSC advances wall time after
+the boot sample and supplies the performance counter/frequency and uptime.
+Gregorian conversions validate dates, apply century leap rules and compute
+weekdays; FILETIME fractions are truncated to SYSTEMTIME milliseconds. Time-zone
+configuration and other local zones are not yet exposed. Selected API-set DLL
+names forward to these real implementations; this is not a general API-set
+schema implementation.
+
+GetDateFormatW/GetTimeFormatW implement English Gregorian picture tokens,
+quoting, date names, 12/24-hour clocks, required-length queries and bounded
+output. The installed formatting locales are en-US, the current user/system
+defaults (en-US), and invariant. Other locales, alternate calendars, layout
+marks, pre-1601 dates and time-field suppression options report unsupported
+operation. Invalid parameters, flags and short output buffers report their
+corresponding errors. Locale data and preferences are versioned OS policy;
+this profile does not install every Windows locale or user override.
+
+The mounted system namespace has a shared 256-node budget. Writable data buffers,
+handles, loaded-image tables and individual object pools retain separate bounds.
+The writable data-volume format still has 16 records. Verification groups
+remove completed temporary probe files before starting subsequent groups.
+
+## Shared OS data
+
+Every process has the same OS-owned page at the public AMD64 shared-data address
+`0x7ffe0000`. Its user mapping is read-only and nonexecutable. The physical
+memory owner counts each process view separately; retiring one address space
+cannot free the backing used by another. Ordinary VM release cannot remove it.
+Only this page is made user-accessible in its supervisor identity-map region.
+Native kernel work uses the permanent kernel page tables for physical writes.
+
+The selected WDK layout exposes the actual boot version, system root, machine
+profile, QPC frequency, system/interrupt time and tick values. The expiration
+date is zero because DeadOS has no evaluation timeout. Clock fields update on
+kernel and scheduler activity in the current cooperative single-CPU profile;
+this does not provide an autonomous timer update during a user busy loop.
+Unimplemented extended shared-data facilities remain outside this profile.
+
+DeadOS Shell32 owns the displayed OS version, branding and shared dialog
+presentation.
+
+This foundation does not implement every Windows API. Unsupported imports fail
+resolution; unsupported admitted options must report failure rather than fake
+success. Expand the DLL implementation behind the existing ABI as support grows.
+
+The current menus support text, separators, checks, disabled/default items and
+popup tracking. Menu bars, class menu resources, bitmap/owner-drawn items and
+right-to-left layout are not implemented. Non-child CreateWindowExW with an
+attached menu and RegisterClassExW with a class menu fail with error 50. Menu
+objects are bounded to 64 per process; template parsing permits 256 items and
+32 nested levels. The current theme is authored DeadOS artwork and geometry.
+It is not a claim of pixel parity with every Windows theme.
+
+The session has one GUI thread per process. Window timers work while hidden
+or disabled, have independent IDs and reset when replaced; timer callbacks and
+thread timers remain unsupported. PostMessageW currently supports the current
+process's window/thread queue; cross-process routing and broadcast remain
+unsupported. English is the current resource-language fallback. Shared icon
+objects and non-null caller HICON support in About/Run remain unimplemented.
+

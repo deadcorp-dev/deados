@@ -1,0 +1,23 @@
+[package]
+name = "deados-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+deados-bootinfo = { path = "../crates/bootinfo" }
+deados-pe = { path = "../crates/pe" }
+deados-paging = { path = "../crates/paging" }
+deados-truetype = { path = "../crates/truetype" }
+deados-abi = { path = "../crates/abi" }
+deados-parameters = { path = "../crates/parameters" }
+deados-filename = { path = "../crates/filename" }
+deados-time = { path = "../crates/time" }
+
+[[bin]]
+name = "deados-kernel"
+path = "src/main.rs"
+test = false
+bench = false

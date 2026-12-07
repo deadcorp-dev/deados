@@ -1,0 +1,89 @@
+//! Owned common device contexts and selected-font references. No application
+//! drawing state is stored in the HWND or retained after its DC is released.
+use super::{Error, Font, GdiObject, Session, Window};
+
+// Stock handles occupy a disjoint namespace from allocated session handles
+// and COLOR_* brush pseudo-handles. This descriptor uses the packaged font.
+pub(super) const SYSTEM_FONT: GdiObject = GdiObject {
+    id: 0x4000000d,
+    owner: 0,
+    kind: 1,
+    value: Font::system_selection(),
+    delete_pending: false,
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct DeviceContext {
+    id: u32,
+    pub owner: u32,
+    pub window: u32,
+    pub font: u32,
+    pub text_color: u32,
+    pub background_color: u32,
+    pub background_mode: u32,
+}
+
+impl Session<'_> {
+    pub fn stock_object(&self, index: u32) -> Result<u32, Error> {
+        match index {
+            13 => Ok(SYSTEM_FONT.id),
+            _ => Err(Error::Handle),
+        }
+    }
+    pub fn acquire_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
+        self.index(owner, window)?;
+        let index = self
+            .contexts
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::Capacity)?;
+        let id = self.id()?;
+        self.contexts[index] = Some(DeviceContext {
+            id,
+            owner,
+            window,
+            font: SYSTEM_FONT.id,
+            text_color: 0,
+            background_color: 0xffffff,
+            background_mode: 2,
+        });
+        Ok(id)
+    }
+    pub fn release_dc(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
+        let index = self.dc_index(owner, dc)?;
+        self.contexts[index] = None;
+        self.reap_deleted_fonts();
+        Ok(())
+    }
+    pub fn current_object(&self, owner: u32, dc: u32, kind: u32) -> Result<u32, Error> {
+        let index = self.dc_index(owner, dc)?;
+        match kind {
+            6 => Ok(self.contexts[index].unwrap().font), // OBJ_FONT
+            _ => Err(Error::Handle),
+        }
+    }
+    pub(super) fn dc_index(&self, owner: u32, id: u32) -> Result<usize, Error> {
+        let index = self
+            .contexts
+            .iter()
+            .position(|dc| dc.is_some_and(|dc| dc.id == id))
+            .ok_or(Error::Handle)?;
+        if self.contexts[index].unwrap().owner != owner {
+            return Err(Error::Owner);
+        }
+        Ok(index)
+    }
+    pub(super) fn dc_window(&self, owner: u32, id: u32) -> Result<(DeviceContext, Window), Error> {
+        let dc = self.contexts[self.dc_index(owner, id)?].unwrap();
+        Ok((dc, self.windows[self.index(owner, dc.window)?].unwrap()))
+    }
+    pub(super) fn reap_deleted_fonts(&mut self) {
+        for object in &mut self.objects {
+            if object.is_some_and(|o| {
+                o.delete_pending && !self.contexts.iter().flatten().any(|dc| dc.font == o.id)
+            }) {
+                *object = None;
+            }
+        }
+    }
+}

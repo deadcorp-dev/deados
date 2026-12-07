@@ -1,0 +1,12 @@
+[package]
+name = "deados-registry-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+deados-win32 = {path="../../win32"}
+[[bin]]
+name = "registry-probe"
+path = "src/main.rs"
+test = false

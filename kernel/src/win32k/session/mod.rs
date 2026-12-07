@@ -1,0 +1,2168 @@
+//! One GUI-session owner for windows, input routing, GDI records and surfaces.
+use crate::{
+    drivers::input::Event,
+    win32k::{
+        gdi::{Clipped, Font, Pixels, Rect as DrawRect, Surface, fill_rect},
+        user::Cursor,
+    },
+};
+use deados_abi::{Create, Message, Rect};
+mod hierarchy;
+mod placement;
+mod drawing;
+use drawing::DeviceContext;
+const WINDOWS: usize = 64;
+#[derive(Clone, Copy)]
+struct Window {
+    id: u32,
+    owner: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    caption: bool,
+    caption_active: bool,
+    border: usize,
+    client_edge: bool,
+    system_menu: bool,
+    close_enabled: bool,
+    double_clicks: bool,
+    child: bool,
+    no_activate: bool,
+    visible: bool,
+    enabled: bool,
+    parent: u32,
+    z: u64,
+    offset: usize,
+    bytes: usize,
+    title: [u16; 64],
+    title_len: usize,
+    surface_color: u32,
+}
+#[derive(Clone, Copy)]
+struct Timer { owner:u32, window:u32, id:u64, milliseconds:u64, due:u64 }
+#[derive(Clone, Copy)]
+struct Queued {
+    owner: u32,
+    message: Message,
+    keys: Option<[u64; 4]>,
+}
+#[derive(Clone, Copy)]
+struct GdiObject {
+    id: u32,
+    owner: u32,
+    kind: u8,
+    value: u32,
+    delete_pending: bool,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Handle,
+    Owner,
+    Geometry,
+    Capacity,
+    Queue,
+    Font,
+}
+pub struct Session<'a> {
+    pub clipboard: crate::win32k::user::clipboard::Clipboard,
+    arena: &'a mut [u8],
+    font: Font<'a>,
+    windows: [Option<Window>; WINDOWS],
+    timers: [Option<Timer>;128],
+    objects: [Option<GdiObject>; 64],
+    contexts: [Option<DeviceContext>; 64],
+    queue: [Option<Queued>; 128],
+    queued: usize,
+    next: u32,
+    z: u64,
+    focus: u32,
+    active: u32,
+    // Permission to present an active caption belongs to the foreground input
+    // owner. A cold, programmatic SetFocus can establish focus without it.
+    foreground_owner: u32,
+    capture: u32,
+    buttons: u8,
+    pointer: (i32, i32),
+    keys: [bool; 256],
+    delivered_keys: [(u32, [u64; 4]); 64],
+    width: u32,
+    height: u32,
+    drag: Option<(u32, i32, i32)>,
+    close_press: Option<(u32, bool)>,
+    popup: Option<(u32, u32)>,
+    input_time: u32,
+    last_click: Option<(u32, i32, i32, u32)>,
+}
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::drivers::input::{KeyEvent, Modifiers, PointerEvent};
+    fn session(test: impl FnOnce(&mut Session<'_>)) {
+        let mut arena = [0; 65536];
+        let mut scratch = [0; 8192];
+        let font = Font::from_files(crate::win32k::gdi::font::files(), &mut scratch).unwrap();
+        let mut session = Session::new(&mut arena, font, 320, 240);
+        test(&mut session);
+    }
+    fn window(gui: &mut Session<'_>, owner: u32, x: i32) -> u32 {
+        gui.create(
+            owner,
+            Create {
+                x,
+                y: 20,
+                width: 80,
+                height: 64,
+                style: 0x00c00000,
+                background: 0x123456,
+                ..Create::default()
+            },
+            &[65],
+        )
+        .unwrap()
+    }
+    fn pointer(x: i16, y: i16, buttons: u8) -> Event {
+        Event::Pointer(PointerEvent {
+            dx: x,
+            dy: y,
+            buttons,
+            x_overflow: false,
+            y_overflow: false,
+        })
+    }
+    fn key() -> Event {
+        Event::Key(KeyEvent {
+            scan: 30,
+            extended: false,
+            pressed: true,
+            virtual_key: 65,
+            character: Some(97),
+            modifiers: Modifiers::default(),
+        })
+    }
+    fn caption_pixel(gui: &Session<'_>, owner: u32, id: u32) -> u32 {
+        let window = gui.windows[gui.index(owner, id).unwrap()].unwrap();
+        let offset = window.offset + (4 * window.width as usize + 4) * 4;
+        u32::from_le_bytes(gui.arena[offset..offset + 4].try_into().unwrap())
+    }
+    #[test]
+    fn selected_font_has_a_restorable_default_and_survives_deferred_deletion() {
+        session(|gui| {
+            let id = window(gui, 1, 0);
+            let font = gui.create_font(1, &deados_abi::LogicalFont {
+                height: -16, weight: 400, charset: 1,
+                ..deados_abi::LogicalFont::default()
+            }).unwrap();
+            let dc = gui.acquire_dc(1, id).unwrap();
+            let previous = gui.select_font(1, dc, font).unwrap();
+            assert_ne!(previous, 0, "SelectObject must return a real default font");
+            assert_eq!(gui.select_font(1, dc, 0), Err(Error::Handle));
+            assert_eq!(gui.delete_gdi(1, font), Ok(()));
+            assert_eq!(gui.delete_gdi(1, font), Ok(()));
+            assert!(gui.text_extent(1, dc, &[65]).is_ok());
+            assert_eq!(gui.select_font(1, dc, previous), Ok(font));
+            assert_eq!(gui.delete_gdi(1, font), Err(Error::Handle));
+            gui.release_dc(1, dc).unwrap();
+        });
+    }
+    #[test]
+    fn common_contexts_isolate_attributes_reset_on_release_and_reject_stale_or_foreign_use() {
+        session(|gui| {
+            let first = window(gui, 1, 0);
+            let dc = gui.acquire_dc(1, first).unwrap();
+            let other = gui.acquire_dc(1, first).unwrap();
+            assert_ne!(dc, first);
+            assert_eq!(gui.current_object(1, dc, 6), gui.stock_object(13));
+            assert_eq!(gui.text_color(1, dc, 0x123456), Ok(0));
+            assert_eq!(gui.background_color(1, dc, 0x654321), Ok(0xffffff));
+            assert_eq!(gui.background_mode(1, dc, 1), Ok(2));
+            assert_eq!(gui.text_color(1, other, 0), Ok(0));
+            assert_eq!(gui.background_color(1, other, 0xffffff), Ok(0xffffff));
+            assert_eq!(gui.background_mode(1, other, 2), Ok(2));
+            assert_eq!(gui.current_object(2, dc, 6), Err(Error::Owner));
+            gui.release_dc(1, dc).unwrap();
+            assert!(matches!(gui.text_extent(1, dc, &[65]), Err(Error::Handle)));
+            for _ in 0..100 {
+                let fresh = gui.acquire_dc(1, first).unwrap();
+                assert_ne!(fresh, dc);
+                assert_eq!(gui.text_color(1, fresh, 0), Ok(0));
+                assert_eq!(gui.background_color(1, fresh, 0xffffff), Ok(0xffffff));
+                assert_eq!(gui.background_mode(1, fresh, 2), Ok(2));
+                gui.release_dc(1, fresh).unwrap();
+            }
+            gui.destroy(1, first).unwrap();
+            assert_eq!(gui.current_object(1, other, 6), Err(Error::Handle));
+        });
+    }
+    #[test]
+    fn font_selected_in_two_contexts_retires_only_after_the_last_reference() {
+        session(|gui| {
+            let id = window(gui, 1, 0);
+            let a = gui.acquire_dc(1, id).unwrap();
+            let b = gui.acquire_dc(1, id).unwrap();
+            let font = gui.create_font(1, &deados_abi::LogicalFont {
+                height: -16, weight: 400, charset: 1,
+                ..deados_abi::LogicalFont::default()
+            }).unwrap();
+            let stock = gui.select_font(1, a, font).unwrap();
+            assert_eq!(gui.select_font(1, b, font), Ok(stock));
+            gui.delete_gdi(1, font).unwrap();
+            assert_eq!(gui.select_font(1, a, font), Err(Error::Handle));
+            gui.release_dc(1, a).unwrap();
+            assert!(gui.text_extent(1, b, &[65]).is_ok());
+            gui.destroy(1, id).unwrap();
+            assert!(gui.object(1, font, 1).is_err());
+            assert_eq!(gui.current_object(1, b, 6), Err(Error::Handle));
+            let id = window(gui, 1, 0);
+            let dc = gui.acquire_dc(1, id).unwrap();
+            gui.remove_owner(1);
+            assert_eq!(gui.current_object(1, dc, 6), Err(Error::Handle));
+            assert_eq!(gui.delete_gdi(2, stock), Ok(()));
+        });
+    }
+    #[test]
+    fn focus_pattern_matches_native_gray_brush_and_second_xor_restores() {
+        session(|gui| {
+            let id = gui
+                .create(
+                    1,
+                    Create {
+                        width: 32,
+                        height: 32,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            let full = Rect {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 32,
+            };
+            let dc = gui.acquire_dc(1, id).unwrap();
+            gui.fill(1, dc, full, 0x8000000f).unwrap();
+            gui.background_color(1, dc, 0xf0f0f0).unwrap();
+            gui.text_color(1, dc, 0).unwrap();
+            let window = gui.windows[gui.index(1, id).unwrap()].unwrap();
+            let before = gui.arena[window.offset..window.offset + window.bytes].to_vec();
+            let pixel = |gui: &Session<'_>, x: usize, y: usize| {
+                let offset = window.offset + (y * window.width as usize + x) * 4;
+                u32::from_le_bytes(gui.arena[offset..offset + 4].try_into().unwrap()) & 0xffffff
+            };
+            let rect = Rect {
+                left: 2,
+                top: 2,
+                right: 18,
+                bottom: 18,
+            };
+            gui.focus_rect(1, dc, rect).unwrap();
+            // Captured from native DrawFocusRect on an owned 32bpp memory DIB,
+            // with brush origin (0,0), black text and an F0F0F0 background.
+            assert_eq!(
+                (2..18)
+                    .map(|x| pixel(gui, x, 2))
+                    .collect::<std::vec::Vec<_>>(),
+                [
+                    0xf0f0f0, 0, 0xf0f0f0, 0, 0xf0f0f0, 0, 0xf0f0f0, 0, 0xf0f0f0, 0, 0xf0f0f0, 0,
+                    0xf0f0f0, 0, 0xf0f0f0, 0
+                ]
+            );
+            assert_eq!(pixel(gui, 3, 3), 0xf0f0f0, "interior remains untouched");
+            gui.focus_rect(1, dc, rect).unwrap();
+            assert_eq!(
+                &gui.arena[window.offset..window.offset + window.bytes],
+                &before
+            );
+            gui.focus_rect(1, dc, Rect { left: 3, ..rect }).unwrap();
+            assert_eq!(
+                (pixel(gui, 3, 2), pixel(gui, 4, 2)),
+                (0, 0xf0f0f0),
+                "moving the rectangle does not reset the device brush phase"
+            );
+        });
+    }
+    fn dispatch_caption_defaults(gui: &mut Session<'_>, owner: u32) -> std::vec::Vec<Message> {
+        let mut messages = std::vec::Vec::new();
+        while let Some(message) = gui.receive(owner) {
+            if message.message == 0x86 {
+                gui.caption_activation(owner, message.window as u32, message.wparam != 0, true)
+                    .unwrap();
+            }
+            messages.push(message);
+        }
+        messages
+    }
+    #[test]
+    fn cold_dialog_focus_and_show_preserve_inactive_caption_until_pointer_activation() {
+        session(|gui| {
+            let root = window(gui, 1, 10);
+            let child = gui
+                .create(
+                    1,
+                    Create {
+                        x: 5,
+                        y: 5,
+                        width: 20,
+                        height: 12,
+                        style: 0x40000000,
+                        parent: root as u64,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.show(1, child, 5).unwrap();
+            gui.set_focus_inline(1, child).unwrap();
+            let messages = dispatch_caption_defaults(gui, 1);
+            assert!(messages.iter().any(|m| m.message == 0x86 && m.wparam == 0));
+            assert!(!messages.iter().any(|m| matches!(m.message, 7 | 8)));
+            assert_eq!(
+                (gui.active, gui.foreground_owner, gui.focus),
+                (root, 0, child)
+            );
+            gui.show(1, root, 5).unwrap();
+            assert!(
+                !dispatch_caption_defaults(gui, 1)
+                    .iter()
+                    .any(|m| m.message == 0x86)
+            );
+            assert_eq!(
+                caption_pixel(gui, 1, root),
+                deados_abi::SYSTEM_COLORS_RGB[3]
+            );
+            gui.input(pointer(-140, 65, 1)).unwrap();
+            assert_eq!(
+                (gui.active, gui.foreground_owner, gui.focus),
+                (root, 1, child)
+            );
+            let messages = dispatch_caption_defaults(gui, 1);
+            assert!(messages.iter().any(|m| m.message == 0x86 && m.wparam == 1));
+            assert!(!messages.iter().any(|m| matches!(m.message, 7 | 8)));
+            assert_eq!(
+                caption_pixel(gui, 1, root),
+                deados_abi::SYSTEM_COLORS_RGB[2]
+            );
+        });
+    }
+    #[test]
+    fn keyboard_input_grants_cold_focus_foreground_before_delivering_the_key() {
+        session(|gui| {
+            let id = window(gui, 1, 10);
+            gui.set_focus(1, id).unwrap();
+            gui.show(1, id, 5).unwrap();
+            dispatch_caption_defaults(gui, 1);
+            assert_eq!(gui.foreground_owner, 0);
+            assert!(gui.input(key()).unwrap());
+            assert_eq!(gui.foreground_owner, 1);
+            let messages = dispatch_caption_defaults(gui, 1);
+            assert_eq!((messages[0].message, messages[0].wparam), (0x86, 1));
+            assert_eq!(messages[1].message, 0x100);
+            assert_eq!(gui.focus, id);
+            assert_eq!(caption_pixel(gui, 1, id), deados_abi::SYSTEM_COLORS_RGB[2]);
+        });
+    }
+    #[test]
+    fn default_caption_state_is_independent_and_no_redraw_survives_later_frame_paint() {
+        session(|gui| {
+            let id = window(gui, 1, 10);
+            gui.show(1, id, 5).unwrap();
+            // Activation sends WM_NCACTIVATE; default processing owns its state.
+            assert_eq!(caption_pixel(gui, 1, id), deados_abi::SYSTEM_COLORS_RGB[3]);
+            dispatch_caption_defaults(gui, 1);
+            assert_eq!(caption_pixel(gui, 1, id), deados_abi::SYSTEM_COLORS_RGB[2]);
+            assert_eq!(
+                gui.caption_activation(2, id, false, true),
+                Err(Error::Owner)
+            );
+            gui.caption_activation(1, id, false, false).unwrap();
+            assert_eq!((gui.active, gui.foreground_owner, gui.focus), (id, 1, id));
+            assert_eq!(caption_pixel(gui, 1, id), deados_abi::SYSTEM_COLORS_RGB[2]);
+            gui.set_title(1, id, &[66]).unwrap();
+            assert_eq!(caption_pixel(gui, 1, id), deados_abi::SYSTEM_COLORS_RGB[3]);
+            gui.caption_activation(1, id, true, true).unwrap();
+            assert_eq!(caption_pixel(gui, 1, id), deados_abi::SYSTEM_COLORS_RGB[2]);
+            gui.set_focus(1, 0).unwrap();
+            gui.show(1, id, 0).unwrap();
+            dispatch_caption_defaults(gui, 1);
+            assert_eq!((gui.active, gui.foreground_owner, gui.focus), (0, 0, 0));
+            assert!(
+                !gui.windows[gui.index(1, id).unwrap()]
+                    .unwrap()
+                    .caption_active
+            );
+            gui.show(1, id, 5).unwrap();
+            dispatch_caption_defaults(gui, 1);
+            assert_eq!((gui.active, gui.foreground_owner, gui.focus), (id, 1, id));
+            assert_eq!(caption_pixel(gui, 1, id), deados_abi::SYSTEM_COLORS_RGB[2]);
+        });
+    }
+    #[test]
+    fn programmatic_foreign_focus_does_not_transfer_foreground_and_exit_retires_caption_state() {
+        session(|gui| {
+            let first = window(gui, 1, 10);
+            let second = window(gui, 2, 110);
+            gui.show(1, first, 5).unwrap();
+            dispatch_caption_defaults(gui, 1);
+            gui.set_focus_inline(2, second).unwrap();
+            gui.show(2, second, 5).unwrap();
+            dispatch_caption_defaults(gui, 1);
+            let messages = dispatch_caption_defaults(gui, 2);
+            assert!(messages.iter().any(|m| m.message == 0x86 && m.wparam == 0));
+            assert_eq!(
+                (gui.active, gui.foreground_owner, gui.focus),
+                (second, 1, second)
+            );
+            assert_eq!(
+                caption_pixel(gui, 1, first),
+                deados_abi::SYSTEM_COLORS_RGB[3]
+            );
+            assert_eq!(
+                caption_pixel(gui, 2, second),
+                deados_abi::SYSTEM_COLORS_RGB[3]
+            );
+            gui.input(pointer(-40, 65, 1)).unwrap();
+            dispatch_caption_defaults(gui, 2);
+            assert_eq!(gui.foreground_owner, 2);
+            assert_eq!(
+                caption_pixel(gui, 2, second),
+                deados_abi::SYSTEM_COLORS_RGB[2]
+            );
+            gui.remove_owner(2);
+            assert!(gui.receive(2).is_none());
+            assert_eq!(
+                gui.caption_activation(2, second, true, true),
+                Err(Error::Handle)
+            );
+            dispatch_caption_defaults(gui, 1);
+            assert_eq!(
+                (gui.active, gui.foreground_owner, gui.focus),
+                (first, 1, first)
+            );
+            assert_eq!(
+                caption_pixel(gui, 1, first),
+                deados_abi::SYSTEM_COLORS_RGB[2]
+            );
+            gui.destroy(1, first).unwrap();
+            assert_eq!((gui.active, gui.foreground_owner, gui.focus), (0, 0, 0));
+            let next = window(gui, 2, 10);
+            assert_ne!(next, second);
+            assert!(
+                !gui.windows[gui.index(2, next).unwrap()]
+                    .unwrap()
+                    .caption_active
+            );
+        });
+    }
+    #[test]
+    fn resize_preserves_pixels_across_pitch_changes_and_relocation_and_rolls_back_capacity_failure()
+    {
+        session(|gui| {
+            let make = |gui: &mut Session<'_>, width, height| {
+                gui.create(
+                    1,
+                    Create {
+                        width,
+                        height,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap()
+            };
+            let front = make(gui, 32, 10);
+            let target = make(gui, 40, 10);
+            let back = make(gui, 32, 10);
+            let old = gui.windows[gui.index(1, target).unwrap()].unwrap();
+            for y in 0..10 {
+                for x in 0..40 {
+                    let at = old.offset + (y * 40 + x) * 4;
+                    gui.arena[at..at + 4].copy_from_slice(&((y * 100 + x) as u32).to_le_bytes());
+                }
+            }
+            gui.move_window(
+                1,
+                target,
+                deados_abi::MoveWindow {
+                    x: 8,
+                    y: 9,
+                    width: 50,
+                    height: 8,
+                    repaint: 0,
+                },
+            )
+            .unwrap();
+            gui.move_window(
+                1,
+                target,
+                deados_abi::MoveWindow {
+                    x: 12,
+                    y: 15,
+                    width: 36,
+                    height: 12,
+                    repaint: 0,
+                },
+            )
+            .unwrap();
+            let resized = gui.windows[gui.index(1, target).unwrap()].unwrap();
+            assert_ne!(resized.offset, old.offset);
+            for y in 0..8 {
+                for x in 0..36 {
+                    let at = resized.offset + (y * 36 + x) * 4;
+                    assert_eq!(
+                        u32::from_le_bytes(gui.arena[at..at + 4].try_into().unwrap()),
+                        (y * 100 + x) as u32
+                    );
+                }
+            }
+            assert!(
+                gui.move_window(
+                    1,
+                    target,
+                    deados_abi::MoveWindow {
+                        x: 1,
+                        y: 1,
+                        width: 8192,
+                        height: 8192,
+                        repaint: 0
+                    }
+                )
+                .is_err()
+            );
+            let unchanged = gui.windows[gui.index(1, target).unwrap()].unwrap();
+            assert_eq!(
+                (
+                    unchanged.x,
+                    unchanged.y,
+                    unchanged.width,
+                    unchanged.height,
+                    unchanged.offset
+                ),
+                (12, 15, 36, 12, resized.offset)
+            );
+            for id in [front, back] {
+                let w = gui.windows[gui.index(1, id).unwrap()].unwrap();
+                assert!(
+                    gui.arena[w.offset..w.offset + w.bytes]
+                        .iter()
+                        .all(|b| *b == 0)
+                );
+            }
+        });
+    }
+    #[test]
+    fn tracked_popup_dismisses_on_outside_press_without_swallowing_the_real_target() {
+        session(|gui| {
+            let anchor = window(gui, 1, 10);
+            gui.show(1, anchor, 5).unwrap();
+            let other = window(gui, 1, 150);
+            gui.show(1, other, 5).unwrap();
+            let popup = gui
+                .create(
+                    1,
+                    Create {
+                        x: 10,
+                        y: 100,
+                        width: 80,
+                        height: 40,
+                        parent: anchor as u64,
+                        exstyle: 0x08000000,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.show(1, popup, 4).unwrap();
+            gui.track_popup(1, popup, anchor).unwrap();
+            while gui.receive(1).is_some() {}
+            gui.input(pointer(
+                (160 - gui.pointer.0) as i16,
+                (gui.pointer.1 - 50) as i16,
+                1,
+            ))
+            .unwrap();
+            let messages: [Option<Message>; 8] = core::array::from_fn(|_| gui.receive(1));
+            assert!(
+                messages
+                    .iter()
+                    .flatten()
+                    .any(|m| m.window == popup as u64 && m.message == 0x1f)
+            );
+            assert!(
+                messages
+                    .iter()
+                    .flatten()
+                    .any(|m| m.window == other as u64 && m.message == 0x201)
+            );
+            assert!(gui.popup.is_none());
+        });
+    }
+    #[test]
+    fn retrieved_input_keeps_its_modifier_state_after_physical_key_release() {
+        session(|gui| {
+            let id = window(gui, 1, 10);
+            gui.show(1, id, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            let ctrl = |pressed| {
+                Event::Key(KeyEvent {
+                    scan: 29,
+                    extended: false,
+                    pressed,
+                    virtual_key: 17,
+                    character: None,
+                    modifiers: Modifiers::default(),
+                })
+            };
+            gui.input(ctrl(true)).unwrap();
+            gui.input(key()).unwrap();
+            gui.input(ctrl(false)).unwrap();
+            assert_eq!(gui.key_state(1, 17), 0);
+            assert_eq!(gui.receive(1).unwrap().wparam, 17);
+            assert!(gui.key_state(1, 17) < 0);
+            assert_eq!(gui.receive(1).unwrap().wparam, 65);
+            assert!(gui.key_state(1, 17) < 0);
+            assert_eq!(gui.key_state(2, 17), 0);
+            assert_eq!(gui.receive(1).unwrap().wparam, 17);
+            assert_eq!(gui.key_state(1, 17), 0);
+        });
+    }
+    #[test]
+    fn border_and_client_edge_insets_own_nonclient_pixels_and_child_origins() {
+        fn coordinates(rect: Rect) -> (i32, i32, i32, i32) {
+            (rect.left, rect.top, rect.right, rect.bottom)
+        }
+        session(|gui| {
+            let parent = gui
+                .create(
+                    1,
+                    Create {
+                        x: 10,
+                        y: 20,
+                        width: 80,
+                        height: 30,
+                        style: 0x800000,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                coordinates(gui.client_rect(1, parent).unwrap()),
+                (0, 0, 78, 28)
+            );
+            let child = gui
+                .create(
+                    1,
+                    Create {
+                        x: 2,
+                        y: 2,
+                        width: 30,
+                        height: 10,
+                        parent: parent as u64,
+                        style: 0x40000000,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                coordinates(gui.window_rect(1, child).unwrap()),
+                (13, 23, 43, 33)
+            );
+            let window = gui.windows[gui.index(1, parent).unwrap()].unwrap();
+            let before: [u8; 4] = gui.arena[window.offset..window.offset + 4]
+                .try_into()
+                .unwrap();
+            let dc = gui.acquire_dc(1, parent).unwrap();
+            gui.fill(
+                1,
+                dc,
+                Rect {
+                    left: -100,
+                    top: -100,
+                    right: 500,
+                    bottom: 500,
+                },
+                0x80000005,
+            )
+            .unwrap();
+            assert_eq!(&gui.arena[window.offset..window.offset + 4], &before);
+            let edge = gui
+                .create(
+                    1,
+                    Create {
+                        x: 100,
+                        y: 20,
+                        width: 80,
+                        height: 30,
+                        exstyle: 0x200,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                coordinates(gui.client_rect(1, edge).unwrap()),
+                (0, 0, 76, 26)
+            );
+            assert_eq!(
+                gui.create(
+                    1,
+                    Create {
+                        width: 32,
+                        height: 4,
+                        exstyle: 0x200,
+                        ..Create::default()
+                    },
+                    &[]
+                ),
+                Err(Error::Geometry)
+            );
+        });
+    }
+    #[test]
+    fn caption_close_uses_painted_bounds_and_requires_an_uncancelled_press() {
+        session(|gui| {
+            let id = gui
+                .create(
+                    1,
+                    Create {
+                        x: 10,
+                        y: 20,
+                        width: 100,
+                        height: 80,
+                        style: 0x00c80000,
+                        ..Create::default()
+                    },
+                    &[65],
+                )
+                .unwrap();
+            gui.show(1, id, 5).unwrap();
+            fn move_to(gui: &mut Session<'_>, x: i32, y: i32, buttons: u8) {
+                gui.input(pointer(
+                    (x - gui.pointer.0) as i16,
+                    (gui.pointer.1 - y) as i16,
+                    buttons,
+                ))
+                .unwrap();
+            }
+            let r = crate::win32k::user::frame::close_rect(100);
+            let (x, y) = (10 + (r.left + r.right) / 2, 20 + (r.top + r.bottom) / 2);
+            while gui.receive(1).is_some() {}
+            move_to(gui, 0, 0, 1);
+            move_to(gui, x, y, 0);
+            assert!(gui.close_press.is_none());
+            assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| m.message == 0x10));
+            move_to(gui, x, y, 1);
+            assert_eq!(gui.close_press, Some((id, true)));
+            move_to(gui, 0, 0, 1);
+            assert_eq!(gui.close_press, Some((id, false)));
+            move_to(gui, 0, 0, 0);
+            assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| m.message == 0x10));
+            move_to(gui, x, y, 1);
+            let Event::Key(mut escape) = key() else {
+                unreachable!()
+            };
+            escape.virtual_key = 27;
+            escape.character = None;
+            gui.input(Event::Key(escape)).unwrap();
+            assert!(gui.close_press.is_none());
+            move_to(gui, x, y, 0);
+            assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| m.message == 0x10));
+            move_to(gui, x, y, 1);
+            gui.enable(1, id, false).unwrap();
+            assert!(gui.close_press.is_none());
+            move_to(gui, x, y, 0);
+            assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| m.message == 0x10));
+            gui.enable(1, id, true).unwrap();
+            move_to(gui, x, y, 1);
+            move_to(gui, x, y, 0);
+            assert_eq!(
+                core::iter::from_fn(|| gui.receive(1))
+                    .filter(|m| m.message == 0x10)
+                    .count(),
+                1
+            );
+            gui.close_enabled(1, id, false).unwrap();
+            move_to(gui, x, y, 1);
+            assert!(gui.close_press.is_none() && gui.drag.is_none());
+            move_to(gui, x, y, 0);
+            assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| m.message == 0x10));
+            gui.close_enabled(1, id, true).unwrap();
+            let index = gui.index(1, id).unwrap();
+            gui.windows[index].as_mut().unwrap().system_menu = false;
+            move_to(gui, x, y, 1);
+            move_to(gui, x, y, 0);
+            assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| m.message == 0x10));
+        });
+    }
+    #[test]
+    fn short_timers_coalesce_and_killing_retains_an_already_queued_message() {
+        session(|gui| {
+            let id = window(gui, 1, 10);
+            gui.show(1, id, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            gui.timer(1, id, 7, 50, 100).unwrap();
+            gui.tick(149);
+            assert!(gui.receive(1).is_none());
+            gui.tick(150);
+            gui.tick(200);
+            assert!(gui.kill_timer(1, id, 7).unwrap());
+            gui.tick(250);
+            let message = gui.receive(1).unwrap();
+            assert_eq!(
+                (message.message, message.wparam, message.time),
+                (0x113, 7, 150)
+            );
+            assert!(gui.receive(1).is_none());
+        });
+    }
+    #[test]
+    fn hidden_disabled_windows_keep_independent_timers_replace_by_id_and_destroy_cleans_up() {
+        session(|gui| {
+            let id=window(gui,1,10);
+            gui.enable(1,id,false).unwrap();
+            while gui.receive(1).is_some() {}
+            gui.timer(1,id,1,20,0).unwrap();
+            gui.timer(1,id,2,30,0).unwrap();
+            gui.timer(1,id,1,40,0).unwrap();
+            gui.tick(20);assert!(gui.receive(1).is_none());
+            gui.tick(30);let message=gui.receive(1).unwrap();assert_eq!((message.message,message.wparam),(0x113,2));
+            assert!(gui.kill_timer(1,id,2).unwrap());
+            gui.tick(40);let message=gui.receive(1).unwrap();assert_eq!((message.message,message.wparam),(0x113,1));
+            gui.destroy(1,id).unwrap();gui.tick(100);
+            assert!(gui.receive(1).is_none() && gui.timers.iter().all(Option::is_none));
+        });
+    }
+    #[test]
+    fn double_clicks_require_class_style_time_rectangle_and_real_capture_target() {
+        session(|gui| {
+            let first = gui
+                .create(
+                    1,
+                    Create {
+                        x: 10,
+                        y: 20,
+                        width: 80,
+                        height: 64,
+                        style: 0x00c00000,
+                        class_style: 8,
+                        ..Create::default()
+                    },
+                    &[65],
+                )
+                .unwrap();
+            let second = window(gui, 1, 110);
+            gui.show(1, first, 5).unwrap();
+            gui.show(1, second, 5).unwrap();
+            fn input(gui: &mut Session<'_>, x: i32, y: i32, buttons: u8, time: u64) {
+                let event = pointer(
+                    (x - gui.pointer.0) as i16,
+                    (gui.pointer.1 - y) as i16,
+                    buttons,
+                );
+                gui.input_at(event, time).unwrap();
+            }
+            fn clicks(gui: &mut Session<'_>) -> std::vec::Vec<(u64, u32, u64, u32)> {
+                core::iter::from_fn(|| gui.receive(1))
+                    .filter(|m| matches!(m.message, 0x201..=0x203))
+                    .map(|m| (m.window, m.message, m.wparam, m.time))
+                    .collect()
+            }
+            input(gui, 30, 55, 1, 100);
+            input(gui, 30, 55, 0, 120);
+            input(gui, 31, 55, 1, 200);
+            input(gui, 31, 55, 0, 220);
+            assert_eq!(
+                clicks(gui),
+                [
+                    (u64::from(first), 0x201, 1, 100),
+                    (u64::from(first), 0x202, 0, 120),
+                    (u64::from(first), 0x203, 1, 200),
+                    (u64::from(first), 0x202, 0, 220)
+                ]
+            );
+            input(gui, 130, 55, 1, 300);
+            input(gui, 130, 55, 0, 320);
+            input(gui, 130, 55, 1, 350);
+            input(gui, 130, 55, 0, 370);
+            assert_eq!(
+                clicks(gui)
+                    .iter()
+                    .map(|m| m.1)
+                    .collect::<std::vec::Vec<_>>(),
+                [0x201, 0x202, 0x201, 0x202]
+            );
+            input(gui, 30, 55, 1, 500);
+            input(gui, 30, 55, 0, 520);
+            input(gui, 30, 55, 1, 1100);
+            input(gui, 30, 55, 0, 1120);
+            input(gui, 32, 55, 1, 1200);
+            input(gui, 32, 55, 0, 1220);
+            assert!(clicks(gui).iter().all(|m| m.1 != 0x203));
+            gui.set_capture(1, first).unwrap();
+            gui.keys[16] = true;
+            gui.keys[17] = true;
+            input(gui, 140, 55, 5, 1300);
+            input(gui, 140, 55, 4, 1320);
+            input(gui, 140, 55, 5, 1350);
+            input(gui, 140, 55, 4, 1370);
+            let captured = clicks(gui);
+            assert!(captured.iter().all(|m| m.0 == u64::from(first)));
+            assert_eq!(captured[2], (u64::from(first), 0x203, 1 | 4 | 8 | 16, 1350));
+            gui.release_capture(1).unwrap();
+            gui.last_click = None;
+            input(gui, 30, 55, 1, u64::from(u32::MAX) - 200);
+            input(gui, 30, 55, 0, u64::from(u32::MAX) - 180);
+            input(gui, 30, 55, 1, u64::from(u32::MAX) + 100);
+            input(gui, 30, 55, 0, u64::from(u32::MAX) + 120);
+            assert_eq!(clicks(gui)[2].1, 0x203);
+            assert!(gui.windows[gui.index(1, second).unwrap()].is_some());
+        });
+    }
+    #[test]
+    fn inline_focus_and_capture_leave_same_owner_callback_delivery_to_user() {
+        session(|gui| {
+            let first = window(gui, 1, 10);
+            let second = window(gui, 1, 110);
+            let foreign = window(gui, 2, 210);
+            gui.show(1, first, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            gui.set_focus_inline(1, second).unwrap();
+            assert_eq!(gui.get_focus(1), second);
+            assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| matches!(m.message, 7 | 8)));
+            gui.set_capture_inline(1, first).unwrap();
+            gui.set_capture_inline(1, second).unwrap();
+            gui.release_capture_inline(1).unwrap();
+            assert!(gui.receive(1).is_none());
+            gui.show(2, foreign, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            while gui.receive(2).is_some() {}
+            gui.set_focus_inline(1, first).unwrap();
+            assert!(
+                core::iter::from_fn(|| gui.receive(2))
+                    .any(|m| m.message == 8 && m.wparam == u64::from(first))
+            );
+            assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| matches!(m.message, 7 | 8)));
+            gui.set_capture(2, foreign).unwrap();
+            gui.set_capture_inline(1, first).unwrap();
+            assert_eq!(gui.receive(2).unwrap().message, 0x215);
+        });
+    }
+    #[test]
+    fn alt_chords_deliver_system_keys_context_and_translated_characters() {
+        session(|gui| {
+            let id = window(gui, 1, 10);
+            gui.show(1, id, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            let mut decoder = crate::drivers::input::Decoder::default();
+            for byte in [0x38, 0x30, 0xb0, 0xb8] {
+                gui.input(decoder.feed(1, byte).unwrap()).unwrap();
+            }
+            let alt = gui.receive(1).unwrap();
+            assert_eq!((alt.message, alt.wparam), (0x104, 18));
+            assert_ne!(alt.lparam & (1 << 29), 0);
+            assert!(gui.key_state(1, 18) < 0);
+            let letter = gui.receive(1).unwrap();
+            assert_eq!(
+                (letter.message, letter.wparam, letter.private),
+                (0x104, 66, 0x80000062)
+            );
+            assert_ne!(letter.lparam & (1 << 29), 0);
+            let released = gui.receive(1).unwrap();
+            assert_eq!((released.message, released.wparam), (0x105, 66));
+            assert_ne!(released.lparam & (1 << 31), 0);
+            let alt_up = gui.receive(1).unwrap();
+            assert_eq!((alt_up.message, alt_up.wparam), (0x105, 18));
+            assert_eq!(gui.key_state(1, 18), 0);
+            for byte in [0x30, 0xb0] {
+                gui.input(decoder.feed(1, byte).unwrap()).unwrap();
+            }
+            let normal = gui.receive(1).unwrap();
+            assert_eq!(normal.message, 0x100);
+            assert_eq!(normal.lparam & (1 << 29), 0);
+            assert_eq!(gui.receive(1).unwrap().message, 0x101);
+        });
+    }
+    #[test]
+    fn focus_returns_to_visible_owner_and_caption_drag_retains_the_grab_offset() {
+        session(|gui| {
+            let first = window(gui, 1, 10);
+            let second = window(gui, 2, 110);
+            gui.show(1, first, 5).unwrap();
+            gui.show(2, second, 5).unwrap();
+            assert_eq!(gui.focus, second);
+            gui.show(2, second, 0).unwrap();
+            assert_eq!(gui.focus, first);
+            while gui.receive(1).is_some() {}
+            while gui.receive(2).is_some() {}
+            gui.input(key()).unwrap();
+            assert_eq!(gui.receive(1).unwrap().message, 0x100);
+            assert!(gui.receive(2).is_none());
+            gui.input(pointer(-140, 90, 0)).unwrap();
+            gui.input(pointer(0, 0, 1)).unwrap();
+            assert!(gui.input(pointer(25, -15, 1)).unwrap());
+            gui.input(pointer(0, 0, 0)).unwrap();
+            let w = gui.windows[gui.index(1, first).unwrap()].unwrap();
+            assert_eq!((w.x, w.y), (35, 35));
+            assert!(gui.drag.is_none());
+            gui.show(1, first, 0).unwrap();
+            assert_eq!(gui.focus, 0);
+            while gui.receive(1).is_some() {}
+            gui.input(key()).unwrap();
+            assert!(gui.receive(1).is_none());
+        });
+    }
+    #[test]
+    fn foreign_operations_refuse_and_exit_removes_windowless_messages_and_gdi_objects() {
+        session(|gui| {
+            let first = window(gui, 1, 10);
+            let second = window(gui, 2, 110);
+            assert_eq!(gui.destroy(2, first), Err(Error::Owner));
+            assert!(gui.client_rect(1, first).is_ok());
+            let brush = gui.create_gdi(1, 2, 0xffffff).unwrap();
+            let dc = gui.acquire_dc(2, second).unwrap();
+            assert_eq!(
+                gui.fill(
+                    2,
+                    dc,
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 10,
+                        bottom: 10
+                    },
+                    brush
+                ),
+                Err(Error::Handle)
+            );
+            gui.post(
+                1,
+                Message {
+                    message: 0x12,
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+            gui.post(
+                2,
+                Message {
+                    window: second as u64,
+                    message: 0x123,
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+            gui.remove_owner(1);
+            assert!(gui.receive(1).is_none());
+            assert_eq!(gui.receive(2).unwrap().message, 0x123);
+            assert!(gui.object(1, brush, 2).is_err());
+            assert!(gui.client_rect(1, first).is_err());
+            let replacement = window(gui, 3, 10);
+            assert_ne!(replacement, first);
+        });
+    }
+    #[test]
+    fn child_geometry_capture_and_parent_visibility_follow_real_hwnd_relationships() {
+        session(|gui| {
+            let parent = window(gui, 1, 10);
+            let child = gui
+                .create(
+                    1,
+                    Create {
+                        x: 5,
+                        y: 5,
+                        width: 40,
+                        height: 20,
+                        style: 0x40000000,
+                        parent: u64::from(parent),
+                        ..Create::default()
+                    },
+                    &[66],
+                )
+                .unwrap();
+            gui.show(1, parent, 5).unwrap();
+            gui.show(1, child, 5).unwrap();
+            let rect = gui.window_rect(1, child).unwrap();
+            assert_eq!(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (18, 47, 58, 67)
+            );
+            gui.set_focus(1, child).unwrap();
+            assert_eq!(gui.get_focus(1), child);
+            assert_eq!(gui.set_capture(2, child), Err(Error::Owner));
+            gui.set_capture(1, child).unwrap();
+            while gui.receive(1).is_some() {}
+            gui.input(pointer(40, 20, 1)).unwrap();
+            gui.input(pointer(0, 0, 0)).unwrap();
+            let mut up = None;
+            while let Some(message) = gui.receive(1) {
+                if message.message == 0x202 {
+                    up = Some(message);
+                }
+            }
+            let up = up.unwrap();
+            assert_eq!(up.window, u64::from(child));
+            assert_eq!((up.lparam as i16, (up.lparam >> 16) as i16), (182, 53));
+            gui.show(1, parent, 0).unwrap();
+            assert_eq!(gui.get_focus(1), 0);
+            assert_eq!(gui.get_capture(1), 0);
+            while gui.receive(1).is_some() {}
+            gui.input(key()).unwrap();
+            assert!(gui.receive(1).is_none());
+            gui.destroy(1, parent).unwrap();
+            assert!(gui.client_rect(1, child).is_err());
+        });
+    }
+    #[test]
+    fn children_clip_to_the_parent_client_and_stack_with_their_window_group() {
+        session(|gui| {
+            let parent = window(gui, 1, 10);
+            let child = gui
+                .create(
+                    1,
+                    Create {
+                        x: 60,
+                        y: 5,
+                        width: 40,
+                        height: 35,
+                        style: 0x40000000,
+                        parent: u64::from(parent),
+                        background: 0x00ff00,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.show(1, parent, 5).unwrap();
+            gui.show(1, child, 5).unwrap();
+            let mut bytes = [0u8; 320 * 240 * 4];
+            let mut display = Surface::new(&mut bytes, 320, 240, 320 * 4).unwrap();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(80, 76), Some(0x00ff00));
+            assert_eq!(display.read(95, 76), Some(0x3a6ea5));
+            let other = window(gui, 2, 75);
+            gui.show(2, other, 5).unwrap();
+            gui.set_focus(1, parent).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(80, 76), Some(0x00ff00));
+            gui.show(1, parent, 0).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(80, 76), Some(0x563412));
+        });
+    }
+    #[test]
+    fn disabled_owners_reject_input_and_owned_popups_retire_with_the_parent() {
+        session(|gui| {
+            let parent = window(gui, 1, 10);
+            gui.show(1, parent, 5).unwrap();
+            assert_eq!(gui.enable(2, parent, false), Err(Error::Owner));
+            assert_eq!(gui.destroy(1, 0), Err(Error::Handle));
+            assert!(gui.client_rect(1, parent).is_ok());
+            assert_eq!(gui.enable(1, parent, false), Ok(false));
+            assert_eq!(gui.focus, 0);
+            while gui.receive(1).is_some() {}
+            gui.input(key()).unwrap();
+            assert!(gui.receive(1).is_none());
+            let child = gui
+                .create(
+                    1,
+                    Create {
+                        x: 110,
+                        y: 20,
+                        width: 80,
+                        height: 64,
+                        style: 0x00c00000,
+                        parent: parent as u64,
+                        ..Create::default()
+                    },
+                    &[66],
+                )
+                .unwrap();
+            gui.show(1, child, 5).unwrap();
+            assert_eq!(gui.focus, child);
+            gui.show(1, child, 0).unwrap();
+            assert_eq!(gui.focus, 0);
+            assert_eq!(gui.enable(1, parent, true), Ok(true));
+            gui.show(1, parent, 5).unwrap();
+            assert_eq!(gui.focus, parent);
+            gui.destroy(1, parent).unwrap();
+            assert!(gui.client_rect(1, parent).is_err());
+            assert!(gui.client_rect(1, child).is_err());
+        });
+    }
+}
+fn color(value: u32) -> u32 {
+    ((value & 255) << 16) | (value & 0xff00) | ((value >> 16) & 255)
+}
+pub fn system_color(index: u32) -> u32 {
+    deados_abi::system_color(index)
+}
+impl<'a> Session<'a> {
+    pub fn new(arena: &'a mut [u8], font: Font<'a>, width: u32, height: u32) -> Self {
+        Self {
+            clipboard: crate::win32k::user::clipboard::Clipboard::new(),
+            arena,
+            font,
+            windows: [None; WINDOWS],
+            timers: [None;128],
+            objects: [None; 64],
+            contexts: [None; 64],
+            queue: [None; 128],
+            queued: 0,
+            next: 1,
+            z: 0,
+            focus: 0,
+            active: 0,
+            foreground_owner: 0,
+            capture: 0,
+            buttons: 0,
+            pointer: ((width / 2) as i32, (height / 2) as i32),
+            keys: [false; 256],
+            delivered_keys: [(0, [0; 4]); 64],
+            width,
+            height,
+            drag: None,
+            close_press: None,
+            popup: None,
+            input_time: 0,
+            last_click: None,
+        }
+    }
+    fn id(&mut self) -> Result<u32, Error> {
+        let id = self.next;
+        self.next = self.next.checked_add(1).filter(|next| *next < 0x40000000)
+            .ok_or(Error::Capacity)?;
+        Ok(id)
+    }
+    fn index(&self, owner: u32, id: u32) -> Result<usize, Error> {
+        let index = self
+            .windows
+            .iter()
+            .position(|w| w.is_some_and(|w| w.id == id))
+            .ok_or(Error::Handle)?;
+        if self.windows[index].unwrap().owner != owner {
+            return Err(Error::Owner);
+        }
+        Ok(index)
+    }
+    fn enqueue(&mut self, owner: u32, message: Message) -> Result<(), Error> {
+        if message.message == 15
+            && self.queue[..self.queued].iter().flatten().any(|q| {
+                q.owner == owner && q.message.window == message.window && q.message.message == 15
+            })
+        {
+            return Ok(());
+        }
+        if self.queued == self.queue.len() {
+            return Err(Error::Queue);
+        }
+        self.queue[self.queued] = Some(Queued {
+            owner,
+            message,
+            keys: None,
+        });
+        self.queued += 1;
+        Ok(())
+    }
+    fn send(
+        &mut self,
+        window: Window,
+        message: u32,
+        wparam: u64,
+        lparam: i64,
+        private: u32,
+    ) -> Result<(), Error> {
+        self.enqueue(
+            window.owner,
+            Message {
+                window: window.id as u64,
+                message,
+                wparam,
+                lparam,
+                private,
+                time: self.input_time,
+                point: deados_abi::Point {
+                    x: self.pointer.0,
+                    y: self.pointer.1,
+                },
+                ..Message::default()
+            },
+        )?;
+        if matches!(message,0x100..=0x106|0x200..=0x209) {
+            let mut keys = [0; 4];
+            for (index, down) in self.keys.iter().enumerate() {
+                if *down {
+                    keys[index / 64] |= 1u64 << (index % 64);
+                }
+            }
+            self.queue[self.queued - 1].as_mut().unwrap().keys = Some(keys);
+        }
+        Ok(())
+    }
+    pub fn receive(&mut self, owner: u32) -> Option<Message> {
+        let index = self.queue[..self.queued]
+            .iter()
+            .position(|q| q.is_some_and(|q| q.owner == owner))?;
+        let queued = self.queue[index].take().unwrap();
+        if let Some(keys) = queued.keys {
+            let index = self
+                .delivered_keys
+                .iter()
+                .position(|(id, _)| *id == owner)
+                .or_else(|| self.delivered_keys.iter().position(|(id, _)| *id == 0))
+                .expect("keyboard owners bounded by process slots");
+            self.delivered_keys[index] = (owner, keys);
+        }
+        let result = queued.message;
+        self.queue.copy_within(index + 1..self.queued, index);
+        self.queued -= 1;
+        self.queue[self.queued] = None;
+        Some(result)
+    }
+    pub fn post(&mut self, owner: u32, message: Message) -> Result<(), Error> {
+        if message.window > u64::from(u32::MAX) {
+            return Err(Error::Handle);
+        }
+        if message.window != 0 {
+            self.index(owner, message.window as u32)?;
+        }
+        self.enqueue(owner, message)
+    }
+    pub fn create(&mut self, owner: u32, create: Create, title: &[u16]) -> Result<u32, Error> {
+        if create.class_style & !8 != 0 || create.reserved != 0 {
+            return Err(Error::Geometry);
+        }
+        if create.parent != 0 {
+            if create.parent > u32::MAX as u64 {
+                return Err(Error::Handle);
+            }
+            self.index(owner, create.parent as u32)?;
+        }
+        let caption = create.style & 0x00c00000 == 0x00c00000;
+        let client_edge = create.exstyle & 0x200 != 0;
+        let border = if caption {
+            deados_abi::FRAME_BORDER as usize
+        } else {
+            usize::from(create.style & 0x800000 != 0)
+        } + if client_edge { 2 } else { 0 };
+        let child = create.style & 0x40000000 != 0;
+        if child && create.parent == 0 {
+            return Err(Error::Handle);
+        }
+        if create.width < if child { 1 } else { 32 }
+            || create.height < if caption { 48 } else { 1 }
+            || create.width > 8192
+            || create.height > 8192
+            || create.x.unsigned_abs() > 8192
+            || create.y.unsigned_abs() > 8192
+            || title.len() > 64
+            || create.width as usize <= border * 2
+            || create.height as usize
+                <= border * 2
+                    + if caption {
+                        deados_abi::CAPTION_HEIGHT as usize
+                    } else {
+                        0
+                    }
+        {
+            return Err(Error::Geometry);
+        }
+        let index = self
+            .windows
+            .iter()
+            .position(|v| v.is_none())
+            .ok_or(Error::Capacity)?;
+        let bytes = (create.width as usize)
+            .checked_mul(create.height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(Error::Geometry)?;
+        let mut offset = 0;
+        loop {
+            let end = offset + bytes;
+            if end > self.arena.len() {
+                return Err(Error::Capacity);
+            }
+            if let Some(next) = self
+                .windows
+                .iter()
+                .flatten()
+                .filter(|w| offset < w.offset + w.bytes && w.offset < end)
+                .map(|w| w.offset + w.bytes)
+                .max()
+            {
+                offset = next;
+            } else {
+                break;
+            }
+        }
+        let id = self.id()?;
+        self.z += 1;
+        let mut name = [0; 64];
+        name[..title.len()].copy_from_slice(title);
+        let window = Window {
+            id,
+            owner,
+            x: create.x,
+            y: create.y,
+            width: create.width as u32,
+            height: create.height as u32,
+            caption,
+            caption_active: false,
+            border,
+            client_edge,
+            system_menu: create.style & 0x00080000 != 0,
+            close_enabled: true,
+            double_clicks: create.class_style & 8 != 0,
+            child,
+            no_activate: create.exstyle & 0x08000000 != 0,
+            visible: false,
+            enabled: create.style & 0x08000000 == 0,
+            parent: create.parent as u32,
+            z: self.z,
+            offset,
+            bytes,
+            title: name,
+            title_len: title.len(),
+            surface_color: color(create.background),
+        };
+        self.arena[offset..offset + bytes].fill(0);
+        let mut surface = Surface::new(
+            &mut self.arena[offset..offset + bytes],
+            window.width,
+            window.height,
+            window.width as usize * 4,
+        )
+        .map_err(|_| Error::Geometry)?;
+        fill_rect(
+            &mut surface,
+            DrawRect {
+                left: 0,
+                top: 0,
+                right: create.width,
+                bottom: create.height,
+            },
+            color(create.background),
+        );
+        if caption {
+            crate::win32k::user::frame::paint(
+                &mut surface,
+                &mut self.font,
+                &window.title[..window.title_len],
+                false,
+                window.system_menu,
+                window.close_enabled,
+                false,
+            );
+        }
+        crate::win32k::user::frame::additional_edges(&mut surface, caption, border, client_edge);
+        self.windows[index] = Some(window);
+        Ok(id)
+    }
+    pub fn show(&mut self, owner: u32, id: u32, show: u32) -> Result<bool, Error> {
+        let index = self.index(owner, id)?;
+        let mut window = self.windows[index].unwrap();
+        let previous = window.visible;
+        window.visible = show != 0;
+        if window.visible {
+            self.z += 1;
+            window.z = self.z;
+        }
+        self.windows[index] = Some(window);
+        if window.visible {
+            self.send(window, 15, 0, 0, 0)?;
+            for index in 0..WINDOWS {
+                if let Some(child) = self.windows[index] {
+                    if child.id != id && self.belongs_to(child, id) && self.visible(child) {
+                        self.send(child, 15, 0, 0, 0)?;
+                    }
+                }
+            }
+            if show != 4
+                && !window.no_activate
+                && window.enabled
+                && !window.child
+                && self.active != window.id
+            {
+                // Initial dialog focus may already own this root. Showing it
+                // then preserves focus and its actual foreground permission.
+                self.activate(window)?;
+            }
+        } else {
+            if self.close_press.is_some_and(|(pressed, _)| pressed == id) {
+                self.cancel_close()?;
+            }
+            if let Some(captured) = self
+                .windows
+                .iter()
+                .flatten()
+                .find(|w| w.id == self.capture)
+                .copied()
+            {
+                if self.belongs_to(captured, id) {
+                    self.release_capture(owner)?;
+                }
+            }
+            let hides_focus = self
+                .windows
+                .iter()
+                .flatten()
+                .any(|w| w.id == self.focus && self.belongs_to(*w, id));
+            let hides_active = self.active == id;
+            if !hides_focus && !hides_active {
+                return Ok(previous);
+            }
+            if let Some(next) = self
+                .windows
+                .iter()
+                .flatten()
+                .filter(|w| self.visible(**w) && self.input_enabled(**w) && !w.no_activate)
+                .max_by_key(|w| (self.root_window(**w).z, w.z))
+                .copied()
+            {
+                self.activate(next)?;
+            } else {
+                if let Some(focused) = self
+                    .windows
+                    .iter()
+                    .flatten()
+                    .find(|w| w.id == self.focus)
+                    .copied()
+                {
+                    self.send(focused, 8, 0, 0, 0)?;
+                }
+                self.focus = 0;
+                if hides_active {
+                    self.send(window, 0x86, 0, 0, 0)?;
+                    self.send(window, 6, 0, 0, 0)?;
+                    self.active = 0;
+                    self.foreground_owner = 0;
+                }
+            }
+        }
+        Ok(previous)
+    }
+    fn activate(&mut self, window: Window) -> Result<(), Error> {
+        self.grant_foreground(self.root_window(window))?;
+        self.activate_delivery(window, None)
+    }
+    fn grant_foreground(&mut self, root: Window) -> Result<bool, Error> {
+        if self.foreground_owner == root.owner {
+            return Ok(false);
+        }
+        // When focus already established the active root, input still has to
+        // deliver the nonclient transition. It must not move control focus.
+        if self.active == root.id {
+            self.send(root, 0x86, 1, 0, 0)?;
+        }
+        self.foreground_owner = root.owner;
+        Ok(true)
+    }
+    /// DefWindowProc's WM_NCACTIVATE state is independent of focus/activation.
+    /// lParam == -1 suppresses painting, while retaining the new caption state.
+    pub fn caption_activation(
+        &mut self,
+        owner: u32,
+        id: u32,
+        active: bool,
+        redraw: bool,
+    ) -> Result<(), Error> {
+        let index = self.index(owner, id)?;
+        self.windows[index].as_mut().unwrap().caption_active = active;
+        let window = self.windows[index].unwrap();
+        if redraw && self.visible(window) {
+            self.repaint_frame(window)?;
+        }
+        Ok(())
+    }
+    fn activate_delivery(
+        &mut self,
+        window: Window,
+        inline_owner: Option<u32>,
+    ) -> Result<(), Error> {
+        if !self.input_enabled(window) {
+            return Err(Error::Handle);
+        }
+        let root = self.root_window(window);
+        if self.active != root.id {
+            self.cancel_close()?;
+            let previous_active = self.active;
+            if let Some(old) = self
+                .windows
+                .iter()
+                .flatten()
+                .find(|w| w.id == self.active)
+                .copied()
+            {
+                self.active = 0;
+                self.send(old, 0x86, 0, 0, 0)?;
+                self.send(old, 6, 0, i64::from(root.id), 0)?;
+            }
+            let old = previous_active;
+            self.active = root.id;
+            self.send(
+                root,
+                0x86,
+                u64::from(self.foreground_owner == root.owner),
+                0,
+                0,
+            )?;
+            self.send(root, 6, 1, i64::from(old), 0)?;
+        }
+        let root_index = self.index(root.owner, root.id)?;
+        self.z += 1;
+        self.windows[root_index].as_mut().unwrap().z = self.z;
+        if window.child {
+            let index = self.index(window.owner, window.id)?;
+            self.z += 1;
+            self.windows[index].as_mut().unwrap().z = self.z;
+        }
+        if self.focus == window.id {
+            return Ok(());
+        }
+        if let Some(old) = self
+            .windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == self.focus)
+            .copied()
+        {
+            if inline_owner != Some(old.owner) {
+                self.send(old, 8, window.id as u64, 0, 0)?;
+            }
+        }
+        let old = self.focus;
+        self.focus = window.id;
+        if inline_owner != Some(window.owner) {
+            self.send(window, 7, old as u64, 0, 0)?;
+        }
+        Ok(())
+    }
+    pub fn destroy(&mut self, owner: u32, id: u32) -> Result<(), Error> {
+        if self
+            .popup
+            .is_some_and(|(popup, anchor)| popup == id || anchor == id)
+        {
+            self.popup = None;
+        }
+        self.index(owner, id)?;
+        if self.close_press.is_some_and(|(pressed, _)| pressed == id) {
+            self.cancel_close()?;
+        }
+        if self.capture == id {
+            self.release_capture(owner)?;
+        }
+        while let Some(child) = self
+            .windows
+            .iter()
+            .flatten()
+            .find(|w| w.parent == id && w.owner == owner)
+            .map(|w| w.id)
+        {
+            self.destroy(owner, child)?;
+        }
+        let index = self.index(owner, id)?;
+        for context in &mut self.contexts {
+            if context.is_some_and(|dc| dc.owner == owner && dc.window == id) {
+                *context = None;
+            }
+        }
+        self.reap_deleted_fonts();
+        self.windows[index] = None;
+        for timer in &mut self.timers {
+            if timer.is_some_and(|t|t.owner==owner && t.window==id) { *timer=None; }
+        }
+        let was_active = self.active == id;
+        if was_active {
+            self.active = 0;
+        }
+        if self.drag.is_some_and(|(drag, _, _)| drag == id) {
+            self.drag = None;
+        }
+        let mut write = 0;
+        for read in 0..self.queued {
+            if self.queue[read].is_some_and(|q| q.message.window != id as u64) {
+                self.queue[write] = self.queue[read];
+                write += 1;
+            }
+        }
+        self.queue[write..self.queued].fill(None);
+        self.queued = write;
+        if self.focus == id || was_active {
+            if self.focus == id {
+                self.focus = 0;
+            }
+            if let Some(next) = self
+                .windows
+                .iter()
+                .flatten()
+                .filter(|w| self.visible(**w) && self.input_enabled(**w) && !w.no_activate)
+                .max_by_key(|w| (self.root_window(**w).z, w.z))
+                .copied()
+            {
+                self.activate(next)?;
+            } else if was_active {
+                self.foreground_owner = 0;
+            }
+        }
+        Ok(())
+    }
+    pub fn remove_owner(&mut self, owner: u32) {
+        for item in &mut self.delivered_keys {
+            if item.0 == owner {
+                *item = (0, [0; 4]);
+            }
+        }
+        while let Some(id) = self
+            .windows
+            .iter()
+            .flatten()
+            .find(|w| w.owner == owner)
+            .map(|w| w.id)
+        {
+            let _ = self.destroy(owner, id);
+        }
+        if self.foreground_owner == owner {
+            self.foreground_owner = 0;
+        }
+        for object in &mut self.objects {
+            if object.is_some_and(|o| o.owner == owner) {
+                *object = None;
+            }
+        }
+        let mut write = 0;
+        for read in 0..self.queued {
+            if self.queue[read].is_some_and(|q| q.owner != owner) {
+                self.queue[write] = self.queue[read];
+                write += 1;
+            }
+        }
+        self.queue[write..self.queued].fill(None);
+        self.queued = write;
+    }
+    pub fn client_rect(&self, owner: u32, id: u32) -> Result<Rect, Error> {
+        let window = self.windows[self.index(owner, id)?].unwrap();
+        let (left, top, right, bottom) = window.insets();
+        Ok(Rect {
+            left: 0,
+            top: 0,
+            right: window.width as i32 - (left + right) as i32,
+            bottom: window.height as i32 - (top + bottom) as i32,
+        })
+    }
+    pub fn is_visible(&self, owner: u32, id: u32) -> Result<bool, Error> {
+        Ok(self.visible(self.windows[self.index(owner, id)?].unwrap()))
+    }
+    pub fn enable(&mut self, owner: u32, id: u32, enabled: bool) -> Result<bool, Error> {
+        let index = self.index(owner, id)?;
+        let mut window = self.windows[index].unwrap();
+        let previous = !window.enabled;
+        if window.enabled == enabled {
+            return Ok(previous);
+        }
+        if self.queued + 4 > self.queue.len() {
+            return Err(Error::Queue);
+        }
+        window.enabled = enabled;
+        self.windows[index] = Some(window);
+        if !enabled && self.close_press.is_some_and(|(pressed, _)| pressed == id) {
+            self.cancel_close()?;
+        }
+        if self.drag.is_some_and(|(drag, _, _)| drag == id) {
+            self.drag = None;
+        }
+        self.send(window, 0xa, u64::from(enabled), 0, 0)?;
+        if !enabled {
+            if let Some(captured) = self
+                .windows
+                .iter()
+                .flatten()
+                .find(|w| w.id == self.capture)
+                .copied()
+            {
+                if self.belongs_to(captured, id) {
+                    self.release_capture(owner)?;
+                }
+            }
+            if let Some(focused) = self
+                .windows
+                .iter()
+                .flatten()
+                .find(|w| w.id == self.focus)
+                .copied()
+            {
+                if self.belongs_to(focused, id) {
+                    self.send(focused, 8, 0, 0, 0)?;
+                    self.focus = 0;
+                }
+            }
+        }
+        Ok(previous)
+    }
+    fn object(&self, owner: u32, id: u32, kind: u8) -> Result<GdiObject, Error> {
+        if id == drawing::SYSTEM_FONT.id && kind == 1 {
+            return Ok(drawing::SYSTEM_FONT);
+        }
+        self.objects
+            .iter()
+            .flatten()
+            .find(|o| o.id == id && o.owner == owner && o.kind == kind)
+            .copied()
+            .ok_or(Error::Handle)
+    }
+    pub fn create_gdi(&mut self, owner: u32, kind: u8, value: u32) -> Result<u32, Error> {
+        if kind != 2 {
+            return Err(Error::Handle);
+        }
+        self.add_gdi(owner, kind, color(value))
+    }
+    pub fn create_font(
+        &mut self,
+        owner: u32,
+        logical: &deados_abi::LogicalFont,
+    ) -> Result<u32, Error> {
+        let selection = self.font.resolve(logical).map_err(|_| Error::Font)?;
+        self.add_gdi(owner, 1, selection)
+    }
+    fn add_gdi(&mut self, owner: u32, kind: u8, value: u32) -> Result<u32, Error> {
+        let index = self
+            .objects
+            .iter()
+            .position(|v| v.is_none())
+            .ok_or(Error::Capacity)?;
+        let id = self.id()?;
+        self.objects[index] = Some(GdiObject {
+            id,
+            owner,
+            kind,
+            value,
+            delete_pending: false,
+        });
+        Ok(id)
+    }
+    pub fn delete_gdi(&mut self, owner: u32, id: u32) -> Result<(), Error> {
+        if id == drawing::SYSTEM_FONT.id {
+            return Ok(());
+        }
+        let index = self
+            .objects
+            .iter()
+            .position(|o| o.is_some_and(|o| o.id == id && o.owner == owner))
+            .ok_or(Error::Handle)?;
+        if self.contexts.iter().flatten().any(|dc| dc.font == id) {
+            self.objects[index].as_mut().unwrap().delete_pending = true;
+        } else {
+            self.objects[index] = None;
+        }
+        Ok(())
+    }
+    pub fn select_font(&mut self, owner: u32, id: u32, font: u32) -> Result<u32, Error> {
+        if self.object(owner, font, 1)?.delete_pending {
+            return Err(Error::Handle);
+        }
+        let index = self.dc_index(owner, id)?;
+        let dc = self.contexts[index].as_mut().unwrap();
+        let old = dc.font;
+        dc.font = font;
+        self.reap_deleted_fonts();
+        Ok(old)
+    }
+    pub fn text_color(&mut self, owner: u32, id: u32, value: u32) -> Result<u32, Error> {
+        let index = self.dc_index(owner, id)?;
+        let old = self.contexts[index].unwrap().text_color;
+        self.contexts[index].as_mut().unwrap().text_color = color(value);
+        Ok(color(old))
+    }
+    pub fn background_color(&mut self, owner: u32, id: u32, value: u32) -> Result<u32, Error> {
+        let index = self.dc_index(owner, id)?;
+        let dc = self.contexts[index].as_mut().unwrap();
+        let old = dc.background_color;
+        dc.background_color = color(value);
+        Ok(color(old))
+    }
+    pub fn background_mode(&mut self, owner: u32, id: u32, value: u32) -> Result<u32, Error> {
+        if value != 1 && value != 2 {
+            return Err(Error::Geometry);
+        }
+        let index = self.dc_index(owner, id)?;
+        let dc = self.contexts[index].as_mut().unwrap();
+        let old = dc.background_mode;
+        dc.background_mode = value;
+        Ok(old)
+    }
+    pub fn fill(&mut self, owner: u32, id: u32, rect: Rect, brush: u32) -> Result<(), Error> {
+        let (dc, w) = self.dc_window(owner, id)?;
+        let value = if brush & 0x80000000 != 0 {
+            color(system_color(brush & 255))
+        } else {
+            self.object(owner, brush, 2)?.value
+        };
+        let (left, top, _, _) = w.insets();
+        let client = self.client_rect(owner, dc.window)?;
+        let start = w.offset + top * w.width as usize * 4 + left * 4;
+        let mut surface = Surface::new(
+            &mut self.arena[start..w.offset + w.bytes],
+            client.right as u32,
+            client.bottom as u32,
+            w.width as usize * 4,
+        )
+        .map_err(|_| Error::Geometry)?;
+        fill_rect(
+            &mut surface,
+            DrawRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            },
+            value,
+        );
+        Ok(())
+    }
+    pub fn text(&mut self, owner: u32, id: u32, x: i32, y: i32, text: &[u16]) -> Result<(), Error> {
+        let (dc, _) = self.dc_window(owner, id)?;
+        self.text_clipped(owner, id, x, y, text, self.client_rect(owner, dc.window)?)
+    }
+    pub fn text_clipped(
+        &mut self,
+        owner: u32,
+        id: u32,
+        x: i32,
+        y: i32,
+        text: &[u16],
+        clip: Rect,
+    ) -> Result<(), Error> {
+        if x.unsigned_abs() > 8192 || y.unsigned_abs() > 8192 || text.len() > 512 {
+            return Err(Error::Geometry);
+        }
+        let (dc, w) = self.dc_window(owner, id)?;
+        let selection = self.object(owner, dc.font, 1)?.value;
+        let (left, top, _, _) = w.insets();
+        let client = self.client_rect(owner, dc.window)?;
+        let start = w.offset + top * w.width as usize * 4 + left * 4;
+        let mut underlying = Surface::new(
+            &mut self.arena[start..w.offset + w.bytes],
+            client.right as u32,
+            client.bottom as u32,
+            w.width as usize * 4,
+        )
+        .map_err(|_| Error::Geometry)?;
+        let mut surface = Clipped {
+            pixels: &mut underlying,
+            rect: DrawRect {
+                left: clip.left,
+                top: clip.top,
+                right: clip.right,
+                bottom: clip.bottom,
+            },
+        };
+        if dc.background_mode == 2 {
+            let extent = self.font.extent(text, selection).ok_or(Error::Font)?;
+            fill_rect(
+                &mut surface,
+                DrawRect {
+                    left: x,
+                    top: y,
+                    right: x + extent.width,
+                    bottom: y + extent.height,
+                },
+                dc.background_color,
+            );
+        }
+        self.font
+            .draw_selected(&mut surface, text, x, y, selection, dc.text_color);
+        Ok(())
+    }
+    pub fn font_extent(
+        &self,
+        owner: u32,
+        font: u32,
+        text: &[u16],
+    ) -> Result<deados_abi::Size, Error> {
+        let selection = if font == 0 {
+            Font::system_selection()
+        } else {
+            self.object(owner, font, 1)?.value
+        };
+        self.font.extent(text, selection).ok_or(Error::Font)
+    }
+    fn repaint_frame(&mut self, window: Window) -> Result<(), Error> {
+        if !window.caption && window.border == 0 {
+            return Ok(());
+        }
+        let mut surface = Surface::new(
+            &mut self.arena[window.offset..window.offset + window.bytes],
+            window.width,
+            window.height,
+            window.width as usize * 4,
+        )
+        .map_err(|_| Error::Geometry)?;
+        if window.caption {
+            crate::win32k::user::frame::paint(
+                &mut surface,
+                &mut self.font,
+                &window.title[..window.title_len],
+                window.caption_active,
+                window.system_menu,
+                window.close_enabled,
+                self.close_press == Some((window.id, true)),
+            );
+        }
+        crate::win32k::user::frame::additional_edges(
+            &mut surface,
+            window.caption,
+            window.border,
+            window.client_edge,
+        );
+        Ok(())
+    }
+    fn cancel_close(&mut self) -> Result<bool, Error> {
+        if let Some((id, _)) = self.close_press.take() {
+            if let Some(window) = self.windows.iter().flatten().find(|w| w.id == id).copied() {
+                self.repaint_frame(window)?;
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    pub fn set_title(&mut self, owner: u32, id: u32, title: &[u16]) -> Result<(), Error> {
+        if title.len() > 64 {
+            return Err(Error::Capacity);
+        }
+        let index = self.index(owner, id)?;
+        let window = self.windows[index].as_mut().unwrap();
+        window.title.fill(0);
+        window.title[..title.len()].copy_from_slice(title);
+        window.title_len = title.len();
+        let window = *window;
+        self.repaint_frame(window)
+    }
+    pub fn focus_rect(&mut self, owner: u32, id: u32, rect: Rect) -> Result<(), Error> {
+        let (dc, w) = self.dc_window(owner, id)?;
+        let client = self.client_rect(owner, dc.window)?;
+        let (left, top, _, _) = w.insets();
+        let start = w.offset + (top * w.width as usize + left) * 4;
+        let mut surface = Surface::new(
+            &mut self.arena[start..w.offset + w.bytes],
+            client.right as u32,
+            client.bottom as u32,
+            w.width as usize * 4,
+        )
+        .map_err(|_| Error::Geometry)?;
+        let mask = dc.background_color ^ dc.text_color;
+        let left = rect.left.max(0);
+        let right = rect.right.min(client.right);
+        let top = rect.top.max(0);
+        let bottom = rect.bottom.min(client.bottom);
+        for y in top..bottom {
+            for x in left..right {
+                if (x == rect.left || x == rect.right - 1 || y == rect.top || y == rect.bottom - 1)
+                    && (x + y) & 1 != 0
+                {
+                    if let Some(pixel) = surface.read(x as u32, y as u32) {
+                        surface.write(x as u32, y as u32, pixel ^ mask);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn text_extent(
+        &self,
+        owner: u32,
+        id: u32,
+        text: &[u16],
+    ) -> Result<deados_abi::Size, Error> {
+        if text.len() > 512 {
+            return Err(Error::Geometry);
+        }
+        let (dc, _) = self.dc_window(owner, id)?;
+        let selection = self.object(owner, dc.font, 1)?.value;
+        self.font.extent(text, selection).ok_or(Error::Font)
+    }
+    pub fn text_decoration(&self,owner:u32,id:u32)->Result<deados_abi::TextDecoration,Error> {
+        let (dc,_)=self.dc_window(owner,id)?;
+        let selection=self.object(owner,dc.font,1)?.value;
+        let (underline,thickness)=self.font.underline(selection).ok_or(Error::Font)?;
+        Ok(deados_abi::TextDecoration {underline,thickness,color:color(dc.text_color)})
+    }
+    pub fn blit_row(
+        &mut self,
+        owner: u32,
+        id: u32,
+        x: i32,
+        y: i32,
+        pixels: &[u32],
+    ) -> Result<(), Error> {
+        if x.unsigned_abs() > 8192 || y.unsigned_abs() > 8192 || pixels.len() > 8192 {
+            return Err(Error::Geometry);
+        }
+        let (dc, w) = self.dc_window(owner, id)?;
+        let client = self.client_rect(owner, dc.window)?;
+        let (left, top, _, _) = w.insets();
+        let start = w.offset + top * w.width as usize * 4 + left * 4;
+        let mut surface = Surface::new(
+            &mut self.arena[start..w.offset + w.bytes],
+            client.right as u32,
+            client.bottom as u32,
+            w.width as usize * 4,
+        )
+        .map_err(|_| Error::Geometry)?;
+        for (index, pixel) in pixels.iter().enumerate() {
+            let dx = x + index as i32;
+            if dx >= 0 && y >= 0 {
+                surface.write(dx as u32, y as u32, *pixel);
+            }
+        }
+        Ok(())
+    }
+    pub fn invalidate(&mut self, owner: u32, id: u32) -> Result<(), Error> {
+        let w = self.windows[self.index(owner, id)?].unwrap();
+        self.send(w, 15, 0, 0, 0)
+    }
+    pub fn timer(
+        &mut self,
+        owner: u32,
+        id: u32,
+        timer: u64,
+        milliseconds: u64,
+        now: u64,
+    ) -> Result<u64, Error> {
+        if !(10..=0x7fffffff).contains(&milliseconds) {
+            return Err(Error::Geometry);
+        }
+        self.index(owner, id)?;
+        let index=self.timers.iter().position(|t|t.is_some_and(|t|t.owner==owner && t.window==id && t.id==timer))
+            .or_else(||self.timers.iter().position(Option::is_none)).ok_or(Error::Capacity)?;
+        self.timers[index]=Some(Timer {owner,window:id,id:timer,milliseconds,due:now.saturating_add(milliseconds)});
+        Ok(timer.max(1))
+    }
+    pub fn tick(&mut self, now: u64) {
+        self.input_time = now as u32;
+        for index in 0..self.timers.len() {
+            if let Some(timer) = self.timers[index] {
+                if now >= timer.due {
+                    let pending = self.queue[..self.queued].iter().flatten().any(|q| {
+                        q.owner == timer.owner
+                            && q.message.window == u64::from(timer.window)
+                            && q.message.message == 0x113
+                            && q.message.wparam == timer.id
+                    });
+                    let window=self.index(timer.owner,timer.window).ok().and_then(|i|self.windows[i]);
+                    if pending || window.is_some_and(|w|self.send(w,0x113,timer.id,0,0).is_ok()) {
+                        self.timers[index].as_mut().unwrap().due=now.saturating_add(timer.milliseconds);
+                    }
+                }
+            }
+        }
+    }
+    pub fn kill_timer(&mut self, owner: u32, id: u32, timer: u64) -> Result<bool, Error> {
+        self.index(owner,id)?;
+        match self.timers.iter().position(|t|t.is_some_and(|t|t.owner==owner && t.window==id && t.id==timer)) {
+            Some(index)=>{self.timers[index]=None;Ok(true)},None=>Ok(false)
+        }
+    }
+}

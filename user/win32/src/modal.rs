@@ -1,0 +1,718 @@
+//! Win32 modal dialogs over standard HWND controls and the application DLGPROC.
+use crate::template::{Template, Value};
+use crate::*;
+use core::{ffi::c_void, ptr};
+static CLASS: [u16; 7] = wide("#32770\0");
+static BUTTON: [u16; 7] = wide("Button\0");
+static STATIC: [u16; 7] = wide("Static\0");
+static EDIT: [u16; 5] = wide("Edit\0");
+static COMBO: [u16; 9] = wide("ComboBox\0");
+static LIST: [u16; 8] = wide("ListBox\0");
+static EMPTY: [u16; 1] = [0];
+#[derive(Clone, Copy)]
+struct Dialog {
+    used: bool,
+    window: Handle,
+    procedure: Option<WindowProc>,
+    done: bool,
+    result: isize,
+    default_id: u32,
+    font: Handle,
+}
+impl Dialog {
+    const EMPTY: Self = Self {
+        used: false,
+        window: 0,
+        procedure: None,
+        done: false,
+        result: 0,
+        default_id: 0,
+        font: 0,
+    };
+}
+static mut DIALOGS: [Dialog; 8] = [Dialog::EMPTY; 8];
+unsafe fn state(index: usize) -> Dialog {
+    unsafe { (&raw const DIALOGS).cast::<Dialog>().add(index).read() }
+}
+unsafe fn change(index: usize, f: impl FnOnce(&mut Dialog)) {
+    unsafe {
+        f(&mut *(&raw mut DIALOGS).cast::<Dialog>().add(index));
+    }
+}
+unsafe fn find(window: Handle) -> Option<usize> {
+    (0..8).find(|index| {
+        let state = unsafe { state(*index) };
+        state.used && state.window == window && window != 0
+    })
+}
+unsafe fn register() {
+    for index in 0..16 {
+        let c = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
+        if c.procedure.is_some() && unsafe { equal(c.name.as_ptr(), CLASS.as_ptr()) } {
+            return;
+        }
+    }
+    unsafe {
+        RegisterClassExW(&WindowClass {
+            size: core::mem::size_of::<WindowClass>() as u32,
+            style: 0,
+            procedure: Some(procedure),
+            class_extra: 0,
+            window_extra: 30,
+            instance: GetModuleHandleW(ptr::null()),
+            icon: 0,
+            cursor: 0,
+            background: GetSysColorBrush(15),
+            menu_name: ptr::null(),
+            class_name: CLASS.as_ptr(),
+            small_icon: 0,
+        });
+    }
+}
+fn text(value: Value) -> Result<*const u16, u32> {
+    match value {
+        Value::Empty => Ok(EMPTY.as_ptr()),
+        Value::Text(p) => Ok(p),
+        _ => Err(50),
+    }
+}
+fn class(value: Value) -> Result<*const u16, u32> {
+    match value {
+        Value::Ordinal(0x80) => Ok(BUTTON.as_ptr()),
+        Value::Ordinal(0x81) => Ok(EDIT.as_ptr()),
+        Value::Ordinal(0x82) => Ok(STATIC.as_ptr()),
+        Value::Ordinal(0x83) => Ok(LIST.as_ptr()),
+        Value::Ordinal(0x85) => Ok(COMBO.as_ptr()),
+        Value::Text(p) => Ok(p),
+        _ => Err(1407),
+    }
+}
+fn scale(value: i16, base: i32, divisor: i32) -> Result<i32, u32> {
+    let value = i64::from(value) * i64::from(base);
+    let half = i64::from(divisor) / 2;
+    i32::try_from(if value < 0 {
+        (value - half) / i64::from(divisor)
+    } else {
+        (value + half) / i64::from(divisor)
+    })
+    .map_err(|_| 87)
+}
+unsafe fn children(window: Handle, tab_only: bool) -> ([Handle; WINDOW_CAPACITY], usize) {
+    let mut list = [0; WINDOW_CAPACITY];
+    let mut count = 0;
+    for index in 0..WINDOW_CAPACITY {
+        let w = unsafe { (&raw const WINDOWS).cast::<Window>().add(index).read() };
+        if w.id != 0
+            && w.parent == window
+            && w.style & 0x40000000 != 0
+            && w.style & 0x10000000 != 0
+            && w.style & 0x08000000 == 0
+            && (!tab_only || w.style & 0x10000 != 0)
+        {
+            list[count] = w.id;
+            count += 1;
+        }
+    }
+    (list, count)
+}
+unsafe fn tab_root(dialog: Handle, mut child: Handle) -> Handle {
+    while let Some(record) = unsafe { window_record(child) } {
+        if record.parent == dialog {
+            return child;
+        }
+        child = record.parent;
+    }
+    0
+}
+unsafe fn contains_focus(window: Handle, mut focus: Handle) -> bool {
+    while focus != 0 {
+        if focus == window {
+            return true;
+        }
+        let Some(record) = (unsafe { window_record(focus) }) else {
+            break;
+        };
+        focus = record.parent;
+    }
+    false
+}
+fn mnemonic(text: &[u16], key: u16) -> bool {
+    fn fold(unit: u16) -> u16 {
+        if (65..=90).contains(&unit) {
+            unit + 32
+        } else {
+            unit
+        }
+    }
+    let mut index = 0;
+    while index + 1 < text.len() {
+        if text[index] == b'&' as u16 {
+            index += 1;
+            if text[index] != b'&' as u16 && fold(text[index]) == fold(key) {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+unsafe fn activate_mnemonic(dialog: Handle, key: u16) -> bool {
+    let (list, count) = unsafe { children(dialog, false) };
+    let mut matches = [0; WINDOW_CAPACITY];
+    let mut matched = 0;
+    for (index, child) in list[..count].iter().enumerate() {
+        let Some(record) = (unsafe { window_record(*child) }) else {
+            continue;
+        };
+        let code = unsafe { SendMessageW(*child, 0x87, 0, 0) };
+        if code & (0x100 | 0x2000) == 0 || code & 0x100 != 0 && record.style & 0x80 != 0 {
+            continue;
+        }
+        if mnemonic(&record.text[..record.text_len], key) {
+            matches[matched] = index;
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        return false;
+    }
+    let focus = unsafe { tab_root(dialog, GetFocus()) };
+    let current = list[..count].iter().position(|id| *id == focus);
+    let index = current
+        .and_then(|at| matches[..matched].iter().copied().find(|i| *i > at))
+        .unwrap_or(matches[0]);
+    let child = list[index];
+    let code = unsafe { SendMessageW(child, 0x87, 0, 0) };
+    if code & 0x100 != 0 {
+        if let Some(target) = (1..=count)
+            .map(|offset| list[(index + offset) % count])
+            .find(|id| unsafe { window_record(*id) }.is_some_and(|r| r.style & 0x10000 != 0))
+        {
+            unsafe {
+                SendMessageW(dialog, 0x28, target, 1);
+            }
+        }
+    } else {
+        unsafe {
+            SendMessageW(dialog, 0x28, child, 1);
+            if matched == 1 {
+                SendMessageW(child, 0xf5, 0, 0);
+            }
+        }
+    }
+    true
+}
+unsafe fn update_default(window: Handle, focus: Handle) {
+    let Some(index) = (unsafe { find(window) }) else {
+        return;
+    };
+    let dialog = unsafe { state(index) };
+    let target = if focus != 0 && unsafe { SendMessageW(focus, 0x87, 0, 0) } & 0x30 != 0 {
+        focus
+    } else {
+        unsafe { GetDlgItem(window, dialog.default_id as i32) }
+    };
+    let (list, count) = unsafe { children(window, false) };
+    for child in &list[..count] {
+        if unsafe { SendMessageW(*child, 0x87, 0, 0) } & 0x30 != 0 {
+            unsafe {
+                SendMessageW(*child, 0xf4, usize::from(*child == target), 1);
+            }
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EndDialog(window: Handle, result: isize) -> i32 {
+    let Some(index) = (unsafe { find(window) }) else {
+        unsafe { SetLastError(6) };
+        return 0;
+    };
+    unsafe {
+        change(index, |state| {
+            state.done = true;
+            state.result = result;
+        });
+    }
+    1
+}
+unsafe extern "system" fn procedure(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == 0x81 {
+        if lparam == 0 {
+            return 0;
+        }
+        let parameter = unsafe { (lparam as *const usize).read() };
+        if !(1..=8).contains(&parameter) {
+            return 0;
+        }
+        let index = parameter - 1;
+        let current = unsafe { state(index) };
+        if !current.used || current.window != 0 {
+            return 0;
+        }
+        unsafe {
+            change(index, |state| state.window = window);
+            SetWindowLongPtrW(
+                window,
+                8,
+                current.procedure.map_or(0, |p| p as usize as isize),
+            );
+        }
+        return 1;
+    }
+    let Some(index) = (unsafe { find(window) }) else {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    };
+    if message == WM_DESTROY {
+        unsafe {
+            change(index, |state| {
+                if !state.done {
+                    state.done = true;
+                    state.result = 0;
+                }
+            });
+        }
+    }
+    let current = unsafe { state(index) };
+    let pointer = unsafe { GetWindowLongPtrW(window, 8) };
+    if pointer != 0 {
+        let callback = unsafe { core::mem::transmute::<isize, WindowProc>(pointer) };
+        unsafe { SetWindowLongPtrW(window, 0, 0) };
+        let handled = unsafe { callback(window, message, wparam, lparam) };
+        if handled != 0 {
+            return if matches!(message, 0x110 | 0x135..=0x138 | 0x2e | 0x2f | 0x37 | 0x39) {
+                handled
+            } else {
+                unsafe { GetWindowLongPtrW(window, 0) }
+            };
+        }
+    }
+    match message {
+        0x30 => {
+            unsafe {
+                change_window(window, |record| record.font = wparam);
+            }
+            0
+        }
+        0x31 => current.font as isize,
+        0x135..=0x138 => unsafe {
+            SetTextColor(wparam, GetSysColor(18));
+            SetBkColor(wparam, GetSysColor(15));
+            GetSysColorBrush(15) as isize
+        },
+        0x28 => {
+            let target = if lparam != 0 {
+                wparam
+            } else {
+                let (list, count) = unsafe { children(window, true) };
+                if count == 0 {
+                    return 0;
+                }
+                let position = list[..count]
+                    .iter()
+                    .position(|id| *id == unsafe { tab_root(window, GetFocus()) })
+                    .unwrap_or(count - 1);
+                list[if wparam == 0 {
+                    (position + 1) % count
+                } else {
+                    (position + count - 1) % count
+                }]
+            };
+            unsafe {
+                if !contains_focus(target, GetFocus()) {
+                    SetFocus(target);
+                    let focus = GetFocus();
+                    if SendMessageW(focus, 0x87, 0, 0) & 8 != 0 {
+                        SendMessageW(focus, 0xb1, 0, -1);
+                    }
+                }
+                update_default(window, GetFocus());
+            }
+            0
+        }
+        0x400 => {
+            if current.default_id == 0 {
+                0
+            } else {
+                ((0x534bu32 << 16) | current.default_id) as isize
+            }
+        }
+        0x401 => {
+            unsafe {
+                change(index, |state| state.default_id = wparam as u32);
+                update_default(window, GetFocus());
+            }
+            1
+        }
+        WM_CLOSE => {
+            unsafe {
+                SendMessageW(window, 0x111, 2, GetDlgItem(window, 2) as isize);
+                if !state(index).done {
+                    EndDialog(window, 2);
+                }
+            }
+            0
+        }
+        0x87 => 0,
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsDialogMessageW(window: Handle, message: *mut Message) -> i32 {
+    if message.is_null() || unsafe { find(window) }.is_none() {
+        return 0;
+    }
+    let msg = unsafe { message.read() };
+    let mut target = msg.window as Handle;
+    let mut related = target == window;
+    while !related && target != 0 {
+        let Some(record) = (unsafe { window_record(target) }) else {
+            break;
+        };
+        target = record.parent;
+        related = target == window;
+    }
+    if !related || !matches!(msg.message, 0x100 | 0x106) {
+        return 0;
+    }
+    let code = unsafe {
+        SendMessageW(
+            msg.window as Handle,
+            0x87,
+            msg.wparam as usize,
+            message as isize,
+        )
+    };
+    if code & 4 != 0 {
+        return 0;
+    }
+    if msg.message == 0x106 {
+        return i32::from(unsafe { activate_mnemonic(window, msg.wparam as u16) });
+    }
+    match msg.wparam as u32 {
+        9 if code & 2 == 0 => {
+            unsafe {
+                SendMessageW(window, 0x28, usize::from(GetKeyState(16) < 0), 0);
+            }
+            1
+        }
+        13 => {
+            let focus = unsafe { GetFocus() };
+            let button = if unsafe { SendMessageW(focus, 0x87, 0, 0) } & 0x30 != 0 {
+                focus
+            } else {
+                let index = unsafe { find(window) }.unwrap();
+                unsafe { GetDlgItem(window, state(index).default_id as i32) }
+            };
+            if button != 0 {
+                unsafe {
+                    SendMessageW(button, 0xf5, 0, 0);
+                }
+            }
+            1
+        }
+        27 => {
+            unsafe {
+                SendMessageW(window, 0x111, 2, GetDlgItem(window, 2) as isize);
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+unsafe fn construct(
+    instance: Handle,
+    template: &Template,
+    parent: Handle,
+    index: usize,
+) -> Result<Handle, u32> {
+    if !matches!(template.menu, Value::Empty)
+        || !matches!(template.class, Value::Empty | Value::Ordinal(0x8002))
+    {
+        return Err(50);
+    }
+    let font = if let Some(spec) = template.font {
+        if spec.points == 0 {
+            return Err(87);
+        }
+        let height = -((i32::from(spec.points) * 96 + 36) / 72);
+        let font = unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                i32::from(spec.weight),
+                u32::from(spec.italic),
+                0,
+                0,
+                u32::from(spec.charset),
+                0,
+                0,
+                0,
+                0,
+                spec.face,
+            )
+        };
+        if font == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        font
+    } else {
+        0
+    };
+    unsafe {
+        change(index, |state| state.font = font);
+    }
+    let alphabet = wide::<52>("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+    let packet = abi::Text {
+        text: alphabet.as_ptr() as u64,
+        units: 52,
+        ..abi::Text::default()
+    };
+    let mut metrics = Size::default();
+    if native(
+        abi::FONT_EXTENT,
+        font as u64,
+        &packet as *const abi::Text as u64,
+        &mut metrics as *mut Size as u64,
+    ) == u64::MAX
+    {
+        return Err(87);
+    }
+    let horizontal = ((metrics.width / 26 + 1) / 2).max(1);
+    let vertical = metrics.height.max(1);
+    let width = scale(template.rect[2], horizontal, 4)? + 2 * abi::FRAME_BORDER;
+    let height =
+        scale(template.rect[3], vertical, 8)? + 2 * abi::FRAME_BORDER + abi::CAPTION_HEIGHT;
+    let mut x = scale(template.rect[0], horizontal, 4)?;
+    let mut y = scale(template.rect[1], vertical, 8)?;
+    if template.style & 0x800 != 0 {
+        x = (unsafe { GetSystemMetrics(0) } - width) / 2;
+        y = (unsafe { GetSystemMetrics(1) } - height) / 2;
+    }
+    let window = unsafe {
+        CreateWindowExW(
+            template.exstyle | 1 | 0x10000,
+            CLASS.as_ptr(),
+            text(template.title)?,
+            template.style & !0x10000000,
+            x,
+            y,
+            width,
+            height,
+            parent,
+            0,
+            instance,
+            (index + 1) as *const c_void,
+        )
+    };
+    if window == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    for item in &template.items[..template.count] {
+        let child = unsafe {
+            CreateWindowExW(
+                item.exstyle,
+                class(item.class)?,
+                text(item.text)?,
+                item.style | 0x40000000,
+                scale(item.rect[0], horizontal, 4)?,
+                scale(item.rect[1], vertical, 8)?,
+                scale(item.rect[2], horizontal, 4)?,
+                scale(item.rect[3], vertical, 8)?,
+                window,
+                item.id as Handle,
+                instance,
+                ptr::null(),
+            )
+        };
+        if child == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        unsafe {
+            SendMessageW(child, 0x30, font, 0);
+        }
+        if item.style & 0xf == 1 && unsafe { SendMessageW(child, 0x87, 0, 0) } & 0x2000 != 0 {
+            unsafe {
+                change(index, |state| {
+                    if state.default_id == 0 {
+                        state.default_id = item.id;
+                    }
+                });
+            }
+        }
+    }
+    unsafe {
+        SendMessageW(window, 0x30, font, 0);
+    }
+    Ok(window)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DialogBoxIndirectParamW(
+    instance: Handle,
+    pointer: *const c_void,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+) -> isize {
+    unsafe { modal(instance, pointer, parent, callback, parameter, 65536) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DialogBoxParamW(
+    instance: Handle,
+    name: *const u16,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+) -> isize {
+    let resource = unsafe { crate::FindResourceW(instance, name, 5usize as *const u16) };
+    if resource == 0 {
+        return -1;
+    }
+    let size = unsafe { crate::SizeofResource(instance, resource) } as usize;
+    let data = unsafe { crate::LoadResource(instance, resource) };
+    if data == 0 {
+        return -1;
+    }
+    unsafe {
+        modal(
+            instance,
+            data as *const c_void,
+            parent,
+            callback,
+            parameter,
+            size,
+        )
+    }
+}
+
+unsafe fn modal(
+    instance: Handle,
+    pointer: *const c_void,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+    limit: usize,
+) -> isize {
+    if parent != 0 && unsafe { window_record(parent) }.is_none() {
+        unsafe { SetLastError(6) };
+        return 0;
+    }
+    let parsed = match unsafe { crate::template::parse(pointer, limit) } {
+        Ok(t) => t,
+        Err(_) => {
+            unsafe { SetLastError(87) };
+            return -1;
+        }
+    };
+    let Some(index) = (0..8).find(|index| !unsafe { state(*index) }.used) else {
+        unsafe { SetLastError(8) };
+        return -1;
+    };
+    unsafe {
+        register();
+        change(index, |state| {
+            *state = Dialog {
+                used: true,
+                procedure: callback,
+                ..Dialog::EMPTY
+            }
+        });
+    }
+    let created = unsafe { construct(instance, &parsed, parent, index) };
+    let window = match created {
+        Ok(window) => window,
+        Err(error) => {
+            let current = unsafe { state(index) };
+            unsafe {
+                if current.window != 0 {
+                    DestroyWindow(current.window);
+                }
+                if current.font != 0 {
+                    DeleteObject(current.font);
+                }
+                change(index, |state| *state = Dialog::EMPTY);
+                SetLastError(error);
+            }
+            return -1;
+        }
+    };
+    let previous_focus = unsafe { GetFocus() };
+    let owner_was_enabled = parent != 0 && unsafe { EnableWindow(parent, 0) } == 0;
+    let (tabs, count) = unsafe { children(window, true) };
+    let first = if count == 0 { 0 } else { tabs[0] };
+    let pointer = unsafe { GetWindowLongPtrW(window, 8) };
+    let automatic = if pointer != 0 {
+        let callback = unsafe { core::mem::transmute::<isize, WindowProc>(pointer) };
+        (unsafe { callback(window, 0x110, first, parameter) }) != 0
+    } else {
+        true
+    };
+    let chosen = if automatic {
+        // WM_INITDIALOG may disable, hide or destroy the first tab stop.
+        // Select from the controls that are still eligible after that callback.
+        let (tabs, count) = unsafe { children(window, true) };
+        if count == 0 { 0 } else { tabs[0] }
+    } else {
+        unsafe { GetFocus() }
+    };
+    let mut quit = None;
+    if !unsafe { state(index) }.done {
+        unsafe {
+            if chosen != 0 {
+                SetFocus(chosen);
+            }
+            // Native dialog initialization assigns focus before the first
+            // show. A focus callback can itself end the modal operation.
+            if !state(index).done {
+                ShowWindow(window, SW_SHOW);
+                update_default(window, GetFocus());
+            }
+        }
+        while !unsafe { state(index) }.done {
+            let mut message = Message::default();
+            let got = unsafe { GetMessageW(&mut message, 0, 0, 0) };
+            if got <= 0 {
+                if got == 0 {
+                    quit = Some(message.wparam as i32);
+                }
+                unsafe {
+                    EndDialog(window, -1);
+                }
+                break;
+            }
+            if unsafe { IsDialogMessageW(window, &mut message) } == 0 {
+                unsafe {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+    let final_state = unsafe { state(index) };
+    unsafe {
+        if window_record(window).is_some() {
+            DestroyWindow(window);
+        }
+        if final_state.font != 0 {
+            DeleteObject(final_state.font);
+        }
+        if owner_was_enabled && window_record(parent).is_some() {
+            EnableWindow(parent, 1);
+        }
+        if previous_focus != 0 && window_record(previous_focus).is_some() {
+            SetFocus(previous_focus);
+        }
+        change(index, |state| *state = Dialog::EMPTY);
+        if let Some(code) = quit {
+            PostQuitMessage(code);
+        }
+    }
+    final_state.result
+}

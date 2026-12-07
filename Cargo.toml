@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/bootinfo", "crates/pe", "crates/paging", "crates/truetype", "crates/abi", "crates/parameters", "crates/filename", "crates/time", "kernel"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-or-later"
+publish = false
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+codegen-units = 8
+
+[profile.dev]
+panic = "abort"
+
+[profile.test]
+opt-level = 1

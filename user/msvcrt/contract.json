@@ -1,0 +1,8 @@
+{
+  "entry": "DeadosCrtInitialize",
+  "build_internal_exports": [
+    "DeadosCrtInitialize",
+    "__CxxFrameHandler3",
+    "_fltused"
+  ]
+}

@@ -1,0 +1,18 @@
+//! Owned identities and discretionary access policy; syscall capture is separate.
+mod access;
+mod sid;
+mod token;
+pub use access::{Descriptor, GenericMapping, Grant, check_access};
+pub use sid::Sid;
+pub use token::{GroupAttributes, Privilege, Token};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidSid,
+    InvalidAcl,
+    Capacity,
+    Duplicate,
+    UnsupportedPolicy,
+    AccessDenied,
+    PrivilegeNotHeld,
+}

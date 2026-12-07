@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.ttf -text
+*.mask -text
+*.rs text eol=lf
+*.S text eol=lf
+*.py text eol=lf

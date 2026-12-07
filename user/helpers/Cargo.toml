@@ -1,0 +1,14 @@
+[package]
+name = "deados-helpers"
+description = "Optional Rust helpers over the public NT/Win32 ABI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+deados-bindings = {path = "../bindings"}
+
+[lib]
+test = false
+doctest = false

@@ -1,0 +1,212 @@
+//! Resource APIs over module-owned, checked mapped PE ranges.
+//! Contracts: Microsoft PE format, FindResourceExW, LoadResource and LoadStringW.
+use crate::{GetModuleHandleW, Handle, SetLastError, modules};
+use core::{ffi::c_void, ptr};
+use deados_pe::resources::{Error, Name, Resources, string_entry};
+mod mui;
+pub(crate) use mui::collect_stale;
+
+fn error(value: Error) -> u32 {
+    match value {
+        Error::Malformed => 1812,
+        Error::TypeNotFound => 1813,
+        Error::NameNotFound => 1814,
+        Error::LanguageNotFound => 1815,
+    }
+}
+unsafe fn module(instance: Handle) -> Result<Handle, u32> {
+    let value = if instance == 0 {
+        unsafe { GetModuleHandleW(ptr::null()) }
+    } else {
+        instance
+    };
+    if value == 0 { Err(6) } else { Ok(value) }
+}
+unsafe fn name<'a>(pointer: *const u16) -> Result<Name<'a>, u32> {
+    if pointer as usize <= 65535 {
+        return Ok(Name::Id(pointer as u32));
+    }
+    let text = unsafe { crate::process::units(pointer, 32767) }.ok_or(87u32)?;
+    if text.first() == Some(&35) {
+        let mut id = 0u32;
+        if text.len() == 1 {
+            return Err(87);
+        }
+        for &unit in &text[1..] {
+            if !(48..=57).contains(&unit) {
+                return Err(87);
+            }
+            id = id
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(u32::from(unit - 48)))
+                .filter(|n| *n <= 65535)
+                .ok_or(87u32)?;
+        }
+        Ok(Name::Id(id))
+    } else {
+        Ok(Name::Uppercase(text))
+    }
+}
+unsafe fn tree(
+    instance: Handle,
+) -> Result<Resources<'static, impl Fn(u32, usize) -> Option<&'static [u8]>>, u32> {
+    let directory = modules::directory(instance, 2)?.ok_or(1812u32)?;
+    Resources::new(directory, move |rva, bytes| unsafe {
+        modules::mapped_bytes(instance, rva, bytes)
+    })
+    .map_err(error)
+}
+unsafe fn find(
+    instance: Handle,
+    kind: *const u16,
+    resource: *const u16,
+    language: u16,
+) -> Result<Handle, u32> {
+    let instance = unsafe { module(instance) }?;
+    let kind = unsafe { name(kind) }?;
+    let resource = unsafe { name(resource) }?;
+    let instance = unsafe { mui::owner(instance, kind, language) }?;
+    let resources = unsafe { tree(instance) }?;
+    // Native oracle: an explicit language can fall back to its primary and a
+    // language-neutral resource. Only a neutral request uses the session's
+    // English UI fallback and, finally, an arbitrary available language.
+    let requested = [language, language & 0x3ff, 0];
+    let languages: &[u16] = if language == 0 {
+        &[0, 0x409, 9]
+    } else {
+        &requested
+    };
+    let found = resources
+        .find(kind, resource, languages, language == 0)
+        .map_err(error)?;
+    Ok(instance + found.entry_rva as usize)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindResourceExW(
+    instance: Handle,
+    kind: *const u16,
+    resource: *const u16,
+    language: u16,
+) -> Handle {
+    match unsafe { find(instance, kind, resource, language) } {
+        Ok(result) => result,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindResourceW(
+    instance: Handle,
+    resource: *const u16,
+    kind: *const u16,
+) -> Handle {
+    unsafe { FindResourceExW(instance, kind, resource, 0) }
+}
+unsafe fn information(
+    instance: Handle,
+    resource: Handle,
+) -> Result<(Handle, deados_pe::resources::Resource), u32> {
+    let instance = unsafe { module(instance) }?;
+    for owner in [Some(instance), unsafe { mui::existing(instance) }]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(rva) = resource
+            .checked_sub(owner)
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            if let Ok(found) = unsafe { tree(owner) }?.entry(rva) {
+                return Ok((owner, found));
+            }
+        }
+    }
+    Err(6)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadResource(instance: Handle, resource: Handle) -> Handle {
+    match unsafe { information(instance, resource) } {
+        Ok((instance, found)) => {
+            unsafe { modules::mapped_bytes(instance, found.data_rva, found.bytes as usize) }
+                .map_or_else(
+                    || {
+                        unsafe { SetLastError(1812) };
+                        0
+                    },
+                    |data| data.as_ptr() as usize,
+                )
+        }
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SizeofResource(instance: Handle, resource: Handle) -> u32 {
+    match unsafe { information(instance, resource) } {
+        Ok((_, found)) => found.bytes,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LockResource(resource: Handle) -> *const c_void {
+    resource as *const c_void
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadStringW(
+    instance: Handle,
+    id: u32,
+    buffer: *mut u16,
+    count: i32,
+) -> i32 {
+    if buffer.is_null() || count < 0 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if count > 0 {
+        unsafe { buffer.write(0) };
+    }
+    let result = (|| -> Result<i32, u32> {
+        let instance = unsafe { module(instance) }?;
+        let instance = unsafe { mui::owner(instance, Name::Id(6), 0) }?;
+        let resources = unsafe { tree(instance) }?;
+        let block = resources
+            .find(Name::Id(6), Name::Id((id >> 4) + 1), &[0, 0x409, 9], true)
+            .map_err(error)?;
+        let data = resources.data(block).map_err(error)?;
+        let text = string_entry(data, (id & 15) as usize).map_err(error)?;
+        if text.as_ptr() as usize & 1 != 0 {
+            return Err(1812);
+        }
+        if count == 0 {
+            unsafe {
+                buffer
+                    .cast::<*const u16>()
+                    .write_unaligned(text.as_ptr().cast())
+            };
+            return Ok((text.len() / 2) as i32);
+        }
+        let copied = (text.len() / 2).min(count as usize - 1);
+        for i in 0..copied {
+            unsafe {
+                buffer
+                    .add(i)
+                    .write(u16::from_le_bytes([text[i * 2], text[i * 2 + 1]]))
+            };
+        }
+        unsafe { buffer.add(copied).write(0) };
+        Ok(copied as i32)
+    })();
+    match result {
+        Ok(count) => count,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}

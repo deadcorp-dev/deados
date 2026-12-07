@@ -1,0 +1,25 @@
+mov r11, rcx
+fxrstor64 [r11 + 256]
+ldmxcsr [r11 + 52]
+mov rax, [r11 + 152]
+mov rdx, [r11 + 248]
+mov [rax - 8], rdx
+push qword ptr [r11 + 68]
+popfq
+lea rsp, [rax - 8]
+mov rax, [r11 + 120]
+mov rcx, [r11 + 128]
+mov rdx, [r11 + 136]
+mov rbx, [r11 + 144]
+mov rbp, [r11 + 160]
+mov rsi, [r11 + 168]
+mov rdi, [r11 + 176]
+mov r8, [r11 + 184]
+mov r9, [r11 + 192]
+mov r10, [r11 + 200]
+mov r12, [r11 + 216]
+mov r13, [r11 + 224]
+mov r14, [r11 + 232]
+mov r15, [r11 + 240]
+mov r11, [r11 + 208]
+ret

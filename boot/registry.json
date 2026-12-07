@@ -1,0 +1,103 @@
+{
+  "SOFTWARE": {
+    "Microsoft\\Windows NT\\CurrentVersion": {
+      "ProductName": {
+        "type": "sz",
+        "data": "DeadOS"
+      },
+      "CurrentMajorVersionNumber": {
+        "type": "dword",
+        "data": 10
+      },
+      "CurrentMinorVersionNumber": {
+        "type": "dword",
+        "data": 0
+      },
+      "CurrentBuildNumber": {
+        "type": "sz",
+        "data": "0"
+      },
+      "ReleaseVersion": {
+        "type": "sz",
+        "data": "0.1.0"
+      },
+      "SystemRoot": {
+        "type": "sz",
+        "data": "C:\\Windows"
+      }
+    },
+    "Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes": {
+      "Segoe UI": {
+        "type": "sz",
+        "data": "Selawik"
+      },
+      "Segoe UI Variable": {
+        "type": "sz",
+        "data": "Selawik"
+      },
+      "MS Shell Dlg": {
+        "type": "sz",
+        "data": "Tahoma"
+      },
+      "MS Shell Dlg 2": {
+        "type": "sz",
+        "data": "Tahoma"
+      },
+      "Microsoft Sans Serif": {
+        "type": "sz",
+        "data": "Tahoma"
+      }
+    },
+    "Classes\\deados": {
+      "": {
+        "type": "sz",
+        "data": "DeadOS system information"
+      },
+      "URL Protocol": {
+        "type": "sz",
+        "data": ""
+      }
+    },
+    "Classes\\deados\\shell\\open\\command": {
+      "": {
+        "type": "expand_sz",
+        "data": "\"%SystemRoot%\\System32\\winver.exe\" \"%1\""
+      }
+    }
+  },
+  "SYSTEM": {
+    "CurrentControlSet\\Services\\bootdisplay": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "DEADOS\\BOOTDISPLAY"}
+    },
+    "CurrentControlSet\\Services\\i8042": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "DEADOS\\I8042"}
+    },
+    "CurrentControlSet\\Services\\ata": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "DEADOS\\ATA_PIO"}
+    },
+    "CurrentControlSet\\Control\\Session Manager\\Environment": {
+      "SystemRoot": {
+        "type": "sz",
+        "data": "C:\\Windows"
+      },
+      "windir": {
+        "type": "sz",
+        "data": "C:\\Windows"
+      },
+      "PATH": {
+        "type": "expand_sz",
+        "data": "%SystemRoot%\\System32"
+      },
+      "LOCALAPPDATA": {
+        "type": "sz",
+        "data": "C:\\Users\\Default\\AppData\\Local"
+      }
+    }
+  }
+}

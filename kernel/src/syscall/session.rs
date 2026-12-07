@@ -1,0 +1,163 @@
+//! Validate resumable user frames and route native service numbers to owners.
+use crate::{
+    arch::{physical, user::Context},
+    drivers::serial::Serial,
+    process::desktop::World,
+};
+use core::fmt::Write;
+use deados_abi as abi;
+use deados_kernel::memory::{Access, RootRetirement};
+pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const Context {
+    let slot = world.scheduler.current_context_mut().unwrap().slot;
+    let space = world.task(slot).space.as_ref().unwrap();
+    assert_eq!(physical::current_root(), space.root());
+    assert!(
+        space.permits(frame.rip, 1, Access::Execute) && space.permits(frame.rsp, 40, Access::Write)
+    );
+    // Kernel physical aliases must use the unchanged boot root. The user root
+    // now intentionally overlays one low identity page with read-only OS data.
+    physical::Physical
+        .retire(space.root())
+        .expect("native kernel root");
+    world.update_shared_data();
+    assert_eq!(
+        frame.flags & ((3 << 12) | (1 << 14) | (1 << 17)),
+        0,
+        "user privilege flags"
+    );
+    frame.flags = (frame.flags & 0x0000_0000_0024_0cd5) | 0x202;
+    world.scheduler.current_context_mut().unwrap().registers = frame;
+    match frame.rax {
+        abi::ERROR_MODE_SERVICE => {
+            let result = if frame.r10 == 0 {
+                u64::from(
+                    world
+                        .processes
+                        .inspect(world.process_refs[slot].as_ref().unwrap())
+                        .unwrap()
+                        .error_mode(),
+                )
+            } else if frame.r10 == 1 && frame.rdx & !0x8003 == 0 {
+                u64::from(
+                    world
+                        .processes
+                        .inspect_mut(world.process_refs[slot].as_ref().unwrap())
+                        .unwrap()
+                        .replace_error_mode(frame.rdx as u32),
+                )
+            } else {
+                u64::MAX
+            };
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
+        abi::CLOCK_SERVICE => {
+            let result = match frame.r10 {
+                0 => world
+                    .clock
+                    .file_time()
+                    .map(|value| value as u64)
+                    .unwrap_or(u64::MAX),
+                1 => world.clock.performance_count(),
+                2 => world.clock.frequency(),
+                _ => u64::MAX,
+            };
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
+        abi::MODULE_SERVICE => {
+            let result = crate::syscall::modules::call(world, slot, frame.r10);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+        }
+        abi::TICK_SERVICE => {
+            world.scheduler.current_context_mut().unwrap().registers.rax =
+                world.clock.milliseconds()
+        }
+        abi::GUI_SERVICE => match crate::syscall::desktop::call(world, slot, &frame) {
+            Ok(Some(value)) => world.scheduler.current_context_mut().unwrap().registers.rax = value,
+            Ok(None) => {}
+            Err(()) => {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: GUI refused role={} op={} a={:#x} b={:#x}",
+                    world.roles[slot],
+                    frame.r10,
+                    frame.rdx,
+                    frame.r8
+                );
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::MAX;
+            }
+        },
+        0x46 => {
+            world.scheduler.current_context_mut().unwrap().registers.rax = 0;
+            world.scheduler.yield_current().unwrap();
+        }
+        0x2c => {
+            let status = world
+                .terminate_process(slot, frame.r10, frame.rdx as u32 as i32)
+                .err()
+                .unwrap_or(0);
+            // Self termination retires this context. A different target leaves
+            // the caller runnable and receives a status in the normal frame.
+            if world.scheduler.current().is_some() {
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+        }
+        0x1c6 => {
+            let result = world.shutdown(slot, frame.r10);
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
+        0x0f | 0x12 | 0x12b | 0x16 | 0x17 => {
+            let result = crate::syscall::registry::call(world, slot, &frame);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+        }
+        abi::FILE_REPLACE_SERVICE
+        | 0x06
+        | 0x08
+        | 0x4b
+        | 0x55
+        | 0x11
+        | 0x27
+        | 0x33
+        | 0x3d
+        | 0x151
+        | 0x14d => {
+            let result = crate::syscall::file::call(world, slot, &frame);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+        }
+        0x19 => {
+            world.scheduler.current_context_mut().unwrap().registers.rax =
+                u64::from(crate::syscall::process::query(world, slot, &frame));
+        }
+        0x18 | 0x1e => {
+            let status = crate::syscall::memory::call(world, slot, &frame);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        0x04 => {
+            if let Some(status) = crate::syscall::process::wait(world, slot, &frame) {
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+        }
+        _ => world.scheduler.current_context_mut().unwrap().registers.rax = 0xc0000002,
+    }
+    if world.scheduler.current().is_some() {
+        world.pump();
+        // A mapping edit ends use of the old root before mutating its tables.
+        // Resume only after all mutable table loans have ended.
+        let root = world
+            .scheduler
+            .current_context_mut()
+            .unwrap()
+            .space
+            .as_ref()
+            .unwrap()
+            .root();
+        if physical::current_root() != root {
+            unsafe { physical::activate(root) };
+        }
+        return &raw const world.scheduler.current_context_mut().unwrap().registers;
+    }
+    let (root, context) = world.next();
+    unsafe {
+        physical::activate(root);
+    }
+    context
+}

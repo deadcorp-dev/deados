@@ -1,0 +1,1093 @@
+//! One filesystem owner for live node identity, metadata and donated byte storage.
+use crate::drivers::boot_file::Source;
+use core::{
+    marker::PhantomData,
+    sync::atomic::{AtomicU64, Ordering},
+};
+static NEXT_DOMAIN: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Directory,
+    File,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Name,
+    OutsideVolume,
+    MissingName,
+    MissingPath,
+    Directory,
+    Capacity,
+    Duplicate,
+    Foreign,
+    ReadOnly,
+    Busy,
+    Image,
+    Deleted,
+    DirectoryNotEmpty,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Basic {
+    pub times: [i64; 4],
+    pub attributes: u32,
+}
+impl Basic {
+    pub fn wire(self) -> [u8; 40] {
+        let mut out = [0; 40];
+        for (dst, time) in out[..32].chunks_exact_mut(8).zip(self.times) {
+            dst.copy_from_slice(&time.to_le_bytes());
+        }
+        out[32..36].copy_from_slice(&self.attributes.to_le_bytes());
+        out
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Info {
+    pub basic: Basic,
+    pub length: Option<u64>,
+    pub writable: bool,
+    pub revision: u64,
+    pub deleted: bool,
+    pub linked: bool,
+    pub descriptions: u32,
+    pub images: u32,
+}
+#[derive(Debug)]
+pub struct Buffers<'a> {
+    pub name: &'a mut [u16],
+    pub data: &'a mut [u8],
+}
+enum Path<'a> {
+    Borrowed(&'a [u16]),
+    Owned { units: &'a mut [u16], length: usize },
+}
+impl Path<'_> {
+    fn units(&self) -> &[u16] {
+        match self {
+            Self::Borrowed(units) => units,
+            Self::Owned { units, length } => &units[..*length],
+        }
+    }
+}
+enum Data<'a> {
+    Directory(Option<&'a mut [u8]>),
+    Immutable(Source<'a>),
+    Writable { bytes: &'a mut [u8], length: usize },
+}
+impl Data<'_> {
+    fn kind(&self) -> Kind {
+        if matches!(self, Self::Directory(_)) {
+            Kind::Directory
+        } else {
+            Kind::File
+        }
+    }
+    fn length(&self) -> Option<u64> {
+        match self {
+            Self::Directory(_) => None,
+            Self::Immutable(source) => Some(source.len()),
+            Self::Writable { length, .. } => Some(*length as u64),
+        }
+    }
+}
+struct Entry<'a> {
+    name: Path<'a>,
+    data: Data<'a>,
+    basic: Basic,
+    revision: u64,
+    descriptions: u32,
+    images: u32,
+    deleted: bool,
+    linked: bool,
+    id: u64,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Node<'a> {
+    domain: u64,
+    index: usize,
+    generation: u64,
+    id: u64,
+    kind: Kind,
+    lifetime: PhantomData<&'a [u8]>,
+}
+impl Node<'_> {
+    pub fn identifier(self) -> u64 {
+        self.id
+    }
+    pub fn volume_identifier(self) -> u64 {
+        self.domain
+    }
+    pub fn same_file(self, other: Self) -> bool {
+        self.domain == other.domain
+            && self.index == other.index
+            && self.generation == other.generation
+    }
+    pub fn kind(self) -> Kind {
+        self.kind
+    }
+}
+pub struct Volume<'a, const N: usize> {
+    domain: u64,
+    root: &'a [u16],
+    entries: [Option<Entry<'a>>; N],
+    generations: [u64; N],
+    free: [Option<Buffers<'a>>; N],
+}
+fn fold(unit: u16) -> u16 {
+    if (97..=122).contains(&unit) {
+        unit - 32
+    } else {
+        unit
+    }
+}
+fn equal(a: &[u16], b: &[u16], insensitive: bool) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a == b || (insensitive && fold(*a) == fold(*b)))
+}
+fn valid(path: &[u16]) -> bool {
+    path.first() == Some(&92)
+        && path.last() != Some(&92)
+        && !path.contains(&0)
+        && !path
+            .iter()
+            .any(|u| matches!(*u, 34 | 42 | 47 | 58 | 60 | 62 | 63 | 124))
+        && !path.windows(2).any(|p| p == [92, 92])
+        && !path.split(|u| *u == 92).any(|p| p == [46] || p == [46, 46])
+}
+impl<'a, const N: usize> Volume<'a, N> {
+    pub fn new(root: &'a [u16]) -> Result<Self, Error> {
+        if N == 0
+            || N > u32::MAX as usize
+            || root.len() > 1024
+            || !valid(root)
+            || root.iter().any(|u| *u > 127)
+        {
+            return Err(Error::Name);
+        }
+        let mut current = NEXT_DOMAIN.load(Ordering::Relaxed);
+        let domain = loop {
+            let next = current.checked_add(1).ok_or(Error::Capacity)?;
+            match NEXT_DOMAIN.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break current,
+                Err(actual) => current = actual,
+            }
+        };
+        let mut entries = core::array::from_fn(|_| None);
+        entries[0] = Some(Entry {
+            name: Path::Borrowed(root),
+            data: Data::Directory(None),
+            basic: Basic {
+                times: [0; 4],
+                attributes: 16,
+            },
+            revision: 0,
+            descriptions: 0,
+            images: 0,
+            deleted: false,
+            linked: true,
+            id: 1,
+        });
+        Ok(Self {
+            domain,
+            root,
+            entries,
+            generations: [1; N],
+            free: core::array::from_fn(|_| None),
+        })
+    }
+    fn node(&self, index: usize) -> Node<'a> {
+        let entry = self.entries[index].as_ref().unwrap();
+        Node {
+            domain: self.domain,
+            index,
+            generation: self.generations[index],
+            id: entry.id,
+            kind: entry.data.kind(),
+            lifetime: PhantomData,
+        }
+    }
+    fn entry(&self, node: Node<'a>) -> Result<&Entry<'a>, Error> {
+        if node.domain != self.domain || self.generations.get(node.index) != Some(&node.generation)
+        {
+            return Err(Error::Foreign);
+        }
+        self.entries[node.index].as_ref().ok_or(Error::Foreign)
+    }
+    fn entry_mut(&mut self, node: Node<'a>) -> Result<&mut Entry<'a>, Error> {
+        self.entry(node)?;
+        Ok(self.entries[node.index].as_mut().unwrap())
+    }
+    fn find(&self, path: &[u16], insensitive: bool) -> Option<usize> {
+        self.entries.iter().position(|e| {
+            e.as_ref()
+                .is_some_and(|e| e.linked && equal(e.name.units(), path, insensitive))
+        })
+    }
+    fn in_volume(&self, path: &[u16], insensitive: bool) -> bool {
+        path.len() >= self.root.len()
+            && equal(&path[..self.root.len()], self.root, insensitive)
+            && (path.len() == self.root.len() || path[self.root.len()] == 92)
+    }
+    fn admit_name(&self, path: &[u16]) -> Result<(), Error> {
+        if path.len() > 1024 || !valid(path) || path.iter().any(|u| *u > 127) {
+            return Err(Error::Name);
+        }
+        if !self.in_volume(path, true) || path.len() == self.root.len() {
+            return Err(Error::OutsideVolume);
+        }
+        Ok(())
+    }
+    fn available(&self) -> Result<usize, Error> {
+        self.entries
+            .iter()
+            .position(|e| e.is_none())
+            .ok_or(Error::Capacity)
+    }
+    fn fresh_id(&self, index: usize) -> Result<u64, Error> {
+        self.generations[index]
+            .checked_sub(1)
+            .and_then(|g| g.checked_mul(1u64 << 32))
+            .and_then(|g| g.checked_add(index as u64 + 1))
+            .ok_or(Error::Capacity)
+    }
+    pub fn add_file(
+        &mut self,
+        path: &'a [u16],
+        bytes: &'a [u8],
+        basic: Basic,
+    ) -> Result<(), Error> {
+        self.admit_name(path)?;
+        if basic.attributes & 16 != 0 {
+            return Err(Error::Name);
+        }
+        if self.find(path, true).is_some() {
+            return Err(Error::Duplicate);
+        }
+        let mut needed = 1;
+        for at in self.root.len() + 1..path.len() {
+            if path[at] == 92 {
+                match self.find(&path[..at], true) {
+                    Some(i) if self.entries[i].as_ref().unwrap().data.kind() != Kind::Directory => {
+                        return Err(Error::MissingPath);
+                    }
+                    Some(_) => {}
+                    None => needed += 1,
+                }
+            }
+        }
+        if self.entries.iter().filter(|e| e.is_none()).count() < needed {
+            return Err(Error::Capacity);
+        }
+        for at in self.root.len() + 1..path.len() {
+            if path[at] == 92 && self.find(&path[..at], true).is_none() {
+                let index = self.available()?;
+                self.entries[index] = Some(Entry {
+                    name: Path::Borrowed(&path[..at]),
+                    data: Data::Directory(None),
+                    basic: Basic {
+                        times: [0; 4],
+                        attributes: 16,
+                    },
+                    revision: 0,
+                    descriptions: 0,
+                    images: 0,
+                    deleted: false,
+                    linked: true,
+                    id: self.fresh_id(index)?,
+                });
+            }
+        }
+        let index = self.available()?;
+        self.entries[index] = Some(Entry {
+            name: Path::Borrowed(path),
+            data: Data::Immutable(Source::new(bytes)),
+            basic,
+            revision: 0,
+            descriptions: 0,
+            images: 0,
+            deleted: false,
+            linked: true,
+            id: self.fresh_id(index)?,
+        });
+        Ok(())
+    }
+    pub fn info(&self, node: Node<'a>) -> Result<Info, Error> {
+        let entry = self.entry(node)?;
+        Ok(Info {
+            basic: entry.basic,
+            length: entry.data.length(),
+            writable: matches!(entry.name, Path::Owned { .. })
+                && (node.kind() == Kind::Directory || entry.basic.attributes & 1 == 0),
+            revision: entry.revision,
+            deleted: entry.deleted,
+            linked: entry.linked,
+            descriptions: entry.descriptions,
+            images: entry.images,
+        })
+    }
+    pub fn name(&self, node: Node<'a>) -> Result<&[u16], Error> {
+        Ok(self.entry(node)?.name.units())
+    }
+    pub fn immutable_bytes(&self, node: Node<'a>) -> Option<&'a [u8]> {
+        match &self.entry(node).ok()?.data {
+            Data::Immutable(source) => Some(source.bytes()),
+            _ => None,
+        }
+    }
+    pub fn data(&self, node: Node<'a>) -> Result<&[u8], Error> {
+        match &self.entry(node)?.data {
+            Data::Immutable(source) => Ok(source.bytes()),
+            Data::Writable { bytes, length } => Ok(&bytes[..*length]),
+            _ => Err(Error::Directory),
+        }
+    }
+    pub fn read_at(&self, node: Node<'a>, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
+        let bytes = self.data(node)?;
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let count = output.len().min(bytes.len() - start);
+        output[..count].copy_from_slice(&bytes[start..start + count]);
+        Ok(count)
+    }
+    pub fn donate(&mut self, buffers: Buffers<'a>) -> Result<(), Buffers<'a>> {
+        if self.free.iter().filter(|s| s.is_some()).count()
+            + self
+                .entries
+                .iter()
+                .flatten()
+                .filter(|e| matches!(e.name, Path::Owned { .. }))
+                .count()
+            >= N
+        {
+            return Err(buffers);
+        }
+        if let Some(slot) = self.free.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(buffers);
+            Ok(())
+        } else {
+            Err(buffers)
+        }
+    }
+    pub fn install_owned(
+        &mut self,
+        path: &[u16],
+        kind: Kind,
+        basic: Basic,
+        bytes: &[u8],
+        id: Option<u64>,
+    ) -> Result<Node<'a>, Error> {
+        self.admit_name(path)?;
+        if self.find(path, true).is_some() {
+            return Err(Error::Duplicate);
+        }
+        let index = self.available()?;
+        let pool = self
+            .free
+            .iter()
+            .position(|b| {
+                b.as_ref()
+                    .is_some_and(|b| path.len() <= b.name.len() && bytes.len() <= b.data.len())
+            })
+            .ok_or(Error::Capacity)?;
+        let id = match id {
+            Some(id) => id,
+            None => self.fresh_id(index)?,
+        };
+        if id == 0 || self.entries.iter().flatten().any(|e| e.id == id) {
+            return Err(Error::Duplicate);
+        }
+        if kind == Kind::Directory && !bytes.is_empty() {
+            return Err(Error::Directory);
+        }
+        let buffers = self.free[pool].take().unwrap();
+        buffers.name[..path.len()].copy_from_slice(path);
+        buffers.data.fill(0);
+        buffers.data[..bytes.len()].copy_from_slice(bytes);
+        self.entries[index] = Some(Entry {
+            name: Path::Owned {
+                units: buffers.name,
+                length: path.len(),
+            },
+            data: if kind == Kind::Directory {
+                Data::Directory(Some(buffers.data))
+            } else {
+                Data::Writable {
+                    bytes: buffers.data,
+                    length: bytes.len(),
+                }
+            },
+            basic: Basic {
+                attributes: if kind == Kind::Directory {
+                    basic.attributes | 16
+                } else {
+                    basic.attributes & !16
+                },
+                ..basic
+            },
+            revision: 0,
+            descriptions: 0,
+            images: 0,
+            deleted: false,
+            linked: true,
+            id,
+        });
+        Ok(self.node(index))
+    }
+    pub fn parent(&self, path: &[u16]) -> Result<Node<'a>, Error> {
+        let end = path.iter().rposition(|u| *u == 92).ok_or(Error::Name)?;
+        let node = self
+            .lookup(None, &path[..end], true)
+            .map_err(|_| Error::MissingPath)?;
+        if node.kind() != Kind::Directory {
+            return Err(Error::MissingPath);
+        }
+        Ok(node)
+    }
+    pub fn can_create(&self, path: &[u16]) -> Result<(), Error> {
+        self.admit_name(path)?;
+        if let Some(index) = self.find(path, true) {
+            return Err(if self.entries[index].as_ref().unwrap().deleted {
+                Error::Deleted
+            } else {
+                Error::Duplicate
+            });
+        }
+        if !self.info(self.parent(path)?)?.writable {
+            return Err(Error::ReadOnly);
+        }
+        self.available()?;
+        if !self
+            .free
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|b| b.name.len() >= path.len()))
+        {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+    pub fn can_supersede(&self, node: Node<'a>, path: &[u16]) -> Result<(), Error> {
+        self.can_rename(node, path)?;
+        self.can_delete(node)?;
+        if self.info(node)?.descriptions == 0 {
+            return Ok(());
+        }
+        self.available()?;
+        if !self
+            .free
+            .iter()
+            .any(|b| b.as_ref().is_some_and(|b| b.name.len() >= path.len()))
+        {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+    pub fn retain(&mut self, node: Node<'a>) -> Result<(), Error> {
+        let e = self.entry_mut(node)?;
+        if e.deleted {
+            return Err(Error::Deleted);
+        }
+        e.descriptions = e.descriptions.checked_add(1).ok_or(Error::Capacity)?;
+        Ok(())
+    }
+    /// An executable mapping retains the file identity independently of open
+    /// descriptions. It permits ordinary readers but excludes data mutation
+    /// and deletion until the final image view is retired.
+    pub fn can_retain_image(&self, node: Node<'a>) -> Result<(), Error> {
+        let entry = self.entry(node)?;
+        if entry.deleted {
+            return Err(Error::Deleted);
+        }
+        if node.kind() != Kind::File {
+            return Err(Error::Directory);
+        }
+        entry.images.checked_add(1).ok_or(Error::Capacity)?;
+        Ok(())
+    }
+    pub fn retain_image(&mut self, node: Node<'a>) -> Result<(), Error> {
+        self.can_retain_image(node)?;
+        self.entry_mut(node)?.images += 1;
+        Ok(())
+    }
+    pub fn release_image(&mut self, node: Node<'a>) -> Result<(), Error> {
+        let entry = self.entry_mut(node)?;
+        entry.images = entry.images.checked_sub(1).ok_or(Error::Foreign)?;
+        Ok(())
+    }
+    pub fn release(&mut self, node: Node<'a>) -> Result<(), Error> {
+        let e = self.entry_mut(node)?;
+        e.descriptions = e.descriptions.checked_sub(1).ok_or(Error::Foreign)?;
+        if e.deleted && e.descriptions == 0 {
+            self.remove(node)?;
+        }
+        Ok(())
+    }
+    pub fn write_at(
+        &mut self,
+        node: Node<'a>,
+        offset: u64,
+        data: &[u8],
+        time: i64,
+    ) -> Result<(), Error> {
+        if self.info(node)?.images != 0 {
+            return Err(Error::Busy);
+        }
+        if !self.info(node)?.writable {
+            return Err(Error::ReadOnly);
+        }
+        let e = self.entry_mut(node)?;
+        let next = e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        let Data::Writable { bytes, length } = &mut e.data else {
+            return Err(Error::Directory);
+        };
+        let at = usize::try_from(offset).map_err(|_| Error::Capacity)?;
+        let end = at
+            .checked_add(data.len())
+            .filter(|end| *end <= bytes.len())
+            .ok_or(Error::Capacity)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        if at > *length {
+            bytes[*length..at].fill(0);
+        }
+        bytes[at..end].copy_from_slice(data);
+        *length = (*length).max(end);
+        e.revision = next;
+        e.basic.times[2] = time;
+        e.basic.times[3] = time;
+        e.basic.attributes |= 32;
+        Ok(())
+    }
+    pub fn set_len(&mut self, node: Node<'a>, length: u64, time: i64) -> Result<(), Error> {
+        if self.info(node)?.images != 0 {
+            return Err(Error::Busy);
+        }
+        if !self.info(node)?.writable {
+            return Err(Error::ReadOnly);
+        }
+        let e = self.entry_mut(node)?;
+        let next = e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        let Data::Writable { bytes, length: old } = &mut e.data else {
+            return Err(Error::Directory);
+        };
+        let length = usize::try_from(length)
+            .ok()
+            .filter(|n| *n <= bytes.len())
+            .ok_or(Error::Capacity)?;
+        if length > *old {
+            bytes[*old..length].fill(0);
+        }
+        *old = length;
+        e.revision = next;
+        e.basic.times[2] = time;
+        e.basic.times[3] = time;
+        e.basic.attributes |= 32;
+        Ok(())
+    }
+    pub fn capacity(&self, node: Node<'a>) -> Result<usize, Error> {
+        match &self.entry(node)?.data {
+            Data::Writable { bytes, .. } => Ok(bytes.len()),
+            _ => Err(Error::ReadOnly),
+        }
+    }
+    pub fn can_rename(&self, node: Node<'a>, path: &[u16]) -> Result<(), Error> {
+        self.can_rename_over(node, path, None)
+    }
+    pub fn can_rename_over(
+        &self,
+        node: Node<'a>,
+        path: &[u16],
+        target: Option<Node<'a>>,
+    ) -> Result<(), Error> {
+        self.admit_name(path)?;
+        let e = self.entry(node)?;
+        if e.deleted {
+            return Err(Error::Deleted);
+        }
+        if !self.info(node)?.writable || node.kind() != Kind::File {
+            return Err(Error::ReadOnly);
+        }
+        if !self.info(self.parent(path)?)?.writable {
+            return Err(Error::ReadOnly);
+        }
+        let Path::Owned { units, .. } = &e.name else {
+            return Err(Error::ReadOnly);
+        };
+        if path.len() > units.len() {
+            return Err(Error::Capacity);
+        }
+        e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        match (self.find(path, true), target) {
+            (Some(index), Some(target))
+                if index != node.index && self.node(index).same_file(target) =>
+            {
+                if target.kind() != Kind::File {
+                    return Err(Error::Directory);
+                }
+                self.can_delete(target)?;
+            }
+            (Some(index), None) if index == node.index => {}
+            (None, None) => {}
+            _ => return Err(Error::Duplicate),
+        }
+        Ok(())
+    }
+    pub fn rename(&mut self, node: Node<'a>, path: &[u16]) -> Result<(), Error> {
+        self.rename_over(node, path, None)
+    }
+    pub fn rename_over(
+        &mut self,
+        node: Node<'a>,
+        path: &[u16],
+        target: Option<Node<'a>>,
+    ) -> Result<(), Error> {
+        self.can_rename_over(node, path, target)?;
+        if let Some(target) = target {
+            self.unlink(target)?;
+        }
+        let e = self.entry_mut(node)?;
+        let next = e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        let Path::Owned { units, length } = &mut e.name else {
+            return Err(Error::ReadOnly);
+        };
+        units[..path.len()].copy_from_slice(path);
+        *length = path.len();
+        e.revision = next;
+        Ok(())
+    }
+    pub fn set_basic(&mut self, node: Node<'a>, basic: Basic) -> Result<(), Error> {
+        let e = self.entry_mut(node)?;
+        if !matches!(e.name, Path::Owned { .. })
+            || (basic.attributes & 16 != 0) != (node.kind() == Kind::Directory)
+        {
+            return Err(Error::ReadOnly);
+        }
+        let next = e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        e.basic = basic;
+        e.revision = next;
+        Ok(())
+    }
+    pub fn restore(&mut self, node: Node<'a>) -> Result<(), Error> {
+        let e = self.entry_mut(node)?;
+        if !e.linked {
+            return Err(Error::Deleted);
+        }
+        e.deleted = false;
+        Ok(())
+    }
+    pub fn unlink(&mut self, node: Node<'a>) -> Result<(), Error> {
+        self.can_delete(node)?;
+        let e = self.entry_mut(node)?;
+        e.deleted = true;
+        e.linked = false;
+        if e.descriptions == 0 {
+            self.remove(node)?;
+        }
+        Ok(())
+    }
+    pub fn can_delete(&self, node: Node<'a>) -> Result<(), Error> {
+        if self.info(node)?.images != 0 {
+            return Err(Error::Image);
+        }
+        if self.info(node)?.deleted {
+            return Err(Error::Deleted);
+        }
+        if !self.info(node)?.writable {
+            return Err(Error::ReadOnly);
+        }
+        if node.kind() == Kind::Directory {
+            let parent = self.name(node)?;
+            if self.entries.iter().flatten().any(|e| {
+                let path = e.name.units();
+                e.linked
+                    && path.len() > parent.len()
+                    && path[parent.len()] == 92
+                    && equal(&path[..parent.len()], parent, true)
+            }) {
+                return Err(Error::DirectoryNotEmpty);
+            }
+        }
+        Ok(())
+    }
+    pub fn delete(&mut self, node: Node<'a>) -> Result<(), Error> {
+        self.can_delete(node)?;
+        let e = self.entry_mut(node)?;
+        e.deleted = true;
+        if e.descriptions == 0 {
+            self.remove(node)?;
+        }
+        Ok(())
+    }
+    fn remove(&mut self, node: Node<'a>) -> Result<(), Error> {
+        let e = self.entry(node)?;
+        if e.descriptions != 0 || e.images != 0 {
+            return Err(Error::Busy);
+        }
+        let next = self.generations[node.index]
+            .checked_add(1)
+            .ok_or(Error::Capacity)?;
+        let entry = self.entries[node.index].take().unwrap();
+        let Path::Owned { units, .. } = entry.name else {
+            self.entries[node.index] = Some(entry);
+            return Err(Error::ReadOnly);
+        };
+        let data = match entry.data {
+            Data::Directory(Some(data)) | Data::Writable { bytes: data, .. } => data,
+            _ => unreachable!("owned entry carries donated buffers"),
+        };
+        self.generations[node.index] = next;
+        self.donate(Buffers { name: units, data })
+            .map_err(|_| Error::Capacity)
+    }
+    pub fn lookup(
+        &self,
+        root: Option<Node<'a>>,
+        path: &[u16],
+        insensitive: bool,
+    ) -> Result<Node<'a>, Error> {
+        if path.contains(&0) || path.len() > 1024 || insensitive && path.iter().any(|u| *u > 127) {
+            return Err(Error::Name);
+        }
+        let mut joined = [0; 1024];
+        let path = if let Some(root) = root {
+            if self.entry(root)?.deleted {
+                return Err(Error::Deleted);
+            }
+            if root.kind() != Kind::Directory {
+                return Err(Error::Directory);
+            }
+            if path.is_empty() {
+                return Ok(root);
+            }
+            if path.first() == Some(&92) {
+                return Err(Error::Name);
+            }
+            let prefix = self.name(root)?;
+            let length = prefix.len() + 1 + path.len();
+            if length > joined.len() {
+                return Err(Error::Name);
+            }
+            joined[..prefix.len()].copy_from_slice(prefix);
+            joined[prefix.len()] = 92;
+            joined[prefix.len() + 1..length].copy_from_slice(path);
+            &joined[..length]
+        } else {
+            path
+        };
+        if !valid(path) {
+            return Err(Error::Name);
+        }
+        if !self.in_volume(path, insensitive) {
+            return Err(Error::OutsideVolume);
+        }
+        if let Some(index) = self.find(path, insensitive) {
+            if self.entries[index].as_ref().unwrap().deleted {
+                return Err(Error::Deleted);
+            }
+            return Ok(self.node(index));
+        }
+        let parent = path.iter().rposition(|u| *u == 92).unwrap();
+        if self
+            .find(&path[..parent], insensitive)
+            .is_some_and(|i| self.entries[i].as_ref().unwrap().data.kind() == Kind::Directory)
+        {
+            Err(Error::MissingName)
+        } else {
+            Err(Error::MissingPath)
+        }
+    }
+    pub fn entries(&self) -> impl Iterator<Item = Node<'a>> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.as_ref().filter(|e| !e.deleted).map(|_| self.node(i)))
+    }
+    pub fn child(
+        &self,
+        directory: Node<'a>,
+        ordinal: usize,
+    ) -> Result<Option<(Node<'a>, &[u16])>, Error> {
+        self.entry(directory)?;
+        if directory.kind() != Kind::Directory {
+            return Err(Error::Directory);
+        }
+        let parent = self.name(directory)?;
+        Ok(self
+            .entries()
+            .filter_map(|node| {
+                let path = self.name(node).ok()?;
+                if path.len() <= parent.len() + 1
+                    || !equal(&path[..parent.len()], parent, true)
+                    || path[parent.len()] != 92
+                {
+                    return None;
+                }
+                let name = &path[parent.len() + 1..];
+                if name.contains(&92) {
+                    None
+                } else {
+                    Some((node, name))
+                }
+            })
+            .nth(ordinal))
+    }
+    pub fn relative_name(&self, node: Node<'a>) -> Result<&[u16], Error> {
+        let path = self.name(node)?;
+        if path.len() == self.root.len() {
+            Ok(&[92])
+        } else {
+            Ok(&path[self.root.len()..])
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::vec::Vec;
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+    #[test]
+    fn file_loans_metadata_relative_names_and_short_reads_share_actual_storage() {
+        let root = wide("\\Device\\BootVolume");
+        let path = wide("\\Device\\BootVolume\\Windows\\a.exe");
+        let directory = wide("\\Device\\BootVolume\\Windows");
+        let mut volume = Volume::<8>::new(&root).unwrap();
+        let bytes = [1, 2, 3, 4];
+        let basic = Basic {
+            times: [7, 8, 9, 10],
+            attributes: 0x21,
+        };
+        volume.add_file(&path, &bytes, basic).unwrap();
+        let folder = volume.lookup(None, &directory, true).unwrap();
+        let file = volume.lookup(Some(folder), &wide("A.EXE"), true).unwrap();
+        assert_eq!(
+            volume.immutable_bytes(file).unwrap().as_ptr(),
+            bytes.as_ptr()
+        );
+        assert_eq!(volume.info(file).unwrap().length, Some(4));
+        assert_eq!(volume.info(file).unwrap().basic, basic);
+        let mut out = [0xa5; 4];
+        assert_eq!(volume.read_at(file, 2, &mut out), Ok(2));
+        assert_eq!(out, [3, 4, 0xa5, 0xa5]);
+        assert_eq!(volume.read_at(file, u64::MAX, &mut out), Ok(0));
+        assert_eq!(volume.read_at(folder, 0, &mut out), Err(Error::Directory));
+        assert_eq!(volume.info(file).unwrap().basic.wire()[32], 0x21);
+        assert!(file.same_file(volume.lookup(None, &path, true).unwrap()));
+    }
+    #[test]
+    fn failed_install_is_atomic_and_foreign_directories_cannot_select_another_volume() {
+        let root = wide("\\Device\\BootVolume");
+        let path = wide("\\Device\\BootVolume\\one\\two\\a.exe");
+        let mut volume = Volume::<3>::new(&root).unwrap();
+        assert_eq!(
+            volume.add_file(
+                &path,
+                &[1],
+                Basic {
+                    times: [0; 4],
+                    attributes: 0x21
+                }
+            ),
+            Err(Error::Capacity)
+        );
+        assert_eq!(volume.entries().count(), 1);
+        let foreign = Volume::<3>::new(&root).unwrap();
+        let foreign = foreign.lookup(None, &root, true).unwrap();
+        assert_eq!(
+            volume.lookup(Some(foreign), &wide("a"), true).unwrap_err(),
+            Error::Foreign
+        );
+        assert_eq!(
+            volume
+                .lookup(None, &wide("\\Device\\BootVolume\\missing\\a"), true)
+                .unwrap_err(),
+            Error::MissingPath
+        );
+        assert_eq!(
+            volume
+                .lookup(None, &wide("\\Device\\BootVolume\\a"), true)
+                .unwrap_err(),
+            Error::MissingName
+        );
+    }
+    #[test]
+    fn live_nodes_follow_writes_renames_and_delete_pending_until_final_release() {
+        let root = wide("\\V");
+        let folder = wide("\\V\\Data");
+        let path = wide("\\V\\data\\a");
+        let renamed = wide("\\V\\Data\\b");
+        let mut folder_name = [0; 32];
+        let mut folder_data = [];
+        let mut file_name = [0; 32];
+        let mut file_data = [0xa5; 16];
+        let mut volume = Volume::<3>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut folder_name,
+                data: &mut folder_data,
+            })
+            .unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut file_name,
+                data: &mut file_data,
+            })
+            .unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 0,
+        };
+        let directory = volume
+            .install_owned(&folder, Kind::Directory, basic, &[], None)
+            .unwrap();
+        let node = volume
+            .install_owned(&path, Kind::File, basic, &[1, 2], None)
+            .unwrap();
+        volume.retain(node).unwrap();
+        assert!(
+            volume
+                .child(directory, 0)
+                .unwrap()
+                .unwrap()
+                .0
+                .same_file(node)
+        );
+        volume.write_at(node, 4, &[7], 10).unwrap();
+        assert_eq!(volume.data(node).unwrap(), &[1, 2, 0, 0, 7]);
+        assert_eq!(volume.info(node).unwrap().length, Some(5));
+        assert_eq!(volume.info(node).unwrap().basic.times, [0, 0, 10, 10]);
+        let before = volume.info(node).unwrap().revision;
+        assert_eq!(volume.write_at(node, 15, &[8, 9], 11), Err(Error::Capacity));
+        assert_eq!(volume.info(node).unwrap().revision, before);
+        volume.set_len(node, 1, 12).unwrap();
+        volume.set_len(node, 5, 13).unwrap();
+        assert_eq!(volume.data(node).unwrap(), &[1, 0, 0, 0, 0]);
+        volume.rename(node, &renamed).unwrap();
+        assert_eq!(volume.name(node).unwrap(), renamed);
+        assert!(volume.lookup(None, &renamed, true).unwrap().same_file(node));
+        assert_eq!(
+            volume.lookup(None, &path, true).unwrap_err(),
+            Error::MissingName
+        );
+        assert_eq!(volume.delete(directory), Err(Error::DirectoryNotEmpty));
+        volume.delete(node).unwrap();
+        assert_eq!(
+            volume.lookup(None, &renamed, true).unwrap_err(),
+            Error::Deleted
+        );
+        assert!(volume.child(directory, 0).unwrap().is_none());
+        assert_eq!(volume.retain(node), Err(Error::Deleted));
+        volume.write_at(node, 0, &[9], 14).unwrap();
+        assert_eq!(volume.data(node).unwrap(), &[9, 0, 0, 0, 0]);
+        volume.release(node).unwrap();
+        assert_eq!(volume.info(node).unwrap_err(), Error::Foreign);
+        let replacement = volume
+            .install_owned(&renamed, Kind::File, basic, &[6], None)
+            .unwrap();
+        assert!(!node.same_file(replacement));
+        assert_ne!(node.identifier(), replacement.identifier());
+        assert_eq!(volume.data(replacement).unwrap(), &[6]);
+    }
+    #[test]
+    fn rejected_install_keeps_buffers_and_file_identity_available() {
+        let mut name = [0; 32];
+        let mut data = [0; 8];
+        let root = wide("\\V");
+        let path = wide("\\V\\a");
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 0,
+        };
+        let mut volume = Volume::<2>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut data,
+            })
+            .unwrap();
+        assert_eq!(
+            volume
+                .install_owned(&path, Kind::File, basic, &[1], Some(1))
+                .unwrap_err(),
+            Error::Duplicate
+        );
+        let node = volume
+            .install_owned(&path, Kind::File, basic, &[1], Some(100))
+            .unwrap();
+        assert_eq!(node.identifier(), 100);
+        volume.delete(node).unwrap();
+        assert!(
+            volume
+                .install_owned(&path, Kind::File, basic, &[2], None)
+                .is_ok()
+        );
+    }
+    #[test]
+    fn replaced_open_nodes_keep_private_bytes_and_pending_deletion_can_be_cancelled() {
+        let root = wide("\\V");
+        let folder = wide("\\V\\D");
+        let source_name = wide("\\V\\D\\src");
+        let destination = wide("\\V\\D\\dst");
+        let mut names = [[0; 32]; 3];
+        let mut bytes = [[0; 16]; 3];
+        let mut volume = Volume::<8>::new(&root).unwrap();
+        for (name, data) in names.iter_mut().zip(bytes.iter_mut()) {
+            volume.donate(Buffers { name, data }).unwrap();
+        }
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 0,
+        };
+        volume
+            .install_owned(&folder, Kind::Directory, basic, &[], None)
+            .unwrap();
+        let source = volume
+            .install_owned(&source_name, Kind::File, basic, b"new", None)
+            .unwrap();
+        let old = volume
+            .install_owned(&destination, Kind::File, basic, b"old", None)
+            .unwrap();
+        volume.retain(old).unwrap();
+        volume.rename_over(source, &destination, Some(old)).unwrap();
+        assert!(
+            volume
+                .lookup(None, &destination, true)
+                .unwrap()
+                .same_file(source)
+        );
+        assert!(!volume.info(old).unwrap().linked);
+        assert_eq!(volume.data(old).unwrap(), b"old");
+        volume.write_at(old, 0, b"xxx", 1).unwrap();
+        assert_eq!(volume.data(source).unwrap(), b"new");
+        assert_eq!(volume.restore(old), Err(Error::Deleted));
+        volume.release(old).unwrap();
+        assert_eq!(volume.info(old).unwrap_err(), Error::Foreign);
+        volume.retain(source).unwrap();
+        volume.delete(source).unwrap();
+        let directory = volume.lookup(None, &folder, true).unwrap();
+        assert_eq!(volume.delete(directory), Err(Error::DirectoryNotEmpty));
+        assert!(volume.info(source).unwrap().linked);
+        assert_eq!(
+            volume.lookup(None, &destination, true).unwrap_err(),
+            Error::Deleted
+        );
+        volume.restore(source).unwrap();
+        volume.release(source).unwrap();
+        assert!(
+            volume
+                .lookup(None, &destination, true)
+                .unwrap()
+                .same_file(source)
+        );
+    }
+}

@@ -1,0 +1,188 @@
+//! Process identity, primary security, handle book, and image lifetime.
+mod image;
+pub mod modules;
+pub mod stack;
+pub mod startup;
+pub mod shared_data;
+use crate::{
+    objects::{HandleTable, Secured},
+    security::{Descriptor, GenericMapping, Token, check_access},
+};
+use core::sync::atomic::{AtomicU32, Ordering};
+pub use image::{ReadyImage, Segment, StackLayout, UnboundImage};
+
+static NEXT_PID: AtomicU32 = AtomicU32::new(8); // zero/idle and System's PID 4 stay reserved
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessId(u32);
+impl ProcessId {
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Created,
+    Active,
+    Exiting(i32),
+    Exited(i32),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Image(deados_pe::Error),
+    UnsupportedImage,
+    Address,
+    WritableCode,
+    Identity,
+    State,
+    Busy,
+    Security(crate::security::Error),
+}
+
+#[derive(Debug)]
+pub struct Process<'s, 'f, const H: usize = 64> {
+    id: ProcessId,
+    state: State,
+    image: ReadyImage<'s, 'f>,
+    token: Token,
+    handles: HandleTable<H>,
+    dacl: Option<&'f [u8]>,
+    parent: Option<ProcessId>,
+    error_mode: u32,
+}
+const MAPPING: GenericMapping = GenericMapping {
+    read: 0x20410,
+    write: 0x20bea,
+    execute: 0x121001,
+    all: 0x1fffff,
+};
+impl<'s, 'f, const H: usize> Process<'s, 'f, H> {
+    pub fn new(
+        image: ReadyImage<'s, 'f>,
+        token: Token,
+        dacl: Option<&'f [u8]>,
+    ) -> Result<Self, Error> {
+        if image.is_library() {
+            return Err(Error::UnsupportedImage);
+        }
+        check_access(
+            &token,
+            Descriptor {
+                owner: token.user(),
+                dacl,
+            },
+            0,
+            MAPPING,
+            MAPPING.all,
+        )
+        .map_err(Error::Security)?;
+        let mut current = NEXT_PID.load(Ordering::Relaxed);
+        let id = loop {
+            let next = current.checked_add(4).ok_or(Error::Identity)?;
+            match NEXT_PID.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break ProcessId(current),
+                Err(actual) => current = actual,
+            }
+        };
+        Ok(Self {
+            id,
+            state: State::Created,
+            image,
+            token,
+            handles: HandleTable::new(),
+            dacl,
+            parent: None,
+            error_mode: 0,
+        })
+    }
+    pub fn id(&self) -> ProcessId {
+        self.id
+    }
+    pub fn parent(&self) -> Option<ProcessId> {
+        self.parent
+    }
+    pub fn set_parent(&mut self, parent: ProcessId) -> Result<(), Error> {
+        if self.state != State::Created || self.parent.is_some() || parent == self.id {
+            return Err(Error::State);
+        }
+        self.parent = Some(parent);
+        Ok(())
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    pub fn error_mode(&self) -> u32 {
+        self.error_mode
+    }
+    pub fn replace_error_mode(&mut self, mode: u32) -> u32 {
+        core::mem::replace(&mut self.error_mode, mode)
+    }
+    pub fn token(&self) -> &Token {
+        &self.token
+    }
+    pub fn adjust_privilege(
+        &mut self,
+        privilege: crate::security::Privilege,
+        enabled: bool,
+    ) -> Result<bool, crate::security::Error> {
+        self.token.adjust_privilege(privilege, enabled)
+    }
+    pub fn image(&self) -> &ReadyImage<'s, 'f> {
+        &self.image
+    }
+    pub fn handles(&self) -> &HandleTable<H> {
+        &self.handles
+    }
+    pub fn handles_mut(&mut self) -> &mut HandleTable<H> {
+        &mut self.handles
+    }
+    pub(crate) fn activate(&mut self) -> Result<(), Error> {
+        match self.state {
+            State::Created | State::Active => {
+                self.state = State::Active;
+                Ok(())
+            }
+            _ => Err(Error::State),
+        }
+    }
+    pub fn begin_exit(&mut self, status: i32) -> Result<(), Error> {
+        match self.state {
+            State::Created | State::Active => {
+                self.state = State::Exiting(status);
+                Ok(())
+            }
+            State::Exiting(old) if old == status => Ok(()),
+            _ => Err(Error::State),
+        }
+    }
+    pub(crate) fn finish_exit(&mut self) -> Result<(), Error> {
+        if !self.handles.is_empty() {
+            return Err(Error::Busy);
+        }
+        let State::Exiting(status) = self.state else {
+            return Err(Error::State);
+        };
+        self.state = State::Exited(status);
+        Ok(())
+    }
+}
+impl<const H: usize> Secured for Process<'_, '_, H> {
+    fn descriptor(&self) -> Descriptor<'_> {
+        Descriptor {
+            owner: self.token.user(),
+            dacl: self.dacl,
+        }
+    }
+    fn mapping(&self) -> GenericMapping {
+        MAPPING
+    }
+    fn valid_access(&self) -> u32 {
+        MAPPING.all
+    }
+}
+#[cfg(test)]
+pub(crate) mod fixtures;

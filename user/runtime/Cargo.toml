@@ -1,0 +1,36 @@
+[package]
+name = "deados-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Compile the shared implementation as a genuine PE DLL. The application
+# workspace still builds its existing clients while their original import
+# contracts are restored incrementally.
+[lib]
+name = "deados_runtime"
+path = "../win32/src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+default = ["exports"]
+exports = []
+
+[dependencies]
+deados-abi = {path = "../../crates/abi"}
+deados-parameters = {path = "../../crates/parameters"}
+deados-filename = {path = "../../crates/filename"}
+deados-pe = {path = "../../crates/pe"}
+deados-branding = {path = "../branding"}
+deados-time = {path = "../../crates/time"}
+deados-bindings = {path = "../bindings"}
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+codegen-units = 8
+
+[workspace]

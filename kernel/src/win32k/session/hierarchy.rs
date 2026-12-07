@@ -1,0 +1,595 @@
+//! USER child geometry, clipping, focus and captured input for this session.
+use super::*;
+
+impl Window {
+    pub(super) fn insets(self) -> (usize, usize, usize, usize) {
+        if self.caption {
+            (
+                self.border,
+                self.border + deados_abi::CAPTION_HEIGHT as usize,
+                self.border,
+                self.border,
+            )
+        } else {
+            (self.border, self.border, self.border, self.border)
+        }
+    }
+}
+fn intersect(a: Rect, b: Rect) -> Rect {
+    Rect {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+fn contains(rect: Rect, point: (i32, i32)) -> bool {
+    point.0 >= rect.left && point.0 < rect.right && point.1 >= rect.top && point.1 < rect.bottom
+}
+impl Session<'_> {
+    fn parent_window(&self, window: Window) -> Option<Window> {
+        self.windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == window.parent)
+            .copied()
+    }
+    pub(super) fn root_window(&self, mut window: Window) -> Window {
+        while window.child {
+            window = self.parent_window(window).expect("retained child parent");
+        }
+        window
+    }
+    pub(super) fn origin(&self, mut window: Window) -> (i32, i32) {
+        let mut origin = (window.x, window.y);
+        while window.child {
+            let parent = self.parent_window(window).expect("retained child parent");
+            let (left, top, _, _) = parent.insets();
+            origin.0 += parent.x + left as i32;
+            origin.1 += parent.y + top as i32;
+            window = parent;
+        }
+        origin
+    }
+    pub(super) fn visible(&self, mut window: Window) -> bool {
+        loop {
+            if !window.visible {
+                return false;
+            }
+            if !window.child {
+                return true;
+            }
+            window = self.parent_window(window).expect("retained child parent");
+        }
+    }
+    pub(super) fn input_enabled(&self, mut window: Window) -> bool {
+        loop {
+            if !window.enabled {
+                return false;
+            }
+            if !window.child {
+                return true;
+            }
+            window = self.parent_window(window).expect("retained child parent");
+        }
+    }
+    pub(super) fn belongs_to(&self, mut window: Window, ancestor: u32) -> bool {
+        loop {
+            if window.id == ancestor {
+                return true;
+            }
+            if !window.child {
+                return false;
+            }
+            window = self.parent_window(window).expect("retained child parent");
+        }
+    }
+    fn bounds(&self, window: Window) -> Rect {
+        let (x, y) = self.origin(window);
+        Rect {
+            left: x,
+            top: y,
+            right: x + window.width as i32,
+            bottom: y + window.height as i32,
+        }
+    }
+    fn client_bounds(&self, window: Window) -> Rect {
+        let bounds = self.bounds(window);
+        let (l, t, r, b) = window.insets();
+        Rect {
+            left: bounds.left + l as i32,
+            top: bounds.top + t as i32,
+            right: bounds.right - r as i32,
+            bottom: bounds.bottom - b as i32,
+        }
+    }
+    pub fn window_rect(&self, owner: u32, id: u32) -> Result<Rect, Error> {
+        Ok(self.bounds(self.windows[self.index(owner, id)?].unwrap()))
+    }
+    pub fn close_enabled(&mut self, owner: u32, id: u32, enabled: bool) -> Result<(), Error> {
+        let index = self.index(owner, id)?;
+        if !enabled && self.close_press.is_some_and(|(pressed, _)| pressed == id) {
+            self.cancel_close()?;
+        }
+        self.windows[index].as_mut().unwrap().close_enabled = enabled;
+        self.repaint_frame(self.windows[index].unwrap())
+    }
+    pub fn get_focus(&self, owner: u32) -> u32 {
+        self.windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == self.focus && w.owner == owner)
+            .map_or(0, |w| w.id)
+    }
+    pub fn set_focus(&mut self, owner: u32, id: u32) -> Result<u32, Error> {
+        self.set_focus_delivery(owner, id, false)
+    }
+    /// USER performs callbacks synchronously in its own process. Foreign-owner
+    /// notifications still travel through that owner's queue.
+    pub fn set_focus_inline(&mut self, owner: u32, id: u32) -> Result<u32, Error> {
+        self.set_focus_delivery(owner, id, true)
+    }
+    fn set_focus_delivery(&mut self, owner: u32, id: u32, inline: bool) -> Result<u32, Error> {
+        let old = self.get_focus(owner);
+        if id == 0 {
+            if old != 0 {
+                let window = self.windows[self.index(owner, old)?].unwrap();
+                if !inline {
+                    self.send(window, 8, 0, 0, 0)?;
+                }
+                self.focus = 0;
+            }
+            return Ok(old);
+        }
+        let window = self.windows[self.index(owner, id)?].unwrap();
+        if !self.input_enabled(window) {
+            return Err(Error::Handle);
+        }
+        self.activate_delivery(window, inline.then_some(owner))?;
+        Ok(old)
+    }
+    pub fn get_capture(&self, owner: u32) -> u32 {
+        self.windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == self.capture && w.owner == owner)
+            .map_or(0, |w| w.id)
+    }
+    pub fn set_capture(&mut self, owner: u32, id: u32) -> Result<u32, Error> {
+        self.set_capture_delivery(owner, id, false)
+    }
+    pub fn set_capture_inline(&mut self, owner: u32, id: u32) -> Result<u32, Error> {
+        self.set_capture_delivery(owner, id, true)
+    }
+    fn set_capture_delivery(&mut self, owner: u32, id: u32, inline: bool) -> Result<u32, Error> {
+        self.index(owner, id)?;
+        self.cancel_close()?;
+        let previous = self.get_capture(owner);
+        if self.capture != id {
+            if let Some(old) = self
+                .windows
+                .iter()
+                .flatten()
+                .find(|w| w.id == self.capture)
+                .copied()
+            {
+                if !inline || old.owner != owner {
+                    self.send(old, 0x215, 0, i64::from(id), 0)?;
+                }
+            }
+            self.capture = id;
+        }
+        Ok(previous)
+    }
+    pub fn release_capture(&mut self, owner: u32) -> Result<bool, Error> {
+        self.release_capture_delivery(owner, false)
+    }
+    pub fn release_capture_inline(&mut self, owner: u32) -> Result<bool, Error> {
+        self.release_capture_delivery(owner, true)
+    }
+    fn release_capture_delivery(&mut self, owner: u32, inline: bool) -> Result<bool, Error> {
+        let id = self.get_capture(owner);
+        if id == 0 {
+            return Ok(false);
+        }
+        let window = self.windows[self.index(owner, id)?].unwrap();
+        if !inline {
+            self.send(window, 0x215, 0, 0, 0)?;
+        }
+        self.capture = 0;
+        Ok(true)
+    }
+    pub fn key_state(&self, owner: u32, key: u32) -> i16 {
+        if key < 256
+            && self
+                .delivered_keys
+                .iter()
+                .find(|(id, _)| *id == owner)
+                .is_some_and(|(_, keys)| keys[key as usize / 64] & (1u64 << (key % 64)) != 0)
+        {
+            i16::MIN
+        } else {
+            0
+        }
+    }
+    fn paint_tree(&mut self, display: &mut impl Pixels, window: Window, clip: Rect) {
+        if !self.visible(window) {
+            return;
+        }
+        let rect = self.bounds(window);
+        let visible = intersect(rect, clip);
+        {
+            let surface = Surface::new(
+                &mut self.arena[window.offset..window.offset + window.bytes],
+                window.width,
+                window.height,
+                window.width as usize * 4,
+            )
+            .unwrap();
+            for y in visible.top..visible.bottom {
+                for x in visible.left..visible.right {
+                    display.write(
+                        x as u32,
+                        y as u32,
+                        surface
+                            .read((x - rect.left) as u32, (y - rect.top) as u32)
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        let child_clip = intersect(clip, self.client_bounds(window));
+        let mut previous = 0;
+        while let Some(child) = self
+            .windows
+            .iter()
+            .flatten()
+            .filter(|w| w.child && w.parent == window.id && w.visible && w.z > previous)
+            .min_by_key(|w| w.z)
+            .copied()
+        {
+            self.paint_tree(display, child, child_clip);
+            previous = child.z;
+        }
+    }
+    pub fn present(&mut self, display: &mut impl Pixels, cursor: &mut Cursor) {
+        let _ = cursor.hide(display);
+        let screen = Rect {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        };
+        fill_rect(
+            display,
+            DrawRect {
+                left: 0,
+                top: 0,
+                right: screen.right,
+                bottom: screen.bottom,
+            },
+            0x3a6ea5,
+        );
+        let mut previous = 0;
+        while let Some(window) = self
+            .windows
+            .iter()
+            .flatten()
+            .filter(|w| !w.child && w.visible && w.z > previous)
+            .min_by_key(|w| w.z)
+            .copied()
+        {
+            self.paint_tree(display, window, screen);
+            previous = window.z;
+        }
+        let _ = cursor.show(display);
+    }
+    fn hit_child(&self, window: Window, point: (i32, i32)) -> Window {
+        if contains(self.client_bounds(window), point) {
+            if let Some(child) = self
+                .windows
+                .iter()
+                .flatten()
+                .filter(|w| {
+                    w.child
+                        && w.parent == window.id
+                        && w.visible
+                        && contains(self.bounds(**w), point)
+                })
+                .max_by_key(|w| w.z)
+                .copied()
+            {
+                return self.hit_child(child, point);
+            }
+        }
+        window
+    }
+    pub fn input_at(&mut self, event: Event, milliseconds: u64) -> Result<bool, Error> {
+        self.input_time = milliseconds as u32;
+        self.input(event)
+    }
+    pub fn input(&mut self, event: Event) -> Result<bool, Error> {
+        let mut changed = false;
+        match event {
+            Event::Pointer(p) => {
+                let previous = self.pointer;
+                self.pointer.0 = (self.pointer.0 + i32::from(p.dx)).clamp(0, self.width as i32 - 1);
+                self.pointer.1 =
+                    (self.pointer.1 - i32::from(p.dy)).clamp(0, self.height as i32 - 1);
+                let down = p.buttons & 1 != 0 && self.buttons & 1 == 0;
+                let up = p.buttons & 1 == 0 && self.buttons & 1 != 0;
+                let previous_click = self.last_click;
+                if down {
+                    self.last_click = None;
+                }
+                if self.last_click.is_some_and(|(_, x, y, _)| {
+                    self.pointer.0 < x - 2
+                        || self.pointer.0 >= x + 2
+                        || self.pointer.1 < y - 2
+                        || self.pointer.1 >= y + 2
+                }) {
+                    self.last_click = None;
+                }
+                if down {
+                    if let Some((popup, anchor)) = self.popup {
+                        let popup = self
+                            .windows
+                            .iter()
+                            .flatten()
+                            .find(|w| w.id == popup)
+                            .copied();
+                        let anchor = self
+                            .windows
+                            .iter()
+                            .flatten()
+                            .find(|w| w.id == anchor)
+                            .copied();
+                        if let (Some(popup), Some(anchor)) = (popup, anchor) {
+                            if !contains(self.bounds(popup), self.pointer)
+                                && !contains(self.bounds(anchor), self.pointer)
+                            {
+                                self.popup = None;
+                                self.send(popup, 0x1f, 0, 0, 0)?;
+                            }
+                        } else {
+                            self.popup = None;
+                        }
+                    }
+                }
+                if let Some((id, was_inside)) = self.close_press {
+                    let window = self
+                        .windows
+                        .iter()
+                        .flatten()
+                        .find(|w| w.id == id)
+                        .copied()
+                        .ok_or(Error::Handle)?;
+                    let origin = self.origin(window);
+                    let r = crate::win32k::user::frame::close_rect(window.width);
+                    let inside = self.visible(window)
+                        && self.input_enabled(window)
+                        && window.close_enabled
+                        && contains(
+                            Rect {
+                                left: origin.0 + r.left,
+                                right: origin.0 + r.right,
+                                top: origin.1 + r.top,
+                                bottom: origin.1 + r.bottom,
+                            },
+                            self.pointer,
+                        );
+                    if up {
+                        self.cancel_close()?;
+                        if inside {
+                            self.send(window, 0x10, 0, 0, 0)?;
+                        }
+                    } else if inside != was_inside {
+                        self.close_press = Some((id, inside));
+                        self.repaint_frame(window)?;
+                    }
+                    self.buttons = p.buttons;
+                    return Ok(true);
+                }
+                if let Some((id, dx, dy)) = self.drag {
+                    if let Some(window) = self.windows.iter_mut().flatten().find(|w| w.id == id) {
+                        window.x = (self.pointer.0 - dx)
+                            .clamp(32 - window.width as i32, self.width as i32 - 32);
+                        window.y = (self.pointer.1 - dy).clamp(
+                            0,
+                            self.height as i32
+                                - (deados_abi::FRAME_BORDER + deados_abi::CAPTION_HEIGHT),
+                        );
+                        changed = true;
+                    }
+                    if p.buttons & 1 == 0 {
+                        self.drag = None;
+                    }
+                    self.buttons = p.buttons;
+                    return Ok(changed);
+                }
+                let captured = self
+                    .windows
+                    .iter()
+                    .flatten()
+                    .find(|w| w.id == self.capture && self.visible(**w) && self.input_enabled(**w))
+                    .copied();
+                let hit = self
+                    .windows
+                    .iter()
+                    .flatten()
+                    .filter(|w| !w.child && w.visible && contains(self.bounds(**w), self.pointer))
+                    .max_by_key(|w| w.z)
+                    .copied()
+                    .map(|w| self.hit_child(w, self.pointer));
+                if let Some(window) = captured.or(hit) {
+                    if !self.input_enabled(window) {
+                        self.buttons = p.buttons;
+                        return Ok(false);
+                    }
+                    if down && !window.no_activate && captured.is_none() {
+                        let root = self.root_window(window);
+                        self.grant_foreground(root)?;
+                        let focused = self
+                            .windows
+                            .iter()
+                            .flatten()
+                            .find(|w| w.id == self.focus)
+                            .copied();
+                        if focused.is_none_or(|focus| self.root_window(focus).id != root.id) {
+                            self.activate(root)?;
+                        } else {
+                            let index = self.index(root.owner, root.id)?;
+                            self.z += 1;
+                            self.windows[index].as_mut().unwrap().z = self.z;
+                        }
+                        changed = true;
+                    }
+                    let origin = self.origin(window);
+                    let (left, top, _, _) = window.insets();
+                    if captured.is_none()
+                        && window.caption
+                        && self.pointer.1 < origin.1 + top as i32
+                    {
+                        let r = crate::win32k::user::frame::close_rect(window.width);
+                        let local = (self.pointer.0 - origin.0, self.pointer.1 - origin.1);
+                        if down {
+                            if window.system_menu
+                                && contains(
+                                    Rect {
+                                        left: r.left,
+                                        top: r.top,
+                                        right: r.right,
+                                        bottom: r.bottom,
+                                    },
+                                    local,
+                                )
+                            {
+                                if window.close_enabled {
+                                    self.close_press = Some((window.id, true));
+                                    self.repaint_frame(window)?;
+                                    changed = true;
+                                }
+                            } else if local.0 >= deados_abi::FRAME_BORDER
+                                && local.0 < window.width as i32 - deados_abi::FRAME_BORDER
+                                && local.1 >= deados_abi::FRAME_BORDER
+                                && local.1 < top as i32
+                            {
+                                self.drag = Some((window.id, local.0, local.1));
+                            }
+                        }
+                    } else {
+                        let x = self.pointer.0 - origin.0 - left as i32;
+                        let y = self.pointer.1 - origin.1 - top as i32;
+                        let packed = ((u64::from(y as u16) << 16) | u64::from(x as u16)) as i64;
+                        let buttons = u64::from(p.buttons & 3)
+                            | (u64::from(p.buttons & 4) << 2)
+                            | if self.keys[16] { 4 } else { 0 }
+                            | if self.keys[17] { 8 } else { 0 };
+                        if captured.is_some() || x >= 0 && y >= 0 {
+                            if self.pointer != previous {
+                                self.send(window, 0x200, buttons, packed, 0)?;
+                            }
+                            if down || up {
+                                let double = down
+                                    && window.double_clicks
+                                    && previous_click.is_some_and(|(id, x, y, time)| {
+                                        id == window.id
+                                            && self.input_time.wrapping_sub(time) <= 500
+                                            && self.pointer.0 >= x - 2
+                                            && self.pointer.0 < x + 2
+                                            && self.pointer.1 >= y - 2
+                                            && self.pointer.1 < y + 2
+                                    });
+                                if down && !double {
+                                    self.last_click = Some((
+                                        window.id,
+                                        self.pointer.0,
+                                        self.pointer.1,
+                                        self.input_time,
+                                    ));
+                                }
+                                self.send(
+                                    window,
+                                    if double {
+                                        0x203
+                                    } else if down {
+                                        0x201
+                                    } else {
+                                        0x202
+                                    },
+                                    buttons,
+                                    packed,
+                                    0,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                self.buttons = p.buttons;
+            }
+            Event::Key(key) => {
+                if key.pressed && key.virtual_key == 27 && self.close_press.is_some() {
+                    self.cancel_close()?;
+                    return Ok(true);
+                }
+                let alt_before = self.keys[18];
+                let previous = self
+                    .keys
+                    .get(key.virtual_key as usize)
+                    .copied()
+                    .unwrap_or(false);
+                if let Some(state) = self.keys.get_mut(key.virtual_key as usize) {
+                    *state = key.pressed;
+                }
+                if let Some(window) = self
+                    .windows
+                    .iter()
+                    .flatten()
+                    .find(|w| w.id == self.focus && self.visible(**w) && self.input_enabled(**w))
+                    .copied()
+                {
+                    if key.pressed {
+                        changed |= self.grant_foreground(self.root_window(window))?;
+                    }
+                    let alt = self.keys[18] || key.virtual_key == 18 && alt_before;
+                    let system = alt || key.virtual_key == 121;
+                    let lparam = 1
+                        | (i64::from(key.scan) << 16)
+                        | (i64::from(key.extended) << 24)
+                        | (i64::from(alt) << 29)
+                        | (i64::from(previous) << 30)
+                        | (i64::from(!key.pressed) << 31);
+                    self.send(
+                        window,
+                        if system {
+                            if key.pressed { 0x104 } else { 0x105 }
+                        } else if key.pressed {
+                            0x100
+                        } else {
+                            0x101
+                        },
+                        u64::from(key.virtual_key),
+                        lparam,
+                        key.character.map_or(0, |c| 0x80000000 | u32::from(c)),
+                    )?;
+                }
+            }
+            Event::Lost(_) => {
+                self.last_click = None;
+                if let Some(window) = self
+                    .windows
+                    .iter()
+                    .flatten()
+                    .find(|w| w.id == self.capture)
+                    .copied()
+                {
+                    self.release_capture(window.owner)?;
+                }
+                self.buttons = 0;
+                self.keys.fill(false);
+                self.drag = None;
+            }
+        }
+        Ok(changed)
+    }
+}

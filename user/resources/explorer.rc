@@ -1,0 +1,10 @@
+// Application content only. USER owns painting, focus, input and menu lifetime.
+LANGUAGE 9, 1
+100 MENU
+BEGIN
+    POPUP "Start"
+    BEGIN
+        MENUITEM "Run...", 1
+        MENUITEM "Shut down...", 2
+    END
+END
