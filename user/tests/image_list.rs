@@ -31,8 +31,23 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                     }
                 }
                 let info = BitmapInfoHeader::top_down_32(128, 80);
-                require(SetDIBitsToDevice(dc, 0, 0, 128, 80, 0, 0, 0, 80,
-                    pixels.as_ptr().cast(), (&raw const info).cast(), 0) != 0, 81);
+                require(
+                    SetDIBitsToDevice(
+                        dc,
+                        0,
+                        0,
+                        128,
+                        80,
+                        0,
+                        0,
+                        0,
+                        80,
+                        pixels.as_ptr().cast(),
+                        (&raw const info).cast(),
+                        0,
+                    ) != 0,
+                    81,
+                );
                 // ILD_NORMAL defaults to transparent for a newly loaded list;
                 // ILD_TRANSPARENT (1) must preserve the destination mask pixels.
                 for (list, image, x, y, style) in [
@@ -48,8 +63,14 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                 EndPaint(w, &ps);
                 0
             }
-            WM_KEYDOWN if wp == 27 => { DestroyWindow(w); 0 }
-            WM_CLOSE => { DestroyWindow(w); 0 }
+            WM_KEYDOWN if wp == 27 => {
+                DestroyWindow(w);
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(w);
+                0
+            }
             WM_DESTROY => {
                 require(ImageList_Destroy(MASKED) != 0, 83);
                 require(ImageList_Destroy(UNMASKED) != 0, 84);
@@ -66,17 +87,42 @@ pub extern "system" fn start() -> ! {
         let instance = GetModuleHandleW(null());
         MASKED = ImageList_LoadImageW(instance, 101usize as *const u16, 16, 0, 0xff00ff, 0, 0);
         UNMASKED = ImageList_LoadImageW(instance, 101usize as *const u16, 16, 0, 0xffff_ffff, 0, 0);
-        require(!MASKED.is_null() && !UNMASKED.is_null()
-            && ImageList_GetImageCount(MASKED) == 2, 85);
+        require(
+            !MASKED.is_null() && !UNMASKED.is_null() && ImageList_GetImageCount(MASKED) == 2,
+            85,
+        );
         let class = wide("DeadOS.ImageListProbe");
-        require(RegisterClassExW(&WindowClass {
-            size: size_of::<WindowClass>() as u32, style: 0,
-            procedure: Some(procedure), class_extra: 0, window_extra: 0,
-            instance, icon: null_mut(), cursor: null_mut(), background: GetSysColorBrush(15),
-            menu_name: null(), class_name: class.as_ptr(), small_icon: null_mut(),
-        }) != 0, 86);
-        let window = CreateWindowExW(0, class.as_ptr(), wide("Image list regression").as_ptr(),
-            0x80000000, 100, 100, 128, 80, null_mut(), null_mut(), instance, null());
+        require(
+            RegisterClassExW(&WindowClass {
+                size: size_of::<WindowClass>() as u32,
+                style: 0,
+                procedure: Some(procedure),
+                class_extra: 0,
+                window_extra: 0,
+                instance,
+                icon: null_mut(),
+                cursor: null_mut(),
+                background: GetSysColorBrush(15),
+                menu_name: null(),
+                class_name: class.as_ptr(),
+                small_icon: null_mut(),
+            }) != 0,
+            86,
+        );
+        let window = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("Image list regression").as_ptr(),
+            0x80000000,
+            100,
+            100,
+            128,
+            80,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
         require(!window.is_null(), 87);
         ShowWindow(window, 5);
         SetFocus(window);

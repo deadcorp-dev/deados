@@ -64,3 +64,21 @@ application, tree control, property dialog, artwork and read-only PnP
 provider are implemented separately. Console glyphs derive from the
 separately licensed UniVGA font distributed in ReactOS; see
 `fonts/reactos-vga/README.txt` and `LICENSE.txt`.
+
+# RTL8139 networking
+
+Reference revision: `9425bc517909906e8299c99653e2558c618a48bd`,
+`drivers/network/dd/rtl8139/{hardware.c,interrupt.c,rtlhw.h,nic.h,ndis.c}`.
+ReactOS Realtek 8139 driver Copyright (C) 2013 Cameron Gutman,
+GPL-2.0-or-later (GPL-3.0-or-later elected for the compatible Rust work).
+The legacy register layout, 32 KiB receive ring and padding, descriptor
+ownership and initialization sequencing were referenced against the
+[Realtek hardware datasheet](https://people.freebsd.org/~wpaul/RealTek/spec-8139cp%28160%29.pdf).
+DeadOS's `kernel/src/drivers/rtl8139.rs` uses its own boot-CPU polling,
+static DMA ownership, bounds checks and teardown rather than the NDIS APIs.
+
+ReactOS's layered `drivers/network/dd`, `ndis` and `tcpip` structure
+informed separation of the device owner from the protocol state.
+The small Rust wire-format and DHCP state implementation is written from
+RFC 826, 768, 791, 792, 2131, 2132 and 5227; no ReactOS TCP/IP or NDIS
+implementation was copied or linked.

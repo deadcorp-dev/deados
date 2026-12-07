@@ -34,6 +34,71 @@ fn argument(text: &str) -> String {
     string(&first)
 }
 impl Shell {
+    fn ipconfig(&mut self, arg: &str) {
+        use win32::iphlpapi::{GetAdaptersInfo, IpAdapterInfo};
+        let all = arg.trim().eq_ignore_ascii_case("/all");
+        if !arg.trim().is_empty() && !all {
+            self.line("IPCONFIG [/ALL]");
+            self.code = 1;
+            return;
+        }
+        let mut info = core::mem::MaybeUninit::<IpAdapterInfo>::uninit();
+        let mut bytes = core::mem::size_of::<IpAdapterInfo>() as u32;
+        let result = unsafe { GetAdaptersInfo(info.as_mut_ptr(), &mut bytes) };
+        self.line("DeadOS IP Configuration");
+        self.line("");
+        if result == 232 {
+            self.line("No started IPv4 network adapters.");
+            return;
+        }
+        if result != 0 {
+            self.error("Unable to query network adapters", result);
+            return;
+        }
+        let info = unsafe { info.assume_init() };
+        fn ascii(bytes: &[u8]) -> &str {
+            core::str::from_utf8(
+                &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())],
+            )
+            .unwrap_or("")
+        }
+        self.line("Ethernet adapter:");
+        self.line(&format!(
+            "   Description . . . . . . : {}",
+            ascii(&info.description)
+        ));
+        if all {
+            self.line(&format!(
+                "   Physical Address. . . . : {:02X}-{:02X}-{:02X}-{:02X}-{:02X}-{:02X}",
+                info.address[0],
+                info.address[1],
+                info.address[2],
+                info.address[3],
+                info.address[4],
+                info.address[5]
+            ));
+            self.line("   DHCP Enabled. . . . . . : Yes");
+            self.line(&format!(
+                "   DHCP Server . . . . . . : {}",
+                ascii(&info.dhcp_server.address)
+            ));
+        }
+        self.line(&format!(
+            "   IPv4 Address. . . . . . : {}",
+            ascii(&info.ip_address_list.address)
+        ));
+        self.line(&format!(
+            "   Subnet Mask . . . . . . : {}",
+            ascii(&info.ip_address_list.mask)
+        ));
+        self.line(&format!(
+            "   Default Gateway . . . . : {}",
+            ascii(&info.gateway_list.address)
+        ));
+        if ascii(&info.ip_address_list.address) == "0.0.0.0" {
+            self.line("   No IPv4 address has been configured.");
+        }
+    }
     fn write(&self, text: &str) {
         let units: Vec<_> = text.encode_utf16().collect();
         if !units.is_empty() {
@@ -319,6 +384,10 @@ impl Shell {
             self.code = 1;
             return None;
         }
+        // EXIT without a number returns the last command's status.
+        if name == "exit" {
+            return Some(arg.trim().parse().unwrap_or(self.code));
+        }
         self.code = 0;
         match name.as_str() {
             "help" | "?" => {
@@ -331,6 +400,7 @@ impl Shell {
                     "ECHO   Display a message.",
                     "EXIT   Close Command Prompt.",
                     "HELP   Display this list.",
+                    "IPCONFIG Display IPv4 adapter configuration (also /ALL).",
                     "MD     Create a directory (also MKDIR).",
                     "SET    Display or set environment variables.",
                     "START  Launch a separate program.",
@@ -342,6 +412,7 @@ impl Shell {
                 }
             }
             "ver" => self.version(),
+            "ipconfig" => self.ipconfig(&arg),
             "cls" => self.clear(),
             "echo" => {
                 if arg.eq_ignore_ascii_case("off") {
@@ -393,7 +464,6 @@ impl Shell {
             "title" => unsafe {
                 SetConsoleTitleW(wide(&arg).as_ptr());
             },
-            "exit" => return Some(arg.trim().parse().unwrap_or(self.code)),
             "start" => self.launch(&arg),
             _ => self.launch(&string(&expanded)),
         }

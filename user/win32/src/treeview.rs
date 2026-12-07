@@ -261,7 +261,7 @@ unsafe fn paint(window: Handle, tree: &Tree, style: u32) {
                     dc,
                     left,
                     y,
-                    5,
+                    Some(5),
                 );
                 left += 18;
             }

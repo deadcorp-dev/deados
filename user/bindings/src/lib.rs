@@ -9,6 +9,7 @@ pub mod comctl32;
 pub mod comdlg32;
 pub mod exception;
 pub mod gdi32;
+pub mod iphlpapi;
 pub mod kernel32;
 pub mod ntdll;
 pub mod shell32;

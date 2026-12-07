@@ -137,7 +137,9 @@ pub unsafe extern "system" fn ImageList_Draw(
     {
         return 0;
     }
-    i32::from(unsafe { draw(handle, index, dc, x, y, 15) })
+    // Loaded lists have the default CLR_NONE background; both admitted styles
+    // therefore use the mask without changing the destination underneath it.
+    i32::from(unsafe { draw(handle, index, dc, x, y, None) })
 }
 pub(crate) unsafe fn draw(
     handle: Handle,
@@ -145,7 +147,7 @@ pub(crate) unsafe fn draw(
     dc: Handle,
     x: i32,
     y: i32,
-    background: i32,
+    background: Option<i32>,
 ) -> bool {
     unsafe {
         let Some(p) = find(handle) else {
@@ -156,33 +158,48 @@ pub(crate) unsafe fn draw(
             return false;
         };
         let mut pixels = *image;
-        let bg = GetSysColor(background);
-        let bg = ((bg & 0xff) << 16) | (bg & 0xff00) | ((bg >> 16) & 0xff);
-        if let Some(mask) = list.mask {
-            for pixel in &mut pixels {
-                if *pixel == mask {
-                    *pixel = bg;
+        let mask = list.mask;
+        // Even an entirely masked image must reject an invalid DC.
+        if GetCurrentObject(dc, 6) == 0 {
+            return false;
+        }
+        if let Some(mask) = mask {
+            if let Some(background) = background {
+                let bg = GetSysColor(background);
+                let bg = ((bg & 0xff) << 16) | (bg & 0xff00) | ((bg >> 16) & 0xff);
+                for pixel in &mut pixels {
+                    if *pixel == mask {
+                        *pixel = bg;
+                    }
                 }
+            } else {
+                // Submit only opaque horizontal runs. The shared GDI owner
+                // applies DC clipping; masked pixels are never uploaded.
+                for row in 0..16 {
+                    let line = &pixels[row * 16..(row + 1) * 16];
+                    let mut at = 0;
+                    while at < 16 {
+                        if line[at] == mask {
+                            at += 1;
+                            continue;
+                        }
+                        let start = at;
+                        while at < 16 && line[at] != mask {
+                            at += 1;
+                        }
+                        let (Some(dx), Some(dy)) =
+                            (x.checked_add(start as i32), y.checked_add(row as i32))
+                        else {
+                            return false;
+                        };
+                        if dib(dc, dx, dy, at - start, 1, &line[start..at]) == 0 {
+                            return false;
+                        }
+                    }
+                }
+                return true;
             }
         }
-        let mut info = [0u32; 10];
-        info[0] = 40;
-        info[1] = 16;
-        info[2] = (-16i32) as u32;
-        info[3] = 1 | (32 << 16);
-        SetDIBitsToDevice(
-            dc,
-            x,
-            y,
-            16,
-            16,
-            0,
-            0,
-            0,
-            16,
-            pixels.as_ptr().cast(),
-            info.as_ptr().cast(),
-            0,
-        ) != 0
+        dib(dc, x, y, 16, 16, &pixels) != 0
     }
 }

@@ -5,12 +5,17 @@ use deados_kernel::io::{
     fs::Mounted,
     pnp::{DeviceId, Manager},
 };
+#[path = "network.rs"]
+mod network;
+pub(crate) use network::Network;
 pub(crate) type DataVolume = Mounted<'static, Ata>;
 pub(crate) struct Devices {
-    pub(crate) manager: Manager<3>,
+    pub(crate) manager: Manager<4>,
     pub(crate) display: DeviceId,
     pub(crate) input: DeviceId,
     pub(crate) storage: DeviceId,
+    pub(crate) network_id: Option<DeviceId>,
+    pub(crate) network: Option<Network>,
 }
 impl Devices {
     /// Project the retained PnP owner state, not simulated PCI inventory.
@@ -21,6 +26,7 @@ impl Devices {
             "DEADOS\\BOOTDISPLAY" => ("Firmware framebuffer", "Display"),
             "DEADOS\\I8042" => ("i8042 keyboard and mouse controller", "System"),
             "DEADOS\\ATA_PIO" => ("Primary ATA PIO controller", "hdc"),
+            "PCI\\VEN_10EC&DEV_8139" => ("Realtek RTL8139 PCI Ethernet Adapter", "Net"),
             _ => (node.hardware, "Unknown"),
         };
         let (status, problem) = match node.state {
@@ -56,6 +62,11 @@ impl Devices {
         input: &mut Controller,
         storage: Option<&mut DataVolume>,
     ) {
+        if let (Some(id), Some(mut net)) = (self.network_id, self.network.take()) {
+            self.manager
+                .stop(id, || net.stop())
+                .expect("network DMA quiescence");
+        }
         if let Some(storage) = storage {
             self.manager
                 .stop(self.storage, || {
@@ -79,6 +90,21 @@ impl Devices {
                 device.instance,
                 device.state
             );
+        }
+    }
+    pub(crate) fn pump_network(&mut self, now: u64, seed: u64) {
+        if let Some(network) = self.network.as_mut() {
+            if let Err(error) = network.pump(now, seed) {
+                let mut network = self.network.take().unwrap();
+                let status = network.stop().err().unwrap_or(error);
+                if let Some(id) = self.network_id {
+                    let _ = self.manager.stop(id, || Err(status));
+                }
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: RTL8139 stopped after I/O error {status:#x}"
+                );
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ pub mod drivers;
 pub mod executive;
 pub mod io;
 pub mod memory;
+pub mod net;
 pub mod objects;
 pub mod power;
 pub mod process;

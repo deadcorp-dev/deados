@@ -29,6 +29,23 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
     frame.flags = (frame.flags & 0x0000_0000_0024_0cd5) | 0x202;
     world.scheduler.current_context_mut().unwrap().registers = frame;
     match frame.rax {
+        abi::NETWORK_INFO_SERVICE => {
+            let result = match world.devices.network.as_ref() {
+                Some(network) => {
+                    let info = network.info(
+                        world.clock.milliseconds(),
+                        world.clock.file_time().unwrap_or(0) as u64,
+                    );
+                    if world.write(slot, frame.r10, &info).is_ok() {
+                        1
+                    } else {
+                        u64::MAX
+                    }
+                }
+                None => 0,
+            };
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
         abi::DEVICE_QUERY_SERVICE => {
             let result = match usize::try_from(frame.r10)
                 .ok()

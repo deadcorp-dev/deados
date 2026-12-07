@@ -36,6 +36,7 @@ fn category(class: &str) -> (&'static str, i32) {
     match class {
         "Display" => ("Display adapters", 1),
         "hdc" => ("IDE ATA/ATAPI controllers", 2),
+        "Net" => ("Network adapters", 6),
         "System" => ("System devices", 3),
         _ => ("Other devices", 4),
     }

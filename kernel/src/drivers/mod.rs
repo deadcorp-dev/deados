@@ -4,3 +4,5 @@ pub(crate) mod display;
 pub(crate) mod input;
 pub(crate) mod serial;
 pub(crate) mod storage;
+pub(crate) mod pci;
+pub(crate) mod rtl8139;

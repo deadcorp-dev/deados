@@ -325,5 +325,8 @@
     "CM_Locate_DevNodeW",
     "CM_Get_DevNode_Status",
     "CM_Get_DevNode_Registry_PropertyW"
+  ],
+  "iphlpapi.dll": [
+    "GetAdaptersInfo"
   ]
 }

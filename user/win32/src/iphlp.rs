@@ -1,0 +1,115 @@
+//! IP Helper's read-only IPv4 adapter snapshot over the native network owner.
+use core::{
+    arch::asm,
+    mem::{MaybeUninit, size_of},
+};
+use deados_abi as abi;
+use deados_bindings::iphlpapi::{IpAdapterInfo, IpAddressString};
+
+fn snapshot() -> Result<Option<abi::NetworkInfo>, u32> {
+    let mut data = MaybeUninit::<abi::NetworkInfo>::uninit();
+    let result: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") abi::NETWORK_INFO_SERVICE => result,
+            in("r10") data.as_mut_ptr(), lateout("rcx") _, lateout("r11") _);
+        match result {
+            0 => Ok(None),
+            1 => Ok(Some(data.assume_init())),
+            _ => Err(13), // ERROR_INVALID_DATA
+        }
+    }
+}
+fn dotted(ip: [u8; 4]) -> [u8; 16] {
+    let mut text = [0; 16];
+    let mut at = 0;
+    for (index, part) in ip.into_iter().enumerate() {
+        if index != 0 {
+            text[at] = b'.';
+            at += 1;
+        }
+        if part >= 100 {
+            text[at] = b'0' + part / 100;
+            at += 1;
+        }
+        if part >= 10 {
+            text[at] = b'0' + part / 10 % 10;
+            at += 1;
+        }
+        text[at] = b'0' + part % 10;
+        at += 1;
+    }
+    text
+}
+fn address(ip: [u8; 4], mask: [u8; 4]) -> IpAddressString {
+    IpAddressString {
+        next: core::ptr::null_mut(),
+        address: dotted(ip),
+        mask: dotted(mask),
+        context: 0,
+    }
+}
+fn string<const N: usize>(input: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    let n = input.len().min(N - 1);
+    out[..n].copy_from_slice(&input[..n]);
+    out
+}
+
+/// One legacy Ethernet interface, or ERROR_NO_DATA when none is started.
+/// Required size is reported on the documented two-call buffer path.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IpAdapterInfo, bytes: *mut u32) -> u32 {
+    if bytes.is_null() || !bytes.is_aligned() {
+        return 87;
+    }
+    let data = match snapshot() {
+        Ok(Some(data)) => data,
+        Ok(None) => return 232,
+        Err(error) => return error,
+    };
+    let required = size_of::<IpAdapterInfo>() as u32;
+    if info.is_null() || unsafe { bytes.read() } < required {
+        unsafe {
+            bytes.write(required);
+        }
+        return 111;
+    }
+    if !info.is_aligned() {
+        return 87;
+    }
+    let mut mac = [0; 8];
+    mac[..6].copy_from_slice(&data.mac);
+    let any = [0; 4];
+    let result = IpAdapterInfo {
+        next: core::ptr::null_mut(),
+        combo_index: 0,
+        name: string(b"RTL8139"),
+        description: string(b"Realtek RTL8139 PCI Ethernet Adapter"),
+        address_length: 6,
+        address: mac,
+        index: 1,
+        kind: 6,
+        dhcp_enabled: 1,
+        current_ip_address: core::ptr::null_mut(),
+        ip_address_list: address(data.address, data.mask),
+        gateway_list: address(data.router, any),
+        dhcp_server: address(
+            if data.server == any {
+                [255; 4]
+            } else {
+                data.server
+            },
+            any,
+        ),
+        have_wins: 0,
+        primary_wins_server: address(any, any),
+        secondary_wins_server: address(any, any),
+        lease_obtained: data.lease_obtained,
+        lease_expires: data.lease_expires,
+    };
+    unsafe {
+        info.write(result);
+        bytes.write(required);
+    }
+    0
+}

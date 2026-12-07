@@ -33,3 +33,8 @@ test = false
 name = "image-list"
 path = "../image_list.rs"
 test = false
+
+[[bin]]
+name = "ip-helper"
+path = "../ip_helper.rs"
+test = false

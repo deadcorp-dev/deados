@@ -364,8 +364,9 @@ image-list operations, status bar icons/owner-draw/simple mode and additional
 styles are not implemented.
 
 `devmgmt.exe` uses the read-only local CFGMGR32 subset to list the actual
-boot PnP manager's retained framebuffer, i8042 controller and ATA controller
-nodes, excluding absent nodes unless Show hidden devices is enabled.
+boot PnP manager's retained framebuffer, i8042 controller, ATA controller
+and detected RTL8139 PCI Ethernet adapter nodes, excluding absent nodes
+unless Show hidden devices is enabled.
 It groups devices by setup class, displays status/properties and refreshes
 the snapshot. This is not a PCI/USB enumerator or driver installation
 manager: device disabling, removal, connection/resource views, hotplug and
@@ -381,9 +382,35 @@ processed/line/echo input. Shared consoles, console handle duplication/
 inheritance, byte streams and redirection, control-event handlers, advanced
 console modes and full Unicode coverage remain unsupported. The command
 interpreter supports HELP, VER, ECHO, CLS, DIR, CD, TYPE, MKDIR, SET, TITLE,
-COLOR, START and EXIT, plus separate GUI process launches and simple /C and
+COLOR, START, IPCONFIG [/ALL] and EXIT, plus separate GUI process launches and simple /C and
 /K switches. Batch files, pipelines, shell operators and shared console
 child processes are not implemented.
+
+### Initial networking
+
+The kernel matches the firmware-assigned RTL8139 C-mode I/O BAR on PCI bus 0
+against its SYSTEM-hive service configuration. The Rust miniport owns its
+32 KiB receive ring and four DMA transmit slots in permanent supervisor RAM;
+interrupts remain masked, and the scheduler polls a bounded number of frames.
+Shutdown disables bus mastering before the device is stopped. The driver is
+optional; machines without the supported adapter still boot.
+
+The separately testable protocol owner implements Ethernet, ARP, IPv4,
+UDP for DHCP, DHCP address acquisition/conflict probing/expiry/broadcast
+rebinding at the default T2, and local ICMP echo. Link loss withdraws an
+address; link recovery acquires a fresh lease. Only one adapter and one
+IPv4 lease are supported. A one-time local gateway echo diagnostic records
+its actual result in the serial log, and the adapter responds to rate-limited
+unicast local-subnet echo requests. No routing, packet forwarding, IP
+fragment reassembly, IPv6, DNS resolution, TCP, general UDP sockets, NDIS
+binary compatibility, or Winsock are implemented. DHCP unicast renewal and
+server-specified renewal/rebinding timers are not supported yet.
+
+`IPHLPAPI.GetAdaptersInfo` provides the legacy IPv4 adapter record and
+two-call size negotiation over a read-only, checked native snapshot;
+`cmd.exe` presents it with `ipconfig` and `ipconfig /all`. Currently the
+view includes the adapter, actual MAC, DHCP server, address, mask and gateway;
+network namespace browsing and management remain unimplemented.
 
 KERNEL32 owns process-only Toolhelp snapshots (TH32CS_SNAPPROCESS), with
 kernel-retained records, independent enumeration cursors, CloseHandle and

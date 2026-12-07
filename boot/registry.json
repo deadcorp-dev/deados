@@ -19,7 +19,7 @@
       },
       "ReleaseVersion": {
         "type": "sz",
-        "data": "0.1.4"
+        "data": "0.1.5"
       },
       "SystemRoot": {
         "type": "sz",
@@ -80,6 +80,11 @@
       "Type": {"type": "dword", "data": 1},
       "Start": {"type": "dword", "data": 0},
       "HardwareID": {"type": "sz", "data": "DEADOS\\ATA_PIO"}
+    },
+    "CurrentControlSet\\Services\\rtl8139": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\VEN_10EC&DEV_8139"}
     },
     "CurrentControlSet\\Control\\Session Manager\\Environment": {
       "SystemRoot": {

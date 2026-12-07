@@ -1048,6 +1048,10 @@ impl World {
     }
     pub(crate) fn pump(&mut self) {
         self.update_shared_data();
+        self.devices.pump_network(
+            self.clock.milliseconds(),
+            self.clock.file_time().unwrap_or(0) as u64,
+        );
         while let Some(event) = self.input.next() {
             if let deados_kernel::drivers::input::Event::Pointer(pointer) = event {
                 let _ = self.cursor.move_relative(

@@ -11,6 +11,7 @@ mod comdlg;
 pub use comdlg::{CommDlgExtendedError, GetOpenFileNameW, OpenFileName};
 mod edit;
 mod imagelist;
+mod iphlp;
 mod listbox;
 mod listview;
 mod treeview;

@@ -22,7 +22,7 @@
 ## Overview
 
 DeadOS targets compatibility with Microsoft's NT 10 kernel and Windows
-applications. Version **0.1.4** boots to a desktop and includes:
+applications. Version **0.1.5** boots to a desktop and includes:
 
 | Component | Current capabilities |
 | --- | --- |
@@ -30,6 +30,7 @@ applications. Version **0.1.4** boots to a desktop and includes:
 | Executables | PE loader and shared NT/Win32 providers |
 | System services | Basic NT/Win32 services |
 | Storage | Persistent file storage |
+| Networking | QEMU RTL8139 Ethernet, DHCP IPv4 configuration, ARP and local ICMP |
 
 The project is at an early stage. Application and hardware support are limited.
 
@@ -71,8 +72,15 @@ Run the BIOS image from the repository directory in WSL:
 
 ```sh
 qemu-system-x86_64 -m 256M -cdrom target/deados.iso -boot order=d \
-  -drive file=target/deados-data.raw,if=ide,index=0,format=raw,cache=writeback
+  -drive file=target/deados-data.raw,if=ide,index=0,format=raw,cache=writeback \
+  -nic user,model=rtl8139
 ```
+
+The supplied QEMU network uses a private NAT subnet. In Command Prompt,
+`ipconfig /all` displays the actual DHCP configuration. Device Manager
+lists the RTL8139 only when it is detected. The first network milestone is
+IPv4 address acquisition and local connectivity, not Winsock or Internet
+application support.
 
 ## Contributing
 

@@ -1,6 +1,12 @@
 //! Enumerate the proven firmware devices and start their matched built-ins.
-use crate::drivers::{display::Display, input::Controller, serial::Serial, storage::Ata};
-use crate::io::Devices;
+use crate::drivers::{
+    display::Display,
+    input::Controller,
+    rtl8139::{Adapter, Rtl8139},
+    serial::Serial,
+    storage::Ata,
+};
+use crate::io::{Devices, Network};
 use core::fmt::Write;
 use deados_bootinfo::Framebuffer;
 use deados_kernel::{
@@ -89,12 +95,49 @@ impl Devices {
             Err(Error::Disabled) => None,
             Err(e) => panic!("ATA device start: {e:?}"),
         };
+        let mut network_id = None;
+        let mut network = None;
+        if let Some(adapter) = Adapter::find() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: PCI RTL8139 bus=0 device={} function={} ports={:#x}",
+                adapter.pci.device,
+                adapter.pci.function,
+                adapter.port
+            );
+            let id = manager
+                .discover(
+                    "PCI\\VEN_10EC&DEV_8139\\0",
+                    "PCI\\VEN_10EC&DEV_8139",
+                    &[Resource::Ports {
+                        start: adapter.port,
+                        count: 256,
+                    }],
+                )
+                .expect("network device identity");
+            network_id = Some(id);
+            let result = manager.start(id, registry, "rtl8139", || {
+                unsafe { Rtl8139::start(adapter) }.map(|nic| Some(Network::new(nic)))
+            });
+            report(&manager, id);
+            match result {
+                Ok(owner) => network = owner,
+                Err(e) => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: optional RTL8139 start failed: {e:?}"
+                    );
+                }
+            }
+        }
         (
             Self {
                 manager,
                 display,
                 input,
                 storage,
+                network_id,
+                network,
             },
             display_owner,
             input_owner,
@@ -103,7 +146,7 @@ impl Devices {
     }
 }
 
-fn report(manager: &Manager<3>, id: DeviceId) {
+fn report(manager: &Manager<4>, id: DeviceId) {
     let device = manager.device(id).unwrap();
     let _ = writeln!(
         Serial::emergency(),

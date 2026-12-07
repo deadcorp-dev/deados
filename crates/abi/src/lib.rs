@@ -43,6 +43,26 @@ pub struct DeviceQuery {
     pub class: [u16; 32],
 }
 const _: () = assert!(core::mem::size_of::<DeviceQuery>() == 784);
+/// Read-only snapshot of the started Ethernet adapter. Result 0 means no
+/// adapter, 1 publishes the snapshot; MAX indicates invalid output memory.
+pub const NETWORK_INFO_SERVICE: u64 = 0x100b;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkInfo {
+    pub mac: [u8; 6],
+    pub link_up: u8,
+    pub reserved: u8,
+    pub address: [u8; 4],
+    pub mask: [u8; 4],
+    pub router: [u8; 4],
+    pub dns: [u8; 4],
+    pub server: [u8; 4],
+    pub reserved2: u32,
+    pub lease_obtained: i64,
+    pub lease_expires: i64,
+}
+const _: () = assert!(core::mem::size_of::<NetworkInfo>() == 48);
+const _: () = assert!(core::mem::offset_of!(NetworkInfo, lease_obtained) == 32);
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ProcessSnapshotEntry {
