@@ -1,6 +1,10 @@
 //! Classic one-row shell taskbar, retaining DeadOS's own Start mark.
 use alloc::{string::String, vec::Vec};
-use branding::{RED, START as CHEVRON, blend, dib_pixel};
+use branding::{
+    RED, START as CHEVRON, blend,
+    classic::{self, Icon},
+    dib_pixel,
+};
 use win32::*;
 
 use crate::HEIGHT;
@@ -11,16 +15,101 @@ pub const START: Rect = Rect {
     right: 61,
     bottom: HEIGHT - 2,
 };
-const CLOCK_WIDTH: i32 = 72;
-
-pub fn clock(window: Handle) -> Rect {
+// Classic notification area: one static edge, five pixels of clock text
+// padding, the four-pixel clock-to-button gap and a 16px small icon with
+// a one-pixel border on either side. See licenses/reactos/NOTICE.md.
+const CLOCK_PADDING: i32 = 5;
+const CLOCK_GAP: i32 = 4;
+const DESKTOP_WIDTH: i32 = 18;
+const TRAY_INSET: i32 = 2;
+// Measured on the selected taskbar font during paint. Hit testing and task
+// layout use the same most recently painted width on the sole GUI thread.
+static mut CLOCK_WIDTH: i32 = 54;
+static mut BOLD: Handle = core::ptr::null_mut();
+pub fn init() -> bool {
+    unsafe {
+        BOLD = CreateFontIndirectW(&LogFont::new(-11, 700, "Tahoma"));
+        !BOLD.is_null()
+    }
+}
+pub fn destroy() {
+    unsafe {
+        if !BOLD.is_null() {
+            DeleteObject(BOLD);
+            BOLD = core::ptr::null_mut();
+        }
+    }
+}
+struct Tray {
+    outer: Rect,
+    clock: Rect,
+    desktop: Rect,
+}
+fn tray(window: Handle) -> Tray {
     let mut client = Rect::default();
-    unsafe { GetClientRect(window, &mut client) };
-    Rect {
-        left: (client.right - CLOCK_WIDTH - 3).max(START.right),
+    unsafe {
+        GetClientRect(window, &mut client);
+    }
+    let right = client.right - TRAY_INSET;
+    let clock_width = unsafe { CLOCK_WIDTH };
+    let left = (right - DESKTOP_WIDTH - CLOCK_GAP - clock_width - 2).max(START.right);
+    let outer = Rect {
+        left,
         top: 4,
-        right: client.right - 3,
+        right,
         bottom: HEIGHT - 3,
+    };
+    let desktop = Rect {
+        left: right - 1 - DESKTOP_WIDTH,
+        top: outer.top + 1,
+        right: right - 1,
+        bottom: outer.bottom - 1,
+    };
+    Tray {
+        outer,
+        clock: Rect {
+            left: outer.left + 1,
+            right: desktop.left - CLOCK_GAP,
+            ..desktop
+        },
+        desktop,
+    }
+}
+pub fn desktop(window: Handle) -> Rect {
+    tray(window).desktop
+}
+pub unsafe fn icon(
+    dc: Handle,
+    icon: Icon,
+    x: i32,
+    y: i32,
+    size: usize,
+    background: u32,
+    enabled: bool,
+) {
+    let mut pixels = [0u32; 32 * 32];
+    let Some(out) = pixels.get_mut(..size * size) else {
+        return;
+    };
+    if !classic::render(icon, size, background, enabled, out) {
+        return;
+    }
+    let info = BitmapInfoHeader::top_down_32(size as i32, size as i32);
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            x,
+            y,
+            size as u32,
+            size as u32,
+            0,
+            0,
+            0,
+            size as u32,
+            out.as_ptr().cast(),
+            (&raw const info).cast(),
+            0,
+        );
     }
 }
 
@@ -100,7 +189,7 @@ fn task_buttons(window: Handle) -> Vec<(Handle, String, Rect)> {
     let Ok(tasks) = win32::gui::titled_windows() else {
         return Vec::new();
     };
-    let available = (clock(window).left - START.right - 10).max(0);
+    let available = (tray(window).outer.left - START.right - 10).max(0);
     let width = (available / tasks.len().max(1) as i32).min(166);
     if width < 30 {
         return Vec::new();
@@ -129,7 +218,13 @@ pub fn task_at(window: Handle, x: i32, y: i32) -> Option<Handle> {
         .find(|(_, _, rect)| contains(*rect, x, y))
         .map(|(hwnd, _, _)| hwnd)
 }
-pub fn paint(window: Handle, dc: Handle, pressed: bool, task_pressed: Handle) {
+pub fn paint(
+    window: Handle,
+    dc: Handle,
+    pressed: bool,
+    task_pressed: Handle,
+    desktop_pressed: bool,
+) {
     unsafe {
         let mut client = Rect::default();
         GetClientRect(window, &mut client);
@@ -183,20 +278,15 @@ pub fn paint(window: Handle, dc: Handle, pressed: bool, task_pressed: Handle) {
             (&raw const info).cast(),
             DIB_RGB_COLORS,
         );
-        let normal = CreateFontIndirectW(&LogFont::new(-11, 400, "Tahoma"));
-        let bold = CreateFontIndirectW(&LogFont::new(-11, 700, "Tahoma"));
+        let normal = GetStockObject(17);
+        let bold = BOLD;
         if normal.is_null() || bold.is_null() {
-            if !normal.is_null() {
-                DeleteObject(normal);
-            }
-            if !bold.is_null() {
-                DeleteObject(bold);
-            }
             return;
         }
         let old = SelectObject(dc, bold);
         SetTextColor(dc, GetSysColor(18));
         SetBkColor(dc, background);
+        let mode = SetBkMode(dc, 1);
         let mut start = Rect {
             left: 24 + shift,
             top: START.top + shift,
@@ -212,6 +302,17 @@ pub fn paint(window: Handle, dc: Handle, pressed: bool, task_pressed: Handle) {
             DT_SINGLELINE | 4 | DT_NOPREFIX,
         );
         SelectObject(dc, normal);
+        let time = crate::clock::time();
+        let mut extent = Size::default();
+        if GetTextExtentPoint32W(
+            dc,
+            time.as_units().as_ptr(),
+            time.as_units().len() as i32,
+            &mut extent,
+        ) != 0
+        {
+            CLOCK_WIDTH = extent.width + 2 * CLOCK_PADDING;
+        }
         let foreground = GetForegroundWindow();
         for (task, title, area) in task_buttons(window) {
             let active = foreground == task || task_pressed == task;
@@ -227,7 +328,48 @@ pub fn paint(window: Handle, dc: Handle, pressed: bool, task_pressed: Handle) {
                 if active { 21 } else { 22 },
                 if active { 22 } else { 16 },
             );
-            label.left += 4;
+            // The taskbar uses a generic small window glyph until class
+            // icons are provided by USER. It never guesses executable names.
+            if foreground == task {
+                let w = (label.right - label.left).max(0) as usize;
+                let h = (label.bottom - label.top).max(0) as usize;
+                let mut pixels = alloc::vec![0u32;w*h];
+                let face = GetSysColor(15);
+                let light = GetSysColor(20);
+                for yy in 0..h {
+                    for xx in 0..w {
+                        pixels[yy * w + xx] =
+                            dib_pixel(if (xx + yy) % 2 == 0 { face } else { light });
+                    }
+                }
+                if w > 0 && h > 0 {
+                    let info = BitmapInfoHeader::top_down_32(w as i32, h as i32);
+                    SetDIBitsToDevice(
+                        dc,
+                        label.left,
+                        label.top,
+                        w as u32,
+                        h as u32,
+                        0,
+                        0,
+                        0,
+                        h as u32,
+                        pixels.as_ptr().cast(),
+                        (&raw const info).cast(),
+                        0,
+                    );
+                }
+            }
+            icon(
+                dc,
+                Icon::Window,
+                label.left + 1,
+                label.top + (label.bottom - label.top - 16) / 2,
+                16,
+                background,
+                true,
+            );
+            label.left += 21;
             label.right -= 2;
             let text: Vec<u16> = title.encode_utf16().collect();
             SelectObject(dc, if active { bold } else { normal });
@@ -236,13 +378,13 @@ pub fn paint(window: Handle, dc: Handle, pressed: bool, task_pressed: Handle) {
                 text.as_ptr(),
                 text.len() as i32,
                 &mut label,
-                DT_SINGLELINE | 4 | DT_NOPREFIX,
+                DT_SINGLELINE | 4 | DT_NOPREFIX | 0x8000,
             );
         }
         SelectObject(dc, normal);
-        let area = clock(window);
-        let mut text = edge(dc, area, 16, 20);
-        let time = crate::clock::time();
+        let tray = tray(window);
+        edge(dc, tray.outer, 16, 20);
+        let mut text = tray.clock;
         DrawTextW(
             dc,
             time.as_units().as_ptr(),
@@ -250,8 +392,23 @@ pub fn paint(window: Handle, dc: Handle, pressed: bool, task_pressed: Handle) {
             &mut text,
             DT_SINGLELINE | 4 | 1 | DT_NOPREFIX,
         );
+        let r = tray.desktop;
+        // The tray button is flat at rest, not a separate push button.
+        // Showing the desktop changes window visibility, not the button's
+        // physical pressed state.
+        if desktop_pressed {
+            edge(dc, r, 16, 20);
+        }
+        icon(
+            dc,
+            Icon::Desktop,
+            r.left + (r.right - r.left - 16) / 2,
+            r.top + (r.bottom - r.top - 16) / 2,
+            16,
+            background,
+            true,
+        );
+        SetBkMode(dc, mode);
         SelectObject(dc, old);
-        DeleteObject(normal);
-        DeleteObject(bold);
     }
 }

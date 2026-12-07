@@ -51,6 +51,8 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             | abi::WINDOW_INFO
             | abi::SET_MENU_BAR
             | abi::MENU_DC
+            | abi::REGISTER_HOTKEY
+            | abi::UNREGISTER_HOTKEY
             | abi::SET_FOREGROUND_WINDOW
             | abi::CAPTION_ACTIVE
             | abi::CLOSE
@@ -61,6 +63,26 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         return Err(());
     }
     let value = match op {
+        abi::REGISTER_HOTKEY => {
+            if b > u64::from(u32::MAX) {
+                return Err(());
+            }
+            world
+                .gui
+                .register_hotkey(owner, a as u32, b as u32, c as u32, (c >> 32) as u32)
+                .err()
+                .map_or(0, u64::from)
+        }
+        abi::UNREGISTER_HOTKEY => {
+            if b > u64::from(u32::MAX) {
+                return Err(());
+            }
+            world
+                .gui
+                .unregister_hotkey(owner, a as u32, b as u32)
+                .err()
+                .map_or(0, u64::from)
+        }
         abi::SET_MENU_BAR => {
             if b > 1 {
                 return Err(());

@@ -784,6 +784,9 @@ impl World {
         self.threads[slot] = Some(tid);
         self.process_refs[slot] = Some(reference);
         self.thread_refs[slot] = Some(thread_object);
+        if let Some(parent) = parent {
+            self.gui.allow_startup_foreground(self.pids[parent], pid);
+        }
         let _ = writeln!(
             Serial::emergency(),
             "deados: desktop PE role={role} pid={pid} tid={} root={:#x}",

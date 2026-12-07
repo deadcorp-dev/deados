@@ -8,30 +8,33 @@ STYLE 0x80C800CC
 CAPTION "About DeadOS"
 FONT 8, "MS Shell Dlg", 400, 0, 1
 BEGIN
-    CONTROL "DeadOS", 100, "Static", 0x50000080, 39, 76, 226, 10
-    CONTROL "", 101, "Static", 0x50000080, 39, 87, 226, 10
-    CONTROL "Copyright 2026 DeadCorp", 102, "Static", 0x50000080, 39, 98, 226, 10
-    CONTROL "A Windows NT 10.0 kernel written in Rust.", 103, "Static", 0x50000080, 39, 118, 226, 20
-    CONTROL "OK", 1, "Button", 0x50010001, 199, 146, 67, 17
+    CONTROL "DeadOS", 100, "Static", 0x50000080, 31, 60, 234, 10
+    CONTROL "", 101, "Static", 0x50000080, 31, 70, 234, 10
+    CONTROL L"\x00A9 2026 DeadCorp. All Rights Reserved.", 102, "Static", 0x50000080, 31, 80, 234, 10
+    CONTROL "A Windows NT 10.0 kernel written in Rust.", 103, "Static", 0x50000080, 31, 99, 234, 20
+    CONTROL "OK", 1, "Button", 0x50010001, 220, 152, 50, 14
 END
 
-101 DIALOGEX 0, 0, 252, 86
+// ReactOS 227x95-DLU Run layout, with DeadOS content and our own glyph.
+101 DIALOGEX 0, 0, 227, 95
 STYLE 0x80C808C8
-CAPTION "Run command"
+CAPTION "Run"
 FONT 8, "MS Shell Dlg", 400, 0, 1
 BEGIN
-    CONTROL "&Command, folder, document, or URL", 102, "Static", 0x50000000, 12, 12, 226, 11
-    CONTROL "", 100, "ComboBox", 0x50210042, 12, 27, 228, 90
-    CONTROL L"&Browse\x2026", 101, "Button", 0x50010000, 12, 61, 58, 15
-    CONTROL "&Open", 1, "Button", 0x50010001, 129, 61, 52, 15
-    CONTROL "Cancel", 2, "Button", 0x50010000, 188, 61, 52, 15
+    CONTROL "Type the name of a program, folder, document, or", 102, "Static", 0x50000080, 36, 11, 185, 8
+    CONTROL "Internet resource, and DeadOS will open it for you.", 103, "Static", 0x50000080, 36, 19, 185, 8
+    CONTROL "&Open:", 104, "Static", 0x50000000, 7, 39, 24, 10
+    CONTROL "", 100, "ComboBox", 0x50210042, 36, 37, 184, 100
+    CONTROL "OK", 1, "Button", 0x50010001, 36, 70, 59, 14
+    CONTROL "Cancel", 2, "Button", 0x50010000, 98, 70, 59, 14
+    CONTROL "&Browse...", 101, "Button", 0x50010000, 160, 70, 59, 14
 END
 
 STRINGTABLE
 BEGIN
     200 "About %1"
     201 "Version %1-x64 (%2)"
-    300 "Run command"
+    300 "Run"
     301 "Could not open %1. (Windows error %2)"
     302 "Choose something to open"
     303 "Programs\0*.exe;*.com;*.bat;*.cmd\0All files\0*.*\0"

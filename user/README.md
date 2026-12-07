@@ -294,8 +294,10 @@ success. Expand the DLL implementation behind the existing ABI as support grows.
 The current menus support text, separators, checks, disabled/default items and
 popup tracking and single-row captioned window menu bars (SetMenu/GetMenu,
 DrawMenuBar and dialog MENU resources), with mouse and keyboard navigation.
-Class menu resources, bitmap/owner-drawn items, wrapping menu bars and
-right-to-left layout remain unsupported. RegisterClassExW with a class menu
+Class menu resources, bitmap items, owner-drawn menu bars, wrapping menu bars
+and right-to-left layout remain unsupported. Popup owner-drawn items use
+MEASUREITEMSTRUCT/DRAWITEMSTRUCT callbacks and WM_MENUCHAR, with bounds and
+opaque application item data retained by the menu owner. RegisterClassExW with a class menu
 fails with error 50. Menu
 objects are bounded to 64 per process; template parsing permits 256 items and
 32 nested levels. The current classic theme follows ReactOS settings with DeadOS branding.
@@ -315,22 +317,41 @@ objects and non-null caller HICON support in About/Run remain unimplemented.
 The classic 96-DPI palette and metrics follow the pinned ReactOS sources listed
 in `licenses/reactos/NOTICE.md`. Tahoma regular/bold are the unmodified files
 from that ReactOS checkout, with their accompanying font license. System remains
-a separate bitmap stock font; DEFAULT_GUI_FONT selects the classic Tahoma face.
+a separate bitmap stock font; DEFAULT_GUI_FONT selects classic Tahoma. Exact
+embedded one-bit strikes are used when present (regular 8-16 ppem, bold 9-13
+ppem) with their actual glyph bearings/advances in the logical cell. Partial
+strike coverage falls back to the original outlines, not a substituted bitmap.
+Other outline sizes remain antialiased and unhinted.
 The shared nonclient owner paints and hit-tests caption gradients and system
 buttons, including minimize/maximize/restore for windows requesting those styles.
 The current desktop work area reserves the one-row (28-pixel) shell taskbar.
-Explorer enumerates actual visible, titled, unowned top-level windows and switches
-to them on a captured button click; it does not maintain a kernel app-name list.
+Explorer enumerates actual visible, titled, unowned top-level windows and
+switches to/restores or minimizes the active one on a captured button click.
+Its topmost non-activating taskbar, actual right-button input, context menus
+and Show Desktop preserve the active application's focus. The clock and flat
+Show Desktop button share one classic notification-area frame. Start uses the
+shared menu tracker with an owner-drawn DeadOS banner, icons and cascading
+submenus; the Run dialog uses the classic 227x95-DLU Shell layout.
+The window-bound RegisterHotKey/UnregisterHotKey subset supports Ctrl+Esc,
+Win+R and Win+D, with no-repeat and lifetime cleanup. The Windows key alone,
+thread hotkeys and multiple registrations with the same HWND/id are not yet
+implemented. Task buttons currently use an original generic window glyph;
+per-window icon retrieval, real notification-area icons and shell namespace/
+logon management remain unsupported.
 
 USER32 now exposes selected EnumWindows, GetWindowThreadProcessId, GetWindow
 (GW_OWNER), GetForegroundWindow, SetForegroundWindow, IsIconic and foreign
 caption text/visibility. Activation is limited to the foreground/last-input
-owner in the current single session. Interactive ShowWindow minimize, maximize
+owner in the current single session, plus a one-shot startup handoff from
+an eligible launcher (revoked by subsequent hardware input). Interactive ShowWindow minimize, maximize
 and restore use the same permission for foreign top-level windows. A minimized
 window remains enumerable and
 visible in the style sense, while its surface is omitted from composition.
-COMCTL32 exports InitCommonControlsEx for the text-only single-row tab class;
-other common controls, tooltips and additional tab styles are not implemented.
+COMCTL32 exports InitCommonControlsEx for single-row tabs, text-only
+single-selection report list views and classic Unicode status bars with
+multiple text panes, bottom docking and a sizing grip. Other common controls,
+tooltips, status bar icons/owner-draw/simple mode and additional styles
+are not implemented.
 
 KERNEL32 owns process-only Toolhelp snapshots (TH32CS_SNAPPROCESS), with
 kernel-retained records, independent enumeration cursors, CloseHandle and
@@ -341,10 +362,10 @@ scheduler-idle intervals in 100-ns units (kernel includes idle).
 GlobalMemoryStatusEx reports physical RAM and free pages from the allocator;
 commit availability is bounded by the no-pagefile allocator and the caller's
 mapping capacity, and virtual availability by its real reservation table.
-The physical memory graph displays actual used RAM, not a simulated commit graph.
+Task Manager displays the actual allocator commit charge and physical availability.
 
 Task Manager is an ordinary `taskmgr.exe` PE with resource menus for each page,
-two shared COMCTL32 report list views, selectable process columns, sorting,
+two shared COMCTL32 report list views and a three-part status bar, selectable process columns, sorting,
 Switch To, End Task, New Task, confirmed End Process, update-speed and CPU
 history controls. K32GetPerformanceInfo reports the allocator's actual
 physical pages/commit/peak, open handles and live processes/threads.

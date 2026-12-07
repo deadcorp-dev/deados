@@ -31,3 +31,21 @@ Task Manager layout and menu labels reference
 reference `base/applications/taskmgr/column.c`. DeadOS uses its own menu,
 report-list, accounting and graph implementations and branding; the reused
 default settings, labels and layout are under GPL-3.0-or-later.
+
+The classic status bar part widths follow `base/applications/taskmgr/taskmgr.h`,
+and pane borders and spacing follow `dll/win32/comctl32/status.c` (Wine/ReactOS,
+LGPL-2.1-or-later). DeadOS uses its own Rust status bar control.
+The size grip's Marlett bitmaps are covered by `Marlett.txt`.
+
+The classic Start menu labels/layout reference
+`base/shell/explorer/lang/en-US.rc` (LGPL-2.1-or-later; English resource
+translator Thomas Weidenmueller, 2006-2007), and Run's dialog geometry
+references `dll/win32/shell32/lang/en-US.rc` (IDD_RUN). The Start banner and
+small shell icons are original DeadOS artwork. Both Rust implementations use
+the public USER menu/dialog callbacks and preserve the reuse notices above.
+
+The notification-area frame, measured clock padding and classic 18-pixel
+Show Desktop button geometry reference `base/shell/explorer/trayntfy.cpp`,
+`trayclock.cpp` and `traydeskbtn.cpp` (LGPL-2.1-or-later; Thomas Weidenmueller,
+Ged Murphy, Katayama Hirofumi MZ and Ethan Rodensky). DeadOS retains its own
+clock, icon artwork, paint and hit-testing implementation.

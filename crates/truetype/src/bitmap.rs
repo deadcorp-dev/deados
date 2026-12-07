@@ -100,7 +100,8 @@ impl<'a> BitmapFace<'a> {
                     result.by_index(glyph)?;
                 }
             }
-            result.by_index(0)?;
+            // A strike may cover only part of its outline face; glyph zero
+            // is not mandatory in every EBLC size.
             selected = Some(result);
         }
         selected.ok_or(Error::Glyph)
@@ -135,6 +136,11 @@ impl<'a> BitmapFace<'a> {
             Err(Error::Glyph) if glyph != 0 => self.by_index(0),
             result => result,
         }
+    }
+    /// Return only the bitmap for the specified glyph index. Missing glyphs
+    /// are reported so a mixed outline/bitmap font can use the real outline.
+    pub fn glyph_at(&self, glyph: u16) -> Result<BitmapGlyph<'a>, Error> {
+        self.by_index(glyph)
     }
     fn by_index(&self, glyph: u16) -> Result<BitmapGlyph<'a>, Error> {
         for entry in 0..self.count {

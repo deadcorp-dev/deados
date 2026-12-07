@@ -12,6 +12,7 @@ const TAG: usize = 0x4d4e_0000_0000_0000;
 const CAPACITY: usize = 64;
 pub(super) const SEPARATOR: u32 = 0x800;
 pub(super) const DISABLED: u32 = 3;
+pub(super) const OWNERDRAW: u32 = 0x100;
 
 #[derive(Clone)]
 pub(super) struct Item {
@@ -19,6 +20,7 @@ pub(super) struct Item {
     pub id: u32,
     pub text: Vec<u16>,
     pub submenu: Handle,
+    pub data: usize,
 }
 #[derive(Clone)]
 pub(super) struct Menu {
@@ -150,8 +152,13 @@ fn locate(menu: Handle, item: u32, position: bool, depth: usize) -> Result<(Hand
     Err(1456)
 }
 fn append(menu: Handle, mut item: Item) -> Result<(), u32> {
-    snapshot(menu)?;
-    if item.flags & !(SEPARATOR | DISABLED | 8 | 0x1000) != 0 {
+    let root = snapshot(menu)?;
+    if root.items.len() >= 256 {
+        return Err(8);
+    }
+    if item.flags & !(SEPARATOR | DISABLED | 8 | 0x1000 | OWNERDRAW) != 0
+        || (item.flags & OWNERDRAW != 0 && (!root.popup || item.flags & SEPARATOR != 0))
+    {
         return Err(50);
     }
     if item.flags & SEPARATOR != 0 {
@@ -192,17 +199,22 @@ pub unsafe extern "system" fn AppendMenuW(
     text: *const u16,
 ) -> i32 {
     let result = (|| -> Result<(), u32> {
-        if flags & !(SEPARATOR | DISABLED | 8 | 0x1000 | 0x10) != 0 {
+        if flags & !(SEPARATOR | DISABLED | 8 | 0x1000 | 0x10 | OWNERDRAW) != 0 {
             return Err(50);
         }
         if flags & 0x10 != 0 && id == 0 {
             return Err(1401);
         }
-        if text.is_null() && flags & 0x10 == 0 {
+        if text.is_null() && flags & (0x10 | OWNERDRAW) == 0 {
             flags |= SEPARATOR;
         }
         let submenu = if flags & 0x10 != 0 { id } else { 0 };
-        let text = if flags & SEPARATOR != 0 {
+        let data = if flags & OWNERDRAW != 0 {
+            text as usize
+        } else {
+            0
+        };
+        let text = if flags & (SEPARATOR | OWNERDRAW) != 0 {
             Vec::new()
         } else {
             unsafe { process::units(text, 32767) }
@@ -220,6 +232,7 @@ pub unsafe extern "system" fn AppendMenuW(
                 },
                 text,
                 submenu,
+                data,
             },
         )
     })();
@@ -415,6 +428,7 @@ fn from_items(items: Vec<template::Item>, popup: bool) -> Result<Handle, u32> {
                     id: item.id,
                     text: item.text,
                     submenu,
+                    data: 0,
                 },
             ) {
                 if submenu != 0 {

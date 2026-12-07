@@ -87,6 +87,7 @@ unsafe extern "system" {
     pub fn GetForegroundWindow() -> Handle;
     pub fn SetForegroundWindow(window: Handle) -> i32;
     pub fn IsIconic(window: Handle) -> i32;
+    pub fn IsZoomed(window: Handle) -> i32;
     pub fn GetWindow(window: Handle, command: u32) -> Handle;
     pub fn MoveWindow(window: Handle, x: i32, y: i32, width: i32, height: i32, repaint: i32)
     -> i32;
@@ -145,6 +146,8 @@ unsafe extern "system" {
     pub fn CheckMenuItem(menu: Handle, item: u32, flags: u32) -> u32;
     pub fn GetMenu(window: Handle) -> Handle;
     pub fn GetFocus() -> Handle;
+    pub fn RegisterHotKey(window: Handle, id: i32, modifiers: u32, key: u32) -> i32;
+    pub fn UnregisterHotKey(window: Handle, id: i32) -> i32;
     pub fn OpenClipboard(window: Handle) -> i32;
     pub fn CloseClipboard() -> i32;
     pub fn GetClipboardData(format: u32) -> Handle;
@@ -170,6 +173,7 @@ pub struct TrackParameters {
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
+pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_KEYDOWN: u32 = 0x0100;

@@ -13,6 +13,7 @@ use deados_parameters::command;
 const INPUT: i32 = 100;
 const BROWSE: i32 = 101;
 const DESCRIPTION: i32 = 102;
+const DESCRIPTION_SECOND: i32 = 103;
 const MAX_HISTORY: usize = 20;
 
 #[repr(C)]
@@ -427,6 +428,105 @@ unsafe fn alert(window: Handle, context: &Run, line: &[u16], code: u32) {
         MessageBoxW(window, text.as_ptr(), context.title.as_ptr(), 0x10);
     };
 }
+/// The classic dialog has two description lines. Measure a caller-supplied
+/// description against the actual static font rather than splitting bytes.
+unsafe fn describe(window: Handle, text: &[u16]) {
+    unsafe {
+        let first = GetDlgItem(window, DESCRIPTION);
+        let second = GetDlgItem(window, DESCRIPTION_SECOND);
+        let text = &text[..text.iter().position(|u| *u == 0).unwrap_or(text.len())];
+        let mut rect = Rect::default();
+        GetClientRect(first, &mut rect);
+        let dc = GetDC(first);
+        let mut end = text.len().min(511);
+        if dc != 0 {
+            let font = SendMessageW(first, 0x31, 0, 0) as Handle;
+            let old = if font != 0 { SelectObject(dc, font) } else { 0 };
+            let mut width = Size::default();
+            while end > 0 {
+                if GetTextExtentPoint32W(dc, text.as_ptr(), end as i32, &mut width) != 0
+                    && width.width <= rect.right
+                {
+                    break;
+                }
+                end -= 1;
+            }
+            if old != 0 {
+                SelectObject(dc, old);
+            }
+            ReleaseDC(first, dc);
+        }
+        if end < text.len() {
+            if let Some(space) = text[..end]
+                .iter()
+                .rposition(|u| *u == 32)
+                .filter(|n| *n > 0)
+            {
+                end = space;
+            }
+            if end > 0
+                && end < text.len()
+                && (0xd800..=0xdbff).contains(&text[end - 1])
+                && (0xdc00..=0xdfff).contains(&text[end])
+            {
+                end -= 1;
+            }
+        }
+        let mut rest = &text[end..];
+        while rest.first() == Some(&32) {
+            rest = &rest[1..];
+        }
+        SetWindowTextW(first, terminated(text[..end].to_vec()).as_ptr());
+        SetWindowTextW(
+            second,
+            terminated(rest[..rest.len().min(511)].to_vec()).as_ptr(),
+        );
+    }
+}
+unsafe fn update_ok(window: Handle, input: Handle) {
+    unsafe {
+        EnableWindow(
+            GetDlgItem(window, 1),
+            i32::from(GetWindowTextLengthW(input) > 0),
+        );
+    }
+}
+unsafe fn paint_run(window: Handle) {
+    unsafe {
+        let mut ps = PaintStruct::new();
+        let dc = BeginPaint(window, &mut ps);
+        if dc == 0 {
+            return;
+        }
+        let mut client = Rect::default();
+        GetClientRect(window, &mut client);
+        FillRect(dc, &client, GetSysColorBrush(15));
+        let mut pixels = [0u32; 28 * 28];
+        deados_branding::classic::render(
+            deados_branding::classic::Icon::Run,
+            28,
+            GetSysColor(15),
+            true,
+            &mut pixels,
+        );
+        let info = BitmapInfoHeader::top_down_32(28, 28);
+        SetDIBitsToDevice(
+            dc,
+            11,
+            17,
+            28,
+            28,
+            0,
+            0,
+            0,
+            28,
+            pixels.as_ptr().cast(),
+            (&raw const info).cast(),
+            0,
+        );
+        EndPaint(window, &ps);
+    }
+}
 unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
     unsafe {
         if message == 0x110 {
@@ -442,13 +542,14 @@ unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: is
             0x110 => {
                 SetWindowTextW(window, context.title.as_ptr());
                 if let Some(text) = &context.description {
-                    SetWindowTextW(GetDlgItem(window, DESCRIPTION), text.as_ptr());
+                    describe(window, text);
                 }
                 if context.options.flags & 1 != 0 {
                     ShowWindow(GetDlgItem(window, BROWSE), 0);
                 }
                 if context.options.flags & 8 != 0 {
                     ShowWindow(GetDlgItem(window, DESCRIPTION), 0);
+                    ShowWindow(GetDlgItem(window, DESCRIPTION_SECOND), 0);
                 }
                 SendMessageW(input, 0x141, 32000, 0);
                 let recent = history();
@@ -463,6 +564,29 @@ unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: is
                     }
                 }
                 SendMessageW(input, 0x142, 0, -65536);
+                update_ok(window, input);
+                if context.options.owner == 0 {
+                    let mut rect = Rect::default();
+                    GetWindowRect(window, &mut rect);
+                    let width = rect.right - rect.left;
+                    let height = rect.bottom - rect.top;
+                    MoveWindow(
+                        window,
+                        10,
+                        (GetSystemMetrics(1) - 28 - height - 10).max(0),
+                        width,
+                        height,
+                        0,
+                    );
+                }
+                1
+            }
+            WM_PAINT => {
+                paint_run(window);
+                1
+            }
+            0x111 if wp as u16 == INPUT as u16 && matches!((wp >> 16) as u16, 1 | 5) => {
+                update_ok(window, input);
                 1
             }
             0x111 => match wp as u16 {
@@ -502,6 +626,7 @@ unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: is
                             text.extend(path);
                             text.extend([34, 0]);
                             SetWindowTextW(input, text.as_ptr());
+                            update_ok(window, input);
                             SetFocus(input);
                         }
                         Ok(None) => {}

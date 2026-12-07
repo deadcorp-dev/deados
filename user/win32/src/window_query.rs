@@ -60,6 +60,11 @@ pub unsafe extern "system" fn IsIconic(window: Handle) -> i32 {
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsZoomed(window: Handle) -> i32 {
+    i32::from(query(window).is_some_and(|w| w.maximized != 0))
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetWindow(window: Handle, command: u32) -> Handle {
     if command != 4 {
         unsafe { SetLastError(50) };

@@ -18,6 +18,7 @@ const TIMER: usize = 1;
 const APPS: i32 = 20;
 const PROCESSES: i32 = 21;
 const END: i32 = 22;
+const STATUS: i32 = 24;
 const END_TASK: i32 = 27;
 const COLUMNS: [(&str, i32); 8] = [
     ("Image Name", 105),
@@ -78,6 +79,16 @@ unsafe fn child(window: Handle, id: i32) -> Handle {
 unsafe fn text(window: Handle, id: i32, value: &str) {
     unsafe {
         SetWindowTextW(child(window, id), wide(value).as_ptr());
+    }
+}
+unsafe fn status(window: Handle, pane: usize, value: &str) {
+    unsafe {
+        SendMessageW(
+            child(window, STATUS),
+            SB_SETTEXTW,
+            pane,
+            wide(value).as_ptr() as isize,
+        );
     }
 }
 unsafe fn list(window: Handle, page: usize) -> Handle {
@@ -356,16 +367,16 @@ unsafe fn refresh(window: Handle, state: &mut State) {
         }
         populate(window, state);
         let count = state.statistics.info.map(|p| p.process_count);
-        text(window, 24, &format!("Processes: {}", value(count)));
-        text(
+        status(window, 0, &format!("Processes: {}", value(count)));
+        status(
             window,
-            25,
+            1,
             &format!(
                 "CPU: {}",
                 state
                     .statistics
                     .cpu
-                    .map_or_else(|| String::from("N/A"), |v| format!("{v}%"))
+                    .map_or_else(|| String::from("N/A"), |v| format!("{v:3}%"))
             ),
         );
         let charge = state.statistics.info.map_or_else(
@@ -377,7 +388,7 @@ unsafe fn refresh(window: Handle, state: &mut State) {
                 format!("{total} MB / {} MB ({percent}%)", limit / 1048576)
             },
         );
-        text(window, 26, &format!("Commit Charge: {charge}"));
+        status(window, 2, &format!("Commit Charge: {charge}"));
         if state.page == 2 {
             InvalidateRect(window, null(), 1);
         }
@@ -685,14 +696,12 @@ unsafe fn layout(window: Handle, page: usize) {
                 23,
             ),
             (23, w - 92, h - 58, 82, 23),
-            (24, 4, h - 23, 86, 19),
-            (25, 91, h - 23, 70, 19),
-            (26, 162, h - 23, w - 166, 19),
         ] {
             if cx > 0 && cy > 0 {
                 MoveWindow(child(window, id), x, y, cx, cy, 1);
             }
         }
+        SendMessageW(child(window, STATUS), WM_SIZE, 0, 0);
         InvalidateRect(window, null(), 1);
     }
 }
@@ -700,6 +709,17 @@ unsafe extern "system" fn dialog(window: Handle, msg: u32, wp: usize, lp: isize)
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(window, 16, lp);
+            let parts = [85i32, 157, -1];
+            if SendMessageW(
+                child(window, STATUS),
+                SB_SETPARTS,
+                parts.len(),
+                parts.as_ptr() as isize,
+            ) == 0
+            {
+                EndDialog(window, -1);
+                return 1;
+            }
             let tabs = child(window, 10);
             for (i, title) in ["Applications", "Processes", "Performance"]
                 .into_iter()
@@ -754,6 +774,11 @@ unsafe extern "system" fn dialog(window: Handle, msg: u32, wp: usize, lp: isize)
             return 0;
         }
         match msg {
+            WM_GETMINMAXINFO if lp != 0 => {
+                let limits = &mut *(lp as *mut MinMaxInfo);
+                limits.minimum_track_size = Point { x: 400, y: 443 };
+                1
+            }
             WM_TIMER if wp == TIMER => {
                 refresh(window, &mut *pointer);
                 1
@@ -880,7 +905,7 @@ pub extern "system" fn start() -> ! {
     unsafe {
         if InitCommonControlsEx(&InitCommonControls {
             size: 8,
-            classes: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
+            classes: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
         }) == 0
         {
             ExitProcess(1);

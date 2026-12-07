@@ -140,6 +140,8 @@ pub const FOREGROUND_WINDOW: u64 = 55;
 pub const SET_FOREGROUND_WINDOW: u64 = 56;
 pub const SET_MENU_BAR: u64 = 57;
 pub const MENU_DC: u64 = 58;
+pub const REGISTER_HOTKEY: u64 = 59;
+pub const UNREGISTER_HOTKEY: u64 = 60;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WindowInfo {

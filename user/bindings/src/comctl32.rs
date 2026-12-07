@@ -1,4 +1,4 @@
-//! COMCTL32 ABI for selected tab and list-view controls.
+//! COMCTL32 ABI for selected tab, list-view and status-bar controls.
 use crate::Handle;
 #[repr(C)]
 pub struct InitCommonControls {
@@ -34,6 +34,17 @@ unsafe extern "system" {
     pub fn InitCommonControlsEx(controls: *const InitCommonControls) -> i32;
 }
 pub const ICC_TAB_CLASSES: u32 = 0x8;
+pub const ICC_BAR_CLASSES: u32 = 0x4;
+pub const SBARS_SIZEGRIP: u32 = 0x100;
+pub const SBT_NOBORDERS: usize = 0x100;
+pub const SBT_POPOUT: usize = 0x200;
+pub const SB_SETPARTS: u32 = 0x404;
+pub const SB_GETPARTS: u32 = 0x406;
+pub const SB_GETBORDERS: u32 = 0x407;
+pub const SB_GETRECT: u32 = 0x40a;
+pub const SB_SETTEXTW: u32 = 0x40b;
+pub const SB_GETTEXTLENGTHW: u32 = 0x40c;
+pub const SB_GETTEXTW: u32 = 0x40d;
 pub const TCIF_TEXT: u32 = 1;
 pub const TCM_INSERTITEMW: u32 = 0x133e;
 pub const TCM_GETCURSEL: u32 = 0x130b;

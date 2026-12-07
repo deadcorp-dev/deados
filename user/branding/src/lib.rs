@@ -7,6 +7,7 @@
 //! the color scheme.
 #![no_std]
 
+pub mod classic;
 mod start;
 mod wordmark;
 

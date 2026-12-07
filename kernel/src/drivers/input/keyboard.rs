@@ -114,6 +114,8 @@ impl Decoder {
             0x51 if extended => Some(0x22),
             0x52 if extended => Some(0x2d),
             0x53 if extended => Some(0x2e),
+            0x5b if extended => Some(0x5b),
+            0x5c if extended => Some(0x5c),
             _ => None,
         } {
             virtual_key = key;

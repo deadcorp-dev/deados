@@ -342,20 +342,13 @@ unsafe extern "system" fn label(
                         brush
                     },
                 );
-                let mut text = [0; 512];
-                let count = display_text(
-                    &record.text[..record.text_len],
-                    record.style & 0x80 != 0,
-                    &mut text,
+                DrawTextW(
+                    dc,
+                    record.text.as_ptr(),
+                    record.text_len as i32,
+                    &mut rect,
+                    0x20 | (record.style & 3) | if record.style & 0x80 != 0 { 0x800 } else { 0 },
                 );
-                let mut size = Size::default();
-                GetTextExtentPoint32W(dc, text.as_ptr(), count as i32, &mut size);
-                let x = match record.style & 3 {
-                    1 => (rect.right - size.width) / 2,
-                    2 => rect.right - size.width,
-                    _ => 0,
-                };
-                TextOutW(dc, x, 0, text.as_ptr(), count as i32);
                 EndPaint(window, &paint);
             }
             0
@@ -446,7 +439,19 @@ unsafe fn paint_button(window: Handle, record: Window) {
             let mut size = Size::default();
             GetTextExtentPoint32W(dc, text.as_ptr(), count as i32, &mut size);
             let y = (rect.bottom - size.height) / 2;
-            TextOutW(dc, 17, y, text.as_ptr(), count as i32);
+            let mut label = Rect {
+                left: 17,
+                top: y,
+                right: rect.right,
+                bottom: y + size.height,
+            };
+            DrawTextW(
+                dc,
+                record.text.as_ptr(),
+                record.text_len as i32,
+                &mut label,
+                0x20,
+            );
             if GetFocus() == window {
                 let focus = Rect {
                     left: 16,
@@ -479,12 +484,18 @@ unsafe fn paint_button(window: Handle, record: Window) {
         let mut size = Size::default();
         GetTextExtentPoint32W(dc, text.as_ptr(), count as i32, &mut size);
         let offset = i32::from(pressed);
-        TextOutW(
+        let mut label = Rect {
+            left: offset,
+            top: offset,
+            right: rect.right + offset,
+            bottom: rect.bottom + offset,
+        };
+        DrawTextW(
             dc,
-            (rect.right - size.width) / 2 + offset,
-            (rect.bottom - size.height) / 2 + offset,
-            text.as_ptr(),
-            count as i32,
+            record.text.as_ptr(),
+            record.text_len as i32,
+            &mut label,
+            0x20 | 1 | 4,
         );
         if GetFocus() == window {
             let focus = inset(rect, 4);

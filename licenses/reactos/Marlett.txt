@@ -1,0 +1,12 @@
+Marlett version 0.32
+Source: ReactOS media/fonts/Marlett.ttf at 9425bc517909906e8299c99653e2558c618a48bd.
+DeadOS uses the 12-ppem monochrome bitmap for glyph 'r' (Close) and the
+16-ppem monochrome bitmaps for glyphs 'o' and 'p' (size grip).
+
+Copyright (c) 2007 Ged Murphy
+Copyright (c) 2007 Wierd_W
+Copyright (c) TransGaming Technologies. All rights reserved.
+Copyright (c) 2019 Katayama Hirofumi MZ
+
+Permission to use, copy, modify and distribute this font or for any purpose with or without fee is hereby granted, provided that the attached copyright notice appears in all copies.
+THIS FONT IS PROVIDED ``AS IS'' AND WITHOUT ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT WITHOUT LIMIMTATION, THE IMPLIED WARRANTIES OF MERCHANTIBILITY AND FITNESS FOR A PARTICULAR PURPOSE> THE AUTHORS AND CONTRIBUTORS ACCEPT NO RESPONSIBILITY IN ANY CONCEIVABLE MANNAR.

@@ -71,6 +71,36 @@ pub fn size_rect(width: u32, maximize: bool) -> Rect {
         ..close
     }
 }
+/// ReactOS uses the 12-ppem Marlett 'r' strike inside its 16x14 classic
+/// caption button. Original font authors and permission: licenses/reactos/Marlett.txt.
+const CLOSE_INK: [u8; 7] = [0xc3, 0x66, 0x3c, 0x18, 0x3c, 0x66, 0xc3];
+
+fn close_symbol(canvas: &mut impl Pixels, control: Rect, enabled: bool, pressed: bool) {
+    let x = control.left + (control.right - control.left - 8) / 2 + i32::from(pressed);
+    let y = control.top + (control.bottom - control.top - 8) / 2 + i32::from(pressed);
+    let mut draw = |x: i32, y: i32, color: u32| {
+        for (row, bits) in CLOSE_INK.into_iter().enumerate() {
+            for col in 0..8 {
+                if bits & (0x80 >> col) != 0 {
+                    let px = x + col;
+                    let py = y + row as i32;
+                    if px >= control.left
+                        && px < control.right
+                        && py >= control.top
+                        && py < control.bottom
+                    {
+                        canvas.write(px as u32, py as u32, color);
+                    }
+                }
+            }
+        }
+    };
+    if !enabled {
+        draw(x + 1, y + 1, COLORS[20]);
+    }
+    draw(x, y, COLORS[if enabled { 18 } else { 17 }]);
+}
+
 fn size_button(
     canvas: &mut impl Pixels,
     r: Rect,
@@ -260,31 +290,7 @@ pub fn paint(
             COLORS[if close_pressed { 21 } else { 22 }],
             COLORS[if close_pressed { 22 } else { 16 }],
         );
-        let size = ((control.right - control.left).min(control.bottom - control.top) - 6).max(1);
-        let x = control.left + (control.right - control.left - size) / 2 + i32::from(close_pressed);
-        let y = control.top + (control.bottom - control.top - size) / 2 + i32::from(close_pressed);
-        for row in 0..size {
-            fill(
-                canvas,
-                Rect {
-                    left: x + row,
-                    top: y + row,
-                    right: x + row + 1,
-                    bottom: y + row + 1,
-                },
-                COLORS[if close_enabled { 18 } else { 17 }],
-            );
-            fill(
-                canvas,
-                Rect {
-                    left: x + size - 1 - row,
-                    top: y + row,
-                    right: x + size - row,
-                    bottom: y + row + 1,
-                },
-                COLORS[if close_enabled { 18 } else { 17 }],
-            );
-        }
+        close_symbol(canvas, control, close_enabled, close_pressed);
         right = control.left - 2;
         if size_buttons != 0 {
             for (maximize, flag) in [(true, 0x10000), (false, 0x20000)] {
@@ -355,5 +361,42 @@ pub fn paint(
             selection,
             COLORS[if active { 9 } else { 19 }],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win32k::gdi::Surface;
+
+    #[test]
+    fn classic_close_ink_matches_marlett_and_tracks_pressed_and_disabled_states() {
+        let r = close_rect(100);
+        assert_eq!((r.right - r.left, r.bottom - r.top), (16, 14));
+        let mut bytes = [0; 100 * 24 * 4];
+        let mut surface = Surface::new(&mut bytes, 100, 24, 100 * 4).unwrap();
+        for (enabled, pressed) in [(true, false), (true, true), (false, false), (false, true)] {
+            fill(&mut surface, r, COLORS[15]);
+            close_symbol(&mut surface, r, enabled, pressed);
+            let x = r.left + 4 + i32::from(pressed);
+            let y = r.top + 3 + i32::from(pressed);
+            let ink = |x: i32, y: i32| {
+                (0..8).contains(&x)
+                    && (0..7).contains(&y)
+                    && CLOSE_INK[y as usize] & (0x80 >> x) != 0
+            };
+            for py in r.top..r.bottom {
+                for px in r.left..r.right {
+                    let expected = if ink(px - x, py - y) {
+                        COLORS[if enabled { 18 } else { 17 }]
+                    } else if !enabled && ink(px - x - 1, py - y - 1) {
+                        COLORS[20]
+                    } else {
+                        COLORS[15]
+                    };
+                    assert_eq!(surface.read(px as u32, py as u32), Some(expected));
+                }
+            }
+        }
     }
 }

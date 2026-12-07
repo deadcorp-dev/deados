@@ -18,3 +18,8 @@ test = false
 name = "taskmgr-services"
 path = "../taskmgr_services.rs"
 test = false
+
+[[bin]]
+name = "ui-parity"
+path = "../ui_parity.rs"
+test = false

@@ -1,17 +1,31 @@
-// Application content only. USER owns painting, focus, input and menu lifetime.
+// Shared popup menus. The owner-drawn Start root is built by Explorer.
 LANGUAGE 9, 1
 100 MENU
 BEGIN
-    POPUP "Start"
-    BEGIN
-        MENUITEM "Task Manager", 3
-        MENUITEM "About DeadOS", 4
-        MENUITEM SEPARATOR
-        MENUITEM "Run...", 1
-        MENUITEM "Shut down...", 2
-    END
     POPUP "Taskbar"
     BEGIN
-        MENUITEM "Task Manager", 3
+        MENUITEM "&Show the Desktop", 5
+        MENUITEM SEPARATOR
+        MENUITEM "Tas&k Manager", 3
+        MENUITEM SEPARATOR
+        MENUITEM "&Lock the Taskbar", 6, CHECKED, GRAYED
+        MENUITEM "P&roperties", 7, GRAYED
+    END
+    POPUP "Window"
+    BEGIN
+        MENUITEM "&Restore", 10
+        MENUITEM "&Move", 11, GRAYED
+        MENUITEM "&Size", 12, GRAYED
+        MENUITEM "Mi&nimize", 13
+        MENUITEM "Ma&ximize", 14
+        MENUITEM SEPARATOR
+        MENUITEM "&Close", 15
+    END
+    POPUP "Start Context"
+    BEGIN
+        MENUITEM "&Open", 16
+        MENUITEM "E&xplore", 17, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "P&roperties", 7, GRAYED
     END
 END

@@ -1,6 +1,6 @@
 //! Shared popup interaction. Menu data, keyboard/mouse handling and HWND
 //! lifetime belong to USER; callers receive ordinary menu notifications.
-use super::{DISABLED, Item, Menu, SEPARATOR, any_menus, edit, snapshot};
+use super::{DISABLED, Item, Menu, OWNERDRAW, SEPARATOR, any_menus, edit, snapshot};
 use crate::*;
 use alloc::vec::Vec;
 use core::{cell::UnsafeCell, ptr};
@@ -21,6 +21,8 @@ pub struct TrackParameters {
 #[derive(Clone, Copy)]
 struct Track {
     menu: Handle,
+    owner: Handle,
+    measured: [u16; 256],
     flags: u32,
     window: Handle,
     selected: Option<usize>,
@@ -133,6 +135,14 @@ fn font(bold: bool) -> Result<Handle, u32> {
 fn row_height(item: &Item) -> i32 {
     if item.flags & SEPARATOR != 0 { 9 } else { ROW }
 }
+fn measured_height(track: Track, item: &Item, index: usize) -> i32 {
+    if item.flags & OWNERDRAW != 0 {
+        i32::from(track.measured.get(index).copied().unwrap_or(0)).max(1)
+    } else {
+        row_height(item)
+    }
+}
+
 fn selectable(item: &Item) -> bool {
     item.flags & (SEPARATOR | DISABLED) == 0
 }
@@ -154,7 +164,7 @@ fn visual(text: &[u16]) -> Vec<u16> {
     }
     result
 }
-fn width(window: Handle, menu: &Menu) -> Result<i32, u32> {
+fn dimensions(window: Handle, owner: Handle, menu: &Menu) -> Result<(i32, i32, [u16; 256]), u32> {
     unsafe {
         let dc = GetDC(window);
         if dc == 0 {
@@ -162,7 +172,30 @@ fn width(window: Handle, menu: &Menu) -> Result<i32, u32> {
         }
         let result = (|| {
             let mut width = 100;
-            for item in &menu.items {
+            let mut height = PADDING * 2;
+            let mut measured = [0u16; 256];
+            for (index, item) in menu.items.iter().enumerate() {
+                if item.flags & OWNERDRAW != 0 {
+                    let mut info = deados_bindings::MeasureItem {
+                        control_type: 1,
+                        control_id: 0,
+                        item_id: item.id,
+                        width: 0,
+                        height: 0,
+                        data: item.data,
+                    };
+                    if SendMessageW(owner, 0x2c, 0, (&raw mut info) as isize) == 0
+                        || !(1..=8192).contains(&info.width)
+                        || !(1..=8192).contains(&info.height)
+                    {
+                        return Err(87);
+                    }
+                    measured[index] = info.height as u16;
+                    width = width.max(info.width as i32 + PADDING * 2);
+                    height += info.height as i32;
+                    continue;
+                }
+                height += row_height(item);
                 let face = font(item.flags & 0x1000 != 0)?;
                 let old = SelectObject(dc, face);
                 let split = item.text.iter().position(|u| *u == 9);
@@ -187,7 +220,7 @@ fn width(window: Handle, menu: &Menu) -> Result<i32, u32> {
                 }
                 width = width.max(required);
             }
-            Ok(width)
+            Ok((width, height, measured))
         })();
         ReleaseDC(window, dc);
         result
@@ -199,15 +232,24 @@ fn rectangle(track: Track, menu: &Menu, index: usize) -> Option<Rect> {
     }
     let mut top = PADDING;
     for (i, item) in menu.items.iter().enumerate().skip(track.scroll) {
-        let bottom = top + row_height(item);
+        let bottom = top + measured_height(track, item, i);
         if bottom > track.height - PADDING {
             return None;
         }
         if i == index {
             return Some(Rect {
-                left: 5,
+                left: if item.flags & OWNERDRAW != 0 {
+                    PADDING
+                } else {
+                    5
+                },
                 top,
-                right: track.width - 1,
+                right: track.width
+                    - if item.flags & OWNERDRAW != 0 {
+                        PADDING
+                    } else {
+                        1
+                    },
                 bottom,
             });
         }
@@ -348,6 +390,25 @@ unsafe fn character(pointer: *mut Track, unit: u16) {
         .map(|(i, _)| i)
         .collect();
     if choices.is_empty() {
+        let result = unsafe {
+            SendMessageW(
+                current.owner,
+                0x120,
+                usize::from(unit) | (0x10 << 16),
+                current.menu as isize,
+            )
+        } as u32;
+        let index = (result & 0xffff) as usize;
+        match result >> 16 {
+            1 => unsafe { update(pointer, |t| t.done = true) },
+            op @ (2 | 3) if menu.items.get(index).is_some_and(selectable) => unsafe {
+                select(pointer, Some(index), false);
+                if op == 2 {
+                    activate(pointer);
+                }
+            },
+            _ => {}
+        }
         return;
     }
     let next = choices
@@ -397,6 +458,9 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
         let Some(rect) = rectangle(current, &menu, index) else {
             continue;
         };
+        if item.flags & OWNERDRAW != 0 {
+            continue;
+        }
         if item.flags & SEPARATOR != 0 {
             let y = (rect.top + rect.bottom) / 2;
             fill(
@@ -525,6 +589,39 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
             let Some(rect) = rectangle(current, &menu, index) else {
                 continue;
             };
+            if item.flags & OWNERDRAW != 0 {
+                let state = if current.selected == Some(index) {
+                    1
+                } else {
+                    0
+                } | if item.flags & 1 != 0 { 2 } else { 0 }
+                    | if item.flags & 2 != 0 { 4 } else { 0 }
+                    | if item.flags & 8 != 0 { 8 } else { 0 }
+                    | if item.flags & 0x1000 != 0 { 0x20 } else { 0 };
+                let info = deados_bindings::DrawItem {
+                    control_type: 1,
+                    control_id: 0,
+                    item_id: item.id,
+                    action: 1,
+                    state,
+                    window: current.menu as deados_bindings::Handle,
+                    dc: dc as deados_bindings::Handle,
+                    rect: deados_bindings::Rect {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    },
+                    data: item.data,
+                };
+                if SendMessageW(current.owner, 0x2b, 0, (&raw const info) as isize) == 0 {
+                    return Err(87);
+                }
+                if window_record(current.window).is_none() {
+                    return Err(1400);
+                }
+                continue;
+            }
             if item.flags & SEPARATOR != 0 {
                 continue;
             }
@@ -845,6 +942,8 @@ unsafe fn track(
     register()?;
     let context = UnsafeCell::new(Track {
         menu,
+        owner,
+        measured: [0; 256],
         flags,
         window: 0,
         selected: None,
@@ -933,9 +1032,9 @@ unsafe fn track(
         }
         let screen_w = unsafe { GetSystemMetrics(0) };
         let screen_h = unsafe { GetSystemMetrics(1) };
-        let width = width(window, &value)?.min(screen_w);
-        let height =
-            (value.items.iter().map(row_height).sum::<i32>() + PADDING * 2).min(screen_h - 16);
+        let (width, height, measured) = dimensions(window, owner, &value)?;
+        let width = width.min(screen_w);
+        let height = height.min(screen_h - 16);
         if width <= 0 || height < ROW + PADDING * 2 {
             return Err(8);
         }
@@ -981,6 +1080,7 @@ unsafe fn track(
             update(pointer, |t| {
                 t.width = width;
                 t.height = height;
+                t.measured = measured;
             });
             if MoveWindow(window, left, top, width, height, 0) == 0 {
                 return Err(GetLastError());

@@ -34,6 +34,8 @@ struct Window {
     double_clicks: bool,
     child: bool,
     no_activate: bool,
+    topmost: bool,
+    last_focus: u32,
     visible: bool,
     enabled: bool,
     parent: u32,
@@ -51,6 +53,14 @@ struct Timer {
     id: u64,
     milliseconds: u64,
     due: u64,
+}
+#[derive(Clone, Copy)]
+struct Hotkey {
+    owner: u32,
+    window: u32,
+    id: u32,
+    modifiers: u32,
+    key: u32,
 }
 #[derive(Clone, Copy)]
 struct Queued {
@@ -80,7 +90,8 @@ pub struct Session<'a> {
     arena: &'a mut [u8],
     font: Font<'a>,
     windows: [Option<Window>; WINDOWS],
-    timers: [Option<Timer>;128],
+    timers: [Option<Timer>; 128],
+    hotkeys: [Option<Hotkey>; 32],
     objects: [Option<GdiObject>; 64],
     contexts: [Option<DeviceContext>; 64],
     queue: [Option<Queued>; 128],
@@ -92,6 +103,8 @@ pub struct Session<'a> {
     // Permission to present an active caption belongs to the foreground input
     // owner. A cold, programmatic SetFocus can establish focus without it.
     foreground_owner: u32,
+    active_focus: u32,
+    startup_grants: [Option<u32>; 32],
     last_input_owner: u32,
     capture: u32,
     buttons: u8,
@@ -325,6 +338,148 @@ mod tests {
         messages
     }
     #[test]
+    fn topmost_nonactivating_taskbar_routes_right_click_and_restores_foreign_focus() {
+        session(|gui| {
+            let app = window(gui, 1, 10);
+            let control = gui
+                .create(
+                    1,
+                    Create {
+                        x: 5,
+                        y: 3,
+                        width: 25,
+                        height: 13,
+                        style: 0x40000000,
+                        parent: app as u64,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.show(1, app, 5).unwrap();
+            gui.show(1, control, 5).unwrap();
+            gui.set_focus_inline(1, control).unwrap();
+            let bar = gui
+                .create(
+                    2,
+                    Create {
+                        x: 0,
+                        y: 60,
+                        width: 160,
+                        height: 20,
+                        style: 0x80000000,
+                        exstyle: 0x08000008,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.show(2, bar, 4).unwrap();
+            // Raising a normal window cannot cover the taskbar at an overlap.
+            gui.set_focus_inline(1, control).unwrap();
+            while gui.receive(1).is_some() {}
+            while gui.receive(2).is_some() {}
+            gui.input(pointer(
+                (20 - gui.pointer.0) as i16,
+                (gui.pointer.1 - 65) as i16,
+                2,
+            ))
+            .unwrap();
+            gui.input(pointer(0, 0, 0)).unwrap();
+            let events: std::vec::Vec<_> = core::iter::from_fn(|| gui.receive(2)).collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|m| m.window == bar as u64 && m.message == 0x204 && m.wparam & 2 != 0)
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|m| m.window == bar as u64 && m.message == 0x205 && m.wparam & 2 == 0)
+            );
+            assert_eq!(
+                (
+                    gui.foreground_owner,
+                    gui.last_input_owner,
+                    gui.active,
+                    gui.focus
+                ),
+                (1, 2, app, control)
+            );
+            let popup = gui
+                .create(
+                    2,
+                    Create {
+                        x: 3,
+                        y: 28,
+                        width: 65,
+                        height: 31,
+                        parent: bar as u64,
+                        style: 0x80000000,
+                        exstyle: 0x08000000,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.show(2, popup, 4).unwrap();
+            gui.set_focus_inline(2, popup).unwrap();
+            assert_eq!((gui.active, gui.focus), (app, popup));
+            assert!(
+                gui.stack_key(gui.windows[gui.index(2, popup).unwrap()].unwrap())
+                    .0
+            );
+            gui.set_focus_inline(2, 0).unwrap();
+            gui.show(2, popup, 0).unwrap();
+            assert_eq!((gui.active, gui.focus), (app, control));
+            assert!(gui.set_foreground_window(2, app).unwrap());
+            assert_eq!(gui.focus, control);
+            gui.show_from(2, app, 6).unwrap();
+            assert!(gui.set_foreground_window(2, app).unwrap());
+            assert_eq!(gui.focus, control);
+        });
+    }
+    #[test]
+    fn hotkeys_own_registration_route_chords_and_retire_on_window_destruction() {
+        session(|gui| {
+            let app = window(gui, 1, 10);
+            let shell = window(gui, 2, 110);
+            gui.show(1, app, 5).unwrap();
+            gui.show(2, shell, 4).unwrap();
+            gui.register_hotkey(2, shell, 20, 0x4002, 27).unwrap();
+            assert_eq!(gui.register_hotkey(1, app, 21, 2, 27), Err(1409));
+            assert_eq!(gui.unregister_hotkey(1, shell, 20), Err(1400));
+            while gui.receive(1).is_some() {}
+            while gui.receive(2).is_some() {}
+            let event = |vk, pressed| {
+                Event::Key(KeyEvent {
+                    scan: 1,
+                    extended: false,
+                    pressed,
+                    virtual_key: vk,
+                    character: None,
+                    modifiers: Modifiers::default(),
+                })
+            };
+            gui.input(event(17, true)).unwrap();
+            gui.input(event(27, true)).unwrap();
+            gui.input(event(27, true)).unwrap();
+            let messages: std::vec::Vec<_> = core::iter::from_fn(|| gui.receive(2)).collect();
+            let notices: std::vec::Vec<_> =
+                messages.iter().filter(|m| m.message == 0x312).collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!((notices[0].wparam, notices[0].lparam), (20, 2 | (27 << 16)));
+            assert_eq!(gui.last_input_owner, 2);
+            gui.input(event(27, false)).unwrap();
+            gui.input(event(17, false)).unwrap();
+            gui.destroy(2, shell).unwrap();
+            gui.register_hotkey(1, app, 21, 2, 27).unwrap();
+            gui.unregister_hotkey(1, app, 21).unwrap();
+            assert_eq!(gui.unregister_hotkey(1, app, 21), Err(1419));
+        });
+    }
+
+    #[test]
     fn menu_band_changes_client_and_child_origins_without_exposing_caption_pixels() {
         session(|gui| {
             let root = window(gui, 1, 10);
@@ -460,6 +615,43 @@ mod tests {
         });
     }
 
+    #[test]
+    fn startup_foreground_handoff_is_one_shot_and_revoked_by_new_input() {
+        session(|gui| {
+            let parent = window(gui, 1, 10);
+            gui.show(1, parent, 5).unwrap();
+            gui.allow_startup_foreground(1, 2);
+            let child = window(gui, 2, 110);
+            let edit = gui
+                .create(
+                    2,
+                    Create {
+                        x: 3,
+                        y: 3,
+                        width: 25,
+                        height: 13,
+                        style: 0x40000000,
+                        parent: child as u64,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.show(2, edit, 5).unwrap();
+            gui.set_focus_inline(2, edit).unwrap();
+            gui.show(2, child, 5).unwrap();
+            assert_eq!(
+                (gui.active, gui.foreground_owner, gui.focus),
+                (child, 2, edit)
+            );
+            assert!(!gui.startup_grants.contains(&Some(2)));
+            gui.allow_startup_foreground(2, 3);
+            gui.input(key()).unwrap();
+            assert!(!gui.startup_grants.contains(&Some(3)));
+            gui.allow_startup_foreground(99, 4);
+            assert!(!gui.startup_grants.contains(&Some(4)));
+        });
+    }
     #[test]
     fn cold_dialog_focus_and_show_preserve_inactive_caption_until_pointer_activation() {
         session(|gui| {
@@ -1068,17 +1260,23 @@ mod tests {
     #[test]
     fn hidden_disabled_windows_keep_independent_timers_replace_by_id_and_destroy_cleans_up() {
         session(|gui| {
-            let id=window(gui,1,10);
-            gui.enable(1,id,false).unwrap();
+            let id = window(gui, 1, 10);
+            gui.enable(1, id, false).unwrap();
             while gui.receive(1).is_some() {}
-            gui.timer(1,id,1,20,0).unwrap();
-            gui.timer(1,id,2,30,0).unwrap();
-            gui.timer(1,id,1,40,0).unwrap();
-            gui.tick(20);assert!(gui.receive(1).is_none());
-            gui.tick(30);let message=gui.receive(1).unwrap();assert_eq!((message.message,message.wparam),(0x113,2));
-            assert!(gui.kill_timer(1,id,2).unwrap());
-            gui.tick(40);let message=gui.receive(1).unwrap();assert_eq!((message.message,message.wparam),(0x113,1));
-            gui.destroy(1,id).unwrap();gui.tick(100);
+            gui.timer(1, id, 1, 20, 0).unwrap();
+            gui.timer(1, id, 2, 30, 0).unwrap();
+            gui.timer(1, id, 1, 40, 0).unwrap();
+            gui.tick(20);
+            assert!(gui.receive(1).is_none());
+            gui.tick(30);
+            let message = gui.receive(1).unwrap();
+            assert_eq!((message.message, message.wparam), (0x113, 2));
+            assert!(gui.kill_timer(1, id, 2).unwrap());
+            gui.tick(40);
+            let message = gui.receive(1).unwrap();
+            assert_eq!((message.message, message.wparam), (0x113, 1));
+            gui.destroy(1, id).unwrap();
+            gui.tick(100);
             assert!(gui.receive(1).is_none() && gui.timers.iter().all(Option::is_none));
         });
     }
@@ -1454,7 +1652,8 @@ impl<'a> Session<'a> {
             arena,
             font,
             windows: [None; WINDOWS],
-            timers: [None;128],
+            timers: [None; 128],
+            hotkeys: [None; 32],
             objects: [None; 64],
             contexts: [None; 64],
             queue: [None; 128],
@@ -1464,6 +1663,8 @@ impl<'a> Session<'a> {
             focus: 0,
             active: 0,
             foreground_owner: 0,
+            active_focus: 0,
+            startup_grants: [None; 32],
             last_input_owner: 0,
             capture: 0,
             buttons: 0,
@@ -1482,7 +1683,10 @@ impl<'a> Session<'a> {
     }
     fn id(&mut self) -> Result<u32, Error> {
         let id = self.next;
-        self.next = self.next.checked_add(1).filter(|next| *next < 0x40000000)
+        self.next = self
+            .next
+            .checked_add(1)
+            .filter(|next| *next < 0x40000000)
             .ok_or(Error::Capacity)?;
         Ok(id)
     }
@@ -1570,6 +1774,76 @@ impl<'a> Session<'a> {
         self.queued -= 1;
         self.queue[self.queued] = None;
         Some(result)
+    }
+    pub fn register_hotkey(
+        &mut self,
+        owner: u32,
+        window: u32,
+        id: u32,
+        modifiers: u32,
+        key: u32,
+    ) -> Result<(), u32> {
+        if self.index(owner, window).is_err() {
+            return Err(1400);
+        }
+        if modifiers & !0x400f != 0 || id > 0xbfff || !(1..=255).contains(&key) || key == 0x7b {
+            return Err(87);
+        }
+        if self.hotkeys.iter().flatten().any(|h| {
+            (h.modifiers & 15, h.key) == (modifiers & 15, key)
+                || (h.owner, h.window, h.id) == (owner, window, id)
+        }) {
+            return Err(1409);
+        }
+        let slot = self.hotkeys.iter_mut().find(|h| h.is_none()).ok_or(8u32)?;
+        *slot = Some(Hotkey {
+            owner,
+            window,
+            id,
+            modifiers,
+            key,
+        });
+        Ok(())
+    }
+    pub fn unregister_hotkey(&mut self, owner: u32, window: u32, id: u32) -> Result<(), u32> {
+        if self.index(owner, window).is_err() {
+            return Err(1400);
+        }
+        let slot = self
+            .hotkeys
+            .iter_mut()
+            .find(|h| h.is_some_and(|h| (h.owner, h.window, h.id) == (owner, window, id)))
+            .ok_or(1419u32)?;
+        *slot = None;
+        Ok(())
+    }
+    pub(super) fn hotkey(&mut self, key: u16, previous: bool) -> Result<bool, Error> {
+        let mods = u32::from(self.keys[18])
+            | u32::from(self.keys[17]) * 2
+            | u32::from(self.keys[16]) * 4
+            | u32::from(self.keys[91] || self.keys[92]) * 8;
+        let Some(h) = self
+            .hotkeys
+            .iter()
+            .flatten()
+            .find(|h| h.key == u32::from(key) && h.modifiers & 15 == mods)
+            .copied()
+        else {
+            return Ok(false);
+        };
+        if previous && h.modifiers & 0x4000 != 0 {
+            return Ok(true);
+        }
+        let target = self.windows[self.index(h.owner, h.window)?].unwrap();
+        self.last_input_owner = h.owner;
+        self.send(
+            target,
+            0x312,
+            u64::from(h.id),
+            i64::from(mods | (h.key << 16)),
+            0,
+        )?;
+        Ok(true)
     }
     pub fn post(&mut self, owner: u32, message: Message) -> Result<(), Error> {
         if message.window > u64::from(u32::MAX) {
@@ -1692,6 +1966,8 @@ impl<'a> Session<'a> {
             double_clicks: create.class_style & 8 != 0,
             child,
             no_activate: create.exstyle & 0x08000000 != 0,
+            topmost: !child && create.exstyle & 8 != 0,
+            last_focus: 0,
             visible: false,
             enabled: create.style & 0x08000000 == 0,
             parent: create.parent as u32,
@@ -1842,15 +2118,11 @@ impl<'a> Session<'a> {
                     }
                 }
             }
-            if show != 4
-                && !window.no_activate
-                && window.enabled
-                && !window.child
-                && self.active != window.id
-            {
-                // Initial dialog focus may already own this root. Showing it
-                // then preserves focus and its actual foreground permission.
-                self.activate(window)?;
+            if show != 4 && !window.no_activate && window.enabled && !window.child {
+                let startup = self.take_startup_grant(owner);
+                if startup || self.active != window.id {
+                    self.activate(window)?;
+                }
             }
         } else {
             if self.close_press.is_some_and(|(pressed, _)| pressed == id)
@@ -1883,7 +2155,7 @@ impl<'a> Session<'a> {
                 .iter()
                 .flatten()
                 .filter(|w| self.visible(**w) && self.input_enabled(**w) && !w.no_activate)
-                .max_by_key(|w| (self.root_window(**w).z, w.z))
+                .max_by_key(|w| (self.stack_key(self.root_window(**w)), w.z))
                 .copied()
             {
                 self.activate(next)?;
@@ -1908,12 +2180,49 @@ impl<'a> Session<'a> {
         }
         Ok(previous)
     }
+    /// A process launched by an interactive caller may activate its first
+    /// eligible top-level window. A later hardware input revokes unused
+    /// handoffs so slow startup cannot steal focus from another task.
+    pub fn allow_startup_foreground(&mut self, parent: u32, child: u32) {
+        if parent != 0 && (parent == self.foreground_owner || parent == self.last_input_owner) {
+            if let Some(slot) = self.startup_grants.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(child);
+            }
+        }
+    }
+    fn take_startup_grant(&mut self, owner: u32) -> bool {
+        if let Some(slot) = self.startup_grants.iter_mut().find(|s| **s == Some(owner)) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    }
     fn activate(&mut self, window: Window) -> Result<(), Error> {
-        self.grant_foreground(self.root_window(window))?;
-        self.activate_delivery(window, None)
+        let root = self.root_window(window);
+        self.grant_foreground(root)?;
+        // Activation of a top-level HWND (taskbar switch, caption click or
+        // startup foreground handoff) must not discard the focused edit/tab.
+        // Retain an identity, not a borrowed control or an unvalidated HWND.
+        let target = if !window.child && !root.no_activate {
+            self.windows
+                .iter()
+                .flatten()
+                .copied()
+                .find(|w| {
+                    w.id == root.last_focus
+                        && self.root_window(*w).id == root.id
+                        && self.visible(*w)
+                        && self.input_enabled(*w)
+                })
+                .unwrap_or(window)
+        } else {
+            window
+        };
+        self.activate_delivery(target, None)
     }
     fn grant_foreground(&mut self, root: Window) -> Result<bool, Error> {
-        if self.foreground_owner == root.owner {
+        if root.no_activate || self.foreground_owner == root.owner {
             return Ok(false);
         }
         // When focus already established the active root, input still has to
@@ -1950,15 +2259,10 @@ impl<'a> Session<'a> {
             return Err(Error::Handle);
         }
         let root = self.root_window(window);
-        // An owned nonactivating popup may temporarily take keyboard focus
-        // without making its owner's caption inactive (menu tracking).
-        let keep_active = root.no_activate
-            && root.parent != 0
-            && self
-                .windows
-                .iter()
-                .flatten()
-                .any(|w| w.id == self.active && w.owner == root.owner);
+        // A nonactivating popup may temporarily receive input without
+        // replacing another program's active caption. Keep the last focus
+        // inside that active root for restoration when the popup closes.
+        let keep_active = root.no_activate;
         if !keep_active && self.active != root.id {
             self.cancel_close()?;
             let previous_active = self.active;
@@ -2008,6 +2312,10 @@ impl<'a> Session<'a> {
         }
         let old = self.focus;
         self.focus = window.id;
+        if !root.no_activate && self.active == root.id {
+            self.active_focus = window.id;
+            self.windows[root_index].as_mut().unwrap().last_focus = window.id;
+        }
         if inline_owner != Some(window.owner) {
             self.send(window, 7, old as u64, 0, 0)?;
         }
@@ -2046,8 +2354,15 @@ impl<'a> Session<'a> {
         }
         self.reap_deleted_fonts();
         self.windows[index] = None;
+        for hotkey in &mut self.hotkeys {
+            if hotkey.is_some_and(|h| h.window == id && h.owner == owner) {
+                *hotkey = None;
+            }
+        }
         for timer in &mut self.timers {
-            if timer.is_some_and(|t|t.owner==owner && t.window==id) { *timer=None; }
+            if timer.is_some_and(|t| t.owner == owner && t.window == id) {
+                *timer = None;
+            }
         }
         let was_active = self.active == id;
         if was_active {
@@ -2074,7 +2389,7 @@ impl<'a> Session<'a> {
                 .iter()
                 .flatten()
                 .filter(|w| self.visible(**w) && self.input_enabled(**w) && !w.no_activate)
-                .max_by_key(|w| (self.root_window(**w).z, w.z))
+                .max_by_key(|w| (self.stack_key(self.root_window(**w)), w.z))
                 .copied()
             {
                 self.activate(next)?;
@@ -2085,6 +2400,11 @@ impl<'a> Session<'a> {
         Ok(())
     }
     pub fn remove_owner(&mut self, owner: u32) {
+        for grant in &mut self.startup_grants {
+            if *grant == Some(owner) {
+                *grant = None;
+            }
+        }
         for item in &mut self.delivered_keys {
             if item.0 == owner {
                 *item = (0, [0; 4]);
@@ -2130,12 +2450,7 @@ impl<'a> Session<'a> {
         }
         ids[..count].sort_unstable_by_key(|id| {
             core::cmp::Reverse(
-                self.windows
-                    .iter()
-                    .flatten()
-                    .find(|w| w.id == *id)
-                    .unwrap()
-                    .z,
+                self.stack_key(*self.windows.iter().flatten().find(|w| w.id == *id).unwrap()),
             )
         });
         ids
@@ -2195,10 +2510,13 @@ impl<'a> Session<'a> {
             || window.no_activate
             || !window.visible
             || !self.input_enabled(window)
-            || (caller != self.foreground_owner && caller != self.last_input_owner)
+            || (caller != self.foreground_owner
+                && caller != self.last_input_owner
+                && !(caller == window.owner && self.startup_grants.contains(&Some(caller))))
         {
             return Ok(false);
         }
+        self.take_startup_grant(caller);
         if window.minimized {
             self.show(window.owner, id, if window.maximized { 3 } else { 9 })?;
         }
@@ -2690,9 +3008,15 @@ impl<'a> Session<'a> {
                             && q.message.message == 0x113
                             && q.message.wparam == timer.id
                     });
-                    let window=self.index(timer.owner,timer.window).ok().and_then(|i|self.windows[i]);
-                    if pending || window.is_some_and(|w|self.send(w,0x113,timer.id,0,0).is_ok()) {
-                        self.timers[index].as_mut().unwrap().due=now.saturating_add(timer.milliseconds);
+                    let window = self
+                        .index(timer.owner, timer.window)
+                        .ok()
+                        .and_then(|i| self.windows[i]);
+                    if pending
+                        || window.is_some_and(|w| self.send(w, 0x113, timer.id, 0, 0).is_ok())
+                    {
+                        self.timers[index].as_mut().unwrap().due =
+                            now.saturating_add(timer.milliseconds);
                     }
                 }
             }

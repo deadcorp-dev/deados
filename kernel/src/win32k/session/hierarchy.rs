@@ -46,6 +46,18 @@ impl Session<'_> {
         }
         window
     }
+    /// The topmost band is independent of activation and ordinary z-order.
+    /// An owned popup inherits its owner's band; ownership can only point to
+    /// an existing HWND in this process.
+    pub(super) fn stack_key(&self, window: Window) -> (bool, u64) {
+        let mut root = self.root_window(window);
+        let mut topmost = root.topmost;
+        while let Some(owner) = self.parent_window(root) {
+            root = self.root_window(owner);
+            topmost |= root.topmost;
+        }
+        (topmost, window.z)
+    }
     pub(super) fn origin(&self, mut window: Window) -> (i32, i32) {
         let mut origin = (window.x, window.y);
         while window.child {
@@ -147,6 +159,18 @@ impl Session<'_> {
                     self.send(window, 8, 0, 0, 0)?;
                 }
                 self.focus = 0;
+                if self.root_window(window).no_activate {
+                    // Closing a shell popup restores the actual foreground
+                    // control, even if it belongs to a different process.
+                    if let Some(previous) = self.windows.iter().flatten().copied().find(|w| {
+                        w.id == self.active_focus
+                            && self.root_window(*w).id == self.active
+                            && self.visible(*w)
+                            && self.input_enabled(*w)
+                    }) {
+                        self.activate_delivery(previous, None)?;
+                    }
+                }
             }
             return Ok(old);
         }
@@ -279,17 +303,17 @@ impl Session<'_> {
             },
             0x3a6ea5,
         );
-        let mut previous = 0;
+        let mut previous = (false, 0);
         while let Some(window) = self
             .windows
             .iter()
             .flatten()
-            .filter(|w| !w.child && w.visible && w.z > previous)
-            .min_by_key(|w| w.z)
+            .filter(|w| !w.child && w.visible && self.stack_key(**w) > previous)
+            .min_by_key(|w| self.stack_key(**w))
             .copied()
         {
             self.paint_tree(display, window, screen);
-            previous = window.z;
+            previous = self.stack_key(window);
         }
         let _ = cursor.show(display);
     }
@@ -327,6 +351,14 @@ impl Session<'_> {
                     (self.pointer.1 - i32::from(p.dy)).clamp(0, self.height as i32 - 1);
                 let down = p.buttons & 1 != 0 && self.buttons & 1 == 0;
                 let up = p.buttons & 1 == 0 && self.buttons & 1 != 0;
+                let pressed = p.buttons & !self.buttons & 7 != 0;
+                if pressed {
+                    self.startup_grants.fill(None);
+                }
+                let right_pressed = p.buttons & 2 != 0 && self.buttons & 2 == 0;
+                let right_released = p.buttons & 2 == 0 && self.buttons & 2 != 0;
+                let middle_pressed = p.buttons & 4 != 0 && self.buttons & 4 == 0;
+                let middle_released = p.buttons & 4 == 0 && self.buttons & 4 != 0;
                 let previous_click = self.last_click;
                 if down {
                     self.last_click = None;
@@ -339,7 +371,7 @@ impl Session<'_> {
                 }) {
                     self.last_click = None;
                 }
-                if down {
+                if pressed {
                     if let Some((popup, anchor)) = self.popup {
                         let popup = self
                             .windows
@@ -473,7 +505,7 @@ impl Session<'_> {
                             && !w.minimized
                             && contains(self.bounds(**w), self.pointer)
                     })
-                    .max_by_key(|w| w.z)
+                    .max_by_key(|w| self.stack_key(**w))
                     .copied()
                     .map(|w| self.hit_child(w, self.pointer));
                 if let Some(window) = captured.or(hit) {
@@ -481,10 +513,10 @@ impl Session<'_> {
                         self.buttons = p.buttons;
                         return Ok(false);
                     }
-                    if down {
+                    if pressed {
                         self.last_input_owner = window.owner;
                     }
-                    if down && !window.no_activate && captured.is_none() {
+                    if pressed && !self.root_window(window).no_activate && captured.is_none() {
                         let root = self.root_window(window);
                         self.grant_foreground(root)?;
                         let focused = self
@@ -634,12 +666,25 @@ impl Session<'_> {
                                     0,
                                 )?;
                             }
+                            for (transition, message) in [
+                                (right_pressed, 0x204),
+                                (right_released, 0x205),
+                                (middle_pressed, 0x207),
+                                (middle_released, 0x208),
+                            ] {
+                                if transition {
+                                    self.send(window, message, buttons, packed, 0)?;
+                                }
+                            }
                         }
                     }
                 }
                 self.buttons = p.buttons;
             }
             Event::Key(key) => {
+                if key.pressed {
+                    self.startup_grants.fill(None);
+                }
                 if key.pressed
                     && key.virtual_key == 27
                     && (self.close_press.is_some() || self.size_press.is_some())
@@ -655,6 +700,9 @@ impl Session<'_> {
                     .unwrap_or(false);
                 if let Some(state) = self.keys.get_mut(key.virtual_key as usize) {
                     *state = key.pressed;
+                }
+                if key.pressed && self.hotkey(key.virtual_key, previous)? {
+                    return Ok(true);
                 }
                 if let Some(window) = self
                     .windows
@@ -691,6 +739,7 @@ impl Session<'_> {
                 }
             }
             Event::Lost(_) => {
+                self.startup_grants.fill(None);
                 self.last_click = None;
                 if let Some(window) = self
                     .windows

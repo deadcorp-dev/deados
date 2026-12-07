@@ -28,6 +28,7 @@ pub use menu::{
 mod modal;
 pub use messagebox::MessageBoxW;
 mod tab;
+mod statusbar;
 pub use tab::InitCommonControlsEx;
 mod template;
 pub use controls::{GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW};
@@ -75,7 +76,7 @@ mod window_query;
 pub use combo::{ComboBoxInfo, GetComboBoxInfo};
 pub use window::{CallWindowProcW, GetWindowLongPtrW, MoveWindow, SetWindowLongPtrW};
 pub use window_query::{
-    EnumWindows, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsIconic,
+    EnumWindows, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsIconic, IsZoomed,
     SetForegroundWindow,
 };
 pub mod process;
@@ -1297,6 +1298,54 @@ pub unsafe fn dib(dc: Handle, x: i32, y: i32, width: usize, height: usize, pixel
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn InvalidateRect(window: Handle, _: *const Rect, _: i32) -> i32 {
     i32::from(native(abi::INVALIDATE, window as u64, 0, 0) != u64::MAX)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegisterHotKey(
+    window: Handle,
+    id: i32,
+    modifiers: u32,
+    key: u32,
+) -> i32 {
+    if window == 0 {
+        unsafe {
+            SetLastError(50);
+        }
+        return 0;
+    }
+    let result = native(
+        abi::REGISTER_HOTKEY,
+        window as u64,
+        id as u32 as u64,
+        u64::from(modifiers) | (u64::from(key) << 32),
+    );
+    if result == 0 {
+        1
+    } else {
+        unsafe {
+            SetLastError(if result == u64::MAX {
+                1400
+            } else {
+                result as u32
+            });
+        }
+        0
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn UnregisterHotKey(window: Handle, id: i32) -> i32 {
+    let result = native(abi::UNREGISTER_HOTKEY, window as u64, id as u32 as u64, 0);
+    if result == 0 {
+        1
+    } else {
+        unsafe {
+            SetLastError(if result == u64::MAX {
+                1400
+            } else {
+                result as u32
+            });
+        }
+        0
+    }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetTimer(

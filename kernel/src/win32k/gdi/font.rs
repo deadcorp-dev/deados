@@ -19,6 +19,7 @@ struct Substitution {
 pub(super) struct Catalog<'a> {
     faces: [Option<Face<'a>>; 7],
     system: Option<BitmapFace<'a>>,
+    classic: [[Option<BitmapFace<'a>>; 9]; 2],
     substitutes: [Option<Substitution>; 16],
 }
 fn counted(name: &[u16]) -> &[u16] {
@@ -43,6 +44,7 @@ impl<'a> Catalog<'a> {
         Ok(Self {
             faces,
             system: None,
+            classic: [[None; 9]; 2],
             substitutes: [None; 16],
         })
     }
@@ -74,6 +76,16 @@ impl<'a> Catalog<'a> {
         {
             return Err(Error::Format);
         }
+        // The shipped ReactOS Tahoma files already contain real one-bit
+        // small-size strikes. Retain their original per-glyph ink and advance.
+        // They are partial strikes; other glyphs/sizes remain outline-backed.
+        for (style, range) in [(0, 8..=16), (1, 9..=13)] {
+            for ppem in range {
+                catalog.classic[style][ppem - 8] =
+                    Some(BitmapFace::parse(files[5 + style], ppem as u8)?);
+            }
+        }
+        system.glyph_at(0)?;
         catalog.system = Some(system);
         Ok(catalog)
     }
@@ -196,6 +208,11 @@ impl<'a> Catalog<'a> {
             .get((selection >> 16) as usize)
             .copied()
             .flatten()
+    }
+    pub fn classic(&self, selection: u32) -> Option<BitmapFace<'a>> {
+        let style = (selection >> 16).checked_sub(5)? as usize;
+        let ppem = (selection & 0xffff).checked_sub(8)? as usize;
+        self.classic.get(style)?.get(ppem).copied().flatten()
     }
     pub fn bitmap(&self, selection: u32) -> Option<BitmapFace<'a>> {
         if selection == SYSTEM {

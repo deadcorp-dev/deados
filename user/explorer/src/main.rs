@@ -22,8 +22,18 @@ use win32::*;
 
 /// Classic single-row taskbar at 96 DPI.
 pub const HEIGHT: i32 = 28;
-static mut START_PRESSED: bool = false;
-static mut TASK_PRESSED: Handle = core::ptr::null_mut();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Press {
+    None,
+    Start,
+    Task(Handle),
+    Desktop,
+}
+static mut PRESSED: Press = Press::None;
+static mut INSIDE: bool = false;
+static mut START_TRACKING: bool = false;
+static mut DESKTOP: Option<alloc::vec::Vec<(Handle, bool)>> = None;
+static mut DESKTOP_FOREGROUND: Handle = core::ptr::null_mut();
 /// Checks the clock once a second and repaints it when the minute changes.
 const CLOCK_TIMER: usize = 1;
 const CLASS: [u16; 14] = wide("Shell_TrayWnd\0");
@@ -32,113 +42,233 @@ const CLASS: [u16; 14] = wide("Shell_TrayWnd\0");
 /// the kernel's image loader requires and applies.
 static PROCEDURE: WindowProc = taskbar;
 
-unsafe extern "system" fn taskbar(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize {
-    match message {
-        WM_CREATE => {
-            unsafe { SetTimer(window, CLOCK_TIMER, 1000, None) };
-            0
-        }
-        WM_TIMER if wparam == CLOCK_TIMER => {
-            if paint::changed() {
-                unsafe { InvalidateRect(window, core::ptr::null(), 0) };
+pub fn desktop_shown() -> bool {
+    unsafe {
+        (&*(&raw const DESKTOP))
+            .as_ref()
+            .is_some_and(|items| !items.is_empty())
+    }
+}
+pub fn toggle_desktop(owner: Handle) {
+    unsafe {
+        let saved = (&mut *(&raw mut DESKTOP)).take();
+        if let Some(windows) = saved {
+            for (window, maximized) in windows {
+                if IsWindowVisible(window) != 0 && IsIconic(window) != 0 {
+                    ShowWindow(window, if maximized { 3 } else { 9 });
+                }
             }
-            0
+            if !DESKTOP_FOREGROUND.is_null() {
+                SetForegroundWindow(DESKTOP_FOREGROUND);
+            }
+            DESKTOP_FOREGROUND = core::ptr::null_mut();
+        } else if let Ok(tasks) = win32::gui::titled_windows() {
+            DESKTOP_FOREGROUND = GetForegroundWindow();
+            let mut saved = alloc::vec::Vec::new();
+            for (window, _) in tasks {
+                if IsIconic(window) == 0 {
+                    let maximized = IsZoomed(window) != 0;
+                    ShowWindow(window, 6);
+                    if IsIconic(window) != 0 {
+                        saved.push((window, maximized));
+                    }
+                }
+            }
+            if !saved.is_empty() {
+                DESKTOP = Some(saved);
+            }
         }
-        // WM_PAINT covers the whole client area, so there is nothing to erase.
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut paint = PaintStruct::new();
-            unsafe {
-                let dc = BeginPaint(window, &mut paint);
+        InvalidateRect(owner, core::ptr::null(), 0);
+    }
+}
+pub fn open_start(owner: Handle) {
+    unsafe {
+        if START_TRACKING {
+            EndMenu();
+            return;
+        }
+        START_TRACKING = true;
+        InvalidateRect(owner, &paint::START, 0);
+    }
+    let command = menu::show(owner);
+    unsafe {
+        START_TRACKING = false;
+        InvalidateRect(owner, &paint::START, 0);
+    }
+    menu::invoke(command);
+}
+fn hit(window: Handle, x: i32, y: i32) -> Press {
+    if paint::contains(paint::START, x, y) {
+        Press::Start
+    } else if paint::contains(paint::desktop(window), x, y) {
+        Press::Desktop
+    } else if let Some(task) = paint::task_at(window, x, y) {
+        Press::Task(task)
+    } else {
+        Press::None
+    }
+}
+unsafe extern "system" fn taskbar(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    unsafe {
+        match message {
+            WM_CREATE => {
+                SetTimer(window, CLOCK_TIMER, 1000, None);
+                0
+            }
+            WM_TIMER if wparam == CLOCK_TIMER => {
+                if paint::changed() {
+                    InvalidateRect(window, core::ptr::null(), 0);
+                }
+                0
+            }
+            0x312 => {
+                match wparam as i32 {
+                    1 => open_start(window),
+                    2 => launch("run.exe"),
+                    3 => toggle_desktop(window),
+                    _ => {}
+                }
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut ps = PaintStruct::new();
+                let dc = BeginPaint(window, &mut ps);
                 if !dc.is_null() {
-                    paint::paint(window, dc, START_PRESSED, TASK_PRESSED);
+                    let pressed = if INSIDE { PRESSED } else { Press::None };
+                    paint::paint(
+                        window,
+                        dc,
+                        START_TRACKING || pressed == Press::Start,
+                        if let Press::Task(w) = pressed {
+                            w
+                        } else {
+                            core::ptr::null_mut()
+                        },
+                        pressed == Press::Desktop,
+                    );
                 }
-                EndPaint(window, &paint);
+                EndPaint(window, &ps);
+                0
             }
-            0
-        }
-        0x0201 => {
-            let (x, y) = (i32::from(lparam as i16), i32::from((lparam >> 16) as i16));
-            if paint::contains(paint::START, x, y) {
-                unsafe {
-                    START_PRESSED = true;
-                    SetCapture(window);
-                    InvalidateRect(window, &paint::START, 0);
-                }
-            } else if let Some(task) = paint::task_at(window, x, y) {
-                unsafe {
-                    TASK_PRESSED = task;
+            0x201 => {
+                let (x, y) = win32::gui::coordinates(lparam);
+                let press = hit(window, x, y);
+                if press != Press::None {
+                    PRESSED = press;
+                    INSIDE = true;
                     SetCapture(window);
                     InvalidateRect(window, core::ptr::null(), 0);
                 }
+                0
             }
-            0
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = (i32::from(lparam as i16), i32::from((lparam >> 16) as i16));
-            if unsafe { START_PRESSED } {
-                unsafe {
-                    ReleaseCapture();
-                }
-                if paint::contains(paint::START, x, y) {
-                    menu::show(window);
-                }
-                unsafe {
-                    START_PRESSED = false;
-                    InvalidateRect(window, &paint::START, 0);
-                }
-            } else {
-                let task = unsafe { TASK_PRESSED };
-                if !task.is_null() {
-                    unsafe {
-                        ReleaseCapture();
-                        TASK_PRESSED = core::ptr::null_mut();
-                    }
-                    if paint::task_at(window, x, y) == Some(task) {
-                        unsafe {
-                            SetForegroundWindow(task);
-                        }
-                    }
-                    unsafe {
+            0x200 => {
+                if PRESSED != Press::None {
+                    let (x, y) = win32::gui::coordinates(lparam);
+                    let inside = hit(window, x, y) == PRESSED;
+                    if INSIDE != inside {
+                        INSIDE = inside;
                         InvalidateRect(window, core::ptr::null(), 0);
                     }
                 }
+                0
             }
-            0
-        }
-        0x0215 | 0x001f => {
-            unsafe {
-                START_PRESSED = false;
-                TASK_PRESSED = core::ptr::null_mut();
+            WM_LBUTTONUP => {
+                let (x, y) = win32::gui::coordinates(lparam);
+                let press = PRESSED;
+                let inside = hit(window, x, y) == press;
+                PRESSED = Press::None;
+                INSIDE = false;
+                if GetCapture() == window {
+                    ReleaseCapture();
+                }
+                if inside {
+                    match press {
+                        Press::Start => open_start(window),
+                        Press::Task(task) => {
+                            if GetForegroundWindow() == task && IsIconic(task) == 0 {
+                                ShowWindow(task, 6);
+                            } else {
+                                SetForegroundWindow(task);
+                            }
+                        }
+                        Press::Desktop => toggle_desktop(window),
+                        Press::None => {}
+                    }
+                }
                 InvalidateRect(window, core::ptr::null(), 0);
+                0
             }
-            0
+            0x215 | 0x1f => {
+                PRESSED = Press::None;
+                INSIDE = false;
+                InvalidateRect(window, core::ptr::null(), 0);
+                0
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = win32::gui::coordinates(lparam);
+                menu::show_context(window, x, y);
+                0
+            }
+            0x2c => menu::measure(lparam),
+            0x2b => menu::draw(lparam),
+            0x120 => menu::mnemonic(wparam, lparam),
+            WM_DESTROY => {
+                KillTimer(window, CLOCK_TIMER);
+                for id in 1..=3 {
+                    UnregisterHotKey(window, id);
+                }
+                menu::destroy();
+                paint::destroy();
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(window, message, wparam, lparam),
         }
-        WM_RBUTTONUP => {
-            menu::show_context(window, i32::from(lparam as i16));
-            0
-        }
-        WM_DESTROY => {
-            menu::destroy();
-            unsafe { PostQuitMessage(0) };
-            0
-        }
-        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
 }
-
 /// Start a program by its command line, as the Run box would, and let it go.
 fn launch(command: &str) {
     // CreateProcessW may write to its command line, so it gets a copy.
     let mut line = [0u16; 64];
-    for (unit, byte) in line[..63].iter_mut().zip(command.bytes()) { *unit = u16::from(byte); }
+    for (unit, byte) in line[..63].iter_mut().zip(command.bytes()) {
+        *unit = u16::from(byte);
+    }
     let startup = StartupInfo::new();
     let mut information = ProcessInformation::new();
     let (none, unset) = (core::ptr::null(), core::ptr::null());
     unsafe {
-        if CreateProcessW(none, line.as_mut_ptr(), unset, unset, 0, 0, unset, none, &startup, &mut information) != 0 {
+        if CreateProcessW(
+            none,
+            line.as_mut_ptr(),
+            unset,
+            unset,
+            0,
+            0,
+            unset,
+            none,
+            &startup,
+            &mut information,
+        ) != 0
+        {
             CloseHandle(information.thread);
             CloseHandle(information.process);
+        } else {
+            let error = GetLastError();
+            let text = win32::runtime::wide(&alloc::format!(
+                "Unable to start {command} (error {error})."
+            ));
+            MessageBoxW(
+                core::ptr::null_mut(),
+                text.as_ptr(),
+                win32::runtime::wide("DeadOS").as_ptr(),
+                0x10,
+            );
         }
     }
 }
@@ -149,19 +279,50 @@ pub extern "system" fn start() -> ! {
     unsafe {
         let instance = GetModuleHandleW(core::ptr::null());
         let class = WindowClass {
-            size: size_of::<WindowClass>() as u32, style: 0,
-            procedure: Some(core::ptr::read_volatile(&PROCEDURE)), class_extra: 0, window_extra: 0,
-            instance, icon: null, cursor: null, background: null, menu_name: core::ptr::null(),
-            class_name: CLASS.as_ptr(), small_icon: null,
+            size: size_of::<WindowClass>() as u32,
+            style: 0,
+            procedure: Some(core::ptr::read_volatile(&PROCEDURE)),
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: null,
+            cursor: null,
+            background: null,
+            menu_name: core::ptr::null(),
+            class_name: CLASS.as_ptr(),
+            small_icon: null,
         };
-        if RegisterClassExW(&class) == 0 { ExitProcess(1) }
+        if RegisterClassExW(&class) == 0 {
+            ExitProcess(1)
+        }
         let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        // A plain popup, shown without taking activation from the program in front.
-        // TODO: WS_EX_TOOLWINDOW | WS_EX_TOPMOST, once the kernel admits them.
-        let window = CreateWindowExW(0, CLASS.as_ptr(), core::ptr::null(), WS_POPUP,
-            0, height - HEIGHT, width, HEIGHT, null, null, instance, core::ptr::null());
-        if window.is_null() { ExitProcess(2) }
-        if !menu::create(instance, height - HEIGHT) { ExitProcess(3) }
+        // The taskbar occupies the topmost band without stealing foreground
+        // activation, so clicking an active task can actually minimize it.
+        let window = CreateWindowExW(
+            0x08000008,
+            CLASS.as_ptr(),
+            core::ptr::null(),
+            WS_POPUP,
+            0,
+            height - HEIGHT,
+            width,
+            HEIGHT,
+            null,
+            null,
+            instance,
+            core::ptr::null(),
+        );
+        if window.is_null() {
+            ExitProcess(2)
+        }
+        if !paint::init() || !menu::create(instance, height - HEIGHT) {
+            ExitProcess(3)
+        }
+        // Hardware shortcuts use ordinary window-bound WM_HOTKEY dispatch.
+        // No executable-name or taskbar-specific condition lives in USER.
+        RegisterHotKey(window, 1, 0x4002, 27); // Ctrl+Esc
+        RegisterHotKey(window, 2, 0x4008, 82); // Win+R
+        RegisterHotKey(window, 3, 0x4008, 68); // Win+D
         ShowWindow(window, SW_SHOWNOACTIVATE);
         let mut message = Message::new();
         loop {

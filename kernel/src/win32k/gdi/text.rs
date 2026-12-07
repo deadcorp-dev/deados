@@ -64,10 +64,16 @@ impl<'a> Font<'a> {
         }
         let metrics = face.metrics();
         let units = i64::from(metrics.units_per_em);
+        let classic = self.catalog.classic(selection);
         let mut advance = 0i64;
         for character in char::decode_utf16(text.iter().copied()) {
             let glyph = face.glyph_index(character.unwrap_or(char::REPLACEMENT_CHARACTER) as u32);
-            advance += rounded(i64::from(face.advance(glyph)) * i64::from(height), units);
+            advance += classic
+                .and_then(|strike| strike.glyph_at(glyph).ok())
+                .map_or_else(
+                    || rounded(i64::from(face.advance(glyph)) * i64::from(height), units),
+                    |bitmap| i64::from(bitmap.advance),
+                );
         }
         Some(deados_abi::Size {
             width: i32::try_from(advance).ok()?,
@@ -94,15 +100,26 @@ impl<'a> Font<'a> {
         )
         .ok()
     }
-    pub fn underline(&self, selection:u32)->Option<(i32,i32)> {
-        if let Some(bitmap)=self.catalog.bitmap(selection) {return Some((bitmap.ascent()+1,1));}
-        let face=self.catalog.face(selection)?;
-        let metrics=face.metrics();
-        let height=i64::from(selection&0xffff);if !(1..=48).contains(&height){return None;}
-        let units=i64::from(metrics.units_per_em);
-        let baseline=rounded(i64::from(metrics.win_ascent)*height,units);
-        Some((i32::try_from(baseline-rounded(i64::from(metrics.underline_position)*height,units)).ok()?,
-            i32::try_from(rounded(i64::from(metrics.underline_thickness)*height,units).max(1)).ok()?))
+    pub fn underline(&self, selection: u32) -> Option<(i32, i32)> {
+        if let Some(bitmap) = self.catalog.bitmap(selection) {
+            return Some((bitmap.ascent() + 1, 1));
+        }
+        let face = self.catalog.face(selection)?;
+        let metrics = face.metrics();
+        let height = i64::from(selection & 0xffff);
+        if !(1..=48).contains(&height) {
+            return None;
+        }
+        let units = i64::from(metrics.units_per_em);
+        let baseline = rounded(i64::from(metrics.win_ascent) * height, units);
+        Some((
+            i32::try_from(
+                baseline - rounded(i64::from(metrics.underline_position) * height, units),
+            )
+            .ok()?,
+            i32::try_from(rounded(i64::from(metrics.underline_thickness) * height, units).max(1))
+                .ok()?,
+        ))
     }
     pub fn draw(
         &mut self,
@@ -160,10 +177,26 @@ impl<'a> Font<'a> {
         let units = i64::from(metrics.units_per_em);
         let baseline =
             y + ((i64::from(metrics.win_ascent) * i64::from(height) + units / 2) / units) as i32;
+        let classic = self.catalog.classic(selection);
         let mut pen = 0i64;
         for character in char::decode_utf16(text.iter().copied()) {
             let character = character.unwrap_or(char::REPLACEMENT_CHARACTER);
             let index = face.glyph_index(character as u32);
+            if let Some(bitmap) = classic.and_then(|strike| strike.glyph_at(index).ok()) {
+                let left = x + pen as i32 + i32::from(bitmap.left);
+                let top = baseline - i32::from(bitmap.top);
+                for row in 0..u32::from(bitmap.height) {
+                    for column in 0..u32::from(bitmap.width) {
+                        let px = left + column as i32;
+                        let py = top + row as i32;
+                        if px >= 0 && py >= 0 && bitmap.ink(column, row) {
+                            surface.write(px as u32, py as u32, color);
+                        }
+                    }
+                }
+                pen += i64::from(bitmap.advance);
+                continue;
+            }
             if let Ok(glyph) = Glyph::new(&face, index, height, 0) {
                 if let Ok(Some(placement)) = glyph.placement() {
                     let origin = x + pen as i32;
@@ -225,6 +258,60 @@ mod tests {
         assert_eq!((empty.width, empty.height), (0, 0));
         let positive = font.resolve(&logical("Selawik", 16, 400)).unwrap();
         assert_eq!(font.cell_height(positive), Some(16));
+    }
+    #[test]
+    fn classic_tahoma_draws_embedded_ink_and_advance_in_the_logical_cell() {
+        let mut scratch = [0; 8192];
+        let mut font = Font::from_files(files(), &mut scratch).unwrap();
+        for weight in [400, 700] {
+            let selection = font.resolve(&logical("Tahoma", -11, weight)).unwrap();
+            let strike = font.catalog.classic(selection).unwrap();
+            let face = strike.face();
+            let glyph = strike.glyph_at(face.glyph_index('A' as u32)).unwrap();
+            assert_eq!(font.cell_height(selection), Some(13));
+            assert_eq!(
+                font.extent(&[65], selection).unwrap().width,
+                i32::from(glyph.advance)
+            );
+            let mut image = [255u8; 32 * 24 * 4];
+            let mut surface = Surface::new(&mut image, 32, 24, 32 * 4).unwrap();
+            font.draw_selected(&mut surface, &[65], 4, 2, selection, 0);
+            for y in 0..24 {
+                for x in 0..32 {
+                    let gx = x as i32 - 4 - i32::from(glyph.left);
+                    let gy = y as i32 - 13 + i32::from(glyph.top);
+                    let expected = if gx >= 0 && gy >= 0 && glyph.ink(gx as u32, gy as u32) {
+                        0
+                    } else {
+                        0xffffff
+                    };
+                    assert_eq!(
+                        surface.read(x, y),
+                        Some(expected),
+                        "weight={weight} x={x} y={y}"
+                    );
+                }
+            }
+            // Most strikes do not have .notdef; retain a real outline and
+            // metric for a mapped character not covered by this strike.
+            let missing = (33..=0xfffd)
+                .find_map(|u| {
+                    let index = face.glyph_index(u);
+                    (index > 0 && strike.glyph_at(index).is_err()).then_some((u, index))
+                })
+                .unwrap();
+            assert_eq!(
+                font.extent(&[missing.0 as u16], selection).unwrap().width,
+                rounded(
+                    i64::from(face.advance(missing.1)) * 11,
+                    i64::from(face.metrics().units_per_em)
+                ) as i32
+            );
+        }
+        let alphabet =
+            deados_abi::ascii_wide::<52>("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+        let metrics = font.extent(&alphabet, Font::gui_selection()).unwrap();
+        assert_eq!(((metrics.width / 26 + 1) / 2, metrics.height), (6, 13));
     }
     #[test]
     fn selected_physical_faces_change_the_actual_glyph_pixels() {

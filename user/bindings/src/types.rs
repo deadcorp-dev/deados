@@ -148,6 +148,53 @@ pub struct Point {
     pub y: i32,
 }
 
+/// MINMAXINFO.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MinMaxInfo {
+    pub reserved: Point,
+    pub maximum_size: Point,
+    pub maximum_position: Point,
+    pub minimum_track_size: Point,
+    pub maximum_track_size: Point,
+}
+const _: () = assert!(
+    size_of::<MinMaxInfo>() == 40
+        && core::mem::offset_of!(MinMaxInfo, minimum_track_size) == 24
+        && core::mem::offset_of!(MinMaxInfo, maximum_track_size) == 32
+);
+
+/// MEASUREITEMSTRUCT (owner-drawn menus/controls).
+#[repr(C)]
+pub struct MeasureItem {
+    pub control_type: u32,
+    pub control_id: u32,
+    pub item_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub data: usize,
+}
+/// DRAWITEMSTRUCT.
+#[repr(C)]
+pub struct DrawItem {
+    pub control_type: u32,
+    pub control_id: u32,
+    pub item_id: u32,
+    pub action: u32,
+    pub state: u32,
+    pub window: Handle,
+    pub dc: Handle,
+    pub rect: Rect,
+    pub data: usize,
+}
+const _: () = assert!(
+    size_of::<MeasureItem>() == 32
+        && core::mem::offset_of!(MeasureItem, data) == 24
+        && size_of::<DrawItem>() == 64
+        && core::mem::offset_of!(DrawItem, window) == 24
+        && core::mem::offset_of!(DrawItem, rect) == 40
+        && core::mem::offset_of!(DrawItem, data) == 56
+);
 /// WNDCLASSEXW.
 #[repr(C)]
 pub struct WindowClass {
