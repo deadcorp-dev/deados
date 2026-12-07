@@ -1,16 +1,48 @@
-# DeadOS
+<p align="center">
+  <img src="branding/chevron.svg" alt="DeadOS chevron" width="58" height="84">
+</p>
 
-DeadOS is an experimental operating system written in Rust, targeting
-compatibility with Microsoft's NT 10 kernel and Windows applications on x86-64.
+<h1 align="center">DeadOS</h1>
 
-Version 0.1.0 boots to a desktop with Explorer, Run and About DeadOS. It includes
-a PE loader, basic NT/Win32 services and persistent file storage. Application
-and hardware support are still limited.
+<p align="center">
+  <strong>An experimental operating system written in Rust.</strong><br>
+  Targeting NT 10 and Windows application compatibility on x86-64.
+</p>
+
+<p align="center">
+  <a href="#overview">Overview</a> &nbsp;&middot;&nbsp;
+  <a href="#build">Build</a> &nbsp;&middot;&nbsp;
+  <a href="#run">Run</a> &nbsp;&middot;&nbsp;
+  <a href="CONTRIBUTING.md">Contributing</a> &nbsp;&middot;&nbsp;
+  <a href="LICENSE">License</a>
+</p>
+
+---
+
+## Overview
+
+DeadOS targets compatibility with Microsoft's NT 10 kernel and Windows
+applications. Version **0.1.0** boots to a desktop and includes:
+
+| Component | Current capabilities |
+| --- | --- |
+| Desktop | Explorer, Run and About DeadOS |
+| Executables | PE loader and shared NT/Win32 providers |
+| System services | Basic NT/Win32 services |
+| Storage | Persistent file storage |
+
+The project is at an early stage. Application and hardware support are limited.
 
 ## Build
 
-Requires Windows x64, Python 3, Rust 1.93+ with the MSVC host toolchain, and WSL
-with Debian 13 as its default distribution.
+### Requirements
+
+- Windows x64
+- Python 3
+- Rust 1.93 or later with the MSVC host toolchain
+- WSL with Debian 13 as its default distribution
+
+### Create the ISO
 
 Install the image and resource tools in Debian:
 
@@ -26,8 +58,12 @@ rustup target add x86_64-unknown-none
 python scripts/build.py --iso
 ```
 
-The build produces `target/deados.iso` and creates `target/deados-data.raw`
-if absent. Existing data disks are preserved.
+| Output | Purpose |
+| --- | --- |
+| `target/deados.iso` | Bootable BIOS image |
+| `target/deados-data.raw` | Persistent data disk, created only if absent |
+
+Existing data disks are preserved.
 
 ## Run
 
@@ -40,7 +76,12 @@ qemu-system-x86_64 -m 256M -cdrom target/deados.iso -boot order=d \
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Read the [contribution guide](CONTRIBUTING.md) and
+[coding style](CODING_STYLE.md) before making changes. Contributions must follow
+the project's clean-room requirements.
+
+For the NT/Win32 provider boundaries and current implementation limits, see the
+[user-mode architecture guide](user/README.md).
 
 ## License
 
