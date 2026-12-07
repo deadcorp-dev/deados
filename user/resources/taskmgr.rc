@@ -1,0 +1,17 @@
+// Initial Task Manager pages follow the ReactOS dialog layout at 96 DPI.
+// See licenses/reactos/NOTICE.md. Common controls and dialogs are shared.
+LANGUAGE 9, 1
+100 DIALOGEX 0, 0, 264, 246
+STYLE 0x80CF08C0
+CAPTION "Task Manager"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "", 10, "SysTabControl32", 0x50010000, 4, 4, 256, 13
+    CONTROL "", 20, "ListBox", 0x50A10001, 7, 30, 250, 175, 0x200
+    CONTROL "Image Name / PID / Threads", 21, "Static", 0x50000080, 7, 20, 250, 9
+    CONTROL "&End Process", 22, "Button", 0x50010000, 134, 210, 60, 14
+    CONTROL "&New Task...", 23, "Button", 0x50010000, 197, 210, 60, 14
+    CONTROL "", 24, "Static", 0x50000080, 3, 231, 58, 12, 0x200
+    CONTROL "", 25, "Static", 0x50000080, 62, 231, 47, 12, 0x200
+    CONTROL "", 26, "Static", 0x50000080, 110, 231, 150, 12, 0x200
+END

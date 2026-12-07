@@ -48,6 +48,8 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             | abi::MOVE_WINDOW
             | abi::TRACK_POPUP
             | abi::CLOSE_ENABLED
+            | abi::WINDOW_INFO
+            | abi::SET_FOREGROUND_WINDOW
             | abi::CAPTION_ACTIVE
             | abi::CLOSE
     ) && a > u64::from(u32::MAX)
@@ -57,6 +59,27 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         return Err(());
     }
     let value = match op {
+        abi::ENUM_WINDOWS => {
+            world.write(slot, a, &world.gui.enumerate_windows())?;
+            1
+        }
+        abi::WINDOW_INFO => {
+            let mut info = world.gui.window_information(a as u32).map_err(|_| ())?;
+            info.tid = world.thread_of_pid(info.pid).ok_or(())?;
+            world.write(slot, b, &info)?;
+            1
+        }
+        abi::FOREGROUND_WINDOW => u64::from(world.gui.foreground_window()),
+        abi::SET_FOREGROUND_WINDOW => {
+            let success = world
+                .gui
+                .set_foreground_window(owner, a as u32)
+                .map_err(|_| ())?;
+            if success {
+                world.gui.present(&mut world.display, &mut world.cursor);
+            }
+            u64::from(success)
+        }
         abi::CAPTION_ACTIVE => {
             if b > 1 || c > 1 {
                 return Err(());

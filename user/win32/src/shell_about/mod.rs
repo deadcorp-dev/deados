@@ -3,13 +3,12 @@
 mod paint;
 use crate::shell_ui::{resource_text, substitute, terminated};
 use crate::*;
-use alloc::{string::ToString, vec::Vec};
+use alloc::vec::Vec;
 
 struct About {
     title: Vec<u16>,
     display: Option<Vec<u16>>,
     version: Vec<u16>,
-    compatibility: Vec<u16>,
     other: Option<Vec<u16>>,
 }
 unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
@@ -23,7 +22,6 @@ unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: is
                     SetWindowTextW(GetDlgItem(window, 100), display.as_ptr());
                 }
                 SetWindowTextW(GetDlgItem(window, 101), context.version.as_ptr());
-                SetWindowTextW(GetDlgItem(window, 102), context.compatibility.as_ptr());
                 if let Some(other) = &context.other {
                     SetWindowTextW(GetDlgItem(window, 103), other.as_ptr());
                 }
@@ -83,14 +81,11 @@ pub unsafe extern "system" fn ShellAboutW(
         if instance == 0 {
             return Err(126);
         }
-        let mut version = OsVersionInfo::new();
-        if unsafe { RtlGetVersion(&mut version) } < 0 {
-            return Err(31);
-        }
-        let build: Vec<u16> = version.build.to_string().encode_utf16().collect();
-        let major: Vec<u16> = version.major.to_string().encode_utf16().collect();
-        let minor: Vec<u16> = version.minor.to_string().encode_utf16().collect();
         let release: Vec<u16> = env!("CARGO_PKG_VERSION").encode_utf16().collect();
+        let build: Vec<u16> = option_env!("DEADOS_RELEASE_ID")
+            .unwrap_or("unversioned-development-build")
+            .encode_utf16()
+            .collect();
         let split = app.iter().position(|u| *u == 35);
         let title = if let Some(at) = split {
             terminated(app[..at].to_vec())
@@ -104,7 +99,6 @@ pub unsafe extern "system" fn ShellAboutW(
                 &unsafe { resource_text(instance, 201) }?,
                 &[&release, &build],
             ),
-            compatibility: substitute(&unsafe { resource_text(instance, 202) }?, &[&major, &minor]),
             other,
         };
         let code = unsafe {

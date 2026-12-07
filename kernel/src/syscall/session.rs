@@ -8,6 +8,7 @@ use core::fmt::Write;
 use deados_abi as abi;
 use deados_kernel::memory::{Access, RootRetirement};
 pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const Context {
+    world.account_cpu(1);
     let slot = world.scheduler.current_context_mut().unwrap().slot;
     let space = world.task(slot).space.as_ref().unwrap();
     assert_eq!(physical::current_root(), space.root());
@@ -28,6 +29,20 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
     frame.flags = (frame.flags & 0x0000_0000_0024_0cd5) | 0x202;
     world.scheduler.current_context_mut().unwrap().registers = frame;
     match frame.rax {
+        abi::MEMORY_STATUS_SERVICE => {
+            let data = world.memory_status(slot);
+            let result = world.write(slot, frame.r10, &data).is_ok();
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+        }
+        abi::SYSTEM_TIMES_SERVICE => {
+            let times = world.system_times();
+            let result = world.write(slot, frame.r10, &times).is_ok();
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+        }
+        abi::PROCESS_SNAPSHOT_SERVICE => {
+            let result = world.snapshot_call(slot, frame.r10, frame.rdx, frame.r8, frame.r9);
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
         abi::ERROR_MODE_SERVICE => {
             let result = if frame.r10 == 0 {
                 u64::from(
@@ -153,6 +168,7 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
         if physical::current_root() != root {
             unsafe { physical::activate(root) };
         }
+        world.account_cpu(2);
         return &raw const world.scheduler.current_context_mut().unwrap().registers;
     }
     let (root, context) = world.next();

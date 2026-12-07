@@ -79,6 +79,15 @@ unsafe extern "system" {
     pub fn DestroyWindow(window: Handle) -> i32;
     pub fn ShowWindow(window: Handle, command: i32) -> i32;
     pub fn IsWindowVisible(window: Handle) -> i32;
+    pub fn EnumWindows(
+        callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
+        parameter: isize,
+    ) -> i32;
+    pub fn GetWindowThreadProcessId(window: Handle, pid: *mut u32) -> u32;
+    pub fn GetForegroundWindow() -> Handle;
+    pub fn SetForegroundWindow(window: Handle) -> i32;
+    pub fn IsIconic(window: Handle) -> i32;
+    pub fn GetWindow(window: Handle, command: u32) -> Handle;
     pub fn MoveWindow(window: Handle, x: i32, y: i32, width: i32, height: i32, repaint: i32)
     -> i32;
     pub fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;

@@ -4,7 +4,14 @@ LANGUAGE 9, 1
 BEGIN
     POPUP "Start"
     BEGIN
+        MENUITEM "Task Manager", 3
+        MENUITEM "About DeadOS", 4
+        MENUITEM SEPARATOR
         MENUITEM "Run...", 1
         MENUITEM "Shut down...", 2
+    END
+    POPUP "Taskbar"
+    BEGIN
+        MENUITEM "Task Manager", 3
     END
 END

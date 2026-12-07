@@ -13,6 +13,7 @@ use deados_kernel::memory::RootRetirement;
 pub(super) unsafe fn terminate(fault: arch::faults::UserFault) -> ! {
     let (root, context) = {
         let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
+        world.account_cpu(1);
         let slot = world
             .scheduler
             .current_context_mut()

@@ -12,6 +12,14 @@ pub(super) const SYSTEM_FONT: GdiObject = GdiObject {
     delete_pending: false,
 };
 
+pub(super) const GUI_FONT: GdiObject = GdiObject {
+    id: 0x40000011,
+    owner: 0,
+    kind: 1,
+    value: Font::gui_selection(),
+    delete_pending: false,
+};
+
 #[derive(Clone, Copy)]
 pub(super) struct DeviceContext {
     id: u32,
@@ -27,6 +35,7 @@ impl Session<'_> {
     pub fn stock_object(&self, index: u32) -> Result<u32, Error> {
         match index {
             13 => Ok(SYSTEM_FONT.id),
+            17 => Ok(GUI_FONT.id),
             _ => Err(Error::Handle),
         }
     }

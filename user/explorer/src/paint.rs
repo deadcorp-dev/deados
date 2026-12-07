@@ -1,88 +1,257 @@
-//! The taskbar's face, drawn as one 32bpp DIB, with the clock's text over it.
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicPtr, Ordering};
-
-use branding::{Mask, RED, START as CHEVRON, blend, dib_pixel};
+//! Classic one-row shell taskbar, retaining DeadOS's own Start mark.
+use alloc::{string::String, vec::Vec};
+use branding::{RED, START as CHEVRON, blend, dib_pixel};
 use win32::*;
 
 use crate::HEIGHT;
 
-/// Windows 11's light taskbar: its surface, the hairline along its top edge
-/// and the clock's text.
-const SURFACE: u32 = rgb(0xf3, 0xf3, 0xf3);
-const EDGE: u32 = rgb(0xe0, 0xe0, 0xe0);
-const TEXT: u32 = rgb(0x1a, 0x1a, 0x1a);
-/// The start button: a square cell at the left end, the chevron centered in it.
-pub const START: Rect = Rect { left: 0, top: 0, right: HEIGHT, bottom: HEIGHT };
-/// The clock's box, right-aligned with this margin, and its two lines.
-const CLOCK_WIDTH: i32 = 96;
-const CLOCK_MARGIN: i32 = 12;
-const TIME_TOP: i32 = 7;
-const DATE_TOP: i32 = 24;
-const LINE: i32 = 17;
-/// The widest screen the face buffer covers.
-const MAX_WIDTH: usize = 2560;
-const FACE_PIXELS: usize = MAX_WIDTH * HEIGHT as usize;
+pub const START: Rect = Rect {
+    left: 2,
+    top: 3,
+    right: 61,
+    bottom: HEIGHT - 2,
+};
+const CLOCK_WIDTH: i32 = 72;
 
-/// The face's DIB, written only while painting on the program's one thread.
-struct Pixels(UnsafeCell<[u32; FACE_PIXELS]>);
-// SAFETY: explorer has one thread, and only paint() touches the buffer.
-unsafe impl Sync for Pixels {}
-static FACE: Pixels = Pixels(UnsafeCell::new([0; FACE_PIXELS]));
-/// The clock's font, created on first use and kept for the process's life.
-static FONT: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
-
-/// The clock's box in client coordinates.
 pub fn clock(window: Handle) -> Rect {
     let mut client = Rect::default();
     unsafe { GetClientRect(window, &mut client) };
-    Rect { left: client.right - CLOCK_MARGIN - CLOCK_WIDTH, top: 0, right: client.right - CLOCK_MARGIN,
-        bottom: HEIGHT }
+    Rect {
+        left: (client.right - CLOCK_WIDTH - 3).max(START.right),
+        top: 4,
+        right: client.right - 3,
+        bottom: HEIGHT - 3,
+    }
 }
 
-/// Paint the whole taskbar: the surface with its top edge, the start chevron
-/// and the clock.
-pub fn paint(window: Handle, dc: Handle) {
-    let mut client = Rect::default();
-    unsafe { GetClientRect(window, &mut client) };
-    let width = (client.right.max(0) as usize).min(MAX_WIDTH);
+unsafe fn fill(dc: Handle, r: Rect, color: i32) {
+    unsafe {
+        FillRect(dc, &r, GetSysColorBrush(color));
+    }
+}
+unsafe fn edge(dc: Handle, r: Rect, light: i32, dark: i32) -> Rect {
+    unsafe {
+        fill(
+            dc,
+            Rect {
+                right: r.left + 1,
+                ..r
+            },
+            light,
+        );
+        fill(
+            dc,
+            Rect {
+                bottom: r.top + 1,
+                ..r
+            },
+            light,
+        );
+        fill(
+            dc,
+            Rect {
+                left: r.right - 1,
+                ..r
+            },
+            dark,
+        );
+        fill(
+            dc,
+            Rect {
+                top: r.bottom - 1,
+                ..r
+            },
+            dark,
+        );
+    }
+    Rect {
+        left: r.left + 1,
+        top: r.top + 1,
+        right: r.right - 1,
+        bottom: r.bottom - 1,
+    }
+}
 
-    // SAFETY: only this function, on the program's one thread, uses the buffer.
-    let face = unsafe { &mut *FACE.0.get() };
-    let face = &mut face[..width * HEIGHT as usize];
-    face.fill(dib_pixel(SURFACE));
-    face[..width].fill(dib_pixel(EDGE));
-    let Mask { width: chevron_width, height: chevron_height, coverage } = CHEVRON;
-    let left = (START.right as usize - chevron_width) / 2;
-    let top = (START.bottom as usize - chevron_height) / 2;
-    for (row, line) in coverage.chunks_exact(chevron_width).enumerate() {
-        let start = (top + row) * width + left;
-        for (pixel, &cover) in face[start..start + chevron_width].iter_mut().zip(line) {
-            *pixel = dib_pixel(blend(SURFACE, RED, cover));
+pub fn contains(r: Rect, x: i32, y: i32) -> bool {
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+
+// Sole GUI thread. Compare actual shell content, not just the clock, to
+// avoid repainting every timer tick when the shell is unchanged.
+static mut LAST: Option<(Vec<(Handle, String)>, Handle, [u16; 16])> = None;
+pub fn changed() -> bool {
+    let tasks = win32::gui::titled_windows().unwrap_or_default();
+    let foreground = unsafe { GetForegroundWindow() };
+    let time = crate::clock::time();
+    let mut units = [0u16; 16];
+    units[..time.as_units().len()].copy_from_slice(time.as_units());
+    let next = (tasks, foreground, units);
+    unsafe {
+        let last = &mut *(&raw mut LAST);
+        if last.as_ref() == Some(&next) {
+            false
+        } else {
+            *last = Some(next);
+            true
         }
     }
-    let info = BitmapInfoHeader::top_down_32(width as i32, HEIGHT);
-    unsafe {
-        SetDIBitsToDevice(dc, 0, 0, width as u32, HEIGHT as u32, 0, 0, 0, HEIGHT as u32,
-            face.as_ptr().cast(), (&raw const info).cast(), DIB_RGB_COLORS);
+}
+fn task_buttons(window: Handle) -> Vec<(Handle, String, Rect)> {
+    let Ok(tasks) = win32::gui::titled_windows() else {
+        return Vec::new();
+    };
+    let available = (clock(window).left - START.right - 10).max(0);
+    let width = (available / tasks.len().max(1) as i32).min(166);
+    if width < 30 {
+        return Vec::new();
     }
-
-    // The taskbar's text face, as Windows draws it; DeadOS answers with Selawik.
-    let mut font = FONT.load(Ordering::Relaxed);
-    if font.is_null() {
-        font = unsafe { CreateFontIndirectW(&LogFont::new(-12, 400, "Segoe UI")) };
-        FONT.store(font, Ordering::Relaxed);
-    }
-    let (time, date) = crate::clock::lines();
-    let area = clock(window);
+    tasks
+        .into_iter()
+        .enumerate()
+        .map(|(i, (hwnd, title))| {
+            let left = START.right + 4 + width * i as i32;
+            (
+                hwnd,
+                title,
+                Rect {
+                    left,
+                    top: 3,
+                    right: left + width - 3,
+                    bottom: HEIGHT - 2,
+                },
+            )
+        })
+        .collect()
+}
+pub fn task_at(window: Handle, x: i32, y: i32) -> Option<Handle> {
+    task_buttons(window)
+        .into_iter()
+        .find(|(_, _, rect)| contains(*rect, x, y))
+        .map(|(hwnd, _, _)| hwnd)
+}
+pub fn paint(window: Handle, dc: Handle, pressed: bool, task_pressed: Handle) {
     unsafe {
-        let previous = SelectObject(dc, font);
-        SetTextColor(dc, TEXT);
-        SetBkColor(dc, SURFACE);
-        for (text, top) in [(time.as_units(), TIME_TOP), (date.as_units(), DATE_TOP)] {
-            let mut line = Rect { top, bottom: top + LINE, ..area };
-            DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut line, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+        let mut client = Rect::default();
+        GetClientRect(window, &mut client);
+        fill(dc, client, 15);
+        fill(
+            dc,
+            Rect {
+                bottom: 1,
+                ..client
+            },
+            20,
+        );
+        let inside = edge(
+            dc,
+            START,
+            if pressed { 21 } else { 20 },
+            if pressed { 20 } else { 21 },
+        );
+        edge(
+            dc,
+            inside,
+            if pressed { 16 } else { 22 },
+            if pressed { 22 } else { 16 },
+        );
+        let shift = i32::from(pressed);
+        let mut pixels = [0u32; 16 * 16];
+        let background = GetSysColor(15);
+        for row in 0..16 {
+            for col in 0..16 {
+                let coverage = if (2..14).contains(&col) {
+                    CHEVRON.coverage[(row * CHEVRON.height / 16) * CHEVRON.width
+                        + (col - 2) * CHEVRON.width / 12]
+                } else {
+                    0
+                };
+                pixels[row * 16 + col] = dib_pixel(blend(background, RED, coverage));
+            }
         }
-        SelectObject(dc, previous);
+        let info = BitmapInfoHeader::top_down_32(16, 16);
+        SetDIBitsToDevice(
+            dc,
+            6 + shift,
+            6 + shift,
+            16,
+            16,
+            0,
+            0,
+            0,
+            16,
+            pixels.as_ptr().cast(),
+            (&raw const info).cast(),
+            DIB_RGB_COLORS,
+        );
+        let normal = CreateFontIndirectW(&LogFont::new(-11, 400, "Tahoma"));
+        let bold = CreateFontIndirectW(&LogFont::new(-11, 700, "Tahoma"));
+        if normal.is_null() || bold.is_null() {
+            if !normal.is_null() {
+                DeleteObject(normal);
+            }
+            if !bold.is_null() {
+                DeleteObject(bold);
+            }
+            return;
+        }
+        let old = SelectObject(dc, bold);
+        SetTextColor(dc, GetSysColor(18));
+        SetBkColor(dc, background);
+        let mut start = Rect {
+            left: 24 + shift,
+            top: START.top + shift,
+            right: START.right - 2,
+            bottom: START.bottom + shift,
+        };
+        let label = win32::text::wide::<5>("Start");
+        DrawTextW(
+            dc,
+            label.as_ptr(),
+            5,
+            &mut start,
+            DT_SINGLELINE | 4 | DT_NOPREFIX,
+        );
+        SelectObject(dc, normal);
+        let foreground = GetForegroundWindow();
+        for (task, title, area) in task_buttons(window) {
+            let active = foreground == task || task_pressed == task;
+            let inside = edge(
+                dc,
+                area,
+                if active { 16 } else { 20 },
+                if active { 20 } else { 21 },
+            );
+            let mut label = edge(
+                dc,
+                inside,
+                if active { 21 } else { 22 },
+                if active { 22 } else { 16 },
+            );
+            label.left += 4;
+            label.right -= 2;
+            let text: Vec<u16> = title.encode_utf16().collect();
+            SelectObject(dc, if active { bold } else { normal });
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                text.len() as i32,
+                &mut label,
+                DT_SINGLELINE | 4 | DT_NOPREFIX,
+            );
+        }
+        SelectObject(dc, normal);
+        let area = clock(window);
+        let mut text = edge(dc, area, 16, 20);
+        let time = crate::clock::time();
+        DrawTextW(
+            dc,
+            time.as_units().as_ptr(),
+            time.as_units().len() as i32,
+            &mut text,
+            DT_SINGLELINE | 4 | 1 | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+        DeleteObject(normal);
+        DeleteObject(bold);
     }
 }

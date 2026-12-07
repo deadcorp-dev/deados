@@ -53,10 +53,116 @@ fn edge(canvas: &mut impl Pixels, r: Rect, light: u32, dark: u32) -> Rect {
 }
 pub fn close_rect(width: u32) -> Rect {
     Rect {
-        left: width as i32 - FRAME_BORDER - CAPTION_BUTTON_WIDTH - 2,
+        left: width as i32 - FRAME_BORDER - (CAPTION_BUTTON_WIDTH - 2) - 2,
         right: width as i32 - FRAME_BORDER - 2,
         top: FRAME_BORDER + 2,
         bottom: FRAME_BORDER + CAPTION_HEIGHT - 3,
+    }
+}
+/// Classic caption controls are adjacent except for the two-pixel gap
+/// between Close and the minimize/maximize pair. Hit testing uses these too.
+pub fn size_rect(width: u32, maximize: bool) -> Rect {
+    let close = close_rect(width);
+    let w = close.right - close.left;
+    let right = close.left - 2 - if maximize { 0 } else { w };
+    Rect {
+        left: right - w,
+        right,
+        ..close
+    }
+}
+fn size_button(
+    canvas: &mut impl Pixels,
+    r: Rect,
+    maximize: bool,
+    restore: bool,
+    enabled: bool,
+    pressed: bool,
+) {
+    fill(canvas, r, COLORS[15]);
+    let r = edge(
+        canvas,
+        r,
+        COLORS[if pressed { 16 } else { 20 }],
+        COLORS[if pressed { 20 } else { 21 }],
+    );
+    let r = edge(
+        canvas,
+        r,
+        COLORS[if pressed { 21 } else { 22 }],
+        COLORS[if pressed { 22 } else { 16 }],
+    );
+    let color = COLORS[if enabled { 18 } else { 17 }];
+    let x = r.left + 1 + i32::from(pressed);
+    let y = r.top + 1 + i32::from(pressed);
+    let box_rect = |canvas: &mut _, x, y, w, h| {
+        fill(
+            canvas,
+            Rect {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + 2,
+            },
+            color,
+        );
+        fill(
+            canvas,
+            Rect {
+                left: x,
+                top: y + 2,
+                right: x + 1,
+                bottom: y + h,
+            },
+            color,
+        );
+        fill(
+            canvas,
+            Rect {
+                left: x + w - 1,
+                top: y + 2,
+                right: x + w,
+                bottom: y + h,
+            },
+            color,
+        );
+        fill(
+            canvas,
+            Rect {
+                left: x,
+                top: y + h - 1,
+                right: x + w,
+                bottom: y + h,
+            },
+            color,
+        );
+    };
+    if !maximize {
+        fill(
+            canvas,
+            Rect {
+                left: x + 1,
+                top: y + 6,
+                right: x + 8,
+                bottom: y + 8,
+            },
+            color,
+        );
+    } else if restore {
+        box_rect(canvas, x + 3, y, 7, 6);
+        fill(
+            canvas,
+            Rect {
+                left: x,
+                top: y + 3,
+                right: x + 7,
+                bottom: y + 9,
+            },
+            COLORS[15],
+        );
+        box_rect(canvas, x, y + 3, 7, 6);
+    } else {
+        box_rect(canvas, x + 1, y, 9, 8);
     }
 }
 pub fn additional_edges(canvas: &mut impl Pixels, caption: bool, border: usize, client_edge: bool) {
@@ -88,6 +194,9 @@ pub fn paint(
     system_menu: bool,
     close_enabled: bool,
     close_pressed: bool,
+    size_buttons: u32,
+    maximized: bool,
+    size_pressed: u32,
 ) {
     let (width, height) = canvas.dimensions();
     let outer = Rect {
@@ -96,15 +205,36 @@ pub fn paint(
         right: width as i32,
         bottom: height as i32,
     };
-    let inner = edge(canvas, outer, COLORS[22], COLORS[21]);
-    let inner = edge(canvas, inner, COLORS[20], COLORS[16]);
+    let inner = edge(canvas, outer, COLORS[20], COLORS[21]);
+    let inner = edge(canvas, inner, COLORS[22], COLORS[16]);
     edge(canvas, inner, COLORS[15], COLORS[15]);
     let inner = inset(outer, FRAME_BORDER);
     let caption = Rect {
         bottom: inner.top + CAPTION_HEIGHT - 1,
         ..inner
     };
-    fill(canvas, caption, COLORS[if active { 2 } else { 3 }]);
+    let start = COLORS[if active { 2 } else { 3 }];
+    let end = COLORS[if active { 27 } else { 28 }];
+    let span = (caption.right - caption.left - 1).max(1) as u32;
+    for x in caption.left..caption.right {
+        let position = (x - caption.left) as u32;
+        let mut color = 0;
+        for shift in [0, 8, 16] {
+            color |= ((((start >> shift) & 255) * (span - position)
+                + ((end >> shift) & 255) * position)
+                / span)
+                << shift;
+        }
+        fill(
+            canvas,
+            Rect {
+                left: x,
+                right: x + 1,
+                ..caption
+            },
+            color,
+        );
+    }
     fill(
         canvas,
         Rect {
@@ -156,13 +286,27 @@ pub fn paint(
             );
         }
         right = control.left - 2;
+        if size_buttons != 0 {
+            for (maximize, flag) in [(true, 0x10000), (false, 0x20000)] {
+                let rect = size_rect(width, maximize);
+                size_button(
+                    canvas,
+                    rect,
+                    maximize,
+                    maximized,
+                    size_buttons & flag != 0,
+                    size_pressed == flag,
+                );
+                right = rect.left - 2;
+            }
+        }
     }
     let mut logical = deados_abi::LogicalFont {
-        height: 16,
+        height: -11,
         weight: 700,
         ..deados_abi::LogicalFont::default()
     };
-    for (out, byte) in logical.face.iter_mut().zip(b"System") {
+    for (out, byte) in logical.face.iter_mut().zip(b"Tahoma") {
         *out = u16::from(*byte);
     }
     if let Ok(selection) = font.resolve(&logical) {

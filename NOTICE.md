@@ -1,4 +1,4 @@
-# DeadOS 0.1.0
+# DeadOS 0.1.1
 
 Copyright (c) 2026 Patrik Nilsson.
 
@@ -19,9 +19,9 @@ Packaged fonts retain their separate licenses and attributions:
 - Wine System bitmap font: fonts/wine-system/NOTICE.md and COPYING.LIB.
   Corresponding font source and the generation recipe are in
   fonts/wine-system/source/.
-- Wine Tahoma: fonts/wine-tahoma/NOTICE.md, COPYING.LIB,
-  WINE-LICENSE.txt and BITSTREAM-VERA-LICENSE.txt. Corresponding font sources
-  and the upstream generation recipe are in fonts/wine-tahoma/source/.
+- ReactOS Tahoma: fonts/reactos-tahoma/NOTICE.md and LICENSE.txt.
+- The previously packaged Wine Tahoma and its source and license notices
+  remain in fonts/wine-tahoma/.
 
 The integer font rasterizer acknowledges the area-accumulation method used by
 FreeType and Google's font-rs, as described in crates/truetype/src/raster.rs.

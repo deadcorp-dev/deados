@@ -296,7 +296,7 @@ popup tracking. Menu bars, class menu resources, bitmap/owner-drawn items and
 right-to-left layout are not implemented. Non-child CreateWindowExW with an
 attached menu and RegisterClassExW with a class menu fail with error 50. Menu
 objects are bounded to 64 per process; template parsing permits 256 items and
-32 nested levels. The current theme is authored DeadOS artwork and geometry.
+32 nested levels. The current classic theme follows ReactOS settings with DeadOS branding.
 It is not a claim of pixel parity with every Windows theme.
 
 The session has one GUI thread per process. Window timers work while hidden
@@ -306,3 +306,47 @@ process's window/thread queue; cross-process routing and broadcast remain
 unsupported. English is the current resource-language fallback. Shared icon
 objects and non-null caller HICON support in About/Run remain unimplemented.
 
+
+## Classic desktop and initial Task Manager profile
+
+The classic 96-DPI palette and metrics follow the pinned ReactOS sources listed
+in `licenses/reactos/NOTICE.md`. Tahoma regular/bold are the unmodified files
+from that ReactOS checkout, with their accompanying font license. System remains
+a separate bitmap stock font; DEFAULT_GUI_FONT selects the classic Tahoma face.
+The shared nonclient owner paints and hit-tests caption gradients and system
+buttons, including minimize/maximize/restore for windows requesting those styles.
+The current desktop work area reserves the one-row (28-pixel) shell taskbar.
+Explorer enumerates actual visible, titled, unowned top-level windows and switches
+to them on a captured button click; it does not maintain a kernel app-name list.
+
+USER32 now exposes selected EnumWindows, GetWindowThreadProcessId, GetWindow
+(GW_OWNER), GetForegroundWindow, SetForegroundWindow, IsIconic and foreign
+caption text/visibility. Activation is limited to the foreground/last-input
+owner in the current single session. A minimized window remains enumerable and
+visible in the style sense, while its surface is omitted from composition.
+COMCTL32 exports InitCommonControlsEx for the text-only single-row tab class;
+other common controls, tooltips and additional tab styles are not implemented.
+
+KERNEL32 owns process-only Toolhelp snapshots (TH32CS_SNAPPROCESS), with
+kernel-retained records, independent enumeration cursors, CloseHandle and
+process-exit cleanup. OpenProcess opens the real live process object with the
+requested rights and the existing access check; inherited handles remain
+unsupported. GetSystemTimes measures the single CPU's user, kernel and actual
+scheduler-idle intervals in 100-ns units (kernel includes idle).
+GlobalMemoryStatusEx reports physical RAM and free pages from the allocator;
+commit availability is bounded by the no-pagefile allocator and the caller's
+mapping capacity, and virtual availability by its real reservation table.
+The physical memory graph displays actual used RAM, not a simulated commit graph.
+
+Task Manager is an ordinary `taskmgr.exe` PE with its own dialog resource,
+Applications, Processes and Performance pages, Switch To, New Task and confirmed
+End Process. It consumes the standard shared providers. System-wide commit peak,
+pool/cache and handle counters, per-process CPU and working-set statistics,
+full list-view report controls, menu bars, process priority/affinity and the
+remaining ReactOS Task Manager commands are not yet implemented. Unavailable
+performance values are labeled N/A instead of inventing numbers.
+
+`user/tests/taskmgr_services.rs` is an ordinary native/guest PE probe for
+snapshot cursor/close and lifetime, child process identity and exit, monotonic
+system times, and memory query success/failure. It can be packaged as
+`file:/Windows/System32/taskmgr-services.exe` for isolated guest verification.

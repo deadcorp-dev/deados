@@ -192,6 +192,9 @@ impl<'a> Font<'a> {
             pen += rounded(i64::from(face.advance(index)) * i64::from(height), units);
         }
     }
+    pub const fn gui_selection() -> u32 {
+        (5 << 16) | 11
+    }
     pub const fn system_selection() -> u32 {
         super::font::SYSTEM
     }

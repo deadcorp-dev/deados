@@ -4,19 +4,19 @@ version = 4
 
 [[package]]
 name = "deados-abi"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "deados-bindings"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "deados-branding"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "deados-explorer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-branding",
  "deados-helpers",
@@ -25,26 +25,26 @@ dependencies = [
 
 [[package]]
 name = "deados-filename"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "deados-helpers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-bindings",
 ]
 
 [[package]]
 name = "deados-parameters"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "deados-pe"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "deados-process-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-parameters",
  "deados-win32",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "deados-provider-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-helpers",
  "deados-startup",
@@ -60,14 +60,14 @@ dependencies = [
 
 [[package]]
 name = "deados-registry-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-win32",
 ]
 
 [[package]]
 name = "deados-run"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-helpers",
  "deados-startup",
@@ -75,21 +75,29 @@ dependencies = [
 
 [[package]]
 name = "deados-startup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-bindings",
 ]
 
 [[package]]
+name = "deados-taskmgr"
+version = "0.1.1"
+dependencies = [
+ "deados-helpers",
+ "deados-startup",
+]
+
+[[package]]
 name = "deados-time"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-abi",
 ]
 
 [[package]]
 name = "deados-win32"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-abi",
  "deados-bindings",
@@ -102,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "deados-winver"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deados-bindings",
  "deados-startup",

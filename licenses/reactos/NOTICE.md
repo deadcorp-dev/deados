@@ -19,3 +19,12 @@ Log recovery, writing, volatile storage and cross-hive mounts are not imported.
 
 Field geometry and the big-data format are separately implemented from the
 public [REGF specification](https://github.com/msuhanov/regf/blob/88e878de51bae393143b0ac8daae6c2dfc256bf7/Windows%20registry%20file%20format%20specification.md).
+
+# Classic desktop defaults
+
+Source revision: `9425bc517909906e8299c99653e2558c618a48bd`. The default color table
+(`crates/abi/src/lib.rs`) follows `win32ss/gdi/ntgdi/stockobj.c`, credited to
+Colin Finck and Katayama Hirofumi MZ, GPL (see upstream COPYING). The classic
+caption/menu font and dimensions follow `boot/bootdata/hivedef.inf`; the
+Task Manager layout reference is `base/applications/taskmgr/lang/en-US.rc`. DeadOS uses its own implementation
+and branding; the reused default settings and layout are under GPL-3.0-or-later.

@@ -53,7 +53,7 @@ impl Session<'_> {
     }
     pub(super) fn visible(&self, mut window: Window) -> bool {
         loop {
-            if !window.visible {
+            if !window.visible || window.minimized {
                 return false;
             }
             if !window.child {
@@ -108,7 +108,10 @@ impl Session<'_> {
     }
     pub fn close_enabled(&mut self, owner: u32, id: u32, enabled: bool) -> Result<(), Error> {
         let index = self.index(owner, id)?;
-        if !enabled && self.close_press.is_some_and(|(pressed, _)| pressed == id) {
+        if !enabled
+            && (self.close_press.is_some_and(|(pressed, _)| pressed == id)
+                || self.size_press.is_some_and(|(pressed, _, _)| pressed == id))
+        {
             self.cancel_close()?;
         }
         self.windows[index].as_mut().unwrap().close_enabled = enabled;
@@ -356,6 +359,47 @@ impl Session<'_> {
                         }
                     }
                 }
+                if let Some((id, flag, was_inside)) = self.size_press {
+                    let window = self
+                        .windows
+                        .iter()
+                        .flatten()
+                        .find(|w| w.id == id)
+                        .copied()
+                        .ok_or(Error::Handle)?;
+                    let origin = self.origin(window);
+                    let r = crate::win32k::user::frame::size_rect(window.width, flag == 0x10000);
+                    let inside = self.visible(window)
+                        && self.input_enabled(window)
+                        && window.size_buttons & flag != 0
+                        && contains(
+                            Rect {
+                                left: origin.0 + r.left,
+                                right: origin.0 + r.right,
+                                top: origin.1 + r.top,
+                                bottom: origin.1 + r.bottom,
+                            },
+                            self.pointer,
+                        );
+                    if up {
+                        self.cancel_close()?;
+                        if inside {
+                            let command = if flag == 0x20000 {
+                                0xf020
+                            } else if window.maximized {
+                                0xf120
+                            } else {
+                                0xf030
+                            };
+                            self.send(window, 0x112, command, 0, 0)?;
+                        }
+                    } else if inside != was_inside {
+                        self.size_press = Some((id, flag, inside));
+                        self.repaint_frame(window)?;
+                    }
+                    self.buttons = p.buttons;
+                    return Ok(true);
+                }
                 if let Some((id, was_inside)) = self.close_press {
                     let window = self
                         .windows
@@ -417,7 +461,12 @@ impl Session<'_> {
                     .windows
                     .iter()
                     .flatten()
-                    .filter(|w| !w.child && w.visible && contains(self.bounds(**w), self.pointer))
+                    .filter(|w| {
+                        !w.child
+                            && w.visible
+                            && !w.minimized
+                            && contains(self.bounds(**w), self.pointer)
+                    })
                     .max_by_key(|w| w.z)
                     .copied()
                     .map(|w| self.hit_child(w, self.pointer));
@@ -425,6 +474,9 @@ impl Session<'_> {
                     if !self.input_enabled(window) {
                         self.buttons = p.buttons;
                         return Ok(false);
+                    }
+                    if down {
+                        self.last_input_owner = window.owner;
                     }
                     if down && !window.no_activate && captured.is_none() {
                         let root = self.root_window(window);
@@ -466,6 +518,41 @@ impl Session<'_> {
                             {
                                 if window.close_enabled {
                                     self.close_press = Some((window.id, true));
+                                    self.repaint_frame(window)?;
+                                    changed = true;
+                                }
+                            } else if window.system_menu
+                                && window.size_buttons != 0
+                                && [true, false].into_iter().any(|max| {
+                                    let r =
+                                        crate::win32k::user::frame::size_rect(window.width, max);
+                                    contains(
+                                        Rect {
+                                            left: r.left,
+                                            top: r.top,
+                                            right: r.right,
+                                            bottom: r.bottom,
+                                        },
+                                        local,
+                                    )
+                                })
+                            {
+                                let max = {
+                                    let r =
+                                        crate::win32k::user::frame::size_rect(window.width, true);
+                                    contains(
+                                        Rect {
+                                            left: r.left,
+                                            top: r.top,
+                                            right: r.right,
+                                            bottom: r.bottom,
+                                        },
+                                        local,
+                                    )
+                                };
+                                let flag = if max { 0x10000 } else { 0x20000 };
+                                if window.size_buttons & flag != 0 {
+                                    self.size_press = Some((window.id, flag, true));
                                     self.repaint_frame(window)?;
                                     changed = true;
                                 }
@@ -528,7 +615,10 @@ impl Session<'_> {
                 self.buttons = p.buttons;
             }
             Event::Key(key) => {
-                if key.pressed && key.virtual_key == 27 && self.close_press.is_some() {
+                if key.pressed
+                    && key.virtual_key == 27
+                    && (self.close_press.is_some() || self.size_press.is_some())
+                {
                     self.cancel_close()?;
                     return Ok(true);
                 }
@@ -549,6 +639,7 @@ impl Session<'_> {
                     .copied()
                 {
                     if key.pressed {
+                        self.last_input_owner = window.owner;
                         changed |= self.grant_foreground(self.root_window(window))?;
                     }
                     let alt = self.keys[18] || key.virtual_key == 18 && alt_before;

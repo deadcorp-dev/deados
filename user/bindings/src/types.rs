@@ -94,6 +94,8 @@ pub struct MemoryStatus {
 const _: () = assert!(
     size_of::<FileTime>() == 8
         && size_of::<ProcessEntry>() == 568
+        && core::mem::offset_of!(ProcessEntry, heap) == 16
+        && core::mem::offset_of!(ProcessEntry, image) == 44
         && size_of::<ProcessMemory>() == 72
         && size_of::<MemoryStatus>() == 64
 );

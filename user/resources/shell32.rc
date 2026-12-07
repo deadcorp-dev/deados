@@ -1,22 +1,24 @@
 // DeadOS Shell UI. Authored resources; no Microsoft binaries or SDK headers.
 LANGUAGE 0, 0
 
-100 DIALOGEX 20, 20, 276, 140
+// Keep the original About height and vertical layout at 96 DPI; the
+// 275-DLU width matches ReactOS shell32/lang/en-US.rc (IDD_ABOUT).
+100 DIALOGEX 27, 25, 275, 172
 STYLE 0x80C800CC
 CAPTION "About DeadOS"
-FONT 9, "System", 400, 0, 1
+FONT 8, "MS Shell Dlg", 400, 0, 1
 BEGIN
-    CONTROL "DeadOS", 100, "Static", 0x50000080, 29, 62, 218, 8
-    CONTROL "", 101, "Static", 0x50000080, 29, 71, 218, 8
-    CONTROL "", 102, "Static", 0x50000080, 29, 80, 218, 8
-    CONTROL "A Windows NT kernel written in Rust.", 103, "Static", 0x50000080, 29, 96, 218, 16
-    CONTROL "OK", 1, "Button", 0x50010001, 219, 119, 50, 14
+    CONTROL "DeadOS", 100, "Static", 0x50000080, 39, 76, 226, 10
+    CONTROL "", 101, "Static", 0x50000080, 39, 87, 226, 10
+    CONTROL "Copyright 2026 DeadCorp", 102, "Static", 0x50000080, 39, 98, 226, 10
+    CONTROL "A Windows NT 10.0 kernel written in Rust.", 103, "Static", 0x50000080, 39, 118, 226, 20
+    CONTROL "OK", 1, "Button", 0x50010001, 199, 146, 67, 17
 END
 
 101 DIALOGEX 0, 0, 252, 86
 STYLE 0x80C808C8
 CAPTION "Run command"
-FONT 9, "MS Shell Dlg", 400, 0, 1
+FONT 8, "MS Shell Dlg", 400, 0, 1
 BEGIN
     CONTROL "&Command, folder, document, or URL", 102, "Static", 0x50000000, 12, 12, 226, 11
     CONTROL "", 100, "ComboBox", 0x50210042, 12, 27, 228, 90
@@ -28,8 +30,7 @@ END
 STRINGTABLE
 BEGIN
     200 "About %1"
-    201 "Version %1 (OS Build %2)"
-    202 "Compatible with Windows NT %1.%2"
+    201 "Version %1-x64 (%2)"
     300 "Run command"
     301 "Could not open %1. (Windows error %2)"
     302 "Choose something to open"

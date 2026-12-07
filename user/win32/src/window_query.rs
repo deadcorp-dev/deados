@@ -1,0 +1,75 @@
+//! Public window enumeration/foreground queries over the shared USER owner.
+use crate::*;
+pub(crate) fn query(window: Handle) -> Option<abi::WindowInfo> {
+    let mut data = abi::WindowInfo {
+        pid: 0,
+        tid: 0,
+        visible: 0,
+        minimized: 0,
+        maximized: 0,
+        owner_window: 0,
+        title: [0; 64],
+    };
+    (native(abi::WINDOW_INFO, window as u64, (&raw mut data) as u64, 0) == 1).then_some(data)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumWindows(
+    callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
+    lp: isize,
+) -> i32 {
+    let Some(callback) = callback else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    let mut windows = [0u32; 64];
+    if native(abi::ENUM_WINDOWS, windows.as_mut_ptr() as u64, 0, 0) != 1 {
+        unsafe { SetLastError(31) };
+        return 0;
+    }
+    for window in windows.into_iter().take_while(|w| *w != 0) {
+        if query(window as Handle).is_some() && unsafe { callback(window as Handle, lp) } == 0 {
+            return 0;
+        }
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowThreadProcessId(window: Handle, pid: *mut u32) -> u32 {
+    let Some(data) = query(window) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    if !pid.is_null() {
+        unsafe {
+            pid.write(data.pid);
+        }
+    }
+    data.tid
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetForegroundWindow() -> Handle {
+    native(abi::FOREGROUND_WINDOW, 0, 0, 0) as Handle
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetForegroundWindow(window: Handle) -> i32 {
+    i32::from(native(abi::SET_FOREGROUND_WINDOW, window as u64, 0, 0) == 1)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsIconic(window: Handle) -> i32 {
+    i32::from(query(window).is_some_and(|w| w.minimized != 0))
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindow(window: Handle, command: u32) -> Handle {
+    if command != 4 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    query(window).map_or_else(
+        || {
+            unsafe { SetLastError(1400) };
+            0
+        },
+        |info| info.owner_window as Handle,
+    )
+}

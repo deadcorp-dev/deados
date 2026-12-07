@@ -697,6 +697,7 @@ unsafe fn modal(
     }
     let final_state = unsafe { state(index) };
     unsafe {
+        let foreground = GetForegroundWindow() == window;
         if window_record(window).is_some() {
             DestroyWindow(window);
         }
@@ -705,6 +706,9 @@ unsafe fn modal(
         }
         if owner_was_enabled && window_record(parent).is_some() {
             EnableWindow(parent, 1);
+        }
+        if foreground && parent != 0 && window_record(parent).is_some() {
+            SetForegroundWindow(parent);
         }
         if previous_focus != 0 && window_record(previous_focus).is_some() {
             SetFocus(previous_focus);

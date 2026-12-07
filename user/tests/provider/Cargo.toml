@@ -13,3 +13,8 @@ deados-startup = {path="../../startup"}
 name = "provider-probe"
 path = "../provider_mode.rs"
 test = false
+
+[[bin]]
+name = "taskmgr-services"
+path = "../taskmgr_services.rs"
+test = false

@@ -31,6 +31,8 @@ const TABLE_PAGES: usize = 64;
 mod faults;
 #[path = "loader.rs"]
 mod loader;
+#[path = "snapshot.rs"]
+mod snapshot;
 #[path = "stack_growth.rs"]
 mod stack_growth;
 #[repr(C, align(4096))]
@@ -38,7 +40,7 @@ mod stack_growth;
 struct Tables([[u64; 512]; TABLE_PAGES]);
 static mut TABLES: [Tables; SLOTS] = [Tables([[0; 512]; TABLE_PAGES]); SLOTS];
 static mut IMAGES: [[u8; IMAGE_BYTES]; SLOTS] = [[0; IMAGE_BYTES]; SLOTS];
-static mut ARENA: [u8; 4194304] = [0; 4194304];
+static mut ARENA: [u8; 8 * 1024 * 1024] = [0; 8 * 1024 * 1024];
 static mut FONT_SCRATCH: [i32; 8192] = [0; 8192];
 // Exclusive unpublished-process staging on the sole, non-reentrant boot CPU.
 static mut STARTUP: [u8; deados_kernel::process::startup::CAPACITY] =
@@ -88,6 +90,7 @@ pub(crate) struct World {
     shared_data: Option<SharedFrame>,
     pub(crate) processes: ObjectStore<Process<'static, 'static, 16>, SLOTS>,
     thread_objects: ObjectStore<ThreadObject, SLOTS>,
+    snapshots: ObjectStore<snapshot::Snapshot, 16>,
     pub(crate) scheduler: Scheduler<Task, SLOTS>,
     pub(crate) registry: Registry<'static, 2>,
     pub(crate) registry_objects: ObjectStore<RegistryKey<'static>, 64>,
@@ -115,6 +118,9 @@ pub(crate) struct World {
     input: Controller,
     pub(crate) cursor: Cursor,
     pub(crate) clock: Clock,
+    cpu_times: [u64; 3], // idle, kernel excluding idle, user, in TSC ticks
+    cpu_mode: usize,
+    cpu_since: u64,
     power: Manager,
     sleep: Option<SleepState>,
 }
@@ -213,6 +219,7 @@ pub(crate) unsafe fn run(
         shared_data,
         processes: ObjectStore::new().unwrap(),
         thread_objects: ObjectStore::new().unwrap(),
+        snapshots: ObjectStore::new().unwrap(),
         scheduler: Scheduler::new(),
         boot_environment: crate::init::environment::load(&registry),
         boot_version,
@@ -239,6 +246,9 @@ pub(crate) unsafe fn run(
         input,
         cursor,
         clock,
+        cpu_times: [0; 3],
+        cpu_mode: 1,
+        cpu_since: 0,
         power: Manager::default(),
         sleep,
     };
@@ -387,6 +397,10 @@ impl World {
         self.scheduler
             .context(self.threads[slot].expect("live thread"))
             .expect("thread context")
+    }
+    pub(crate) fn thread_of_pid(&self, pid: u32) -> Option<u32> {
+        let slot = self.pids.iter().position(|p| *p == pid)?;
+        self.threads[slot].map(|tid| tid.raw())
     }
     pub(crate) fn task_mut(&mut self, slot: usize) -> &mut Task {
         self.scheduler
@@ -822,6 +836,11 @@ impl World {
                     .close(&mut self.registry_objects, handle)
                     .map_err(|_| 0xc0000008u32)?;
                 Ok(None)
+            } else if self.snapshots.inspect(object).is_ok() {
+                let _ = book
+                    .close(&mut self.snapshots, handle)
+                    .map_err(|_| 0xc0000008u32)?;
+                Ok(None)
             } else if self.file_objects.inspect(object).is_ok() {
                 if let Some(description) = book
                     .close(&mut self.file_objects, handle)
@@ -1058,10 +1077,55 @@ impl World {
                 let task = dispatch.context;
                 let root = task.space.as_ref().unwrap().root();
                 let context = &raw const task.registers;
+                self.account_cpu(2);
                 return (root, context);
             }
+            self.account_cpu(0);
             arch::idle();
+            self.account_cpu(1);
         }
+    }
+    // The sole CPU changes accounting modes only at stopped entry/exit and
+    // the scheduler's actual idle interval. Kernel time includes idle in the
+    // public API, while these private counters remain disjoint.
+    pub(crate) fn account_cpu(&mut self, mode: usize) {
+        let now = self.clock.performance_count();
+        self.cpu_times[self.cpu_mode] =
+            self.cpu_times[self.cpu_mode].saturating_add(now.saturating_sub(self.cpu_since));
+        self.cpu_since = now;
+        self.cpu_mode = mode;
+    }
+    /// The current no-pagefile profile has a bounded physical allocator and
+    /// per-address-space mapping table. Report those actual limits, not host RAM.
+    pub(crate) fn memory_status(&self, slot: usize) -> [u64; 6] {
+        let stats = self.memory.statistics();
+        let total = self.memory.ram_pages() as u64 * 4096;
+        let free = stats.free_pages as u64 * 4096;
+        let task = self.task(slot);
+        let mapped = task.space.as_ref().unwrap().page_count();
+        let page_limit = PAGE_CAPACITY.min(stats.free_pages + stats.allocated_pages);
+        let commit_available = PAGE_CAPACITY.saturating_sub(mapped).min(stats.free_pages);
+        // Regions admits reservations from 4 GiB up to the lower canonical end.
+        let virtual_total = (1u64 << 47) - (1u64 << 32);
+        [
+            total,
+            free,
+            page_limit as u64 * 4096,
+            commit_available as u64 * 4096,
+            virtual_total,
+            virtual_total.saturating_sub(task.regions.reserved_bytes()),
+        ]
+    }
+    pub(crate) fn system_times(&mut self) -> [u64; 3] {
+        self.account_cpu(1);
+        let convert = |ticks: u64| {
+            (u128::from(ticks) * 10_000_000 / u128::from(self.clock.frequency())) as u64
+        };
+        [
+            convert(self.cpu_times[0]),
+            convert(self.cpu_times[0].saturating_add(self.cpu_times[1])),
+            convert(self.cpu_times[2]),
+        ]
     }
     pub(crate) fn update_shared_data(&self) {
         let frame = self.shared_data.as_ref().expect("system-data owner");

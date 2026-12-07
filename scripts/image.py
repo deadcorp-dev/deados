@@ -29,21 +29,21 @@ modules=[]
 from registry_image import build
 for name in build(root,output=image/'boot'):
     modules.append('    module2 /boot/'+name+' registry-'+name)
-for name in ['explorer.exe','run.exe','winver.exe']:
+for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe']:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)
     modules.append('    module2 /boot/'+name+' '+name)
 providers=['deados_runtime.dll',*json.loads((root/'user/runtime/exports.json').read_text(encoding='utf-8'))]
 for name in providers:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)
     modules.append('    module2 /boot/'+name+' '+name)
-for family,names in [('selawik',['selawk.ttf','selawkb.ttf','selawkl.ttf','selawksl.ttf','selawksb.ttf']),('wine-tahoma',['tahoma.ttf','tahomabd.ttf']),('wine-system',['system.ttf'])]:
+for family,names in [('selawik',['selawk.ttf','selawkb.ttf','selawkl.ttf','selawksl.ttf','selawksb.ttf']),('reactos-tahoma',['tahoma.ttf','tahomabd.ttf']),('wine-system',['system.ttf'])]:
     for name in names:
         shutil.copyfile(root/'fonts'/family/name,image/'boot'/name)
         modules.append('    module2 /boot/'+name+' font-'+name)
-for family,names in [('selawik',['OFL.txt']),('wine-tahoma',['COPYING.LIB','NOTICE.md','WINE-LICENSE.txt','BITSTREAM-VERA-LICENSE.txt']),('wine-system',['COPYING.LIB','NOTICE.md'])]:
+for family,names in [('selawik',['OFL.txt']),('reactos-tahoma',['LICENSE.txt','NOTICE.md']),('wine-system',['COPYING.LIB','NOTICE.md'])]:
     destination=licenses/family;destination.mkdir(parents=True,exist_ok=True)
     for name in names:shutil.copyfile(root/'fonts'/family/name,destination/name)
-for family,names in [('wine-tahoma',['README.md','tahoma.sfd','tahomabd.sfd','genttf.ff']),('wine-system',['README.md','system.sfd','genttf.ff'])]:
+for family,names in [('wine-system',['README.md','system.sfd','genttf.ff'])]:
     destination=licenses/family/'source';destination.mkdir(parents=True,exist_ok=True)
     for name in names:shutil.copyfile(root/'fonts'/family/'source'/name,destination/name)
 config=config.replace('    boot','\n'.join(modules)+'\n    boot')

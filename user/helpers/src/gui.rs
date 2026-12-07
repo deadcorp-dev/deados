@@ -187,3 +187,27 @@ pub fn run_loop(window: Handle, keys: impl Fn(&Message) -> bool, tab_navigation:
 pub fn coordinates(lparam: isize) -> (i32, i32) {
     (i32::from(lparam as i16), i32::from((lparam >> 16) as i16))
 }
+
+/// Snapshot the visible, titled top-level windows using the public USER API.
+/// Callers own filtering, order and actions; no foreign window is messaged.
+pub fn titled_windows() -> Result<Vec<(Handle, String)>, u32> {
+    unsafe extern "system" fn collect(window: Handle, parameter: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(window) != 0 && GetWindow(window, 4).is_null() {
+                let mut title = [0u16; 65];
+                let count = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32);
+                if count > 0 {
+                    (&mut *(parameter as *mut Vec<(Handle, String)>))
+                        .push((window, string(&title)));
+                }
+            }
+            1
+        }
+    }
+    let mut windows = Vec::new();
+    if unsafe { EnumWindows(Some(collect), (&raw mut windows) as isize) } == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    windows.sort_by_key(|(window, _)| *window as usize);
+    Ok(windows)
+}

@@ -105,11 +105,46 @@ pub unsafe extern "system" fn GetWindowTextW(window: Handle, output: *mut u16, c
     if count <= 0 {
         return 0;
     }
-    (unsafe { SendMessageW(window, 0x0d, count as usize, output as isize) }) as i32
+    if unsafe { window_record(window) }.is_some() {
+        return unsafe { SendMessageW(window, 0x0d, count as usize, output as isize) } as i32;
+    }
+    let Some(info) = crate::window_query::query(window) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    if output.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let length = info
+        .title
+        .iter()
+        .position(|u| *u == 0)
+        .unwrap_or(info.title.len())
+        .min(count as usize - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(info.title.as_ptr(), output, length);
+        output.add(length).write(0);
+    }
+    length as i32
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetWindowTextLengthW(window: Handle) -> i32 {
-    (unsafe { SendMessageW(window, 0x0e, 0, 0) }) as i32
+    if unsafe { window_record(window) }.is_some() {
+        return unsafe { SendMessageW(window, 0x0e, 0, 0) } as i32;
+    }
+    crate::window_query::query(window).map_or_else(
+        || {
+            unsafe { SetLastError(1400) };
+            0
+        },
+        |info| {
+            info.title
+                .iter()
+                .position(|u| *u == 0)
+                .unwrap_or(info.title.len()) as i32
+        },
+    )
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetWindowTextW(window: Handle, text: *const u16) -> i32 {

@@ -24,6 +24,12 @@
     "GetCurrentProcess",
     "GetStartupInfoW",
     "TerminateProcess",
+    "CreateToolhelp32Snapshot",
+    "Process32FirstW",
+    "Process32NextW",
+    "OpenProcess",
+    "GetSystemTimes",
+    "GlobalMemoryStatusEx",
     "Sleep",
     "GetEnvironmentStringsW",
     "FreeEnvironmentStringsW",
@@ -125,6 +131,12 @@
     "IsDialogMessageW",
     "IsMenu",
     "IsWindowVisible",
+    "EnumWindows",
+    "GetWindowThreadProcessId",
+    "GetForegroundWindow",
+    "SetForegroundWindow",
+    "IsIconic",
+    "GetWindow",
     "KillTimer",
     "LoadMenuIndirectW",
     "LoadMenuW",
@@ -276,5 +288,8 @@
   "api-ms-win-core-errorhandling-l1-1-0.dll": [
     "SetUnhandledExceptionFilter",
     "UnhandledExceptionFilter"
+  ],
+  "comctl32.dll": [
+    "InitCommonControlsEx"
   ]
 }

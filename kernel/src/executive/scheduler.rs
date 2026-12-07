@@ -83,6 +83,9 @@ impl<C, const N: usize> Scheduler<C, N> {
             .expect("live thread")
             .state)
     }
+    pub fn priority(&self, id: ThreadId) -> Result<u8, Error> {
+        Ok(self.threads[self.index(id)?].as_ref().unwrap().priority)
+    }
     pub fn current(&self) -> Option<ThreadId> {
         self.current
     }

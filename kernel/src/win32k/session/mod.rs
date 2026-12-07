@@ -22,6 +22,10 @@ struct Window {
     height: u32,
     caption: bool,
     caption_active: bool,
+    minimized: bool,
+    maximized: bool,
+    restore: Option<Rect>,
+    size_buttons: u32,
     border: usize,
     client_edge: bool,
     system_menu: bool,
@@ -81,6 +85,7 @@ pub struct Session<'a> {
     // Permission to present an active caption belongs to the foreground input
     // owner. A cold, programmatic SetFocus can establish focus without it.
     foreground_owner: u32,
+    last_input_owner: u32,
     capture: u32,
     buttons: u8,
     pointer: (i32, i32),
@@ -90,6 +95,7 @@ pub struct Session<'a> {
     height: u32,
     drag: Option<(u32, i32, i32)>,
     close_press: Option<(u32, bool)>,
+    size_press: Option<(u32, u32, bool)>,
     popup: Option<(u32, u32)>,
     input_time: u32,
     last_click: Option<(u32, i32, i32, u32)>,
@@ -143,7 +149,8 @@ mod tests {
     }
     fn caption_pixel(gui: &Session<'_>, owner: u32, id: u32) -> u32 {
         let window = gui.windows[gui.index(owner, id).unwrap()].unwrap();
-        let offset = window.offset + (4 * window.width as usize + 4) * 4;
+        let offset =
+            window.offset + (4 * window.width as usize + deados_abi::FRAME_BORDER as usize) * 4;
         u32::from_le_bytes(gui.arena[offset..offset + 4].try_into().unwrap())
     }
     #[test]
@@ -242,7 +249,9 @@ mod tests {
                 bottom: 32,
             };
             let dc = gui.acquire_dc(1, id).unwrap();
-            gui.fill(1, dc, full, 0x8000000f).unwrap();
+            let brush = gui.create_gdi(1, 2, 0xf0f0f0).unwrap();
+            gui.fill(1, dc, full, brush).unwrap();
+            gui.delete_gdi(1, brush).unwrap();
             gui.background_color(1, dc, 0xf0f0f0).unwrap();
             gui.text_color(1, dc, 0).unwrap();
             let window = gui.windows[gui.index(1, id).unwrap()].unwrap();
@@ -720,6 +729,87 @@ mod tests {
                 Err(Error::Geometry)
             );
         });
+    }
+    #[test]
+    fn classic_size_buttons_cancel_restore_and_keep_minimized_windows_enumerable() {
+        let mut arena = std::vec![0; 400000];
+        let mut scratch = [0; 8192];
+        let font = Font::from_files(crate::win32k::gdi::font::files(), &mut scratch).unwrap();
+        let mut gui = Session::new(&mut arena, font, 320, 240);
+        let id = gui
+            .create(
+                1,
+                Create {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 100,
+                    style: 0x00cb0000,
+                    ..Create::default()
+                },
+                &[65],
+            )
+            .unwrap();
+        let other = gui
+            .create(
+                2,
+                Create {
+                    x: 180,
+                    y: 30,
+                    width: 80,
+                    height: 64,
+                    style: 0x00c80000,
+                    ..Create::default()
+                },
+                &[66],
+            )
+            .unwrap();
+        gui.show(2, other, 5).unwrap();
+        gui.show(1, id, 5).unwrap();
+        while gui.receive(1).is_some() {}
+        let r = crate::win32k::user::frame::size_rect(100, true);
+        let (x, y) = (10 + (r.left + r.right) / 2, 20 + (r.top + r.bottom) / 2);
+        fn move_to(gui: &mut Session<'_>, x: i32, y: i32, buttons: u8) {
+            gui.input(pointer(
+                (x - gui.pointer.0) as i16,
+                (gui.pointer.1 - y) as i16,
+                buttons,
+            ))
+            .unwrap();
+        }
+        move_to(&mut gui, x, y, 1);
+        assert_eq!(gui.size_press, Some((id, 0x10000, true)));
+        move_to(&mut gui, 0, 0, 0);
+        assert!(!core::iter::from_fn(|| gui.receive(1)).any(|m| m.message == 0x112));
+        move_to(&mut gui, x, y, 1);
+        move_to(&mut gui, x, y, 0);
+        assert!(
+            core::iter::from_fn(|| gui.receive(1))
+                .any(|m| m.message == 0x112 && m.wparam == 0xf030)
+        );
+        let original = gui.window_rect(1, id).unwrap();
+        assert!(gui.show(1, id, 3).unwrap());
+        assert_eq!(gui.window_rect(1, id).unwrap().right, 320);
+        assert_eq!(gui.window_information(id).unwrap().maximized, 1);
+        assert!(gui.show(1, id, 9).unwrap());
+        let restored = gui.window_rect(1, id).unwrap();
+        assert_eq!(
+            (restored.left, restored.top, restored.right, restored.bottom),
+            (original.left, original.top, original.right, original.bottom)
+        );
+        assert!(gui.show(1, id, 6).unwrap());
+        assert_eq!(gui.window_information(id).unwrap().minimized, 1);
+        assert_eq!(gui.window_information(id).unwrap().visible, 1);
+        assert!(gui.enumerate_windows().contains(&id));
+        assert!(!gui.set_foreground_window(99, id).unwrap());
+        move_to(&mut gui, 200, 50, 1);
+        move_to(&mut gui, 200, 50, 0);
+        assert!(gui.set_foreground_window(2, id).unwrap());
+        assert_eq!(gui.window_information(id).unwrap().minimized, 0);
+        assert_eq!(gui.foreground_window(), id);
+        gui.destroy(1, id).unwrap();
+        assert!(!gui.enumerate_windows().contains(&id));
+        assert!(gui.window_information(id).is_err());
     }
     #[test]
     fn caption_close_uses_painted_bounds_and_requires_an_uncancelled_press() {
@@ -1217,6 +1307,7 @@ impl<'a> Session<'a> {
             focus: 0,
             active: 0,
             foreground_owner: 0,
+            last_input_owner: 0,
             capture: 0,
             buttons: 0,
             pointer: ((width / 2) as i32, (height / 2) as i32),
@@ -1226,6 +1317,7 @@ impl<'a> Session<'a> {
             height,
             drag: None,
             close_press: None,
+            size_press: None,
             popup: None,
             input_time: 0,
             last_click: None,
@@ -1411,6 +1503,10 @@ impl<'a> Session<'a> {
             height: create.height as u32,
             caption,
             caption_active: false,
+            minimized: false,
+            maximized: false,
+            restore: None,
+            size_buttons: if child { 0 } else { create.style & 0x00030000 },
             border,
             client_edge,
             system_menu: create.style & 0x00080000 != 0,
@@ -1455,6 +1551,9 @@ impl<'a> Session<'a> {
                 window.system_menu,
                 window.close_enabled,
                 false,
+                window.size_buttons,
+                window.maximized,
+                0,
             );
         }
         crate::win32k::user::frame::additional_edges(&mut surface, caption, border, client_edge);
@@ -1465,13 +1564,77 @@ impl<'a> Session<'a> {
         let index = self.index(owner, id)?;
         let mut window = self.windows[index].unwrap();
         let previous = window.visible;
+        let size_changed = match show {
+            2 | 6 | 7 if !window.child => {
+                window.minimized = true;
+                Some(1)
+            }
+            3 if !window.child && window.caption => {
+                if !window.maximized {
+                    let restore = Rect {
+                        left: window.x,
+                        top: window.y,
+                        right: window.x + window.width as i32,
+                        bottom: window.y + window.height as i32,
+                    };
+                    self.move_window(
+                        owner,
+                        id,
+                        deados_abi::MoveWindow {
+                            x: 0,
+                            y: 0,
+                            width: self.width as i32,
+                            height: (self.height as i32 - 28).max(48),
+                            repaint: 1,
+                        },
+                    )?;
+                    window = self.windows[index].unwrap();
+                    window.restore = Some(restore);
+                    window.maximized = true;
+                }
+                window.minimized = false;
+                Some(2)
+            }
+            1 | 9 if !window.child => {
+                if let Some(restore) = window.restore {
+                    self.move_window(
+                        owner,
+                        id,
+                        deados_abi::MoveWindow {
+                            x: restore.left,
+                            y: restore.top,
+                            width: restore.right - restore.left,
+                            height: restore.bottom - restore.top,
+                            repaint: 1,
+                        },
+                    )?;
+                    window = self.windows[index].unwrap();
+                    window.restore = None;
+                    window.maximized = false;
+                }
+                let changed = window.minimized || show == 9;
+                window.minimized = false;
+                changed.then_some(0)
+            }
+            _ => None,
+        };
         window.visible = show != 0;
-        if window.visible {
+        if window.visible && !window.minimized {
             self.z += 1;
             window.z = self.z;
         }
         self.windows[index] = Some(window);
-        if window.visible {
+        if let Some(kind) = size_changed {
+            let rect = self.client_rect(owner, id)?;
+            let dimensions = if kind == 1 {
+                0
+            } else {
+                (rect.right as u32 & 65535) | ((rect.bottom as u32 & 65535) << 16)
+            };
+            self.send(window, 5, kind, i64::from(dimensions), 0)?;
+            self.repaint_frame(window)?;
+        }
+        if window.visible && !window.minimized {
             self.send(window, 15, 0, 0, 0)?;
             for index in 0..WINDOWS {
                 if let Some(child) = self.windows[index] {
@@ -1491,7 +1654,9 @@ impl<'a> Session<'a> {
                 self.activate(window)?;
             }
         } else {
-            if self.close_press.is_some_and(|(pressed, _)| pressed == id) {
+            if self.close_press.is_some_and(|(pressed, _)| pressed == id)
+                || self.size_press.is_some_and(|(pressed, _, _)| pressed == id)
+            {
                 self.cancel_close()?;
             }
             if let Some(captured) = self
@@ -1648,7 +1813,9 @@ impl<'a> Session<'a> {
             self.popup = None;
         }
         self.index(owner, id)?;
-        if self.close_press.is_some_and(|(pressed, _)| pressed == id) {
+        if self.close_press.is_some_and(|(pressed, _)| pressed == id)
+            || self.size_press.is_some_and(|(pressed, _, _)| pressed == id)
+        {
             self.cancel_close()?;
         }
         if self.capture == id {
@@ -1727,6 +1894,9 @@ impl<'a> Session<'a> {
         if self.foreground_owner == owner {
             self.foreground_owner = 0;
         }
+        if self.last_input_owner == owner {
+            self.last_input_owner = 0;
+        }
         for object in &mut self.objects {
             if object.is_some_and(|o| o.owner == owner) {
                 *object = None;
@@ -1741,6 +1911,91 @@ impl<'a> Session<'a> {
         }
         self.queue[write..self.queued].fill(None);
         self.queued = write;
+    }
+    /// Snapshot the actual top-level HWND identities in current Z order.
+    pub fn enumerate_windows(&self) -> [u32; 64] {
+        let mut ids = [0u32; 64];
+        let mut count = 0;
+        for window in self.windows.iter().flatten().filter(|w| !w.child) {
+            ids[count] = window.id;
+            count += 1;
+        }
+        ids[..count].sort_unstable_by_key(|id| {
+            core::cmp::Reverse(
+                self.windows
+                    .iter()
+                    .flatten()
+                    .find(|w| w.id == *id)
+                    .unwrap()
+                    .z,
+            )
+        });
+        ids
+    }
+    pub fn window_information(&self, id: u32) -> Result<deados_abi::WindowInfo, Error> {
+        let window = self
+            .windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == id)
+            .ok_or(Error::Handle)?;
+        // Public cross-process text is limited to USER-owned top-level captions.
+        // No messages are sent to a foreign control or procedure.
+        let mut visible = window.visible;
+        let mut current = *window;
+        while current.child {
+            current = self
+                .windows
+                .iter()
+                .flatten()
+                .find(|w| w.id == current.parent)
+                .copied()
+                .ok_or(Error::Handle)?;
+            visible &= current.visible;
+        }
+        Ok(deados_abi::WindowInfo {
+            pid: window.owner,
+            tid: 0,
+            visible: u32::from(visible),
+            minimized: u32::from(window.minimized),
+            maximized: u32::from(window.maximized),
+            owner_window: if window.child { 0 } else { window.parent },
+            title: window.title,
+        })
+    }
+    pub fn foreground_window(&self) -> u32 {
+        if self
+            .windows
+            .iter()
+            .flatten()
+            .any(|w| w.id == self.active && w.owner == self.foreground_owner)
+        {
+            self.active
+        } else {
+            0
+        }
+    }
+    pub fn set_foreground_window(&mut self, caller: u32, id: u32) -> Result<bool, Error> {
+        let window = self
+            .windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == id)
+            .copied()
+            .ok_or(Error::Handle)?;
+        if window.child
+            || window.no_activate
+            || !window.visible
+            || !self.input_enabled(window)
+            || (caller != self.foreground_owner && caller != self.last_input_owner)
+        {
+            return Ok(false);
+        }
+        if window.minimized {
+            self.show(window.owner, id, if window.maximized { 3 } else { 9 })?;
+        }
+        self.activate(self.windows[self.index(window.owner, id)?].unwrap())?;
+        Ok(true)
     }
     pub fn client_rect(&self, owner: u32, id: u32) -> Result<Rect, Error> {
         let window = self.windows[self.index(owner, id)?].unwrap();
@@ -1767,7 +2022,10 @@ impl<'a> Session<'a> {
         }
         window.enabled = enabled;
         self.windows[index] = Some(window);
-        if !enabled && self.close_press.is_some_and(|(pressed, _)| pressed == id) {
+        if !enabled
+            && (self.close_press.is_some_and(|(pressed, _)| pressed == id)
+                || self.size_press.is_some_and(|(pressed, _, _)| pressed == id))
+        {
             self.cancel_close()?;
         }
         if self.drag.is_some_and(|(drag, _, _)| drag == id) {
@@ -1802,8 +2060,13 @@ impl<'a> Session<'a> {
         Ok(previous)
     }
     fn object(&self, owner: u32, id: u32, kind: u8) -> Result<GdiObject, Error> {
-        if id == drawing::SYSTEM_FONT.id && kind == 1 {
-            return Ok(drawing::SYSTEM_FONT);
+        if kind == 1 {
+            if id == drawing::SYSTEM_FONT.id {
+                return Ok(drawing::SYSTEM_FONT);
+            }
+            if id == drawing::GUI_FONT.id {
+                return Ok(drawing::GUI_FONT);
+            }
         }
         self.objects
             .iter()
@@ -1843,7 +2106,7 @@ impl<'a> Session<'a> {
         Ok(id)
     }
     pub fn delete_gdi(&mut self, owner: u32, id: u32) -> Result<(), Error> {
-        if id == drawing::SYSTEM_FONT.id {
+        if id == drawing::SYSTEM_FONT.id || id == drawing::GUI_FONT.id {
             return Ok(());
         }
         let index = self
@@ -2008,6 +2271,11 @@ impl<'a> Session<'a> {
                 window.system_menu,
                 window.close_enabled,
                 self.close_press == Some((window.id, true)),
+                window.size_buttons,
+                window.maximized,
+                self.size_press
+                    .filter(|(id, _, inside)| *id == window.id && *inside)
+                    .map_or(0, |(_, flag, _)| flag),
             );
         }
         crate::win32k::user::frame::additional_edges(
@@ -2019,7 +2287,12 @@ impl<'a> Session<'a> {
         Ok(())
     }
     fn cancel_close(&mut self) -> Result<bool, Error> {
-        if let Some((id, _)) = self.close_press.take() {
+        let pressed = self
+            .close_press
+            .take()
+            .map(|(id, _)| id)
+            .or_else(|| self.size_press.take().map(|(id, _, _)| id));
+        if let Some(id) = pressed {
             if let Some(window) = self.windows.iter().flatten().find(|w| w.id == id).copied() {
                 self.repaint_frame(window)?;
             }

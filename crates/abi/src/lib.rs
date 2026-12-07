@@ -21,6 +21,20 @@ pub const MODULE_SERVICE: u64 = 0x1003;
 pub const CLOCK_SERVICE: u64 = 0x1004;
 // Current-process error-mode state: operation 0 read, 1 replace, returning old.
 pub const ERROR_MODE_SERVICE: u64 = 0x1005;
+/// Process snapshot transport, exclusively between KERNEL32 and the kernel.
+pub const PROCESS_SNAPSHOT_SERVICE: u64 = 0x1006;
+pub const SYSTEM_TIMES_SERVICE: u64 = 0x1007;
+pub const MEMORY_STATUS_SERVICE: u64 = 0x1008;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProcessSnapshotEntry {
+    pub pid: u32,
+    pub parent: u32,
+    pub threads: u32,
+    pub priority: i32,
+    pub image: [u16; 260],
+}
+const _: () = assert!(core::mem::size_of::<ProcessSnapshotEntry>() == 536);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ModuleRequest {
@@ -119,6 +133,23 @@ pub const STOCK_OBJECT: u64 = 50;
 pub const CURRENT_OBJECT: u64 = 51;
 /// Selected font underline geometry and current text color for USER layout.
 pub const TEXT_DECORATION: u64 = 52;
+pub const ENUM_WINDOWS: u64 = 53;
+pub const WINDOW_INFO: u64 = 54;
+pub const FOREGROUND_WINDOW: u64 = 55;
+pub const SET_FOREGROUND_WINDOW: u64 = 56;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowInfo {
+    pub pid: u32,
+    pub tid: u32,
+    pub visible: u32,
+    pub minimized: u32,
+    pub maximized: u32,
+    pub owner_window: u32,
+    pub title: [u16; 64],
+}
+const _: () = assert!(core::mem::size_of::<WindowInfo>() == 152);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextDecoration {
@@ -138,11 +169,12 @@ pub struct MoveWindow {
 pub const FRAME_BORDER: i32 = 3;
 pub const CAPTION_HEIGHT: i32 = 19;
 pub const CAPTION_BUTTON_WIDTH: i32 = 18;
-/// Authored default session palette, in RGB. GetSysColor exposes COLORREF.
+/// ReactOS classic system colors (stockobj.c); RGB, not COLORREF.
+/// See licenses/reactos/NOTICE.md for the source revision and attribution.
 pub const SYSTEM_COLORS_RGB: [u32; 31] = [
-    0xc8c8c8, 0x3a6ea5, 0x99b4d1, 0xbfcddb, 0xf0f0f0, 0xffffff, 0x646464, 0, 0, 0, 0xb4b4b4,
-    0xf4f7fc, 0xababab, 0x0078d7, 0xffffff, 0xf0f0f0, 0xa0a0a0, 0x6d6d6d, 0, 0, 0xffffff, 0x696969,
-    0xe3e3e3, 0, 0xffffe1, 0, 0x0066cc, 0xb9d1ea, 0xd7e4f2, 0x3399ff, 0xf0f0f0,
+    0xd4d0c8, 0x3a6ea5, 0x0a246a, 0x808080, 0xd4d0c8, 0xffffff, 0, 0, 0, 0xffffff, 0xd4d0c8,
+    0xd4d0c8, 0x808080, 0x0a246a, 0xffffff, 0xd4d0c8, 0x808080, 0x808080, 0, 0xd4d0c8, 0xffffff,
+    0x404040, 0xd4d0c8, 0, 0xffffe1, 0xb5b5b5, 0x000080, 0xa6caf0, 0xc0c0c0, 0x316ac5, 0xece9d8,
 ];
 pub fn system_color(index: u32) -> u32 {
     let rgb = SYSTEM_COLORS_RGB.get(index as usize).copied().unwrap_or(0);

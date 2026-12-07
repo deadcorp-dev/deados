@@ -5,8 +5,8 @@ use crate::*;
 use alloc::vec::Vec;
 use core::{cell::UnsafeCell, ptr};
 
-const PADDING: i32 = 8;
-const ROW: i32 = 40;
+const PADDING: i32 = 3;
+const ROW: i32 = 18;
 const SUBMENU_TIMER: usize = 0x4d454e55;
 const SCROLL_TIMER: usize = 0x4d454e56;
 static mut CLASS: u16 = 0;
@@ -102,9 +102,9 @@ fn font(bold: bool) -> Result<Handle, u32> {
         if existing != 0 {
             return Ok(existing);
         }
-        const FAMILY: [u16; 9] = abi::ascii_wide("Segoe UI\0");
+        const FAMILY: [u16; 7] = abi::ascii_wide("Tahoma\0");
         let value = CreateFontW(
-            -15,
+            -11,
             0,
             0,
             0,
@@ -161,7 +161,7 @@ fn width(window: Handle, menu: &Menu) -> Result<i32, u32> {
             return Err(GetLastError());
         }
         let result = (|| {
-            let mut width = 240;
+            let mut width = 100;
             for item in &menu.items {
                 let face = font(item.flags & 0x1000 != 0)?;
                 let old = SelectObject(dc, face);
@@ -379,16 +379,17 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
         .ok_or(8u32)?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(length).map_err(|_| 8u32)?;
-    pixels.resize(length, 0x00f9f9f9);
+    pixels.resize(length, 0x00d4d0c8);
     for y in 0..current.height {
         for x in 0..current.width {
-            pixels[(y * current.width + x) as usize] = if y == 0 || x == 0 || x == current.width - 1
-            {
-                0x00d0d0d0
-            } else if x <= 4 {
-                0x00a4262c
+            pixels[(y * current.width + x) as usize] = if y == 0 || x == 0 {
+                abi::SYSTEM_COLORS_RGB[20]
+            } else if x == current.width - 1 || y == current.height - 1 {
+                abi::SYSTEM_COLORS_RGB[21]
+            } else if x == current.width - 2 || y == current.height - 2 {
+                abi::SYSTEM_COLORS_RGB[16]
             } else {
-                0x00f9f9f9
+                abi::SYSTEM_COLORS_RGB[4]
             };
         }
     }
@@ -408,16 +409,20 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
                     right: current.width - 8,
                     bottom: y + 1,
                 },
-                0x00d0d0d0,
+                0x00808080,
             );
         } else {
             if current.selected == Some(index) {
-                fill(&mut pixels, current.width, current.height, rect, 0x00e8e8e8);
+                fill(&mut pixels, current.width, current.height, rect, 0x000a246a);
             }
             let ink = if item.flags & 1 != 0 {
                 0x00808080
             } else {
-                0x001a1a1a
+                if current.selected == Some(index) {
+                    0xffffff
+                } else {
+                    0
+                }
             };
             if item.flags & 8 != 0 {
                 let y = (rect.top + rect.bottom) / 2;
@@ -527,17 +532,19 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
             SetTextColor(
                 dc,
                 if item.flags & 1 != 0 {
-                    rgb(128, 128, 128)
+                    GetSysColor(17)
+                } else if current.selected == Some(index) {
+                    GetSysColor(14)
                 } else {
-                    rgb(26, 26, 26)
+                    GetSysColor(7)
                 },
             );
             SetBkColor(
                 dc,
                 if current.selected == Some(index) {
-                    rgb(232, 232, 232)
+                    GetSysColor(13)
                 } else {
-                    rgb(249, 249, 249)
+                    GetSysColor(4)
                 },
             );
             let split = item.text.iter().position(|u| *u == 9);

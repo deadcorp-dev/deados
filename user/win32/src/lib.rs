@@ -25,6 +25,8 @@ pub use menu::{
 };
 mod modal;
 pub use messagebox::MessageBoxW;
+mod tab;
+pub use tab::InitCommonControlsEx;
 mod template;
 pub use controls::{GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW};
 pub use formatted::DrawTextW;
@@ -67,9 +69,16 @@ pub use time::{
     SystemTimeToFileTime, TimeZoneInformation,
 };
 mod window;
+mod window_query;
 pub use combo::{ComboBoxInfo, GetComboBoxInfo};
 pub use window::{CallWindowProcW, GetWindowLongPtrW, MoveWindow, SetWindowLongPtrW};
+pub use window_query::{
+    EnumWindows, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsIconic,
+    SetForegroundWindow,
+};
 pub mod process;
+mod snapshot;
+pub use snapshot::{CreateToolhelp32Snapshot, GetSystemTimes, GlobalMemoryStatusEx, OpenProcess, Process32FirstW, Process32NextW};
 pub use abi::Size;
 pub use abi::{Message, Point, Rect};
 pub use files::{
@@ -345,7 +354,8 @@ pub unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         0 => value as u32 as i32,
         1 => (value >> 32) as i32,
         4 => abi::CAPTION_HEIGHT,
-        2 | 3 | 9 | 10 | 20 | 21 => 17,
+        2 | 3 | 9 | 10 => 16,
+        20 | 21 => abi::CAPTION_BUTTON_WIDTH,
         5 | 6 => 1,
         7 | 8 | 32 | 33 => abi::FRAME_BORDER,
         45 | 46 => 2,
@@ -410,7 +420,7 @@ pub unsafe extern "system" fn RegisterClassExW(class: *const WindowClass) -> u16
                     background: if class.background & 0x80000000 != 0 {
                         GetSysColor((class.background & 255) as i32)
                     } else {
-                        0xf0f0f0
+                        GetSysColor(15)
                     },
                 });
             }
@@ -611,6 +621,17 @@ pub unsafe extern "system" fn DefWindowProcW(
             }
             0
         }
+        0x112 if matches!(wparam & 0xfff0, 0xf020 | 0xf030 | 0xf120) => {
+            let command = match wparam & 0xfff0 {
+                0xf020 => 6,
+                0xf030 => 3,
+                _ => 9,
+            };
+            unsafe {
+                ShowWindow(window, command);
+            }
+            0
+        }
         0x112 if wparam & 0xfff0 == 0xf060 => {
             if unsafe { window_record(window) }.is_some_and(|record| record.close_enabled) {
                 unsafe {
@@ -688,7 +709,7 @@ pub unsafe extern "system" fn ShowWindow(window: Handle, show: i32) -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn IsWindowVisible(window: Handle) -> i32 {
-    i32::from(native(abi::IS_VISIBLE, window as u64, 0, 0) == 1)
+    i32::from(window_query::query(window).is_some_and(|w| w.visible != 0))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn EnableWindow(window: Handle, enabled: i32) -> i32 {

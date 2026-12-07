@@ -234,7 +234,20 @@ pub unsafe extern "system" fn GetWindowLongPtrW(window: Handle, index: i32) -> i
     match index {
         -21 => record.user_data,
         -20 => record.exstyle as isize,
-        -16 => record.style as isize,
+        -16 => {
+            let mut style = record.style;
+            if let Some(info) = crate::window_query::query(window) {
+                style &= !(0x20000000 | 0x01000000);
+                style |= if info.minimized != 0 {
+                    0x20000000
+                } else if info.maximized != 0 {
+                    0x01000000
+                } else {
+                    0
+                };
+            }
+            style as isize
+        }
         -12 => record.control_id as isize,
         -8 => record.parent as isize,
         -6 => record.instance as isize,

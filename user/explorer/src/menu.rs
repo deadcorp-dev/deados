@@ -22,6 +22,8 @@ pub fn show(owner: Handle) {
         match TrackPopupMenu(popup, 0x100 | 0x20, 0, TOP, 0, owner, ptr::null()) {
             1 => crate::launch("run.exe"),
             2 => crate::shutdown::ask(),
+            3 => crate::launch("taskmgr.exe"),
+            4 => crate::launch("winver.exe"),
             _ => {}
         }
     }
@@ -32,6 +34,17 @@ pub fn destroy() {
         if !ROOT.is_null() {
             DestroyMenu(ROOT);
             ROOT = ptr::null_mut();
+        }
+    }
+}
+
+pub fn show_context(owner: Handle, x: i32) {
+    unsafe {
+        let popup = GetSubMenu(ROOT, 1);
+        if !popup.is_null()
+            && TrackPopupMenu(popup, 0x100 | 0x20, x, TOP, 0, owner, ptr::null()) == 3
+        {
+            crate::launch("taskmgr.exe");
         }
     }
 }

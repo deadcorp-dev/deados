@@ -213,8 +213,8 @@ pub(in crate::win32k) fn files() -> [&'static [u8]; 8] {
         include_bytes!("../../../../fonts/selawik/selawkl.ttf"),
         include_bytes!("../../../../fonts/selawik/selawksl.ttf"),
         include_bytes!("../../../../fonts/selawik/selawksb.ttf"),
-        include_bytes!("../../../../fonts/wine-tahoma/tahoma.ttf"),
-        include_bytes!("../../../../fonts/wine-tahoma/tahomabd.ttf"),
+        include_bytes!("../../../../fonts/reactos-tahoma/tahoma.ttf"),
+        include_bytes!("../../../../fonts/reactos-tahoma/tahomabd.ttf"),
         include_bytes!("../../../../fonts/wine-system/system.ttf"),
     ]
 }

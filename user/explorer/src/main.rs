@@ -9,6 +9,7 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
 extern crate deados_startup;
 
 mod clock;
@@ -19,8 +20,10 @@ mod shutdown;
 use win32::text::wide;
 use win32::*;
 
-/// The taskbar's height in pixels, as Windows 11's at 96 DPI.
-pub const HEIGHT: i32 = 48;
+/// Classic single-row taskbar at 96 DPI.
+pub const HEIGHT: i32 = 28;
+static mut START_PRESSED: bool = false;
+static mut TASK_PRESSED: Handle = core::ptr::null_mut();
 /// Checks the clock once a second and repaints it when the minute changes.
 const CLOCK_TIMER: usize = 1;
 const CLASS: [u16; 14] = wide("Shell_TrayWnd\0");
@@ -36,9 +39,8 @@ unsafe extern "system" fn taskbar(window: Handle, message: u32, wparam: usize, l
             0
         }
         WM_TIMER if wparam == CLOCK_TIMER => {
-            if clock::changed() {
-                let rect = paint::clock(window);
-                unsafe { InvalidateRect(window, &rect, 0) };
+            if paint::changed() {
+                unsafe { InvalidateRect(window, core::ptr::null(), 0) };
             }
             0
         }
@@ -48,17 +50,72 @@ unsafe extern "system" fn taskbar(window: Handle, message: u32, wparam: usize, l
             let mut paint = PaintStruct::new();
             unsafe {
                 let dc = BeginPaint(window, &mut paint);
-                if !dc.is_null() { paint::paint(window, dc); }
+                if !dc.is_null() {
+                    paint::paint(window, dc, START_PRESSED, TASK_PRESSED);
+                }
                 EndPaint(window, &paint);
+            }
+            0
+        }
+        0x0201 => {
+            let (x, y) = (i32::from(lparam as i16), i32::from((lparam >> 16) as i16));
+            if paint::contains(paint::START, x, y) {
+                unsafe {
+                    START_PRESSED = true;
+                    SetCapture(window);
+                    InvalidateRect(window, &paint::START, 0);
+                }
+            } else if let Some(task) = paint::task_at(window, x, y) {
+                unsafe {
+                    TASK_PRESSED = task;
+                    SetCapture(window);
+                    InvalidateRect(window, core::ptr::null(), 0);
+                }
             }
             0
         }
         WM_LBUTTONUP => {
             let (x, y) = (i32::from(lparam as i16), i32::from((lparam >> 16) as i16));
-            let start = paint::START;
-            if (start.left..start.right).contains(&x) && (start.top..start.bottom).contains(&y) {
-                menu::show(window);
+            if unsafe { START_PRESSED } {
+                unsafe {
+                    ReleaseCapture();
+                }
+                if paint::contains(paint::START, x, y) {
+                    menu::show(window);
+                }
+                unsafe {
+                    START_PRESSED = false;
+                    InvalidateRect(window, &paint::START, 0);
+                }
+            } else {
+                let task = unsafe { TASK_PRESSED };
+                if !task.is_null() {
+                    unsafe {
+                        ReleaseCapture();
+                        TASK_PRESSED = core::ptr::null_mut();
+                    }
+                    if paint::task_at(window, x, y) == Some(task) {
+                        unsafe {
+                            SetForegroundWindow(task);
+                        }
+                    }
+                    unsafe {
+                        InvalidateRect(window, core::ptr::null(), 0);
+                    }
+                }
             }
+            0
+        }
+        0x0215 | 0x001f => {
+            unsafe {
+                START_PRESSED = false;
+                TASK_PRESSED = core::ptr::null_mut();
+                InvalidateRect(window, core::ptr::null(), 0);
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            menu::show_context(window, i32::from(lparam as i16));
             0
         }
         WM_DESTROY => {

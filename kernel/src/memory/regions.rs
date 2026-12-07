@@ -112,6 +112,13 @@ impl<const N: usize> Regions<N> {
             }
         }
     }
+    pub fn reserved_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .flatten()
+            .map(|region| region.bytes)
+            .sum()
+    }
     pub fn containing(&self, base: u64, bytes: u64) -> Option<Region> {
         self.entries
             .iter()

@@ -21,7 +21,7 @@ user_env['RUSTFLAGS']='-Clinker='+str(linker)+' -Clink-arg=/entry:start -Clink-a
 # The restored imported application keeps the original PE reserve/commit policy.
 imported_env=dict(user_env)
 imported_env['RUSTFLAGS']=user_env['RUSTFLAGS'].replace('/stack:262144,262144','/stack:524288,65536')
-subprocess.run(['cargo','build','-p','deados-winver','-p','deados-explorer','-p','deados-run','--release','--locked','--offline','--manifest-path',str(ROOT/'user/Cargo.toml'),
+subprocess.run(['cargo','build','-p','deados-winver','-p','deados-explorer','-p','deados-run','-p','deados-taskmgr','--release','--locked','--offline','--manifest-path',str(ROOT/'user/Cargo.toml'),
     '--target','x86_64-pc-windows-msvc','--target-dir',str(ROOT/'target/user-build')],cwd=ROOT,env=imported_env,check=True)
 from resources import build as build_resources
 explorer_resource=build_resources(ROOT/'user/resources/explorer.rc',ROOT/'target/user-build/explorer-resources.obj')
@@ -31,8 +31,13 @@ subprocess.run(['cargo','rustc','-p','deados-explorer','--release','--locked','-
     '--manifest-path',str(ROOT/'user/Cargo.toml'),'--target','x86_64-pc-windows-msvc',
     '--target-dir',str(ROOT/'target/user-build'),'--','-C','link-arg='+str(explorer_resource)],
     cwd=ROOT,env=imported_env,check=True)
+taskmgr_resource=build_resources(ROOT/'user/resources/taskmgr.rc',ROOT/'target/user-build/taskmgr-resources.obj')
+subprocess.run(['cargo','rustc','-p','deados-taskmgr','--release','--locked','--offline',
+    '--manifest-path',str(ROOT/'user/Cargo.toml'),'--target','x86_64-pc-windows-msvc',
+    '--target-dir',str(ROOT/'target/user-build'),'--','-C','link-arg='+str(taskmgr_resource)],
+    cwd=ROOT,env=imported_env,check=True)
 (ROOT/'target/user').mkdir(exist_ok=True)
-for program in ['explorer','run','winver']:
+for program in ['explorer','run','winver','taskmgr']:
     shutil.copyfile(ROOT/'target/user-build/x86_64-pc-windows-msvc/release'/(program+'.exe'),ROOT/'target/user'/(program+'.exe'))
 from runtime import build as build_runtime
 build_runtime()

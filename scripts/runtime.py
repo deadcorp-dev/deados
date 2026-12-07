@@ -1,6 +1,7 @@
 """Build freestanding PE runtime providers and their real export forwarders."""
 from pathlib import Path
 import json
+from datetime import datetime, timezone
 import os
 import shutil
 import struct
@@ -17,6 +18,13 @@ def build():
     target = ROOT / "target/runtime-build"
     environment = dict(os.environ)
     environment.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    # Capture real build provenance. SOURCE_DATE_EPOCH permits reproducible release builds.
+    epoch = environment.get("SOURCE_DATE_EPOCH")
+    date = (datetime.fromtimestamp(int(epoch), timezone.utc) if epoch else datetime.now(timezone.utc)).strftime("%Y%m%d")
+    revision = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], cwd=ROOT, text=True).strip()
+    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()
+    version = next(line.split('"')[1] for line in (ROOT / "user/runtime/Cargo.toml").read_text().splitlines() if line.startswith('version ='))
+    environment["DEADOS_RELEASE_ID"] = f"{date}-{version}-release-g{revision}" + ("-dirty" if dirty else "")
     environment["RUSTFLAGS"] = " ".join([
         "-Clinker=" + str(linker), "-Clink-arg=/noentry", "-Clink-arg=/nodefaultlib",
         "-Clink-arg=/subsystem:windows", "-Clink-arg=/base:0x180000000", "-Clink-arg=/Brepro",

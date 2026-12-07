@@ -1,0 +1,158 @@
+//! Toolhelp process snapshots are retained kernel objects, closed by CloseHandle.
+use crate::{Handle, SetLastError, abi};
+use core::arch::asm;
+use deados_bindings::ProcessEntry;
+
+fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u32, u32> {
+    let mut value = abi::PROCESS_SNAPSHOT_SERVICE;
+    unsafe {
+        asm!("syscall", inlateout("rax") value, in("r10") op, in("rdx") a,
+            in("r8") b, in("r9") c, lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    if value >> 32 != 0 {
+        Err((value >> 32) as u32)
+    } else {
+        Ok(value as u32)
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateToolhelp32Snapshot(flags: u32, _pid: u32) -> Handle {
+    match call(0, u64::from(flags), 0, 0) {
+        Ok(handle) => handle as Handle,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            usize::MAX
+        }
+    }
+}
+
+unsafe fn enumerate(snapshot: Handle, entry: *mut ProcessEntry, op: u64) -> i32 {
+    if entry.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if unsafe { (*entry).size } < core::mem::size_of::<ProcessEntry>() as u32 {
+        unsafe { SetLastError(24) };
+        return 0;
+    }
+    let mut data = abi::ProcessSnapshotEntry {
+        pid: 0,
+        parent: 0,
+        threads: 0,
+        priority: 0,
+        image: [0; 260],
+    };
+    match call(op, snapshot as u64, (&raw mut data) as u64, 0) {
+        Ok(_) => {
+            unsafe {
+                entry.write(ProcessEntry {
+                    size: core::mem::size_of::<ProcessEntry>() as u32,
+                    usage: 0,
+                    pid: data.pid,
+                    heap: 0,
+                    module_id: 0,
+                    threads: data.threads,
+                    parent_pid: data.parent,
+                    base_priority: data.priority,
+                    flags: 0,
+                    image: data.image,
+                });
+            }
+            1
+        }
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry) -> i32 {
+    unsafe { enumerate(snapshot, entry, 1) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry) -> i32 {
+    unsafe { enumerate(snapshot, entry, 2) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle {
+    match call(
+        3,
+        u64::from(access),
+        u64::from(pid),
+        u64::from(inherit != 0),
+    ) {
+        Ok(handle) => handle as Handle,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSystemTimes(
+    idle: *mut deados_bindings::FileTime,
+    kernel: *mut deados_bindings::FileTime,
+    user: *mut deados_bindings::FileTime,
+) -> i32 {
+    let mut times = [0u64; 3];
+    let mut result = abi::SYSTEM_TIMES_SERVICE;
+    unsafe {
+        asm!("syscall", inlateout("rax") result, in("r10") times.as_mut_ptr(),
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    if result != 1 {
+        unsafe { SetLastError(998) };
+        return 0;
+    }
+    for (pointer, time) in [idle, kernel, user].into_iter().zip(times) {
+        if !pointer.is_null() {
+            unsafe {
+                pointer.write(deados_bindings::FileTime {
+                    low: time as u32,
+                    high: (time >> 32) as u32,
+                });
+            }
+        }
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GlobalMemoryStatusEx(
+    output: *mut deados_bindings::MemoryStatus,
+) -> i32 {
+    use deados_bindings::MemoryStatus;
+    if output.is_null() || unsafe { (*output).size } != core::mem::size_of::<MemoryStatus>() as u32
+    {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut data = [0u64; 6];
+    let mut result = abi::MEMORY_STATUS_SERVICE;
+    unsafe {
+        asm!("syscall", inlateout("rax") result, in("r10") data.as_mut_ptr(),
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    if result != 1 || data[0] == 0 {
+        unsafe { SetLastError(31) };
+        return 0;
+    }
+    unsafe {
+        output.write(MemoryStatus {
+            size: core::mem::size_of::<MemoryStatus>() as u32,
+            load: ((data[0].saturating_sub(data[1])) * 100 / data[0]) as u32,
+            total_physical: data[0],
+            available_physical: data[1],
+            total_pagefile: data[2],
+            available_pagefile: data[3],
+            total_virtual: data[4],
+            available_virtual: data[5],
+            available_extended_virtual: 0,
+        });
+    }
+    1
+}

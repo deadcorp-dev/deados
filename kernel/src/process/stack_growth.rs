@@ -14,6 +14,7 @@ pub(super) unsafe fn recover_page_fault(fault: arch::faults::PageFault) -> bool 
     // CPL3 entry proves no kernel Rust borrower is live; IF stays clear and
     // this single CPU cannot schedule until the interrupted instruction resumes.
     let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
+    world.account_cpu(1);
     let Ok(current) = world.scheduler.current_context_mut() else {
         return false;
     };
@@ -67,5 +68,6 @@ pub(super) unsafe fn recover_page_fault(fault: arch::faults::PageFault) -> bool 
         "deados: stack grown pid={} page={page:#x}",
         world.pids[slot]
     );
+    world.account_cpu(2);
     true
 }
