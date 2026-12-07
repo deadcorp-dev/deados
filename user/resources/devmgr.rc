@@ -1,0 +1,44 @@
+// Classic Device Manager layout references licenses/reactos/NOTICE.md.
+LANGUAGE 9, 1
+100 MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "E&xit", 1001
+    END
+    POPUP "&Action"
+    BEGIN
+        MENUITEM "&Refresh device list", 1002
+        MENUITEM "Add hardware", 1003, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "P&roperties", 1004
+    END
+    POPUP "&View"
+    BEGIN
+        MENUITEM "D&evices by type", 1010, CHECKED
+        MENUITEM "Devices by connection", 1011, GRAYED
+        MENUITEM "Resources by type", 1012, GRAYED
+        MENUITEM "Resources by connection", 1013, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "Sho&w hidden devices", 1014
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About", 1020
+    END
+END
+101 BITMAP "user/resources/device_icons.bmp"
+
+200 DIALOGEX 0, 0, 248, 166
+STYLE 0x80C808C0
+CAPTION "Device Properties"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "", 100, "Static", 0x50000080, 10, 10, 228, 13
+    CONTROL "", 101, "Static", 0x50000080, 10, 29, 228, 12
+    CONTROL "", 102, "Static", 0x50000080, 10, 44, 228, 12
+    GROUPBOX "Device status", 103, 10, 63, 228, 44
+    CONTROL "", 104, "Static", 0x50000080, 17, 76, 214, 19
+    CONTROL "", 105, "Static", 0x50000080, 10, 116, 228, 20
+    DEFPUSHBUTTON "OK", 1, 188, 144, 50, 14
+END

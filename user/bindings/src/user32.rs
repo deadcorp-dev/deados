@@ -203,6 +203,7 @@ pub const SM_CYSCREEN: i32 = 1;
 // Dialog command identifiers.
 pub const IDOK: u16 = 1;
 pub const IDCANCEL: u16 = 2;
+pub const IDHELP: u16 = 9;
 
 // Window styles.
 pub const WS_POPUP: u32 = 0x8000_0000;
@@ -247,6 +248,14 @@ pub const DS_CENTER: u32 = 0x0800;
 // Control styles.
 pub const SS_NOPREFIX: u32 = 0x80;
 pub const BS_DEFPUSHBUTTON: u32 = 0x1;
+pub const CBS_DROPDOWNLIST: u32 = 0x3;
+
+// Combo box messages and WM_COMMAND notification codes.
+pub const CB_ADDSTRING: u32 = 0x0143;
+pub const CB_GETCURSEL: u32 = 0x0147;
+pub const CB_SETCURSEL: u32 = 0x014e;
+pub const CBN_SELCHANGE: u16 = 1;
+pub const CBN_CLOSEUP: u16 = 8;
 
 // DrawText formats.
 pub const DT_LEFT: u32 = 0x0;

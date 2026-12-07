@@ -23,3 +23,13 @@ test = false
 name = "ui-parity"
 path = "../ui_parity.rs"
 test = false
+
+[[bin]]
+name = "desktop-services"
+path = "../desktop_services.rs"
+test = false
+
+[[bin]]
+name = "image-list"
+path = "../image_list.rs"
+test = false

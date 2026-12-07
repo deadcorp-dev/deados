@@ -1,98 +1,325 @@
-//! "Shut Down DeadOS": what the computer should do, then doing it.
-//!
-//! Like Windows' Shut Down Windows dialog it asks "What do you want the
-//! computer to do?", here with one button per answer. Shutting down or
-//! restarting goes straight to NtShutdownSystem with the shutdown privilege
-//! enabled; there is no logon session to end first.
+//! The shell's branded power-action dialog. Only actions supported by the
+//! current single-session system are offered, and none run until confirmed.
+use branding::{RED, WORDMARK, desktop};
+use core::ptr::{null, null_mut};
 use win32::dialog::{Buffer, Font, Item};
-use win32::text::wide;
+use win32::runtime::wide;
 use win32::*;
 
-const SHUT_DOWN: u16 = 100;
-const RESTART: u16 = 101;
-/// The dialog's size in dialog units.
-const WIDTH: i16 = 220;
-const HEIGHT: i16 = 64;
-
-static TEMPLATE: Buffer = Buffer::new();
+const ACTION: u16 = 100;
+const DESCRIPTION: u16 = 101;
+const WIDTH: i16 = 302;
+const HEIGHT: i16 = 136;
+// Read the callback from data to retain a normal PE base relocation.
 static PROCEDURE: DialogProc = dialog;
 
-unsafe extern "system" fn dialog(window: Handle, message: u32, wparam: usize, _lparam: isize) -> isize {
-    match message {
-        WM_INITDIALOG => 1,
-        WM_PAINT => {
-            let mut paint = PaintStruct::new();
-            // BeginPaint lets the dialog manager erase the background. The
-            // child windows draw the question and buttons themselves.
-            unsafe {
-                if !BeginPaint(window, &mut paint).is_null() {
-                    EndPaint(window, &paint);
-                }
-            }
-            1
+struct PowerAction {
+    name: &'static str,
+    description: &'static str,
+    native: u32,
+}
+const ACTIONS: [PowerAction; 2] = [
+    PowerAction {
+        name: "Shut down",
+        description: "Shuts down DeadOS and turns off the computer.",
+        native: SHUTDOWN_POWER_OFF,
+    },
+    PowerAction {
+        name: "Restart",
+        description: "Reboots the computer and starts DeadOS again.",
+        native: SHUTDOWN_REBOOT,
+    },
+];
+
+unsafe fn selection(window: Handle) -> Option<usize> {
+    let combo = unsafe { GetDlgItem(window, i32::from(ACTION)) };
+    if combo.is_null() {
+        return None;
+    }
+    let index = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
+    usize::try_from(index).ok().filter(|&i| i < ACTIONS.len())
+}
+
+unsafe fn describe(window: Handle) {
+    unsafe {
+        let choice = selection(window);
+        let description = choice.map_or("Choose a power action.", |i| ACTIONS[i].description);
+        SetWindowTextW(
+            GetDlgItem(window, i32::from(DESCRIPTION)),
+            wide(description).as_ptr(),
+        );
+        EnableWindow(
+            GetDlgItem(window, i32::from(IDOK)),
+            i32::from(choice.is_some()),
+        );
+    }
+}
+
+fn blit(dc: Handle, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) {
+    let info = BitmapInfoHeader::top_down_32(width as i32, height as i32);
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            x,
+            y,
+            width as u32,
+            height as u32,
+            0,
+            0,
+            0,
+            height as u32,
+            pixels.as_ptr().cast(),
+            (&raw const info).cast(),
+            DIB_RGB_COLORS,
+        );
+    }
+}
+
+unsafe fn paint(window: Handle) {
+    unsafe {
+        let mut ps = PaintStruct::new();
+        let dc = BeginPaint(window, &mut ps);
+        if dc.is_null() {
+            return;
         }
-        WM_CTLCOLORSTATIC => {
-            let dc = wparam as Handle;
-            unsafe {
+        let mut client = Rect::default();
+        GetClientRect(window, &mut client);
+        let face = GetSysColor(COLOR_BTNFACE);
+        let mut mark = alloc::vec![0; WORDMARK.width * WORDMARK.height];
+        WORDMARK.tint(face, RED, &mut mark);
+        blit(
+            dc,
+            (client.right - WORDMARK.width as i32) / 2,
+            12,
+            WORDMARK.width,
+            WORDMARK.height,
+            &mark,
+        );
+        let mut icon = [0u32; 32 * 32];
+        desktop::render(desktop::Icon::Computer, face, &mut icon);
+        blit(dc, 20, 84, 32, 32, &icon);
+        EndPaint(window, &ps);
+    }
+}
+
+unsafe extern "system" fn dialog(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    _lparam: isize,
+) -> isize {
+    unsafe {
+        match message {
+            WM_INITDIALOG => {
+                let combo = GetDlgItem(window, i32::from(ACTION));
+                if combo.is_null() {
+                    EndDialog(window, -2);
+                    return 1;
+                }
+                for (index, action) in ACTIONS.iter().enumerate() {
+                    if SendMessageW(combo, CB_ADDSTRING, 0, wide(action.name).as_ptr() as isize)
+                        != index as isize
+                    {
+                        EndDialog(window, -2);
+                        return 1;
+                    }
+                }
+                if SendMessageW(combo, CB_SETCURSEL, 0, 0) != 0 {
+                    EndDialog(window, -2);
+                    return 1;
+                }
+                describe(window);
+                1
+            }
+            WM_PAINT => {
+                paint(window);
+                1
+            }
+            WM_CTLCOLORSTATIC => {
+                let dc = wparam as Handle;
                 SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
                 SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
                 GetSysColorBrush(COLOR_BTNFACE) as isize
             }
+            WM_COMMAND => match wparam as u16 {
+                ACTION if matches!((wparam >> 16) as u16, CBN_SELCHANGE | CBN_CLOSEUP) => {
+                    describe(window);
+                    1
+                }
+                IDOK => {
+                    if let Some(index) = selection(window) {
+                        EndDialog(window, index as isize + 1);
+                    }
+                    1
+                }
+                IDCANCEL => {
+                    EndDialog(window, 0);
+                    1
+                }
+                IDHELP => {
+                    MessageBoxW(window,
+                        wide("Save your work before continuing. Choose Shut down to turn off the computer, or Restart to start DeadOS again. Cancel leaves the computer running.").as_ptr(),
+                        wide("Shut Down DeadOS - Help").as_ptr(), 0);
+                    1
+                }
+                _ => 0,
+            },
+            WM_CLOSE => {
+                EndDialog(window, 0);
+                1
+            }
+            _ => 0,
         }
-        WM_COMMAND => {
-            let result = match wparam as u16 {
-                SHUT_DOWN => 1,
-                RESTART => 2,
-                IDCANCEL => 0,
-                _ => return 0,
-            };
-            unsafe { EndDialog(window, result) };
-            1
-        }
-        WM_CLOSE => {
-            unsafe { EndDialog(window, 0) };
-            1
-        }
-        _ => 0,
     }
 }
 
-/// Ask, and shut down or restart if that is the answer.
+/// Ask for a choice, then perform it only after explicit confirmation.
 pub fn ask() {
+    use win32::text::wide;
     const TITLE: [u16; 16] = wide("Shut Down DeadOS");
-    const QUESTION: [u16; 36] = wide("What do you want the computer to do?");
-    // Match About's classic System dialog presentation explicitly.
-    const FACE: [u16; 6] = wide("System");
-    const SHUT: [u16; 10] = wide("&Shut down");
-    const AGAIN: [u16; 8] = wide("&Restart");
+    const QUESTION: [u16; 37] = wide("&What do you want the computer to do?");
+    const FACE: [u16; 12] = wide("MS Shell Dlg");
+    const SAVE: [u16; 33] = wide("Save your work before continuing.");
+    const OK: [u16; 2] = wide("OK");
     const CANCEL: [u16; 6] = wide("Cancel");
-    let button = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    const HELP: [u16; 5] = wide("&Help");
+    let label = WS_CHILD | WS_VISIBLE;
+    let button = label | WS_TABSTOP;
     let items = [
-        Item { class: STATIC, id: 0xffff, style: WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-            x: 10, y: 12, cx: WIDTH - 20, cy: 8, text: &QUESTION },
-        Item { class: BUTTON, id: SHUT_DOWN, style: button | BS_DEFPUSHBUTTON,
-            x: WIDTH - 174, y: HEIGHT - 24, cx: 50, cy: 14, text: &SHUT },
-        Item { class: BUTTON, id: RESTART, style: button, x: WIDTH - 117, y: HEIGHT - 24, cx: 50, cy: 14, text: &AGAIN },
-        Item { class: BUTTON, id: IDCANCEL, style: button, x: WIDTH - 60, y: HEIGHT - 24, cx: 50, cy: 14, text: &CANCEL },
+        Item {
+            class: STATIC,
+            id: 0xffff,
+            style: label,
+            x: 46,
+            y: 49,
+            cx: WIDTH - 56,
+            cy: 10,
+            text: &QUESTION,
+        },
+        Item {
+            class: COMBOBOX,
+            id: ACTION,
+            style: button | WS_VSCROLL | CBS_DROPDOWNLIST,
+            x: 46,
+            y: 62,
+            cx: WIDTH - 56,
+            cy: 42,
+            text: &[],
+        },
+        Item {
+            class: STATIC,
+            id: DESCRIPTION,
+            style: label | SS_NOPREFIX,
+            x: 46,
+            y: 83,
+            cx: WIDTH - 56,
+            cy: 10,
+            text: &[],
+        },
+        Item {
+            class: STATIC,
+            id: 0xffff,
+            style: label | SS_NOPREFIX,
+            x: 46,
+            y: 93,
+            cx: WIDTH - 56,
+            cy: 10,
+            text: &SAVE,
+        },
+        Item {
+            class: BUTTON,
+            id: IDOK,
+            style: button | BS_DEFPUSHBUTTON,
+            x: WIDTH - 170,
+            y: HEIGHT - 23,
+            cx: 50,
+            cy: 14,
+            text: &OK,
+        },
+        Item {
+            class: BUTTON,
+            id: IDCANCEL,
+            style: button,
+            x: WIDTH - 115,
+            y: HEIGHT - 23,
+            cx: 50,
+            cy: 14,
+            text: &CANCEL,
+        },
+        Item {
+            class: BUTTON,
+            id: IDHELP,
+            style: button,
+            x: WIDTH - 60,
+            y: HEIGHT - 23,
+            cx: 50,
+            cy: 14,
+            text: &HELP,
+        },
     ];
-    // SAFETY: explorer has one thread, and the template is built before use.
-    let mut writer = unsafe { TEMPLATE.writer() };
-    writer.dialog(WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_3DLOOK | DS_SHELLFONT,
-        items.len() as u16, [200, 160, WIDTH, HEIGHT], &TITLE,
-        &Font { points: 9, weight: 400, italic: 0, charset: 1, face: &FACE });
-    for item in &items { writer.item(item); }
+    // The template remains alive for the entire synchronous dialog call.
+    let template = Buffer::new();
+    let mut writer = unsafe { template.writer() };
+    writer.dialog(
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_3DLOOK | DS_SHELLFONT | DS_CENTER,
+        items.len() as u16,
+        [0, 0, WIDTH, HEIGHT],
+        &TITLE,
+        &Font {
+            points: 8,
+            weight: 400,
+            italic: 0,
+            charset: 1,
+            face: &FACE,
+        },
+    );
+    for item in &items {
+        writer.item(item);
+    }
     let answer = unsafe {
-        DialogBoxIndirectParamW(GetModuleHandleW(core::ptr::null()), writer.finish(),
-            core::ptr::null_mut(), Some(core::ptr::read_volatile(&PROCEDURE)), 0)
+        DialogBoxIndirectParamW(
+            GetModuleHandleW(null()),
+            writer.finish(),
+            null_mut(),
+            Some(core::ptr::read_volatile(&PROCEDURE)),
+            0,
+        )
     };
-    let action = match answer {
-        1 => SHUTDOWN_POWER_OFF,
-        2 => SHUTDOWN_REBOOT,
-        _ => return,
+    if answer < 0 {
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                win32::runtime::wide("Unable to open the power action dialog.").as_ptr(),
+                win32::runtime::wide("Shut Down DeadOS").as_ptr(),
+                MB_ICONERROR,
+            );
+        }
+        return;
+    }
+    let Some(action) = usize::try_from(answer - 1)
+        .ok()
+        .and_then(|i| ACTIONS.get(i))
+    else {
+        return;
     };
-    let mut previous = 0;
     unsafe {
-        RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, 1, 0, &mut previous);
-        NtShutdownSystem(action);
+        let mut previous = 0;
+        let status = RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, 1, 0, &mut previous);
+        let status = if status >= 0 {
+            let result = NtShutdownSystem(action.native);
+            let mut ignored = 0;
+            RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, previous, 0, &mut ignored);
+            result
+        } else {
+            status
+        };
+        if status < 0 {
+            MessageBoxW(
+                null_mut(),
+                win32::runtime::wide("Unable to perform the requested power action.").as_ptr(),
+                win32::runtime::wide("Shut Down DeadOS").as_ptr(),
+                MB_ICONERROR,
+            );
+        }
     }
 }

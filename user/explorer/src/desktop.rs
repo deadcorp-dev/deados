@@ -7,10 +7,11 @@ use win32::{runtime::wide, *};
 
 const WIDTH: i32 = 96;
 const ROW: i32 = 76;
-const ITEMS: [(Icon, &str); 3] = [
+const ITEMS: [(Icon, &str); 4] = [
     (Icon::Computer, "My Computer"),
     (Icon::Network, "Network"),
     (Icon::RecycleBin, "Recycle Bin"),
+    (Icon::CommandPrompt, "Command Prompt"),
 ];
 static mut SELECTED: Option<usize> = None;
 
@@ -98,6 +99,10 @@ unsafe fn open(window: Handle, item: usize) {
             }
             Icon::Network => "Network browsing is not implemented yet.",
             Icon::RecycleBin => "Recycle Bin storage and recovery are not implemented yet.",
+            Icon::CommandPrompt => {
+                crate::launch("cmd.exe");
+                return;
+            }
         };
         MessageBoxW(
             window,

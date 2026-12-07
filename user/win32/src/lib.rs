@@ -10,11 +10,15 @@ mod combo;
 mod comdlg;
 pub use comdlg::{CommDlgExtendedError, GetOpenFileNameW, OpenFileName};
 mod edit;
+mod imagelist;
 mod listbox;
 mod listview;
+mod treeview;
 use core::arch::asm;
 core::arch::global_asm!(include_str!("stack.S"));
 use deados_abi as abi;
+mod cfgmgr;
+mod console;
 mod controls;
 mod formatted;
 mod menu;
@@ -100,7 +104,7 @@ pub use process::{
     CreateProcessW, ExpandEnvironmentStringsW, FreeEnvironmentStringsW, GetCommandLineW,
     GetCurrentDirectoryW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
     GetEnvironmentStringsW, GetEnvironmentVariableW, GetStartupInfoW, GetStdHandle,
-    SetEnvironmentVariableW, SetStdHandle, Sleep, TerminateProcess,
+    SetCurrentDirectoryW, SetEnvironmentVariableW, SetStdHandle, Sleep, TerminateProcess,
 };
 pub use process::{GetExitCodeProcess, WaitForSingleObject};
 pub use snapshot::{

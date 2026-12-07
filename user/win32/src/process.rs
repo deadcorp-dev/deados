@@ -363,6 +363,54 @@ pub unsafe extern "system" fn GetCurrentDirectoryW(capacity: u32, output: *mut u
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetCurrentDirectoryW(name: *const u16) -> i32 {
+    unsafe {
+        let Some(input) = units(name, 258) else {
+            SetLastError(87);
+            return 0;
+        };
+        let mut current = [0u16; 260];
+        let len = GetCurrentDirectoryW(260, current.as_mut_ptr()) as usize;
+        if len == 0 || len >= 260 {
+            SetLastError(3);
+            return 0;
+        }
+        let mut next = [0u16; 260];
+        let mut count =
+            match deados_filename::path::absolute(input, &current[..len], &mut next[..259]) {
+                Ok(n) => n,
+                Err(e) => {
+                    SetLastError(e);
+                    return 0;
+                }
+            };
+        next[count] = 0;
+        let attrs = crate::GetFileAttributesW(next.as_ptr());
+        if attrs == u32::MAX {
+            return 0;
+        }
+        if attrs & 0x10 == 0 {
+            SetLastError(267);
+            return 0;
+        }
+        if next[count - 1] != 92 {
+            next[count] = 92;
+            count += 1;
+        }
+        let p = parameters();
+        let capacity = usize::from(p.add(0x3a).cast::<u16>().read()) / 2;
+        if count >= capacity {
+            SetLastError(206);
+            return 0;
+        }
+        let out = p.add(0x40).cast::<*mut u16>().read();
+        ptr::copy_nonoverlapping(next.as_ptr(), out, count);
+        out.add(count).write(0);
+        p.add(0x38).cast::<u16>().write((count * 2) as u16);
+        1
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateProcessW(
     application: *const u16,
     command: *mut u16,

@@ -4,6 +4,7 @@
 //! live in the separately loaded runtime providers.
 #![no_std]
 
+pub mod cfgmgr32;
 pub mod comctl32;
 pub mod comdlg32;
 pub mod exception;

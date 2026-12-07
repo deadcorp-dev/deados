@@ -137,7 +137,12 @@ unsafe fn submenu(index: usize) -> Handle {
             return menu;
         }
         let ok = match index {
-            2 => append(menu, 3, "&Task Manager", 0) && append(menu, 4, "&About DeadOS", 0),
+            2 => {
+                append(menu, 3, "&Task Manager", 0)
+                    && append(menu, 5, "&Device Manager", 0)
+                    && append(menu, 6, "&Command Prompt", 0)
+                    && append(menu, 4, "&About DeadOS", 0)
+            }
             3 => append(menu, 30, "(Empty)", GRAYED),
             4 => {
                 append(menu, 31, "&Control Panel", GRAYED)
@@ -212,6 +217,8 @@ pub fn invoke(command: i32) {
         2 => crate::shutdown::ask(),
         3 => crate::launch("taskmgr.exe"),
         4 => crate::launch("winver.exe"),
+        5 => crate::launch("devmgmt.exe"),
+        6 => crate::launch("cmd.exe"),
         _ => {}
     }
 }

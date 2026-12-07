@@ -35,6 +35,101 @@ unsafe extern "system" {
 }
 pub const ICC_TAB_CLASSES: u32 = 0x8;
 pub const ICC_BAR_CLASSES: u32 = 0x4;
+pub const ICC_TREEVIEW_CLASSES: u32 = 0x2;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TreeItem {
+    pub mask: u32,
+    pub item: Handle,
+    pub state: u32,
+    pub state_mask: u32,
+    pub text: *mut u16,
+    pub text_max: i32,
+    pub image: i32,
+    pub selected_image: i32,
+    pub children: i32,
+    pub parameter: isize,
+}
+#[repr(C)]
+pub struct TreeInsert {
+    pub parent: Handle,
+    pub after: Handle,
+    // TVINSERTSTRUCTW's union, represented by the common TVITEMW prefix
+    // and the remaining TVITEMEXW fields.
+    pub item: TreeItem,
+    pub integral: i32,
+    pub state_ex: u32,
+    pub hwnd: Handle,
+    pub expanded_image: i32,
+    pub reserved: i32,
+}
+#[repr(C)]
+pub struct TreeNotification {
+    pub header: NotifyHeader,
+    pub action: u32,
+    pub old: TreeItem,
+    pub new: TreeItem,
+    pub point: crate::Point,
+}
+const _: () = assert!(
+    size_of::<TreeItem>() == 56
+        && core::mem::offset_of!(TreeItem, parameter) == 48
+        && size_of::<TreeInsert>() == 96
+        && core::mem::offset_of!(TreeInsert, item) == 16
+        && size_of::<TreeNotification>() == 152
+        && core::mem::offset_of!(TreeNotification, old) == 32
+);
+pub const TVIF_TEXT: u32 = 1;
+pub const TVIF_IMAGE: u32 = 2;
+pub const TVIF_PARAM: u32 = 4;
+pub const TVIF_STATE: u32 = 8;
+pub const TVIF_HANDLE: u32 = 0x10;
+pub const TVIF_SELECTEDIMAGE: u32 = 0x20;
+pub const TVIF_CHILDREN: u32 = 0x40;
+pub const TVIS_SELECTED: u32 = 2;
+pub const TVIS_EXPANDED: u32 = 0x20;
+pub const TVI_ROOT: isize = -0x10000;
+pub const TVI_FIRST: isize = -0xffff;
+pub const TVI_LAST: isize = -0xfffe;
+pub const TVM_INSERTITEMW: u32 = 0x1132;
+pub const TVM_DELETEITEM: u32 = 0x1101;
+pub const TVM_EXPAND: u32 = 0x1102;
+pub const TVM_GETCOUNT: u32 = 0x1105;
+pub const TVM_GETIMAGELIST: u32 = 0x1108;
+pub const TVM_SETIMAGELIST: u32 = 0x1109;
+pub const TVM_GETNEXTITEM: u32 = 0x110a;
+pub const TVM_SELECTITEM: u32 = 0x110b;
+pub const TVM_GETITEMW: u32 = 0x113e;
+pub const TVM_ENSUREVISIBLE: u32 = 0x1114;
+pub const TVGN_ROOT: usize = 0;
+pub const TVGN_NEXT: usize = 1;
+pub const TVGN_PREVIOUS: usize = 2;
+pub const TVGN_PARENT: usize = 3;
+pub const TVGN_CHILD: usize = 4;
+pub const TVGN_FIRSTVISIBLE: usize = 5;
+pub const TVGN_NEXTVISIBLE: usize = 6;
+pub const TVGN_PREVIOUSVISIBLE: usize = 7;
+pub const TVGN_CARET: usize = 9;
+pub const TVE_COLLAPSE: usize = 1;
+pub const TVE_EXPAND: usize = 2;
+pub const TVE_TOGGLE: usize = 3;
+pub const TVN_SELCHANGINGW: u32 = (-450i32) as u32;
+pub const TVN_SELCHANGEDW: u32 = (-451i32) as u32;
+#[link(name = "comctl32", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn ImageList_LoadImageW(
+        instance: Handle,
+        name: *const u16,
+        cx: i32,
+        grow: i32,
+        mask: u32,
+        kind: u32,
+        flags: u32,
+    ) -> Handle;
+    pub fn ImageList_Destroy(list: Handle) -> i32;
+    pub fn ImageList_GetImageCount(list: Handle) -> i32;
+    pub fn ImageList_Draw(list: Handle, index: i32, dc: Handle, x: i32, y: i32, style: u32) -> i32;
+}
 pub const SBARS_SIZEGRIP: u32 = 0x100;
 pub const SBT_NOBORDERS: usize = 0x100;
 pub const SBT_POPOUT: usize = 0x200;

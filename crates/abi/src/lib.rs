@@ -26,6 +26,23 @@ pub const PROCESS_SNAPSHOT_SERVICE: u64 = 0x1006;
 pub const SYSTEM_TIMES_SERVICE: u64 = 0x1007;
 pub const MEMORY_STATUS_SERVICE: u64 = 0x1008;
 pub const PERFORMANCE_INFO_SERVICE: u64 = 0x1009;
+/// Read-only PnP node enumeration. Operation argument is a zero-based index;
+/// result 1 publishes a node, 0 ends enumeration, MAX reports capture failure.
+pub const DEVICE_QUERY_SERVICE: u64 = 0x100a;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DeviceQuery {
+    pub devinst: u32,
+    pub present: u32,
+    pub status: u32,
+    pub problem: u32,
+    pub instance: [u16; 128],
+    pub hardware: [u16; 128],
+    pub service: [u16; 32],
+    pub description: [u16; 64],
+    pub class: [u16; 32],
+}
+const _: () = assert!(core::mem::size_of::<DeviceQuery>() == 784);
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ProcessSnapshotEntry {

@@ -6,6 +6,7 @@ pub enum Icon {
     Computer,
     Network,
     RecycleBin,
+    CommandPrompt,
 }
 const DARK: u32 = colorref(58, 57, 55);
 const SHADOW: u32 = colorref(116, 117, 119);
@@ -91,6 +92,17 @@ pub fn render(icon: Icon, background: u32, out: &mut [u32; 32 * 32]) {
             c.rect(13, 20, 4, 2, GREEN);
             c.rect(13, 17, 2, 3, GREEN);
             c.rect(12, 16, 4, 2, GREEN);
+        }
+        Icon::CommandPrompt => {
+            c.bevel(1, 3, 30, 25);
+            c.rect(4, 6, 24, 18, DARK);
+            c.rect(5, 7, 22, 16, colorref(18, 34, 24));
+            for i in 0..5 {
+                c.rect(8 + i, 10 + i, 2, 2, LIGHT);
+                c.rect(12 - i, 15 + i, 2, 2, LIGHT);
+            }
+            c.rect(15, 19, 8, 2, LIGHT);
+            c.rect(9, 28, 14, 2, SHADOW);
         }
     }
     *out = c.0;

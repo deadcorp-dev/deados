@@ -21,7 +21,7 @@ pub unsafe extern "system" fn InitCommonControlsEx(controls: *const InitCommonCo
         return 0;
     }
     let classes = unsafe { (*controls).classes };
-    if classes == 0 || classes & !13 != 0 {
+    if classes == 0 || classes & !15 != 0 {
         unsafe { SetLastError(50) };
         return 0;
     }
@@ -32,6 +32,9 @@ pub unsafe extern "system" fn InitCommonControlsEx(controls: *const InitCommonCo
         return 0;
     }
     if classes & 4 != 0 && !unsafe { crate::statusbar::register() } {
+        return 0;
+    }
+    if classes & 2 != 0 && !unsafe { crate::treeview::register() } {
         return 0;
     }
     1

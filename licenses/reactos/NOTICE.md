@@ -55,3 +55,12 @@ Show Desktop button geometry reference `base/shell/explorer/trayntfy.cpp`,
 `trayclock.cpp` and `traydeskbtn.cpp` (LGPL-2.1-or-later; Thomas Weidenmueller,
 Ged Murphy, Katayama Hirofumi MZ and Ethan Rodensky). DeadOS retains its own
 clock, icon artwork, paint and hit-testing implementation.
+
+The Device Manager window (550x500), tree styles, menu grouping and two-part
+status bar reference `dll/win32/devmgr/devmgmt/MainWindow.cpp`,
+`DeviceView.cpp` and `dll/win32/devmgr/lang/en-US.rc` at the same revision
+(Ged Murphy and ReactOS contributors; see upstream COPYING). The Rust
+application, tree control, property dialog, artwork and read-only PnP
+provider are implemented separately. Console glyphs derive from the
+separately licensed UniVGA font distributed in ReactOS; see
+`fonts/reactos-vga/README.txt` and `LICENSE.txt`.

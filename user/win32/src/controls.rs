@@ -397,6 +397,32 @@ unsafe fn paint_button(window: Handle, record: Window) {
         let mut rect = Rect::default();
         GetClientRect(window, &mut rect);
         fill(dc, rect, 15);
+        if record.style & 0xf == 7 {
+            let mut text = [0; 512];
+            let count = display_text(&record.text[..record.text_len], false, &mut text);
+            let mut size = Size::default();
+            GetTextExtentPoint32W(dc, text.as_ptr(), count as i32, &mut size);
+            let frame = Rect {
+                top: size.height / 2,
+                ..rect
+            };
+            let inner = edge(dc, frame, 16, 20);
+            edge(dc, inner, 20, 16);
+            let caption = Rect {
+                left: 8,
+                top: 0,
+                right: (12 + size.width).min(rect.right),
+                bottom: size.height,
+            };
+            fill(dc, caption, 15);
+            let mut label = Rect {
+                left: 10,
+                ..caption
+            };
+            DrawTextW(dc, text.as_ptr(), count as i32, &mut label, 0x820);
+            EndPaint(window, &paint);
+            return;
+        }
         if matches!(record.style & 0xf, 2 | 3) {
             let top = ((rect.bottom - 13) / 2).max(0);
             let box_rect = Rect {
@@ -524,6 +550,20 @@ unsafe extern "system" fn button(
     let Some(record) = (unsafe { window_record(window) }) else {
         return 0;
     };
+    if record.style & 0xf == 7 {
+        return match message {
+            0x81 => 1,
+            0x84 => -1,
+            0x87 => 0x100,
+            0x0f => {
+                unsafe { paint_button(window, record) };
+                0
+            }
+            0x14 => 1,
+            0x100 | 0x102 | 0x200..=0x209 => 0,
+            _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        };
+    }
     match message {
         0x81 => {
             if record.style & 0xf > 3 {

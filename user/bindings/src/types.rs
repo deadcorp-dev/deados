@@ -2,6 +2,34 @@
 use core::ffi::c_void;
 
 pub type Handle = *mut c_void;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Coord {
+    pub x: i16,
+    pub y: i16,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SmallRect {
+    pub left: i16,
+    pub top: i16,
+    pub right: i16,
+    pub bottom: i16,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ConsoleScreenBufferInfo {
+    pub size: Coord,
+    pub cursor: Coord,
+    pub attributes: u16,
+    pub window: SmallRect,
+    pub maximum_window_size: Coord,
+}
+const _: () = assert!(
+    size_of::<Coord>() == 4
+        && size_of::<ConsoleScreenBufferInfo>() == 22
+        && core::mem::offset_of!(ConsoleScreenBufferInfo, window) == 10
+);
 
 /// WIN32_FIND_DATAW.
 #[repr(C)]

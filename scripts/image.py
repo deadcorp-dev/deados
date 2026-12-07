@@ -29,7 +29,7 @@ modules=[]
 from registry_image import build
 for name in build(root,output=image/'boot'):
     modules.append('    module2 /boot/'+name+' registry-'+name)
-for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe']:
+for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','cmd.exe']:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)
     modules.append('    module2 /boot/'+name+' '+name)
 providers=['deados_runtime.dll',*json.loads((root/'user/runtime/exports.json').read_text(encoding='utf-8'))]
@@ -46,6 +46,7 @@ for family,names in [('selawik',['OFL.txt']),('reactos-tahoma',['LICENSE.txt','N
 for family,names in [('wine-system',['README.md','system.sfd','genttf.ff'])]:
     destination=licenses/family/'source';destination.mkdir(parents=True,exist_ok=True)
     for name in names:shutil.copyfile(root/'fonts'/family/'source'/name,destination/name)
+shutil.copytree(root/'fonts/reactos-vga',licenses/'reactos-vga')
 config=config.replace('    boot','\n'.join(modules)+'\n    boot')
 (image/'boot/grub/grub.cfg').write_text(config,encoding='utf-8')
 output=args.output or root/'target/deados.iso'

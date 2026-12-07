@@ -342,7 +342,7 @@ implemented. Task buttons currently use an original generic window glyph;
 per-window icon retrieval, real notification-area icons and shell namespace/
 logon management remain unsupported.
 Explorer owns an initial nonactivating desktop icon column (My Computer,
-Network and Recycle Bin), with single-click selection and double-click
+Network, Recycle Bin and Command Prompt), with single-click selection and double-click
 activation. My Computer checks the local C: volume; file browsing, network
 namespace and recycle storage are not implemented yet.
 
@@ -355,10 +355,35 @@ and restore use the same permission for foreign top-level windows. A minimized
 window remains enumerable and
 visible in the style sense, while its surface is omitted from composition.
 COMCTL32 exports InitCommonControlsEx for single-row tabs, text-only
-single-selection report list views and classic Unicode status bars with
-multiple text panes, bottom docking and a sizing grip. Other common controls,
-tooltips, status bar icons/owner-draw/simple mode and additional styles
-are not implemented.
+single-selection report list views, classic Unicode status bars and
+single-selection Unicode tree views. Tree views retain hierarchical items,
+expansion, keyboard/mouse selection, notification callbacks and vertical
+scrolling; image lists load 16x16 uncompressed bitmap resource strips.
+Other common controls, tooltips, tree label editing/drag-drop, additional
+image-list operations, status bar icons/owner-draw/simple mode and additional
+styles are not implemented.
+
+`devmgmt.exe` uses the read-only local CFGMGR32 subset to list the actual
+boot PnP manager's retained framebuffer, i8042 controller and ATA controller
+nodes, excluding absent nodes unless Show hidden devices is enabled.
+It groups devices by setup class, displays status/properties and refreshes
+the snapshot. This is not a PCI/USB enumerator or driver installation
+manager: device disabling, removal, connection/resource views, hotplug and
+driver changes are unsupported.
+
+`cmd.exe` is a regular PE application using KERNEL32 console, file,
+environment and process APIs. AllocConsole creates an initial private
+single-process GUI console with an 80-column, 300-row text/attribute buffer,
+8x16 VGA glyphs, scrollbar, cooked Unicode input, insertion/deletion and
+command history. FreeConsole releases this console and its local standard
+handles. The admitted console modes are processed/wrapped output and
+processed/line/echo input. Shared consoles, console handle duplication/
+inheritance, byte streams and redirection, control-event handlers, advanced
+console modes and full Unicode coverage remain unsupported. The command
+interpreter supports HELP, VER, ECHO, CLS, DIR, CD, TYPE, MKDIR, SET, TITLE,
+COLOR, START and EXIT, plus separate GUI process launches and simple /C and
+/K switches. Batch files, pipelines, shell operators and shared console
+child processes are not implemented.
 
 KERNEL32 owns process-only Toolhelp snapshots (TH32CS_SNAPPROCESS), with
 kernel-retained records, independent enumeration cursors, CloseHandle and

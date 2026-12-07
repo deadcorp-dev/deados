@@ -317,13 +317,20 @@ unsafe fn text_cell(dc: Handle, text: &[u16], mut r: Rect, align: i32, color: i3
         );
     }
 }
-fn thumb(total: i32, visible: i32, value: i32, start: i32, end: i32) -> (i32, i32) {
+pub(crate) fn thumb(total: i32, visible: i32, value: i32, start: i32, end: i32) -> (i32, i32) {
     let track = (end - start - 2 * SCROLL).max(1);
     let length = (track * visible / max(1, total)).clamp(8.min(track), track);
     let offset = (track - length) * value / max(1, total - visible);
     (start + SCROLL + offset, start + SCROLL + offset + length)
 }
-unsafe fn scrollbar(dc: Handle, strip: Rect, vertical: bool, total: i32, visible: i32, value: i32) {
+pub(crate) unsafe fn scrollbar(
+    dc: Handle,
+    strip: Rect,
+    vertical: bool,
+    total: i32,
+    visible: i32,
+    value: i32,
+) {
     unsafe {
         fill(dc, strip, 0);
         let (start, end) = if vertical {

@@ -108,7 +108,7 @@ pub(crate) struct World {
     pub(crate) module_transactions: [Option<loader::Transaction>; SLOTS],
     pub(crate) files: crate::init::files::SystemVolume,
     pub(crate) storage: Option<crate::io::DataVolume>,
-    devices: crate::io::Devices,
+    pub(crate) devices: crate::io::Devices,
     pub(crate) boot_environment: deados_parameters::environment::Block<4096>,
     boot_version: [u32; 3],
     verify_registry: bool,

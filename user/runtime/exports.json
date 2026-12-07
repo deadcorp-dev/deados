@@ -86,7 +86,21 @@
     "RtlUnwindEx",
     "GetModuleFileNameW",
     "VirtualAlloc",
-    "VirtualFree"
+    "VirtualFree",
+    "AllocConsole",
+    "FreeConsole",
+    "GetConsoleWindow",
+    "GetConsoleMode",
+    "SetConsoleMode",
+    "ReadConsoleW",
+    "WriteConsoleW",
+    "SetConsoleTitleW",
+    "GetConsoleScreenBufferInfo",
+    "SetConsoleCursorPosition",
+    "FillConsoleOutputCharacterW",
+    "FillConsoleOutputAttribute",
+    "SetConsoleTextAttribute",
+    "SetCurrentDirectoryW"
   ],
   "user32.dll": [
     "AppendMenuW",
@@ -299,6 +313,17 @@
     "UnhandledExceptionFilter"
   ],
   "comctl32.dll": [
-    "InitCommonControlsEx"
+    "InitCommonControlsEx",
+    "ImageList_LoadImageW",
+    "ImageList_Destroy",
+    "ImageList_GetImageCount",
+    "ImageList_Draw"
+  ],
+  "cfgmgr32.dll": [
+    "CM_Get_Device_ID_List_SizeW",
+    "CM_Get_Device_ID_ListW",
+    "CM_Locate_DevNodeW",
+    "CM_Get_DevNode_Status",
+    "CM_Get_DevNode_Registry_PropertyW"
   ]
 }

@@ -130,6 +130,9 @@ unsafe extern "system" {
         length: usize,
     ) -> i32;
     pub fn GetConsoleMode(console: Handle, mode: *mut u32) -> i32;
+    pub fn AllocConsole() -> i32;
+    pub fn FreeConsole() -> i32;
+    pub fn GetConsoleWindow() -> Handle;
     pub fn SetConsoleMode(console: Handle, mode: u32) -> i32;
     pub fn ReadConsoleW(
         console: Handle,
@@ -146,6 +149,7 @@ unsafe extern "system" {
         reserved: *mut c_void,
     ) -> i32;
     pub fn SetConsoleTitleW(title: *const u16) -> i32;
+    pub fn SetConsoleTextAttribute(console: Handle, attribute: u16) -> i32;
     pub fn GetConsoleScreenBufferInfo(console: Handle, information: *mut c_void) -> i32;
     pub fn SetConsoleCursorPosition(console: Handle, position: u32) -> i32;
     pub fn FillConsoleOutputCharacterW(
