@@ -29,3 +29,50 @@ pub unsafe extern "system" fn GetActiveProcessorCount(group_number: u16) -> u32 
 pub unsafe extern "system" fn GetCurrentProcessorNumber() -> u32 {
     unsafe { crate::ntdll::invoke(deados_abi::CURRENT_PROCESSOR_SERVICE, 0, 0, 0, 0, 0, 0) as u32 }
 }
+
+fn affinity(op: u64, handle: crate::Handle, a: usize, b: usize) -> bool {
+    let status = unsafe {
+        crate::ntdll::invoke(
+            deados_abi::AFFINITY_SERVICE,
+            op,
+            handle as u64,
+            a as u64,
+            b as u64,
+            0,
+            0,
+        )
+    };
+    if status != 0 {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+    }
+    status == 0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetProcessAffinityMask(
+    process: crate::Handle,
+    process_mask: *mut usize,
+    system_mask: *mut usize,
+) -> i32 {
+    i32::from(affinity(
+        0,
+        process,
+        process_mask as usize,
+        system_mask as usize,
+    ))
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetProcessAffinityMask(process: crate::Handle, mask: usize) -> i32 {
+    i32::from(affinity(1, process, mask, 0))
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadAffinityMask(thread: crate::Handle, mask: usize) -> usize {
+    let mut previous = 0usize;
+    if affinity(2, thread, mask, (&raw mut previous) as usize) {
+        previous
+    } else {
+        0
+    }
+}

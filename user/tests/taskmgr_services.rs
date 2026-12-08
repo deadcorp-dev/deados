@@ -35,8 +35,18 @@ unsafe fn has(snapshot: Handle, pid: u32) -> bool {
     }
 }
 static mut CHANGE_NOTICES: u32 = 0;
+static mut RIGHT_SUBITEM: i32 = -1;
 unsafe extern "system" fn controls_proc(window: Handle, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe {
+        if msg == 0x4e && lp != 0 {
+            let header = &*(lp as *const win32::comctl32::NotifyHeader);
+            if header.code == (-5i32) as u32 {
+                RIGHT_SUBITEM = (*(lp as *const win32::comctl32::ListActivation))
+                    .notification
+                    .subitem;
+                return 1;
+            }
+        }
         if msg == 0x4e
             && lp != 0
             && (*(lp as *const win32::comctl32::NotifyHeader)).code
@@ -199,6 +209,22 @@ unsafe fn controls() {
                 && CHANGE_NOTICES > 0,
             77,
         );
+        // Click the interior of the PID column (not the header divider).
+        let point = (24 << 16) | 132;
+        require(PostMessageW(list, 0x205, 0, point) != 0, 82);
+        SendMessageW(list, 0x204, 2, point);
+        let timer = SetTimer(root, 1, 500, None);
+        require(timer != 0, 83);
+        while RIGHT_SUBITEM == -1 {
+            let mut message = Message::new();
+            require(GetMessageW(&mut message, null_mut(), 0, 0) > 0, 84);
+            if message.message == 0x113 && message.window == root {
+                break;
+            }
+            DispatchMessageW(&message);
+        }
+        KillTimer(root, timer);
+        require(RIGHT_SUBITEM == 1, 85);
         require(
             SendMessageW(list, LVM_DELETEITEM, 0, 0) != 0
                 && SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 0,

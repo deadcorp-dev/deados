@@ -124,6 +124,7 @@ pub use process::{
 };
 pub use processors::{
     GetActiveProcessorCount, GetActiveProcessorGroupCount, GetCurrentProcessorNumber,
+    GetProcessAffinityMask, SetProcessAffinityMask, SetThreadAffinityMask,
 };
 pub use snapshot::{
     CreateToolhelp32Snapshot, GetProcessTimes, GetSystemTimes, GlobalMemoryStatusEx,

@@ -1,4 +1,4 @@
-# DeadOS 0.1.10
+# DeadOS 0.1.11
 
 Copyright (c) 2026 Patrik Nilsson.
 
@@ -64,3 +64,8 @@ FreeType and Google's font-rs, as described in crates/truetype/src/raster.rs.
 
 Generated boot images include GNU GRUB and Rust runtime notices under
 licenses/grub/ and licenses/rust/ respectively.
+
+Processor affinity and deferred owner-side scheduling reference the same LiberNT
+revision, notably `ntos/ke/procctrl.c`, `ntos/ke/thrdctrl.c` and
+`ntos/ps/psinfoprocessset.c`. DeadOS implements its own Rust single-group
+affinity and mailbox dispatch rather than importing those implementations.

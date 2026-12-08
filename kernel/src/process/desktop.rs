@@ -22,6 +22,9 @@ use deados_kernel::{
     security::{Descriptor, GenericMapping, Privilege, Sid, Token},
     win32k::{session::Session, user::Cursor},
 };
+fn system_affinity() -> u64 {
+    (1u64 << arch::smp::online_count()) - 1
+}
 const SLOTS: usize = 6;
 const THREAD_SLOTS: usize = 24;
 const HANDLES: usize = 128;
@@ -30,6 +33,8 @@ const IMAGE_BYTES: usize = 1048576;
 const STACK: u64 = 0x700000000;
 const PAGE_CAPACITY: usize = 2048;
 const TABLE_PAGES: usize = 64;
+#[path = "affinity.rs"]
+mod affinity;
 #[path = "faults.rs"]
 mod faults;
 #[path = "loader.rs"]
@@ -64,13 +69,19 @@ pub(crate) enum Pending {
     },
 }
 #[derive(Debug)]
+enum Deferred {
+    Syscall,
+    PageFault(arch::faults::PageFault),
+}
+#[derive(Debug)]
 pub(crate) struct Task {
     pub(crate) registers: Context,
     pub(crate) teb: u64,
     stack: deados_kernel::process::stack::Stack,
     pub(crate) slot: usize,
     pub(crate) pending: Option<Pending>,
-    pub(crate) bsp_only: bool,
+    pub(crate) affinity: u64,
+    deferred: Option<Deferred>,
     terminal: Option<arch::faults::UserFault>,
     pub(crate) error_mode: u32,
     tls: [u64; TLS_SLOTS],
@@ -155,7 +166,7 @@ pub(crate) struct World {
     cpu_slot: Option<usize>,
     ap_ticks_at_start: [u64; arch::smp::MAX_CPUS],
     ap_user_at_start: [u64; arch::smp::MAX_CPUS],
-    prefer_bsp_only: bool,
+    prefer_primary: bool,
     address_wait_order: u64,
     power: Manager,
     sleep: Option<SleepState>,
@@ -293,7 +304,7 @@ pub(crate) unsafe fn run(
         cpu_slot: None,
         ap_ticks_at_start: arch::smp::worker_ticks(),
         ap_user_at_start: arch::smp::user_ticks(),
-        prefer_bsp_only: true,
+        prefer_primary: true,
         address_wait_order: 0,
         power: Manager::default(),
         sleep,
@@ -661,6 +672,13 @@ impl World {
                 return Err(8);
             }
         };
+        let affinity = parent.map_or_else(system_affinity, |parent| {
+            self.processes
+                .inspect(self.process_refs[parent].as_ref().unwrap())
+                .unwrap()
+                .affinity()
+        });
+        process.replace_affinity(affinity);
         process.accounting.created = self.clock.file_time().unwrap_or(0) as u64;
         process
             .accounting
@@ -705,7 +723,8 @@ impl World {
                 .expect("validated stack reservation"),
             slot,
             pending: None,
-            bsp_only: true,
+            affinity,
+            deferred: None,
             terminal: None,
             error_mode: 0,
             tls: [0; TLS_SLOTS],
@@ -1203,18 +1222,10 @@ impl World {
             task.registers = result.context;
             match result.cause {
                 arch::smp::UserReturn::Preempted => {}
-                arch::smp::UserReturn::Syscall => {
-                    // SYSCALL has not run a service on the AP. Re-enter the
-                    // two-byte architectural instruction on CPU 0 with the
-                    // original argument registers. Executable pages are RX.
-                    task.registers.rip = task
-                        .registers
-                        .rip
-                        .checked_sub(2)
-                        .expect("user syscall instruction");
-                    task.bsp_only = true;
+                arch::smp::UserReturn::Syscall => task.deferred = Some(Deferred::Syscall),
+                arch::smp::UserReturn::PageFault(fault) => {
+                    task.deferred = Some(Deferred::PageFault(fault));
                 }
-                arch::smp::UserReturn::PageFault => task.bsp_only = true,
                 arch::smp::UserReturn::Fault(fault) => {
                     let _ = writeln!(
                         Serial::emergency(),
@@ -1222,7 +1233,6 @@ impl World {
                         fault.vector,
                         fault.rip
                     );
-                    task.bsp_only = true;
                     task.terminal = Some(fault);
                 }
             }
@@ -1253,9 +1263,58 @@ impl World {
         }
     }
 
-    /// Final publication before a CPL3 return: primary GUI threads and
-    /// deferred syscalls/faults stay on the BSP. Other ready workers may run
-    /// concurrently on APs. Their context copies outlive this scheduler loan.
+    /// Execute captured services under the BSP owner without executing user
+    /// instructions on the BSP. A logical current thread is required by the
+    /// dispatcher, but its user context is not installed until an eligible CPU runs it.
+    fn drain_deferred(&mut self) {
+        while let Some(dispatch) = self
+            .scheduler
+            .dispatch_where(0, |task| task.deferred.is_some())
+            .unwrap()
+        {
+            let task = dispatch.context;
+            let slot = task.slot;
+            let frame = task.registers;
+            let deferred = task.deferred.take().unwrap();
+            self.account_cpu(1);
+            self.cpu_slot = Some(slot);
+            match deferred {
+                Deferred::Syscall => crate::syscall::session::service(self, frame),
+                Deferred::PageFault(fault) => {
+                    if !self.recover_stack_fault(fault) {
+                        faults::kill(
+                            self,
+                            slot,
+                            arch::faults::UserFault {
+                                vector: 14,
+                                error: fault.error,
+                                rip: fault.rip,
+                                address: fault.address,
+                            },
+                        );
+                    }
+                }
+            }
+            self.account_cpu(1);
+            self.cpu_slot = None;
+            if self.scheduler.current().is_some() {
+                self.scheduler
+                    .yield_current()
+                    .expect("deferred service complete");
+            }
+        }
+    }
+
+    pub(crate) fn can_resume_bsp(&mut self) -> bool {
+        self.scheduler
+            .current_context_mut()
+            .is_ok_and(|task| task.affinity & 1 != 0)
+            && !self
+                .scheduler
+                .has_ready_where(|task| task.deferred.is_some())
+    }
+
+    /// Publish only admitted user contexts after all owner-side work completes.
     pub(crate) fn launch_users(&mut self) {
         assert!(!arch::smp::user_roots_live());
         let mask = arch::smp::online_mask();
@@ -1265,10 +1324,17 @@ impl World {
             }
             let Some(dispatch) = self
                 .scheduler
-                .dispatch_where(cpu, |task| !task.bsp_only)
+                .dispatch_preferred(
+                    cpu,
+                    |task| {
+                        task.deferred.is_none()
+                            && task.affinity & (1u64 << (mask & ((1 << cpu) - 1)).count_ones()) != 0
+                    },
+                    |task| task.teb != deados_kernel::process::startup::TEB,
+                )
                 .expect("AP dispatch")
             else {
-                break;
+                continue;
             };
             let task = dispatch.context;
             let root = self.runtimes[task.slot]
@@ -1286,17 +1352,23 @@ impl World {
         loop {
             self.retire_remote_faults();
             self.pump();
-            // Alternate BSP-only preference with unrestricted FIFO selection.
+            self.drain_deferred();
+            self.pump();
+            // Alternate primary-thread preference with unrestricted eligible FIFO selection.
             // An AP-eligible thread must also get a BSP turn if frequent
             // kernel entries keep cancelling its AP slices before execution.
-            let prefer = self.prefer_bsp_only;
-            self.prefer_bsp_only = !prefer;
+            let prefer = self.prefer_primary;
+            self.prefer_primary = !prefer;
             let selected = self
                 .scheduler
                 .dispatch_preferred(
                     0,
-                    |_| true,
-                    |task| arch::smp::online_count() > 1 && prefer && task.bsp_only,
+                    |task| task.deferred.is_none() && task.affinity & 1 != 0,
+                    |task| {
+                        arch::smp::online_count() > 1
+                            && prefer
+                            && task.teb == deados_kernel::process::startup::TEB
+                    },
                 )
                 .expect("BSP dispatch")
                 .map(|d| {
@@ -1312,8 +1384,10 @@ impl World {
                 self.launch_users();
                 return (root, context, teb);
             }
+            self.launch_users();
             self.account_cpu(0);
             arch::idle();
+            self.stop_users();
             self.account_cpu(1);
         }
     }

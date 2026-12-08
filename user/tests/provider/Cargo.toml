@@ -68,3 +68,8 @@ test = false
 name = "thread-local-services"
 path = "../thread_local_services.rs"
 test = false
+
+[[bin]]
+name = "affinity-services"
+path = "../affinity_services.rs"
+test = false

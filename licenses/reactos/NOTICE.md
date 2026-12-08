@@ -31,6 +31,11 @@ Task Manager layout and menu labels reference
 reference `base/applications/taskmgr/column.c`. DeadOS uses its own menu,
 report-list, accounting and graph implementations and branding; the reused
 default settings, labels and layout are under GPL-3.0-or-later.
+The processor-affinity dialog design also references
+`base/applications/taskmgr/affinity.c` (LGPL-2.1-or-later; Copyright
+1999-2001 Brian Palmer and Copyright 2005 Klemens Friedl). The selection
+and processor-mask handling are implemented in Rust; see the included
+LGPL-2.1 text in `../wine/COPYING.LIB`.
 
 The classic status bar part widths follow `base/applications/taskmgr/taskmgr.h`,
 and pane borders and spacing follow `dll/win32/comctl32/status.c` (Wine/ReactOS,

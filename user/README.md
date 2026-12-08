@@ -253,8 +253,8 @@ ends only that thread; a retained thread handle signals at exit. Closing it
 while running does not terminate the thread. Exiting the last thread retires
 the process; ExitProcess/TerminateProcess retire all its threads. The primary
 thread owns the process GUI queue. Secondary GUI threads, PE static TLS and DLL thread
-notifications, custom thread security attributes, processor
-affinity APIs and fully synchronized loader and CRT state are not
+notifications, custom thread security attributes, and fully synchronized
+loader and CRT state are not
 implemented. Initial stack commitments or reservation sizes are supported
 within the bounded stack and mapping capacities (six live processes, 24
 total live threads). Worker code should use the implemented native/Win32
@@ -302,8 +302,7 @@ without discarding a pending wait. GetThreadPriority/SetThreadPriority
 expose the documented relative priority levels for the normal process class;
 the executive chooses actual priority before equal-priority placement
 preferences. Other process priority classes, boosts and background mode
-remain unsupported. Processor affinity remains deferred until
-general AP syscall handling no longer re-executes user instructions on CPU 0.
+remain unsupported. Single-group processor affinity is enforced by the scheduler.
 
 `user/tests/sync_services.rs` and `user/tests/thread_local_services.rs`
 exercise the same APIs on native Windows and one-/four-core DeadOS guests.
@@ -528,7 +527,8 @@ Report views currently support single-selection text columns, column widths,
 and vertical/horizontal scrolling; icon modes, multiple selection,
 owner-data/owner-draw and header images remain unsupported. Task Manager
 shows active titled windows, but hung-window diagnostics, process
-priority/affinity, task tiling and session/logon/tray actions remain unsupported.
+priority classes, task tiling and session/logon/tray actions remain unsupported.
+The Processes report supports Set Affinity through its context menu and View menu.
 
 `user/tests/taskmgr_services.rs` is an ordinary native/guest PE probe for
 snapshot cursor/close and lifetime, child process identity and exit, monotonic
@@ -549,18 +549,20 @@ topology leaves the machine in the BSP profile, not a guessed core count.
 Large file/resource staging fills can lend disjoint kernel-RAM ranges to
 multiple CPUs and synchronously join them before publication. User address
 spaces, syscall dispatch, device I/O and the GUI retain a single BSP owner.
-APs can independently execute admitted secondary CPL3 worker contexts with
-per-CPU syscall stacks, GS and trap state. Primary GUI threads and deferred
-system calls/faults run on CPU 0. Before a BSP kernel entry accesses user
+APs can independently execute admitted CPL3 contexts with per-CPU syscall
+stacks, GS and trap state. The scheduler prefers primary GUI threads on CPU 0
+when permitted and workers on APs. Before a BSP kernel entry accesses user
 buffers, edits any address space or retires objects, a fixed-vector IPI
 rendezvous joins all AP slices and reloads their boot CR3. With PCID disabled
 and non-global user mappings, this retires cached user translations before
 a page can be unmapped or reused. An AP entering a general syscall saves
-the unexecuted service context for BSP execution; page faults retry on the
-BSP and terminal exceptions are disposed of there. A CPU-local processor
+the unexecuted service context for BSP owner-side dispatch without replaying
+the user instruction. Stack faults are resolved by the owner before the exact
+faulting context retries on an eligible CPU; terminal exceptions are disposed
+of by the owner. A CPU-local processor
 number query needs no shared kernel owner. This deliberately serializes
 general kernel services and stops APs during those services; it is not a
-fine-grained SMP kernel, asynchronous shootdown or affinity implementation.
+fine-grained SMP kernel or asynchronous shootdown implementation.
 The PIT tick preempts CPL3 approximately every 10 ms. AP workers may execute
 concurrently with each other and the BSP between rendezvous boundaries.
 
@@ -568,7 +570,15 @@ PEB NumberOfProcessors and KUSER_SHARED_DATA ActiveProcessorCount describe
 successfully started processors. KERNEL32 GetActiveProcessorCount and
 GetActiveProcessorGroupCount expose the single admitted group.
 GetCurrentProcessorNumber observes the executing logical CPU, with contiguous
-group-relative numbers even if a firmware AP failed startup. Task Manager
+group-relative numbers even if a firmware AP failed startup.
+GetProcessAffinityMask, SetProcessAffinityMask and SetThreadAffinityMask
+expose real single-group placement masks. Child processes inherit the
+parent process mask; new threads inherit their process mask. Changing a
+process mask replaces the masks of its live threads. A thread restricted
+to APs can run even while no BSP user context is ready. The
+`user/tests/affinity_services.rs` native/guest PE checks access rights,
+invalid masks, migration, stack recovery, allocation and worker execution.
+Task Manager
 can switch between aggregate history and per-CPU history using the real
 NTDLL `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`
 records. This is the only admitted class of that native query, including

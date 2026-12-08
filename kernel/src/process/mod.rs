@@ -69,6 +69,7 @@ pub struct Process<'s, 'f, const H: usize = 64> {
     dacl: Option<&'f [u8]>,
     parent: Option<ProcessId>,
     error_mode: u32,
+    affinity: u64,
     pub accounting: Accounting,
 }
 const MAPPING: GenericMapping = GenericMapping {
@@ -119,6 +120,7 @@ impl<'s, 'f, const H: usize> Process<'s, 'f, H> {
             dacl,
             parent: None,
             error_mode: 0,
+            affinity: 1,
             accounting: Accounting::default(),
         })
     }
@@ -137,6 +139,13 @@ impl<'s, 'f, const H: usize> Process<'s, 'f, H> {
     }
     pub fn state(&self) -> State {
         self.state
+    }
+    pub fn affinity(&self) -> u64 {
+        self.affinity
+    }
+    pub fn replace_affinity(&mut self, mask: u64) {
+        assert_ne!(mask, 0);
+        self.affinity = mask;
     }
     pub fn error_mode(&self) -> u32 {
         self.error_mode

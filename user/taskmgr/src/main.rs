@@ -582,6 +582,105 @@ unsafe extern "system" fn column_dialog(window: Handle, msg: u32, wp: usize, lp:
         0
     }
 }
+struct AffinitySelection {
+    available: usize,
+    chosen: usize,
+}
+
+unsafe extern "system" fn affinity_dialog(window: Handle, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        if msg == WM_INITDIALOG {
+            SetWindowLongPtrW(window, 16, lp);
+            let selection = &*(lp as *const AffinitySelection);
+            for i in 0..16 {
+                let control = child(window, 50 + i);
+                let bit = 1usize << i;
+                ShowWindow(control, if selection.available & bit != 0 { 5 } else { 0 });
+                SendMessageW(control, 0xf1, usize::from(selection.chosen & bit != 0), 0);
+            }
+            return 1;
+        }
+        if msg == WM_COMMAND {
+            match wp as u16 {
+                1 => {
+                    let selection = &mut *(GetWindowLongPtrW(window, 16) as *mut AffinitySelection);
+                    let mut mask = 0;
+                    for i in 0..16 {
+                        if SendMessageW(child(window, 50 + i), 0xf0, 0, 0) != 0 {
+                            mask |= 1usize << i;
+                        }
+                    }
+                    mask &= selection.available;
+                    if mask == 0 {
+                        MessageBoxW(
+                            window,
+                            wide("Select at least one processor.").as_ptr(),
+                            wide("Processor Affinity").as_ptr(),
+                            MB_ICONERROR,
+                        );
+                    } else {
+                        selection.chosen = mask;
+                        EndDialog(window, 1);
+                    }
+                    return 1;
+                }
+                2 => {
+                    EndDialog(window, 0);
+                    return 1;
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+}
+
+unsafe fn set_affinity(window: Handle, state: &mut State) {
+    unsafe {
+        let Some(pid) = selected(window, 1).map(|id| id as u32) else {
+            return;
+        };
+        let mut selection = AffinitySelection {
+            available: 0,
+            chosen: 0,
+        };
+        // Hold an authorized process reference for the whole dialog lifetime.
+        let success = if let Some(process) = OwnedHandle::new(OpenProcess(0x1200, 0, pid)) {
+            if GetProcessAffinityMask(
+                process.raw(),
+                &mut selection.chosen,
+                &mut selection.available,
+            ) != 0
+            {
+                REFRESHING = true;
+                let result = DialogBoxParamW(
+                    GetModuleHandleW(null()),
+                    102usize as *const u16,
+                    window,
+                    Some(affinity_dialog),
+                    (&raw mut selection) as isize,
+                );
+                REFRESHING = false;
+                result == 0
+                    || (result == 1 && SetProcessAffinityMask(process.raw(), selection.chosen) != 0)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !success {
+            MessageBoxW(
+                window,
+                wide("Unable to change processor affinity.").as_ptr(),
+                wide("Task Manager").as_ptr(),
+                MB_ICONERROR,
+            );
+        }
+        refresh(window, state);
+    }
+}
+
 unsafe fn command(window: Handle, state: &mut State, id: u16) -> bool {
     unsafe {
         match id {
@@ -640,6 +739,7 @@ unsafe fn command(window: Handle, state: &mut State, id: u16) -> bool {
                 }
                 checks(window, state);
             }
+            1070 if state.page == 1 => set_affinity(window, state),
             1025 => {
                 let mut bits = state.columns;
                 REFRESHING = true;
@@ -938,6 +1038,33 @@ unsafe extern "system" fn dialog(window: Handle, msg: u32, wp: usize, lp: isize)
                                 REFRESHING = true;
                                 populate(window, state);
                                 REFRESHING = false;
+                            }
+                            1
+                        }
+                        code if code == (-5i32) as u32 && state.page == 1 => {
+                            let n = &*(lp as *const ListNotification);
+                            let mut rect = Rect::default();
+                            if GetWindowRect(child(window, PROCESSES), &mut rect) != 0 {
+                                let menu = CreatePopupMenu();
+                                if !menu.is_null() {
+                                    AppendMenuW(menu, 0, 22, wide("&End Process").as_ptr());
+                                    AppendMenuW(menu, 0, 1070, wide("Set &Affinity...").as_ptr());
+                                    REFRESHING = true;
+                                    let id = TrackPopupMenu(
+                                        menu,
+                                        0x100 | 2,
+                                        rect.left + n.point.x,
+                                        rect.top + n.point.y,
+                                        0,
+                                        window,
+                                        null(),
+                                    );
+                                    REFRESHING = false;
+                                    DestroyMenu(menu);
+                                    if id != 0 {
+                                        command(window, state, id as u16);
+                                    }
+                                }
                             }
                             1
                         }

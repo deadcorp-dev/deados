@@ -41,6 +41,7 @@ pub const SYNC_OPEN: u64 = 5;
 pub const WAIT_MANY_SERVICE: u64 = 0x1011;
 pub const ADDRESS_WAIT_SERVICE: u64 = 0x1012;
 pub const ADDRESS_WAKE_SERVICE: u64 = 0x1013;
+pub const AFFINITY_SERVICE: u64 = 0x1014;
 pub const MAX_WAIT_OBJECTS: usize = 64;
 #[repr(C)]
 #[derive(Clone, Copy)]

@@ -199,6 +199,12 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         self.order = next_order;
         Ok(id)
     }
+    pub fn has_ready_where(&self, eligible: impl Fn(&C) -> bool) -> bool {
+        self.threads
+            .iter()
+            .flatten()
+            .any(|t| t.state == ThreadState::Ready && t.suspend_count == 0 && eligible(&t.context))
+    }
     pub fn dispatch(&mut self) -> Result<Option<Dispatch<'_, C>>, Error> {
         self.dispatch_on(0)
     }

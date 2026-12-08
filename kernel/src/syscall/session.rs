@@ -55,7 +55,7 @@ fn query_processor_times(
     }
     status
 }
-pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const Context {
+pub(crate) unsafe fn dispatch(world: &mut World, frame: Context) -> *const Context {
     world.stop_users();
     world.account_cpu(1);
     let slot = world.scheduler.current_context_mut().unwrap().slot;
@@ -73,8 +73,32 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
     if world.scheduler.current().is_none() {
         return resume_next(world);
     }
-    let current = world.scheduler.current_context_mut().unwrap();
-    current.bsp_only = current.teb == deados_kernel::process::startup::TEB;
+    service(world, frame);
+    if world.can_resume_bsp() {
+        world.pump();
+        let current = world.scheduler.current_context_mut().unwrap();
+        let (slot, teb) = (current.slot, current.teb);
+        let root = world.task(slot).space.as_ref().unwrap().root();
+        crate::arch::user::select_user_base(teb);
+        world.account_cpu(2);
+        let context = &raw const world.scheduler.current_context_mut().unwrap().registers;
+        world.launch_users();
+        unsafe { physical::activate(root) };
+        return context;
+    }
+    if world.scheduler.current().is_some() {
+        world.scheduler.yield_current().expect("BSP handoff");
+    }
+    resume_next(world)
+}
+
+/// Execute a captured syscall under the stopped World owner.
+pub(crate) fn service(world: &mut World, mut frame: Context) {
+    let slot = world.scheduler.current_context_mut().unwrap().slot;
+    let space = world.task(slot).space.as_ref().unwrap();
+    assert!(
+        space.permits(frame.rip, 1, Access::Execute) && space.permits(frame.rsp, 40, Access::Write)
+    );
     world.update_shared_data();
     assert_eq!(
         frame.flags & ((3 << 12) | (1 << 14) | (1 << 17)),
@@ -273,6 +297,13 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
             world.wake_address(slot, frame.r10, frame.rdx != 0);
             world.scheduler.current_context_mut().unwrap().registers.rax = 0;
         }
+        abi::AFFINITY_SERVICE => {
+            let status = world
+                .affinity_service(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
+                .err()
+                .unwrap_or(0);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
         abi::THREAD_SERVICE => match frame.r10 {
             0 => {
                 let result = world
@@ -417,23 +448,6 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
         }
         _ => world.scheduler.current_context_mut().unwrap().registers.rax = 0xc0000002,
     }
-    if world.scheduler.current().is_some() {
-        world.pump();
-        // A mapping edit ends use of the old root before mutating its tables.
-        // Resume only after all mutable table loans have ended.
-        let current = world.scheduler.current_context_mut().unwrap();
-        let (slot, teb) = (current.slot, current.teb);
-        let root = world.task(slot).space.as_ref().unwrap().root();
-        crate::arch::user::select_user_base(teb);
-        world.account_cpu(2);
-        let context = &raw const world.scheduler.current_context_mut().unwrap().registers;
-        world.launch_users();
-        if physical::current_root() != root {
-            unsafe { physical::activate(root) };
-        }
-        return context;
-    }
-    resume_next(world)
 }
 
 fn resume_next(world: &mut World) -> *const Context {

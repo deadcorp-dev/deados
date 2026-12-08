@@ -57,7 +57,7 @@ const USER_DONE: u8 = 11;
 pub(crate) enum UserReturn {
     Preempted,
     Syscall,
-    PageFault,
+    PageFault(faults::PageFault),
     Fault(faults::UserFault),
 }
 #[derive(Clone, Copy)]
@@ -218,7 +218,8 @@ fn ipi(id: u8, command: u32) -> bool {
     if base == 0 || !wait(100_000, || read_apic(base, ICR_LOW) & PENDING == 0) {
         return false;
     }
-    // Only BSP submits; IF clear serializes this two-register transaction.
+    // The xAPIC ICR belongs to the executing CPU; IF clear serializes
+    // the two-register transaction on that CPU.
     write_apic(base, ICR_HIGH, u32::from(id) << 24);
     write_apic(base, ICR_LOW, command);
     wait(100_000, || read_apic(base, ICR_LOW) & PENDING == 0)
@@ -665,7 +666,7 @@ pub(crate) fn finish_user(cause: UserReturn, context: Option<Context>) -> ! {
         (&raw mut (*slice).elapsed).write(elapsed);
     }
     match cause {
-        UserReturn::PageFault => {
+        UserReturn::PageFault(_) => {
             cpu.user_page_faults.fetch_add(1, Relaxed);
         }
         UserReturn::Syscall => {
@@ -676,6 +677,12 @@ pub(crate) fn finish_user(cause: UserReturn, context: Option<Context>) -> ! {
     cpu.user_ticks.fetch_add(elapsed, Relaxed);
     cpu.user_slices.fetch_add(1, Relaxed);
     cpu.state.store(USER_DONE, Release);
+    // A completed service or fault may be the only runnable user work.
+    // Wake an idle BSP immediately instead of waiting for a full PIT tick.
+    // The work vector merely acknowledges in the ISR; it never borrows World.
+    if !matches!(cause, UserReturn::Preempted) {
+        let _ = ipi(CPUS[0].apic_id.load(Relaxed), WORK_VECTOR);
+    }
     // Abandon the short-lived syscall/trap frames. No destructor or borrow
     // survives the publication. Re-enter the permanent AP idle stack.
     unsafe {

@@ -328,6 +328,13 @@ unsafe extern "system" {
     pub fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     pub fn GetActiveProcessorCount(group_number: u16) -> u32;
     pub fn GetCurrentProcessorNumber() -> u32;
+    pub fn GetProcessAffinityMask(
+        process: Handle,
+        process_mask: *mut usize,
+        system_mask: *mut usize,
+    ) -> i32;
+    pub fn SetProcessAffinityMask(process: Handle, mask: usize) -> i32;
+    pub fn SetThreadAffinityMask(thread: Handle, mask: usize) -> usize;
     pub fn GetActiveProcessorGroupCount() -> u16;
     pub fn K32GetProcessMemoryInfo(process: Handle, info: *mut ProcessMemory, size: u32) -> i32;
     pub fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;

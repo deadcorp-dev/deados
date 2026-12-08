@@ -201,7 +201,7 @@ unsafe fn notify(
             parameter: data,
         };
         unsafe {
-            if code == (-3i32) as u32 {
+            if code == (-3i32) as u32 || code == (-5i32) as u32 {
                 let activation = ListActivation {
                     notification: note,
                     key_flags: u32::from(GetKeyState(18) < 0)
@@ -581,6 +581,18 @@ unsafe fn paint(window: Handle) {
         }
         EndPaint(window, &ps);
     }
+}
+// Body notifications identify the actual column, not a header resize grip.
+fn body_subitem(v: &View, x: i32) -> i32 {
+    let mut left = -v.left;
+    for column in &v.columns {
+        let right = left + column.width;
+        if x >= left && x < right {
+            return column.subitem as i32;
+        }
+        left = right;
+    }
+    0
 }
 fn header_hit(v: &View, x: i32) -> Option<(usize, bool)> {
     let mut left = -v.left;
@@ -1079,6 +1091,31 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 old as isize
             }
             LVM_GETEXTENDEDLISTVIEWSTYLE => (*p).extended as isize,
+            0x205 => {
+                let (x, y) = (i32::from(lp as i16), i32::from((lp >> 16) as i16));
+                let l = (*p).layout(window, style);
+                if x >= 0 && x < l.body.right && y >= l.header && y < l.body.bottom {
+                    let index = (*p).top + ((y - l.header) / (*p).row_height) as usize;
+                    if index < (*p).rows.len() {
+                        SetFocus(window);
+                        selection(window, Some(index), Some(index), true);
+                        let p = state(window);
+                        if !p.is_null() && index < (*p).rows.len() {
+                            notify(
+                                window,
+                                (-5i32) as u32,
+                                index as i32,
+                                body_subitem(&*p, x),
+                                0,
+                                0,
+                                Point { x, y },
+                                (&(*p).rows)[index].data,
+                            );
+                        }
+                    }
+                }
+                0
+            }
             0x201 | 0x203 => {
                 let (x, y) = (i32::from(lp as i16), i32::from((lp >> 16) as i16));
                 let l = (*p).layout(window, style);

@@ -52,6 +52,7 @@ impl World {
         if process.handles().available() == 0 || self.thread_objects.statistics().objects == 64 {
             return Err(NO_MEMORY);
         }
+        let affinity = process.affinity();
         let token = process.token().clone();
         let pid = process.id().raw();
         let stack = Stack::new(region.base, layout).map_err(|_| INVALID)?;
@@ -92,7 +93,8 @@ impl World {
             stack,
             slot,
             pending: None,
-            bsp_only: false,
+            affinity,
+            deferred: None,
             terminal: None,
             error_mode: 0,
             tls: [0; TLS_SLOTS],

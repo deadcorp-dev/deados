@@ -168,7 +168,7 @@ struct Frame {
     cs: u64,
     flags: u64,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct PageFault {
     pub address: u64,
     pub error: u64,
@@ -216,7 +216,7 @@ unsafe extern "C" fn page_fault_recover(frame: *const Frame, fx: *const [u8; 512
     if super::smp::current_slot() != 0 {
         // page_fault_entry saved r15..rax immediately below the vector,
         // error and hardware frame; FXSAVE resides in its aligned local area.
-        // Hand back the exact faulting instruction for retry on the BSP.
+        // Hand back the fault metadata and exact context for owner-side recovery.
         let gpr = unsafe {
             core::slice::from_raw_parts((frame as *const Frame).cast::<u64>().sub(15), 15)
         };
@@ -241,7 +241,15 @@ unsafe extern "C" fn page_fault_recover(frame: *const Frame, fx: *const [u8; 512
             rsp,
             fx: unsafe { fx.read() },
         };
-        super::smp::finish_user(super::smp::UserReturn::PageFault, Some(context));
+        super::smp::finish_user(
+            super::smp::UserReturn::PageFault(PageFault {
+                address,
+                error: frame.error,
+                rip: frame.rip,
+                rsp,
+            }),
+            Some(context),
+        );
     }
     let recovery = unsafe { (&raw const RECOVERY).read() };
     match recovery {

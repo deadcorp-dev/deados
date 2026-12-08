@@ -84,6 +84,7 @@ BEGIN
         END
         MENUITEM SEPARATOR
         MENUITEM "Select &Columns...", 1025
+        MENUITEM "Set &Affinity...", 1070
     END
     POPUP "Sh&ut Down"
     BEGIN
@@ -187,4 +188,31 @@ BEGIN
     CONTROL "Thread &Count", 37, "Button", 0x50010003, 8, 102, 148, 10
     CONTROL "OK", 1, "Button", 0x50010001, 54, 122, 50, 14
     CONTROL "Cancel", 2, "Button", 0x50010000, 112, 122, 50, 14
+END
+
+102 DIALOGEX 0, 0, 184, 116
+STYLE 0x80C808C0
+CAPTION "Processor Affinity"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "Select the processors allowed to run", 70, "Static", 0x50000000, 7, 7, 170, 10
+    CONTROL "threads in this process.", 71, "Static", 0x50000000, 7, 17, 170, 10
+    CONTROL "CPU 0", 50, "Button", 0x50010003, 8, 33, 43, 10
+    CONTROL "CPU 1", 51, "Button", 0x50010003, 52, 33, 43, 10
+    CONTROL "CPU 2", 52, "Button", 0x50010003, 96, 33, 43, 10
+    CONTROL "CPU 3", 53, "Button", 0x50010003, 140, 33, 43, 10
+    CONTROL "CPU 4", 54, "Button", 0x50010003, 8, 46, 43, 10
+    CONTROL "CPU 5", 55, "Button", 0x50010003, 52, 46, 43, 10
+    CONTROL "CPU 6", 56, "Button", 0x50010003, 96, 46, 43, 10
+    CONTROL "CPU 7", 57, "Button", 0x50010003, 140, 46, 43, 10
+    CONTROL "CPU 8", 58, "Button", 0x50010003, 8, 59, 43, 10
+    CONTROL "CPU 9", 59, "Button", 0x50010003, 52, 59, 43, 10
+    CONTROL "CPU 10", 60, "Button", 0x50010003, 96, 59, 43, 10
+    CONTROL "CPU 11", 61, "Button", 0x50010003, 140, 59, 43, 10
+    CONTROL "CPU 12", 62, "Button", 0x50010003, 8, 72, 43, 10
+    CONTROL "CPU 13", 63, "Button", 0x50010003, 52, 72, 43, 10
+    CONTROL "CPU 14", 64, "Button", 0x50010003, 96, 72, 43, 10
+    CONTROL "CPU 15", 65, "Button", 0x50010003, 140, 72, 43, 10
+    CONTROL "OK", 1, "Button", 0x50010001, 69, 95, 50, 14
+    CONTROL "Cancel", 2, "Button", 0x50010000, 126, 95, 50, 14
 END
