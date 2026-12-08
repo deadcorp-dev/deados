@@ -168,11 +168,8 @@ unsafe fn open(window: Handle, item: usize) {
     unsafe {
         let text = match ITEMS[item].0 {
             Icon::Computer => {
-                if GetFileAttributesW(wide("C:\\").as_ptr()) != u32::MAX {
-                    "Local Disk (C:) is available. File browsing is not implemented yet."
-                } else {
-                    "Local Disk (C:) is unavailable."
-                }
+                crate::computer::open();
+                return;
             }
             Icon::Network => "Network browsing is not implemented yet.",
             Icon::RecycleBin => "Recycle Bin storage and recovery are not implemented yet.",

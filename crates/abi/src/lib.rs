@@ -46,6 +46,24 @@ const _: () = assert!(core::mem::size_of::<DeviceQuery>() == 784);
 /// Read-only snapshot of the started Ethernet adapter. Result 0 means no
 /// adapter, 1 publishes the snapshot; MAX indicates invalid output memory.
 pub const NETWORK_INFO_SERVICE: u64 = 0x100b;
+/// Logical drive query: operation 0 returns assigned-letter bitmask;
+/// operation ASCII uppercase letter writes the retained volume descriptor.
+pub const VOLUME_QUERY_SERVICE: u64 = 0x100c;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VolumeQuery {
+    pub letter: u32,
+    pub format: u32, // 0 unknown, 1 FAT12, 2 FAT16, 3 FAT32, 4 NTFS, 5 exFAT, 6 DOSFS
+    pub mounted: u32,
+    pub writable: u32,
+    pub sectors: u64,
+    pub serial: u32,
+    pub maximum_component: u32,
+    pub label: [u16; 32],
+}
+const _: () = assert!(core::mem::size_of::<VolumeQuery>() == 96);
+const _: () = assert!(core::mem::offset_of!(VolumeQuery, sectors) == 16);
+const _: () = assert!(core::mem::offset_of!(VolumeQuery, label) == 32);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NetworkInfo {

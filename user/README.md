@@ -524,3 +524,45 @@ The application owns its board and actions; the shell only launches it.
 
 The three application libraries have host unit tests for arithmetic,
 document encoding and minefield invariants.
+
+## My Computer and additional disks
+
+Explorer's My Computer opens a modeless browser with live logical drives,
+filesystem names, mount status, directory listing, address navigation and
+double-click to open subdirectories or text files. The shared Open and Save
+As dialogs use the same drive assignments and support editing the directory
+path. Unsupported volumes return ERROR_UNRECOGNIZED_VOLUME (1005), rather
+than pretending their files can be accessed.
+
+The selected QEMU profile admits up to four transitional PCI VirtIO block
+devices, assigned D: through G: in PCI enumeration order. The original
+primary-master owned data disk and C: boot namespace retain their format.
+FAT12/16/32, exFAT and NTFS are first-party Rust implementations based on
+published on-disk format documentation and independently formatted test
+disks. No third-party Cargo dependencies, native libraries or FFI are used.
+The current writable foreign-volume profile accepts whole-device filesystems,
+ordinary ASCII root filenames, at most eight regular files per disk (including
+temporary replacement/backup files), and files up to 1 MiB. FAT supports
+512-byte sectors, mirrored tables, at most 262144 data clusters, 32 KiB root
+directories, VFAT long names and non-contiguous file chains. FAT32 root
+directories can grow within that limit. The exFAT profile
+requires 512-byte sectors, a single-cluster root and bitmap, clusters at most
+4 KiB, and contiguous regular files. The NTFS profile admits clean volumes
+with 512-byte sectors, 4 KiB clusters, 1 KiB MFT records, a single root index
+leaf, an erased journal and plain single-link, unnamed-stream files with
+72-byte standard information, a supported $Secure security ID and no extra
+owner, quota, versioning or journal state. The unnamed $DATA stream is
+used for file length and allocation; cached filename sizes can lag external
+updates and are refreshed on mutation. Files using older per-file security
+descriptors (including some ntfs-3g-created files) are rejected. File creation
+reuses a validated security descriptor; general ACL inheritance and
+transaction replay are not implemented.
+Failed mutations poison the mount; FAT16/32, exFAT and NTFS mark the volume
+dirty until the mutation and flush succeed. These initial write profiles are for
+disposable test disks, not general-purpose or crash-recovery-ready storage.
+Arbitrary partition tables, foreign subdirectories, advanced attributes and
+Unicode names outside the admitted profile are not yet implemented.
+
+Use `scripts/filesystem_images.py` on a Linux host with dosfstools,
+ntfs-3g and exfatprogs to author new, independent test volumes. The script
+never overwrites an existing disk.

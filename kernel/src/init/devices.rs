@@ -5,6 +5,7 @@ use crate::drivers::{
     rtl8139::{Adapter, Rtl8139},
     serial::Serial,
     storage::Ata,
+    virtblk::{self, Disk},
 };
 use crate::io::{Devices, Network};
 use core::fmt::Write;
@@ -139,6 +140,41 @@ impl Devices {
                 }
             }
         }
+        let mut external = core::array::from_fn(|_| None);
+        let mut external_ids = [None; virtblk::DISKS];
+        const INSTANCES: [&str; virtblk::DISKS] = [
+            "PCI\\VEN_1AF4&DEV_1001\\0",
+            "PCI\\VEN_1AF4&DEV_1001\\1",
+            "PCI\\VEN_1AF4&DEV_1001\\2",
+            "PCI\\VEN_1AF4&DEV_1001\\3",
+        ];
+        for (slot, adapter) in virtblk::adapters().take(virtblk::DISKS).enumerate() {
+            let id = manager
+                .discover(
+                    INSTANCES[slot],
+                    "PCI\\VEN_1AF4&DEV_1001",
+                    &[Resource::Ports {
+                        start: adapter.port,
+                        count: 32,
+                    }],
+                )
+                .expect("block device identity");
+            external_ids[slot] = Some(id);
+            match manager.start(id, registry, "virtblk", || {
+                unsafe { Disk::start(adapter, slot) }
+                    .map(Some)
+                    .map_err(|_| 0xc0000185)
+            }) {
+                Ok(owner) => external[slot] = owner,
+                Err(error) => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: virtblk start failed {error:?}"
+                    );
+                }
+            }
+            report(&manager, id);
+        }
         (
             Self {
                 manager,
@@ -148,6 +184,8 @@ impl Devices {
                 storage,
                 network_id,
                 network,
+                external,
+                external_ids,
             },
             display_owner,
             input_owner,
@@ -156,7 +194,7 @@ impl Devices {
     }
 }
 
-fn report(manager: &Manager<4>, id: DeviceId) {
+fn report(manager: &Manager<8>, id: DeviceId) {
     let device = manager.device(id).unwrap();
     let _ = writeln!(
         Serial::emergency(),

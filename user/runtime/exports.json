@@ -58,6 +58,10 @@
     "GetExitCodeProcess",
     "GetFileAttributesExW",
     "GetFileAttributesW",
+    "GetLogicalDrives",
+    "GetLogicalDriveStringsW",
+    "GetDriveTypeW",
+    "GetVolumeInformationW",
     "GetFileSizeEx",
     "GetLastError",
     "GetLocalTime",
@@ -248,6 +252,7 @@
   ],
   "comdlg32.dll": [
     "GetOpenFileNameW",
+    "GetSaveFileNameW",
     "CommDlgExtendedError"
   ],
   "api-ms-win-core-processthreads-l1-1-0.dll": [

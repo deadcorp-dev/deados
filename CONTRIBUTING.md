@@ -31,6 +31,11 @@ You are responsible for your contribution, including any code produced with AI.
 
 ## Pull requests
 
+The kernel and user-mode implementations use only first-party workspace crates
+and Rust's provided libraries. Do not introduce third-party Cargo dependencies,
+vendored implementation libraries or native runtime dependencies. Host-side
+formatters and other build/test tools are separate from the operating system.
+
 Keep changes focused. Explain the problem, resulting behavior and tests performed.
 Check keyboard and mouse behavior, focus, errors and lifetime when changing UI.
 

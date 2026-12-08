@@ -13,6 +13,7 @@ extern crate alloc;
 extern crate deados_startup;
 
 mod clock;
+mod computer;
 mod desktop;
 mod display;
 mod menu;
@@ -245,10 +246,7 @@ unsafe extern "system" fn taskbar(
 /// Start a program by its command line, as the Run box would, and let it go.
 fn launch(command: &str) {
     // CreateProcessW may write to its command line, so it gets a copy.
-    let mut line = [0u16; 64];
-    for (unit, byte) in line[..63].iter_mut().zip(command.bytes()) {
-        *unit = u16::from(byte);
-    }
+    let mut line = win32::runtime::wide(command);
     let startup = StartupInfo::new();
     let mut information = ProcessInformation::new();
     let (none, unset) = (core::ptr::null(), core::ptr::null());

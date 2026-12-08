@@ -1,4 +1,5 @@
-/// Canonical DOS path within the current single-drive profile, including dot components.
+/// Canonical drive-qualified DOS paths, including dot components. Mount
+/// admission is a separate concern owned by the kernel.
 pub fn absolute(input: &[u16], directory: &[u16], output: &mut [u16]) -> Result<usize, u32> {
     if output.len() < 3 {
         return Err(206);
@@ -14,7 +15,7 @@ pub fn absolute(input: &[u16], directory: &[u16], output: &mut [u16]) -> Result<
     let mut raw = [0; 1024];
     let count;
     if input.len() >= 2 && input[1] == 58 {
-        if input.len() < 3 || !matches!(input[0], 67 | 99) || !matches!(input[2], 92 | 47) {
+        if input.len() < 3 || !drive(input[0]) || !matches!(input[2], 92 | 47) {
             return Err(3);
         }
         if input.len() > raw.len() {
@@ -29,7 +30,10 @@ pub fn absolute(input: &[u16], directory: &[u16], output: &mut [u16]) -> Result<
         if input.len() + 2 > raw.len() {
             return Err(206);
         }
-        raw[..2].copy_from_slice(&[67, 58]);
+        if directory.len() < 3 || !drive(directory[0]) || directory[1] != 58 {
+            return Err(3);
+        }
+        raw[..2].copy_from_slice(&[directory[0], 58]);
         raw[2..2 + input.len()].copy_from_slice(input);
         count = input.len() + 2;
     } else {
@@ -45,10 +49,10 @@ pub fn absolute(input: &[u16], directory: &[u16], output: &mut [u16]) -> Result<
         raw[at..at + input.len()].copy_from_slice(input);
         count = at + input.len();
     }
-    if count < 3 || !matches!(raw[0], 67 | 99) || raw[1] != 58 || !matches!(raw[2], 92 | 47) {
+    if count < 3 || !drive(raw[0]) || raw[1] != 58 || !matches!(raw[2], 92 | 47) {
         return Err(3);
     }
-    output[..3].copy_from_slice(&[67, 58, 92]);
+    output[..3].copy_from_slice(&[(raw[0] as u8).to_ascii_uppercase() as u16, 58, 92]);
     let mut at = 3;
     for component in raw[3..count].split(|u| matches!(*u, 92 | 47)) {
         if component.is_empty() || component == [46] {
@@ -79,6 +83,9 @@ pub fn absolute(input: &[u16], directory: &[u16], output: &mut [u16]) -> Result<
     }
     Ok(at)
 }
+fn drive(unit: u16) -> bool {
+    (65..=90).contains(&unit) || (97..=122).contains(&unit)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +105,9 @@ mod tests {
         }
         assert_eq!(absolute(&[65], &directory, &mut []), Err(206));
         assert_eq!(absolute(&[65], &[], &mut out), Err(3));
-        assert_eq!(absolute(&[68, 58, 92, 65], &directory, &mut out), Err(3));
+        assert_eq!(absolute(&[68, 58, 92, 65], &directory, &mut out), Ok(4));
+        assert_eq!(&out[..4], &[68, 58, 92, 65]);
+        assert_eq!(absolute(&[92, 65], &[101, 58, 92, 66], &mut out), Ok(4));
+        assert_eq!(&out[..4], &[69, 58, 92, 65]);
     }
 }

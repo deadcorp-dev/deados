@@ -7,3 +7,4 @@ pub(crate) mod serial;
 pub(crate) mod storage;
 pub(crate) mod pci;
 pub(crate) mod rtl8139;
+pub(crate) mod virtblk;

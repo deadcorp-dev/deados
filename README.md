@@ -22,7 +22,7 @@
 ## Overview
 
 DeadOS targets compatibility with Microsoft's NT 10 kernel and Windows
-applications. Version **0.1.7** boots to a desktop and includes:
+applications. Version **0.1.8** boots to a desktop and includes:
 
 | Component | Current capabilities |
 | --- | --- |
@@ -31,10 +31,11 @@ applications. Version **0.1.7** boots to a desktop and includes:
 | Accessories | Native Rust Notepad, Calculator and Minefield |
 | Executables | PE loader and shared NT/Win32 providers |
 | System services | Basic NT/Win32 services |
-| Storage | Persistent file storage |
+| Storage | Persistent system disk, My Computer, VirtIO block devices, initial native Rust FAT12/16/32, NTFS and exFAT file access |
 | Networking | QEMU RTL8139 Ethernet, DHCP IPv4 configuration, ARP and local ICMP |
 
-The project is at an early stage. Application and hardware support are limited.
+The project uses no third-party Cargo dependencies. The project is at an early
+stage; application, hardware and filesystem support are limited.
 
 ## Build
 

@@ -79,6 +79,12 @@ unsafe extern "system" {
     pub fn FreeLibrary(module: Handle) -> i32;
     pub fn ExpandEnvironmentStringsW(source: *const u16, dest: *mut u16, size: u32) -> u32;
     pub fn GetFileAttributesW(path: *const u16) -> u32;
+    pub fn GetLogicalDrives() -> u32;
+    pub fn GetLogicalDriveStringsW(count: u32, buffer: *mut u16) -> u32;
+    pub fn GetDriveTypeW(root: *const u16) -> u32;
+    pub fn GetVolumeInformationW(root: *const u16, label: *mut u16, label_size: u32,
+        serial: *mut u32, maximum: *mut u32, flags: *mut u32, filesystem: *mut u16,
+        filesystem_size: u32) -> i32;
     pub fn CreateFileW(
         path: *const u16,
         access: u32,

@@ -29,7 +29,8 @@ const SOURCE_BYTES: usize = 2 * 1024 * 1024;
 static mut SOURCES: [[u8; SOURCE_BYTES]; SLOTS] = [[0; SOURCE_BYTES]; SLOTS];
 // Sole CPU, non-reentrant process construction. These two buffers are staging,
 // not process storage; every mapped DLL page is copied into its own owned frame.
-static mut DLL_IMAGE: [u8; IMAGE_BYTES] = [0; IMAGE_BYTES];
+const DLL_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+static mut DLL_IMAGE: [u8; DLL_IMAGE_BYTES] = [0; DLL_IMAGE_BYTES];
 static mut BINDINGS: [Binding; 1024] = [Binding::EMPTY; 1024];
 
 pub(super) struct Loaded {

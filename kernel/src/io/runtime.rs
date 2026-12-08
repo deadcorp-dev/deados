@@ -1,22 +1,23 @@
 //! Runtime I/O ownership; init constructs it, shutdown quiesces real backends.
-use crate::drivers::{display::Display, input::Controller, serial::Serial, storage::Ata};
+use crate::drivers::{display::Display, input::Controller, serial::Serial, virtblk};
 use core::fmt::Write;
-use deados_kernel::io::{
-    fs::Mounted,
-    pnp::{DeviceId, Manager},
-};
+use deados_kernel::io::pnp::{DeviceId, Manager};
 #[path = "network.rs"]
 mod network;
 pub(crate) use network::Network;
-pub(crate) type DataVolume = Mounted<'static, Ata>;
+#[path = "mounts.rs"]
+mod mounts;
+pub(crate) use mounts::{DataVolume, Stores};
 pub(crate) struct Devices {
-    pub(crate) manager: Manager<4>,
+    pub(crate) manager: Manager<8>,
     pub(crate) display: DeviceId,
     pub(crate) bochs_video: bool,
     pub(crate) input: DeviceId,
     pub(crate) storage: DeviceId,
     pub(crate) network_id: Option<DeviceId>,
     pub(crate) network: Option<Network>,
+    pub(crate) external: [Option<virtblk::Disk>; virtblk::DISKS],
+    pub(crate) external_ids: [Option<DeviceId>; virtblk::DISKS],
 }
 impl Devices {
     /// Project the retained PnP owner state, not simulated PCI inventory.
@@ -29,6 +30,7 @@ impl Devices {
             "DEADOS\\I8042" => ("i8042 keyboard and mouse controller", "System"),
             "DEADOS\\ATA_PIO" => ("Primary ATA PIO controller", "hdc"),
             "PCI\\VEN_10EC&DEV_8139" => ("Realtek RTL8139 PCI Ethernet Adapter", "Net"),
+            "PCI\\VEN_1AF4&DEV_1001" => ("VirtIO Block Device", "DiskDrive"),
             _ => (node.hardware, "Unknown"),
         };
         let (status, problem) = match node.state {
@@ -70,11 +72,29 @@ impl Devices {
                 .expect("network DMA quiescence");
         }
         if let Some(storage) = storage {
-            self.manager
-                .stop(self.storage, || {
-                    storage.store.flush().map_err(|_| 0xc0000185)
-                })
-                .expect("data-device quiescence");
+            if storage.store.has_boot() {
+                self.manager
+                    .stop(self.storage, || {
+                        storage.store.flush_boot().map_err(|_| 0xc0000185)
+                    })
+                    .expect("data-device quiescence");
+            }
+            for (index, id) in self.external_ids.iter().copied().enumerate() {
+                if let Some(id) = id.filter(|id| {
+                    self.manager
+                        .device(*id)
+                        .is_ok_and(|n| n.state == deados_kernel::io::pnp::State::Started)
+                }) {
+                    if let Err(error) = self.manager.stop(id, || {
+                        storage.store.stop_external(index).map_err(|_| 0xc0000185)
+                    }) {
+                        let _ = writeln!(
+                            Serial::emergency(),
+                            "deados: optional disk stop failed {error:?}"
+                        );
+                    }
+                }
+            }
         }
         self.manager
             .stop(self.input, || input.stop().map_err(|_| 0xc0000185))

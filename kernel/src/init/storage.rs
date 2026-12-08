@@ -1,8 +1,14 @@
 //! One-time donation, mounting and bootstrap of the owned persistent data disk.
-use crate::{drivers::storage::Ata, io::DataVolume};
+use crate::{
+    drivers::{
+        storage::Ata,
+        virtblk::{DISKS, Disk},
+    },
+    io::{DataVolume, Stores},
+};
 use deados_kernel::io::{
     Basic, Buffers, Kind,
-    fs::{self, Mounted, Store},
+    fs::{self, Store},
     storage::Error,
 };
 static mut ROOTS: [[u8; fs::ROOT_BYTES]; 2] = [[0; fs::ROOT_BYTES]; 2];
@@ -15,12 +21,25 @@ static mut STAGING: [u8; fs::CAPACITY] = [0; fs::CAPACITY];
 pub(crate) unsafe fn mount(
     volume: &mut crate::init::files::SystemVolume,
     device: Option<Ata>,
+    external: [Option<Disk>; DISKS],
 ) -> Result<Option<DataVolume>, Error> {
+    if device.is_none() && external.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let scratch = unsafe { &mut *(&raw mut STAGING) };
+    let boot = unsafe { mount_boot(volume, device, scratch) }?;
+    let store = unsafe { Stores::mount(boot, external, volume, scratch) };
+    Ok(Some(DataVolume { store, scratch }))
+}
+unsafe fn mount_boot(
+    volume: &mut crate::init::files::SystemVolume,
+    device: Option<Ata>,
+    scratch: &mut [u8; fs::CAPACITY],
+) -> Result<Option<Store<'static, Ata>>, Error> {
     let Some(device) = device else {
         return Ok(None);
     };
     let mut store = Store::mount(device, unsafe { &mut *(&raw mut ROOTS) })?;
-    let scratch = unsafe { &mut *(&raw mut STAGING) };
     let names = unsafe { &mut *(&raw mut NAMES) };
     let data = unsafe { &mut *(&raw mut DATA) };
     for (name, data) in names.iter_mut().zip(data.iter_mut()) {
@@ -81,7 +100,8 @@ pub(crate) unsafe fn mount(
             Err(_) => return Err(Error::Corrupt),
         }
     }
-    Ok(Some(Mounted { store, scratch }))
+    volume.allow_root_creation();
+    Ok(Some(store))
 }
 pub(crate) fn verify(volume: &mut crate::init::files::SystemVolume, mounted: &mut DataVolume) {
     use core::fmt::Write;
@@ -118,7 +138,7 @@ pub(crate) fn verify(volume: &mut crate::init::files::SystemVolume, mounted: &mu
                 .replace_data(id, &expected, basic)
                 .expect("durable data and root commit");
             volume.write_at(node, 0, &expected, 3).unwrap();
-            mounted.store.flush().expect("device flush");
+            mounted.store.flush_boot().expect("device flush");
             let _ = writeln!(
                 crate::drivers::serial::Serial::emergency(),
                 "deados: storage probe created bytes=1537"

@@ -30,30 +30,29 @@ impl Function {
     }
 }
 
-pub(crate) fn find(vendor: u16, device: u16, class: u16) -> Option<Function> {
-    let id = u32::from(vendor) | (u32::from(device) << 16);
-    for dev in 0..32 {
-        let first = Function {
-            device: dev,
-            function: 0,
-        };
-        if first.read(0) as u16 == 0xffff {
-            continue;
-        }
-        let functions = if first.read(0x0c) & (1 << 23) != 0 {
-            8
-        } else {
-            1
-        };
-        for function in 0..functions {
-            let found = Function {
+pub(crate) fn functions() -> impl Iterator<Item = Function> {
+    (0..32)
+        .flat_map(|dev| {
+            let first = Function {
+                device: dev,
+                function: 0,
+            };
+            let count = if first.read(0) as u16 == 0xffff {
+                0
+            } else if first.read(0x0c) & (1 << 23) != 0 {
+                8
+            } else {
+                1
+            };
+            (0..count).map(move |function| Function {
                 device: dev,
                 function,
-            };
-            if found.read(0) == id && found.read(8) >> 16 == u32::from(class) {
-                return Some(found);
-            }
-        }
-    }
-    None
+            })
+        })
+        .filter(|function| function.read(0) as u16 != 0xffff)
+}
+
+pub(crate) fn find(vendor: u16, device: u16, class: u16) -> Option<Function> {
+    let id = u32::from(vendor) | (u32::from(device) << 16);
+    functions().find(|found| found.read(0) == id && found.read(8) >> 16 == u32::from(class))
 }

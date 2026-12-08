@@ -99,6 +99,7 @@ struct Entry<'a> {
     images: u32,
     deleted: bool,
     linked: bool,
+    mount: bool,
     id: u64,
 }
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +193,7 @@ impl<'a, const N: usize> Volume<'a, N> {
             images: 0,
             deleted: false,
             linked: true,
+            mount: false,
             id: 1,
         });
         Ok(Self {
@@ -300,6 +302,7 @@ impl<'a, const N: usize> Volume<'a, N> {
                     images: 0,
                     deleted: false,
                     linked: true,
+                    mount: false,
                     id: self.fresh_id(index)?,
                 });
             }
@@ -314,6 +317,7 @@ impl<'a, const N: usize> Volume<'a, N> {
             images: 0,
             deleted: false,
             linked: true,
+            mount: false,
             id: self.fresh_id(index)?,
         });
         Ok(())
@@ -323,7 +327,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         Ok(Info {
             basic: entry.basic,
             length: entry.data.length(),
-            writable: matches!(entry.name, Path::Owned { .. })
+            writable: (entry.mount || matches!(entry.name, Path::Owned { .. }))
                 && (node.kind() == Kind::Directory || entry.basic.attributes & 1 == 0),
             revision: entry.revision,
             deleted: entry.deleted,
@@ -437,9 +441,41 @@ impl<'a, const N: usize> Volume<'a, N> {
             images: 0,
             deleted: false,
             linked: true,
+            mount: false,
             id,
         });
         Ok(self.node(index))
+    }
+    /// Publish a permanent volume mount point without giving it an ordinary
+    /// writable name buffer or a removable on-disk file identity.
+    pub fn mount_directory(&mut self, path: &'a [u16], writable: bool) -> Result<Node<'a>, Error> {
+        self.admit_name(path)?;
+        if self.find(path, true).is_some() {
+            return Err(Error::Duplicate);
+        }
+        self.parent(path)?;
+        let index = self.available()?;
+        self.entries[index] = Some(Entry {
+            name: Path::Borrowed(path),
+            data: Data::Directory(None),
+            basic: Basic {
+                times: [0; 4],
+                attributes: 16,
+            },
+            revision: 0,
+            descriptions: 0,
+            images: 0,
+            deleted: false,
+            linked: true,
+            mount: writable,
+            id: self.fresh_id(index)?,
+        });
+        Ok(self.node(index))
+    }
+    /// Persistent data storage makes the system root a writable directory
+    /// for new files without making the immutable boot modules writable.
+    pub fn allow_root_creation(&mut self) {
+        self.entries[0].as_mut().unwrap().mount = true;
     }
     pub fn parent(&self, path: &[u16]) -> Result<Node<'a>, Error> {
         let end = path.iter().rposition(|u| *u == 92).ok_or(Error::Name)?;
@@ -694,6 +730,9 @@ impl<'a, const N: usize> Volume<'a, N> {
         Ok(())
     }
     pub fn can_delete(&self, node: Node<'a>) -> Result<(), Error> {
+        if self.entry(node)?.mount {
+            return Err(Error::ReadOnly);
+        }
         if self.info(node)?.images != 0 {
             return Err(Error::Image);
         }
@@ -855,6 +894,32 @@ mod tests {
     use std::vec::Vec;
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
+    }
+    #[test]
+    fn persistent_root_can_admit_files_but_mount_points_are_not_removable() {
+        let root = wide("\\Device\\BootVolume");
+        let mount = wide("\\Device\\BootVolume\\Volumes");
+        let drive = wide("\\Device\\BootVolume\\Volumes\\D");
+        let file = wide("\\Device\\BootVolume\\test.txt");
+        let foreign = wide("\\Device\\BootVolume\\Volumes\\D\\test.txt");
+        let mut name = [0u16; 128];
+        let mut bytes = [0u8; 64];
+        let mut volume = Volume::<8>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut bytes,
+            })
+            .unwrap();
+        assert_eq!(volume.can_create(&file), Err(Error::ReadOnly));
+        volume.allow_root_creation();
+        assert_eq!(volume.can_create(&file), Ok(()));
+        let root = volume.lookup(None, &root, true).unwrap();
+        assert_eq!(volume.can_delete(root), Err(Error::ReadOnly));
+        volume.mount_directory(&mount, false).unwrap();
+        let drive = volume.mount_directory(&drive, true).unwrap();
+        assert_eq!(volume.can_create(&foreign), Ok(()));
+        assert_eq!(volume.can_delete(drive), Err(Error::ReadOnly));
     }
     #[test]
     fn file_loans_metadata_relative_names_and_short_reads_share_actual_storage() {

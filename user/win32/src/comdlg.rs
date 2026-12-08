@@ -4,6 +4,7 @@ use crate::*;
 use alloc::vec::Vec;
 use core::{ffi::c_void, ptr};
 const DIRECTORY: i32 = 0x483;
+const DRIVE: i32 = 0x471;
 const UP: i32 = 0x401;
 const LIST: i32 = 0x460;
 const NAME: i32 = 0x480;
@@ -61,6 +62,8 @@ struct Picker {
     reloading: bool,
     error: u32,
     readonly: bool,
+    save: bool,
+    drives: Vec<u16>,
 }
 static mut EXTENDED_ERROR: u32 = 0;
 fn copy(value: &[u16]) -> Result<Vec<u16>, u32> {
@@ -254,6 +257,13 @@ unsafe fn refresh(window: Handle) -> Result<(), u32> {
         if SetWindowTextW(GetDlgItem(window, DIRECTORY), directory.as_ptr()) == 0 {
             return Err(GetLastError());
         }
+        if let Some(index) = (*raw)
+            .drives
+            .iter()
+            .position(|&d| Some(&d) == (*raw).directory.first())
+        {
+            SendMessageW(GetDlgItem(window, DRIVE), 0x14e, index, 0);
+        }
         let list = GetDlgItem(window, LIST);
         SendMessageW(list, 0x184, 0, 0);
         for index in 0..(*raw).rows.len() {
@@ -310,7 +320,13 @@ unsafe fn report(window: Handle, error: u32) {
     message[prefix.len()..end].copy_from_slice(&digits[start..]);
     message[end] = 41;
     unsafe {
-        MessageBoxW(window, message.as_ptr(), wide::<5>("Open\0").as_ptr(), 0x10);
+        let raw = state(window);
+        let caption = if !raw.is_null() && (*raw).save {
+            &wide::<8>("Save As\0")[..]
+        } else {
+            &wide::<5>("Open\0")[..]
+        };
+        MessageBoxW(window, message.as_ptr(), caption.as_ptr(), 0x10);
     }
 }
 unsafe fn navigate(window: Handle, path: Vec<u16>) -> Result<(), u32> {
@@ -426,7 +442,24 @@ unsafe fn accept(window: Handle, from_list: bool) -> Result<(), u32> {
         if (*raw).flags & FILE_MUST_EXIST != 0 {
             attr?;
         }
-        if attr.is_ok() {
+        if (*raw).save {
+            if attr.is_ok()
+                && (*raw).flags & 2 != 0
+                && MessageBoxW(
+                    window,
+                    wide::<36>("Replace the existing selected file?\0").as_ptr(),
+                    wide::<8>("Save As\0").as_ptr(),
+                    0x34 | 0x100,
+                ) != 6
+            {
+                return Ok(());
+            }
+            if let Err(error) = attr {
+                if error != 2 && error != 3 {
+                    return Err(error);
+                }
+            }
+        } else if attr.is_ok() {
             let terminated = file_util::terminated(&path)?;
             let file = CreateFileW(terminated.as_ptr(), 0x80000000, 7, ptr::null(), 3, 0x80, 0);
             if file == usize::MAX {
@@ -492,6 +525,15 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
         if message == 0x110 {
             SetWindowLongPtrW(window, 16, lp);
             let raw = lp as *mut Picker;
+            let drives = GetDlgItem(window, DRIVE);
+            for &letter in &(*raw).drives {
+                let label = [letter, 58, 92, 0];
+                if SendMessageW(drives, 0x143, 0, label.as_ptr() as isize) < 0 {
+                    (*raw).error = 8;
+                    EndDialog(window, 0);
+                    return 1;
+                }
+            }
             let filter = GetDlgItem(window, FILTER);
             for item in &(*raw).filters {
                 let label = terminated(&item.label);
@@ -546,6 +588,33 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
             let code = wp >> 16;
             let result = if id == 1 {
                 accept(window, GetFocus() == GetDlgItem(window, LIST))
+            } else if id == DRIVE && code == 1 {
+                let index = SendMessageW(GetDlgItem(window, DRIVE), 0x147, 0, 0);
+                if let Some(&letter) = (&(*raw).drives).get(index as usize) {
+                    let previous_name = if (*raw).save {
+                        text(GetDlgItem(window, NAME)).ok()
+                    } else {
+                        None
+                    };
+                    let result = copy(&[letter, 58, 92]).and_then(|p| navigate(window, p));
+                    if result.is_ok() {
+                        if let Some(name) = previous_name {
+                            let _ = set_text(GetDlgItem(window, NAME), &name);
+                        }
+                    }
+                    if result.is_err() {
+                        if let Some(old) = (*raw)
+                            .drives
+                            .iter()
+                            .position(|&d| Some(&d) == (*raw).directory.first())
+                        {
+                            SendMessageW(GetDlgItem(window, DRIVE), 0x14e, old, 0);
+                        }
+                    }
+                    result
+                } else {
+                    Ok(())
+                }
             } else if id == UP {
                 up(window)
             } else if id == LIST && code == 2 {
@@ -591,7 +660,7 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
         0
     }
 }
-unsafe fn choose(request: *mut OpenFileName) -> Result<bool, (u32, u32)> {
+unsafe fn choose(request: *mut OpenFileName, save: bool) -> Result<bool, (u32, u32)> {
     if request.is_null() {
         return Err((2, 87));
     }
@@ -599,7 +668,16 @@ unsafe fn choose(request: *mut OpenFileName) -> Result<bool, (u32, u32)> {
     if config.size as usize != core::mem::size_of::<OpenFileName>() {
         return Err((1, 87));
     }
-    let admitted = 0x80000 | 0x800 | 0x1000 | 8 | 4 | 1 | 0x400 | 0x200000 | 0x40000;
+    let admitted = 0x80000
+        | 0x800
+        | 0x1000
+        | 8
+        | 4
+        | 1
+        | 0x400
+        | 0x200000
+        | 0x40000
+        | if save { 2 } else { 0 };
     if config.flags & !admitted != 0
         || !config.custom_filter.is_null()
         || config.hook != 0
@@ -649,21 +727,30 @@ unsafe fn choose(request: *mut OpenFileName) -> Result<bool, (u32, u32)> {
         let index = if index < filters.len() { index } else { 0 };
         let extension = unsafe { captured(config.default_extension, 511) }?;
         let title = if config.title.is_null() {
-            copy(&wide::<4>("Open"))?
+            if save {
+                copy(&wide::<7>("Save As"))?
+            } else {
+                copy(&wide::<4>("Open"))?
+            }
         } else {
             unsafe { captured(config.title, 63) }?
         };
         let mut builder = builder::Builder::new(
             [0, 0, 320, 248],
             &title,
-            if config.flags & 4 == 0 { 12 } else { 11 },
+            if !save && config.flags & 4 == 0 {
+                13
+            } else {
+                12
+            },
         )?;
         for (class, id, rect, style, label) in [
             (0x82, 0xffff, [8, 8, 44, 12], 0, "&Look in:"),
+            (0x85, DRIVE, [54, 6, 42, 84], 0x10000 | 3, ""),
             (
                 0x81,
                 DIRECTORY,
-                [54, 6, 204, 14],
+                [100, 6, 158, 14],
                 0x10000 | 0x800000 | 0x80,
                 "",
             ),
@@ -683,7 +770,13 @@ unsafe fn choose(request: *mut OpenFileName) -> Result<bool, (u32, u32)> {
                 0x10000 | 0x800000 | 0x80,
                 "",
             ),
-            (0x80, 1, [248, 172, 64, 15], 0x10000 | 1, "&Open"),
+            (
+                0x80,
+                1,
+                [248, 172, 64, 15],
+                0x10000 | 1,
+                if save { "&Save" } else { "&Open" },
+            ),
             (0x82, 0xffff, [8, 200, 45, 12], 0, "Files of &type:"),
             (0x85, FILTER, [54, 194, 184, 72], 0x10000 | 0x200000 | 3, ""),
             (0x80, 2, [248, 196, 64, 15], 0x10000, "Cancel"),
@@ -692,7 +785,7 @@ unsafe fn choose(request: *mut OpenFileName) -> Result<bool, (u32, u32)> {
             let label = label.encode_utf16().collect::<Vec<_>>();
             builder.item(class, id as u16, style, rect, &label)?;
         }
-        if config.flags & 4 == 0 {
+        if !save && config.flags & 4 == 0 {
             builder.item(
                 0x80,
                 READONLY as u16,
@@ -701,6 +794,7 @@ unsafe fn choose(request: *mut OpenFileName) -> Result<bool, (u32, u32)> {
                 &wide::<18>("Open as &read-only"),
             )?;
         }
+        let drive_mask = unsafe { GetLogicalDrives() };
         Ok((
             builder,
             Picker {
@@ -716,6 +810,11 @@ unsafe fn choose(request: *mut OpenFileName) -> Result<bool, (u32, u32)> {
                 reloading: false,
                 error: 0,
                 readonly: config.flags & 1 != 0,
+                save,
+                drives: (0..26)
+                    .filter(|&i| drive_mask & (1 << i) != 0)
+                    .map(|i| 65 + i as u16)
+                    .collect(),
             },
         ))
     })();
@@ -795,10 +894,17 @@ unsafe fn choose(request: *mut OpenFileName) -> Result<bool, (u32, u32)> {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetOpenFileNameW(request: *mut OpenFileName) -> i32 {
+    unsafe { pick(request, false) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSaveFileNameW(request: *mut OpenFileName) -> i32 {
+    unsafe { pick(request, true) }
+}
+unsafe fn pick(request: *mut OpenFileName, save: bool) -> i32 {
     unsafe {
         EXTENDED_ERROR = 0;
     }
-    match unsafe { choose(request) } {
+    match unsafe { choose(request, save) } {
         Ok(result) => {
             unsafe {
                 EXTENDED_ERROR = 0;

@@ -57,6 +57,47 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
             };
             world.scheduler.current_context_mut().unwrap().registers.rax = result;
         }
+        abi::VOLUME_QUERY_SERVICE => {
+            let storage = world.storage.as_ref().map(|s| &s.store);
+            let result = if frame.r10 == 0 {
+                (b'D'..=b'G').fold(1u64 << 2, |mask, letter| {
+                    mask | if storage.is_some_and(|s| s.info(u16::from(letter)).is_some()) {
+                        1 << (letter - b'A')
+                    } else {
+                        0
+                    }
+                })
+            } else {
+                let mut info = abi::VolumeQuery::default();
+                if frame.r10 == u64::from(b'C') {
+                    info.letter = u32::from(b'C');
+                    info.format = 6;
+                    info.mounted = 1;
+                    info.writable = u32::from(storage.is_some_and(|s| s.has_boot()));
+                    info.maximum_component = 255;
+                    info.label[..6].copy_from_slice(&abi::ascii_wide::<6>("DeadOS"));
+                } else if let Some((layout, mounted)) =
+                    u16::try_from(frame.r10).ok().and_then(|l| storage?.info(l))
+                {
+                    info.letter = frame.r10 as u32;
+                    info.format = layout.format as u32;
+                    info.mounted = u32::from(mounted);
+                    info.writable = u32::from(mounted);
+                    info.sectors = layout.sectors;
+                    info.serial = layout.serial;
+                    info.maximum_component = if mounted { 255 } else { 0 };
+                    info.label = layout.label;
+                }
+                if info.letter == 0 {
+                    0
+                } else if world.write(slot, frame.rdx, &info).is_ok() {
+                    1
+                } else {
+                    u64::MAX
+                }
+            };
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
         abi::PERFORMANCE_INFO_SERVICE => {
             let data = world.performance_info();
             let result = world.write(slot, frame.r10, &data).is_ok();

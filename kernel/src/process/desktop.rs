@@ -147,11 +147,11 @@ pub(crate) unsafe fn run(
     let crate::init::Services {
         mut files,
         registry,
-        devices,
+        mut devices,
         disk,
     } = services;
     let mut storage =
-        unsafe { crate::init::storage::mount(&mut files, disk) }.expect("owned data volume mount");
+        unsafe { crate::init::storage::mount(&mut files, disk, core::mem::take(&mut devices.external)) }.expect("owned data volume mount");
     let _ = writeln!(
         Serial::emergency(),
         "deados: persistent storage mounted={}",

@@ -184,19 +184,31 @@ fn resolve_name(
     };
     if root.is_none() && path.starts_with(&[92, 63, 63, 92]) {
         if path.len() < 7
-            || !(path[4] == 67 || (flags & 0x40 != 0 && path[4] == 99))
+            || !(65..=90).contains(&path[4]) && !(flags & 0x40 != 0 && (97..=122).contains(&path[4]))
             || path[5] != 58
             || path[6] != 92
         {
             return Err(0xc000003a);
         }
         const PREFIX: [u16; 18] = deados_abi::ascii_wide("\\Device\\BootVolume");
-        let length = PREFIX.len() + path.len() - 6;
+        let letter = (path[4] as u8).to_ascii_uppercase() as u16;
+        let prefix_len = if letter == b'C' as u16 {
+            translated[..PREFIX.len()].copy_from_slice(&PREFIX);
+            PREFIX.len()
+        } else {
+            let Some(storage) = world.storage.as_ref() else { return Err(0xc000003a); };
+            if storage.store.info(letter).is_none() { return Err(0xc000003a); }
+            if !storage.store.mounted(letter) { return Err(0xc000014f); }
+            let prefix = deados_kernel::io::foreign::MOUNT_PREFIX;
+            translated[..prefix.len()].copy_from_slice(&prefix);
+            translated[prefix.len()..prefix.len() + 2].copy_from_slice(&[92, letter]);
+            prefix.len() + 2
+        };
+        let length = prefix_len + path.len() - 6;
         if length > translated.len() {
             return Err(0xc0000106);
         }
-        translated[..PREFIX.len()].copy_from_slice(&PREFIX);
-        translated[PREFIX.len()..length].copy_from_slice(&path[6..]);
+        translated[prefix_len..length].copy_from_slice(&path[6..]);
         path = &translated[..length];
     }
     let trailing = path.last() == Some(&92) && path.len() > 1;
@@ -723,7 +735,7 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     Ok(0)
 }
 fn flush(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
-    file(world, slot, frame.r10, 0)?;
+    let node = file(world, slot, frame.r10, 0)?.node();
     if granted(world, slot, frame.r10)? & 6 == 0 {
         return Err(0xc0000022);
     }
@@ -733,7 +745,7 @@ fn flush(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         .as_mut()
         .ok_or(UNSUPPORTED)?
         .store
-        .flush()
+        .flush_id(node.identifier())
         .map_err(storage_error)?;
     io.publish(world, slot, 0, 0)?;
     Ok(0)

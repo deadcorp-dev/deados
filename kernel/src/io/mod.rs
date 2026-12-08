@@ -3,6 +3,10 @@
 pub mod directory;
 mod file;
 pub mod fs;
+pub mod foreign;
+pub mod fat;
+pub mod exfat;
+pub mod ntfs;
 pub mod pnp;
 pub mod storage;
 mod volume;

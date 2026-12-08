@@ -6,6 +6,17 @@ ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--iso',action='store_true')
 a=p.parse_args()
+# Keep the OS dependency-free across the kernel, applications and separately
+# built DLL workspaces. Host build tools and the Rust toolchain are not cargo
+# dependencies of the OS. Inspect resolved packages (including transitive
+# dependencies) rather than relying on a particular Cargo.toml's spelling.
+for manifest in ('Cargo.toml','user/Cargo.toml','user/runtime/Cargo.toml','user/msvcrt/Cargo.toml'):
+    metadata=json.loads(subprocess.check_output(['cargo','metadata','--format-version=1','--locked','--offline',
+        '--manifest-path',str(ROOT/manifest)],cwd=ROOT,text=True))
+    for package in metadata['packages']:
+        path=Path(package['manifest_path']).resolve()
+        if package['source'] is not None or not path.is_relative_to(ROOT) or not package['name'].startswith('deados-'):
+            raise RuntimeError(f"External Cargo dependency in {manifest}: {package['name']} ({path})")
 sysroot=Path(subprocess.check_output(['rustc','--print','sysroot'],text=True).strip())
 linker=sysroot/'lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe'
 (ROOT/'target').mkdir(exist_ok=True)

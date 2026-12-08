@@ -3,7 +3,7 @@ members = ["win32", "bindings", "helpers", "startup", "branding", "explorer", "r
 exclude = ["runtime", "msvcrt"]
 resolver = "3"
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
