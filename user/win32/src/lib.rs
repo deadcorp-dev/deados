@@ -67,7 +67,8 @@ mod exception;
 mod nls;
 mod unwind;
 pub use exception::{
-    GetErrorMode, SetErrorMode, SetUnhandledExceptionFilter, UnhandledExceptionFilter,
+    GetErrorMode, GetThreadErrorMode, SetErrorMode, SetThreadErrorMode,
+    SetUnhandledExceptionFilter, UnhandledExceptionFilter,
 };
 pub use unwind::{
     RtlCaptureContext, RtlLookupFunctionEntry, RtlRestoreContext, RtlUnwindEx, RtlVirtualUnwind,
@@ -94,6 +95,7 @@ pub use window_query::{
 pub mod process;
 mod processors;
 mod snapshot;
+mod synchronization;
 pub use abi::Size;
 pub use abi::{Message, Point, Rect};
 pub use files::{
@@ -117,7 +119,8 @@ pub use process::{
 };
 pub use process::{
     CreateThread, ExitThread, GetCurrentThread, GetExitCodeProcess, GetExitCodeThread,
-    WaitForSingleObject,
+    GetThreadPriority, ResumeThread, SetThreadPriority, SuspendThread, TlsAlloc, TlsFree,
+    TlsGetValue, TlsSetValue, WaitForSingleObject,
 };
 pub use processors::{
     GetActiveProcessorCount, GetActiveProcessorGroupCount, GetCurrentProcessorNumber,
@@ -126,6 +129,7 @@ pub use snapshot::{
     CreateToolhelp32Snapshot, GetProcessTimes, GetSystemTimes, GlobalMemoryStatusEx,
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, OpenProcess, Process32FirstW, Process32NextW,
 };
+pub use synchronization::*;
 pub type Handle = usize;
 pub type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 pub const WM_CREATE: u32 = 1;

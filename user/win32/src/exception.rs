@@ -30,6 +30,32 @@ pub unsafe extern "system" fn SetErrorMode(value: u32) -> u32 {
     mode(1, u64::from(value & !4)) as u32
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetThreadErrorMode() -> u32 {
+    unsafe { crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 3, 0, 0, 0, 0, 0) as u32 }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadErrorMode(value: u32, old: *mut u32) -> i32 {
+    let status = unsafe {
+        crate::ntdll::invoke(
+            deados_abi::THREAD_SERVICE,
+            4,
+            u64::from(value),
+            old as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    if status < 0 {
+        unsafe {
+            crate::SetLastError(crate::files::status_error(status));
+        }
+        0
+    } else {
+        1
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetUnhandledExceptionFilter(
     filter: Option<ExceptionFilter>,
 ) -> Option<ExceptionFilter> {
@@ -70,7 +96,7 @@ pub unsafe extern "system" fn UnhandledExceptionFilter(exception: *mut Exception
                 }
             }
         }
-        if GetErrorMode() & 2 == 0 {
+        if (GetErrorMode() | GetThreadErrorMode()) & 2 == 0 {
             let mut text = crate::text::Text::<160>::new();
             text.push("An unhandled exception (0x");
             let digits = b"0123456789ABCDEF";

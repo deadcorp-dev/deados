@@ -1,0 +1,606 @@
+//! BSP-owned dispatcher objects and counted wait requests. APs are stopped
+//! before any call; readiness and acquisition are a single serialized step.
+use super::*;
+use deados_kernel::executive::dispatcher::{self, Kind, State};
+use deados_kernel::memory::Access;
+use deados_kernel::objects::Error as ObjectError;
+
+const INVALID: u32 = 0xc000000d;
+const INVALID_HANDLE: u32 = 0xc0000008;
+const TYPE_MISMATCH: u32 = 0xc0000024;
+const NO_MEMORY: u32 = 0xc000009a;
+const ACCESS_VIOLATION: u32 = 0xc0000005;
+const SYNCHRONIZE: u32 = 0x100000;
+const NAME_EXISTS: u32 = 0x40000000;
+const NOT_FOUND: u32 = 0xc0000034;
+
+#[derive(Debug)]
+pub(super) struct SyncObject {
+    state: State,
+    owner: Sid,
+    name: [u16; 260],
+}
+impl Secured for SyncObject {
+    fn descriptor(&self) -> Descriptor<'_> {
+        Descriptor {
+            owner: self.owner,
+            dacl: None,
+        }
+    }
+    fn mapping(&self) -> GenericMapping {
+        let modify = if self.state.kind() == Kind::Mutex {
+            1
+        } else {
+            2
+        };
+        GenericMapping {
+            read: 0x20001,
+            write: 0x20000 | modify,
+            execute: 0x120000,
+            all: self.valid_access(),
+        }
+    }
+    fn valid_access(&self) -> u32 {
+        if self.state.kind() == Kind::Mutex {
+            0x1f0001
+        } else {
+            0x1f0003
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum WaitTarget {
+    Process(Reference),
+    Thread(Reference),
+    Sync(Reference),
+}
+#[derive(Debug)]
+pub(crate) struct WaitRequest {
+    targets: [Option<WaitTarget>; abi::MAX_WAIT_OBJECTS],
+    count: usize,
+    all: bool,
+    pub(super) deadline: Option<u64>,
+}
+impl WaitRequest {
+    fn new(count: usize, all: bool, deadline: Option<u64>) -> Self {
+        Self {
+            targets: core::array::from_fn(|_| None),
+            count,
+            all,
+            deadline,
+        }
+    }
+}
+fn handle_error(e: ObjectError) -> u32 {
+    if e == ObjectError::AccessDenied {
+        0xc0000022
+    } else {
+        INVALID_HANDLE
+    }
+}
+fn state_error(e: dispatcher::Error) -> u32 {
+    match e {
+        dispatcher::Error::WrongKind => TYPE_MISMATCH,
+        dispatcher::Error::InvalidCount => INVALID,
+        dispatcher::Error::Limit => 0xc0000047,
+        dispatcher::Error::NotOwner => 0xc0000046,
+        dispatcher::Error::RecursionLimit => 0xc0000191,
+    }
+}
+fn kind(raw: u32) -> Result<Kind, u32> {
+    match raw {
+        0 => Ok(Kind::Event),
+        1 => Ok(Kind::Mutex),
+        2 => Ok(Kind::Semaphore),
+        _ => Err(INVALID),
+    }
+}
+impl World {
+    fn sync_name(&self, slot: usize, address: u64) -> Result<[u16; 260], u32> {
+        let mut name = [0u16; 260];
+        if address == 0 {
+            return Ok(name);
+        }
+        let len = (|| {
+            for at in 0..name.len() {
+                let unit = self
+                    .read::<u16>(
+                        slot,
+                        address
+                            .checked_add((at * 2) as u64)
+                            .ok_or(ACCESS_VIOLATION)?,
+                    )
+                    .map_err(|_| ACCESS_VIOLATION)?;
+                name[at] = unit;
+                if unit == 0 {
+                    return Ok(at);
+                }
+            }
+            Err(0xc0000033u32)
+        })()?;
+        const LOCAL: [u16; 6] = abi::ascii_wide("Local\\");
+        const GLOBAL: [u16; 7] = abi::ascii_wide("Global\\");
+        let skip = if name[..len].starts_with(&LOCAL) {
+            6
+        } else if name[..len].starts_with(&GLOBAL) {
+            7
+        } else {
+            0
+        };
+        if name[skip..len].contains(&92) || (skip != 0 && len == skip) {
+            return Err(0xc0000033);
+        }
+        // The desktop has one session; unprefixed and Local\\ names are
+        // aliases. Global\\ remains in the separate global namespace.
+        if skip == 6 {
+            name.copy_within(6.., 0);
+            name[254..].fill(0);
+        }
+        Ok(name)
+    }
+
+    pub(crate) fn sync_call(&mut self, slot: usize, operation: u64, a: u64, b: u64, c: u64) -> u32 {
+        let result = match operation {
+            abi::SYNC_CREATE | abi::SYNC_OPEN => {
+                self.sync_create(slot, a, operation == abi::SYNC_OPEN)
+            }
+            abi::SYNC_SET_EVENT
+            | abi::SYNC_RESET_EVENT
+            | abi::SYNC_RELEASE_MUTEX
+            | abi::SYNC_RELEASE_SEMAPHORE => self.sync_modify(slot, operation, a, b, c).map(|_| 0),
+            _ => Err(INVALID),
+        };
+        result.unwrap_or_else(|e| e)
+    }
+
+    fn sync_create(&mut self, slot: usize, address: u64, open: bool) -> Result<u32, u32> {
+        let request: abi::SyncCreate = self.read(slot, address).map_err(|_| ACCESS_VIOLATION)?;
+        let kind = kind(request.kind)?;
+        if !self
+            .task(slot)
+            .space
+            .as_ref()
+            .unwrap()
+            .permits(request.output, 8, Access::Write)
+        {
+            return Err(ACCESS_VIOLATION);
+        }
+        let name = self.sync_name(slot, request.name)?;
+        // An empty string may create an unnamed object, but there is no
+        // named object to open. NT 10 reports invalid handle for this case.
+        if open && name[0] == 0 {
+            return Err(INVALID_HANDLE);
+        }
+        let process_ref = self.process_refs[slot].as_ref().unwrap();
+        let process = self.processes.inspect(process_ref).unwrap();
+        if process.handles().available() == 0 {
+            return Err(NO_MEMORY);
+        }
+        let token = process.token().clone();
+        let tid = self.scheduler.current().unwrap().raw();
+        let initial = if open {
+            None
+        } else {
+            Some(match kind {
+                Kind::Event if request.flags <= 1 => {
+                    State::event(request.flags != 0, request.initial != 0)
+                }
+                Kind::Mutex if request.flags == 0 => {
+                    State::mutex((request.initial != 0).then_some(tid))
+                }
+                Kind::Semaphore if request.flags == 0 => {
+                    State::semaphore(request.initial, request.maximum).map_err(state_error)?
+                }
+                _ => return Err(INVALID),
+            })
+        };
+        // Named lookup takes a temporary reference, never an immortal name
+        // registry reference. Closing the last handle/wait destroys the name.
+        let found = if name[0] != 0 {
+            self.sync_objects
+                .retain_where(|object| object.name == name)
+                .map_err(|_| NO_MEMORY)?
+        } else {
+            None
+        };
+        let (reference, existing) = match found {
+            Some(reference) => {
+                if self.sync_objects.inspect(&reference).unwrap().state.kind() != kind {
+                    self.sync_objects.release(reference).unwrap();
+                    return Err(TYPE_MISMATCH);
+                }
+                (reference, true)
+            }
+            None if open => return Err(NOT_FOUND),
+            None => {
+                let state = initial.expect("create state");
+                (
+                    self.sync_objects
+                        .create(SyncObject {
+                            state,
+                            owner: token.user(),
+                            name,
+                        })
+                        .map_err(|_| NO_MEMORY)?,
+                    false,
+                )
+            }
+        };
+        let desired = if open {
+            request.flags
+        } else {
+            self.sync_objects
+                .inspect(&reference)
+                .unwrap()
+                .valid_access()
+        };
+        let result = self
+            .processes
+            .inspect_mut(process_ref)
+            .unwrap()
+            .handles_mut()
+            .open(
+                &mut self.sync_objects,
+                &reference,
+                &token,
+                desired,
+                HandleFlags::default(),
+            )
+            .map_err(|e| {
+                if matches!(e, ObjectError::Security(_) | ObjectError::AccessDenied) {
+                    0xc0000022
+                } else {
+                    NO_MEMORY
+                }
+            });
+        self.sync_objects.release(reference).unwrap();
+        let handle = result?;
+        self.write(slot, request.output, &u64::from(handle.raw()))
+            .expect("captured sync output");
+        Ok(if existing && !open { NAME_EXISTS } else { 0 })
+    }
+
+    fn sync_modify(
+        &mut self,
+        slot: usize,
+        op: u64,
+        handle: u64,
+        amount: u64,
+        previous: u64,
+    ) -> Result<(), u32> {
+        let handle = u32::try_from(handle).map_err(|_| INVALID_HANDLE)?;
+        if op == abi::SYNC_RELEASE_SEMAPHORE
+            && previous != 0
+            && !self
+                .task(slot)
+                .space
+                .as_ref()
+                .unwrap()
+                .permits(previous, 4, Access::Write)
+        {
+            return Err(ACCESS_VIOLATION);
+        }
+        let process = self
+            .processes
+            .inspect(self.process_refs[slot].as_ref().unwrap())
+            .unwrap();
+        let expected = match op {
+            abi::SYNC_SET_EVENT | abi::SYNC_RESET_EVENT => Kind::Event,
+            abi::SYNC_RELEASE_MUTEX => Kind::Mutex,
+            abi::SYNC_RELEASE_SEMAPHORE => Kind::Semaphore,
+            _ => return Err(INVALID),
+        };
+        let reference = process
+            .handles()
+            .reference(Handle::from_raw(handle), 0)
+            .map_err(handle_error)?;
+        if self
+            .sync_objects
+            .inspect(reference)
+            .map_err(|_| TYPE_MISMATCH)?
+            .state
+            .kind()
+            != expected
+        {
+            return Err(TYPE_MISMATCH);
+        }
+        let access = if expected == Kind::Mutex { 1 } else { 2 };
+        let reference = process
+            .handles()
+            .reference(Handle::from_raw(handle), access)
+            .map_err(handle_error)?;
+        let object = self
+            .sync_objects
+            .inspect_mut(reference)
+            .map_err(|_| TYPE_MISMATCH)?;
+        match op {
+            abi::SYNC_SET_EVENT => object.state.set_event(true).map_err(state_error),
+            abi::SYNC_RESET_EVENT => object.state.set_event(false).map_err(state_error),
+            abi::SYNC_RELEASE_MUTEX => object
+                .state
+                .release_mutex(self.scheduler.current().unwrap().raw())
+                .map_err(state_error),
+            abi::SYNC_RELEASE_SEMAPHORE => {
+                let count = object
+                    .state
+                    .release_semaphore(amount as u32 as i32)
+                    .map_err(state_error)?;
+                if previous != 0 {
+                    self.write(slot, previous, &count)
+                        .expect("captured previous count");
+                }
+                Ok(())
+            }
+            _ => Err(INVALID),
+        }
+    }
+
+    fn retain_wait_target(
+        &mut self,
+        slot: usize,
+        handle: u64,
+        tid: ThreadId,
+    ) -> Result<WaitTarget, u32> {
+        let process_ref = self.process_refs[slot].as_ref().unwrap();
+        if handle == u64::MAX {
+            return self
+                .processes
+                .retain(process_ref)
+                .map(WaitTarget::Process)
+                .map_err(|_| NO_MEMORY);
+        }
+        if handle == u64::MAX - 1 {
+            let reference = &self
+                .live_threads
+                .iter()
+                .flatten()
+                .find(|t| t.tid == tid)
+                .unwrap()
+                .reference;
+            return self
+                .thread_objects
+                .retain(reference)
+                .map(WaitTarget::Thread)
+                .map_err(|_| NO_MEMORY);
+        }
+        let handle = u32::try_from(handle).map_err(|_| INVALID_HANDLE)?;
+        // For a process handle, both lookup and retain involve the same
+        // store. Temporarily move the handle book out under the BSP loan.
+        let book = core::mem::take(
+            self.processes
+                .inspect_mut(process_ref)
+                .unwrap()
+                .handles_mut(),
+        );
+        let result = (|| {
+            let reference = book
+                .reference(Handle::from_raw(handle), SYNCHRONIZE)
+                .map_err(handle_error)?;
+            if self.processes.inspect(reference).is_ok() {
+                self.processes
+                    .retain(reference)
+                    .map(WaitTarget::Process)
+                    .map_err(|_| NO_MEMORY)
+            } else if self.thread_objects.inspect(reference).is_ok() {
+                self.thread_objects
+                    .retain(reference)
+                    .map(WaitTarget::Thread)
+                    .map_err(|_| NO_MEMORY)
+            } else if self.sync_objects.inspect(reference).is_ok() {
+                self.sync_objects
+                    .retain(reference)
+                    .map(WaitTarget::Sync)
+                    .map_err(|_| NO_MEMORY)
+            } else {
+                Err(TYPE_MISMATCH)
+            }
+        })();
+        *self
+            .processes
+            .inspect_mut(process_ref)
+            .unwrap()
+            .handles_mut() = book;
+        result
+    }
+
+    pub(crate) fn wait_handles(
+        &mut self,
+        slot: usize,
+        handles: &[u64],
+        all: bool,
+        deadline: Option<u64>,
+    ) -> Option<u32> {
+        if handles.is_empty() || handles.len() > abi::MAX_WAIT_OBJECTS {
+            return Some(INVALID);
+        }
+        let tid = self.scheduler.current().unwrap();
+        let mut request = WaitRequest::new(handles.len(), all, deadline);
+        for (index, &handle) in handles.iter().enumerate() {
+            match self.retain_wait_target(slot, handle, tid) {
+                Ok(target) => {
+                    // A wait-all cannot consume the same object twice.
+                    let duplicate = all
+                        && request.targets[..index]
+                            .iter()
+                            .flatten()
+                            .any(|old| old == &target);
+                    request.targets[index] = Some(target);
+                    if duplicate {
+                        self.release_wait(request);
+                        return Some(INVALID);
+                    }
+                }
+                Err(error) => {
+                    self.release_wait(request);
+                    return Some(error);
+                }
+            }
+        }
+        match self.try_wait(tid, &request) {
+            Ok(None) if !deadline.is_some_and(|end| self.clock.milliseconds() >= end) => {
+                self.scheduler.current_context_mut().unwrap().pending =
+                    Some(Pending::Wait(request));
+                self.scheduler
+                    .wait_current(u64::from(tid.raw()))
+                    .expect("current wait");
+                None
+            }
+            result => {
+                self.release_wait(request);
+                Some(result.unwrap_or_else(|e| Some(e)).unwrap_or(0x102))
+            }
+        }
+    }
+
+    pub(super) fn try_wait(
+        &mut self,
+        tid: ThreadId,
+        request: &WaitRequest,
+    ) -> Result<Option<u32>, u32> {
+        let mut ready = [None; abi::MAX_WAIT_OBJECTS];
+        for (index, target) in request.targets[..request.count].iter().enumerate() {
+            ready[index] = match target.as_ref().expect("captured wait target") {
+                WaitTarget::Process(reference) => matches!(
+                    self.processes.inspect(reference).unwrap().state(),
+                    deados_kernel::process::State::Exited(_)
+                )
+                .then_some(false),
+                WaitTarget::Thread(reference) => self
+                    .thread_objects
+                    .inspect(reference)
+                    .unwrap()
+                    .exit
+                    .is_some()
+                    .then_some(false),
+                WaitTarget::Sync(reference) => self
+                    .sync_objects
+                    .inspect(reference)
+                    .unwrap()
+                    .state
+                    .ready(tid.raw())
+                    .map_err(state_error)?,
+            };
+        }
+        let Some(plan) = dispatcher::plan(&ready[..request.count], request.all) else {
+            return Ok(None);
+        };
+        // No other thread can change the signal states between planning and
+        // acquisition. Every reference in a wait-all is distinct.
+        for (index, target) in request.targets[..request.count].iter().enumerate() {
+            if plan.index.is_none_or(|selected| selected == index) {
+                if let Some(WaitTarget::Sync(reference)) = target {
+                    self.sync_objects
+                        .inspect_mut(reference)
+                        .unwrap()
+                        .state
+                        .acquire(tid.raw())
+                        .expect("preflighted wait");
+                }
+            }
+        }
+        Ok(Some(plan.status))
+    }
+
+    pub(super) fn release_wait(&mut self, request: WaitRequest) {
+        for target in request.targets.into_iter().flatten() {
+            match target {
+                WaitTarget::Process(reference) => {
+                    if let Some(process) = self.processes.release(reference).unwrap() {
+                        self.final_process(process);
+                    }
+                }
+                WaitTarget::Thread(reference) => {
+                    if let Some(thread) = self.thread_objects.release(reference).unwrap() {
+                        self.release_thread(thread);
+                    }
+                }
+                WaitTarget::Sync(reference) => {
+                    self.sync_objects.release(reference).unwrap();
+                }
+            }
+        }
+    }
+    pub(super) fn abandon_mutexes(&mut self, tid: ThreadId) {
+        for object in self.sync_objects.bodies_mut() {
+            object.state.abandon(tid.raw());
+        }
+    }
+    pub(super) fn complete_wait(&mut self, tid: ThreadId, status: u64) {
+        self.scheduler.context_mut(tid).unwrap().registers.rax = status;
+        self.scheduler
+            .wake(u64::from(tid.raw()))
+            .expect("waiting thread");
+    }
+
+    pub(crate) fn wait_address(
+        &mut self,
+        slot: usize,
+        address: u64,
+        compare: u64,
+        bytes: u64,
+        timeout: u32,
+    ) -> Option<u32> {
+        if !matches!(bytes, 1 | 2 | 4 | 8) {
+            return Some(INVALID);
+        }
+        let mut current = [0u8; 8];
+        let mut expected = [0u8; 8];
+        let space = self.task(slot).space.as_ref().unwrap();
+        let n = bytes as usize;
+        if physical::read_user(space, address, &mut current[..n]).is_err()
+            || physical::read_user(space, compare, &mut expected[..n]).is_err()
+        {
+            return Some(ACCESS_VIOLATION);
+        }
+        if current[..n] != expected[..n] {
+            return Some(0);
+        }
+        if timeout == 0 {
+            return Some(0x102);
+        }
+        let deadline = (timeout != u32::MAX)
+            .then(|| self.clock.milliseconds().saturating_add(u64::from(timeout)));
+        let sequence = self.address_wait_order;
+        let Some(next) = sequence.checked_add(1) else {
+            return Some(NO_MEMORY);
+        };
+        self.address_wait_order = next;
+        let tid = self.scheduler.current().unwrap();
+        self.scheduler.current_context_mut().unwrap().pending = Some(Pending::Address {
+            address,
+            deadline,
+            sequence,
+        });
+        self.scheduler
+            .wait_current(u64::from(tid.raw()))
+            .expect("address wait");
+        None
+    }
+    pub(crate) fn wake_address(&mut self, slot: usize, address: u64, all: bool) {
+        loop {
+            let first = self
+                .live_threads
+                .iter()
+                .flatten()
+                .filter(|t| t.slot == slot)
+                .filter_map(|t| match self.scheduler.context(t.tid).unwrap().pending {
+                    Some(Pending::Address {
+                        address: at,
+                        sequence,
+                        ..
+                    }) if at == address => Some((sequence, t.tid)),
+                    _ => None,
+                })
+                .min_by_key(|(sequence, _)| *sequence);
+            let Some((_, tid)) = first else {
+                break;
+            };
+            self.scheduler.context_mut(tid).unwrap().pending = None;
+            self.complete_wait(tid, 0);
+            if !all {
+                break;
+            }
+        }
+    }
+}

@@ -58,3 +58,13 @@ test = false
 name = "smp-threads"
 path = "../smp_threads.rs"
 test = false
+
+[[bin]]
+name = "sync-services"
+path = "../sync_services.rs"
+test = false
+
+[[bin]]
+name = "thread-local-services"
+path = "../thread_local_services.rs"
+test = false

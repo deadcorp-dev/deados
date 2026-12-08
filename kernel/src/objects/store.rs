@@ -16,7 +16,7 @@ pub struct Statistics {
     pub objects: usize,
     pub references: usize,
 }
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 #[must_use = "release the object reference through its owning ObjectStore"]
 pub struct Reference {
     domain: u64,
@@ -129,5 +129,48 @@ impl<T, const N: usize> ObjectStore<T, N> {
     }
     pub fn bodies(&self) -> impl Iterator<Item = &T> {
         self.slots.iter().filter_map(|s| s.value.as_ref())
+    }
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.slots.iter_mut().filter_map(|s| s.value.as_mut())
+    }
+    /// Find a published object and acquire a counted reference. The search
+    /// itself owns no lifetime; the object disappears after the final release.
+    pub fn retain_where(
+        &mut self,
+        predicate: impl Fn(&T) -> bool,
+    ) -> Result<Option<Reference>, Error> {
+        let Some((index, slot)) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.value.as_ref().is_some_and(&predicate))
+        else {
+            return Ok(None);
+        };
+        slot.references = slot
+            .references
+            .checked_add(1)
+            .ok_or(Error::CounterExhausted)?;
+        Ok(Some(Reference {
+            domain: self.domain,
+            slot: index,
+            generation: slot.generation,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    #[test]
+    fn lookup_retains_identity_without_immortal_namespace_reference() {
+        let mut store = ObjectStore::<u32, 2>::new().unwrap();
+        let owner = store.create(37).unwrap();
+        let retained = store.retain_where(|v| *v == 37).unwrap().unwrap();
+        assert_eq!(owner, retained);
+        assert_eq!(store.release(owner).unwrap(), None);
+        assert_eq!(store.inspect(&retained), Ok(&37));
+        assert_eq!(store.release(retained).unwrap(), Some(37));
+        assert!(store.retain_where(|v| *v == 37).unwrap().is_none());
     }
 }

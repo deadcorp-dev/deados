@@ -226,6 +226,53 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
             world.scheduler.current_context_mut().unwrap().registers.rax =
                 world.clock.milliseconds()
         }
+        abi::SYNC_SERVICE => {
+            let status = world.sync_call(slot, frame.r10, frame.rdx, frame.r8, frame.r9);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::WAIT_MANY_SERVICE => {
+            let count = usize::try_from(frame.r10).unwrap_or(0);
+            let mut handles = [0u64; abi::MAX_WAIT_OBJECTS];
+            let valid = (1..=abi::MAX_WAIT_OBJECTS).contains(&count)
+                && frame.r8 <= 1
+                && frame.r9 <= u32::MAX as u64;
+            let status = if !valid {
+                Some(0xc000000d)
+            } else {
+                let end = frame.rdx.checked_add((count * 8) as u64);
+                if end.is_none() {
+                    Some(0xc0000005)
+                } else {
+                    let captured = handles[..count].iter_mut().enumerate().all(|(i, out)| {
+                        world
+                            .read(slot, frame.rdx + (i * 8) as u64)
+                            .map(|v| *out = v)
+                            .is_ok()
+                    });
+                    if captured {
+                        let deadline = (frame.r9 != u32::MAX as u64)
+                            .then(|| world.clock.milliseconds().saturating_add(frame.r9));
+                        world.wait_handles(slot, &handles[..count], frame.r8 != 0, deadline)
+                    } else {
+                        Some(0xc0000005)
+                    }
+                }
+            };
+            if let Some(status) = status {
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+        }
+        abi::ADDRESS_WAIT_SERVICE => {
+            if let Some(status) =
+                world.wait_address(slot, frame.r10, frame.rdx, frame.r8, frame.r9 as u32)
+            {
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+        }
+        abi::ADDRESS_WAKE_SERVICE => {
+            world.wake_address(slot, frame.r10, frame.rdx != 0);
+            world.scheduler.current_context_mut().unwrap().registers.rax = 0;
+        }
         abi::THREAD_SERVICE => match frame.r10 {
             0 => {
                 let result = world
@@ -242,6 +289,55 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
                             .write(slot, frame.r8, &status)
                             .map_err(|_| 0xc0000005u32)
                     })
+                    .err()
+                    .unwrap_or(0);
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+            3 => {
+                let task = world.scheduler.current_context_mut().unwrap();
+                task.registers.rax = u64::from(task.error_mode);
+            }
+            4 => {
+                let mode = frame.rdx;
+                let old = world.scheduler.current_context_mut().unwrap().error_mode;
+                let status: u32 = if mode & !0x8003 != 0 {
+                    0xc000000d
+                } else if frame.r8 != 0 && world.write(slot, frame.r8, &old).is_err() {
+                    0xc0000005
+                } else {
+                    world.scheduler.current_context_mut().unwrap().error_mode = mode as u32;
+                    0
+                };
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+            5..=8 => {
+                let result = world
+                    .tls_call(slot, frame.r10, frame.rdx, frame.r8)
+                    .unwrap_or_else(|e| e);
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+            }
+            9 | 10 => {
+                let caller = world.scheduler.current().unwrap();
+                let result = world
+                    .suspend_resume(slot, frame.rdx, frame.r10 == 9)
+                    .unwrap_or_else(|e| e);
+                world.scheduler.context_mut(caller).unwrap().registers.rax = u64::from(result);
+            }
+            11 => {
+                let status = world
+                    .thread_priority(slot, frame.rdx, None)
+                    .and_then(|priority| {
+                        world
+                            .write(slot, frame.r8, &priority)
+                            .map_err(|_| 0xc0000005u32)
+                    })
+                    .err()
+                    .unwrap_or(0);
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+            12 => {
+                let status = world
+                    .thread_priority(slot, frame.rdx, Some(frame.r8 as u32 as i32))
                     .err()
                     .unwrap_or(0);
                 world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);

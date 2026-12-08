@@ -30,6 +30,33 @@ pub const PROCESSOR_TIMES_SERVICE: u64 = 0x100d;
 pub const THREAD_SERVICE: u64 = 0x100e;
 /// CPU-local query; no World or user argument buffers are accessed.
 pub const CURRENT_PROCESSOR_SERVICE: u64 = 0x100f;
+/// Private KERNEL32-to-executive dispatcher object transport.
+pub const SYNC_SERVICE: u64 = 0x1010;
+pub const SYNC_CREATE: u64 = 0;
+pub const SYNC_SET_EVENT: u64 = 1;
+pub const SYNC_RESET_EVENT: u64 = 2;
+pub const SYNC_RELEASE_MUTEX: u64 = 3;
+pub const SYNC_RELEASE_SEMAPHORE: u64 = 4;
+pub const SYNC_OPEN: u64 = 5;
+pub const WAIT_MANY_SERVICE: u64 = 0x1011;
+pub const ADDRESS_WAIT_SERVICE: u64 = 0x1012;
+pub const ADDRESS_WAKE_SERVICE: u64 = 0x1013;
+pub const MAX_WAIT_OBJECTS: usize = 64;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SyncCreate {
+    pub kind: u32,  // event=0, mutex=1, semaphore=2
+    pub flags: u32, // manual event (create) or desired access (open)
+    pub initial: i32,
+    pub maximum: i32,
+    pub name: u64,
+    pub output: u64, // writable HANDLE-sized slot
+}
+const _: () = {
+    assert!(core::mem::size_of::<SyncCreate>() == 32);
+    assert!(core::mem::offset_of!(SyncCreate, name) == 16);
+    assert!(core::mem::offset_of!(SyncCreate, output) == 24);
+};
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ThreadStart {

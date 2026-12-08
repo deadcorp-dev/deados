@@ -352,23 +352,7 @@ pub(crate) fn wait(
                     .ok_or(0xc000000du32)?,
             )
         };
-        if world.wait_signaled(slot, frame.r10)? {
-            return Ok(Some(0));
-        }
-        if deadline.is_some_and(|deadline| now >= deadline) {
-            return Ok(Some(0x102));
-        }
-        world.scheduler.current_context_mut().unwrap().pending =
-            Some(crate::process::desktop::Pending::Wait {
-                handle: frame.r10,
-                deadline,
-            });
-        let tid = world.scheduler.current().unwrap();
-        world
-            .scheduler
-            .wait_current(u64::from(tid.raw()))
-            .map_err(|_| 0xc000000du32)?;
-        Ok(None)
+        Ok(world.wait_handles(slot, &[frame.r10], false, deadline))
     })();
     match result {
         Ok(status) => status,

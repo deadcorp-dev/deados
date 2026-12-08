@@ -24,6 +24,8 @@ use deados_kernel::{
 };
 const SLOTS: usize = 6;
 const THREAD_SLOTS: usize = 24;
+const HANDLES: usize = 128;
+const TLS_SLOTS: usize = 1088;
 const IMAGE_BYTES: usize = 1048576;
 const STACK: u64 = 0x700000000;
 const PAGE_CAPACITY: usize = 2048;
@@ -36,6 +38,8 @@ mod loader;
 mod snapshot;
 #[path = "stack_growth.rs"]
 mod stack_growth;
+#[path = "synchronization.rs"]
+mod synchronization;
 #[path = "threads.rs"]
 mod threads;
 #[repr(C, align(4096))]
@@ -52,7 +56,12 @@ static mut STARTUP: [u8; deados_kernel::process::startup::CAPACITY] =
 #[derive(Debug)]
 pub(crate) enum Pending {
     Message(u64),
-    Wait { handle: u64, deadline: Option<u64> },
+    Wait(synchronization::WaitRequest),
+    Address {
+        address: u64,
+        deadline: Option<u64>,
+        sequence: u64,
+    },
 }
 #[derive(Debug)]
 pub(crate) struct Task {
@@ -63,12 +72,15 @@ pub(crate) struct Task {
     pub(crate) pending: Option<Pending>,
     pub(crate) bsp_only: bool,
     terminal: Option<arch::faults::UserFault>,
+    pub(crate) error_mode: u32,
+    tls: [u64; TLS_SLOTS],
 }
 #[derive(Debug)]
 pub(crate) struct ProcessRuntime {
     pub(crate) space: Option<AddressSpace<PAGE_CAPACITY>>,
     pub(crate) regions: deados_kernel::memory::Regions<256>,
     stack_layout: deados_kernel::process::StackLayout,
+    tls_mask: [u64; TLS_SLOTS / 64],
 }
 struct LiveThread {
     tid: ThreadId,
@@ -81,6 +93,7 @@ struct ThreadObject {
     process: Reference,
     owner: Sid,
     exit: Option<i32>,
+    priority: i32,
 }
 impl Secured for ThreadObject {
     fn descriptor(&self) -> Descriptor<'_> {
@@ -104,8 +117,9 @@ impl Secured for ThreadObject {
 pub(crate) struct World {
     memory: PhysicalMemory<'static>,
     shared_data: Option<SharedFrame>,
-    pub(crate) processes: ObjectStore<Process<'static, 'static, 16>, SLOTS>,
+    pub(crate) processes: ObjectStore<Process<'static, 'static, HANDLES>, SLOTS>,
     thread_objects: ObjectStore<ThreadObject, 64>,
+    sync_objects: ObjectStore<synchronization::SyncObject, 128>,
     snapshots: ObjectStore<snapshot::Snapshot, 16>,
     pub(crate) scheduler: Scheduler<Task, THREAD_SLOTS, { arch::smp::MAX_CPUS }>,
     pub(crate) registry: Registry<'static, 2>,
@@ -142,6 +156,7 @@ pub(crate) struct World {
     ap_ticks_at_start: [u64; arch::smp::MAX_CPUS],
     ap_user_at_start: [u64; arch::smp::MAX_CPUS],
     prefer_bsp_only: bool,
+    address_wait_order: u64,
     power: Manager,
     sleep: Option<SleepState>,
 }
@@ -243,6 +258,7 @@ pub(crate) unsafe fn run(
         shared_data,
         processes: ObjectStore::new().unwrap(),
         thread_objects: ObjectStore::new().unwrap(),
+        sync_objects: ObjectStore::new().unwrap(),
         snapshots: ObjectStore::new().unwrap(),
         scheduler: Scheduler::new(),
         boot_environment: crate::init::environment::load(&registry),
@@ -278,6 +294,7 @@ pub(crate) unsafe fn run(
         ap_ticks_at_start: arch::smp::worker_ticks(),
         ap_user_at_start: arch::smp::user_ticks(),
         prefer_bsp_only: true,
+        address_wait_order: 0,
         power: Manager::default(),
         sleep,
     };
@@ -390,38 +407,6 @@ impl World {
             process.id().raw(),
             process.parent().map_or(0, |id| id.raw()),
         ))
-    }
-    pub(crate) fn wait_signaled(&self, slot: usize, handle: u64) -> Result<bool, u32> {
-        if handle == u64::MAX || handle == u64::MAX - 1 {
-            return Ok(false);
-        }
-        if handle > u32::MAX as u64 {
-            return Err(0xc0000008);
-        }
-        let current = self
-            .processes
-            .inspect(self.process_refs[slot].as_ref().unwrap())
-            .unwrap();
-        let reference = current
-            .handles()
-            .reference(Handle::from_raw(handle as u32), 0x100000)
-            .map_err(|e| {
-                if e == deados_kernel::objects::Error::AccessDenied {
-                    0xc0000022u32
-                } else {
-                    0xc0000008u32
-                }
-            })?;
-        if let Ok(process) = self.processes.inspect(reference) {
-            return Ok(matches!(
-                process.state(),
-                deados_kernel::process::State::Exited(_)
-            ));
-        }
-        self.thread_objects
-            .inspect(reference)
-            .map(|thread| thread.exit.is_some())
-            .map_err(|_| 0xc0000024)
     }
     pub(crate) fn task(&self, slot: usize) -> &ProcessRuntime {
         self.runtimes[slot].as_ref().expect("live process runtime")
@@ -667,7 +652,7 @@ impl World {
         let space = builder.seal();
         let entry = bootstrap;
         let owner = token.user();
-        let mut process = match Process::<16>::new(image, token.clone(), None) {
+        let mut process = match Process::<HANDLES>::new(image, token.clone(), None) {
             Ok(process) => process,
             Err(_) => {
                 space
@@ -711,6 +696,7 @@ impl World {
             space: Some(space),
             regions,
             stack_layout: stack,
+            tls_mask: [0; TLS_SLOTS / 64],
         });
         let task = Task {
             registers: Context::new(entry, STACK + stack.reserve - 40),
@@ -721,6 +707,8 @@ impl World {
             pending: None,
             bsp_only: true,
             terminal: None,
+            error_mode: 0,
+            tls: [0; TLS_SLOTS],
         };
         let tid = match self
             .scheduler
@@ -752,6 +740,7 @@ impl World {
             process: retained,
             owner,
             exit: None,
+            priority: 0,
         }) {
             Ok(reference) => reference,
             Err((_, thread)) => {
@@ -861,7 +850,7 @@ impl World {
         drop(retired.final_process);
         drop(self.processes.release(reference).unwrap());
     }
-    fn final_process(&mut self, process: Process<'static, 'static, 16>) {
+    fn final_process(&mut self, process: Process<'static, 'static, HANDLES>) {
         let address = process.image().bytes().as_ptr() as usize;
         let base = (&raw const IMAGES) as usize;
         let slot = (address - base) / IMAGE_BYTES;
@@ -903,6 +892,11 @@ impl World {
             } else if self.snapshots.inspect(object).is_ok() {
                 let _ = book
                     .close(&mut self.snapshots, handle)
+                    .map_err(|_| 0xc0000008u32)?;
+                Ok(None)
+            } else if self.sync_objects.inspect(object).is_ok() {
+                let _ = book
+                    .close(&mut self.sync_objects, handle)
                     .map_err(|_| 0xc0000008u32)?;
                 Ok(None)
             } else if self.file_objects.inspect(object).is_ok() {
@@ -1088,6 +1082,16 @@ impl World {
             0,
             "all file handles retired"
         );
+        assert_eq!(
+            self.sync_objects.statistics().objects,
+            0,
+            "all synchronization objects retired"
+        );
+        assert_eq!(
+            self.sync_objects.statistics().references,
+            0,
+            "all synchronization waits and handles retired"
+        );
         self.devices
             .quiesce(&mut self.display, &mut self.input, self.storage.as_mut());
         arch::smp::quiesce();
@@ -1126,36 +1130,57 @@ impl World {
                 continue;
             };
             let (slot, tid) = (thread.slot, thread.tid);
-            let pending = self.scheduler.context(tid).unwrap().pending.as_ref();
-            if let Some(Pending::Message(address)) = pending {
-                let address = *address;
-                if let Some(message) = self.gui.receive(self.pids[slot]) {
-                    let delivered = self.write(slot, address, &message).is_ok();
-                    let task = self.scheduler.context_mut(tid).unwrap();
-                    task.pending = None;
-                    task.registers.rax = if !delivered {
-                        u64::MAX
-                    } else if message.message == 0x12 {
-                        0
+            let pending = self.scheduler.context_mut(tid).unwrap().pending.take();
+            match pending {
+                Some(Pending::Message(address)) => {
+                    if let Some(message) = self.gui.receive(self.pids[slot]) {
+                        let delivered = self.write(slot, address, &message).is_ok();
+                        let status = if !delivered {
+                            u64::MAX
+                        } else if message.message == 0x12 {
+                            0
+                        } else {
+                            1
+                        };
+                        self.complete_wait(tid, status);
                     } else {
-                        1
+                        self.scheduler.context_mut(tid).unwrap().pending =
+                            Some(Pending::Message(address));
+                    }
+                }
+                Some(Pending::Wait(request)) => {
+                    let result = match self.try_wait(tid, &request) {
+                        Ok(Some(status)) => Some(status),
+                        Err(error) => Some(error),
+                        Ok(None) => request
+                            .deadline
+                            .filter(|deadline| self.clock.milliseconds() >= *deadline)
+                            .map(|_| 0x102),
                     };
-                    self.scheduler.wake(u64::from(tid.raw())).unwrap();
+                    if let Some(status) = result {
+                        self.release_wait(request);
+                        self.complete_wait(tid, u64::from(status));
+                    } else {
+                        self.scheduler.context_mut(tid).unwrap().pending =
+                            Some(Pending::Wait(request));
+                    }
                 }
-            } else if let Some(Pending::Wait { handle, deadline }) = pending {
-                let result = match self.wait_signaled(slot, *handle) {
-                    Ok(true) => Some(0),
-                    Err(error) => Some(error),
-                    Ok(false) => deadline
-                        .filter(|deadline| self.clock.milliseconds() >= *deadline)
-                        .map(|_| 0x102),
-                };
-                if let Some(status) = result {
-                    let task = self.scheduler.context_mut(tid).unwrap();
-                    task.pending = None;
-                    task.registers.rax = u64::from(status);
-                    self.scheduler.wake(u64::from(tid.raw())).unwrap();
+                Some(Pending::Address {
+                    address,
+                    deadline,
+                    sequence,
+                }) => {
+                    if deadline.is_some_and(|deadline| self.clock.milliseconds() >= deadline) {
+                        self.complete_wait(tid, 0x102);
+                    } else {
+                        self.scheduler.context_mut(tid).unwrap().pending = Some(Pending::Address {
+                            address,
+                            deadline,
+                            sequence,
+                        });
+                    }
                 }
+                None => {}
             }
         }
     }
@@ -1266,29 +1291,21 @@ impl World {
             // kernel entries keep cancelling its AP slices before execution.
             let prefer = self.prefer_bsp_only;
             self.prefer_bsp_only = !prefer;
-            let preferred = if arch::smp::online_count() > 1 && prefer {
-                self.scheduler
-                    .dispatch_where(0, |task| task.bsp_only)
-                    .expect("BSP dispatch")
-                    .map(|d| {
-                        (
-                            d.context.slot,
-                            &raw const d.context.registers,
-                            d.context.teb,
-                        )
-                    })
-            } else {
-                None
-            };
-            let selected = preferred.or_else(|| {
-                self.scheduler.dispatch().expect("CPU dispatch").map(|d| {
+            let selected = self
+                .scheduler
+                .dispatch_preferred(
+                    0,
+                    |_| true,
+                    |task| arch::smp::online_count() > 1 && prefer && task.bsp_only,
+                )
+                .expect("BSP dispatch")
+                .map(|d| {
                     (
                         d.context.slot,
                         &raw const d.context.registers,
                         d.context.teb,
                     )
-                })
-            });
+                });
             if let Some((slot, context, teb)) = selected {
                 let root = self.task(slot).space.as_ref().unwrap().root();
                 self.account_cpu(2);

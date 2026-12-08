@@ -13,7 +13,7 @@ const UNSUPPORTED: u32 = 0xc00000bb;
 
 fn stack_layout(default: StackLayout, bytes: u64, flags: u64) -> Result<StackLayout, u32> {
     const RESERVATION: u64 = 0x10000;
-    if flags & !RESERVATION != 0 {
+    if flags & !(RESERVATION | 4) != 0 {
         return Err(UNSUPPORTED);
     }
     let layout =
@@ -94,6 +94,8 @@ impl World {
             pending: None,
             bsp_only: false,
             terminal: None,
+            error_mode: 0,
+            tls: [0; TLS_SLOTS],
         };
         let reference = self.process_refs[slot].as_ref().unwrap();
         let tid = match self
@@ -106,6 +108,9 @@ impl World {
                 return Err(NO_MEMORY);
             }
         };
+        if request.flags & 4 != 0 {
+            self.scheduler.suspend(tid).expect("new suspended thread");
+        }
         // The scheduler and the thread object independently retain the process.
         let retained = match self.processes.retain(reference) {
             Ok(reference) => reference,
@@ -119,6 +124,7 @@ impl World {
             process: retained,
             owner: token.user(),
             exit: None,
+            priority: 0,
         }) {
             Ok(reference) => reference,
             Err((_, thread)) => {
@@ -205,6 +211,12 @@ impl World {
             .unwrap();
         let retired = self.scheduler.reap(&mut self.processes, live.tid).unwrap();
         assert!(retired.final_process.is_none());
+        // A terminated waiter releases its counted object references; a
+        // mutex owner death abandons every mutex it still owns.
+        self.abandon_mutexes(live.tid);
+        if let Some(Pending::Wait(request)) = retired.context.pending {
+            self.release_wait(request);
+        }
         // Reap the context before freeing its TEB or stack. The process root
         // is retained separately, including when the primary thread exits.
         if self.thread_count(live.slot) != 0 {
@@ -244,6 +256,184 @@ impl World {
             .position(|t| t.as_ref().is_some_and(|t| t.tid == tid))
             .unwrap();
         self.retire_thread(index, status);
+    }
+
+    pub(crate) fn suspend_resume(
+        &mut self,
+        slot: usize,
+        handle: u64,
+        suspend: bool,
+    ) -> Result<u32, u32> {
+        let tid = if handle == u64::MAX - 1 {
+            self.scheduler.current().unwrap()
+        } else {
+            let handle = u32::try_from(handle).map_err(|_| 0xc0000008u32)?;
+            let process = self
+                .processes
+                .inspect(self.process_refs[slot].as_ref().unwrap())
+                .unwrap();
+            let reference = process
+                .handles()
+                .reference(Handle::from_raw(handle), 2)
+                .map_err(|e| {
+                    if e == deados_kernel::objects::Error::AccessDenied {
+                        0xc0000022u32
+                    } else {
+                        0xc0000008u32
+                    }
+                })?;
+            let thread = self
+                .thread_objects
+                .inspect(reference)
+                .map_err(|_| 0xc0000024u32)?;
+            if thread.exit.is_some() {
+                return Err(0xc000004bu32);
+            }
+            thread.id
+        };
+        let result = if suspend {
+            self.scheduler.suspend(tid)
+        } else {
+            self.scheduler.resume(tid)
+        };
+        result.map(u32::from).map_err(|e| {
+            if e == deados_kernel::executive::Error::SuspendLimit {
+                0xc000004a
+            } else {
+                0xc000000d
+            }
+        })
+    }
+
+    pub(crate) fn thread_priority(
+        &mut self,
+        slot: usize,
+        handle: u64,
+        new: Option<i32>,
+    ) -> Result<i32, u32> {
+        let (tid, priority, exited) = {
+            let reference = if handle == u64::MAX - 1 {
+                let current = self.scheduler.current().unwrap();
+                &self
+                    .live_threads
+                    .iter()
+                    .flatten()
+                    .find(|t| t.tid == current)
+                    .unwrap()
+                    .reference
+            } else {
+                let handle = Handle::from_raw(u32::try_from(handle).map_err(|_| 0xc0000008u32)?);
+                let process = self
+                    .processes
+                    .inspect(self.process_refs[slot].as_ref().unwrap())
+                    .unwrap();
+                let book = process.handles();
+                let reference = book.reference(handle, 0).map_err(|_| 0xc0000008u32)?;
+                if self.thread_objects.inspect(reference).is_err() {
+                    return Err(0xc0000024);
+                }
+                let granted = book.granted_access(handle).unwrap();
+                let any_right = if new.is_some() {
+                    0x20 | 0x400
+                } else {
+                    0x40 | 0x800
+                };
+                if granted & any_right == 0 {
+                    return Err(0xc0000022);
+                }
+                reference
+            };
+            let thread = self.thread_objects.inspect(reference).unwrap();
+            (thread.id, thread.priority, thread.exit.is_some())
+        };
+        if let Some(new) = new {
+            // Only NORMAL_PRIORITY_CLASS is implemented. These are its
+            // documented relative levels, not fabricated priority boosts.
+            let level = match new {
+                -15 => 1,
+                -2..=2 => (8 + new) as u8,
+                15 => 15,
+                0x10000 | 0x20000 => return Err(UNSUPPORTED),
+                _ => return Err(INVALID),
+            };
+            if exited {
+                return Err(0xc000004b);
+            }
+            self.scheduler
+                .set_priority(tid, level)
+                .map_err(|_| INVALID)?;
+            let entry = self
+                .live_threads
+                .iter()
+                .flatten()
+                .find(|t| t.tid == tid)
+                .unwrap();
+            self.thread_objects
+                .inspect_mut(&entry.reference)
+                .unwrap()
+                .priority = new;
+        }
+        Ok(priority)
+    }
+
+    /// Process-allocated dynamic TLS index, thread-owned opaque pointer value.
+    /// This is separate from PE static TLS and loader callbacks.
+    pub(crate) fn tls_call(
+        &mut self,
+        slot: usize,
+        operation: u64,
+        index: u64,
+        value: u64,
+    ) -> Result<u32, u32> {
+        if operation == 5 {
+            let mask = &mut self.task_mut(slot).tls_mask;
+            for (word, bits) in mask.iter_mut().enumerate() {
+                if *bits != u64::MAX {
+                    let bit = (!*bits).trailing_zeros();
+                    *bits |= 1u64 << bit;
+                    return Ok(word as u32 * 64 + bit);
+                }
+            }
+            return Err(NO_MEMORY);
+        }
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|&i| i < TLS_SLOTS)
+            .ok_or(INVALID)?;
+        let allocated = self.task(slot).tls_mask[index / 64] & (1u64 << (index % 64)) != 0;
+        match operation {
+            6 => {
+                if !allocated {
+                    return Err(INVALID);
+                }
+                self.task_mut(slot).tls_mask[index / 64] &= !(1u64 << (index % 64));
+                for entry in self
+                    .live_threads
+                    .iter()
+                    .flatten()
+                    .filter(|t| t.slot == slot)
+                {
+                    self.scheduler.context_mut(entry.tid).unwrap().tls[index] = 0;
+                }
+            }
+            7 => {
+                // The documented fast base slots return NULL even after free.
+                if !allocated && index >= 64 {
+                    return Err(INVALID);
+                }
+                let data = self.scheduler.current_context_mut().unwrap().tls[index];
+                self.write(slot, value, &data)
+                    .map_err(|_| ACCESS_VIOLATION)?;
+            }
+            8 => {
+                if !allocated {
+                    return Err(INVALID);
+                }
+                self.scheduler.current_context_mut().unwrap().tls[index] = value;
+            }
+            _ => return Err(INVALID),
+        }
+        Ok(0)
     }
 
     pub(crate) fn thread_status(&self, slot: usize, handle: u64) -> Result<u32, u32> {

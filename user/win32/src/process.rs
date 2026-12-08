@@ -249,6 +249,116 @@ pub unsafe extern "system" fn GetExitCodeThread(thread: crate::Handle, output: *
     }
 }
 
+fn thread_result(status: i32) -> u32 {
+    if status < 0 {
+        unsafe {
+            SetLastError(crate::files::status_error(status));
+        }
+        u32::MAX
+    } else {
+        status as u32
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SuspendThread(thread: crate::Handle) -> u32 {
+    thread_result(unsafe {
+        crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 9, thread as u64, 0, 0, 0, 0)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ResumeThread(thread: crate::Handle) -> u32 {
+    thread_result(unsafe {
+        crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 10, thread as u64, 0, 0, 0, 0)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetThreadPriority(thread: crate::Handle) -> i32 {
+    let mut priority = 0i32;
+    let result = thread_result(unsafe {
+        crate::ntdll::invoke(
+            deados_abi::THREAD_SERVICE,
+            11,
+            thread as u64,
+            (&raw mut priority) as u64,
+            0,
+            0,
+            0,
+        )
+    });
+    if result == u32::MAX {
+        i32::MAX
+    } else {
+        priority
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadPriority(thread: crate::Handle, priority: i32) -> i32 {
+    i32::from(
+        thread_result(unsafe {
+            crate::ntdll::invoke(
+                deados_abi::THREAD_SERVICE,
+                12,
+                thread as u64,
+                priority as u32 as u64,
+                0,
+                0,
+                0,
+            )
+        }) != u32::MAX,
+    )
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TlsAlloc() -> u32 {
+    thread_result(unsafe { crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 5, 0, 0, 0, 0, 0) })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TlsFree(index: u32) -> i32 {
+    i32::from(
+        thread_result(unsafe {
+            crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 6, u64::from(index), 0, 0, 0, 0)
+        }) != u32::MAX,
+    )
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TlsGetValue(index: u32) -> *mut core::ffi::c_void {
+    let mut value = 0u64;
+    let result = thread_result(unsafe {
+        crate::ntdll::invoke(
+            deados_abi::THREAD_SERVICE,
+            7,
+            u64::from(index),
+            (&raw mut value) as u64,
+            0,
+            0,
+            0,
+        )
+    });
+    if result == u32::MAX {
+        ptr::null_mut()
+    } else {
+        unsafe {
+            SetLastError(0);
+        }
+        value as *mut core::ffi::c_void
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TlsSetValue(index: u32, value: *mut core::ffi::c_void) -> i32 {
+    i32::from(
+        thread_result(unsafe {
+            crate::ntdll::invoke(
+                deados_abi::THREAD_SERVICE,
+                8,
+                u64::from(index),
+                value as u64,
+                0,
+                0,
+                0,
+            )
+        }) != u32::MAX,
+    )
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetEnvironmentVariableW(
     name: *const u16,

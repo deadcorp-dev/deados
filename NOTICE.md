@@ -1,4 +1,4 @@
-# DeadOS 0.1.9
+# DeadOS 0.1.10
 
 Copyright (c) 2026 Patrik Nilsson.
 
@@ -38,6 +38,14 @@ The AP user-slice rendezvous also references LiberNT's
 interprocessor dispatch concepts. DeadOS uses its own conservative
 stop-and-join protocol and non-PCID CR3 retirement rather than translating
 LiberNT's executive or its general TLB shootdown implementation.
+
+The Rust dispatcher object and wait implementation references LiberNT revision
+`8987d721ced02111ca356d3199dc5979a975d9db`, specifically
+`ntos/ke/syncobj.c`, `ntos/ke/waitobj.c`, `ntos/ke/dispatch.c` and
+`ntos/ke/thrdctrl.c` for signal-state, wait satisfaction, mutex abandonment
+and suspend/resume concepts. Windows SDK/WDK declarations and unchanged
+native Windows PE probes define the exposed API behavior. No implementation
+library or third-party dependency is linked.
 
 Packaged fonts retain their separate licenses and attributions:
 

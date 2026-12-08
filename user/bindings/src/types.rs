@@ -550,3 +550,28 @@ impl Default for OsVersionInfo {
 pub const fn rgb(red: u8, green: u8, blue: u8) -> u32 {
     red as u32 | (green as u32) << 8 | (blue as u32) << 16
 }
+
+/// RTL_CRITICAL_SECTION, AMD64 public WDK layout. State is opaque to callers.
+#[repr(C)]
+pub struct CriticalSection {
+    pub debug_info: usize,
+    pub lock_count: i32,
+    pub recursion_count: i32,
+    pub owning_thread: usize,
+    pub lock_semaphore: usize,
+    pub spin_count: usize,
+}
+const _: () = {
+    assert!(core::mem::size_of::<CriticalSection>() == 40);
+    assert!(core::mem::align_of::<CriticalSection>() == 8);
+    assert!(core::mem::offset_of!(CriticalSection, lock_count) == 8);
+    assert!(core::mem::offset_of!(CriticalSection, owning_thread) == 16);
+    assert!(core::mem::offset_of!(CriticalSection, spin_count) == 32);
+};
+/// RTL_SRWLOCK, AMD64 pointer-sized public layout.
+#[repr(C)]
+pub struct SrwLock {
+    pub ptr: usize,
+}
+const _: () =
+    assert!(core::mem::size_of::<SrwLock>() == 8 && core::mem::align_of::<SrwLock>() == 8);

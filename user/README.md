@@ -252,14 +252,62 @@ LastError, general-register and FPU/SIMD state. Returning from a worker routine
 ends only that thread; a retained thread handle signals at exit. Closing it
 while running does not terminate the thread. Exiting the last thread retires
 the process; ExitProcess/TerminateProcess retire all its threads. The primary
-thread owns the process GUI queue. Secondary GUI threads, TLS and DLL thread
-notifications, CREATE_SUSPENDED, custom thread security attributes, thread
-priority/affinity APIs and fully synchronized loader and CRT state are not
+thread owns the process GUI queue. Secondary GUI threads, PE static TLS and DLL thread
+notifications, custom thread security attributes, processor
+affinity APIs and fully synchronized loader and CRT state are not
 implemented. Initial stack commitments or reservation sizes are supported
 within the bounded stack and mapping capacities (six live processes, 24
 total live threads). Worker code should use the implemented native/Win32
 memory, file and process/thread contracts; this is not a general thread-safe
 Win32 provider profile.
+
+## Thread synchronization
+
+The BSP owns the dispatcher stores; AP user slices are joined before wait
+state, handles or mappings are modified. Events (manual and auto reset),
+recursive owner-tracked mutexes and counting semaphores have real
+signal/acquisition state. Create/Open named objects use the case-sensitive
+desktop namespace (Local and unprefixed aliases, separate Global names).
+Name collisions between object kinds report ERROR_INVALID_HANDLE. Handles
+and pending waits independently retain objects. Closing the last reference
+removes the object and its name. Mutex owner death sets abandoned state and
+the next acquirer receives WAIT_ABANDONED.
+
+WaitForSingleObject and WaitForMultipleObjects support process/thread
+objects and these dispatcher types. Wait-any selects the lowest ready
+index, wait-all first checks every distinct object then commits acquisition
+atomically, and zero/finite/infinite waits use the scheduler. A wait owns
+counted references until completion, timeout or thread retirement. The
+process handle table admits 128 handles and the dispatcher store 128
+objects. Named security-attribute customization, handle inheritance,
+alertable waits/APCs, absolute wait times, I/O-completion waits and
+waitable timers remain outside this profile.
+
+WaitOnAddress and WakeByAddressSingle/All expose process-scoped address
+waits through the synchronization API-set. Comparison and registration
+happen under the stopped user-root boundary, so a racing wake cannot be
+lost between them. Critical sections and SRW locks use their real public
+x64 layouts, atomic user-mode fast paths and these scheduler waits under
+contention. They require valid lock lifetimes and do not implement Windows
+private lock encodings, debug allocation or performance spin-count hints.
+
+Dynamic TLS allocates up to 1088 process indexes with independent per-thread
+values, clearing live slots on free and on new-thread creation. TlsGetValue
+sets last error to zero on success. PE static TLS and DLL thread notifications
+are still unsupported. GetThreadErrorMode and SetThreadErrorMode own
+independent per-thread state (initial zero, valid mask 0x8003), while the
+process error mode remains a separate contract. CreateThread supports
+CREATE_SUSPENDED; SuspendThread/ResumeThread manipulate counted suspension
+without discarding a pending wait. GetThreadPriority/SetThreadPriority
+expose the documented relative priority levels for the normal process class;
+the executive chooses actual priority before equal-priority placement
+preferences. Other process priority classes, boosts and background mode
+remain unsupported. Processor affinity remains deferred until
+general AP syscall handling no longer re-executes user instructions on CPU 0.
+
+`user/tests/sync_services.rs` and `user/tests/thread_local_services.rs`
+exercise the same APIs on native Windows and one-/four-core DeadOS guests.
+
 
 The selected PC profile interprets CMOS as UTC and has a UTC local time zone,
 without daylight-saving transitions. A calibrated TSC advances wall time after

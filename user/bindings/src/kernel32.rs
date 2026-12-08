@@ -14,6 +14,8 @@ unsafe extern "system" {
     pub fn UnhandledExceptionFilter(exception: *mut crate::ExceptionPointers) -> i32;
     pub fn GetErrorMode() -> u32;
     pub fn SetErrorMode(mode: u32) -> u32;
+    pub fn GetThreadErrorMode() -> u32;
+    pub fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
     pub fn GetCurrentProcess() -> Handle;
     pub fn GetStartupInfoW(output: *mut StartupInfo);
     pub fn Sleep(milliseconds: u32);
@@ -40,6 +42,14 @@ unsafe extern "system" {
     pub fn ExitThread(code: u32) -> !;
     pub fn GetCurrentThread() -> Handle;
     pub fn GetExitCodeThread(thread: Handle, output: *mut u32) -> i32;
+    pub fn SuspendThread(thread: Handle) -> u32;
+    pub fn ResumeThread(thread: Handle) -> u32;
+    pub fn GetThreadPriority(thread: Handle) -> i32;
+    pub fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
+    pub fn TlsAlloc() -> u32;
+    pub fn TlsFree(index: u32) -> i32;
+    pub fn TlsGetValue(index: u32) -> *mut c_void;
+    pub fn TlsSetValue(index: u32, value: *mut c_void) -> i32;
     pub fn GetLocalTime(time: *mut SystemTime);
     pub fn GetSystemTime(time: *mut SystemTime);
     pub fn GetSystemTimeAsFileTime(time: *mut FileTime);
@@ -208,7 +218,65 @@ unsafe extern "system" {
     pub fn SetFilePointerEx(file: Handle, offset: i64, position: *mut i64, origin: u32) -> i32;
     pub fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
     pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    pub fn CreateEventW(
+        attributes: *const c_void,
+        manual: i32,
+        initial: i32,
+        name: *const u16,
+    ) -> Handle;
+    pub fn CreateEventA(
+        attributes: *const c_void,
+        manual: i32,
+        initial: i32,
+        name: *const u8,
+    ) -> Handle;
     pub fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
+    pub fn CreateMutexA(attributes: *const c_void, initial_owner: i32, name: *const u8) -> Handle;
+    pub fn CreateSemaphoreW(
+        attributes: *const c_void,
+        initial: i32,
+        maximum: i32,
+        name: *const u16,
+    ) -> Handle;
+    pub fn CreateSemaphoreA(
+        attributes: *const c_void,
+        initial: i32,
+        maximum: i32,
+        name: *const u8,
+    ) -> Handle;
+    pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    pub fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    pub fn OpenSemaphoreW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    pub fn SetEvent(handle: Handle) -> i32;
+    pub fn ResetEvent(handle: Handle) -> i32;
+    pub fn ReleaseSemaphore(handle: Handle, release: i32, previous: *mut i32) -> i32;
+    pub fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const Handle,
+        all: i32,
+        timeout: u32,
+    ) -> u32;
+    pub fn InitializeCriticalSection(section: *mut crate::CriticalSection);
+    pub fn InitializeCriticalSectionAndSpinCount(
+        section: *mut crate::CriticalSection,
+        spin: u32,
+    ) -> i32;
+    pub fn InitializeCriticalSectionEx(
+        section: *mut crate::CriticalSection,
+        spin: u32,
+        flags: u32,
+    ) -> i32;
+    pub fn EnterCriticalSection(section: *mut crate::CriticalSection);
+    pub fn TryEnterCriticalSection(section: *mut crate::CriticalSection) -> i32;
+    pub fn LeaveCriticalSection(section: *mut crate::CriticalSection);
+    pub fn DeleteCriticalSection(section: *mut crate::CriticalSection);
+    pub fn InitializeSRWLock(lock: *mut crate::SrwLock);
+    pub fn AcquireSRWLockExclusive(lock: *mut crate::SrwLock);
+    pub fn AcquireSRWLockShared(lock: *mut crate::SrwLock);
+    pub fn TryAcquireSRWLockExclusive(lock: *mut crate::SrwLock) -> u8;
+    pub fn TryAcquireSRWLockShared(lock: *mut crate::SrwLock) -> u8;
+    pub fn ReleaseSRWLockExclusive(lock: *mut crate::SrwLock);
+    pub fn ReleaseSRWLockShared(lock: *mut crate::SrwLock);
     pub fn ReleaseMutex(mutex: Handle) -> i32;
     pub fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     pub fn SetConsoleCtrlHandler(
@@ -272,4 +340,18 @@ unsafe extern "system" {
         path: *mut u16,
         chars: *mut u32,
     ) -> i32;
+}
+
+// WaitOnAddress is exported through the Windows synchronization API-set;
+// it is not a native Windows KERNEL32 export.
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn WaitOnAddress(
+        address: *const c_void,
+        compare: *const c_void,
+        size: usize,
+        timeout: u32,
+    ) -> i32;
+    pub fn WakeByAddressSingle(address: *const c_void);
+    pub fn WakeByAddressAll(address: *const c_void);
 }

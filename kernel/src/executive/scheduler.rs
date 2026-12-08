@@ -27,6 +27,7 @@ pub enum Error {
     NotFound,
     Running,
     State,
+    SuspendLimit,
     Order,
     Objects(crate::objects::Error),
     Process(crate::process::Error),
@@ -39,6 +40,7 @@ struct Thread<C> {
     context: C,
     state: ThreadState,
     priority: u8,
+    suspend_count: u8,
     order: u64,
 }
 #[derive(Debug)]
@@ -90,6 +92,18 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     }
     pub fn priority(&self, id: ThreadId) -> Result<u8, Error> {
         Ok(self.threads[self.index(id)?].as_ref().unwrap().priority)
+    }
+    pub fn set_priority(&mut self, id: ThreadId, priority: u8) -> Result<(), Error> {
+        if priority > 31 {
+            return Err(Error::Priority);
+        }
+        let index = self.index(id)?;
+        let thread = self.threads[index].as_mut().unwrap();
+        if matches!(thread.state, ThreadState::Terminated(_)) {
+            return Err(Error::State);
+        }
+        thread.priority = priority;
+        Ok(())
     }
     pub fn current(&self) -> Option<ThreadId> {
         self.current[0]
@@ -179,6 +193,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             context,
             state: ThreadState::Ready,
             priority,
+            suspend_count: 0,
             order: self.order,
         });
         self.order = next_order;
@@ -197,6 +212,15 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         cpu: usize,
         eligible: impl Fn(&C) -> bool,
     ) -> Result<Option<Dispatch<'_, C>>, Error> {
+        self.dispatch_preferred(cpu, eligible, |_| false)
+    }
+    /// A CPU-local placement preference only breaks equal-priority ties.
+    pub fn dispatch_preferred(
+        &mut self,
+        cpu: usize,
+        eligible: impl Fn(&C) -> bool,
+        prefer: impl Fn(&C) -> bool,
+    ) -> Result<Option<Dispatch<'_, C>>, Error> {
         if self.current_on(cpu)?.is_some() {
             return Err(Error::Running);
         }
@@ -206,12 +230,17 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             .enumerate()
             .filter_map(|(i, t)| {
                 t.as_ref()
-                    .filter(|t| t.state == ThreadState::Ready && eligible(&t.context))
+                    .filter(|t| {
+                        t.state == ThreadState::Ready
+                            && t.suspend_count == 0
+                            && eligible(&t.context)
+                    })
                     .map(|t| (i, t))
             })
             .max_by(|(_, a), (_, b)| {
                 a.priority
                     .cmp(&b.priority)
+                    .then_with(|| prefer(&a.context).cmp(&prefer(&b.context)))
                     .then_with(|| b.order.cmp(&a.order))
             })
             .map(|(i, _)| i);
@@ -241,6 +270,39 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         self.current[cpu] = None;
         Ok(())
     }
+    /// Suspension is orthogonal to a dispatcher wait. A satisfied suspended
+    /// waiter may become Ready but cannot execute until its count reaches zero.
+    /// The caller must have joined a remote running CPU first.
+    pub fn suspend(&mut self, id: ThreadId) -> Result<u8, Error> {
+        let index = self.index(id)?;
+        let thread = self.threads[index].as_ref().unwrap();
+        if matches!(thread.state, ThreadState::Terminated(_)) {
+            return Err(Error::State);
+        }
+        let old = thread.suspend_count;
+        if old == 127 {
+            return Err(Error::SuspendLimit);
+        }
+        if let Some(cpu) = self.running_on(id) {
+            if cpu != 0 {
+                return Err(Error::Running);
+            }
+            self.yield_on(cpu)?;
+        }
+        self.threads[index].as_mut().unwrap().suspend_count = old + 1;
+        Ok(old)
+    }
+    pub fn resume(&mut self, id: ThreadId) -> Result<u8, Error> {
+        let index = self.index(id)?;
+        let thread = self.threads[index].as_mut().unwrap();
+        if matches!(thread.state, ThreadState::Terminated(_)) {
+            return Err(Error::State);
+        }
+        let old = thread.suspend_count;
+        thread.suspend_count = old.saturating_sub(1);
+        Ok(old)
+    }
+
     pub fn wait_current(&mut self, key: u64) -> Result<(), Error> {
         self.wait_on(0, key)
     }
@@ -386,6 +448,39 @@ mod tests {
         security::{Sid, Token},
     };
     #[test]
+    fn suspended_thread_remains_ineligible_even_after_wait_satisfaction() {
+        let source = fixtures::executable();
+        let mut storage = [0; 0x2000];
+        let image = UnboundImage::prepare(&source, &mut storage, 0x140000000)
+            .unwrap()
+            .bind(&mut [], |_, _| panic!())
+            .unwrap();
+        let process = Process::<4>::new(image, Token::new(Sid::LOCAL_SYSTEM, 0, 1), None).unwrap();
+        let mut processes = ObjectStore::<_, 2>::new().unwrap();
+        let owner = processes.create(process).unwrap();
+        let mut s = Scheduler::<u64, 4, 2>::new();
+        let id = s.spawn(&mut processes, &owner, 10, 8).unwrap();
+        assert_eq!(s.suspend(id), Ok(0));
+        assert!(s.dispatch().unwrap().is_none());
+        assert_eq!(s.suspend(id), Ok(1));
+        assert_eq!(s.resume(id), Ok(2));
+        assert!(s.dispatch_on(1).unwrap().is_none());
+        assert_eq!(s.resume(id), Ok(1));
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, id);
+        s.wait_current(55).unwrap();
+        assert_eq!(s.suspend(id), Ok(0));
+        assert_eq!(s.wake(55), Ok(1));
+        assert!(s.dispatch().unwrap().is_none());
+        assert_eq!(s.resume(id), Ok(1));
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, id);
+        assert_eq!(s.suspend(id), Ok(0)); // stopped self, not still running
+        assert!(s.current().is_none());
+        for old in 1..127 {
+            assert_eq!(s.suspend(id), Ok(old));
+        }
+        assert_eq!(s.suspend(id), Err(Error::SuspendLimit));
+    }
+    #[test]
     fn per_cpu_dispatch_migration_and_remote_retirement() {
         let source = fixtures::executable();
         let mut storage = [0; 0x2000];
@@ -408,7 +503,13 @@ mod tests {
             b
         );
         assert_eq!(s.state(a), Ok(ThreadState::Ready));
-        assert_eq!(s.dispatch_on(0).unwrap().unwrap().thread, a);
+        assert_eq!(
+            s.dispatch_preferred(0, |_| true, |c| *c == 30)
+                .unwrap()
+                .unwrap()
+                .thread,
+            a
+        );
         assert_eq!(s.dispatch_on(2).unwrap().unwrap().thread, c);
         assert!(s.dispatch_on(3).unwrap().is_none());
         assert!(matches!(s.dispatch_on(1), Err(Error::Running)));
