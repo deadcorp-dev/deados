@@ -1,6 +1,7 @@
-//! Shell-owned initial desktop icon column. The background underneath the
-//! column is the same COLOR_BACKGROUND as the session's solid desktop.
-//! These untitled, nonactivating shell surfaces are not application tasks.
+//! Shell-owned, nonactivating desktop surface and real interactive icons.
+//! The background and original icons share a single wallpaper sampler.
+use crate::preferences::Preferences;
+use alloc::vec;
 use branding::desktop::{self, Icon};
 use core::ptr::{null, null_mut};
 use win32::{runtime::wide, *};
@@ -14,6 +15,45 @@ const ITEMS: [(Icon, &str); 4] = [
     (Icon::CommandPrompt, "Command Prompt"),
 ];
 static mut SELECTED: Option<usize> = None;
+static mut WINDOW: Handle = null_mut();
+static mut CURRENT: Option<Preferences> = None;
+
+pub fn current() -> Preferences {
+    unsafe {
+        (&*(&raw const CURRENT))
+            .as_ref()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+pub fn install(preferences: Preferences) {
+    unsafe {
+        CURRENT = Some(preferences);
+        if !WINDOW.is_null() {
+            InvalidateRect(WINDOW, null(), 0);
+        }
+    }
+}
+
+fn blit(dc: Handle, x: i32, y: i32, width: u32, height: u32, pixels: &[u32]) {
+    let info = BitmapInfoHeader::top_down_32(width as i32, height as i32);
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            x,
+            y,
+            width,
+            height,
+            0,
+            0,
+            0,
+            height,
+            pixels.as_ptr().cast(),
+            (&raw const info).cast(),
+            DIB_RGB_COLORS,
+        );
+    }
+}
 
 fn item_at(x: i32, y: i32) -> Option<usize> {
     if !(0..WIDTH).contains(&x) || y < 0 {
@@ -33,29 +73,51 @@ unsafe fn paint(window: Handle) {
         }
         let mut client = Rect::default();
         GetClientRect(window, &mut client);
-        FillRect(dc, &client, GetSysColorBrush(1));
+        let p = current();
+        let width = client.right.max(1) as u32;
+        let height = client.bottom.max(1) as u32;
+        let sampler = p.sampler(width, height);
+        if p.background == 0 {
+            let brush = CreateSolidBrush(branding::dib_pixel(branding::wallpaper::COLORS[p.color]));
+            if !brush.is_null() {
+                FillRect(dc, &client, brush);
+                DeleteObject(brush);
+            }
+        } else {
+            // Render bounded bands rather than duplicating the entire desktop
+            // in the shell's private address space.
+            let mut pixels = vec![0u32; width as usize * 32];
+            for y in (0..height).step_by(32) {
+                let count = (height - y).min(32);
+                for row in 0..count {
+                    for x in 0..width {
+                        pixels[(row * width + x) as usize] = sampler.pixel(x, y + row);
+                    }
+                }
+                blit(
+                    dc,
+                    0,
+                    y as i32,
+                    width,
+                    count,
+                    &pixels[..(width * count) as usize],
+                );
+            }
+        }
         let old = SelectObject(dc, GetStockObject(17));
         let mode = SetBkMode(dc, 1);
-        let background = GetSysColor(1);
-        let info = BitmapInfoHeader::top_down_32(32, 32);
         for (index, (icon, label)) in ITEMS.into_iter().enumerate() {
             let y = index as i32 * ROW;
             let mut pixels = [0u32; 32 * 32];
-            desktop::render(icon, background, &mut pixels);
-            SetDIBitsToDevice(
-                dc,
-                (WIDTH - 32) / 2,
-                y + 8,
-                32,
-                32,
-                0,
-                0,
-                0,
-                32,
-                pixels.as_ptr().cast(),
-                (&raw const info).cast(),
-                DIB_RGB_COLORS,
-            );
+            desktop::render(icon, 0xff00ff, &mut pixels);
+            let x = (WIDTH - 32) / 2;
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                if *pixel == 0xff00ff {
+                    *pixel =
+                        sampler.pixel((x + i as i32 % 32) as u32, (y + 8 + i as i32 / 32) as u32);
+                }
+            }
+            blit(dc, x, y + 8, 32, 32, &pixels);
             let units = wide(label);
             let count = units.len() as i32 - 1;
             let mut size = Size::default();
@@ -69,6 +131,21 @@ unsafe fn paint(window: Handle) {
             };
             if SELECTED == Some(index) {
                 FillRect(dc, &rect, GetSysColorBrush(13));
+            } else if p.background != 0 {
+                let mut shadow = Rect {
+                    left: rect.left + 1,
+                    right: rect.right + 1,
+                    top: rect.top + 1,
+                    bottom: rect.bottom + 1,
+                };
+                SetTextColor(dc, 0);
+                DrawTextW(
+                    dc,
+                    units.as_ptr(),
+                    count,
+                    &mut shadow,
+                    DT_SINGLELINE | DT_VCENTER | 1 | DT_NOPREFIX,
+                );
             }
             SetTextColor(dc, GetSysColor(14));
             DrawTextW(
@@ -121,6 +198,19 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 paint(window);
                 0
             }
+            WM_DISPLAYCHANGE => {
+                let width = GetSystemMetrics(SM_CXSCREEN);
+                let height = GetSystemMetrics(SM_CYSCREEN);
+                MoveWindow(window, 0, 0, width, height, 1);
+                0
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = win32::gui::coordinates(lp);
+                SELECTED = item_at(x, y);
+                InvalidateRect(window, null(), 0);
+                crate::menu::desktop_context(window, x, y);
+                0
+            }
             0x201 | 0x203 => {
                 let (x, y) = win32::gui::coordinates(lp);
                 let item = item_at(x, y);
@@ -138,7 +228,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
     }
 }
 
-pub unsafe fn create(instance: Handle, height: i32) -> bool {
+pub unsafe fn create(instance: Handle, width: i32, height: i32) -> bool {
     unsafe {
         let class = wide("DeadOS_DesktopIcons");
         if RegisterClassExW(&WindowClass {
@@ -165,8 +255,8 @@ pub unsafe fn create(instance: Handle, height: i32) -> bool {
             WS_POPUP,
             0,
             0,
-            WIDTH,
-            (ROW * ITEMS.len() as i32).min(height),
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -175,6 +265,7 @@ pub unsafe fn create(instance: Handle, height: i32) -> bool {
         if window.is_null() {
             return false;
         }
+        WINDOW = window;
         ShowWindow(window, SW_SHOWNOACTIVATE);
         true
     }

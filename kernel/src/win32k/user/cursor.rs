@@ -146,6 +146,18 @@ impl Cursor {
     pub fn position(&self) -> (u32, u32) {
         (self.x, self.y)
     }
+    /// Change the coordinate bounds with the old cursor already hidden.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        if self.visible || width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return Err(Error::Mode);
+        }
+        self.width = width;
+        self.height = height;
+        self.x = self.x.min(width - 1);
+        self.y = self.y.min(height - 1);
+        self.under.fill(None);
+        Ok(())
+    }
     fn mode(&self, surface: &impl Pixels) -> Result<(), Error> {
         if surface.dimensions() != (self.width, self.height) {
             return Err(Error::Mode);

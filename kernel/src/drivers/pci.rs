@@ -30,7 +30,7 @@ impl Function {
     }
 }
 
-pub(crate) fn find(vendor: u16, device: u16) -> Option<Function> {
+pub(crate) fn find(vendor: u16, device: u16, class: u16) -> Option<Function> {
     let id = u32::from(vendor) | (u32::from(device) << 16);
     for dev in 0..32 {
         let first = Function {
@@ -50,7 +50,7 @@ pub(crate) fn find(vendor: u16, device: u16) -> Option<Function> {
                 device: dev,
                 function,
             };
-            if found.read(0) == id && found.read(8) >> 16 == 0x0200 {
+            if found.read(0) == id && found.read(8) >> 16 == u32::from(class) {
                 return Some(found);
             }
         }

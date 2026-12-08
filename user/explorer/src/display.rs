@@ -1,0 +1,639 @@
+//! Classic display properties: real wallpaper preview, tested video modes,
+//! transactional Apply/Cancel and a timed mode-change confirmation.
+use crate::{
+    desktop,
+    preferences::{NAMES, Preferences},
+};
+use alloc::{format, vec, vec::Vec};
+use branding::wallpaper::{COLOR_NAMES, PLACEMENTS};
+use core::ptr::{null, null_mut};
+use win32::{
+    comctl32::*,
+    display::*,
+    runtime::{string, wide},
+    *,
+};
+
+const TABS: i32 = 100;
+const LIST: i32 = 102;
+const PLACEMENT: i32 = 105;
+const COLOR: i32 = 107;
+const MODE: i32 = 123;
+const APPLY: i32 = 130;
+const BACKGROUND: [i32; 7] = [101, 102, 103, 104, 105, 106, 107];
+const SCREENSAVER: [i32; 1] = [110];
+const APPEARANCE: [i32; 2] = [111, 112];
+const SETTINGS: [i32; 8] = [120, 121, 122, 123, 124, 125, 126, 127];
+const LB_ADDSTRING: u32 = 0x180;
+const LB_RESETCONTENT: u32 = 0x184;
+const LB_SETCURSEL: u32 = 0x186;
+const LB_GETCURSEL: u32 = 0x188;
+static mut OPEN: bool = false;
+static PROTECT: DialogProc = confirm;
+static PROCEDURE: DialogProc = dialog;
+struct State {
+    draft: Preferences,
+    modes: Vec<DevModeW>,
+    selected: usize,
+    page: usize,
+    dirty: bool,
+    busy: bool,
+}
+
+fn current_mode() -> Option<DevModeW> {
+    let mut mode = DevModeW::new();
+    (unsafe { EnumDisplaySettingsW(null(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0).then_some(mode)
+}
+fn dimensions(mode: &DevModeW) -> (u32, u32) {
+    (mode.pels_width, mode.pels_height)
+}
+pub fn restore_mode(wanted: (u32, u32)) {
+    if wanted.0 == 0 || wanted.1 == 0 {
+        return;
+    }
+    let Some(mut mode) = current_mode() else {
+        return;
+    };
+    if dimensions(&mode) == wanted {
+        return;
+    }
+    mode.pels_width = wanted.0;
+    mode.pels_height = wanted.1;
+    unsafe {
+        if ChangeDisplaySettingsW(&mode, CDS_TEST) == 0 {
+            ChangeDisplaySettingsW(&mode, 0);
+        }
+    }
+}
+fn modes() -> Vec<DevModeW> {
+    let mut modes = Vec::new();
+    for i in 0..64 {
+        let mut mode = DevModeW::new();
+        if unsafe { EnumDisplaySettingsW(null(), i, &mut mode) } == 0 {
+            break;
+        }
+        modes.push(mode);
+    }
+    modes
+}
+unsafe fn text(w: Handle, id: i32, value: &str) {
+    unsafe {
+        SetWindowTextW(GetDlgItem(w, id), wide(value).as_ptr());
+    }
+}
+unsafe fn add(w: Handle, id: i32, message: u32, value: &str) -> bool {
+    unsafe { SendMessageW(GetDlgItem(w, id), message, 0, wide(value).as_ptr() as isize) >= 0 }
+}
+unsafe fn list(w: Handle, p: &Preferences) -> bool {
+    unsafe {
+        let window = GetDlgItem(w, LIST);
+        SendMessageW(window, LB_RESETCONTENT, 0, 0);
+        for name in NAMES {
+            if !add(w, LIST, LB_ADDSTRING, name) {
+                return false;
+            }
+        }
+        if let Some(c) = &p.custom {
+            let name = string(&c.path);
+            let label = name.rsplit(['\\', '/']).next().unwrap_or(&name);
+            if !add(w, LIST, LB_ADDSTRING, label) {
+                return false;
+            }
+        }
+        SendMessageW(window, LB_SETCURSEL, p.background, 0) >= 0
+    }
+}
+unsafe fn show_page(w: Handle, page: usize) {
+    unsafe {
+        for (i, ids) in [
+            BACKGROUND.as_slice(),
+            SCREENSAVER.as_slice(),
+            APPEARANCE.as_slice(),
+            SETTINGS.as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for &id in ids {
+                ShowWindow(GetDlgItem(w, id), if i == page { 5 } else { 0 });
+            }
+        }
+        InvalidateRect(w, null(), 1);
+    }
+}
+unsafe fn update(w: Handle, s: &State) {
+    unsafe {
+        if let Some(mode) = s.modes.get(s.selected) {
+            text(
+                w,
+                124,
+                &format!("{} by {} pixels", mode.pels_width, mode.pels_height),
+            );
+        }
+        EnableWindow(GetDlgItem(w, APPLY), i32::from(s.dirty));
+        InvalidateRect(w, null(), 1);
+    }
+}
+fn fill(dc: Handle, rect: Rect, color: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(branding::dib_pixel(color));
+        if !brush.is_null() {
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
+        }
+    }
+}
+fn frame(dc: Handle, rect: Rect) {
+    unsafe {
+        FillRect(
+            dc,
+            &Rect {
+                bottom: rect.top + 1,
+                ..rect
+            },
+            GetSysColorBrush(20),
+        );
+        FillRect(
+            dc,
+            &Rect {
+                right: rect.left + 1,
+                ..rect
+            },
+            GetSysColorBrush(20),
+        );
+        FillRect(
+            dc,
+            &Rect {
+                top: rect.bottom - 1,
+                ..rect
+            },
+            GetSysColorBrush(16),
+        );
+        FillRect(
+            dc,
+            &Rect {
+                left: rect.right - 1,
+                ..rect
+            },
+            GetSysColorBrush(16),
+        );
+    }
+}
+unsafe fn paint(w: Handle, s: &State) {
+    unsafe {
+        let mut ps = PaintStruct::new();
+        let dc = BeginPaint(w, &mut ps);
+        if dc.is_null() {
+            return;
+        }
+        let mut r = Rect::default();
+        GetClientRect(w, &mut r);
+        frame(
+            dc,
+            Rect {
+                left: 9,
+                top: 29,
+                right: r.right - 9,
+                bottom: r.bottom - 37,
+            },
+        );
+        if matches!(s.page, 0 | 3) {
+            // A monitor preview shows the *same sample and placement* as the
+            // desktop, scaled down from the proposed physical resolution.
+            let x = (r.right - 138) / 2;
+            let y = 44;
+            let case = Rect {
+                left: x,
+                top: y,
+                right: x + 138,
+                bottom: y + 103,
+            };
+            fill(dc, case, 0xdadad5);
+            frame(dc, case);
+            fill(
+                dc,
+                Rect {
+                    left: x + 6,
+                    top: y + 6,
+                    right: x + 132,
+                    bottom: y + 92,
+                },
+                0x202020,
+            );
+            let (mw, mh) = s
+                .modes
+                .get(s.selected)
+                .map(dimensions)
+                .unwrap_or((1024, 768));
+            let (sw, sh) = (124usize, 84usize);
+            let mut pixels = vec![0u32; sw * sh];
+            let sampler = s.draft.sampler(mw, mh);
+            for py in 0..sh {
+                for px in 0..sw {
+                    pixels[py * sw + px] =
+                        sampler.pixel(px as u32 * mw / sw as u32, py as u32 * mh / sh as u32);
+                }
+            }
+            let info = BitmapInfoHeader::top_down_32(sw as i32, sh as i32);
+            SetDIBitsToDevice(
+                dc,
+                x + 7,
+                y + 7,
+                sw as u32,
+                sh as u32,
+                0,
+                0,
+                0,
+                sh as u32,
+                pixels.as_ptr().cast(),
+                (&raw const info).cast(),
+                0,
+            );
+            fill(
+                dc,
+                Rect {
+                    left: x + 127,
+                    top: y + 96,
+                    right: x + 131,
+                    bottom: y + 100,
+                },
+                0x47b7c6,
+            );
+            fill(
+                dc,
+                Rect {
+                    left: x + 57,
+                    top: y + 103,
+                    right: x + 81,
+                    bottom: y + 119,
+                },
+                0x959595,
+            );
+            frame(
+                dc,
+                Rect {
+                    left: x + 57,
+                    top: y + 103,
+                    right: x + 81,
+                    bottom: y + 119,
+                },
+            );
+            fill(
+                dc,
+                Rect {
+                    left: x + 33,
+                    top: y + 119,
+                    right: x + 105,
+                    bottom: y + 122,
+                },
+                0x8a8a8a,
+            );
+        }
+        EndPaint(w, &ps);
+    }
+}
+fn message(w: Handle, description: &str) {
+    unsafe {
+        MessageBoxW(
+            w,
+            wide(description).as_ptr(),
+            wide("Display Properties").as_ptr(),
+            MB_ICONWARNING,
+        );
+    }
+}
+unsafe extern "system" fn confirm(w: Handle, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        match msg {
+            WM_INITDIALOG => {
+                SetWindowLongPtrW(w, 16, lp);
+                text(w, 102, "Reverting in 15 seconds unless you confirm.");
+                if SetTimer(w, 1, 1000, None) == 0 {
+                    EndDialog(w, 0);
+                }
+                1
+            }
+            WM_TIMER if wp == 1 => {
+                let deadline = *(GetWindowLongPtrW(w, 16) as *const u64);
+                let left = deadline.saturating_sub(GetTickCount64());
+                if left == 0 {
+                    EndDialog(w, 0);
+                } else {
+                    text(
+                        w,
+                        102,
+                        &format!(
+                            "Reverting in {} seconds unless you confirm.",
+                            left.div_ceil(1000)
+                        ),
+                    );
+                }
+                1
+            }
+            WM_COMMAND if matches!(wp as u16, IDOK | IDCANCEL) => {
+                EndDialog(w, isize::from(wp as u16 == IDOK));
+                1
+            }
+            WM_CLOSE => {
+                EndDialog(w, 0);
+                1
+            }
+            WM_DESTROY => {
+                KillTimer(w, 1);
+                0
+            }
+            _ => 0,
+        }
+    }
+}
+fn apply(w: Handle, raw: *mut State) -> bool {
+    unsafe {
+        if (*raw).busy {
+            return false;
+        }
+        if !(*raw).dirty {
+            return true;
+        }
+        (*raw).busy = true;
+        let Some(old) = current_mode() else {
+            (*raw).busy = false;
+            message(w, "Cannot query the current display mode.");
+            return false;
+        };
+        let desired = (&(*raw).modes).get((*raw).selected).copied().unwrap_or(old);
+        if dimensions(&desired) != dimensions(&old) {
+            if ChangeDisplaySettingsW(&desired, CDS_TEST) != 0
+                || ChangeDisplaySettingsW(&desired, 0) != 0
+            {
+                (*raw).busy = false;
+                message(w, "The display driver could not set the requested mode.");
+                return false;
+            }
+            let deadline = GetTickCount64().saturating_add(15000);
+            let answer = DialogBoxParamW(
+                GetModuleHandleW(null()),
+                201usize as *const u16,
+                w,
+                Some(core::ptr::read_volatile(&PROTECT)),
+                (&raw const deadline) as isize,
+            );
+            if answer != 1 {
+                if ChangeDisplaySettingsW(&old, 0) != 0 {
+                    message(w, "Unable to restore the previous mode.");
+                }
+                if let Some(actual) = current_mode() {
+                    if let Some(index) = (&(*raw).modes)
+                        .iter()
+                        .position(|mode| dimensions(mode) == dimensions(&actual))
+                    {
+                        (*raw).selected = index;
+                        SendMessageW(GetDlgItem(w, MODE), CB_SETCURSEL, index, 0);
+                    }
+                }
+                (*raw).busy = false;
+                update(w, &*raw);
+                return false;
+            }
+        }
+        let actual = current_mode().unwrap_or(desired);
+        (*raw).draft.mode = dimensions(&actual);
+        let applied = (*raw).draft.clone();
+        desktop::install(applied.clone());
+        (*raw).dirty = false;
+        (*raw).busy = false;
+        update(w, &*raw);
+        if applied.save().is_err() {
+            message(
+                w,
+                "Settings were applied for this session, but could not be saved.",
+            );
+        }
+        true
+    }
+}
+unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        if msg == WM_INITDIALOG {
+            SetWindowLongPtrW(w, 16, lp);
+            let raw = lp as *mut State;
+            let tabs = GetDlgItem(w, TABS);
+            for (i, title) in ["Background", "Screensaver", "Appearance", "Settings"]
+                .into_iter()
+                .enumerate()
+            {
+                let mut label = wide(title);
+                let item = TabItem {
+                    mask: TCIF_TEXT,
+                    state: 0,
+                    state_mask: 0,
+                    text: label.as_mut_ptr(),
+                    text_max: 0,
+                    image: -1,
+                    parameter: 0,
+                };
+                if SendMessageW(tabs, TCM_INSERTITEMW, i, (&raw const item) as isize) < 0 {
+                    EndDialog(w, -1);
+                    return 1;
+                }
+            }
+            let s = &*raw;
+            if !list(w, &s.draft) {
+                EndDialog(w, -1);
+                return 1;
+            }
+            for value in PLACEMENTS {
+                if !add(w, PLACEMENT, CB_ADDSTRING, value) {
+                    EndDialog(w, -1);
+                    return 1;
+                }
+            }
+            for value in COLOR_NAMES {
+                if !add(w, COLOR, CB_ADDSTRING, value) {
+                    EndDialog(w, -1);
+                    return 1;
+                }
+            }
+            for mode in &s.modes {
+                if !add(
+                    w,
+                    MODE,
+                    CB_ADDSTRING,
+                    &format!("{} x {}", mode.pels_width, mode.pels_height),
+                ) {
+                    EndDialog(w, -1);
+                    return 1;
+                }
+            }
+            for (id, index) in [
+                (PLACEMENT, s.draft.placement),
+                (COLOR, s.draft.color),
+                (MODE, s.selected),
+            ] {
+                SendMessageW(GetDlgItem(w, id), CB_SETCURSEL, index, 0);
+            }
+            text(
+                w,
+                121,
+                if s.modes.len() > 1 {
+                    "Bochs Graphics Adapter (QEMU Standard VGA)"
+                } else {
+                    "Firmware framebuffer (fixed mode)"
+                },
+            );
+            EnableWindow(GetDlgItem(w, MODE), i32::from(s.modes.len() > 1));
+            EnableWindow(GetDlgItem(w, 127), 0);
+            show_page(w, 0);
+            update(w, s);
+            return 1;
+        }
+        let raw = GetWindowLongPtrW(w, 16) as *mut State;
+        if raw.is_null() {
+            return 0;
+        }
+        match msg {
+            WM_PAINT => {
+                paint(w, &*raw);
+                1
+            }
+            0x4e if lp != 0 && wp == TABS as usize && !(*raw).busy => {
+                let note = &*(lp as *const NotifyHeader);
+                if note.code == TCN_SELCHANGE {
+                    let page = SendMessageW(GetDlgItem(w, TABS), TCM_GETCURSEL, 0, 0);
+                    if (0..4).contains(&page) {
+                        (*raw).page = page as usize;
+                        show_page(w, page as usize);
+                    }
+                }
+                0
+            }
+            WM_COMMAND if !(*raw).busy => {
+                let id = wp as u16 as i32;
+                let code = (wp >> 16) as u16;
+                match id {
+                    1 => {
+                        if apply(w, raw) {
+                            EndDialog(w, 1);
+                        }
+                        return 1;
+                    }
+                    2 => {
+                        EndDialog(w, 0);
+                        return 1;
+                    }
+                    APPLY => {
+                        apply(w, raw);
+                        return 1;
+                    }
+                    103 => {
+                        (*raw).busy = true;
+                        let initial = (*raw)
+                            .draft
+                            .custom
+                            .as_ref()
+                            .map_or_else(Vec::new, |c| c.path.clone());
+                        let result = win32::comdlg32::pick(
+                            w,
+                            "Choose Desktop Wallpaper",
+                            "Bitmap files\0*.bmp\0All files\0*.*\0",
+                            &initial,
+                            false,
+                            "bmp",
+                        );
+                        (*raw).busy = false;
+                        if let Some(path) = result {
+                            match Preferences::custom(path) {
+                                Ok(custom) => {
+                                    (*raw).draft.custom = Some(custom);
+                                    (*raw).draft.background = 4;
+                                    list(w, &(*raw).draft);
+                                }
+                                Err(_) => {
+                                    message(
+                                        w,
+                                        "Choose an uncompressed 24- or 32-bit Windows bitmap (up to 2.5 MB).",
+                                    );
+                                    return 1;
+                                }
+                            }
+                        } else {
+                            return 1;
+                        }
+                    }
+                    LIST if code == 1 => {
+                        let index = SendMessageW(GetDlgItem(w, LIST), LB_GETCURSEL, 0, 0);
+                        if index < 0 || index > 4 || index == 4 && (*raw).draft.custom.is_none() {
+                            return 1;
+                        }
+                        (*raw).draft.background = index as usize;
+                    }
+                    PLACEMENT | COLOR | MODE if matches!(code, CBN_SELCHANGE | CBN_CLOSEUP) => {
+                        let index = SendMessageW(GetDlgItem(w, id), CB_GETCURSEL, 0, 0);
+                        if index < 0 {
+                            return 1;
+                        }
+                        let index = index as usize;
+                        match id {
+                            PLACEMENT if index < PLACEMENTS.len() => {
+                                (*raw).draft.placement = index;
+                            }
+                            COLOR if index < COLOR_NAMES.len() => {
+                                (*raw).draft.color = index;
+                            }
+                            MODE if index < (*raw).modes.len() => {
+                                (*raw).selected = index;
+                            }
+                            _ => return 1,
+                        }
+                    }
+                    _ => return 0,
+                }
+                (*raw).dirty = true;
+                update(w, &*raw);
+                1
+            }
+            WM_CLOSE if !(*raw).busy => {
+                EndDialog(w, 0);
+                1
+            }
+            _ => 0,
+        }
+    }
+}
+pub fn ask() {
+    unsafe {
+        if OPEN {
+            return;
+        }
+        OPEN = true;
+        let modes = modes();
+        let current = current_mode().map(|m| dimensions(&m));
+        let selected = modes
+            .iter()
+            .position(|m| Some(dimensions(m)) == current)
+            .unwrap_or(0);
+        let mut state = State {
+            draft: desktop::current(),
+            modes,
+            selected,
+            page: 0,
+            dirty: false,
+            busy: false,
+        };
+        if state.modes.is_empty()
+            || InitCommonControlsEx(&InitCommonControls {
+                size: 8,
+                classes: ICC_TAB_CLASSES,
+            }) == 0
+            || DialogBoxParamW(
+                GetModuleHandleW(null()),
+                200usize as *const u16,
+                null_mut(),
+                Some(core::ptr::read_volatile(&PROCEDURE)),
+                (&raw mut state) as isize,
+            ) < 0
+        {
+            message(null_mut(), "Unable to open Display Properties.");
+        }
+        OPEN = false;
+    }
+}

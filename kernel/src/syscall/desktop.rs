@@ -294,6 +294,49 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             let (w, h) = world.display.dimensions();
             u64::from(w) | (u64::from(h) << 32)
         }
+        abi::DISPLAY_MODE => {
+            let Some((w, h)) = usize::try_from(a)
+                .ok()
+                .and_then(|i| world.display.enum_mode(i))
+            else {
+                return Ok(Some(u64::MAX));
+            };
+            u64::from(w) | (u64::from(h) << 32)
+        }
+        abi::DISPLAY_CHANGE => {
+            if a > u32::MAX as u64 || b > u32::MAX as u64 || c > 1 {
+                return Err(());
+            }
+            let (w, h) = (a as u32, b as u32);
+            if !world.display.supports(w, h) {
+                return Ok(Some((-2i64) as u64));
+            }
+            if c == 1 || world.display.dimensions() == (w, h) {
+                return Ok(Some(0));
+            }
+            if !world.gui.can_change_display() {
+                return Ok(Some(u64::MAX));
+            }
+            world.cursor.hide(&mut world.display).map_err(|_| ())?;
+            if !world.display.change_mode(w, h) {
+                world.gui.present(&mut world.display, &mut world.cursor);
+                return Ok(Some(u64::MAX));
+            }
+            world
+                .cursor
+                .resize(w, h)
+                .expect("admitted display geometry");
+            world
+                .gui
+                .change_display(w, h)
+                .expect("preflight display notifications");
+            world.gui.present(&mut world.display, &mut world.cursor);
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: display mode changed {w}x{h}x32"
+            );
+            0
+        }
         abi::IMAGE_BASE => world
             .processes
             .inspect(world.process_refs[slot].as_ref().unwrap())
@@ -400,7 +443,10 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::CURRENT_OBJECT => {
             let kind = u32::try_from(b).map_err(|_| ())?;
-            world.gui.current_object(owner, a as u32, kind).map_err(|_| ())? as u64
+            world
+                .gui
+                .current_object(owner, a as u32, kind)
+                .map_err(|_| ())? as u64
         }
         abi::CLIENT_RECT => {
             let rect = world.gui.client_rect(owner, a as u32).map_err(|_| ())?;
@@ -434,8 +480,9 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             1
         }
         abi::TEXT_DECORATION => {
-            let value=world.gui.text_decoration(owner,a as u32).map_err(|_|())?;
-            world.write(slot,b,&value)?;1
+            let value = world.gui.text_decoration(owner, a as u32).map_err(|_| ())?;
+            world.write(slot, b, &value)?;
+            1
         }
         abi::TEXT_EXTENT => {
             let packet: abi::Text = world.read(slot, b)?;
@@ -449,7 +496,10 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::BLIT => {
             let packet: abi::Blit = world.read(slot, b)?;
-            world.gui.current_object(owner, a as u32, 6).map_err(|_| ())?;
+            world
+                .gui
+                .current_object(owner, a as u32, 6)
+                .map_err(|_| ())?;
             if packet.width == 0
                 || packet.width > 8192
                 || packet.height == 0

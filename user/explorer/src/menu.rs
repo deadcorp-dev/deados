@@ -147,6 +147,7 @@ unsafe fn submenu(index: usize) -> Handle {
             4 => {
                 append(menu, 31, "&Control Panel", GRAYED)
                     && append(menu, 7, "&Taskbar and Start Menu...", GRAYED)
+                    && append(menu, 8, "&Display Properties...", 0)
             }
             _ => false,
         };
@@ -211,6 +212,26 @@ pub fn show(owner: Handle) -> i32 {
         )
     }
 }
+pub fn set_top(top: i32) {
+    unsafe {
+        TOP = top;
+    }
+}
+pub fn desktop_context(owner: Handle, x: i32, y: i32) {
+    unsafe {
+        let popup = GetSubMenu(RESOURCE, 3);
+        if popup.is_null() {
+            return;
+        }
+        match TrackPopupMenu(popup, 0x100 | 0x2, x, y, 0, owner, ptr::null()) {
+            40 => {
+                InvalidateRect(owner, ptr::null(), 0);
+            }
+            41 => crate::display::ask(),
+            _ => {}
+        }
+    }
+}
 pub fn invoke(command: i32) {
     match command {
         1 => crate::launch("run.exe"),
@@ -219,6 +240,7 @@ pub fn invoke(command: i32) {
         4 => crate::launch("winver.exe"),
         5 => crate::launch("devmgmt.exe"),
         6 => crate::launch("cmd.exe"),
+        8 => crate::display::ask(),
         _ => {}
     }
 }

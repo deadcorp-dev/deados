@@ -341,10 +341,36 @@ thread hotkeys and multiple registrations with the same HWND/id are not yet
 implemented. Task buttons currently use an original generic window glyph;
 per-window icon retrieval, real notification-area icons and shell namespace/
 logon management remain unsupported.
-Explorer owns an initial nonactivating desktop icon column (My Computer,
-Network, Recycle Bin and Command Prompt), with single-click selection and double-click
-activation. My Computer checks the local C: volume; file browsing, network
-namespace and recycle storage are not implemented yet.
+Explorer owns an opaque, nonactivating desktop surface below application
+windows, with My Computer, Network, Recycle Bin and Command Prompt icons.
+Single-click selection and double-click activation are retained. The desktop
+context menu offers Refresh and Display Properties; Settings in the Start
+menu also opens Display Properties. Unsupported shell actions are disabled.
+My Computer checks the local C: volume; file browsing, network namespace
+and recycle storage are not implemented yet.
+
+Display Properties uses the shared tab, list, combo and modal controls.
+Its Background page previews original DeadOS wallpapers or uncompressed
+24/32-bit Windows BMP files (up to 2.5 MiB, within available storage), five
+placements and six desktop colors. Apply makes the selected background
+visible; Cancel discards unapplied changes. Confirmed display and wallpaper
+preferences are saved to the default user's local data directory when a
+writable volume is available. Screen saver and theme changes are not yet
+implemented.
+
+The Bochs VBE extension of QEMU Standard VGA is detected only when the PCI
+adapter, firmware framebuffer address, linear mode, pixel format and
+aperture agree. The kernel maps the validated VRAM range, owns its I/O ports,
+and exposes an initial USER32 EnumDisplaySettingsW/ChangeDisplaySettingsW
+32-bpp subset. Supported modes are 800x600, 1024x768, 1280x720, 1280x800
+and 1280x1024, subject to VRAM. Other framebuffer drivers retain their
+only firmware mode. CDS_TEST checks validity without changing scanout;
+registry reset/update, multiple monitors, rotation and other pixel formats
+are not implemented. The chooser confirms live changes within fifteen
+seconds or restores the previous mode. USER updates its screen bounds,
+cursor, reachable window geometry and WM_DISPLAYCHANGE notifications; the
+shell resizes its desktop and taskbar. Maximize reflow is bounded by the
+surface arena, which admits up to 24 MiB of retained surfaces.
 
 USER32 now exposes selected EnumWindows, GetWindowThreadProcessId, GetWindow
 (GW_OWNER), GetForegroundWindow, SetForegroundWindow, IsIconic and foreign

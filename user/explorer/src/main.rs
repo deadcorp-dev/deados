@@ -14,8 +14,10 @@ extern crate deados_startup;
 
 mod clock;
 mod desktop;
+mod display;
 mod menu;
 mod paint;
+mod preferences;
 mod shutdown;
 
 use win32::text::wide;
@@ -117,6 +119,13 @@ unsafe extern "system" fn taskbar(
 ) -> isize {
     unsafe {
         match message {
+            WM_DISPLAYCHANGE => {
+                let width = GetSystemMetrics(SM_CXSCREEN);
+                let height = GetSystemMetrics(SM_CYSCREEN);
+                menu::set_top(height - HEIGHT);
+                MoveWindow(window, 0, height - HEIGHT, width, HEIGHT, 1);
+                0
+            }
             WM_CREATE => {
                 SetTimer(window, CLOCK_TIMER, 1000, None);
                 0
@@ -296,10 +305,13 @@ pub extern "system" fn start() -> ! {
         if RegisterClassExW(&class) == 0 {
             ExitProcess(1)
         }
+        let preferences = preferences::Preferences::load();
+        display::restore_mode(preferences.mode);
+        desktop::install(preferences);
         let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         // Create shell icons before other normal windows, without activation
         // or a taskbar entry. The desktop work area stays below applications.
-        if !desktop::create(instance, height - HEIGHT) {
+        if !desktop::create(instance, width, height) {
             ExitProcess(3);
         }
         // The taskbar occupies the topmost band without stealing foreground

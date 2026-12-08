@@ -9,6 +9,7 @@
 
 pub mod classic;
 pub mod desktop;
+pub mod wallpaper;
 mod start;
 mod wordmark;
 

@@ -38,3 +38,8 @@ test = false
 name = "ip-helper"
 path = "../ip_helper.rs"
 test = false
+
+[[bin]]
+name = "display-modes"
+path = "../display_modes.rs"
+test = false

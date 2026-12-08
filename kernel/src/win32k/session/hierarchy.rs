@@ -341,16 +341,27 @@ impl Session<'_> {
             right: self.width as i32,
             bottom: self.height as i32,
         };
-        fill_rect(
-            display,
-            DrawRect {
-                left: 0,
-                top: 0,
-                right: screen.right,
-                bottom: screen.bottom,
-            },
-            0x3a6ea5,
-        );
+        // An opaque full-screen surface covers every pixel during this pass.
+        // Avoid clearing an entire framebuffer immediately before that copy.
+        if !self.windows.iter().flatten().any(|w| {
+            !w.child
+                && self.visible(*w)
+                && w.x <= 0
+                && w.y <= 0
+                && w.x + w.width as i32 >= screen.right
+                && w.y + w.height as i32 >= screen.bottom
+        }) {
+            fill_rect(
+                display,
+                DrawRect {
+                    left: 0,
+                    top: 0,
+                    right: screen.right,
+                    bottom: screen.bottom,
+                },
+                0x3a6ea5,
+            );
+        }
         let mut previous = (false, 0);
         while let Some(window) = self
             .windows

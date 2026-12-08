@@ -28,4 +28,57 @@ BEGIN
         MENUITEM SEPARATOR
         MENUITEM "P&roperties", 7, GRAYED
     END
+    POPUP "Desktop Context"
+    BEGIN
+        MENUITEM "Arrange Icons By", 42, GRAYED
+        MENUITEM "&Refresh", 40
+        MENUITEM SEPARATOR
+        MENUITEM "Paste", 43, GRAYED
+        MENUITEM "Paste shortcut", 44, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "New", 45, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "P&roperties", 41
+    END
+END
+
+// Classic display settings, authored for DeadOS's supported functionality.
+200 DIALOGEX 0, 0, 258, 252
+STYLE 0x80c808c0
+CAPTION "Display Properties"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "", 100, "SysTabControl32", 0x50010000, 6, 6, 246, 12
+    CONTROL "Select an image to use as your desktop wallpaper:", 101, "Static", 0x50000080, 13, 112, 230, 10
+    CONTROL "", 102, "ListBox", 0x50a10001, 13, 124, 169, 82
+    PUSHBUTTON "&Browse...", 103, 189, 124, 54, 14
+    CONTROL "&Placement:", 104, "Static", 0x50000000, 189, 146, 56, 10
+    CONTROL "", 105, "ComboBox", 0x50210003, 189, 157, 54, 64
+    CONTROL "&Color:", 106, "Static", 0x50000000, 189, 176, 54, 10
+    CONTROL "", 107, "ComboBox", 0x50210003, 189, 187, 54, 72
+    CONTROL "Screen savers are not implemented in this build.", 110, "Static", 0x40000080, 14, 40, 228, 12
+    CONTROL "Classic appearance is active.", 111, "Static", 0x40000080, 14, 40, 228, 12
+    CONTROL "Change the desktop color on the Background tab.", 112, "Static", 0x40000080, 14, 52, 228, 12
+    CONTROL "Display:", 120, "Static", 0x40000080, 13, 112, 230, 10
+    CONTROL "", 121, "Static", 0x40000080, 13, 124, 230, 10
+    GROUPBOX "Screen resolution", 122, 13, 145, 133, 55
+    CONTROL "", 123, "ComboBox", 0x40210003, 22, 160, 114, 84
+    CONTROL "", 124, "Static", 0x40000081, 22, 181, 114, 10
+    GROUPBOX "Colors", 125, 153, 145, 90, 55
+    CONTROL "True Color (32 Bit)", 126, "Static", 0x40000080, 160, 162, 79, 10
+    PUSHBUTTON "Advanced...", 127, 187, 207, 56, 14, 0x08000000
+    DEFPUSHBUTTON "OK", 1, 92, 232, 50, 14
+    PUSHBUTTON "Cancel", 2, 147, 232, 50, 14
+    PUSHBUTTON "&Apply", 130, 202, 232, 50, 14
+END
+
+201 DIALOGEX 0, 0, 236, 80
+STYLE 0x80c808c0
+CAPTION "Display Settings"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "Do you want to keep these display settings?", 101, "Static", 0x50000080, 10, 11, 216, 13
+    CONTROL "", 102, "Static", 0x50000080, 10, 29, 216, 13
+    DEFPUSHBUTTON "&Revert", 2, 163, 55, 63, 14
+    PUSHBUTTON "&Keep changes", 1, 92, 55, 65, 14
 END

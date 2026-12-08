@@ -173,6 +173,7 @@ pub struct TrackParameters {
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
+pub const WM_DISPLAYCHANGE: u32 = 0x007e;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_SETFONT: u32 = 0x0030;

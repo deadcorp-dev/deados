@@ -34,7 +34,7 @@ pub(crate) struct Adapter {
 }
 impl Adapter {
     pub(crate) fn find() -> Option<Self> {
-        let pci = super::pci::find(0x10ec, 0x8139)?;
+        let pci = super::pci::find(0x10ec, 0x8139, 0x0200)?;
         let bar = pci.read(0x10);
         let address = bar & !3;
         // RTL8139 I/O BAR is 256 bytes. Reject unassigned, non I/O,

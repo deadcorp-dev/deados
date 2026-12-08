@@ -1,19 +1,57 @@
 //! Exclusive boot-framebuffer mapping and scanout. Drawing policy stays in GDI.
+use super::bochs::Bochs;
 use deados_bootinfo::Framebuffer;
 pub(crate) struct Display {
     mode: Framebuffer,
+    bochs: Option<Bochs>,
 }
 impl Display {
     /// Init retains sole ownership of the bootloader's actual device aperture,
     /// disjoint from all RAM owners, and permits changing its bootstrap PTEs.
-    pub(crate) unsafe fn claim(mode: Framebuffer) -> Self {
+    pub(crate) unsafe fn claim(mode: Framebuffer, bochs: Option<Bochs>) -> Self {
         unsafe {
-            crate::arch::map_mmio(mode.address, mode.end());
+            crate::arch::map_mmio(
+                mode.address,
+                mode.address + bochs.map_or(mode.bytes(), Bochs::bytes),
+            );
         }
-        Self { mode }
+        Self { mode, bochs }
     }
     pub(crate) fn dimensions(&self) -> (u32, u32) {
         (self.mode.width, self.mode.height)
+    }
+    pub(crate) fn enum_mode(&self, index: usize) -> Option<(u32, u32)> {
+        match self.bochs {
+            Some(adapter) => adapter.mode(index),
+            None => (index == 0).then(|| self.dimensions()),
+        }
+    }
+    pub(crate) fn supports(&self, width: u32, height: u32) -> bool {
+        self.dimensions() == (width, height)
+            || self.bochs.is_some_and(|a| a.supports(width, height))
+    }
+    pub(crate) fn change_mode(&mut self, width: u32, height: u32) -> bool {
+        if self.dimensions() == (width, height) {
+            return true;
+        }
+        let Some(adapter) = self.bochs else {
+            return false;
+        };
+        if !adapter.supports(width, height) {
+            return false;
+        }
+        if !adapter.program(width, height) {
+            // Keep the old geometry unless the hardware confirms the new one.
+            assert!(
+                adapter.program(self.mode.width, self.mode.height),
+                "restore display mode"
+            );
+            return false;
+        }
+        self.mode.width = width;
+        self.mode.height = height;
+        self.mode.pitch = width * 4;
+        true
     }
     pub(crate) fn pixel(&mut self, x: u32, y: u32, bgrx: u32) {
         if x >= self.mode.width || y >= self.mode.height {

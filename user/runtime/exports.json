@@ -143,6 +143,8 @@
     "GetSysColor",
     "GetSysColorBrush",
     "GetSystemMetrics",
+    "EnumDisplaySettingsW",
+    "ChangeDisplaySettingsW",
     "GetWindowLongPtrW",
     "GetWindowRect",
     "GetWindowTextLengthW",

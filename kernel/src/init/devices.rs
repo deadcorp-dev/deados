@@ -22,17 +22,26 @@ impl Devices {
     pub(crate) unsafe fn start(
         registry: &Registry<'static, 2>,
         mode: Framebuffer,
+        bochs: Option<crate::drivers::bochs::Bochs>,
+        device_start: u64,
+        device_end: u64,
     ) -> (Self, Display, Controller, Option<Ata>) {
         let mut manager = Manager::new().expect("PnP owner");
+        let resources = [
+            Resource::Memory {
+                start: device_start,
+                bytes: device_end - device_start,
+            },
+            Resource::Ports {
+                start: 0x1ce,
+                count: 3,
+            },
+        ];
         let display = manager
             .discover(
                 "FIRMWARE\\FRAMEBUFFER\\0",
                 "DEADOS\\BOOTDISPLAY",
-                &[Resource::Memory {
-                    start: mode.address & !((1 << 21) - 1),
-                    bytes: ((mode.end() + ((1 << 21) - 1)) & !((1 << 21) - 1))
-                        - (mode.address & !((1 << 21) - 1)),
-                }],
+                &resources[..if bochs.is_some() { 2 } else { 1 }],
             )
             .unwrap();
         let input = manager
@@ -68,7 +77,7 @@ impl Devices {
             )
             .unwrap();
         let display_owner = manager.start(display, registry, "bootdisplay", || {
-            Ok(Some(unsafe { Display::claim(mode) }))
+            Ok(Some(unsafe { Display::claim(mode, bochs) }))
         });
         report(&manager, display);
         let display_owner = display_owner
@@ -134,6 +143,7 @@ impl Devices {
             Self {
                 manager,
                 display,
+                bochs_video: bochs.is_some(),
                 input,
                 storage,
                 network_id,

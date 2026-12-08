@@ -2,6 +2,98 @@
 //! rectangle even when the arena allocation and row pitch both change.
 use super::*;
 impl Session<'_> {
+    /// Reserve enough notification slots before changing physical scanout.
+    pub fn can_change_display(&self) -> bool {
+        let roots = self.windows.iter().flatten().filter(|w| !w.child).count();
+        self.queued + roots * 4 <= self.queue.len()
+    }
+    /// Publish the new screen geometry and notify genuine top-level windows.
+    /// A normal window retains its client pixels and is kept reachable.
+    pub fn change_display(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        if !(32..=8192).contains(&width) || !(48..=8192).contains(&height) {
+            return Err(Error::Geometry);
+        }
+        if !self.can_change_display() {
+            return Err(Error::Queue);
+        }
+        self.width = width;
+        self.height = height;
+        self.pointer.0 = self.pointer.0.clamp(0, width as i32 - 1);
+        self.pointer.1 = self.pointer.1.clamp(0, height as i32 - 1);
+        let work_height = (height as i32 - 28).max(48);
+        for i in 0..WINDOWS {
+            let Some(mut old) = self.windows[i].filter(|w| !w.child) else {
+                continue;
+            };
+            if old.caption {
+                if let Some(restore) = old.restore {
+                    // Keep the saved normal placement reachable after Restore,
+                    // preserving its size even if it exceeds the new work area.
+                    let (w, h) = (restore.right - restore.left, restore.bottom - restore.top);
+                    let x = restore.left.clamp(0, (width as i32 - w).max(0));
+                    let y = restore.top.clamp(0, (work_height - h).max(0));
+                    old.restore = Some(Rect {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    });
+                    self.windows[i] = Some(old);
+                }
+                if old.maximized {
+                    // This operation preserves the retained overlap. If the
+                    // larger surface cannot fit, keep the old surface instead.
+                    if self
+                        .move_window(
+                            old.owner,
+                            old.id,
+                            deados_abi::MoveWindow {
+                                x: 0,
+                                y: 0,
+                                width: width as i32,
+                                height: work_height,
+                                repaint: 0,
+                            },
+                        )
+                        .is_ok()
+                    {
+                        let window = self.windows[i].unwrap();
+                        self.repaint_frame(window)?;
+                        let client = self.client_rect(window.owner, window.id)?;
+                        self.send(
+                            window,
+                            5,
+                            2,
+                            i64::from(
+                                (client.right as u32 & 0xffff)
+                                    | ((client.bottom as u32 & 0xffff) << 16),
+                            ),
+                            0,
+                        )?;
+                    }
+                } else {
+                    let mut window = old;
+                    window.x = old.x.clamp(0, (width as i32 - old.width as i32).max(0));
+                    window.y = old.y.clamp(0, (work_height - old.height as i32).max(0));
+                    if (window.x, window.y) != (old.x, old.y) {
+                        self.windows[i] = Some(window);
+                        self.send(
+                            window,
+                            3,
+                            0,
+                            i64::from(
+                                (window.x as u32 & 0xffff) | ((window.y as u32 & 0xffff) << 16),
+                            ),
+                            0,
+                        )?;
+                    }
+                }
+            }
+            let window = self.windows[i].unwrap();
+            self.send(window, 0x7e, 32, i64::from(width | (height << 16)), 0)?;
+        }
+        Ok(())
+    }
     pub fn track_popup(&mut self, owner: u32, id: u32, anchor: u32) -> Result<(), Error> {
         let popup = self.windows[self.index(owner, id)?].unwrap();
         if anchor == 0 {

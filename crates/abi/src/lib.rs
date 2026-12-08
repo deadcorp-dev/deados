@@ -179,6 +179,9 @@ pub const SET_MENU_BAR: u64 = 57;
 pub const MENU_DC: u64 = 58;
 pub const REGISTER_HOTKEY: u64 = 59;
 pub const UNREGISTER_HOTKEY: u64 = 60;
+/// Private display mode query (index), and checked 32-bpp change/test.
+pub const DISPLAY_MODE: u64 = 61;
+pub const DISPLAY_CHANGE: u64 = 62;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WindowInfo {

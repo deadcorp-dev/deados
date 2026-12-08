@@ -20,6 +20,7 @@ core::arch::global_asm!(include_str!("stack.S"));
 use deados_abi as abi;
 mod cfgmgr;
 mod console;
+mod display;
 mod controls;
 mod formatted;
 mod menu;

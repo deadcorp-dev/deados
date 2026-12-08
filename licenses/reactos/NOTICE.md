@@ -65,6 +65,13 @@ provider are implemented separately. Console glyphs derive from the
 separately licensed UniVGA font distributed in ReactOS; see
 `fonts/reactos-vga/README.txt` and `LICENSE.txt`.
 
+The classic Desktop context menu and Display Properties tab arrangement,
+labels and monitor preview reference ReactOS `base/shell/explorer` and
+`dll/cpl/desk/{desk.rc,lang/en-US.rc,background.c,settings.c}` at the same
+revision. The Rust shell preference, wallpaper sampling and drawing code
+are DeadOS implementations; its backgrounds and preview artwork are original.
+No ReactOS display driver or Control Panel code is copied.
+
 # RTL8139 networking
 
 Reference revision: `9425bc517909906e8299c99653e2558c618a48bd`,

@@ -150,6 +150,71 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn display_change_clamps_geometry_and_broadcasts_actual_dimensions() {
+        session(|gui| {
+            let w = window(gui, 1, 230);
+            gui.pointer = (319, 239);
+            assert!(gui.can_change_display());
+            assert_eq!(gui.change_display(0, 100), Err(Error::Geometry));
+            assert_eq!((gui.width, gui.height), (320, 240));
+            gui.change_display(160, 120).unwrap();
+            assert_eq!((gui.width, gui.height), (160, 120));
+            assert_eq!(gui.pointer, (159, 119));
+            let rect = gui.window_rect(1, w).unwrap();
+            assert_eq!(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (80, 20, 160, 84)
+            );
+            let mut found = false;
+            while let Some(msg) = gui.receive(1) {
+                if msg.message == 0x7e {
+                    assert_eq!(msg.wparam, 32);
+                    assert_eq!(msg.lparam, 160 | (120 << 16));
+                    found = true;
+                }
+            }
+            assert!(found);
+        });
+    }
+    #[test]
+    fn display_change_keeps_maximized_restore_placement_reachable() {
+        for (x, y, width, height, minimized, expected) in [
+            (230, 140, 80, 64, false, (80, 28, 160, 92)),
+            (230, 140, 80, 64, true, (80, 28, 160, 92)),
+            (30, 40, 200, 128, false, (0, 0, 200, 128)),
+            (10, 20, 80, 64, false, (10, 20, 90, 84)),
+        ] {
+            let mut arena = std::vec![0; 1024 * 1024];
+            let mut scratch = [0; 8192];
+            let font = Font::from_files(crate::win32k::gdi::font::files(), &mut scratch).unwrap();
+            let mut gui = Session::new(&mut arena, font, 320, 240);
+            let id = gui
+                .create(
+                    1,
+                    Create {
+                        x,
+                        y,
+                        width,
+                        height,
+                        style: 0x00cf0000,
+                        ..Create::default()
+                    },
+                    &[65],
+                )
+                .unwrap();
+            gui.show(1, id, 3).unwrap();
+            if minimized {
+                gui.show(1, id, 6).unwrap();
+            }
+            gui.change_display(160, 120).unwrap();
+            gui.show(1, id, 9).unwrap();
+            let rect = gui.window_rect(1, id).unwrap();
+            assert_eq!((rect.left, rect.top, rect.right, rect.bottom), expected);
+            let state = gui.window_information(id).unwrap();
+            assert_eq!((state.visible, state.minimized, state.maximized), (1, 0, 0));
+        }
+    }
     fn pointer(x: i16, y: i16, buttons: u8) -> Event {
         Event::Pointer(PointerEvent {
             dx: x,

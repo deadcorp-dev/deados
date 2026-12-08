@@ -1,4 +1,5 @@
 pub(crate) mod clock;
+pub(crate) mod bochs;
 pub(crate) mod display;
 #[path = "input/controller.rs"]
 pub(crate) mod input;

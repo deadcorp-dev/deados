@@ -12,6 +12,7 @@ pub(crate) type DataVolume = Mounted<'static, Ata>;
 pub(crate) struct Devices {
     pub(crate) manager: Manager<4>,
     pub(crate) display: DeviceId,
+    pub(crate) bochs_video: bool,
     pub(crate) input: DeviceId,
     pub(crate) storage: DeviceId,
     pub(crate) network_id: Option<DeviceId>,
@@ -23,6 +24,7 @@ impl Devices {
         use deados_kernel::io::pnp::State;
         let node = self.manager.devices().nth(index)?;
         let (description, class) = match node.hardware {
+            "DEADOS\\BOOTDISPLAY" if self.bochs_video => ("Bochs Graphics Adapter", "Display"),
             "DEADOS\\BOOTDISPLAY" => ("Firmware framebuffer", "Display"),
             "DEADOS\\I8042" => ("i8042 keyboard and mouse controller", "System"),
             "DEADOS\\ATA_PIO" => ("Primary ATA PIO controller", "hdc"),

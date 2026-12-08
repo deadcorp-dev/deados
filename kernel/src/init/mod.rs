@@ -64,8 +64,12 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     memory.release(frame).expect("release to physical owner");
     let mode = boot.framebuffer().expect("BGRX boot framebuffer");
     // Device pages must not share a huge-page translation with normal RAM.
+    let bochs = crate::drivers::bochs::Bochs::probe(mode);
+    let _ = writeln!(serial, "deados: display runtime modes={}", bochs.is_some());
+    let aperture_end =
+        mode.address + bochs.map_or(mode.bytes(), crate::drivers::bochs::Bochs::bytes);
     let device_start = mode.address & !((1 << 21) - 1);
-    let device_end = (mode.end() + ((1 << 21) - 1)) & !((1 << 21) - 1);
+    let device_end = (aperture_end + ((1 << 21) - 1)) & !((1 << 21) - 1);
     assert!(
         !boot
             .regions()
@@ -84,7 +88,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     let registry = registry::mount(&files);
     let _ = writeln!(serial, "deados: registry mounted authored SYSTEM/SOFTWARE");
     let (devices, mut display, mut input, disk) =
-        unsafe { crate::io::Devices::start(&registry, mode) };
+        unsafe { crate::io::Devices::start(&registry, mode, bochs, device_start, device_end) };
     display.clear(0x003a6ea5);
     let (width, height) = display.dimensions();
     let _ = writeln!(

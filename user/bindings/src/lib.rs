@@ -7,6 +7,7 @@
 pub mod cfgmgr32;
 pub mod comctl32;
 pub mod comdlg32;
+pub mod display;
 pub mod exception;
 pub mod gdi32;
 pub mod iphlpapi;

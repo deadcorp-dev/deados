@@ -40,7 +40,8 @@ mod stack_growth;
 struct Tables([[u64; 512]; TABLE_PAGES]);
 static mut TABLES: [Tables; SLOTS] = [Tables([[0; 512]; TABLE_PAGES]); SLOTS];
 static mut IMAGES: [[u8; IMAGE_BYTES]; SLOTS] = [[0; IMAGE_BYTES]; SLOTS];
-static mut ARENA: [u8; 8 * 1024 * 1024] = [0; 8 * 1024 * 1024];
+// Desktop and application surfaces coexist at the largest admitted mode.
+static mut ARENA: [u8; 24 * 1024 * 1024] = [0; 24 * 1024 * 1024];
 static mut FONT_SCRATCH: [i32; 8192] = [0; 8192];
 // Exclusive unpublished-process staging on the sole, non-reentrant boot CPU.
 static mut STARTUP: [u8; deados_kernel::process::startup::CAPACITY] =
