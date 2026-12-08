@@ -23,6 +23,7 @@ use deados_kernel::{
     win32k::{session::Session, user::Cursor},
 };
 const SLOTS: usize = 6;
+const THREAD_SLOTS: usize = 24;
 const IMAGE_BYTES: usize = 1048576;
 const STACK: u64 = 0x700000000;
 const PAGE_CAPACITY: usize = 2048;
@@ -35,6 +36,8 @@ mod loader;
 mod snapshot;
 #[path = "stack_growth.rs"]
 mod stack_growth;
+#[path = "threads.rs"]
+mod threads;
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
 struct Tables([[u64; 512]; TABLE_PAGES]);
@@ -54,11 +57,23 @@ pub(crate) enum Pending {
 #[derive(Debug)]
 pub(crate) struct Task {
     pub(crate) registers: Context,
-    pub(crate) space: Option<AddressSpace<PAGE_CAPACITY>>,
-    pub(crate) regions: deados_kernel::memory::Regions<256>,
+    pub(crate) teb: u64,
     stack: deados_kernel::process::stack::Stack,
     pub(crate) slot: usize,
     pub(crate) pending: Option<Pending>,
+    pub(crate) bsp_only: bool,
+    terminal: Option<arch::faults::UserFault>,
+}
+#[derive(Debug)]
+pub(crate) struct ProcessRuntime {
+    pub(crate) space: Option<AddressSpace<PAGE_CAPACITY>>,
+    pub(crate) regions: deados_kernel::memory::Regions<256>,
+    stack_layout: deados_kernel::process::StackLayout,
+}
+struct LiveThread {
+    tid: ThreadId,
+    slot: usize,
+    reference: Reference,
 }
 #[derive(Debug)]
 struct ThreadObject {
@@ -90,14 +105,15 @@ pub(crate) struct World {
     memory: PhysicalMemory<'static>,
     shared_data: Option<SharedFrame>,
     pub(crate) processes: ObjectStore<Process<'static, 'static, 16>, SLOTS>,
-    thread_objects: ObjectStore<ThreadObject, SLOTS>,
+    thread_objects: ObjectStore<ThreadObject, 64>,
     snapshots: ObjectStore<snapshot::Snapshot, 16>,
-    pub(crate) scheduler: Scheduler<Task, SLOTS>,
+    pub(crate) scheduler: Scheduler<Task, THREAD_SLOTS, { arch::smp::MAX_CPUS }>,
     pub(crate) registry: Registry<'static, 2>,
     pub(crate) registry_objects: ObjectStore<RegistryKey<'static>, 64>,
     pub(crate) file_objects: ObjectStore<deados_kernel::io::FileDescription<'static>, 64>,
     pub(crate) process_refs: [Option<Reference>; SLOTS],
-    thread_refs: [Option<Reference>; SLOTS],
+    live_threads: [Option<LiveThread>; THREAD_SLOTS],
+    runtimes: [Option<ProcessRuntime>; SLOTS],
     threads: [Option<ThreadId>; SLOTS],
     used: [bool; SLOTS],
     pub(crate) pids: [u32; SLOTS],
@@ -123,6 +139,9 @@ pub(crate) struct World {
     cpu_mode: usize,
     cpu_since: u64,
     cpu_slot: Option<usize>,
+    ap_ticks_at_start: [u64; arch::smp::MAX_CPUS],
+    ap_user_at_start: [u64; arch::smp::MAX_CPUS],
+    prefer_bsp_only: bool,
     power: Manager,
     sleep: Option<SleepState>,
 }
@@ -150,8 +169,10 @@ pub(crate) unsafe fn run(
         mut devices,
         disk,
     } = services;
-    let mut storage =
-        unsafe { crate::init::storage::mount(&mut files, disk, core::mem::take(&mut devices.external)) }.expect("owned data volume mount");
+    let mut storage = unsafe {
+        crate::init::storage::mount(&mut files, disk, core::mem::take(&mut devices.external))
+    }
+    .expect("owned data volume mount");
     let _ = writeln!(
         Serial::emergency(),
         "deados: persistent storage mounted={}",
@@ -210,6 +231,7 @@ pub(crate) unsafe fn run(
         physical_pages,
         clock.frequency(),
         &features,
+        arch::smp::online_count(),
     );
     let frame = memory.allocate().expect("system-data frame");
     Physical
@@ -229,7 +251,8 @@ pub(crate) unsafe fn run(
         registry_objects: ObjectStore::new().unwrap(),
         file_objects: ObjectStore::new().unwrap(),
         process_refs: core::array::from_fn(|_| None),
-        thread_refs: core::array::from_fn(|_| None),
+        live_threads: core::array::from_fn(|_| None),
+        runtimes: core::array::from_fn(|_| None),
         threads: [None; SLOTS],
         used: [false; SLOTS],
         pids: [0; SLOTS],
@@ -252,6 +275,9 @@ pub(crate) unsafe fn run(
         cpu_mode: 1,
         cpu_since: 0,
         cpu_slot: None,
+        ap_ticks_at_start: arch::smp::worker_ticks(),
+        ap_user_at_start: arch::smp::user_ticks(),
+        prefer_bsp_only: true,
         power: Manager::default(),
         sleep,
     };
@@ -259,7 +285,7 @@ pub(crate) unsafe fn run(
     unsafe {
         pointer.write(world);
     }
-    let (root, context) = {
+    let (root, context, teb) = {
         let world = unsafe { &mut *pointer };
         world
             .spawn(
@@ -277,9 +303,10 @@ pub(crate) unsafe fn run(
     };
     unsafe {
         crate::syscall::install(dispatch);
+        arch::user::install_timer(timer_dispatch);
         arch::faults::install_recovery(stack_growth::recover_page_fault);
         arch::faults::install_disposition(faults::terminate);
-        arch::user::enter(root, context, deados_kernel::process::startup::TEB)
+        arch::user::enter(root, context, teb)
     }
 }
 impl World {
@@ -365,7 +392,7 @@ impl World {
         ))
     }
     pub(crate) fn wait_signaled(&self, slot: usize, handle: u64) -> Result<bool, u32> {
-        if handle == u64::MAX {
+        if handle == u64::MAX || handle == u64::MAX - 1 {
             return Ok(false);
         }
         if handle > u32::MAX as u64 {
@@ -396,19 +423,22 @@ impl World {
             .map(|thread| thread.exit.is_some())
             .map_err(|_| 0xc0000024)
     }
-    pub(crate) fn task(&self, slot: usize) -> &Task {
-        self.scheduler
-            .context(self.threads[slot].expect("live thread"))
-            .expect("thread context")
+    pub(crate) fn task(&self, slot: usize) -> &ProcessRuntime {
+        self.runtimes[slot].as_ref().expect("live process runtime")
     }
     pub(crate) fn thread_of_pid(&self, pid: u32) -> Option<u32> {
         let slot = self.pids.iter().position(|p| *p == pid)?;
         self.threads[slot].map(|tid| tid.raw())
     }
-    pub(crate) fn task_mut(&mut self, slot: usize) -> &mut Task {
-        self.scheduler
-            .context_mut(self.threads[slot].expect("live thread"))
-            .expect("thread context")
+    pub(crate) fn task_mut(&mut self, slot: usize) -> &mut ProcessRuntime {
+        self.runtimes[slot].as_mut().expect("live process runtime")
+    }
+    fn thread_count(&self, slot: usize) -> usize {
+        self.live_threads
+            .iter()
+            .flatten()
+            .filter(|t| t.slot == slot)
+            .count()
     }
     pub(crate) fn edit_space<R>(
         &mut self,
@@ -417,10 +447,7 @@ impl World {
             &mut deados_kernel::memory::SpaceEditor<'_, '_, '_, '_, PAGE_CAPACITY>,
         ) -> Result<R, deados_kernel::memory::SpaceError>,
     ) -> Result<R, deados_kernel::memory::SpaceError> {
-        let task = self
-            .scheduler
-            .context_mut(self.threads[slot].expect("live thread"))
-            .expect("thread context");
+        let task = self.runtimes[slot].as_mut().expect("live process runtime");
         // Retire hardware translation before forming any mutable Rust loan
         // of the retained table pool. AddressSpace::edit rechecks retirement.
         deados_kernel::memory::RootRetirement::retire(
@@ -535,6 +562,11 @@ impl World {
             }
         }
         let slot = self.used.iter().position(|u| !*u).ok_or(8u32)?;
+        let thread_index = self
+            .live_threads
+            .iter()
+            .position(Option::is_none)
+            .ok_or(8u32)?;
         let token = if let Some(parent) = parent {
             self.processes
                 .inspect(self.process_refs[parent].as_ref().unwrap())
@@ -606,6 +638,7 @@ impl World {
             STACK + stack.reserve - stack.commit,
             stack.commit,
             self.boot_version,
+            arch::smp::online_count(),
             startup,
         )
         .map_err(|_| 8u32)?;
@@ -674,22 +707,31 @@ impl World {
                 return Err(8);
             }
         };
-        let task = Task {
-            registers: Context::new(entry, STACK + stack.reserve - 40),
+        self.runtimes[slot] = Some(ProcessRuntime {
             space: Some(space),
             regions,
+            stack_layout: stack,
+        });
+        let task = Task {
+            registers: Context::new(entry, STACK + stack.reserve - 40),
+            teb: deados_kernel::process::startup::TEB,
             stack: deados_kernel::process::stack::Stack::new(STACK, stack)
                 .expect("validated stack reservation"),
             slot,
             pending: None,
+            bsp_only: true,
+            terminal: None,
         };
         let tid = match self
             .scheduler
             .spawn(&mut self.processes, &reference, task, 8)
         {
             Ok(tid) => tid,
-            Err((_, mut task)) => {
-                task.space
+            Err((_, _)) => {
+                self.runtimes[slot]
+                    .take()
+                    .unwrap()
+                    .space
                     .take()
                     .unwrap()
                     .retire(&mut self.memory, &mut Physical)
@@ -701,7 +743,7 @@ impl World {
         let retained = match self.processes.retain(&reference) {
             Ok(retained) => retained,
             Err(_) => {
-                self.abort_spawn(tid, reference);
+                self.abort_spawn(slot, tid, reference);
                 return Err(8);
             }
         };
@@ -714,7 +756,7 @@ impl World {
             Ok(reference) => reference,
             Err((_, thread)) => {
                 self.processes.release(thread.process).unwrap();
-                self.abort_spawn(tid, reference);
+                self.abort_spawn(slot, tid, reference);
                 return Err(8);
             }
         };
@@ -758,7 +800,7 @@ impl World {
                 .unwrap()
                 .handles_mut() = book;
         }
-        let space = self.scheduler.context(tid).unwrap().space.as_ref().unwrap();
+        let space = self.task(slot).space.as_ref().unwrap();
         physical::write_user(
             space,
             deados_kernel::process::startup::TEB + 0x40,
@@ -784,7 +826,11 @@ impl World {
         self.module_transactions[slot] = Some(loader::Transaction::startup());
         self.threads[slot] = Some(tid);
         self.process_refs[slot] = Some(reference);
-        self.thread_refs[slot] = Some(thread_object);
+        self.live_threads[thread_index] = Some(LiveThread {
+            tid,
+            slot,
+            reference: thread_object,
+        });
         if let Some(parent) = parent {
             self.gui.allow_startup_foreground(self.pids[parent], pid);
         }
@@ -796,16 +842,17 @@ impl World {
         );
         Ok(output)
     }
-    fn abort_spawn(&mut self, tid: ThreadId, reference: Reference) {
+    fn abort_spawn(&mut self, slot: usize, tid: ThreadId, reference: Reference) {
         self.scheduler
             .terminate(&mut self.processes, tid, 0xc000009au32 as i32)
             .expect("unpublished process cancellation");
-        let mut retired = self
+        let retired = self
             .scheduler
             .reap(&mut self.processes, tid)
             .expect("unpublished thread cleanup");
-        retired
-            .context
+        self.runtimes[slot]
+            .take()
+            .unwrap()
             .space
             .take()
             .unwrap()
@@ -910,7 +957,6 @@ impl World {
             .unwrap()
             .accounting;
         accounting.exited = self.clock.file_time().unwrap_or(0) as u64;
-        accounting.mapped(0, 0);
         self.gui.remove_owner(self.pids[slot]);
         self.gui.present(&mut self.display, &mut self.cursor);
         while let Some(handle) = self
@@ -923,16 +969,27 @@ impl World {
             self.close(slot, handle, true)
                 .expect("process handle cleanup");
         }
-        let tid = self.threads[slot].unwrap();
-        self.scheduler
-            .terminate(&mut self.processes, tid, status)
-            .expect("native process termination");
-        let task = self.scheduler.context_mut(tid).unwrap();
-        task.space
+        for index in 0..THREAD_SLOTS {
+            if self.live_threads[index]
+                .as_ref()
+                .is_some_and(|t| t.slot == slot)
+            {
+                self.retire_thread(index, status);
+            }
+        }
+        self.runtimes[slot]
+            .take()
+            .unwrap()
+            .space
             .take()
             .unwrap()
             .retire(&mut self.memory, &mut Physical)
             .expect("retired process mappings");
+        self.processes
+            .inspect_mut(self.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .accounting
+            .mapped(0, 0);
         for (_, node) in self.image_files[slot].iter_mut().filter_map(Option::take) {
             self.files
                 .release_image(node)
@@ -942,17 +999,6 @@ impl World {
             self.files
                 .release_image(data.node)
                 .expect("retired resource file");
-        }
-        let retired = self.scheduler.reap(&mut self.processes, tid).unwrap();
-        if let Some(process) = retired.final_process {
-            self.final_process(process);
-        }
-        let thread_ref = self.thread_refs[slot].take().unwrap();
-        let thread = self.thread_objects.inspect_mut(&thread_ref).unwrap();
-        assert_eq!(thread.id, tid);
-        thread.exit = Some(status);
-        if let Some(thread) = self.thread_objects.release(thread_ref).unwrap() {
-            self.release_thread(thread);
         }
         let reference = self.process_refs[slot].take().unwrap();
         if let Some(process) = self.processes.release(reference).unwrap() {
@@ -1044,6 +1090,7 @@ impl World {
         );
         self.devices
             .quiesce(&mut self.display, &mut self.input, self.storage.as_mut());
+        arch::smp::quiesce();
         let _ = writeln!(Serial::emergency(), "deados: shutdown processes retired");
         arch::power::finish(action, self.sleep)
     }
@@ -1074,20 +1121,26 @@ impl World {
             }
         }
         self.gui.tick(self.clock.milliseconds());
-        for slot in 0..SLOTS {
-            let Some(tid) = self.threads[slot] else {
+        for index in 0..THREAD_SLOTS {
+            let Some(thread) = self.live_threads[index].as_ref() else {
                 continue;
             };
+            let (slot, tid) = (thread.slot, thread.tid);
             let pending = self.scheduler.context(tid).unwrap().pending.as_ref();
             if let Some(Pending::Message(address)) = pending {
                 let address = *address;
                 if let Some(message) = self.gui.receive(self.pids[slot]) {
-                    self.write(slot, address, &message)
-                        .expect("pending message buffer ownership");
+                    let delivered = self.write(slot, address, &message).is_ok();
                     let task = self.scheduler.context_mut(tid).unwrap();
                     task.pending = None;
-                    task.registers.rax = if message.message == 0x12 { 0 } else { 1 };
-                    self.scheduler.wake(self.pids[slot] as u64).unwrap();
+                    task.registers.rax = if !delivered {
+                        u64::MAX
+                    } else if message.message == 0x12 {
+                        0
+                    } else {
+                        1
+                    };
+                    self.scheduler.wake(u64::from(tid.raw())).unwrap();
                 }
             } else if let Some(Pending::Wait { handle, deadline }) = pending {
                 let result = match self.wait_signaled(slot, *handle) {
@@ -1101,27 +1154,153 @@ impl World {
                     let task = self.scheduler.context_mut(tid).unwrap();
                     task.pending = None;
                     task.registers.rax = u64::from(status);
-                    self.scheduler.wake(self.pids[slot] as u64).unwrap();
+                    self.scheduler.wake(u64::from(tid.raw())).unwrap();
                 }
             }
         }
     }
-    pub(crate) fn next(&mut self) -> (u64, *const Context) {
+    /// All process/device/memory owners are serialized on CPU 0. Before
+    /// entering them, request a stop on every AP and acquire the completed
+    /// contexts. No user root is then active on an AP.
+    pub(crate) fn stop_users(&mut self) {
+        for cpu in 1..arch::smp::MAX_CPUS {
+            if self.scheduler.current_on(cpu).unwrap().is_some() {
+                arch::smp::request_stop(cpu);
+            }
+        }
+        for cpu in 1..arch::smp::MAX_CPUS {
+            if self.scheduler.current_on(cpu).unwrap().is_none() {
+                continue;
+            }
+            let result = arch::smp::join_user(cpu);
+            let task = self.scheduler.current_context_mut_on(cpu).unwrap();
+            let slot = task.slot;
+            task.registers = result.context;
+            match result.cause {
+                arch::smp::UserReturn::Preempted => {}
+                arch::smp::UserReturn::Syscall => {
+                    // SYSCALL has not run a service on the AP. Re-enter the
+                    // two-byte architectural instruction on CPU 0 with the
+                    // original argument registers. Executable pages are RX.
+                    task.registers.rip = task
+                        .registers
+                        .rip
+                        .checked_sub(2)
+                        .expect("user syscall instruction");
+                    task.bsp_only = true;
+                }
+                arch::smp::UserReturn::PageFault => task.bsp_only = true,
+                arch::smp::UserReturn::Fault(fault) => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: cpu {cpu} deferred user fault vector={} rip={:#x}",
+                        fault.vector,
+                        fault.rip
+                    );
+                    task.bsp_only = true;
+                    task.terminal = Some(fault);
+                }
+            }
+            self.scheduler.yield_on(cpu).expect("joined AP context");
+            let accounting = &mut self
+                .processes
+                .inspect_mut(self.process_refs[slot].as_ref().unwrap())
+                .unwrap()
+                .accounting;
+            accounting.user_ticks = accounting.user_ticks.saturating_add(result.elapsed);
+        }
+        assert!(!arch::smp::user_roots_live());
+    }
+
+    /// Apply terminal AP exceptions only after every AP and the BSP user
+    /// root have been retired. All threads of the process are now stopped.
+    pub(crate) fn retire_remote_faults(&mut self) {
+        for slot in 0..SLOTS {
+            let fault = self
+                .live_threads
+                .iter()
+                .flatten()
+                .filter(|t| t.slot == slot)
+                .find_map(|t| self.scheduler.context(t.tid).unwrap().terminal);
+            if let Some(fault) = fault {
+                faults::kill(self, slot, fault);
+            }
+        }
+    }
+
+    /// Final publication before a CPL3 return: primary GUI threads and
+    /// deferred syscalls/faults stay on the BSP. Other ready workers may run
+    /// concurrently on APs. Their context copies outlive this scheduler loan.
+    pub(crate) fn launch_users(&mut self) {
+        assert!(!arch::smp::user_roots_live());
+        let mask = arch::smp::online_mask();
+        for cpu in 1..arch::smp::MAX_CPUS {
+            if mask & (1 << cpu) == 0 {
+                continue;
+            }
+            let Some(dispatch) = self
+                .scheduler
+                .dispatch_where(cpu, |task| !task.bsp_only)
+                .expect("AP dispatch")
+            else {
+                break;
+            };
+            let task = dispatch.context;
+            let root = self.runtimes[task.slot]
+                .as_ref()
+                .unwrap()
+                .space
+                .as_ref()
+                .unwrap()
+                .root();
+            arch::smp::launch_user(cpu, root, task.teb, task.registers);
+        }
+    }
+
+    pub(crate) fn next(&mut self) -> (u64, *const Context, u64) {
         loop {
+            self.retire_remote_faults();
             self.pump();
-            if let Some(dispatch) = self.scheduler.dispatch().expect("CPU dispatch") {
-                let task = dispatch.context;
-                let root = task.space.as_ref().unwrap().root();
-                let context = &raw const task.registers;
+            // Alternate BSP-only preference with unrestricted FIFO selection.
+            // An AP-eligible thread must also get a BSP turn if frequent
+            // kernel entries keep cancelling its AP slices before execution.
+            let prefer = self.prefer_bsp_only;
+            self.prefer_bsp_only = !prefer;
+            let preferred = if arch::smp::online_count() > 1 && prefer {
+                self.scheduler
+                    .dispatch_where(0, |task| task.bsp_only)
+                    .expect("BSP dispatch")
+                    .map(|d| {
+                        (
+                            d.context.slot,
+                            &raw const d.context.registers,
+                            d.context.teb,
+                        )
+                    })
+            } else {
+                None
+            };
+            let selected = preferred.or_else(|| {
+                self.scheduler.dispatch().expect("CPU dispatch").map(|d| {
+                    (
+                        d.context.slot,
+                        &raw const d.context.registers,
+                        d.context.teb,
+                    )
+                })
+            });
+            if let Some((slot, context, teb)) = selected {
+                let root = self.task(slot).space.as_ref().unwrap().root();
                 self.account_cpu(2);
-                return (root, context);
+                self.launch_users();
+                return (root, context, teb);
             }
             self.account_cpu(0);
             arch::idle();
             self.account_cpu(1);
         }
     }
-    // The sole CPU changes accounting modes only at stopped entry/exit and
+    // The BSP changes accounting modes only at stopped entry/exit and
     // the scheduler's actual idle interval. Kernel time includes idle in the
     // public API, while these private counters remain disjoint.
     pub(crate) fn account_cpu(&mut self, mode: usize) {
@@ -1195,19 +1374,54 @@ impl World {
                 .map(|p| p.handles().len() as u64)
                 .sum(),
             live,
-            live,
+            self.live_threads.iter().flatten().count() as u64,
         ]
     }
     pub(crate) fn system_times(&mut self) -> [u64; 3] {
+        let (records, count) = self.processor_times();
+        let mut total = [0u64; 3];
+        for record in &records[..count] {
+            for (sum, value) in total.iter_mut().zip(record) {
+                *sum = sum.saturating_add(*value);
+            }
+        }
+        total
+    }
+    /// Public x64 SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION is 48 bytes;
+    /// the three remaining qwords hold documented reserved fields/padding.
+    pub(crate) fn processor_times(&mut self) -> ([[u64; 6]; arch::smp::MAX_CPUS], usize) {
         self.account_cpu(1);
         let convert = |ticks: u64| {
             (u128::from(ticks) * 10_000_000 / u128::from(self.clock.frequency())) as u64
         };
-        [
+        // AP workers use the same QEMU TSC rate; only deltas are consumed.
+        // Synchronous work has joined before a system-time syscall runs.
+        let mut records = [[0u64; 6]; arch::smp::MAX_CPUS];
+        records[0][..3].copy_from_slice(&[
             convert(self.cpu_times[0]),
             convert(self.cpu_times[0].saturating_add(self.cpu_times[1])),
             convert(self.cpu_times[2]),
-        ]
+        ]);
+        let ticks = arch::smp::worker_ticks();
+        let users = arch::smp::user_ticks();
+        let mask = arch::smp::online_mask();
+        let mut count = 1;
+        for cpu in 1..arch::smp::MAX_CPUS {
+            if mask & (1 << cpu) == 0 {
+                continue;
+            }
+            let user = users[cpu]
+                .saturating_sub(self.ap_user_at_start[cpu])
+                .min(self.cpu_since);
+            let busy_kernel = ticks[cpu]
+                .saturating_sub(self.ap_ticks_at_start[cpu])
+                .min(self.cpu_since - user);
+            records[count][0] = convert(self.cpu_since - busy_kernel - user);
+            records[count][1] = convert(self.cpu_since - user);
+            records[count][2] = convert(user);
+            count += 1;
+        }
+        (records, count)
     }
     pub(crate) fn update_shared_data(&self) {
         let frame = self.shared_data.as_ref().expect("system-data owner");
@@ -1224,6 +1438,28 @@ impl World {
         }
     }
 }
+/// IRQ0 arrives only from user mode or the architecture's idle loop. At
+/// this boundary the BSP has stopped the user thread and holds no Rust loans.
+unsafe fn timer_dispatch(frame: Context) -> *const Context {
+    use deados_kernel::memory::RootRetirement;
+    let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
+    world.stop_users();
+    world.account_cpu(1);
+    let slot = world.scheduler.current_context_mut().unwrap().slot;
+    let root = world.task(slot).space.as_ref().unwrap().root();
+    assert_eq!(physical::current_root(), root);
+    Physical.retire(root).expect("timer kernel root");
+    world.scheduler.current_context_mut().unwrap().registers = frame;
+    world.retire_remote_faults();
+    if world.scheduler.current().is_some() {
+        world.scheduler.yield_current().expect("timer quantum");
+    }
+    let (root, context, teb) = world.next();
+    arch::user::select_user_base(teb);
+    unsafe { physical::activate(root) };
+    context
+}
+
 unsafe fn dispatch(frame: Context) -> *const Context {
     // Syscalls and CPL3 page-fault recovery borrow only on their stopped CPU
     // entry lanes. Neither lane can interrupt a live mutable runtime borrower.

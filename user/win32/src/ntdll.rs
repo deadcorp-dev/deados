@@ -4,6 +4,20 @@
 #![allow(non_snake_case)]
 use crate::Handle;
 use core::{arch::asm, ffi::c_void};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtQuerySystemInformation(
+    class: u32,
+    information: *mut c_void,
+    length: u32,
+    return_length: *mut u32,
+) -> i32 {
+    let mut status = deados_abi::PROCESSOR_TIMES_SERVICE;
+    unsafe {
+        asm!("syscall",inlateout("rax") status,in("r10") u64::from(class),in("rdx") information,in("r8") u64::from(length),in("r9") return_length,lateout("rcx") _,lateout("r11") _,options(nostack));
+    }
+    status as i32
+}
 #[repr(C)]
 pub struct UnicodeString {
     pub length: u16,

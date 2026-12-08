@@ -1,0 +1,817 @@
+//! AMD64 secondary-processor startup and scoped kernel work.
+//!
+//! Bring-up follows the architecture of LiberNT's HAL AMD64 low stub and
+//! apicsmp.c (8987d721ced02111ca356d3199dc5979a975d9db), checked against
+//! Intel MP 1.4 B.4 and ACPI MADT. No foreign runtime is linked. User address
+//! mappings, device owners and the executive World remain BSP-owned. APs
+//! execute either scoped kernel RAM work or admitted CPL3 slices. Before any
+//! user-memory access or table mutation, the BSP joins all user slices.
+use super::{
+    faults, physical,
+    power::Firmware,
+    user::{self, Context},
+};
+use crate::drivers::{
+    clock::{Clock, ticks},
+    serial::Serial,
+};
+use core::{
+    arch::{asm, global_asm, x86_64::__cpuid},
+    cell::UnsafeCell,
+    fmt::Write,
+    sync::atomic::{
+        AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    },
+};
+use deados_bootinfo::BootInfo;
+use deados_kernel::drivers::acpi::{Catalog, madt::Topology};
+
+global_asm!(include_str!("ap_entry.S"), options(raw));
+pub(crate) const MAX_CPUS: usize = deados_kernel::drivers::acpi::madt::MAX_PROCESSORS;
+const STACK_BYTES: usize = 64 * 1024;
+const WORK_VECTOR: u32 = 0xf1;
+const STOP_VECTOR: u32 = 0xf2;
+const PAGE: u64 = 4096;
+const APIC_MSR: u32 = 0x1b;
+const BASE_MASK: u64 = 0x000f_ffff_ffff_f000;
+const APIC_ENABLE: u64 = 1 << 11;
+const X2APIC: u64 = 1 << 10;
+const ICR_LOW: u64 = 0x300;
+const ICR_HIGH: u64 = 0x310;
+const PENDING: u32 = 1 << 12;
+const OFFLINE: u8 = 0;
+const STARTING: u8 = 1;
+const IDLE: u8 = 2;
+const READY: u8 = 3;
+const BUSY: u8 = 4;
+const DONE: u8 = 5;
+const FAILED: u8 = 6;
+const STOPPING: u8 = 7;
+const PARKED: u8 = 8;
+const USER_READY: u8 = 9;
+const USER_RUNNING: u8 = 10;
+const USER_DONE: u8 = 11;
+
+#[derive(Clone, Copy)]
+pub(crate) enum UserReturn {
+    Preempted,
+    Syscall,
+    PageFault,
+    Fault(faults::UserFault),
+}
+#[derive(Clone, Copy)]
+struct UserSlice {
+    root: u64,
+    teb: u64,
+    context: Context,
+    cause: UserReturn,
+    elapsed: u64,
+}
+impl UserSlice {
+    const fn empty() -> Self {
+        Self {
+            root: 0,
+            teb: 0,
+            context: unsafe { core::mem::zeroed() },
+            cause: UserReturn::Preempted,
+            elapsed: 0,
+        }
+    }
+}
+pub(crate) struct UserResult {
+    pub context: Context,
+    pub cause: UserReturn,
+    pub elapsed: u64,
+}
+
+#[repr(C, align(64))]
+struct Cpu {
+    state: AtomicU8,
+    apic_id: AtomicU8,
+    value: AtomicU8,
+    address: AtomicUsize,
+    length: AtomicUsize,
+    completed: AtomicU64,
+    busy_ticks: AtomicU64,
+    user_ticks: AtomicU64,
+    user_slices: AtomicU64,
+    user_page_faults: AtomicU64,
+    user_syscalls: AtomicU64,
+    user_started: AtomicU64,
+    user: UnsafeCell<UserSlice>,
+}
+impl Cpu {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(OFFLINE),
+            apic_id: AtomicU8::new(0),
+            value: AtomicU8::new(0),
+            address: AtomicUsize::new(0),
+            length: AtomicUsize::new(0),
+            completed: AtomicU64::new(0),
+            busy_ticks: AtomicU64::new(0),
+            user_ticks: AtomicU64::new(0),
+            user_slices: AtomicU64::new(0),
+            user_page_faults: AtomicU64::new(0),
+            user_syscalls: AtomicU64::new(0),
+            user_started: AtomicU64::new(0),
+            user: UnsafeCell::new(UserSlice::empty()),
+        }
+    }
+}
+// The non-atomic slice is a single-owner mailbox. BSP writes only in IDLE,
+// AP consumes USER_READY with acquire and owns it until USER_DONE release.
+// The BSP reads only after DONE acquire; no Rust reference spans publication.
+unsafe impl Sync for Cpu {}
+static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
+#[repr(C, align(16))]
+struct Stack([u8; STACK_BYTES]);
+static mut STACKS: [Stack; MAX_CPUS - 1] = [const { Stack([0; STACK_BYTES]) }; MAX_CPUS - 1];
+static ONLINE: AtomicU32 = AtomicU32::new(1);
+static APIC: AtomicU64 = AtomicU64::new(0);
+static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+// Immutable after publish, read by the fixed-vector assembly ISR. A
+// spurious interrupt has no EOI; all other PIC paths remain BSP-only.
+#[unsafe(no_mangle)]
+static apic_eoi_address: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn online_count() -> u32 {
+    ONLINE.load(Acquire).count_ones()
+}
+pub(crate) fn online_mask() -> u32 {
+    ONLINE.load(Acquire)
+}
+pub(crate) fn worker_ticks() -> [u64; MAX_CPUS] {
+    core::array::from_fn(|i| CPUS[i].busy_ticks.load(Acquire))
+}
+pub(crate) fn user_ticks() -> [u64; MAX_CPUS] {
+    core::array::from_fn(|i| CPUS[i].user_ticks.load(Acquire))
+}
+pub(crate) fn current_slot() -> usize {
+    let id = current_apic_id();
+    let mask = online_mask();
+    (0..MAX_CPUS)
+        .find(|&i| mask & (1 << i) != 0 && CPUS[i].apic_id.load(Relaxed) == id)
+        .expect("admitted processor")
+}
+pub(crate) fn processor_number() -> u32 {
+    let slot = current_slot();
+    (online_mask() & ((1u32 << slot) - 1)).count_ones()
+}
+pub(crate) fn user_roots_live() -> bool {
+    CPUS[1..]
+        .iter()
+        .any(|cpu| matches!(cpu.state.load(Acquire), USER_READY | USER_RUNNING))
+}
+fn current_apic_id() -> u8 {
+    (__cpuid(1).ebx >> 24) as u8
+}
+fn stack_top(slot: usize) -> u64 {
+    assert!((1..MAX_CPUS).contains(&slot));
+    (&raw mut STACKS).cast::<Stack>() as u64 + slot as u64 * STACK_BYTES as u64
+}
+fn read_msr(index: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!("rdmsr",in("ecx")index,out("eax")lo,out("edx")hi,options(nomem,nostack));
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+unsafe fn write_msr(index: u32, value: u64) {
+    unsafe {
+        asm!("wrmsr",in("ecx")index,in("eax")value as u32,in("edx")(value>>32) as u32,options(nomem,nostack));
+    }
+}
+fn read_apic(base: u64, offset: u64) -> u32 {
+    // Boot admission granted a UC supervisor mapping of this LAPIC page.
+    unsafe { ((base + offset) as *const u32).read_volatile() }
+}
+fn write_apic(base: u64, offset: u64, value: u32) {
+    unsafe {
+        ((base + offset) as *mut u32).write_volatile(value);
+    }
+}
+fn interval(us: u64) -> u64 {
+    ((u128::from(TSC_HZ.load(Relaxed)) * u128::from(us)) / 1_000_000).min(u128::from(u64::MAX))
+        as u64
+}
+fn wait(us: u64, mut predicate: impl FnMut() -> bool) -> bool {
+    let start = ticks();
+    let limit = interval(us);
+    loop {
+        if predicate() {
+            return true;
+        }
+        if ticks().wrapping_sub(start) >= limit {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+fn delay(us: u64) {
+    let _ = wait(us, || false);
+}
+fn ipi(id: u8, command: u32) -> bool {
+    let base = APIC.load(Acquire);
+    if base == 0 || !wait(100_000, || read_apic(base, ICR_LOW) & PENDING == 0) {
+        return false;
+    }
+    // Only BSP submits; IF clear serializes this two-register transaction.
+    write_apic(base, ICR_HIGH, u32::from(id) << 24);
+    write_apic(base, ICR_LOW, command);
+    wait(100_000, || read_apic(base, ICR_LOW) & PENDING == 0)
+}
+fn start_ipi(id: u8, page: u64) -> bool {
+    if !ipi(id, 0x0000_c500) {
+        return false;
+    } // INIT assert, level trigger
+    delay(10_000);
+    if !ipi(id, 0x0000_8500) {
+        return false;
+    } // INIT deassert
+    delay(200);
+    let sipi = 0x0000_4600 | ((page >> 12) as u32);
+    if !ipi(id, sipi) {
+        return false;
+    }
+    delay(200);
+    ipi(id, sipi)
+}
+
+/// Find low, firmware-usable, page-aligned memory. The physical allocator
+/// reserves all RAM below 1 MiB; separate pages are retained for each AP so a
+/// late startup cannot consume another slot's bootstrap arguments.
+fn low_page(boot: &BootInfo<'_>, info_start: u64, info_end: u64, start: u64) -> Option<u64> {
+    (start.max(0x10000)..0xa0000)
+        .step_by(PAGE as usize)
+        .find(|&p| {
+            let end = p + PAGE;
+            boot.regions()
+                .any(|r| r.usable() && r.base <= p && end <= r.end())
+                && !boot.regions().any(|r| !r.usable() && r.overlaps(p, end))
+                && !(p < info_end && info_start < end)
+                && !boot.modules().any(|m| p < m.end && m.start < end)
+                && !boot
+                    .framebuffer()
+                    .is_some_and(|f| p < f.end() && f.address < end)
+        })
+}
+unsafe fn prepare_trampoline(page: u64, slot: usize) -> bool {
+    unsafe extern "C" {
+        static ap_start: u8;
+        static ap_end: u8;
+        static ap_jump32: u8;
+        static ap_jump64: u8;
+        static ap_pm32: u8;
+        static ap_lm64: u8;
+        static ap_gdtr: u8;
+        static ap_gdt: u8;
+        static ap_root: u8;
+        static ap_stack: u8;
+        static ap_slot: u8;
+        static ap_entry: u8;
+        static boot_root: u8;
+    }
+    let source = &raw const ap_start;
+    let base = source as usize;
+    let size = (&raw const ap_end) as usize - base;
+    let root = (&raw const boot_root) as u64;
+    if size > PAGE as usize
+        || size == 0
+        || root >= 1 << 32
+        || root & 4095 != 0
+        || page & 4095 != 0
+        || page >= 1 << 20
+    {
+        return false;
+    }
+    let off = |p: *const u8| p as usize - base;
+    let fields = [
+        (off(&raw const ap_jump32), 4),
+        (off(&raw const ap_jump64), 4),
+        (off(&raw const ap_gdtr) + 2, 4),
+        (off(&raw const ap_root), 4),
+        (off(&raw const ap_slot), 4),
+        (off(&raw const ap_stack), 8),
+        (off(&raw const ap_entry), 8),
+    ];
+    if fields
+        .iter()
+        .any(|&(at, n)| at.checked_add(n).is_none_or(|end| end > size))
+    {
+        return false;
+    }
+    // The boot owner granted this one retained low-RAM page, disjoint from
+    // firmware, modules and other APs. No processor can execute it before SIPI.
+    unsafe {
+        core::ptr::write_bytes(page as *mut u8, 0, PAGE as usize);
+        core::ptr::copy_nonoverlapping(source, page as *mut u8, size);
+        let dst = page as *mut u8;
+        let physical = |p: *const u8| (page + off(p) as u64) as u32;
+        for (at, value) in [
+            (off(&raw const ap_jump32), physical(&raw const ap_pm32)),
+            (off(&raw const ap_jump64), physical(&raw const ap_lm64)),
+            (off(&raw const ap_gdtr) + 2, physical(&raw const ap_gdt)),
+            (off(&raw const ap_root), root as u32),
+            (off(&raw const ap_slot), slot as u32),
+        ] {
+            dst.add(at).cast::<u32>().write_unaligned(value);
+        }
+        dst.add(off(&raw const ap_stack))
+            .cast::<u64>()
+            .write_unaligned(stack_top(slot));
+        dst.add(off(&raw const ap_entry))
+            .cast::<u64>()
+            .write_unaligned(ap_main as *const () as u64);
+    }
+    true
+}
+
+pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64) {
+    let mut serial = Serial::emergency();
+    let bsp = current_apic_id();
+    CPUS[0].apic_id.store(bsp, Relaxed);
+    CPUS[0].state.store(IDLE, Release);
+    let result = (|| -> Result<(), &'static str> {
+        if boot
+            .command()
+            .split_ascii_whitespace()
+            .any(|s| s == "nosmp")
+        {
+            return Err("disabled by boot option");
+        }
+        let cpu = __cpuid(1);
+        if cpu.edx & (1 << 9) == 0 || cpu.edx & (1 << 5) == 0 {
+            return Err("no local APIC/MSR");
+        }
+        let mut catalog = Catalog::empty();
+        let physical = Firmware(boot);
+        catalog
+            .load(&physical, boot.acpi_rsdp().ok_or("missing RSDP")?)
+            .map_err(|_| "ACPI catalog")?;
+        let topology = Topology::discover(&catalog, &physical, bsp).map_err(|_| "MADT topology")?;
+        if topology.processors().len() == 1 {
+            return Ok(());
+        }
+        let base = topology.local_apic;
+        let msr = read_msr(APIC_MSR);
+        if msr & X2APIC != 0 || msr & BASE_MASK != base || msr & APIC_ENABLE == 0 {
+            return Err("unsupported APIC mode/base");
+        }
+        let mmio_start = base & !((1 << 21) - 1);
+        let mmio_end = mmio_start + (1 << 21);
+        if boot
+            .regions()
+            .any(|r| r.usable() && r.overlaps(mmio_start, mmio_end))
+            || boot
+                .modules()
+                .any(|m| m.start < mmio_end && mmio_start < m.end)
+            || (mmio_start < info_end && info_start < mmio_end)
+            || boot
+                .framebuffer()
+                .is_some_and(|f| mmio_start < f.end() && f.address < mmio_end)
+        {
+            return Err("LAPIC overlaps owned memory");
+        }
+        // Boot has finished all other MMIO mappings. APs never edit boot tables.
+        unsafe {
+            super::map_mmio(base, base + PAGE);
+        }
+        if (read_apic(base, 0x20) >> 24) as u8 != bsp {
+            return Err("BSP APIC identity");
+        }
+        let clock = Clock::new().map_err(|_| "startup clock")?;
+        TSC_HZ.store(clock.frequency(), Relaxed);
+        APIC.store(base, Release);
+        apic_eoi_address.store(base + 0xb0, Release);
+        // BSP retains BIOS virtual-wire LINT0/PIC configuration; no I/O APIC
+        // routing changes. Enable the software LAPIC and use its spurious gate.
+        write_apic(base, 0xf0, 0x1ff);
+        let mut next = 0x10000;
+        for (slot, p) in topology.processors().iter().enumerate().skip(1) {
+            let Some(page) = low_page(boot, info_start, info_end, next) else {
+                let _ = writeln!(serial, "deados: cpu {slot} has no low RAM trampoline");
+                break;
+            };
+            next = page + PAGE;
+            if !unsafe { prepare_trampoline(page, slot) } {
+                return Err("AP trampoline geometry");
+            }
+            let cpu = &CPUS[slot];
+            cpu.apic_id.store(p.apic_id, Relaxed);
+            cpu.state.store(STARTING, Release);
+            let sent = start_ipi(p.apic_id, page);
+            if sent {
+                let _ = wait(1_000_000, || cpu.state.load(Acquire) != STARTING);
+            }
+            if cpu
+                .state
+                .compare_exchange(STARTING, FAILED, AcqRel, Acquire)
+                .is_ok()
+            {
+                let _ = writeln!(
+                    serial,
+                    "deados: cpu {slot} apic={} failed startup",
+                    p.apic_id
+                );
+                continue;
+            }
+            if cpu.state.load(Acquire) == IDLE {
+                ONLINE.fetch_or(1 << slot, Release);
+                let _ = writeln!(
+                    serial,
+                    "deados: cpu {slot} apic={} uid={} online",
+                    p.apic_id, p.uid
+                );
+            } else {
+                let _ = writeln!(
+                    serial,
+                    "deados: cpu {slot} apic={} rejected startup",
+                    p.apic_id
+                );
+            }
+        }
+        Ok(())
+    })();
+    if let Err(reason) = result {
+        let _ = writeln!(serial, "deados: SMP limited: {reason}");
+    }
+    let _ = writeln!(
+        serial,
+        "deados: SMP online={} mask={:#x} bsp_apic={bsp}",
+        online_count(),
+        online_mask()
+    );
+    if online_count() > 1 {
+        verify_workers();
+    }
+}
+
+fn halt_forever() -> ! {
+    loop {
+        unsafe {
+            asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
+unsafe extern "C" fn ap_main(slot: u32) -> ! {
+    let slot = slot as usize;
+    if !(1..MAX_CPUS).contains(&slot) {
+        halt_forever();
+    }
+    let cpu = &CPUS[slot];
+    let base = APIC.load(Acquire);
+    if cpu.state.load(Acquire) != STARTING
+        || base == 0
+        || current_apic_id() != cpu.apic_id.load(Relaxed)
+    {
+        halt_forever();
+    }
+    // Each AP has its own stack, descriptor tables, TSS and syscall lane.
+    // The World stays on CPU 0; user slices retire to the boot root on return.
+    unsafe {
+        faults::install_ap(slot, stack_top(slot));
+    }
+    let msr = read_msr(APIC_MSR);
+    if msr & BASE_MASK != base || msr & X2APIC != 0 {
+        cpu.state.store(FAILED, Release);
+        halt_forever();
+    }
+    if msr & APIC_ENABLE == 0 {
+        unsafe {
+            write_msr(APIC_MSR, msr | APIC_ENABLE);
+        }
+    }
+    if (read_apic(base, 0x20) >> 24) as u8 != cpu.apic_id.load(Relaxed) {
+        cpu.state.store(FAILED, Release);
+        halt_forever();
+    }
+    // APIC version's maximum LVT index describes the optional entries.
+    let max = (read_apic(base, 0x30) >> 16) & 0xff;
+    for offset in [0x320, 0x350, 0x360, 0x370] {
+        write_apic(base, offset, 1 << 16);
+    }
+    if max >= 4 {
+        write_apic(base, 0x340, 1 << 16);
+    }
+    if max >= 5 {
+        write_apic(base, 0x330, 1 << 16);
+    }
+    if max >= 6 {
+        write_apic(base, 0x2f0, 1 << 16);
+    }
+    write_apic(base, 0x80, 0);
+    write_apic(base, 0xf0, 0x1ff);
+    if cpu
+        .state
+        .compare_exchange(STARTING, IDLE, AcqRel, Acquire)
+        .is_err()
+    {
+        halt_forever();
+    }
+    ap_idle(slot)
+}
+#[unsafe(no_mangle)]
+extern "C" fn ap_idle(slot: usize) -> ! {
+    let cpu = &CPUS[slot];
+    loop {
+        match cpu.state.load(Acquire) {
+            USER_READY => {
+                if cpu
+                    .state
+                    .compare_exchange(USER_READY, USER_RUNNING, AcqRel, Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                // SAFETY: claiming the published slice makes this the sole
+                // mailbox owner. The BSP may request a stop but cannot edit it.
+                let slice = unsafe { cpu.user.get().read() };
+                cpu.user_started.store(ticks(), Relaxed);
+                unsafe {
+                    user::enter_on(
+                        slot,
+                        slice.root,
+                        &raw const (*cpu.user.get()).context,
+                        slice.teb,
+                    )
+                }
+            }
+            READY => {
+                if cpu
+                    .state
+                    .compare_exchange(READY, BUSY, AcqRel, Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                let at = cpu.address.load(Relaxed);
+                let len = cpu.length.load(Relaxed);
+                let value = cpu.value.load(Relaxed);
+                let start = ticks();
+                // SAFETY: the BSP lends a disjoint mutable kernel-RAM span
+                // and waits for DONE before reusing it. No AP can modify the
+                // mailbox until this release; no user memory or MMIO is lent.
+                unsafe {
+                    core::ptr::write_bytes(at as *mut u8, value, len);
+                }
+                cpu.busy_ticks
+                    .fetch_add(ticks().wrapping_sub(start), Relaxed);
+                cpu.completed.fetch_add(1, Relaxed);
+                cpu.state.store(DONE, Release);
+            }
+            STOPPING => {
+                cpu.state.store(PARKED, Release);
+                halt_forever();
+            }
+            _ => {
+                // IF is clear during the state check. A pending work IPI is
+                // delivered across STI's interrupt shadow, waking HLT.
+                unsafe {
+                    asm!("sti", "hlt", "cli", options(nostack));
+                }
+            }
+        }
+    }
+}
+
+/// Publish one sealed user root and a copy of the selected thread context.
+/// No AP borrows the World, scheduler, physical allocator or device owners.
+pub(crate) fn launch_user(slot: usize, root: u64, teb: u64, context: Context) {
+    assert_eq!(current_slot(), 0);
+    assert!(slot > 0 && online_mask() & (1 << slot) != 0);
+    let cpu = &CPUS[slot];
+    assert_eq!(cpu.state.load(Acquire), IDLE);
+    unsafe {
+        cpu.user.get().write(UserSlice {
+            root,
+            teb,
+            context,
+            cause: UserReturn::Preempted,
+            elapsed: 0,
+        })
+    };
+    cpu.state.store(USER_READY, Release);
+    // An undelivered start can still be safely cancelled by request_stop.
+    let _ = ipi(cpu.apic_id.load(Relaxed), WORK_VECTOR);
+}
+
+/// Stop before any user buffer, page table, or device owner is touched.
+pub(crate) fn request_stop(slot: usize) {
+    let cpu = &CPUS[slot];
+    // If the AP hasn't claimed the slice, the original context already is
+    // the correct result. Never acknowledge a running slice from the BSP.
+    if cpu
+        .state
+        .compare_exchange(USER_READY, USER_DONE, AcqRel, Acquire)
+        .is_ok()
+    {
+        return;
+    }
+    match cpu.state.load(Acquire) {
+        USER_RUNNING => {
+            let _ = ipi(cpu.apic_id.load(Relaxed), STOP_VECTOR);
+        }
+        USER_DONE => {}
+        other => panic!("unexpected user slice state {other}"),
+    }
+}
+pub(crate) fn join_user(slot: usize) -> UserResult {
+    let cpu = &CPUS[slot];
+    if !wait(2_000_000, || cpu.state.load(Acquire) == USER_DONE) {
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: cpu {slot} user root not retired"
+        );
+        super::stop(0x11);
+    }
+    let slice = unsafe { cpu.user.get().read() };
+    if slice.elapsed != 0 && cpu.user_slices.load(Acquire) == 1 {
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: cpu {slot} first CPL3 slice returned ticks={}",
+            slice.elapsed
+        );
+    }
+    cpu.state.store(IDLE, Release);
+    UserResult {
+        context: slice.context,
+        cause: slice.cause,
+        elapsed: slice.elapsed,
+    }
+}
+
+/// The AP is stopped in a CPL0 entry with IF clear, and its context is either
+/// completely saved or terminal. CR3 reload drops all non-global user TLB
+/// entries (PCID disabled); publish DONE only after the root is retired.
+pub(crate) fn finish_user(cause: UserReturn, context: Option<Context>) -> ! {
+    unsafe extern "C" {
+        static boot_root: u8;
+    }
+    let slot = current_slot();
+    assert!(slot > 0);
+    let cpu = &CPUS[slot];
+    assert_eq!(cpu.state.load(Acquire), USER_RUNNING);
+    let elapsed = ticks().wrapping_sub(cpu.user_started.load(Relaxed));
+    unsafe {
+        physical::activate((&raw const boot_root) as u64);
+        let slice = cpu.user.get();
+        if let Some(context) = context {
+            (&raw mut (*slice).context).write(context);
+        }
+        (&raw mut (*slice).cause).write(cause);
+        (&raw mut (*slice).elapsed).write(elapsed);
+    }
+    match cause {
+        UserReturn::PageFault => {
+            cpu.user_page_faults.fetch_add(1, Relaxed);
+        }
+        UserReturn::Syscall => {
+            cpu.user_syscalls.fetch_add(1, Relaxed);
+        }
+        _ => {}
+    }
+    cpu.user_ticks.fetch_add(elapsed, Relaxed);
+    cpu.user_slices.fetch_add(1, Relaxed);
+    cpu.state.store(USER_DONE, Release);
+    // Abandon the short-lived syscall/trap frames. No destructor or borrow
+    // survives the publication. Re-enter the permanent AP idle stack.
+    unsafe {
+        asm!("mov rsp, {stack}", "call {idle}", "ud2",
+            stack = in(reg) stack_top(slot), idle = sym ap_idle,
+            in("rdi") slot, options(noreturn));
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ap_user_interrupt(context: *const Context) -> ! {
+    finish_user(UserReturn::Preempted, Some(unsafe { context.read() }))
+}
+
+/// Synchronous scoped work. The mutable input remains exclusively borrowed
+/// until completion on every participating processor. Small work stays local.
+pub(crate) fn fill(buffer: &mut [u8], value: u8) {
+    fill_with_min(buffer, value, 64 * 1024);
+}
+fn fill_with_min(buffer: &mut [u8], value: u8, min: usize) {
+    unsafe extern "C" {
+        static boot_root: u8;
+        static __kernel_start: u8;
+        static __kernel_end: u8;
+    }
+    let mask = online_mask();
+    let start = buffer.as_mut_ptr() as usize;
+    if mask == 1
+        || buffer.len() < min * 2
+        || current_apic_id() != CPUS[0].apic_id.load(Relaxed)
+        || physical::current_root() != (&raw const boot_root) as u64
+        || start < (&raw const __kernel_start) as usize
+        || start
+            .checked_add(buffer.len())
+            .is_none_or(|end| end > (&raw const __kernel_end) as usize)
+    {
+        buffer.fill(value);
+        return;
+    }
+    let max = (buffer.len() / min)
+        .saturating_sub(1)
+        .min((mask.count_ones() - 1) as usize);
+    let mut selected = [0usize; MAX_CPUS - 1];
+    let mut count = 0;
+    for i in 1..MAX_CPUS {
+        if count == max {
+            break;
+        }
+        if mask & (1 << i) != 0 && CPUS[i].state.load(Acquire) == IDLE {
+            selected[count] = i;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        buffer.fill(value);
+        return;
+    }
+    let chunk = buffer.len() / (count + 1);
+    // Split at disjoint offsets before publishing any descriptor. The BSP
+    // accesses only the tail until every AP's DONE has been acquired.
+    let mut rest = buffer;
+    for &slot in &selected[..count] {
+        let (work, tail) = rest.split_at_mut(chunk);
+        rest = tail;
+        let cpu = &CPUS[slot];
+        cpu.address.store(work.as_mut_ptr() as usize, Relaxed);
+        cpu.length.store(work.len(), Relaxed);
+        cpu.value.store(value, Relaxed);
+        cpu.state.store(READY, Release);
+        if !ipi(cpu.apic_id.load(Relaxed), WORK_VECTOR) {
+            // If not claimed, the BSP can safely cancel this job. Otherwise
+            // it must wait for completion, never abandon a live RAM loan.
+            if cpu
+                .state
+                .compare_exchange(READY, BUSY, AcqRel, Acquire)
+                .is_ok()
+            {
+                work.fill(value);
+                cpu.state.store(DONE, Release);
+            }
+        }
+    }
+    rest.fill(value);
+    for &slot in &selected[..count] {
+        let cpu = &CPUS[slot];
+        if !wait(2_000_000, || cpu.state.load(Acquire) == DONE) {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: cpu {slot} work did not return; kernel loan retained"
+            );
+            super::stop(0x11);
+        }
+        cpu.state.store(IDLE, Release);
+    }
+}
+#[inline(never)]
+fn verify_workers() {
+    let count = online_count() as usize;
+    let mut sample = [0u8; MAX_CPUS * 4096];
+    fill_with_min(&mut sample[..count * 4096], 0xa5, 4096);
+    assert!(sample[..count * 4096].iter().all(|&b| b == 0xa5));
+    assert!(sample[count * 4096..].iter().all(|&b| b == 0));
+    let mask = online_mask();
+    for i in 1..MAX_CPUS {
+        if mask & (1 << i) != 0 {
+            let completed = CPUS[i].completed.load(Acquire);
+            assert!(completed > 0, "AP did not execute verification work");
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: cpu {i} kernel work completed={completed} ticks={}",
+                CPUS[i].busy_ticks.load(Acquire)
+            );
+        }
+    }
+}
+pub(crate) fn quiesce() {
+    let mask = online_mask();
+    for i in 1..MAX_CPUS {
+        if mask & (1 << i) != 0 {
+            let cpu = &CPUS[i];
+            assert_eq!(cpu.state.load(Acquire), IDLE);
+            cpu.state.store(STOPPING, Release);
+            let sent = ipi(cpu.apic_id.load(Relaxed), WORK_VECTOR);
+            if !sent || !wait(1_000_000, || cpu.state.load(Acquire) == PARKED) {
+                super::stop(0x11);
+            }
+            ONLINE.fetch_and(!(1 << i), Release);
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: cpu {i} parked work_completed={} user_slices={} user_ticks={} page_faults={} syscalls={}",
+                cpu.completed.load(Acquire),
+                cpu.user_slices.load(Acquire),
+                cpu.user_ticks.load(Acquire),
+                cpu.user_page_faults.load(Acquire),
+                cpu.user_syscalls.load(Acquire)
+            );
+        }
+    }
+}

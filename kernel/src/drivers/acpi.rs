@@ -4,6 +4,7 @@
 //! `MdePkg/Include/IndustryStandard/Acpi66.h`). WPBT bytes stay opaque here;
 //! their platform-binary interpretation belongs to a separate owner.
 use core::fmt;
+pub mod madt;
 
 /// Local inventory capacity, not an ACPI format limit.
 pub const MAX_TABLES: usize = 128;

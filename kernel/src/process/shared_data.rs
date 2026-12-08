@@ -8,6 +8,7 @@ pub fn initial(
     physical_pages: u64,
     frequency: u64,
     features: &[bool; 64],
+    processors: u32,
 ) -> [u8; BYTES] {
     let mut image = [0u8; BYTES];
     fn word(image: &mut [u8], at: usize, value: u32) {
@@ -39,7 +40,7 @@ pub fn initial(
     );
     image[0x300..0x308].copy_from_slice(&frequency.to_le_bytes());
     image[0x310..0x318].copy_from_slice(&physical_pages.to_le_bytes());
-    word(&mut image, 0x3c0, 1);
+    word(&mut image, 0x3c0, processors);
     image[0x3c4] = 1;
     // QPC bypass remains disabled; clients use the genuine NT clock API.
     image

@@ -120,13 +120,59 @@ exception_31:
     push 31
     jmp exception_common
 exception_32:
-    /* Remapped master PIC IRQ0: wake only, with no scheduler/owner callback.
-       Hardware supplied the interrupt frame; preserve our sole scratch GPR. */
+    /* Kernel idle wake never enters the scheduler. A CPL3 IRQ owns the
+       stopped user frame, and can safely call the BSP's dispatch policy. */
+    test byte ptr [rsp+8], 3
+    jnz user_timer_entry
     push rax
     mov al, 0x20
     out 0x20, al
     pop rax
     iretq
+user_timer_entry:
+    swapgs
+    /* PIC and APIC entry share the complete hardware-frame capture.
+       The CPU slot selects the proper acknowledgement and dispatch lane. */
+    /* The aligned RSP0 hardware frame is five qwords. The extra eight
+       bytes align the saved FXSAVE area and the SysV call boundary. */
+    sub rsp, 664
+    mov [rsp+0], r15
+    mov [rsp+8], r14
+    mov [rsp+16], r13
+    mov [rsp+24], r12
+    mov [rsp+32], rbp
+    mov [rsp+40], rbx
+    mov [rsp+48], rdi
+    mov [rsp+56], rsi
+    mov [rsp+64], r9
+    mov [rsp+72], r8
+    mov [rsp+80], r10
+    mov [rsp+88], rdx
+    mov [rsp+96], rax
+    mov [rsp+128], rcx
+    mov [rsp+136], r11
+    mov rax, [rsp+664]
+    mov [rsp+104], rax
+    mov rax, [rsp+680]
+    mov [rsp+112], rax
+    mov rax, [rsp+688]
+    mov [rsp+120], rax
+    fxsave64 [rsp+144]
+    cld
+    cmp qword ptr gs:[24], 0
+    jne user_ap_stop
+    mov al, 0x20
+    out 0x20, al
+    mov rdi, rsp
+    call user_timer_dispatch
+    mov rdi, rax
+    jmp user_restore
+user_ap_stop:
+    mov rax, [rip + apic_eoi_address]
+    mov dword ptr [rax], 0
+    mov rdi, rsp
+    call ap_user_interrupt
+    ud2
 exception_33:
     push 0
     push 33
@@ -960,13 +1006,25 @@ exception_240:
     push 240
     jmp exception_common
 exception_241:
-    push 0
-    push 241
-    jmp exception_common
+    /* Fixed APIC work-wake IPI. The mailbox is consumed outside the ISR.
+       The vector is enabled only with a published xAPIC EOI address. */
+    push rax
+    mov rax, [rip + apic_eoi_address]
+    test rax, rax
+    jz 1f
+    mov dword ptr [rax], 0
+1:  pop rax
+    iretq
 exception_242:
-    push 0
-    push 242
-    jmp exception_common
+    /* Rendezvous IPI: a user slice must save all state and retire its CR3.
+       If it already returned, this is simply a kernel wake acknowledgement. */
+    test byte ptr [rsp+8], 3
+    jnz user_timer_entry
+    push rax
+    mov rax, [rip + apic_eoi_address]
+    mov dword ptr [rax], 0
+    pop rax
+    iretq
 exception_243:
     push 0
     push 243
@@ -1016,9 +1074,8 @@ exception_254:
     push 254
     jmp exception_common
 exception_255:
-    push 0
-    push 255
-    jmp exception_common
+    /* LAPIC spurious interrupts have no in-service bit and need no EOI. */
+    iretq
 /* A user data-page fault may be retried after policy maps its stack page.
    Keep the complete interrupted register/FPU state, including RCX and R11
    which SYSCALL would normally consume. Kernel faults remain fatal. */
@@ -1048,6 +1105,7 @@ page_fault_entry:
     fxsave64 [rsp]
     swapgs
     lea rdi, [rbx + 120]
+    mov rsi, rsp
     call page_fault_recover
     test al, al
     jz page_fault_fatal

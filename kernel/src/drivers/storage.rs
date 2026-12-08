@@ -6,7 +6,7 @@ pub(crate) struct Ata {
 }
 impl Ata {
     /// The caller grants exclusive primary IDE task-file/control ports on the
-    /// sole CPU. No DMA, IRQ handler, firmware or second driver may use them.
+    /// BSP. No AP, DMA, IRQ handler, firmware or second driver may use them.
     pub(crate) unsafe fn probe() -> Result<Self, Error> {
         unsafe {
             out8(0x3f6, 2);

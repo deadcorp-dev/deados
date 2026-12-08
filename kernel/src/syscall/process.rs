@@ -363,9 +363,10 @@ pub(crate) fn wait(
                 handle: frame.r10,
                 deadline,
             });
+        let tid = world.scheduler.current().unwrap();
         world
             .scheduler
-            .wait_current(u64::from(world.pids[slot]))
+            .wait_current(u64::from(tid.raw()))
             .map_err(|_| 0xc000000du32)?;
         Ok(None)
     })();

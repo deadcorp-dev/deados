@@ -26,7 +26,8 @@ pub trait PageInitializer {
 }
 pub trait RootRetirement {
     /// End every CPU's use of this root, including cached translations, before
-    /// returning success. The initial platform is one CPU without PCID.
+    /// returning success. The current platform joins AP user slices and
+    /// retires non-global translations with PCID disabled.
     fn retire(&mut self, physical_root: u64) -> Result<(), SpaceError>;
 }
 #[derive(Debug)]

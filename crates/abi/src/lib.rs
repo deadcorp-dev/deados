@@ -24,6 +24,28 @@ pub const ERROR_MODE_SERVICE: u64 = 0x1005;
 /// Process snapshot transport, exclusively between KERNEL32 and the kernel.
 pub const PROCESS_SNAPSHOT_SERVICE: u64 = 0x1006;
 pub const SYSTEM_TIMES_SERVICE: u64 = 0x1007;
+/// NtQuerySystemInformation's processor-performance subset.
+pub const PROCESSOR_TIMES_SERVICE: u64 = 0x100d;
+/// Private thread creation, current-thread exit and exit-status query.
+pub const THREAD_SERVICE: u64 = 0x100e;
+/// CPU-local query; no World or user argument buffers are accessed.
+pub const CURRENT_PROCESSOR_SERVICE: u64 = 0x100f;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreadStart {
+    pub wrapper: u64,
+    pub entry: u64,
+    pub parameter: u64,
+    pub stack_bytes: u64,
+    pub flags: u64,
+    pub tid: u64,
+}
+const _: () = {
+    assert!(core::mem::size_of::<ThreadStart>() == 48);
+    assert!(core::mem::offset_of!(ThreadStart, entry) == 8);
+    assert!(core::mem::offset_of!(ThreadStart, stack_bytes) == 24);
+    assert!(core::mem::offset_of!(ThreadStart, tid) == 40);
+};
 pub const MEMORY_STATUS_SERVICE: u64 = 0x1008;
 pub const PERFORMANCE_INFO_SERVICE: u64 = 0x1009;
 /// Read-only PnP node enumeration. Operation argument is a zero-based index;

@@ -198,7 +198,7 @@ actions. Default and unmapped cases continue the search; ignore and handled
 cases can continue execution. Callback resets, floating subcodes, nested public
 exception-pointer state and final DLL unload/reload are tested against native
 Windows. abort invokes a registered SIGABRT callback before its fallback error
-path. Asynchronous console events, raise and new user threads remain unsupported.
+path. Asynchronous console events and raise remain unsupported; per-thread CRT initialization is not yet implemented.
 
 __C_specific_handler uses the public C scope-table format for filters and
 finally callbacks. A positive filter result performs an actual targeted unwind
@@ -245,6 +245,22 @@ external termination, actual exit codes, waiting and invalid handles.
 CreateProcessW still rejects non-default startup options; GetStartupInfoW does
 not imply those options are supported yet.
 
+KERNEL32 CreateThread, ExitThread, GetExitCodeThread and GetCurrentThread
+provide initial local worker-thread support. Threads share their process image,
+heap, handle table and PEB but have separately committed stacks, TEBs, IDs,
+LastError, general-register and FPU/SIMD state. Returning from a worker routine
+ends only that thread; a retained thread handle signals at exit. Closing it
+while running does not terminate the thread. Exiting the last thread retires
+the process; ExitProcess/TerminateProcess retire all its threads. The primary
+thread owns the process GUI queue. Secondary GUI threads, TLS and DLL thread
+notifications, CREATE_SUSPENDED, custom thread security attributes, thread
+priority/affinity APIs and fully synchronized loader and CRT state are not
+implemented. Initial stack commitments or reservation sizes are supported
+within the bounded stack and mapping capacities (six live processes, 24
+total live threads). Worker code should use the implemented native/Win32
+memory, file and process/thread contracts; this is not a general thread-safe
+Win32 provider profile.
+
 The selected PC profile interprets CMOS as UTC and has a UTC local time zone,
 without daylight-saving transitions. A calibrated TSC advances wall time after
 the boot sample and supplies the performance counter/frequency and uptime.
@@ -280,8 +296,8 @@ Native kernel work uses the permanent kernel page tables for physical writes.
 The selected WDK layout exposes the actual boot version, system root, machine
 profile, QPC frequency, system/interrupt time and tick values. The expiration
 date is zero because DeadOS has no evaluation timeout. Clock fields update on
-kernel and scheduler activity in the current cooperative single-CPU profile;
-this does not provide an autonomous timer update during a user busy loop.
+kernel and scheduler activity including the BSP's user-mode timer interrupt,
+so a busy user loop no longer prevents time advancement.
 Unimplemented extended shared-data facilities remain outside this profile.
 
 DeadOS Shell32 owns the displayed OS version, branding and shared dialog
@@ -442,8 +458,9 @@ KERNEL32 owns process-only Toolhelp snapshots (TH32CS_SNAPPROCESS), with
 kernel-retained records, independent enumeration cursors, CloseHandle and
 process-exit cleanup. OpenProcess opens the real live process object with the
 requested rights and the existing access check; inherited handles remain
-unsupported. GetSystemTimes measures the single CPU's user, kernel and actual
-scheduler-idle intervals in 100-ns units (kernel includes idle).
+unsupported. GetSystemTimes sums the BSP and online AP user, kernel and idle
+intervals in 100-ns units (kernel includes idle). AP user slices and kernel
+staging work are accounted separately. Processor counters are totals, not wall time.
 GlobalMemoryStatusEx reports physical RAM and free pages from the allocator;
 commit availability is bounded by the no-pagefile allocator and the caller's
 mapping capacity, and virtual availability by its real reservation table.
@@ -456,7 +473,7 @@ history controls. K32GetPerformanceInfo reports the allocator's actual
 physical pages/commit/peak, open handles and live processes/threads.
 GetProcessTimes tracks scheduled CPU time and creation/exit times on the
 retained process object; K32GetProcessMemoryInfo tracks resident, privately
-backed and peak pages and page faults. The current single-CPU no-pagefile
+backed and peak pages and page faults. The current no-pagefile
 profile eagerly maps pages and has no separately managed NT pools/file cache;
 those pool/cache counters are zero. Unavailable queries are labeled N/A.
 Report views currently support single-selection text columns, column widths,
@@ -469,6 +486,57 @@ priority/affinity, task tiling and session/logon/tray actions remain unsupported
 snapshot cursor/close and lifetime, child process identity and exit, monotonic
 system times, and memory query success/failure. It can be packaged as
 `file:/Windows/System32/taskmgr-services.exe` for isolated guest verification.
+
+## Initial multi-processor support
+
+The AMD64 BIOS/QEMU profile discovers enabled processors from the checksummed
+ACPI MADT and starts up to 16 addressable xAPIC CPUs via separate retained
+low-RAM trampolines and INIT/SIPI/SIPI. APs have individual stacks, GDTs,
+TSS/IST state and atomic work mailboxes. The shared IDT is immutable after
+boot; APs wake on a fixed-vector IPI, halt when idle and park on shutdown.
+The startup probe checks actual execution and completion on every started AP.
+The `nosmp` boot option keeps the boot processor only. Invalid or unsupported
+topology leaves the machine in the BSP profile, not a guessed core count.
+
+Large file/resource staging fills can lend disjoint kernel-RAM ranges to
+multiple CPUs and synchronously join them before publication. User address
+spaces, syscall dispatch, device I/O and the GUI retain a single BSP owner.
+APs can independently execute admitted secondary CPL3 worker contexts with
+per-CPU syscall stacks, GS and trap state. Primary GUI threads and deferred
+system calls/faults run on CPU 0. Before a BSP kernel entry accesses user
+buffers, edits any address space or retires objects, a fixed-vector IPI
+rendezvous joins all AP slices and reloads their boot CR3. With PCID disabled
+and non-global user mappings, this retires cached user translations before
+a page can be unmapped or reused. An AP entering a general syscall saves
+the unexecuted service context for BSP execution; page faults retry on the
+BSP and terminal exceptions are disposed of there. A CPU-local processor
+number query needs no shared kernel owner. This deliberately serializes
+general kernel services and stops APs during those services; it is not a
+fine-grained SMP kernel, asynchronous shootdown or affinity implementation.
+The PIT tick preempts CPL3 approximately every 10 ms. AP workers may execute
+concurrently with each other and the BSP between rendezvous boundaries.
+
+PEB NumberOfProcessors and KUSER_SHARED_DATA ActiveProcessorCount describe
+successfully started processors. KERNEL32 GetActiveProcessorCount and
+GetActiveProcessorGroupCount expose the single admitted group.
+GetCurrentProcessorNumber observes the executing logical CPU, with contiguous
+group-relative numbers even if a firmware AP failed startup. Task Manager
+can switch between aggregate history and per-CPU history using the real
+NTDLL `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`
+records. This is the only admitted class of that native query, including
+whole-record partial buffers and checked return length. AP user execution
+time contributes to per-processor and process user accounting; kernel staging
+work contributes to AP kernel time. AP idle time excludes both.
+`user/tests/thread_services.rs` checks a CPU-bound two-thread handshake without
+syscalls, per-thread IDs/LastError, wait timeout and signaled exit, retained
+handles, repeated stack reuse and last-thread process exit using an unchanged
+PE on Windows and DeadOS. `user/tests/smp_threads.rs` exercises current CPU
+numbers, simultaneous runnable workers, per-CPU user-time records, a shared
+virtual page released and recommitted at the same VA, and worker retirement.
+`user/tests/smp_services.rs` is a native/guest PE probe taking an expected
+processor count and a new disposable file path. It checks group errors,
+aggregate and per-processor system time, buffer admission, and a 256 KiB
+write/flush/read/delete round trip.
 
 ## Native accessories
 

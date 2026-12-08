@@ -679,7 +679,7 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         let old = world.files.data(node).map_err(lookup_error)?;
         let size = old.len().max(end);
         let mounted = world.storage.as_mut().ok_or(UNSUPPORTED)?;
-        mounted.scratch[..size].fill(0);
+        crate::arch::smp::fill(&mut mounted.scratch[..size], 0);
         mounted.scratch[..old.len()].copy_from_slice(old);
         let mut input = [0; 512];
         let mut captured = 0;
@@ -775,7 +775,7 @@ fn end_of_file(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
     info.revision.checked_add(1).ok_or(0xc000009au32)?;
     let old = world.files.data(node).map_err(lookup_error)?;
     let mounted = world.storage.as_mut().ok_or(UNSUPPORTED)?;
-    mounted.scratch[..length].fill(0);
+    crate::arch::smp::fill(&mut mounted.scratch[..length], 0);
     let copied = old.len().min(length);
     mounted.scratch[..copied].copy_from_slice(&old[..copied]);
     let time = world.clock.file_time().ok_or(0xc0000185u32)?;

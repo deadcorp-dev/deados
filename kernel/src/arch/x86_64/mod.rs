@@ -3,6 +3,7 @@ use core::arch::{asm, global_asm};
 pub(crate) mod faults;
 pub(crate) mod physical;
 pub(crate) mod power;
+pub(crate) mod smp;
 pub(crate) mod user;
 global_asm!(include_str!("entry.S"));
 
@@ -30,8 +31,8 @@ pub(crate) unsafe fn initialize() {
     );
     unsafe {
         faults::install();
-        // Remap the PC PICs away from CPU exceptions. Only IRQ0 is admitted,
-        // temporarily by idle(); device owners continue to poll with IF clear.
+        // Remap the PC PICs away from CPU exceptions. Only IRQ0 is admitted
+        // during idle or desktop user execution. Device owners poll with IF clear.
         for (port, value) in [
             (0x20, 0x11),
             (0xa0, 0x11),
@@ -117,8 +118,8 @@ pub(crate) fn stop(code: u32) -> ! {
     }
 }
 pub(crate) fn idle() {
-    // SAFETY: the sole CPU has no runnable work. IRQ0 only acknowledges its
-    // PIC and preserves registers; it never enters a Rust owner or schedules.
+    // SAFETY: the BSP has no runnable user work. A kernel-mode IRQ0 only
+    // acknowledges its PIC; the user-mode scheduling path is not entered.
     // STI's interrupt shadow keeps a pending wake from falling before HLT.
     unsafe {
         out8(0x21, 0xfe);
@@ -129,7 +130,7 @@ pub(crate) fn idle() {
 
 /// Turn the bootstrap identity entries for a device aperture into UC/NX pages.
 /// The caller grants sole table ownership and an MMIO interval disjoint from
-/// executable code and ordinary RAM. No user mapping or other CPU exists yet.
+/// executable code and ordinary RAM. No user mapping or active AP exists yet.
 pub(crate) unsafe fn map_mmio(start: u64, end: u64) {
     unsafe extern "C" {
         static mut boot_directories: [u64; 2048];

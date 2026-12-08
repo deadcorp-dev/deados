@@ -87,7 +87,7 @@ impl World {
         let reservation = regions.choose_image(0x1c0000000, span).map_err(|_| 8u32)?;
         regions.insert(reservation).map_err(|_| 8u32)?;
         let storage = unsafe { &mut *(&raw mut DATA_IMAGE) };
-        storage[..span as usize].fill(0);
+        crate::arch::smp::fill(&mut storage[..span as usize], 0);
         if image_layout {
             let headers = file.header_bytes() as usize;
             storage[..headers].copy_from_slice(&source[..headers]);

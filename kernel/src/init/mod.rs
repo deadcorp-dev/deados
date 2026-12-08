@@ -102,6 +102,8 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         serial,
         "deados: framebuffer ready {width}x{height}; boot slice ready"
     );
+    // All boot-root MMIO edits precede secondary processor activation.
+    arch::smp::initialize(&boot, information.start, information.end);
     if boot
         .command()
         .split_ascii_whitespace()

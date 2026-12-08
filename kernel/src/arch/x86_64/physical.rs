@@ -1,4 +1,6 @@
-//! Physical accesses granted by memory's page capabilities on the single CPU.
+//! Physical accesses granted by the BSP's memory page capabilities. AP
+//! workers retire their user roots before the BSP edits mappings or borrows
+//! physical aliases of user pages.
 use core::arch::asm;
 use deados_kernel::memory::{
     Access, AddressSpace, PageInitializer, RootRetirement, SharedFrame, SpaceError,
@@ -37,6 +39,10 @@ pub(crate) fn system_supervisor_directory() -> &'static [u64; 512] {
 }
 pub(crate) fn update_system_data(frame: &SharedFrame, offset: usize, value: &[u8]) {
     assert!(
+        !super::smp::user_roots_live(),
+        "shared-data write with active AP slice"
+    );
+    assert!(
         offset
             .checked_add(value.len())
             .is_some_and(|end| end <= 4096)
@@ -71,11 +77,12 @@ impl RootRetirement for Physical {
         unsafe {
             asm!("mov {}, cr4",out(reg)control,options(nomem,nostack,preserves_flags));
         }
-        if control & (1 << 17) != 0 {
+        if control & (1 << 17) != 0 || super::smp::user_roots_live() {
             return Err(SpaceError::Active);
         }
         if current_root() == root {
-            // SAFETY: one CPU, no PCID/APs, every user leaf is non-global. The
+            // SAFETY: the rendezvous has returned every AP to boot_root.
+            // Without PCID, every user leaf is non-global. The
             // permanent boot root maps this exact kernel code and current stack.
             unsafe {
                 asm!("mov cr3, {}",in(reg)(&raw const boot_root) as u64,options(nostack,preserves_flags));
@@ -89,7 +96,9 @@ pub(crate) fn read_user<const N: usize>(
     source: u64,
     destination: &mut [u8],
 ) -> Result<(), SpaceError> {
-    if !space.permits(source, destination.len() as u64, Access::Read) {
+    if super::smp::user_roots_live()
+        || !space.permits(source, destination.len() as u64, Access::Read)
+    {
         return Err(SpaceError::Initialization);
     }
     let mut offset = 0;
@@ -117,7 +126,9 @@ pub(crate) fn write_user<const N: usize>(
     destination: u64,
     source: &[u8],
 ) -> Result<(), SpaceError> {
-    if !space.permits(destination, source.len() as u64, Access::Write) {
+    if super::smp::user_roots_live()
+        || !space.permits(destination, source.len() as u64, Access::Write)
+    {
         return Err(SpaceError::Initialization);
     }
     let mut offset = 0;
@@ -146,6 +157,10 @@ pub(crate) fn user_aliases<const N: usize>(
     b: u64,
     bn: usize,
 ) -> Result<bool, SpaceError> {
+    assert!(
+        !super::smp::user_roots_live(),
+        "user alias check with active AP slice"
+    );
     if an == 0 || bn == 0 {
         return Ok(false);
     }

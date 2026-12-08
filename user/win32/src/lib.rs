@@ -52,7 +52,9 @@ mod shell_ui;
 pub use shell_run::{RunDialogOptions, RunFileDlg, SHRunDialogW};
 pub mod files;
 mod volumes;
-pub use volumes::{GetDriveTypeW, GetLogicalDrives, GetLogicalDriveStringsW, GetVolumeInformationW};
+pub use volumes::{
+    GetDriveTypeW, GetLogicalDriveStringsW, GetLogicalDrives, GetVolumeInformationW,
+};
 pub mod find;
 pub mod ntdll;
 pub mod text;
@@ -90,6 +92,7 @@ pub use window_query::{
     SetForegroundWindow,
 };
 pub mod process;
+mod processors;
 mod snapshot;
 pub use abi::Size;
 pub use abi::{Message, Point, Rect};
@@ -112,7 +115,13 @@ pub use process::{
     GetEnvironmentStringsW, GetEnvironmentVariableW, GetStartupInfoW, GetStdHandle,
     SetCurrentDirectoryW, SetEnvironmentVariableW, SetStdHandle, Sleep, TerminateProcess,
 };
-pub use process::{GetExitCodeProcess, WaitForSingleObject};
+pub use process::{
+    CreateThread, ExitThread, GetCurrentThread, GetExitCodeProcess, GetExitCodeThread,
+    WaitForSingleObject,
+};
+pub use processors::{
+    GetActiveProcessorCount, GetActiveProcessorGroupCount, GetCurrentProcessorNumber,
+};
 pub use snapshot::{
     CreateToolhelp32Snapshot, GetProcessTimes, GetSystemTimes, GlobalMemoryStatusEx,
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, OpenProcess, Process32FirstW, Process32NextW,

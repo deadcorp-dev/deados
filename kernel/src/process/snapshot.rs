@@ -61,7 +61,7 @@ impl World {
             entries[count] = Some(ProcessSnapshotEntry {
                 pid: process.id().raw(),
                 parent: process.parent().map_or(0, |id| id.raw()),
-                threads: 1, // This kernel currently owns one thread per live process.
+                threads: self.thread_count(slot) as u32,
                 priority: i32::from(self.scheduler.priority(thread).map_err(|_| 31u32)?),
                 image,
             });

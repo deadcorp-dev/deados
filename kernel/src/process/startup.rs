@@ -14,9 +14,9 @@ pub const ENVIRONMENT_UNITS: usize = 4096;
 
 pub fn build(
     input: Input<'_>, image: u64, stack: u64, stack_bytes: u64,
-    version: [u32; 3], output: &mut [u8; CAPACITY],
+    version: [u32; 3], processors: u32, output: &mut [u8; CAPACITY],
 ) -> Result<usize, ()> {
-    if input.environment.len() > ENVIRONMENT_UNITS { return Err(()); }
+    if input.environment.len() > ENVIRONMENT_UNITS || processors == 0 { return Err(()); }
     let stack_top = stack.checked_add(stack_bytes).ok_or(())?;
     let build_number = u16::try_from(version[2]).map_err(|_| ())?;
     let parameters = Plan::new(input).map_err(|_| ())?;
@@ -33,7 +33,7 @@ pub fn build(
     for (field, value) in [(0x10, image), (0x20, PARAMETERS)] {
         output[field..field+8].copy_from_slice(&value.to_le_bytes());
     }
-    for (field, value) in [(0xb8, 1), (0x118, version[0]), (0x11c, version[1]), (0x124, 2)] {
+    for (field, value) in [(0xb8, processors), (0x118, version[0]), (0x11c, version[1]), (0x124, 2)] {
         output[field..field+4].copy_from_slice(&value.to_le_bytes());
     }
     output[0x120..0x122].copy_from_slice(&build_number.to_le_bytes());
@@ -68,16 +68,18 @@ mod tests {
             0x700000000,
             262144,
             [10, 0, 65535],
+            4,
             &mut bytes,
         )
         .unwrap();
         assert!(count <= CAPACITY);
+        assert_eq!(u32::from_le_bytes(bytes[0xb8..0xbc].try_into().unwrap()),4);
         assert_eq!(
             u16::from_le_bytes(bytes[8192 + 0x70..8192 + 0x72].try_into().unwrap()),
             65532
         );
         let before = bytes;
-        assert!(build(input, 0, u64::MAX, 1, [10, 0, 0], &mut bytes).is_err());
+        assert!(build(input, 0, u64::MAX, 1, [10, 0, 0], 4, &mut bytes).is_err());
         assert_eq!(bytes, before);
     }
     #[test]
@@ -102,6 +104,7 @@ mod tests {
             0x700000000,
             32768,
             [10, 0, 0],
+            1,
             &mut bytes,
         )
         .unwrap();
@@ -134,6 +137,7 @@ mod tests {
                 0,
                 0,
                 [10, 0, 0],
+                1,
                 &mut bytes
             )
             .is_err()

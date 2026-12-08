@@ -3,8 +3,33 @@ use core::ffi::c_void;
 
 use crate::OsVersionInfo;
 
+pub const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+/// AMD64 SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, published in winternl.h.
+/// Reserved members and tail padding are not interpreted by callers.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessorPerformanceInformation {
+    pub idle_time: i64,
+    pub kernel_time: i64,
+    pub user_time: i64,
+    pub reserved1: [i64; 2],
+    pub reserved2: u32,
+    pub padding: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<ProcessorPerformanceInformation>() == 48);
+    assert!(core::mem::offset_of!(ProcessorPerformanceInformation, kernel_time) == 8);
+    assert!(core::mem::offset_of!(ProcessorPerformanceInformation, reserved2) == 40);
+};
+
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
+    pub fn NtQuerySystemInformation(
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> i32;
     pub fn RtlRestoreContext(
         context: *mut crate::Context,
         record: *mut crate::ExceptionRecord,

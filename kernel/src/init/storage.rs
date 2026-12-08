@@ -15,7 +15,7 @@ static mut ROOTS: [[u8; fs::ROOT_BYTES]; 2] = [[0; fs::ROOT_BYTES]; 2];
 static mut NAMES: [[u16; 1024]; fs::FILES] = [[0; 1024]; fs::FILES];
 static mut DATA: [[u8; fs::CAPACITY]; fs::FILES] = [[0; fs::CAPACITY]; fs::FILES];
 static mut STAGING: [u8; fs::CAPACITY] = [0; fs::CAPACITY];
-/// Called once before any user process, on the sole CPU with exclusive static
+/// Called once before any user process, on the BSP with exclusive static
 /// storage and an already matched/probed ATA owner. Every donated region is
 /// disjoint and retained; transport discovery belongs to device initialization.
 pub(crate) unsafe fn mount(

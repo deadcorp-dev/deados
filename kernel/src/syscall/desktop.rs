@@ -438,7 +438,8 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             } else {
                 world.scheduler.current_context_mut().unwrap().pending =
                     Some(crate::process::desktop::Pending::Message(a));
-                world.scheduler.wait_current(owner as u64).unwrap();
+                let tid = world.scheduler.current().unwrap();
+                world.scheduler.wait_current(u64::from(tid.raw())).unwrap();
                 return Ok(None);
             }
         }

@@ -29,6 +29,17 @@ unsafe extern "system" {
     pub fn SizeofResource(module: Handle, resource: Handle) -> u32;
     pub fn GetModuleHandleW(name: *const u16) -> Handle;
     pub fn ExitProcess(code: u32) -> !;
+    pub fn CreateThread(
+        attributes: *const c_void,
+        stack_bytes: usize,
+        entry: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+        parameter: *mut c_void,
+        flags: u32,
+        tid: *mut u32,
+    ) -> Handle;
+    pub fn ExitThread(code: u32) -> !;
+    pub fn GetCurrentThread() -> Handle;
+    pub fn GetExitCodeThread(thread: Handle, output: *mut u32) -> i32;
     pub fn GetLocalTime(time: *mut SystemTime);
     pub fn GetSystemTime(time: *mut SystemTime);
     pub fn GetSystemTimeAsFileTime(time: *mut FileTime);
@@ -72,6 +83,13 @@ unsafe extern "system" {
     pub fn GetLastError() -> u32;
     pub fn SetLastError(error: u32);
     pub fn GetProcessHeap() -> Handle;
+    pub fn VirtualAlloc(
+        address: *mut c_void,
+        bytes: usize,
+        allocation_type: u32,
+        protection: u32,
+    ) -> *mut c_void;
+    pub fn VirtualFree(address: *mut c_void, bytes: usize, free_type: u32) -> i32;
     pub fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
     pub fn HeapFree(heap: Handle, flags: u32, address: *mut c_void) -> i32;
     pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
@@ -82,9 +100,16 @@ unsafe extern "system" {
     pub fn GetLogicalDrives() -> u32;
     pub fn GetLogicalDriveStringsW(count: u32, buffer: *mut u16) -> u32;
     pub fn GetDriveTypeW(root: *const u16) -> u32;
-    pub fn GetVolumeInformationW(root: *const u16, label: *mut u16, label_size: u32,
-        serial: *mut u32, maximum: *mut u32, flags: *mut u32, filesystem: *mut u16,
-        filesystem_size: u32) -> i32;
+    pub fn GetVolumeInformationW(
+        root: *const u16,
+        label: *mut u16,
+        label_size: u32,
+        serial: *mut u32,
+        maximum: *mut u32,
+        flags: *mut u32,
+        filesystem: *mut u16,
+        filesystem_size: u32,
+    ) -> i32;
     pub fn CreateFileW(
         path: *const u16,
         access: u32,
@@ -121,6 +146,7 @@ unsafe extern "system" {
     ) -> i32;
     pub fn DeleteFileW(path: *const u16) -> i32;
     pub fn GetCurrentProcessId() -> u32;
+    pub fn GetCurrentThreadId() -> u32;
     pub fn GetTickCount64() -> u64;
     pub fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32;
     pub fn GetEnvironmentVariableW(name: *const u16, value: *mut u16, size: u32) -> u32;
@@ -232,6 +258,9 @@ unsafe extern "system" {
         user: *mut FileTime,
     ) -> i32;
     pub fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    pub fn GetActiveProcessorCount(group_number: u16) -> u32;
+    pub fn GetCurrentProcessorNumber() -> u32;
+    pub fn GetActiveProcessorGroupCount() -> u16;
     pub fn K32GetProcessMemoryInfo(process: Handle, info: *mut ProcessMemory, size: u32) -> i32;
     pub fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     pub fn K32GetPerformanceInfo(info: *mut PerformanceInformation, size: u32) -> i32;

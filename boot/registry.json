@@ -19,7 +19,7 @@
       },
       "ReleaseVersion": {
         "type": "sz",
-        "data": "0.1.8"
+        "data": "0.1.9"
       },
       "SystemRoot": {
         "type": "sz",

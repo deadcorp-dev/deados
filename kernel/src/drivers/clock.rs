@@ -6,7 +6,7 @@ pub(crate) struct Clock {
     hz: u64,
     utc_at_start: u64,
 }
-fn ticks() -> u64 {
+pub(crate) fn ticks() -> u64 {
     let lo: u32;
     let hi: u32;
     unsafe {

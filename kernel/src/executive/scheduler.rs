@@ -23,6 +23,7 @@ pub enum Error {
     Capacity,
     Identity,
     Priority,
+    Processor,
     NotFound,
     Running,
     State,
@@ -53,21 +54,25 @@ pub struct Reaped<C, P> {
     pub final_process: Option<P>,
 }
 #[derive(Debug)]
-pub struct Scheduler<C, const N: usize> {
+pub struct Scheduler<C, const N: usize, const CPUS: usize = 1> {
     threads: [Option<Thread<C>>; N],
-    current: Option<ThreadId>,
+    // Dispatch ownership is independent of the saved register context.
+    // Callers serialize access to this state and must stop a running CPU
+    // before retiring its context. The legacy entry points target CPU 0.
+    current: [Option<ThreadId>; CPUS],
     order: u64,
 }
-impl<C, const N: usize> Default for Scheduler<C, N> {
+impl<C, const N: usize, const CPUS: usize> Default for Scheduler<C, N, CPUS> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl<C, const N: usize> Scheduler<C, N> {
+impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     pub fn new() -> Self {
+        assert!(CPUS != 0);
         Self {
             threads: core::array::from_fn(|_| None),
-            current: None,
+            current: [None; CPUS],
             order: 0,
         }
     }
@@ -87,10 +92,19 @@ impl<C, const N: usize> Scheduler<C, N> {
         Ok(self.threads[self.index(id)?].as_ref().unwrap().priority)
     }
     pub fn current(&self) -> Option<ThreadId> {
-        self.current
+        self.current[0]
+    }
+    pub fn current_on(&self, cpu: usize) -> Result<Option<ThreadId>, Error> {
+        self.current.get(cpu).copied().ok_or(Error::Processor)
+    }
+    pub fn running_on(&self, id: ThreadId) -> Option<usize> {
+        self.current.iter().position(|current| *current == Some(id))
     }
     pub fn current_context_mut(&mut self) -> Result<&mut C, Error> {
-        let index = self.index(self.current.ok_or(Error::State)?)?;
+        self.current_context_mut_on(0)
+    }
+    pub fn current_context_mut_on(&mut self, cpu: usize) -> Result<&mut C, Error> {
+        let index = self.index(self.current_on(cpu)?.ok_or(Error::State)?)?;
         Ok(&mut self.threads[index]
             .as_mut()
             .expect("running thread")
@@ -103,6 +117,9 @@ impl<C, const N: usize> Scheduler<C, N> {
             .context)
     }
     pub fn context_mut(&mut self, id: ThreadId) -> Result<&mut C, Error> {
+        if self.running_on(id).is_some_and(|cpu| cpu != 0) {
+            return Err(Error::Running);
+        }
         let index = self.index(id)?;
         Ok(&mut self.threads[index].as_mut().expect("live thread").context)
     }
@@ -168,7 +185,19 @@ impl<C, const N: usize> Scheduler<C, N> {
         Ok(id)
     }
     pub fn dispatch(&mut self) -> Result<Option<Dispatch<'_, C>>, Error> {
-        if self.current.is_some() {
+        self.dispatch_on(0)
+    }
+    pub fn dispatch_on(&mut self, cpu: usize) -> Result<Option<Dispatch<'_, C>>, Error> {
+        self.dispatch_where(cpu, |_| true)
+    }
+    /// Select the highest-priority oldest ready context admitted by the CPU's
+    /// current execution policy. The predicate does not change thread state.
+    pub fn dispatch_where(
+        &mut self,
+        cpu: usize,
+        eligible: impl Fn(&C) -> bool,
+    ) -> Result<Option<Dispatch<'_, C>>, Error> {
+        if self.current_on(cpu)?.is_some() {
             return Err(Error::Running);
         }
         let index = self
@@ -177,7 +206,7 @@ impl<C, const N: usize> Scheduler<C, N> {
             .enumerate()
             .filter_map(|(i, t)| {
                 t.as_ref()
-                    .filter(|t| t.state == ThreadState::Ready)
+                    .filter(|t| t.state == ThreadState::Ready && eligible(&t.context))
                     .map(|t| (i, t))
             })
             .max_by(|(_, a), (_, b)| {
@@ -191,7 +220,7 @@ impl<C, const N: usize> Scheduler<C, N> {
         };
         let thread = self.threads[index].as_mut().expect("selected ready thread");
         thread.state = ThreadState::Running;
-        self.current = Some(thread.id);
+        self.current[cpu] = Some(thread.id);
         Ok(Some(Dispatch {
             thread: thread.id,
             process: thread.process,
@@ -199,21 +228,27 @@ impl<C, const N: usize> Scheduler<C, N> {
         }))
     }
     pub fn yield_current(&mut self) -> Result<(), Error> {
-        let id = self.current.ok_or(Error::State)?;
+        self.yield_on(0)
+    }
+    pub fn yield_on(&mut self, cpu: usize) -> Result<(), Error> {
+        let id = self.current_on(cpu)?.ok_or(Error::State)?;
         let index = self.index(id)?;
         let next = self.order.checked_add(1).ok_or(Error::Order)?;
         let thread = self.threads[index].as_mut().expect("current thread");
         thread.state = ThreadState::Ready;
         thread.order = self.order;
         self.order = next;
-        self.current = None;
+        self.current[cpu] = None;
         Ok(())
     }
     pub fn wait_current(&mut self, key: u64) -> Result<(), Error> {
-        let id = self.current.ok_or(Error::State)?;
+        self.wait_on(0, key)
+    }
+    pub fn wait_on(&mut self, cpu: usize, key: u64) -> Result<(), Error> {
+        let id = self.current_on(cpu)?.ok_or(Error::State)?;
         let index = self.index(id)?;
         self.threads[index].as_mut().expect("current thread").state = ThreadState::Waiting(key);
-        self.current = None;
+        self.current[cpu] = None;
         Ok(())
     }
     pub fn wake(&mut self, key: u64) -> Result<usize, Error> {
@@ -242,6 +277,22 @@ impl<C, const N: usize> Scheduler<C, N> {
         id: ThreadId,
         status: i32,
     ) -> Result<(), Error> {
+        self.terminate_on(processes, 0, id, status)
+    }
+    /// `cpu` has stopped executing its recorded context before calling this
+    /// transition. Remote-running contexts require an explicit rendezvous;
+    /// they cannot be retired merely by editing the ready queue.
+    pub fn terminate_on<const P: usize, const H: usize>(
+        &mut self,
+        processes: &mut ObjectStore<Process<'_, '_, H>, P>,
+        cpu: usize,
+        id: ThreadId,
+        status: i32,
+    ) -> Result<(), Error> {
+        self.current_on(cpu)?;
+        if self.running_on(id).is_some_and(|owner| owner != cpu) {
+            return Err(Error::Running);
+        }
         let index = self.index(id)?;
         let thread = self.threads[index].as_ref().expect("live thread");
         if matches!(thread.state, ThreadState::Terminated(_)) {
@@ -274,8 +325,8 @@ impl<C, const N: usize> Scheduler<C, N> {
             }
         }
         self.threads[index].as_mut().expect("live thread").state = ThreadState::Terminated(status);
-        if self.current == Some(id) {
-            self.current = None;
+        if self.current[cpu] == Some(id) {
+            self.current[cpu] = None;
         }
         Ok(())
     }
@@ -334,6 +385,52 @@ mod tests {
         process::{UnboundImage, fixtures},
         security::{Sid, Token},
     };
+    #[test]
+    fn per_cpu_dispatch_migration_and_remote_retirement() {
+        let source = fixtures::executable();
+        let mut storage = [0; 0x2000];
+        let image = UnboundImage::prepare(&source, &mut storage, 0x140000000)
+            .unwrap()
+            .bind(&mut [], |_, _| panic!())
+            .unwrap();
+        let process = Process::<4>::new(image, Token::new(Sid::LOCAL_SYSTEM, 0, 1), None).unwrap();
+        let mut processes = ObjectStore::<_, 2>::new().unwrap();
+        let owner = processes.create(process).unwrap();
+        let mut s = Scheduler::<u64, 4, 4>::new();
+        let a = s.spawn(&mut processes, &owner, 10, 9).unwrap();
+        let b = s.spawn(&mut processes, &owner, 20, 8).unwrap();
+        let c = s.spawn(&mut processes, &owner, 30, 7).unwrap();
+        // The AP's policy can exclude a primary/BSP-only context without
+        // marking it running or stealing it from the BSP's ready queue.
+        assert!(s.dispatch_where(1, |_| false).unwrap().is_none());
+        assert_eq!(
+            s.dispatch_where(1, |c| *c != 10).unwrap().unwrap().thread,
+            b
+        );
+        assert_eq!(s.state(a), Ok(ThreadState::Ready));
+        assert_eq!(s.dispatch_on(0).unwrap().unwrap().thread, a);
+        assert_eq!(s.dispatch_on(2).unwrap().unwrap().thread, c);
+        assert!(s.dispatch_on(3).unwrap().is_none());
+        assert!(matches!(s.dispatch_on(1), Err(Error::Running)));
+        assert!(matches!(s.dispatch_on(4), Err(Error::Processor)));
+        assert_eq!(s.terminate(&mut processes, b, 9), Err(Error::Running));
+        assert!(matches!(s.context_mut(b), Err(Error::Running)));
+        assert_eq!(s.running_on(b), Some(1));
+        s.wait_on(1, 17).unwrap();
+        s.yield_on(0).unwrap();
+        assert_eq!(s.dispatch_on(3).unwrap().unwrap().thread, a);
+        assert_eq!(s.wake(17), Ok(1));
+        assert_eq!(s.dispatch_on(1).unwrap().unwrap().thread, b);
+        assert_eq!(*s.current_context_mut_on(1).unwrap(), 20);
+        processes.release(owner).unwrap();
+        for (cpu, id) in [(1, b), (2, c), (3, a)] {
+            s.terminate_on(&mut processes, cpu, id, 0).unwrap();
+            assert!(s.current_on(cpu).unwrap().is_none());
+            let retired = s.reap(&mut processes, id).unwrap();
+            assert_eq!(retired.final_process.is_some(), cpu == 3);
+        }
+        assert_eq!(processes.statistics().objects, 0);
+    }
     #[test]
     fn priority_wait_and_exit_keep_exact_process_references_until_reaping() {
         let source = fixtures::executable();

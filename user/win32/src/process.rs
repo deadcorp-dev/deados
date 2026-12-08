@@ -157,6 +157,98 @@ pub unsafe extern "system" fn GetCurrentThreadId() -> u32 {
         id
     }
 }
+/// The native start boundary invokes the application's entry and routes a
+/// normal return through the thread exit path instead of terminating the process.
+unsafe extern "system" fn thread_start(
+    entry: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    parameter: *mut core::ffi::c_void,
+) -> ! {
+    unsafe { ExitThread(entry(parameter)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateThread(
+    attributes: *const core::ffi::c_void,
+    stack_bytes: usize,
+    entry: Option<unsafe extern "system" fn(*mut core::ffi::c_void) -> u32>,
+    parameter: *mut core::ffi::c_void,
+    flags: u32,
+    tid: *mut u32,
+) -> crate::Handle {
+    unsafe {
+        if !attributes.is_null() {
+            SetLastError(50);
+            return 0;
+        }
+        let Some(entry) = entry else {
+            SetLastError(87);
+            return 0;
+        };
+        let request = deados_abi::ThreadStart {
+            wrapper: thread_start as *const () as u64,
+            entry: entry as *const () as u64,
+            parameter: parameter as u64,
+            stack_bytes: stack_bytes as u64,
+            flags: u64::from(flags),
+            tid: tid as u64,
+        };
+        let result = crate::ntdll::invoke(
+            deados_abi::THREAD_SERVICE,
+            0,
+            (&raw const request) as u64,
+            0,
+            0,
+            0,
+            0,
+        );
+        if result < 0 {
+            SetLastError(crate::files::status_error(result));
+            0
+        } else {
+            result as crate::Handle
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ExitThread(status: u32) -> ! {
+    unsafe {
+        crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 1, u64::from(status), 0, 0, 0, 0);
+        // A successful termination cannot return to this thread.
+        core::arch::asm!("ud2", options(noreturn));
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCurrentThread() -> crate::Handle {
+    usize::MAX - 1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetExitCodeThread(thread: crate::Handle, output: *mut u32) -> i32 {
+    unsafe {
+        if output.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        let status = crate::ntdll::invoke(
+            deados_abi::THREAD_SERVICE,
+            2,
+            thread as u64,
+            output as u64,
+            0,
+            0,
+            0,
+        );
+        if status < 0 {
+            SetLastError(crate::files::status_error(status));
+            0
+        } else {
+            1
+        }
+    }
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetEnvironmentVariableW(
     name: *const u16,

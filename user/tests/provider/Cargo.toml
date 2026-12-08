@@ -43,3 +43,18 @@ test = false
 name = "display-modes"
 path = "../display_modes.rs"
 test = false
+
+[[bin]]
+name = "smp-services"
+path = "../smp_services.rs"
+test = false
+
+[[bin]]
+name = "thread-services"
+path = "../thread_services.rs"
+test = false
+
+[[bin]]
+name = "smp-threads"
+path = "../smp_threads.rs"
+test = false

@@ -680,6 +680,7 @@ unsafe fn command(window: Handle, state: &mut State, id: u16) -> bool {
             1026 | 1028 => {
                 state.per_cpu = id == 1028;
                 checks(window, state);
+                InvalidateRect(window, null(), 1);
             }
             1027 => {
                 state.kernel_times = !state.kernel_times;

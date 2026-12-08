@@ -7,7 +7,56 @@ use crate::{
 use core::fmt::Write;
 use deados_abi as abi;
 use deados_kernel::memory::{Access, RootRetirement};
+
+fn query_processor_times(
+    world: &mut World,
+    slot: usize,
+    class: u32,
+    buffer: u64,
+    length: u32,
+    returned: u64,
+) -> u32 {
+    const RECORD: u32 = 48;
+    const LENGTH_MISMATCH: u32 = 0xc0000004;
+    const ACCESS_VIOLATION: u32 = 0xc0000005;
+    const MISALIGNMENT: u32 = 0x80000002;
+    if class != 8 {
+        return 0xc0000003;
+    }
+    let space = world.task(slot).space.as_ref().unwrap();
+    if (length != 0 && buffer & 3 != 0) || returned & 3 != 0 {
+        return MISALIGNMENT;
+    }
+    if !space.permits(buffer, u64::from(length), Access::Write)
+        || (returned != 0 && !space.permits(returned, 4, Access::Write))
+    {
+        return ACCESS_VIOLATION;
+    }
+    let (records, count) = world.processor_times();
+    let needed = count as u32 * RECORD;
+    // Windows NT 10 class 8 permits a whole-record partial result, but
+    // rejects a non-multiple of the record size (including sub-record sizes).
+    let (status, actual) = if length < RECORD || length % RECORD != 0 {
+        (LENGTH_MISMATCH, needed)
+    } else {
+        let actual = needed.min(length);
+        for (i, record) in records[..(actual / RECORD) as usize].iter().enumerate() {
+            if world
+                .write(slot, buffer + i as u64 * u64::from(RECORD), record)
+                .is_err()
+            {
+                return ACCESS_VIOLATION;
+            }
+        }
+        (0, actual)
+    };
+    if returned != 0 && world.write(slot, returned, &actual).is_err() {
+        return ACCESS_VIOLATION;
+    }
+    status
+}
 pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const Context {
+    world.stop_users();
     world.account_cpu(1);
     let slot = world.scheduler.current_context_mut().unwrap().slot;
     let space = world.task(slot).space.as_ref().unwrap();
@@ -20,6 +69,12 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
     physical::Physical
         .retire(space.root())
         .expect("native kernel root");
+    world.retire_remote_faults();
+    if world.scheduler.current().is_none() {
+        return resume_next(world);
+    }
+    let current = world.scheduler.current_context_mut().unwrap();
+    current.bsp_only = current.teb == deados_kernel::process::startup::TEB;
     world.update_shared_data();
     assert_eq!(
         frame.flags & ((3 << 12) | (1 << 14) | (1 << 17)),
@@ -113,6 +168,17 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
             let result = world.write(slot, frame.r10, &times).is_ok();
             world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
         }
+        abi::PROCESSOR_TIMES_SERVICE => {
+            let status = query_processor_times(
+                world,
+                slot,
+                frame.r10 as u32,
+                frame.rdx,
+                frame.r8 as u32,
+                frame.r9,
+            );
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
         abi::PROCESS_SNAPSHOT_SERVICE => {
             let result = world.snapshot_call(slot, frame.r10, frame.rdx, frame.r8, frame.r9);
             world.scheduler.current_context_mut().unwrap().registers.rax = result;
@@ -159,6 +225,34 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
         abi::TICK_SERVICE => {
             world.scheduler.current_context_mut().unwrap().registers.rax =
                 world.clock.milliseconds()
+        }
+        abi::THREAD_SERVICE => match frame.r10 {
+            0 => {
+                let result = world
+                    .create_thread(slot, frame.rdx)
+                    .unwrap_or_else(|error| error);
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+            }
+            1 => world.exit_thread(slot, frame.rdx as u32 as i32),
+            2 => {
+                let status = world
+                    .thread_status(slot, frame.rdx)
+                    .and_then(|status| {
+                        world
+                            .write(slot, frame.r8, &status)
+                            .map_err(|_| 0xc0000005u32)
+                    })
+                    .err()
+                    .unwrap_or(0);
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+            _ => world.scheduler.current_context_mut().unwrap().registers.rax = 0xc000000d,
+        },
+        abi::GUI_SERVICE
+            if world.scheduler.current_context_mut().unwrap().teb
+                != deados_kernel::process::startup::TEB =>
+        {
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::MAX;
         }
         abi::GUI_SERVICE => match crate::syscall::desktop::call(world, slot, &frame) {
             Ok(Some(value)) => world.scheduler.current_context_mut().unwrap().registers.rax = value,
@@ -231,21 +325,24 @@ pub(crate) unsafe fn dispatch(world: &mut World, mut frame: Context) -> *const C
         world.pump();
         // A mapping edit ends use of the old root before mutating its tables.
         // Resume only after all mutable table loans have ended.
-        let root = world
-            .scheduler
-            .current_context_mut()
-            .unwrap()
-            .space
-            .as_ref()
-            .unwrap()
-            .root();
+        let current = world.scheduler.current_context_mut().unwrap();
+        let (slot, teb) = (current.slot, current.teb);
+        let root = world.task(slot).space.as_ref().unwrap().root();
+        crate::arch::user::select_user_base(teb);
+        world.account_cpu(2);
+        let context = &raw const world.scheduler.current_context_mut().unwrap().registers;
+        world.launch_users();
         if physical::current_root() != root {
             unsafe { physical::activate(root) };
         }
-        world.account_cpu(2);
-        return &raw const world.scheduler.current_context_mut().unwrap().registers;
+        return context;
     }
-    let (root, context) = world.next();
+    resume_next(world)
+}
+
+fn resume_next(world: &mut World) -> *const Context {
+    let (root, context, teb) = world.next();
+    crate::arch::user::select_user_base(teb);
     unsafe {
         physical::activate(root);
     }

@@ -20,6 +20,8 @@ pub(crate) struct Context {
     pub rip: u64,
     pub flags: u64,
     pub rsp: u64,
+    pub rcx: u64,
+    pub r11: u64,
     pub fx: [u8; 512],
 }
 impl Context {
@@ -41,6 +43,8 @@ impl Context {
             rip: entry,
             flags: 0x202,
             rsp: stack,
+            rcx: 0,
+            r11: 0,
             fx: [0; 512],
         };
         result.fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
@@ -53,42 +57,106 @@ struct Cpu {
     kernel_rsp: u64,
     user_rsp: u64,
     user_base: u64,
+    slot: u64,
+}
+impl Cpu {
+    const fn new() -> Self {
+        Self {
+            kernel_rsp: 0,
+            user_rsp: 0,
+            user_base: 0,
+            slot: 0,
+        }
+    }
 }
 #[repr(C, align(16))]
 struct Stack([u8; 2097152]);
-static mut CPU: Cpu = Cpu {
-    kernel_rsp: 0,
-    user_rsp: 0,
-    user_base: 0,
-};
+static mut CPUS: [Cpu; super::smp::MAX_CPUS] = [const { Cpu::new() }; super::smp::MAX_CPUS];
+const AP_STACK_BYTES: usize = 65536;
+#[repr(C, align(16))]
+struct ApStack([u8; AP_STACK_BYTES]);
+static mut AP_STACKS: [ApStack; super::smp::MAX_CPUS - 1] =
+    [const { ApStack([0; AP_STACK_BYTES]) }; super::smp::MAX_CPUS - 1];
 static mut STACK: Stack = Stack([0; 2097152]);
 const _: () = {
-    assert!(core::mem::size_of::<Context>() == 640);
+    assert!(core::mem::size_of::<Context>() == 656);
     assert!(core::mem::offset_of!(Context, rip) == 104);
-    assert!(core::mem::offset_of!(Context, fx) == 128);
+    assert!(core::mem::offset_of!(Context, flags) == 112);
+    assert!(core::mem::offset_of!(Context, rsp) == 120);
+    assert!(core::mem::offset_of!(Context, rcx) == 128);
+    assert!(core::mem::offset_of!(Context, r11) == 136);
+    assert!(core::mem::offset_of!(Context, fx) == 144);
     assert!(core::mem::offset_of!(Cpu, user_rsp) == 8);
     assert!(core::mem::offset_of!(Cpu, user_base) == 16);
+    assert!(core::mem::offset_of!(Cpu, slot) == 24);
 };
+type TimerDispatch = unsafe fn(Context) -> *const Context;
+static mut TIMER: Option<TimerDispatch> = None;
+#[unsafe(no_mangle)]
+static mut user_timer_enabled: u8 = 0;
+
+/// Enable the user-mode scheduling tick on the BSP only. Kernel execution
+/// is non-preemptible; its idle IRQ path never invokes the callback.
+pub(crate) unsafe fn install_timer(callback: TimerDispatch) {
+    unsafe {
+        (&raw mut TIMER).write(Some(callback));
+        (&raw mut user_timer_enabled).write(1);
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn user_timer_dispatch(context: *const Context) -> *const Context {
+    let dispatch = unsafe { (&raw const TIMER).read() }.expect("user scheduling timer");
+    unsafe { dispatch(context.read()) }
+}
+
+pub(crate) fn select_user_base(base: u64) {
+    // The desktop dispatch owner runs only on the stopped BSP.
+    unsafe {
+        (&raw mut CPUS)
+            .cast::<Cpu>()
+            .cast::<u64>()
+            .add(2)
+            .write(base)
+    };
+}
+
 unsafe fn msr(index: u32, value: u64) {
     unsafe {
         asm!("wrmsr",in("ecx")index,in("eax")value as u32,in("edx")(value>>32) as u32,options(nomem,nostack));
     }
 }
 /// Initial entry owns the permanent CPU slot/trap stack and a retained sealed
-/// root mapping the kernel, context and admitted user entry/stack. IF is clear;
-/// no AP or other CPU can activate this root or alter these mappings.
+/// root mapping the kernel, context and admitted user entry/stack. IF is clear.
 pub(crate) unsafe fn enter(root: u64, context: *const Context, user_base: u64) -> ! {
+    unsafe { enter_on(0, root, context, user_base) }
+}
+
+/// The caller owns this CPU's entry stack and has admitted its user root.
+/// APs only use the mailbox return lane, never the executive's World.
+pub(super) unsafe fn enter_on(
+    slot: usize,
+    root: u64,
+    context: *const Context,
+    user_base: u64,
+) -> ! {
     unsafe extern "C" {
         fn user_restore(context: *const Context) -> !;
         fn syscall_entry();
     }
-    let stack = (&raw mut STACK).cast::<u8>() as u64 + 2097152;
-    let cpu = &raw mut CPU;
+    assert!(slot < super::smp::MAX_CPUS);
+    let stack = if slot == 0 {
+        (&raw mut STACK).cast::<u8>() as u64 + 2097152
+    } else {
+        (&raw mut AP_STACKS).cast::<u8>() as u64 + slot as u64 * AP_STACK_BYTES as u64
+    };
+    let cpu = unsafe { (&raw mut CPUS).cast::<Cpu>().add(slot) };
     unsafe {
         cpu.write(Cpu {
             kernel_rsp: stack,
             user_rsp: 0,
             user_base,
+            slot: slot as u64,
         });
         let low: u32;
         let high: u32;
