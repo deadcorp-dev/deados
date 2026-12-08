@@ -10,7 +10,9 @@ mod combo;
 mod comdlg;
 pub use comdlg::{CommDlgExtendedError, GetOpenFileNameW, OpenFileName};
 mod edit;
+mod icon;
 mod imagelist;
+pub use icon::{CreateIconFromResourceEx, DestroyIcon};
 mod iphlp;
 mod listbox;
 mod listview;
@@ -20,8 +22,8 @@ core::arch::global_asm!(include_str!("stack.S"));
 use deados_abi as abi;
 mod cfgmgr;
 mod console;
-mod display;
 mod controls;
+mod display;
 mod formatted;
 mod menu;
 mod messagebox;
@@ -243,6 +245,7 @@ struct Window {
     control_id: Handle,
     menu: Handle,
     menu_selected: i32,
+    small_icon: Handle,
     style: u32,
     font: Handle,
     brush: Handle,
@@ -256,7 +259,9 @@ struct Window {
     extra: usize,
     extra_bytes: usize,
 }
-const WINDOW_CAPACITY: usize = 64;
+// This process-local metadata table is separate from the session-wide HWND
+// table. Leave room for nested dialogs without exhausting loader image space.
+const WINDOW_CAPACITY: usize = 128;
 static mut CLASSES: [Class; 16] = [Class {
     name: [0; 256],
     procedure: None,
@@ -273,6 +278,7 @@ impl Window {
         control_id: 0,
         menu: 0,
         menu_selected: -1,
+        small_icon: 0,
         style: 0,
         font: 0,
         brush: 0,
@@ -380,6 +386,48 @@ pub unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         45 | 46 => 2,
         _ => 0,
     }
+}
+/// Compute the outer rectangle using the same frame metrics as WIN32K.
+/// Scrollbar styles do not change this API's result.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AdjustWindowRectEx(
+    rect: *mut Rect,
+    style: u32,
+    menu: i32,
+    ex_style: u32,
+) -> i32 {
+    if rect.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let caption = style & WS_CAPTION == WS_CAPTION;
+    let border = if caption {
+        abi::FRAME_BORDER
+    } else {
+        i32::from(style & 0x800000 != 0)
+    } + if ex_style & 0x200 != 0 { 2 } else { 0 };
+    let top = border
+        + if caption { abi::CAPTION_HEIGHT } else { 0 }
+        + if menu != 0 { abi::MENU_BAR_HEIGHT } else { 0 };
+    unsafe {
+        let r = &mut *rect;
+        let (Some(left), Some(top), Some(right), Some(bottom)) = (
+            r.left.checked_sub(border),
+            r.top.checked_sub(top),
+            r.right.checked_add(border),
+            r.bottom.checked_add(border),
+        ) else {
+            SetLastError(87);
+            return 0;
+        };
+        *r = Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+    }
+    1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetSysColor(index: i32) -> u32 {
@@ -553,6 +601,7 @@ pub unsafe extern "system" fn CreateWindowExW(
                     control_id: if style & 0x40000000 != 0 { menu } else { 0 },
                     menu: 0,
                     menu_selected: -1,
+                    small_icon: 0,
                     style,
                     font: 0,
                     brush: class.brush,
@@ -644,6 +693,7 @@ pub unsafe extern "system" fn DefWindowProcW(
         return result;
     }
     match message {
+        0x7f | 0x80 => unsafe { icon::window_icon(window, message, wparam, lparam) },
         0x104 if wparam == 115 && lparam & (1 << 29) != 0 => {
             let mut root = window;
             while let Some(record) = unsafe { window_record(root) } {

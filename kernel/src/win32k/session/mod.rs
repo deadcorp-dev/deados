@@ -11,7 +11,18 @@ mod drawing;
 mod hierarchy;
 mod placement;
 use drawing::DeviceContext;
-const WINDOWS: usize = 64;
+const WINDOWS: usize = deados_abi::WINDOW_CAPACITY;
+
+/// The packed, last published client pixels retained during BeginPaint.
+/// Stored in the same checked surface arena as the writable window surface.
+#[derive(Clone, Copy)]
+struct PaintSnapshot {
+    offset: usize,
+    bytes: usize,
+    width: u32,
+    height: u32,
+}
+
 #[derive(Clone, Copy)]
 struct Window {
     id: u32,
@@ -22,6 +33,7 @@ struct Window {
     height: u32,
     caption: bool,
     caption_active: bool,
+    icon: Option<u8>,
     menu_bar: bool,
     minimized: bool,
     maximized: bool,
@@ -43,6 +55,7 @@ struct Window {
     z: u64,
     offset: usize,
     bytes: usize,
+    paint_snapshot: Option<PaintSnapshot>,
     title: [u16; 64],
     title_len: usize,
     surface_color: u32,
@@ -91,6 +104,7 @@ pub struct Session<'a> {
     arena: &'a mut [u8],
     font: Font<'a>,
     windows: [Option<Window>; WINDOWS],
+    caption_icons: [Option<deados_abi::CaptionIcon>; 16],
     timers: [Option<Timer>; 128],
     hotkeys: [Option<Hotkey>; 32],
     objects: [Option<GdiObject>; 64],
@@ -149,6 +163,321 @@ mod tests {
             &[65],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn display_dialog_can_coexist_with_accessory_windows() {
+        session(|gui| {
+            // Model the HWND counts of Explorer, Notepad, Calculator,
+            // Minefield, About and Task Manager. Use small surfaces to
+            // isolate window record pressure from surface memory pressure.
+            let root = Create {
+                width: 32,
+                height: 32,
+                ..Create::default()
+            };
+            let mut shell = 0;
+            for (owner, count) in [(1, 10), (2, 3), (3, 30), (4, 4), (5, 6), (6, 8)] {
+                let parent = gui.create(owner, root, &[]).unwrap();
+                if owner == 1 {
+                    shell = parent;
+                }
+                for _ in 1..count {
+                    gui.create(
+                        owner,
+                        Create {
+                            parent: u64::from(parent),
+                            width: 4,
+                            height: 4,
+                            style: 0x40000000,
+                            ..Create::default()
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                }
+            }
+            let baseline = gui.windows.iter().flatten().count();
+            for _ in 0..3 {
+                let dialog = gui
+                    .create(
+                        1,
+                        Create {
+                            parent: u64::from(shell),
+                            ..root
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                for _ in 0..25 {
+                    gui.create(
+                        1,
+                        Create {
+                            parent: u64::from(dialog),
+                            width: 4,
+                            height: 4,
+                            style: 0x40000000,
+                            ..Create::default()
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                }
+                assert_eq!(gui.windows.iter().flatten().count(), baseline + 26);
+                assert!(gui.enumerate_windows().contains(&dialog));
+                gui.destroy(1, dialog).unwrap();
+                assert_eq!(gui.windows.iter().flatten().count(), baseline);
+                assert!(!gui.enumerate_windows().contains(&dialog));
+            }
+        });
+    }
+
+    #[test]
+    fn window_enumeration_includes_roots_beyond_old_session_limit() {
+        session(|gui| {
+            let create = Create {
+                width: 32,
+                height: 1,
+                ..Create::default()
+            };
+            let mut ids = std::vec::Vec::new();
+            for _ in 0..WINDOWS {
+                ids.push(gui.create(1, create, &[]).unwrap());
+            }
+            assert_eq!(gui.create(1, create, &[]), Err(Error::Capacity));
+            let snapshot = gui.enumerate_windows();
+            assert_eq!(
+                snapshot
+                    .into_iter()
+                    .take_while(|id| *id != 0)
+                    .collect::<std::vec::Vec<_>>(),
+                ids.iter().rev().copied().collect::<std::vec::Vec<_>>()
+            );
+            let first = ids[0];
+            gui.destroy(1, first).unwrap();
+            assert!(!gui.enumerate_windows().contains(&first));
+            let replacement = gui.create(1, create, &[]).unwrap();
+            assert_eq!(gui.enumerate_windows()[0], replacement);
+            gui.remove_owner(1);
+            assert!(gui.enumerate_windows().iter().all(|id| *id == 0));
+        });
+    }
+    struct RecordingScanout {
+        pixels: std::vec::Vec<u32>,
+        writes: std::vec::Vec<u8>,
+    }
+    impl RecordingScanout {
+        fn new() -> Self {
+            Self {
+                pixels: std::vec![0;320*240],
+                writes: std::vec![0;320*240],
+            }
+        }
+    }
+    impl Pixels for RecordingScanout {
+        fn dimensions(&self) -> (u32, u32) {
+            (320, 240)
+        }
+        fn read(&self, x: u32, y: u32) -> Option<u32> {
+            if x < 320 && y < 240 {
+                Some(self.pixels[(y * 320 + x) as usize])
+            } else {
+                None
+            }
+        }
+        fn write(&mut self, x: u32, y: u32, pixel: u32) {
+            if x < 320 && y < 240 {
+                let index = (y * 320 + x) as usize;
+                self.pixels[index] = pixel;
+                self.writes[index] += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn composed_scanout_never_publishes_lower_layers_over_foreground_pixels() {
+        session(|gui| {
+            let back = window(gui, 1, 20);
+            let front = window(gui, 2, 45);
+            gui.show(1, back, 5).unwrap();
+            gui.show(2, front, 5).unwrap();
+            let dc = gui.acquire_dc(2, front).unwrap();
+            gui.fill(
+                2,
+                dc,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 74,
+                    bottom: 39,
+                },
+                0x80000005,
+            )
+            .unwrap();
+            assert_eq!(gui.release_dc(2, dc), Ok(true));
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            // The old bottom-to-top physical painter wrote the background,
+            // back window and front window at (55,55) in one present.
+            assert!(display.writes.iter().all(|&n| n == 1));
+            assert_eq!(display.read(55, 55), Some(0xffffff));
+            display.writes.fill(0);
+            gui.present(&mut display, &mut cursor);
+            assert!(display.writes.iter().all(|&n| n == 1));
+            // Overlay rebuilt the underlay; moving the cursor restores the
+            // latest composed pixel rather than stale scanout.
+            cursor.move_relative(&mut display, 10, 0).unwrap();
+            assert_eq!(display.read(160, 120), Some(0x3a6ea5));
+        });
+    }
+
+    #[test]
+    fn unrelated_refresh_does_not_publish_an_unfinished_client_paint() {
+        session(|gui| {
+            let a = window(gui, 1, 20);
+            let b = window(gui, 2, 130);
+            gui.show(1, a, 5).unwrap();
+            gui.show(2, b, 5).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            let old = display.read(30, 50).unwrap();
+            let p = gui.acquire_paint_dc(1, a).unwrap();
+            let nested = gui.acquire_paint_dc(1, a).unwrap();
+            gui.fill(
+                1,
+                p,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 74,
+                    bottom: 39,
+                },
+                0x80000005,
+            )
+            .unwrap();
+            let dc = gui.acquire_dc(2, b).unwrap();
+            gui.text_extent(2, dc, &[65]).unwrap();
+            assert_eq!(gui.release_dc(2, dc), Ok(false));
+            let dc = gui.acquire_dc(2, b).unwrap();
+            gui.fill(
+                2,
+                dc,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 74,
+                    bottom: 39,
+                },
+                0x80000005,
+            )
+            .unwrap();
+            assert_eq!(gui.release_dc(2, dc), Ok(true));
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(30, 50), Some(old));
+            assert_eq!(display.read(140, 50), Some(0xffffff));
+            assert_eq!(gui.release_dc(1, nested), Ok(false));
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(30, 50), Some(old));
+            assert_eq!(gui.release_dc(1, p), Ok(true));
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(30, 50), Some(0xffffff));
+            assert!(
+                gui.windows[gui.index(1, a).unwrap()]
+                    .unwrap()
+                    .paint_snapshot
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn retained_paint_survives_resize_and_is_freed_on_destroy() {
+        session(|gui| {
+            let id = window(gui, 1, 10);
+            gui.show(1, id, 5).unwrap();
+            let dc = gui.acquire_paint_dc(1, id).unwrap();
+            let before = gui.windows[gui.index(1, id).unwrap()].unwrap();
+            let snapshot = before.paint_snapshot.unwrap();
+            let retained = gui.arena[snapshot.offset..snapshot.offset + snapshot.bytes].to_vec();
+            gui.fill(
+                1,
+                dc,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 74,
+                    bottom: 39,
+                },
+                0x80000005,
+            )
+            .unwrap();
+            gui.move_window(
+                1,
+                id,
+                deados_abi::MoveWindow {
+                    x: 30,
+                    y: 30,
+                    width: 90,
+                    height: 70,
+                    repaint: 1,
+                },
+            )
+            .unwrap();
+            let resized = gui.windows[gui.index(1, id).unwrap()].unwrap();
+            assert!(
+                resized.offset + resized.bytes <= snapshot.offset
+                    || snapshot.offset + snapshot.bytes <= resized.offset
+            );
+            assert_eq!(
+                &gui.arena[snapshot.offset..snapshot.offset + snapshot.bytes],
+                &retained
+            );
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(40, 60), Some(before.surface_color));
+            gui.destroy(1, id).unwrap();
+            assert_eq!(gui.release_dc(1, dc), Err(Error::Handle));
+            assert_eq!(gui.surface_space(gui.arena.len(), None), Ok(0));
+        });
+    }
+    #[test]
+    fn failed_paint_snapshot_rolls_back_context_ownership() {
+        let mut arena = [0u8; 25000];
+        let mut scratch = [0; 8192];
+        let font = Font::from_files(crate::win32k::gdi::font::files(), &mut scratch).unwrap();
+        let mut gui = Session::new(&mut arena, font, 320, 240);
+        let id = window(&mut gui, 1, 20);
+        assert_eq!(gui.acquire_paint_dc(1, id), Err(Error::Capacity));
+        assert!(gui.contexts.iter().all(Option::is_none));
+        assert!(
+            gui.windows[gui.index(1, id).unwrap()]
+                .unwrap()
+                .paint_snapshot
+                .is_none()
+        );
+        let dc = gui.acquire_dc(1, id).unwrap();
+        assert_eq!(gui.release_dc(1, dc), Ok(false));
+    }
+    #[test]
+    fn caption_icons_are_owned_and_slots_reused_after_destroy() {
+        session(|gui| {
+            let id = window(gui, 1, 20);
+            let mut icon = [0x80000000; 256];
+            icon[0] = 0x00ff0000;
+            assert_eq!(gui.set_caption_icon(2, id, Some(icon)), Err(Error::Owner));
+            assert!(gui.set_caption_icon(1, id, Some(icon)).is_ok());
+            let index = gui.index(1, id).unwrap();
+            let slot = gui.windows[index].unwrap().icon.unwrap() as usize;
+            assert_eq!(gui.caption_icons[slot], Some(icon));
+            gui.set_caption_icon(1, id, None).unwrap();
+            assert!(gui.caption_icons[slot].is_none());
+            gui.set_caption_icon(1, id, Some(icon)).unwrap();
+            gui.destroy(1, id).unwrap();
+            assert!(gui.caption_icons[slot].is_none());
+        });
     }
     #[test]
     fn display_change_clamps_geometry_and_broadcasts_actual_dimensions() {
@@ -1774,6 +2103,7 @@ impl<'a> Session<'a> {
             arena,
             font,
             windows: [None; WINDOWS],
+            caption_icons: [None; 16],
             timers: [None; 128],
             hotkeys: [None; 32],
             objects: [None; 64],
@@ -1997,6 +2327,34 @@ impl<'a> Session<'a> {
         }
         self.enqueue(owner, message)
     }
+    fn surface_space(&self, bytes: usize, replace: Option<u32>) -> Result<usize, Error> {
+        let mut offset = 0usize;
+        loop {
+            let end = offset
+                .checked_add(bytes)
+                .filter(|n| *n <= self.arena.len())
+                .ok_or(Error::Capacity)?;
+            let mut next = None;
+            for w in self.windows.iter().flatten() {
+                if replace != Some(w.id) && offset < w.offset + w.bytes && w.offset < end {
+                    next =
+                        Some(next.map_or(w.offset + w.bytes, |n: usize| n.max(w.offset + w.bytes)));
+                }
+                if let Some(p) = w.paint_snapshot {
+                    if offset < p.offset + p.bytes && p.offset < end {
+                        next = Some(
+                            next.map_or(p.offset + p.bytes, |n: usize| n.max(p.offset + p.bytes)),
+                        );
+                    }
+                }
+            }
+            if let Some(n) = next {
+                offset = n;
+            } else {
+                return Ok(offset);
+            }
+        }
+    }
     pub fn create(&mut self, owner: u32, create: Create, title: &[u16]) -> Result<u32, Error> {
         if create.class_style & !8 != 0 || create.reserved != 0 {
             return Err(Error::Geometry);
@@ -2045,25 +2403,7 @@ impl<'a> Session<'a> {
             .checked_mul(create.height as usize)
             .and_then(|v| v.checked_mul(4))
             .ok_or(Error::Geometry)?;
-        let mut offset = 0;
-        loop {
-            let end = offset + bytes;
-            if end > self.arena.len() {
-                return Err(Error::Capacity);
-            }
-            if let Some(next) = self
-                .windows
-                .iter()
-                .flatten()
-                .filter(|w| offset < w.offset + w.bytes && w.offset < end)
-                .map(|w| w.offset + w.bytes)
-                .max()
-            {
-                offset = next;
-            } else {
-                break;
-            }
-        }
+        let offset = self.surface_space(bytes, None)?;
         let id = self.id()?;
         self.z += 1;
         let mut name = [0; 64];
@@ -2077,6 +2417,7 @@ impl<'a> Session<'a> {
             height: create.height as u32,
             caption,
             caption_active: false,
+            icon: None,
             menu_bar: false,
             minimized: false,
             maximized: false,
@@ -2098,6 +2439,7 @@ impl<'a> Session<'a> {
             z: self.z,
             offset,
             bytes,
+            paint_snapshot: None,
             title: name,
             title_len: title.len(),
             surface_color: color(create.background),
@@ -2125,6 +2467,7 @@ impl<'a> Session<'a> {
                 &mut surface,
                 &mut self.font,
                 &window.title[..window.title_len],
+                None,
                 false,
                 window.system_menu,
                 window.close_enabled,
@@ -2482,6 +2825,9 @@ impl<'a> Session<'a> {
             }
         }
         self.reap_deleted_fonts();
+        if let Some(icon) = self.windows[index].unwrap().icon {
+            self.caption_icons[icon as usize] = None;
+        }
         self.windows[index] = None;
         for hotkey in &mut self.hotkeys {
             if hotkey.is_some_and(|h| h.window == id && h.owner == owner) {
@@ -2573,8 +2919,8 @@ impl<'a> Session<'a> {
         self.queued = write;
     }
     /// Snapshot the actual top-level HWND identities in current Z order.
-    pub fn enumerate_windows(&self) -> [u32; 64] {
-        let mut ids = [0u32; 64];
+    pub fn enumerate_windows(&self) -> [u32; WINDOWS] {
+        let mut ids = [0u32; WINDOWS];
         let mut count = 0;
         for window in self.windows.iter().flatten().filter(|w| !w.child) {
             ids[count] = window.id;
@@ -2876,7 +3222,7 @@ impl<'a> Session<'a> {
             w.width as usize * 4,
         )
         .map_err(|_| Error::Geometry)?;
-        fill_rect(
+        let written = fill_rect(
             &mut surface,
             DrawRect {
                 left: rect.left,
@@ -2886,6 +3232,9 @@ impl<'a> Session<'a> {
             },
             value,
         );
+        if written != 0 {
+            self.mark_dc_dirty(owner, id)?;
+        }
         Ok(())
     }
     pub fn text(&mut self, owner: u32, id: u32, x: i32, y: i32, text: &[u16]) -> Result<(), Error> {
@@ -2939,6 +3288,9 @@ impl<'a> Session<'a> {
         }
         self.font
             .draw_selected(&mut surface, text, x, y, selection, dc.text_color);
+        if !text.is_empty() {
+            self.mark_dc_dirty(owner, id)?;
+        }
         Ok(())
     }
     pub fn font_extent(
@@ -2970,6 +3322,9 @@ impl<'a> Session<'a> {
                 &mut surface,
                 &mut self.font,
                 &window.title[..window.title_len],
+                window
+                    .icon
+                    .and_then(|i| self.caption_icons[i as usize].as_ref()),
                 window.caption_active,
                 window.system_menu,
                 window.close_enabled,
@@ -3003,6 +3358,35 @@ impl<'a> Session<'a> {
         } else {
             Ok(false)
         }
+    }
+    pub fn set_caption_icon(
+        &mut self,
+        owner: u32,
+        id: u32,
+        image: Option<deados_abi::CaptionIcon>,
+    ) -> Result<(), Error> {
+        let index = self.index(owner, id)?;
+        let mut window = self.windows[index].unwrap();
+        if !window.caption || window.child {
+            return Err(Error::Geometry);
+        }
+        if let Some(image) = image {
+            let entry = match window.icon {
+                Some(i) => i as usize,
+                None => self
+                    .caption_icons
+                    .iter()
+                    .position(|i| i.is_none())
+                    .ok_or(Error::Capacity)?,
+            };
+            self.caption_icons[entry] = Some(image);
+            window.icon = Some(entry as u8);
+        } else if let Some(entry) = window.icon.take() {
+            self.caption_icons[entry as usize] = None;
+        }
+        self.windows[index] = Some(window);
+        self.repaint_frame(window)?;
+        Ok(())
     }
     pub fn set_title(&mut self, owner: u32, id: u32, title: &[u16]) -> Result<(), Error> {
         if title.len() > 64 {
@@ -3042,6 +3426,9 @@ impl<'a> Session<'a> {
                     }
                 }
             }
+        }
+        if left < right && top < bottom {
+            self.mark_dc_dirty(owner, id)?;
         }
         Ok(())
     }
@@ -3098,6 +3485,14 @@ impl<'a> Session<'a> {
             if dx >= 0 && y >= 0 {
                 surface.write(dx as u32, y as u32, *pixel);
             }
+        }
+        if !pixels.is_empty()
+            && y >= 0
+            && y < client.bottom
+            && x < client.right
+            && x.saturating_add(pixels.len() as i32) > 0
+        {
+            self.mark_dc_dirty(owner, id)?;
         }
         Ok(())
     }

@@ -1,0 +1,13 @@
+[package]
+name = "deados-winmine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+win32 = {package="deados-helpers",path="../helpers"}
+deados-startup = {path="../startup"}
+[[bin]]
+name = "winmine"
+path = "src/main.rs"
+test = false

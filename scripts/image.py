@@ -29,7 +29,7 @@ modules=[]
 from registry_image import build
 for name in build(root,output=image/'boot'):
     modules.append('    module2 /boot/'+name+' registry-'+name)
-for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','cmd.exe']:
+for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','cmd.exe','winmine.exe','notepad.exe','calc.exe']:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)
     modules.append('    module2 /boot/'+name+' '+name)
 providers=['deados_runtime.dll',*json.loads((root/'user/runtime/exports.json').read_text(encoding='utf-8'))]

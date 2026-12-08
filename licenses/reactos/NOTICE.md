@@ -89,3 +89,18 @@ informed separation of the device owner from the protocol state.
 The small Rust wire-format and DHCP state implementation is written from
 RFC 826, 768, 791, 792, 2131, 2132 and 5227; no ReactOS TCP/IP or NDIS
 implementation was copied or linked.
+
+The initial Rust Notepad and Calculator accessories reference
+`base/applications/notepad/{main.c,dialog.c,text.c,lang/en-US.rc}` and
+`base/applications/calc/{winmain.c,rpn_ieee.c,lang/en-US.rc}` in the
+ReactOS revision above. The Notepad C files identify LGPL-2.1-or-later
+and credit Marcel Baur (1997-1999), Mike McCormack (2000), Sylvain
+Petreolle and Andriy Palamarchuk (2002), and Katayama Hirofumi MZ
+(2019-2026). Calculator's `winmain.c` and `rpn_ieee.c` credit Carlo Bramini
+(2007-2017) and specify the GNU Lesser General Public License, version 2
+or later. The English menu resources are referenced at the same revision;
+these resource files do not contain separate license headers. See the
+included LGPL-2.1 text in `../wine/COPYING.LIB`.
+Their public application conventions and command grouping inform DeadOS's
+own Rust document, arithmetic, UI and storage logic; no ReactOS application
+artwork or C implementation is copied or linked.

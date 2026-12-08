@@ -332,12 +332,31 @@ pub(crate) unsafe fn scrollbar(
     value: i32,
 ) {
     unsafe {
-        fill(dc, strip, 0);
+        // Classic stippled scrollbar track. Submit one packed DIB rather than
+        // thousands of per-pixel drawing calls.
+        fill(dc, strip, 15);
+        let width = (strip.right - strip.left).max(0) as usize;
+        let height = (strip.bottom - strip.top).max(0) as usize;
+        let mut pixels = Vec::new();
+        if width > 0
+            && height > 0
+            && width <= 8192
+            && height <= 8192
+            && pixels.try_reserve_exact(width * height).is_ok()
+        {
+            for y in 0..height {
+                for x in 0..width {
+                    pixels.push(abi::SYSTEM_COLORS_RGB[if (x + y) & 1 == 0 { 15 } else { 20 }]);
+                }
+            }
+            dib(dc, strip.left, strip.top, width, height, &pixels);
+        }
         let (start, end) = if vertical {
             (strip.top, strip.bottom)
         } else {
             (strip.left, strip.right)
         };
+        let enabled = total > visible;
         let (a, b) = thumb(total, visible, value, start, end);
         let part = |a, b| {
             if vertical {
@@ -359,7 +378,8 @@ pub(crate) unsafe fn scrollbar(
             (part(end - SCROLL, end), false),
         ] {
             fill(dc, r, 15);
-            controls::edge(dc, r, 20, 21);
+            let inner = controls::edge(dc, r, 20, 21);
+            controls::edge(dc, inner, 22, 16);
             let cx = (r.left + r.right) / 2;
             let cy = (r.top + r.bottom) / 2;
             for i in 0..4 {
@@ -379,11 +399,14 @@ pub(crate) unsafe fn scrollbar(
                         bottom: cy + i + 1,
                     }
                 };
-                fill(dc, px, 18);
+                fill(dc, px, if enabled { 18 } else { 17 });
             }
         }
-        fill(dc, part(a, b), 15);
-        controls::edge(dc, part(a, b), 20, 21);
+        if enabled {
+            fill(dc, part(a, b), 15);
+            let inner = controls::edge(dc, part(a, b), 20, 21);
+            controls::edge(dc, inner, 22, 16);
+        }
     }
 }
 unsafe fn paint(window: Handle) {

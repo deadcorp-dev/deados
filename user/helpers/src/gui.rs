@@ -118,7 +118,6 @@ pub struct Window<'a> {
 
 impl Window<'_> {
     pub fn create(&self) -> Handle {
-        const CW_USEDEFAULT: i32 = i32::MIN;
         let class_name = wide(self.class);
         let title = wide(self.title);
         let mut size = rect(0, 0, self.width, self.height);
@@ -133,8 +132,8 @@ impl Window<'_> {
                 window_extra: 0,
                 instance,
                 icon: null_mut(),
-                cursor: LoadCursorW(null_mut(), 32512usize as *const u16), // IDC_ARROW
-                background: (self.background + 1) as usize as Handle,
+                cursor: null_mut(), // The system supplies the default arrow.
+                background: GetSysColorBrush(self.background),
                 menu_name: null(),
                 class_name: class_name.as_ptr(),
                 small_icon: null_mut(),
@@ -142,14 +141,16 @@ impl Window<'_> {
             if RegisterClassExW(&class) == 0 {
                 ExitProcess(1);
             }
-            AdjustWindowRectEx(&mut size, style, 0, WS_EX_CONTROLPARENT);
+            if AdjustWindowRectEx(&mut size, style, 0, WS_EX_CONTROLPARENT) == 0 {
+                ExitProcess(2);
+            }
             let window = CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 class_name.as_ptr(),
                 title.as_ptr(),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                (GetSystemMetrics(0) - (size.right - size.left)).max(0) / 2,
+                (GetSystemMetrics(1) - 28 - (size.bottom - size.top)).max(0) / 2,
                 size.right - size.left,
                 size.bottom - size.top,
                 null_mut(),
@@ -210,4 +211,169 @@ pub fn titled_windows() -> Result<Vec<(Handle, String)>, u32> {
     }
     windows.sort_by_key(|(window, _)| *window as usize);
     Ok(windows)
+}
+
+/// Construct an owned native menu bar from application command definitions.
+/// USER owns the menu after successful attachment to the window.
+pub fn menu_bar(window: Handle, groups: &[(&str, &[(usize, &str)])]) -> bool {
+    unsafe {
+        let bar = CreateMenu();
+        if bar.is_null() {
+            return false;
+        }
+        for &(name, entries) in groups {
+            let popup = CreatePopupMenu();
+            if popup.is_null() {
+                DestroyMenu(bar);
+                return false;
+            }
+            for &(id, label) in entries {
+                let title = wide(label);
+                if AppendMenuW(popup, if id == 0 { 0x800 } else { 0 }, id, title.as_ptr()) == 0 {
+                    DestroyMenu(popup);
+                    DestroyMenu(bar);
+                    return false;
+                }
+            }
+            if AppendMenuW(bar, 0x10, popup as usize, wide(name).as_ptr()) == 0 {
+                DestroyMenu(popup);
+                DestroyMenu(bar);
+                return false;
+            }
+        }
+        if SetMenu(window, bar) == 0 {
+            DestroyMenu(bar);
+            return false;
+        }
+        true
+    }
+}
+
+/// Paint the standard raised/sunken classic edge for an owner-drawn button,
+/// returning the inner content rectangle. The application owns its content.
+pub fn button_face(item: &DrawItem) -> Rect {
+    unsafe {
+        let dc = item.dc;
+        let mut r = item.rect;
+        FillRect(dc, &r, GetSysColorBrush(15));
+        let pressed = item.state & 1 != 0;
+        for (light, dark) in if pressed {
+            [(16, 20), (21, 22)]
+        } else {
+            [(20, 21), (22, 16)]
+        } {
+            if r.right - r.left < 2 || r.bottom - r.top < 2 {
+                break;
+            }
+            for (edge, color) in [
+                (rect(r.left, r.top, r.right - r.left, 1), light),
+                (rect(r.left, r.top, 1, r.bottom - r.top), light),
+                (rect(r.left, r.bottom - 1, r.right - r.left, 1), dark),
+                (rect(r.right - 1, r.top, 1, r.bottom - r.top), dark),
+            ] {
+                FillRect(dc, &edge, GetSysColorBrush(color));
+            }
+            r.left += 1;
+            r.top += 1;
+            r.right -= 1;
+            r.bottom -= 1;
+        }
+        if item.state & 0x10 != 0 && item.state & 4 == 0 {
+            let focus = rect(
+                r.left + 1,
+                r.top + 1,
+                (r.right - r.left - 2).max(0),
+                (r.bottom - r.top - 2).max(0),
+            );
+            for x in (focus.left..focus.right).step_by(2) {
+                for y in [focus.top, focus.bottom - 1] {
+                    FillRect(dc, &rect(x, y, 1, 1), GetSysColorBrush(18));
+                }
+            }
+            for y in (focus.top..focus.bottom).step_by(2) {
+                for x in [focus.left, focus.right - 1] {
+                    FillRect(dc, &rect(x, y, 1, 1), GetSysColorBrush(18));
+                }
+            }
+        }
+        if pressed {
+            r.left += 1;
+            r.top += 1;
+            r.right += 1;
+            r.bottom += 1;
+        }
+        r
+    }
+}
+
+pub fn owner_button_text(item: &DrawItem, text: &str, color: u32) {
+    let mut r = button_face(item);
+    unsafe {
+        SelectObject(item.dc, GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(
+            item.dc,
+            if item.state & 4 != 0 {
+                GetSysColor(17)
+            } else {
+                color
+            },
+        );
+        SetBkMode(item.dc, 1);
+        let units = wide(text);
+        DrawTextW(
+            item.dc,
+            units.as_ptr(),
+            -1,
+            &mut r,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | 1,
+        );
+    }
+}
+
+/// Build a small icon from caller-owned original pixel artwork. The bitmap
+/// is a standard bottom-up RT_ICON image; USER copies it on creation.
+pub fn caption_icon(window: Handle, art: &[&str; 16], palette: &[(u8, u32)]) -> bool {
+    let mut data = [0u8; 1128];
+    for (offset, value) in [(0, 40u32), (4, 16), (8, 32), (12, 0x00200001), (20, 1024)] {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (y, row) in art.iter().enumerate() {
+        if row.len() != 16 {
+            return false;
+        }
+        for (x, c) in row.bytes().enumerate() {
+            let flip = 15 - y;
+            let start = 40 + (flip * 16 + x) * 4;
+            if let Some((_, rgb)) = palette.iter().find(|(key, _)| *key == c) {
+                data[start..start + 4]
+                    .copy_from_slice(&(0xff000000 | rgb & 0xffffff).to_le_bytes());
+            } else {
+                data[1064 + flip * 4 + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    unsafe {
+        let icon =
+            CreateIconFromResourceEx(data.as_mut_ptr(), data.len() as u32, 1, 0x30000, 16, 16, 0);
+        if icon.is_null() {
+            return false;
+        }
+        let previous = SendMessageW(window, 0x80, 0, icon as isize) as Handle;
+        if SendMessageW(window, 0x7f, 0, 0) != icon as isize {
+            DestroyIcon(icon);
+            return false;
+        }
+        if !previous.is_null() {
+            DestroyIcon(previous);
+        }
+        true
+    }
+}
+pub fn release_caption_icon(window: Handle) {
+    unsafe {
+        let icon = SendMessageW(window, 0x80, 0, 0) as Handle;
+        if !icon.is_null() {
+            DestroyIcon(icon);
+        }
+    }
 }

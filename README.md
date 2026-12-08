@@ -22,12 +22,13 @@
 ## Overview
 
 DeadOS targets compatibility with Microsoft's NT 10 kernel and Windows
-applications. Version **0.1.6** boots to a desktop and includes:
+applications. Version **0.1.7** boots to a desktop and includes:
 
 | Component | Current capabilities |
 | --- | --- |
 | Desktop | Classic Explorer, Run, About DeadOS, Task Manager, initial Device Manager and Command Prompt |
 | Display | Desktop context menu, wallpaper and color preferences, live QEMU Standard VGA resolution switching |
+| Accessories | Native Rust Notepad, Calculator and Minefield |
 | Executables | PE loader and shared NT/Win32 providers |
 | System services | Basic NT/Win32 services |
 | Storage | Persistent file storage |

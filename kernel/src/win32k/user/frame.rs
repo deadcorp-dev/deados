@@ -220,6 +220,7 @@ pub fn paint(
     canvas: &mut impl Pixels,
     font: &mut Font<'_>,
     title: &[u16],
+    icon: Option<&deados_abi::CaptionIcon>,
     active: bool,
     system_menu: bool,
     close_enabled: bool,
@@ -344,8 +345,26 @@ pub fn paint(
                 }
             }
         }
+        let mut title_left = caption.left + 2;
+        if let Some(image) = icon.filter(|_| right - title_left >= 16) {
+            let ox = title_left;
+            let oy = caption.top + (CAPTION_HEIGHT - 1 - 16) / 2;
+            for y in 0..16 {
+                for x in 0..16 {
+                    let pixel = image[y * 16 + x];
+                    let (px, py) = ((ox + x as i32) as u32, (oy + y as i32) as u32);
+                    let base = if pixel & 0x80000000 != 0 {
+                        canvas.read(px, py).unwrap_or(0) & 0x00ffffff
+                    } else {
+                        0
+                    };
+                    canvas.write(px, py, base ^ (pixel & 0x00ffffff));
+                }
+            }
+            title_left += 18;
+        }
         let rect = Rect {
-            left: caption.left + 2,
+            left: title_left,
             right,
             ..caption
         };

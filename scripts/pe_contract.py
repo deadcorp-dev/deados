@@ -166,6 +166,9 @@ def verify(root):
         'run': {'SHRunDialogW', 'GetCommandLineW', 'ExitProcess'},
         'taskmgr': {'InitCommonControlsEx', 'DialogBoxParamW', 'CreateToolhelp32Snapshot', 'Process32FirstW', 'Process32NextW', 'GetSystemTimes', 'GetProcessTimes', 'K32GetProcessMemoryInfo', 'K32GetPerformanceInfo', 'GetMenu', 'SetMenu', 'LoadMenuW'},
         'devmgmt': {'InitCommonControlsEx','CM_Get_Device_ID_List_SizeW','CM_Get_Device_ID_ListW','CM_Locate_DevNodeW','CM_Get_DevNode_Status','CM_Get_DevNode_Registry_PropertyW','ImageList_LoadImageW','CreateWindowExW','LoadMenuW'},
+        'winmine': {'CreateWindowExW','DrawTextW','GetTickCount64','CreateMenu','SetMenu'},
+        'notepad': {'CreateWindowExW','CreateFileW','ReadFile','WriteFile','SetMenu'},
+        'calc': {'CreateWindowExW','SetWindowTextW','GetMessageW','SetMenu'},
         'cmd': {'AllocConsole','FreeConsole','ReadConsoleW','WriteConsoleW','GetStdHandle','GetCurrentDirectoryW','SetCurrentDirectoryW','FindFirstFileW','CreateProcessW'},
     }
     for program, functions in required.items():

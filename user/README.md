@@ -469,3 +469,58 @@ priority/affinity, task tiling and session/logon/tray actions remain unsupported
 snapshot cursor/close and lifetime, child process identity and exit, monotonic
 system times, and memory query success/failure. It can be packaged as
 `file:/Windows/System32/taskmgr-services.exe` for isolated guest verification.
+
+## Native accessories
+
+`notepad.exe`, `calc.exe` and `winmine.exe` are separate imported-API Rust
+processes, launched through Explorer's Programs menu or Run. The text editor
+uses USER32's shared multiline Edit (CRLF hard lines, selection, undo,
+clipboard, line queries, caret, word-wrap layout and measured scrolling);
+COMDLG32 owns the file chooser. The editor can switch between hard-line
+and wrapped presentation, preserving document text and selection (changing
+wrap recreates the control, which clears its undo buffer). Its status bar
+is the shared three-part COMCTL32 control with the sizing grip. Notepad reads UTF-8 with/without BOM and BOM-marked UTF-16 LE/BE,
+preserving the encoding and the first encountered newline convention on save.
+New documents use UTF-8/CRLF. Invalid text and documents over 131,072 UTF-16
+units are rejected; unsupported legacy encodings, printing and
+search/replace remain future work. The common Edit control supports
+hard line breaks and soft wrapping, but not the complete Windows EDIT
+message set.
+
+Calculator implements standard immediate arithmetic, decimal keyboard
+entry, repeated equals, percentages, reciprocal, square root, memory and
+clipboard. It retains binary64 intermediate values rather than rounding to
+the display string. Scientific/programmer modes and exact decimal arithmetic
+are not implemented. Buttons use USER32's owner-draw callback and
+standard focus/capture/click semantics; the application supplies key
+colors and labels.
+
+The shared scrollbar renderer uses a classic stippled track with
+proportional thumbs, disabled arrows when there is no scrolling range,
+and multiline Edit handles page clicks and thumb dragging.
+
+WIN32K composes the complete hierarchy of visible windows into RAM
+scanlines before publishing them: lower surfaces never temporarily
+replace foreground pixels on scanout. The display owner retains a
+bounded cache for the admitted QEMU modes, so unchanged pixels are
+not written to VRAM. The cursor is included in each composed row and
+its underlay remains valid when it moves. BeginPaint retains a packed
+snapshot of that window's client pixels until the last paint context
+is released, allowing unrelated windows to refresh without exposing
+a partially erased client. Read-only common device contexts do not
+request a display refresh. This removes intermediate-layer blinking;
+scanout is not hardware-vsync synchronized.
+
+Small window icons support owned 16x16 32-bpp RT_ICON images via CreateIconFromResourceEx,
+DestroyIcon and WM_SETICON/WM_GETICON (small icons only; no scaling, large
+icons, partial alpha or shared icon loading yet). The kernel retains a
+bounded copy and composes it in the caption rather than allowing the
+application to paint non-client chrome.
+
+Minefield is an independent mine-clearing puzzle with original artwork:
+three board sizes, delayed first-safe placement, flood reveal, flagging,
+adjacent-square reveal, win/loss, elapsed time and keyboard control.
+The application owns its board and actions; the shell only launches it.
+
+The three application libraries have host unit tests for arithmetic,
+document encoding and minefield invariants.

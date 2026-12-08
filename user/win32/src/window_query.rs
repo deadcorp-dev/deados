@@ -21,8 +21,14 @@ pub unsafe extern "system" fn EnumWindows(
         unsafe { SetLastError(87) };
         return 0;
     };
-    let mut windows = [0u32; 64];
-    if native(abi::ENUM_WINDOWS, windows.as_mut_ptr() as u64, 0, 0) != 1 {
+    let mut windows = [0u32; abi::WINDOW_CAPACITY];
+    if native(
+        abi::ENUM_WINDOWS,
+        windows.as_mut_ptr() as u64,
+        windows.len() as u64,
+        0,
+    ) != 1
+    {
         unsafe { SetLastError(31) };
         return 0;
     }

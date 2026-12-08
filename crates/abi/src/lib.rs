@@ -171,6 +171,10 @@ pub const STOCK_OBJECT: u64 = 50;
 pub const CURRENT_OBJECT: u64 = 51;
 /// Selected font underline geometry and current text color for USER layout.
 pub const TEXT_DECORATION: u64 = 52;
+/// Private USER session window table and full enumeration buffer capacity.
+/// ENUM_WINDOWS accepts this capacity in its second argument; zero requests
+/// the legacy 64-entry snapshot.
+pub const WINDOW_CAPACITY: usize = 256;
 pub const ENUM_WINDOWS: u64 = 53;
 pub const WINDOW_INFO: u64 = 54;
 pub const FOREGROUND_WINDOW: u64 = 55;
@@ -182,6 +186,10 @@ pub const UNREGISTER_HOTKEY: u64 = 60;
 /// Private display mode query (index), and checked 32-bpp change/test.
 pub const DISPLAY_MODE: u64 = 61;
 pub const DISPLAY_CHANGE: u64 = 62;
+/// Replace an owned caption's 16x16 mask/XOR image. A null image clears it.
+/// Each pixel stores AND in bit 31 and RGB XOR in bits 0..23.
+pub const CAPTION_ICON: u64 = 63;
+pub type CaptionIcon = [u32; 16 * 16];
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WindowInfo {

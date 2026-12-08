@@ -1,0 +1,163 @@
+//! Bounded process-owned small icon objects. RT_ICON DIBs support the
+//! 16x16 32bpp classic mask/XOR form; unsupported sizes/formats fail.
+use crate::*;
+const COUNT: usize = 16;
+#[derive(Clone, Copy)]
+struct Icon {
+    handle: Handle,
+    pixels: abi::CaptionIcon,
+}
+static mut ICONS: [Option<Icon>; COUNT] = [None; COUNT];
+static mut NEXT: usize = 0x51000000;
+
+unsafe fn get(handle: Handle) -> Option<Icon> {
+    for i in 0..COUNT {
+        if let Some(icon) = unsafe { (&raw const ICONS).cast::<Option<Icon>>().add(i).read() } {
+            if icon.handle == handle {
+                return Some(icon);
+            }
+        }
+    }
+    None
+}
+
+fn parse(bytes: &[u8]) -> Option<abi::CaptionIcon> {
+    let u32_at = |i: usize| u32::from_le_bytes(bytes.get(i..i + 4).unwrap().try_into().unwrap());
+    if bytes.len() != 40 + 16 * 16 * 4 + 16 * 4
+        || u32_at(0) != 40
+        || u32_at(4) != 16
+        || u32_at(8) != 32
+        || u32_at(12) != 0x00200001
+        || u32_at(16) != 0
+        || u32_at(32) != 0
+    {
+        return None;
+    }
+    let alpha = (0..256).any(|i| bytes[40 + i * 4 + 3] != 0);
+    let mut pixels = [0u32; 256];
+    for y in 0..16 {
+        let flip = 15 - y;
+        for x in 0..16 {
+            let i = 40 + (flip * 16 + x) * 4;
+            let color = u32_at(i) & 0xffffff;
+            let and = if alpha {
+                match bytes[i + 3] {
+                    0 => true,
+                    255 => false,
+                    _ => return None,
+                }
+            } else {
+                bytes[40 + 1024 + flip * 4 + x / 8] & (0x80 >> (x % 8)) != 0
+            };
+            pixels[y * 16 + x] = if alpha && and {
+                0x80000000
+            } else {
+                color | if and { 0x80000000 } else { 0 }
+            };
+        }
+    }
+    Some(pixels)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateIconFromResourceEx(
+    bits: *mut u8,
+    size: u32,
+    icon: i32,
+    version: u32,
+    width: i32,
+    height: i32,
+    flags: u32,
+) -> Handle {
+    unsafe {
+        if bits.is_null()
+            || icon == 0
+            || version != 0x30000
+            || !matches!(width, 0 | 16)
+            || !matches!(height, 0 | 16)
+            || flags != 0
+            || size != 1128
+        {
+            SetLastError(50);
+            return 0;
+        }
+        let Some(pixels) = parse(core::slice::from_raw_parts(bits, size as usize)) else {
+            SetLastError(50);
+            return 0;
+        };
+        for i in 0..COUNT {
+            let slot = (&raw mut ICONS).cast::<Option<Icon>>().add(i);
+            if (*slot).is_none() {
+                let handle = NEXT;
+                NEXT = NEXT.checked_add(1).unwrap_or(0x51000000);
+                slot.write(Some(Icon { handle, pixels }));
+                return handle;
+            }
+        }
+        SetLastError(8);
+        0
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DestroyIcon(handle: Handle) -> i32 {
+    unsafe {
+        for i in 0..WINDOW_CAPACITY {
+            let w = (&raw const WINDOWS).cast::<Window>().add(i).read();
+            if w.id != 0 && w.small_icon == handle {
+                SetLastError(170);
+                return 0;
+            }
+        }
+        for i in 0..COUNT {
+            let slot = (&raw mut ICONS).cast::<Option<Icon>>().add(i);
+            if (*slot).is_some_and(|icon| icon.handle == handle) {
+                slot.write(None);
+                return 1;
+            }
+        }
+        SetLastError(1402);
+        0
+    }
+}
+
+pub(crate) unsafe fn window_icon(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        let Some(w) = window_record(window) else {
+            SetLastError(1400);
+            return 0;
+        };
+        if message == 0x7f {
+            return if matches!(wp, 0 | 2) {
+                w.small_icon as isize
+            } else {
+                0
+            };
+        }
+        if wp != 0 {
+            SetLastError(50);
+            return 0;
+        }
+        let icon = if lp == 0 {
+            None
+        } else {
+            let Some(value) = get(lp as Handle) else {
+                SetLastError(1402);
+                return 0;
+            };
+            Some(value)
+        };
+        if native(
+            abi::CAPTION_ICON,
+            window as u64,
+            icon.as_ref().map_or(0, |i| i.pixels.as_ptr() as u64),
+            0,
+        ) != 1
+        {
+            SetLastError(50);
+            return 0;
+        }
+        change_window(window, |w| w.small_icon = lp as Handle);
+        w.small_icon as isize
+    }
+}

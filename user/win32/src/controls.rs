@@ -396,6 +396,38 @@ unsafe fn paint_button(window: Handle, record: Window) {
         SetBkColor(dc, GetSysColor(15));
         let mut rect = Rect::default();
         GetClientRect(window, &mut rect);
+        if record.style & 0xf == 0xb {
+            // BS_OWNERDRAW: the parent owns the entire presentation, but USER
+            // still owns capture, focus, disabled state and BN_CLICKED.
+            let item = deados_bindings::DrawItem {
+                control_type: 4, // ODT_BUTTON
+                control_id: record.control_id as u32,
+                item_id: 0,
+                action: 1, // ODA_DRAWENTIRE
+                state: u32::from(record.state & 1 != 0)
+                    | if record.style & 0x08000000 != 0 { 4 } else { 0 }
+                    | if GetFocus() == window { 0x10 } else { 0 },
+                window: window as deados_bindings::Handle,
+                dc: dc as deados_bindings::Handle,
+                rect: deados_bindings::Rect {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                },
+                data: 0,
+            };
+            SendMessageW(
+                record.parent,
+                0x2b,
+                record.control_id,
+                (&raw const item) as isize,
+            );
+            if window_record(window).is_some() {
+                EndPaint(window, &paint);
+            }
+            return;
+        }
         fill(dc, rect, 15);
         if record.style & 0xf == 7 {
             let mut text = [0; 512];
@@ -566,7 +598,7 @@ unsafe extern "system" fn button(
     }
     match message {
         0x81 => {
-            if record.style & 0xf > 3 {
+            if record.style & 0xf > 3 && record.style & 0xf != 0xb {
                 unsafe { SetLastError(50) };
                 0
             } else {

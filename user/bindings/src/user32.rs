@@ -5,6 +5,16 @@ use crate::{DialogProc, Handle, Message, PaintStruct, Rect, TimerProc, WindowCla
 
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
+    pub fn CreateIconFromResourceEx(
+        bits: *mut u8,
+        size: u32,
+        icon: i32,
+        version: u32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> Handle;
+    pub fn DestroyIcon(icon: Handle) -> i32;
     pub fn LoadStringW(instance: Handle, id: u32, buffer: *mut u16, count: i32) -> i32;
     pub fn DialogBoxParamW(
         instance: Handle,

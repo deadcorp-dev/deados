@@ -1,6 +1,6 @@
 //! Owned common device contexts and selected-font references. No application
 //! drawing state is stored in the HWND or retained after its DC is released.
-use super::{Error, Font, GdiObject, Session, Window};
+use super::{Error, Font, GdiObject, PaintSnapshot, Session, Window};
 
 // Stock handles occupy a disjoint namespace from allocated session handles
 // and COLOR_* brush pseudo-handles. This descriptor uses the packaged font.
@@ -26,6 +26,8 @@ pub(super) struct DeviceContext {
     pub owner: u32,
     pub window: u32,
     pub menu: bool,
+    pub painting: bool,
+    pub dirty: bool,
     pub font: u32,
     pub text_color: u32,
     pub background_color: u32,
@@ -82,12 +84,50 @@ impl Session<'_> {
             owner,
             window,
             menu: false,
+            painting: false,
+            dirty: false,
             font: SYSTEM_FONT.id,
             text_color: 0,
             background_color: 0xffffff,
             background_mode: 2,
         });
         Ok(id)
+    }
+    /// BeginPaint starts a per-window publication transaction. While any
+    /// paint DC is alive the compositor sees the retained client image;
+    /// other windows, decorations and cursor can still be updated.
+    pub fn acquire_paint_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
+        let index = self.index(owner, window)?;
+        let w = self.windows[index].unwrap();
+        let dc = self.acquire_dc(owner, window)?;
+        if w.paint_snapshot.is_none() {
+            let (left, top, right, bottom) = w.insets();
+            let width = w.width as usize - left - right;
+            let height = w.height as usize - top - bottom;
+            let pitch = width * 4;
+            let bytes = pitch * height;
+            let offset = match self.surface_space(bytes, None) {
+                Ok(offset) => offset,
+                Err(e) => {
+                    self.release_dc(owner, dc)?;
+                    return Err(e);
+                }
+            };
+            for y in 0..height {
+                let source = w.offset + ((top + y) * w.width as usize + left) * 4;
+                self.arena
+                    .copy_within(source..source + pitch, offset + y * pitch);
+            }
+            self.windows[index].as_mut().unwrap().paint_snapshot = Some(PaintSnapshot {
+                offset,
+                bytes,
+                width: width as u32,
+                height: height as u32,
+            });
+        }
+        let dc_index = self.dc_index(owner, dc)?;
+        self.contexts[dc_index].as_mut().unwrap().painting = true;
+        Ok(dc)
     }
     pub fn acquire_menu_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
         if !self.windows[self.index(owner, window)?].unwrap().menu_bar {
@@ -98,10 +138,34 @@ impl Session<'_> {
         self.contexts[index].as_mut().unwrap().menu = true;
         Ok(dc)
     }
-    pub fn release_dc(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
+    /// Whether releasing this context published any visible drawing.
+    /// Font measurement and other read-only contexts do not trigger scanout.
+    pub fn release_dc(&mut self, owner: u32, dc: u32) -> Result<bool, Error> {
         let index = self.dc_index(owner, dc)?;
-        self.contexts[index] = None;
+        let context = self.contexts[index].take().unwrap();
+        let window_index = self.index(owner, context.window)?;
+        let w = self.windows[window_index].as_mut().unwrap();
+        let publish = if context.painting {
+            if self
+                .contexts
+                .iter()
+                .flatten()
+                .any(|c| c.window == context.window && c.painting)
+            {
+                false
+            } else {
+                w.paint_snapshot = None;
+                true
+            }
+        } else {
+            context.dirty && (context.menu || w.paint_snapshot.is_none())
+        };
         self.reap_deleted_fonts();
+        Ok(publish)
+    }
+    pub(super) fn mark_dc_dirty(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
+        let index = self.dc_index(owner, dc)?;
+        self.contexts[index].as_mut().unwrap().dirty = true;
         Ok(())
     }
     pub fn current_object(&self, owner: u32, dc: u32, kind: u32) -> Result<u32, Error> {

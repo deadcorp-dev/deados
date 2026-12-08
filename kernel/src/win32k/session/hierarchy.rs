@@ -1,6 +1,56 @@
 //! USER child geometry, clipping, focus and captured input for this session.
 use super::*;
 
+#[derive(Clone, Copy)]
+struct SceneLayer {
+    window: Window,
+    bounds: Rect,
+    visible: Rect,
+    client: Rect,
+}
+
+fn copy_scene_pixels(arena: &[u8], offset: usize, pixels: &mut [u32]) {
+    // All window rows and snapshots are packed BGRX little-endian data.
+    let bytes = &arena[offset..offset + pixels.len() * 4];
+    for (out, bytes) in pixels.iter_mut().zip(bytes.chunks_exact(4)) {
+        *out = u32::from_le_bytes(bytes.try_into().unwrap()) & 0x00ff_ffff;
+    }
+}
+
+impl SceneLayer {
+    fn composite(self, arena: &[u8], y: i32, row: &mut [u32]) {
+        let v = self.visible;
+        if y < v.top || y >= v.bottom {
+            return;
+        }
+        let w = self.window;
+        let x = (v.left - self.bounds.left) as usize;
+        let local_y = (y - self.bounds.top) as usize;
+        let offset = w.offset + (local_y * w.width as usize + x) * 4;
+        copy_scene_pixels(arena, offset, &mut row[v.left as usize..v.right as usize]);
+
+        // While GDI paints a window, its new working client is not visible.
+        // The frame and menu continue to come from the current live surface.
+        if let Some(snapshot) = w.paint_snapshot {
+            let client = intersect(v, self.client);
+            if y >= client.top && y < client.bottom && client.left < client.right {
+                let clipped = &mut row[client.left as usize..client.right as usize];
+                let sy = (y - self.client.top) as usize;
+                let sx = (client.left - self.client.left) as usize;
+                if sy < snapshot.height as usize && sx < snapshot.width as usize {
+                    let count = clipped.len().min(snapshot.width as usize - sx);
+                    let source = snapshot.offset + (sy * snapshot.width as usize + sx) * 4;
+                    copy_scene_pixels(arena, source, &mut clipped[..count]);
+                    clipped[count..].fill(w.surface_color);
+                } else {
+                    // A resize may expose new client pixels before EndPaint.
+                    clipped.fill(w.surface_color);
+                }
+            }
+        }
+    }
+}
+
 impl Window {
     pub(super) fn insets(self) -> (usize, usize, usize, usize) {
         if self.caption {
@@ -292,33 +342,31 @@ impl Session<'_> {
             0
         }
     }
-    fn paint_tree(&mut self, display: &mut impl Pixels, window: Window, clip: Rect) {
+    fn collect_scene(
+        &self,
+        window: Window,
+        clip: Rect,
+        layers: &mut [Option<SceneLayer>; WINDOWS],
+        count: &mut usize,
+    ) {
         if !self.visible(window) {
             return;
         }
-        let rect = self.bounds(window);
-        let visible = intersect(rect, clip);
-        {
-            let surface = Surface::new(
-                &mut self.arena[window.offset..window.offset + window.bytes],
-                window.width,
-                window.height,
-                window.width as usize * 4,
-            )
-            .unwrap();
-            for y in visible.top..visible.bottom {
-                for x in visible.left..visible.right {
-                    display.write(
-                        x as u32,
-                        y as u32,
-                        surface
-                            .read((x - rect.left) as u32, (y - rect.top) as u32)
-                            .unwrap(),
-                    );
-                }
-            }
+        let bounds = self.bounds(window);
+        let visible = intersect(bounds, clip);
+        if visible.left >= visible.right || visible.top >= visible.bottom {
+            return;
         }
-        let child_clip = intersect(clip, self.client_bounds(window));
+        let client = self.client_bounds(window);
+        // Each visible window is enumerated at most once via its parent.
+        layers[*count] = Some(SceneLayer {
+            window,
+            bounds,
+            visible,
+            client,
+        });
+        *count += 1;
+        let child_clip = intersect(clip, client);
         let mut previous = 0;
         while let Some(child) = self
             .windows
@@ -328,40 +376,22 @@ impl Session<'_> {
             .min_by_key(|w| w.z)
             .copied()
         {
-            self.paint_tree(display, child, child_clip);
+            self.collect_scene(child, child_clip, layers, count);
             previous = child.z;
         }
     }
     pub fn present(&mut self, display: &mut impl Pixels, cursor: &mut Cursor) {
-        let _ = cursor.hide(display);
-        let _ = cursor.set_shape(display, self.cursor_shape());
+        if display.dimensions() != (self.width, self.height) || self.width > 8192 {
+            return;
+        }
         let screen = Rect {
             left: 0,
             top: 0,
             right: self.width as i32,
             bottom: self.height as i32,
         };
-        // An opaque full-screen surface covers every pixel during this pass.
-        // Avoid clearing an entire framebuffer immediately before that copy.
-        if !self.windows.iter().flatten().any(|w| {
-            !w.child
-                && self.visible(*w)
-                && w.x <= 0
-                && w.y <= 0
-                && w.x + w.width as i32 >= screen.right
-                && w.y + w.height as i32 >= screen.bottom
-        }) {
-            fill_rect(
-                display,
-                DrawRect {
-                    left: 0,
-                    top: 0,
-                    right: screen.right,
-                    bottom: screen.bottom,
-                },
-                0x3a6ea5,
-            );
-        }
+        let mut layers = [None; WINDOWS];
+        let mut count = 0;
         let mut previous = (false, 0);
         while let Some(window) = self
             .windows
@@ -371,10 +401,28 @@ impl Session<'_> {
             .min_by_key(|w| self.stack_key(**w))
             .copied()
         {
-            self.paint_tree(display, window, screen);
+            self.collect_scene(window, screen, &mut layers, &mut count);
             previous = self.stack_key(window);
         }
-        let _ = cursor.show(display);
+        let overlay = cursor
+            .begin_composite(self.width, self.height, self.cursor_shape())
+            .is_ok();
+        // Compose each row off-device. Never overwrite a visible foreground
+        // pixel with wallpaper or a lower window during the same present.
+        // The scanout owner can skip pixels that have not changed at all.
+        let mut row = [0u32; 8192];
+        let row = &mut row[..self.width as usize];
+        for y in 0..self.height {
+            row.fill(0x3a6ea5);
+            for layer in layers[..count].iter().flatten() {
+                layer.composite(self.arena, y as i32, row);
+            }
+            if overlay {
+                cursor.composite_row(y, row);
+            }
+            display.write_row(0, y, row);
+        }
+        display.finish_frame();
     }
     fn hit_child(&self, window: Window, point: (i32, i32)) -> Window {
         if contains(self.client_bounds(window), point) {

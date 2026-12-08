@@ -141,6 +141,9 @@ unsafe fn submenu(index: usize) -> Handle {
                 append(menu, 3, "&Task Manager", 0)
                     && append(menu, 5, "&Device Manager", 0)
                     && append(menu, 6, "&Command Prompt", 0)
+                    && append(menu, 60, "&Notepad", 0)
+                    && append(menu, 61, "Ca&lculator", 0)
+                    && append(menu, 62, "&Minefield", 0)
                     && append(menu, 4, "&About DeadOS", 0)
             }
             3 => append(menu, 30, "(Empty)", GRAYED),
@@ -241,6 +244,9 @@ pub fn invoke(command: i32) {
         5 => crate::launch("devmgmt.exe"),
         6 => crate::launch("cmd.exe"),
         8 => crate::display::ask(),
+        60 => crate::launch("notepad.exe"),
+        61 => crate::launch("calc.exe"),
+        62 => crate::launch("winmine.exe"),
         _ => {}
     }
 }

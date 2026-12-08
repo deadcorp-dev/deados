@@ -218,6 +218,44 @@ impl Cursor {
         }
         Ok(())
     }
+    /// A complete scene composition replaces every screen row. Overlay the
+    /// cursor in RAM, rebuilding its saved underlay without ever erasing it
+    /// from live scanout in the middle of a present.
+    pub(crate) fn begin_composite(
+        &mut self,
+        width: u32,
+        height: u32,
+        shape: Shape,
+    ) -> Result<(), Error> {
+        if (width, height) != (self.width, self.height) {
+            return Err(Error::Mode);
+        }
+        self.shape = shape;
+        self.under.fill(None);
+        self.visible = true;
+        Ok(())
+    }
+    pub(crate) fn composite_row(&mut self, y: u32, row: &mut [u32]) {
+        let (width, height, hx, hy) = self.shape.geometry();
+        let local_y = y as i64 - (self.y as i64 - hy as i64);
+        if !(0..height as i64).contains(&local_y) {
+            return;
+        }
+        let local_y = local_y as usize;
+        for column in 0..width {
+            let x = self.x as i64 + column as i64 - hx as i64;
+            if x < 0 {
+                continue;
+            }
+            let ink = self.shape.ink(column, local_y);
+            if ink != b' ' {
+                if let Some(pixel) = row.get_mut(x as usize) {
+                    self.under[local_y * width + column] = Some(*pixel & 0x00ff_ffff);
+                    *pixel = if ink == b'X' { 0 } else { 0xffffff };
+                }
+            }
+        }
+    }
     pub fn move_relative(
         &mut self,
         surface: &mut impl Pixels,

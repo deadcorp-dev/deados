@@ -55,6 +55,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             | abi::UNREGISTER_HOTKEY
             | abi::SET_FOREGROUND_WINDOW
             | abi::CAPTION_ACTIVE
+            | abi::CAPTION_ICON
             | abi::CLOSE
     ) && a > u64::from(u32::MAX)
         || op == abi::SELECT_FONT && b > u64::from(u32::MAX)
@@ -83,6 +84,22 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .err()
                 .map_or(0, u64::from)
         }
+        abi::CAPTION_ICON => {
+            if c != 0 {
+                return Err(());
+            }
+            let icon = if b == 0 {
+                None
+            } else {
+                Some(world.read::<abi::CaptionIcon>(slot, b)?)
+            };
+            world
+                .gui
+                .set_caption_icon(owner, a as u32, icon)
+                .map_err(|_| ())?;
+            world.gui.present(&mut world.display, &mut world.cursor);
+            1
+        }
         abi::SET_MENU_BAR => {
             if b > 1 {
                 return Err(());
@@ -95,7 +112,17 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::MENU_DC => world.gui.acquire_menu_dc(owner, a as u32).map_err(|_| ())? as u64,
         abi::ENUM_WINDOWS => {
-            world.write(slot, a, &world.gui.enumerate_windows())?;
+            let windows = world.gui.enumerate_windows();
+            // Keep the original private provider buffer size valid for
+            // callers that do not advertise the larger snapshot capacity.
+            if b == 0 {
+                let legacy: &[u32; 64] = windows[..64].try_into().unwrap();
+                world.write(slot, a, legacy)?;
+            } else if b == abi::WINDOW_CAPACITY as u64 {
+                world.write(slot, a, &windows)?;
+            } else {
+                return Err(());
+            }
             1
         }
         abi::WINDOW_INFO => {
@@ -420,10 +447,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             world.gui.post(owner, message).map_err(|_| ())?;
             1
         }
-        abi::BEGIN_PAINT => world.gui.acquire_dc(owner, a as u32).map_err(|_| ())? as u64,
+        abi::BEGIN_PAINT => world
+            .gui
+            .acquire_paint_dc(owner, a as u32)
+            .map_err(|_| ())? as u64,
         abi::END_PAINT => {
-            world.gui.release_dc(owner, b as u32).map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            if world.gui.release_dc(owner, b as u32).map_err(|_| ())? {
+                world.gui.present(&mut world.display, &mut world.cursor);
+            }
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: paint role={} hwnd={a}",
@@ -433,8 +464,9 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::GET_DC => world.gui.acquire_dc(owner, a as u32).map_err(|_| ())? as u64,
         abi::RELEASE_DC => {
-            world.gui.release_dc(owner, b as u32).map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            if world.gui.release_dc(owner, b as u32).map_err(|_| ())? {
+                world.gui.present(&mut world.display, &mut world.cursor);
+            }
             1
         }
         abi::STOCK_OBJECT => {

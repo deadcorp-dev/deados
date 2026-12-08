@@ -1,4 +1,4 @@
-//! Standard single-line Edit: owned text, selection, undo, measured scrolling,
+//! Standard Edit: owned text, selection, undo, measured scrolling,
 //! focus/caret, capture, clipboard and actual parent notifications.
 use crate::*;
 use alloc::vec::Vec;
@@ -6,6 +6,9 @@ use core::{
     cmp::{max, min},
     ptr,
 };
+#[path = "edit_multiline.rs"]
+mod multiline;
+
 const TIMER: usize = 0x45444954;
 const READ_ONLY: u32 = 0x800;
 struct Edit {
@@ -18,6 +21,13 @@ struct Edit {
     undo_valid: bool,
     group: u8,
     first: usize,
+    first_row: usize,
+    horizontal: i32,
+    maximum_width: Option<i32>,
+    wrap_width: i32,
+    wrapped: Vec<(usize, usize)>,
+    scroll_drag: Option<(bool, i32, i32, i32, i32)>,
+    follow: bool,
     limit: usize,
     modified: bool,
     blink: bool,
@@ -37,7 +47,11 @@ unsafe fn state(window: Handle) -> *mut Edit {
 }
 fn previous(text: &[u16], at: usize) -> usize {
     let at = at.saturating_sub(1);
-    if at > 0 && (0xdc00..=0xdfff).contains(&text[at]) && (0xd800..=0xdbff).contains(&text[at - 1])
+    if at > 0 && text[at] == 10 && text[at - 1] == 13 {
+        at - 1
+    } else if at > 0
+        && (0xdc00..=0xdfff).contains(&text[at])
+        && (0xd800..=0xdbff).contains(&text[at - 1])
     {
         at - 1
     } else {
@@ -48,7 +62,9 @@ fn next(text: &[u16], at: usize) -> usize {
     if at >= text.len() {
         return text.len();
     }
-    at + if at + 1 < text.len()
+    at + if at + 1 < text.len() && text[at] == 13 && text[at + 1] == 10 {
+        2
+    } else if at + 1 < text.len()
         && (0xd800..=0xdbff).contains(&text[at])
         && (0xdc00..=0xdfff).contains(&text[at + 1])
     {
@@ -165,18 +181,35 @@ unsafe fn replace(window: Handle, input: &[u16], undo: bool, group: u8, limited:
     }
     let edit = unsafe { &mut *raw };
     let (a, b) = (min(edit.anchor, edit.caret), max(edit.anchor, edit.caret));
-    let mut count = input
-        .iter()
-        .position(|u| matches!(*u, 10 | 13))
-        .unwrap_or(input.len());
+    let multiline = unsafe { multiline::enabled(window) };
+    let normalized;
+    let input = if multiline {
+        let Ok(value) = multiline::normalize(input) else {
+            unsafe { error(window) };
+            return false;
+        };
+        normalized = value;
+        normalized.as_slice()
+    } else {
+        input
+    };
+    let mut count = if multiline {
+        input.len()
+    } else {
+        input
+            .iter()
+            .position(|u| matches!(*u, 10 | 13))
+            .unwrap_or(input.len())
+    };
     if limited {
         count = min(count, edit.limit.saturating_sub(edit.text.len() - (b - a)));
     }
     // Never cut a valid surrogate pair at a typed/pasted limit boundary.
     if count < input.len()
         && count > 0
-        && (0xd800..=0xdbff).contains(&input[count - 1])
-        && (0xdc00..=0xdfff).contains(&input[count])
+        && (((0xd800..=0xdbff).contains(&input[count - 1])
+            && (0xdc00..=0xdfff).contains(&input[count]))
+            || (input[count - 1] == 13 && input[count] == 10))
     {
         count -= 1;
     }
@@ -219,6 +252,9 @@ unsafe fn replace(window: Handle, input: &[u16], undo: bool, group: u8, limited:
     edit.anchor = a + count;
     edit.caret = a + count;
     edit.modified = true;
+    edit.maximum_width = None;
+    edit.wrap_width = -1;
+    edit.follow = true;
     edit.blink = true;
     edit.group = group;
     // The mutable edit loan ends before any application callback.
@@ -276,6 +312,9 @@ unsafe fn keep_visible(window: Handle, edit: &mut Edit, area: Rect, password: bo
         edit.first = edit.caret;
     }
     edit.first = min(edit.first, edit.text.len());
+    if edit.first != 0 && width(window, &edit.text, password) < area.right - area.left {
+        edit.first = 0;
+    }
     if width(window, &edit.text[edit.first..edit.caret], password) >= area.right - area.left {
         edit.first = max(edit.first, edit.caret.saturating_sub(256));
         while edit.first < edit.caret
@@ -285,7 +324,24 @@ unsafe fn keep_visible(window: Handle, edit: &mut Edit, area: Rect, password: bo
         }
     }
 }
+fn aligned_start(window: Handle, edit: &Edit, area: Rect, style: u32) -> i32 {
+    if edit.first != 0 || style & 3 == 0 {
+        return area.left;
+    }
+    let room = (area.right - area.left - 1 - width(window, &edit.text, style & 0x20 != 0)).max(0);
+    area.left
+        + match style & 3 {
+            1 => room / 2,
+            2 => room,
+            _ => 0,
+        }
+}
+
 unsafe fn paint(window: Handle) {
+    if unsafe { multiline::enabled(window) } {
+        unsafe { multiline::paint(window) };
+        return;
+    }
     let Some(record) = (unsafe { window_record(window) }) else {
         return;
     };
@@ -351,7 +407,8 @@ unsafe fn paint(window: Handle) {
         let (a, b) = (min(edit.anchor, edit.caret), max(edit.anchor, edit.caret));
         SetBkMode(dc, 1);
         let mut at = edit.first;
-        let mut x = area.left;
+        let start = aligned_start(window, edit, area, record.style);
+        let mut x = start;
         let bullets = [0x2022u16; 512];
         while at < edit.text.len() && x < area.right {
             let mut end = min(edit.text.len(), at + 512);
@@ -403,7 +460,7 @@ unsafe fn paint(window: Handle) {
             at = end;
         }
         if GetFocus() == window && edit.blink && record.style & 0x08000000 == 0 {
-            let x = area.left + width(window, &edit.text[edit.first..edit.caret], password);
+            let x = start + width(window, &edit.text[edit.first..edit.caret], password);
             FillRect(
                 dc,
                 &Rect {
@@ -425,9 +482,10 @@ unsafe fn hit(window: Handle, x: i32) -> usize {
     }
     let edit = unsafe { &*raw };
     let (area, _) = unsafe { geometry(window) };
-    let password = unsafe { window_record(window) }.is_some_and(|r| r.style & 0x20 != 0);
+    let style = unsafe { window_record(window) }.map_or(0, |r| r.style);
+    let password = style & 0x20 != 0;
     let mut at = edit.first;
-    let mut px = area.left;
+    let mut px = aligned_start(window, edit, area, style);
     while at < edit.text.len() {
         let end = next(&edit.text, at);
         let span = width(window, &edit.text[at..end], password);
@@ -499,7 +557,7 @@ pub(crate) unsafe extern "system" fn procedure(
     unsafe {
         if message == 0x81 {
             let record = window_record(window).unwrap();
-            if record.style & (4 | 8 | 16) != 0 {
+            if record.style & (8 | 16) != 0 || record.style & 4 != 0 && record.style & 0x20 != 0 {
                 SetLastError(50);
                 return 0;
             }
@@ -511,6 +569,15 @@ pub(crate) unsafe extern "system" fn procedure(
             let Ok(text) = capture(initial) else {
                 SetLastError(8);
                 return 0;
+            };
+            let text = if record.style & 4 != 0 {
+                let Ok(value) = multiline::normalize(&text) else {
+                    SetLastError(8);
+                    return 0;
+                };
+                value
+            } else {
+                text
             };
             let edit = HeapAlloc(GetProcessHeap(), 0, core::mem::size_of::<Edit>()).cast::<Edit>();
             if edit.is_null() {
@@ -527,6 +594,13 @@ pub(crate) unsafe extern "system" fn procedure(
                 undo_valid: false,
                 group: 0,
                 first: 0,
+                first_row: 0,
+                horizontal: 0,
+                maximum_width: None,
+                wrap_width: -1,
+                wrapped: Vec::new(),
+                scroll_drag: None,
+                follow: true,
                 limit: 30000,
                 modified: false,
                 blink: true,
@@ -549,8 +623,17 @@ pub(crate) unsafe extern "system" fn procedure(
             HeapFree(GetProcessHeap(), 0, raw.cast());
             return 0;
         }
+        if message == 0x30 {
+            (*raw).maximum_width = None;
+            (*raw).wrap_width = -1;
+        }
         if let Some(value) = controls::control_font(window, message, wp, lp) {
             return value;
+        }
+        if multiline::enabled(window) {
+            if let Some(value) = multiline::message(window, raw, message, wp, lp) {
+                return value;
+            }
         }
         match message {
             0xf => {
@@ -577,7 +660,21 @@ pub(crate) unsafe extern "system" fn procedure(
                     error(window);
                     return 0;
                 };
+                let text = if multiline::enabled(window) {
+                    let Ok(value) = multiline::normalize(&text) else {
+                        error(window);
+                        return 0;
+                    };
+                    value
+                } else {
+                    text
+                };
                 (*raw).text = text;
+                (*raw).first_row = 0;
+                (*raw).horizontal = 0;
+                (*raw).maximum_width = None;
+                (*raw).wrap_width = -1;
+                (*raw).follow = true;
                 (*raw).caret = 0;
                 (*raw).anchor = 0;
                 (*raw).first = 0;
@@ -616,6 +713,7 @@ pub(crate) unsafe extern "system" fn procedure(
                 }
                 (*raw).group = 0;
                 (*raw).blink = true;
+                (*raw).follow = true;
                 paint(window);
                 0
             }
@@ -658,7 +756,10 @@ pub(crate) unsafe extern "system" fn procedure(
                 core::mem::swap(&mut edit.caret, &mut edit.undo_caret);
                 edit.group = 0;
                 edit.modified = true;
+                edit.maximum_width = None;
+                edit.wrap_width = -1;
                 edit.first = 0;
+                edit.follow = true;
                 changed(window);
                 1
             }
@@ -683,6 +784,7 @@ pub(crate) unsafe extern "system" fn procedure(
                 (*raw).group = 0;
                 (*raw).blink = message == 7;
                 (*raw).dragging = false;
+                (*raw).scroll_drag = None;
                 if message == 7 && GetFocus() == window {
                     (*raw).blink_due = GetTickCount64() + 500;
                     SetTimer(window, TIMER, 50, None);
@@ -706,6 +808,7 @@ pub(crate) unsafe extern "system" fn procedure(
             0xa => {
                 if wp == 0 {
                     (*raw).dragging = false;
+                    (*raw).scroll_drag = None;
                     if GetCapture() == window {
                         ReleaseCapture();
                     }
@@ -722,7 +825,7 @@ pub(crate) unsafe extern "system" fn procedure(
                         (*raw).blink_due = now + 500;
                         redraw = true;
                     }
-                    if (*raw).dragging && GetCapture() == window {
+                    if !multiline::enabled(window) && (*raw).dragging && GetCapture() == window {
                         let (area, _) = geometry(window);
                         let at = if (*raw).drag_x < area.left {
                             Some(previous(&(*raw).text, (*raw).caret))
@@ -785,6 +888,7 @@ pub(crate) unsafe extern "system" fn procedure(
             }
             0x202 => {
                 (*raw).dragging = false;
+                (*raw).scroll_drag = None;
                 if GetCapture() == window {
                     ReleaseCapture();
                 }
@@ -792,6 +896,7 @@ pub(crate) unsafe extern "system" fn procedure(
             }
             0x1f | 0x215 => {
                 (*raw).dragging = false;
+                (*raw).scroll_drag = None;
                 if message == 0x1f && GetCapture() == window {
                     ReleaseCapture();
                 }
@@ -816,6 +921,7 @@ pub(crate) unsafe extern "system" fn procedure(
                             (*raw).anchor = 0;
                             (*raw).caret = (*raw).text.len();
                             (*raw).group = 0;
+                            (*raw).follow = true;
                             paint(window);
                             return 0;
                         }
@@ -875,6 +981,7 @@ pub(crate) unsafe extern "system" fn procedure(
                         edit.anchor = at;
                     }
                     edit.group = 0;
+                    edit.follow = true;
                     edit.blink = true;
                     paint(window);
                 } else if wp == 46 && window_record(window).unwrap().style & READ_ONLY == 0 {

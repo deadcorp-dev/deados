@@ -136,24 +136,19 @@ impl Session<'_> {
             .checked_mul(height)
             .and_then(|n| n.checked_mul(4))
             .ok_or(Error::Geometry)?;
-        let mut offset = 0usize;
-        loop {
-            let end = offset
-                .checked_add(bytes)
-                .filter(|n| *n <= self.arena.len())
-                .ok_or(Error::Capacity)?;
-            match self
-                .windows
-                .iter()
-                .flatten()
-                .filter(|w| w.id != id && offset < w.offset + w.bytes && w.offset < end)
-                .map(|w| w.offset + w.bytes)
-                .max()
-            {
-                Some(next) => offset = next,
-                None => break,
+        // Moving without resizing does not touch a single retained pixel.
+        // A paint snapshot remains valid in the window's client coordinates.
+        if old.width as usize == width && old.height as usize == height {
+            let mut window = old;
+            window.x = placement.x;
+            window.y = placement.y;
+            self.windows[index] = Some(window);
+            if placement.repaint != 0 {
+                self.repaint_frame(window)?;
             }
+            return Ok(());
         }
+        let offset = self.surface_space(bytes, Some(id))?;
         // Pack the retained rows in the old allocation before relocating.
         // The packed rectangle fits both allocations; memmove handles overlap.
         let columns = width.min(old.width as usize);
