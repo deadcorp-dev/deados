@@ -24,6 +24,21 @@ const _: () = {
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
+    pub fn NtProtectVirtualMemory(
+        process: crate::Handle,
+        base: *mut *mut c_void,
+        length: *mut usize,
+        protection: u32,
+        old: *mut u32,
+    ) -> i32;
+    pub fn NtQueryVirtualMemory(
+        process: crate::Handle,
+        base: *const c_void,
+        class: u32,
+        information: *mut c_void,
+        length: usize,
+        returned: *mut usize,
+    ) -> i32;
     pub fn NtQuerySystemInformation(
         class: u32,
         information: *mut c_void,

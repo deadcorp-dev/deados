@@ -2,8 +2,8 @@
 use core::ffi::c_void;
 
 use crate::{
-    FileTime, FindData, Handle, MemoryStatus, PerformanceInformation, ProcessEntry,
-    ProcessInformation, ProcessMemory, StartupInfo, SystemTime,
+    FileTime, FindData, Handle, MemoryBasicInformation, MemoryStatus, PerformanceInformation,
+    ProcessEntry, ProcessInformation, ProcessMemory, StartupInfo, SystemTime,
 };
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -100,6 +100,30 @@ unsafe extern "system" {
         protection: u32,
     ) -> *mut c_void;
     pub fn VirtualFree(address: *mut c_void, bytes: usize, free_type: u32) -> i32;
+    pub fn VirtualProtect(
+        address: *mut c_void,
+        bytes: usize,
+        protection: u32,
+        old: *mut u32,
+    ) -> i32;
+    pub fn VirtualProtectEx(
+        process: Handle,
+        address: *mut c_void,
+        bytes: usize,
+        protection: u32,
+        old: *mut u32,
+    ) -> i32;
+    pub fn VirtualQuery(
+        address: *const c_void,
+        information: *mut MemoryBasicInformation,
+        length: usize,
+    ) -> usize;
+    pub fn VirtualQueryEx(
+        process: Handle,
+        address: *const c_void,
+        information: *mut MemoryBasicInformation,
+        length: usize,
+    ) -> usize;
     pub fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
     pub fn HeapFree(heap: Handle, flags: u32, address: *mut c_void) -> i32;
     pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;

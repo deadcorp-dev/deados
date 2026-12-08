@@ -73,3 +73,8 @@ test = false
 name = "affinity-services"
 path = "../affinity_services.rs"
 test = false
+
+[[bin]]
+name = "vm-protection-services"
+path = "../vm_protection_services.rs"
+test = false

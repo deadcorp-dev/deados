@@ -9,7 +9,12 @@ const BAD_TYPE: u32 = 0xc0000024;
 const BAD_ADDRESS: u32 = 0xc0000005;
 
 impl World {
-    fn affinity_process(&self, slot: usize, handle: u64, rights: u32) -> Result<&Reference, u32> {
+    pub(crate) fn process_reference(
+        &self,
+        slot: usize,
+        handle: u64,
+        rights: u32,
+    ) -> Result<&Reference, u32> {
         let own = self.process_refs[slot].as_ref().unwrap();
         if handle == u64::MAX {
             return Ok(own);
@@ -34,7 +39,7 @@ impl World {
     ) -> Result<(), u32> {
         match op {
             0 => {
-                let reference = self.affinity_process(slot, handle, 0x400 | 0x1000)?;
+                let reference = self.process_reference(slot, handle, 0x400 | 0x1000)?;
                 let mask = self.processes.inspect(reference).unwrap().affinity();
                 let space = self.task(slot).space.as_ref().unwrap();
                 if !space.permits(a, 8, Access::Write) || !space.permits(b, 8, Access::Write) {
@@ -45,7 +50,7 @@ impl World {
                     .map_err(|_| BAD_ADDRESS)
             }
             1 => {
-                let reference = self.affinity_process(slot, handle, 0x200)?;
+                let reference = self.process_reference(slot, handle, 0x200)?;
                 if a == 0 || a & !system_affinity() != 0 {
                     return Err(INVALID);
                 }

@@ -599,7 +599,8 @@ impl World {
                 .insert(deados_kernel::memory::Region {
                     base: module.base,
                     bytes: u64::from(module.file.image_bytes),
-                    private: false,
+                    kind: deados_kernel::memory::RegionKind::Image,
+                    allocation_protection: Protection::ExecuteRead,
                 })
                 .map_err(|_| 8u32)?;
         }
@@ -607,7 +608,8 @@ impl World {
             .insert(deados_kernel::memory::Region {
                 base: STACK,
                 bytes: stack.reserve,
-                private: false,
+                kind: deados_kernel::memory::RegionKind::Stack,
+                allocation_protection: Protection::ReadWrite,
             })
             .map_err(|_| 8u32)?;
         let tables = unsafe { &mut *(&raw mut TABLES).cast::<Tables>().add(slot) };
@@ -642,7 +644,8 @@ impl World {
             .insert(deados_kernel::memory::Region {
                 base: deados_kernel::process::startup::BASE,
                 bytes: startup_bytes as u64,
-                private: false,
+                kind: deados_kernel::memory::RegionKind::ProcessData,
+                allocation_protection: Protection::ReadWrite,
             })
             .map_err(|_| 8u32)?;
         for offset in (0..startup_bytes).step_by(4096) {

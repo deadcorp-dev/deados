@@ -79,6 +79,114 @@ pub unsafe extern "system" fn NtFreeVirtualMemory(
     }
 }
 
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtProtectVirtualMemory(
+    process: Handle,
+    base: *mut *mut c_void,
+    length: *mut usize,
+    protection: u32,
+    old: *mut u32,
+) -> i32 {
+    unsafe {
+        ntdll::invoke(
+            deados_abi::MEMORY_PROTECT_SERVICE,
+            process as u64,
+            base as u64,
+            length as u64,
+            protection as u64,
+            old as u64,
+            0,
+        )
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtQueryVirtualMemory(
+    process: Handle,
+    base: *const c_void,
+    class: u32,
+    information: *mut c_void,
+    length: usize,
+    returned: *mut usize,
+) -> i32 {
+    unsafe {
+        ntdll::invoke(
+            deados_abi::MEMORY_QUERY_SERVICE,
+            process as u64,
+            base as u64,
+            class as u64,
+            information as u64,
+            length as u64,
+            returned as u64,
+        )
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VirtualProtectEx(
+    process: Handle,
+    address: *mut c_void,
+    count: usize,
+    protection: u32,
+    old: *mut u32,
+) -> i32 {
+    let (mut base, mut length) = (address, count);
+    let status =
+        unsafe { NtProtectVirtualMemory(process, &mut base, &mut length, protection, old) };
+    if status >= 0 {
+        1
+    } else {
+        unsafe {
+            SetLastError(crate::files::status_error(status));
+        }
+        0
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VirtualProtect(
+    address: *mut c_void,
+    count: usize,
+    protection: u32,
+    old: *mut u32,
+) -> i32 {
+    unsafe { VirtualProtectEx(usize::MAX, address, count, protection, old) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VirtualQueryEx(
+    process: Handle,
+    address: *const c_void,
+    information: *mut deados_bindings::MemoryBasicInformation,
+    length: usize,
+) -> usize {
+    let mut returned = 0;
+    let status = unsafe {
+        NtQueryVirtualMemory(
+            process,
+            address,
+            0,
+            information.cast(),
+            length,
+            &mut returned,
+        )
+    };
+    if status >= 0 {
+        returned
+    } else {
+        unsafe {
+            SetLastError(crate::files::status_error(status));
+        }
+        0
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VirtualQuery(
+    address: *const c_void,
+    information: *mut deados_bindings::MemoryBasicInformation,
+    length: usize,
+) -> usize {
+    unsafe { VirtualQueryEx(usize::MAX, address, information, length) }
+}
+
 #[repr(C, align(16))]
 struct Heap {
     first: usize,

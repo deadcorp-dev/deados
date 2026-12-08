@@ -42,6 +42,28 @@ pub const WAIT_MANY_SERVICE: u64 = 0x1011;
 pub const ADDRESS_WAIT_SERVICE: u64 = 0x1012;
 pub const ADDRESS_WAKE_SERVICE: u64 = 0x1013;
 pub const AFFINITY_SERVICE: u64 = 0x1014;
+pub const MEMORY_PROTECT_SERVICE: u64 = 0x1015;
+pub const MEMORY_QUERY_SERVICE: u64 = 0x1016;
+/// AMD64 MemoryBasicInformation output. Padding is explicitly initialized.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MemoryBasicInformation {
+    pub base: u64,
+    pub allocation_base: u64,
+    pub allocation_protection: u32,
+    pub partition_id: u16,
+    pub reserved: u16,
+    pub region_size: u64,
+    pub state: u32,
+    pub protection: u32,
+    pub kind: u32,
+    pub padding: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<MemoryBasicInformation>() == 48);
+    assert!(core::mem::offset_of!(MemoryBasicInformation, region_size) == 24);
+    assert!(core::mem::offset_of!(MemoryBasicInformation, kind) == 40);
+};
 pub const MAX_WAIT_OBJECTS: usize = 64;
 #[repr(C)]
 #[derive(Clone, Copy)]

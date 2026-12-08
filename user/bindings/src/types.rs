@@ -575,3 +575,24 @@ pub struct SrwLock {
 }
 const _: () =
     assert!(core::mem::size_of::<SrwLock>() == 8 && core::mem::align_of::<SrwLock>() == 8);
+
+/// MEMORY_BASIC_INFORMATION, as exposed by the 64-bit Windows SDK.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MemoryBasicInformation {
+    pub base_address: *mut c_void,
+    pub allocation_base: *mut c_void,
+    pub allocation_protect: u32,
+    pub partition_id: u16,
+    pub reserved: u16,
+    pub region_size: usize,
+    pub state: u32,
+    pub protect: u32,
+    pub kind: u32,
+    pub padding: u32,
+}
+const _: () = {
+    assert!(size_of::<MemoryBasicInformation>() == 48);
+    assert!(core::mem::offset_of!(MemoryBasicInformation, region_size) == 24);
+    assert!(core::mem::offset_of!(MemoryBasicInformation, kind) == 40);
+};

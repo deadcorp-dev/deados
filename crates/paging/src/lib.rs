@@ -7,24 +7,55 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const PRESENT: u64 = 1;
 const USER: u64 = 4;
 const NX: u64 = 1 << 63;
+// Software bits distinguish an owned no-access leaf from an unused slot,
+// and retain the requested execute-only policy on AMD64 (which has no
+// separate hardware read bit for an executable user page).
+const NO_ACCESS: u64 = 1 << 9;
+const EXECUTE_ONLY: u64 = 1 << 10;
 /// Fixed NT-compatible system facts page. Ordinary user mappings retain their
 /// higher address range; this one read-only OS mapping has a separate API.
 pub const SYSTEM_DATA: u64 = 0x7ffe0000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protection {
+    NoAccess,
     Read,
     ReadWrite,
+    Execute,
     ExecuteRead,
+    ExecuteReadWrite,
 }
 impl Protection {
+    pub const fn readable(self) -> bool {
+        !matches!(self, Self::NoAccess)
+    }
+    pub const fn writable(self) -> bool {
+        matches!(self, Self::ReadWrite | Self::ExecuteReadWrite)
+    }
+    pub const fn executable(self) -> bool {
+        matches!(
+            self,
+            Self::Execute | Self::ExecuteRead | Self::ExecuteReadWrite
+        )
+    }
     fn flags(self) -> u64 {
-        PRESENT
-            | USER
-            | match self {
-                Self::Read => NX,
-                Self::ReadWrite => NX | 2,
-                Self::ExecuteRead => 0,
-            }
+        USER | match self {
+            Self::NoAccess => NO_ACCESS | NX,
+            Self::Read => PRESENT | NX,
+            Self::ReadWrite => PRESENT | NX | 2,
+            Self::Execute => PRESENT | EXECUTE_ONLY,
+            Self::ExecuteRead => PRESENT,
+            Self::ExecuteReadWrite => PRESENT | 2,
+        }
+    }
+    pub const fn win32(self) -> u32 {
+        match self {
+            Self::NoAccess => 1,
+            Self::Read => 2,
+            Self::ReadWrite => 4,
+            Self::Execute => 0x10,
+            Self::ExecuteRead => 0x20,
+            Self::ExecuteReadWrite => 0x40,
+        }
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -290,19 +321,50 @@ impl<'a> Builder<'a> {
             table = self.child(self.words[table][*slot])?;
         }
         let entry = self.words[table][indices[3]];
-        if entry & (PRESENT | USER) != (PRESENT | USER) {
+        if entry & USER == 0 || entry & (PRESENT | NO_ACCESS) == 0 {
             return Err(Error::Absent);
         }
         Ok(Translation {
             physical: (entry & ADDRESS) + (virtual_address & 4095),
-            protection: if entry & NX == 0 {
-                Protection::ExecuteRead
+            protection: if entry & PRESENT == 0 {
+                Protection::NoAccess
+            } else if entry & NX == 0 {
+                if entry & 2 != 0 {
+                    Protection::ExecuteReadWrite
+                } else if entry & EXECUTE_ONLY != 0 {
+                    Protection::Execute
+                } else {
+                    Protection::ExecuteRead
+                }
             } else if entry & 2 != 0 {
                 Protection::ReadWrite
             } else {
                 Protection::Read
             },
         })
+    }
+    /// Replace only the permissions of a retained leaf in an inactive root.
+    pub fn protect(
+        &mut self,
+        virtual_address: u64,
+        protection: Protection,
+    ) -> Result<Protection, Error> {
+        if virtual_address < 1 << 32 {
+            return Err(Error::KernelRange);
+        }
+        if virtual_address & 4095 != 0 {
+            return Err(Error::Address);
+        }
+        let old = self.translate(virtual_address)?;
+        let indices = Self::indices(virtual_address)?;
+        let mut table = 0;
+        for slot in &indices[..3] {
+            table = self.child(self.words[table][*slot])?;
+        }
+        // Retain the PFN and hardware accessed/dirty information.
+        let leaf = &mut self.words[table][indices[3]];
+        *leaf = old.physical | protection.flags() | (*leaf & 0x60);
+        Ok(old.protection)
     }
     pub fn unmap(&mut self, virtual_address: u64) -> Result<Translation, Error> {
         if virtual_address < 1 << 32 {
@@ -332,6 +394,53 @@ impl<'a> Builder<'a> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protection_replaces_leaf_bits_without_losing_frame_or_exposing_system_data() {
+        use super::*;
+        let mut words = [[0; 512]; 8];
+        let mut tables = Builder::new(
+            &mut words,
+            0x800000,
+            [0x200000, 0x201000, 0x202000, 0x203000],
+        )
+        .unwrap();
+        let address = 0x140000000;
+        let frame = 0x900000;
+        tables.map(address, frame, Protection::ReadWrite).unwrap();
+        let index = Builder::indices(address).unwrap();
+        let mut table = 0;
+        for slot in &index[..3] {
+            table = tables.child(tables.words[table][*slot]).unwrap();
+        }
+        for (protection, present, write, nx) in [
+            (Protection::NoAccess, false, false, true),
+            (Protection::Read, true, false, true),
+            (Protection::Execute, true, false, false),
+            (Protection::ExecuteRead, true, false, false),
+            (Protection::ExecuteReadWrite, true, true, false),
+            (Protection::ReadWrite, true, true, true),
+        ] {
+            tables.protect(address, protection).unwrap();
+            let leaf = tables.words[table][index[3]];
+            assert_eq!(leaf & ADDRESS, frame);
+            assert_eq!(leaf & PRESENT != 0, present);
+            assert_eq!(leaf & 2 != 0, write);
+            assert_eq!(leaf & NX != 0, nx);
+            assert_eq!(tables.translate(address).unwrap().protection, protection);
+        }
+        tables.protect(address, Protection::NoAccess).unwrap();
+        assert_eq!(
+            tables.map(address, 0x901000, Protection::Read),
+            Err(Error::AlreadyMapped)
+        );
+        assert_eq!(tables.unmap(address).unwrap().physical, frame);
+        assert_eq!(tables.translate(address), Err(Error::Absent));
+        assert_eq!(
+            tables.protect(SYSTEM_DATA, Protection::ReadWrite),
+            Err(Error::KernelRange)
+        );
+    }
+
     #[test]
     fn system_data_carves_one_readonly_nx_leaf_without_mutating_boot_directory() {
         use super::*;

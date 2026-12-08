@@ -163,7 +163,31 @@ address to distinguish these cases. No caller filename selects loader behavior.
 VirtualAlloc/VirtualFree call the same genuine NT reservation/commit/decommit/
 release services used by the process heap. Their supported flags/protections
 follow that service's documented profile; errors retain native status mappings.
-They do not imply VirtualProtect or additional page protections are implemented.
+VirtualProtect/VirtualProtectEx and NtProtectVirtualMemory change the
+permissions of fully committed ranges inside one private reservation. They
+preserve the backing frames, return the first page's previous protection,
+round to page boundaries and fail without modification if any page is
+uncommitted. Recommit applies the requested protection without clearing
+existing pages. Supported base protections are NOACCESS, READONLY,
+READWRITE, EXECUTE, EXECUTE_READ and EXECUTE_READWRITE. AMD64 execute-only
+pages remain hardware-readable; the requested protection is retained for
+queries. NOACCESS stays committed but has a nonpresent owned hardware leaf.
+The same stopped-root retirement used for unmapping prevents stale AP
+translations after a protection change.
+
+VirtualQuery/VirtualQueryEx and NtQueryVirtualMemory (MemoryBasicInformation)
+return the real free/reserved/committed runs, initial reservation protection,
+current page protection, and mapping type. Cross-process protection changes
+require PROCESS_VM_OPERATION. Queries require PROCESS_QUERY_INFORMATION as
+specified by the public VirtualQueryEx contract; query-limited-only handles
+are not admitted by this initial profile. This profile does not allow
+protection changes to loader-owned images, managed stacks, resource views or
+system data. Image allocation protection reports DeadOS's actual loader
+policy, not Windows's execute-write-copy section policy. Guard, copy-on-write, cache modifiers, paging-file backing and
+general shared sections remain unsupported; the lower virtual address range
+is not available to the private allocator. The `vm_protection_services.rs`
+native/guest test covers the private region ABI, protection transitions,
+rollback, decommit, child-process access and terminal access violations.
 
 HeapSetInformation supports irreversible HeapEnableTerminationOnCorruption for
 the process heap, including the null-heap process policy form. Detected invalid

@@ -12,6 +12,7 @@ pub enum SpaceError {
     Initialization,
     ForeignMemory,
     Active,
+    NotCommitted,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
@@ -202,17 +203,11 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         }
         let mut added = [0u64; N];
         let mut count = 0;
-        for page in (address..end).step_by(4096) {
-            if let Some(mapping) = self
-                .pages
-                .iter()
-                .flatten()
-                .find(|m| m.virtual_address == page)
-            {
-                if mapping.protection != protection {
-                    return Err(SpaceError::Initialization);
-                }
-            }
+        self.validate_range(address, bytes)?;
+        if self.pages.iter().flatten().any(|m| {
+            (address..end).contains(&m.virtual_address) && matches!(m.frame, Backing::Shared(_))
+        }) {
+            return Err(SpaceError::Initialization);
         }
         for page in (address..end).step_by(4096) {
             if self
@@ -232,7 +227,57 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             added[count] = page;
             count += 1;
         }
+        // Every missing page has been committed successfully. Only now
+        // change already-committed leaves, so allocation failure cannot
+        // change existing protections or contents.
+        self.protect_range(address, bytes, protection)
+            .expect("validated complete private commit");
         Ok(())
+    }
+
+    /// The whole range must belong to retained committed pages. Validate
+    /// all leaves before changing any one of them.
+    pub fn protect_range(
+        &mut self,
+        address: u64,
+        bytes: u64,
+        protection: Protection,
+    ) -> Result<Protection, SpaceError> {
+        let end = checked_range(address, bytes)?;
+        self.validate_range(address, bytes)?;
+        let mut first = None;
+        let mut count = 0u64;
+        for mapping in self
+            .pages
+            .iter()
+            .flatten()
+            .filter(|m| (address..end).contains(&m.virtual_address))
+        {
+            if matches!(mapping.frame, Backing::Shared(_)) {
+                return Err(SpaceError::Initialization);
+            }
+            if mapping.virtual_address == address {
+                first = Some(mapping.protection);
+            }
+            count += 1;
+        }
+        if count != bytes / 4096 {
+            return Err(SpaceError::NotCommitted);
+        }
+        for mapping in self
+            .pages
+            .iter_mut()
+            .flatten()
+            .filter(|m| (address..end).contains(&m.virtual_address))
+        {
+            let old = self
+                .tables
+                .protect(mapping.virtual_address, protection)
+                .expect("validated stopped leaf");
+            assert_eq!(old, mapping.protection);
+            mapping.protection = protection;
+        }
+        Ok(first.expect("nonempty validated range"))
     }
     /// Decommit a range after verifying every leaf against its retained owner.
     /// Uncommitted pages are allowed; unrelated mappings are never touched.
@@ -457,6 +502,35 @@ impl<const N: usize> AddressSpace<N> {
             })
             .map_err(SpaceError::Paging)?
     }
+    /// Same-state/protection run beginning at a page in a reservation.
+    /// The uncommitted case skips directly to the next committed leaf.
+    pub fn protection_run(&self, start: u64, end: u64) -> (Option<Protection>, u64) {
+        assert!(start < end && start & 4095 == 0 && end & 4095 == 0);
+        let protection_at = |page| {
+            self.pages
+                .iter()
+                .flatten()
+                .find(|m| m.virtual_address == page)
+                .map(|m| m.protection)
+        };
+        let protection = protection_at(start);
+        let next = if protection.is_some() {
+            let mut next = start + 4096;
+            while next < end && protection_at(next) == protection {
+                next += 4096;
+            }
+            next
+        } else {
+            self.pages
+                .iter()
+                .flatten()
+                .map(|m| m.virtual_address)
+                .filter(|&page| page > start && page < end)
+                .min()
+                .unwrap_or(end)
+        };
+        (protection, next)
+    }
     pub fn translate(&self, virtual_address: u64, access: Access) -> Option<u64> {
         let page = virtual_address & !4095;
         let mapping = self
@@ -465,9 +539,9 @@ impl<const N: usize> AddressSpace<N> {
             .flatten()
             .find(|p| p.virtual_address == page)?;
         let allowed = match access {
-            Access::Read => true,
-            Access::Write => mapping.protection == Protection::ReadWrite,
-            Access::Execute => mapping.protection == Protection::ExecuteRead,
+            Access::Read => mapping.protection.readable(),
+            Access::Write => mapping.protection.writable(),
+            Access::Execute => mapping.protection.executable(),
         };
         allowed.then_some(mapping.frame.address() + (virtual_address & 4095))
     }
@@ -780,6 +854,90 @@ mod tests {
                 Ok(())
             }
         }
+    }
+    #[test]
+    fn protection_is_atomic_and_noaccess_retains_commitment() {
+        let bytes = information();
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 8];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let mut words = [[0; 512]; 8];
+        let mut writer = Writer { initialized: 0 };
+        let mut builder = SpaceBuilder::<8>::new(
+            &mut words,
+            0x800000,
+            [0x200000, 0x201000, 0x202000, 0x203000],
+            &mut memory,
+        )
+        .unwrap();
+        let base = 0x1000000000;
+        builder
+            .map(base, Protection::ReadWrite, &[], &mut writer)
+            .unwrap();
+        let mut space = builder.seal();
+        let frame = space.translate(base, Access::Write).unwrap();
+        assert_eq!(
+            space.edit(
+                &mut words,
+                0x800000,
+                &mut memory,
+                &mut Cpu { refuse: false },
+                |edit| edit.protect_range(base, 8192, Protection::Read)
+            ),
+            Err(SpaceError::NotCommitted)
+        );
+        assert_eq!(space.translate(base, Access::Write), Some(frame));
+        assert_eq!(
+            space.edit(
+                &mut words,
+                0x800000,
+                &mut memory,
+                &mut Cpu { refuse: true },
+                |edit| edit.protect_range(base, 4096, Protection::NoAccess)
+            ),
+            Err(SpaceError::Active)
+        );
+        assert_eq!(
+            space.edit(
+                &mut words,
+                0x800000,
+                &mut memory,
+                &mut Cpu { refuse: false },
+                |edit| edit.protect_range(base, 4096, Protection::NoAccess)
+            ),
+            Ok(Protection::ReadWrite)
+        );
+        for access in [Access::Read, Access::Write, Access::Execute] {
+            assert!(!space.permits(base, 1, access));
+        }
+        assert_eq!(space.page_count(), 1);
+        assert_eq!(
+            space.protection_run(base, base + 8192),
+            (Some(Protection::NoAccess), base + 4096)
+        );
+        assert_eq!(
+            space.protection_run(base + 4096, base + 8192),
+            (None, base + 8192)
+        );
+        space
+            .edit(
+                &mut words,
+                0x800000,
+                &mut memory,
+                &mut Cpu { refuse: false },
+                |edit| edit.zeroed(base, 8192, Protection::ReadWrite, &mut writer),
+            )
+            .unwrap();
+        assert_eq!(writer.initialized, 2);
+        assert_eq!(space.translate(base, Access::Write), Some(frame));
+        assert_eq!(
+            space.protection_run(base, base + 8192),
+            (Some(Protection::ReadWrite), base + 8192)
+        );
+        space
+            .retire(&mut memory, &mut Cpu { refuse: false })
+            .unwrap();
+        assert_eq!(memory.statistics().allocated_pages, 0);
     }
     #[test]
     fn code_permissions_and_retirement_gate_preserve_owned_frames() {

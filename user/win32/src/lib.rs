@@ -105,7 +105,8 @@ pub use files::{
 };
 pub use heap::{
     GetProcessHeap, HeapAlloc, HeapFree, HeapReAlloc, HeapSetInformation, HeapSize,
-    NtAllocateVirtualMemory, NtFreeVirtualMemory, VirtualAlloc, VirtualFree,
+    NtAllocateVirtualMemory, NtFreeVirtualMemory, NtProtectVirtualMemory, NtQueryVirtualMemory,
+    VirtualAlloc, VirtualFree, VirtualProtect, VirtualProtectEx, VirtualQuery, VirtualQueryEx,
 };
 pub use modules::{
     FreeLibrary, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,

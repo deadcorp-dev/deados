@@ -38,9 +38,11 @@ impl World {
         }
         let layout = stack_layout(runtime.stack_layout, request.stack_bytes, request.flags)?;
         let mut regions = runtime.regions.clone();
-        let region = regions
+        let mut region = regions
             .choose_image(0x800000000, layout.reserve + 4096)
             .map_err(|_| NO_MEMORY)?;
+        region.kind = deados_kernel::memory::RegionKind::Stack;
+        region.allocation_protection = Protection::ReadWrite;
         regions.insert(region).map_err(|_| NO_MEMORY)?;
         let index = self
             .live_threads

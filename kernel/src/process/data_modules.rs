@@ -84,7 +84,13 @@ impl World {
             return Err(8);
         }
         let mut regions = self.task(slot).regions.clone();
-        let reservation = regions.choose_image(0x1c0000000, span).map_err(|_| 8u32)?;
+        let mut reservation = regions.choose_image(0x1c0000000, span).map_err(|_| 8u32)?;
+        reservation.kind = if image_layout {
+            deados_kernel::memory::RegionKind::Image
+        } else {
+            deados_kernel::memory::RegionKind::Mapped
+        };
+        reservation.allocation_protection = deados_kernel::memory::Protection::Read;
         regions.insert(reservation).map_err(|_| 8u32)?;
         let storage = unsafe { &mut *(&raw mut DATA_IMAGE) };
         crate::arch::smp::fill(&mut storage[..span as usize], 0);

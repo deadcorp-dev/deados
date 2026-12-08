@@ -1,11 +1,33 @@
 //! Virtual reservations are distinct from committed physical-page mappings.
+use super::Protection;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegionKind {
+    Private,
+    Image,
+    Stack,
+    ProcessData,
+    Mapped,
+}
+impl RegionKind {
+    pub const fn win32(self) -> u32 {
+        match self {
+            Self::Image => 0x1000000, // MEM_IMAGE
+            Self::Mapped => 0x40000,  // MEM_MAPPED
+            _ => 0x20000,             // MEM_PRIVATE
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Region {
     pub base: u64,
     pub bytes: u64,
-    pub private: bool,
+    pub kind: RegionKind,
+    pub allocation_protection: Protection,
 }
 impl Region {
+    pub fn private(self) -> bool {
+        self.kind == RegionKind::Private
+    }
     pub fn end(self) -> u64 {
         self.base.saturating_add(self.bytes)
     }
@@ -63,7 +85,12 @@ impl<const N: usize> Regions<N> {
         self.entries[index] = Some(region);
         Ok(())
     }
-    pub fn choose(&self, requested: u64, bytes: u64) -> Result<Region, RegionError> {
+    pub fn choose(
+        &self,
+        requested: u64,
+        bytes: u64,
+        protection: Protection,
+    ) -> Result<Region, RegionError> {
         if self.entries.iter().all(Option::is_some) {
             return Err(RegionError::Capacity);
         }
@@ -98,7 +125,8 @@ impl<const N: usize> Regions<N> {
                     return Ok(Region {
                         base: candidate,
                         bytes,
-                        private: true,
+                        kind: RegionKind::Private,
+                        allocation_protection: protection,
                     });
                 }
                 Some(_) if requested != 0 => return Err(RegionError::Conflict),
@@ -111,6 +139,14 @@ impl<const N: usize> Regions<N> {
                 }
             }
         }
+    }
+    pub fn next_base(&self, after: u64) -> Option<u64> {
+        self.entries
+            .iter()
+            .flatten()
+            .map(|region| region.base)
+            .filter(|base| *base > after)
+            .min()
     }
     pub fn reserved_bytes(&self) -> u64 {
         self.entries
@@ -162,7 +198,8 @@ impl<const N: usize> Regions<N> {
                     return Ok(Region {
                         base,
                         bytes,
-                        private: false,
+                        kind: RegionKind::Image,
+                        allocation_protection: Protection::ExecuteRead,
                     });
                 }
                 Some(end) => {
@@ -178,7 +215,7 @@ impl<const N: usize> Regions<N> {
         let index = self
             .entries
             .iter()
-            .position(|r| r.is_some_and(|r| r.base == base && !r.private))
+            .position(|r| r.is_some_and(|r| r.base == base && !r.private()))
             .ok_or(RegionError::Missing)?;
         Ok(self.entries[index].take().unwrap())
     }
@@ -186,7 +223,7 @@ impl<const N: usize> Regions<N> {
         let index = self
             .entries
             .iter()
-            .position(|r| r.is_some_and(|r| r.base == base && r.private))
+            .position(|r| r.is_some_and(|r| r.base == base && r.private()))
             .ok_or(RegionError::Missing)?;
         Ok(self.entries[index].take().unwrap())
     }
@@ -200,15 +237,16 @@ mod tests {
         let pinned = Region {
             base: 0x1000000000,
             bytes: 131072,
-            private: false,
+            kind: RegionKind::Image,
+            allocation_protection: Protection::ExecuteRead,
         };
         regions.insert(pinned).unwrap();
         assert_eq!(
-            regions.choose(pinned.base + 65536, 1),
+            regions.choose(pinned.base + 65536, 1, Protection::ReadWrite),
             Err(RegionError::Conflict)
         );
         assert_eq!(regions.release(pinned.base), Err(RegionError::Missing));
-        let first = regions.choose(0, 4097).unwrap();
+        let first = regions.choose(0, 4097, Protection::ReadWrite).unwrap();
         assert_eq!((first.base, first.bytes), (pinned.end(), 8192));
         regions.insert(first).unwrap();
         assert_eq!(
@@ -216,12 +254,18 @@ mod tests {
             Some(first),
             "an adjacent reservation does not own its neighbor's base"
         );
-        let second = regions.choose(0, 1).unwrap();
+        let second = regions.choose(0, 1, Protection::ReadWrite).unwrap();
         assert_eq!(second.base, first.base + 65536);
         assert_eq!(regions.containing(first.base + 4096, 4096), Some(first));
         assert_eq!(regions.containing(first.base + 4096, 4097), None);
         assert_eq!(regions.release(first.base).unwrap(), first);
-        assert_eq!(regions.choose(0, 4097).unwrap(), first);
-        assert_eq!(regions.choose(u64::MAX, 1), Err(RegionError::Invalid));
+        assert_eq!(
+            regions.choose(0, 4097, Protection::ReadWrite).unwrap(),
+            first
+        );
+        assert_eq!(
+            regions.choose(u64::MAX, 1, Protection::ReadWrite),
+            Err(RegionError::Invalid)
+        );
     }
 }
