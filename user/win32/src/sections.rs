@@ -1,0 +1,321 @@
+//! Win32 section clients and native ABI capture. All sharing and lifetime
+//! policy belongs to the stopped kernel memory/object owners.
+use crate::{Handle, SetLastError, ntdll};
+use core::{ffi::c_void, ptr};
+use deados_abi as abi;
+use deados_bindings::ntdll::{ObjectAttributes, UnicodeString};
+
+unsafe fn call(op: u64, a: u64, b: u64) -> i32 {
+    unsafe { ntdll::invoke(abi::SECTION_SERVICE, op, a, b, 0, 0, 0) }
+}
+fn failed(status: i32) {
+    unsafe {
+        SetLastError(crate::files::status_error(status));
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtCreateSection(
+    section: *mut Handle,
+    desired: u32,
+    attributes: *const ObjectAttributes,
+    maximum_size: *const i64,
+    protection: u32,
+    allocation: u32,
+    file: Handle,
+) -> i32 {
+    let request = abi::SectionCreate {
+        output: section as u64,
+        desired,
+        protection,
+        attributes: attributes as u64,
+        maximum_size: maximum_size as u64,
+        allocation,
+        reserved: 0,
+        file: file as u64,
+    };
+    unsafe { call(0, (&raw const request) as u64, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtOpenSection(
+    section: *mut Handle,
+    desired: u32,
+    attributes: *const ObjectAttributes,
+) -> i32 {
+    let request = abi::SectionOpen {
+        output: section as u64,
+        attributes: attributes as u64,
+        desired,
+        reserved: 0,
+    };
+    unsafe { call(1, (&raw const request) as u64, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtMapViewOfSection(
+    section: Handle,
+    process: Handle,
+    base: *mut *mut c_void,
+    zero_bits: usize,
+    commit_size: usize,
+    offset: *mut i64,
+    view_size: *mut usize,
+    inherit: u32,
+    allocation: u32,
+    protection: u32,
+) -> i32 {
+    let request = abi::SectionMap {
+        section: section as u64,
+        process: process as u64,
+        base: base as u64,
+        zero_bits: zero_bits as u64,
+        commit_size: commit_size as u64,
+        offset: offset as u64,
+        size: view_size as u64,
+        inherit,
+        allocation,
+        protection,
+        reserved: 0,
+    };
+    unsafe { call(2, (&raw const request) as u64, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtUnmapViewOfSection(process: Handle, base: *const c_void) -> i32 {
+    unsafe { call(3, process as u64, base as u64) }
+}
+
+unsafe fn named<R>(
+    name: *const u16,
+    open_if: bool,
+    op: impl FnOnce(*const ObjectAttributes) -> R,
+) -> Result<R, u32> {
+    if name.is_null() {
+        return Ok(op(ptr::null()));
+    }
+    let mut leaf = [0u16; 260];
+    let mut count = 0;
+    while count < leaf.len() {
+        let unit = unsafe { name.add(count).read() };
+        if unit == 0 {
+            break;
+        }
+        leaf[count] = unit;
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(op(ptr::null()));
+    }
+    if count == leaf.len() {
+        return Err(123);
+    }
+    let mut path = [0u16; 300];
+    const LOCAL: [u16; 6] = abi::ascii_wide("Local\\");
+    const GLOBAL: [u16; 7] = abi::ascii_wide("Global\\");
+    const SESSION: [u16; 29] = abi::ascii_wide("\\Sessions\\1\\BaseNamedObjects\\");
+    const BASE: [u16; 18] = abi::ascii_wide("\\BaseNamedObjects\\");
+    let (prefix, leaf): (&[u16], &[u16]) = if let Some(name) = leaf[..count].strip_prefix(&GLOBAL) {
+        (&BASE, name)
+    } else {
+        (
+            &SESSION,
+            leaf[..count].strip_prefix(&LOCAL).unwrap_or(&leaf[..count]),
+        )
+    };
+    if leaf.is_empty() || leaf.contains(&92) {
+        return Err(123);
+    }
+    path[..prefix.len()].copy_from_slice(prefix);
+    let length = prefix.len() + leaf.len();
+    path[prefix.len()..length].copy_from_slice(leaf);
+    let string = UnicodeString {
+        length: (length * 2) as u16,
+        maximum_length: (length * 2) as u16,
+        padding: 0,
+        buffer: path.as_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: 48,
+        padding: 0,
+        root_directory: ptr::null_mut(),
+        object_name: &string,
+        attributes: if open_if { 0x80 } else { 0 },
+        padding2: 0,
+        security_descriptor: ptr::null(),
+        security_quality_of_service: ptr::null(),
+    };
+    Ok(op(&attributes))
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateFileMappingW(
+    file: Handle,
+    security: *const c_void,
+    protect: u32,
+    high: u32,
+    low: u32,
+    name: *const u16,
+) -> Handle {
+    if !security.is_null() {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let allocation = protect & !0xff;
+    if !matches!(allocation, 0 | 0x08000000) {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let protection = protect & 0xff;
+    let desired = match protection {
+        2 | 8 => 0xf0005,
+        4 => 0xf0007,
+        _ => {
+            unsafe { SetLastError(50) };
+            return 0;
+        }
+    };
+    let bytes = ((u64::from(high) << 32) | u64::from(low)) as i64;
+    if bytes < 0 || file == usize::MAX && bytes == 0 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut handle = 0;
+    // NULL is not the Win32 INVALID_HANDLE_VALUE pagefile sentinel.
+    if file == 0 {
+        unsafe { SetLastError(6) };
+        return 0;
+    }
+    let file = if file == usize::MAX { 0 } else { file };
+    let status = unsafe {
+        named(name, true, |attributes| {
+            NtCreateSection(
+                &mut handle,
+                desired,
+                attributes,
+                if bytes == 0 { ptr::null() } else { &bytes },
+                protection,
+                0x08000000,
+                file,
+            )
+        })
+    };
+    match status {
+        Ok(status) if status >= 0 => {
+            unsafe { SetLastError(if status as u32 == 0x40000000 { 183 } else { 0 }) };
+            handle
+        }
+        Ok(status) => {
+            failed(status);
+            0
+        }
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenFileMappingW(
+    access: u32,
+    inherit: i32,
+    name: *const u16,
+) -> Handle {
+    if inherit != 0 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    if name.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if unsafe { name.read() } == 0 {
+        unsafe { SetLastError(6) };
+        return 0;
+    }
+    let mut handle = 0;
+    let desired = if access == 1 { 4 } else { access };
+    let status = unsafe {
+        named(name, false, |attrs| {
+            NtOpenSection(&mut handle, desired, attrs)
+        })
+    };
+    match status {
+        Ok(status) if status >= 0 => handle,
+        Ok(status) => {
+            failed(status);
+            0
+        }
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MapViewOfFileEx(
+    mapping: Handle,
+    access: u32,
+    high: u32,
+    low: u32,
+    bytes: usize,
+    address: *mut c_void,
+) -> *mut c_void {
+    let protection = match access {
+        2 | 3 | 6 | 7 | 0xf001f => 4,
+        4 | 5 => 2,
+        1 => 8,
+        _ => {
+            unsafe { SetLastError(50) };
+            return ptr::null_mut();
+        }
+    };
+    let mut offset = ((u64::from(high) << 32) | u64::from(low)) as i64;
+    let mut length = bytes;
+    let mut base = address;
+    let status = unsafe {
+        NtMapViewOfSection(
+            mapping,
+            usize::MAX,
+            &mut base,
+            0,
+            0,
+            &mut offset,
+            &mut length,
+            2,
+            0,
+            protection,
+        )
+    };
+    if status >= 0 {
+        base
+    } else {
+        failed(status);
+        ptr::null_mut()
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MapViewOfFile(
+    mapping: Handle,
+    access: u32,
+    high: u32,
+    low: u32,
+    bytes: usize,
+) -> *mut c_void {
+    unsafe { MapViewOfFileEx(mapping, access, high, low, bytes, ptr::null_mut()) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn UnmapViewOfFile(base: *const c_void) -> i32 {
+    let status = unsafe { NtUnmapViewOfSection(usize::MAX, base) };
+    if status >= 0 {
+        1
+    } else {
+        failed(status);
+        0
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FlushViewOfFile(base: *const c_void, bytes: usize) -> i32 {
+    let status = unsafe { call(4, base as u64, bytes as u64) };
+    if status >= 0 {
+        1
+    } else {
+        failed(status);
+        0
+    }
+}

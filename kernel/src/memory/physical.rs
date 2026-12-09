@@ -1,10 +1,23 @@
 //! Bitmap allocator for firmware RAM, excluding every retained boot resident.
 //! An allocated Frame is a non-copyable capability tied to one allocator.
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    num::NonZeroU32,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use deados_bootinfo::BootInfo;
 
 pub const PAGE_BYTES: u64 = 4096;
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+// Sixteen slot bits cover the expanded 256 MiB DOSPAGE1 geometry.
+// Keeping the owner and index in one word preserves Mapping's layout.
+const SLOT_BITS: u32 = 16;
+const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
+const OWNER_LIMIT: u64 = u64::MAX >> SLOT_BITS;
+const PAGING_WORDS: usize = super::pagefile::MAX_SLOTS.div_ceil(64);
+const _: () = assert!(super::pagefile::MAX_SLOTS <= SLOT_MASK as usize);
+// Shared commitments are independent of resident PFNs. Allow a complete
+// 8 MiB file plus other backings and system data, without reserving RAM.
+const SHARED_CAPACITY: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Range {
@@ -38,6 +51,59 @@ impl Frame {
         self.address
     }
 }
+/// Exclusively owned contiguous physical RAM for a temporary byte arena
+/// or retained immutable snapshot. No constituent Frame loan is issued.
+#[derive(Debug)]
+#[must_use = "release the run through its memory owner"]
+pub struct FrameRun {
+    address: u64,
+    pages: usize,
+    owner: u64,
+}
+impl FrameRun {
+    pub fn address(&self) -> u64 { self.address }
+    pub fn pages(&self) -> usize { self.pages }
+}
+/// One non-copyable charge against free RAM, without selecting a PFN.
+/// A charge can be converted to a resident frame only by this allocator.
+#[derive(Debug)]
+#[must_use = "materialize or release the commitment through its owner"]
+pub struct Commitment {
+    owner: u64,
+}
+/// One live, exclusive disk paging slot. Only the memory owner may issue
+/// or retire it; a released slot cannot be read by a new mapping until the
+/// entire new page has been written.
+#[derive(Debug)]
+#[must_use = "release the paging slot through its memory owner"]
+pub struct PagingSlot {
+    token: u64,
+}
+/// A disk-committed frame, from the guaranteed pool or an ordinary RAM
+/// loan. Its slot remains owned while resident, so replacement never
+/// needs a spare slot.
+#[derive(Debug)]
+pub(super) struct DiskFrame(Frame);
+impl DiskFrame {
+    pub(super) fn frame(&self) -> &Frame {
+        &self.0
+    }
+}
+impl PagingSlot {
+    pub fn index(&self) -> usize {
+        (self.token & SLOT_MASK) as usize
+    }
+    fn owner(&self) -> u64 {
+        self.token >> SLOT_BITS
+    }
+}
+const _: () = assert!(core::mem::size_of::<PagingSlot>() == 8);
+/// Reservation of both a RAM commitment and a shared-frame record.
+#[derive(Debug)]
+#[must_use = "materialize or release through the shared memory owner"]
+pub struct SharedCommitment {
+    charge: Commitment,
+}
 /// One counted capability for a shared physical page. Retaining and releasing
 /// references is serialized by the same physical-memory owner as allocation.
 #[derive(Debug)]
@@ -53,9 +119,11 @@ impl SharedFrame {
 }
 #[derive(Clone, Copy, Debug)]
 struct SharedRecord {
-    address: u64,
-    references: u32,
+    // The managed physical range is bounded to 4 GiB by from_boot.
+    address: u32,
+    references: NonZeroU32,
 }
+const _: () = assert!(core::mem::size_of::<Option<SharedRecord>>() == 8);
 
 #[derive(Debug)]
 pub struct PhysicalMemory<'a> {
@@ -65,8 +133,20 @@ pub struct PhysicalMemory<'a> {
     free: usize,
     allocated: usize,
     peak_allocated: usize,
+    pending_commit: usize,
+    pending_shared: usize,
+    paging_slots: usize,
+    paging_used: [u64; PAGING_WORDS],
+    paging_hint: usize,
+    paging_count: usize,
+    disk_pool: usize,
+    disk_resident: usize,
+    peak_commit: usize,
     ram_pages: usize,
-    shared: [Option<SharedRecord>; 16],
+    shared: [Option<SharedRecord>; SHARED_CAPACITY],
+    shared_resident: usize,
+    shared_hint: usize,
+    shared_limit: usize,
 }
 impl<'a> PhysicalMemory<'a> {
     /// The bitmap's capacity selects the managed physical range, at most 4 GiB
@@ -83,6 +163,9 @@ impl<'a> PhysicalMemory<'a> {
         }
         let mut current = NEXT_OWNER.load(Ordering::Relaxed);
         let owner = loop {
+            if current > OWNER_LIMIT {
+                return Err(Error::OwnerExhausted);
+            }
             let next = current.checked_add(1).ok_or(Error::OwnerExhausted)?;
             match NEXT_OWNER.compare_exchange_weak(
                 current,
@@ -102,8 +185,20 @@ impl<'a> PhysicalMemory<'a> {
             free: 0,
             allocated: 0,
             peak_allocated: 0,
+            pending_commit: 0,
+            pending_shared: 0,
+            paging_slots: 0,
+            paging_used: [0; PAGING_WORDS],
+            paging_hint: 0,
+            paging_count: 0,
+            disk_pool: 0,
+            disk_resident: 0,
+            peak_commit: 0,
             ram_pages: 0,
-            shared: [None; 16],
+            shared: [None; SHARED_CAPACITY],
+            shared_resident: 0,
+            shared_hint: 0,
+            shared_limit: 0,
         };
         for region in boot.regions().filter(|r| r.usable()) {
             let first = region.base.div_ceil(PAGE_BYTES);
@@ -184,9 +279,76 @@ impl<'a> PhysicalMemory<'a> {
         }
     }
     pub fn allocate(&mut self) -> Result<Frame, Error> {
-        if self.free == 0 {
+        if self.commit_available() == 0 {
             return Err(Error::Exhausted);
         }
+        self.allocate_raw()
+    }
+    /// Find a contiguous run without consuming any bitmap bits on failure.
+    /// Ordinary commitments and the reserved disk pool remain protected.
+    pub fn allocate_run(&mut self, pages: usize) -> Result<FrameRun, Error> {
+        if pages == 0 {
+            return Err(Error::Geometry);
+        }
+        if pages > self.commit_available() {
+            return Err(Error::Exhausted);
+        }
+        let mut start = 0;
+        let mut length = 0;
+        for (word_index, &word) in self.bits.iter().enumerate() {
+            let mut bit = 0;
+            while bit < 64 {
+                let shifted = word >> bit;
+                if shifted & 1 != 0 {
+                    bit += (shifted.trailing_ones() as usize).min(64 - bit);
+                    length = 0;
+                    continue;
+                }
+                let free = (shifted.trailing_zeros() as usize).min(64 - bit);
+                if length == 0 {
+                    start = word_index * 64 + bit;
+                }
+                length += free;
+                if length >= pages {
+                    self.mark(start as u64, (start + pages) as u64, true);
+                    self.free -= pages;
+                    self.allocated += pages;
+                    self.peak_allocated = self.peak_allocated.max(self.allocated);
+                    self.peak_commit = self.peak_commit.max(self.committed_pages());
+                    return Ok(FrameRun {
+                        address: start as u64 * PAGE_BYTES,
+                        pages,
+                        owner: self.owner,
+                    });
+                }
+                bit += free;
+            }
+        }
+        Err(Error::Exhausted)
+    }
+
+    /// Every PFN remains exclusively owned by the run until this operation.
+    /// A refused release returns the original capability.
+    pub fn release_run(&mut self, run: FrameRun) -> Result<(), (Error, FrameRun)> {
+        if run.owner != self.owner {
+            return Err((Error::ForeignFrame, run));
+        }
+        let start = (run.address / PAGE_BYTES) as usize;
+        let Some(end) = start.checked_add(run.pages) else {
+            return Err((Error::AllocationState, run));
+        };
+        if end > self.bits.len() * 64 || run.pages == 0 || run.pages > self.allocated
+            || (start..end).any(|p| self.bits[p / 64] & (1u64 << (p % 64)) == 0)
+        {
+            return Err((Error::AllocationState, run));
+        }
+        self.mark(start as u64, end as u64, false);
+        self.free += run.pages;
+        self.allocated -= run.pages;
+        self.hint = self.hint.min(start / 64);
+        Ok(())
+    }
+    fn allocate_raw(&mut self) -> Result<Frame, Error> {
         for offset in 0..self.bits.len() {
             let index = (self.hint + offset) % self.bits.len();
             let available = !self.bits[index];
@@ -198,6 +360,7 @@ impl<'a> PhysicalMemory<'a> {
             self.free -= 1;
             self.allocated += 1;
             self.peak_allocated = self.peak_allocated.max(self.allocated);
+            self.peak_commit = self.peak_commit.max(self.committed_pages());
             self.hint = index;
             return Ok(Frame {
                 address: ((index * 64 + bit) as u64) * PAGE_BYTES,
@@ -206,16 +369,183 @@ impl<'a> PhysicalMemory<'a> {
         }
         Err(Error::AllocationState)
     }
+    pub fn commit_available(&self) -> usize {
+        self.free - self.pending_commit - self.disk_pool.saturating_sub(self.disk_resident)
+    }
+    pub fn private_commit_available(&self) -> usize {
+        self.commit_available() + self.paging_available()
+    }
+    pub fn commit_limit(&self) -> usize {
+        self.free + self.allocated - self.disk_pool + self.paging_slots
+    }
+    pub fn committed_pages(&self) -> usize {
+        self.allocated - self.disk_resident + self.pending_commit + self.paging_count
+    }
+    pub fn pending_commit_pages(&self) -> usize {
+        self.pending_commit
+    }
+    /// Reserve a bounded resident pool for disk-committed private pages.
+    /// Ordinary RAM allocations cannot consume unused pool capacity.
+    pub fn enable_paging(&mut self, slots: usize) -> Result<(), Error> {
+        if self.paging_slots != 0 || !(1..=super::pagefile::MAX_SLOTS).contains(&slots) {
+            return Err(Error::Geometry);
+        }
+        let pool = slots.min(256).min(self.commit_available() / 4);
+        if pool < slots.min(16) {
+            return Err(Error::Exhausted);
+        }
+        self.paging_slots = slots;
+        self.disk_pool = pool;
+        Ok(())
+    }
+    pub fn paging_used_pages(&self) -> usize {
+        self.paging_count
+    }
+    pub fn paging_available(&self) -> usize {
+        self.paging_slots - self.paging_count
+    }
+    /// The reserved pool guarantees progress when ordinary RAM is fully
+    /// committed. Above that floor, disk residents may borrow uncommitted
+    /// ordinary frames. Such loans consume RAM but not a second commit charge.
+    pub fn disk_frame_available(&self) -> usize {
+        (self.disk_pool.saturating_sub(self.disk_resident) + self.commit_available())
+            .min(self.paging_slots.saturating_sub(self.disk_resident))
+    }
+    pub fn disk_resident_capacity(&self) -> usize {
+        self.disk_resident + self.disk_frame_available()
+    }
+    pub fn borrowed_disk_pages(&self) -> usize {
+        self.disk_resident.saturating_sub(self.disk_pool)
+    }
+    pub fn disk_resident_pages(&self) -> usize {
+        self.disk_resident
+    }
+    pub fn disk_pool_pages(&self) -> usize {
+        self.disk_pool
+    }
+    pub(super) fn reserve_paging_slot(&mut self) -> Result<PagingSlot, Error> {
+        if self.paging_count == self.paging_slots {
+            return Err(Error::Exhausted);
+        }
+        let words = self.paging_slots.div_ceil(64);
+        // Search free bits one word at a time. Keep the next allocation
+        // near the last one; large commits no longer rescan every live slot.
+        for delta in 0..words {
+            let index = (self.paging_hint + delta) % words;
+            let valid = (self.paging_slots - index * 64).min(64);
+            // Mask the unused tail of the final word (including slot 65535
+            // for the maximum image); it can never become a capability.
+            let mask = u64::MAX >> (64 - valid);
+            let free = !self.paging_used[index] & mask;
+            if free == 0 {
+                continue;
+            }
+            let bit = free.trailing_zeros() as usize;
+            self.paging_used[index] |= 1u64 << bit;
+            self.paging_count += 1;
+            self.paging_hint = index;
+            return Ok(PagingSlot {
+                token: (self.owner << SLOT_BITS) | (index * 64 + bit) as u64,
+            });
+        }
+        // The count and valid bits must agree.
+        Err(Error::AllocationState)
+    }
+    /// Admission of a new private commitment (as opposed to moving an
+    /// already charged RAM page to disk).
+    pub(super) fn reserve_disk_commit(&mut self) -> Result<PagingSlot, Error> {
+        let slot = self.reserve_paging_slot()?;
+        self.peak_commit = self.peak_commit.max(self.committed_pages());
+        Ok(slot)
+    }
+    pub(super) fn owns_paging_slot(&self, slot: &PagingSlot) -> bool {
+        let index = slot.index();
+        slot.owner() == self.owner
+            && index < self.paging_slots
+            && self.paging_used[index / 64] & (1u64 << (index % 64)) != 0
+    }
+    pub(super) fn release_paging_slot(
+        &mut self,
+        slot: PagingSlot,
+    ) -> Result<(), (Error, PagingSlot)> {
+        if !self.owns_paging_slot(&slot) {
+            return Err((Error::ForeignFrame, slot));
+        }
+        let index = slot.index();
+        self.paging_used[index / 64] &= !(1u64 << (index % 64));
+        self.paging_count -= 1;
+        // Prefer the freshly made hole, without touching a different word.
+        self.paging_hint = index / 64;
+        Ok(())
+    }
+    pub(super) fn allocate_disk_frame(&mut self) -> Result<DiskFrame, Error> {
+        if self.disk_frame_available() == 0 {
+            return Err(Error::Exhausted);
+        }
+        self.disk_resident += 1;
+        match self.allocate_raw() {
+            Ok(frame) => Ok(DiskFrame(frame)),
+            Err(error) => {
+                self.disk_resident -= 1;
+                Err(error)
+            }
+        }
+    }
+    pub(super) fn owns_disk_frame(&self, frame: &DiskFrame) -> bool {
+        self.disk_resident != 0 && self.owns(frame.frame())
+    }
+    pub(super) fn release_disk_frame(&mut self, frame: DiskFrame) {
+        assert!(self.owns_disk_frame(&frame));
+        self.release(frame.0).expect("retired disk-resident frame");
+        self.disk_resident -= 1;
+    }
+    pub fn peak_committed_pages(&self) -> usize {
+        self.peak_commit
+    }
+
+    pub fn reserve_commit(&mut self) -> Result<Commitment, Error> {
+        if self.commit_available() == 0 {
+            return Err(Error::Exhausted);
+        }
+        self.pending_commit += 1;
+        self.peak_commit = self.peak_commit.max(self.committed_pages());
+        Ok(Commitment { owner: self.owner })
+    }
+    pub(super) fn owns_commit(&self, commit: &Commitment) -> bool {
+        commit.owner == self.owner && self.pending_commit != 0
+    }
+    pub(super) fn release_commit(&mut self, commit: Commitment) -> Result<(), (Error, Commitment)> {
+        if !self.owns_commit(&commit) {
+            return Err((Error::ForeignFrame, commit));
+        }
+        self.pending_commit -= 1;
+        Ok(())
+    }
+    pub(super) fn materialize_commit(
+        &mut self,
+        commit: Commitment,
+    ) -> Result<Frame, (Error, Commitment)> {
+        if !self.owns_commit(&commit) {
+            return Err((Error::ForeignFrame, commit));
+        }
+        self.pending_commit -= 1;
+        match self.allocate() {
+            Ok(frame) => Ok(frame),
+            Err(error) => {
+                self.pending_commit += 1;
+                Err((error, commit))
+            }
+        }
+    }
     /// Failed release returns the unchanged capability to its actual owner.
     pub fn release(&mut self, frame: Frame) -> Result<(), (Error, Frame)> {
         if frame.owner != self.owner {
             return Err((Error::ForeignFrame, frame));
         }
-        if self
-            .shared
+        if self.shared[..self.shared_limit]
             .iter()
             .flatten()
-            .any(|r| r.address == frame.address)
+            .any(|r| u64::from(r.address) == frame.address)
         {
             return Err((Error::AllocationState, frame));
         }
@@ -231,6 +561,9 @@ impl<'a> PhysicalMemory<'a> {
         self.hint = self.hint.min(word);
         Ok(())
     }
+    pub(super) fn identity(&self) -> u64 {
+        self.owner
+    }
     pub fn statistics(&self) -> Statistics {
         Statistics {
             free_pages: self.free,
@@ -244,17 +577,92 @@ impl<'a> PhysicalMemory<'a> {
     pub fn ram_pages(&self) -> usize {
         self.ram_pages
     }
+    pub fn shared_available(&self) -> usize {
+        SHARED_CAPACITY - self.shared_resident - self.pending_shared
+    }
+    pub fn pending_shared_pages(&self) -> usize {
+        self.pending_shared
+    }
+    pub fn reserve_shared_commit(&mut self) -> Result<SharedCommitment, Error> {
+        if self.shared_available() == 0 {
+            return Err(Error::Exhausted);
+        }
+        let charge = self.reserve_commit()?;
+        self.pending_shared += 1;
+        Ok(SharedCommitment { charge })
+    }
+    pub fn release_shared_commit(
+        &mut self,
+        commit: SharedCommitment,
+    ) -> Result<(), (Error, SharedCommitment)> {
+        if self.pending_shared == 0 || !self.owns_commit(&commit.charge) {
+            return Err((Error::ForeignFrame, commit));
+        }
+        self.release_commit(commit.charge)
+            .expect("validated shared charge");
+        self.pending_shared -= 1;
+        Ok(())
+    }
+    pub fn materialize_shared_commit(
+        &mut self,
+        commit: SharedCommitment,
+    ) -> Result<SharedFrame, (Error, SharedCommitment)> {
+        if self.pending_shared == 0 || !self.owns_commit(&commit.charge) {
+            return Err((Error::ForeignFrame, commit));
+        }
+        let frame = match self.materialize_commit(commit.charge) {
+            Ok(frame) => frame,
+            Err((error, charge)) => return Err((error, SharedCommitment { charge })),
+        };
+        self.pending_shared -= 1;
+        Ok(self.share(frame).expect("reserved shared record"))
+    }
+    /// Only the final shared owner may return a resident PFN to a reserved,
+    /// nonresident shared page. A caller with aliases receives its unchanged
+    /// capability; the physical frame cannot be reused prematurely.
+    pub fn dematerialize_shared(
+        &mut self,
+        frame: SharedFrame,
+    ) -> Result<SharedCommitment, (Error, SharedFrame)> {
+        if frame.owner != self.owner {
+            return Err((Error::ForeignFrame, frame));
+        }
+        let Some(record) = self.shared[..self.shared_limit]
+            .iter()
+            .flatten()
+            .find(|r| u64::from(r.address) == frame.address)
+        else {
+            return Err((Error::AllocationState, frame));
+        };
+        if record.references.get() != 1 {
+            return Err((Error::AllocationState, frame));
+        }
+        self.release_shared(frame).expect("exclusive shared owner");
+        // Releasing the sole shared frame made both resources available.
+        Ok(self
+            .reserve_shared_commit()
+            .expect("released shared page and record"))
+    }
     pub fn share(&mut self, frame: Frame) -> Result<SharedFrame, (Error, Frame)> {
         if !self.owns(&frame) {
             return Err((Error::ForeignFrame, frame));
         }
-        let Some(slot) = self.shared.iter_mut().find(|r| r.is_none()) else {
+        if self.shared_available() == 0 {
+            return Err((Error::Exhausted, frame));
+        }
+        let Some(index) = (0..SHARED_CAPACITY)
+            .map(|i| (self.shared_hint + i) % SHARED_CAPACITY)
+            .find(|&i| self.shared[i].is_none())
+        else {
             return Err((Error::Exhausted, frame));
         };
-        *slot = Some(SharedRecord {
-            address: frame.address,
-            references: 1,
+        self.shared_limit = self.shared_limit.max(index + 1);
+        self.shared[index] = Some(SharedRecord {
+            address: u32::try_from(frame.address).expect("managed physical address"),
+            references: NonZeroU32::MIN,
         });
+        self.shared_resident += 1;
+        self.shared_hint = (index + 1) % SHARED_CAPACITY;
         Ok(SharedFrame {
             address: frame.address,
             owner: frame.owner,
@@ -264,11 +672,10 @@ impl<'a> PhysicalMemory<'a> {
         if frame.owner != self.owner {
             return Err(Error::ForeignFrame);
         }
-        let record = self
-            .shared
+        let record = self.shared[..self.shared_limit]
             .iter_mut()
             .flatten()
-            .find(|r| r.address == frame.address)
+            .find(|r| u64::from(r.address) == frame.address)
             .ok_or(Error::AllocationState)?;
         record.references = record.references.checked_add(1).ok_or(Error::Exhausted)?;
         Ok(SharedFrame {
@@ -276,23 +683,43 @@ impl<'a> PhysicalMemory<'a> {
             owner: frame.owner,
         })
     }
+    /// The shared owner may retire its indexing reference once no mapped
+    /// alias retains this capability. This is not a physical-address lookup
+    /// for callers without a counted frame.
+    pub fn shared_reference_count(&self, frame: &SharedFrame) -> Option<u32> {
+        if frame.owner != self.owner {
+            return None;
+        }
+        self.shared[..self.shared_limit]
+            .iter()
+            .flatten()
+            .find(|r| u64::from(r.address) == frame.address)
+            .map(|r| r.references.get())
+    }
     pub fn release_shared(&mut self, frame: SharedFrame) -> Result<(), (Error, SharedFrame)> {
         if frame.owner != self.owner {
             return Err((Error::ForeignFrame, frame));
         }
-        let Some(index) = self
-            .shared
+        let Some(index) = self.shared[..self.shared_limit]
             .iter()
-            .position(|r| r.is_some_and(|r| r.address == frame.address))
+            .position(|r| r.is_some_and(|r| u64::from(r.address) == frame.address))
         else {
             return Err((Error::AllocationState, frame));
         };
         let record = self.shared[index].as_mut().unwrap();
-        if record.references > 1 {
-            record.references -= 1;
+        if record.references.get() > 1 {
+            record.references = NonZeroU32::new(record.references.get() - 1).unwrap();
             return Ok(());
         }
         self.shared[index] = None;
+        self.shared_resident -= 1;
+        self.shared_hint = index;
+        if index + 1 == self.shared_limit {
+            self.shared_limit = self.shared[..index]
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |i| i + 1);
+        }
         self.release(Frame {
             address: frame.address,
             owner: frame.owner,
@@ -302,20 +729,18 @@ impl<'a> PhysicalMemory<'a> {
     }
     pub(super) fn owns_shared(&self, frame: &SharedFrame) -> bool {
         frame.owner == self.owner
-            && self
-                .shared
+            && self.shared[..self.shared_limit]
                 .iter()
                 .flatten()
-                .any(|r| r.address == frame.address && r.references > 0)
+                .any(|r| u64::from(r.address) == frame.address)
     }
     pub(super) fn owns(&self, frame: &Frame) -> bool {
         let index = (frame.address / PAGE_BYTES) as usize;
         frame.owner == self.owner
-            && !self
-                .shared
+            && !self.shared[..self.shared_limit]
                 .iter()
                 .flatten()
-                .any(|r| r.address == frame.address)
+                .any(|r| u64::from(r.address) == frame.address)
             && self
                 .bits
                 .get(index / 64)
@@ -325,6 +750,7 @@ impl<'a> PhysicalMemory<'a> {
 
 #[cfg(test)]
 mod tests {
+
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
@@ -345,6 +771,119 @@ mod tests {
         bytes[..4].copy_from_slice(&length.to_le_bytes());
         bytes
     }
+    #[test]
+    fn contiguous_runs_preserve_ordinary_commitment_and_refuse_fragmentation_atomically() {
+        let mut bytes = boot_map();
+        bytes[32..40].copy_from_slice(&0x100000u64.to_le_bytes());
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 8];
+        let mut other_bits = [0; 8];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let mut other = PhysicalMemory::from_boot(&boot, &mut other_bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        // A run crossing a bitmap-word boundary is one exclusive owner.
+        let run = memory.allocate_run(65).unwrap();
+        assert_eq!(run.pages(), 65);
+        assert_eq!(memory.statistics().free_pages, free - 65);
+        assert_eq!(memory.committed_pages(), 65);
+        let (error, run) = other.release_run(run).unwrap_err();
+        assert_eq!(error, Error::ForeignFrame);
+        memory.release_run(run).unwrap();
+        assert_eq!(memory.statistics().free_pages, free);
+        assert!(matches!(memory.allocate_run(0), Err(Error::Geometry)));
+        let mut held = Vec::new();
+        while let Ok(frame) = memory.allocate() {
+            held.push(frame);
+        }
+        let mut retained = Vec::new();
+        for (index, frame) in held.into_iter().enumerate() {
+            if index % 2 == 0 { memory.release(frame).unwrap(); } else { retained.push(frame); }
+        }
+        let before = memory.statistics();
+        assert!(before.free_pages > 2);
+        assert!(matches!(memory.allocate_run(2), Err(Error::Exhausted)));
+        assert_eq!(memory.statistics(), before);
+        for frame in retained { memory.release(frame).unwrap(); }
+        let mut commitment = Vec::new();
+        for _ in 0..free - 3 {
+            commitment.push(memory.reserve_commit().unwrap());
+        }
+        assert!(matches!(memory.allocate_run(4), Err(Error::Exhausted)));
+        let run = memory.allocate_run(3).unwrap();
+        assert_eq!(memory.commit_available(), 0);
+        memory.release_run(run).unwrap();
+        for charge in commitment { memory.release_commit(charge).unwrap(); }
+        assert_eq!(memory.statistics().free_pages, free);
+        assert_eq!(memory.committed_pages(), 0);
+    }
+    #[test]
+    fn individually_owned_cache_pages_fit_fragmented_ram() {
+        let bytes = boot_map();
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 8];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        let mut held = Vec::new();
+        while let Ok(frame) = memory.allocate() {
+            held.push(frame);
+        }
+        assert_eq!(held.len(), free);
+        let mut available = Vec::new();
+        for (index, frame) in held.into_iter().enumerate() {
+            if index % 2 == 0 {
+                memory.release(frame).unwrap();
+            } else {
+                available.push(frame);
+            }
+        }
+        let mut cache = Vec::new();
+        while let Ok(frame) = memory.allocate() {
+            cache.push(frame);
+        }
+        assert_eq!(cache.len() + available.len(), free);
+        assert!(
+            cache
+                .windows(2)
+                .all(|w| w[1].address() - w[0].address() >= 8192)
+        );
+        for frame in cache.into_iter().chain(available) {
+            memory.release(frame).unwrap();
+        }
+        assert_eq!(memory.statistics().free_pages, free);
+        assert_eq!(memory.committed_pages(), 0);
+    }
+
+    #[test]
+    fn reserved_commitments_protect_capacity_and_release_without_pfn() {
+        let bytes = boot_map();
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 8];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        let mut charges = vec![];
+        for _ in 0..free {
+            charges.push(memory.reserve_commit().unwrap());
+        }
+        assert_eq!(memory.statistics().free_pages, free);
+        assert_eq!(memory.statistics().allocated_pages, 0);
+        assert_eq!(memory.committed_pages(), free);
+        assert_eq!(memory.peak_committed_pages(), free);
+        assert_eq!(memory.commit_available(), 0);
+        assert!(matches!(memory.allocate(), Err(Error::Exhausted)));
+        assert!(matches!(memory.reserve_commit(), Err(Error::Exhausted)));
+        let frame = memory.materialize_commit(charges.pop().unwrap()).unwrap();
+        assert_eq!(memory.committed_pages(), free);
+        assert_eq!(memory.statistics().allocated_pages, 1);
+        assert!(matches!(memory.allocate(), Err(Error::Exhausted)));
+        memory.release(frame).unwrap();
+        for c in charges {
+            memory.release_commit(c).unwrap();
+        }
+        assert_eq!(memory.statistics().free_pages, free);
+        assert_eq!(memory.committed_pages(), 0);
+        assert_eq!(memory.commit_available(), free);
+    }
+
     #[test]
     fn ram_count_unifies_partial_overlapping_and_reserved_firmware_before_boot_loans() {
         let mut bytes = vec![0; 8];
@@ -418,6 +957,144 @@ mod tests {
                 ..before
             }
         );
+    }
+    #[test]
+    fn full_expanded_paging_bitmap_never_wraps_and_recycles_high_slots() {
+        let mut bytes = boot_map();
+        bytes[32..40].copy_from_slice(&(4u64 * 1024 * 1024).to_le_bytes());
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 64];
+        let mut foreign_bits = [0; 64];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let mut foreign = PhysicalMemory::from_boot(&boot, &mut foreign_bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        let max = super::super::pagefile::MAX_SLOTS;
+        memory.enable_paging(max).unwrap();
+        foreign.enable_paging(max).unwrap();
+        let mut slots: Vec<Option<PagingSlot>> = Vec::new();
+        for index in 0..max {
+            let slot = memory.reserve_disk_commit().unwrap();
+            assert_eq!(slot.index(), index);
+            slots.push(Some(slot));
+        }
+        assert_eq!(memory.paging_used_pages(), max);
+        assert_eq!(memory.committed_pages(), max);
+        assert_eq!(memory.statistics().free_pages, free);
+        assert!(matches!(
+            memory.reserve_disk_commit(),
+            Err(Error::Exhausted)
+        ));
+        let slot = slots[max - 1].take().unwrap();
+        let (error, slot) = foreign.release_paging_slot(slot).unwrap_err();
+        assert_eq!(error, Error::ForeignFrame);
+        assert_eq!(slot.index(), max - 1);
+        assert_eq!(foreign.paging_used_pages(), 0);
+        slots[max - 1] = Some(slot);
+        // Exercise the old ten-bit boundary and both ends of the new
+        // bitmap, including its partial last word.
+        let holes = [0, 1022, 1023, 32768, max - 1];
+        for index in holes {
+            memory
+                .release_paging_slot(slots[index].take().unwrap())
+                .unwrap();
+        }
+        let mut reused = Vec::new();
+        for _ in holes {
+            let slot = memory.reserve_disk_commit().unwrap();
+            let index = slot.index();
+            assert!(holes.contains(&index));
+            assert!(slots[index].is_none());
+            slots[index] = Some(slot);
+            reused.push(index);
+        }
+        reused.sort_unstable();
+        assert_eq!(&reused[..], &holes);
+        assert!(matches!(
+            memory.reserve_disk_commit(),
+            Err(Error::Exhausted)
+        ));
+        for slot in slots.into_iter().flatten() {
+            memory.release_paging_slot(slot).unwrap();
+        }
+        assert_eq!(memory.paging_available(), max);
+        assert_eq!(memory.committed_pages(), 0);
+        assert_eq!(memory.statistics().free_pages, free);
+    }
+
+    #[test]
+    fn disk_residency_borrows_only_uncommitted_ram_above_reserved_floor() {
+        let mut bytes = boot_map();
+        bytes[32..40].copy_from_slice(&(4u64 * 1024 * 1024).to_le_bytes());
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 64];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        memory.enable_paging(500).unwrap();
+        let floor = memory.disk_pool_pages();
+        assert!(floor < 500 && floor >= 16);
+        let ordinary = memory.commit_available();
+        let mut slots = Vec::new();
+        let mut frames = Vec::new();
+        for _ in 0..500 {
+            slots.push(memory.reserve_disk_commit().unwrap());
+            frames.push(memory.allocate_disk_frame().unwrap());
+        }
+        assert_eq!(memory.disk_resident_pages(), 500);
+        assert_eq!(memory.borrowed_disk_pages(), 500 - floor);
+        assert_eq!(memory.committed_pages(), 500);
+        assert_eq!(memory.commit_available(), ordinary - (500 - floor));
+        assert_eq!(memory.disk_frame_available(), 0);
+        for frame in frames {
+            memory.release_disk_frame(frame);
+        }
+        for slot in slots {
+            memory.release_paging_slot(slot).unwrap();
+        }
+        assert_eq!(memory.statistics().free_pages, free);
+        assert_eq!(memory.commit_available(), ordinary);
+        assert_eq!(memory.committed_pages(), 0);
+        assert_eq!(memory.borrowed_disk_pages(), 0);
+    }
+    #[test]
+    fn large_shared_backing_charges_and_aliases_recycle_records() {
+        let mut bytes = boot_map();
+        // Increase the first usable memory extent to 64 MiB.
+        bytes[32..40].copy_from_slice(&(64u64 * 1024 * 1024).to_le_bytes());
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 1024];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        let available = memory.shared_available();
+        assert_eq!(available, SHARED_CAPACITY);
+        let mut pending = Vec::new();
+        for _ in 0..available {
+            pending.push(memory.reserve_shared_commit().unwrap());
+        }
+        assert_eq!(memory.shared_available(), 0);
+        assert!(matches!(
+            memory.reserve_shared_commit(),
+            Err(Error::Exhausted)
+        ));
+        assert_eq!(memory.statistics().free_pages, free);
+        // Materialization consumes the already-reserved record, not a
+        // second record, even when no new commitment can be admitted.
+        let first = memory
+            .materialize_shared_commit(pending.pop().unwrap())
+            .unwrap();
+        let alias = memory.retain_shared(&first).unwrap();
+        assert_eq!(memory.shared_available(), 0);
+        let (_, first) = memory.dematerialize_shared(first).unwrap_err();
+        memory.release_shared(alias).unwrap();
+        let first = memory.dematerialize_shared(first).unwrap();
+        assert_eq!(memory.shared_available(), 0);
+        memory.release_shared_commit(first).unwrap();
+        assert_eq!(memory.shared_available(), 1);
+        for charge in pending {
+            memory.release_shared_commit(charge).unwrap();
+        }
+        assert_eq!(memory.shared_available(), available);
+        assert_eq!(memory.statistics().free_pages, free);
+        assert_eq!(memory.committed_pages(), 0);
     }
     #[test]
     fn pages_never_include_partial_firmware_or_boot_reservations() {

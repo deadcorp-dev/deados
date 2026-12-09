@@ -203,8 +203,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             let bytes = unsafe {
                 core::slice::from_raw_parts_mut(captured.as_mut_ptr().cast::<u8>(), b as usize * 2)
             };
-            physical::read_user(world.task(slot).space.as_ref().unwrap(), a, bytes)
-                .map_err(|_| ())?;
+            world.capture_user(slot, a, bytes).map_err(|_| ())?;
             world.gui.clipboard.replace(&captured[..b as usize])?;
             1
         }
@@ -217,6 +216,12 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 if a & 1 != 0 {
                     return Err(());
                 }
+                world.prepare_user_write(slot, a, (required * 2) as u64)?;
+                let text = world
+                    .gui
+                    .clipboard
+                    .text()
+                    .expect("retained clipboard contents");
                 let bytes = unsafe {
                     core::slice::from_raw_parts(text.as_ptr().cast::<u8>(), required * 2)
                 };
@@ -568,14 +573,15 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     let buffer = unsafe {
                         core::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), count * 4)
                     };
-                    physical::read_user(
-                        world.task(slot).space.as_ref().unwrap(),
-                        packet.pixels
-                            + u64::from(source_row) * u64::from(packet.stride)
-                            + u64::from(x) * 4,
-                        buffer,
-                    )
-                    .map_err(|_| ())?;
+                    world
+                        .capture_user(
+                            slot,
+                            packet.pixels
+                                + u64::from(source_row) * u64::from(packet.stride)
+                                + u64::from(x) * 4,
+                            buffer,
+                        )
+                        .map_err(|_| ())?;
                     world
                         .gui
                         .blit_row(

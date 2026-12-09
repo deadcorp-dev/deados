@@ -8,12 +8,13 @@ use crate::{
     },
     drivers::{clock::Clock, display::Display, input::Controller, serial::Serial},
 };
-use core::{fmt::Write, mem::MaybeUninit};
+use core::{cell::RefCell, fmt::Write, mem::MaybeUninit};
 use deados_abi as abi;
 use deados_kernel::{
     executive::{Scheduler, ThreadId},
     memory::{
-        AddressSpace, PageInitializer, PhysicalMemory, Protection, SharedFrame, SpaceBuilder,
+        AddressSpace, MappingDemand, PageInitializer, PhysicalMemory, Protection, ReadAhead,
+        SharedFrame, SpaceBuilder, SpaceError,
     },
     objects::{Handle, HandleFlags, ObjectStore, Reference, Secured},
     power::{Action, Manager, SleepState},
@@ -29,16 +30,21 @@ const SLOTS: usize = 6;
 const THREAD_SLOTS: usize = 24;
 const HANDLES: usize = 128;
 const TLS_SLOTS: usize = 1088;
-const IMAGE_BYTES: usize = 1048576;
 const STACK: u64 = 0x700000000;
-const PAGE_CAPACITY: usize = 2048;
-const TABLE_PAGES: usize = 64;
+// All desktop mappings use sparse physical metadata groups.
+const INLINE_MAPPINGS: usize = 0;
 #[path = "affinity.rs"]
 mod affinity;
 #[path = "faults.rs"]
 mod faults;
 #[path = "loader.rs"]
 mod loader;
+#[path = "image_pool.rs"]
+mod image_pool;
+#[path = "image_sources.rs"]
+mod image_sources;
+#[path = "sections.rs"]
+mod sections;
 #[path = "snapshot.rs"]
 mod snapshot;
 #[path = "stack_growth.rs"]
@@ -47,11 +53,6 @@ mod stack_growth;
 mod synchronization;
 #[path = "threads.rs"]
 mod threads;
-#[repr(C, align(4096))]
-#[derive(Clone, Copy)]
-struct Tables([[u64; 512]; TABLE_PAGES]);
-static mut TABLES: [Tables; SLOTS] = [Tables([[0; 512]; TABLE_PAGES]); SLOTS];
-static mut IMAGES: [[u8; IMAGE_BYTES]; SLOTS] = [[0; IMAGE_BYTES]; SLOTS];
 // Desktop and application surfaces coexist at the largest admitted mode.
 static mut ARENA: [u8; 24 * 1024 * 1024] = [0; 24 * 1024 * 1024];
 static mut FONT_SCRATCH: [i32; 8192] = [0; 8192];
@@ -88,8 +89,10 @@ pub(crate) struct Task {
 }
 #[derive(Debug)]
 pub(crate) struct ProcessRuntime {
-    pub(crate) space: Option<AddressSpace<PAGE_CAPACITY>>,
+    pub(crate) space: Option<AddressSpace<INLINE_MAPPINGS>>,
     pub(crate) regions: deados_kernel::memory::Regions<256>,
+    read_ahead: ReadAhead,
+    file_read_ahead: ReadAhead,
     stack_layout: deados_kernel::process::StackLayout,
     tls_mask: [u64; TLS_SLOTS / 64],
 }
@@ -128,9 +131,22 @@ impl Secured for ThreadObject {
 pub(crate) struct World {
     memory: PhysicalMemory<'static>,
     shared_data: Option<SharedFrame>,
-    pub(crate) processes: ObjectStore<Process<'static, 'static, HANDLES>, SLOTS>,
+    image_pool: image_pool::ImagePool,
+    image_sources: image_sources::ImageSources,
+    image_pressure: deados_kernel::memory::ImagePressure,
+    image_sweep_start: usize,
+    pub(crate) processes: ObjectStore<Process<'static, HANDLES>, SLOTS>,
     thread_objects: ObjectStore<ThreadObject, 64>,
     sync_objects: ObjectStore<synchronization::SyncObject, 128>,
+    section_objects: ObjectStore<sections::Section, 8>,
+    section_backings: ObjectStore<sections::Backing, 8>,
+    section_views: [[Option<sections::View>; 32]; SLOTS],
+    deferred_sections: [Option<Reference>; 8],
+    cache_pressure: deados_kernel::memory::CachePressure,
+    cache_sweep_start: usize,
+    private_pressure: deados_kernel::memory::PrivatePressure,
+    private_sweep_start: usize,
+    disk_victim_start: usize,
     snapshots: ObjectStore<snapshot::Snapshot, 16>,
     pub(crate) scheduler: Scheduler<Task, THREAD_SLOTS, { arch::smp::MAX_CPUS }>,
     pub(crate) registry: Registry<'static, 2>,
@@ -150,6 +166,10 @@ pub(crate) struct World {
     pub(crate) module_transactions: [Option<loader::Transaction>; SLOTS],
     pub(crate) files: crate::init::files::SystemVolume,
     pub(crate) storage: Option<crate::io::DataVolume>,
+    // Capturing input buffers is a logical read of the address space,
+    // including nonresident private bytes. The stopped BSP exclusively
+    // owns the disk; RefCell permits this I/O through a shared World loan.
+    paging: Option<RefCell<crate::io::PagingDevice>>,
     pub(crate) devices: crate::io::Devices,
     pub(crate) boot_environment: deados_parameters::environment::Block<4096>,
     boot_version: [u32; 3],
@@ -195,10 +215,31 @@ pub(crate) unsafe fn run(
         mut devices,
         disk,
     } = services;
-    let mut storage = unsafe {
-        crate::init::storage::mount(&mut files, disk, core::mem::take(&mut devices.external))
+    let [d, e, f, g, paging_disk] = core::mem::take(&mut devices.external);
+    let mut storage = unsafe { crate::init::storage::mount(&mut files, disk, [d, e, f, g]) }
+        .expect("owned data volume mount");
+    let paging = paging_disk.map(crate::io::PagingDevice::mount);
+    if let Some(device) = &paging {
+        if device.slots() != 0 {
+            match memory.enable_paging(device.slots()) {
+                Ok(()) => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: paging commitment slots={} pool={} limit={}",
+                        device.slots(),
+                        memory.disk_pool_pages(),
+                        memory.commit_limit()
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: paging commitment disabled {error:?}"
+                    );
+                }
+            }
+        }
     }
-    .expect("owned data volume mount");
     let _ = writeln!(
         Serial::emergency(),
         "deados: persistent storage mounted={}",
@@ -212,6 +253,7 @@ pub(crate) unsafe fn run(
         crate::init::storage::verify(
             &mut files,
             storage.as_mut().expect("verification data disk"),
+            &mut memory,
         );
     }
     for path in &crate::init::files::PROGRAMS[..if verify_providers {
@@ -267,9 +309,22 @@ pub(crate) unsafe fn run(
     let world = World {
         memory,
         shared_data,
+        image_pool: unsafe { image_pool::ImagePool::new() },
+        image_sources: image_sources::ImageSources::new(),
+        image_pressure: deados_kernel::memory::ImagePressure::default(),
+        image_sweep_start: 0,
         processes: ObjectStore::new().unwrap(),
         thread_objects: ObjectStore::new().unwrap(),
         sync_objects: ObjectStore::new().unwrap(),
+        section_objects: ObjectStore::new().unwrap(),
+        section_backings: ObjectStore::new().unwrap(),
+        section_views: core::array::from_fn(|_| core::array::from_fn(|_| None)),
+        deferred_sections: core::array::from_fn(|_| None),
+        cache_pressure: deados_kernel::memory::CachePressure::default(),
+        cache_sweep_start: 0,
+        private_pressure: deados_kernel::memory::PrivatePressure::default(),
+        private_sweep_start: 0,
+        disk_victim_start: 0,
         snapshots: ObjectStore::new().unwrap(),
         scheduler: Scheduler::new(),
         boot_environment: crate::init::environment::load(&registry),
@@ -290,6 +345,7 @@ pub(crate) unsafe fn run(
         module_transactions: [const { None }; SLOTS],
         files,
         storage,
+        paging: paging.map(RefCell::new),
         devices,
         verify_registry,
         verify_providers,
@@ -440,26 +496,30 @@ impl World {
         &mut self,
         slot: usize,
         action: impl FnOnce(
-            &mut deados_kernel::memory::SpaceEditor<'_, '_, '_, '_, PAGE_CAPACITY>,
+            &mut deados_kernel::memory::SpaceEditor<'_, '_, '_, '_, INLINE_MAPPINGS>,
+        ) -> Result<R, deados_kernel::memory::SpaceError>,
+    ) -> Result<R, deados_kernel::memory::SpaceError> {
+        self.edit_space_paged(slot, |editor, _| action(editor))
+    }
+    fn edit_space_paged<R>(
+        &mut self,
+        slot: usize,
+        action: impl FnOnce(
+            &mut deados_kernel::memory::SpaceEditor<'_, '_, '_, '_, INLINE_MAPPINGS>,
+            Option<&mut crate::io::PagingDisk>,
         ) -> Result<R, deados_kernel::memory::SpaceError>,
     ) -> Result<R, deados_kernel::memory::SpaceError> {
         let task = self.runtimes[slot].as_mut().expect("live process runtime");
-        // Retire hardware translation before forming any mutable Rust loan
-        // of the retained table pool. AddressSpace::edit rechecks retirement.
-        deados_kernel::memory::RootRetirement::retire(
-            &mut Physical,
-            task.space.as_ref().unwrap().root(),
-        )?;
-        // The published task retains this exact pool until final teardown.
-        let tables = unsafe { &mut *(&raw mut TABLES).cast::<Tables>().add(slot) };
-        let physical = (&raw mut tables.0) as u64;
-        let result = task.space.as_mut().unwrap().edit(
-            &mut tables.0,
-            physical,
-            &mut self.memory,
-            &mut Physical,
-            action,
-        );
+        // The root owns every hardware table capability and retires
+        // all CPU translations before granting the editor.
+        let paging = self.paging.as_mut().and_then(|p| p.get_mut().ready());
+        let result =
+            task.space
+                .as_mut()
+                .unwrap()
+                .edit_dynamic(&mut self.memory, &mut Physical, |editor| {
+                    action(editor, paging)
+                });
         let space = task.space.as_ref().unwrap();
         self.processes
             .inspect_mut(self.process_refs[slot].as_ref().unwrap())
@@ -467,6 +527,636 @@ impl World {
             .accounting
             .mapped(space.page_count(), space.private_page_count());
         result
+    }
+    /// A stopped loader edit borrows the image index separately from the
+    /// physical owner and address space. Accounting still follows exactly
+    /// the leaf capabilities that survive the edit.
+    fn edit_image_space<R>(
+        &mut self,
+        slot: usize,
+        action: impl FnOnce(
+            &mut deados_kernel::memory::SpaceEditor<'_, '_, '_, '_, INLINE_MAPPINGS>,
+            &mut image_pool::ImagePool,
+            &crate::init::files::SystemVolume,
+            Option<&crate::io::DataVolume>,
+        ) -> Result<R, SpaceError>,
+    ) -> Result<R, SpaceError> {
+        let task = self.runtimes[slot].as_mut().expect("live process runtime");
+        let pool = &mut self.image_pool;
+        let result = task.space.as_mut().unwrap()
+            .edit_dynamic(&mut self.memory, &mut Physical, |editor| action(editor, pool, &self.files, self.storage.as_ref()));
+        let space = task.space.as_ref().unwrap();
+        self.processes.inspect_mut(self.process_refs[slot].as_ref().unwrap())
+            .unwrap().accounting.mapped(space.page_count(), space.private_page_count());
+        result
+    }
+    /// Source data, table and ownership pages use ordinary RAM, never
+    /// the paging pool. Reclaim toward their exact noncontiguous demand.
+    fn allocate_source_snapshot(&mut self, bytes: usize) -> Result<arch::snapshot::WritableSnapshot, u32> {
+        let pages = self.image_sources.required_pages(bytes).ok_or(8u32)?;
+        let mut result = self.image_sources.allocate(&mut self.memory, bytes);
+        if matches!(result, Err(SpaceError::Physical(deados_kernel::memory::Error::Exhausted))) {
+            let reclaimed = self.reclaim_cache_for(pages, 0, None)
+                + self.reclaim_images_for(pages, 64, "source");
+            if reclaimed != 0 {
+                result = self.image_sources.allocate(&mut self.memory, bytes);
+            }
+        }
+        result.map_err(|_| 8)
+    }
+    /// Called after image-open admission in the exclusive stopped loader.
+    /// Select only metadata for linked persistent images, then retain it
+    /// under the same identity lease as the published image mappings.
+    fn capture_image_source(&mut self, node: deados_kernel::io::Node<'static>) -> Result<deados_pe::File<'static>, u32> {
+        if let Some(bytes) = self.files.immutable_bytes(node) {
+            return deados_pe::File::parse(bytes).map_err(|_| 193);
+        }
+        if let Some(file) = unsafe { self.image_sources.lookup(node) } { return Ok(file); }
+        let info = self.files.info(node).map_err(|_| 126u32)?;
+        let length = usize::try_from(info.length.ok_or(126u32)?).map_err(|_| 8u32)?;
+        if length == 0 { return Err(193); }
+        if !self.image_sources.has_slot() { return Err(8); }
+        let mut bitmap = [0u8; 256];
+        // C: persistent store is at most 1 MiB; the borrowed staging
+        // capacity is checked independently. Non-disk sources stay full.
+        if info.linked && self.files.data(node).is_err() {
+            if let Some(store) = self.storage.as_mut() {
+                let bitmap = bitmap.get_mut(..length.div_ceil(4096).div_ceil(8)).ok_or(8u32)?;
+                let bytes = store.stage_image_metadata(node, length, bitmap)?;
+                // Reclaim only cache/image frames, without staging IO;
+                // no other operation can overwrite the borrowed staging.
+                let mut snapshot = self.allocate_source_snapshot(bytes)?;
+                let source = &self.storage.as_ref().unwrap().scratch[..length];
+                if deados_pe::pack_discovered_metadata(source, bitmap, snapshot.bytes_mut()).is_err() {
+                    self.image_sources.discard(&mut self.memory, snapshot);
+                    return Err(193);
+                }
+                let pages = bitmap.iter().map(|b| b.count_ones() as usize).sum();
+                return unsafe { self.image_sources.insert(&mut self.memory, node, snapshot, length, Some(pages)) };
+            }
+            return Err(126);
+        }
+        // Writable in-memory files still need a complete immutable loan.
+        let mut snapshot = self.allocate_source_snapshot(length)?;
+        let output = snapshot.bytes_mut();
+        let copied = if let Ok(bytes) = self.files.data(node) {
+            if bytes.len() == length { output.copy_from_slice(bytes); true } else { false }
+        } else {
+            self.storage.as_ref().is_some_and(|store| store.copy_published(&self.files, node, output).is_ok())
+        };
+        if !copied {
+            self.image_sources.discard(&mut self.memory, snapshot);
+            return Err(126);
+        }
+        unsafe { self.image_sources.insert(&mut self.memory, node, snapshot, length, None) }
+    }
+    fn prune_image_sources(&mut self) {
+        // Local staged catalogues have ended; saved rollback catalogues
+        // refer only to modules still covered by the published file sets.
+        let files = &self.image_files;
+        unsafe {
+            self.image_sources.prune(&mut self.memory, |node|
+                files.iter().flatten().flatten().any(|(_, live)| live.same_file(node)));
+        }
+    }
+    fn pending_image_source(
+        &self,
+        slot: usize,
+        address: u64,
+    ) -> Result<(deados_kernel::io::Node<'static>, u64, deados_pe::File<'static>), SpaceError> {
+        let page = address & !4095;
+        let space = self.task(slot).space.as_ref().unwrap();
+        if !space.is_image_pending(page) && space.image_data_pending(page).is_none() {
+            return Err(SpaceError::Initialization);
+        }
+        let catalog = &self.modules[slot];
+        for index in 0..catalog.len() {
+            let module = catalog.get(index).unwrap();
+            let Some(rva) = page.checked_sub(module.base).and_then(|r| u32::try_from(r).ok()) else { continue; };
+            if rva >= module.file.image_bytes { continue; }
+            let node = self.image_files[slot].iter().flatten()
+                .find(|(base, _)| *base == module.base).ok_or(SpaceError::Initialization)?.1;
+            return Ok((node, u64::from(rva), module.file));
+        }
+        Err(SpaceError::Initialization)
+    }
+    fn read_image_bytes(&self, node: deados_kernel::io::Node<'static>, file: deados_pe::File<'static>, rva: u64, within: usize, output: &mut [u8]) -> Result<(), SpaceError> {
+        loader::read_source_bytes(&self.files, self.storage.as_ref(), node, file, rva as u32, within, output, true)
+    }
+    pub(super) fn resolve_image_page(
+        &mut self,
+        slot: usize,
+        address: u64,
+        access: deados_kernel::memory::Access,
+    ) -> Result<(), SpaceError> {
+        let (node, rva, file) = self.pending_image_source(slot, address)?;
+        let mut page = [0; 4096];
+        self.read_image_bytes(node, file, rva, 0, &mut page)?;
+        let attempt = |world: &mut Self| {
+            world.edit_image_space(slot, |editor, pool, _, _| {
+                editor.attach_image(address, access, &page, &mut Physical, |memory, protection, bytes|
+                    pool.loan(memory, node, rva, protection, bytes))
+            })
+        };
+        let mut result = attempt(self);
+        if result.is_err() {
+            self.prune_image_pool();
+            if matches!(result, Err(SpaceError::Physical(deados_kernel::memory::Error::Exhausted)))
+                && self.reclaim_commit_metadata(1)
+            {
+                result = attempt(self);
+                if result.is_err() {
+                    self.prune_image_pool();
+                }
+            }
+        }
+        result
+    }
+    /// First reads may attach an immutable original initializer to a
+    /// separately charged COW leaf. First writes and index exhaustion
+    /// initialize exclusively private frames without taking a shared loan.
+    pub(super) fn resolve_image_data(
+        &mut self, slot: usize, address: u64, access: deados_kernel::memory::Access,
+        protected_start: u64, protected_end: u64,
+    ) -> Result<bool, SpaceError> {
+        use deados_kernel::memory::Access;
+        let space = self.task(slot).space.as_ref().unwrap();
+        if !space.permits(address, 1, access) { return Err(SpaceError::Initialization); }
+        let disk = space.image_data_pending(address).ok_or(SpaceError::Initialization)?;
+        let (node, rva, file) = self.pending_image_source(slot, address)?;
+        let mut bytes = [0; 4096];
+        self.read_image_bytes(node, file, rva, 0, &mut bytes)?;
+        if access == Access::Read {
+            let result = self.edit_image_space(slot, |editor, pool, _, _| {
+                let before = pool.counts();
+                let result = editor.attach_image_copy(address, access, &bytes, |memory, protection, bytes|
+                    pool.loan(memory, node, rva, protection, bytes));
+                if matches!(result, Ok(true)) { pool.report("writable", before); }
+                result
+            });
+            match result {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => {
+                    self.prune_image_pool();
+                    if !matches!(error, SpaceError::Physical(deados_kernel::memory::Error::Exhausted)) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if disk {
+            self.ensure_image_disk_frame(slot, protected_start, protected_end)?;
+        }
+        self.edit_space(slot, |editor| editor.attach_image_data(address, access, &bytes, &mut Physical))
+    }
+    fn ensure_image_disk_frame(&mut self, slot: usize, start: u64, end: u64) -> Result<(), SpaceError> {
+        if self.memory.disk_frame_available() == 0 {
+            self.reclaim_cache_for(1, 0, None);
+            if self.memory.disk_frame_available() == 0 {
+                self.replace_disk_frame(slot, start, end)?;
+            }
+        }
+        Ok(())
+    }
+    /// A write must retire the read-only alias before giving any caller
+    /// a physical output pointer. Disk replacement protects adjacent
+    /// output pages and never reads an untouched reserved slot.
+    pub(super) fn resolve_image_copy(
+        &mut self, slot: usize, address: u64, start: u64, end: u64,
+    ) -> Result<bool, SpaceError> {
+        use deados_kernel::memory::Access;
+        let space = self.task(slot).space.as_ref().unwrap();
+        let disk = space.image_copy(address).ok_or(SpaceError::Initialization)?;
+        if !space.permits(address, 1, Access::Write) { return Err(SpaceError::Initialization); }
+        if disk {
+            self.ensure_image_disk_frame(slot, start, end)?;
+        }
+        let result = self.edit_space(slot, |editor| editor.materialize(address, Access::Write, &mut Physical));
+        self.prune_image_pool();
+        result
+    }
+    pub(super) fn prune_image_pool(&mut self) {
+        self.image_pool.prune(&mut self.memory);
+    }
+    /// Detach clean mappings before releasing the index's final PFN loan.
+    /// Other running-space aliases keep their own counted reference; the
+    /// number of retired virtual leaves need not equal reclaimed frames.
+    pub(super) fn trim_image_pages(
+        &mut self,
+        slot: usize,
+        budget: usize,
+        second_chance: bool,
+    ) -> Result<(usize, usize), SpaceError> {
+        let ordinary = self.memory.commit_available();
+        let result = self.edit_space(slot, |editor| editor.trim_image_limited(budget, second_chance));
+        if !matches!(result, Ok(0)) {
+            self.prune_image_pool();
+        }
+        let reclaimed = self.memory.commit_available().saturating_sub(ordinary);
+        result.map(|detached| (detached, reclaimed))
+    }
+
+    /// Each pressure pass protects recently accessed leaves, clears their A
+    /// bit and rotates between processes. Only the final alias returns a
+    /// shared frame to the allocator; the budget bounds detached leaves.
+    fn reclaim_images_for(&mut self, target: usize, budget: usize, reason: &str) -> usize {
+        let before = self.memory.commit_available();
+        if budget == 0 || before >= target {
+            return 0;
+        }
+        let start = self.image_sweep_start;
+        let mut detached = 0;
+        for i in 0..SLOTS {
+            let slot = (start + i) % SLOTS;
+            self.image_sweep_start = (slot + 1) % SLOTS;
+            if self.runtimes[slot].is_none() {
+                continue;
+            }
+            match self.trim_image_pages(slot, budget - detached, true) {
+                Ok((count, _)) => detached += count,
+                Err(error) => {
+                    let _ = writeln!(Serial::emergency(), "deados: image trim refused {error:?}");
+                    break;
+                }
+            }
+            if detached >= budget || self.memory.commit_available() >= target {
+                break;
+            }
+        }
+        let reclaimed = self.memory.commit_available().saturating_sub(before);
+        if detached != 0 || reclaimed != 0 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: image pressure reason={reason} detached={detached} reclaimed={reclaimed} ordinary={before} budget={budget}"
+            );
+        }
+        reclaimed
+    }
+    fn maintain_image_pressure(&mut self) {
+        let ordinary = self.memory.commit_available();
+        let budget = self.image_pressure.budget(
+            self.clock.milliseconds(), self.memory.statistics().free_pages, ordinary,
+        );
+        self.reclaim_images_for(ordinary.saturating_add(budget), budget, "periodic");
+    }
+    pub(super) fn page_in_private(
+        &mut self,
+        slot: usize,
+        address: u64,
+        access: deados_kernel::memory::Access,
+    ) -> Result<bool, deados_kernel::memory::SpaceError> {
+        use deados_kernel::memory::{SpaceError, speculative_budget};
+        let page = address & !4095;
+        let task = self.task(slot);
+        let space = task.space.as_ref().unwrap();
+        if !space.permits(address, 1, access) {
+            return Err(SpaceError::Initialization);
+        }
+        if !space.disk_pending(address) {
+            return Ok(false);
+        }
+        let stored = space.paging_slot(page).is_some();
+        let region = task.regions.containing(page, 4096).filter(|r| r.private());
+        let direction = region.and_then(|r| task.read_ahead.direction(r.base, page));
+        let budget = speculative_budget(
+            self.memory.commit_available(),
+            self.memory.disk_frame_available(),
+        );
+        let run = if stored && budget != 0 {
+            region.zip(direction).and_then(|(r, direction)| {
+                space
+                    .stored_run(page, access, r.base..r.end(), direction, budget + 1)
+                    .and_then(|run| run.neighbors(direction))
+            })
+        } else {
+            None
+        };
+        if self.memory.disk_frame_available() == 0 {
+            // Required faults retain their existing replacement policy.
+            // Speculative neighbors never trigger a replacement.
+            self.reclaim_cache_for(1, 0, None);
+            if self.memory.disk_frame_available() == 0 {
+                self.replace_disk_frame(slot, page.saturating_sub(4096), page.saturating_add(8192))?;
+            }
+        }
+        let (loaded, extra) = self.edit_space_paged(slot, |editor, paging| {
+            let disk = paging.ok_or(SpaceError::PagingIo)?;
+            // Resolve the demanded page independently. A speculative
+            // neighbor's I/O failure must not turn a good demand into an
+            // in-page exception, or mask the demanded page's own failure.
+            let loaded = editor.page_in_private(address, access, disk, &mut Physical)?;
+            let extra = if loaded {
+                match run {
+                    Some(run) => match editor.page_in_stored_run(run, access, disk) {
+                        Ok(count) => count,
+                        Err(error) => {
+                            let _ = writeln!(
+                                Serial::emergency(),
+                                "deados: paging read-ahead refused base={:#x} pages={} {error:?}",
+                                run.base,
+                                run.pages
+                            );
+                            0
+                        }
+                    },
+                    None => 0,
+                }
+            } else {
+                0
+            };
+            Ok((loaded, extra))
+        })?;
+        let prediction = &mut self.task_mut(slot).read_ahead;
+        if let Some(region) = region.filter(|_| stored && loaded) {
+            prediction.record(region.base, page, direction, extra);
+        } else {
+            prediction.reset();
+        }
+        Ok(loaded)
+    }
+
+    /// Required kernel output admission can group consecutive stored pages
+    /// within the validated destination range, but never speculate past it.
+    fn page_in_private_range(
+        &mut self,
+        slot: usize,
+        address: u64,
+        access: deados_kernel::memory::Access,
+        protected_start: u64,
+        protected_end: u64,
+    ) -> Result<usize, deados_kernel::memory::SpaceError> {
+        use deados_kernel::memory::{Direction, PAGE_IN_BATCH, SpaceError};
+        let space = self.task(slot).space.as_ref().unwrap();
+        if !space.permits(address, 1, access) {
+            return Err(SpaceError::Initialization);
+        }
+        if !space.disk_pending(address) {
+            return Ok(0);
+        }
+        if self.memory.disk_frame_available() == 0 {
+            self.reclaim_cache_for(1, 0, None);
+            if self.memory.disk_frame_available() == 0 {
+                self.replace_disk_frame(slot, protected_start, protected_end)?;
+            }
+        }
+        let task = self.task(slot);
+        let page = address & !4095;
+        let run = task
+            .regions
+            .containing(page, 4096)
+            .filter(|r| r.private())
+            .and_then(|region| {
+                task.space.as_ref().unwrap().stored_run(
+                    page,
+                    access,
+                    region.base.max(protected_start)..region.end().min(protected_end),
+                    Direction::Forward,
+                    self.memory.disk_frame_available().min(PAGE_IN_BATCH),
+                )
+            });
+        self.edit_space_paged(slot, |editor, paging| {
+            let disk = paging.ok_or(SpaceError::PagingIo)?;
+            if let Some(run) = run.filter(|r| r.pages > 1) {
+                editor.page_in_stored_run(run, access, disk)
+            } else {
+                editor
+                    .page_in_private(address, access, disk, &mut Physical)
+                    .map(usize::from)
+            }
+        })
+    }
+    /// Replace one resident disk commitment using its already owned slot.
+    /// No new slot is required even when the disk commit limit is exhausted.
+    /// Never evict a page of the output range being prepared by the caller.
+    fn replace_disk_frame(
+        &mut self,
+        target: usize,
+        start: u64,
+        end: u64,
+    ) -> Result<(), deados_kernel::memory::SpaceError> {
+        use deados_kernel::memory::{PrivateVictim, SpaceError};
+        for second_chance in [true, false] {
+            let first = self.disk_victim_start;
+            for i in 0..SLOTS {
+                let slot = (first + i) % SLOTS;
+                self.disk_victim_start = (slot + 1) % SLOTS;
+                if self.runtimes[slot].is_none() {
+                    continue;
+                }
+                let count = self.edit_space_paged(slot, |editor, paging| {
+                    editor.trim_private_limited(
+                        paging.ok_or(SpaceError::PagingIo)?,
+                        1,
+                        second_chance,
+                        PrivateVictim::Disk,
+                        |page| slot != target || !(start..end).contains(&page),
+                    )
+                })?;
+                if count != 0 {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: paging pool replace pid={}",
+                        self.pids[slot]
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        Err(SpaceError::Capacity)
+    }
+    pub(super) fn trim_private_pages(
+        &mut self,
+        slot: usize,
+    ) -> Result<usize, deados_kernel::memory::SpaceError> {
+        if self.memory.disk_pool_pages() == 0 {
+            return Ok(0);
+        }
+        self.edit_space_paged(slot, |editor, paging| match paging {
+            Some(paging) => editor.trim_private(paging),
+            None => Ok(0),
+        })
+    }
+    /// A private commit also needs pinned mapping and table frames. If the
+    /// first admission ran out of ordinary RAM, make a bounded attempt to
+    /// reclaim it before retrying. Pool-only eviction cannot supply ordinary
+    /// RAM, so prefer borrowed disk residents and then RAM commitments.
+    pub(crate) fn reclaim_commit_metadata(&mut self, requested_pages: usize) -> bool {
+        use deados_kernel::memory::{PrivateVictim, SpaceError};
+        const BUDGET: usize = 32;
+        let before = self.memory.commit_available();
+        let deficit = requested_pages.saturating_sub(self.memory.private_commit_available());
+        let target = before.saturating_add(deficit.max(BUDGET));
+        // Published clean PFNs need neither paging I/O nor alias edits.
+        let clean = self.reclaim_cache_for(target, 0, None)
+            + self.reclaim_images_for(target, 64, "admission");
+        if self.memory.commit_available() >= target {
+            return clean != 0;
+        }
+        if self.memory.disk_pool_pages() == 0 {
+            return clean != 0;
+        }
+        let before_private = self.memory.commit_available();
+        let mut remaining = BUDGET;
+        for kind in [PrivateVictim::Disk, PrivateVictim::Ram] {
+            for second_chance in [true, false] {
+                let start = self.private_sweep_start;
+                for i in 0..SLOTS {
+                    let slot = (start + i) % SLOTS;
+                    let available = if kind == PrivateVictim::Disk {
+                        self.memory.borrowed_disk_pages()
+                    } else {
+                        self.memory.paging_available()
+                    };
+                    let count = remaining.min(available);
+                    if count == 0 {
+                        break;
+                    }
+                    self.private_sweep_start = (slot + 1) % SLOTS;
+                    if self.runtimes[slot].is_none() {
+                        continue;
+                    }
+                    let result = self.edit_space_paged(slot, |editor, paging| {
+                        editor.trim_private_limited(
+                            paging.ok_or(SpaceError::PagingIo)?,
+                            count,
+                            second_chance,
+                            kind,
+                            |_| true,
+                        )
+                    });
+                    match result {
+                        Ok(count) => remaining -= count,
+                        Err(_) => return self.memory.commit_available() > before,
+                    }
+                }
+            }
+        }
+        let reclaimed = self.memory.commit_available().saturating_sub(before_private);
+        if reclaimed != 0 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: private commit metadata reclaimed={reclaimed}"
+            );
+        }
+        self.memory.commit_available() > before
+    }
+    fn maintain_private_pressure(&mut self) {
+        use deados_kernel::memory::{PrivatePressure, PrivateVictim, SpaceError};
+        if self.memory.disk_pool_pages() == 0 {
+            return;
+        }
+        let now = self.clock.milliseconds();
+        let free = self.memory.statistics().free_pages;
+        let ordinary = self.memory.commit_available();
+        let budget = self.private_pressure.budget(
+            now,
+            free,
+            ordinary,
+            self.memory.paging_available(),
+            self.memory.disk_resident_pages(),
+            self.memory.borrowed_disk_pages(),
+        );
+        if budget == 0 {
+            return;
+        }
+        let kind =
+            if PrivatePressure::physical_pressure(free) || self.memory.borrowed_disk_pages() != 0 {
+                PrivateVictim::Any
+            } else {
+                PrivateVictim::Ram
+            };
+        let mut remaining = budget;
+        let start = self.private_sweep_start;
+        for i in 0..SLOTS {
+            let slot = (start + i) % SLOTS;
+            self.private_sweep_start = (slot + 1) % SLOTS;
+            if self.runtimes[slot].is_none() {
+                continue;
+            }
+            let result = self.edit_space_paged(slot, |editor, paging| {
+                editor.trim_private_limited(
+                    paging.ok_or(SpaceError::PagingIo)?,
+                    remaining,
+                    true,
+                    kind,
+                    |_| true,
+                )
+            });
+            match result {
+                Ok(count) => {
+                    remaining -= count;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    // A failed write may have followed successful retirements
+                    // in this batch. Stop this sweep rather than exceed budget.
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: private pressure writeback refused {error:?}"
+                    );
+                    break;
+                }
+            }
+        }
+        let reclaimed = self.memory.statistics().free_pages.saturating_sub(free);
+        if reclaimed != 0 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: private pressure paged={reclaimed} free={free} ordinary={ordinary} budget={budget} slots={}",
+                self.memory.paging_used_pages(),
+            );
+        }
+    }
+    pub(crate) fn capture_user(
+        &self,
+        slot: usize,
+        address: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), deados_kernel::memory::SpaceError> {
+        physical::read_user_with(
+            self.task(slot).space.as_ref().unwrap(),
+            address,
+            bytes,
+            |at, output| {
+                if let Some(page) = self.task(slot).space.as_ref().unwrap().paging_slot(at) {
+                    use deados_kernel::memory::SpaceError;
+                    self.paging
+                        .as_ref()
+                        .ok_or(SpaceError::PagingIo)?
+                        .try_borrow_mut()
+                        .map_err(|_| SpaceError::PagingIo)?
+                        .ready()
+                        .ok_or(SpaceError::PagingIo)?
+                        .capture(page, (at & 4095) as usize, output)
+                } else if self.task(slot).space.as_ref().unwrap().is_image_pending(at)
+                    || self.task(slot).space.as_ref().unwrap().image_data_pending(at).is_some() {
+                    let (node, rva, file) = self.pending_image_source(slot, at)?;
+                    self.read_image_bytes(node, file, rva, (at & 4095) as usize, output)
+                } else {
+                    self.read_pending_section(slot, at, output)
+                }
+            },
+        )
+    }
+    pub(crate) fn user_aliases(
+        &self,
+        slot: usize,
+        a: u64,
+        an: usize,
+        b: u64,
+        bn: usize,
+    ) -> Result<bool, deados_kernel::memory::SpaceError> {
+        physical::user_aliases(
+            self.task(slot).space.as_ref().unwrap(),
+            a,
+            an,
+            b,
+            bn,
+            |av, ac, bv, bc| self.pending_aliases(slot, av, ac, bv, bc),
+        )
     }
     pub(crate) fn read<T: Copy>(&self, slot: usize, address: u64) -> Result<T, ()> {
         let mut output = MaybeUninit::<T>::uninit();
@@ -476,16 +1166,117 @@ impl World {
                 core::mem::size_of::<T>(),
             )
         };
-        physical::read_user(self.task(slot).space.as_ref().unwrap(), address, bytes)
-            .map_err(|_| ())?;
+        self.capture_user(slot, address, bytes).map_err(|_| ())?;
         Ok(unsafe { output.assume_init() })
     }
-    pub(crate) fn write<T: Copy>(&self, slot: usize, address: u64, value: &T) -> Result<(), ()> {
+    /// Resolve a checked destination before a kernel copy or service publishes
+    /// output. Materialization is serialized with other root edits.
+    pub(crate) fn prepare_user_write(
+        &mut self,
+        slot: usize,
+        address: u64,
+        bytes: u64,
+    ) -> Result<(), ()> {
+        use deados_kernel::memory::Access;
+        let space = self.task(slot).space.as_ref().unwrap();
+        if !space
+            .access_needs_materialization(address, bytes, Access::Write)
+            .ok_or(())?
+        {
+            return Ok(());
+        }
+        let end = address.checked_add(bytes).ok_or(())?;
+        let start = address & !4095;
+        let needed = space.disk_pages_in_range(start, end);
+        let deficit = needed.saturating_sub(self.memory.disk_resident_capacity());
+        if deficit != 0 {
+            self.reclaim_cache_for(self.memory.commit_available().saturating_add(deficit), 0, None);
+        }
+        if needed > self.memory.disk_resident_capacity() {
+            // A kernel write must keep the entire admitted output range
+            // resident. Elastic loans may extend the guaranteed pool, but
+            // never consume pending ordinary commitments.
+            return Err(());
+        }
+        let mut attached = 0u32;
+        let mut page = address & !4095;
+        while page < end {
+            if self.task(slot).space.as_ref().unwrap().image_data_pending(page).is_some() {
+                if self.resolve_image_data(slot, page, Access::Write, start, end).map_err(|_| ())? {
+                    attached = attached.saturating_add(1);
+                }
+            } else if self.task(slot).space.as_ref().unwrap().image_copy(page).is_some() {
+                if self.resolve_image_copy(slot, page, start, end).map_err(|_| ())? {
+                    attached = attached.saturating_add(1);
+                }
+            } else if self.task(slot).space.as_ref().unwrap().disk_pending(page) {
+                let count = self
+                    .page_in_private_range(slot, page, Access::Write, start, end)
+                    .map_err(|_| ())?;
+                attached = attached.saturating_add(count as u32);
+                if count != 0 {
+                    page += count as u64 * 4096;
+                    continue;
+                }
+            } else if self
+                .task(slot)
+                .space
+                .as_ref()
+                .unwrap()
+                .is_section_pending(page)
+            {
+                self.resolve_section_page(slot, page, Access::Write)
+                    .map_err(|_| ())?;
+                attached = attached.saturating_add(1);
+            }
+            page += 4096;
+        }
+        let count = self
+            .edit_space(slot, |editor| {
+                let mut count = 0u32;
+                let mut at = address & !4095;
+                while at < end {
+                    if editor.materialize(at, Access::Write, &mut Physical)? {
+                        count = count.saturating_add(1);
+                    }
+                    at += 4096;
+                }
+                Ok(count)
+            })
+            .map_err(|_| ())?;
+        let accounting = &mut self
+            .processes
+            .inspect_mut(self.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .accounting;
+        accounting.faults = accounting
+            .faults
+            .saturating_add(count)
+            .saturating_add(attached);
+        Ok(())
+    }
+
+    pub(crate) fn copy_to_user(
+        &mut self,
+        slot: usize,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<(), ()> {
+        self.prepare_user_write(slot, address, bytes.len() as u64)?;
+        physical::write_user(self.task(slot).space.as_ref().unwrap(), address, bytes)
+            .map_err(|_| ())
+    }
+
+    pub(crate) fn write<T: Copy>(
+        &mut self,
+        slot: usize,
+        address: u64,
+        value: &T,
+    ) -> Result<(), ()> {
         let bytes = unsafe {
             core::slice::from_raw_parts((value as *const T).cast::<u8>(), core::mem::size_of::<T>())
         };
-        physical::write_user(self.task(slot).space.as_ref().unwrap(), address, bytes)
-            .map_err(|_| ())
+        self.copy_to_user(slot, address, bytes)
     }
     pub(crate) fn text(&self, slot: usize, address: u64, units: usize) -> Result<[u16; 512], ()> {
         if units > 512 {
@@ -494,9 +1285,64 @@ impl World {
         let mut output = [0u16; 512];
         let bytes =
             unsafe { core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<u8>(), units * 2) };
-        physical::read_user(self.task(slot).space.as_ref().unwrap(), address, bytes)
-            .map_err(|_| ())?;
+        self.capture_user(slot, address, bytes).map_err(|_| ())?;
         Ok(output)
+    }
+    /// The attempt owns all its tentative mappings and must roll them back
+    /// before returning an error. Only physical exhaustion can request a
+    /// retry; invalid images, address conflicts and hard limits keep their
+    /// original errors. The cache reclaimer never modifies the loader graph.
+    pub(super) fn loader_mapping<R>(
+        &mut self,
+        kind: &str,
+        demand: MappingDemand,
+        mut attempt: impl FnMut(&mut Self, bool) -> Result<R, SpaceError>,
+    ) -> Result<R, SpaceError> {
+        let before = self.image_pool.counts();
+        if self.memory.commit_available() < demand.ordinary_minimum(self.memory.paging_available()) {
+            let reclaimed = self.reclaim_cache_for(demand.ordinary_bound(self.memory.paging_available()), 0, None)
+                + self.reclaim_images_for(demand.ordinary_bound(self.memory.paging_available()), 64, "loader");
+            if reclaimed != 0 {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: loader admission kind={kind} data={} bound={} reclaimed={reclaimed} phase=preflight",
+                    demand.ordinary_minimum(self.memory.paging_available()), demand.ordinary_bound(self.memory.paging_available())
+                );
+            }
+        }
+        if self.memory.commit_available() < demand.ordinary_minimum(self.memory.paging_available()) {
+            return Err(SpaceError::Physical(deados_kernel::memory::Error::Exhausted));
+        }
+        let prefer_disk = demand.prefer_disk(&self.memory);
+        let result = attempt(self, prefer_disk);
+        if result.is_err() {
+            self.prune_image_pool();
+        }
+        if matches!(result, Err(SpaceError::Physical(deados_kernel::memory::Error::Exhausted))) {
+            let reclaimed = self.reclaim_cache_for(demand.ordinary_bound(self.memory.paging_available()), 0, None)
+                + self.reclaim_images_for(demand.ordinary_bound(self.memory.paging_available()), 64, "loader");
+            if reclaimed != 0 {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: loader admission kind={kind} data={} bound={} reclaimed={reclaimed} phase=retry",
+                    demand.ordinary_minimum(self.memory.paging_available()), demand.ordinary_bound(self.memory.paging_available())
+                );
+                if self.memory.commit_available() >= demand.ordinary_minimum(self.memory.paging_available()) {
+                    let prefer_disk = demand.prefer_disk(&self.memory);
+                    let retry = attempt(self, prefer_disk);
+                    if retry.is_err() {
+                        self.prune_image_pool();
+                    } else if kind != "resource" {
+                        self.image_pool.report(kind, before);
+                    }
+                    return retry;
+                }
+            }
+        }
+        if result.is_ok() && kind != "resource" {
+            self.image_pool.report(kind, before);
+        }
+        result
     }
     pub(crate) fn spawn(&mut self, role: usize, parent: Option<usize>) -> Result<abi::Spawned, ()> {
         let path = crate::init::files::PROGRAMS.get(role).ok_or(())?;
@@ -542,6 +1388,16 @@ impl World {
         parameters: deados_parameters::Input<'_>,
         parent: Option<usize>,
     ) -> Result<abi::Spawned, u32> {
+        let result = self.spawn_image_inner(node, parameters, parent);
+        self.prune_image_sources();
+        result
+    }
+    fn spawn_image_inner(
+        &mut self,
+        node: deados_kernel::io::Node<'static>,
+        parameters: deados_parameters::Input<'_>,
+        parent: Option<usize>,
+    ) -> Result<abi::Spawned, u32> {
         if self.power.action().is_some() {
             return Err(1115);
         }
@@ -582,16 +1438,9 @@ impl World {
                     .is_some_and(|bytes| source.is_some_and(|source| core::ptr::eq(bytes, source)))
             })
             .unwrap_or(4);
-        let buffer = unsafe { &mut *(&raw mut IMAGES).cast::<[u8; IMAGE_BYTES]>().add(slot) };
         let loader::Loaded {
-            image,
-            catalog,
-            stack,
-            files,
-            bootstrap,
-        } = unsafe {
-            loader::prepare(&self.files, &self.file_objects, &token, node, slot, buffer)
-        }?;
+            catalog, stack, files, bootstrap,
+        } = loader::prepare(self, &token, node)?;
         let mut regions = deados_kernel::memory::Regions::<256>::new();
         for index in 0..catalog.len() {
             let module = catalog.get(index).ok_or(193u32)?;
@@ -612,27 +1461,10 @@ impl World {
                 allocation_protection: Protection::ReadWrite,
             })
             .map_err(|_| 8u32)?;
-        let tables = unsafe { &mut *(&raw mut TABLES).cast::<Tables>().add(slot) };
-        let physical = (&raw mut tables.0) as u64;
-        let mut builder = SpaceBuilder::<PAGE_CAPACITY>::new(
-            &mut tables.0,
-            physical,
-            physical::kernel_directories(),
-            &mut self.memory,
-        )
-        .map_err(|_| 8u32)?;
-        builder
-            .system_data(
-                self.shared_data.as_ref().expect("system-data owner"),
-                physical::system_supervisor_directory(),
-            )
-            .map_err(|_| 8u32)?;
-        builder.image(&image, &mut Physical).map_err(|_| 8u32)?;
-        unsafe { loader::map_libraries(&catalog, &mut builder) }.map_err(|_| 8u32)?;
         let startup = unsafe { &mut *(&raw mut STARTUP) };
         let startup_bytes = deados_kernel::process::startup::build(
             parameters,
-            image.base(),
+            catalog.get(0).expect("admitted executable").base,
             STACK + stack.reserve - stack.commit,
             stack.commit,
             self.boot_version,
@@ -648,30 +1480,51 @@ impl World {
                 allocation_protection: Protection::ReadWrite,
             })
             .map_err(|_| 8u32)?;
-        for offset in (0..startup_bytes).step_by(4096) {
-            builder
-                .map(
+        let mut demand = MappingDemand::new_process();
+        for index in 0..catalog.len() {
+            let module = catalog.get(index).unwrap();
+            deados_kernel::process::include_image_demand(&module.file, module.base, &mut demand).map_err(|_| 8u32)?;
+        }
+        demand.include(deados_kernel::process::startup::BASE, startup_bytes as u64)
+            .map_err(|_| 8u32)?;
+        demand.include(STACK + stack.reserve - stack.commit, stack.commit)
+            .map_err(|_| 8u32)?;
+        let identity = loader::validate_process(&catalog)?;
+        let space = self.loader_mapping("process", demand, |world, prefer_disk| {
+            let mut builder = SpaceBuilder::<INLINE_MAPPINGS>::new_dynamic(
+                physical::kernel_directories(),
+                &mut world.memory,
+                physical::mapping_metadata,
+                physical::table_io(),
+            )?;
+            builder.system_data(
+                world.shared_data.as_ref().expect("system-data owner"),
+                physical::system_supervisor_directory(),
+            )?;
+            let pool = &mut world.image_pool;
+            loader::map_images(&catalog, &files, &world.files, world.storage.as_ref(), pool, &mut builder, prefer_disk)?;
+            for offset in (0..startup_bytes).step_by(4096) {
+                builder.map(
                     deados_kernel::process::startup::BASE + offset as u64,
                     Protection::ReadWrite,
                     &startup[offset..offset + 4096],
                     &mut Physical,
-                )
-                .map_err(|_| 8u32)?;
-        }
-        for offset in (stack.reserve - stack.commit..stack.reserve).step_by(4096) {
-            builder
-                .map(STACK + offset, Protection::ReadWrite, &[], &mut Physical)
-                .map_err(|_| 8u32)?;
-        }
-        let space = builder.seal();
+                )?;
+            }
+            for offset in (stack.reserve - stack.commit..stack.reserve).step_by(4096) {
+                builder.map(STACK + offset, Protection::ReadWrite, &[], &mut Physical)?;
+            }
+            Ok(builder.seal())
+        }).map_err(loader::mapping_error)?;
         let entry = bootstrap;
         let owner = token.user();
-        let mut process = match Process::<HANDLES>::new(image, token.clone(), None) {
+        let mut process = match Process::<HANDLES>::from_image(identity, token.clone(), None) {
             Ok(process) => process,
             Err(_) => {
                 space
                     .retire(&mut self.memory, &mut Physical)
                     .expect("failed process mappings");
+                self.prune_image_pool();
                 return Err(8);
             }
         };
@@ -709,6 +1562,7 @@ impl World {
                 space
                     .retire(&mut self.memory, &mut Physical)
                     .expect("failed object mappings");
+                self.prune_image_pool();
                 drop(process);
                 return Err(8);
             }
@@ -716,6 +1570,8 @@ impl World {
         self.runtimes[slot] = Some(ProcessRuntime {
             space: Some(space),
             regions,
+            read_ahead: ReadAhead::default(),
+            file_read_ahead: ReadAhead::default(),
             stack_layout: stack,
             tls_mask: [0; TLS_SLOTS / 64],
         });
@@ -746,6 +1602,7 @@ impl World {
                     .unwrap()
                     .retire(&mut self.memory, &mut Physical)
                     .expect("failed thread mappings");
+                self.prune_image_pool();
                 drop(self.processes.release(reference).unwrap());
                 return Err(8);
             }
@@ -869,14 +1726,14 @@ impl World {
             .unwrap()
             .retire(&mut self.memory, &mut Physical)
             .expect("unpublished mappings retired");
+        self.prune_image_pool();
         drop(retired.final_process);
         drop(self.processes.release(reference).unwrap());
     }
-    fn final_process(&mut self, process: Process<'static, 'static, HANDLES>) {
-        let address = process.image().bytes().as_ptr() as usize;
-        let base = (&raw const IMAGES) as usize;
-        let slot = (address - base) / IMAGE_BYTES;
-        assert!(slot < SLOTS);
+    fn final_process(&mut self, process: Process<'static, HANDLES>) {
+        let slot = self.pids.iter().enumerate()
+            .position(|(slot, pid)| self.used[slot] && *pid == process.id().raw())
+            .expect("final process slot identity");
         drop(process);
         self.modules[slot] = deados_kernel::process::modules::Catalog::new();
         self.module_transactions[slot] = None;
@@ -921,6 +1778,9 @@ impl World {
                     .close(&mut self.sync_objects, handle)
                     .map_err(|_| 0xc0000008u32)?;
                 Ok(None)
+            } else if self.section_objects.inspect(object).is_ok() {
+                self.close_section(&mut book, handle)?;
+                Ok(None)
             } else if self.file_objects.inspect(object).is_ok() {
                 if let Some(description) = book
                     .close(&mut self.file_objects, handle)
@@ -933,6 +1793,7 @@ impl World {
                             .as_mut()
                             .ok_or(0xc0000185u32)?
                             .store
+                            .get_mut()
                             .remove(node.identifier())
                             .map_err(crate::syscall::file::storage_error)
                     } else {
@@ -1001,16 +1862,21 @@ impl World {
             .unwrap()
             .retire(&mut self.memory, &mut Physical)
             .expect("retired process mappings");
+        self.prune_image_pool();
+        self.retire_section_views(slot);
         self.processes
             .inspect_mut(self.process_refs[slot].as_ref().unwrap())
             .unwrap()
             .accounting
             .mapped(0, 0);
+        self.module_transactions[slot] = None;
+        self.modules[slot] = deados_kernel::process::modules::Catalog::new();
         for (_, node) in self.image_files[slot].iter_mut().filter_map(Option::take) {
             self.files
                 .release_image(node)
                 .expect("retired process image");
         }
+        self.prune_image_sources();
         for data in self.data_modules[slot].iter_mut().filter_map(Option::take) {
             self.files
                 .release_image(data.node)
@@ -1070,8 +1936,23 @@ impl World {
             .processes
             .inspect(self.process_refs[slot].as_ref().unwrap())
             .unwrap()
-            .token();
-        if self.power.begin(token, action).is_err() {
+            .token()
+            .clone();
+        // Admit shutdown before touching files, but do not commit to power-off
+        // until every live or deferred mapped-file write has succeeded.
+        if !token.privilege_enabled(deados_kernel::security::Privilege::Shutdown)
+            || self.power.action().is_some()
+        {
+            return 0xc0000061;
+        }
+        if let Err(status) = self.flush_all_sections() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: shutdown blocked by mapped file I/O status={status:#x}"
+            );
+            return status as u64;
+        }
+        if self.power.begin(&token, action).is_err() {
             return 0xc0000061;
         }
         let _ = writeln!(
@@ -1084,6 +1965,8 @@ impl World {
                 self.exit(slot, 0);
             }
         }
+        assert!(self.image_pool.empty(), "all immutable image frames retired");
+        assert!(self.image_sources.empty(), "all persistent PE snapshots retired");
         assert_eq!(
             self.registry_objects.statistics().objects,
             0,
@@ -1114,13 +1997,47 @@ impl World {
             0,
             "all synchronization waits and handles retired"
         );
-        self.devices
-            .quiesce(&mut self.display, &mut self.input, self.storage.as_mut());
+        assert_eq!(
+            self.section_objects.statistics().objects,
+            0,
+            "all section owners retired"
+        );
+        assert_eq!(
+            self.section_backings.statistics().objects,
+            0,
+            "all shared backing owners retired"
+        );
+        assert_eq!(
+            self.memory.pending_shared_pages(),
+            0,
+            "all unmaterialized section backing retired"
+        );
+        assert_eq!(
+            self.memory.pending_commit_pages(),
+            0,
+            "all deferred commit charges retired"
+        );
+        assert_eq!(
+            self.memory.paging_used_pages(),
+            0,
+            "all paging slots retired"
+        );
+        self.maintain_volume_cache();
+        self.devices.quiesce(
+            &mut self.display,
+            &mut self.input,
+            self.storage.as_mut(),
+            self.paging.as_mut().map(RefCell::get_mut),
+        );
         arch::smp::quiesce();
         let _ = writeln!(Serial::emergency(), "deados: shutdown processes retired");
         arch::power::finish(action, self.sleep)
     }
     pub(crate) fn pump(&mut self) {
+        self.maintain_volume_cache();
+        self.maintain_file_cache();
+        self.maintain_image_pressure();
+        self.maintain_private_pressure();
         self.update_shared_data();
         self.devices.pump_network(
             self.clock.milliseconds(),
@@ -1284,7 +2201,7 @@ impl World {
             match deferred {
                 Deferred::Syscall => crate::syscall::session::service(self, frame),
                 Deferred::PageFault(fault) => {
-                    if !self.recover_stack_fault(fault) {
+                    if !self.recover_user_fault(fault) {
                         faults::kill(
                             self,
                             slot,
@@ -1425,16 +2342,20 @@ impl World {
         self.cpu_since = now;
         self.cpu_mode = mode;
     }
-    /// The current no-pagefile profile has a bounded physical allocator and
-    /// per-address-space mapping table. Report those actual limits, not host RAM.
+    /// Private VirtualAlloc and deferred writable image pages may use disk capacity.
+    /// Report the actual allocator and mapping-table bounds.
     pub(crate) fn memory_status(&self, slot: usize) -> [u64; 6] {
         let stats = self.memory.statistics();
         let total = self.memory.ram_pages() as u64 * 4096;
         let free = stats.free_pages as u64 * 4096;
         let task = self.task(slot);
-        let mapped = task.space.as_ref().unwrap().page_count();
-        let page_limit = PAGE_CAPACITY.min(stats.free_pages + stats.allocated_pages);
-        let commit_available = PAGE_CAPACITY.saturating_sub(mapped).min(stats.free_pages);
+        let space = task.space.as_ref().unwrap();
+        let mapped = space.committed_page_count();
+        let limit = space.mapping_limit();
+        let page_limit = limit.min(self.memory.commit_limit());
+        let commit_available = limit
+            .saturating_sub(mapped)
+            .min(self.memory.private_commit_available());
         // Regions admits reservations from 4 GiB up to the lower canonical end.
         let virtual_total = (1u64 << 47) - (1u64 << 32);
         [
@@ -1449,13 +2370,13 @@ impl World {
     pub(crate) fn performance_info(&self) -> [u64; 13] {
         let stats = self.memory.statistics();
         let live = self.threads.iter().flatten().count() as u64;
-        // The initial no-pagefile kernel commits physical frames eagerly.
-        // It has no separately managed file cache or pageable/nonpageable
-        // NT pool allocator; those counters are zero, not estimates.
+        // Commit includes resident frames (including dynamic volume loans)
+        // and reserved demand-zero charges. The broader NT system-cache and
+        // pageable/nonpageable pool counters are not implemented.
         [
-            stats.allocated_pages as u64,
-            (stats.allocated_pages + stats.free_pages) as u64,
-            stats.peak_allocated_pages as u64,
+            self.memory.committed_pages() as u64,
+            self.memory.commit_limit() as u64,
+            self.memory.peak_committed_pages() as u64,
             self.memory.ram_pages() as u64,
             stats.free_pages as u64,
             0,

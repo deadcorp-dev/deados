@@ -47,36 +47,7 @@ pub(super) fn align8(n: usize) -> usize {
     (n + 7) & !7
 }
 
-pub(super) fn read_at(
-    device: &mut impl Block,
-    offset: u64,
-    output: &mut [u8],
-) -> Result<(), Error> {
-    if offset
-        .checked_add(output.len() as u64)
-        .is_none_or(|n| n > device.sectors().saturating_mul(SECTOR as u64))
-    {
-        return Err(Error::Range);
-    }
-    let mut done = 0;
-    let mut sector = [0; SECTOR];
-    while done < output.len() {
-        let pos = offset + done as u64;
-        let at = (pos % SECTOR as u64) as usize;
-        let n = (SECTOR - at).min(output.len() - done);
-        if at == 0 && n == SECTOR {
-            device.read(
-                pos / SECTOR as u64,
-                (&mut output[done..done + n]).try_into().unwrap(),
-            )?;
-        } else {
-            device.read(pos / SECTOR as u64, &mut sector)?;
-            output[done..done + n].copy_from_slice(&sector[at..at + n]);
-        }
-        done += n;
-    }
-    Ok(())
-}
+pub(super) use super::super::storage::read_bytes as read_at;
 pub(super) fn write_at(device: &mut impl Block, offset: u64, input: &[u8]) -> Result<(), Error> {
     if offset
         .checked_add(input.len() as u64)
@@ -89,12 +60,13 @@ pub(super) fn write_at(device: &mut impl Block, offset: u64, input: &[u8]) -> Re
     while done < input.len() {
         let pos = offset + done as u64;
         let at = (pos % SECTOR as u64) as usize;
-        let n = (SECTOR - at).min(input.len() - done);
-        if at == 0 && n == SECTOR {
-            device.write(
-                pos / SECTOR as u64,
-                input[done..done + n].try_into().unwrap(),
-            )?;
+        let remaining = input.len() - done;
+        let n = (SECTOR - at).min(remaining);
+        if at == 0 && remaining >= SECTOR {
+            let count = remaining / SECTOR * SECTOR;
+            device.write_sectors(pos / SECTOR as u64, &input[done..done + count])?;
+            done += count;
+            continue;
         } else {
             device.read(pos / SECTOR as u64, &mut sector)?;
             sector[at..at + n].copy_from_slice(&input[done..done + n]);

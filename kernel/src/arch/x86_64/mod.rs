@@ -2,6 +2,7 @@
 use core::arch::{asm, global_asm};
 pub(crate) mod faults;
 pub(crate) mod physical;
+pub(crate) mod snapshot;
 pub(crate) mod power;
 pub(crate) mod smp;
 pub(crate) mod user;

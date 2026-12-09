@@ -234,3 +234,315 @@ fn exports_distinguish_callable_addresses_from_explicit_forwarders() {
     );
     assert_eq!(file.export(Symbol::Ordinal(9)), Err(Error::Unresolved));
 }
+
+#[test]
+fn sparse_patch_plan_matches_full_image_with_cross_page_and_overlapping_words() {
+    // Raw data crosses a 4 KiB boundary; the remainder of the section is
+    // virtual zero-fill. The relocation records deliberately overlap in
+    // file order and the import writes overwrite their original targets.
+    let mut raw = imported_fixture();
+    let reloc = raw[0x400..0x600].to_vec();
+    raw.resize(0x1600, 0);
+    raw[0x400..0x1400].fill(0);
+    raw[0x1400..0x1600].copy_from_slice(&reloc);
+    let opt = 0x98;
+    let text = opt + 240;
+    let relocation = text + 40;
+    put32(&mut raw, opt + 56, 0x4000);
+    put32(&mut raw, text + 8, 0x2000);
+    put32(&mut raw, text + 16, 0x1200);
+    put32(&mut raw, relocation + 8, 28);
+    put32(&mut raw, relocation + 12, 0x3000);
+    put32(&mut raw, relocation + 20, 0x1400);
+    put32(&mut raw, opt + 112 + 5 * 8, 0x3000);
+    put32(&mut raw, opt + 116 + 5 * 8, 28);
+    put32(&mut raw, 0x310, 0x1ffc); // IAT straddles the page
+    raw[0x11fc..0x120c].copy_from_slice(&[0xb7; 16]);
+    put32(&mut raw, 0x1400, 0x1000);
+    put32(&mut raw, 0x1404, 16);
+    for (i, entry) in [0xaff9, 0xa010, 0xaffe, 0xaff9].into_iter().enumerate() {
+        put16(&mut raw, 0x1408 + 2 * i, entry);
+    }
+    put32(&mut raw, 0x1410, 0x2000);
+    put32(&mut raw, 0x1414, 12);
+    put16(&mut raw, 0x1418, 0xa004);
+    put16(&mut raw, 0x141a, 0);
+    let file = File::parse(&raw).unwrap();
+    struct Overlay {
+        pages: std::collections::BTreeMap<u32, [u8; 4096]>,
+        limit: usize,
+    }
+    impl PatchOverlay for Overlay {
+        type Error = Error;
+        fn page(&self, rva: u32) -> Option<&[u8; 4096]> {
+            self.pages.get(&rva)
+        }
+        fn page_mut(&mut self, rva: u32, prefix: &[u8]) -> Result<&mut [u8; 4096], Error> {
+            if !self.pages.contains_key(&rva) && self.pages.len() == self.limit {
+                return Err(Error::Storage);
+            }
+            Ok(self.pages.entry(rva).or_insert_with(|| {
+                let mut page = [0; 4096];
+                page[..prefix.len()].copy_from_slice(prefix);
+                page
+            }))
+        }
+    }
+    for base in [file.preferred_base, 0x180010000, 0x100000000] {
+        let mut binding = [Binding::EMPTY; 2];
+        let imports = file
+            .resolve_imports(&mut binding, |_, symbol| {
+                Ok(match symbol {
+                    Symbol::Name("NtTest") => 0x701001000,
+                    Symbol::Ordinal(17) => 0x702002000,
+                    _ => panic!("unexpected import"),
+                })
+            })
+            .unwrap();
+        let mut expected = vec![0; file.image_bytes as usize];
+        let mut complete = file.map(&mut expected, base).unwrap();
+        imports.apply(&mut complete).unwrap();
+        let plan = file.layout(base).unwrap().bind(imports).unwrap();
+        let mut overlay = Overlay {
+            pages: Default::default(),
+            limit: 1,
+        };
+        assert_eq!(plan.patch(&mut overlay), Err(Error::Storage));
+        assert_eq!(overlay.pages.len(), 1);
+        overlay.pages.clear();
+        overlay.limit = 2;
+        plan.patch(&mut overlay).unwrap();
+        assert_eq!(overlay.pages.len(), 2, "only fixup/IAT target pages staged");
+        for rva in (0..file.image_bytes).step_by(4096) {
+            let mut actual = [0; 4096];
+            if let Some(page) = overlay.page(rva) {
+                actual.copy_from_slice(page);
+            } else {
+                let raw = plan.page_prefix(rva).unwrap();
+                actual[..raw.len()].copy_from_slice(raw);
+            }
+            assert_eq!(
+                &actual,
+                &complete.bytes()[rva as usize..rva as usize + 4096]
+            );
+        }
+    }
+    // Without IAT overwrites both halves of the overlapping relocated
+    // words must match the reference, including the high-dword carry.
+    let mut reloc_only = raw.clone();
+    put32(&mut reloc_only, opt + 112 + 8, 0);
+    put32(&mut reloc_only, opt + 116 + 8, 0);
+    let reloc_only = File::parse(&reloc_only).unwrap();
+    let base = 0x240010000;
+    let mut expected = vec![0; reloc_only.image_bytes as usize];
+    let complete = reloc_only.map(&mut expected, base).unwrap();
+    let plan = reloc_only
+        .layout(base)
+        .unwrap()
+        .bind(
+            reloc_only
+                .resolve_imports(&mut [], |_, _| unreachable!())
+                .unwrap(),
+        )
+        .unwrap();
+    let mut overlay = Overlay {
+        pages: Default::default(),
+        limit: 2,
+    };
+    plan.patch(&mut overlay).unwrap();
+    for (rva, page) in &overlay.pages {
+        assert_eq!(page, &complete.bytes()[*rva as usize..*rva as usize + 4096]);
+    }
+    assert_eq!(overlay.pages.len(), 2);
+    let mut raw2 = raw.clone();
+    let other_file = File::parse(&raw2).unwrap();
+    let mut scratch = [Binding::EMPTY; 2];
+    let imports = other_file
+        .resolve_imports(&mut scratch, |_, _| Ok(1))
+        .unwrap();
+    assert_eq!(
+        file.layout(file.preferred_base)
+            .unwrap()
+            .bind(imports)
+            .unwrap_err(),
+        Error::Import
+    );
+    put16(&mut raw2, 0x1408, 0x3ffc);
+    let invalid = File::parse(&raw2).unwrap();
+    assert_eq!(
+        invalid.layout(invalid.preferred_base).unwrap_err(),
+        Error::Unsupported
+    );
+}
+
+#[test]
+fn compact_source_preserves_metadata_but_refuses_unretained_raw_bytes_and_mapping() {
+    // Non-page-aligned raw sections, metadata strings spanning raw pages,
+    // and a retained header separated from the metadata by a file hole.
+    let base = imported_fixture();
+    let mut raw = vec![0x5a; 0x8600];
+    raw[..0x200].copy_from_slice(&base[..0x200]);
+    raw[0x3e00..0x4000].copy_from_slice(&base[0x200..0x400]);
+    raw[0x8400..0x8600].copy_from_slice(&base[0x400..0x600]);
+    let o = 0x98;
+    let t = o + 240;
+    put32(&mut raw, o + 56, 0x6000);
+    put32(&mut raw, t + 8, 0x3800);
+    put32(&mut raw, t + 16, 0x3800);
+    put32(&mut raw, t + 20, 0x3e00);
+    put32(&mut raw, t + 40 + 12, 0x5000);
+    put32(&mut raw, t + 40 + 20, 0x8400);
+    put32(&mut raw, o + 112 + 5 * 8, 0x5000);
+    // Exports elsewhere in the same large raw/text section.
+    put32(&mut raw, o + 112, 0x4200);
+    put32(&mut raw, o + 116, 0x100);
+    let export = 0x7000; // rva 0x4200 -> 0x7000
+    raw[export..export + 0x100].fill(0);
+    put32(&mut raw, export + 16, 10);
+    put32(&mut raw, export + 20, 2);
+    put32(&mut raw, export + 24, 1);
+    put32(&mut raw, export + 28, 0x4240);
+    put32(&mut raw, export + 32, 0x4250);
+    put32(&mut raw, export + 36, 0x4260);
+    put32(&mut raw, export + 0x40, 0x1000);
+    put32(&mut raw, export + 0x44, 0x4280);
+    put32(&mut raw, export + 0x50, 0x4270);
+    raw[export + 0x70..export + 0x77].copy_from_slice(b"NtTest\0");
+    raw[export + 0x80..export + 0x8f].copy_from_slice(b"deados.NtOther\0");
+    let file = File::parse(&raw).unwrap();
+    let mut bitmap = vec![0; file.metadata_bitmap_bytes()];
+    let need = file.select_metadata(&mut bitmap).unwrap();
+    let mut packed = vec![0; need];
+    file.pack_metadata(&bitmap, &mut packed).unwrap();
+    let metadata = file.metadata_view(&packed).unwrap();
+    assert!(metadata.full_bytes().is_none());
+    assert_eq!(metadata.raw_length(), raw.len());
+    assert_eq!(
+        metadata.sections().collect::<Vec<_>>(),
+        file.sections().collect::<Vec<_>>()
+    );
+    let imports = |file: File<'_>| {
+        let mut found = Vec::new();
+        file.imports(|library, symbol, rva| {
+            found.push((
+                std::string::String::from(library),
+                std::format!("{symbol:?}"),
+                rva,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        found
+    };
+    assert_eq!(imports(file), imports(metadata));
+    for symbol in [
+        Symbol::Ordinal(10),
+        Symbol::Ordinal(11),
+        Symbol::Name("NtTest"),
+        Symbol::Name("Unknown"),
+    ] {
+        assert_eq!(file.export(symbol), metadata.export(symbol));
+    }
+    let range = metadata.image_page_range(0x3000).unwrap();
+    assert_eq!(range, (0x5e00, 4096));
+    assert_eq!(metadata.raw_range(range.0, range.1), Err(Error::Storage));
+    assert_eq!(metadata.raw_range(0, 0x4000), Err(Error::Storage));
+    assert_eq!(metadata.image_page_range(0x5000), Some((0x8400, 512)));
+    assert_eq!(
+        metadata.layout(file.preferred_base).unwrap_err(),
+        Error::Storage
+    );
+    let mut out = vec![0xa5; file.image_bytes as usize];
+    assert_eq!(
+        metadata.map(&mut out, file.preferred_base).unwrap_err(),
+        Error::Storage
+    );
+    assert!(out.iter().all(|b| *b == 0xa5));
+    // Start with unrelated staging contents. Discovery may only inspect
+    // pages fed by this loader loop, not any bytes left in the scratch area.
+    let mut staged = vec![0xcc; raw.len()];
+    let mut discovered = vec![0; file.metadata_bitmap_bytes()];
+    let mut reads = 0;
+    let packed_size = loop {
+        match discover_metadata(&staged, &discovered) {
+            Ok(size) => break size,
+            Err(DiscoveryError::Need { offset, length }) => {
+                let mut progress = false;
+                for index in offset / 4096..(offset + length).div_ceil(4096) {
+                    let mask = 1 << (index % 8);
+                    if discovered[index / 8] & mask == 0 {
+                        let start = index * 4096;
+                        let end = (start + 4096).min(raw.len());
+                        staged[start..end].copy_from_slice(&raw[start..end]);
+                        discovered[index / 8] |= mask;
+                        reads += 1;
+                        progress = true;
+                    }
+                }
+                assert!(progress);
+            }
+            Err(e) => panic!("unexpected discovery error {e:?}"),
+        }
+    };
+    assert!(reads < raw.len().div_ceil(4096));
+    assert_eq!(staged[0x5e00], 0xcc);
+    let mut stream = vec![0; packed_size];
+    pack_discovered_metadata(&staged, &discovered, &mut stream).unwrap();
+    let streamed = File::parse_compact(&stream, raw.len()).unwrap();
+    assert_eq!(imports(streamed), imports(file));
+    assert_eq!(
+        streamed.export(Symbol::Ordinal(11)),
+        file.export(Symbol::Ordinal(11))
+    );
+    assert_eq!(streamed.raw_range(0x5e00, 4096), Err(Error::Storage));
+    assert!(streamed.stream_layout(0x180000000).is_ok());
+    assert_eq!(
+        streamed.image_page_prefix(0x5000).unwrap(),
+        file.image_page_prefix(0x5000).unwrap()
+    );
+    let mut scratch = [Binding::EMPTY; 2];
+    let imports = streamed
+        .resolve_stream_imports(&mut scratch, |_, _| Ok(0x70001000))
+        .unwrap();
+    assert!(
+        streamed
+            .stream_layout(0x180000000)
+            .unwrap()
+            .bind(imports)
+            .is_ok()
+    );
+    let other = stream.clone();
+    let other = File::parse_compact(&other, raw.len()).unwrap();
+    let imports = other
+        .resolve_stream_imports(&mut scratch, |_, _| Ok(1))
+        .unwrap();
+    assert_eq!(
+        streamed
+            .stream_layout(0x180000000)
+            .unwrap()
+            .bind(imports)
+            .unwrap_err(),
+        Error::Import
+    );
+    packed[file.metadata_bitmap_bytes()] ^= 1;
+    assert_eq!(file.metadata_view(&packed).unwrap_err(), Error::Storage);
+    // A broken unused export string must not be silently replaced by a
+    // missing raw page: selection refuses and keeps the complete source.
+    raw[export + 0x70] = 0;
+    let file = File::parse(&raw).unwrap();
+    assert!(file.select_metadata(&mut bitmap).is_err());
+    // Streaming can retain malformed unused lookup data rather than
+    // recapturing the complete file. Both lookup errors and the separate
+    // ordinal forwarder remain identical to the full-source decoder.
+    staged[export + 0x70] = 0;
+    let size = discover_metadata(&staged, &discovered).unwrap();
+    pack_discovered_metadata(&staged, &discovered, &mut stream[..size]).unwrap();
+    let streamed = File::parse_compact(&stream[..size], raw.len()).unwrap();
+    for symbol in [
+        Symbol::Name("NtTest"),
+        Symbol::Ordinal(10),
+        Symbol::Ordinal(11),
+    ] {
+        assert_eq!(streamed.export(symbol), file.export(symbol));
+    }
+}

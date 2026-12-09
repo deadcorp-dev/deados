@@ -1,8 +1,5 @@
 //! Capture native VM operands; memory owns reservations and committed frames.
-use crate::{
-    arch::{physical::Physical, user::Context},
-    process::desktop::World,
-};
+use crate::{arch::user::Context, process::desktop::World};
 use core::fmt::Write;
 use deados_abi::{self as abi, MemoryBasicInformation};
 use deados_kernel::memory::{Access, Protection, RegionError, SpaceError};
@@ -114,11 +111,19 @@ fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> 
         {
             return Err(INVALID);
         }
-        world
-            .edit_space(slot, |edit| {
-                edit.zeroed(base, count, protection, &mut Physical)
-            })
-            .map_err(space_error)?;
+        let mut result = world.edit_space(slot, |edit| edit.commit_zeroed(base, count, protection));
+        // Admission is transactional, including cleanup of unused metadata
+        // and hardware tables. Retry once after reclaiming ordinary RAM.
+        if matches!(
+            result,
+            Err(SpaceError::Physical(
+                deados_kernel::memory::Error::Exhausted
+            ))
+        ) && world.reclaim_commit_metadata((count / 4096) as usize)
+        {
+            result = world.edit_space(slot, |edit| edit.commit_zeroed(base, count, protection));
+        }
+        result.map_err(space_error)?;
     }
     if let Some(region) = pending {
         world

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+huge-bss = []
+
 [dependencies]
 win32 = {package="deados-helpers", path="../../helpers"}
 deados-startup = {path="../../startup"}
@@ -77,4 +80,144 @@ test = false
 [[bin]]
 name = "vm-protection-services"
 path = "../vm_protection_services.rs"
+test = false
+
+[[bin]]
+name = "demand-paging-services"
+path = "../demand_paging_services.rs"
+test = false
+
+[[bin]]
+name = "section-services"
+path = "../section_services.rs"
+test = false
+
+[[bin]]
+name = "section-writeback-services"
+path = "../section_writeback_services.rs"
+test = false
+
+[[bin]]
+name = "file-cache-services"
+path = "../file_cache_services.rs"
+test = false
+
+[[bin]]
+name = "copy-view-services"
+path = "../copy_view_services.rs"
+test = false
+
+[[bin]]
+name = "demand-section-services"
+path = "../demand_section_services.rs"
+test = false
+
+[[bin]]
+name = "working-set-services"
+path = "../working_set_services.rs"
+test = false
+
+[[bin]]
+name = "cache-pressure-services"
+path = "../cache_pressure_services.rs"
+test = false
+
+[[bin]]
+name = "private-paging-services"
+path = "../private_paging_services.rs"
+test = false
+
+[[bin]]
+name = "commit-pressure-services"
+path = "../commit_pressure_services.rs"
+test = false
+
+[[bin]]
+name = "file-pagein-services"
+path = "../file_pagein_services.rs"
+test = false
+
+[[bin]]
+name = "volume-cache-services"
+path = "../volume_cache_services.rs"
+test = false
+
+[[bin]]
+name = "range-write-services"
+path = "../range_write_services.rs"
+test = false
+
+[[bin]]
+name = "large-file-services"
+path = "../large_file_services.rs"
+test = false
+
+[[bin]]
+name = "large-section-services"
+path = "../large_section_services.rs"
+test = false
+
+[[bin]]
+name = "growing-memory-services"
+path = "../growing_memory_services.rs"
+test = false
+
+[[bin]]
+name = "dynamic-table-services"
+path = "../dynamic_table_services.rs"
+test = false
+
+[[bin]]
+name = "large-paging-services"
+path = "../large_paging_services.rs"
+test = false
+
+[[bin]]
+name = "grouped-file-services"
+path = "../grouped_file_services.rs"
+test = false
+
+[[bin]]
+name = "cache-demand-services"
+path = "../cache_demand_services.rs"
+test = false
+
+[[bin]]
+name = "loader-demand-services"
+path = "../loader_demand_services.rs"
+test = false
+
+[[bin]]
+name = "image-sharing-services"
+path = "../image_sharing_services.rs"
+test = false
+
+[[bin]]
+name = "image-source-services"
+path = "../image_source_services.rs"
+test = false
+
+[[bin]]
+name = "large-image-services"
+path = "../large_image_services.rs"
+test = false
+
+[[bin]]
+name = "bss-image-services"
+path = "../bss_image_services.rs"
+test = false
+
+[[bin]]
+name = "image-page-services"
+path = "../image_page_services.rs"
+test = false
+
+[[bin]]
+name = "fragmented-source-services"
+path = "../fragmented_source_services.rs"
+test = false
+
+[[bin]]
+name = "disk-executable-services"
+path = "../disk_executable_services.rs"
 test = false

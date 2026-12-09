@@ -2,21 +2,17 @@
 //! export dependencies. Only a complete mapped graph becomes process state.
 use super::super::World;
 use super::lifecycle::Transaction;
-use super::{BINDINGS, DLL_IMAGE, ImageFiles, MODULES, SOURCE_BYTES, SOURCES};
-use crate::{
-    arch::physical::{self, Physical},
-    drivers::serial::Serial,
-};
+use super::{BINDINGS, ImageFiles, MODULES, PatchPages, bound};
+use crate::{arch::physical::Physical, drivers::serial::Serial};
 use core::fmt::Write;
 use deados_kernel::{
     io::Node,
-    memory::Regions,
+    memory::{MappingDemand, Regions},
     process::{
-        UnboundImage,
         modules::{Catalog, Error, ModuleName},
     },
 };
-use deados_pe::{File, Symbol};
+use deados_pe::{Binding, Symbol};
 type Modules = Catalog<'static, MODULES>;
 fn module_error(error: Error) -> u32 {
     match error {
@@ -168,7 +164,8 @@ pub(super) fn search(
     let mut environment = [0u16; 4096];
     let output =
         unsafe { core::slice::from_raw_parts_mut(environment.as_mut_ptr().cast::<u8>(), bytes) };
-    physical::read_user(world.task(slot).space.as_ref().unwrap(), address, output)
+    world
+        .capture_user(slot, address, output)
         .map_err(|_| 998u32)?;
     let view = deados_parameters::environment::View::parse(&environment[..bytes / 2])
         .map_err(|_| 87u32)?;
@@ -189,52 +186,8 @@ pub(super) fn search(
     }
     Err(126)
 }
-/// Existing catalogue slices retain their source bytes. Form a mutable loan
-/// only for a disjoint free hole, never for the whole still-borrowed arena.
-unsafe fn capture(
-    world: &World,
-    slot: usize,
-    node: Node<'static>,
-    catalog: &Modules,
-) -> Result<&'static [u8], u32> {
-    let data = world.files.data(node).map_err(|_| 126u32)?;
-    let pointer = unsafe {
-        (&raw mut SOURCES)
-            .cast::<[u8; SOURCE_BYTES]>()
-            .add(slot)
-            .cast::<u8>()
-    };
-    let mut offset = 0usize;
-    loop {
-        let end = offset
-            .checked_add(data.len())
-            .filter(|end| *end <= SOURCE_BYTES)
-            .ok_or(8u32)?;
-        let mut next = None;
-        for index in 0..catalog.len() {
-            let source = catalog.get(index).unwrap().file.bytes();
-            let first = (source.as_ptr() as usize)
-                .checked_sub(pointer as usize)
-                .ok_or(193u32)?;
-            let last = first
-                .checked_add(source.len())
-                .filter(|end| *end <= SOURCE_BYTES)
-                .ok_or(193u32)?;
-            if first < end && offset < last {
-                next = Some(next.map_or(last, |n: usize| n.max(last)));
-            }
-        }
-        if let Some(next) = next {
-            offset = next;
-            continue;
-        }
-        let storage = unsafe { core::slice::from_raw_parts_mut(pointer.add(offset), data.len()) };
-        storage.copy_from_slice(data);
-        return Ok(storage);
-    }
-}
 fn add_node(
-    world: &World,
+    world: &mut World,
     slot: usize,
     catalog: &mut Modules,
     regions: &mut Regions<256>,
@@ -255,8 +208,7 @@ fn add_node(
         .map_err(|_| 6u32)?
         .token();
     super::admit_image(&world.files, &world.file_objects, token, node)?;
-    let source = unsafe { capture(world, slot, node, catalog) }?;
-    let file = File::parse(source).map_err(|_| 193u32)?;
+    let file = world.capture_image_source(node)?;
     if file.characteristics & 0x2000 == 0 {
         return Err(193);
     }
@@ -269,13 +221,13 @@ fn add_node(
     let index = catalog
         .add(name.as_str(), file, reservation.base)
         .map_err(module_error)?;
-    catalog.set_path(index, path).map_err(module_error)?;
+    catalog.set_path(index, world.files.name(node).map_err(|_| 126u32)?).map_err(module_error)?;
     regions.insert(reservation).map_err(|_| 8u32)?;
     *files.iter_mut().find(|entry| entry.is_none()).ok_or(8u32)? = Some((reservation.base, node));
     Ok(reservation.base)
 }
 fn dependencies(
-    world: &World,
+    world: &mut World,
     slot: usize,
     catalog: &mut Modules,
     regions: &mut Regions<256>,
@@ -299,44 +251,39 @@ fn publish(
     files: ImageFiles,
 ) -> Result<(), u32> {
     let first = world.modules[slot].len();
-    // Validate every image and binding before publishing the first new page.
-    for index in first..catalog.len() {
-        let module = catalog.get(index).unwrap();
-        let storage = unsafe { &mut *(&raw mut DLL_IMAGE) };
-        let bindings = unsafe { &mut *(&raw mut BINDINGS) };
-        UnboundImage::prepare_library(module.file.bytes(), storage, module.base)
-            .map_err(|_| 193u32)?
-            .bind(bindings, |library, symbol| {
-                catalog.resolve(library, symbol).map_err(Error::pe)
-            })
-            .map_err(|_| 127u32)?;
-    }
     if first < catalog.len() {
-        world
-            .edit_space(slot, |edit| {
-                for index in first..catalog.len() {
-                    let module = catalog.get(index).unwrap();
-                    let storage = unsafe { &mut *(&raw mut DLL_IMAGE) };
-                    let bindings = unsafe { &mut *(&raw mut BINDINGS) };
-                    let image =
-                        UnboundImage::prepare_library(module.file.bytes(), storage, module.base)
-                            .expect("preflighted DLL")
-                            .bind(bindings, |library, symbol| {
-                                catalog.resolve(library, symbol).map_err(Error::pe)
-                            })
-                            .expect("preflighted imports");
-                    if let Err(error) = edit.image(&image, &mut Physical) {
-                        for previous in first..index {
-                            let module = catalog.get(previous).unwrap();
-                            edit.unmap_range(module.base, u64::from(module.file.image_bytes))
-                                .expect("staged DLL rollback");
-                        }
-                        return Err(error);
+        let mut bindings = [Binding::EMPTY; BINDINGS];
+        let mut demand = MappingDemand::default();
+        // Validate every new image before the first published leaf.
+        for index in first..catalog.len() {
+            bound(&catalog, index, &mut bindings)?;
+            let module = catalog.get(index).unwrap();
+            deados_kernel::process::include_image_demand(&module.file, module.base, &mut demand).map_err(|_| 8u32)?;
+        }
+        world.loader_mapping("library", demand, |world, prefer_disk| world.edit_image_space(slot, |edit, pool, volume, storage| {
+            let mut patches = PatchPages::new();
+            for index in first..catalog.len() {
+                let module = catalog.get(index).unwrap();
+                let image = bound(&catalog, index, &mut bindings).expect("preflighted DLL");
+                let node = files.iter().flatten().find(|(base, _)| *base == module.base)
+                    .expect("staged DLL file identity").1;
+                if let Err(error) = edit.demand_paged_image_from_with(
+                    &image, &mut patches, &mut Physical, prefer_disk,
+                    |rva, page| super::read_source_bytes(volume, storage, node, module.file, rva, 0, page, false),
+                    |memory, address, protection, bytes| {
+                        pool.loan(memory, node, address - image.base(), protection, bytes)
+                    },
+                ) {
+                    for previous in first..index {
+                        let module = catalog.get(previous).unwrap();
+                        edit.unmap_range(module.base, u64::from(module.file.image_bytes))
+                            .expect("staged DLL rollback");
                     }
+                    return Err(error);
                 }
-                Ok(())
-            })
-            .map_err(|_| 8u32)?;
+            }
+            Ok(())
+        })).map_err(super::mapping_error)?;
         for index in first..catalog.len() {
             let module = catalog.get(index).unwrap();
             let _ = writeln!(
@@ -388,6 +335,16 @@ impl World {
         }
     }
     pub(crate) fn load_library(
+        &mut self,
+        slot: usize,
+        name: &[u16],
+        flags: u32,
+    ) -> Result<u64, u32> {
+        let result = self.load_library_inner(slot, name, flags);
+        self.prune_image_sources();
+        result
+    }
+    fn load_library_inner(
         &mut self,
         slot: usize,
         name: &[u16],
@@ -449,6 +406,16 @@ impl World {
         base: u64,
         symbol: Symbol<'_>,
     ) -> Result<u64, u32> {
+        let result = self.procedure_address_inner(slot, base, symbol);
+        self.prune_image_sources();
+        result
+    }
+    fn procedure_address_inner(
+        &mut self,
+        slot: usize,
+        base: u64,
+        symbol: Symbol<'_>,
+    ) -> Result<u64, u32> {
         self.modules[slot].index(base).map_err(module_error)?;
         // DllMain may query an existing export, but may not initialize another
         // DLL recursively while the process loader transaction is active.
@@ -498,6 +465,11 @@ impl World {
         Ok(())
     }
     pub(crate) fn collect_libraries(&mut self, slot: usize, output: u64) -> Result<(), u32> {
+        let result = self.collect_libraries_inner(slot, output);
+        self.prune_image_sources();
+        result
+    }
+    fn collect_libraries_inner(&mut self, slot: usize, output: u64) -> Result<(), u32> {
         let mut catalog = self.modules[slot].clone();
         let mut regions = self.task(slot).regions.clone();
         let dead = catalog.unreachable();
@@ -521,6 +493,7 @@ impl World {
                 Ok(())
             })
             .map_err(|_| 8u32)?;
+            self.prune_image_pool();
             for module in dead.iter().flatten() {
                 let entry = self.image_files[slot]
                     .iter_mut()

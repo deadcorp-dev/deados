@@ -44,6 +44,51 @@ pub const ADDRESS_WAKE_SERVICE: u64 = 0x1013;
 pub const AFFINITY_SERVICE: u64 = 0x1014;
 pub const MEMORY_PROTECT_SERVICE: u64 = 0x1015;
 pub const MEMORY_QUERY_SERVICE: u64 = 0x1016;
+pub const SECTION_SERVICE: u64 = 0x1017;
+/// Private KERNEL32 working-set trim transport; 0=quota trim, 1=PSAPI trim.
+pub const WORKING_SET_SERVICE: u64 = 0x1018;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SectionCreate {
+    pub output: u64,
+    pub desired: u32,
+    pub protection: u32,
+    pub attributes: u64,
+    pub maximum_size: u64,
+    pub allocation: u32,
+    pub reserved: u32,
+    pub file: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SectionOpen {
+    pub output: u64,
+    pub attributes: u64,
+    pub desired: u32,
+    pub reserved: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SectionMap {
+    pub section: u64,
+    pub process: u64,
+    pub base: u64,
+    pub zero_bits: u64,
+    pub commit_size: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub inherit: u32,
+    pub allocation: u32,
+    pub protection: u32,
+    pub reserved: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<SectionCreate>() == 48);
+    assert!(core::mem::offset_of!(SectionCreate, file) == 40);
+    assert!(core::mem::size_of::<SectionOpen>() == 24);
+    assert!(core::mem::size_of::<SectionMap>() == 72);
+    assert!(core::mem::offset_of!(SectionMap, inherit) == 56);
+};
 /// AMD64 MemoryBasicInformation output. Padding is explicitly initialized.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

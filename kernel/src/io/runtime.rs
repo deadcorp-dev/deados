@@ -7,9 +7,15 @@ mod network;
 pub(crate) use network::Network;
 #[path = "mounts.rs"]
 mod mounts;
-pub(crate) use mounts::{DataVolume, Stores};
+pub(crate) use mounts::{Cache, DataVolume, Stores};
+#[path = "transfer.rs"]
+mod transfer;
+pub(crate) use transfer::Transfer;
+#[path = "paging.rs"]
+mod paging;
+pub(crate) use paging::{PagingDevice, PagingDisk};
 pub(crate) struct Devices {
-    pub(crate) manager: Manager<8>,
+    pub(crate) manager: Manager<9>,
     pub(crate) display: DeviceId,
     pub(crate) bochs_video: bool,
     pub(crate) input: DeviceId,
@@ -65,6 +71,7 @@ impl Devices {
         display: &mut Display,
         input: &mut Controller,
         storage: Option<&mut DataVolume>,
+        mut paging: Option<&mut PagingDevice>,
     ) {
         if let (Some(id), Some(mut net)) = (self.network_id, self.network.take()) {
             self.manager
@@ -72,21 +79,29 @@ impl Devices {
                 .expect("network DMA quiescence");
         }
         if let Some(storage) = storage {
-            if storage.store.has_boot() {
+            if storage.store.borrow().has_boot() {
                 self.manager
                     .stop(self.storage, || {
-                        storage.store.flush_boot().map_err(|_| 0xc0000185)
+                        storage.store.get_mut().flush_boot().map_err(|_| 0xc0000185)
                     })
                     .expect("data-device quiescence");
             }
-            for (index, id) in self.external_ids.iter().copied().enumerate() {
+            for (index, id) in self.external_ids[..virtblk::DATA_DISKS]
+                .iter()
+                .copied()
+                .enumerate()
+            {
                 if let Some(id) = id.filter(|id| {
                     self.manager
                         .device(*id)
                         .is_ok_and(|n| n.state == deados_kernel::io::pnp::State::Started)
                 }) {
                     if let Err(error) = self.manager.stop(id, || {
-                        storage.store.stop_external(index).map_err(|_| 0xc0000185)
+                        storage
+                            .store
+                            .get_mut()
+                            .stop_external(index)
+                            .map_err(|_| 0xc0000185)
                     }) {
                         let _ = writeln!(
                             Serial::emergency(),
@@ -94,6 +109,17 @@ impl Devices {
                         );
                     }
                 }
+            }
+        }
+        if let (Some(id), Some(paging)) = (self.external_ids[virtblk::DATA_DISKS], paging.take()) {
+            if let Err(error) = self
+                .manager
+                .stop(id, || paging.stop().map_err(|_| 0xc0000185))
+            {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: paging device stop failed {error:?}"
+                );
             }
         }
         self.manager

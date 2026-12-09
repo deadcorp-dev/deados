@@ -198,15 +198,9 @@ fn query_value(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
         .write(slot, returned, &information.needed())
         .map_err(|_| FAULT)?;
     let written = information.write_length(length);
-    if written != 0
-        && !world.task(slot).space.as_ref().unwrap().permits(
-            frame.r9,
-            written as u64,
-            Access::Write,
-        )
-    {
-        return Err(FAULT);
-    }
+    world
+        .prepare_user_write(slot, frame.r9, written as u64)
+        .map_err(|_| FAULT)?;
     let mut output = [0; 256];
     let mut at = 0;
     while at < written {
@@ -313,12 +307,9 @@ fn query_key(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
         return Ok(0xc0000023);
     }
     let count = length.min(needed);
-    physical::write_user(
-        world.task(slot).space.as_ref().unwrap(),
-        frame.r8,
-        &output[..count],
-    )
-    .map_err(|_| FAULT)?;
+    world
+        .copy_to_user(slot, frame.r8, &output[..count])
+        .map_err(|_| FAULT)?;
     Ok(if length < needed { 0x80000005 } else { 0 })
 }
 pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> u32 {

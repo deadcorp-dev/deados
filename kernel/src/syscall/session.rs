@@ -141,7 +141,8 @@ pub(crate) fn service(world: &mut World, mut frame: Context) {
             let storage = world.storage.as_ref().map(|s| &s.store);
             let result = if frame.r10 == 0 {
                 (b'D'..=b'G').fold(1u64 << 2, |mask, letter| {
-                    mask | if storage.is_some_and(|s| s.info(u16::from(letter)).is_some()) {
+                    mask | if storage.is_some_and(|s| s.borrow().info(u16::from(letter)).is_some())
+                    {
                         1 << (letter - b'A')
                     } else {
                         0
@@ -153,11 +154,12 @@ pub(crate) fn service(world: &mut World, mut frame: Context) {
                     info.letter = u32::from(b'C');
                     info.format = 6;
                     info.mounted = 1;
-                    info.writable = u32::from(storage.is_some_and(|s| s.has_boot()));
+                    info.writable = u32::from(storage.is_some_and(|s| s.borrow().has_boot()));
                     info.maximum_component = 255;
                     info.label[..6].copy_from_slice(&abi::ascii_wide::<6>("DeadOS"));
-                } else if let Some((layout, mounted)) =
-                    u16::try_from(frame.r10).ok().and_then(|l| storage?.info(l))
+                } else if let Some((layout, mounted)) = u16::try_from(frame.r10)
+                    .ok()
+                    .and_then(|l| storage?.borrow().info(l))
                 {
                     info.letter = frame.r10 as u32;
                     info.format = layout.format as u32;
@@ -250,6 +252,20 @@ pub(crate) fn service(world: &mut World, mut frame: Context) {
         abi::TICK_SERVICE => {
             world.scheduler.current_context_mut().unwrap().registers.rax =
                 world.clock.milliseconds()
+        }
+        abi::WORKING_SET_SERVICE => {
+            let result = match frame.rdx {
+                0 | 1 => world
+                    .trim_working_set(slot, frame.r10, frame.rdx == 1)
+                    .err()
+                    .unwrap_or(0),
+                _ => 0xc000000d,
+            };
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
+        }
+        abi::SECTION_SERVICE => {
+            let result = world.section_call(slot, frame.r10, frame.rdx, frame.r8, frame.r9);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
         }
         abi::SYNC_SERVICE => {
             let status = world.sync_call(slot, frame.r10, frame.rdx, frame.r8, frame.r9);

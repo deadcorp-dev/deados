@@ -147,6 +147,7 @@ impl Devices {
             "PCI\\VEN_1AF4&DEV_1001\\1",
             "PCI\\VEN_1AF4&DEV_1001\\2",
             "PCI\\VEN_1AF4&DEV_1001\\3",
+            "PCI\\VEN_1AF4&DEV_1001\\4",
         ];
         for (slot, adapter) in virtblk::adapters().take(virtblk::DISKS).enumerate() {
             let id = manager
@@ -194,7 +195,7 @@ impl Devices {
     }
 }
 
-fn report(manager: &Manager<8>, id: DeviceId) {
+fn report(manager: &Manager<9>, id: DeviceId) {
     let device = manager.device(id).unwrap();
     let _ = writeln!(
         Serial::emergency(),

@@ -8,7 +8,7 @@ use super::super::{
 pub(super) const MAX_CLUSTERS: u32 = 262_144;
 pub(super) const BITMAP_BYTES: usize = (MAX_CLUSTERS as usize + 2).div_ceil(8);
 pub(super) const ROOT_SECTORS: usize = 64;
-pub(super) const MAX_CHAIN: usize = super::super::fs::CAPACITY / SECTOR;
+pub(super) const MAX_CHAIN: usize = super::super::foreign::CAPACITY / SECTOR;
 pub(super) type Bitmap = [u8; BITMAP_BYTES];
 pub(super) fn bit(map: &Bitmap, cluster: u32) -> bool {
     map[cluster as usize / 8] & (1 << (cluster % 8)) != 0
@@ -228,6 +228,81 @@ impl Geometry {
             device.write(dest, &a)?;
             if cross {
                 device.write(dest + 1, &b)?;
+            }
+        }
+        Ok(())
+    }
+    /// Edit adjacent entries of the logical chain in the same FAT sector
+    /// together. Keep the packed, potentially cross-sector FAT12 path.
+    /// FAT16/32 preserve untouched entries and the FAT32 reserved high bits.
+    pub fn write_chain(
+        self,
+        device: &mut impl Block,
+        chain: &[u32],
+        publish: bool,
+    ) -> Result<(), Error> {
+        if chain.iter().any(|&cluster| !self.cluster(cluster)) {
+            return Err(Error::Corrupt);
+        }
+        if self.format == Format::Fat12 {
+            for (i, &cluster) in chain.iter().enumerate() {
+                let value = if publish {
+                    chain.get(i + 1).copied().unwrap_or(self.mask())
+                } else {
+                    0
+                };
+                self.write_fat(device, cluster, value)?;
+            }
+            return Ok(());
+        }
+        let mut first = 0;
+        while first < chain.len() {
+            let sector = self.entry_at(chain[first]).0 / SECTOR as u64;
+            if sector >= self.fat_sectors {
+                return Err(Error::Corrupt);
+            }
+            let mut bytes = [0; SECTOR];
+            device.read(self.reserved + sector, &mut bytes)?;
+            for copy in 1..self.copies {
+                let mut other = [0; SECTOR];
+                device.read(self.reserved + copy * self.fat_sectors + sector, &mut other)?;
+                if other != bytes {
+                    return Err(Error::Corrupt);
+                }
+            }
+            while first < chain.len() {
+                let cluster = chain[first];
+                let (at, width) = self.entry_at(cluster);
+                if at / SECTOR as u64 != sector {
+                    break;
+                }
+                let at = at as usize % SECTOR;
+                let raw = if width == 2 {
+                    u32::from(w(&bytes, at))
+                } else {
+                    d(&bytes, at)
+                };
+                let old = raw & self.mask();
+                let next = chain.get(first + 1).copied();
+                if publish && old != 0
+                    || !publish && !next.map_or_else(|| self.end(old), |n| old == n)
+                {
+                    return Err(Error::Corrupt);
+                }
+                let value = if publish {
+                    next.unwrap_or(self.mask())
+                } else {
+                    0
+                };
+                if width == 2 {
+                    pw(&mut bytes, at, value as u16);
+                } else {
+                    pd(&mut bytes, at, (raw & !self.mask()) | value);
+                }
+                first += 1;
+            }
+            for copy in 0..self.copies {
+                device.write(self.reserved + copy * self.fat_sectors + sector, &bytes)?;
             }
         }
         Ok(())

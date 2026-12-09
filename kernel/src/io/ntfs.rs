@@ -10,7 +10,9 @@ mod format;
 use super::{
     Basic,
     foreign::{Entry, FILES, Format, ID_BASE, Layout, Name},
-    storage::{Block, Error, SECTOR},
+    storage::{
+        Block, Error, ReplacementSource, SECTOR, StreamError, read_old_extent, stream_replacement,
+    },
 };
 use format::*;
 
@@ -309,7 +311,7 @@ fn parse_file(
     }
     let data = stream.ok_or(Error::Corrupt)?;
     let length = usize::try_from(data.size()).map_err(|_| Error::Unsupported)?;
-    if length > super::fs::CAPACITY || data.initialized() != data.size() {
+    if length > super::foreign::CAPACITY || data.initialized() != data.size() {
         return Err(Error::Unsupported);
     }
     let extent = if data.nonresident {
@@ -336,7 +338,11 @@ fn parse_file(
     Ok(file)
 }
 
-fn admit(device: &mut impl Block, layout: Layout, letter: u16) -> Result<(State, [u16; 32]), Error> {
+fn admit(
+    device: &mut impl Block,
+    layout: Layout,
+    letter: u16,
+) -> Result<(State, [u16; 32]), Error> {
     if layout.format != Format::Ntfs || layout.sectors < 64 || layout.sectors >= device.sectors() {
         return Err(Error::Unsupported);
     }
@@ -835,6 +841,45 @@ impl<D: Block> NtfsVolume<D> {
         }
         Ok(out.len())
     }
+    /// Validate one MFT identity and its current data attribute for a batch.
+    pub fn with_reader<T>(
+        &mut self,
+        id: u64,
+        action: impl FnOnce(
+            usize,
+            &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let file = self.state.files[self.slot(id)?].unwrap();
+        let record = self.read_file(file)?;
+        let value = self.data_value(file, &record)?;
+        action(file.entry.length, &mut |offset, output| match &value {
+            DataValue::Resident(data) => {
+                let end = offset.checked_add(output.len()).ok_or(Error::Range)?;
+                output.copy_from_slice(data.get(offset..end).ok_or(Error::Range)?);
+                Ok(())
+            }
+            DataValue::Nonresident(extent, size) => read_old_extent(
+                &mut self.device,
+                extent.offset(),
+                *size as usize,
+                offset,
+                output,
+            ),
+        })
+    }
+    pub fn read_at(&mut self, id: u64, offset: usize, output: &mut [u8]) -> Result<usize, Error> {
+        self.with_reader(id, |length, read| {
+            let count = length.saturating_sub(offset).min(output.len());
+            if count != 0 {
+                read(offset, &mut output[..count])?;
+            }
+            Ok(count)
+        })
+    }
     pub fn create(&mut self, name: Name, basic: Basic) -> Result<u64, Error> {
         if basic.attributes & !32 != 0 {
             return Err(Error::Unsupported);
@@ -906,24 +951,57 @@ impl<D: Block> NtfsVolume<D> {
         self.sequence = next;
         Ok(id)
     }
-    pub fn replace_data(&mut self, id: u64, data: &[u8], basic: Basic) -> Result<(), Error> {
-        if basic.attributes & !32 != 0 || data.len() > super::fs::CAPACITY {
+    pub fn replace_data(&mut self, id: u64, mut data: &[u8], basic: Basic) -> Result<(), Error> {
+        self.replace_from(id, data.len(), basic, &mut data)
+    }
+    pub fn replace_from(
+        &mut self,
+        id: u64,
+        length: usize,
+        basic: Basic,
+        source: &mut impl ReplacementSource,
+    ) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if basic.attributes & !32 != 0 || length > super::foreign::CAPACITY {
             return Err(Error::Unsupported);
         }
         let slot = self.slot(id)?;
         let old = self.state.files[slot].unwrap();
         let old_record = self.read_file(old)?;
+        let old_value = self.data_value(old, &old_record)?;
+        let read_old = |device: &mut D, offset: usize, out: &mut [u8]| -> Result<(), Error> {
+            match &old_value {
+                DataValue::Resident(bytes) => {
+                    let end = offset.checked_add(out.len()).ok_or(Error::Range)?;
+                    out.copy_from_slice(bytes.get(offset..end).ok_or(Error::Range)?);
+                    Ok(())
+                }
+                DataValue::Nonresident(extent, size) => {
+                    read_old_extent(device, extent.offset(), *size as usize, offset, out)
+                }
+            }
+        };
         let mut new = old;
-        new.entry.length = data.len();
+        new.entry.length = length;
         new.entry.basic = basic;
-        new.extent = if data.len() > RESIDENT_LIMIT {
-            Some(self.allocate(data.len())?)
+        new.extent = if length > RESIDENT_LIMIT {
+            Some(self.allocate(length)?)
         } else {
             None
         };
-        let value = new.extent.map_or(DataValue::Resident(data), |extent| {
-            DataValue::Nonresident(extent, data.len() as u64)
-        });
+        let mut resident = [0; RESIDENT_LIMIT];
+        let value = if let Some(extent) = new.extent {
+            DataValue::Nonresident(extent, length as u64)
+        } else {
+            if length != 0 {
+                source.fill(0, &mut resident[..length], &mut |offset, out| {
+                    read_old(&mut self.device, offset, out)
+                })?;
+            }
+            DataValue::Resident(&resident[..length])
+        };
         let record = file_record(
             new.reference,
             update_number(&old_record),
@@ -937,18 +1015,26 @@ impl<D: Block> NtfsVolume<D> {
         remove_index(&mut index, old.reference)?;
         self.insert(&mut index, new)?;
         let mut bitmap = self.state.bitmap;
+        let mut refused = None;
         self.mutate(|s| {
             if let Some(extent) = new.extent {
-                for (i, chunk) in data.chunks(CLUSTER).enumerate() {
-                    let mut buffer = [0; CLUSTER];
-                    buffer[..chunk.len()].copy_from_slice(chunk);
-                    write_at(
-                        &mut s.device,
-                        extent.offset() + i as u64 * CLUSTER as u64,
-                        &buffer,
-                    )?;
+                let base = extent.offset() / SECTOR as u64;
+                match stream_replacement(
+                    &mut s.device,
+                    length,
+                    extent.clusters as usize * (CLUSTER / SECTOR),
+                    read_old,
+                    |sector| Ok(base + sector as u64),
+                    source,
+                    |_| {},
+                ) {
+                    Ok(()) => {}
+                    Err(StreamError::Source(error)) => {
+                        refused = Some(error);
+                        return Ok(());
+                    }
+                    Err(StreamError::Device(error)) => return Err(error),
                 }
-                s.device.flush()?;
                 for n in extent.lcn..extent.end() {
                     set(&mut bitmap, n, true);
                 }
@@ -963,6 +1049,9 @@ impl<D: Block> NtfsVolume<D> {
             }
             Ok(())
         })?;
+        if let Some(error) = refused {
+            return Err(error);
+        }
         self.state.files[slot] = Some(new);
         Ok(())
     }

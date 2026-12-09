@@ -1,5 +1,5 @@
 //! Capture complete startup operands before publishing a new process or handle.
-use crate::{arch::physical, process::desktop::World};
+use crate::process::desktop::World;
 use deados_kernel::{
     io::{Kind, Node},
     memory::Access,
@@ -21,7 +21,7 @@ fn capture(
     }
     let bytes =
         unsafe { core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<u8>(), count * 2) };
-    physical::read_user(world.task(slot).space.as_ref().unwrap(), address, bytes).map_err(|_| 998)
+    world.capture_user(slot, address, bytes).map_err(|_| 998)
 }
 pub(crate) fn lookup(world: &World, path: &[u16]) -> Result<Node<'static>, u32> {
     if path.len() < 3 || !matches!(path[0], 67 | 99) || path[1] != 58 || path[2] != 92 {
@@ -244,8 +244,6 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
         &application[..packet.application_units as usize]
     };
     let node = executable(world, name, &directory[..dir_count], environment)?;
-    let bytes = world.files.data(node).map_err(|_| 193u32)?;
-    deados_pe::File::parse(bytes).map_err(|_| 193u32)?;
     let mut image = [0; 512];
     let relative = world.files.relative_name(node).map_err(|_| 3u32)?;
     if relative.len() + 2 > image.len() {
@@ -284,7 +282,7 @@ pub(crate) fn spawn(world: &mut World, slot: usize, address: u64) -> u64 {
         Err(error) => u64::from(error),
     }
 }
-pub(crate) fn query(world: &World, slot: usize, frame: &crate::arch::user::Context) -> u32 {
+pub(crate) fn query(world: &mut World, slot: usize, frame: &crate::arch::user::Context) -> u32 {
     (|| -> Result<u32, u32> {
         if frame.rdx as u32 != 0 {
             return Err(0xc00000bb);
@@ -305,7 +303,8 @@ pub(crate) fn query(world: &World, slot: usize, frame: &crate::arch::user::Conte
             return Err(0xc0000005);
         }
         if returned != 0
-            && physical::user_aliases(space, returned, 4, frame.r8, 48)
+            && world
+                .user_aliases(slot, returned, 4, frame.r8, 48)
                 .map_err(|_| 0xc0000005u32)?
         {
             return Err(0xc00000bb);

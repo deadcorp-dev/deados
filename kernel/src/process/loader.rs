@@ -1,14 +1,15 @@
 //! Capture executable/dependency files through I/O and bind their real exports
 //! before publishing any runnable process. All image pages belong to its space.
-use super::{IMAGE_BYTES, SLOTS};
+use super::World;
+use super::image_pool::ImagePool;
 use crate::arch::physical::Physical;
 use core::fmt::Write;
 use deados_kernel::{
     io::{FileDescription, Node},
-    memory::SpaceBuilder,
+    memory::{SpaceBuilder, SpaceError},
     objects::ObjectStore,
     process::{
-        ReadyImage, StackLayout, UnboundImage,
+        PagedImage, ProcessImage, StackLayout, UnboundPages,
         modules::{Catalog, Error as ModuleError, ModuleName},
     },
     security::Token,
@@ -25,16 +26,12 @@ pub(crate) use lifecycle::Transaction;
 
 pub(super) const MODULES: usize = 16;
 pub(super) type ImageFiles = [Option<(u64, Node<'static>)>; MODULES];
-const SOURCE_BYTES: usize = 2 * 1024 * 1024;
-static mut SOURCES: [[u8; SOURCE_BYTES]; SLOTS] = [[0; SOURCE_BYTES]; SLOTS];
-// Sole CPU, non-reentrant process construction. These two buffers are staging,
-// not process storage; every mapped DLL page is copied into its own owned frame.
-const DLL_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-static mut DLL_IMAGE: [u8; DLL_IMAGE_BYTES] = [0; DLL_IMAGE_BYTES];
-static mut BINDINGS: [Binding; 1024] = [Binding::EMPTY; 1024];
+const BINDINGS: usize = 1024;
+#[path = "image_patches.rs"]
+mod image_patches;
+use image_patches::PatchPages;
 
 pub(super) struct Loaded {
-    pub image: ReadyImage<'static, 'static>,
     pub catalog: Catalog<'static, MODULES>,
     pub stack: StackLayout,
     pub files: ImageFiles,
@@ -59,20 +56,6 @@ fn admit_image<const G: usize>(
         return Err(32);
     }
     Ok(())
-}
-fn capture(
-    volume: &crate::init::files::SystemVolume,
-    node: Node<'static>,
-    arena: &mut &'static mut [u8],
-) -> Result<&'static [u8], u32> {
-    let data = volume.data(node).map_err(|_| 5u32)?;
-    if data.len() > arena.len() {
-        return Err(8);
-    }
-    let (storage, rest) = core::mem::take(arena).split_at_mut(data.len());
-    storage.copy_from_slice(data);
-    *arena = rest;
-    Ok(storage)
 }
 fn library(
     volume: &crate::init::files::SystemVolume,
@@ -130,28 +113,22 @@ fn add_library(
     };
     Ok((catalog.index(base).map_err(|_| 193u32)?, base))
 }
-/// Caller owns an unused process slot, its permanent image storage and the
-/// sole native dispatch lane. SOURCES is not reused until final process release.
-pub(super) unsafe fn prepare<const G: usize>(
-    volume: &crate::init::files::SystemVolume,
-    objects: &ObjectStore<FileDescription<'static>, 64>,
+/// Capture admitted image files on the stopped loader lane. Permanent
+/// boot bytes are borrowed directly; persistent captures are pooled.
+pub(super) fn prepare<const G: usize>(
+    world: &mut World,
     token: &Token<G>,
     node: Node<'static>,
-    slot: usize,
-    image_storage: &'static mut [u8],
 ) -> Result<Loaded, u32> {
-    admit_image(volume, objects, token, node)?;
-    let mut arena: &'static mut [u8] =
-        unsafe { &mut *(&raw mut SOURCES).cast::<[u8; SOURCE_BYTES]>().add(slot) };
-    let source = capture(volume, node, &mut arena)?;
-    let file = File::parse(source).map_err(|_| 193u32)?;
+    admit_image(&world.files, &world.file_objects, token, node)?;
+    let file = world.capture_image_source(node)?;
     let stack = StackLayout::from_pe(&file).map_err(|_| 193u32)?;
     // Keep virtual stack reservations inside the user range; commitment is
     // separately bounded by actual address-space/physical-memory capacity.
     if stack.reserve > 64 * 1024 * 1024 {
         return Err(193);
     }
-    let path = volume.name(node).map_err(|_| 126u32)?;
+    let path = world.files.name(node).map_err(|_| 126u32)?;
     let name = &path[path.iter().rposition(|u| *u == 92).map_or(0, |p| p + 1)..];
     let mut ascii = [0u8; 64];
     if name.len() > ascii.len() || name.iter().any(|u| *u > 127) {
@@ -175,20 +152,19 @@ pub(super) unsafe fn prepare<const G: usize>(
             continue;
         }
         let name = ModuleName::new(name).map_err(|_| 193u32)?;
-        let dependency = library(volume, node, name)?;
-        admit_image(volume, objects, token, dependency)?;
-        let bytes = capture(volume, dependency, &mut arena)?;
-        let file = File::parse(bytes).map_err(|_| 193u32)?;
+        let dependency = library(&world.files, node, name)?;
+        admit_image(&world.files, &world.file_objects, token, dependency)?;
+        let file = world.capture_image_source(dependency)?;
         let (index, base) = add_library(&mut catalog, name, file)?;
         files[index] = Some((base, dependency));
         catalog
-            .set_path(index, volume.name(dependency).map_err(|_| 126u32)?)
+            .set_path(index, world.files.name(dependency).map_err(|_| 126u32)?)
             .map_err(|_| 193u32)?;
         let _ = writeln!(
             crate::drivers::serial::Serial::emergency(),
             "deados: DLL captured {} base={base:#x} bytes={}",
             name.as_str(),
-            bytes.len()
+            file.raw_length()
         );
     }
     loop {
@@ -207,20 +183,19 @@ pub(super) unsafe fn prepare<const G: usize>(
         let Some(name) = needed else {
             break;
         };
-        let dependency = library(volume, node, name)?;
-        admit_image(volume, objects, token, dependency)?;
-        let bytes = capture(volume, dependency, &mut arena)?;
-        let file = File::parse(bytes).map_err(|_| 193u32)?;
+        let dependency = library(&world.files, node, name)?;
+        admit_image(&world.files, &world.file_objects, token, dependency)?;
+        let file = world.capture_image_source(dependency)?;
         let (index, base) = add_library(&mut catalog, name, file)?;
         let _ = writeln!(
             crate::drivers::serial::Serial::emergency(),
             "deados: DLL captured {} base={base:#x} bytes={}",
             name.as_str(),
-            bytes.len()
+            file.raw_length()
         );
         files[index] = Some((base, dependency));
         catalog
-            .set_path(index, volume.name(dependency).map_err(|_| 126u32)?)
+            .set_path(index, world.files.name(dependency).map_err(|_| 126u32)?)
             .map_err(|_| 193u32)?;
     }
     catalog.pin_loaded();
@@ -234,38 +209,140 @@ pub(super) unsafe fn prepare<const G: usize>(
     for index in 0..catalog.len() {
         catalog.link_imports(index).map_err(|_| 127u32)?;
     }
-    let scratch = unsafe { &mut *(&raw mut BINDINGS) };
-    let image = UnboundImage::prepare(source, image_storage, file.preferred_base)
-        .map_err(|_| 193u32)?
-        .bind(scratch, |library, symbol| {
-            catalog.resolve(library, symbol).map_err(ModuleError::pe)
-        })
-        .map_err(|_| 127u32)?;
     Ok(Loaded {
-        image,
         catalog,
         stack,
         files,
         bootstrap,
     })
 }
-/// Copy every bound dependency into owned user mappings before the builder is
-/// sealed. Any failure leaves all staged pages with the builder for rollback.
-pub(super) unsafe fn map_libraries<const P: usize>(
+
+/// Validate image layout before resolving imports into a bounded local
+/// binding list. Neither the plan nor its metadata owns a mapped buffer.
+pub(super) fn bound<'s>(
     catalog: &Catalog<'static, MODULES>,
-    builder: &mut SpaceBuilder<'_, '_, '_, P>,
-) -> Result<(), ()> {
+    index: usize,
+    bindings: &'s mut [Binding],
+) -> Result<PagedImage<'s, 'static>, u32> {
+    let module = catalog.get(index).ok_or(193u32)?;
+    let image = UnboundPages::prepare(module.file, module.base, index != 0).map_err(|_| 193u32)?;
+    image
+        .bind(bindings, |library, symbol| {
+            catalog.resolve(library, symbol).map_err(ModuleError::pe)
+        })
+        .map_err(|_| 127)
+}
+pub(super) fn validate_process(catalog: &Catalog<'static, MODULES>) -> Result<ProcessImage, u32> {
+    let mut bindings = [Binding::EMPTY; BINDINGS];
+    let identity = bound(catalog, 0, &mut bindings)?
+        .process_identity()
+        .map_err(|_| 193u32)?;
     for index in 1..catalog.len() {
-        let module = catalog.get(index).ok_or(())?;
-        let image_storage = unsafe { &mut *(&raw mut DLL_IMAGE) };
-        let scratch = unsafe { &mut *(&raw mut BINDINGS) };
-        let image = UnboundImage::prepare_library(module.file.bytes(), image_storage, module.base)
-            .map_err(|_| ())?
-            .bind(scratch, |library, symbol| {
-                catalog.resolve(library, symbol).map_err(ModuleError::pe)
-            })
-            .map_err(|_| ())?;
-        builder.image(&image, &mut Physical).map_err(|_| ())?;
+        bound(catalog, index, &mut bindings)?;
+    }
+    Ok(identity)
+}
+/// Admit reconstructible pages directly; only relocation and IAT pages
+/// need an individually owned patch PFN. Rollback belongs to the builder.
+pub(super) fn map_images<const P: usize>(
+    catalog: &Catalog<'static, MODULES>,
+    files: &ImageFiles,
+    volume: &crate::init::files::SystemVolume,
+    storage: Option<&crate::io::DataVolume>,
+    pool: &mut ImagePool,
+    builder: &mut SpaceBuilder<'_, '_, '_, P>,
+    prefer_disk: bool,
+) -> Result<(), SpaceError> {
+    let mut bindings = [Binding::EMPTY; BINDINGS];
+    let mut patches = PatchPages::new();
+    for index in 0..catalog.len() {
+        let image = bound(catalog, index, &mut bindings).map_err(|_| SpaceError::Initialization)?;
+        let node = files[index].ok_or(SpaceError::Initialization)?.1;
+        builder.demand_paged_image_from_with(
+            &image,
+            &mut patches,
+            &mut Physical,
+            prefer_disk,
+            |rva, page| {
+                read_source_bytes(
+                    volume,
+                    storage,
+                    node,
+                    *image.plan().file(),
+                    rva,
+                    0,
+                    page,
+                    false,
+                )
+            },
+            |memory, address, protection, bytes| {
+                pool.loan(memory, node, address - image.base(), protection, bytes)
+            },
+        )?;
     }
     Ok(())
+}
+
+/// Read a checked raw image prefix without mapping anything. Staging uses
+/// the already admitted stopped loader identity; live faults additionally
+/// require a published image lease. Disk pages cannot be substituted with
+/// stale cached bytes, and virtual zero-fill does not read storage.
+pub(super) fn read_source_bytes(
+    volume: &crate::init::files::SystemVolume,
+    storage: Option<&crate::io::DataVolume>,
+    node: Node<'static>,
+    file: File<'static>,
+    rva: u32,
+    within: usize,
+    output: &mut [u8],
+    published: bool,
+) -> Result<(), SpaceError> {
+    if within
+        .checked_add(output.len())
+        .is_none_or(|end| end > 4096)
+    {
+        return Err(SpaceError::Initialization);
+    }
+    let (offset, length) = file
+        .image_page_range(rva)
+        .ok_or(SpaceError::Initialization)?;
+    let count = length.saturating_sub(within).min(output.len());
+    if count != 0 {
+        let start = offset + within;
+        if let Ok(prefix) = file.raw_range(start, count) {
+            output[..count].copy_from_slice(prefix);
+        } else {
+            let info = volume.info(node).map_err(|_| SpaceError::PagingIo)?;
+            if !info.linked
+                || (published && info.images == 0)
+                || info.length != Some(file.raw_length() as u64)
+            {
+                return Err(SpaceError::PagingIo);
+            }
+            let store = storage.ok_or(SpaceError::PagingIo)?;
+            let mut done = 0;
+            while done < count {
+                let at = start + done;
+                let chunk = (4096 - at % 4096).min(count - done);
+                store
+                    .read_direct(node, at, &mut output[done..done + chunk])
+                    .map_err(|_| SpaceError::PagingIo)?;
+                done += chunk;
+            }
+            let _ = writeln!(
+                crate::drivers::serial::Serial::emergency(),
+                "deados: image source disk read file={:#x} rva={rva:#x} offset={start} bytes={count} published={published}",
+                node.identifier()
+            );
+        }
+    }
+    output[count..].fill(0);
+    Ok(())
+}
+pub(super) fn mapping_error(error: SpaceError) -> u32 {
+    if error == SpaceError::PagingIo {
+        126
+    } else {
+        8
+    }
 }

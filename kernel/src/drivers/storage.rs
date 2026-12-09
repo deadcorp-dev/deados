@@ -50,6 +50,16 @@ impl Ata {
         }
     }
     fn wait(data: bool) -> Result<(), Error> {
+        Self::wait_status(data, false)
+    }
+    fn wait_command_ready() -> Result<(), Error> {
+        // ATA status ERR describes the completed command and clears when
+        // another command is written. Only the pre-command idle check can
+        // disregard that stale bit; current-command errors still fail.
+        // Never issue a command with BSY/DRQ set or device fault asserted.
+        Self::wait_status(false, true)
+    }
+    fn wait_status(data: bool, command_ready: bool) -> Result<(), Error> {
         for _ in 0..2_000_000 {
             let status = unsafe { in8(0x1f7) };
             if matches!(status, 0 | 255) {
@@ -59,7 +69,7 @@ impl Ata {
                 core::hint::spin_loop();
                 continue;
             }
-            if status & 0x21 != 0 {
+            if status & 0x20 != 0 || status & 1 != 0 && (!command_ready || status & 8 != 0) {
                 return Err(Error::Device);
             }
             if (status & 8 != 0) == data {
@@ -72,7 +82,7 @@ impl Ata {
         if sector >= self.sectors {
             return Err(Error::Range);
         }
-        Self::wait(false)?;
+        Self::wait_command_ready()?;
         unsafe {
             out8(0x1f6, 0xe0 | ((sector >> 24) as u8 & 15));
         }
@@ -111,7 +121,7 @@ impl Block for Ata {
         Self::wait(false)
     }
     fn flush(&mut self) -> Result<(), Error> {
-        Self::wait(false)?;
+        Self::wait_command_ready()?;
         unsafe {
             out8(0x1f7, 0xe7);
         }

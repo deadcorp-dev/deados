@@ -27,7 +27,7 @@ static mut TABLES: Tables = Tables([[0; 512]; 16]);
 static mut IMAGE: [u8; 131072] = [0; 131072];
 struct Runtime {
     memory: PhysicalMemory<'static>,
-    processes: ObjectStore<Process<'static, 'static, 16>, 2>,
+    processes: ObjectStore<Process<'static, 16>, 2>,
     scheduler: Scheduler<Context, 2>,
     space: Option<AddressSpace<128>>,
     pid: ProcessId,

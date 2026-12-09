@@ -2,9 +2,9 @@
 use crate::{
     drivers::{
         storage::Ata,
-        virtblk::{DISKS, Disk},
+        virtblk::{DATA_DISKS as DISKS, Disk},
     },
-    io::{DataVolume, Stores},
+    io::{Cache, DataVolume, Stores},
 };
 use deados_kernel::io::{
     Basic, Buffers, Kind,
@@ -13,7 +13,6 @@ use deados_kernel::io::{
 };
 static mut ROOTS: [[u8; fs::ROOT_BYTES]; 2] = [[0; fs::ROOT_BYTES]; 2];
 static mut NAMES: [[u16; 1024]; fs::FILES] = [[0; 1024]; fs::FILES];
-static mut DATA: [[u8; fs::CAPACITY]; fs::FILES] = [[0; fs::CAPACITY]; fs::FILES];
 static mut STAGING: [u8; fs::CAPACITY] = [0; fs::CAPACITY];
 /// Called once before any user process, on the BSP with exclusive static
 /// storage and an already matched/probed ATA owner. Every donated region is
@@ -27,13 +26,15 @@ pub(crate) unsafe fn mount(
         return Ok(None);
     }
     let scratch = unsafe { &mut *(&raw mut STAGING) };
-    let boot = unsafe { mount_boot(volume, device, scratch) }?;
-    let store = unsafe { Stores::mount(boot, external, volume, scratch) };
-    Ok(Some(DataVolume { store, scratch }))
+    let mut cache = unsafe { Cache::new() };
+    let boot = unsafe { mount_boot(volume, device, &mut cache, scratch) }?;
+    let store = unsafe { Stores::mount(boot, external, volume, &mut cache) };
+    Ok(Some(DataVolume::new(store, cache, scratch)))
 }
 unsafe fn mount_boot(
     volume: &mut crate::init::files::SystemVolume,
     device: Option<Ata>,
+    cache: &mut Cache,
     scratch: &mut [u8; fs::CAPACITY],
 ) -> Result<Option<Store<'static, Ata>>, Error> {
     let Some(device) = device else {
@@ -41,10 +42,12 @@ unsafe fn mount_boot(
     };
     let mut store = Store::mount(device, unsafe { &mut *(&raw mut ROOTS) })?;
     let names = unsafe { &mut *(&raw mut NAMES) };
-    let data = unsafe { &mut *(&raw mut DATA) };
-    for (name, data) in names.iter_mut().zip(data.iter_mut()) {
+    for name in names.iter_mut() {
         volume
-            .donate(Buffers { name, data })
+            .donate(Buffers {
+                name,
+                data: &mut [],
+            })
             .map_err(|_| Error::Full)?;
     }
     let mut order = [(usize::MAX, usize::MAX); fs::FILES];
@@ -63,15 +66,19 @@ unsafe fn mount_boot(
             .parent(&rec.name[..rec.units])
             .map_err(|_| Error::Corrupt)?;
         store.load(rec.id, scratch)?;
-        volume
-            .install_owned(
+        let node = volume
+            .install_persistent(
                 &rec.name[..rec.units],
                 rec.kind,
                 rec.basic,
-                &scratch[..rec.length],
-                Some(rec.id),
+                rec.length,
+                fs::CAPACITY,
+                rec.id,
             )
             .map_err(|_| Error::Corrupt)?;
+        if rec.kind == Kind::File {
+            cache.register(node, &scratch[..rec.length])?;
+        }
     }
     for path in [
         "\\Device\\BootVolume\\Users",
@@ -94,7 +101,7 @@ unsafe fn mount_boot(
                 };
                 let id = store.create(name, Kind::Directory, basic)?;
                 volume
-                    .install_owned(name, Kind::Directory, basic, &[], Some(id))
+                    .install_persistent(name, Kind::Directory, basic, 0, fs::CAPACITY, id)
                     .map_err(|_| Error::Full)?;
             }
             Err(_) => return Err(Error::Corrupt),
@@ -103,7 +110,11 @@ unsafe fn mount_boot(
     volume.allow_root_creation();
     Ok(Some(store))
 }
-pub(crate) fn verify(volume: &mut crate::init::files::SystemVolume, mounted: &mut DataVolume) {
+pub(crate) fn verify(
+    volume: &mut crate::init::files::SystemVolume,
+    mounted: &mut DataVolume,
+    memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
+) {
     use core::fmt::Write;
     const TEXT: &str = "\\Device\\BootVolume\\Users\\Default\\AppData\\Local\\storage-probe.bin";
     const PATH: [u16; TEXT.len()] = deados_abi::ascii_wide(TEXT);
@@ -111,7 +122,11 @@ pub(crate) fn verify(volume: &mut crate::init::files::SystemVolume, mounted: &mu
     match volume.lookup(None, &PATH, true) {
         Ok(node) => {
             let written_by_user: [u8; 1537] = core::array::from_fn(|i| ((i * 17 + 31) % 251) as u8);
-            assert_eq!(volume.data(node).unwrap(), written_by_user);
+            let mut actual = [0; 1537];
+            mounted
+                .copy_published(volume, node, &mut actual)
+                .expect("probe cache");
+            assert_eq!(actual, written_by_user);
             assert_eq!(&volume.info(node).unwrap().basic.times[..2], &[1, 2]);
             let _ = writeln!(
                 crate::drivers::serial::Serial::emergency(),
@@ -128,17 +143,29 @@ pub(crate) fn verify(volume: &mut crate::init::files::SystemVolume, mounted: &mu
             };
             let id = mounted
                 .store
+                .get_mut()
                 .create(&PATH, Kind::File, basic)
                 .expect("persistent file creation");
             let node = volume
-                .install_owned(&PATH, Kind::File, basic, &[], Some(id))
+                .install_persistent(&PATH, Kind::File, basic, 0, fs::CAPACITY, id)
                 .expect("persistent node publication");
+            mounted.scratch[..expected.len()].copy_from_slice(&expected);
             mounted
-                .store
-                .replace_data(id, &expected, basic)
+                .commit_range(
+                    volume,
+                    memory,
+                    node,
+                    expected.len(),
+                    basic,
+                    0,
+                    expected.len(),
+                    &|_, _| false,
+                )
                 .expect("durable data and root commit");
-            volume.write_at(node, 0, &expected, 3).unwrap();
-            mounted.store.flush_boot().expect("device flush");
+            volume
+                .publish_persistent(node, expected.len(), basic)
+                .unwrap();
+            mounted.store.get_mut().flush_boot().expect("device flush");
             let _ = writeln!(
                 crate::drivers::serial::Serial::emergency(),
                 "deados: storage probe created bytes=1537"

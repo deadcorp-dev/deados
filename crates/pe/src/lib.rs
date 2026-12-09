@@ -5,11 +5,13 @@
 mod exports;
 mod image;
 mod imports;
+mod metadata;
 pub mod resources;
 pub mod unwind;
 pub use exports::Export;
-pub use image::Mapped;
+pub use image::{ImageLayout, Mapped, PagePlan, PatchOverlay};
 pub use imports::{Binding, ResolvedImports, Symbol};
+pub use metadata::{DiscoveryError, discover_metadata, pack_discovered_metadata};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -59,7 +61,9 @@ impl Section {
 
 #[derive(Clone, Copy, Debug)]
 pub struct File<'a> {
-    bytes: &'a [u8],
+    source: metadata::Backing<'a>,
+    headers: &'a [u8],
+    trace: Option<metadata::Trace<'a>>,
     table: usize,
     count: usize,
     directories: usize,
@@ -78,35 +82,44 @@ impl<'a> File<'a> {
         Self::parse_kind(bytes, false)
     }
     fn parse_kind(bytes: &'a [u8], resource_data: bool) -> Result<Self, Error> {
-        if bytes.get(..2) != Some(b"MZ") {
+        Self::parse_backing(metadata::Backing::Full(bytes), resource_data, None)
+    }
+    fn parse_backing(
+        source: metadata::Backing<'a>,
+        resource_data: bool,
+        trace: Option<metadata::Trace<'a>>,
+    ) -> Result<Self, Error> {
+        let read = |offset, length| metadata::read_traced(source, trace, offset, length);
+        if source.length() < 2 || read(0, 2)? != b"MZ" {
             return Err(Error::Signature);
         }
-        let nt = u32_at(bytes, 0x3c)? as usize;
-        if nt < 0x40 || bytes.get(span(nt, 4, bytes.len())?) != Some(b"PE\0\0") {
+        let nt = u32_at(read(0x3c, 4)?, 0)? as usize;
+        if nt < 0x40 || read(nt, 4)? != b"PE\0\0" {
             return Err(Error::Signature);
         }
-        let machine = u16_at(bytes, nt + 4)?;
+        let coff = read(nt, 24)?;
+        let machine = u16_at(coff, 4)?;
         let pe32 = resource_data && machine == 0x14c;
         if machine != 0x8664 && !pe32 {
             return Err(Error::Machine);
         }
-        let count = u16_at(bytes, nt + 6)? as usize;
-        let optional_bytes = u16_at(bytes, nt + 20)? as usize;
+        let count = u16_at(coff, 6)? as usize;
+        let optional_bytes = u16_at(coff, 20)? as usize;
         let directory_start = if pe32 { 96 } else { 112 };
         if !(1..=96).contains(&count) || optional_bytes < directory_start {
             return Err(Error::OptionalHeader);
         }
         let optional = nt.checked_add(24).ok_or(Error::Truncated)?;
-        span(optional, optional_bytes, bytes.len())?;
-        if u16_at(bytes, optional)? != if pe32 { 0x10b } else { 0x20b } {
+        let opt = read(optional, optional_bytes)?;
+        if u16_at(opt, 0)? != if pe32 { 0x10b } else { 0x20b } {
             return Err(Error::OptionalHeader);
         }
-        let directory_count = u32_at(bytes, optional + directory_start - 4)? as usize;
+        let directory_count = u32_at(opt, directory_start - 4)? as usize;
         if directory_count > 16 || directory_start + directory_count * 8 > optional_bytes {
             return Err(Error::OptionalHeader);
         }
-        let section_align = u32_at(bytes, optional + 32)?;
-        let file_align = u32_at(bytes, optional + 36)?;
+        let section_align = u32_at(opt, 32)?;
+        let file_align = u32_at(opt, 36)?;
         if !section_align.is_power_of_two()
             || !file_align.is_power_of_two()
             || section_align < 4096
@@ -115,46 +128,51 @@ impl<'a> File<'a> {
         {
             return Err(Error::Alignment);
         }
-        let table = optional + optional_bytes;
-        span(table, count * 40, bytes.len())?;
-        let image_bytes = u32_at(bytes, optional + 56)?;
-        let header_bytes = u32_at(bytes, optional + 60)?;
+        let table = optional
+            .checked_add(optional_bytes)
+            .ok_or(Error::Truncated)?;
+        let sections = span(table, count * 40, source.length())?;
+        let image_bytes = u32_at(opt, 56)?;
+        let header_bytes = u32_at(opt, 60)?;
         if image_bytes == 0
             || image_bytes > 512 * 1024 * 1024
             || image_bytes % section_align != 0
-            || (header_bytes as usize) < table + count * 40
+            || (header_bytes as usize) < sections.end
             || header_bytes > image_bytes
             || header_bytes % file_align != 0
-            || header_bytes as usize > bytes.len()
+            || header_bytes as usize > source.length()
         {
             return Err(Error::OptionalHeader);
         }
+        let headers = read(0, header_bytes as usize)?;
         let result = Self {
-            bytes,
+            source,
+            headers,
+            trace,
             table,
             count,
             directories: optional + directory_start,
             directory_count,
             preferred_base: if pe32 {
-                u64::from(u32_at(bytes, optional + 28)?)
+                u64::from(u32_at(opt, 28)?)
             } else {
-                u64_at(bytes, optional + 24)?
+                u64_at(opt, 24)?
             },
             image_bytes,
             header_bytes,
-            entry_rva: u32_at(bytes, optional + 16)?,
-            subsystem: u16_at(bytes, optional + 68)?,
+            entry_rva: u32_at(opt, 16)?,
+            subsystem: u16_at(opt, 68)?,
             stack_reserve: if pe32 {
-                u64::from(u32_at(bytes, optional + 72)?)
+                u64::from(u32_at(opt, 72)?)
             } else {
-                u64_at(bytes, optional + 72)?
+                u64_at(opt, 72)?
             },
             stack_commit: if pe32 {
-                u64::from(u32_at(bytes, optional + 76)?)
+                u64::from(u32_at(opt, 76)?)
             } else {
-                u64_at(bytes, optional + 80)?
+                u64_at(opt, 80)?
             },
-            characteristics: u16_at(bytes, nt + 22)?,
+            characteristics: u16_at(coff, 22)?,
         };
         result
             .preferred_base
@@ -181,7 +199,7 @@ impl<'a> File<'a> {
             span(
                 section.file_offset as usize,
                 section.file_bytes as usize,
-                bytes.len(),
+                source.length(),
             )?;
             for other in result.sections().take(index) {
                 if overlap(
@@ -214,21 +232,32 @@ impl<'a> File<'a> {
         }
         Ok(result)
     }
-    pub fn bytes(&self) -> &'a [u8] {
-        self.bytes
+    /// Only a complete source can construct an image. Compact sources
+    /// retain checked loader metadata, never pretend to be a full file.
+    pub fn full_bytes(&self) -> Option<&'a [u8]> {
+        match self.source {
+            metadata::Backing::Full(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+    pub fn raw_length(&self) -> usize {
+        self.source.length()
+    }
+    pub fn raw_range(&self, offset: usize, length: usize) -> Result<&'a [u8], Error> {
+        metadata::read_traced(self.source, self.trace, offset, length)
     }
     pub fn sections(&self) -> impl ExactSizeIterator<Item = Section> + '_ {
         (0..self.count).map(|index| {
             let at = self.table + index * 40;
             Section {
-                name: self.bytes[at..at + 8]
+                name: self.headers[at..at + 8]
                     .try_into()
                     .expect("validated section"),
-                virtual_bytes: u32_at(self.bytes, at + 8).expect("validated section"),
-                rva: u32_at(self.bytes, at + 12).expect("validated section"),
-                file_bytes: u32_at(self.bytes, at + 16).expect("validated section"),
-                file_offset: u32_at(self.bytes, at + 20).expect("validated section"),
-                flags: u32_at(self.bytes, at + 36).expect("validated section"),
+                virtual_bytes: u32_at(self.headers, at + 8).expect("validated section"),
+                rva: u32_at(self.headers, at + 12).expect("validated section"),
+                file_bytes: u32_at(self.headers, at + 16).expect("validated section"),
+                file_offset: u32_at(self.headers, at + 20).expect("validated section"),
+                flags: u32_at(self.headers, at + 36).expect("validated section"),
             }
         })
     }
@@ -237,8 +266,8 @@ impl<'a> File<'a> {
             return None;
         }
         let at = self.directories + index * 8;
-        let rva = u32_at(self.bytes, at).expect("validated directory table");
-        let bytes = u32_at(self.bytes, at + 4).expect("validated directory table");
+        let rva = u32_at(self.headers, at).expect("validated directory table");
+        let bytes = u32_at(self.headers, at + 4).expect("validated directory table");
         (rva != 0 && bytes != 0).then_some(Directory { rva, bytes })
     }
     /// Translate only initialized file bytes; virtual zero-fill is not metadata.
@@ -246,14 +275,14 @@ impl<'a> File<'a> {
         let length = u32::try_from(length).map_err(|_| Error::Address)?;
         let end = rva.checked_add(length).ok_or(Error::Address)?;
         if end <= self.header_bytes {
-            return Ok(&self.bytes[rva as usize..end as usize]);
+            return self.raw_range(rva as usize, length as usize);
         }
         let section = self
             .sections()
             .find(|s| rva >= s.rva && end <= s.rva + s.file_bytes)
             .ok_or(Error::Address)?;
         let offset = section.file_offset + (rva - section.rva);
-        Ok(&self.bytes[span(offset as usize, length as usize, self.bytes.len())?])
+        self.raw_range(offset as usize, length as usize)
     }
     pub(crate) fn string_at(&self, rva: u32) -> Result<&'a str, Error> {
         let extent = if rva < self.header_bytes {
@@ -299,7 +328,7 @@ impl<'a> ResourceFile<'a> {
         self.0.header_bytes
     }
     pub fn file_bytes(&self) -> usize {
-        self.0.bytes.len()
+        self.0.raw_length()
     }
     pub fn sections(&self) -> impl ExactSizeIterator<Item = Section> + '_ {
         self.0.sections()
@@ -312,7 +341,12 @@ impl<'a> ResourceFile<'a> {
     }
     pub fn file_offset(&self, rva: u32, length: usize) -> Result<usize, Error> {
         let data = self.at_rva(rva, length)?;
-        Ok(data.as_ptr() as usize - self.0.bytes.as_ptr() as usize)
+        Ok(data.as_ptr() as usize
+            - self
+                .0
+                .full_bytes()
+                .expect("complete resource source")
+                .as_ptr() as usize)
     }
 }
 fn overlap(a: u32, length: u32, b: u32, other: u32) -> bool {

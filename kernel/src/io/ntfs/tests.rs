@@ -126,8 +126,14 @@ fn formatted_image_roundtrip() {
         .expect("mount independently formatted image");
     if let Ok(label) = std::env::var("DEADOS_NTFS_EXPECT_LABEL") {
         let actual = volume.layout.label;
-        let end = actual.iter().position(|&unit| unit == 0).unwrap_or(actual.len());
-        assert_eq!(&actual[..end], label.encode_utf16().collect::<std::vec::Vec<_>>());
+        let end = actual
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(actual.len());
+        assert_eq!(
+            &actual[..end],
+            label.encode_utf16().collect::<std::vec::Vec<_>>()
+        );
     }
     for entry in volume.entries() {
         std::println!("existing: {} ({} bytes)", entry.name.as_str(), entry.length);
@@ -139,9 +145,32 @@ fn formatted_image_roundtrip() {
         Err(Error::Duplicate)
     );
     volume.replace_data(dest, b"old\r\n", BASIC).unwrap();
+    let mut partial = [0xa5; 4096];
+    assert_eq!(volume.read_at(dest, 2, &mut partial), Ok(3));
+    assert_eq!(&partial[..3], b"d\r\n");
+    assert!(partial[3..].iter().all(|&b| b == 0xa5));
     let src = volume.create(name("new-note.tmp"), BASIC).unwrap();
-    let data = std::vec![b'x'; 7000];
+    let mut data: std::vec::Vec<u8> = (0..7000).map(|i| (i % 251) as u8).collect();
     volume.replace_data(src, &data, BASIC).unwrap();
+    assert_eq!(volume.read_at(src, 4093, &mut partial), Ok(2907));
+    assert_eq!(&partial[..2907], &data[4093..]);
+    assert_eq!(volume.read_at(src, 7000, &mut partial), Ok(0));
+    use crate::io::storage::test_source::Patch;
+    let mut aborted = Patch::new(data.len(), data.len(), 4093, b"range");
+    aborted.fail_at = Some(4096);
+    assert_eq!(
+        volume.replace_from(src, data.len(), BASIC, &mut aborted),
+        Err(Error::Device)
+    );
+    assert!(volume.healthy());
+    let mut before_patch = std::vec![0;data.len()];
+    assert_eq!(volume.load(src, &mut before_patch), Ok(data.len()));
+    assert_eq!(before_patch, data);
+    let mut streamed = Patch::new(data.len(), data.len(), 4093, b"range");
+    volume
+        .replace_from(src, data.len(), BASIC, &mut streamed)
+        .unwrap();
+    data[4093..4098].copy_from_slice(b"range");
     volume
         .replace_file(src, dest, name("rust-backup.tmp"))
         .unwrap();
@@ -161,6 +190,18 @@ fn formatted_image_roundtrip() {
         .id;
     assert_eq!(volume.load(id, &mut output).unwrap(), data.len());
     assert_eq!(output, data);
+    assert_eq!(volume.read_at(id, 511, &mut partial), Ok(4096));
+    assert_eq!(&partial, &data[511..4607]);
+    let mut truncate = Patch::new(data.len(), 17, 0, &[]);
+    volume.replace_from(id, 17, BASIC, &mut truncate).unwrap();
+    assert_eq!(volume.load(id, &mut output), Ok(17));
+    assert_eq!(&output[..17], &data[..17]);
+    let mut grow = Patch::new(17, 4099, 4096, b"end");
+    volume.replace_from(id, 4099, BASIC, &mut grow).unwrap();
+    assert_eq!(volume.load(id, &mut output), Ok(4099));
+    assert_eq!(&output[..17], &data[..17]);
+    assert!(output[17..4096].iter().all(|&b| b == 0));
+    assert_eq!(&output[4096..4099], b"end");
     volume.replace_data(id, b"Rust NTFS\r\n", BASIC).unwrap();
     volume.rename(id, name("rust storage note.txt")).unwrap();
     volume.flush().unwrap();
@@ -198,6 +239,7 @@ fn formatted_image_roundtrip() {
     );
     assert!(!fault.healthy());
     assert_eq!(fault.load(id, &mut output), Err(Error::Poisoned));
+    assert_eq!(fault.read_at(id, 0, &mut partial), Err(Error::Poisoned));
     assert_eq!(fault.flush(), Err(Error::Poisoned));
     assert!(matches!(
         NtfsVolume::mount(fault.into_device(), layout, b'F' as u16),
@@ -210,25 +252,37 @@ fn formatted_image_roundtrip() {
 #[ignore = "requires a disposable NTFS image from formatted_image_roundtrip updated with ntfscp"]
 fn externally_rewritten_image() {
     let path = std::env::var_os("DEADOS_NTFS_TEST_IMAGE").expect("explicit disposable image path");
-    let f = OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
     let sectors = f.metadata().unwrap().len() / SECTOR as u64;
     let mut device = Image(f, sectors);
     let layout = super::super::foreign::probe(&mut device).unwrap();
     let mut volume = NtfsVolume::mount(device, layout, b'F' as u16)
         .map_err(|(_, e)| e)
         .expect("mount after independent Linux file update");
-    let entry = volume.entries().find(|e| e.name.as_str() == "rust storage note.txt").unwrap();
+    let entry = volume
+        .entries()
+        .find(|e| e.name.as_str() == "rust storage note.txt")
+        .unwrap();
     let expected = b"Linux updated the existing normal file.\r\n";
     assert_eq!(entry.length, expected.len());
     let mut output = [0; 128];
     let size = volume.load(entry.id, &mut output).unwrap();
     assert_eq!(&output[..size], expected);
-    volume.rename(entry.id, name("linux updated note.txt")).unwrap();
+    volume
+        .rename(entry.id, name("linux updated note.txt"))
+        .unwrap();
     volume.flush().unwrap();
     let mut volume = NtfsVolume::mount(volume.into_device(), layout, b'F' as u16)
         .map_err(|(_, e)| e)
         .expect("remount after rename");
-    let entry = volume.entries().find(|e| e.name.as_str() == "linux updated note.txt").unwrap();
+    let entry = volume
+        .entries()
+        .find(|e| e.name.as_str() == "linux updated note.txt")
+        .unwrap();
     let size = volume.load(entry.id, &mut output).unwrap();
     assert_eq!(&output[..size], expected);
 }

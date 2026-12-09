@@ -18,7 +18,7 @@ const NOT_FOUND: u32 = 0xc0000034;
 pub(super) struct SyncObject {
     state: State,
     owner: Sid,
-    name: [u16; 260],
+    pub(super) name: [u16; 260],
 }
 impl Secured for SyncObject {
     fn descriptor(&self) -> Descriptor<'_> {
@@ -167,6 +167,9 @@ impl World {
             return Err(ACCESS_VIOLATION);
         }
         let name = self.sync_name(slot, request.name)?;
+        if name[0] != 0 && self.section_objects.bodies().any(|s| s.name == name) {
+            return Err(TYPE_MISMATCH);
+        }
         // An empty string may create an unnamed object, but there is no
         // named object to open. NT 10 reports invalid handle for this case.
         if open && name[0] == 0 {
@@ -546,10 +549,11 @@ impl World {
         }
         let mut current = [0u8; 8];
         let mut expected = [0u8; 8];
-        let space = self.task(slot).space.as_ref().unwrap();
         let n = bytes as usize;
-        if physical::read_user(space, address, &mut current[..n]).is_err()
-            || physical::read_user(space, compare, &mut expected[..n]).is_err()
+        if self.capture_user(slot, address, &mut current[..n]).is_err()
+            || self
+                .capture_user(slot, compare, &mut expected[..n])
+                .is_err()
         {
             return Some(ACCESS_VIOLATION);
         }

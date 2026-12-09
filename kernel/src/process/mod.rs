@@ -9,7 +9,7 @@ use crate::{
     security::{Descriptor, GenericMapping, Token, check_access},
 };
 use core::sync::atomic::{AtomicU32, Ordering};
-pub use image::{ReadyImage, Segment, StackLayout, UnboundImage};
+pub use image::{PagedImage, ProcessImage, ReadyImage, Segment, StackLayout, UnboundImage, UnboundPages, image_segments, include_image_demand};
 
 static NEXT_PID: AtomicU32 = AtomicU32::new(8); // zero/idle and System's PID 4 stay reserved
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,10 +60,10 @@ impl Accounting {
     }
 }
 #[derive(Debug)]
-pub struct Process<'s, 'f, const H: usize = 64> {
+pub struct Process<'f, const H: usize = 64> {
     id: ProcessId,
     state: State,
-    image: ReadyImage<'s, 'f>,
+    image: ProcessImage,
     token: Token,
     handles: HandleTable<H>,
     dacl: Option<&'f [u8]>,
@@ -78,15 +78,20 @@ const MAPPING: GenericMapping = GenericMapping {
     execute: 0x121001,
     all: 0x1fffff,
 };
-impl<'s, 'f, const H: usize> Process<'s, 'f, H> {
+impl<'f, const H: usize> Process<'f, H> {
     pub fn new(
-        image: ReadyImage<'s, 'f>,
+        image: ReadyImage<'_, '_>,
         token: Token,
         dacl: Option<&'f [u8]>,
     ) -> Result<Self, Error> {
-        if image.is_library() {
-            return Err(Error::UnsupportedImage);
-        }
+        Self::from_image(image.process_identity()?, token, dacl)
+    }
+    /// Only a successfully bound executable can produce this identity.
+    pub fn from_image(
+        image: ProcessImage,
+        token: Token,
+        dacl: Option<&'f [u8]>,
+    ) -> Result<Self, Error> {
         check_access(
             &token,
             Descriptor {
@@ -163,7 +168,7 @@ impl<'s, 'f, const H: usize> Process<'s, 'f, H> {
     ) -> Result<bool, crate::security::Error> {
         self.token.adjust_privilege(privilege, enabled)
     }
-    pub fn image(&self) -> &ReadyImage<'s, 'f> {
+    pub fn image(&self) -> &ProcessImage {
         &self.image
     }
     pub fn handles(&self) -> &HandleTable<H> {
@@ -202,7 +207,7 @@ impl<'s, 'f, const H: usize> Process<'s, 'f, H> {
         Ok(())
     }
 }
-impl<const H: usize> Secured for Process<'_, '_, H> {
+impl<const H: usize> Secured for Process<'_, H> {
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.token.user(),

@@ -3,7 +3,9 @@
 //! poison this mount until recovery, including indeterminate flush failures.
 use super::{
     Basic, Kind,
-    storage::{Block, Error, SECTOR},
+    storage::{
+        Block, Error, ReplacementSource, SECTOR, StreamError, read_old_extent, stream_replacement,
+    },
 };
 pub const FILES: usize = 16;
 pub const CAPACITY: usize = 1 << 20;
@@ -254,6 +256,9 @@ impl<'a, D: Block> Store<'a, D> {
         Err(Error::Missing)
     }
     pub fn load(&mut self, id: u64, output: &mut [u8]) -> Result<usize, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
         let slot = self.slot(id)?;
         let rec = self.entry(slot)?.unwrap();
         if rec.length > output.len() {
@@ -274,6 +279,37 @@ impl<'a, D: Block> Store<'a, D> {
             return Err(Error::Corrupt);
         }
         Ok(rec.length)
+    }
+    /// Retain the committed bank for a batch of validated range reads.
+    pub fn with_reader<T>(
+        &mut self,
+        id: u64,
+        action: impl FnOnce(
+            usize,
+            &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let slot = self.slot(id)?;
+        let rec = self.entry(slot)?.unwrap();
+        if rec.kind != Kind::File {
+            return Err(Error::Range);
+        }
+        let base = data_sector(slot, rec.bank) * SECTOR as u64;
+        action(rec.length, &mut |offset, output| {
+            read_old_extent(&mut self.device, base, rec.length, offset, output)
+        })
+    }
+    pub fn read_at(&mut self, id: u64, offset: usize, output: &mut [u8]) -> Result<usize, Error> {
+        self.with_reader(id, |length, read| {
+            let count = length.saturating_sub(offset).min(output.len());
+            if count != 0 {
+                read(offset, &mut output[..count])?;
+            }
+            Ok(count)
+        })
     }
     fn stage(&mut self) -> Result<usize, Error> {
         if self.poisoned {
@@ -362,8 +398,17 @@ impl<'a, D: Block> Store<'a, D> {
         self.commit(next)?;
         Ok(next_id)
     }
-    pub fn replace_data(&mut self, id: u64, data: &[u8], basic: Basic) -> Result<(), Error> {
-        if data.len() > CAPACITY {
+    pub fn replace_data(&mut self, id: u64, mut data: &[u8], basic: Basic) -> Result<(), Error> {
+        self.replace_from(id, data.len(), basic, &mut data)
+    }
+    pub fn replace_from(
+        &mut self,
+        id: u64,
+        length: usize,
+        basic: Basic,
+        source: &mut impl ReplacementSource,
+    ) -> Result<(), Error> {
+        if length > CAPACITY {
             return Err(Error::Full);
         }
         let slot = self.slot(id)?;
@@ -372,18 +417,30 @@ impl<'a, D: Block> Store<'a, D> {
             return Err(Error::Range);
         }
         let next = self.stage()?;
+        let old = data_sector(slot, rec.bank) * SECTOR as u64;
+        let old_length = rec.length;
         rec.bank = 1 - rec.bank;
-        rec.length = data.len();
+        rec.length = length;
         rec.basic = basic;
-        rec.checksum = checksum(data);
-        self.poisoned = true;
-        for (i, chunk) in data.chunks(SECTOR).enumerate() {
-            let mut sector = [0; SECTOR];
-            sector[..chunk.len()].copy_from_slice(chunk);
-            self.device
-                .write(data_sector(slot, rec.bank) + i as u64, &sector)?;
+        let base = data_sector(slot, rec.bank);
+        let mut crc = u32::MAX;
+        match stream_replacement(
+            &mut self.device,
+            length,
+            length.div_ceil(SECTOR),
+            |device, offset, out| read_old_extent(device, old, old_length, offset, out),
+            |index| Ok(base + index as u64),
+            source,
+            |bytes| crc = update(crc, bytes),
+        ) {
+            Ok(()) => {}
+            Err(StreamError::Source(error)) => return Err(error),
+            Err(StreamError::Device(error)) => {
+                self.poisoned = true;
+                return Err(error);
+            }
         }
-        self.device.flush()?;
+        rec.checksum = !crc;
         put_record(&mut self.roots[next], slot, &rec);
         self.commit(next)
     }
@@ -587,6 +644,38 @@ mod tests {
         }
     }
     #[test]
+    fn streamed_candidate_refusal_leaves_old_root_and_retry_commits_ranges() {
+        use crate::io::storage::test_source::Patch;
+        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
+        let id = fs.create(&PATH, Kind::File, basic()).unwrap();
+        let old = [0x39; 8195];
+        fs.replace_data(id, &old, basic()).unwrap();
+        let mut source = Patch::new(old.len(), 12295, 4093, b"new bytes");
+        source.fail_at = Some(4096);
+        assert_eq!(
+            fs.replace_from(id, 12295, basic(), &mut source),
+            Err(Error::Device)
+        );
+        let mut read = [0; 12295];
+        assert_eq!(fs.load(id, &mut read), Ok(old.len()));
+        assert_eq!(&read[..old.len()], &old);
+        let disk = fs.into_device().power_loss(true);
+        let mut fs = Store::mount(disk, &mut roots).unwrap();
+        assert_eq!(fs.load(id, &mut read), Ok(old.len()));
+        let mut source = Patch::new(old.len(), 12295, 4093, b"new bytes");
+        fs.replace_from(id, read.len(), basic(), &mut source)
+            .unwrap();
+        assert_eq!(source.calls, 4);
+        let disk = fs.into_device().power_loss(false);
+        let mut fs = Store::mount(disk, &mut roots).unwrap();
+        let mut expected = [0; 12295];
+        expected[..old.len()].copy_from_slice(&old);
+        expected[4093..4102].copy_from_slice(b"new bytes");
+        assert_eq!(fs.load(id, &mut read), Ok(read.len()));
+        assert_eq!(read, expected);
+    }
+    #[test]
     fn committed_names_data_and_removal_survive_new_mounts() {
         let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
@@ -607,6 +696,30 @@ mod tests {
         let disk = fs.into_device().power_loss(false);
         let fs = Store::mount(disk, &mut roots).unwrap();
         assert!(fs.entry(0).unwrap().is_none());
+    }
+    #[test]
+    fn range_reads_follow_current_bank_and_clip_at_eof() {
+        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
+        let id = fs.create(&PATH, Kind::File, basic()).unwrap();
+        let data: [u8; 8195] = core::array::from_fn(|i| (i % 251) as u8);
+        fs.replace_data(id, &data, basic()).unwrap();
+        let mut out = [0xa5; 4096];
+        assert_eq!(fs.read_at(id, 511, &mut out), Ok(4096));
+        assert_eq!(&out, &data[511..4607]);
+        let mut changed = data;
+        changed[4096] = 0xee;
+        changed[8194] = 0x73;
+        fs.replace_data(id, &changed, basic()).unwrap();
+        assert_eq!(fs.read_at(id, 4096, &mut out), Ok(4096));
+        assert_eq!(&out, &changed[4096..8192]);
+        out.fill(0xa5);
+        assert_eq!(fs.read_at(id, 8192, &mut out), Ok(3));
+        assert_eq!(&out[..3], &changed[8192..]);
+        assert!(out[3..].iter().all(|&b| b == 0xa5));
+        assert_eq!(fs.read_at(id, usize::MAX, &mut out), Ok(0));
+        fs.poisoned = true;
+        assert_eq!(fs.read_at(id, 0, &mut out), Err(Error::Poisoned));
     }
     #[test]
     fn torn_root_refuses_more_writes_and_recovers_the_previous_committed_file() {

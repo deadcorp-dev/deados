@@ -4,31 +4,31 @@ version = 4
 
 [[package]]
 name = "deados-abi"
-version = "0.1.12"
+version = "0.1.50"
 
 [[package]]
 name = "deados-bindings"
-version = "0.1.12"
+version = "0.1.50"
 
 [[package]]
 name = "deados-branding"
-version = "0.1.12"
+version = "0.1.50"
 
 [[package]]
 name = "deados-filename"
-version = "0.1.12"
+version = "0.1.50"
 
 [[package]]
 name = "deados-parameters"
-version = "0.1.12"
+version = "0.1.50"
 
 [[package]]
 name = "deados-pe"
-version = "0.1.12"
+version = "0.1.50"
 
 [[package]]
 name = "deados-runtime"
-version = "0.1.12"
+version = "0.1.50"
 dependencies = [
  "deados-abi",
  "deados-bindings",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "deados-time"
-version = "0.1.12"
+version = "0.1.50"
 dependencies = [
  "deados-abi",
 ]

@@ -22,7 +22,7 @@
 ## Overview
 
 DeadOS targets compatibility with Microsoft's NT 10 kernel and Windows
-applications. Version **0.1.12** boots to a desktop and includes:
+applications. Version **0.1.50** boots to a desktop and includes:
 
 | Component | Current capabilities |
 | --- | --- |
@@ -30,9 +30,9 @@ applications. Version **0.1.12** boots to a desktop and includes:
 | Display | Desktop context menu, wallpaper and color preferences, live QEMU Standard VGA resolution switching |
 | Accessories | Native Rust Notepad, Calculator and Minefield |
 | Executables | PE loader and shared NT/Win32 providers |
-| System services | Basic NT/Win32 services; dispatcher waits, synchronization, dynamic TLS and suspended threads; private virtual-memory protection and region queries |
+| System services | Basic NT/Win32 services; dispatcher waits, synchronization, dynamic TLS and suspended threads; private virtual-memory protection, sparse dynamically allocated address-space metadata and hardware page tables, region queries, demand-zero and optional disk-backed private commitments with automatic pressure paging, demand-paged shared sections with direct persistent-file page-ins, page-granular dynamically allocated mounted-volume caches, file-backed cache reclamation and automatic clean-page pressure trimming, coherent local file mappings (up to 8 MiB on foreign volumes), private copy-on-write views and ordinary file I/O with streamed range-based durable writeback |
 | Processors | Initial AMD64 SMP startup, per-CPU kernel workers and concurrent preemptive user execution, process/thread processor affinity and Task Manager affinity selection; BSP-owned kernel services |
-| Storage | Persistent system disk, My Computer, VirtIO block devices, initial native Rust FAT12/16/32, NTFS and exFAT file access |
+| Storage | Persistent system disk, My Computer, VirtIO block devices, initial native Rust FAT12/16/32, NTFS and exFAT file access (regular files up to 8 MiB); optional dedicated fifth VirtIO paging device up to 256 MiB |
 | Networking | QEMU RTL8139 Ethernet, DHCP IPv4 configuration, ARP and local ICMP |
 
 The project uses no third-party Cargo dependencies. The project is at an early

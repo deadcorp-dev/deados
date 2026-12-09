@@ -14,7 +14,7 @@ in CONTRIBUTING.md when choosing references.
 | Exposed layouts absent from public headers | Public symbols for the relevant Windows build and architecture; compatible licensed declarations where needed. |
 | API behavior, status codes and error handling | Microsoft documentation, then black-box tests on the relevant NT 10 Windows build. |
 | Executable formats and hardware interfaces | Published format specifications and processor/device manuals. |
-| Compatible implementation approaches | Wine, ReactOS and LiberNT, subject to their licenses and required attribution. |
+| Compatible implementation approaches | Wine and ReactOS, subject to their licenses and required attribution. |
 
 Existing DeadOS code, tests and AI answers can be wrong. Check uncertain facts
 against the references above. Distinguish documented contracts from observations

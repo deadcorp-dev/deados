@@ -1,4 +1,4 @@
-# DeadOS 0.1.12
+# DeadOS 0.1.50
 
 Copyright (c) 2026 Patrik Nilsson.
 
@@ -13,39 +13,8 @@ Selected code adaptations and their upstream permissions are documented in
 Preserve these notices and the included license texts with the source.
 The linked notices identify the selected adaptation scopes and source revisions.
 
-The AMD64 SMP bring-up references LiberNT revision
-`8987d721ced02111ca356d3199dc5979a975d9db`, specifically
-`hal/halx86/acpi/madt.c`, `hal/halx86/smp/amd64/{spinup.c,lowstub.c,apentry.S}`,
-`hal/halx86/apic/apicsmp.c` (ReactOS HAL, GPL-2.0-or-later; Justin Miller,
-Ahmed ARIF, Timo Kreuzer and contributors), and `ntos/ke/amd64/kiinit.c`,
-`ntos/ke/schedule.c` (LiberNT kernel, GPL-3.0-or-later). Their low-memory
-startup, APIC IPI sequencing and per-CPU ownership inform the independent
-Rust implementation and minimal hardware trampoline. The public ACPI and
-Intel MP specifications define the formats and sequence; no LiberNT C
-implementation, binary or runtime library is copied or linked.
-
-The user thread lifetime and scheduling work also references that LiberNT
-revision's `ntos/ps/psthread.c`, `ntos/ps/psexit.c` and
-`ntos/ke/schedule.c` (particularly `PspCreateThread`, `PspExitThread` and
-`KiQuantumEnd`) for process/thread ownership, last-thread exit and ready-queue
-rotation. The implementation is independent Rust and a small hardware context
-boundary, using the public Win32 thread API contracts and Intel architecture
-manual for the ABI and interrupt-frame semantics.
-
-The AP user-slice rendezvous also references LiberNT's
-`ntos/ke/amd64/ipi.c`, `ntos/ke/amd64/trap.S` and
-`ntos/ke/schedule.c` at the same revision for processor-local entry and
-interprocessor dispatch concepts. DeadOS uses its own conservative
-stop-and-join protocol and non-PCID CR3 retirement rather than translating
-LiberNT's executive or its general TLB shootdown implementation.
-
-The Rust dispatcher object and wait implementation references LiberNT revision
-`8987d721ced02111ca356d3199dc5979a975d9db`, specifically
-`ntos/ke/syncobj.c`, `ntos/ke/waitobj.c`, `ntos/ke/dispatch.c` and
-`ntos/ke/thrdctrl.c` for signal-state, wait satisfaction, mutex abandonment
-and suspend/resume concepts. Windows SDK/WDK declarations and unchanged
-native Windows PE probes define the exposed API behavior. No implementation
-library or third-party dependency is linked.
+Additional design-reference credits and source revisions are retained in
+[DESIGN-REFERENCES.txt](DESIGN-REFERENCES.txt), included with the distribution.
 
 Packaged fonts retain their separate licenses and attributions:
 
@@ -64,8 +33,3 @@ FreeType and Google's font-rs, as described in crates/truetype/src/raster.rs.
 
 Generated boot images include GNU GRUB and Rust runtime notices under
 licenses/grub/ and licenses/rust/ respectively.
-
-Processor affinity and deferred owner-side scheduling reference the same LiberNT
-revision, notably `ntos/ke/procctrl.c`, `ntos/ke/thrdctrl.c` and
-`ntos/ps/psinfoprocessset.c`. DeadOS implements its own Rust single-group
-affinity and mailbox dispatch rather than importing those implementations.

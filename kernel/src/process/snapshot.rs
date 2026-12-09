@@ -115,6 +115,13 @@ impl World {
         let entry = snapshot.entries.get(at).copied().flatten().ok_or(18u32)?;
         // Do not move the cursor if the result cannot be copied to caller memory.
         self.write(caller, address, &entry).map_err(|_| 998u32)?;
+        let object = self
+            .processes
+            .inspect(self.process_refs[caller].as_ref().unwrap())
+            .unwrap()
+            .handles()
+            .reference(Handle::from_raw(handle as u32), 1)
+            .expect("retained snapshot handle");
         self.snapshots.inspect_mut(object).unwrap().next = at + 1;
         Ok(1)
     }

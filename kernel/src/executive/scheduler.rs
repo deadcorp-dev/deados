@@ -139,7 +139,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     }
     pub fn spawn<const P: usize, const H: usize>(
         &mut self,
-        processes: &mut ObjectStore<Process<'_, '_, H>, P>,
+        processes: &mut ObjectStore<Process<'_, H>, P>,
         process: &Reference,
         context: C,
         priority: u8,
@@ -341,7 +341,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     }
     pub fn terminate<const P: usize, const H: usize>(
         &mut self,
-        processes: &mut ObjectStore<Process<'_, '_, H>, P>,
+        processes: &mut ObjectStore<Process<'_, H>, P>,
         id: ThreadId,
         status: i32,
     ) -> Result<(), Error> {
@@ -352,7 +352,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     /// they cannot be retired merely by editing the ready queue.
     pub fn terminate_on<const P: usize, const H: usize>(
         &mut self,
-        processes: &mut ObjectStore<Process<'_, '_, H>, P>,
+        processes: &mut ObjectStore<Process<'_, H>, P>,
         cpu: usize,
         id: ThreadId,
         status: i32,
@@ -400,7 +400,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     }
     pub fn finish_process<const P: usize, const H: usize>(
         &mut self,
-        processes: &mut ObjectStore<Process<'_, '_, H>, P>,
+        processes: &mut ObjectStore<Process<'_, H>, P>,
         process: &Reference,
     ) -> Result<(), Error> {
         let body = processes.inspect(process).map_err(Error::Objects)?;
@@ -420,11 +420,11 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     }
     /// Return the actual context and, if this was the last reference, the whole
     /// process owner. No image, handle book or memory resource is silently freed.
-    pub fn reap<'s, 'f, const P: usize, const H: usize>(
+    pub fn reap<'f, const P: usize, const H: usize>(
         &mut self,
-        processes: &mut ObjectStore<Process<'s, 'f, H>, P>,
+        processes: &mut ObjectStore<Process<'f, H>, P>,
         id: ThreadId,
-    ) -> Result<Reaped<C, Process<'s, 'f, H>>, Error> {
+    ) -> Result<Reaped<C, Process<'f, H>>, Error> {
         let index = self.index(id)?;
         let thread = self.threads[index].as_ref().expect("live thread");
         let ThreadState::Terminated(status) = thread.state else {

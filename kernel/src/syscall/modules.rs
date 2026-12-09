@@ -1,5 +1,5 @@
 //! Capture the module-provider transport before process loader mutations.
-use crate::{arch::physical, process::desktop::World};
+use crate::process::desktop::World;
 use deados_abi::ModuleRequest;
 use deados_kernel::memory::Access;
 use deados_pe::Symbol;
@@ -64,12 +64,9 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
                     return Err(87);
                 }
                 let mut bytes = [0u8; 512];
-                physical::read_user(
-                    world.task(slot).space.as_ref().unwrap(),
-                    packet.name,
-                    &mut bytes[..packet.units as usize],
-                )
-                .map_err(|_| 998u32)?;
+                world
+                    .capture_user(slot, packet.name, &mut bytes[..packet.units as usize])
+                    .map_err(|_| 998u32)?;
                 let name =
                     core::str::from_utf8(&bytes[..packet.units as usize]).map_err(|_| 127u32)?;
                 if !name.is_ascii() || name.contains('\0') {

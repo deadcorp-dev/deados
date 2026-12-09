@@ -8,16 +8,16 @@ pub enum Symbol<'a> {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Binding {
-    rva: u32,
-    address: u64,
+    pub(crate) rva: u32,
+    pub(crate) address: u64,
 }
 impl Binding {
     pub const EMPTY: Self = Self { rva: 0, address: 0 };
 }
 #[derive(Debug)]
 pub struct ResolvedImports<'s, 'f> {
-    entries: &'s [Binding],
-    source: &'f [u8],
+    pub(crate) entries: &'s [Binding],
+    pub(crate) source: crate::metadata::Backing<'f>,
 }
 impl ResolvedImports<'_, '_> {
     pub fn len(&self) -> usize {
@@ -27,7 +27,10 @@ impl ResolvedImports<'_, '_> {
         self.entries.is_empty()
     }
     pub fn apply(&self, image: &mut Mapped<'_, '_>) -> Result<(), Error> {
-        if !core::ptr::eq(self.source, image.source) {
+        if !self
+            .source
+            .same(crate::metadata::Backing::Full(image.source))
+        {
             return Err(Error::Import);
         }
         for binding in self.entries {
@@ -93,8 +96,17 @@ impl<'f> File<'f> {
     pub fn resolve_imports<'s>(
         &self,
         scratch: &'s mut [Binding],
+        resolve: impl FnMut(&'f str, Symbol<'f>) -> Result<u64, Error>,
+    ) -> Result<ResolvedImports<'s, 'f>, Error> {
+        self.full_bytes().ok_or(Error::Storage)?;
+        self.resolve_stream_imports(scratch, resolve)
+    }
+    pub fn resolve_stream_imports<'s>(
+        &self,
+        scratch: &'s mut [Binding],
         mut resolve: impl FnMut(&'f str, Symbol<'f>) -> Result<u64, Error>,
     ) -> Result<ResolvedImports<'s, 'f>, Error> {
+        let source = self.source;
         let mut count = 0;
         self.imports(|library, symbol, rva| {
             let slot = scratch.get_mut(count).ok_or(Error::Storage)?;
@@ -108,7 +120,7 @@ impl<'f> File<'f> {
         })?;
         Ok(ResolvedImports {
             entries: &scratch[..count],
-            source: self.bytes(),
+            source,
         })
     }
 }

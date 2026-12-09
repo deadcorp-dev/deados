@@ -1,6 +1,6 @@
 use super::Error;
-use crate::memory::Protection;
-use deados_pe::{Binding, File, Mapped, Symbol};
+use crate::memory::{MappingDemand, Protection, SpaceError};
+use deados_pe::{Binding, File, ImageLayout, Mapped, PagePlan, Symbol};
 /// A PE reserves virtual stack space separately from its initially committed
 /// pages. The loader maps only `commit` bytes at the top of the reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +36,15 @@ pub struct Segment {
     pub bytes: u64,
     pub protection: Protection,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessImage {
+    base: u64,
+    entry: u64,
+}
+impl ProcessImage {
+    pub fn base(&self) -> u64 { self.base }
+    pub fn entry(&self) -> u64 { self.entry }
+}
 #[derive(Debug)]
 pub struct UnboundImage<'s, 'f> {
     file: File<'f>,
@@ -69,24 +78,7 @@ impl<'s, 'f> UnboundImage<'s, 'f> {
         library: bool,
     ) -> Result<Self, Error> {
         let file = File::parse(source).map_err(Error::Image)?;
-        if (file.characteristics & 0x2000 != 0) != library
-            || !matches!(file.subsystem, 2 | 3)
-            || (!library && file.entry_rva == 0)
-            || file.directory(9).is_some()
-            || file.directory(13).is_some()
-        {
-            return Err(Error::UnsupportedImage);
-        }
-        if base < 0x10000
-            || base
-                .checked_add(u64::from(file.image_bytes))
-                .is_none_or(|end| end > 0x0000_7fff_ffff_0000)
-        {
-            return Err(Error::Address);
-        }
-        if file.sections().any(|s| s.writable() && s.executable()) {
-            return Err(Error::WritableCode);
-        }
+        validate_policy(&file, base, library)?;
         let image = file.map(storage, base).map_err(Error::Image)?;
         Ok(Self { file, image })
     }
@@ -115,6 +107,12 @@ impl<'s, 'f> ReadyImage<'s, 'f> {
     pub fn is_library(&self) -> bool {
         self.file.characteristics & 0x2000 != 0
     }
+    pub fn process_identity(&self) -> Result<ProcessImage, Error> {
+        if self.is_library() {
+            return Err(Error::UnsupportedImage);
+        }
+        Ok(ProcessImage { base: self.base(), entry: self.entry() })
+    }
     pub fn entry(&self) -> u64 {
         self.image.entry().expect("admitted executable entry")
     }
@@ -124,20 +122,101 @@ impl<'s, 'f> ReadyImage<'s, 'f> {
     pub fn bytes(&self) -> &[u8] {
         self.image.bytes()
     }
+    /// Only pages byte-for-byte reconstructible from the retained PE file
+    /// may defer their physical mapping. Bound IATs and changed fixups must
+    /// keep their fully initialized bytes instead.
+    pub fn unchanged_page(&self, address: u64, bytes: &[u8]) -> bool {
+        let Some(rva) = address.checked_sub(self.base()).and_then(|r| u32::try_from(r).ok()) else {
+            return false;
+        };
+        let Some(prefix) = self.file.image_page_prefix(rva) else { return false };
+        bytes.len() == 4096
+            && bytes.starts_with(prefix)
+            && bytes[prefix.len()..].iter().all(|&byte| byte == 0)
+    }
     pub fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
+        image_segments(&self.file, self.base())
+    }
+}
+fn validate_policy(file: &File<'_>, base: u64, library: bool) -> Result<(), Error> {
+    if (file.characteristics & 0x2000 != 0) != library
+        || !matches!(file.subsystem, 2 | 3)
+        || (!library && file.entry_rva == 0)
+        || file.directory(9).is_some()
+        || file.directory(13).is_some()
+    {
+        return Err(Error::UnsupportedImage);
+    }
+    if base < 0x10000
+        || base
+            .checked_add(u64::from(file.image_bytes))
+            .is_none_or(|end| end > 0x0000_7fff_ffff_0000)
+    {
+        return Err(Error::Address);
+    }
+    if file.sections().any(|s| s.writable() && s.executable()) {
+        return Err(Error::WritableCode);
+    }
+    Ok(())
+}
+
+/// Only validated PE layout metadata is retained until imports are bound.
+#[derive(Debug)]
+pub struct UnboundPages<'f> {
+    file: File<'f>,
+    layout: ImageLayout<'f>,
+}
+#[derive(Debug)]
+pub struct PagedImage<'s, 'f> {
+    plan: PagePlan<'s, 'f>,
+}
+impl<'f> UnboundPages<'f> {
+    pub fn prepare(file: File<'f>, base: u64, library: bool) -> Result<Self, Error> {
+        validate_policy(&file, base, library)?;
+        let layout = file.stream_layout(base).map_err(Error::Image)?;
+        Ok(Self { file, layout })
+    }
+    pub fn bind<'s>(
+        self,
+        scratch: &'s mut [Binding],
+        resolve: impl FnMut(&'f str, Symbol<'f>) -> Result<u64, deados_pe::Error>,
+    ) -> Result<PagedImage<'s, 'f>, Error> {
+        let imports = self.file.resolve_stream_imports(scratch, resolve).map_err(Error::Image)?;
+        let plan = self.layout.bind(imports).map_err(Error::Image)?;
+        Ok(PagedImage { plan })
+    }
+}
+impl<'s, 'f> PagedImage<'s, 'f> {
+    pub fn base(&self) -> u64 { self.plan.base() }
+    pub fn byte_len(&self) -> u64 { u64::from(self.plan.file().image_bytes) }
+    pub fn plan(&self) -> &PagePlan<'s, 'f> { &self.plan }
+    pub fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
+        image_segments(self.plan.file(), self.base())
+    }
+    pub fn process_identity(&self) -> Result<ProcessImage, Error> {
+        let file = self.plan.file();
+        if file.characteristics & 0x2000 != 0 || file.entry_rva == 0 {
+            return Err(Error::UnsupportedImage);
+        }
+        Ok(ProcessImage { base: self.base(), entry: self.base() + u64::from(file.entry_rva) })
+    }
+}
+/// The exact page ranges populated by both the executable and DLL mapper.
+/// Unmapped image holes do not consume physical data frames.
+pub fn image_segments<'a>(file: &'a File<'_>, base: u64) -> impl Iterator<Item = Segment> + 'a {
         let header = Segment {
-            base: self.base(),
-            bytes: u64::from(self.file.header_bytes).div_ceil(4096) * 4096,
+            base,
+            bytes: u64::from(file.header_bytes).div_ceil(4096) * 4096,
             protection: Protection::Read,
         };
         core::iter::once(header).chain(
-            self.file
+            file
                 .sections()
                 .filter(|s| {
                     s.mapped_bytes() != 0 && (s.readable() || s.writable() || s.executable())
                 })
-                .map(|s| Segment {
-                    base: self.base() + u64::from(s.rva),
+                .map(move |s| Segment {
+                    base: base + u64::from(s.rva),
                     bytes: u64::from(s.mapped_bytes()).div_ceil(4096) * 4096,
                     protection: if s.executable() {
                         Protection::ExecuteRead
@@ -148,7 +227,19 @@ impl<'s, 'f> ReadyImage<'s, 'f> {
                     },
                 }),
         )
+}
+/// Common executable/DLL admission geometry. Unpatched writable pages
+/// require private commitment; actual patch targets stay eager and are
+/// admitted by the mapping owner after all fixups have been resolved.
+pub fn include_image_demand(file: &File<'_>, base: u64, demand: &mut MappingDemand) -> Result<(), SpaceError> {
+    for segment in image_segments(file, base) {
+        if matches!(segment.protection, Protection::Read | Protection::ExecuteRead) {
+            demand.include_reusable(segment.base, segment.bytes)?;
+        } else {
+            demand.include_deferred_private(segment.base, segment.bytes)?;
+        }
     }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -167,6 +258,25 @@ mod tests {
         assert_eq!(segments.next().unwrap().protection, Protection::Read);
         assert_eq!(segments.next().unwrap().protection, Protection::ExecuteRead);
         assert!(segments.next().is_none());
+    }
+    #[test]
+    fn reconstructible_image_page_checks_file_prefix_and_complete_zero_tail() {
+        let source = fixtures::executable();
+        let mut storage = [0; 8192];
+        let ready = UnboundImage::prepare(&source, &mut storage, 0x140000000).unwrap()
+            .bind(&mut [], |_, _| unreachable!()).unwrap();
+        for segment in ready.segments() {
+            let offset = (segment.base - ready.base()) as usize;
+            let mut page: [u8; 4096] = ready.bytes()[offset..offset + 4096].try_into().unwrap();
+            assert!(ready.unchanged_page(segment.base, &page));
+            page[0] ^= 1;
+            assert!(!ready.unchanged_page(segment.base, &page));
+            page[0] ^= 1;
+            page[4095] ^= 1;
+            assert!(!ready.unchanged_page(segment.base, &page));
+            assert!(!ready.unchanged_page(segment.base + 1, &page));
+        }
+        assert!(!ready.unchanged_page(ready.base() + 8192, &[0; 4096]));
     }
     #[test]
     fn writable_code_refuses_before_mutating_owned_storage() {

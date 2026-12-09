@@ -51,6 +51,7 @@ pub struct Info {
     pub linked: bool,
     pub descriptions: u32,
     pub images: u32,
+    pub sections: u32,
 }
 #[derive(Debug)]
 pub struct Buffers<'a> {
@@ -72,7 +73,15 @@ impl Path<'_> {
 enum Data<'a> {
     Directory(Option<&'a mut [u8]>),
     Immutable(Source<'a>),
-    Writable { bytes: &'a mut [u8], length: usize },
+    Writable {
+        bytes: &'a mut [u8],
+        length: usize,
+        // A persistent file has an independent storage limit and may have
+        // no resident bytes. Donated in-memory test/files retain their full
+        // buffer and never participate in eviction.
+        limit: usize,
+        persistent: bool,
+    },
 }
 impl Data<'_> {
     fn kind(&self) -> Kind {
@@ -97,11 +106,26 @@ struct Entry<'a> {
     revision: u64,
     descriptions: u32,
     images: u32,
+    sections: u32,
+    section_writers: u32,
     deleted: bool,
     linked: bool,
     mount: bool,
     id: u64,
 }
+/// A data-section owner pins the file separately from an executable image.
+#[derive(Debug)]
+#[must_use = "release through the owning volume"]
+pub struct SectionLease<'a> {
+    node: Node<'a>,
+    writable: bool,
+}
+impl<'a> SectionLease<'a> {
+    pub fn node(&self) -> Node<'a> {
+        self.node
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Node<'a> {
     domain: u64,
@@ -191,6 +215,8 @@ impl<'a, const N: usize> Volume<'a, N> {
             revision: 0,
             descriptions: 0,
             images: 0,
+            sections: 0,
+            section_writers: 0,
             deleted: false,
             linked: true,
             mount: false,
@@ -300,6 +326,8 @@ impl<'a, const N: usize> Volume<'a, N> {
                     revision: 0,
                     descriptions: 0,
                     images: 0,
+                    sections: 0,
+                    section_writers: 0,
                     deleted: false,
                     linked: true,
                     mount: false,
@@ -315,6 +343,8 @@ impl<'a, const N: usize> Volume<'a, N> {
             revision: 0,
             descriptions: 0,
             images: 0,
+            sections: 0,
+            section_writers: 0,
             deleted: false,
             linked: true,
             mount: false,
@@ -334,6 +364,7 @@ impl<'a, const N: usize> Volume<'a, N> {
             linked: entry.linked,
             descriptions: entry.descriptions,
             images: entry.images,
+            sections: entry.sections,
         })
     }
     pub fn name(&self, node: Node<'a>) -> Result<&[u16], Error> {
@@ -348,7 +379,7 @@ impl<'a, const N: usize> Volume<'a, N> {
     pub fn data(&self, node: Node<'a>) -> Result<&[u8], Error> {
         match &self.entry(node)?.data {
             Data::Immutable(source) => Ok(source.bytes()),
-            Data::Writable { bytes, length } => Ok(&bytes[..*length]),
+            Data::Writable { bytes, length, .. } => bytes.get(..*length).ok_or(Error::Capacity),
             _ => Err(Error::Directory),
         }
     }
@@ -388,6 +419,34 @@ impl<'a, const N: usize> Volume<'a, N> {
         bytes: &[u8],
         id: Option<u64>,
     ) -> Result<Node<'a>, Error> {
+        self.install(path, kind, basic, bytes, bytes.len(), None, id)
+    }
+    /// Publish validated persistent metadata without retaining a file-sized
+    /// memory buffer. Names still use the donated, bounded namespace pool.
+    pub fn install_persistent(
+        &mut self,
+        path: &[u16],
+        kind: Kind,
+        basic: Basic,
+        length: usize,
+        limit: usize,
+        id: u64,
+    ) -> Result<Node<'a>, Error> {
+        if length > limit {
+            return Err(Error::Capacity);
+        }
+        self.install(path, kind, basic, &[], length, Some(limit), Some(id))
+    }
+    fn install(
+        &mut self,
+        path: &[u16],
+        kind: Kind,
+        basic: Basic,
+        bytes: &[u8],
+        length: usize,
+        limit: Option<usize>,
+        id: Option<u64>,
+    ) -> Result<Node<'a>, Error> {
         self.admit_name(path)?;
         if self.find(path, true).is_some() {
             return Err(Error::Duplicate);
@@ -397,8 +456,11 @@ impl<'a, const N: usize> Volume<'a, N> {
             .free
             .iter()
             .position(|b| {
-                b.as_ref()
-                    .is_some_and(|b| path.len() <= b.name.len() && bytes.len() <= b.data.len())
+                b.as_ref().is_some_and(|b| {
+                    path.len() <= b.name.len()
+                        && bytes.len() <= b.data.len()
+                        && (limit.is_none() || b.data.is_empty())
+                })
             })
             .ok_or(Error::Capacity)?;
         let id = match id {
@@ -408,7 +470,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         if id == 0 || self.entries.iter().flatten().any(|e| e.id == id) {
             return Err(Error::Duplicate);
         }
-        if kind == Kind::Directory && !bytes.is_empty() {
+        if kind == Kind::Directory && length != 0 {
             return Err(Error::Directory);
         }
         let buffers = self.free[pool].take().unwrap();
@@ -424,8 +486,10 @@ impl<'a, const N: usize> Volume<'a, N> {
                 Data::Directory(Some(buffers.data))
             } else {
                 Data::Writable {
+                    limit: limit.unwrap_or(buffers.data.len()),
+                    persistent: limit.is_some(),
                     bytes: buffers.data,
-                    length: bytes.len(),
+                    length,
                 }
             },
             basic: Basic {
@@ -439,12 +503,68 @@ impl<'a, const N: usize> Volume<'a, N> {
             revision: 0,
             descriptions: 0,
             images: 0,
+            sections: 0,
+            section_writers: 0,
             deleted: false,
             linked: true,
             mount: false,
             id,
         });
         Ok(self.node(index))
+    }
+    /// Persistent entries are metadata only; their byte owner is the
+    /// mounted-volume page cache. In-memory donations remain independent.
+    pub fn persistent(&self, node: Node<'a>) -> Result<bool, Error> {
+        Ok(matches!(
+            self.entry(node)?.data,
+            Data::Writable {
+                persistent: true,
+                ..
+            }
+        ))
+    }
+    pub fn can_publish_persistent(&self, node: Node<'a>, length: usize) -> Result<(), Error> {
+        let info = self.info(node)?;
+        if info.images != 0 || info.sections != 0 {
+            return Err(Error::Busy);
+        }
+        if !info.writable {
+            return Err(Error::ReadOnly);
+        }
+        if !self.persistent(node)? {
+            return Err(Error::ReadOnly);
+        }
+        if length > self.capacity(node)? {
+            return Err(Error::Capacity);
+        }
+        info.revision.checked_add(1).ok_or(Error::Capacity)?;
+        Ok(())
+    }
+    /// Only called after the data owner has successfully published every
+    /// byte (durable storage, or a fully retained unlinked file).
+    pub fn publish_persistent(
+        &mut self,
+        node: Node<'a>,
+        length: usize,
+        basic: Basic,
+    ) -> Result<(), Error> {
+        self.can_publish_persistent(node, length)?;
+        let e = self.entry_mut(node)?;
+        let Data::Writable { length: old, .. } = &mut e.data else {
+            unreachable!()
+        };
+        *old = length;
+        e.basic = basic;
+        e.revision += 1;
+        Ok(())
+    }
+    /// Roll back an import before the mount root is published. Read-only
+    /// attributes must not prevent retirement of a never-opened node.
+    pub fn discard_import(&mut self, node: Node<'a>) -> Result<(), Error> {
+        if !self.persistent(node)? {
+            return Err(Error::ReadOnly);
+        }
+        self.remove(node)
     }
     /// Publish a permanent volume mount point without giving it an ordinary
     /// writable name buffer or a removable on-disk file identity.
@@ -465,6 +585,8 @@ impl<'a, const N: usize> Volume<'a, N> {
             revision: 0,
             descriptions: 0,
             images: 0,
+            sections: 0,
+            section_writers: 0,
             deleted: false,
             linked: true,
             mount: writable,
@@ -544,6 +666,9 @@ impl<'a, const N: usize> Volume<'a, N> {
         if node.kind() != Kind::File {
             return Err(Error::Directory);
         }
+        if entry.section_writers != 0 {
+            return Err(Error::Busy);
+        }
         entry.images.checked_add(1).ok_or(Error::Capacity)?;
         Ok(())
     }
@@ -556,6 +681,159 @@ impl<'a, const N: usize> Volume<'a, N> {
         let entry = self.entry_mut(node)?;
         entry.images = entry.images.checked_sub(1).ok_or(Error::Foreign)?;
         Ok(())
+    }
+    pub fn retain_section(
+        &mut self,
+        node: Node<'a>,
+        writable: bool,
+    ) -> Result<SectionLease<'a>, Error> {
+        if writable && !self.info(node)?.writable {
+            return Err(Error::ReadOnly);
+        }
+        let e = self.entry_mut(node)?;
+        if e.deleted || !e.linked {
+            return Err(Error::Deleted);
+        }
+        if node.kind() != Kind::File {
+            return Err(Error::Directory);
+        }
+        if writable && e.images != 0 {
+            return Err(Error::Busy);
+        }
+        let sections = e.sections.checked_add(1).ok_or(Error::Capacity)?;
+        if writable {
+            e.section_writers = e.section_writers.checked_add(1).ok_or(Error::Capacity)?;
+        }
+        e.sections = sections;
+        Ok(SectionLease { node, writable })
+    }
+    pub fn release_section(&mut self, lease: SectionLease<'a>) -> Result<(), Error> {
+        let e = self.entry_mut(lease.node)?;
+        let sections = e.sections.checked_sub(1).ok_or(Error::Foreign)?;
+        if lease.writable {
+            e.section_writers = e.section_writers.checked_sub(1).ok_or(Error::Foreign)?;
+        }
+        e.sections = sections;
+        Ok(())
+    }
+    /// Both the mapped writer and ordinary file writer must publish through
+    /// the cache owner while a section lease exists. Image leases still exclude
+    /// every data mutation. Ordinary writes may extend, but cannot shrink, a
+    /// live backing (SetEndOfFile/overwrite have separate admission).
+    fn admit_cached_publication(
+        &self,
+        lease: &SectionLease<'a>,
+        len: usize,
+        mapped_writer: bool,
+    ) -> Result<(), Error> {
+        let e = self.entry(lease.node)?;
+        if e.sections == 0
+            || e.deleted
+            || !e.linked
+            || e.images != 0
+            || (mapped_writer && e.section_writers == 0)
+        {
+            return Err(Error::Foreign);
+        }
+        if !mapped_writer && !self.info(lease.node)?.writable {
+            return Err(Error::ReadOnly);
+        }
+        let Data::Writable {
+            bytes,
+            length,
+            limit,
+            persistent,
+        } = &e.data
+        else {
+            return Err(Error::ReadOnly);
+        };
+        if len > *limit || (!persistent && len > bytes.len()) {
+            return Err(Error::Capacity);
+        }
+        if len < *length {
+            return Err(Error::Busy);
+        }
+        e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        Ok(())
+    }
+    pub fn can_publish_section(&self, lease: &SectionLease<'a>, len: usize) -> Result<(), Error> {
+        self.admit_cached_publication(lease, len, true)
+    }
+    /// For a successfully admitted ordinary file write whose node has a data
+    /// section. Read-only views do not prevent an authorized file handle from
+    /// updating the underlying file; the dispatcher updates their backing too.
+    pub fn can_publish_cached_write(
+        &self,
+        lease: &SectionLease<'a>,
+        len: usize,
+    ) -> Result<(), Error> {
+        self.admit_cached_publication(lease, len, false)
+    }
+    fn publish_cached(
+        &mut self,
+        lease: &SectionLease<'a>,
+        data: &[u8],
+        basic: Basic,
+        mapped_writer: bool,
+    ) -> Result<(), Error> {
+        self.admit_cached_publication(lease, data.len(), mapped_writer)?;
+        let e = self.entry_mut(lease.node)?;
+        let Data::Writable {
+            bytes,
+            length,
+            persistent,
+            ..
+        } = &mut e.data
+        else {
+            unreachable!()
+        };
+        if !*persistent {
+            bytes[..data.len()].copy_from_slice(data);
+        }
+        *length = data.len();
+        e.basic = basic;
+        e.revision += 1;
+        Ok(())
+    }
+    /// A persistent byte owner has already published the streamed file.
+    /// No contiguous data slice is required to update namespace metadata.
+    pub fn publish_persistent_section(
+        &mut self,
+        lease: &SectionLease<'a>,
+        len: usize,
+        basic: Basic,
+        mapped_writer: bool,
+    ) -> Result<(), Error> {
+        self.admit_cached_publication(lease, len, mapped_writer)?;
+        let e = self.entry_mut(lease.node)?;
+        let Data::Writable {
+            persistent: true,
+            length,
+            ..
+        } = &mut e.data
+        else {
+            return Err(Error::ReadOnly);
+        };
+        *length = len;
+        e.basic = basic;
+        e.revision += 1;
+        Ok(())
+    }
+    pub fn publish_section(
+        &mut self,
+        lease: &SectionLease<'a>,
+        data: &[u8],
+        basic: Basic,
+    ) -> Result<(), Error> {
+        self.publish_cached(lease, data, basic, true)
+    }
+    pub fn publish_cached_write(
+        &mut self,
+        lease: &SectionLease<'a>,
+        data: &[u8],
+        basic: Basic,
+    ) -> Result<(), Error> {
+        self.publish_cached(lease, data, basic, false)
     }
     pub fn release(&mut self, node: Node<'a>) -> Result<(), Error> {
         let e = self.entry_mut(node)?;
@@ -572,7 +850,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         data: &[u8],
         time: i64,
     ) -> Result<(), Error> {
-        if self.info(node)?.images != 0 {
+        if self.info(node)?.images != 0 || self.info(node)?.sections != 0 {
             return Err(Error::Busy);
         }
         if !self.info(node)?.writable {
@@ -580,16 +858,25 @@ impl<'a, const N: usize> Volume<'a, N> {
         }
         let e = self.entry_mut(node)?;
         let next = e.revision.checked_add(1).ok_or(Error::Capacity)?;
-        let Data::Writable { bytes, length } = &mut e.data else {
+        let Data::Writable {
+            bytes,
+            length,
+            limit,
+            ..
+        } = &mut e.data
+        else {
             return Err(Error::Directory);
         };
         let at = usize::try_from(offset).map_err(|_| Error::Capacity)?;
         let end = at
             .checked_add(data.len())
-            .filter(|end| *end <= bytes.len())
+            .filter(|end| *end <= bytes.len().min(*limit))
             .ok_or(Error::Capacity)?;
         if data.is_empty() {
             return Ok(());
+        }
+        if *length > bytes.len() {
+            return Err(Error::Capacity);
         }
         if at > *length {
             bytes[*length..at].fill(0);
@@ -603,7 +890,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         Ok(())
     }
     pub fn set_len(&mut self, node: Node<'a>, length: u64, time: i64) -> Result<(), Error> {
-        if self.info(node)?.images != 0 {
+        if self.info(node)?.images != 0 || self.info(node)?.sections != 0 {
             return Err(Error::Busy);
         }
         if !self.info(node)?.writable {
@@ -611,13 +898,22 @@ impl<'a, const N: usize> Volume<'a, N> {
         }
         let e = self.entry_mut(node)?;
         let next = e.revision.checked_add(1).ok_or(Error::Capacity)?;
-        let Data::Writable { bytes, length: old } = &mut e.data else {
+        let Data::Writable {
+            bytes,
+            length: old,
+            limit,
+            ..
+        } = &mut e.data
+        else {
             return Err(Error::Directory);
         };
         let length = usize::try_from(length)
             .ok()
-            .filter(|n| *n <= bytes.len())
+            .filter(|n| *n <= bytes.len().min(*limit))
             .ok_or(Error::Capacity)?;
+        if *old > bytes.len() {
+            return Err(Error::Capacity);
+        }
         if length > *old {
             bytes[*old..length].fill(0);
         }
@@ -630,7 +926,7 @@ impl<'a, const N: usize> Volume<'a, N> {
     }
     pub fn capacity(&self, node: Node<'a>) -> Result<usize, Error> {
         match &self.entry(node)?.data {
-            Data::Writable { bytes, .. } => Ok(bytes.len()),
+            Data::Writable { limit, .. } => Ok(*limit),
             _ => Err(Error::ReadOnly),
         }
     }
@@ -647,6 +943,9 @@ impl<'a, const N: usize> Volume<'a, N> {
         let e = self.entry(node)?;
         if e.deleted {
             return Err(Error::Deleted);
+        }
+        if e.sections != 0 {
+            return Err(Error::Busy);
         }
         if !self.info(node)?.writable || node.kind() != Kind::File {
             return Err(Error::ReadOnly);
@@ -733,7 +1032,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         if self.entry(node)?.mount {
             return Err(Error::ReadOnly);
         }
-        if self.info(node)?.images != 0 {
+        if self.info(node)?.images != 0 || self.info(node)?.sections != 0 {
             return Err(Error::Image);
         }
         if self.info(node)?.deleted {
@@ -767,7 +1066,7 @@ impl<'a, const N: usize> Volume<'a, N> {
     }
     fn remove(&mut self, node: Node<'a>) -> Result<(), Error> {
         let e = self.entry(node)?;
-        if e.descriptions != 0 || e.images != 0 {
+        if e.descriptions != 0 || e.images != 0 || e.sections != 0 {
             return Err(Error::Busy);
         }
         let next = self.generations[node.index]
@@ -779,6 +1078,9 @@ impl<'a, const N: usize> Volume<'a, N> {
             return Err(Error::ReadOnly);
         };
         let data = match entry.data {
+            Data::Writable {
+                persistent: true, ..
+            } => &mut [],
             Data::Directory(Some(data)) | Data::Writable { bytes: data, .. } => data,
             _ => unreachable!("owned entry carries donated buffers"),
         };
@@ -922,6 +1224,51 @@ mod tests {
         assert_eq!(volume.can_delete(drive), Err(Error::ReadOnly));
     }
     #[test]
+    fn persistent_metadata_is_independent_of_resident_pages() {
+        let root = wide("\\V");
+        let path = wide("\\V\\file");
+        let mut name = [0; 32];
+        let mut volume = Volume::<2>::new(&root).unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut [],
+            })
+            .unwrap();
+        volume.allow_root_creation();
+        let file = volume
+            .install_persistent(&path, Kind::File, basic, 3, 8, 77)
+            .unwrap();
+        assert!(volume.persistent(file).unwrap());
+        assert_eq!(volume.info(file).unwrap().length, Some(3));
+        assert_eq!(volume.capacity(file), Ok(8));
+        assert_eq!(volume.data(file), Err(Error::Capacity));
+        assert_eq!(volume.can_publish_persistent(file, 9), Err(Error::Capacity));
+        assert_eq!(volume.write_at(file, 0, b"x", 1), Err(Error::Capacity));
+        volume.retain(file).unwrap();
+        let lease = volume.retain_section(file, true).unwrap();
+        assert_eq!(volume.can_publish_persistent(file, 6), Err(Error::Busy));
+        volume.publish_section(&lease, b"abcdef", basic).unwrap();
+        assert_eq!(volume.info(file).unwrap().length, Some(6));
+        assert_eq!(volume.info(file).unwrap().revision, 1);
+        volume.release_section(lease).unwrap();
+        volume.unlink(file).unwrap();
+        volume.publish_persistent(file, 2, basic).unwrap();
+        assert_eq!(volume.info(file).unwrap().length, Some(2));
+        assert!(!volume.info(file).unwrap().linked);
+        volume.release(file).unwrap();
+        assert_eq!(volume.persistent(file), Err(Error::Foreign));
+        let next = volume
+            .install_persistent(&path, Kind::File, basic, 0, 8, 78)
+            .unwrap();
+        assert!(!file.same_file(next));
+        assert_eq!(volume.data(next).unwrap(), b"");
+    }
+    #[test]
     fn file_loans_metadata_relative_names_and_short_reads_share_actual_storage() {
         let root = wide("\\Device\\BootVolume");
         let path = wide("\\Device\\BootVolume\\Windows\\a.exe");
@@ -985,6 +1332,76 @@ mod tests {
             Error::MissingName
         );
     }
+    #[test]
+    fn section_leases_preserve_identity_and_exclude_unsynchronized_mutation() {
+        let root = wide("\\V");
+        let path = wide("\\V\\mapped");
+        let other = wide("\\V\\other");
+        let mut name = [0; 32];
+        let mut data = [0; 16];
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 0,
+        };
+        let mut volume = Volume::<2>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut data,
+            })
+            .unwrap();
+        let node = volume
+            .install_owned(&path, Kind::File, basic, b"old", None)
+            .unwrap();
+        volume.retain(node).unwrap();
+        let first = volume.retain_section(node, true).unwrap();
+        let second = volume.retain_section(node, false).unwrap();
+        assert_eq!(volume.info(node).unwrap().sections, 2);
+        assert_eq!(volume.can_retain_image(node), Err(Error::Busy));
+        assert_eq!(volume.write_at(node, 0, b"bad", 0), Err(Error::Busy));
+        assert_eq!(volume.set_len(node, 0, 0), Err(Error::Busy));
+        assert_eq!(volume.can_rename(node, &other), Err(Error::Busy));
+        assert!(volume.can_delete(node).is_err());
+        assert_eq!(volume.can_publish_section(&first, 17), Err(Error::Capacity));
+        assert_eq!(volume.data(node).unwrap(), b"old");
+        volume.publish_section(&second, b"new data", basic).unwrap();
+        volume.release(node).unwrap();
+        volume.release_section(first).unwrap();
+        volume.retain_image(node).unwrap();
+        assert_eq!(volume.can_publish_section(&second, 8), Err(Error::Foreign));
+        assert_eq!(
+            volume.can_publish_cached_write(&second, 8),
+            Err(Error::Foreign)
+        );
+        volume.release_image(node).unwrap();
+        assert_eq!(volume.data(node).unwrap(), b"new data");
+        assert_eq!(
+            volume.can_publish_cached_write(&second, 7),
+            Err(Error::Busy)
+        );
+        assert_eq!(
+            volume.can_publish_cached_write(&second, 17),
+            Err(Error::Capacity)
+        );
+        assert_eq!(volume.can_publish_section(&second, 8), Err(Error::Foreign));
+        volume
+            .publish_cached_write(&second, b"new data!", basic)
+            .unwrap();
+        assert_eq!(volume.data(node).unwrap(), b"new data!");
+        assert_eq!(volume.set_len(node, 0, 0), Err(Error::Busy));
+        let foreign = Volume::<2>::new(&root).unwrap();
+        assert_eq!(foreign.can_publish_section(&second, 8), Err(Error::Foreign));
+        volume.release_section(second).unwrap();
+        volume.set_len(node, 0, 0).unwrap();
+        volume.retain_image(node).unwrap();
+        assert!(matches!(
+            volume.retain_section(node, true),
+            Err(Error::Busy)
+        ));
+        volume.release_image(node).unwrap();
+        volume.delete(node).unwrap();
+    }
+
     #[test]
     fn live_nodes_follow_writes_renames_and_delete_pending_until_final_release() {
         let root = wide("\\V");

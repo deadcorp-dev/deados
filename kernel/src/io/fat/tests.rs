@@ -24,6 +24,135 @@ impl Block for Memory {
         Ok(())
     }
 }
+#[test]
+fn grouped_chain_reads_stop_at_fragment_boundaries() {
+    struct Counted {
+        inner: Memory,
+        calls: Vec<(u64, usize)>,
+    }
+    impl Block for Counted {
+        fn sectors(&self) -> u64 {
+            self.inner.sectors()
+        }
+        fn read(&mut self, n: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+            self.inner.read(n, out)
+        }
+        fn read_sectors(&mut self, n: u64, out: &mut [u8]) -> Result<(), Error> {
+            self.calls.push((n, out.len()));
+            self.inner.read_sectors(n, out)
+        }
+        fn write(&mut self, n: u64, data: &[u8; SECTOR]) -> Result<(), Error> {
+            self.inner.write(n, data)
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            self.inner.flush()
+        }
+    }
+    let mut inner = floppy();
+    let layout = super::super::foreign::probe(&mut inner).unwrap();
+    let g = Geometry::read(&mut inner, layout).unwrap();
+    let chain = [2, 3, 7, 8];
+    let bytes = g.bytes();
+    for (i, &cluster) in chain.iter().enumerate() {
+        for sector in 0..g.spc {
+            inner
+                .write(
+                    g.sector(cluster).unwrap() + sector as u64,
+                    &[0x21 + i as u8; SECTOR],
+                )
+                .unwrap();
+        }
+    }
+    let mut disk = Counted {
+        inner,
+        calls: Vec::new(),
+    };
+    let mut output = std::vec![0;4*bytes];
+    FatVolume::<Counted>::read_chain(&mut disk, g, &chain, output.len(), 0, &mut output).unwrap();
+    assert_eq!(
+        disk.calls,
+        [
+            (g.sector(2).unwrap(), 2 * bytes),
+            (g.sector(7).unwrap(), 2 * bytes)
+        ]
+    );
+    for (i, chunk) in output.chunks(bytes).enumerate() {
+        assert!(chunk.iter().all(|&b| b == 0x21 + i as u8));
+    }
+}
+#[test]
+fn grouped_fat_chain_edits_preserve_neighbors_and_mirrors() {
+    struct Counted {
+        inner: Memory,
+        reads: usize,
+        writes: usize,
+    }
+    impl Block for Counted {
+        fn sectors(&self) -> u64 {
+            self.inner.sectors()
+        }
+        fn read(&mut self, n: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+            self.reads += 1;
+            self.inner.read(n, out)
+        }
+        fn write(&mut self, n: u64, data: &[u8; SECTOR]) -> Result<(), Error> {
+            self.writes += 1;
+            self.inner.write(n, data)
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let mut geometry_disk = floppy();
+    let layout = super::super::foreign::probe(&mut geometry_disk).unwrap();
+    let mut g = Geometry::read(&mut geometry_disk, layout).unwrap();
+    for format in [Format::Fat16, Format::Fat32] {
+        g.format = format;
+        let width = if format == Format::Fat16 { 2 } else { 4 };
+        let per_sector = (SECTOR / width) as u32;
+        // Non-monotonic chains can revisit a previously edited sector.
+        let chain = [2, 5, per_sector + 2, per_sector + 7, 9];
+        let mut disk = Counted {
+            inner: Memory(std::vec![[0; SECTOR]; 32]),
+            reads: 0,
+            writes: 0,
+        };
+        for copy in 0..g.copies {
+            let base = (g.reserved + copy * g.fat_sectors) as usize;
+            if width == 4 {
+                for bytes in disk.inner.0[base..base + 2].iter_mut() {
+                    for entry in bytes.chunks_exact_mut(4) {
+                        entry.copy_from_slice(&0xa000_0000u32.to_le_bytes());
+                    }
+                }
+                pd(&mut disk.inner.0[base], 3 * width, 0xa000_00a5);
+            } else {
+                pw(&mut disk.inner.0[base], 3 * width, 0xa5);
+            }
+        }
+        let before = disk.inner.0.clone();
+        g.write_chain(&mut disk, &chain, true).unwrap();
+        assert_eq!((disk.reads, disk.writes), (6, 6));
+        let mut reader = Reader::new(&mut disk, g);
+        for (i, &cluster) in chain.iter().enumerate() {
+            assert_eq!(reader.entry(cluster).unwrap(), chain.get(i + 1).copied().unwrap_or(g.mask()));
+        }
+        assert_eq!(reader.entry(3).unwrap(), 0xa5);
+        if width == 4 {
+            assert_eq!(d(&disk.inner.0[g.reserved as usize], 2 * width) & 0xf000_0000, 0xa000_0000);
+        }
+        disk.reads = 0;
+        disk.writes = 0;
+        g.write_chain(&mut disk, &chain, false).unwrap();
+        assert_eq!((disk.reads, disk.writes), (6, 6));
+        assert_eq!(disk.inner.0, before);
+        // A mismatch in the first affected mirrored sector fails closed.
+        disk.inner.0[(g.reserved + g.fat_sectors) as usize][0] ^= 1;
+        disk.writes = 0;
+        assert_eq!(g.write_chain(&mut disk, &chain, true), Err(Error::Corrupt));
+        assert_eq!(disk.writes, 0);
+    }
+}
 struct Image(HostFile, u64);
 impl Block for Image {
     fn sectors(&self) -> u64 {
@@ -171,6 +300,173 @@ fn floppy() -> Memory {
         disk.0[i][..3].copy_from_slice(&[0xf0, 0xff, 0xff]);
     }
     disk
+}
+#[test]
+fn streamed_ranges_abort_without_changing_fat_ownership() {
+    use crate::io::storage::test_source::Patch;
+    let mut storage = FatStorage::new();
+    let mut vol = mount(floppy(), &mut storage);
+    let id = vol.create(name("stream.bin"), BASIC).unwrap();
+    let old = [0x39; 8195];
+    vol.replace_data(id, &old, BASIC).unwrap();
+    let mut source = Patch::new(old.len(), 12295, 4093, b"new bytes");
+    source.fail_at = Some(4096);
+    assert_eq!(
+        vol.replace_from(id, 12295, BASIC, &mut source),
+        Err(Error::Device)
+    );
+    assert!(vol.healthy());
+    let mut read = [0; 12295];
+    assert_eq!(vol.load(id, &mut read), Ok(old.len()));
+    assert_eq!(&read[..old.len()], &old);
+    let mut vol = mount(vol.into_device(), &mut storage);
+    let id = lookup(&vol, "stream.bin");
+    let mut source = Patch::new(old.len(), read.len(), 4093, b"new bytes");
+    vol.replace_from(id, read.len(), BASIC, &mut source)
+        .unwrap();
+    let mut vol = mount(vol.into_device(), &mut storage);
+    let id = lookup(&vol, "stream.bin");
+    let mut expected = [0; 12295];
+    expected[..old.len()].copy_from_slice(&old);
+    expected[4093..4102].copy_from_slice(b"new bytes");
+    assert_eq!(vol.load(id, &mut read), Ok(read.len()));
+    assert_eq!(read, expected);
+}
+#[test]
+fn range_reads_cross_fragmented_clusters_and_follow_replacement() {
+    let mut storage = FatStorage::new();
+    let mut vol = mount(floppy(), &mut storage);
+    let a = vol.create(name("a.bin"), BASIC).unwrap();
+    vol.replace_data(a, &[1; 512], BASIC).unwrap();
+    let b = vol.create(name("b.bin"), BASIC).unwrap();
+    vol.replace_data(b, &[2; 512], BASIC).unwrap();
+    vol.remove(a).unwrap();
+    let id = vol.create(name("range.bin"), BASIC).unwrap();
+    let data: [u8; 1537] = core::array::from_fn(|i| (i % 251) as u8);
+    vol.replace_data(id, &data, BASIC).unwrap();
+    let file = vol.files[vol.slot(id).unwrap()].unwrap();
+    let mut chain = [0; MAX_CHAIN];
+    assert_eq!(vol.file_chain(file, &mut chain).unwrap(), 4);
+    assert_ne!(chain[1], chain[0] + 1);
+    let mut out = [0xa5; 1032];
+    assert_eq!(vol.read_at(id, 509, &mut out), Ok(1028));
+    assert_eq!(&out[..1028], &data[509..]);
+    assert_eq!(&out[1028..], &[0xa5; 4]);
+    let changed = [0x69; 1537];
+    vol.replace_data(id, &changed, BASIC).unwrap();
+    assert_eq!(vol.read_at(id, 512, &mut out), Ok(1025));
+    assert_eq!(&out[..1025], &changed[512..]);
+    assert_eq!(vol.read_at(id, 1537, &mut out), Ok(0));
+    assert_eq!(vol.read_at(u64::MAX, 0, &mut out), Err(Error::Missing));
+    // Corrupt the in-memory test device's chain, not a mounted live VM.
+    let file = vol.files[vol.slot(id).unwrap()].unwrap();
+    let geometry = vol.geometry;
+    geometry
+        .write_fat(vol.device_mut(), file.first, file.first)
+        .unwrap();
+    out.fill(0xa5);
+    assert_eq!(vol.read_at(id, 0, &mut out), Err(Error::Corrupt));
+    assert_eq!(out, [0xa5; 1032]);
+}
+#[test]
+fn hot_chain_reuses_only_validated_geometry_and_rechecks_after_invalidation() {
+    struct Counted {
+        inner: Memory,
+        reads: Vec<u64>,
+        fail: Option<u64>,
+    }
+    impl Block for Counted {
+        fn sectors(&self) -> u64 {
+            self.inner.sectors()
+        }
+        fn read(&mut self, n: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+            self.reads.push(n);
+            if self.fail == Some(n) {
+                return Err(Error::Device);
+            }
+            self.inner.read(n, out)
+        }
+        fn write(&mut self, n: u64, bytes: &[u8; SECTOR]) -> Result<(), Error> {
+            self.inner.write(n, bytes)
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let mut storage = FatStorage::new();
+    let mut vol = mount(
+        Counted { inner: floppy(), reads: Vec::new(), fail: None },
+        &mut storage,
+    );
+    let a = vol.create(name("a.bin"), BASIC).unwrap();
+    let b = vol.create(name("b.bin"), BASIC).unwrap();
+    vol.replace_data(a, &[0x61; 1537], BASIC).unwrap();
+    vol.replace_data(b, &[0x62; 1537], BASIC).unwrap();
+    let g = vol.geometry;
+    let sector_a = g.sector(vol.files[vol.slot(a).unwrap()].unwrap().first).unwrap();
+    let mut out = [0; 17];
+    vol.device.reads.clear();
+    assert_eq!(vol.read_at(a, 0, &mut out), Ok(17));
+    assert_eq!(out, [0x61; 17]);
+    assert!(vol.device.reads.iter().any(|&n| n < g.root_start));
+    vol.device.reads.clear();
+    assert_eq!(vol.read_at(a, 3, &mut out), Ok(17));
+    assert_eq!(vol.device.reads, [sector_a]);
+    // A hot mapping is not a data cache. An I/O failure still propagates
+    // without a false successful read and invalidates the mapping.
+    vol.device.fail = Some(sector_a);
+    out.fill(0xa5);
+    assert_eq!(vol.read_at(a, 0, &mut out), Err(Error::Device));
+    assert_eq!(out, [0xa5; 17]);
+    vol.device.fail = None;
+    vol.device.reads.clear();
+    assert_eq!(vol.read_at(a, 0, &mut out), Ok(17));
+    assert!(vol.device.reads.iter().any(|&n| n < g.root_start));
+    vol.device.reads.clear();
+    assert_eq!(vol.read_at(b, 0, &mut out), Ok(17));
+    assert_eq!(out, [0x62; 17]);
+    assert!(vol.device.reads.iter().any(|&n| n < g.root_start));
+    // Same identity and length, new physical allocation.
+    vol.read_at(a, 0, &mut out).unwrap();
+    vol.replace_data(a, &[0x63; 1537], BASIC).unwrap();
+    vol.device.reads.clear();
+    assert_eq!(vol.read_at(a, 0, &mut out), Ok(17));
+    assert_eq!(out, [0x63; 17]);
+    assert!(vol.device.reads.iter().any(|&n| n < g.root_start));
+    // A failed mirror check must not republish a partial chain.
+    let first = vol.files[vol.slot(a).unwrap()].unwrap().first;
+    let (at, _) = g.entry_at(first);
+    let sector = g.reserved + g.fat_sectors + at / SECTOR as u64;
+    vol.device_mut().inner.0[sector as usize][at as usize % SECTOR] ^= 1;
+    assert_eq!(vol.read_at(a, 0, &mut out), Err(Error::Corrupt));
+    assert!(vol.storage.read_key.is_none());
+    assert_eq!(vol.read_at(a, 0, &mut out), Err(Error::Corrupt));
+}
+#[test]
+fn fat12_file_above_old_megabyte_limit_survives_remount() {
+    let mut storage = FatStorage::new();
+    let mut vol = mount(floppy(), &mut storage);
+    let id = vol.create(name("large.bin"), BASIC).unwrap();
+    let length = 1024 * 1024 + 123;
+    let data: Vec<u8> = (0..length).map(|n| (n % 251) as u8).collect();
+    vol.replace_data(id, &data, BASIC).unwrap();
+    vol.flush().unwrap();
+    let mut vol = mount(vol.into_device(), &mut storage);
+    let id = lookup(&vol, "large.bin");
+    vol.with_reader(id, |size, read| {
+        assert_eq!(size, length);
+        let mut page = [0; 4096];
+        for at in (0..length).step_by(page.len()) {
+            let count = (length - at).min(page.len());
+            read(at, &mut page[..count])?;
+            assert_eq!(&page[..count], &data[at..at + count]);
+        }
+        assert_eq!(read(length, &mut page[..1]), Err(Error::Range));
+        Ok(())
+    })
+    .unwrap();
+    vol.remove(id).unwrap();
+    assert_eq!(vol.entries().count(), 0);
 }
 #[test]
 fn fat12_packed_entries_and_long_names_survive_remount() {

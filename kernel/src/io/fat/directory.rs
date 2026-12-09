@@ -354,7 +354,7 @@ impl Root {
             }
             let first = (u32::from(hi) << 16) | u32::from(w(raw, 26));
             let length = d(raw, 28) as usize;
-            if length > super::super::fs::CAPACITY
+            if length > super::super::foreign::CAPACITY
                 || ((length == 0) != (first == 0))
                 || first != 0 && !g.cluster(first)
             {

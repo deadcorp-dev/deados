@@ -100,6 +100,32 @@ unsafe extern "system" {
         protection: u32,
     ) -> *mut c_void;
     pub fn VirtualFree(address: *mut c_void, bytes: usize, free_type: u32) -> i32;
+    pub fn CreateFileMappingW(
+        file: Handle,
+        attributes: *const c_void,
+        protect: u32,
+        size_high: u32,
+        size_low: u32,
+        name: *const u16,
+    ) -> Handle;
+    pub fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    pub fn MapViewOfFile(
+        mapping: Handle,
+        access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        bytes: usize,
+    ) -> *mut c_void;
+    pub fn MapViewOfFileEx(
+        mapping: Handle,
+        access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        bytes: usize,
+        base: *mut c_void,
+    ) -> *mut c_void;
+    pub fn UnmapViewOfFile(base: *const c_void) -> i32;
+    pub fn FlushViewOfFile(base: *const c_void, bytes: usize) -> i32;
     pub fn VirtualProtect(
         address: *mut c_void,
         bytes: usize,
@@ -240,6 +266,7 @@ unsafe extern "system" {
     pub fn RemoveDirectoryW(path: *const u16) -> i32;
     pub fn CopyFileW(source: *const u16, destination: *const u16, fail_if_exists: i32) -> i32;
     pub fn SetFilePointerEx(file: Handle, offset: i64, position: *mut i64, origin: u32) -> i32;
+    pub fn SetEndOfFile(file: Handle) -> i32;
     pub fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
     pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     pub fn CreateEventW(
@@ -361,6 +388,8 @@ unsafe extern "system" {
     pub fn SetThreadAffinityMask(thread: Handle, mask: usize) -> usize;
     pub fn GetActiveProcessorGroupCount() -> u16;
     pub fn K32GetProcessMemoryInfo(process: Handle, info: *mut ProcessMemory, size: u32) -> i32;
+    pub fn K32EmptyWorkingSet(process: Handle) -> i32;
+    pub fn SetProcessWorkingSetSize(process: Handle, min: usize, max: usize) -> i32;
     pub fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     pub fn K32GetPerformanceInfo(info: *mut PerformanceInformation, size: u32) -> i32;
     pub fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;

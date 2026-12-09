@@ -84,7 +84,8 @@ Recovery saves every general register, FPU/SIMD state and interrupted flags.
 Growth retains an inaccessible bottom page. Skipped-page, protection, execute,
 foreign-stack and exhausted-reservation faults do not enter this recovery path.
 General user exception dispatch and user-created PAGE_GUARD mappings are not
-implemented by this stack mechanism. Syscall buffers must already be committed.
+implemented by this stack mechanism. Syscall buffers must be logically committed;
+demand-zero destinations are materialized by the stopped kernel owner.
 
 The owned msvcrt DLL exposes actual writable `_commode`, `_fmode` and
 `_wcmdln` data in its own mapped image. It has a genuine DLL
@@ -183,11 +184,1304 @@ specified by the public VirtualQueryEx contract; query-limited-only handles
 are not admitted by this initial profile. This profile does not allow
 protection changes to loader-owned images, managed stacks, resource views or
 system data. Image allocation protection reports DeadOS's actual loader
-policy, not Windows's execute-write-copy section policy. Guard, copy-on-write, cache modifiers, paging-file backing and
-general shared sections remain unsupported; the lower virtual address range
-is not available to the private allocator. The `vm_protection_services.rs`
+policy, not Windows's execute-write-copy image policy. Guard, private-memory
+PAGE_WRITECOPY protection and cache modifiers remain unsupported; data-section
+copy-on-write views and optional private paging are described below.
+The lower virtual address range is not available to the private allocator. The `vm_protection_services.rs`
 native/guest test covers the private region ABI, protection transitions,
 rollback, decommit, child-process access and terminal access violations.
+
+Private VirtualAlloc commitments reserve a mapping slot, page-table path
+and one admitted RAM or disk charge for each committed page, without
+immediately assigning a physical frame. A permitted first
+CPL3 access materializes a zeroed page; a denied access is still a fault.
+Recommit and protection changes operate on both lazy and resident metadata;
+decommit/release and process teardown return either type of ownership.
+Kernel output buffers materialize on copy, while immutable reads of untouched
+zero-filled sources capture zeros without assigning a frame. Joining all
+AP contexts before a mapping edit allows concurrent first accesses to the
+same page without duplicate frames. The process working set now counts
+resident frames, and private commitment includes demand-zero charges. System
+commit total and peak include reserved charges, independently of physical
+availability. With the optional paging device described below, materialized
+private VirtualAlloc pages and first-touched writable BSS image pages can
+also be evicted. Existing per-process mapping and table limits still apply.
+`user/tests/demand_paging_services.rs` verifies first-access zeros, protection,
+working-set/commit accounting, kernel-buffer copies and multi-CPU access.
+
+### Shared sections and mapped views
+
+CreateFileMappingW/OpenFileMappingW, MapViewOfFile/MapViewOfFileEx,
+UnmapViewOfFile and FlushViewOfFile use the shared section owner behind
+NtCreateSection/NtOpenSection/NtMapViewOfSection/NtUnmapViewOfSection.
+A named section uses the single desktop session's Local namespace
+(unprefixed names are aliases) or the Global namespace; incompatible named
+dispatcher objects cannot coexist under the same name. Native named opens
+accept the profile's canonical absolute session/global names with no root
+handle and case-sensitive object attributes. The last handle's
+close removes the object's name while retained views keep backing alive.
+Multiple views and processes map the same counted physical frames with
+independent read-only/read-write page permissions. Native map/unmap checks
+PROCESS_VM_OPERATION and section access, 64 KiB offset/base alignment,
+view bounds, map conflicts, and output pointers. VirtualQuery reports those
+views as MEM_MAPPED. View teardown and process exit retire every frame
+reference before releasing the section and any file identity lease.
+
+This bounded profile supports SEC_COMMIT pagefile-backed and local data-file
+sections with PAGE_READONLY/PAGE_READWRITE/PAGE_WRITECOPY. A separately counted
+backing object owns the physical pages for each file; independently opened sections
+retain it, with their own fixed maximum sizes and view protections. A writable
+section requires read and write data rights. File identity leases outlive file
+and mapping handles while any view survives. Read-only and write-copy sections
+may coexist with executable image leases; shared-writable sections exclude images.
+
+The stopped-root dispatcher uses the same backing for ordinary `ReadFile` and
+`WriteFile` (including native File services) while a section exists. Reads
+capture current mapped bytes without first flushing. Ordinary writes
+capture only the caller's input, reserve new shared pages when necessary,
+and stream the coherent replacement page by page. Dirty resident aliases
+supply the old logical bytes; the captured patch takes precedence. The
+filesystem publishes the replacement once.
+Existing physical aliases are updated only after successful publication,
+including read-only views. Growth through WriteFile or a larger writable
+mapping extends the backing without expanding old sections' maximum sizes;
+newly added holes are zero-filled. Failed admission/allocation or disk I/O
+does not discard existing dirty pages. This is a synchronous local-file
+profile, not NT's general Cache Manager or a guarantee about remote Windows
+file/mapping I/O coherence.
+
+FlushViewOfFile compares stopped shared pages with the last published file
+bytes and writes back the requested page-rounded range. The final partial
+page is clipped at EOF. FlushFileBuffers also writes back dirty cached pages
+before flushing the device. Unmapping and process exit write back remaining
+dirty view pages. Failed explicit writeback leaves the view mapped; forced
+exit retains a deferred backing reference, and shutdown retries pending data
+before committing to power-off. A successful complete-cache write or flush
+retires those deferred references. Truncation (SetEndOfFile and overwrite),
+rename and deletion are still rejected while a data-section lease exists.
+
+FILE_MAP_COPY (or native PAGE_WRITECOPY view protection) creates independently
+charged aliases of the same original backing. At map time every page reserves
+a private commitment; the resident leaf is initially hardware read-only.
+A permitted user write fault or a kernel copy to that destination consumes
+the reserved commitment, duplicates the original page into a new frame and
+replaces the stopped leaf. A concurrent fault on the same view reuses the
+already private page. VirtualQuery reports PAGE_WRITECOPY before the copy and
+PAGE_READWRITE after it, while AllocationProtect remains PAGE_WRITECOPY and
+the mapping type remains MEM_MAPPED. Other views and file I/O see only the
+original backing. Private copies are never written back to disk; unmap and
+process exit release both copied pages and unused private commitments.
+PAGE_WRITECOPY on private VirtualAlloc and changes to mapped protections via
+VirtualProtect are not supported by this profile.
+
+Shared data sections now reserve backing rather than assigning every frame.
+Anonymous SEC_COMMIT and file-backed sections reserve one shared-record
+slot and RAM commitment for each logical backing page; each mapped view
+retains committed but nonpresent leaves. A first user access resolves the
+backing page and attaches the requesting view, including across processes.
+The first write of a nonresident COW view also consumes its independent
+private charge. Unaccessed views do not inflate the resident working set,
+and simultaneous faults reuse the same materialized backing. Kernel input
+capture can read pending pages directly from the authoritative backing
+without making the user's leaf resident; output preparation resolves
+pending leaves first. Logical alias checks include pending views, so
+distinct virtual addresses do not bypass overlapping-output admission.
+
+Nonresident persistent file-backed pages now read their actual byte ranges
+from the storage device. The boot data store resolves the current published
+bank; FAT resolves its validated cluster chain, exFAT its admitted
+contiguous extent, and NTFS its current resident or nonresident data
+attribute. The range reader clips at EOF. With an exact resident
+published baseline it reads only intersecting sectors (plus metadata);
+without one it validates the complete logical page against its published
+CRC32 before returning the requested bytes. Short, inconsistent or
+failed disk reads cannot fall back to the cache or publish a frame. The final
+partial page is zero-filled past EOF. Immutable boot module mappings
+remain memory-backed and anonymous sections remain demand-zero.
+Kernel capture from a pending file view likewise reads its requested
+nonresident range from disk, unless a resident shared backing already
+contains the authoritative bytes, including unflushed changes.
+
+Buffered updates to pending pages are published to the volume cache without allocating mapping frames;
+flushes inspect only resident backing pages. Section/file growth reserves
+additional capabilities transactionally, and teardown releases both unused
+charges and residents. Foreign file-backed sections admit entire backings
+and views up to 8 MiB (DOSFS and anonymous sections remain at 1 MiB).
+There are eight live section objects, up to eight backing objects, 32
+views per process, and 8192 global shared-record slots including system
+data. Reservations consume a shared-record slot and RAM commitment but
+not a resident PFN; an admitted full view still needs available page-table
+space, and COW views need their own private commitments.
+
+Desktop address spaces no longer reserve a 4096-entry mapping array.
+A sorted directory identifies sparse 256 KiB virtual groups; each group
+gets one ordinary physical metadata page for up to 64 logical leaves.
+Lookup selects the group by virtual address. Reserve-only regions do
+not allocate groups, failed admission returns empty newly allocated
+metadata pages, and decommit/release/exit retire empty groups and all
+their capabilities. The desktop no longer retains a per-process contiguous
+64-page hardware table pool. CR3 and initial PDPT are ordinary owned
+physical frames; additional PDPT/PD/PT frames are donated on demand at
+range preflight, before publishing any new PTE or commitment. Failure
+returns unused table frames; decommit and unmap disconnect empty
+user branches bottom-up and retire their frames after the stopped-root
+edit. Nonpresent demand, paged-out, section and no-access leaves are
+still owned mappings, not empty slots. The lower supervisor and shared
+OS-data mappings remain intact until root retirement. CPU translation
+retirement is unchanged (AP join, non-PCID roots); hardware Accessed and
+Dirty bits do not have long-lived mutable Rust aliases.
+
+The current owner-directory ceilings are 512 hardware table descriptors
+and 2048 logical metadata groups (at most 131072 leaves, or 512 MiB,
+including process startup/image mappings). They are descriptor limits,
+not preallocated physical tables. Sparse layout, available ordinary RAM,
+commitment and region capacity can reduce admission earlier. Both
+hardware table and metadata PFNs are charged against ordinary RAM.
+The bootstrap verification path retains its fixed test-table profile.
+The table encoding and retirement rules follow the published AMD64
+Architecture Programmer's Manual, Volume 2, and Intel SDM Volume 3A
+paging-structure invalidation contract.
+
+File-backed cache eviction now reclaims clean resident backing pages when
+the final shared user alias is retired, including unmap, process exit and
+complete cache flush. The shared PFN is returned to the physical allocator
+while its reserved commitment and logical section identity survive. Ordinary
+file bytes are the authority on refault; a failed writeback preserves the
+dirty backing. Writeback stops at EOF; clean eviction also requires the
+unused tail of a partial page to match the refault's zero-fill.
+
+K32EmptyWorkingSet and SetProcessWorkingSetSize with both size arguments
+equal to SIZE_T(-1) perform a synchronous file-view and clean-image
+working-set trim and, when an admitted paging disk is present, page out
+eligible private memory.
+The latter requires PROCESS_SET_QUOTA; K32EmptyWorkingSet additionally
+requires either query right. The dispatcher writes dirty target view
+ranges before detaching shared leaves, including untouched COW aliases.
+Other processes' resident aliases keep their shared PFN, and copied
+private pages and anonymous shared data remain resident in this profile.
+VirtualQuery still reports committed mappings; refault
+attaches or reconstructs their backing.
+
+The stopped BSP dispatcher also runs automatic clean-file-page maintenance.
+When the unique resident file-page cache exceeds 512 pages (2 MiB), it
+aims for 384 pages (1.5 MiB); when physical free RAM drops below 256 pages
+(1 MiB), it aims for 512 free pages. Separate hysteresis and a 128-PFN
+budget per 500 ms pass bound the work. A clock-style second chance samples
+and clears the AMD64 Accessed bit on stopped shared leaves, aggregating
+activity across all aliases and processes. Recently accessed pages, dirty
+pages (including kernel-written bytes), private COW copies and anonymous
+backings are not discard candidates. A selected clean page is detached
+from all shared views before returning its PFN; failed ownership checks
+cannot free a referenced frame. Rotating the starting file spreads the
+budget across backings. This internal policy is not an NT quota contract.
+It performs no disk I/O and may leave the target unmet if pages remain
+active or dirty. Reclamation preserves RAM-backed section commitments.
+
+The optional dedicated private paging device is a raw 512-byte-sector
+VirtIO block image, not a mounted user volume or NT pagefile.sys. Create a
+new image with `python scripts/paging_image.py target/paging.raw` and attach
+it as the fifth VirtIO block device, after the four data-volume slots.
+The default 256 MiB image has a reserved header page and 65,535 paging slots.
+Existing 4 MiB images remain supported; use `--slots 1023` to create one.
+The slot count may be between 1 and 65,535, without changing the v1 format.
+The allocator uses a word-level bitmap hint and an eight-byte owned slot
+capability; slot indices above 1023 are not truncated.
+Mounting requires the explicit DOSPAGE1 version-1 header, exact geometry
+and a writable flush-capable transport; unknown disks are never formatted
+or used for paging. The disk is not exposed with a drive letter.
+
+Private VirtualAlloc commitments first reserve ordinary RAM capacity, then
+exclusive disk slots when ordinary capacity is exhausted. An untouched
+disk commitment still reads as zero, never as stale slot bytes. On an
+explicit trim or automatic pressure sweep, resident RAM-backed private
+pages can also be converted to disk commitments. A page read or write
+uses one 4 KiB VirtIO request (eight 512-byte sectors); the generic block
+contract also supports single-sector fallback. The driver admits the
+complete range before submitting it. The transitional split-ring
+transport admits up to 16 outstanding requests per disk, bounded by the
+reported queue size (three descriptors per chain). Each has its own
+pinned header, data and status record. Batches advance the available
+index once and send one queue notification; completions are identified
+by descriptor head, not assumed to be in submission order. The driver
+validates wrapping indices, returned heads, lengths and status, drains
+every chain on normal I/O errors, and resets/disables bus mastering on
+malformed completion or timeout. Small queues fall back to a smaller
+batch, including one request. This path is synchronously drained by its
+owner; asynchronous application I/O and interrupt-driven submission are
+not implied. The five statically retained DMA arenas cost 80 KiB each
+(previously 20 KiB); small reported queues use fewer records without
+changing this allocation. Queue and ordering rules follow
+[VirtIO 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+sections 2.7 and 5.2.
+An explicit trim or pressure sweep stages up to 16 page writes per
+flush, copying the inputs into transport-owned buffers. The flush is
+sent only after every submitted write succeeds. The retired-root editor
+keeps every staged resident PFN and mapping authoritative until the
+flush succeeds. A failed write or flush leaves the unflushed batch
+resident, discards unsubmitted writes before releasing newly reserved
+slots, and preserves previously flushed batches.
+On a permitted fault a new frame is populated from the complete slot
+before publishing the leaf. The slot survives a failed read. After two
+adjacent stored-page demands in the same private reservation, the
+predictor recognizes forward or backward traversal. It may preload up
+to seven additional pages, following the endpoint of the previous
+successful run. Selection stops at a reservation boundary, protection
+change, resident/untouched page or hole, or a nonconsecutive disk slot.
+The demanded page is resolved independently, then speculative neighbors
+are read as a contiguous group into bounded scratch and published only
+after all candidate bytes are initialized. Failed read-ahead discards
+the unexposed frames without failing an otherwise valid demand; a later
+demand retries the retained slot and reports an in-page error if the
+read still fails. Speculation leaves 512 ordinary pages available and
+never forces replacement. It does not read unused demand-zero slots.
+A disk commitment retains its slot even while resident, so a replacement
+writes into its own slot and requires no additional slot. Fault-time
+replacement of one page still requires a flush before publishing it.
+Kernel input capture reads nonresident bytes directly from the slot;
+output preparation admits up to eight contiguous stored pages per
+required group, without extending beyond the validated destination.
+A group failure cannot publish partially read pages or change the
+destination bytes before complete admission. Protection changes, decommit, release and process exit preserve or
+retire the exact slot capability, and shutdown verifies all slots returned.
+An unresolved permitted user paging fault terminates with
+STATUS_IN_PAGE_ERROR rather than returning fabricated data. This is not
+yet a complete user-mode NT exception dispatcher.
+
+Slot identities are volatile, reset on every boot, and full pages are
+overwritten before reuse. The dedicated device contains unencrypted
+transient process data and is not intended for persistent user files.
+The memory owner reserves a resident pool of at most 256 RAM pages,
+bounded also by the device size and a quarter of initial ordinary RAM
+capacity. Ordinary allocations cannot consume unused pool capacity.
+Disk-committed residents draw from the guaranteed pool first; beyond
+that floor they may borrow uncommitted ordinary RAM without consuming a
+second commit charge. Loans never consume pending ordinary commitments.
+When neither the pool nor surplus RAM can admit another resident,
+fault-time replacement rotates processes and mapping indices, preferring
+cold leaves before a forced victim. This allows progress even when every
+disk slot is charged. Kernel output preparation excludes the complete
+target range from replacement and may borrow enough frames to admit a
+multi-megabyte destination. If the complete output cannot be resident,
+the operation fails before changing its destination bytes.
+
+System commit limit is managed RAM pages minus the reserved pool plus
+admitted disk slots. Commit charge counts each disk commitment once,
+whether resident or not; ordinary RAM charges remain guaranteed. For
+the default 65,535-slot device and 256-page pool, this adds 65,279 pages
+(261,116 KiB) of private commitment. The legacy 1023-slot device adds
+767 pages with that same pool. Shared/COW backing and pinned kernel
+allocations still require ordinary RAM capacity. A full disk forbids
+new disk commitments, but already committed pages can still be replaced.
+If no paging device or sufficient resident pool is admitted, the previous
+RAM-only commitment and file-view trim remain available. Private commit
+admission still requires ordinary RAM for pinned mapping metadata and
+hardware tables. On allocation exhaustion it may reclaim up to 32
+resident private pages (borrowed disk frames first, then RAM-backed
+pages) and retry once. It still reports failure if metadata or commitment
+capacity cannot be admitted.
+
+After the clean-file and clean-image sweeps, low physical or ordinary commit availability
+below 256 pages starts private pressure maintenance toward 512 pages.
+Borrowed disk residents can be reclaimed to return ordinary RAM even
+when no new paging slots are available.
+It samples private Accessed bits and pages out up to 32 cold PFNs per
+500 ms pass; the synchronous transfer budget and second chance bound
+the housekeeping. Disk-pool replacement is independent of that cadence.
+Eager non-reconstructible image patches, stacks, TEBs, private
+COW pages and anonymous shared
+backing remain pinned in this profile.
+
+The mounted-volume cache now retains independent 4 KiB physical pages,
+not contiguous full-file buffers. Mount admission validates existing files
+and records metadata and per-page CRC32 stamps without retaining contents.
+Opening a file does not read its contents. Ordinary reads fetch bounded
+runs of up to eight missing logical pages, stopping at a resident page
+or the requested range. A complete group is read and every page CRC,
+including the logical EOF tail, validated before any candidate is
+installed. Contiguous aligned sectors use the multi-request transport;
+FAT chains coalesce only genuinely adjacent clusters. Unaligned edges
+and fragmented runs retain exact sector fallback. Mount stamping and
+read-only copy paths also use bounded windows. Exact resident bytes
+take precedence on hits; clean pages can age out
+while a description or section remains open. The stopped BSP frees idle
+files immediately and runs a bounded second-chance pass on open files
+every 500 ms, or under low physical/ordinary commit availability.
+Required memory admission also has a synchronous, allocation-free
+cache-reclamation path. It computes the larger of the ordinary PFN
+deficit and, for a mandatory pin, the cache-slot deficit; each
+discarded frame satisfies one of each. Retire stale/idle records first,
+then untouched open pages, then bypass the second chance only if the
+remaining request still needs hot clean frames. Stop at the requested
+capacity or when no eligible frames remain. Unlinked data, the identity
+being pinned, and exact published baselines of resident shared backing
+are excluded. Dirty shared frames themselves are never candidates:
+dematerializing a shared page would not release its retained ordinary
+commit charge. No disk I/O, dirty writeback or user PTE edits occur in
+this reclaim pass; actual allocation and validation still determine
+whether the operation can succeed.
+
+Large read/write snapshots, new and extended section backings, orphan
+pins/growth, and failed mapped/private commitment admissions can request
+that capacity without waiting for the timer. Disk-resident output and
+required private page-in may also release clean cache frames before
+falling back to private paging replacement. Speculative read-ahead does
+not request capacity. Bounds for shared records, mapping metadata,
+commitment and cache slots remain independently enforced.
+
+The PE loader bounds its frame demand using the populated image
+segments, initial stack commitment and startup pages. Unmapped
+image holes do not count. Initialized writable pages and process
+startup frames require ordinary RAM; eligible complete writable
+zero-tail pages require private commitment, not data frames. The
+ordinary lower bound includes zero-tail commitments that cannot fit
+free paging slots. Immutable/patch pages and possible eager zero-tail
+patch targets are accounted conservatively by the actual mapper. Its conservative
+metadata bound adds 256 KiB mapping groups and the relevant hardware
+table spans, including a new process root and shared system-data
+mapping; overlapping metadata ranges may be counted more than once.
+If the data lower bound cannot fit, reclaim toward the metadata bound
+before constructing the mappings. Otherwise construct normally. A
+genuine physical-exhaustion failure rolls back the detached builder
+or all newly mapped DLL/resource ranges before one reclamation/retry.
+Malformed images and other errors are not retried. The process,
+module catalogue, image leases and resource handles publish only after
+mapping succeeds; DLL initializer failure keeps the existing
+user-mode loader transaction rollback.
+
+Bound executable and DLL read-only/RX pages may share a counted image
+frame under the exclusive stopped loader lane. The 1,024-entry index
+keys candidates by file identity, RVA and immutable protection, and
+compares all 4 KiB of initialized bytes, including relocation/import
+results and padding, before taking a new mapping loan. Different bound
+bytes always require distinct frames; writable sections (including BSS),
+stacks, startup data and resource-only views remain independently owned.
+Immutable image mappings are not ordinary section views or private
+pagefile victims. Loader regions retain their own protection/lifetime
+policy rather than generic private VirtualProtect/VirtualFree.
+If the bounded index/shared-record capacity is unavailable, the loader
+uses the existing private immutable mapping path. The mapping loan is
+released on mapping failure, and idle index owners are retired on
+rollback, DLL unload and process exit; shutdown asserts the image
+index is empty. Process working sets still include mapped image pages,
+while their private commitment excludes the shared image frames.
+
+The executable/DLL loader now admits reconstructible immutable pages as
+logically committed, nonresident image leaves. After PE validation,
+relocation and import binding, a page is eligible only if its entire
+initialized contents match the original file prefix and zero padding.
+Changed fixup/import pages and writable pages with raw initializers
+remain eager. Full writable zero-tail pages without any patch targets
+are admitted as ordinary private demand-zero or disk-demand leaves.
+On a permitted read or instruction-fetch fault, the stopped loader
+resolves the checked raw file range for that module/RVA, initializes or
+reuses an exact pooled frame, and publishes the original protection.
+Retained bytes are read directly; discarded raw pages are read from
+persistent storage. A kernel capture of an untouched image buffer uses
+the same backing without attaching a user mapping. Unload/rollback
+clears pending leaves as well as resident loans; no private paging slot
+or duplicate full-file copy is needed for a refault.
+Executable image source backing is no longer a permanently reserved
+2 MiB buffer per process. Immutable boot files are borrowed directly
+from their retained GRUB modules; mutable memory-backed sources retain
+an immutable copy. Linked persistent images instead discover only the
+checked header, import, export and relocation raw pages in the existing
+bounded I/O staging area. The parser requests absent in-bounds ranges;
+only successfully read pages are marked, so old scratch contents cannot
+supply a header or lookup entry. Header geometry is validated against
+the actual file length, not the selection's length. The selected pages
+are packed into an ordinary-RAM aperture allocation; no complete raw
+file is read or separately allocated for initial image admission. The
+existing 1 MiB I/O staging limit and C: persistent-store file limit
+still apply. A file whose metadata genuinely occupies many pages must
+still retain those pages.
+
+One retained source is keyed by the checked volume file identity. Live
+image-file leases exclude data mutation and deletion. Additional loads
+reuse the same parsed metadata without recapturing the complete file.
+The PE decoder retains the checked import/ordinal/name/forwarder and
+relocation tables, including malformed unused export lookup ranges so
+later lookup errors are unchanged. Staged/rollback catalogues share the
+same immutable backing. Exit and unload drop the catalogue and file
+lease before returning the final source. A later replaced file is
+admitted from current bytes, not a retired source.
+
+Missing prefixes use the checked file identity and length, and live
+faults additionally require the published image lease. Raw reads split
+at storage-page boundaries even when PE FileAlignment
+is smaller than 4 KiB. Direct reads verify published data against the
+volume cache baseline or page checksum, and errors never substitute
+stale cached data or attach an incomplete image leaf. Virtual zero-fill
+needs no disk read. A failed permitted fault takes the existing default
+STATUS_IN_PAGE_ERROR path (not a complete user exception dispatcher).
+A dynamically populated supervisor-only aperture in the boot page-table
+root gives the stopped BSP a contiguous virtual byte view for the PE
+parser. Each snapshot owns its data pages, lower-level tables and sparse
+frame-list bookkeeping; admission includes all metadata. The aperture
+shares a PDPT that exists only while a source is live. The aperture is
+absent from user page-table roots and is never used for AP mailbox work
+or DMA. Capture is writable/NX until fully initialized, then read-only/NX.
+Retirement disconnects the branch and reloads the boot root before
+returning any data, table or bookkeeping frame. A partial unpublished
+allocation or failed file capture returns all its pages.
+
+The executable/DLL mapping path no longer allocates a full-image
+contiguous scratch run. A validated layout and fully resolved bounded
+import list precede publication. The mapper fetches raw data only for
+writable or relocation/IAT-targeted pages; unpatched immutable leaves
+need no payload read before publication. Only relocation/IAT target pages need
+temporary independently owned PFNs, indexed by sparse 128-page groups
+whose metadata also owns one frame each. Base relocations read the
+current bytes in file order, including overlapping/duplicate and
+cross-page words, then import binding overwrites its targets. This
+preserves the full-buffer mapper's initialized byte result.
+Unpatched immutable pages become pending mappings directly from raw
+PE page metadata; unpatched writable pages retain a private commitment
+without reading the initializer. Pages with raw data retain a distinct
+source-pending state from complete demand-zero pages. Patched pages are
+compared against the
+reconstructible bytes after all patches. One 4 KiB local copy preserves
+a staged patch while its temporary frame is released before resident
+mapping/sharing. Unused patch frames and metadata retire on every
+success/failure, and the existing builder/editor rolls back leaves.
+The process object retains only a validated base/entry identity.
+
+The previous 1 MiB executable-image and 2 MiB aggregate-source/DLL
+image ceilings remain removed. Executable mapping capacity is now
+independent of a contiguous full-image allocation; file parser, module,
+mapping, ordinary RAM and filesystem limits still apply. Persistent
+source snapshots also no longer require adjacent physical pages. The
+source aperture has a 1 GiB virtual slot per snapshot; the authored
+C: persistent store limits each file to 1 MiB, and
+non-executable resource views retain their separate staging path.
+Writable image sections follow the PE initialization and zero-fill rules:
+[IMAGE_SECTION_HEADER documentation](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-image_section_header).
+Every unpatched writable page reserves an ordinary or disk commitment
+before publication, without allocating a resident frame. Complete raw-zero
+pages use private demand-zero; a patch in the otherwise zero tail stays
+eager. Initialized pages use PAGE_WRITECOPY until the process obtains
+a writable private page. A first read can attach an immutable shared
+initializer matched by file identity, RVA, protection and all 4096 bytes,
+including zero padding. The process keeps its independent private write
+charge while holding the shared loan. A first write on a pending page
+initializes its private frame directly; a write to a shared alias copies
+the full page into the existing charge before retiring the read-only
+leaf. A bounded sharing index or insufficient spare ordinary RAM falls
+back to an exclusive clean frame, still write-copy protected; its first
+write changes permissions without another copy.
+If the conservative all-RAM bound does not fit and paging slots are
+available, these commitments prefer slots to leave ordinary RAM for
+table, image and startup frames. With no disk, commitments must fit
+ordinary RAM. Disk-charged clean aliases can share ordinary image-pool
+frames; a write obtains the already committed disk-backed frame. Clean
+exclusive disk frames can be returned to their original pending state
+by pool replacement without writing a slot. Untouched slots are never
+read. Private modified contents use ordinary private pageout/refault,
+not executable writeback. With no paging disk they remain resident.
+Kernel input capture can synthesize untouched zeros or capture the
+original validated bytes without a resident frame. Kernel output
+materializes or privatizes the complete checked destination, preserving
+bytes outside the written range and protecting the output run from
+disk-frame replacement. Failed reads, initializer or copy failures
+leave the previous pending kind/charge or read-only alias authoritative.
+The stopped-root editor retires all CPU translations during the
+transition. A deferred AP fault rechecks the current image backing.
+VirtualQuery reports MEM_IMAGE/MEM_COMMIT throughout, PAGE_WRITECOPY
+for a clean raw initializer and PAGE_READWRITE after its private write,
+as observed on Windows 11 Pro build 26100 x64. The documented mapping
+and reporting contracts are described in
+[Memory Protection Constants](https://learn.microsoft.com/en-us/windows/win32/memory/memory-protection-constants)
+and [VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery).
+Loader rollback, unload and exit return untouched charges, frame loans,
+private PFNs and used slots. Predictive read-ahead is still limited
+to ordinary private VM reservations. Relocation/IAT target pages
+remain eager, BSS pages remain private on first touch, and application
+SEC_IMAGE sections and image VirtualProtect are not implemented.
+The native bootstrap verification path retains its eager mapper.
+
+A clean materialized image leaf retains its original source provenance.
+Reconstructible immutable leaves return to `ImagePending`; clean writable
+initializers return to their separately charged raw-data pending state.
+A modified relocation or import page, even with read-only protection,
+stays resident; modified writable pages use private paging instead. Explicit working-set
+trim clears all eligible target leaves, with or without a paging device.
+Each alias holds its own counted physical loan; the pool returns a PFN
+only after the last mapping releases it. A bounded second-chance sweep
+also starts below 256 physical or ordinary free pages, aims for 512,
+and detaches at most 64 eligible leaves per 500 ms pass. Cold aliases
+can be removed while a hot alias retains the shared PFN; a hot leaf
+has its accessed bit cleared with all user translations stopped and
+receives another chance. The sweep rotates between address spaces,
+counts actual free frames separately from detached aliases, and does
+not write image bytes to disk. Failed private commitment and loader
+admission can request one bounded cold-image sweep after clean-file
+cache demand reclamation, before private pageout/retry. Logical image
+commitment and permissions remain unchanged throughout trim/refault.
+
+Large ordinary reads still capture a complete independent transfer
+snapshot before publishing output (including when the destination
+aliases a section). If ordinary commitment cannot accommodate both
+that snapshot and an equally large cache fill plus 256 pages of
+headroom, the cold-data reader validates the same groups without
+allocating extra cache PFNs. Resident published bytes and dirty shared
+aliases retain precedence. The snapshot itself remains mandatory;
+this does not imply that every transfer fits an arbitrarily small RAM
+budget.
+
+The exclusive FAT volume owner retains one fully validated logical
+chain in its donated storage (at most 64 KiB per volume slot). A hit
+for the same file identity, first cluster and length reuses only the
+allocation geometry; it still reads and checks actual file data.
+On a miss, the full chain, mirrored FAT entries, expected length and
+admitted occupancy are checked before publishing the cache key. Every
+mutation attempt that can change allocation, raw-device borrow, failed
+reader callback or remount invalidates the geometry. Destructive
+allocation admission checks the actual FAT even on a previous hit.
+The cache assumes exclusive device ownership and does not support
+external edits to a live mounted image.
+
+Writes and EOF changes stream a candidate allocation with a 4 KiB
+output window. Unchanged data comes from the old resident cache or the
+admitted old disk extent, with cold pages checked against published CRCs.
+Fully overwritten pages and new zero-filled gaps require no old reads.
+Within each output window, consecutive physical sectors are staged as
+one run; a fragmented FAT chain splits at the actual discontinuity.
+VirtIO copies these runs into its bounded request queue and retires them
+in batches. An old-data read first completes staged candidate writes,
+so a failed completion is a device mutation failure rather than a
+recoverable source refusal. NTFS aligned metadata writes and exFAT
+cluster writes also use the contiguous transfer contract. FAT16/32
+allocation and release edit consecutive logical-chain entries sharing
+a FAT sector together, check all mirrors and preserve unrelated entries
+and FAT32 reserved bits. FAT12 keeps its packed-entry path. The ATA
+fallback completes each sector synchronously.
+DOSFS retains the alternate-bank root protocol; FAT, exFAT and NTFS
+retain their allocate/flush/publish/retire order and dirty-volume policy.
+A source refusal before allocation metadata publication retires the
+candidate writes and leaves the previous file usable. A failed device
+write/flush or uncertain metadata publication still poisons the mount.
+This is transaction-local write staging, not a lazy dirty-file cache:
+all data must complete and flush before publishing new allocation
+metadata, and successful ordinary writes remain durable.
+New checksums and changed cache pages publish only after durable success;
+unmodified cold pages and unused zero-extension pages are not populated
+merely to perform a write.
+When an identity is replaced with live descriptions, all old pages must
+be retained before unlinking, and unlinked growth reserves its pages
+before publication. The unlinked data cannot be evicted until retirement.
+
+Mapped resident frames have independent ownership and can hold unflushed
+changes. Sequential file-view read faults recognize adjacent forward or
+backward demands within the same view and protection. The demanded page
+resolves independently, then up to seven cold neighboring pages are
+read directly into scratch, checked against all published stamps and
+any exact resident baselines, and attached using the retained section
+charges. Existing shared resident/dirty backing, COW-private pages,
+view boundaries, and memory pressure terminate speculation. A failed
+speculative I/O group changes no backing or user PTE; later demand
+retries actual storage. If an attachment cannot be made after a fully
+validated read, the section retains its valid backing and releases the
+temporary attachment reference. Shared resident frames always take precedence instead
+of issuing a replacement read. Their exact published baselines are retained when available;
+ordinary reads and writes overlay the shared resident bytes. Automatic
+shared-page reclamation compares exact bytes without disk I/O. Explicit
+writeback/trim may read a missing baseline from storage for an exact
+comparison; a checksum alone never proves a mapped page is clean.
+Pending mapping faults always read the current disk range and compare a
+resident baseline or, if absent, validate the full logical page's CRC32.
+The checksum is an accidental-corruption guard, not authentication.
+Image loading copies uncached bytes into the loader arena. Resource mapping
+reuses bounded file staging and its independent image staging, without
+pinning ordinary cache pages. The namespace/size limits and filesystem
+metadata remain bounded.
+
+Numeric working-set limits, a general NT pagefile.sys implementation,
+asynchronous file page-ins/lazy writing and a general NT cache manager
+are not implemented. Published baseline pages for resident shared PFNs
+and unlinked data remain pinned. The complete replacement allocation is
+still written to disk for copy-on-write durability; only the caller's
+patch and bounded page windows are staged in RAM. Foreign FAT12/16/32,
+exFAT and NTFS regular files can grow to 8 MiB; the DOSFS v1 fixed 1 MiB
+bank geometry is unchanged, with no disk format migration. The resident
+volume cache has a global 4096-page (16 MiB) slot budget, independent of
+per-file logical page stamps. Mount/import and cold reads resolve the
+file allocation once per reader scope; imported data is checked page by
+page without warming the cache. Synchronous transfers above 1 MiB use
+temporary, independently owned physical-frame snapshots, released on
+success or failure. Source capture completes before publication; reads
+stage every byte and admit the destination before copying. These are
+bounded by available physical memory and process address space, not a
+promise of a single 8 MiB user buffer. Large ordinary transfers also
+work against live mapped files: resident shared data takes precedence over
+published bytes, cold runs use scoped readers, and post-commit alias refresh
+uses the retained patch snapshot rather than allocating new shared PFNs.
+Loader and resource staging limits are unchanged.
+Application-created executable/SEC_IMAGE sections, inherited views
+and custom security descriptors are also unsupported. No third-party
+dependency is used.
+
+`user/tests/section_services.rs` checks named and unnamed lifetime, duplicate
+names, cross-process coherence, native remote views, errors, offsets and
+read-only files. `user/tests/section_writeback_services.rs` checks writable
+file extension, independent mapping objects, access rights, flush ranges,
+read-after-flush, handle lifetime, unmap and process-exit persistence.
+`user/tests/file_cache_services.rs` checks ordinary I/O against dirty mapped
+data, writes observed through read-only and read-write aliases, a separate
+process's buffered reads/writes, sparse growth, independent section sizes,
+truncation rejection with views live, and byte-exact readback after reboot.
+`user/tests/copy_view_services.rs` compares protection queries, duplicate
+private views, cross-process isolation, concurrent COW faults, kernel-buffer
+writes, file offsets, unmap/exit and byte-exact persisted data.
+`user/tests/demand_section_services.rs` checks nonresident committed views,
+working-set growth on access, anonymous and file-backed sharing, pending
+source and destination buffers crossing page boundaries, dirty writeback,
+COW isolation and byte-exact persistence after reboot.
+The `user/tests/range_write_services.rs` probe checks cross-page edits,
+full-page overwrites, sparse extension, truncation, invalid input and
+resident/nonresident transitions with byte-exact reopen/reboot validation.
+Its DeadOS-specific pressure mode verifies a 13-byte write does not warm
+the entire cold 65-page file, and a 128 KiB extension gap stays uncached.
+The fault modes abort a stream on an old extent read error after a
+candidate page has been written. They verify unchanged size, position
+and data for ordinary writes, retained dirty aliases for mapped flushes,
+and successful retries through the existing owners.
+The `user/tests/large_file_services.rs` probe checks byte-exact 2 MiB+
+synchronous I/O, a single unaligned replacement above 1 MiB, position
+and size, zero-filled write gaps, invalid-buffer errors, truncation,
+reopen and reboot. The strict mode separately checks DeadOS's stronger
+capture-before-publication guarantee: Windows 11 x64 (build 26100,
+non-elevated) was observed to modify the accessible prefix of a failed
+write; its common mode supplies an unchanged prefix. Boundary modes
+check the 8 MiB foreign and 1 MiB DOSFS limits, including failed
+extensions. Its disposable-guest fault mode injects one read error after
+the first MiB and verifies no output bytes or file position change,
+followed by a byte-exact retry. FAT12 additionally has an in-memory
+floppy-format remount test above the former file-size limit.
+The `user/tests/large_section_services.rs` probe extends a 2 MiB+ file
+to a 3 MiB+ mapping, verifies full and nonzero-offset views, an
+independently created cross-process mapping, COW isolation, large
+ordinary reads and writes against dirty aliases, extension beyond
+the original section size, trimming/refault and byte-exact reboot
+readback. The same common PE runs on Windows 11 x64 build 26100
+without elevation. The DeadOS-specific boundary mode admits a complete
+8 MiB foreign view and rejects a larger section; DOSFS remains capped
+at 1 MiB. The alias mode checks snapshot semantics for overlapping
+mapped I/O buffers, and the disposable FAT fault mode verifies retry
+and retention of dirty aliases after an old-extent read fails during
+a >1 MiB replacement. The common test frees its private scratch buffer before working-set
+trim to exercise file-backed refault independently of private paging.
+The `user/tests/growing_memory_services.rs` probe reserves and commits
+32 MiB, touches both ends of every page, decommits an 8 MiB middle
+range, verifies adjacent contents, recommits and checks zero-fill,
+changes protections, verifies failed range protection, and releases
+and reuses the allocation. Its strict mode checks that commit allocates
+only metadata PFNs before access and that the metadata returns after
+release. Its elastic mode trims a 3 MiB+ private file buffer and checks
+two single-call ReadFile restorations spanning more than the old
+256-page resident pool. The same functional PE runs on native
+Windows 11 x64 build 26100 without elevation.
+The `user/tests/dynamic_table_services.rs` probe commits 96 sparse
+leaves separated by 2 MiB, decommits alternate leaves and verifies
+their surviving neighbors, zero-filled recommit, release and repeated
+use in three distinct PML4 branches. Strict mode checks reclamation
+of data, metadata and the last hardware leaf-table PFNs. Dense mode
+commits 128 MiB, touches every 256 KiB group and the final byte,
+decommits/recommits a 32 MiB hole and checks protection/query behavior.
+The common modes use the same ordinary PE on Windows 11 x64 build
+26100 without elevation. Host tests exercise noncontiguous table
+ownership, placeholder preservation, detached build rollback,
+partial table allocation failure and root retirement.
+The `user/tests/volume_cache_services.rs` probe exercises partial
+cache population, selective ageing with an open handle, file length,
+close/reopen, byte-exact readback after reboot, truncation, delete-pending
+lifetime, old identity retention across DOSFS replacement, and executable/
+resource loading. Its DeadOS-specific pressure mode checks that opening
+a cold file allocates no file-data pages, one 128 KiB read fills only its
+32 pages, and cold pages retire while two hot pages are repeatedly read.
+The native mode checks functional I/O without assuming caching policy.
+The QEMU fault mode verifies a failed ordinary cold-page read allocates
+no PFN and can be retried through the same description.
+The `user/tests/working_set_services.rs` probe checks actual handle rights,
+self and remote trim, working-set reductions on a 1 MiB mapping, repeated
+refaults, private COW isolation, handle lifetime and byte-exact persisted
+data. Observed local NT 10 behavior is compared with the same PE on Windows;
+the public MapViewOfFile contract does not guarantee ordinary I/O coherence.
+The `user/tests/cache_pressure_services.rs` probe populates three files,
+keeps a nonzero-offset alias active in another process, retains dirty final
+partial pages and private copies, checks byte-exact refaults and validates
+persistence. Its DeadOS-specific pressure mode additionally checks physical
+availability against the pre-population baseline, working-set reduction
+and page faults without explicitly requesting a trim. Direct disk faults
+can span multiple sweeps, so the test does not require all reclamation to
+occur after the gap begins. Those policy thresholds are not Windows guarantees.
+The `user/tests/private_paging_services.rs` probe exercises private-memory
+trim, disk refault, cross-page kernel input/output, nonresident protection,
+decommit/recommit, slot reuse, remote process trim and durable file output.
+Its explicit paging mode requires a mounted paging device and checks
+physical availability and working-set effects as a DeadOS policy test.
+The `commit_pressure_services.rs` probe uses two processes on a low-RAM
+guest to commit beyond the managed RAM limit, check exhaustion, verify
+automatic cold-page eviction, exercise full-pool replacement and
+cross-page kernel output, and check all private bytes after refault.
+The native mode verifies the same allocation and data contracts without
+assuming DeadOS's internal commit or replacement policy.
+The `large_paging_services.rs` probe checks a 6 MiB + 17 byte file read
+into trimmed private memory, a write captured from trimmed memory, and
+byte-exact durable reopen. Its strict mode requires a working-set drop
+beyond the old device capacity. Its low-RAM pressure mode also checks
+16 MiB of private commitment, refaults, and high-range decommit/recommit
+without assuming the same physical-memory threshold on native Windows.
+Its trim-only mode writes and checks both ends of each page of a 16 MiB
+allocation through two explicit trims/refaults. The common mode applies
+the same data checks without DeadOS-specific working-set thresholds.
+Its rollback mode requires a one-shot write or flush I/O error in the
+first batch on a separate disposable QEMU paging image. It checks that
+the failed trim leaves all bytes and resident PFNs intact, rewrites the
+data and verifies a successful trim/refault. A one-shot page-read error
+on the demanded page instead terminates the common rollback probe with
+STATUS_IN_PAGE_ERROR; the next invocation verifies reuse without the
+error. A one-shot error on a speculative neighbor leaves the demand
+intact and the subsequent real access retries the slot. The read-ahead
+mode verifies forward and backward groups, no-access and uncommitted
+boundaries, sparse access without extra residents, and full data
+preservation. The output-fault mode verifies that an injected failure
+in a required grouped read leaves the complete user destination
+unchanged, and retries a successful ReadFile. The common modes run
+without injection or DeadOS-specific working-set assertions on native
+Windows. Do not use the injection profile on a user disk.
+
+The page-sized request and 16-page flush policy were originally measured with the
+same release PE (6 MiB + 17 bytes, NTFS), on QEMU 11.0.2 TCG with one
+vCPU, 256 MiB RAM and the 256 MiB paging image. Across three runs the
+median probe time fell from 30.631 s to 13.236 s. The dedicated paging
+device reported identical read/write byte totals, with 36,896 to 4,612
+read requests, 24,600 to 3,075 write requests, and 3,075 to 194 flushes.
+This measures that workload, not a general filesystem or fault latency
+guarantee.
+
+The subsequent multi-request transport was compared with the single
+outstanding-request build using the same QEMU configuration and PE
+inputs. Three NTFS workload runs had median times of 13.432 s and
+12.333 s (overlapping run ranges, so no general speedup claim).
+Across three new runs the paging device retired 23,645 chains with
+15,002 notifications, including mount and shutdown, and reached 16
+outstanding requests. The NTFS device completed more than 115,000
+requests, exercising the 16-bit ring index wrap. Three memory-only
+16 MiB trim/refault runs had median times of 9.686 s and 7.788 s, with
+identical transferred bytes and 16,898 chains per run; notifications
+fell to 9,218 per run. A disposable paging device with QEMU request
+merging disabled injected an error into one chain of a submitted group;
+the failed trim and successful retry preserved data while the device
+returned all 152 chains at shutdown, including out-of-order completions.
+The legacy 4 MiB image also passed on a four-descriptor queue (depth one).
+Read-ahead was measured with the same memory-only PE and QEMU
+configuration, against the immediately preceding multi-request build.
+Three runs produced median times of 7.849 s and 3.644 s, with identical
+read/write bytes and chain counts. Per run, individually resolved
+stored-page faults dropped from 8,192 to 1,026, with 1,024 additional
+group reads. Paging queue notifications fell from 9,218 to 3,076.
+The strict boundary probe failed at the expected first working-set
+check before the change and passed afterward (also with the depth-one
+legacy paging image). The four-core exFAT transfer, 80 MiB pressure,
+and demanded/speculative/output failure modes passed; the low-RAM
+pressure trace had no speculative groups. Common boundary and output
+checks passed on Windows 11 build 26100 x64, non-elevated.
+
+The `grouped_file_services.rs` probe seeds a 2 MiB + 17-byte file
+separately, verifies forward and backward mapped reads around a working-set
+trim, then verifies a cold ordinary file read. Strict mode checks bounded
+read-ahead attachment after adjacent demands, not a Windows working-set
+guarantee. On the same QEMU 11.0.2 TCG one-core, 256 MiB guest and identical
+release PE, three NTFS runs had median times of 5.056 s before and 1.637 s
+after grouping. Device read requests fell from 14,349 to 1,800 per run and
+read bytes from 7,346,688 to 6,560,256 (including filesystem metadata).
+Strict mode failed at the first grouping assertion on the prior build and
+passed afterward. Separate FAT16 one-shot EIO profiles verify that speculative
+failure preserves the demanded page and buffered failure leaves the destination
+unchanged; both exercise successful retry. FAT32 strict mode, the existing
+four-core exFAT large-section dirty/COW alias probe and the 80 MiB NTFS common
+probe also passed. Common mode passed on Windows 11 build 26100 x64,
+non-elevated. Fault injection must use disposable images only.
+
+For grouped filesystem writes the same probe's seed operation creates
+a 2 MiB + 17-byte file and calls FlushFileBuffers and CloseHandle.
+Each measured run starts without that file; common-mode verification
+and deletion follow outside the measurement. With identical release
+PEs and QEMU 11.0.2 TCG guests (one core, 256 MiB), three runs per
+filesystem produced NTFS median times of 1.626 s and 0.735 s and FAT32
+times of 4.307 s and 0.820 s. NTFS write requests fell from 4,156 to
+527 with identical write bytes (2,127,872) and 14 flushes. FAT32 write
+requests fell from 12,305 to 593, write bytes from 6,300,160 to 2,138,624
+and read requests from 4,113 to 82, with 12 flushes in both builds.
+The counters include allocation and namespace metadata. All common
+verification and cleanup operations passed; this write-only optimization
+did not accelerate the repeated FAT32 chain-validation workload.
+The seed/common/cleanup modes passed on Windows 11 build 26100 x64,
+non-elevated, using the identical PE.
+The `fault-write` mode runs on a separate, previously seeded FAT16
+image with a one-shot error on a new candidate's first write. A later
+cold source-page read would force that staged write to complete. The
+probe checks a failed WriteFile, zero bytes reported, unchanged
+file position and size, and refusal of FlushFileBuffers on the poisoned
+mount. Independent offline inspection confirmed the original data hash,
+root record, and all 1,025 original chain entries were unchanged with
+the dirty flag set. Only disposable images are suitable for this test.
+Four-core exFAT large-section create/verify and 80 MiB DOSFS range
+write/create/verify (including mapped aliases) passed. Both of those
+common probes also passed on Windows 11 build 26100 x64, non-elevated.
+At 80 MiB, the large NTFS write/patch/extend probe passed, but its
+separate full-file reread failed at assertion 31 on both the build
+preceding grouped writes and the grouped-write build. The read path
+could allocate cache frames in addition to the transfer snapshot.
+After rebooting the updated volume in a 256 MiB guest the same verify
+probe passed, including byte-exact persistence and truncation.
+
+The subsequent FAT geometry-cache benchmark used the identical release
+PE on the same one-core 256 MiB QEMU 11.0.2 TCG configuration and cloned
+FAT32 images. After separately seeding the file, three common-mode
+forward/trim/backward/buffered-read runs had median times of 5.801 s
+and 1.615 s. All prior runs issued 18,765 reads and read 15,112,704
+bytes; the first cached run issued 1,605 reads and read 6,326,784
+bytes, including initial chain admission. The next two issued 1,539
+reads and read 6,292,992 bytes. File content verification and deletion
+passed in both builds. The unit probe checks that a warm geometry hit
+still issues data reads, that file switches and same-size replacements
+refill the chain, and that transport and mirror failures are propagated.
+The 80 MiB NTFS `large-file-services` strict/create and separate verify
+probe now passes at its former failing assertion and verifies the
+remaining bytes and truncation. The serial trace shows 515 mandatory
+snapshot pages admitted with only 694 ordinary pages available and no
+optional cache fill. Under pressure, extra disk reads are preferable to
+exhausting the required snapshot. The 80 MiB FAT16 `fault-buffered`
+probe passed with exactly one injected read error, unchanged destination
+and successful retry through the nonwarming path. The four-core FAT32
+large-section create/verify probe also passed (dirty aliases, COW,
+nonzero view offsets, child process, ordinary I/O and durable reopen).
+The unchanged common and large-section probes previously passed on
+Windows 11 build 26100 x64, non-elevated.
+
+The `cache_demand_services.rs` probe holds three linked 1 MiB file
+caches open, a dirty mapped page, a private copy-on-write page and an
+unlinked DOSFS replacement's original open description. In separate
+80 MiB one-core guests, the preceding build failed assertion 20 both
+for a 2 MiB + 17-byte buffered read (only 261 ordinary pages available
+for the 513-page snapshot) and for a larger file-backed section.
+The same release PE succeeds on the demand-reclaim build in both modes.
+The read run reclaimed 136 pages (128 cold, 8 hot) to reach exactly
+513 available snapshot frames; the section run reclaimed 225 toward
+its mandatory backing growth. Both verify original cached file bytes,
+dirty and COW contents, the retired identity's original data, the
+replacement's data, and clean handle/file teardown. The common read
+and lifetime workload passed natively on Windows 11 build 26100 x64,
+non-elevated. The section pressure size is DeadOS-specific, not a
+Windows caching-policy guarantee.
+The low-RAM injected buffered-read error still leaves the destination
+unchanged and permits a successful retry. The separate four-core
+periodic-pressure probe initially hit its old minimum of 64 refaults
+after read-ahead was introduced, even though 384 shared pages were
+reclaimed. The corrected pressure-specific assertion allows at most
+eight attached pages per demanded fault (at least 16 demands for the
+required 128-page retirement); the working-set, dirty/COW, hot
+cross-process alias and byte-exact persistence assertions are unchanged.
+Both the prior and current builds passed the corrected pressure and
+verify modes with identical device I/O counters.
+
+The `loader_demand_services.rs` probe uses a 1 MiB committed initial
+PE stack (/stack:1048576,1048576) and three open 1 MiB file caches.
+Its independently authored `tests/modules/loader_pressure.rs` DLL
+fixtures are built as native x64 cdylibs with /entry:initialize,
+/nodefaultlib and the normal Windows subsystem. Their 1.5 MiB BSS
+variant exercises eager executable mapping, the loader_fail cfg rejects
+process attach, and loader_resource cfg selects a 960 KiB BSS resource
+image. With the same release PEs and 80 MiB one-core guests, the prior
+build failed process creation (21), DLL loading (30) and image-resource
+loading (50). The new build passed all three, reclaiming 261, 64 and
+33 clean pages respectively during preflight. The failed initializer
+also returned the expected ERROR_DLL_INIT_FAILED and left no catalogue
+entry; a subsequent valid DLL could load twice at the same base and
+prove both ends of its BSS were freshly zero-initialized.
+Separate retry-process and retry-library modes leave enough ordinary
+frames for image data but not mapping metadata. They failed on the
+prior kernel, then passed using the identical probe on the new kernel.
+The trace records physical-exhaustion rollback followed by a successful
+retry, reclaiming 70 and 18 pages respectively. All pressure modes read
+and verify the original cache files after releasing the commitment.
+The common probe passed on Windows 11 build 26100 x64, non-elevated,
+and on a four-core 256 MiB guest; an independent four-core persistent
+executable/resource load and deletion probe passed as well.
+
+The `image_sharing_services.rs` probe and independently authored
+`tests/modules/image_share_fixture.rs` fixtures exercise simultaneous
+loads of the same DLL, a 512 KiB read-only payload, relocated code
+pointers and distinct writable state. Build the DLLs as native x64
+cdylibs with /noentry, /nodefaultlib, /base:0x1b8000000; the
+image_conflict cfg produces the smaller conflicting image.
+The strict test failed at assertion 11 (nonprivate working-set
+accounting) on the preceding build and passed afterward.
+The identical measurement PE on one-core 256 MiB QEMU 11.0.2 TCG
+guests recorded a second process's additional system commitment
+of 521 pages before and 254 after in all three repetitions. Serial
+counts identify 134 executable/provider pages and 133 DLL pages
+reused, for 267 fewer committed frames (1,068 KiB, 51.2% of the
+measured increment). The child's working-set excess over private
+commitment changed from zero to 253 pages; this is not a general
+Windows working-set formula. A conflicting image at 0x1b8000000
+forced the child DLL to 0x1b8010000: 132 identical pages were reused
+and one different relocation page was created. Strict relocation
+passed on one and four cores, including independent writable state
+and reload after the other process exited. Both common modes passed
+on Windows 11 build 26100 x64, non-elevated. The 80 MiB loader
+process and attach-failure rollback regressions still passed.
+The host unit test checks identical physical translations,
+write-protection refusal, failed loan rollback and final-frame
+retirement. Guest shutdown checks the index is empty.
+
+For initial image demand paging, the fixture exports an aligned 512 KiB
+patterned read-only payload. The sharing modes explicitly touch all
+payload pages before testing concurrent sharing/relocation. The
+`demand-common PATH` mode verifies MEM_IMAGE/MEM_COMMIT/read-only
+VirtualQuery results, a cross-page file write from the untouched image
+buffer, byte-exact readback, a first access to each page and DLL
+unload/reload. Supply a disposable writable file path. The common demand
+and both sharing modes passed unchanged on Windows 11 build 26100 x64,
+non-elevated. The `demand-strict PATH` mode checks DeadOS residence and
+fault accounting; the previous eager-sharing kernel failed assertion 33,
+and the new kernel passed. In three measurements on one-core 256 MiB
+QEMU 11.0.2 TCG guests, `demand-measure PATH` reported the following
+incremental working-set pages (after LoadLibrary, GetProcAddress and
+VirtualQuery, then after touching the payload):
+| Metric | Eager sharing | Demand materialization |
+| --- | ---: | ---: |
+| Added resident pages during load and query | 135 | 4 |
+| Added resident pages when touching all 128 payload pages | 0 | 128 |
+
+The first measurement is 131 fewer resident 4 KiB pages (524 KiB,
+97.0% of the measured increment); touching the payload restores its
+full resident working set. These are per-process working-set increments,
+not a general whole-system RAM saving. The strict page-in test confirms
+that the 128 payload pages were still pending after the kernel-only
+capture. Relocated and unrelocated concurrent loads passed, including
+independent writable state and final image-owner retirement.
+Host unit tests cover complete prefix/padding comparison, denied write,
+failed attach preserving the placeholder, immutable private fallback and
+retirement of both attached and untouched pages.
+
+The image reclaim modes extend the same fixture. `trim-common PATH`
+loads a conflicting image and then the payload DLL, touches every
+payload page, trims the working set and verifies retained MEM_IMAGE
+commitment/protection, kernel capture across two evicted pages, every
+payload page on refault, the relocated call target, writable state
+and unload/reload. `trim-alias-common` trims a live child's working
+set while the parent's shared bytes remain resident; both common
+modes passed on Windows 11 build 26100 x64, non-elevated.
+The previous demand-only kernel failed the stricter image trim at 44.
+The new kernel passed, and three identical measured probe runs
+(`trim-measure PATH`, one core, QEMU 11.0.2 TCG, 256 MiB, no paging
+device) produced:
+| Incremental reduction after the trim call | Demand-only kernel | Clean-image trim |
+| --- | ---: | ---: |
+| Resident pages in target working set | 0 | 138 |
+| System committed pages | 0 | 131 |
+
+The 131-page reduction is 524 KiB; serial identifies 140 detached
+image leaves and 132 released physical frames at the trim boundary.
+The return path refaults a few code pages; existing aliases account
+for the difference between detached leaves and released frames.
+When trimming the child, 142 image leaves were removed but only
+one unique image frame was released, and the parent still read the
+shared payload without refaulting it. Strict trim/alias, original
+demand materialization and ordinary file-view working-set probes
+passed on the four-core guest. The 80 MiB attach-failure rollback
+regression passed.
+
+The `pressure-noswap` and `pressure` modes use an 80 MiB disposable
+guest without and with the 65,535-slot paging device respectively.
+They wait for launcher retirement, consume ordinary commitment to
+leave less than the low watermark, then keep a sentinel image page
+active while the remaining payload ages. There is no explicit trim
+call. The no-swap mode failed assertion 85 on the prior kernel and
+both modes passed on the new one. The no-swap trace shows five
+bounded sweeps releasing 57, 63, 64, 16 and 14 image PFNs
+(214 total reclaim events, not a net memory measurement) and no
+paging device I/O; the swap run also exercised existing private
+pageout separately. The probe validates the written private byte
+and refaults the image payload after releasing the pressure charge.
+Host tests cover stopped-root refusal, accessed-bit sampling,
+physical identity/protection checks, independent alias references,
+bounded trim, unchanged eager mappings and final-owner retirement.
+
+The `image_source_services.rs` probe checks removal of fixed loader
+arenas. Build `large-image-services.exe` and `image-large.dll` (the
+`tests/modules/image_source_fixture.rs` cdylib with /noentry,
+/nodefaultlib, /base:0x1b9000000). Build the same fixture with
+`small_image` and with both `small_image` and `alternate` for
+image-source-a.dll and image-source-b.dll. The first two have 3 MiB
+read-only payloads (PE files 3,148,288 and 3,147,776 bytes respectively).
+Both large-image modes failed before the change at CreateProcess/
+LoadLibrary admission (70/80) and passed after, including working-set
+trim/refault. The identical measurement PE (`memory`, one core,
+256 MiB QEMU 11.0.2 TCG, launcher retired) reported 45,413 available
+pages before and 50,530 after on each of three runs, a gain of 5,117
+pages or 20,468 KiB (19.99 MiB). ELF load segment inspection shows the
+permanent kernel BSS shrank by almost exactly 20 MiB.
+
+The `persistent C:` test inside a disposable guest copies the small
+EXE and DLL into writable files; on native Windows supply an empty
+writable directory instead. Parent and two child processes load the
+same DLL, and the two children execute from the same persistent EXE.
+Before metadata compaction, the serial trace recorded one 65-page DLL capture and two reuse events,
+one 3-page executable capture and one reuse event. While mappings
+live, writes are refused; after exit, with both process handles still
+open, their source snapshots retire. Replacing the DLL under the same
+file identity returns the new payload. A malformed 17-byte replace
+allocates and then retires one source page on parse failure; a valid
+replacement reloads successfully. Both large-image modes and the
+persistent test passed on Windows 11 build 26100 x64, non-elevated,
+and on one-/four-core DeadOS guests. The 80 MiB process, attach
+rollback and resource loader pressure regressions passed. The
+contiguous-run unit test exercises cross-word allocation, foreign
+owner refusal, fragmented exhaustion without mutation, commitment
+admission and complete release; shutdown asserts the source pool
+is empty.
+
+The `image_page_services.rs` probe loads `bss-image-services.exe`
+and `bss-image.dll` (from `tests/modules/bss_image_fixture.rs`,
+build as x64 cdylib with /noentry, /nodefaultlib,
+/base:0x1ba000000). These contain 16 MiB of writable virtual zero-fill
+with only 2,560 and 2,048 raw file bytes respectively. Checks touch the
+first, middle and final bytes, verify initial zero-fill, trim and
+refault code, confirm writable state survives, and reload a DLL
+with freshly initialized data. Both modes passed on Windows 11 build
+26100 x64, non-elevated. On an 80 MiB guest the previous full-scratch
+kernel refused the executable/DLL at admission (10/20), and the
+page-wise kernel passed both. The low-memory DLL rollback test passed
+as well. On one-core 256 MiB QEMU 11.0.2 TCG, three fresh boots per
+build and the identical `measure` PE reported:
+| System commitment observation (4 KiB pages) | Full scratch | Sparse pages |
+| --- | ---: | ---: |
+| Increase in historical peak during DLL load | 7,792 | 3,926 |
+| Increase in current commitment after load | 4,171 | 4,171 |
+
+This is a reduction of 3,866 pages (15,464 KiB, 15.10 MiB) in the
+increment of the historical high-water mark, not a direct subtraction
+of absolute peak resident memory; previous loader work sets different
+pre-load peak values. At that milestone steady image commitment was unchanged because
+writable sections were initialized eagerly. Four-core large executable,
+DLL, relocated-image sharing, shared-alias trim and demand-refault
+probes passed. The PE unit test compares all initialized bytes against
+the full-buffer mapping, including cross-page and overlapping fixups,
+IAT overwrite, virtual zero-fill, malformed layout and failure during
+patch allocation. The mapping unit test verifies rollback of partial
+patch allocations, rejected resident loans, pending leaves and complete
+retirement without a full image allocation.
+
+Demand-zero image paging extends the BSS fixture with an aligned `Buffer`
+export. `image-page-services residency <temp-file>` verifies untouched
+MEM_COMMIT/MEM_IMAGE BSS, cross-page kernel reads synthesizing zeros,
+kernel writes into new pages, contiguous output bytes and adjacent zeros,
+trim/refault persistence, unload and clean state after reload. The ordinary
+mode and executable test passed on Windows 11 Pro build 26100 x64,
+medium integrity, and DeadOS; DeadOS strict mode additionally verifies
+private commitment and a bounded resident working set. The 16 MiB DLL
+`resident-measure` mode measures the process before load and after
+querying exports/VirtualQuery, before touching its BSS. One fresh
+single-core 256 MiB QEMU boot per build with identical fixture/probe
+binaries reported:
+
+| Load-related process accounting (4 KiB pages) | Eager BSS | Demand BSS |
+| --- | ---: | ---: |
+| Resident working-set increase | 4,098 | 2 |
+| Private commitment increase | 4,096 | 4,096 |
+
+The measured resident reduction is exactly 16 MiB, not a reduction in
+private commit. Build the same DLL with `--cfg huge_bss` as `bss-huge.dll`
+and build `bss-image-services` with provider-probe feature `huge-bss`
+as `bss-huge-services.exe`. The 64 MiB zero-fill DLL failed on the old
+80 MiB guest at load (probe status 51) but passed on one- and four-core
+80 MiB guests with the 65,535-slot paging device. The one-core run
+recorded six 4 KiB paging writes, six reads and one flush after touching
+and trimming the image pages. The large executable passed on four cores.
+With paging absent, two oversized DLL loads failed and left the process
+commit unchanged; the 16 MiB DLL then loaded normally. Four-core
+persistent parent/child sources and eager relocated writable sections
+also passed. The host owner test checks the partial initializer page,
+DIR64 patch in a zero-tail page, deferred untouched pages, non-executable
+protection, RAM/disk charging, first-zero materialization, pageout/refault,
+rollback after charge exhaustion and exact return of all capabilities.
+
+The `fragmented_source_services.rs` probe uses the same source fixture
+built with `--cfg fragment_image` (768 KiB read-only payload); save it
+as `fragment-source.dll` alongside `fragmented-source-services.exe`.
+The 788,480-byte DLL is copied to a writable volume, loaded, trimmed,
+refaulted, unloaded and reloaded twice, with fresh writable DLL state.
+The `common` mode passed on Windows 11 Pro build 26100 x64, medium
+integrity. On an 80 MiB single-core QEMU guest with no paging device,
+`fragment c:` first touches most free memory, leaves at most 128
+available pages, and decommits alternate 32-page groups. The old
+contiguous-source kernel refused DLL admission (probe status 20); the
+new kernel passed (status 0), capturing 193 data pages spread over 18
+and 16 physical runs on successive loads. Retained pressure bytes
+verified intact; both sources retired and clean shutdown completed.
+The independent allocator unit test admits 129 data frames while even
+a two-page contiguous run is unavailable, verifies exact bookkeeping
+charge and releases all data/metadata after failed admission. The same
+fragmentation test passed on four cores (12 physical runs per capture),
+and the four-core `common` mode matched Windows. Four-core persistent
+image sharing, malformed-source rollback, replacement and refault also
+passed with complete source retirement.
+
+Disk-backed image paging extends `fragmented_source_services.rs`
+with the `Payload` export in the fragment fixture. The `common` mode
+writes 32 bytes from two previously untouched read-only image pages
+through the file API, reads them back byte-for-byte, checks the ordinary
+DLL export, trims/refaults and reloads. It passed on Windows 11 Pro
+build 26100 x64, medium integrity, and DeadOS. The four-core 80 MiB
+no-paging guest also passed the fragmentation mode with these checks.
+Before streaming admission, the full 193-page capture retired
+immediately after publication, leaving a three-page packed metadata source. The trace records direct
+reads at unaligned raw offsets and the packed source's final retirement.
+Four-core persistent parent/child image leases, replacement and malformed
+capture rollback passed; a 65-page DLL compacted to three pages.
+
+For `measure c:` the identical PE reports the change in system commitment
+between the post-copy idle sample and the loaded DLL before touching its
+payload (tagged exit code 0x40000000 plus pages). On single-core 256 MiB
+QEMU, one fresh boot per build observed 204 pages before compaction and
+13 pages after (191 fewer 4 KiB pages, 764 KiB). This is an observed
+commitment delta, not a general throughput or peak-memory claim.
+The parser test compares retained import/ordinal/name/forwarder metadata,
+rejects sparse raw ranges and attempts to map a compact source, and checks
+unaligned raw offsets, corruption and malformed metadata fallback.
+The `image-source-services disk-exe c:` mode copies the 788,992-byte
+`disk-executable-services.exe` fixture to C:, launches it twice, checks
+first/middle/last payload bytes before and after trim, and deletes it
+once both children have exited. The same mode passed on Windows and
+four-core DeadOS. Each executable capture compacted from 193 to three
+pages, the payload was reread from disk, and shutdown retired the pool.
+
+For the `fault c:` mode, preseed `fragment.dll` in a **new disposable**
+DOSFS image before boot. In the QEMU blkdebug layer, advance states on
+12 `flush_to_disk` events and inject one `read_aio` EIO at the sector
+containing the middle read-only payload (file offset 394752 for this
+fixture). The probe makes 16 single-byte writes to a separate `arm.bin`
+after loading the DLL to arm the fault. This produced status 0xc0000006
+with complete process/mapping/source retirement. Before correcting the
+ATA pre-command status check, the stale ERR bit also prevented shutdown
+flush and caused a panic. ATA command-ready polling now accepts a stale
+ERR only with BSY and DRQ clear and no device fault, while the new
+command's completion status is still checked. Retrying the same probe
+after the one-shot fault passed and the guest shut down cleanly.
+See [QEMU blkdebug](https://qemu.readthedocs.io/en/v11.0.0/devel/testing/blkdebug.html)
+and the [ATA/ATAPI draft status register contract](https://courses.cs.washington.edu/courses/cse451/20wi/readings/ata.pdf#page=88).
+
+Streaming admission adds `fragmented-source-services admission c:`.
+In an 80 MiB no-paging single-core guest, the same probe touched most
+ordinary RAM and kept every pressure page resident, verifying no more
+than 80 physical pages available immediately before DLL loading. The
+prior complete-capture loader failed at load (status 20); the streaming
+loader passed (status 0), preserved the held bytes and then exercised
+cross-page capture, trim/refault and reload. The 788,480-byte source
+contains 193 raw pages; discovery read two and retained three pages
+(including packed bitmap/padding). Four-core parent/child DLL and
+persistent executable tests also passed. The serial trace shows the
+same metadata reused by concurrent mappings, no complete recapture,
+malformed-source rejection and retirement on the last lease. The
+one-shot post-admission read-fault and retry test passed again. The
+80 MiB admission regression also passed on four cores.
+
+Build `tests/modules/stream_patch_fixture.rs` as `stream-patch.dll`
+(x64 cdylib, /noentry, /nodefaultlib, /base:0x1b9000000). The `patch c:`
+mode reserves the preferred base, loads the DLL elsewhere and checks a
+relocated function pointer, 16 KiB initialized writable array, private
+state, kernel capture, trim/refault and fresh state on reload. This
+passed on Windows 11 Pro 26100 x64 medium integrity and four-core
+DeadOS. The 547,840-byte file (134 raw pages) required three metadata
+reads and four retained pages. Before initialized-data paging, the trace
+showed separate eager
+reads of its writable initializers before DLL publication.
+The `patchfault c:` variant preseeds the same DLL as `fragment.dll` on
+a new disposable DOSFS image; the one-shot blkdebug error targets file
+offset 538624 within writable initialization in the earlier eager
+mapper, armed before loading. With writable source-pending leaves,
+the regression instead targets offset 4096 inside the first
+relocation target page, which must still be read during binding.
+It refused the first load, published no module, admitted a new writer
+(no stale image lease), then loaded and checked the DLL twice after the
+error. All staged source and mapping loans retired at shutdown.
+
+Build `tests/modules/initialized_image_fixture.rs` as
+`initialized-image.dll` (x64 cdylib, /noentry, /nodefaultlib,
+/base:0x1ba000000). The `fragmented-source-services data c:` mode
+validates cross-page kernel input capture from an untouched writable
+initializer and cross-page ReadFile output into another two untouched
+initializer pages. It checks neighboring bytes, modifies the first,
+middle and last payload pages, trims, verifies modified contents and
+reloads the source twice to check private state is reset. The same
+probe passed on Windows 11 Pro build 26100 x64 (medium integrity)
+and on DeadOS. In matching 256 MiB single-core guests, `datameasure`
+reported 192 additional resident pages and 192 private committed
+pages before the change, versus zero resident pages and the same
+192 committed pages afterward, before calling the DLL payload.
+The final stream discovery retained two metadata pages and read
+one discovery page for 193 raw pages, with no writable payload reads
+before publication. In matching 80 MiB four-core guests with paging enabled,
+`dataadmission` held pressure until DLL admission with at most 336
+physical pages available. The prior mapper failed at LoadLibraryExW
+(status 20); the new mapper passed (status 0) and preserved the held
+bytes. A separately seeded
+one-shot read error on the initialized middle page after admission
+(`datafault`) terminated the first process with STATUS_IN_PAGE_ERROR
+and the retry completed with status zero. The eager relocation
+rollback probe also passed with its revised error location. The prior
+64 MiB BSS admission and byte-preservation probe passed again in an
+80 MiB four-core guest with paging.
+
+The same initialized-image fixture supports `fragmented-source-services
+cow c:` (on Windows, supply a writable scratch directory rather than C:).
+A parent and a child touch the same 192 data pages, check MEM_IMAGE
+and the write-copy-to-read/write protection transition, and synchronize
+with named events. The parent trims the child, writes one page in
+user mode and issues a cross-page ReadFile output into two already
+resident COW aliases. The child sees original bytes after refault,
+modifies its own copies and trims; both retain their distinct values,
+including adjacent bytes, and a reload sees the pristine file.
+The exact same strict probe passed on Windows 11 Pro build 26100 x64
+at medium integrity, on single-core DeadOS, and on four-core DeadOS
+with and without the paging device. `cowmeasure` runs the same byte and
+lifetime checks but does not require the new protection flags, allowing
+comparison with the previous private-on-read mapper. In 256 MiB
+single-core disposable guests, additional physical pages used across
+child launch and its 768 KiB first-read sweep fell from 298 to 106
+(192 fewer pages, 768 KiB), reproduced on two separate matched runs;
+the trace shows shared frame reuse. The strict protection probe failed
+on the prior mapper at its initial PAGE_WRITECOPY check (status 75).
+The 80 MiB four-core initialized-data and 64 MiB BSS admission tests
+passed, as did the ordinary file-mapping COW persistence and relocated
+DLL regressions. The injected initialized-page read error still yields
+STATUS_IN_PAGE_ERROR on the first launch and success on retry.
+Owner tests cover ordinary and disk charges, failed copy rollback,
+exact PFN identity, exclusive fallback, clean discard without paging
+I/O, output-range protection and last-owner retirement.
+
+Streaming discovery tests start with unrelated scratch bytes and fetch
+only requested pages, including headers, separated import/export and
+relocation pages; they compare named/ordinal and malformed-unused
+lookup behavior and reject unretained raw spans or foreign binding
+sources. The page-planned mapper test injects a read failure after the
+first cross-page relocation target is staged and verifies zero surviving
+leaves/patch frames and exact free-page accounting.
+
+The `file_pagein_services.rs` probe verifies nonzero-offset mapped
+views, cross-page kernel input and output, dirty-alias precedence,
+replacement of the underlying file extent while views remain mapped,
+repeated trims/refaults, partial EOF, small resident NTFS files and
+byte-exact persistence. The guest serial trace distinguishes actual
+storage reads from attachment to an already resident backing.
+The probe's `fault-parent` mode is for a separate disposable QEMU
+guest with a one-shot blkdebug EIO on the first data-sector read of its
+new FAT file (buffered host I/O, read-only injection). It checks the
+first child exits with STATUS_IN_PAGE_ERROR, a second child can read
+the original page, and the persisted file remains byte-exact. Do not
+run this fault-injection profile on a user data disk.
 
 HeapSetInformation supports irreversible HeapEnableTerminationOnCorruption for
 the process heap, including the null-heap process policy form. Detected invalid
@@ -533,7 +1827,7 @@ unsupported. GetSystemTimes sums the BSP and online AP user, kernel and idle
 intervals in 100-ns units (kernel includes idle). AP user slices and kernel
 staging work are accounted separately. Processor counters are totals, not wall time.
 GlobalMemoryStatusEx reports physical RAM and free pages from the allocator;
-commit availability is bounded by the no-pagefile allocator and the caller's
+commit availability is bounded by admitted RAM and disk commitments and the caller's
 mapping capacity, and virtual availability by its real reservation table.
 Task Manager displays the actual allocator commit charge and physical availability.
 
@@ -543,10 +1837,11 @@ Switch To, End Task, New Task, confirmed End Process, update-speed and CPU
 history controls. K32GetPerformanceInfo reports the allocator's actual
 physical pages/commit/peak, open handles and live processes/threads.
 GetProcessTimes tracks scheduled CPU time and creation/exit times on the
-retained process object; K32GetProcessMemoryInfo tracks resident, privately
-backed and peak pages and page faults. The current no-pagefile
-profile eagerly maps pages and has no separately managed NT pools/file cache;
-those pool/cache counters are zero. Unavailable queries are labeled N/A.
+retained process object; K32GetProcessMemoryInfo tracks resident working-set pages, private commitment, peaks and page faults.
+The current profile has no separately managed NT pools or
+general pageable Cache Manager. Data-section backing is counted as shared
+physical frames; the NT pool/cache counters remain zero. Unavailable
+queries are labeled N/A.
 Report views currently support single-selection text columns, column widths,
 and vertical/horizontal scrolling; icon modes, multiple selection,
 owner-data/owner-draw and header images remain unsupported. Task Manager
@@ -692,7 +1987,8 @@ published on-disk format documentation and independently formatted test
 disks. No third-party Cargo dependencies, native libraries or FFI are used.
 The current writable foreign-volume profile accepts whole-device filesystems,
 ordinary ASCII root filenames, at most eight regular files per disk (including
-temporary replacement/backup files), and files up to 1 MiB. FAT supports
+temporary replacement/backup files), and regular files up to 8 MiB
+(subject to free space for the complete replacement allocation). FAT supports
 512-byte sectors, mirrored tables, at most 262144 data clusters, 32 KiB root
 directories, VFAT long names and non-contiguous file chains. FAT32 root
 directories can grow within that limit. The exFAT profile
@@ -707,8 +2003,10 @@ updates and are refreshed on mutation. Files using older per-file security
 descriptors (including some ntfs-3g-created files) are rejected. File creation
 reuses a validated security descriptor; general ACL inheritance and
 transaction replay are not implemented.
-Failed mutations poison the mount; FAT16/32, exFAT and NTFS mark the volume
-dirty until the mutation and flush succeed. These initial write profiles are for
+Uncertain device mutations poison the mount; FAT16/32, exFAT and NTFS mark
+the volume dirty until the mutation and flush succeed. Stream-source
+refusals before metadata changes restore the clean state and retain the
+old allocation. These initial write profiles are for
 disposable test disks, not general-purpose or crash-recovery-ready storage.
 Arbitrary partition tables, foreign subdirectories, advanced attributes and
 Unicode names outside the admitted profile are not yet implemented.

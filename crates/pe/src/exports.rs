@@ -7,6 +7,82 @@ pub enum Export<'a> {
     Forwarder(&'a str),
 }
 impl<'a> File<'a> {
+    // Strict selection is also used by the original full-source metadata
+    // copier; discovery handles malformed *unused* export metadata without
+    // changing later lookup outcomes or requiring a complete raw file.
+    pub(super) fn trace_exports(&self) -> Result<(), Error> {
+        self.trace_export_reads(true)
+    }
+    pub(super) fn discover_exports(&self) -> Result<(), Error> {
+        self.trace_export_reads(false)
+    }
+    fn trace_export_reads(&self, strict: bool) -> Result<(), Error> {
+        // Bounds/format failures do not need additional bytes. Missing
+        // in-bounds pages (Storage) must always reach the discovery caller.
+        fn optional<T>(result: Result<T, Error>, strict: bool) -> Result<Option<T>, Error> {
+            match result {
+                Ok(value) => Ok(Some(value)),
+                Err(error) if strict || error == Error::Storage => Err(error),
+                Err(_) => Ok(None),
+            }
+        }
+        let Some(directory) = self.directory(0) else {
+            return Ok(());
+        };
+        let Some(metadata) = optional(self.at_rva(directory.rva, 40), strict)? else {
+            return Ok(());
+        };
+        let function_count = u32_at(metadata, 20)?;
+        let name_count = u32_at(metadata, 24)?;
+        if function_count > 65536 || name_count > 65536 {
+            return if strict {
+                Err(Error::Unsupported)
+            } else {
+                Ok(())
+            };
+        }
+        let Some(functions) = optional(
+            self.at_rva(u32_at(metadata, 28)?, function_count as usize * 4),
+            strict,
+        )?
+        else {
+            return Ok(());
+        };
+        if let Some(names) = optional(
+            self.at_rva(u32_at(metadata, 32)?, name_count as usize * 4),
+            strict,
+        )? {
+            if optional(
+                self.at_rva(u32_at(metadata, 36)?, name_count as usize * 2),
+                strict,
+            )?
+            .is_some()
+            {
+                for index in 0..name_count as usize {
+                    optional(self.string_at(u32_at(names, index * 4)?), strict)?;
+                }
+            }
+        }
+        // Even if named lookup was malformed, ordinal lookup can still
+        // succeed. Visit every forwarder, including ordinal-only exports.
+        let Some(end) = optional(
+            directory
+                .rva
+                .checked_add(directory.bytes)
+                .ok_or(Error::Address),
+            strict,
+        )?
+        else {
+            return Ok(());
+        };
+        for index in 0..function_count as usize {
+            let rva = u32_at(functions, index * 4)?;
+            if (directory.rva..end).contains(&rva) {
+                optional(self.string_at(rva), strict)?;
+            }
+        }
+        Ok(())
+    }
     pub fn export(&self, symbol: Symbol<'_>) -> Result<Export<'a>, Error> {
         let directory = self.directory(0).ok_or(Error::Unresolved)?;
         let metadata = self.at_rva(directory.rva, 40)?;

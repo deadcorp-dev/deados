@@ -8,7 +8,7 @@ mod format;
 use super::{
     Basic,
     foreign::{Entry, FILES, Format, ID_BASE, Layout, Name},
-    storage::{Block, Error, SECTOR},
+    storage::{Block, Error, ReplacementSource, SECTOR, StreamError, stream_replacement},
 };
 use directory::Root;
 use format::*;
@@ -27,12 +27,18 @@ struct File {
 pub struct FatStorage {
     occupied: Bitmap,
     root: Root,
+    // One bounded logical-chain working set per exclusive volume owner.
+    // Donated storage avoids moving 64 KiB through each read's stack.
+    read_chain: [u32; MAX_CHAIN],
+    read_key: Option<(u64, u32, usize)>,
 }
 impl FatStorage {
     pub const fn new() -> Self {
         Self {
             occupied: [0; BITMAP_BYTES],
             root: Root::empty(),
+            read_chain: [0; MAX_CHAIN],
+            read_key: None,
         }
     }
 }
@@ -81,6 +87,7 @@ impl<'a, D: Block> FatVolume<'a, D> {
         letter: u16,
         storage: &'a mut FatStorage,
     ) -> Result<Self, (D, Error)> {
+        storage.read_key = None;
         match admit(&mut device, layout, letter) {
             Ok((geometry, occupied, root, files)) => {
                 storage.occupied = occupied;
@@ -106,6 +113,9 @@ impl<'a, D: Block> FatVolume<'a, D> {
         !self.poisoned
     }
     pub fn device_mut(&mut self) -> &mut D {
+        // A raw-device borrow may change allocation metadata. Never retain
+        // a cached mapping across it, including in fault-test fixtures.
+        self.storage.read_key = None;
         &mut self.device
     }
     pub fn into_device(self) -> D {
@@ -152,6 +162,10 @@ impl<'a, D: Block> FatVolume<'a, D> {
         action: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.ready()?;
+        // The disk owner is exclusive while mounted. Any mutation can
+        // change allocation or publish a different identity; invalidate
+        // before even marking the volume dirty (also on abort).
+        self.storage.read_key = None;
         let result = (|| {
             self.clean(false)?;
             let value = action(self)?;
@@ -176,18 +190,29 @@ impl<'a, D: Block> FatVolume<'a, D> {
         self.storage.root = root;
         Ok(())
     }
-    fn file_chain(&mut self, file: File, chain: &mut [u32; MAX_CHAIN]) -> Result<usize, Error> {
+    fn validate_file_chain(
+        device: &mut D,
+        geometry: Geometry,
+        occupied: &Bitmap,
+        file: File,
+        chain: &mut [u32; MAX_CHAIN],
+    ) -> Result<usize, Error> {
         let mut claimed = [0; BITMAP_BYTES];
-        let count =
-            Reader::new(&mut self.device, self.geometry).chain(file.first, chain, &mut claimed)?;
-        if count != file.entry.length.div_ceil(self.geometry.bytes())
-            || chain[..count]
-                .iter()
-                .any(|&n| !bit(&self.storage.occupied, n))
+        let count = Reader::new(device, geometry).chain(file.first, chain, &mut claimed)?;
+        if count != file.entry.length.div_ceil(geometry.bytes())
+            || chain[..count].iter().any(|&n| !bit(occupied, n))
         {
             return Err(Error::Corrupt);
         }
         Ok(count)
+    }
+    /// Mutation admission always rechecks the on-disk chain and its mirrors,
+    /// rather than treating a prior read as proof of allocation ownership.
+    fn file_chain(&mut self, file: File, chain: &mut [u32; MAX_CHAIN]) -> Result<usize, Error> {
+        self.storage.read_key = None;
+        Self::validate_file_chain(
+            &mut self.device, self.geometry, &self.storage.occupied, file, chain,
+        )
     }
     fn allocate(&self, length: usize, chain: &mut [u32; MAX_CHAIN]) -> Result<usize, Error> {
         let needed = length.div_ceil(self.geometry.bytes());
@@ -209,61 +234,122 @@ impl<'a, D: Block> FatVolume<'a, D> {
         }
         Err(Error::Full)
     }
-    fn write_data(&mut self, chain: &[u32], data: &[u8]) -> Result<(), Error> {
-        let g = self.geometry;
-        let mut at = 0;
+    fn publish_chain(&mut self, chain: &[u32]) -> Result<(), Error> {
+        self.geometry.write_chain(&mut self.device, chain, true)?;
         for &cluster in chain {
-            let first = g.sector(cluster)?;
-            for i in 0..g.spc {
-                let mut bytes = [0; SECTOR];
-                let count = (data.len() - at).min(SECTOR);
-                bytes[..count].copy_from_slice(&data[at..at + count]);
-                at += count;
-                self.device.write(first + i as u64, &bytes)?;
-            }
-        }
-        if at != data.len() {
-            return Err(Error::Corrupt);
-        }
-        self.device.flush()?;
-        for (i, &cluster) in chain.iter().enumerate() {
-            g.write_fat(
-                &mut self.device,
-                cluster,
-                chain.get(i + 1).copied().unwrap_or(g.mask()),
-            )?;
             set(&mut self.storage.occupied, cluster, true);
         }
         self.device.flush()
     }
+    fn read_chain(
+        device: &mut D,
+        geometry: Geometry,
+        chain: &[u32],
+        length: usize,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        if offset
+            .checked_add(output.len())
+            .is_none_or(|end| end > length)
+        {
+            return Err(Error::Range);
+        }
+        let cluster_bytes = geometry.bytes();
+        let mut done = 0;
+        while done < output.len() {
+            let position = offset + done;
+            let within = position % cluster_bytes;
+            let remaining = output.len() - done;
+            let mut chunk = (cluster_bytes - within).min(remaining);
+            let chain_index = position / cluster_bytes;
+            let cluster = *chain.get(chain_index).ok_or(Error::Corrupt)?;
+            // The admitted chain may be fragmented. Only physically
+            // consecutive clusters can share one contiguous sector read.
+            let mut next = chain_index + 1;
+            let mut last = cluster;
+            while chunk < remaining {
+                let candidate = *chain.get(next).ok_or(Error::Corrupt)?;
+                if last.checked_add(1) != Some(candidate) {
+                    break;
+                }
+                geometry.sector(candidate)?;
+                chunk += cluster_bytes.min(remaining - chunk);
+                next += 1;
+                last = candidate;
+            }
+            let at = geometry.sector(cluster)? * SECTOR as u64 + within as u64;
+            super::storage::read_bytes(device, at, &mut output[done..done + chunk])?;
+            done += chunk;
+        }
+        Ok(())
+    }
     fn release(&mut self, chain: &[u32]) -> Result<(), Error> {
+        self.geometry.write_chain(&mut self.device, chain, false)?;
         for &cluster in chain {
-            self.geometry.write_fat(&mut self.device, cluster, 0)?;
             set(&mut self.storage.occupied, cluster, false);
         }
         self.device.flush()
     }
     pub fn load(&mut self, id: u64, output: &mut [u8]) -> Result<usize, Error> {
+        self.with_reader(id, |length, read| {
+            let bytes = output.get_mut(..length).ok_or(Error::Full)?;
+            read(0, bytes)?;
+            Ok(length)
+        })
+    }
+    /// Resolve and check the current chain at most once for consecutive
+    /// read windows of the same file. The cache contains only geometry,
+    /// never file bytes; all reads still go to the actual data sectors.
+    pub fn with_reader<T>(
+        &mut self,
+        id: u64,
+        action: impl FnOnce(
+            usize,
+            &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         self.ready()?;
         let file = self.files[self.slot(id)?].unwrap();
-        let bytes = output.get_mut(..file.entry.length).ok_or(Error::Full)?;
-        let mut chain = [0; MAX_CHAIN];
-        let count = self.file_chain(file, &mut chain)?;
-        let mut at = 0;
-        for &cluster in &chain[..count] {
-            let first = self.geometry.sector(cluster)?;
-            for i in 0..self.geometry.spc {
-                if at == bytes.len() {
-                    break;
-                }
-                let mut sector = [0; SECTOR];
-                self.device.read(first + i as u64, &mut sector)?;
-                let n = (bytes.len() - at).min(SECTOR);
-                bytes[at..at + n].copy_from_slice(&sector[..n]);
-                at += n;
-            }
+        let geometry = self.geometry;
+        let length = file.entry.length;
+        let key = (file.entry.id, file.first, length);
+        let count = length.div_ceil(geometry.bytes());
+        if self.storage.read_key != Some(key) {
+            self.storage.read_key = None;
+            Self::validate_file_chain(
+                &mut self.device,
+                geometry,
+                &self.storage.occupied,
+                file,
+                &mut self.storage.read_chain,
+            )?;
+            // Publication must follow complete chain and mirror validation.
+            self.storage.read_key = Some(key);
         }
-        Ok(at)
+        let result = action(length, &mut |offset, output| {
+            Self::read_chain(
+                &mut self.device,
+                geometry,
+                &self.storage.read_chain[..count],
+                length,
+                offset,
+                output,
+            )
+        });
+        if result.is_err() {
+            self.storage.read_key = None;
+        }
+        result
+    }
+    pub fn read_at(&mut self, id: u64, offset: usize, output: &mut [u8]) -> Result<usize, Error> {
+        self.with_reader(id, |length, read| {
+            let count = length.saturating_sub(offset).min(output.len());
+            if count != 0 {
+                read(offset, &mut output[..count])?;
+            }
+            Ok(count)
+        })
     }
     pub fn create(&mut self, name: Name, basic: Basic) -> Result<u64, Error> {
         self.ready()?;
@@ -307,27 +393,62 @@ impl<'a, D: Block> FatVolume<'a, D> {
         self.sequence = next;
         Ok(id)
     }
-    pub fn replace_data(&mut self, id: u64, data: &[u8], basic: Basic) -> Result<(), Error> {
+    pub fn replace_data(&mut self, id: u64, mut data: &[u8], basic: Basic) -> Result<(), Error> {
+        self.replace_from(id, data.len(), basic, &mut data)
+    }
+    pub fn replace_from(
+        &mut self,
+        id: u64,
+        length: usize,
+        basic: Basic,
+        source: &mut impl ReplacementSource,
+    ) -> Result<(), Error> {
         self.ready()?;
-        if basic.attributes & !32 != 0 || data.len() > super::fs::CAPACITY {
+        if basic.attributes & !32 != 0 || length > super::foreign::CAPACITY {
             return Err(Error::Unsupported);
         }
         let slot = self.slot(id)?;
         let mut file = self.files[slot].unwrap();
+        let old_length = file.entry.length;
         let mut old = [0; MAX_CHAIN];
         let old_count = self.file_chain(file, &mut old)?;
         let mut chain = [0; MAX_CHAIN];
-        let count = self.allocate(data.len(), &mut chain)?;
+        let count = self.allocate(length, &mut chain)?;
         file.first = if count == 0 { 0 } else { chain[0] };
-        file.entry.length = data.len();
+        file.entry.length = length;
         file.entry.basic = basic;
         let mut root = self.storage.root;
         root.update(self.geometry, file);
+        let g = self.geometry;
+        let mut refused = None;
         self.mutate(|s| {
-            s.write_data(&chain[..count], data)?;
+            match stream_replacement(
+                &mut s.device,
+                length,
+                count * g.spc,
+                |device, offset, out| {
+                    Self::read_chain(device, g, &old[..old_count], old_length, offset, out)
+                },
+                |sector| Ok(g.sector(chain[sector / g.spc])? + (sector % g.spc) as u64),
+                source,
+                |_| {},
+            ) {
+                Ok(()) => {}
+                Err(StreamError::Source(error)) => {
+                    // Candidate blocks were never linked into the FAT.
+                    // Restore the clean flag before reporting the failure.
+                    refused = Some(error);
+                    return Ok(());
+                }
+                Err(StreamError::Device(error)) => return Err(error),
+            }
+            s.publish_chain(&chain[..count])?;
             s.save_root(root)?;
             s.release(&old[..old_count])
         })?;
+        if let Some(error) = refused {
+            return Err(error);
+        }
         self.files[slot] = Some(file);
         Ok(())
     }

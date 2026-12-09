@@ -1,0 +1,959 @@
+//! Published file pages owned independently of namespace nodes and user PFNs.
+//! Every resident has one ordinary physical-frame capability. Disk bytes
+//! are validated against the current publication, never against dirty views.
+use super::Stores;
+use crate::{
+    arch::physical::{self, Physical},
+    init::files::SystemVolume,
+};
+use core::fmt::Write;
+use deados_kernel::{
+    io::{
+        Basic, Node, foreign, fs,
+        storage::{
+            Error, PatchBytes, READ_GROUP_PAGES, RangeEdit, ReplacementSource, read_checked_pages,
+        },
+    },
+    memory::{Frame, PageInitializer, PhysicalMemory},
+};
+
+const PAGE: usize = 4096;
+const GROUP: usize = PAGE * READ_GROUP_PAGES;
+const PAGES: usize = foreign::CAPACITY / PAGE;
+// A file's logical page budget is independent of the system's resident
+// cache budget. Compact indexes avoid a full Frame capability for every
+// possible page of every mounted file.
+const RESIDENT_SLOTS: usize = 4096;
+struct FramePool {
+    frames: [Option<Frame>; RESIDENT_SLOTS],
+    hint: usize,
+}
+impl FramePool {
+    const fn new() -> Self {
+        Self {
+            frames: [const { None }; RESIDENT_SLOTS],
+            hint: 0,
+        }
+    }
+    fn frame(&self, slot: u16) -> Option<&Frame> {
+        if slot == 0 {
+            None
+        } else {
+            Some(
+                self.frames[slot as usize - 1]
+                    .as_ref()
+                    .expect("live cache slot"),
+            )
+        }
+    }
+    fn install(&mut self, prefix: &[u8], memory: &mut PhysicalMemory<'_>) -> Option<u16> {
+        let index = (0..RESIDENT_SLOTS)
+            .map(|n| (self.hint + n) % RESIDENT_SLOTS)
+            .find(|&i| self.frames[i].is_none())?;
+        let frame = memory.allocate().ok()?;
+        if Physical.initialize(frame.address(), prefix).is_err() {
+            memory.release(frame).expect("unpublished cache frame");
+            return None;
+        }
+        self.frames[index] = Some(frame);
+        self.hint = (index + 1) % RESIDENT_SLOTS;
+        Some((index + 1) as u16)
+    }
+    fn release(&mut self, slot: u16, memory: &mut PhysicalMemory<'_>) {
+        let index = slot as usize - 1;
+        let frame = self.frames[index].take().expect("live cache slot");
+        memory.release(frame).expect("retired published cache PFN");
+        self.hint = index;
+    }
+}
+
+const FILES: usize = fs::FILES + crate::drivers::virtblk::DATA_DISKS * foreign::FILES;
+const NO_MEMORY: u32 = 0xc000009a;
+struct Record {
+    node: Option<Node<'static>>,
+    length: usize,
+    stamps: [u32; PAGES],
+    frames: [u16; PAGES],
+    touched: [bool; PAGES],
+    resident: usize,
+}
+impl Record {
+    const fn new() -> Self {
+        Self {
+            node: None,
+            length: 0,
+            stamps: [0; PAGES],
+            frames: [0; PAGES],
+            touched: [false; PAGES],
+            resident: 0,
+        }
+    }
+    fn stamp(&mut self, node: Node<'static>, data: &[u8]) {
+        assert!(data.len() <= foreign::CAPACITY);
+        self.node = Some(node);
+        self.length = data.len();
+        for (index, chunk) in data.chunks(PAGE).enumerate() {
+            self.stamps[index] = fs::checksum(chunk);
+        }
+    }
+    fn matches(&self, node: Node<'static>) -> bool {
+        self.node.is_some_and(|n| n.same_file(node))
+    }
+    fn count(&self, page: usize) -> usize {
+        self.length.saturating_sub(page * PAGE).min(PAGE)
+    }
+    fn frame<'a>(&self, pool: &'a FramePool, page: usize) -> Option<&'a Frame> {
+        pool.frame(*self.frames.get(page)?)
+    }
+    fn remove(
+        &mut self,
+        pool: &mut FramePool,
+        page: usize,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> bool {
+        let slot = core::mem::replace(&mut self.frames[page], 0);
+        if slot != 0 {
+            pool.release(slot, memory);
+            self.resident -= 1;
+            self.touched[page] = false;
+            true
+        } else {
+            false
+        }
+    }
+    fn release_all(&mut self, pool: &mut FramePool, memory: &mut PhysicalMemory<'_>) -> usize {
+        let pages = self.resident;
+        if pages != 0 {
+            for i in 0..PAGES {
+                self.remove(pool, i, memory);
+            }
+        }
+        pages
+    }
+    fn install(
+        &mut self,
+        pool: &mut FramePool,
+        page: usize,
+        prefix: &[u8],
+        memory: &mut PhysicalMemory<'_>,
+    ) -> bool {
+        assert_eq!(self.frames[page], 0);
+        let Some(slot) = pool.install(prefix, memory) else {
+            return false;
+        };
+        self.frames[page] = slot;
+        self.touched[page] = true;
+        self.resident += 1;
+        true
+    }
+    fn read_disk_page_with(
+        &self,
+        page: usize,
+        output: &mut [u8; PAGE],
+        read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        let count = self.count(page);
+        if count == 0 {
+            return Err(Error::Range);
+        }
+        deados_kernel::io::storage::read_checked_page(
+            self.stamps[page],
+            &mut output[..count],
+            |out| {
+                read(page * PAGE, out)?;
+                Ok(out.len())
+            },
+        )?;
+        Ok(count)
+    }
+    fn cold_run(&self, first: usize, end: usize) -> usize {
+        self.frames[first..end.min(first + READ_GROUP_PAGES)]
+            .iter()
+            .take_while(|&&slot| slot == 0)
+            .count()
+    }
+    fn read_disk_run_with(
+        &self,
+        first: usize,
+        pages: usize,
+        output: &mut [u8],
+        read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        if !(1..=READ_GROUP_PAGES).contains(&pages)
+            || first
+                .checked_add(pages)
+                .is_none_or(|end| end > self.length.div_ceil(PAGE))
+        {
+            return Err(Error::Range);
+        }
+        let offset = first * PAGE;
+        let count = (self.length - offset).min(pages * PAGE);
+        let out = output.get_mut(..count).ok_or(Error::Range)?;
+        read_checked_pages(&self.stamps[first..first + pages], out, |out| {
+            read(offset, out)?;
+            Ok(out.len())
+        })?;
+        Ok(count)
+    }
+    fn read_disk_page(
+        &self,
+        store: &mut Stores,
+        page: usize,
+        output: &mut [u8; PAGE],
+    ) -> Result<usize, Error> {
+        let count = self.count(page);
+        if count == 0 {
+            return Err(Error::Range);
+        }
+        let node = self.node.ok_or(Error::Missing)?;
+        deados_kernel::io::storage::read_checked_page(
+            self.stamps[page],
+            &mut output[..count],
+            |out| store.read_file_at(node.identifier(), page * PAGE, out),
+        )?;
+        Ok(count)
+    }
+    fn disk_range(
+        &self,
+        pool: &FramePool,
+        store: &mut Stores,
+        at: usize,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        let page = at / PAGE;
+        let within = at % PAGE;
+        assert!(within + output.len() <= self.count(page));
+        if let Some(frame) = self.frame(pool, page) {
+            // When the exact baseline is still resident we need only the
+            // requested sectors. Never substitute the cached bytes.
+            let mut expected = [0u8; PAGE];
+            physical::read_cache(frame, within, &mut expected[..output.len()]);
+            return deados_kernel::io::storage::read_published_range(
+                &expected[..output.len()],
+                output,
+                |out| store.read_file_at(self.node.unwrap().identifier(), at, out),
+            );
+        }
+        // Without an exact baseline, validate the complete published page
+        // before returning even a small requested fragment. The CRC is an
+        // accidental-corruption check, NOT proof that a dirty PFN is clean.
+        let mut data = [0u8; PAGE];
+        self.read_disk_page(store, page, &mut data)?;
+        output.copy_from_slice(&data[within..within + output.len()]);
+        Ok(())
+    }
+}
+/// A one-transaction source. Stamps and the changed-page mask are private
+/// until the backend has durably switched to the candidate allocation.
+struct EditSource<'a, 'p, P: PatchBytes + ?Sized> {
+    record: &'a Record,
+    pool: &'a FramePool,
+    edit: &'a RangeEdit<'p, P>,
+    overlay: &'a dyn Fn(usize, &mut [u8]) -> bool,
+    stamps: [u32; PAGES],
+    changed: [bool; PAGES],
+    disk_bytes: usize,
+}
+impl<P: PatchBytes + ?Sized> ReplacementSource for EditSource<'_, '_, P> {
+    fn fill(
+        &mut self,
+        offset: usize,
+        output: &mut [u8],
+        old: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let index = offset / PAGE;
+        let record = self.record;
+        let disk_bytes = &mut self.disk_bytes;
+        let changed = self.edit.compose(
+            offset,
+            output,
+            |at, bytes| {
+                if let Some(frame) = record.frame(self.pool, index) {
+                    physical::read_cache(frame, 0, bytes);
+                    Ok(())
+                } else {
+                    *disk_bytes += bytes.len();
+                    deados_kernel::io::storage::read_checked_page(
+                        record.stamps[index],
+                        bytes,
+                        |out| {
+                            old(at, out)?;
+                            Ok(out.len())
+                        },
+                    )
+                }
+            },
+            self.overlay,
+        )?;
+        self.changed[index] = changed;
+        self.stamps[index] = if changed {
+            fs::checksum(output)
+        } else {
+            record.stamps[index]
+        };
+        Ok(())
+    }
+}
+
+// Metadata only, no donated file-content storage. Static to avoid copying
+// the index through the BSP's boot stack. The one-time mount owns it.
+static mut TABLE: [Record; FILES] = [const { Record::new() }; FILES];
+static mut POOL: FramePool = FramePool::new();
+
+pub(crate) struct Cache {
+    records: &'static mut [Record; FILES],
+    pool: &'static mut FramePool,
+    next_age: u64,
+}
+impl Cache {
+    pub(crate) unsafe fn new() -> Self {
+        Self {
+            records: unsafe { &mut *(&raw mut TABLE) },
+            pool: unsafe { &mut *(&raw mut POOL) },
+            next_age: 0,
+        }
+    }
+    pub(crate) fn register(&mut self, node: Node<'static>, data: &[u8]) -> Result<(), Error> {
+        let record = self
+            .records
+            .iter_mut()
+            .find(|r| r.node.is_none())
+            .ok_or(Error::Full)?;
+        record.stamp(node, data);
+        Ok(())
+    }
+    /// Stamp mounted data in one-page windows without a file-sized loan.
+    pub(crate) fn register_from(
+        &mut self,
+        node: Node<'static>,
+        length: usize,
+        read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if length > foreign::CAPACITY {
+            return Err(Error::Full);
+        }
+        let record = self
+            .records
+            .iter_mut()
+            .find(|r| r.node.is_none())
+            .ok_or(Error::Full)?;
+        let mut group = [0; GROUP];
+        for at in (0..length).step_by(GROUP) {
+            let count = (length - at).min(GROUP);
+            read(at, &mut group[..count])?;
+            for (i, page) in group[..count].chunks(PAGE).enumerate() {
+                record.stamps[at / PAGE + i] = fs::checksum(page);
+            }
+        }
+        record.length = length;
+        record.node = Some(node);
+        Ok(())
+    }
+    fn record_index(&self, node: Node<'static>) -> Option<usize> {
+        self.records.iter().position(|r| r.matches(node))
+    }
+    pub(crate) fn discard_import(&mut self, node: Node<'static>) {
+        if let Some(r) = self.record_mut(node) {
+            assert_eq!(r.resident, 0);
+            r.node = None;
+        }
+    }
+    fn record(&self, node: Node<'static>) -> Option<&Record> {
+        self.records.iter().find(|r| r.matches(node))
+    }
+    fn record_mut(&mut self, node: Node<'static>) -> Option<&mut Record> {
+        self.records.iter_mut().find(|r| r.matches(node))
+    }
+    fn forget_stale(&mut self, files: &SystemVolume, memory: &mut PhysicalMemory<'_>) {
+        for r in self.records.iter_mut() {
+            if r.node.is_some_and(|n| files.info(n).is_err()) {
+                r.release_all(self.pool, memory);
+                r.node = None;
+            }
+        }
+    }
+    pub(crate) fn prepare(
+        &mut self,
+        files: &SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        node: Node<'static>,
+    ) -> Result<(), u32> {
+        let info = files
+            .info(node)
+            .map_err(crate::syscall::file::lookup_error)?;
+        if let Some(record) = self.record(node) {
+            if info.length != Some(record.length as u64) {
+                return Err(0xc0000185);
+            }
+        } else {
+            if info.length != Some(0) {
+                return Err(0xc0000185);
+            }
+            self.forget_stale(files, memory);
+            self.register(node, &[]).map_err(|_| NO_MEMORY)?;
+        }
+        Ok(())
+    }
+    /// Read through resident published pages, or validate bounded cold runs.
+    /// Linked reads can succeed without a spare cache PFN.
+    pub(crate) fn read(
+        &mut self,
+        store: &mut Stores,
+        node: Node<'static>,
+        linked: bool,
+        offset: usize,
+        output: &mut [u8],
+        memory: &mut PhysicalMemory<'_>,
+    ) -> Result<(), Error> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        let index = self.record_index(node).ok_or(Error::Missing)?;
+        let record = &mut self.records[index];
+        let pool = &mut *self.pool;
+        let end = offset
+            .checked_add(output.len())
+            .filter(|end| *end <= record.length)
+            .ok_or(Error::Range)?;
+        let cold = record.frames[offset / PAGE..end.div_ceil(PAGE)].contains(&0);
+        if cold && !linked {
+            return Err(Error::Corrupt);
+        }
+        let total_length = record.length;
+        let mut loaded = 0;
+        let mut fill =
+            |length: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>| {
+                if length != record.length {
+                    return Err(Error::Corrupt);
+                }
+                let mut done = 0;
+                let mut group = [0; GROUP];
+                while done < output.len() {
+                    let at = offset + done;
+                    let index = at / PAGE;
+                    let within = at % PAGE;
+                    let count = (PAGE - within).min(output.len() - done);
+                    if let Some(frame) = record.frame(pool, index) {
+                        physical::read_cache(frame, within, &mut output[done..done + count]);
+                        record.touched[index] = true;
+                        done += count;
+                    } else {
+                        let pages = record.cold_run(index, end.div_ceil(PAGE));
+                        let length = match record.read_disk_run_with(index, pages, &mut group, read)
+                        {
+                            Ok(length) => length,
+                            Err(error) => {
+                                let _ = writeln!(
+                                    crate::drivers::serial::Serial::emergency(),
+                                    "deados: volume cold read refused id={:#x} page={index} error={error:?}",
+                                    node.identifier()
+                                );
+                                return Err(error);
+                            }
+                        };
+                        let count = (length - within).min(output.len() - done);
+                        output[done..done + count].copy_from_slice(&group[within..within + count]);
+                        // All checksums have passed before installing any
+                        // page. Exhausted cache frames remain a read-only fallback.
+                        for (i, page) in group[..length].chunks(PAGE).enumerate() {
+                            loaded += usize::from(record.install(pool, index + i, page, memory));
+                        }
+                        done += count;
+                    }
+                }
+                Ok(())
+            };
+        if cold {
+            store.with_reader(node.identifier(), &mut fill)?;
+        } else {
+            fill(total_length, &mut |_, _| Err(Error::Missing))?;
+        }
+        if loaded != 0 {
+            let _ = writeln!(
+                crate::drivers::serial::Serial::emergency(),
+                "deados: volume cache filled id={:#x} pages={loaded} reason=read",
+                node.identifier()
+            );
+        }
+        Ok(())
+    }
+    /// Loader/source paths borrow the same resolved read geometry but
+    /// never allocate new cache PFNs.
+    pub(crate) fn copy(
+        &self,
+        store: &mut Stores,
+        node: Node<'static>,
+        linked: bool,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        let record = self.record(node).ok_or(Error::Missing)?;
+        let end = offset
+            .checked_add(output.len())
+            .filter(|end| *end <= record.length)
+            .ok_or(Error::Range)?;
+        let cold = record.frames[offset / PAGE..end.div_ceil(PAGE)].contains(&0);
+        if cold && !linked {
+            return Err(Error::Corrupt);
+        }
+        let mut fill =
+            |length: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>| {
+                if length != record.length {
+                    return Err(Error::Corrupt);
+                }
+                let mut done = 0;
+                let mut group = [0; GROUP];
+                while done < output.len() {
+                    let at = offset + done;
+                    let index = at / PAGE;
+                    let within = at % PAGE;
+                    let count = (PAGE - within).min(output.len() - done);
+                    if let Some(frame) = record.frame(self.pool, index) {
+                        physical::read_cache(frame, within, &mut output[done..done + count]);
+                        done += count;
+                    } else {
+                        let pages = record.cold_run(index, end.div_ceil(PAGE));
+                        let length = record.read_disk_run_with(index, pages, &mut group, read)?;
+                        let count = (length - within).min(output.len() - done);
+                        output[done..done + count].copy_from_slice(&group[within..within + count]);
+                        done += count;
+                    }
+                }
+                Ok(())
+            };
+        if cold {
+            store.with_reader(node.identifier(), &mut fill)
+        } else {
+            fill(record.length, &mut |_, _| Err(Error::Missing))
+        }
+    }
+    pub(crate) fn direct_read(
+        &self,
+        store: &mut Stores,
+        node: Node<'static>,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        let r = self.record(node).ok_or(Error::Missing)?;
+        if offset
+            .checked_add(output.len())
+            .is_none_or(|end| end > r.length)
+            || (offset % PAGE) + output.len() > PAGE
+        {
+            return Err(Error::Range);
+        }
+        r.disk_range(self.pool, store, offset, output)
+    }
+    /// Direct backing read: never replace a storage failure with a cached
+    /// page. Validate the complete group, including exact resident baselines.
+    pub(crate) fn direct_read_run(
+        &self,
+        store: &mut Stores,
+        node: Node<'static>,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        let record = self.record(node).ok_or(Error::Missing)?;
+        let pages = output.len().div_ceil(PAGE);
+        if offset % PAGE != 0
+            || !(1..=READ_GROUP_PAGES).contains(&pages)
+            || offset
+                .checked_add(output.len())
+                .is_none_or(|end| end > record.length)
+            || output.len() != record.length.saturating_sub(offset).min(pages * PAGE)
+        {
+            return Err(Error::Range);
+        }
+        store.with_reader(node.identifier(), |length, read| {
+            if length != record.length {
+                return Err(Error::Corrupt);
+            }
+            record.read_disk_run_with(offset / PAGE, pages, output, read)?;
+            let mut expected = [0; PAGE];
+            for (i, page) in output.chunks(PAGE).enumerate() {
+                if let Some(frame) = record.frame(self.pool, offset / PAGE + i) {
+                    physical::read_cache(frame, 0, &mut expected[..page.len()]);
+                    if &expected[..page.len()] != page {
+                        return Err(Error::Corrupt);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+    pub(crate) fn cache_baseline(
+        &mut self,
+        node: Node<'static>,
+        index: usize,
+        prefix: &[u8],
+        memory: &mut PhysicalMemory<'_>,
+    ) {
+        let Some(at) = self.record_index(node) else {
+            return;
+        };
+        let r = &mut self.records[at];
+        assert_eq!(prefix.len(), r.count(index));
+        if r.frames[index] == 0 {
+            let _ = r.install(self.pool, index, prefix, memory);
+        } else {
+            r.touched[index] = true;
+        }
+    }
+    /// Exact comparison only. If a baseline is absent, an automatic sweep
+    /// cannot prove cleanliness; explicit flush/trim may read the disk.
+    pub(crate) fn equals(&self, node: Node<'static>, page: usize, bytes: &[u8]) -> Option<bool> {
+        let r = self.record(node)?;
+        let frame = r.frame(self.pool, page)?;
+        if r.count(page) != bytes.len() {
+            return Some(false);
+        }
+        let mut expected = [0u8; PAGE];
+        physical::read_cache(frame, 0, &mut expected[..bytes.len()]);
+        Some(&expected[..bytes.len()] == bytes)
+    }
+    /// Count mandatory cache slots for a pending pin before taking any
+    /// frame. The caller excludes this identity from demand reclamation.
+    pub(crate) fn pin_need(&self, node: Node<'static>, size: usize) -> Result<usize, u32> {
+        let record = self.record(node);
+        let pages = size.max(record.map_or(0, |r| r.length)).div_ceil(PAGE);
+        if pages > PAGES {
+            return Err(NO_MEMORY);
+        }
+        Ok(record.map_or(pages, |r| {
+            r.frames[..pages].iter().filter(|&&slot| slot == 0).count()
+        }))
+    }
+    /// A removed file has no reload source. Retain all old bytes before
+    /// unlinking a live description, or reserve extra pages before an
+    /// unlinked write. Failure rolls back only newly allocated PFNs.
+    pub(crate) fn pin(
+        &mut self,
+        store: &mut Stores,
+        files: &SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        node: Node<'static>,
+        size: usize,
+    ) -> Result<(), u32> {
+        self.prepare(files, memory, node)?;
+        let linked = files
+            .info(node)
+            .map_err(crate::syscall::file::lookup_error)?
+            .linked;
+        let index = self.record_index(node).unwrap();
+        let rec = &mut self.records[index];
+        let pool = &mut *self.pool;
+        let pages = size.max(rec.length).div_ceil(PAGE);
+        if pages > PAGES {
+            return Err(NO_MEMORY);
+        }
+        let mut added = [false; PAGES];
+        let mut page = [0; PAGE];
+        let old_pages = rec.length.div_ceil(PAGE);
+        let cold = rec.frames[..old_pages].contains(&0);
+        if cold && !linked {
+            return Err(0xc0000185);
+        }
+        let length = rec.length;
+        let mut fill =
+            |actual: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>| {
+                if actual != length {
+                    return Err(Error::Corrupt);
+                }
+                for i in 0..pages {
+                    if rec.frames[i] != 0 {
+                        continue;
+                    }
+                    let count = rec.count(i);
+                    if count != 0 {
+                        rec.read_disk_page_with(i, &mut page, read)?;
+                    }
+                    if !rec.install(pool, i, &page[..count], memory) {
+                        return Err(Error::Full);
+                    }
+                    added[i] = true;
+                }
+                Ok(())
+            };
+        let result = if cold {
+            store.with_reader(node.identifier(), &mut fill)
+        } else {
+            fill(length, &mut |_, _| Err(Error::Missing))
+        }
+        .map_err(|error| {
+            if error == Error::Full {
+                NO_MEMORY
+            } else {
+                crate::syscall::file::storage_error(error)
+            }
+        });
+        if result.is_err() {
+            for (i, fresh) in added.into_iter().enumerate() {
+                if fresh {
+                    rec.remove(pool, i, memory);
+                }
+            }
+        }
+        result
+    }
+    /// Stream the replacement without materializing unchanged bytes in the
+    /// cache. Preserve the old record and baseline PFNs until commit succeeds.
+    pub(crate) fn commit_range(
+        &mut self,
+        store: &mut Stores,
+        files: &SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        node: Node<'static>,
+        size: usize,
+        basic: Basic,
+        offset: usize,
+        patch: &(impl PatchBytes + ?Sized),
+        overlay: &dyn Fn(usize, &mut [u8]) -> bool,
+    ) -> Result<(), u32> {
+        use crate::syscall::file::{lookup_error, storage_error};
+        let info = files.info(node).map_err(lookup_error)?;
+        let old = info.length.ok_or(0xc000000du32)? as usize;
+        if size > files.capacity(node).map_err(lookup_error)? || size > foreign::CAPACITY {
+            return Err(0xc000007fu32);
+        }
+        let edit = RangeEdit::new(old, size, offset, patch).map_err(storage_error)?;
+        self.prepare(files, memory, node)?;
+        if !info.linked {
+            self.pin(store, files, memory, node, size)?;
+        }
+        let index = self.record_index(node).expect("prepared cache record");
+        let record = &mut self.records[index];
+        let pool = &mut *self.pool;
+        let (stamps, changed, disk_bytes) = {
+            let mut source = EditSource {
+                record,
+                pool,
+                edit: &edit,
+                overlay,
+                stamps: [0; PAGES],
+                changed: [false; PAGES],
+                disk_bytes: 0,
+            };
+            if info.linked {
+                if let Err(error) = store.replace_from(node.identifier(), size, basic, &mut source)
+                {
+                    let _ = writeln!(
+                        crate::drivers::serial::Serial::emergency(),
+                        "deados: range publication refused id={:#x} attempted_old_bytes={} error={error:?}",
+                        node.identifier(),
+                        source.disk_bytes
+                    );
+                    return Err(storage_error(error));
+                }
+            } else {
+                // All source and destination pages were pinned above. A
+                // detached description has no on-disk reload path.
+                let mut page = [0; PAGE];
+                for at in (0..size).step_by(PAGE) {
+                    let count = (size - at).min(PAGE);
+                    source
+                        .fill(at, &mut page[..count], &mut |_, _| Err(Error::Missing))
+                        .expect("pinned orphan source");
+                }
+            }
+            (source.stamps, source.changed, source.disk_bytes)
+        };
+        // The commit is irrevocable. Refresh changed resident baselines from
+        // their still-retained old bytes, dirty aliases and captured patch.
+        // Cold pages requiring an old disk fragment stay cold; the new CRC
+        // and new extent suffice to reload them. No fallible I/O follows.
+        let mut page = [0; PAGE];
+        let mut refreshed = 0;
+        let mut loaded = 0;
+        for at in (0..size).step_by(PAGE) {
+            let index = at / PAGE;
+            if !changed[index] {
+                continue;
+            }
+            let count = (size - at).min(PAGE);
+            let mut overlaid = false;
+            let result = edit.compose(
+                at,
+                &mut page[..count],
+                |_, out| {
+                    let frame = record.frame(pool, index).ok_or(Error::Missing)?;
+                    physical::read_cache(frame, 0, out);
+                    Ok(())
+                },
+                |index, bytes| {
+                    overlaid = overlay(index, bytes);
+                    overlaid
+                },
+            );
+            if result.is_err() {
+                assert!(
+                    info.linked && record.frames[index] == 0,
+                    "resident publication source"
+                );
+                continue;
+            }
+            if let Some(frame) = record.frame(pool, index) {
+                physical::write_cache(frame, 0, &page[..count]);
+                record.touched[index] = true;
+                refreshed += 1;
+            } else {
+                assert!(info.linked, "unlinked publication reserved PFNs");
+                // Pure zero-extension pages have no consumer yet. Keep
+                // their published stamps but do not warm them in RAM.
+                if overlaid || at.max(offset) < (at + count).min(offset + patch.len()) {
+                    loaded += usize::from(record.install(pool, index, &page[..count], memory));
+                }
+            }
+        }
+        for i in size.div_ceil(PAGE)..PAGES {
+            record.remove(pool, i, memory);
+        }
+        record.length = size;
+        record.stamps = stamps;
+        let _ = writeln!(
+            crate::drivers::serial::Serial::emergency(),
+            "deados: range publication id={:#x} old={old} size={size} patch={} disk_read={disk_bytes} refreshed={refreshed} loaded={loaded} linked={}",
+            node.identifier(),
+            patch.len(),
+            info.linked
+        );
+        Ok(())
+    }
+    /// Idle nodes retire immediately. Open linked files get a clock sweep;
+    /// live mapped baselines and orphan bytes are excluded from eviction.
+    /// This path performs no disk I/O.
+    pub(crate) fn reclaim(
+        &mut self,
+        files: &SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        now: u64,
+        protected: impl Fn(Node<'static>, usize) -> bool,
+    ) {
+        let age = now >= self.next_age;
+        if age {
+            self.next_age = now.saturating_add(500);
+        }
+        let pressure = memory.statistics().free_pages < 256 || memory.commit_available() < 256;
+        let mut idle = 0;
+        let mut active = 0;
+        for r in self.records.iter_mut() {
+            let Some(node) = r.node else {
+                continue;
+            };
+            let Ok(info) = files.info(node) else {
+                idle += r.release_all(self.pool, memory);
+                r.node = None;
+                continue;
+            };
+            if r.resident == 0 || !info.linked {
+                continue;
+            }
+            if info.descriptions == 0 && info.images == 0 && info.sections == 0 {
+                idle += r.release_all(self.pool, memory);
+            } else if age || pressure {
+                for i in 0..PAGES {
+                    if active >= 128 {
+                        break;
+                    }
+                    if r.frames[i] == 0 || protected(node, i) {
+                        continue;
+                    }
+                    if !core::mem::replace(&mut r.touched[i], false) || pressure {
+                        active += usize::from(r.remove(self.pool, i, memory));
+                    }
+                }
+            }
+        }
+        if idle != 0 || active != 0 {
+            let _ = writeln!(
+                crate::drivers::serial::Serial::emergency(),
+                "deados: volume cache reclaimed pages={} idle={idle} open={active}",
+                idle + active
+            );
+        }
+    }
+
+    /// A mandatory ordinary allocation cannot wait for the clock sweep.
+    /// Releasing a published cache frame supplies both ordinary RAM and a
+    /// cache slot. Never discard unlinked data or an exact mapped baseline;
+    /// neither page-table edits nor device I/O are needed on this path.
+    pub(crate) fn reclaim_demand(
+        &mut self,
+        files: &SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        ordinary: usize,
+        slots: usize,
+        excluded: Option<Node<'static>>,
+        protected: impl Fn(Node<'static>, usize) -> bool,
+    ) -> usize {
+        let slot_deficit = if slots == 0 {
+            0
+        } else {
+            slots.saturating_sub(self.pool.frames.iter().filter(|f| f.is_none()).count())
+        };
+        let need = ordinary.saturating_sub(memory.commit_available()).max(slot_deficit);
+        if need == 0 {
+            return 0;
+        }
+        let mut reclaimed = [0usize; 3];
+        let mut remaining = need;
+        // Prefer idle/stale identities, then cold open pages, and only
+        // then bypass the second chance for still-needed capacity.
+        for (pass, count) in reclaimed.iter_mut().enumerate() {
+            for r in self.records.iter_mut() {
+                let Some(node) = r.node else { continue };
+                if r.resident == 0 || excluded.is_some_and(|n| n.same_file(node)) {
+                    continue;
+                }
+                let info = files.info(node).ok();
+                if info.as_ref().is_some_and(|i| !i.linked) {
+                    continue;
+                }
+                let idle = info.as_ref().is_none_or(|i| {
+                    i.descriptions == 0 && i.images == 0 && i.sections == 0
+                });
+                if (pass == 0) != idle {
+                    continue;
+                }
+                for index in 0..PAGES {
+                    if remaining == 0 {
+                        break;
+                    }
+                    if r.frames[index] == 0
+                        || (pass == 1 && r.touched[index])
+                        || protected(node, index)
+                    {
+                        continue;
+                    }
+                    assert!(r.remove(self.pool, index, memory));
+                    *count += 1;
+                    remaining -= 1;
+                }
+                if info.is_none() && r.resident == 0 {
+                    r.node = None;
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        let pages = need - remaining;
+        if pages != 0 {
+            let [idle, cold, hot] = reclaimed;
+            let _ = writeln!(
+                crate::drivers::serial::Serial::emergency(),
+                "deados: volume cache demand reclaimed={pages} idle={idle} cold={cold} hot={hot} requested={need} remaining={remaining} ordinary={}",
+                memory.commit_available()
+            );
+        }
+        pages
+    }
+}

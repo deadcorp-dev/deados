@@ -152,7 +152,10 @@ pub fn probe(device: &mut impl Block) -> Result<Layout, Error> {
         (39, 43)
     };
     let raw = &b[label_offset..label_offset + 11];
-    let end = raw.iter().rposition(|&unit| unit != b' ').map_or(0, |i| i + 1);
+    let end = raw
+        .iter()
+        .rposition(|&unit| unit != b' ')
+        .map_or(0, |i| i + 1);
     let mut label = [0; 32];
     for (out, &unit) in label.iter_mut().zip(&raw[..end]) {
         *out = u16::from(unit);
@@ -166,6 +169,10 @@ pub fn probe(device: &mut impl Block) -> Result<Layout, Error> {
 }
 
 pub const FILES: usize = 8;
+// The mounted foreign-volume profile can use larger native extents without
+// changing the DOSFS v1 bank geometry. Allocation can still fail earlier
+// when a disk has insufficient free space for the replacement extent.
+pub const CAPACITY: usize = 8 * 1024 * 1024;
 pub const ID_BASE: u64 = 0xf000_0000_0000_0000;
 pub const MOUNT_PREFIX: [u16; 26] = deados_abi::ascii_wide("\\Device\\BootVolume\\Volumes");
 

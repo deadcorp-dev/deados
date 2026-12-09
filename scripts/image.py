@@ -12,6 +12,7 @@ image=Path(tempfile.mkdtemp(prefix='image-desktop-',dir=root/'target'))
 licenses=image/'licenses';licenses.mkdir()
 shutil.copyfile(root/'LICENSE',licenses/'DeadOS-LICENSE')
 shutil.copyfile(root/'NOTICE.md',licenses/'DeadOS-NOTICE.md')
+shutil.copyfile(root/'DESIGN-REFERENCES.txt',licenses/'DESIGN-REFERENCES.txt')
 for component in ['wine','reactos','rust-allocator','llvm']:
     shutil.copytree(root/'licenses'/component,licenses/component)
 grub_licenses=licenses/'grub';grub_licenses.mkdir()

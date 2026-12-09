@@ -60,6 +60,8 @@ pub mod ntdll;
 pub mod text;
 pub use find::{FileTime, FindClose, FindDataW, FindFirstFileW, FindNextFileW};
 mod heap;
+mod sections;
+pub use sections::*;
 mod loader;
 mod modules;
 pub use loader::DeadosProcessStart;
@@ -129,7 +131,8 @@ pub use processors::{
 };
 pub use snapshot::{
     CreateToolhelp32Snapshot, GetProcessTimes, GetSystemTimes, GlobalMemoryStatusEx,
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, OpenProcess, Process32FirstW, Process32NextW,
+    K32EmptyWorkingSet, K32GetPerformanceInfo, K32GetProcessMemoryInfo, OpenProcess,
+    Process32FirstW, Process32NextW, SetProcessWorkingSetSize,
 };
 pub use synchronization::*;
 pub type Handle = usize;

@@ -233,6 +233,45 @@ pub unsafe extern "system" fn K32GetProcessMemoryInfo(
     1
 }
 
+fn trim_working_set(process: Handle, query_required: bool) -> i32 {
+    let mut status = abi::WORKING_SET_SERVICE;
+    unsafe {
+        asm!("syscall", inlateout("rax") status, in("r10") process as u64,
+            in("rdx") u64::from(query_required), lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    if status != 0 {
+        unsafe {
+            SetLastError(crate::files::status_error(status as i32));
+        }
+        0
+    } else {
+        1
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32EmptyWorkingSet(process: Handle) -> i32 {
+    trim_working_set(process, true)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetProcessWorkingSetSize(
+    process: Handle,
+    min: usize,
+    max: usize,
+) -> i32 {
+    if min == usize::MAX && max == usize::MAX {
+        return trim_working_set(process, false);
+    }
+    unsafe {
+        SetLastError(if min == usize::MAX || max == usize::MAX {
+            87
+        } else {
+            50
+        });
+    }
+    0
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn K32GetPerformanceInfo(
     output: *mut deados_bindings::PerformanceInformation,

@@ -3,23 +3,261 @@
 use crate::{
     drivers::{
         storage::Ata,
-        virtblk::{DISKS, Disk},
+        virtblk::{DATA_DISKS as DISKS, Disk},
     },
     init::files::SystemVolume,
 };
-use core::fmt::Write;
+use core::{cell::RefCell, fmt::Write};
 use deados_kernel::io::{
-    Basic, Buffers, Kind,
+    Basic, Buffers, Kind, Node,
     exfat::ExfatVolume,
     fat::{FatStorage, FatVolume},
     foreign::{self, Entry, Format, ID_BASE, Layout, MOUNT_PREFIX, Name},
     fs::{self, Store},
     ntfs::NtfsVolume,
-    storage::{Block, Error},
+    storage::{Block, Error, PatchBytes, ReplacementSource},
 };
+use deados_kernel::memory::PhysicalMemory;
+#[path = "cache.rs"]
+mod cache;
+pub(crate) use cache::Cache;
 pub(crate) struct DataVolume {
-    pub(crate) store: Stores,
+    // The stopped BSP owns disk transport and independent staging.
+    pub(crate) store: RefCell<Stores>,
+    pub(crate) cache: Cache,
     pub(crate) scratch: &'static mut [u8; fs::CAPACITY],
+}
+impl DataVolume {
+    pub(crate) fn new(
+        store: Stores,
+        cache: Cache,
+        scratch: &'static mut [u8; fs::CAPACITY],
+    ) -> Self {
+        Self {
+            store: RefCell::new(store),
+            cache,
+            scratch,
+        }
+    }
+    /// Read published data into independent write/read staging. Shared user
+    /// backing is overlaid by the section owner, not by the disk cache.
+    pub(crate) fn stage_published(
+        &mut self,
+        files: &SystemVolume,
+        memory: Option<&mut PhysicalMemory<'_>>,
+        node: Node<'static>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<(), u32> {
+        self.stage_range(files, memory, node, offset, 0, bytes)
+    }
+    pub(crate) fn stage_range(
+        &mut self,
+        files: &SystemVolume,
+        memory: Option<&mut PhysicalMemory<'_>>,
+        node: Node<'static>,
+        offset: usize,
+        target: usize,
+        bytes: usize,
+    ) -> Result<(), u32> {
+        let end = target.checked_add(bytes).ok_or(0xc000000du32)?;
+        let output = self.scratch.get_mut(target..end).ok_or(0xc000000du32)?;
+        if let Ok(source) = files.data(node) {
+            let range = source
+                .get(offset..offset.checked_add(bytes).ok_or(0xc000000du32)?)
+                .ok_or(0xc000000du32)?;
+            output.copy_from_slice(range);
+            return Ok(());
+        }
+        let linked = files
+            .info(node)
+            .map_err(crate::syscall::file::lookup_error)?
+            .linked;
+        // A large I/O snapshot is already a consumer-owned copy of these
+        // bytes. Under pressure, do not allocate a second set of PFNs for
+        // otherwise cold cache pages. Both paths validate cold disk bytes.
+        match memory {
+            Some(memory) => self.cache.read(
+                self.store.get_mut(), node, linked, offset, output, memory,
+            ),
+            None => self.cache.copy(self.store.get_mut(), node, linked, offset, output),
+        }
+        .map_err(crate::syscall::file::storage_error)
+    }
+    /// Only the caller's captured patch occupies staging. Unchanged pages
+    /// are streamed from the committed cache or the backend's old extent.
+    pub(crate) fn commit_range(
+        &mut self,
+        files: &SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        node: Node<'static>,
+        size: usize,
+        basic: Basic,
+        offset: usize,
+        bytes: usize,
+        overlay: &dyn Fn(usize, &mut [u8]) -> bool,
+    ) -> Result<(), u32> {
+        let patch = self.scratch.get(..bytes).ok_or(0xc000000du32)?;
+        self.cache.commit_range(
+            self.store.get_mut(),
+            files,
+            memory,
+            node,
+            size,
+            basic,
+            offset,
+            patch,
+            overlay,
+        )
+    }
+    /// Large transfers are captured in independently owned physical pages.
+    pub(crate) fn commit_patch(
+        &mut self,
+        files: &SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        node: Node<'static>,
+        size: usize,
+        basic: Basic,
+        offset: usize,
+        patch: &(impl PatchBytes + ?Sized),
+        overlay: &dyn Fn(usize, &mut [u8]) -> bool,
+    ) -> Result<(), u32> {
+        self.cache.commit_range(
+            self.store.get_mut(),
+            files,
+            memory,
+            node,
+            size,
+            basic,
+            offset,
+            patch,
+            overlay,
+        )
+    }
+    pub(crate) fn preserve_unlinked(
+        &mut self,
+        files: &SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        node: Node<'static>,
+    ) -> Result<(), u32> {
+        let info = files
+            .info(node)
+            .map_err(crate::syscall::file::lookup_error)?;
+        if info.descriptions != 0 {
+            self.cache.pin(
+                self.store.get_mut(),
+                files,
+                memory,
+                node,
+                info.length.unwrap() as usize,
+            )?;
+        }
+        Ok(())
+    }
+    /// Non-reentrant resource parsing reuses the I/O staging buffer. Its
+    /// decoded image is staged separately by the resource loader.
+    pub(crate) fn stage_source(
+        &mut self,
+        files: &SystemVolume,
+        node: Node<'static>,
+    ) -> Result<usize, Error> {
+        let info = files.info(node).map_err(|_| Error::Missing)?;
+        let len = info.length.ok_or(Error::Range)? as usize;
+        let output = self.scratch.get_mut(..len).ok_or(Error::Range)?;
+        self.cache
+            .copy(self.store.get_mut(), node, info.linked, 0, output)?;
+        Ok(len)
+    }
+    /// Discover the PE decoder's requested raw pages in the existing I/O
+    /// staging area. The bitset (not unmarked scratch contents) grants reads.
+    /// No complete-source PFN allocation or cache admission is involved.
+    pub(crate) fn stage_image_metadata(
+        &mut self, node: Node<'static>, length: usize, bitmap: &mut [u8],
+    ) -> Result<usize, u32> {
+        use deados_pe::DiscoveryError;
+        let output = self.scratch.get_mut(..length).ok_or(8u32)?;
+        bitmap.fill(0);
+        loop {
+            match deados_pe::discover_metadata(output, bitmap) {
+                Ok(bytes) => return Ok(bytes),
+                Err(DiscoveryError::Need { offset, length: count }) => {
+                    let end = offset.checked_add(count).filter(|end| *end <= length).ok_or(193u32)?;
+                    let mut progress = false;
+                    for page in offset / 4096..end.div_ceil(4096) {
+                        let bit = 1 << (page % 8);
+                        if bitmap[page / 8] & bit != 0 { continue; }
+                        let start = page * 4096;
+                        let end = (start + 4096).min(length);
+                        self.cache.direct_read(self.store.get_mut(), node, start, &mut output[start..end]).map_err(|_| 126u32)?;
+                        bitmap[page / 8] |= bit;
+                        progress = true;
+                    }
+                    if !progress { return Err(193); }
+                }
+                Err(DiscoveryError::Imports(_)) => return Err(127),
+                Err(_) => return Err(193),
+            }
+        }
+    }
+    pub(crate) fn copy_published(
+        &self,
+        files: &SystemVolume,
+        node: Node<'static>,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        let info = files.info(node).map_err(|_| Error::Missing)?;
+        if info.length != Some(output.len() as u64) {
+            return Err(Error::Corrupt);
+        }
+        self.copy_range(files, node, 0, output)
+    }
+    pub(crate) fn copy_range(
+        &self,
+        files: &SystemVolume,
+        node: Node<'static>,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        if let Ok(bytes) = files.data(node) {
+            let end = offset.checked_add(output.len()).ok_or(Error::Range)?;
+            output.copy_from_slice(bytes.get(offset..end).ok_or(Error::Range)?);
+            return Ok(());
+        }
+        let linked = files.info(node).map_err(|_| Error::Missing)?.linked;
+        self.cache.copy(
+            &mut *self.store.try_borrow_mut().map_err(|_| Error::Device)?,
+            node,
+            linked,
+            offset,
+            output,
+        )
+    }
+    pub(crate) fn read_direct(
+        &self,
+        node: Node<'static>,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        self.cache.direct_read(
+            &mut *self.store.try_borrow_mut().map_err(|_| Error::Device)?,
+            node,
+            offset,
+            output,
+        )
+    }
+    pub(crate) fn read_direct_run(
+        &self,
+        node: Node<'static>,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        self.cache.direct_read_run(
+            &mut *self.store.try_borrow_mut().map_err(|_| Error::Device)?,
+            node,
+            offset,
+            output,
+        )
+    }
 }
 enum External {
     Detected(Disk, Layout),
@@ -64,14 +302,30 @@ impl Writable {
         backend!(self, v => { for (out, record) in entries.iter_mut().zip(v.entries()) { *out = Some(record); } });
         entries
     }
-    fn load(&mut self, id: u64, scratch: &mut [u8]) -> Result<usize, Error> {
-        backend!(self, v => v.load(id, scratch))
+    fn with_reader<T>(
+        &mut self,
+        id: u64,
+        action: impl FnOnce(
+            usize,
+            &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        backend!(self, v => v.with_reader(id, action))
+    }
+    fn read_at(&mut self, id: u64, offset: usize, output: &mut [u8]) -> Result<usize, Error> {
+        backend!(self, v => v.read_at(id, offset, output))
     }
     fn create(&mut self, name: Name, basic: Basic) -> Result<u64, Error> {
         backend!(self, v => v.create(name, basic))
     }
-    fn replace_data(&mut self, id: u64, data: &[u8], basic: Basic) -> Result<(), Error> {
-        backend!(self, v => v.replace_data(id, data, basic))
+    fn replace_from(
+        &mut self,
+        id: u64,
+        length: usize,
+        basic: Basic,
+        source: &mut impl ReplacementSource,
+    ) -> Result<(), Error> {
+        backend!(self, v => v.replace_from(id, length, basic, source))
     }
     fn remove(&mut self, id: u64) -> Result<(), Error> {
         backend!(self, v => v.remove(id))
@@ -107,11 +361,9 @@ const ROOTS: [[u16; 28]; DISKS] = [
     deados_abi::ascii_wide("\\Device\\BootVolume\\Volumes\\F"),
     deados_abi::ascii_wide("\\Device\\BootVolume\\Volumes\\G"),
 ];
-// Separate donated cache buffers: no reformat, resize or replacement of the
-// existing persistent disk. All file bytes still belong to the node owner.
+// Only namespace names are donated. File bytes use on-demand physical pages.
 static mut NAMES: [[u16; 1024]; DISKS * foreign::FILES] = [[0; 1024]; DISKS * foreign::FILES];
-static mut DATA: [[u8; fs::CAPACITY]; DISKS * foreign::FILES] =
-    [[0; fs::CAPACITY]; DISKS * foreign::FILES];
+
 static mut FAT_STORAGE: [FatStorage; DISKS] = [const { FatStorage::new() }; DISKS];
 
 fn letter_from_id(id: u64) -> Option<usize> {
@@ -152,7 +404,7 @@ impl Stores {
         boot: Option<Store<'static, Ata>>,
         disks: [Option<Disk>; DISKS],
         volume: &mut SystemVolume,
-        scratch: &mut [u8],
+        cache: &mut Cache,
     ) -> Self {
         let mut stores = Self {
             boot,
@@ -162,10 +414,12 @@ impl Stores {
             return stores;
         }
         let names = unsafe { &mut *(&raw mut NAMES) };
-        let data = unsafe { &mut *(&raw mut DATA) };
-        for (name, bytes) in names.iter_mut().zip(data) {
+        for name in names.iter_mut() {
             volume
-                .donate(Buffers { name, data: bytes })
+                .donate(Buffers {
+                    name,
+                    data: &mut [],
+                })
                 .expect("foreign cache donation");
         }
         let mount_namespace = volume.mount_directory(&MOUNT_PREFIX, false).is_ok();
@@ -207,20 +461,25 @@ impl Stores {
                             for (node, record) in
                                 installed.iter_mut().zip(entries.into_iter().flatten())
                             {
-                                let n = fs.load(record.id, scratch)?;
                                 let mut path = [0; 512];
                                 let len = record.name.path(letter, &mut path);
-                                *node = Some(
-                                    volume
-                                        .install_owned(
-                                            &path[..len],
-                                            Kind::File,
-                                            record.basic,
-                                            &scratch[..n],
-                                            Some(record.id),
-                                        )
-                                        .map_err(|_| Error::Full)?,
-                                );
+                                let installed_node = volume
+                                    .install_persistent(
+                                        &path[..len],
+                                        Kind::File,
+                                        record.basic,
+                                        record.length,
+                                        foreign::CAPACITY,
+                                        record.id,
+                                    )
+                                    .map_err(|_| Error::Full)?;
+                                *node = Some(installed_node);
+                                fs.with_reader(record.id, |length, read| {
+                                    if length != record.length {
+                                        return Err(Error::Corrupt);
+                                    }
+                                    cache.register_from(installed_node, length, read)
+                                })?;
                             }
                             volume
                                 .mount_directory(&ROOTS[index], true)
@@ -229,7 +488,10 @@ impl Stores {
                         })();
                         if let Err(error) = result {
                             for node in installed.into_iter().flatten() {
-                                let _ = volume.unlink(node);
+                                volume
+                                    .discard_import(node)
+                                    .expect("unpublished foreign node");
+                                cache.discard_import(node);
                             }
                             let _ = writeln!(
                                 crate::drivers::serial::Serial::emergency(),
@@ -309,11 +571,50 @@ impl Stores {
         }
         self.boot()?.supersede(id, basic)
     }
-    pub(crate) fn replace_data(&mut self, id: u64, data: &[u8], basic: Basic) -> Result<(), Error> {
+    pub(crate) fn replace_from(
+        &mut self,
+        id: u64,
+        length: usize,
+        basic: Basic,
+        source: &mut impl ReplacementSource,
+    ) -> Result<(), Error> {
         if let Some(i) = letter_from_id(id) {
-            self.fat(i)?.replace_data(id, data, basic)
+            self.fat(i)?.replace_from(id, length, basic, source)
         } else {
-            self.boot()?.replace_data(id, data, basic)
+            self.boot()?.replace_from(id, length, basic, source)
+        }
+    }
+    pub(crate) fn with_reader<T>(
+        &mut self,
+        id: u64,
+        action: impl FnOnce(
+            usize,
+            &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if let Some(i) = letter_from_id(id) {
+            self.fat(i)?.with_reader(id, action)
+        } else {
+            self.boot()?.with_reader(id, action)
+        }
+    }
+    pub(crate) fn file_limit(path: &[u16]) -> Result<usize, Error> {
+        Ok(if path_index(path)?.is_some() {
+            foreign::CAPACITY
+        } else {
+            fs::CAPACITY
+        })
+    }
+    pub(crate) fn read_file_at(
+        &mut self,
+        id: u64,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        if let Some(i) = letter_from_id(id) {
+            self.fat(i)?.read_at(id, offset, output)
+        } else {
+            self.boot()?.read_at(id, offset, output)
         }
     }
     pub(crate) fn remove(&mut self, id: u64) -> Result<(), Error> {

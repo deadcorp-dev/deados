@@ -379,6 +379,9 @@ impl<'a> FileDescription<'a> {
         if !info.writable {
             return Err(FileError::Access);
         }
+        if count != 0 && info.images != 0 {
+            return Err(FileError::Sharing);
+        }
         let offset = if append || granted & 2 == 0 {
             info.length.unwrap()
         } else {
@@ -493,6 +496,12 @@ mod tests {
         assert!(image.compatible(&shared));
         volume.retain_image(node).unwrap();
         volume.retain_image(node).unwrap();
+        assert_eq!(
+            writer
+                .prepare_write(&volume, 2, Some(0), false, 1)
+                .unwrap_err(),
+            FileError::Sharing
+        );
         assert_eq!(volume.info(node).unwrap().images, 2);
         assert!(FileDescription::new(&volume, node, &token, 0x80000000, 0, 0x40).is_ok());
         assert_eq!(
@@ -506,6 +515,13 @@ mod tests {
         volume.release_image(node).unwrap();
         assert_eq!(volume.delete(node), Err(Error::Image));
         volume.release_image(node).unwrap();
+        let lease = volume.retain_section(node, true).unwrap();
+        let plan = writer.prepare_write(&volume, 2, Some(0), false, 1).unwrap();
+        assert_eq!(plan.offset(), 0);
+        // The raw volume update remains forbidden: mapped writes must go
+        // through a cache-aware owner after normal handle admission.
+        assert_eq!(volume.write_at(node, 0, &[9], 1), Err(Error::Busy));
+        volume.release_section(lease).unwrap();
         assert!(FileDescription::new(&volume, node, &token, 0x40000000, 0, 0x40).is_ok());
         volume.write_at(node, 0, &[9], 1).unwrap();
         volume.delete(node).unwrap();

@@ -5,7 +5,9 @@
 use super::{
     Basic,
     foreign::{Entry, FILES, Format, ID_BASE, Layout, Name},
-    storage::{Block, Error, SECTOR},
+    storage::{
+        Block, Error, ReplacementSource, SECTOR, StreamError, read_old_extent, stream_replacement,
+    },
 };
 
 const MAX_CLUSTER: usize = 4096;
@@ -135,10 +137,7 @@ impl Geometry {
         input: &[u8; MAX_CLUSTER],
     ) -> Result<(), Error> {
         let lba = self.lba(cluster)?;
-        for (i, src) in input[..self.bytes()].chunks_exact(SECTOR).enumerate() {
-            device.write(lba + i as u64, src.try_into().unwrap())?;
-        }
-        Ok(())
+        device.write_sectors(lba, &input[..self.bytes()])
     }
 }
 fn verify_boot(device: &mut impl Block, offset: u64) -> Result<[u8; SECTOR], Error> {
@@ -274,7 +273,7 @@ impl<D: Block> ExfatVolume<D> {
                             || units == 0
                             || slots != 2 + units.div_ceil(15)
                             || q(stream, 8) != length
-                            || length > super::fs::CAPACITY as u64
+                            || length > super::foreign::CAPACITY as u64
                             || (length == 0 && (cluster != 0 || stream[1] != 1))
                             || (length != 0 && (cluster < 2 || stream[1] != 3))
                         {
@@ -551,6 +550,38 @@ impl<D: Block> ExfatVolume<D> {
         }
         Ok(out.len())
     }
+    /// Hold the admitted contiguous extent throughout a batch of reads.
+    pub fn with_reader<T>(
+        &mut self,
+        id: u64,
+        action: impl FnOnce(
+            usize,
+            &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let file = self.entries[self.slot(id)?].unwrap();
+        let length = file.entry.length;
+        let base = if length == 0 {
+            0
+        } else {
+            self.geo.lba(file.cluster)? * SECTOR as u64
+        };
+        action(length, &mut |offset, output| {
+            read_old_extent(&mut self.device, base, length, offset, output)
+        })
+    }
+    pub fn read_at(&mut self, id: u64, offset: usize, output: &mut [u8]) -> Result<usize, Error> {
+        self.with_reader(id, |length, read| {
+            let count = length.saturating_sub(offset).min(output.len());
+            if count != 0 {
+                read(offset, &mut output[..count])?;
+            }
+            Ok(count)
+        })
+    }
     pub fn create(&mut self, name: Name, basic: Basic) -> Result<u64, Error> {
         if basic.attributes & !32 != 0 {
             return Err(Error::Unsupported);
@@ -589,17 +620,36 @@ impl<D: Block> ExfatVolume<D> {
         self.sequence = next;
         Ok(id)
     }
-    pub fn replace_data(&mut self, id: u64, data: &[u8], basic: Basic) -> Result<(), Error> {
-        if basic.attributes & !32 != 0 || data.len() > super::fs::CAPACITY {
+    pub fn replace_data(&mut self, id: u64, mut data: &[u8], basic: Basic) -> Result<(), Error> {
+        self.replace_from(id, data.len(), basic, &mut data)
+    }
+    pub fn replace_from(
+        &mut self,
+        id: u64,
+        length: usize,
+        basic: Basic,
+        source: &mut impl ReplacementSource,
+    ) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if basic.attributes & !32 != 0 || length > super::foreign::CAPACITY {
             return Err(Error::Unsupported);
         }
         let index = self.slot(id)?;
         let old = self.entries[index].unwrap();
-        let count = data.len().div_ceil(self.geo.bytes()) as u32;
+        let g = self.geo;
+        let count = length.div_ceil(g.bytes()) as u32;
         let cluster = self.allocate(count)?;
+        let old_base = if old.entry.length == 0 {
+            0
+        } else {
+            g.lba(old.cluster)? * SECTOR as u64
+        };
+        let new_base = if count == 0 { 0 } else { g.lba(cluster)? };
         let mut next = old;
         next.cluster = cluster;
-        next.entry.length = data.len();
+        next.entry.length = length;
         next.entry.basic = basic;
         let mut root = self.root;
         self.mark(&mut root, old);
@@ -608,20 +658,36 @@ impl<D: Block> ExfatVolume<D> {
         for n in 0..count {
             set_bit(&mut bitmap, cluster + n, true);
         }
+        let mut refused = None;
         self.mutate(|s| {
-            for (n, chunk) in data.chunks(s.geo.bytes()).enumerate() {
-                let mut b = [0; MAX_CLUSTER];
-                b[..chunk.len()].copy_from_slice(chunk);
-                s.geo.write(&mut s.device, cluster + n as u32, &b)?;
+            match stream_replacement(
+                &mut s.device,
+                length,
+                count as usize * g.spc as usize,
+                |device, offset, out| {
+                    read_old_extent(device, old_base, old.entry.length, offset, out)
+                },
+                |sector| Ok(new_base + sector as u64),
+                source,
+                |_| {},
+            ) {
+                Ok(()) => {}
+                Err(StreamError::Source(error)) => {
+                    refused = Some(error);
+                    return Ok(());
+                }
+                Err(StreamError::Device(error)) => return Err(error),
             }
-            s.device.flush()?;
             s.publish_bitmap(&bitmap)?;
             s.publish_root(&root)?;
-            for n in 0..old.entry.length.div_ceil(s.geo.bytes()) as u32 {
+            for n in 0..old.entry.length.div_ceil(g.bytes()) as u32 {
                 set_bit(&mut bitmap, old.cluster + n, false);
             }
             s.publish_bitmap(&bitmap)
         })?;
+        if let Some(error) = refused {
+            return Err(error);
+        }
         self.entries[index] = Some(next);
         Ok(())
     }
@@ -808,6 +874,74 @@ mod tests {
         assert_eq!(fs.load(entries[0].id, &mut out), Ok(7));
         assert_eq!(&out[..7], b"hello\r\n");
         assert_eq!(fs.bitmap.iter().map(|b| b.count_ones()).sum::<u32>(), 4);
+    }
+    #[test]
+    fn streamed_ranges_abort_and_retry_on_exfat() {
+        use crate::io::storage::test_source::Patch;
+        let mut disk = image();
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let mut fs = ExfatVolume::mount(disk, layout, 71)
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let id = fs.create(name("stream.bin"), BASIC).unwrap();
+        let old = [0x39; 8195];
+        fs.replace_data(id, &old, BASIC).unwrap();
+        let mut source = Patch::new(old.len(), 12295, 4093, b"new bytes");
+        source.fail_at = Some(4096);
+        assert_eq!(
+            fs.replace_from(id, 12295, BASIC, &mut source),
+            Err(Error::Device)
+        );
+        assert!(fs.healthy());
+        let mut read = [0; 12295];
+        assert_eq!(fs.load(id, &mut read), Ok(old.len()));
+        assert_eq!(&read[..old.len()], &old);
+        let mut fs = ExfatVolume::mount(fs.into_device(), layout, 71)
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let id = fs
+            .entries()
+            .find(|e| e.name.as_str() == "stream.bin")
+            .unwrap()
+            .id;
+        let mut source = Patch::new(old.len(), read.len(), 4093, b"new bytes");
+        fs.replace_from(id, read.len(), BASIC, &mut source).unwrap();
+        let mut fs = ExfatVolume::mount(fs.into_device(), layout, 71)
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let id = fs
+            .entries()
+            .find(|e| e.name.as_str() == "stream.bin")
+            .unwrap()
+            .id;
+        let mut expected = [0; 12295];
+        expected[..old.len()].copy_from_slice(&old);
+        expected[4093..4102].copy_from_slice(b"new bytes");
+        assert_eq!(fs.load(id, &mut read), Ok(read.len()));
+        assert_eq!(read, expected);
+    }
+    #[test]
+    fn range_reads_cross_clusters_and_follow_current_contiguous_extent() {
+        let mut disk = image();
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let mut fs = ExfatVolume::mount(disk, layout, 71)
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let id = fs.create(name("range.bin"), BASIC).unwrap();
+        let data: [u8; 8195] = core::array::from_fn(|i| (i % 251) as u8);
+        fs.replace_data(id, &data, BASIC).unwrap();
+        let mut out = [0xa5; 4096];
+        assert_eq!(fs.read_at(id, 4093, &mut out), Ok(4096));
+        assert_eq!(&out, &data[4093..8189]);
+        let changed = [0x71; 8195];
+        fs.replace_data(id, &changed, BASIC).unwrap();
+        out.fill(0xa5);
+        assert_eq!(fs.read_at(id, 8190, &mut out), Ok(5));
+        assert_eq!(&out[..5], &[0x71; 5]);
+        assert!(out[5..].iter().all(|&b| b == 0xa5));
+        assert_eq!(fs.read_at(id, 8195, &mut out), Ok(0));
+        fs.poisoned = true;
+        assert_eq!(fs.read_at(id, 0, &mut out), Err(Error::Poisoned));
     }
     #[test]
     fn rejects_bad_boot_checksum_and_poisoned_mutation() {
