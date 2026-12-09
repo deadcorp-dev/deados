@@ -59,6 +59,20 @@ impl Section {
     }
 }
 
+/// Format metadata for image-section queries, independent of the mapped
+/// view, relocation choice and public NT record layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImageMetadata {
+    pub machine: u16,
+    pub dll_characteristics: u16,
+    pub subsystem_major: u16,
+    pub subsystem_minor: u16,
+    pub os_major: u16,
+    pub os_minor: u16,
+    pub code_bytes: u32,
+    pub loader_flags: u32,
+    pub checksum: u32,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct File<'a> {
     source: metadata::Backing<'a>,
@@ -239,6 +253,28 @@ impl<'a> File<'a> {
             metadata::Backing::Full(bytes) => Some(bytes),
             _ => None,
         }
+    }
+    /// Both complete and compact PE sources retain the validated headers.
+    /// Read format fields without a payload read or a fresh image mapping.
+    pub fn image_metadata(&self) -> Result<ImageMetadata, Error> {
+        let nt = u32_at(self.headers, 0x3c)? as usize;
+        let opt = nt.checked_add(24).ok_or(Error::Truncated)?;
+        let loader = match u16_at(self.headers, opt)? {
+            0x20b => 104,
+            0x10b => 88,
+            _ => return Err(Error::OptionalHeader),
+        };
+        Ok(ImageMetadata {
+            machine: u16_at(self.headers, nt + 4)?,
+            dll_characteristics: u16_at(self.headers, opt + 70)?,
+            subsystem_major: u16_at(self.headers, opt + 48)?,
+            subsystem_minor: u16_at(self.headers, opt + 50)?,
+            os_major: u16_at(self.headers, opt + 40)?,
+            os_minor: u16_at(self.headers, opt + 42)?,
+            code_bytes: u32_at(self.headers, opt + 4)?,
+            loader_flags: u32_at(self.headers, opt + loader)?,
+            checksum: u32_at(self.headers, opt + 64)?,
+        })
     }
     pub fn raw_length(&self) -> usize {
         self.source.length()

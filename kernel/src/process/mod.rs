@@ -9,7 +9,7 @@ use crate::{
     security::{Descriptor, GenericMapping, Token, check_access},
 };
 use core::sync::atomic::{AtomicU32, Ordering};
-pub use image::{PagedImage, ProcessImage, ReadyImage, Segment, StackLayout, UnboundImage, UnboundPages, image_segments, include_image_demand};
+pub use image::{PagedImage, ProcessImage, ReadyImage, Segment, StackLayout, UnboundImage, UnboundPages, image_segments, image_view_segments, include_image_view_demand, include_image_demand};
 
 static NEXT_PID: AtomicU32 = AtomicU32::new(8); // zero/idle and System's PID 4 stay reserved
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -221,3 +221,13 @@ test = false
 name = "disk-executable-services"
 path = "../disk_executable_services.rs"
 test = false
+
+[[bin]]
+name = "image-section-services"
+path = "../image_section_services.rs"
+test = false
+
+[[bin]]
+name = "section-query-services"
+path = "../section_query_services.rs"
+test = false

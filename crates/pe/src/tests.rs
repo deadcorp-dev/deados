@@ -53,6 +53,41 @@ fn fixture() -> Vec<u8> {
     b
 }
 #[test]
+fn section_query_metadata_matches_retained_full_and_compact_headers() {
+    let mut raw = fixture();
+    let opt = 0x98;
+    put32(&mut raw, opt + 4, 0x200);
+    put16(&mut raw, opt + 40, 10);
+    put16(&mut raw, opt + 42, 1);
+    put16(&mut raw, opt + 48, 6);
+    put16(&mut raw, opt + 50, 3);
+    put32(&mut raw, opt + 64, 0x1234abcd);
+    put16(&mut raw, opt + 70, 0x140);
+    put32(&mut raw, opt + 104, 0x01020304);
+    let file = File::parse(&raw).unwrap();
+    let expected = ImageMetadata {
+        machine: 0x8664,
+        dll_characteristics: 0x140,
+        subsystem_major: 6,
+        subsystem_minor: 3,
+        os_major: 10,
+        os_minor: 1,
+        code_bytes: 0x200,
+        loader_flags: 0x01020304,
+        checksum: 0x1234abcd,
+    };
+    assert_eq!(file.image_metadata(), Ok(expected));
+    let mut bitmap = vec![0; file.metadata_bitmap_bytes()];
+    let bytes = file.select_metadata(&mut bitmap).unwrap();
+    let mut packed = vec![0; bytes];
+    file.pack_metadata(&bitmap, &mut packed).unwrap();
+    let compact = File::parse_compact(&packed, raw.len()).unwrap();
+    assert_eq!(compact.image_metadata(), Ok(expected));
+    assert_eq!(compact.raw_length(), raw.len());
+    assert_eq!(compact.preferred_base, file.preferred_base);
+    assert_eq!(compact.entry_rva, file.entry_rva);
+}
+#[test]
 fn pe32_resource_layout_does_not_admit_x86_execution() {
     let mut raw = fixture();
     put16(&mut raw, 0x84, 0x14c);

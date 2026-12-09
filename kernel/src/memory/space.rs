@@ -412,6 +412,44 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         }
         result
     }
+    /// Map a validated SEC_IMAGE view without loader fixups, import binding,
+    /// module registration or execution. Clean pages use the same source
+    /// placeholders as loader-owned images, including writable COW bytes.
+    pub fn map_image_view(
+        &mut self, file: &deados_pe::File<'_>, base: u64, offset: u64, bytes: u64,
+        prefer_disk: bool, writer: &mut impl PageInitializer,
+    ) -> Result<(), SpaceError> {
+        let end = checked_range(base, bytes)?;
+        if offset & 4095 != 0
+            || offset.checked_add(bytes).is_none_or(|n| n > u64::from(file.image_bytes))
+            || self.pages.iter().flatten().any(|m| (base..end).contains(&m.virtual_address))
+        {
+            return Err(SpaceError::Initialization);
+        }
+        let result = (|| {
+            for segment in crate::process::image_view_segments(file, base, offset, bytes) {
+                for address in (segment.base..segment.base + segment.bytes).step_by(4096) {
+                    let rva = u32::try_from(offset + address - base).map_err(|_| SpaceError::Initialization)?;
+                    let (_, raw_bytes) = file.image_page_range(rva).ok_or(SpaceError::Initialization)?;
+                    if segment.protection == Protection::ReadWrite {
+                        // SEC_IMAGE zero tails initially report write-copy,
+                        // but materialize directly as private zeroed pages.
+                        map_private_image_pending(self.tables, self.pages, self.memory,
+                            address, Protection::WriteCopy, prefer_disk, raw_bytes != 0)?;
+                    } else {
+                        map_image_page(self.tables, self.pages, self.memory, address,
+                            segment.protection, &[], writer, &mut |_,_,_,_| unreachable!(), true)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.unmap_range(base, bytes).expect("new image view rollback");
+        }
+        result
+    }
+
     /// A provider may return an independently retained immutable frame
     /// matching this fully bound page. The mapping consumes that loan,
     /// including releasing it on any admission failure.
@@ -1074,6 +1112,11 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             Backing::DiskDemand(slot) => (slot, false),
             _ => return Ok(false),
         };
+        // A zero-tail image page has no source data to preserve in a
+        // shared alias; its first read or write consumes its private charge.
+        let protection = if !stored && mapping.protection == Protection::WriteCopy {
+            Protection::ReadWrite
+        } else { mapping.protection };
         let frame = self
             .memory
             .allocate_disk_frame()
@@ -1087,9 +1130,9 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         let result = initialized.and_then(|()| {
             if stored {
                 self.tables
-                    .page_in_private(page, physical, mapping.protection)
+                    .page_in_private(page, physical, protection)
             } else {
-                self.tables.materialize(page, physical, mapping.protection)
+                self.tables.materialize(page, physical, protection)
             }
             .map_err(SpaceError::Paging)
         });
@@ -1103,6 +1146,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             Backing::DiskDemand(slot) | Backing::PagedOut(slot) => slot,
             _ => unreachable!(),
         };
+        mapping.protection = protection;
         mapping.frame = Backing::DiskResident { slot, frame };
         Ok(true)
     }
@@ -1530,7 +1574,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         let restore = |charge| if image_data { Backing::ImageDataPending(charge) } else { Backing::DemandZero(charge) };
         let page = virtual_address;
         let clean = image_data && protection == Protection::WriteCopy && access == Access::Read;
-        let resident_protection = if image_data && !clean { Protection::ReadWrite } else { protection };
+        let resident_protection = if protection == Protection::WriteCopy && !clean { Protection::ReadWrite } else { protection };
         let frame = match self.memory.materialize_commit(charge) {
             Ok(frame) => frame,
             Err((error, charge)) => {
@@ -1838,7 +1882,7 @@ fn map_private_image_pending<const N: usize>(
     tables: &mut Builder<'_, Frame>, pages: &mut MappingStore<N>, memory: &mut PhysicalMemory<'_>,
     address: u64, protection: Protection, prefer_disk: bool, initialized: bool,
 ) -> Result<(), SpaceError> {
-    if protection != Protection::ReadWrite { return Err(SpaceError::Initialization); }
+    if !matches!(protection, Protection::ReadWrite | Protection::WriteCopy) { return Err(SpaceError::Initialization); }
     if tables.is_dynamic() { prepare_tables(tables, memory, address, address + 4096)?; }
     let index = pages.prepare_slot(address, memory)?;
     let charge = reserve_zero_charge(memory, prefer_disk)?;
@@ -3789,6 +3833,90 @@ mod tests {
             assert_eq!(memory.disk_resident_pages(),0);
             assert_eq!(memory.statistics().free_pages,free);
         }
+    }
+    #[test]
+    fn raw_image_views_clip_virtual_layout_and_roll_back_private_admission() {
+        let mut raw = crate::process::fixtures::executable().to_vec();
+        raw.resize(0x600, 0);
+        raw[0x400..0x600].fill(0x9a);
+        let put = |b: &mut [u8], at: usize, v: u32| b[at..at+4].copy_from_slice(&v.to_le_bytes());
+        raw[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
+        put(&mut raw, 0xd0, 0x4000);
+        let data = 0x188 + 40;
+        raw[data..data+5].copy_from_slice(b".data");
+        put(&mut raw, data+8, 0x2000);
+        put(&mut raw, data+12, 0x2000);
+        put(&mut raw, data+16, 0x200);
+        put(&mut raw, data+20, 0x400);
+        put(&mut raw, data+36, 0xc0000040);
+        let file = deados_pe::File::parse(&raw).unwrap();
+        let mut info = information();
+        info[32..40].copy_from_slice(&0x100000u64.to_le_bytes());
+        let boot = BootInfo::parse(&info).unwrap();
+        let mut bits = [0;8];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        let mut words = [[0;512];8];
+        let mut space = SpaceBuilder::<8>::new(&mut words, 0x800000,
+            [0x200000,0x201000,0x202000,0x203000], &mut memory).unwrap().seal();
+        let base = 0x140000000;
+        let mut writer = Writer { initialized: 0 };
+        let mut cpu = Cpu { refuse: false };
+        let mut held = Vec::new();
+        while memory.commit_available() > 1 { held.push(memory.reserve_commit().unwrap()); }
+        let result = space.edit(&mut words,0x800000,&mut memory,&mut cpu, |e|
+            e.map_image_view(&file,base,0x2000,8192,false,&mut writer));
+        assert_eq!(result,Err(SpaceError::Physical(super::super::Error::Exhausted)));
+        assert_eq!(space.committed_page_count(),0);
+        assert_eq!(memory.commit_available(),1);
+        assert_eq!(memory.statistics().free_pages,free);
+        for charge in held { memory.release_commit(charge).unwrap(); }
+        space.edit(&mut words,0x800000,&mut memory,&mut cpu, |e| {
+            e.map_image_view(&file,base,0x2000,8192,false,&mut writer)?;
+            // The second clipped view must not overlap the published one.
+            assert!(e.map_image_view(&file,base,0,4096,false,&mut writer).is_err());
+            assert!(e.map_image_view(&file,base+8192,0x3000,8192,false,&mut writer).is_err());
+            Ok(())
+        }).unwrap();
+        assert_eq!(writer.initialized,0);
+        assert_eq!(memory.statistics().free_pages,free);
+        assert_eq!(space.committed_page_count(),2);
+        assert_eq!(space.private_page_count(),2);
+        assert_eq!(space.page_count(),0);
+        assert_eq!(space.protection_run(base,base+8192),(Some(Protection::WriteCopy),base+8192));
+        assert_eq!(space.image_data_pending(base),Some(false));
+        assert_eq!(space.image_data_pending(base+4096),None);
+        assert!(space.is_demand(base+4096));
+        let mut initial = [0;4096];
+        initial[..512].copy_from_slice(file.image_page_prefix(0x2000).unwrap());
+        space.edit(&mut words,0x800000,&mut memory,&mut cpu, |e| {
+            assert!(e.attach_image_data(base,Access::Write,&initial,&mut writer)?);
+            assert!(e.materialize(base+4096,Access::Read,&mut writer)?);
+            assert_eq!(e.trim_image_limited(8,false)?,0);
+            Ok(())
+        }).unwrap();
+        assert_eq!(space.image_data_pending(base+4096),None);
+        assert_eq!(space.protection_run(base,base+8192),(Some(Protection::ReadWrite),base+8192));
+        space.edit(&mut words,0x800000,&mut memory,&mut cpu,|e| e.unmap_range(base,8192)).unwrap();
+        struct NoIo;
+        impl PageIo for NoIo {
+            fn stage_page_out(&mut self, _: &PagingSlot, _: &Frame) -> Result<(), SpaceError> { panic!("unexpected output") }
+            fn flush_page_out(&mut self) -> Result<(), SpaceError> { panic!("unexpected flush") }
+            fn page_in(&mut self, _: &PagingSlot, _: &Frame) -> Result<(), SpaceError> { panic!("untouched disk slot") }
+        }
+        memory.enable_paging(8).unwrap();
+        space.edit(&mut words,0x800000,&mut memory,&mut cpu,|e| {
+            e.map_image_view(&file,base,0x3000,4096,true,&mut writer)?;
+            assert!(e.page_in_private(base,Access::Read,&mut NoIo,&mut writer)?);
+            Ok(())
+        }).unwrap();
+        assert_eq!(space.protection_run(base,base+4096),(Some(Protection::ReadWrite),base+4096));
+        assert!(space.translate(base, Access::Write).is_some());
+        space.retire(&mut memory,&mut cpu).unwrap();
+        assert_eq!(memory.pending_commit_pages(),0);
+        assert_eq!(memory.paging_used_pages(),0);
+        assert_eq!(memory.disk_resident_pages(),0);
+        assert_eq!(memory.statistics().free_pages,free);
     }
     #[test]
     fn writable_image_cow_aliases_and_exclusive_fallbacks_keep_their_charge() {

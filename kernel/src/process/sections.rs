@@ -25,8 +25,22 @@ const CONFLICT: u32 = 0xc0000018;
 const VIEW_SIZE: u32 = 0xc000001f;
 const NOT_MAPPED: u32 = 0xc0000019;
 const SECTION_PROTECTION: u32 = 0xc000004e;
+const SECTION_QUERY: u32 = 1;
+const SEC_FILE: u32 = 0x00800000;
+const SECTION_NOT_IMAGE: u32 = 0xc0000049;
+const INVALID_INFO_CLASS: u32 = 0xc0000003;
+const INFO_LENGTH_MISMATCH: u32 = 0xc0000004;
 const MAP_READ: u32 = 4;
 const MAP_WRITE: u32 = 2;
+const MAP_EXECUTE: u32 = 8;
+const SEC_IMAGE: u32 = 0x01000000;
+const SEC_COMMIT: u32 = 0x08000000;
+const IMAGE_NOT_AT_BASE: u32 = 0x40000003;
+const BAD_IMAGE: u32 = 0xc000007b;
+const IMAGE_NOT_MZ: u32 = 0xc000012f;
+const SECTION_TOO_BIG: u32 = 0xc0000040;
+const SECTION_NOT_EXTENDED: u32 = 0xc0000087;
+const INVALID_FILE_FOR_SECTION: u32 = 0xc0000020;
 const ALL_ACCESS: u32 = 0x000f001f;
 
 const SECTION_MAPPING: GenericMapping = GenericMapping {
@@ -42,9 +56,18 @@ pub(super) struct Section {
     handles: usize,
     owner: Sid,
     maximum: Protection,
-    backing: Reference,
+    backing: Option<Reference>,
+    image: Option<Reference>,
     pages: usize,
+    // A file section retains its original byte maximum even if the
+    // backing grows or the last view page is only partially covered.
+    maximum_size: u64,
     file: Option<SectionLease<'static>>,
+}
+impl Section {
+    fn backing(&self) -> &Reference {
+        self.backing.as_ref().expect("data section backing")
+    }
 }
 /// A single backing object per local file. Pending pages retain a charge
 /// and a shared record reservation, but do not own a physical frame.
@@ -483,7 +506,15 @@ impl World {
     }
     fn destroy_section(&mut self, section: Section) {
         assert_eq!(section.handles, 0);
-        self.release_backing(section.backing);
+        if let Some(reference) = section.backing {
+            self.release_backing(reference);
+        }
+        if let Some(image) = section.image {
+            self.release_image_backing(image);
+            // This object was removed from the store before destruction.
+            // Other image sections and loader catalogues keep their leases.
+            self.prune_image_sources();
+        }
         if let Some(lease) = section.file {
             self.files
                 .release_section(lease)
@@ -534,7 +565,7 @@ impl World {
         &self,
         slot: usize,
         handle: u64,
-        maximum: Protection,
+        rights: u32,
     ) -> Result<(Node<'static>, u64), u32> {
         let handle = Handle::from_raw(u32::try_from(handle).map_err(|_| HANDLE)?);
         let book = self
@@ -542,7 +573,6 @@ impl World {
             .inspect(self.process_refs[slot].as_ref().unwrap())
             .unwrap()
             .handles();
-        let rights = if maximum.writable() { 3 } else { 1 };
         let reference = book.reference(handle, rights).map_err(object_error)?;
         let file = self.file_objects.inspect(reference).map_err(object_error)?;
         let node = file.node();
@@ -553,10 +583,10 @@ impl World {
             .length
             .ok_or(DENIED)?;
         let info = self.files.info(node).map_err(|_| DENIED)?;
-        if maximum.writable() && !info.writable {
+        if rights & 2 != 0 && !info.writable {
             return Err(DENIED);
         }
-        if (maximum.writable() && info.images != 0) || info.deleted || !info.linked {
+        if (rights & 2 != 0 && info.images != 0) || info.deleted || !info.linked {
             return Err(0xc0000043);
         }
         Ok((node, size))
@@ -676,9 +706,15 @@ impl World {
             owner,
             maximum,
             pages,
+            maximum_size: if file.is_some() {
+                bytes
+            } else {
+                pages as u64 * 4096
+            },
             handles: 0,
             file: lease,
-            backing: reference,
+            backing: Some(reference),
+            image: None,
         };
         if let Err(status) = result {
             self.destroy_section(section);
@@ -694,7 +730,10 @@ impl World {
     }
 
     pub(crate) fn preserve_unlinked_file(&mut self, node: Node<'static>) -> Result<(), u32> {
-        let info = self.files.info(node).map_err(crate::syscall::file::lookup_error)?;
+        let info = self
+            .files
+            .info(node)
+            .map_err(crate::syscall::file::lookup_error)?;
         if info.descriptions != 0 {
             self.reclaim_for_pin(node, info.length.ok_or(INVALID)? as usize, 0)?;
         }
@@ -705,8 +744,18 @@ impl World {
         )
     }
 
-    fn reclaim_for_pin(&mut self, node: Node<'static>, size: usize, extra: usize) -> Result<(), u32> {
-        let needed = self.storage.as_ref().ok_or(UNSUPPORTED)?.cache.pin_need(node, size)?;
+    fn reclaim_for_pin(
+        &mut self,
+        node: Node<'static>,
+        size: usize,
+        extra: usize,
+    ) -> Result<(), u32> {
+        let needed = self
+            .storage
+            .as_ref()
+            .ok_or(UNSUPPORTED)?
+            .cache
+            .pin_need(node, size)?;
         // Pinning has already admitted its current resident frames. Do
         // not evict those frames to satisfy the capacity they requested.
         self.reclaim_cache_for(needed.saturating_add(extra), needed, Some(node));
@@ -719,7 +768,10 @@ impl World {
         size: usize,
         extra: usize,
     ) -> Result<(), u32> {
-        let info = self.files.info(node).map_err(crate::syscall::file::lookup_error)?;
+        let info = self
+            .files
+            .info(node)
+            .map_err(crate::syscall::file::lookup_error)?;
         if info.linked {
             self.reclaim_cache_for(extra, 0, None);
         } else {
@@ -842,13 +894,7 @@ impl World {
                 if let Some(backing) = backing {
                     backing.stage(&self.files, mounted, memory, offset + at, count)?;
                 } else {
-                    mounted.stage_published(
-                        &self.files,
-                        memory,
-                        node,
-                        offset + at,
-                        count,
-                    )?;
+                    mounted.stage_published(&self.files, memory, node, offset + at, count)?;
                 }
                 for page in mounted.scratch[..count].chunks(4096) {
                     snapshot.push(&mut self.memory, page)?;
@@ -914,7 +960,13 @@ impl World {
                 bytes,
             )?;
         } else {
-            mounted.stage_published(&self.files, Some(&mut self.memory), node, offset as usize, bytes)?;
+            mounted.stage_published(
+                &self.files,
+                Some(&mut self.memory),
+                node,
+                offset as usize,
+                bytes,
+            )?;
         }
         self.prepare_user_write(slot, destination, bytes as u64)
             .map_err(|_| FAULT)?;
@@ -953,16 +1005,22 @@ impl World {
         else {
             return Ok(false);
         };
-        let old = self.section_backings.inspect(&section.backing).unwrap().bytes;
+        let old = self
+            .section_backings
+            .inspect(section.backing())
+            .unwrap()
+            .bytes;
         let required = size.div_ceil(4096).saturating_sub(old.div_ceil(4096));
         if required <= self.memory.shared_available() {
             self.reclaim_for_file_growth(node, size, required)?;
         }
-        let section = self.section_objects.bodies()
+        let section = self
+            .section_objects
+            .bodies()
             .find(|s| s.file.as_ref().is_some_and(|f| f.node().same_file(node)))
             .expect("cache reclamation does not retire section owners");
         self.section_backings
-            .inspect_mut(&section.backing)
+            .inspect_mut(section.backing())
             .unwrap()
             .commit(
                 &mut self.memory,
@@ -1019,9 +1077,132 @@ impl World {
     fn backing_bytes(&self, reference: &Reference) -> usize {
         let section = self.section_objects.inspect(reference).unwrap();
         self.section_backings
-            .inspect(&section.backing)
+            .inspect(section.backing())
             .unwrap()
             .bytes
+    }
+
+    fn create_image_section(
+        &mut self,
+        name: [u16; 260],
+        owner: Sid,
+        maximum_size: u64,
+        node: Node<'static>,
+        length: u64,
+    ) -> Result<Reference, u32> {
+        if self.section_objects.statistics().objects == 8 {
+            return Err(NO_MEMORY);
+        }
+        if length == 0 {
+            return Err(0xc000011e);
+        }
+        if length < 2 {
+            return Err(IMAGE_NOT_MZ);
+        }
+        // Distinguish a non-image file from malformed PE geometry.
+        let mut magic = [0; 2];
+        if let Ok(bytes) = self.files.data(node) {
+            magic.copy_from_slice(bytes.get(..2).ok_or(BAD_IMAGE)?);
+        } else {
+            self.storage
+                .as_ref()
+                .ok_or(UNSUPPORTED)?
+                .copy_range(&self.files, node, 0, &mut magic)
+                .map_err(crate::syscall::file::storage_error)?;
+        }
+        if magic != *b"MZ" {
+            return Err(IMAGE_NOT_MZ);
+        }
+        let existing_source = self
+            .files
+            .info(node)
+            .map_err(crate::syscall::file::lookup_error)?
+            .images
+            != 0;
+        self.files.can_retain_image(node)
+            .map_err(crate::syscall::file::lookup_error)?;
+        let (backing, file) = match self.acquire_image_backing(node) {
+            Ok(image) => image,
+            Err(error) => {
+                self.prune_image_sources();
+                return Err(match error {
+                    193 => BAD_IMAGE,
+                    8 => NO_MEMORY,
+                    _ => 0xc0000185u32,
+                });
+            }
+        };
+        let result = (|| {
+            // This profile maps ordinary x64, non-shared PE sections. Do not
+            // silently weaken execute-only, writable-code or shared-write
+            // section permissions.
+            if file.sections().any(|s| {
+                (s.executable() && (!s.readable() || s.writable()))
+                    || (s.writable() && s.flags & 0x10000000 != 0)
+            }) {
+                return Err(UNSUPPORTED);
+            }
+            let total = u64::from(file.image_bytes);
+            let bytes = if maximum_size == 0 {
+                total
+            } else {
+                maximum_size
+            };
+            if bytes > total {
+                return Err(if existing_source {
+                    SECTION_TOO_BIG
+                } else {
+                    SECTION_NOT_EXTENDED
+                });
+            }
+            Ok(bytes)
+        })();
+        match result {
+            Ok(bytes) => {
+                let section = Section {
+                    name,
+                    owner,
+                    handles: 0,
+                    maximum: Protection::Read,
+                    backing: None,
+                    file: None,
+                    image: Some(backing),
+                    pages: bytes.div_ceil(4096) as usize,
+                    maximum_size: bytes,
+                };
+                match self.section_objects.create(section) {
+                    Ok(reference) => Ok(reference),
+                    Err((_, section)) => {
+                        self.destroy_section(section);
+                        Err(NO_MEMORY)
+                    }
+                }
+            }
+            Err(status) => {
+                self.release_image_backing(backing);
+                self.prune_image_sources();
+                Err(status)
+            }
+        }
+    }
+
+    fn image_section_backing(&self, section: &Section) -> Option<super::image_sources::ImageBacking> {
+        section.image.as_ref().map(|reference|
+            *self.image_backings.inspect(reference).expect("retained section image"))
+    }
+
+    pub(super) fn section_image_source(
+        &self,
+        slot: usize,
+        page: u64,
+    ) -> Option<(Node<'static>, u64, deados_pe::File<'static>)> {
+        let view = self.section_views[slot]
+            .iter()
+            .flatten()
+            .find(|v| v.contains(page))?;
+        let section = self.section_objects.inspect(&view.section).ok()?;
+        let image = self.image_section_backing(section)?;
+        Some((image.node, view.offset + page - view.base, image.file))
     }
 
     fn section_create_open(&mut self, slot: usize, packet: u64, open: bool) -> Result<u32, u32> {
@@ -1033,7 +1214,7 @@ impl World {
             (r.output, r.attributes, r.desired, None)
         } else {
             let r: abi::SectionCreate = self.read(slot, packet).map_err(|_| FAULT)?;
-            if r.reserved != 0 || r.allocation != 0x08000000 {
+            if r.reserved != 0 || !matches!(r.allocation, SEC_COMMIT | SEC_IMAGE) {
                 return Err(UNSUPPORTED);
             }
             (r.output, r.attributes, r.desired, Some(r))
@@ -1048,20 +1229,41 @@ impl World {
         }
         // Capture and validate creation operands before publishing or opening.
         let requested = if let Some(r) = create {
-            let maximum = protection(r.protection)?;
+            let image = r.allocation == SEC_IMAGE;
+            let (maximum, rights) = if image {
+                // File rights are checked at section creation even though
+                // the image's own PE flags determine eventual view access.
+                let rights = match r.protection {
+                    2 | 8 => 1,
+                    4 => 3,
+                    0x10 => 0x20,
+                    0x20 | 0x80 => 0x21,
+                    0x40 => 0x23,
+                    _ => return Err(0xc0000045),
+                };
+                (Protection::Read, rights)
+            } else {
+                let maximum = protection(r.protection)?;
+                (maximum, if maximum.writable() { 3 } else { 1 })
+            };
             let bytes = if r.maximum_size == 0 {
                 0
             } else {
                 let v: i64 = self.read(slot, r.maximum_size).map_err(|_| FAULT)?;
-                if v <= 0 {
+                if v < 0 || (!image && v == 0) {
                     return Err(INVALID);
                 }
                 v as u64
             };
-            if r.file == 0 && bytes == 0 {
-                return Err(INVALID);
+            if r.file == 0 {
+                if image {
+                    return Err(INVALID_FILE_FOR_SECTION);
+                }
+                if bytes == 0 {
+                    return Err(INVALID);
+                }
             }
-            Some((maximum, bytes, r.file))
+            Some((maximum, bytes, r.file, image, rights))
         } else {
             None
         };
@@ -1082,6 +1284,12 @@ impl World {
         };
         let existing = found.is_some();
         let reference = if let Some(reference) = found {
+            // NT denies a named open with no requested access. Resolve the
+            // name first so a missing object still reports NOT_FOUND.
+            if open && desired == 0 {
+                self.release_section(reference);
+                return Err(DENIED);
+            }
             if !open && !open_if {
                 self.release_section(reference);
                 return Err(COLLISION);
@@ -1091,29 +1299,9 @@ impl World {
             if open {
                 return Err(NOT_FOUND);
             }
-            let (maximum, bytes, file) = requested.unwrap();
-            let (node, bytes) = if file == 0 {
-                (None, bytes)
-            } else {
-                let (node, length) = self.section_file(slot, file, maximum)?;
-                let bytes = if bytes == 0 { length } else { bytes };
-                if bytes == 0 {
-                    return Err(0xc000011e);
-                }
-                if bytes > length && !maximum.writable() {
-                    return Err(DENIED);
-                }
-                (Some(node), bytes)
-            };
-            let limit = if node.is_some() {
-                foreign::CAPACITY as u64
-            } else {
-                ANONYMOUS_LIMIT
-            };
-            if bytes > limit {
-                return Err(NO_MEMORY);
-            }
-            // Reject an ungrantable handle before file extension has side effects.
+            let (maximum, bytes, file, image, rights) = requested.unwrap();
+            // Reject an ungrantable handle before taking file leases or
+            // extending a data file.
             deados_kernel::security::check_access(
                 &token,
                 Descriptor {
@@ -1125,7 +1313,33 @@ impl World {
                 ALL_ACCESS,
             )
             .map_err(|_| DENIED)?;
-            self.create_backing(name, token.user(), maximum, bytes, node)?
+            if image {
+                let (node, length) = self.section_file(slot, file, rights)?;
+                self.create_image_section(name, token.user(), bytes, node, length)?
+            } else {
+                let (node, bytes) = if file == 0 {
+                    (None, bytes)
+                } else {
+                    let (node, length) = self.section_file(slot, file, rights)?;
+                    let bytes = if bytes == 0 { length } else { bytes };
+                    if bytes == 0 {
+                        return Err(0xc000011e);
+                    }
+                    if bytes > length && !maximum.writable() {
+                        return Err(DENIED);
+                    }
+                    (Some(node), bytes)
+                };
+                let limit = if node.is_some() {
+                    foreign::CAPACITY as u64
+                } else {
+                    ANONYMOUS_LIMIT
+                };
+                if bytes > limit {
+                    return Err(NO_MEMORY);
+                }
+                self.create_backing(name, token.user(), maximum, bytes, node)?
+            }
         };
         let granted = self
             .processes
@@ -1153,6 +1367,153 @@ impl World {
         Ok(if existing && !open { EXISTS } else { 0 })
     }
 
+    fn section_query(&mut self, caller: usize, packet: u64) -> Result<(), u32> {
+        let r: abi::SectionQuery = self.read(caller, packet).map_err(|_| FAULT)?;
+        if r.reserved != 0 {
+            return Err(INVALID);
+        }
+        // NT probes the declared output before validating the information
+        // class, length or handle, and accepts a four-byte-aligned record.
+        // The optional SIZE_T result pointer can be unaligned.
+        {
+            let space = self.task(caller).space.as_ref().unwrap();
+            if r.length != 0 && r.information & 3 != 0 {
+                return Err(0x80000002);
+            }
+            if !space.permits(r.information, r.length, Access::Write)
+                || (r.returned != 0 && !space.permits(r.returned, 8, Access::Write))
+            {
+                return Err(FAULT);
+            }
+        }
+        use abi::{
+            SECTION_BASIC_INFORMATION_CLASS, SECTION_IMAGE_INFORMATION_CLASS,
+            SECTION_ORIGINAL_BASE_INFORMATION_CLASS, SECTION_RELOCATION_INFORMATION_CLASS,
+        };
+        let required = match r.class {
+            SECTION_BASIC_INFORMATION_CLASS => {
+                core::mem::size_of::<abi::SectionBasicInformation>() as u64
+            }
+            SECTION_IMAGE_INFORMATION_CLASS => {
+                core::mem::size_of::<abi::SectionImageInformation>() as u64
+            }
+            SECTION_RELOCATION_INFORMATION_CLASS | SECTION_ORIGINAL_BASE_INFORMATION_CLASS => 8,
+            _ => return Err(INVALID_INFO_CLASS),
+        };
+        if r.length < required {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        let handle = Handle::from_raw(u32::try_from(r.section).map_err(|_| HANDLE)?);
+        let book = self
+            .processes
+            .inspect(self.process_refs[caller].as_ref().unwrap())
+            .unwrap()
+            .handles();
+        let section = self
+            .section_objects
+            .inspect(book.reference(handle, 0).map_err(object_error)?)
+            .map_err(object_error)?;
+        book.reference(handle, SECTION_QUERY)
+            .map_err(object_error)?;
+        // Capture the result before any output materialization can reclaim
+        // RAM. The query does not consume a view or modify its source.
+        enum ResultRecord {
+            Basic(abi::SectionBasicInformation),
+            Image(abi::SectionImageInformation),
+            Word(u64),
+        }
+        let record = match r.class {
+            SECTION_BASIC_INFORMATION_CLASS => ResultRecord::Basic(abi::SectionBasicInformation {
+                base_address: 0, // based sections are not admitted
+                allocation_attributes: if section.image.is_some() {
+                    SEC_IMAGE | SEC_FILE
+                } else if section.file.is_some() {
+                    SEC_FILE
+                } else {
+                    SEC_COMMIT
+                },
+                padding: 0,
+                maximum_size: i64::try_from(section.maximum_size).map_err(|_| INVALID)?,
+            }),
+            SECTION_IMAGE_INFORMATION_CLASS => {
+                let image = self.image_section_backing(section).ok_or(SECTION_NOT_IMAGE)?;
+                let file = image.file;
+                // CLR-specific flags need a separate managed image policy.
+                if file.directory(14).is_some() {
+                    return Err(UNSUPPORTED);
+                }
+                let metadata = file.image_metadata().map_err(|_| BAD_IMAGE)?;
+                ResultRecord::Image(abi::SectionImageInformation {
+                    transfer_address: file
+                        .preferred_base
+                        .checked_add(u64::from(file.entry_rva))
+                        .ok_or(BAD_IMAGE)?,
+                    zero_bits: 0,
+                    padding: 0,
+                    maximum_stack_size: file.stack_reserve,
+                    committed_stack_size: file.stack_commit,
+                    subsystem_type: u32::from(file.subsystem),
+                    subsystem_minor_version: metadata.subsystem_minor,
+                    subsystem_major_version: metadata.subsystem_major,
+                    os_major_version: metadata.os_major,
+                    os_minor_version: metadata.os_minor,
+                    image_characteristics: file.characteristics,
+                    dll_characteristics: metadata.dll_characteristics,
+                    machine: metadata.machine,
+                    image_contains_code: u8::from(
+                        metadata.code_bytes != 0 || file.sections().any(|s| s.executable()),
+                    ),
+                    // Ordinary native, aligned, non-ASLR SEC_IMAGE views.
+                    // The canonical source has not been relocated.
+                    image_flags: 0,
+                    loader_flags: metadata.loader_flags,
+                    image_file_size: u32::try_from(file.raw_length()).map_err(|_| BAD_IMAGE)?,
+                    checksum: metadata.checksum,
+                })
+            }
+            SECTION_RELOCATION_INFORMATION_CLASS => {
+                section.image.as_ref().ok_or(SECTION_NOT_IMAGE)?;
+                // Section relocation is distinct from a displaced view.
+                ResultRecord::Word(0)
+            }
+            SECTION_ORIGINAL_BASE_INFORMATION_CLASS => {
+                ResultRecord::Word(self.image_section_backing(section).ok_or(SECTION_NOT_IMAGE)?.file.preferred_base)
+            }
+            _ => unreachable!(),
+        };
+        self.prepare_user_write(caller, r.information, required)
+            .map_err(|_| FAULT)?;
+        if r.returned != 0 {
+            self.prepare_user_write(caller, r.returned, 8)
+                .map_err(|_| FAULT)?;
+        }
+        match record {
+            ResultRecord::Basic(info) => {
+                // Native SectionBasicInformation writes the defined fields,
+                // not the four ABI padding bytes after AllocationAttributes.
+                self.write(caller, r.information, &info.base_address)
+                    .map_err(|_| FAULT)?;
+                self.write(caller, r.information + 8, &info.allocation_attributes)
+                    .map_err(|_| FAULT)?;
+                self.write(caller, r.information + 16, &info.maximum_size)
+                    .map_err(|_| FAULT)?;
+            }
+            ResultRecord::Image(info) => self
+                .write(caller, r.information, &info)
+                .map_err(|_| FAULT)?,
+            ResultRecord::Word(info) => self
+                .write(caller, r.information, &info)
+                .map_err(|_| FAULT)?,
+        }
+        // As on NT, the optional return length is written last, including
+        // when the caller deliberately overlaps it with the result.
+        if r.returned != 0 {
+            self.write(caller, r.returned, &required)
+                .map_err(|_| FAULT)?;
+        }
+        Ok(())
+    }
+
     fn section_target(&self, caller: usize, handle: u64) -> Result<usize, u32> {
         let reference = self.process_reference(caller, handle, 8)?;
         let pid = self
@@ -1168,7 +1529,7 @@ impl World {
             .ok_or(0xc000010a)
     }
 
-    fn section_map(&mut self, caller: usize, packet: u64) -> Result<(), u32> {
+    fn section_map(&mut self, caller: usize, packet: u64) -> Result<u32, u32> {
         let r: abi::SectionMap = self.read(caller, packet).map_err(|_| FAULT)?;
         if r.reserved != 0
             || r.zero_bits != 0
@@ -1178,7 +1539,6 @@ impl World {
         {
             return Err(UNSUPPORTED);
         }
-        let protection = protection(r.protection)?;
         if intersects(r.base, r.size)
             || (r.offset != 0 && (intersects(r.base, r.offset) || intersects(r.size, r.offset)))
         {
@@ -1204,24 +1564,45 @@ impl World {
         }
         let target = self.section_target(caller, r.process)?;
         let handle = Handle::from_raw(u32::try_from(r.section).map_err(|_| HANDLE)?);
-        let rights = if protection.writable() {
-            MAP_WRITE
-        } else {
-            MAP_READ
-        };
         let book = self
             .processes
             .inspect(self.process_refs[caller].as_ref().unwrap())
             .unwrap()
             .handles();
-        let reference = book.reference(handle, rights).map_err(object_error)?;
         let object = self
             .section_objects
-            .inspect(reference)
+            .inspect(book.reference(handle, 0).map_err(object_error)?)
             .map_err(object_error)?;
-        if protection.writable() && !object.maximum.writable() {
-            return Err(SECTION_PROTECTION);
-        }
+        let image = self.image_section_backing(object);
+        let (protection, rights) = if image.is_some() {
+            // The requested protection determines handle access, but the
+            // PE flags determine the actual page protections.
+            let rights = match r.protection {
+                1 | 2 | 8 => MAP_READ,
+                4 => MAP_WRITE,
+                0x10 => MAP_EXECUTE,
+                0x20 | 0x80 => MAP_EXECUTE | MAP_READ,
+                0x40 => MAP_EXECUTE | MAP_WRITE,
+                _ => return Err(0xc0000045),
+            };
+            (Protection::ExecuteRead, rights)
+        } else {
+            let protection = protection(r.protection)?;
+            if protection.writable() && !object.maximum.writable() {
+                // Validate handle rights first, as in the data path.
+                book.reference(handle, MAP_WRITE).map_err(object_error)?;
+                return Err(SECTION_PROTECTION);
+            }
+            (
+                protection,
+                if protection.writable() {
+                    MAP_WRITE
+                } else {
+                    MAP_READ
+                },
+            )
+        };
+        let reference = book.reference(handle, rights).map_err(object_error)?;
         let total = object.pages as u64 * 4096;
         let offset = offset as u64;
         if offset >= total {
@@ -1239,44 +1620,86 @@ impl World {
             .iter()
             .position(Option::is_none)
             .ok_or(NO_MEMORY)?;
-        let mut region = self
-            .task(target)
-            .regions
-            .choose(base, bytes, protection)
-            .map_err(|e| match e {
-                deados_kernel::memory::RegionError::Conflict => CONFLICT,
-                _ => NO_MEMORY,
-            })?;
-        region.kind = RegionKind::Mapped;
-        // Publish committed placeholders, not eager mappings. The section
-        // reference below retains the shared backing throughout view lifetime.
+        let preferred = image.and_then(|image| image.file.preferred_base.checked_add(offset));
+        let selected = if base == 0 && image.is_some() {
+            self.task(target)
+                .regions
+                .choose_image(preferred.ok_or(INVALID)?, bytes)
+        } else {
+            self.task(target).regions.choose(base, bytes, protection)
+        };
+        let mut region = selected.map_err(|e| match e {
+            deados_kernel::memory::RegionError::Conflict => CONFLICT,
+            deados_kernel::memory::RegionError::Invalid => INVALID,
+            _ => NO_MEMORY,
+        })?;
+        region.kind = if image.is_some() {
+            RegionKind::ImageSection
+        } else {
+            RegionKind::Mapped
+        };
+        let warning = if preferred.is_some_and(|expected| expected != region.base) {
+            IMAGE_NOT_AT_BASE
+        } else {
+            0
+        };
+        // The reference retains either the PE source lease or data backing
+        // throughout the view lifetime, independently of the handle book.
         let reference = self
             .section_objects
             .retain(reference)
             .map_err(object_error)?;
-        let mut result = self.edit_space(target, |editor| {
-            editor.reserve_shared_range(region.base, region.bytes, protection)
-        });
-        // Placeholder and COW charge admission is transactional, just like
-        // private commit. Retry only an ordinary allocation exhaustion.
-        if matches!(
-            result,
-            Err(deados_kernel::memory::SpaceError::Physical(
-                deados_kernel::memory::Error::Exhausted
-            ))
-        ) {
-            let charges = if protection == Protection::WriteCopy {
-                (region.bytes / 4096) as usize
-            } else {
-                0
-            };
-            let required = charges.max(self.memory.commit_available()).saturating_add(32);
-            if self.reclaim_cache_for(required, 0, None) != 0 {
-                result = self.edit_space(target, |editor| {
-                    editor.reserve_shared_range(region.base, region.bytes, protection)
-                });
+        let result = if let Some(image) = image {
+            let mut demand = MappingDemand::default();
+            match deados_kernel::process::include_image_view_demand(
+                &image.file,
+                region.base,
+                offset,
+                bytes,
+                &mut demand,
+            ) {
+                Ok(()) => self.loader_mapping("section-image", demand, |world, prefer_disk| {
+                    world.edit_space(target, |editor| {
+                        editor.map_image_view(
+                            &image.file,
+                            region.base,
+                            offset,
+                            bytes,
+                            prefer_disk,
+                            &mut Physical,
+                        )
+                    })
+                }),
+                Err(error) => Err(error),
             }
-        }
+        } else {
+            let mut result = self.edit_space(target, |editor| {
+                editor.reserve_shared_range(region.base, region.bytes, protection)
+            });
+            // Placeholder and COW charge admission is transactional, just like
+            // private commit. Retry only an ordinary allocation exhaustion.
+            if matches!(
+                result,
+                Err(deados_kernel::memory::SpaceError::Physical(
+                    deados_kernel::memory::Error::Exhausted
+                ))
+            ) {
+                let charges = if protection == Protection::WriteCopy {
+                    (region.bytes / 4096) as usize
+                } else {
+                    0
+                };
+                let required = charges
+                    .max(self.memory.commit_available())
+                    .saturating_add(32);
+                if self.reclaim_cache_for(required, 0, None) != 0 {
+                    result = self.edit_space(target, |editor| {
+                        editor.reserve_shared_range(region.base, region.bytes, protection)
+                    });
+                }
+            }
+            result
+        };
         let result = result.map_err(|_| NO_MEMORY);
         if let Err(error) = result {
             self.release_section(reference);
@@ -1300,7 +1723,15 @@ impl World {
             self.write(caller, r.offset, &offset)
                 .expect("checked map offset");
         }
-        Ok(())
+        if image.is_some() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: SEC_IMAGE mapped pid={} base={:#x} offset={offset:#x} bytes={bytes} status={warning:#x}",
+                self.pids[target],
+                region.base
+            );
+        }
+        Ok(warning)
     }
 
     /// Lookup only a genuinely nonresident PTE. The view owns the section
@@ -1314,9 +1745,10 @@ impl World {
             .flatten()
             .find(|v| v.contains(address))?;
         let section = self.section_objects.inspect(&view.section).ok()?;
-        let backing = self.section_backings.inspect(&section.backing).ok()?;
+        let reference = section.backing.as_ref()?;
+        let backing = self.section_backings.inspect(reference).ok()?;
         Some((
-            &section.backing,
+            reference,
             backing,
             (view.offset + address - view.base) as usize,
         ))
@@ -1449,7 +1881,7 @@ impl World {
             .ok_or(NOT_MAPPED)?;
         let index = ((view.offset + page - view.base) / 4096) as usize;
         let section = self.section_objects.inspect(&view.section).unwrap();
-        let backing = self.section_backings.inspect(&section.backing).unwrap();
+        let backing = self.section_backings.inspect(section.backing()).unwrap();
         let mut page_bytes = [0u8; 4096];
         // A resident backing already contains the authoritative shared data.
         // Only a nonresident persistent page needs a physical storage read.
@@ -1472,7 +1904,10 @@ impl World {
         } else {
             &[]
         };
-        let backing = self.section_backings.inspect_mut(&section.backing).unwrap();
+        let backing = self
+            .section_backings
+            .inspect_mut(section.backing())
+            .unwrap();
         let frame = backing.ensure(index, prefix, &mut self.memory)?;
         let loan = self.memory.retain_shared(frame).map_err(|_| NO_MEMORY)?;
         let result = self
@@ -1501,7 +1936,7 @@ impl World {
         };
         let view = self.section_views[slot][view_index].as_ref().unwrap();
         let section = self.section_objects.inspect(&view.section).unwrap();
-        let backing = self.section_backings.inspect(&section.backing).unwrap();
+        let backing = self.section_backings.inspect(section.backing()).unwrap();
         if access != Access::Read
             || backing
                 .file
@@ -1587,7 +2022,7 @@ impl World {
         use deados_kernel::memory::{Direction, PAGE_IN_BATCH};
         let view = self.section_views[slot][view_index].as_ref().unwrap();
         let section = self.section_objects.inspect(&view.section).unwrap();
-        let backing = self.section_backings.inspect(&section.backing).unwrap();
+        let backing = self.section_backings.inspect(section.backing()).unwrap();
         let node = backing.file.ok_or(INVALID)?;
         let offset = (view.offset + base - view.base) as usize;
         let count = backing.bytes.saturating_sub(offset).min(pages * 4096);
@@ -1610,7 +2045,10 @@ impl World {
         );
         let mut loans = [const { None }; PAGE_IN_BATCH];
         let result = (|| {
-            let backing = self.section_backings.inspect_mut(&section.backing).unwrap();
+            let backing = self
+                .section_backings
+                .inspect_mut(section.backing())
+                .unwrap();
             for (i, prefix) in bytes[..count].chunks(4096).enumerate() {
                 let index = offset / 4096 + i;
                 // All source bytes were validated before changing ownership.
@@ -1670,8 +2108,23 @@ impl World {
         self.flush_view(target, index, 0, 0)?;
         let view = self.section_views[target][index].as_ref().unwrap();
         let (base, bytes) = (view.base, view.bytes);
-        self.edit_space(target, |e| e.unmap_shared_range(base, bytes))
-            .map_err(|_| NO_MEMORY)?;
+        let image = self
+            .section_objects
+            .inspect(&view.section)
+            .unwrap()
+            .image
+            .is_some();
+        self.edit_space(target, |e| {
+            if image {
+                e.unmap_range(base, bytes)
+            } else {
+                e.unmap_shared_range(base, bytes)
+            }
+        })
+        .map_err(|_| NO_MEMORY)?;
+        if image {
+            self.prune_image_pool();
+        }
         self.task_mut(target)
             .regions
             .release_image(base)
@@ -1694,13 +2147,13 @@ impl World {
             return 0;
         };
         let node = lease.node();
-        let backing = self.section_backings.inspect(&section.backing).unwrap();
+        let backing = self.section_backings.inspect(section.backing()).unwrap();
         let selected = backing.clean_pages(offset, bytes, |index, page| {
             self.published_equals(node, index, page, true)
                 .unwrap_or(false)
         });
         self.section_backings
-            .inspect_mut(&section.backing)
+            .inspect_mut(section.backing())
             .unwrap()
             .reclaim_selected(&selected, &mut self.memory)
     }
@@ -1765,8 +2218,11 @@ impl World {
             ordinary,
             slots,
             excluded,
-            |node, index| self.section_backings.bodies()
-                .any(|b| b.matches(node) && b.resident(index).is_some()),
+            |node, index| {
+                self.section_backings
+                    .bodies()
+                    .any(|b| b.matches(node) && b.resident(index).is_some())
+            },
         )
     }
 
@@ -1988,7 +2444,8 @@ impl World {
                 NO_MEMORY
             }
         })?;
-        let (images, image_frames) = self.trim_image_pages(target, usize::MAX, false)
+        let (images, image_frames) = self
+            .trim_image_pages(target, usize::MAX, false)
             .map_err(|_| NO_MEMORY)?;
         let _ = writeln!(
             Serial::emergency(),
@@ -2011,7 +2468,7 @@ impl World {
             return Ok(());
         };
         let node = lease.node();
-        let backing = self.section_backings.inspect(&section.backing).unwrap();
+        let backing = self.section_backings.inspect(section.backing()).unwrap();
         let start = (offset as usize / 4096 * 4096).min(backing.bytes);
         let end = ((offset + bytes).div_ceil(4096) as usize * 4096).min(backing.bytes);
         let old = self
@@ -2166,9 +2623,10 @@ impl World {
     pub(crate) fn section_call(&mut self, slot: usize, op: u64, a: u64, b: u64, _c: u64) -> u32 {
         let status = match op {
             0 | 1 => self.section_create_open(slot, a, op == 1),
-            2 => self.section_map(slot, a).map(|_| 0),
+            2 => self.section_map(slot, a),
             3 => self.section_unmap(slot, a, b).map(|_| 0),
             4 => self.section_flush(slot, a, b).map(|_| 0),
+            5 => self.section_query(slot, a).map(|_| 0),
             _ => Err(INVALID),
         }
         .unwrap_or_else(|e| e);

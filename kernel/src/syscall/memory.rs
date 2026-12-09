@@ -292,7 +292,14 @@ fn basic_information(
         return Ok(MemoryBasicInformation {
             base,
             allocation_base: region.base,
-            allocation_protection: region.allocation_protection.win32(),
+            // Native SEC_IMAGE views retain the image allocation policy;
+            // individual PTE permissions still follow the PE sections.
+            allocation_protection: if region.kind == deados_kernel::memory::RegionKind::ImageSection
+            {
+                0x80 // PAGE_EXECUTE_WRITECOPY
+            } else {
+                region.allocation_protection.win32()
+            },
             region_size: end - base,
             state: if protection.is_some() {
                 MEM_COMMIT

@@ -208,7 +208,7 @@ fn add_node(
         .map_err(|_| 6u32)?
         .token();
     super::admit_image(&world.files, &world.file_objects, token, node)?;
-    let file = world.capture_image_source(node)?;
+    let file = world.stage_loader_image(node)?;
     if file.characteristics & 0x2000 == 0 {
         return Err(193);
     }
@@ -296,16 +296,7 @@ fn publish(
             );
         }
     }
-    for (base, node) in files.iter().flatten() {
-        if !world.image_files[slot]
-            .iter()
-            .flatten()
-            .any(|(old, _)| old == base)
-        {
-            world.files.retain_image(*node).expect("admitted DLL image");
-        }
-    }
-    world.image_files[slot] = files;
+    world.publish_loader_images(slot, files);
     world.task_mut(slot).regions = regions;
     world.modules[slot] = catalog;
     Ok(())
@@ -340,8 +331,9 @@ impl World {
         name: &[u16],
         flags: u32,
     ) -> Result<u64, u32> {
+        assert!(self.staged_images.iter().all(Option::is_none));
         let result = self.load_library_inner(slot, name, flags);
-        self.prune_image_sources();
+        self.finish_loader_images();
         result
     }
     fn load_library_inner(
@@ -355,7 +347,7 @@ impl World {
         }
         if matches!(flags, 0x40 | 0x60) {
             if self.module_handle(slot, Some(name)).is_ok() {
-                return self.load_library(slot, name, 0);
+                return self.load_library_inner(slot, name, 0);
             }
             return self.load_resource_file(slot, name, flags);
         }
@@ -368,7 +360,7 @@ impl World {
         let before = self.modules[slot].clone();
         let mut catalog = before.clone();
         let mut regions = self.task(slot).regions.clone();
-        let mut files = self.image_files[slot];
+        let mut files = self.loader_file_plan(slot);
         let base = if !qualified(name) {
             let key = basename(name)?;
             if let Some(index) = catalog.find(key.as_str()) {
@@ -406,8 +398,9 @@ impl World {
         base: u64,
         symbol: Symbol<'_>,
     ) -> Result<u64, u32> {
+        assert!(self.staged_images.iter().all(Option::is_none));
         let result = self.procedure_address_inner(slot, base, symbol);
-        self.prune_image_sources();
+        self.finish_loader_images();
         result
     }
     fn procedure_address_inner(
@@ -427,7 +420,7 @@ impl World {
         let before = self.modules[slot].clone();
         let mut catalog = before.clone();
         let mut regions = self.task(slot).regions.clone();
-        let mut files = self.image_files[slot];
+        let mut files = self.loader_file_plan(slot);
         loop {
             match catalog.link_symbol(base, symbol) {
                 Ok(address) => {
@@ -497,10 +490,10 @@ impl World {
             for module in dead.iter().flatten() {
                 let entry = self.image_files[slot]
                     .iter_mut()
-                    .find(|entry| entry.is_some_and(|(base, _)| base == module.base))
+                    .find(|entry| entry.as_ref().is_some_and(|image| image.base == module.base))
                     .expect("mapped DLL file identity");
-                let (_, node) = entry.take().unwrap();
-                self.files.release_image(node).expect("retired DLL image");
+                let image = entry.take().unwrap();
+                self.release_image_backing(image.reference);
                 catalog.remove(module.base).map_err(module_error)?;
                 regions
                     .release_image(module.base)

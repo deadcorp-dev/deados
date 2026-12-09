@@ -7,7 +7,7 @@ use core::fmt::Write;
 use deados_kernel::{
     io::{FileDescription, Node},
     memory::{SpaceBuilder, SpaceError},
-    objects::ObjectStore,
+    objects::{ObjectStore, Reference},
     process::{
         PagedImage, ProcessImage, StackLayout, UnboundPages,
         modules::{Catalog, Error as ModuleError, ModuleName},
@@ -26,6 +26,15 @@ pub(crate) use lifecycle::Transaction;
 
 pub(super) const MODULES: usize = 16;
 pub(super) type ImageFiles = [Option<(u64, Node<'static>)>; MODULES];
+/// Tentative ownership is separate from the copyable mapping plan.
+pub(super) struct StagedImage {
+    pub node: Node<'static>,
+    pub reference: Reference,
+}
+pub(super) struct OwnedImage {
+    pub base: u64,
+    pub reference: Reference,
+}
 const BINDINGS: usize = 1024;
 #[path = "image_patches.rs"]
 mod image_patches;
@@ -121,7 +130,7 @@ pub(super) fn prepare<const G: usize>(
     node: Node<'static>,
 ) -> Result<Loaded, u32> {
     admit_image(&world.files, &world.file_objects, token, node)?;
-    let file = world.capture_image_source(node)?;
+    let file = world.stage_loader_image(node)?;
     let stack = StackLayout::from_pe(&file).map_err(|_| 193u32)?;
     // Keep virtual stack reservations inside the user range; commitment is
     // separately bounded by actual address-space/physical-memory capacity.
@@ -154,7 +163,7 @@ pub(super) fn prepare<const G: usize>(
         let name = ModuleName::new(name).map_err(|_| 193u32)?;
         let dependency = library(&world.files, node, name)?;
         admit_image(&world.files, &world.file_objects, token, dependency)?;
-        let file = world.capture_image_source(dependency)?;
+        let file = world.stage_loader_image(dependency)?;
         let (index, base) = add_library(&mut catalog, name, file)?;
         files[index] = Some((base, dependency));
         catalog
@@ -185,7 +194,7 @@ pub(super) fn prepare<const G: usize>(
         };
         let dependency = library(&world.files, node, name)?;
         admit_image(&world.files, &world.file_objects, token, dependency)?;
-        let file = world.capture_image_source(dependency)?;
+        let file = world.stage_loader_image(dependency)?;
         let (index, base) = add_library(&mut catalog, name, file)?;
         let _ = writeln!(
             crate::drivers::serial::Serial::emergency(),

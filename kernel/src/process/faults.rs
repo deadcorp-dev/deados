@@ -49,7 +49,7 @@ pub(super) fn kill(world: &mut World, slot: usize, fault: arch::faults::UserFaul
             && task
                 .regions
                 .containing(fault.address, 1)
-                .is_some_and(|region| region.kind == deados_kernel::memory::RegionKind::Image);
+                .is_some_and(|region| region.kind.image());
         let pending_access = image_write || (fault.error & !0x16 == 0 && fault.error & 4 != 0);
         let access = if fault.error & 0x10 != 0 {
             Access::Execute

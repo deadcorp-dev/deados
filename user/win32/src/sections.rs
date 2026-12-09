@@ -82,6 +82,25 @@ pub unsafe extern "system" fn NtUnmapViewOfSection(process: Handle, base: *const
     unsafe { call(3, process as u64, base as u64) }
 }
 
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtQuerySection(
+    section: Handle,
+    class: u32,
+    information: *mut c_void,
+    length: usize,
+    returned: *mut usize,
+) -> i32 {
+    let request = abi::SectionQuery {
+        section: section as u64,
+        class,
+        reserved: 0,
+        information: information as u64,
+        length: length as u64,
+        returned: returned as u64,
+    };
+    unsafe { call(5, (&raw const request) as u64, 0) }
+}
+
 unsafe fn named<R>(
     name: *const u16,
     open_if: bool,
@@ -157,7 +176,7 @@ pub unsafe extern "system" fn CreateFileMappingW(
         return 0;
     }
     let allocation = protect & !0xff;
-    if !matches!(allocation, 0 | 0x08000000) {
+    if !matches!(allocation, 0 | 0x08000000 | 0x01000000) {
         unsafe { SetLastError(50) };
         return 0;
     }
@@ -165,6 +184,9 @@ pub unsafe extern "system" fn CreateFileMappingW(
     let desired = match protection {
         2 | 8 => 0xf0005,
         4 => 0xf0007,
+        0x10 if allocation == 0x01000000 => 0xf0009,
+        0x20 | 0x80 if allocation == 0x01000000 => 0xf000d,
+        0x40 if allocation == 0x01000000 => 0xf000f,
         _ => {
             unsafe { SetLastError(50) };
             return 0;
@@ -190,7 +212,11 @@ pub unsafe extern "system" fn CreateFileMappingW(
                 attributes,
                 if bytes == 0 { ptr::null() } else { &bytes },
                 protection,
-                0x08000000,
+                if allocation == 0 {
+                    0x08000000
+                } else {
+                    allocation
+                },
                 file,
             )
         })
@@ -229,7 +255,15 @@ pub unsafe extern "system" fn OpenFileMappingW(
         return 0;
     }
     let mut handle = 0;
-    let desired = if access == 1 { 4 } else { access };
+    // FILE_MAP_EXECUTE is 0x20 in Win32, but native SECTION_MAP_EXECUTE
+    // is 0x08. Keep all other requested access bits for the object check.
+    let desired = if access == 1 {
+        4
+    } else if access & 0x20 != 0 {
+        (access & !0x20) | 8
+    } else {
+        access
+    };
     let status = unsafe {
         named(name, false, |attrs| {
             NtOpenSection(&mut handle, desired, attrs)
@@ -260,6 +294,10 @@ pub unsafe extern "system" fn MapViewOfFileEx(
         2 | 3 | 6 | 7 | 0xf001f => 4,
         4 | 5 => 2,
         1 => 8,
+        0 | 0x20 => 1,
+        0x24 | 0x25 => 0x20,
+        0x21 => 0x80,
+        0x22 | 0x23 | 0x26 | 0x27 => 0x40,
         _ => {
             unsafe { SetLastError(50) };
             return ptr::null_mut();

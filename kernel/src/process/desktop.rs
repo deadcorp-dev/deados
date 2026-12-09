@@ -133,6 +133,8 @@ pub(crate) struct World {
     shared_data: Option<SharedFrame>,
     image_pool: image_pool::ImagePool,
     image_sources: image_sources::ImageSources,
+    image_backings: ObjectStore<image_sources::ImageBacking, { image_sources::CAPACITY }>,
+    staged_images: [Option<loader::StagedImage>; loader::MODULES],
     image_pressure: deados_kernel::memory::ImagePressure,
     image_sweep_start: usize,
     pub(crate) processes: ObjectStore<Process<'static, HANDLES>, SLOTS>,
@@ -161,7 +163,7 @@ pub(crate) struct World {
     pub(crate) roles: [usize; SLOTS],
     pub(crate) modules:
         [deados_kernel::process::modules::Catalog<'static, { loader::MODULES }>; SLOTS],
-    pub(crate) image_files: [loader::ImageFiles; SLOTS],
+    image_files: [[Option<loader::OwnedImage>; loader::MODULES]; SLOTS],
     pub(crate) data_modules: [[Option<loader::DataModule>; loader::DATA_MODULES]; SLOTS],
     pub(crate) module_transactions: [Option<loader::Transaction>; SLOTS],
     pub(crate) files: crate::init::files::SystemVolume,
@@ -315,6 +317,8 @@ pub(crate) unsafe fn run(
         shared_data,
         image_pool: unsafe { image_pool::ImagePool::new() },
         image_sources: image_sources::ImageSources::new(),
+        image_backings: ObjectStore::new().unwrap(),
+        staged_images: [const { None }; loader::MODULES],
         image_pressure: deados_kernel::memory::ImagePressure::default(),
         image_sweep_start: 0,
         processes: ObjectStore::new().unwrap(),
@@ -344,7 +348,7 @@ pub(crate) unsafe fn run(
         pids: [0; SLOTS],
         roles: [0; SLOTS],
         modules: [const { deados_kernel::process::modules::Catalog::new() }; SLOTS],
-        image_files: [[None; loader::MODULES]; SLOTS],
+        image_files: [const { [const { None }; loader::MODULES] }; SLOTS],
         data_modules: [[None; loader::DATA_MODULES]; SLOTS],
         module_transactions: [const { None }; SLOTS],
         files,
@@ -573,14 +577,12 @@ impl World {
         }
         result.map_err(|_| 8)
     }
-    /// Called after image-open admission in the exclusive stopped loader.
-    /// Select only metadata for linked persistent images, then retain it
-    /// under the same identity lease as the published image mappings.
+    /// Capture a new source after its shared backing has acquired the file
+    /// lease. Reuse is possible only through a live backing reference.
     fn capture_image_source(&mut self, node: deados_kernel::io::Node<'static>) -> Result<deados_pe::File<'static>, u32> {
         if let Some(bytes) = self.files.immutable_bytes(node) {
             return deados_pe::File::parse(bytes).map_err(|_| 193);
         }
-        if let Some(file) = unsafe { self.image_sources.lookup(node) } { return Ok(file); }
         let info = self.files.info(node).map_err(|_| 126u32)?;
         let length = usize::try_from(info.length.ok_or(126u32)?).map_err(|_| 8u32)?;
         if length == 0 { return Err(193); }
@@ -619,15 +621,113 @@ impl World {
         }
         unsafe { self.image_sources.insert(&mut self.memory, node, snapshot, length, None) }
     }
-    fn prune_image_sources(&mut self) {
-        // Local staged catalogues have ended; saved rollback catalogues
-        // refer only to modules still covered by the published file sets.
-        let files = &self.image_files;
-        unsafe {
-            self.image_sources.prune(&mut self.memory, |node|
-                files.iter().flatten().flatten().any(|(_, live)| live.same_file(node)));
+    /// Acquire a shared immutable image backing. A native section or a
+    /// staged/committed loader module owns one reference; only the backing
+    /// owns the underlying volume lease, independent of file handles.
+    fn acquire_image_backing(
+        &mut self,
+        node: deados_kernel::io::Node<'static>,
+    ) -> Result<(Reference, deados_pe::File<'static>), u32> {
+        if let Some(reference) = self
+            .image_backings
+            .retain_where(|image| image.node.same_file(node))
+            .map_err(|_| 8u32)?
+        {
+            let image = *self.image_backings.inspect(&reference).expect("retained image");
+            self.image_sources.report_reuse(node);
+            return Ok((reference, image.file));
+        }
+        self.files.retain_image(node).map_err(|_| 5u32)?;
+        let result = self.capture_image_source(node).and_then(|file| {
+            self.image_backings
+                .create(image_sources::ImageBacking { node, file })
+                .map(|reference| (reference, file))
+                .map_err(|_| 8u32)
+        });
+        if result.is_err() {
+            self.files.release_image(node).expect("failed image backing");
+        }
+        result
+    }
+
+    fn release_image_backing(&mut self, reference: Reference) {
+        if let Some(image) = self
+            .image_backings
+            .release(reference)
+            .expect("retained image backing")
+        {
+            self.files.release_image(image.node).expect("retired image backing");
         }
     }
+
+    fn prune_image_sources(&mut self) {
+        // Retire snapshots only at transaction boundaries, after temporary
+        // catalogue copies and removed mappings have finished using them.
+        let backings = &self.image_backings;
+        unsafe {
+            self.image_sources.prune(&mut self.memory, |node|
+                backings.bodies().any(|image| image.node.same_file(node)));
+        }
+    }
+
+    fn stage_loader_image(
+        &mut self,
+        node: deados_kernel::io::Node<'static>,
+    ) -> Result<deados_pe::File<'static>, u32> {
+        let index = self.staged_images
+            .iter()
+            .position(Option::is_none)
+            .ok_or(8u32)?;
+        let (reference, file) = self.acquire_image_backing(node)?;
+        self.staged_images[index] = Some(loader::StagedImage { node, reference });
+        Ok(file)
+    }
+
+    fn loader_file_plan(&self, slot: usize) -> loader::ImageFiles {
+        core::array::from_fn(|index| {
+            self.image_files[slot][index].as_ref().map(|entry| {
+                let image = self.image_backings
+                    .inspect(&entry.reference)
+                    .expect("mapped image");
+                (entry.base, image.node)
+            })
+        })
+    }
+
+    /// All new references were admitted before mapping, so publication
+    /// transfers ownership without a fallible allocation or file open.
+    fn publish_loader_images(&mut self, slot: usize, files: loader::ImageFiles) {
+        for (base, node) in files.into_iter().flatten() {
+            if self.image_files[slot].iter().flatten().any(|entry| entry.base == base) {
+                continue;
+            }
+            let staged = self.staged_images
+                .iter_mut()
+                .find(|entry| entry.as_ref().is_some_and(|image| image.node.same_file(node)))
+                .and_then(Option::take)
+                .expect("staged module backing");
+            let entry = self.image_files[slot]
+                .iter_mut()
+                .find(|entry| entry.is_none())
+                .expect("admitted module capacity");
+            *entry = Some(loader::OwnedImage {
+                base,
+                reference: staged.reference,
+            });
+        }
+        assert!(self.staged_images.iter().all(Option::is_none));
+    }
+
+    fn finish_loader_images(&mut self) {
+        // Failed admission or mapping rolls back all unpublished references.
+        for index in 0..self.staged_images.len() {
+            if let Some(image) = self.staged_images[index].take() {
+                self.release_image_backing(image.reference);
+            }
+        }
+        self.prune_image_sources();
+    }
+
     fn pending_image_source(
         &self,
         slot: usize,
@@ -643,11 +743,12 @@ impl World {
             let module = catalog.get(index).unwrap();
             let Some(rva) = page.checked_sub(module.base).and_then(|r| u32::try_from(r).ok()) else { continue; };
             if rva >= module.file.image_bytes { continue; }
-            let node = self.image_files[slot].iter().flatten()
-                .find(|(base, _)| *base == module.base).ok_or(SpaceError::Initialization)?.1;
-            return Ok((node, u64::from(rva), module.file));
+            let entry = self.image_files[slot].iter().flatten()
+                .find(|entry| entry.base == module.base).ok_or(SpaceError::Initialization)?;
+            let image = self.image_backings.inspect(&entry.reference).map_err(|_| SpaceError::Initialization)?;
+            return Ok((image.node, u64::from(rva), image.file));
         }
-        Err(SpaceError::Initialization)
+        self.section_image_source(slot, page).ok_or(SpaceError::Initialization)
     }
     fn read_image_bytes(&self, node: deados_kernel::io::Node<'static>, file: deados_pe::File<'static>, rva: u64, within: usize, output: &mut [u8]) -> Result<(), SpaceError> {
         loader::read_source_bytes(&self.files, self.storage.as_ref(), node, file, rva as u32, within, output, true)
@@ -1397,8 +1498,9 @@ impl World {
         parameters: deados_parameters::Input<'_>,
         parent: Option<usize>,
     ) -> Result<abi::Spawned, u32> {
+        assert!(self.staged_images.iter().all(Option::is_none));
         let result = self.spawn_image_inner(node, parameters, parent);
-        self.prune_image_sources();
+        self.finish_loader_images();
         result
     }
     fn spawn_image_inner(
@@ -1693,12 +1795,7 @@ impl World {
         self.used[slot] = true;
         self.pids[slot] = pid;
         self.roles[slot] = role;
-        for (_, node) in files.iter().flatten() {
-            self.files
-                .retain_image(*node)
-                .expect("admitted process image");
-        }
-        self.image_files[slot] = files;
+        self.publish_loader_images(slot, files);
         self.modules[slot] = catalog;
         self.module_transactions[slot] = Some(loader::Transaction::startup());
         self.threads[slot] = Some(tid);
@@ -1880,10 +1977,10 @@ impl World {
             .mapped(0, 0);
         self.module_transactions[slot] = None;
         self.modules[slot] = deados_kernel::process::modules::Catalog::new();
-        for (_, node) in self.image_files[slot].iter_mut().filter_map(Option::take) {
-            self.files
-                .release_image(node)
-                .expect("retired process image");
+        for index in 0..loader::MODULES {
+            if let Some(image) = self.image_files[slot][index].take() {
+                self.release_image_backing(image.reference);
+            }
         }
         self.prune_image_sources();
         for data in self.data_modules[slot].iter_mut().filter_map(Option::take) {
@@ -1976,6 +2073,8 @@ impl World {
         }
         assert!(self.image_pool.empty(), "all immutable image frames retired");
         assert!(self.image_sources.empty(), "all persistent PE snapshots retired");
+        assert_eq!(self.image_backings.statistics().objects, 0, "all image backing owners retired");
+        assert!(self.staged_images.iter().all(Option::is_none));
         assert_eq!(
             self.registry_objects.statistics().objects,
             0,

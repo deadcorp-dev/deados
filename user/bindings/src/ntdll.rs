@@ -49,6 +49,66 @@ const _: () = {
     assert!(core::mem::offset_of!(ObjectAttributes, security_descriptor) == 32);
 };
 
+/// Native AMD64 section query classes (NtQuerySection).
+pub const SECTION_BASIC_INFORMATION_CLASS: u32 = 0;
+pub const SECTION_IMAGE_INFORMATION_CLASS: u32 = 1;
+pub const SECTION_RELOCATION_INFORMATION_CLASS: u32 = 2;
+pub const SECTION_ORIGINAL_BASE_INFORMATION_CLASS: u32 = 3;
+
+/// SECTION_BASIC_INFORMATION. The ABI padding is not a returned field.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub struct SectionBasicInformation {
+    pub base_address: u64,
+    pub allocation_attributes: u32,
+    pub padding: u32,
+    pub maximum_size: i64,
+}
+
+/// SECTION_IMAGE_INFORMATION, x64 Windows NT 10 (build 26100 symbols).
+/// The flag byte contains the native image-information bit fields.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub struct SectionImageInformation {
+    pub transfer_address: u64,
+    pub zero_bits: u32,
+    pub padding: u32,
+    pub maximum_stack_size: u64,
+    pub committed_stack_size: u64,
+    pub subsystem_type: u32,
+    pub subsystem_minor_version: u16,
+    pub subsystem_major_version: u16,
+    pub os_major_version: u16,
+    pub os_minor_version: u16,
+    pub image_characteristics: u16,
+    pub dll_characteristics: u16,
+    pub machine: u16,
+    pub image_contains_code: u8,
+    pub image_flags: u8,
+    pub loader_flags: u32,
+    pub image_file_size: u32,
+    pub checksum: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<SectionBasicInformation>() == 24);
+    assert!(core::mem::align_of::<SectionBasicInformation>() == 8);
+    assert!(core::mem::offset_of!(SectionBasicInformation, allocation_attributes) == 8);
+    assert!(core::mem::offset_of!(SectionBasicInformation, maximum_size) == 16);
+    assert!(core::mem::size_of::<SectionImageInformation>() == 64);
+    assert!(core::mem::align_of::<SectionImageInformation>() == 8);
+    assert!(core::mem::offset_of!(SectionImageInformation, maximum_stack_size) == 16);
+    assert!(core::mem::offset_of!(SectionImageInformation, committed_stack_size) == 24);
+    assert!(core::mem::offset_of!(SectionImageInformation, subsystem_type) == 32);
+    assert!(core::mem::offset_of!(SectionImageInformation, subsystem_minor_version) == 36);
+    assert!(core::mem::offset_of!(SectionImageInformation, os_major_version) == 40);
+    assert!(core::mem::offset_of!(SectionImageInformation, image_characteristics) == 44);
+    assert!(core::mem::offset_of!(SectionImageInformation, machine) == 48);
+    assert!(core::mem::offset_of!(SectionImageInformation, image_flags) == 51);
+    assert!(core::mem::offset_of!(SectionImageInformation, loader_flags) == 52);
+    assert!(core::mem::offset_of!(SectionImageInformation, image_file_size) == 56);
+    assert!(core::mem::offset_of!(SectionImageInformation, checksum) == 60);
+};
+
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     pub fn NtCreateSection(
@@ -78,6 +138,13 @@ unsafe extern "system" {
         protection: u32,
     ) -> i32;
     pub fn NtUnmapViewOfSection(process: crate::Handle, base: *const c_void) -> i32;
+    pub fn NtQuerySection(
+        section: crate::Handle,
+        class: u32,
+        information: *mut c_void,
+        length: usize,
+        returned: *mut usize,
+    ) -> i32;
     pub fn NtProtectVirtualMemory(
         process: crate::Handle,
         base: *mut *mut c_void,

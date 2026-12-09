@@ -61,7 +61,7 @@ impl World {
             && task
                 .regions
                 .containing(fault.address, 1)
-                .is_some_and(|region| region.kind == deados_kernel::memory::RegionKind::Image);
+                .is_some_and(|region| region.kind.image());
         // A normal nonpresent access, or a stale image write fault, may
         // resolve a permitted leaf. Genuine read-only/NX faults stay denied.
         if image_write || (fault.error & !0x16 == 0 && fault.error & 4 != 0) {

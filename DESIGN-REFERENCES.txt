@@ -84,3 +84,12 @@ independent Rust transport sequencing, bounded waits and per-port admission;
 no Linux input driver code is copied. The conventional pointing-device
 commands and relative compatibility mode are documented in the Synaptics
 PS/2 TouchPad Interfacing Guide (2011), sections 3 and 5.
+
+The native section-information declarations follow Microsoft NtQuerySection
+documentation (https://learn.microsoft.com/en-us/windows/win32/devnotes/ntquerysection)
+and the Windows 11 24H2 x64 public-symbol type layout, as documented at
+https://www.vergiliusproject.com/kernels/x64/windows-11/24h2/_SECTION_IMAGE_INFORMATION.
+The Rust query implementation reads independently validated PE metadata;
+observable flags, lengths, field values and status precedence were checked
+using a native Windows 11 build 26100 API probe. No Windows implementation
+code or third-party library is incorporated.

@@ -228,6 +228,34 @@ pub fn image_segments<'a>(file: &'a File<'_>, base: u64) -> impl Iterator<Item =
                 }),
         )
 }
+/// Clip the PE geometry to a view's image-relative interval. The
+/// returned addresses are in the view, not relative to the PE file offset.
+pub fn image_view_segments<'a>(
+    file: &'a File<'_>, base: u64, offset: u64, bytes: u64,
+) -> impl Iterator<Item = Segment> + 'a {
+    image_segments(file, 0).filter_map(move |segment| {
+        let start = segment.base.max(offset);
+        let end = (segment.base + segment.bytes).min(offset + bytes);
+        (start < end).then(|| Segment {
+            base: base + start - offset,
+            bytes: end - start,
+            protection: segment.protection,
+        })
+    })
+}
+pub fn include_image_view_demand(
+    file: &File<'_>, base: u64, offset: u64, bytes: u64, demand: &mut MappingDemand,
+) -> Result<(), SpaceError> {
+    for segment in image_view_segments(file, base, offset, bytes) {
+        if segment.protection == Protection::ReadWrite {
+            demand.include_deferred_private(segment.base, segment.bytes)?;
+        } else {
+            demand.include_reusable(segment.base, segment.bytes)?;
+        }
+    }
+    Ok(())
+}
+
 /// Common executable/DLL admission geometry. Unpatched writable pages
 /// require private commitment; actual patch targets stay eager and are
 /// admitted by the mapping owner after all fixups have been resolved.

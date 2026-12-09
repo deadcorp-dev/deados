@@ -12,8 +12,17 @@ use deados_kernel::{
 
 // One live retained backing per checked file identity, including tentative
 // metadata until the stopped loader publishes or rolls back its catalogue.
-const CAPACITY: usize = super::SLOTS * super::loader::MODULES;
+pub(super) const CAPACITY: usize =
+    (super::SLOTS + 1) * super::loader::MODULES + 8;
 const _: () = assert!(CAPACITY <= 512);
+/// Shared backing descriptor. The owning ObjectStore reference protects
+/// both the file identity and the lifetime of the parsed source.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ImageBacking {
+    pub(super) node: Node<'static>,
+    pub(super) file: deados_pe::File<'static>,
+}
+
 struct Entry {
     node: Node<'static>,
     snapshot: Snapshot,
@@ -51,26 +60,25 @@ impl ImageSources {
     pub(super) fn discard(&mut self, memory: &mut PhysicalMemory<'_>, snapshot: WritableSnapshot) {
         self.arena.discard(memory, snapshot);
     }
-    /// SAFETY: only stopped loader operations and catalogue copies covered
-    /// by the image-file lease may hold this borrowed file. Every retired
-    /// catalogue and transaction must end before pruning the source.
-    pub(super) unsafe fn lookup(&self, node: Node<'static>) -> Option<deados_pe::File<'static>> {
-        let entry = self
+    pub(super) fn report_reuse(&self, node: Node<'static>) {
+        if let Some(entry) = self
             .entries
             .iter()
             .flatten()
-            .find(|e| e.node.same_file(node))?;
-        let _ = writeln!(
-            Serial::emergency(),
-            "deados: image source reused file={:#x} pages={} metadata={}",
-            node.identifier(),
-            entry.snapshot.pages(),
-            entry.file.full_bytes().is_none()
-        );
-        Some(entry.file)
+            .find(|e| e.node.same_file(node))
+        {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: image source reused file={:#x} pages={} metadata={}",
+                node.identifier(),
+                entry.snapshot.pages(),
+                entry.file.full_bytes().is_none()
+            );
+        }
     }
-    /// SAFETY: same lifetime contract as lookup. The writable loan ended
-    /// before sealing. Parse only the retained backing and retire on error.
+    /// SAFETY: the caller must keep an image backing reference for the
+    /// returned file, and end all catalogue copies before pruning it.
+    /// The writable loan ended before sealing.
     pub(super) unsafe fn insert(
         &mut self,
         memory: &mut PhysicalMemory<'_>,
@@ -79,6 +87,7 @@ impl ImageSources {
         raw_length: usize,
         selected: Option<usize>,
     ) -> Result<deados_pe::File<'static>, u32> {
+        assert!(!self.entries.iter().flatten().any(|entry| entry.node.same_file(node)));
         let snapshot = self.arena.seal(writable);
         let slot = snapshot.slot();
         assert!(self.entries[slot].is_none());

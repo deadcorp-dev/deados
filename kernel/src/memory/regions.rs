@@ -4,16 +4,20 @@ use super::Protection;
 pub enum RegionKind {
     Private,
     Image,
+    ImageSection,
     Stack,
     ProcessData,
     Mapped,
 }
 impl RegionKind {
+    pub const fn image(self) -> bool {
+        matches!(self, Self::Image | Self::ImageSection)
+    }
     pub const fn win32(self) -> u32 {
         match self {
-            Self::Image => 0x1000000, // MEM_IMAGE
-            Self::Mapped => 0x40000,  // MEM_MAPPED
-            _ => 0x20000,             // MEM_PRIVATE
+            Self::Image | Self::ImageSection => 0x1000000, // MEM_IMAGE
+            Self::Mapped => 0x40000,                       // MEM_MAPPED
+            _ => 0x20000,                                  // MEM_PRIVATE
         }
     }
 }

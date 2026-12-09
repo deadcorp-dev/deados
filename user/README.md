@@ -183,8 +183,8 @@ require PROCESS_VM_OPERATION. Queries require PROCESS_QUERY_INFORMATION as
 specified by the public VirtualQueryEx contract; query-limited-only handles
 are not admitted by this initial profile. This profile does not allow
 protection changes to loader-owned images, managed stacks, resource views or
-system data. Image allocation protection reports DeadOS's actual loader
-policy, not Windows's execute-write-copy image policy. Guard, private-memory
+system data. Loader-owned image allocation protection reports DeadOS's
+loader policy; native SEC_IMAGE views report PAGE_EXECUTE_WRITECOPY. Guard, private-memory
 PAGE_WRITECOPY protection and cache modifiers remain unsupported; data-section
 copy-on-write views and optional private paging are described below.
 The lower virtual address range is not available to the private allocator. The `vm_protection_services.rs`
@@ -223,8 +223,8 @@ close removes the object's name while retained views keep backing alive.
 Multiple views and processes map the same counted physical frames with
 independent read-only/read-write page permissions. Native map/unmap checks
 PROCESS_VM_OPERATION and section access, 64 KiB offset/base alignment,
-view bounds, map conflicts, and output pointers. VirtualQuery reports those
-views as MEM_MAPPED. View teardown and process exit retire every frame
+view bounds, map conflicts, and output pointers. VirtualQuery reports data
+views as MEM_MAPPED and native image views as MEM_IMAGE. View teardown and process exit retire every frame
 reference before releasing the section and any file identity lease.
 
 This bounded profile supports SEC_COMMIT pagefile-backed and local data-file
@@ -234,6 +234,108 @@ retain it, with their own fixed maximum sizes and view protections. A writable
 section requires read and write data rights. File identity leases outlive file
 and mapping handles while any view survives. Read-only and write-copy sections
 may coexist with executable image leases; shared-writable sections exclude images.
+
+### Native SEC_IMAGE views
+
+NtCreateSection and CreateFileMappingW support ordinary file-backed x64
+SEC_IMAGE sections. Each section object retains a counted reference to the
+same validated image backing used by executable and DLL loader modules,
+rather than a shared data-file backing. The backing owns the file identity
+and one image-file lease. Independent named/unnamed handles and views
+retain the section object; closing the original file and section handles
+does not retire mapped image pages. The final module or section reference
+releases the backing, allowing file mutation and snapshot retirement.
+Creation validates file rights for the requested section protection.
+Native mapping validates section rights for the requested view protection
+and the target process's VM operation right; actual leaf protections follow
+PE section flags, not the request. Win32 named opens translate
+FILE_MAP_EXECUTE to the native section access bit; an existing named
+section cannot be opened with zero desired access. See the public
+[ZwCreateSection](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatesection),
+[ZwMapViewOfSection](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwmapviewofsection)
+and [CreateFileMappingW](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw)
+contracts.
+
+Full and partial views map PE virtual RVAs (not raw file offsets), with
+64 KiB base/offset alignment and page-rounded size. MaximumSize bounds
+the section; zero uses the complete SizeOfImage. Explicit address
+conflicts refuse mapping, while unspecified bases prefer ImageBase plus
+the view offset and choose an available alternative if necessary. A
+displaced view returns the successful informational status
+STATUS_IMAGE_NOT_AT_BASE. The native image view does not bind imports,
+register a DLL, execute initializers or apply loader relocations; the
+preferred base is the canonical source base in this non-ASLR profile.
+A normal LoadLibrary remains an independent binding operation over the
+same immutable source. Only byte-identical immutable physical pages are
+shared with raw views.
+
+The same demand-paged image owner handles reads, initialized COW pages
+and clean refault. Reserved gaps remain MEM_RESERVE within MEM_IMAGE;
+readable headers and code report their PE protections. AllocationProtect
+is PAGE_EXECUTE_WRITECOPY; initialized writable pages report PAGE_WRITECOPY
+until a private write. Completely zero-filled writable image pages
+initially report PAGE_WRITECOPY but become private PAGE_READWRITE on first
+read or write, as observed in Windows 11 Pro build 26100 x64. RAM and disk
+commitments are reserved before publication. Kernel output privatizes
+the destination before copying. Modified pages use private paging;
+FlushViewOfFile succeeds without writing private image bytes to the file.
+Unmap accepts an interior address, even a reserved hole, retires the full
+view and returns its charges, backing loans and metadata; the same
+lifetime applies to remotely mapped views and process exit.
+
+This is a limited image-section profile: normal x64 PE layout supported
+by the loader's validated source parser, boot files and persistent C:
+sources. ASLR, SEC_IMAGE_NO_EXECUTE, inherited views, execute-only and
+writable-executable sections, shared-writable PE sections, and image
+VirtualProtect are not implemented.
+The inactive Windows image-cache distinction in extension-error statuses
+is not retained after the last DeadOS image lease; an active source
+rejects an oversized maximum with STATUS_SECTION_TOO_BIG, and a first
+extension failure reports STATUS_SECTION_NOT_EXTENDED.
+
+### Section information queries
+
+NtQuerySection is exported through the shared NTDLL provider. It requires
+SECTION_QUERY (1) on a real section handle, not a mapping address or
+file handle. The supported x64 classes are:
+
+| Class | Record size | Returned fields |
+| --- | ---: | --- |
+| SectionBasicInformation (0) | 24 | Base address (zero for the supported non-based sections), allocation attributes, maximum size |
+| SectionImageInformation (1) | 64 | Canonical transfer address, stack reserve/commit, subsystem and OS versions, characteristics, machine, code and image flags, loader flags, raw file length and checksum |
+| SectionRelocationInformation (2) | 8 | Canonical section relocation delta |
+| SectionOriginalBaseInformation (3) | 8 | Original PE ImageBase |
+
+The layouts follow Microsoft's
+[NtQuerySection documentation](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntquerysection)
+and the
+[Windows 11 24H2 x64 symbol layout](https://www.vergiliusproject.com/kernels/x64/windows-11/24h2/_SECTION_IMAGE_INFORMATION).
+The ABI declarations have explicit size, alignment and offset checks.
+Basic information reports SEC_COMMIT for anonymous sections, SEC_FILE
+for data files, and SEC_IMAGE | SEC_FILE for images. Anonymous maxima
+are page rounded; data and image section maxima retain their original
+byte sizes independently of backing growth and page-rounded views.
+No image payload must become resident to query metadata: the validated
+complete or compact source already retains the necessary PE headers.
+Image code presence follows SizeOfCode or an executable section, as
+observed on build 26100; ordinary native images return the true raw
+file size and optional-header values, including unrounded stack sizes.
+In this non-ASLR profile the canonical section relocation delta is zero
+even when a view maps elsewhere; the transfer address uses the canonical
+preferred base and entry RVA. Managed CLR image-information flags are
+not supported; those class-1 queries fail rather than return made-up flags.
+
+Like the Windows 11 reference, the query checks the entire declared
+writable output span, four-byte record alignment and optional result
+length pointer before class, required length and handle validation.
+The return-length pointer itself may be unaligned; it is stored last,
+including if it overlaps the record. Short valid buffers and failed
+queries do not publish record bytes or a success length. Oversized
+buffers leave their extra bytes untouched. The four ABI padding bytes
+in the basic record are not written; the image record has initialized
+padding. Image-only queries on data or anonymous sections return
+STATUS_SECTION_NOT_IMAGE; unsupported information classes report
+STATUS_INVALID_INFO_CLASS (including class 4 on the native reference).
 
 The stopped-root dispatcher uses the same backing for ordinary `ReadFile` and
 `WriteFile` (including native File services) while a section exists. Reads
@@ -595,9 +697,17 @@ existing 1 MiB I/O staging limit and C: persistent-store file limit
 still apply. A file whose metadata genuinely occupies many pages must
 still retain those pages.
 
-One retained source is keyed by the checked volume file identity. Live
-image-file leases exclude data mutation and deletion. Additional loads
-reuse the same parsed metadata without recapturing the complete file.
+One reference-counted image backing is keyed by the checked volume file
+identity. Its file lease excludes data mutation and deletion. Additional
+loads and native image sections retain the same parsed source without
+recapturing the complete file or opening another backing lease.
+The stopped loader stages counted references before preparing mappings
+and transfers them to module records only after successful publication.
+Failed graph admission or mapping drops the staged references; a failed
+DLL attach retires the newly published modules via ordinary unload.
+The backing table has room for the current per-process module limits,
+one complete staged graph and the native section-object limit (120
+distinct sources); resource-only mappings retain their separate file leases.
 The PE decoder retains the checked import/ordinal/name/forwarder and
 relocation tables, including malformed unused export lookup ranges so
 later lookup errors are unchanged. Staged/rollback catalogues share the
@@ -694,8 +804,9 @@ and [VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi
 Loader rollback, unload and exit return untouched charges, frame loans,
 private PFNs and used slots. Predictive read-ahead is still limited
 to ordinary private VM reservations. Relocation/IAT target pages
-remain eager, BSS pages remain private on first touch, and application
-SEC_IMAGE sections and image VirtualProtect are not implemented.
+remain eager in loader-bound images, BSS pages remain private on first
+touch, and image VirtualProtect is not implemented. Raw SEC_IMAGE views
+use the original source layout without applying loader patches.
 The native bootstrap verification path retains its eager mapper.
 
 A clean materialized image leaf retains its original source provenance.
@@ -815,8 +926,8 @@ work against live mapped files: resident shared data takes precedence over
 published bytes, cold runs use scoped readers, and post-commit alias refresh
 uses the retained patch snapshot rather than allocating new shared PFNs.
 Loader and resource staging limits are unchanged.
-Application-created executable/SEC_IMAGE sections, inherited views
-and custom security descriptors are also unsupported. No third-party
+SEC_IMAGE_NO_EXECUTE, inherited views and custom security descriptors
+are also unsupported. No third-party
 dependency is used.
 
 `user/tests/section_services.rs` checks named and unnamed lifetime, duplicate
@@ -1461,6 +1572,71 @@ STATUS_IN_PAGE_ERROR on the first launch and success on retry.
 Owner tests cover ordinary and disk charges, failed copy rollback,
 exact PFN identity, exclusive fallback, clean discard without paging
 I/O, output-range protection and last-owner retirement.
+
+The `image-section-services` probe maps a copied persistent DLL directly
+using native section calls and the Win32 file-mapping providers. Build
+`tests/modules/stream_patch_fixture.rs` as `raw-image.dll` (x64 cdylib,
+/noentry, /nodefaultlib, /base:0x1bb000000, /dynamicbase:no); build it
+again as `raw-image-gaps.dll` adding /align:65536. Build
+`tests/modules/bss_image_fixture.rs` as `raw-image-bss.dll` (same
+options, /base:0x1bd000000, no /align override). In the guest run
+`image-section-services c:` (Windows: an independent scratch directory);
+`image-section-services layouts` checks reserved gaps and 16 MiB BSS
+protection and zero-fill. The primary test validates native creation
+errors, access rights, preferred/displaced and clipped views, raw
+relocation bytes versus a normally loaded DLL, COW and kernel output
+across two pages, named section opening, closed source/section handles,
+mapping and unmapping in a child process synchronized by events,
+working-set trim, file non-mutation, reload and final deletion.
+Both modes passed unchanged on Windows 11 Pro 26100 x64 at medium
+integrity and on DeadOS; the primary probe failed at its first
+SEC_IMAGE creation check (status 24) before this implementation.
+The final guest runs passed on four cores with paging and one core
+without it; the layout probe also passed in an 80 MiB four-core
+guest. Earlier writable-image and data-section COW/persistence probes
+passed. Owner tests check partial geometry, private admission rollback
+and RAM/disk zero-tail transitions without reading untouched slots.
+
+The additional `image-section-services loader-first c:` mode uses a copy
+of `raw-image.dll` and the existing `loader-fail.dll` fixture
+(`tests/modules/loader_pressure.rs`, built with `--cfg loader_fail` and
+the `initialize` entry). It checks both final-owner orders: a native section
+survives module unload and working-set trim; a reloaded module survives
+section handle closure and unmap. Deletion remains blocked until the final
+owner is retired. The failed DLL attach also preserves an existing raw
+section and its refaultable bytes, and unmap releases the final lease.
+The same final probe passed on Windows 11 Pro build 26100 x64 at medium
+integrity, session 1, and on four-core DeadOS guests with 256 MiB and
+80 MiB RAM, as well as a one-core guest without paging. The serial trace
+showed one capture, two reuses and one retirement for the loader-first
+file, and one capture, one reuse and one retirement for the rejected DLL.
+The original raw-image, section-query, persistent-source, two-process
+loading, loader-demand and injected patch-read failure probes also
+passed. Clean shutdown asserts that no backing references or persistent
+snapshots remain.
+
+The `section-query-services` probe resolves NtQuerySection dynamically
+so it exercises the same binary before and after the export exists.
+Build `raw-image.dll` as in the preceding SEC_IMAGE probe, then run
+`python tests/modules/section_query_fixture.py raw-image.dll query-image.dll`
+with the test artifact paths. Build `section_query_data_fixture.rs` as
+`query-data.dll` (x64 cdylib, /noentry, /nodefaultlib, /base:0x400000,
+/dynamicbase:no). Include the existing `stream-patch.dll` as the ASLR
+reference. Run `section-query-services c:` in DeadOS and supply a
+writable scratch folder on Windows. The probe checks all four classes,
+named objects and query-only rights, byte-sized maxima across data-file
+growth, untouched padding and excess output, pointer and length errors,
+non-image rejection, original/relocation bases, complete header
+information for a native DLL and a data-only image, and cross-page
+kernel output into two clean image COW leaves. It also checks trim,
+unmap, closed file/section handles and final deletion. The same probe
+passed on Windows 11 Pro build 26100 x64, medium integrity, session 1
+and on DeadOS; the preceding provider failed at export lookup (61).
+The PE unit test verifies distinct metadata values for both full and
+compact retained sources. The same query API passed on single-core
+and four-core guests, with and without paging, and in an 80 MiB four-core
+guest. Windows ASLR changes the canonical transfer and relocation values
+for the dynamic-base fixture; DeadOS reports its actual non-ASLR source.
 
 Streaming discovery tests start with unrelated scratch bytes and fetch
 only requested pages, including headers, separated import/export and
