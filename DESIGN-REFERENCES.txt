@@ -76,3 +76,11 @@ Persistent file-backed page-in and pending-buffer capture use independent
 range reads of the current published filesystem bank, cluster chain or
 data attribute, checked against the last published bytes before a
 mapping frame or captured result can be exposed.
+
+The polled i8042 initialization follows IBM Hardware Interface Technical
+Reference, Common Interfaces (October 1990), Keyboard/Auxiliary Device
+Controller (https://ardent-tool.com/docs/pdf/ibm_hitrc07.pdf). DeadOS uses
+independent Rust transport sequencing, bounded waits and per-port admission;
+no Linux input driver code is copied. The conventional pointing-device
+commands and relative compatibility mode are documented in the Synaptics
+PS/2 TouchPad Interfacing Guide (2011), sections 3 and 5.

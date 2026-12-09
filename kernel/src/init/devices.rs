@@ -1,5 +1,6 @@
 //! Enumerate the proven firmware devices and start their matched built-ins.
 use crate::drivers::{
+    bootlog,
     display::Display,
     input::Controller,
     rtl8139::{Adapter, Rtl8139},
@@ -26,7 +27,7 @@ impl Devices {
         bochs: Option<crate::drivers::bochs::Bochs>,
         device_start: u64,
         device_end: u64,
-    ) -> (Self, Display, Controller, Option<Ata>) {
+    ) -> (Self, Display, Option<Controller>, Option<Ata>) {
         let mut manager = Manager::new().expect("PnP owner");
         let resources = [
             Resource::Memory {
@@ -84,13 +85,19 @@ impl Devices {
         let display_owner = display_owner
             .expect("configured boot display")
             .expect("firmware display");
+        bootlog::line(format_args!("deados: boot: initializing i8042 keyboard/mouse"));
         let input_owner = manager.start(input, registry, "i8042", || {
-            Controller::initialize().map(Some).map_err(|_| 0xc0000185)
+            Controller::initialize().map(Some)
         });
         report(&manager, input);
-        let input_owner = input_owner
-            .expect("configured i8042 controller")
-            .expect("required PS/2 devices");
+        let input_owner = match input_owner {
+            Ok(owner) => owner,
+            Err(error) => {
+                bootlog::line(format_args!("deados: boot: continuing without PS/2 input ({error:?})"));
+                None
+            }
+        };
+        bootlog::line(format_args!("deados: boot: probing legacy ATA disk"));
         let disk_owner =
             manager.start(storage, registry, "ata", || match unsafe { Ata::probe() } {
                 Ok(device) => Ok(Some(device)),
@@ -107,6 +114,7 @@ impl Devices {
         };
         let mut network_id = None;
         let mut network = None;
+        bootlog::line(format_args!("deados: boot: probing PCI RTL8139 Ethernet"));
         if let Some(adapter) = Adapter::find() {
             let _ = writeln!(
                 Serial::emergency(),
@@ -140,6 +148,10 @@ impl Devices {
                 }
             }
         }
+        if network_id.is_none() {
+            bootlog::line(format_args!("deados: boot: no RTL8139 detected"));
+        }
+        bootlog::line(format_args!("deados: boot: probing PCI VirtIO block devices"));
         let mut external = core::array::from_fn(|_| None);
         let mut external_ids = [None; virtblk::DISKS];
         const INSTANCES: [&str; virtblk::DISKS] = [
@@ -197,12 +209,11 @@ impl Devices {
 
 fn report(manager: &Manager<9>, id: DeviceId) {
     let device = manager.device(id).unwrap();
-    let _ = writeln!(
-        Serial::emergency(),
+    bootlog::line(format_args!(
         "deados: device instance={} service={} state={:?} failure={:?}",
         device.instance,
         device.service.unwrap_or(""),
         device.state,
         device.failure
-    );
+    ));
 }

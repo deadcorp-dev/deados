@@ -69,7 +69,7 @@ impl Devices {
     pub(crate) fn quiesce(
         &mut self,
         display: &mut Display,
-        input: &mut Controller,
+        input: &mut Option<Controller>,
         storage: Option<&mut DataVolume>,
         mut paging: Option<&mut PagingDevice>,
     ) {
@@ -122,9 +122,16 @@ impl Devices {
                 );
             }
         }
-        self.manager
-            .stop(self.input, || input.stop().map_err(|_| 0xc0000185))
-            .expect("input quiescence");
+        if let Some(mut input) = input.take() {
+            if let Err(error) = self.manager.stop(self.input, || {
+                input.stop().map_err(|failure| {
+                    let _ = writeln!(Serial::emergency(), "deados: i8042 stop failed: {failure:?}");
+                    0xc0000185
+                })
+            }) {
+                let _ = writeln!(Serial::emergency(), "deados: optional input stop failed: {error:?}");
+            }
+        }
         self.manager
             .stop(self.display, || {
                 display.clear(0);

@@ -1,119 +1,145 @@
-//! Sole owner of i8042 command/data ports and both PS/2 channels.
-use crate::arch::{in8, out8};
-use deados_kernel::drivers::input::{Decoder, Event};
+//! Sole owner of i8042 ports. Protocol sequencing is independently testable.
+use crate::{
+    arch::{in8, out8},
+    drivers::{
+        bootlog,
+        clock::{Clock, ticks},
+    },
+};
+use deados_kernel::drivers::input::{
+    Decoder, Event,
+    ps2::{self, Bus},
+};
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Error {
-    Timeout,
-    Controller,
-    Device,
+struct Ports {
+    hz: u64,
+    start: u64,
+    polls: u32,
 }
+impl Ports {
+    fn new() -> Self {
+        let hz = Clock::calibrate_tsc().unwrap_or(0);
+        if hz == 0 {
+            bootlog::line(format_args!(
+                "deados: i8042 calibration unavailable; using bounded poll fallback"
+            ));
+        }
+        Self {
+            hz,
+            start: 0,
+            polls: 0,
+        }
+    }
+}
+impl Bus for Ports {
+    fn status(&mut self) -> u8 {
+        unsafe { in8(0x64) }
+    }
+    fn read_data(&mut self) -> u8 {
+        unsafe { in8(0x60) }
+    }
+    fn write_command(&mut self, value: u8) {
+        // The protocol owner admitted the input buffer before writing.
+        unsafe { out8(0x64, value) }
+    }
+    fn write_data(&mut self, value: u8) {
+        unsafe { out8(0x60, value) }
+    }
+    fn begin_wait(&mut self) {
+        self.start = ticks();
+        self.polls = 0;
+    }
+    fn expired(&mut self) -> bool {
+        self.polls += 1;
+        // Bounded even if firmware has no usable PIT/TSC calibration or the
+        // sampled TSC stops advancing. Real controllers may respond slowly.
+        if self.polls >= 2_000_000
+            || (self.hz != 0 && ticks().wrapping_sub(self.start) >= self.hz / 2)
+        {
+            return true;
+        }
+        core::hint::spin_loop();
+        false
+    }
+    fn settle(&mut self) {
+        if self.hz == 0 {
+            // Status reads have no side effects; keep the fallback bounded.
+            for _ in 0..16 {
+                let _ = self.status();
+            }
+            return;
+        }
+        let start = ticks();
+        let delay = self.hz.div_ceil(125_000); // 8 us (IBM Type 1: at least 7 us)
+        for _ in 0..100_000 {
+            if ticks().wrapping_sub(start) >= delay {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
 pub(crate) struct Controller {
+    ports: Ports,
+    keyboard: bool,
+    mouse: bool,
     decoder: Decoder,
 }
 impl Controller {
-    /// Before USER input registration, stop both channels and discard firmware
-    /// receive state. Afterwards this object owns every status/data read.
-    pub(crate) fn initialize() -> Result<Self, Error> {
-        Self::command(0xad)?;
-        Self::command(0xa7)?;
-        for _ in 0..64 {
-            if Self::status() & 1 == 0 {
-                break;
-            }
-            // SAFETY: initialization has sole ownership of the receive register.
-            unsafe {
-                in8(0x60);
+    /// PnP donates exclusive ports before this call. Publish only successfully
+    /// configured channels; failed channels are inhibited by the protocol.
+    pub(crate) fn initialize() -> Result<Self, u32> {
+        let mut ports = Ports::new();
+        let result = ps2::start(&mut ports).map_err(|error| {
+            bootlog::line(format_args!("deados: i8042 controller failed: {error:?}"));
+            0xc0000185u32
+        })?;
+        bootlog::line(format_args!("deados: i8042 config={:#04x}", result.config));
+        for (name, channel) in [("keyboard", result.keyboard), ("mouse", result.mouse)] {
+            match channel {
+                Ok(()) => bootlog::line(format_args!("deados: i8042 {name} started")),
+                Err(error) => bootlog::line(format_args!("deados: i8042 {name} failed: {error:?}")),
             }
         }
-        if Self::status() & 1 != 0 {
-            return Err(Error::Controller);
+        let keyboard = result.keyboard.is_ok();
+        let mouse = result.mouse.is_ok();
+        if !keyboard && !mouse {
+            return Err(0xc0000185);
         }
-        Self::command(0x20)?;
-        let config = Self::receive(false)?;
-        Self::command(0x60)?;
-        Self::data((config & !0x33) | 0x40)?; // polling, both clocks, set-1 translation
-        Self::command(0xae)?;
-        Self::command(0xa8)?;
-        Self::device(false, 0xf6)?;
-        Self::device(false, 0xf4)?;
-        Self::device(true, 0xf6)?;
-        Self::device(true, 0xf4)?;
         Ok(Self {
+            ports,
+            keyboard,
+            mouse,
             decoder: Decoder::default(),
         })
     }
-    fn status() -> u8 {
-        // SAFETY: this controller is the only i8042 port owner.
-        unsafe { in8(0x64) }
+
+    pub(crate) fn channels(&self) -> (bool, bool) {
+        (self.keyboard, self.mouse)
     }
-    fn writable() -> Result<(), Error> {
-        for _ in 0..100_000 {
-            if Self::status() & 2 == 0 {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err(Error::Timeout)
+
+    pub(crate) fn stop(&mut self) -> Result<(), ps2::Failure> {
+        self.keyboard = false;
+        self.mouse = false;
+        ps2::stop(&mut self.ports)
     }
-    fn command(value: u8) -> Result<(), Error> {
-        Self::writable()?;
-        unsafe {
-            out8(0x64, value);
-        }
-        Ok(())
-    }
-    fn data(value: u8) -> Result<(), Error> {
-        Self::writable()?;
-        unsafe {
-            out8(0x60, value);
-        }
-        Ok(())
-    }
-    fn receive(auxiliary: bool) -> Result<u8, Error> {
-        for _ in 0..100_000 {
-            let status = Self::status();
-            if status & 1 != 0 {
-                let byte = unsafe { in8(0x60) };
-                if status & 0xc0 != 0 {
-                    return Err(Error::Controller);
-                }
-                if (status & 0x20 != 0) == auxiliary {
-                    return Ok(byte);
-                }
-                // Input has not been published during device initialization.
-            }
-            core::hint::spin_loop();
-        }
-        Err(Error::Timeout)
-    }
-    fn device(auxiliary: bool, value: u8) -> Result<(), Error> {
-        for _ in 0..3 {
-            if auxiliary {
-                Self::command(0xd4)?;
-            }
-            Self::data(value)?;
-            match Self::receive(auxiliary)? {
-                0xfa => return Ok(()),
-                0xfe => continue,
-                _ => return Err(Error::Device),
-            }
-        }
-        Err(Error::Device)
-    }
-    pub(crate) fn stop(&mut self) -> Result<(), Error> {
-        Self::device(false, 0xf5)?;
-        Self::device(true, 0xf5)?;
-        Self::command(0xad)?;
-        Self::command(0xa7)
-    }
+
     pub(crate) fn next(&mut self) -> Option<Event> {
         for _ in 0..32 {
-            let status = Self::status();
-            if status & 1 == 0 {
+            let status = self.ports.status();
+            if status == 0xff || status & 1 == 0 {
                 return None;
             }
-            let byte = unsafe { in8(0x60) };
+            self.ports.settle();
+            let byte = self.ports.read_data();
+            if if status & 0x20 != 0 {
+                !self.mouse
+            } else {
+                !self.keyboard
+            } {
+                continue;
+            }
             if let Some(event) = self.decoder.feed(status, byte) {
                 return Some(event);
             }

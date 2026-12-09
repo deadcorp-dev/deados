@@ -1,6 +1,7 @@
 //! Shared i8042 byte-stream decoding. Window focus and cursor position are USER state.
 mod keyboard;
 mod mouse;
+pub mod ps2;
 pub use keyboard::{KeyEvent, Modifiers};
 pub use mouse::PointerEvent;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -22,7 +22,7 @@
 ## Overview
 
 DeadOS targets compatibility with Microsoft's NT 10 kernel and Windows
-applications. Version **0.1.50** boots to a desktop and includes:
+applications. Version **0.1.51** boots to a desktop and includes:
 
 | Component | Current capabilities |
 | --- | --- |
@@ -69,6 +69,20 @@ python scripts/build.py --iso
 | `target/deados-data.raw` | Persistent data disk, created only if absent |
 
 Existing data disks are preserved.
+
+For physical PC bring-up, the GRUB menu defaults to **verbose boot**. GRUB
+reports kernel and module loading; after the kernel validates its BGRX
+framebuffer it shows CPU, memory, device and desktop-startup checkpoints and
+fatal boot exceptions. **Stop at boot checkpoint** retains the diagnostics
+before launching any desktop process. **Normal boot** uses the usual desktop
+scanout. The kernel also logs to COM1 at 115200 baud. If no kernel diagnostics
+appear, capture the last GRUB message: failures before the framebuffer is
+validated cannot yet be displayed by the kernel.
+
+PS/2 keyboard and mouse initialization is independent. An unresponsive or
+unsupported channel is reported and inhibited; the other channel can remain
+usable. The desktop can start without PS/2 input, but USB HID and advanced
+Synaptics touchpad modes are not yet supported.
 
 ## Run
 

@@ -437,7 +437,7 @@ pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64) {
         Ok(())
     })();
     if let Err(reason) = result {
-        let _ = writeln!(serial, "deados: SMP limited: {reason}");
+        crate::drivers::bootlog::line(format_args!("deados: SMP limited: {reason}"));
     }
     let _ = writeln!(
         serial,

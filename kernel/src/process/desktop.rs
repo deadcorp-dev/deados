@@ -6,7 +6,7 @@ use crate::{
         physical::{self, Physical},
         user::Context,
     },
-    drivers::{clock::Clock, display::Display, input::Controller, serial::Serial},
+    drivers::{bootlog, clock::Clock, display::Display, input::Controller, serial::Serial},
 };
 use core::{cell::RefCell, fmt::Write, mem::MaybeUninit};
 use deados_abi as abi;
@@ -177,7 +177,7 @@ pub(crate) struct World {
     verify_providers: bool,
     pub(crate) gui: Session<'static>,
     pub(crate) display: Display,
-    input: Controller,
+    input: Option<Controller>,
     pub(crate) cursor: Cursor,
     pub(crate) clock: Clock,
     cpu_times: [u64; 3], // idle, kernel excluding idle, user, in TSC ticks
@@ -197,7 +197,7 @@ pub(crate) unsafe fn run(
     boot: &deados_bootinfo::BootInfo<'static>,
     mut memory: PhysicalMemory<'static>,
     display: Display,
-    input: Controller,
+    input: Option<Controller>,
     cursor: Cursor,
     services: crate::init::Services,
 ) -> ! {
@@ -216,6 +216,7 @@ pub(crate) unsafe fn run(
         disk,
     } = services;
     let [d, e, f, g, paging_disk] = core::mem::take(&mut devices.external);
+    bootlog::line(format_args!("deados: boot: mounting storage volumes"));
     let mut storage = unsafe { crate::init::storage::mount(&mut files, disk, [d, e, f, g]) }
         .expect("owned data volume mount");
     let paging = paging_disk.map(crate::io::PagingDevice::mount);
@@ -240,11 +241,10 @@ pub(crate) unsafe fn run(
             }
         }
     }
-    let _ = writeln!(
-        Serial::emergency(),
+    bootlog::line(format_args!(
         "deados: persistent storage mounted={}",
         storage.is_some()
-    );
+    ));
     if boot
         .command()
         .split_ascii_whitespace()
@@ -270,6 +270,7 @@ pub(crate) unsafe fn run(
         "deados: namespace nodes={} boot_modules=immutable",
         files.entries().count()
     );
+    bootlog::line(format_args!("deados: boot: loading desktop fonts"));
     let font =
         crate::init::fonts::load(&files, &registry, unsafe { &mut *(&raw mut FONT_SCRATCH) });
     let _ = writeln!(
@@ -277,10 +278,13 @@ pub(crate) unsafe fn run(
         "deados: GDI fonts loaded files=8 substitutions=registry"
     );
     let (width, height) = display.dimensions();
+    bootlog::line(format_args!("deados: boot: initializing graphical session"));
     let gui = Session::new(unsafe { &mut *(&raw mut ARENA) }, font, width, height);
+    bootlog::line(format_args!("deados: boot: discovering ACPI power control"));
     let discovered = arch::power::discover(boot);
     let _ = writeln!(Serial::emergency(), "deados: firmware sleep={discovered:?}");
     let sleep = discovered.ok();
+    bootlog::line(format_args!("deados: boot: calibrating platform clock"));
     let clock = Clock::new().expect("platform time owner");
     let boot_version = crate::init::environment::version(&registry);
     let physical_pages = memory.ram_pages() as u64;
@@ -371,6 +375,7 @@ pub(crate) unsafe fn run(
     }
     let (root, context, teb) = {
         let world = unsafe { &mut *pointer };
+        bootlog::line(format_args!("deados: boot: creating initial user process"));
         world
             .spawn(
                 if verify_providers {
@@ -383,6 +388,10 @@ pub(crate) unsafe fn run(
                 None,
             )
             .expect("initial process");
+        bootlog::line(format_args!("deados: boot: desktop process ready; handing off display"));
+        if boot.command().split_ascii_whitespace().any(|v| v == "verbose-boot") {
+            crate::init::start_scanout(&mut world.display, &mut world.cursor);
+        }
         world.next()
     };
     unsafe {
@@ -2043,7 +2052,7 @@ impl World {
             self.clock.milliseconds(),
             self.clock.file_time().unwrap_or(0) as u64,
         );
-        while let Some(event) = self.input.next() {
+        while let Some(event) = self.input.as_mut().and_then(Controller::next) {
             if let deados_kernel::drivers::input::Event::Pointer(pointer) = event {
                 let _ = self.cursor.move_relative(
                     &mut self.display,

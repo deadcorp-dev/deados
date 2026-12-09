@@ -15,7 +15,8 @@ pub(crate) fn ticks() -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 impl Clock {
-    pub(crate) fn new() -> Result<Self, &'static str> {
+    /// Calibrate the BSP's TSC before using device deadlines; no RTC required.
+    pub(crate) fn calibrate_tsc() -> Result<u64, &'static str> {
         let saved = unsafe { in8(0x61) };
         unsafe {
             out8(0x61, saved & !3);
@@ -41,10 +42,13 @@ impl Clock {
         if !complete || elapsed == 0 {
             return Err("PIT calibration");
         }
-        let hz = elapsed
+        Ok(elapsed
             .checked_mul(1193182)
             .ok_or("TSC calibration overflow")?
-            / 11932;
+            / 11932)
+    }
+    pub(crate) fn new() -> Result<Self, &'static str> {
+        let hz = Self::calibrate_tsc()?;
         let utc_at_start = deados_time::encode(&Self::rtc_time()).ok_or("invalid UTC CMOS time")?;
         Ok(Self {
             start: ticks(),

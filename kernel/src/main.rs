@@ -20,7 +20,6 @@ unsafe extern "C" fn kernel_main(magic: u32, address: u32) -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    use core::fmt::Write;
-    let _ = writeln!(drivers::serial::Serial::emergency(), "deados: panic {info}");
+    drivers::bootlog::fatal(format_args!("deados: panic {info}"));
     arch::stop(0x11)
 }

@@ -14,14 +14,9 @@ pub(crate) struct Display {
 }
 impl Display {
     /// Init retains sole ownership of the bootloader's actual device aperture,
-    /// disjoint from all RAM owners, and permits changing its bootstrap PTEs.
+    /// mapped before the diagnostic console starts. No drawing may occur
+    /// until the temporary boot console has retired.
     pub(crate) unsafe fn claim(mode: Framebuffer, bochs: Option<Bochs>) -> Self {
-        unsafe {
-            crate::arch::map_mmio(
-                mode.address,
-                mode.address + bochs.map_or(mode.bytes(), Bochs::bytes),
-            );
-        }
         // SAFETY: boot transfers this disjoint RAM backing once alongside
         // the sole device owner. The cache is never exposed to processes.
         let cache = unsafe { &mut *(&raw mut SCANOUT_CACHE) };

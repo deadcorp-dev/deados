@@ -4,19 +4,19 @@ version = 4
 
 [[package]]
 name = "deados-abi"
-version = "0.1.50"
+version = "0.1.51"
 
 [[package]]
 name = "deados-bootinfo"
-version = "0.1.50"
+version = "0.1.51"
 
 [[package]]
 name = "deados-filename"
-version = "0.1.50"
+version = "0.1.51"
 
 [[package]]
 name = "deados-kernel"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "deados-abi",
  "deados-bootinfo",
@@ -30,23 +30,23 @@ dependencies = [
 
 [[package]]
 name = "deados-paging"
-version = "0.1.50"
+version = "0.1.51"
 
 [[package]]
 name = "deados-parameters"
-version = "0.1.50"
+version = "0.1.51"
 
 [[package]]
 name = "deados-pe"
-version = "0.1.50"
+version = "0.1.51"
 
 [[package]]
 name = "deados-time"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "deados-abi",
 ]
 
 [[package]]
 name = "deados-truetype"
-version = "0.1.50"
+version = "0.1.51"

@@ -1,9 +1,5 @@
 //! Permanent CPU descriptors and a registered page-fault recovery boundary.
-use crate::drivers::serial::Serial;
-use core::{
-    arch::{asm, global_asm},
-    fmt::Write,
-};
+use core::arch::{asm, global_asm};
 global_asm!(include_str!("faults.S"));
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -304,13 +300,12 @@ unsafe extern "C" fn exception_report(frame: *const Frame) -> ! {
             }
         }
     }
-    let _ = writeln!(
-        Serial::emergency(),
+    crate::drivers::bootlog::fatal(format_args!(
         "deados: exception vector={} error={:#x} rip={:#x} cs={:#x} cr2={cr2:#x}",
         frame.vector,
         frame.error,
         frame.rip,
         frame.cs
-    );
+    ));
     crate::arch::stop(0x11)
 }
