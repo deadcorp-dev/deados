@@ -272,6 +272,7 @@
     "RtlLookupFunctionEntry",
     "RtlVirtualUnwind",
     "DeadosProcessStart",
+    "DeadosQueryNetworkDiagnostics",
     "NtAllocateVirtualMemory",
     "NtCreateSection",
     "NtOpenSection",

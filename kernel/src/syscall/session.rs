@@ -109,6 +109,27 @@ pub(crate) fn service(world: &mut World, mut frame: Context) {
     frame.flags = (frame.flags & 0x0000_0000_0024_0cd5) | 0x202;
     world.scheduler.current_context_mut().unwrap().registers = frame;
     match frame.rax {
+        abi::NETWORK_DIAGNOSTICS_SERVICE => {
+            let v1 = core::mem::size_of::<abi::NetworkDiagnostics>() as u64;
+            let v2 = core::mem::size_of::<abi::NetworkDiagnosticsV2>() as u64;
+            let v3 = core::mem::size_of::<abi::NetworkDiagnosticsV3>() as u64;
+            let result = match world.devices.network.as_mut() {
+                Some(network) if [v1, v2, v3].contains(&frame.rdx) => {
+                    let info = network.diagnostics();
+                    let written = if frame.rdx == v1 {
+                        world.write(slot, frame.r10, &info.v2.base)
+                    } else if frame.rdx == v2 {
+                        world.write(slot, frame.r10, &info.v2)
+                    } else {
+                        world.write(slot, frame.r10, &info)
+                    };
+                    if written.is_ok() { 1 } else { u64::MAX }
+                }
+                Some(_) => u64::MAX,
+                None => 0,
+            };
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
         abi::NETWORK_INFO_SERVICE => {
             let result = match world.devices.network.as_ref() {
                 Some(network) => {
@@ -140,14 +161,18 @@ pub(crate) fn service(world: &mut World, mut frame: Context) {
         abi::VOLUME_QUERY_SERVICE => {
             let storage = world.storage.as_ref().map(|s| &s.store);
             let result = if frame.r10 == 0 {
-                (b'D'..=b'G').fold(1u64 << 2, |mask, letter| {
-                    mask | if storage.is_some_and(|s| s.borrow().info(u16::from(letter)).is_some())
-                    {
-                        1 << (letter - b'A')
-                    } else {
-                        0
-                    }
-                })
+                (b'D'..b'D' + deados_kernel::io::foreign::VOLUME_SLOTS as u8).fold(
+                    1u64 << 2,
+                    |mask, letter| {
+                        mask | if storage
+                            .is_some_and(|s| s.borrow().info(u16::from(letter)).is_some())
+                        {
+                            1 << (letter - b'A')
+                        } else {
+                            0
+                        }
+                    },
+                )
             } else {
                 let mut info = abi::VolumeQuery::default();
                 if frame.r10 == u64::from(b'C') {
@@ -157,14 +182,14 @@ pub(crate) fn service(world: &mut World, mut frame: Context) {
                     info.writable = u32::from(storage.is_some_and(|s| s.borrow().has_boot()));
                     info.maximum_component = 255;
                     info.label[..6].copy_from_slice(&abi::ascii_wide::<6>("DeadOS"));
-                } else if let Some((layout, mounted)) = u16::try_from(frame.r10)
+                } else if let Some((layout, mounted, writable)) = u16::try_from(frame.r10)
                     .ok()
                     .and_then(|l| storage?.borrow().info(l))
                 {
                     info.letter = frame.r10 as u32;
                     info.format = layout.format as u32;
                     info.mounted = u32::from(mounted);
-                    info.writable = u32::from(mounted);
+                    info.writable = u32::from(writable);
                     info.sectors = layout.sectors;
                     info.serial = layout.serial;
                     info.maximum_component = if mounted { 255 } else { 0 };

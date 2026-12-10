@@ -330,19 +330,12 @@ unsafe fn prepare_trampoline(page: u64, slot: usize) -> bool {
     true
 }
 
-pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64) {
+pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64, mmio: &mut crate::drivers::hal::BootMmio, setup: impl FnOnce(&Topology, &mut crate::drivers::hal::BootMmio)) {
     let mut serial = Serial::emergency();
     let bsp = current_apic_id();
     CPUS[0].apic_id.store(bsp, Relaxed);
     CPUS[0].state.store(IDLE, Release);
     let result = (|| -> Result<(), &'static str> {
-        if boot
-            .command()
-            .split_ascii_whitespace()
-            .any(|s| s == "nosmp")
-        {
-            return Err("disabled by boot option");
-        }
         let cpu = __cpuid(1);
         if cpu.edx & (1 << 9) == 0 || cpu.edx & (1 << 5) == 0 {
             return Err("no local APIC/MSR");
@@ -353,43 +346,30 @@ pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64) {
             .load(&physical, boot.acpi_rsdp().ok_or("missing RSDP")?)
             .map_err(|_| "ACPI catalog")?;
         let topology = Topology::discover(&catalog, &physical, bsp).map_err(|_| "MADT topology")?;
-        if topology.processors().len() == 1 {
-            return Ok(());
-        }
         let base = topology.local_apic;
         let msr = read_msr(APIC_MSR);
         if msr & X2APIC != 0 || msr & BASE_MASK != base || msr & APIC_ENABLE == 0 {
             return Err("unsupported APIC mode/base");
         }
-        let mmio_start = base & !((1 << 21) - 1);
-        let mmio_end = mmio_start + (1 << 21);
-        if boot
-            .regions()
-            .any(|r| r.usable() && r.overlaps(mmio_start, mmio_end))
-            || boot
-                .modules()
-                .any(|m| m.start < mmio_end && mmio_start < m.end)
-            || (mmio_start < info_end && info_start < mmio_end)
-            || boot
-                .framebuffer()
-                .is_some_and(|f| mmio_start < f.end() && f.address < mmio_end)
-        {
-            return Err("LAPIC overlaps owned memory");
-        }
-        // Boot has finished all other MMIO mappings. APs never edit boot tables.
-        unsafe {
-            super::map_mmio(base, base + PAGE);
-        }
-        if (read_apic(base, 0x20) >> 24) as u8 != bsp {
+        // The common boot mapper rejects overlap with RAM and prior devices.
+        let registers = unsafe { mmio.map(boot, base, PAGE) }?;
+        if (unsafe { registers.read32(0x20) }.ok_or("APIC register")? >> 24) as u8 != bsp {
             return Err("BSP APIC identity");
         }
-        let clock = Clock::new().map_err(|_| "startup clock")?;
-        TSC_HZ.store(clock.frequency(), Relaxed);
         APIC.store(base, Release);
         apic_eoi_address.store(base + 0xb0, Release);
         // BSP retains BIOS virtual-wire LINT0/PIC configuration; no I/O APIC
         // routing changes. Enable the software LAPIC and use its spurious gate.
-        write_apic(base, 0xf0, 0x1ff);
+        unsafe {
+            registers.write32(0xf0, 0x1ff).ok_or("APIC register")?;
+            registers.write32(0x80, 0).ok_or("APIC priority")?;
+        }
+        setup(&topology, mmio);
+        if topology.processors().len() == 1 || boot.command().split_ascii_whitespace().any(|s| s == "nosmp") {
+            return Ok(());
+        }
+        let clock = Clock::new().map_err(|_| "startup clock")?;
+        TSC_HZ.store(clock.frequency(), Relaxed);
         let mut next = 0x10000;
         for (slot, p) in topology.processors().iter().enumerate().skip(1) {
             let Some(page) = low_page(boot, info_start, info_end, next) else {

@@ -168,7 +168,16 @@ pub fn probe(device: &mut impl Block) -> Result<Layout, Error> {
     })
 }
 
+/// Logical drive slots D: through K:, independent of physical transport slots.
+pub const VOLUME_SLOTS: usize = 8;
 pub const FILES: usize = 8;
+// A read-only mount may borrow this much RAM to prove cluster ownership.
+// No volume-sized bitmap is retained after publishing the mount.
+pub const MAX_VALIDATION_BITMAP: usize = 64 * 1024 * 1024;
+// Reserve mutable file quota for each drive independently, plus a shared
+// set for live on-demand read-only nodes, not a whole-volume catalog.
+pub const LAZY_NODES: usize = 16;
+pub const NAMESPACE_SLOTS: usize = VOLUME_SLOTS * FILES + LAZY_NODES;
 // The mounted foreign-volume profile can use larger native extents without
 // changing the DOSFS v1 bank geometry. Allocation can still fail earlier
 // when a disk has insufficient free space for the replacement extent.
@@ -178,7 +187,7 @@ pub const MOUNT_PREFIX: [u16; 26] = deados_abi::ascii_wide("\\Device\\BootVolume
 
 #[derive(Clone, Copy, Debug)]
 pub struct Name {
-    bytes: [u8; 255],
+    bytes: [u8; 255 * 3],
     len: usize,
 }
 impl Name {
@@ -192,7 +201,7 @@ impl Name {
         {
             return Err(Error::Unsupported);
         }
-        let mut bytes = [0; 255];
+        let mut bytes = [0; 255 * 3];
         for (out, &unit) in bytes.iter_mut().zip(units) {
             *out = unit as u8;
         }
@@ -201,6 +210,35 @@ impl Name {
             len: units.len(),
         })
     }
+    /// Read-only Unicode components retain their exact Unicode scalar
+    /// sequence; no normalization or locale-dependent case conversion.
+    pub(super) fn unicode(units: &[u16]) -> Result<Self, Error> {
+        if units.is_empty()
+            || units.len() > 255
+            || units
+                .iter()
+                .any(|u| *u < 32 || matches!(*u, 34 | 42 | 47 | 58 | 60 | 62 | 63 | 92 | 124))
+            || matches!(units.last(), Some(32 | 46))
+        {
+            return Err(Error::Unsupported);
+        }
+        let mut bytes = [0; 255 * 3];
+        let mut len = 0;
+        for c in core::char::decode_utf16(units.iter().copied()) {
+            let c = c.map_err(|_| Error::Unsupported)?;
+            let mut encoded = [0; 4];
+            let text = c.encode_utf8(&mut encoded);
+            bytes[len..len + text.len()].copy_from_slice(text.as_bytes());
+            len += text.len();
+        }
+        Ok(Self { bytes, len })
+    }
+    pub fn units(&self) -> impl Iterator<Item = u16> + '_ {
+        self.as_str().encode_utf16()
+    }
+    pub fn unit_len(&self) -> usize {
+        self.units().count()
+    }
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap()
     }
@@ -208,19 +246,119 @@ impl Name {
         let at = MOUNT_PREFIX.len();
         output[..at].copy_from_slice(&MOUNT_PREFIX);
         output[at..at + 3].copy_from_slice(&[92, letter, 92]);
-        for (out, b) in output[at + 3..].iter_mut().zip(self.as_str().bytes()) {
-            *out = u16::from(b);
+        let mut length = at + 3;
+        for unit in self.units() {
+            output[length] = unit;
+            length += 1;
         }
-        at + 3 + self.len
+        length
     }
 }
-/// A mounted volume exposes the bounded root regular-file subset.
-/// Boot admission rejects directories, oversized files and unsupported names
-/// rather than publish a misleading partial catalog.
+/// Validated foreign filesystem metadata; the filesystem owner supplies
+/// the enclosing directory path independently of a single component name.
 #[derive(Clone, Copy)]
 pub struct Entry {
     pub name: Name,
     pub id: u64,
+    pub links: u32,
     pub length: usize,
     pub basic: Basic,
+}
+
+/// Relative lookup errors must distinguish the final component from its
+/// ancestors, independently of whether a namespace node is resident.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LookupError {
+    MissingName,
+    MissingPath,
+    NotDirectory,
+    InvalidName,
+    Storage(Error),
+}
+impl From<Error> for LookupError {
+    fn from(error: Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// Resolve one component at a time. Indexed filesystems can search a
+/// directory directly; linear entry-set providers use the adapter below.
+pub(crate) fn resolve_path<D: Copy, T>(
+    letter: u16,
+    mut directory: D,
+    path: &[u16],
+    insensitive: bool,
+    canonical: &mut [u16; 512],
+    parse: impl Fn(&[u16]) -> Result<Name, Error>,
+    mut find: impl FnMut(D, Name, bool) -> Result<Option<(Entry, Option<D>, T)>, Error>,
+) -> Result<(Entry, usize, T), LookupError> {
+    let mut length = MOUNT_PREFIX.len();
+    canonical[..length].copy_from_slice(&MOUNT_PREFIX);
+    canonical[length..length + 2].copy_from_slice(&[92, letter]);
+    length += 2;
+    let mut parts = path.split(|&unit| unit == 92).peekable();
+    while let Some(part) = parts.next() {
+        let name = parse(part).map_err(|_| LookupError::InvalidName)?;
+        let final_part = parts.peek().is_none();
+        let Some((entry, child, extra)) = find(directory, name, insensitive)? else {
+            return Err(if final_part {
+                LookupError::MissingName
+            } else {
+                LookupError::MissingPath
+            });
+        };
+        let end = length + 1 + entry.name.unit_len();
+        if end > canonical.len() {
+            return Err(LookupError::InvalidName);
+        }
+        canonical[length] = 92;
+        for (out, unit) in canonical[length + 1..end]
+            .iter_mut()
+            .zip(entry.name.units())
+        {
+            *out = unit;
+        }
+        length = end;
+        if final_part {
+            return Ok((entry, length, extra));
+        }
+        directory = child.ok_or(LookupError::NotDirectory)?;
+    }
+    Err(LookupError::InvalidName)
+}
+pub(crate) fn lookup_path<D: Copy>(
+    letter: u16,
+    directory: D,
+    path: &[u16],
+    insensitive: bool,
+    canonical: &mut [u16; 512],
+    mut next: impl FnMut(D, usize) -> Result<Option<(Entry, usize, Option<D>)>, Error>,
+) -> Result<(Entry, usize), LookupError> {
+    let (entry, length, ()) = resolve_path(
+        letter,
+        directory,
+        path,
+        insensitive,
+        canonical,
+        Name::new,
+        |directory, name, insensitive| {
+            let mut cursor = 0;
+            while let Some((entry, continuation, child)) = next(directory, cursor)? {
+                let actual = entry.name.as_str();
+                if if insensitive {
+                    actual.eq_ignore_ascii_case(name.as_str())
+                } else {
+                    actual == name.as_str()
+                } {
+                    return Ok(Some((entry, child, ())));
+                }
+                if continuation <= cursor {
+                    return Err(Error::Corrupt);
+                }
+                cursor = continuation;
+            }
+            Ok(None)
+        },
+    )?;
+    Ok((entry, length))
 }

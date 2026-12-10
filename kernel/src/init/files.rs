@@ -4,7 +4,7 @@
 use deados_bootinfo::BootInfo;
 use deados_kernel::io::{Basic, Volume};
 // Boot DLLs, ordinary data files and writable names share one namespace budget.
-pub(crate) const NAMESPACE_NODES: usize = 256;
+pub(crate) const NAMESPACE_NODES: usize = 320;
 pub(crate) type SystemVolume = Volume<'static, NAMESPACE_NODES>;
 pub(crate) const ROOT: &str = "\\Device\\BootVolume";
 // Boot mounts once and donates these names for the filesystem's lifetime.

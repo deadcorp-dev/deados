@@ -15,6 +15,8 @@ pub(super) const INDEX: usize = 4096;
 pub(super) const STANDARD: u32 = 0x10;
 pub(super) const ATTRIBUTE_LIST: u32 = 0x20;
 pub(super) const FILE_NAME: u32 = 0x30;
+pub(super) const OBJECT_ID: u32 = 0x40;
+pub(super) const SECURITY_DESCRIPTOR: u32 = 0x50;
 pub(super) const VOLUME_NAME: u32 = 0x60;
 pub(super) const VOLUME_INFO: u32 = 0x70;
 pub(super) const DATA: u32 = 0x80;
@@ -196,8 +198,22 @@ impl<'a> Attr<'a> {
         if !self.nonresident || q(self.bytes, 16) != 0 {
             return Err(Error::Unsupported);
         }
-        let count = q(self.bytes, 24).checked_add(1).ok_or(Error::Corrupt)?;
+        let last = q(self.bytes, 24);
         let off = w(self.bytes, 32) as usize;
+        // Windows can retain an empty nonresident stream with HighestVcn = -1.
+        let count = if last == u64::MAX {
+            if q(self.bytes, 40) != 0
+                || self.size() != 0
+                || self.initialized() != 0
+                || self.flags() != 0
+                || self.bytes.get(off) != Some(&0)
+            {
+                return Err(Error::Corrupt);
+            }
+            0
+        } else {
+            last.checked_add(1).ok_or(Error::Corrupt)?
+        };
         Ok(Runs {
             remaining: count,
             bytes: &self.bytes[off..],
@@ -276,12 +292,19 @@ pub(super) struct Attrs<'a> {
     done: bool,
 }
 pub(super) fn attributes(record: &[u8; RECORD]) -> Result<Attrs<'_>, Error> {
+    if q(record, 32) != 0 {
+        return Err(Error::Corrupt);
+    }
+    attributes_of(record)
+}
+/// Parse a base or extent record; the caller of this variant must prove
+/// the extent's base reference against its actual attribute list.
+pub(super) fn attributes_of(record: &[u8; RECORD]) -> Result<Attrs<'_>, Error> {
     let used = d(record, 24) as usize;
     let at = w(record, 20) as usize;
     let (off, count) = usa(record)?;
     if &record[..4] != b"FILE"
         || d(record, 28) as usize != RECORD
-        || q(record, 32) != 0
         || at < off + count * 2
         || at & 7 != 0
         || used > RECORD
@@ -519,11 +542,24 @@ pub(super) fn filename(
     }
     (key, 66 + 2 * name.len())
 }
-pub(super) fn key_name(key: &[u8]) -> Result<&[u8], Error> {
+pub(super) fn wide_key(key: &[u8]) -> Result<&[u8], Error> {
     if key.len() < 66 || key[64] == 0 || key.len() != 66 + 2 * usize::from(key[64]) || key[65] > 3 {
         return Err(Error::Corrupt);
     }
     let name = &key[66..];
+    if key_units(name).any(|u| u == 0)
+        || core::char::decode_utf16(key_units(name)).any(|c| c.is_err())
+    {
+        return Err(Error::Unsupported);
+    }
+    Ok(name)
+}
+pub(super) fn key_units(name: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    name.chunks_exact(2)
+        .map(|u| u16::from_le_bytes([u[0], u[1]]))
+}
+pub(super) fn key_name(key: &[u8]) -> Result<&[u8], Error> {
+    let name = wide_key(key)?;
     if name
         .chunks_exact(2)
         .any(|u| u[1] != 0 || u[0] == 0 || u[0] >= 128)

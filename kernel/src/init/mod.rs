@@ -41,6 +41,18 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     bootlog::line(format_args!("deados: boot: parsing Multiboot2 information"));
     let bytes = unsafe { arch::boot_bytes(address) }.expect("trusted boot information");
     let boot = BootInfo::parse(bytes).expect("valid Multiboot2 information");
+    if boot
+        .command()
+        .split_ascii_whitespace()
+        .any(|v| v == "verify-hal-irq")
+    {
+        let passed = unsafe { arch::interrupts::verify_rtc() };
+        let _ = writeln!(
+            serial,
+            "deados: HAL RTC IRQ8 deferred delivery passed={passed}"
+        );
+        assert!(passed, "legacy PIC interrupt verification");
+    }
     let _ = writeln!(
         serial,
         "deados: boot regions={} modules={} command={}",
@@ -65,39 +77,38 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         .command()
         .split_ascii_whitespace()
         .any(|v| v == "verbose-boot");
-    // Device pages must not share a huge-page translation with normal RAM.
-    let bochs = crate::drivers::bochs::Bochs::probe(mode);
+    // One read-only PCI inventory, used by every built-in and PnP.
+    let mut mmio = crate::drivers::hal::BootMmio::new([kernel, information]);
+    let pci = crate::drivers::pci::Inventory::scan(&boot, &mut mmio);
+    let verify_mmio = if boot
+        .command()
+        .split_ascii_whitespace()
+        .any(|v| v == "verify-hal-mmio")
+    {
+        Some(
+            crate::drivers::hal::verify_high_mmio(&boot, &mut mmio, &pci)
+                .expect("high MMIO verification"),
+        )
+    } else {
+        None
+    };
+    let bochs = crate::drivers::bochs::Bochs::probe(mode, &pci);
     let _ = writeln!(serial, "deados: display runtime modes={}", bochs.is_some());
-    let aperture_end =
-        mode.address + bochs.map_or(mode.bytes(), crate::drivers::bochs::Bochs::bytes);
-    let device_start = mode.address & !((1 << 21) - 1);
-    let device_end = (aperture_end + ((1 << 21) - 1)) & !((1 << 21) - 1);
-    assert!(
-        !boot
-            .regions()
-            .any(|r| r.usable() && r.overlaps(device_start, device_end)),
-        "MMIO overlaps RAM"
-    );
-    assert!(
-        !boot
-            .modules()
-            .any(|m| m.start < device_end && device_start < m.end),
-        "MMIO overlaps modules"
-    );
-    assert!(
-        ![kernel, information]
-            .iter()
-            .any(|r| r.start < device_end && device_start < r.end),
-        "MMIO overlaps retained boot memory"
-    );
-    // SAFETY: the entire device aperture is disjoint from admitted RAM, boot
-    // modules and retained kernel/info extents; no AP or user root exists yet.
-    // Map before lending scanout to the temporary diagnostic console.
-    unsafe {
-        arch::map_mmio(mode.address, aperture_end);
-        if verbose {
-            bootlog::begin(mode);
+    let aperture = unsafe {
+        if let Some(video) = bochs {
+            mmio.map_bar(
+                &boot,
+                video.pci().bars[0].expect("matched VGA BAR"),
+                video.bytes(),
+            )
+        } else {
+            mmio.map(&boot, mode.address, mode.bytes())
         }
+    }
+    .expect("framebuffer MMIO")
+    .pages();
+    if verbose {
+        unsafe { bootlog::begin(mode) };
     }
     bootlog::line(format_args!(
         "deados: boot: AMD64 entry and Multiboot2 handoff OK"
@@ -133,8 +144,50 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         "deados: registry mounted authored SYSTEM/SOFTWARE"
     ));
     bootlog::line(format_args!("deados: boot: enumerating built-in devices"));
-    let (devices, mut display, mut input, disk) =
-        unsafe { crate::io::Devices::start(&registry, mode, bochs, device_start, device_end) };
+    let (mut devices, mut display, mut input, mut disk) = unsafe {
+        crate::io::Devices::start(
+            &registry,
+            mode,
+            bochs,
+            aperture.start,
+            aperture.end,
+            &pci,
+            &mut memory,
+            &boot,
+            &mut mmio,
+        )
+    };
+    devices.verify_mmio = verify_mmio;
+    if boot
+        .command()
+        .split_ascii_whitespace()
+        .any(|v| v == "verify-ahci-error")
+    {
+        // Explicit disposable fixture: QEMU blkdebug injects EIO at the
+        // final sector of the fifth SATA disk. Never touch a production disk.
+        let slot = crate::drivers::storage::DATA_DISKS;
+        let Some(crate::drivers::storage::Disk::Ahci(mut disk)) = devices.external[slot].take()
+        else {
+            panic!("missing AHCI error fixture")
+        };
+        disk.verify_failure().expect("AHCI injected read error");
+        let id = devices.external_ids[slot].take().unwrap();
+        assert!(devices.manager.stop(id, || Err(0xc0000185)).is_err());
+    }
+    if boot
+        .command()
+        .split_ascii_whitespace()
+        .any(|v| v == "verify-ahci")
+    {
+        let mut count = 0;
+        for disk in devices.external.iter_mut().flatten() {
+            if let crate::drivers::storage::Disk::Ahci(disk) = disk {
+                disk.verify().expect("AHCI hardware verification");
+                count += 1;
+            }
+        }
+        assert!(count != 0, "no AHCI verification disk");
+    }
     let (width, height) = display.dimensions();
     let (keyboard, mouse) = input
         .as_ref()
@@ -157,7 +210,58 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     bootlog::line(format_args!(
         "deados: boot: starting ACPI and secondary processors"
     ));
-    arch::smp::initialize(&boot, information.start, information.end);
+    let verify_interrupts = boot
+        .command()
+        .split_ascii_whitespace()
+        .any(|v| v == "verify-hal-interrupts");
+    arch::smp::initialize(
+        &boot,
+        information.start,
+        information.end,
+        &mut mmio,
+        |topology, mapper| {
+            let mut fabric = arch::apic_irq::Fabric::discover(topology, &boot, mapper);
+            if verify_interrupts {
+                unsafe { arch::interrupts::verify_ioapic_rtc(&mut fabric) }
+                    .expect("IOAPIC verification");
+                crate::drivers::message_irq::verify_edu(
+                    &mut fabric,
+                    &boot,
+                    mapper,
+                    &pci,
+                    boot.command()
+                        .split_ascii_whitespace()
+                        .any(|v| v == "verify-hal-level"),
+                )
+                .expect("MSI verification");
+                devices
+                    .external
+                    .iter_mut()
+                    .flatten()
+                    .find_map(|disk| match disk {
+                        crate::drivers::storage::Disk::Virtio(disk) => Some(disk),
+                        _ => None,
+                    })
+                    .expect("MSI-X verification disk")
+                    .verify_msix(&mut fabric, &boot, mapper)
+                    .expect("MSI-X verification");
+                assert!(fabric.quiescent(), "verified interrupt routes retired");
+            }
+            devices.interrupts = Some(fabric);
+        },
+    );
+    assert!(
+        !verify_interrupts || devices.interrupts.is_some(),
+        "APIC verification unavailable"
+    );
+    devices.partitions.scan(
+        &mut disk,
+        &mut devices.external,
+        &mut devices.external_ids,
+        devices.storage,
+        &mut devices.manager,
+        &registry,
+    );
     bootlog::line(format_args!(
         "deados: boot: processors online={}",
         arch::smp::online_count()

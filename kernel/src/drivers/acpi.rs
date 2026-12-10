@@ -5,6 +5,7 @@
 //! their platform-binary interpretation belongs to a separate owner.
 use core::fmt;
 pub mod madt;
+pub mod mcfg;
 
 /// Local inventory capacity, not an ACPI format limit.
 pub const MAX_TABLES: usize = 128;

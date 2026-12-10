@@ -80,11 +80,17 @@ pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IpAdapterInfo, bytes: *
     let mut mac = [0; 8];
     mac[..6].copy_from_slice(&data.mac);
     let any = [0; 4];
+    let (name, description): (&[u8], &[u8]) = match (data.pci_vendor, data.pci_device) {
+        (0x8086, 0x1502) => (b"E1000PCH", b"Intel 82579LM Gigabit Network Connection"),
+        (0x8086, 0x10d3) => (b"E1000E", b"Intel 82574L Gigabit Network Connection"),
+        (0x10ec, 0x8139) | (0, 0) => (b"RTL8139", b"Realtek RTL8139 PCI Ethernet Adapter"),
+        _ => (b"Ethernet", b"Ethernet Adapter"),
+    };
     let result = IpAdapterInfo {
         next: core::ptr::null_mut(),
         combo_index: 0,
-        name: string(b"RTL8139"),
-        description: string(b"Realtek RTL8139 PCI Ethernet Adapter"),
+        name: string(name),
+        description: string(description),
         address_length: 6,
         address: mac,
         index: 1,
@@ -112,4 +118,31 @@ pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IpAdapterInfo, bytes: *
         bytes.write(required);
     }
     0
+}
+
+/// Native DeadOS diagnostics, intentionally not a Windows IP Helper API.
+/// Sized separately from NetworkInfo so existing snapshots remain ABI-compatible.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DeadosQueryNetworkDiagnostics(
+    data: *mut abi::NetworkDiagnostics,
+    bytes: u32,
+) -> u32 {
+    if data.is_null()
+        || !data.is_aligned()
+        || (bytes != size_of::<abi::NetworkDiagnostics>() as u32
+            && bytes != size_of::<abi::NetworkDiagnosticsV2>() as u32
+            && bytes != size_of::<abi::NetworkDiagnosticsV3>() as u32)
+    {
+        return 87;
+    }
+    let result: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") abi::NETWORK_DIAGNOSTICS_SERVICE => result,
+            in("r10") data, in("rdx") u64::from(bytes), lateout("rcx") _, lateout("r11") _);
+    }
+    match result {
+        0 => 232,
+        1 => 0,
+        _ => 13,
+    }
 }

@@ -27,7 +27,7 @@ fn list(filter: *const u16, flags: u32) -> Result<Vec<u16>, ConfigRet> {
         return Err(CR_INVALID_FLAG);
     }
     let mut out = Vec::new();
-    for index in 0..256 {
+    for index in 0..=abi::DEVICE_NODE_LIMIT {
         let Some(node) = query(index)? else {
             out.try_reserve(2).map_err(|_| CR_OUT_OF_MEMORY)?;
             if out.is_empty() {
@@ -106,7 +106,7 @@ pub unsafe extern "system" fn CM_Locate_DevNodeW(
     let Some(name) = (unsafe { crate::process::units(instance, 127) }) else {
         return CR_NO_SUCH_DEVNODE;
     };
-    for index in 0..256 {
+    for index in 0..=abi::DEVICE_NODE_LIMIT {
         match query(index) {
             Ok(Some(n)) => {
                 if (flags == 1 || n.present != 0)

@@ -13,3 +13,4 @@ pub mod virtqueue;
 mod volume;
 pub use file::{Completion, DirectoryPlan, FileDescription, FileError, ReadPlan, WritePlan};
 pub use volume::{Basic, Buffers, Error, Info, Kind, Node, SectionLease, Volume};
+pub mod partition;

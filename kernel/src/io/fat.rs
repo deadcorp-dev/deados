@@ -5,6 +5,7 @@
 //! a failed mutation poisons the mount (FAT12 has no standard dirty bit).
 mod directory;
 mod format;
+mod readonly;
 use super::{
     Basic,
     foreign::{Entry, FILES, Format, ID_BASE, Layout, Name},
@@ -12,6 +13,7 @@ use super::{
 };
 use directory::Root;
 use format::*;
+pub use readonly::ReadOnlyFat;
 
 #[derive(Clone, Copy)]
 struct File {
@@ -211,7 +213,11 @@ impl<'a, D: Block> FatVolume<'a, D> {
     fn file_chain(&mut self, file: File, chain: &mut [u32; MAX_CHAIN]) -> Result<usize, Error> {
         self.storage.read_key = None;
         Self::validate_file_chain(
-            &mut self.device, self.geometry, &self.storage.occupied, file, chain,
+            &mut self.device,
+            self.geometry,
+            &self.storage.occupied,
+            file,
+            chain,
         )
     }
     fn allocate(&self, length: usize, chain: &mut [u32; MAX_CHAIN]) -> Result<usize, Error> {
@@ -376,6 +382,7 @@ impl<'a, D: Block> FatVolume<'a, D> {
             &self.storage.occupied,
             File {
                 entry: Entry {
+                    links: 1,
                     name,
                     id,
                     length: 0,

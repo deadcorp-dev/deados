@@ -67,7 +67,7 @@ impl FramePool {
     }
 }
 
-const FILES: usize = fs::FILES + crate::drivers::virtblk::DATA_DISKS * foreign::FILES;
+const FILES: usize = fs::FILES + foreign::NAMESPACE_SLOTS;
 const NO_MEMORY: u32 = 0xc000009a;
 struct Record {
     node: Option<Node<'static>>,
@@ -349,6 +349,16 @@ impl Cache {
         record.node = Some(node);
         Ok(())
     }
+    pub(crate) fn registered(&self, node: Node<'static>) -> bool {
+        self.record_index(node).is_some()
+    }
+    pub(crate) fn retire_lazy(&mut self, node: Node<'static>, memory: &mut PhysicalMemory<'_>) {
+        if let Some(index) = self.record_index(node) {
+            let record = &mut self.records[index];
+            record.release_all(self.pool, memory);
+            record.node = None;
+        }
+    }
     fn record_index(&self, node: Node<'static>) -> Option<usize> {
         self.records.iter().position(|r| r.matches(node))
     }
@@ -364,7 +374,7 @@ impl Cache {
     fn record_mut(&mut self, node: Node<'static>) -> Option<&mut Record> {
         self.records.iter_mut().find(|r| r.matches(node))
     }
-    fn forget_stale(&mut self, files: &SystemVolume, memory: &mut PhysicalMemory<'_>) {
+    pub(crate) fn forget_stale(&mut self, files: &SystemVolume, memory: &mut PhysicalMemory<'_>) {
         for r in self.records.iter_mut() {
             if r.node.is_some_and(|n| files.info(n).is_err()) {
                 r.release_all(self.pool, memory);
@@ -896,7 +906,9 @@ impl Cache {
         } else {
             slots.saturating_sub(self.pool.frames.iter().filter(|f| f.is_none()).count())
         };
-        let need = ordinary.saturating_sub(memory.commit_available()).max(slot_deficit);
+        let need = ordinary
+            .saturating_sub(memory.commit_available())
+            .max(slot_deficit);
         if need == 0 {
             return 0;
         }
@@ -914,9 +926,9 @@ impl Cache {
                 if info.as_ref().is_some_and(|i| !i.linked) {
                     continue;
                 }
-                let idle = info.as_ref().is_none_or(|i| {
-                    i.descriptions == 0 && i.images == 0 && i.sections == 0
-                });
+                let idle = info
+                    .as_ref()
+                    .is_none_or(|i| i.descriptions == 0 && i.images == 0 && i.sections == 0);
                 if (pass == 0) != idle {
                     continue;
                 }

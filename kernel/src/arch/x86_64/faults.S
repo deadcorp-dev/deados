@@ -173,66 +173,76 @@ user_ap_stop:
     mov rdi, rsp
     call ap_user_interrupt
     ud2
-exception_33:
-    push 0
-    push 33
-    jmp exception_common
-exception_34:
-    push 0
-    push 34
-    jmp exception_common
-exception_35:
-    push 0
-    push 35
-    jmp exception_common
-exception_36:
-    push 0
-    push 36
-    jmp exception_common
-exception_37:
-    push 0
-    push 37
-    jmp exception_common
-exception_38:
-    push 0
-    push 38
-    jmp exception_common
-exception_39:
-    push 0
-    push 39
-    jmp exception_common
-exception_40:
-    push 0
-    push 40
-    jmp exception_common
-exception_41:
-    push 0
-    push 41
-    jmp exception_common
-exception_42:
-    push 0
-    push 42
-    jmp exception_common
-exception_43:
-    push 0
-    push 43
-    jmp exception_common
-exception_44:
-    push 0
-    push 44
-    jmp exception_common
-exception_45:
-    push 0
-    push 45
-    jmp exception_common
-exception_46:
-    push 0
-    push 46
-    jmp exception_common
-exception_47:
-    push 0
-    push 47
-    jmp exception_common
+/* Device IRQs use a small register-only deferred delivery path.
+   The interrupted privilege/GS/FPU state is untouched. */
+.macro LEGACY_IRQ vector, line
+exception_\vector:
+    push rax
+    push rcx
+    push rdx
+    mov ecx, \line
+    jmp legacy_irq_entry
+.endm
+LEGACY_IRQ 33, 1
+LEGACY_IRQ 34, 2
+LEGACY_IRQ 35, 3
+LEGACY_IRQ 36, 4
+LEGACY_IRQ 37, 5
+LEGACY_IRQ 38, 6
+LEGACY_IRQ 39, 7
+LEGACY_IRQ 40, 8
+LEGACY_IRQ 41, 9
+LEGACY_IRQ 42, 10
+LEGACY_IRQ 43, 11
+LEGACY_IRQ 44, 12
+LEGACY_IRQ 45, 13
+LEGACY_IRQ 46, 14
+LEGACY_IRQ 47, 15
+
+legacy_irq_entry:
+    /* Detect spurious IRQ7/15 using the in-service register. */
+    cmp cl, 7
+    jne 1f
+    mov al, 0x0b
+    out 0x20, al
+    in al, 0x20
+    test al, 0x80
+    jz 5f
+1:
+    cmp cl, 15
+    jne 2f
+    mov al, 0x0b
+    out 0xa0, al
+    in al, 0xa0
+    test al, 0x80
+    jz 4f
+2:
+    /* Latch the physical line and mask it before EOI. Only the stopped
+       BSP driver owner clears the device and rearms its route. */
+    lock bts dword ptr [rip + legacy_irq_pending], ecx
+    mov dx, 0x21
+    cmp cl, 8
+    jb 3f
+    mov dx, 0xa1
+    sub cl, 8
+3:
+    in al, dx
+    mov ah, 1
+    shl ah, cl
+    or al, ah
+    out dx, al
+    cmp dx, 0xa1
+    jne 4f
+    mov al, 0x20
+    out 0xa0, al
+4:
+    mov al, 0x20
+    out 0x20, al
+5:
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
 exception_48:
     push 0
     push 48
@@ -361,134 +371,76 @@ exception_79:
     push 0
     push 79
     jmp exception_common
-exception_80:
-    push 0
-    push 80
-    jmp exception_common
-exception_81:
-    push 0
-    push 81
-    jmp exception_common
-exception_82:
-    push 0
-    push 82
-    jmp exception_common
-exception_83:
-    push 0
-    push 83
-    jmp exception_common
-exception_84:
-    push 0
-    push 84
-    jmp exception_common
-exception_85:
-    push 0
-    push 85
-    jmp exception_common
-exception_86:
-    push 0
-    push 86
-    jmp exception_common
-exception_87:
-    push 0
-    push 87
-    jmp exception_common
-exception_88:
-    push 0
-    push 88
-    jmp exception_common
-exception_89:
-    push 0
-    push 89
-    jmp exception_common
-exception_90:
-    push 0
-    push 90
-    jmp exception_common
-exception_91:
-    push 0
-    push 91
-    jmp exception_common
-exception_92:
-    push 0
-    push 92
-    jmp exception_common
-exception_93:
-    push 0
-    push 93
-    jmp exception_common
-exception_94:
-    push 0
-    push 94
-    jmp exception_common
-exception_95:
-    push 0
-    push 95
-    jmp exception_common
-exception_96:
-    push 0
-    push 96
-    jmp exception_common
-exception_97:
-    push 0
-    push 97
-    jmp exception_common
-exception_98:
-    push 0
-    push 98
-    jmp exception_common
-exception_99:
-    push 0
-    push 99
-    jmp exception_common
-exception_100:
-    push 0
-    push 100
-    jmp exception_common
-exception_101:
-    push 0
-    push 101
-    jmp exception_common
-exception_102:
-    push 0
-    push 102
-    jmp exception_common
-exception_103:
-    push 0
-    push 103
-    jmp exception_common
-exception_104:
-    push 0
-    push 104
-    jmp exception_common
-exception_105:
-    push 0
-    push 105
-    jmp exception_common
-exception_106:
-    push 0
-    push 106
-    jmp exception_common
-exception_107:
-    push 0
-    push 107
-    jmp exception_common
-exception_108:
-    push 0
-    push 108
-    jmp exception_common
-exception_109:
-    push 0
-    push 109
-    jmp exception_common
-exception_110:
-    push 0
-    push 110
-    jmp exception_common
-exception_111:
-    push 0
-    push 111
-    jmp exception_common
+/* Exclusive device vectors 0x50..0x6f. No GS or floating-point
+   access: this path is valid from both kernel and CPL3. */
+.macro APIC_DEVICE_IRQ vector, slot
+exception_\vector:
+    push rax
+    push rcx
+    push rdx
+    mov ecx, \slot
+    jmp apic_device_entry
+.endm
+APIC_DEVICE_IRQ 80, 0
+APIC_DEVICE_IRQ 81, 1
+APIC_DEVICE_IRQ 82, 2
+APIC_DEVICE_IRQ 83, 3
+APIC_DEVICE_IRQ 84, 4
+APIC_DEVICE_IRQ 85, 5
+APIC_DEVICE_IRQ 86, 6
+APIC_DEVICE_IRQ 87, 7
+APIC_DEVICE_IRQ 88, 8
+APIC_DEVICE_IRQ 89, 9
+APIC_DEVICE_IRQ 90, 10
+APIC_DEVICE_IRQ 91, 11
+APIC_DEVICE_IRQ 92, 12
+APIC_DEVICE_IRQ 93, 13
+APIC_DEVICE_IRQ 94, 14
+APIC_DEVICE_IRQ 95, 15
+APIC_DEVICE_IRQ 96, 16
+APIC_DEVICE_IRQ 97, 17
+APIC_DEVICE_IRQ 98, 18
+APIC_DEVICE_IRQ 99, 19
+APIC_DEVICE_IRQ 100, 20
+APIC_DEVICE_IRQ 101, 21
+APIC_DEVICE_IRQ 102, 22
+APIC_DEVICE_IRQ 103, 23
+APIC_DEVICE_IRQ 104, 24
+APIC_DEVICE_IRQ 105, 25
+APIC_DEVICE_IRQ 106, 26
+APIC_DEVICE_IRQ 107, 27
+APIC_DEVICE_IRQ 108, 28
+APIC_DEVICE_IRQ 109, 29
+APIC_DEVICE_IRQ 110, 30
+APIC_DEVICE_IRQ 111, 31
+
+apic_device_entry:
+    bt dword ptr [rip + apic_irq_active], ecx
+    jnc 2f
+    lea rax, [rip + apic_irq_mask_base]
+    mov rdx, [rax + rcx*8]
+    test rdx, rdx
+    jz 1f
+    /* Wired IRQ: mask the IOAPIC entry before acknowledging the
+       LAPIC, so a level source cannot storm before deferred service. */
+    lea rax, [rip + apic_irq_mask_reg]
+    mov eax, [rax + rcx*4]
+    mov dword ptr [rdx], eax
+    lea rax, [rip + apic_irq_mask_word]
+    mov eax, [rax + rcx*4]
+    mov dword ptr [rdx + 16], eax
+1:
+    lock bts dword ptr [rip + apic_irq_pending], ecx
+2:
+    mov rax, [rip + apic_eoi_address]
+    test rax, rax
+    jz 3f
+    mov dword ptr [rax], 0
+3:
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
 exception_112:
     push 0
     push 112

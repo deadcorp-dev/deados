@@ -54,7 +54,8 @@ user_restore:
     jne 1f
     cmp byte ptr [rip + user_timer_enabled], 0
     je 1f
-    mov al, 0xfe
+    in al, 0x21
+    and al, 0xfe
     out 0x21, al
 1:
     mov r15, [rdx+0]

@@ -6,7 +6,7 @@ use deados_kernel::{
     drivers::acpi::{self, Catalog},
     power::{Action, SleepState},
 };
-pub(super) struct Firmware<'a>(pub(super) &'a BootInfo<'a>);
+pub(crate) struct Firmware<'a>(pub(crate) &'a BootInfo<'a>);
 impl acpi::Physical for Firmware<'_> {
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), acpi::Error> {
         let end = address

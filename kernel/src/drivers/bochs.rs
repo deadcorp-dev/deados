@@ -15,6 +15,7 @@ const MODES: [(u32, u32); 5] = [
 #[derive(Clone, Copy)]
 pub(crate) struct Bochs {
     bytes: u64,
+    pci: super::pci::Record,
 }
 fn read(index: u16) -> u16 {
     unsafe {
@@ -31,10 +32,10 @@ fn write(index: u16, value: u16) {
 impl Bochs {
     // Firmware boot has already selected a 32-bpp, linear framebuffer.
     // Accept only its matching standard VGA function on the owned PC bus.
-    pub(crate) fn probe(mode: Framebuffer) -> Option<Self> {
-        let pci = super::pci::find(0x1234, 0x1111, 0x0300)?;
-        let bar = pci.read(0x10);
-        if bar & 7 != 0 || u64::from(bar & !15) != mode.address || pci.command() & 2 == 0 {
+    pub(crate) fn probe(mode: Framebuffer, inventory: &super::pci::Inventory) -> Option<Self> {
+        let pci = inventory.find(0x1234, 0x1111, 0x0300)?;
+        if !matches!(pci.bars[0], Some(super::pci::Bar::Memory { base, wide: false, .. }) if base == mode.address)
+            || inventory.function(pci).command() & 2 == 0 {
             return None;
         }
         if !matches!(read(0), 0xb0c4 | 0xb0c5)
@@ -63,8 +64,10 @@ impl Bochs {
         if mode.address.checked_add(bytes)? > 1 << 32 {
             return None;
         }
-        Some(Self { bytes })
+        Some(Self { bytes, pci })
     }
+
+    pub(crate) fn pci(self) -> super::pci::Record { self.pci }
 
     pub(crate) fn bytes(self) -> u64 {
         self.bytes

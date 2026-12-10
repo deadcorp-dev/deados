@@ -84,7 +84,8 @@ unsafe fn query(file: Handle, expression: *const UnicodeString, data: *mut FindD
         let dword = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let mut output = FindDataW::default();
         let name = dword(60) as usize;
-        if name % 2 != 0 || name > 518 || 94 + name > bytes.len() {
+        let short = usize::from(bytes[68]);
+        if name % 2 != 0 || name > 518 || 94 + name > bytes.len() || short % 2 != 0 || short > 24 {
             return failure(206);
         }
         output.attributes = dword(56);
@@ -106,6 +107,13 @@ unsafe fn query(file: Handle, expression: *const UnicodeString, data: *mut FindD
             .name
             .iter_mut()
             .zip(bytes[94..94 + name].chunks_exact(2))
+        {
+            *unit = u16::from_le_bytes([pair[0], pair[1]]);
+        }
+        for (unit, pair) in output
+            .alternate
+            .iter_mut()
+            .zip(bytes[70..70 + short].chunks_exact(2))
         {
             *unit = u16::from_le_bytes([pair[0], pair[1]]);
         }

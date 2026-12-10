@@ -49,6 +49,32 @@ const _: () = {
     assert!(core::mem::offset_of!(ObjectAttributes, security_descriptor) == 32);
 };
 
+/// Native x64 IO_STATUS_BLOCK and FILE_STANDARD_INFORMATION.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IoStatusBlock {
+    pub status: i32,
+    pub padding: u32,
+    pub information: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FileStandardInformation {
+    pub allocation_size: i64,
+    pub end_of_file: i64,
+    pub number_of_links: u32,
+    pub delete_pending: u8,
+    pub directory: u8,
+    pub padding: [u8; 2],
+}
+const _: () = {
+    assert!(core::mem::size_of::<IoStatusBlock>() == 16);
+    assert!(core::mem::offset_of!(IoStatusBlock, information) == 8);
+    assert!(core::mem::size_of::<FileStandardInformation>() == 24);
+    assert!(core::mem::offset_of!(FileStandardInformation, number_of_links) == 16);
+    assert!(core::mem::offset_of!(FileStandardInformation, directory) == 21);
+};
+
 /// Native AMD64 section query classes (NtQuerySection).
 pub const SECTION_BASIC_INFORMATION_CLASS: u32 = 0;
 pub const SECTION_IMAGE_INFORMATION_CLASS: u32 = 1;
@@ -111,6 +137,13 @@ const _: () = {
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
+    pub fn NtQueryInformationFile(
+        file: crate::Handle,
+        io: *mut IoStatusBlock,
+        output: *mut c_void,
+        length: u32,
+        class: u32,
+    ) -> i32;
     pub fn NtCreateSection(
         section: *mut crate::Handle,
         desired_access: u32,

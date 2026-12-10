@@ -160,3 +160,26 @@ fn receive_only_local_valid_echo_and_arp() {
     let n = ipv4(&mut incoming, SERVER_MAC, BROADCAST, ROUTER, ALL, 1, &echo);
     assert_eq!(client.receive(4200, &incoming[..n], &mut outgoing), None);
 }
+
+#[test]
+fn diagnostics_distinguish_link_discovery_and_matching_replies() {
+    let mut client = Client::new(MAC, 0);
+    let mut incoming = [0; FRAME_BYTES];
+    let mut outgoing = [0; FRAME_BYTES];
+    assert_eq!(client.diagnostics(), (0, 0, 0));
+    client.set_link(0, true);
+    assert_eq!(client.diagnostics(), (1, 0, 0));
+    let n = peer(&client, 2, client.xid.wrapping_add(1), &mut incoming);
+    client.receive(1, &incoming[..n], &mut outgoing);
+    assert_eq!(client.diagnostics(), (1, 0, 0));
+    let n = peer(&client, 2, client.xid, &mut incoming);
+    client.receive(1, &incoming[..n], &mut outgoing);
+    assert_eq!(client.diagnostics(), (2, 1, 0));
+    let n = peer(&client, 5, client.xid, &mut incoming);
+    client.receive(2, &incoming[..n], &mut outgoing);
+    assert_eq!(client.diagnostics(), (3, 1, 1));
+    bind(&mut client, &mut outgoing);
+    assert_eq!(client.diagnostics(), (4, 1, 1));
+    client.set_link(5000, false);
+    assert_eq!(client.diagnostics(), (0, 1, 1));
+}

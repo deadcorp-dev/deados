@@ -1,10 +1,7 @@
 //! One-time donation, mounting and bootstrap of the owned persistent data disk.
 use crate::{
-    drivers::{
-        storage::Ata,
-        virtblk::{DATA_DISKS as DISKS, Disk},
-    },
-    io::{Cache, DataVolume, Stores},
+    drivers::storage::{Ata, DATA_DISKS as DISKS, Disk},
+    io::{Cache, DEVICE_CAPACITY, DataVolume, MountDisk, PartitionDisks, Stores},
 };
 use deados_kernel::io::{
     Basic, Buffers, Kind,
@@ -21,14 +18,26 @@ pub(crate) unsafe fn mount(
     volume: &mut crate::init::files::SystemVolume,
     device: Option<Ata>,
     external: [Option<Disk>; DISKS],
+    partitions: &mut PartitionDisks,
+    manager: &mut deados_kernel::io::pnp::Manager<DEVICE_CAPACITY>,
+    memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
 ) -> Result<Option<DataVolume>, Error> {
-    if device.is_none() && external.iter().all(Option::is_none) {
+    let mut slots = [const { None }; deados_kernel::io::foreign::VOLUME_SLOTS];
+    for (dst, disk) in slots.iter_mut().zip(external) {
+        *dst = disk.map(MountDisk::Whole);
+    }
+    partitions.candidates(manager, &mut slots);
+    if device.is_none() && slots.iter().all(Option::is_none) {
         return Ok(None);
     }
     let scratch = unsafe { &mut *(&raw mut STAGING) };
     let mut cache = unsafe { Cache::new() };
     let boot = unsafe { mount_boot(volume, device, &mut cache, scratch) }?;
-    let store = unsafe { Stores::mount(boot, external, volume, &mut cache) };
+    let store = unsafe {
+        Stores::mount(
+            boot, slots, partitions, manager, volume, &mut cache, memory, scratch,
+        )
+    };
     Ok(Some(DataVolume::new(store, cache, scratch)))
 }
 unsafe fn mount_boot(

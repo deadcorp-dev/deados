@@ -29,7 +29,8 @@ Check open-source behavior against the target Windows contract before adopting i
   with meaningful size/offset assertions.
 - Keep `user/bindings` limited to ABI declarations. Put reusable NT/Win32 behavior
   in the shared providers, including USER32 controls and SHELL32 dialogs. Follow
-  [user/README.md](user/README.md) for ownership and current limits.
+  [user/README.md](user/README.md) for ownership and
+  [user/CONTRACTS.md](user/CONTRACTS.md) for current limits.
 - Applications own their content and actions. Fix missing shared behavior in its
   provider; do not special-case executable names in the kernel or loader.
 - Check handle, allocation and mapping ownership through failure, rollback and
@@ -62,6 +63,15 @@ python scripts/build.py --iso
 Choose the relevant checks; documentation changes do not require a guest boot.
 Report what actually ran and any remaining limits. A successful build alone
 does not establish compatibility, and a VM run covers only its tested devices.
+
+## Documentation
+
+Keep the root and user README files concise: overview, build/run guidance,
+provider ownership, supported limits and links. Put durable detailed contracts
+in `user/CONTRACTS.md` and hardware/storage profiles in `docs/HARDWARE.md`.
+Keep benchmark results, test transcripts, intermediate experiments and release
+history out of README files; record verification in the audit evidence instead.
+Preserve attribution and license notices.
 
 ## Changes and commits
 

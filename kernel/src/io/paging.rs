@@ -1,7 +1,7 @@
-//! Optional fifth VirtIO disk, reserved for authored paging images only.
+//! Optional fifth disk, reserved for authored paging images only.
 use crate::{
     arch::physical::{self, Physical},
-    drivers::{serial::Serial, virtblk::Disk},
+    drivers::{serial::Serial, storage::Disk},
 };
 use core::fmt::Write;
 use deados_kernel::{

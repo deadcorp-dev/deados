@@ -3,13 +3,13 @@
 //! sequencing reference: ReactOS rtl8139 (see licenses/reactos/NOTICE.md).
 use crate::{
     arch::{in8, in16, in32, out8, out16, out32},
-    drivers::pci::Function,
+    drivers::{pci::Function, hal::{DmaBuffer, DmaPool}},
 };
 use core::{
     ptr,
     sync::atomic::{Ordering, fence},
 };
-use deados_kernel::net::FRAME_BYTES;
+use deados_kernel::{net::FRAME_BYTES, memory::PhysicalMemory};
 
 const RING: usize = 32768;
 const RX_BYTES: usize = RING + 16 + 2048;
@@ -22,40 +22,22 @@ struct Dma {
     rx: [u8; RX_BYTES],
     tx: [[u8; TX_BYTES]; TX_SLOTS],
 }
-static mut DMA: Dma = Dma {
-    rx: [0; RX_BYTES],
-    tx: [[0; TX_BYTES]; TX_SLOTS],
-};
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Adapter {
     pub(crate) pci: Function,
     pub(crate) port: u16,
 }
 impl Adapter {
-    pub(crate) fn find() -> Option<Self> {
-        let pci = super::pci::find(0x10ec, 0x8139, 0x0200)?;
-        let bar = pci.read(0x10);
-        let address = bar & !3;
-        // RTL8139 I/O BAR is 256 bytes. Reject unassigned, non I/O,
-        // misaligned, out-of-range and PCI configuration port overlaps.
-        if bar & 1 == 0
-            || address < 0x1000
-            || address > 0xff00
-            || address & 0xff != 0
-            || address == 0xcf00
-        {
-            return None;
-        }
-        Some(Self {
-            pci,
-            port: address as u16,
-        })
+    pub(crate) fn from_record(record: super::pci::Record, inventory: &super::pci::Inventory) -> Option<Self> {
+        if !record.matches(0x10ec, 0x8139, 0x0200) { return None; }
+        let port = record.bars[0]?.ports(256, 256)?;
+        Some(Self { pci: inventory.function(record), port })
     }
 }
 
 pub(crate) struct Rtl8139 {
     adapter: Adapter,
+    dma: DmaBuffer<Dma>,
     original_command: u16,
     rx_offset: usize,
     next_tx: usize,
@@ -67,10 +49,12 @@ pub(crate) struct Rtl8139 {
 impl Rtl8139 {
     // Caller owns the PCI function, matching I/O ports and permanent DMA
     // storage. There is only one instance per boot; NIC IRQs stay masked.
-    pub(crate) unsafe fn start(adapter: Adapter) -> Result<Self, u32> {
+    pub(crate) unsafe fn start(adapter: Adapter, pool: &mut DmaPool, memory: &mut PhysicalMemory<'_>) -> Result<Self, u32> {
+        let dma = pool.allocate(memory, 32).map_err(|_| 0xc000009au32)?;
         let original_command = adapter.pci.command();
         let mut this = Self {
             adapter,
+            dma,
             original_command,
             rx_offset: 0,
             next_tx: 0,
@@ -80,7 +64,7 @@ impl Rtl8139 {
             dropped: 0,
         };
         // Disable PCI bus master until the receive and transmit bases are set.
-        adapter.pci.set_command((original_command | 1) & !4);
+        adapter.pci.set_command((original_command | 0x401) & !4);
         this.w8(0x52, 0);
         if this.initialize().is_err() {
             let _ = this.stop();
@@ -127,19 +111,10 @@ impl Rtl8139 {
     fn initialize(&mut self) -> Result<(), u32> {
         self.adapter
             .pci
-            .set_command((self.original_command | 1) & !4);
+            .set_command((self.original_command | 0x401) & !4);
         self.reset()?;
-        let rx = unsafe { (&raw mut DMA.rx).cast::<u8>() };
-        let tx = unsafe { (&raw mut DMA.tx).cast::<u8>() };
-        if (rx as usize)
-            .checked_add(RX_BYTES)
-            .is_none_or(|end| end > u32::MAX as usize)
-            || (tx as usize)
-                .checked_add(TX_BYTES * TX_SLOTS)
-                .is_none_or(|end| end > u32::MAX as usize)
-        {
-            return Err(0xc00000bb);
-        }
+        let rx = unsafe { (&raw mut (*self.dma.as_ptr()).rx).cast::<u8>() };
+        let tx = unsafe { (&raw mut (*self.dma.as_ptr()).tx).cast::<u8>() };
         self.w32(0x30, rx as u32);
         for index in 0..TX_SLOTS {
             self.w32(
@@ -156,7 +131,7 @@ impl Rtl8139 {
         // FIFO threshold, unlimited Rx DMA burst; directed + broadcast only.
         self.w32(0x44, (2 << 11) | (1 << 7) | (7 << 8) | (5 << 13) | 0x0a);
         self.w32(0x40, 7 << 8);
-        self.adapter.pci.set_command(self.original_command | 5);
+        self.adapter.pci.set_command(self.original_command | 0x405);
         if self.adapter.pci.command() & 5 != 5 || self.r8(0x37) & 0x0c != 0x0c {
             return Err(0xc0000185);
         }
@@ -178,7 +153,7 @@ impl Rtl8139 {
             return false;
         };
         let length = input.len().max(60);
-        let base = unsafe { (&raw mut DMA.tx).cast::<u8>() };
+        let base = unsafe { (&raw mut (*self.dma.as_ptr()).tx).cast::<u8>() };
         // The descriptor reports host ownership before this buffer is written.
         unsafe {
             let buffer = base.add(index * TX_BYTES);
@@ -206,7 +181,7 @@ impl Rtl8139 {
             self.w16(0x3e, interrupt);
             return Ok(None);
         }
-        let base = unsafe { (&raw const DMA.rx).cast::<u8>() };
+        let base = unsafe { (&raw const (*self.dma.as_ptr()).rx).cast::<u8>() };
         let mut header = [0u8; 4];
         unsafe {
             for (i, byte) in header.iter_mut().enumerate() {
@@ -250,7 +225,7 @@ impl Rtl8139 {
         self.w8(0x37, 0);
         self.adapter
             .pci
-            .set_command((self.original_command | 1) & !4);
+            .set_command((self.original_command | 0x401) & !4);
         let result = self.reset();
         self.adapter.pci.set_command(self.original_command & !4);
         if self.adapter.pci.command() & 4 != 0 {

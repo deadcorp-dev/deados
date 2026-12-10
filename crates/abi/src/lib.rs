@@ -224,6 +224,8 @@ pub const PERFORMANCE_INFO_SERVICE: u64 = 0x1009;
 /// Read-only PnP node enumeration. Operation argument is a zero-based index;
 /// result 1 publishes a node, 0 ends enumeration, MAX reports capture failure.
 pub const DEVICE_QUERY_SERVICE: u64 = 0x100a;
+/// Capacity of the private PnP snapshot, including SATA and partition child nodes.
+pub const DEVICE_NODE_LIMIT: usize = 511;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DeviceQuery {
@@ -241,6 +243,88 @@ const _: () = assert!(core::mem::size_of::<DeviceQuery>() == 784);
 /// Read-only snapshot of the started Ethernet adapter. Result 0 means no
 /// adapter, 1 publishes the snapshot; MAX indicates invalid output memory.
 pub const NETWORK_INFO_SERVICE: u64 = 0x100b;
+/// Private native diagnostic snapshot; no Windows structure or raw DMA addresses.
+pub const NETWORK_DIAGNOSTICS_SERVICE: u64 = 0x1019;
+pub const NET_DIAG_INTEL: u32 = 1;
+pub const NET_DIAG_PHY_VALID: u32 = 2;
+pub const NET_DIAG_LINK_UP: u32 = 4;
+pub const NET_DIAG_FULL_DUPLEX: u32 = 8;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkDiagnostics {
+    pub flags: u32,
+    pub speed_mbps: u32,
+    pub dhcp_phase: u32, // disconnected, discover, request, probe, bound, conflict
+    pub gateway: u32, // none, resolving, awaiting echo, reachable, timeout
+    pub received: u64,
+    pub submitted: u64,
+    pub dropped: u64,
+    pub completed: u64,
+    pub mac_received: u64,
+    pub mac_transmitted: u64,
+    pub crc_errors: u64,
+    pub dhcp_offers: u64,
+    pub dhcp_acks: u64,
+    pub rx_head: u32,
+    pub rx_tail: u32,
+    pub tx_head: u32,
+    pub tx_tail: u32,
+    pub mac_status: u32,
+    pub rx_control: u32,
+    pub tx_control: u32,
+    pub phy_status: u16,
+    pub phy_control: u16,
+}
+const _: () = assert!(core::mem::size_of::<NetworkDiagnostics>() == 120);
+const _: () = assert!(core::mem::offset_of!(NetworkDiagnostics, received) == 16);
+const _: () = assert!(core::mem::offset_of!(NetworkDiagnostics, rx_head) == 88);
+const _: () = assert!(core::mem::offset_of!(NetworkDiagnostics, phy_status) == 116);
+
+/// Sized extension of the native v1 snapshot, retaining all original offsets.
+/// Register values are read-only diagnostic data, never DMA addresses.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkDiagnosticsV2 {
+    pub base: NetworkDiagnostics,
+    pub tx_desc_control: [u32; 2],
+    pub tx_arbitration: [u32; 2],
+    pub tx_ring_bytes: u32,
+    pub tx_ring_matches: u32,
+    pub extended_control: u32,
+    pub tx_delay: u32,
+    pub tx_absolute_delay: u32,
+    pub reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<NetworkDiagnosticsV2>() == 160);
+const _: () = assert!(core::mem::offset_of!(NetworkDiagnosticsV2, base) == 0);
+const _: () = assert!(core::mem::offset_of!(NetworkDiagnosticsV2, tx_desc_control) == 120);
+const _: () = assert!(core::mem::offset_of!(NetworkDiagnosticsV2, tx_ring_bytes) == 136);
+
+pub const NET_DIAG_PCH: u32 = 1;
+pub const NET_DIAG_PHY_RESET: u32 = 2;
+pub const NET_DIAG_PHY_POWER_VALID: u32 = 4;
+/// PCH bring-up diagnostics, appended without changing older sized records.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkDiagnosticsV3 {
+    pub v2: NetworkDiagnosticsV2,
+    pub chipset_flags: u32,
+    pub packet_buffer_before: u32,
+    pub packet_buffer: u32,
+    pub packet_buffer_size: u32,
+    pub dma_control: u32,
+    pub firmware_status: u32,
+    pub nvm_config: u32,
+    pub phy_power: u32,
+    pub pending_descriptor: u32, // low16 length; command and status bytes
+    pub pending_valid: u32,
+}
+const _: () = assert!(core::mem::size_of::<NetworkDiagnosticsV3>() == 200);
+const _: () = assert!(core::mem::offset_of!(NetworkDiagnosticsV3, v2) == 0);
+const _: () = assert!(core::mem::offset_of!(NetworkDiagnosticsV3, chipset_flags) == 160);
+
+
+
 /// Logical drive query: operation 0 returns assigned-letter bitmask;
 /// operation ASCII uppercase letter writes the retained volume descriptor.
 pub const VOLUME_QUERY_SERVICE: u64 = 0x100c;
@@ -270,11 +354,14 @@ pub struct NetworkInfo {
     pub router: [u8; 4],
     pub dns: [u8; 4],
     pub server: [u8; 4],
-    pub reserved2: u32,
+    pub pci_vendor: u16,
+    pub pci_device: u16,
     pub lease_obtained: i64,
     pub lease_expires: i64,
 }
 const _: () = assert!(core::mem::size_of::<NetworkInfo>() == 48);
+const _: () = assert!(core::mem::offset_of!(NetworkInfo, pci_vendor) == 28);
+const _: () = assert!(core::mem::offset_of!(NetworkInfo, pci_device) == 30);
 const _: () = assert!(core::mem::offset_of!(NetworkInfo, lease_obtained) == 32);
 #[repr(C)]
 #[derive(Clone, Copy)]

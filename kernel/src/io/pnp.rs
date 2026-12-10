@@ -1,7 +1,8 @@
 //! Built-in device matching, exclusive resources and synchronous lifetimes.
 //! Backends perform hardware work inside start/stop; configuration alone never
 //! establishes a started device. The selected firmware profile has no hotplug.
-use crate::registry::Registry;
+use crate::{drivers::pci_bus, registry::Registry};
+use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_DOMAIN: AtomicU64 = AtomicU64::new(1);
@@ -31,6 +32,7 @@ impl Resource {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Discovered,
+    Unsupported,
     Starting,
     Started,
     Absent,
@@ -54,10 +56,54 @@ pub struct DeviceId {
     domain: u64,
     index: usize,
 }
+/// Owned ASCII instance/hardware identifiers, including dynamically
+/// enumerated PCI identities. No fabricated static string lifetimes.
+#[derive(Clone, Copy)]
+pub struct Identity {
+    bytes: [u8; 64],
+    len: usize,
+}
+impl Identity {
+    pub const fn empty() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+    fn new(text: &str) -> Result<Self, Error> {
+        let mut value = Self::empty();
+        value.write_str(text).map_err(|_| Error::Identity)?;
+        if value.len == 0 {
+            return Err(Error::Identity);
+        }
+        Ok(value)
+    }
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).expect("ASCII identity")
+    }
+}
+impl Write for Identity {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
+        if end > self.bytes.len() || !text.is_ascii() || text.contains('\0') {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Device {
-    pub instance: &'static str,
-    pub hardware: &'static str,
+    pub instance: Identity,
+    pub hardware: Identity,
+    pub pci: Option<pci_bus::Function>,
+    pub description: Option<Identity>,
     pub service: Option<&'static str>,
     pub state: State,
     pub failure: Option<Error>,
@@ -90,8 +136,8 @@ impl<const N: usize> Manager<N> {
     }
     pub fn discover(
         &mut self,
-        instance: &'static str,
-        hardware: &'static str,
+        instance: &str,
+        hardware: &str,
         resources: &[Resource],
     ) -> Result<DeviceId, Error> {
         if instance.is_empty()
@@ -104,7 +150,7 @@ impl<const N: usize> Manager<N> {
                 .devices
                 .iter()
                 .flatten()
-                .any(|d| d.instance.eq_ignore_ascii_case(instance))
+                .any(|d| d.instance.as_str().eq_ignore_ascii_case(instance))
         {
             return Err(Error::Identity);
         }
@@ -127,8 +173,10 @@ impl<const N: usize> Manager<N> {
             *out = Some(*resource);
         }
         self.devices[index] = Some(Device {
-            instance,
-            hardware,
+            instance: Identity::new(instance)?,
+            hardware: Identity::new(hardware)?,
+            pci: None,
+            description: None,
             service: None,
             state: State::Discovered,
             failure: None,
@@ -140,6 +188,56 @@ impl<const N: usize> Manager<N> {
             index,
         })
     }
+    pub fn discover_pci(
+        &mut self,
+        record: pci_bus::Function,
+        resources: &[Resource],
+    ) -> Result<DeviceId, Error> {
+        let mut hardware = Identity::empty();
+        write!(
+            hardware,
+            "PCI\\VEN_{:04X}&DEV_{:04X}",
+            record.vendor, record.device_id
+        )
+        .map_err(|_| Error::Identity)?;
+        let mut instance = hardware;
+        if record.address.segment != 0 {
+            write!(
+                instance,
+                "\\S{:04X}B{:02X}D{:02X}F{:X}",
+                record.address.segment,
+                record.address.bus,
+                record.address.device,
+                record.address.function
+            )
+        } else {
+            write!(
+                instance,
+                "\\B{:02X}D{:02X}F{:X}",
+                record.address.bus, record.address.device, record.address.function
+            )
+        }
+        .map_err(|_| Error::Identity)?;
+        let id = self.discover(instance.as_str(), hardware.as_str(), resources)?;
+        self.devices[id.index].as_mut().unwrap().pci = Some(record);
+        Ok(id)
+    }
+    pub fn unsupported(&mut self, id: DeviceId) -> Result<(), Error> {
+        if self.device(id)?.state != State::Discovered {
+            return Err(Error::State);
+        }
+        self.devices[id.index].as_mut().unwrap().state = State::Unsupported;
+        Ok(())
+    }
+    pub fn resource_failure(&mut self, id: DeviceId) -> Result<(), Error> {
+        if self.device(id)?.state != State::Discovered {
+            return Err(Error::State);
+        }
+        let device = self.devices[id.index].as_mut().unwrap();
+        device.state = State::Failed;
+        device.failure = Some(Error::Resource);
+        Ok(())
+    }
     pub fn device(&self, id: DeviceId) -> Result<&Device, Error> {
         if id.domain != self.domain {
             return Err(Error::Identity);
@@ -148,6 +246,14 @@ impl<const N: usize> Manager<N> {
             .get(id.index)
             .and_then(Option::as_ref)
             .ok_or(Error::Identity)
+    }
+    /// A discovered child or started driver may publish a detected description.
+    pub fn describe(&mut self, id: DeviceId, description: &str) -> Result<(), Error> {
+        if !matches!(self.device(id)?.state, State::Discovered | State::Started) {
+            return Err(Error::State);
+        }
+        self.devices[id.index].as_mut().unwrap().description = Some(Identity::new(description)?);
+        Ok(())
     }
     pub fn devices(&self) -> impl Iterator<Item = &Device> {
         self.devices.iter().flatten()
@@ -162,7 +268,27 @@ impl<const N: usize> Manager<N> {
         backend: impl FnOnce() -> Result<Option<T>, u32>,
     ) -> Result<Option<T>, Error> {
         let hardware = self.device(id)?.hardware;
-        let configuration = configuration(registry, service, hardware);
+        let configuration = configuration(registry, service, hardware.as_str());
+        self.start_checked(id, service, configuration, backend)
+    }
+    /// Bind a class-compliant PCI driver by the exact class/subclass/interface
+    /// identifier in its service key, retaining the real vendor/device identity.
+    pub fn start_pci_class<T>(
+        &mut self,
+        id: DeviceId,
+        registry: &Registry<'_, 2>,
+        service: &'static str,
+        backend: impl FnOnce() -> Result<Option<T>, u32>,
+    ) -> Result<Option<T>, Error> {
+        let pci = self.device(id)?.pci.ok_or(Error::Identity)?;
+        let mut class = Identity::empty();
+        write!(
+            class,
+            "PCI\\CC_{:02X}{:02X}{:02X}",
+            pci.class, pci.subclass, pci.interface
+        )
+        .map_err(|_| Error::Identity)?;
+        let configuration = configuration(registry, service, class.as_str());
         self.start_checked(id, service, configuration, backend)
     }
     fn start_checked<T>(
@@ -314,6 +440,72 @@ mod tests {
         start: 0x60,
         count: 1,
     }];
+    #[test]
+    fn pci_discovery_owns_unique_bus_identities_without_a_driver() {
+        use crate::drivers::pci_bus::{Address, Function};
+        let mut manager = Manager::<3>::new().unwrap();
+        let record = Function {
+            address: Address {
+                segment: 0,
+                bus: 1,
+                device: 3,
+                function: 0,
+            },
+            vendor: 0x8086,
+            device_id: 0x100e,
+            class: 2,
+            subclass: 0,
+            interface: 0,
+            revision: 0,
+            header: 0,
+            extended_config: false,
+            capabilities: Default::default(),
+            bars: [None; 6],
+            interrupt: None,
+            bridge_buses: None,
+        };
+        let first = manager.discover_pci(record, &[]).unwrap();
+        let second = manager
+            .discover_pci(
+                Function {
+                    address: Address {
+                        bus: 2,
+                        ..record.address
+                    },
+                    ..record
+                },
+                &[],
+            )
+            .unwrap();
+        let segment = manager
+            .discover_pci(
+                Function {
+                    address: Address {
+                        segment: 5,
+                        ..record.address
+                    },
+                    ..record
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            manager.device(segment).unwrap().instance.as_str(),
+            "PCI\\VEN_8086&DEV_100E\\S0005B01D03F0"
+        );
+        assert_eq!(manager.discover_pci(record, &[]), Err(Error::Identity));
+        manager.unsupported(first).unwrap();
+        let device = manager.device(first).unwrap();
+        assert_eq!(device.instance.as_str(), "PCI\\VEN_8086&DEV_100E\\B01D03F0");
+        assert_eq!(device.hardware.as_str(), "PCI\\VEN_8086&DEV_100E");
+        assert_eq!(device.state, State::Unsupported);
+        assert_eq!(device.service, None);
+        assert!(!device.reserved);
+        assert_ne!(
+            device.instance.as_str(),
+            manager.device(second).unwrap().instance.as_str()
+        );
+    }
     #[test]
     fn real_backend_outcome_and_quiescence_control_resource_lifetime() {
         let mut manager = Manager::<3>::new().unwrap();

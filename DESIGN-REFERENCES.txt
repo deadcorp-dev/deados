@@ -93,3 +93,331 @@ The Rust query implementation reads independently validated PE metadata;
 observable flags, lengths, field values and status precedence were checked
 using a native Windows 11 build 26100 API probe. No Windows implementation
 code or third-party library is incorporated.
+
+The hardware foundation uses independently authored Rust PCI configuration
+enumeration, BAR decoding, device identity, pinned DMA allocation and
+deferred legacy PIC delivery. Architectural references were ReactOS
+9425bc517909906e8299c99653e2558c618a48bd (drivers/bus/pci/fdo.c and
+pdo.c, ntoskrnl/mm/ARM3/iosup.c, ntoskrnl/io/pnpmgr/pnpdma.c and
+ntoskrnl/io/iomgr/irq.c), LiberNT c7519b4000d38cb52406212908c80ca3c1b66713
+(hal/halx86/legacy/bus/pcibus.c and hal/halx86/generic/dma.c), and Wine
+00bebd7f5468ef818b37493e61806140d99278fe (dlls/cfgmgr32/cfgmgr32.c,
+dlls/setupapi/devinst.c). These inform subsystem boundaries only; no
+implementation code or third-party runtime was imported. The resource and
+configuration contracts follow Microsoft's Accessing PCI Device Configuration
+Space, Mapping Bus-Relative Addresses to Virtual Addresses, and Device Manager
+Problem Codes documentation:
+https://learn.microsoft.com/en-us/windows-hardware/drivers/pci/accessing-pci-device-configuration-space
+https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/mapping-bus-relative-addresses-to-virtual-addresses
+https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/device-manager-problem-codes
+
+MCFG/ECAM configuration and the high MMIO aperture are independently
+implemented in Rust. The PCI Firmware Specification MCFG allocation
+contract (bus-zero-relative base; multiple nonoverlapping allocations per
+segment) is described in the PCI-SIG firmware ECN
+https://pcisig.com/PCIFirmware/ECN/Firmware/EnablingMultipleBaseAddressesperPCISegmentGroup
+and https://docs.kernel.org/5.3/PCI/acpi-info.html. Compatible design
+reference: LiberNT c7519b4000d38cb52406212908c80ca3c1b66713
+(hal/halx86/legacy/bus/pcibus.c, extended configuration transport).
+The bus-zero-relative address calculation follows the published contract,
+rather than adopting a start-bus-relative implementation. The independent
+high-half mapping follows AMD64/Intel 64 paging and CPUID physical
+address width. The disposable test device and host backing follow QEMU's
+documented ivshmem interface:
+https://www.qemu.org/docs/master/specs/ivshmem-spec.html
+No foreign implementation library is used.
+
+The deferred I/O APIC and single-message MSI/MSI-X owners are independently
+implemented in Rust. MADT entries and interrupt overrides follow ACPI 6.5,
+section 5.2.12 (https://uefi.org/specs/ACPI/6.5/05_ACPI_Software_Programming_Model.html).
+The physical destination and message data follow the xAPIC interrupt
+message format (Intel 64/IA-32 SDM, Advanced Programmable Interrupt
+Controller). ReactOS 9425bc517909906e8299c99653e2558c618a48bd
+(hal/halx86/apic/apic.c) and LiberNT c7519b4000d38cb52406212908c80ca3c1b66713
+(hal/halx86/acpi/madt.c) inform controller discovery, range and route
+ownership. The QEMU EDU interrupt fixture follows its documented registers
+(https://www.qemu.org/docs/master/specs/edu.html); the Q35 fixture's
+slot/pin route is declared by QEMU v11.0.2 hw/i386/acpi-build.c
+(https://raw.githubusercontent.com/qemu/qemu/v11.0.2/hw/i386/acpi-build.c).
+Only that disposable guest uses this fixed route. No foreign implementation
+code or dependency is incorporated.
+
+The native AHCI storage backend and the ATA IDENTIFY/FIS/PRD protocol
+validation are independently authored Rust. Hardware reference: Intel
+Serial ATA Advanced Host Controller Interface (AHCI), revision 1.3.1,
+sections 3, 4, 5 and 10:
+https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/serial-ata-ahci-spec-rev1-3-1.pdf
+ATA command and IDENTIFY layouts follow the public ATA/ATAPI command set
+(48-bit Address feature set, READ/WRITE DMA EXT and FLUSH CACHE EXT).
+The published WDK IDENTIFY_DEVICE_DATA layout corroborates the general
+configuration, capacity, command support and logical sector fields:
+https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ata/ns-ata-_identify_device_data
+Compatible architecture references are ReactOS 9425bc517909906e8299c99653e2558c618a48bd
+(drivers/storage/port/storahci/storahci.c, initialization and DMA layout)
+and LiberNT c7519b4000d38cb52406212908c80ca3c1b66713
+(drivers/storage/port/storahci/storahci.c, port/adapter ownership and ATA
+identification). Wine does not implement a kernel SATA HBA transport.
+The fault-injection test uses QEMU's published blkdebug facility:
+https://qemu.readthedocs.io/en/v11.0.0/devel/testing/blkdebug.html
+No third-party implementation or runtime is imported.
+
+Read-only partition discovery is independently implemented in Rust using
+the published UEFI 2.11 specification, section 5 (legacy MBR, protective
+MBR, GPT headers, entry array and recovery rules):
+https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html
+Microsoft's DRIVE_LAYOUT_INFORMATION_EX and PARTITION_INFORMATION_GPT
+contracts distinguish MBR and GPT metadata; Windows partition type GUIDs
+follow the published WDK and MS-DMRP REGION_INFO_EX declarations:
+https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntdddisk/ns-ntdddisk-_drive_layout_information_ex
+https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-partition_information_gpt
+https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dmrp/9a20cc96-88c3-4194-9563-9778bea15376
+Architectural references include ReactOS and LiberNT's partmgr.c and
+partition.c (discovery, physical-disk versus partition identity, volume
+separation) and Wine's dlls/mountmgr.sys/device.c (user-facing volume
+identity). These are design references only; no implementation is copied.
+This milestone does not expose the Windows public disk IOCTL structures;
+private PnP layout snapshots keep the existing external record size.
+
+Read-only partition volumes extend that discovery using separately owned
+physical disks and bounded logical views. Compatible architecture references
+are ReactOS drivers/storage/mountmgr (mntmgr.h), LiberNT
+drivers/storage/mountmgr/device.c and Wine dlls/mountmgr.sys/device.c
+(separation of disk, volume identity and letter assignment). The Rust
+implementation does not import their code. GPT admission follows the
+published Windows partition types and attributes:
+https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-partition_information_gpt
+https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-vds/158976c6-bcea-424d-9116-f58ddd85620a
+exFAT PartitionOffset follows the Microsoft exFAT filesystem specification:
+https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification
+Read-only volume reporting follows the FILE_READ_ONLY_VOLUME flag in the
+published GetVolumeInformation contract:
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getvolumeinformationa
+
+The read-only FAT directory hierarchy is independently authored in Rust.
+The shared directory records, dot/dotdot links, cluster addresses and VFAT
+name sets follow Microsoft's FAT32 File System Specification, version
+1.03 (FAT12/16/32, pages 23–28):
+https://cscie92.dce.harvard.edu/spring2024/Microsoft%20Extensible%20Firmware%20Initiative%20FAT32%20File%20System%20Specification%2C%20Version%201.03%2C%2020001206.pdf
+ReactOS drivers/filesystems/vfatfs/dir.c and LiberNT
+drivers/filesystems/vfatfs/direntry.c provide compatible architecture
+context; no code imported.
+
+Read-only exFAT directories and streams are independently authored in Rust.
+The published Microsoft exFAT specification sections 4, 6.3, 6.4 and 7
+define FAT-linked allocations, NoFatChain contiguous allocations, directory
+entry sets, bitmap and up-case ownership, and zero-fill beyond ValidDataLength:
+https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification
+LiberNT drivers/filesystems/exfat/dirctl.c and exfat.h inform the separation
+of directory enumeration from volume I/O. No FatFs or other implementation
+is imported; Linux exfatprogs/exfat-fuse serve only as independent host test tools.
+
+The read-only NTFS hierarchy is independently authored in Rust. Public
+NTFS 3.x record and attribute contracts and Linux-NTFS format documentation
+describe base/extent references, attribute lists and directory B-trees:
+https://learn.microsoft.com/en-us/windows/win32/devnotes/file-record-segment-header
+https://learn.microsoft.com/en-us/windows/win32/devnotes/attribute-record-header
+https://learn.microsoft.com/en-us/windows/win32/devnotes/master-file-table
+https://www.dubeyko.com/development/FileSystems/NTFS/ntfsdoc.pdf
+ReactOS drivers/filesystems/ntfs/ntfs.h and LiberNT
+drivers/filesystems/ntfs/btree.c provide compatible layout and index
+architecture context. The independent Linux fixture uses mkntfs and
+ntfs-3g; no native implementation or runtime library is incorporated.
+
+
+Read-only FAT on-demand directory lookup and continuation are independently
+authored in Rust. The FAT entry-set boundary follows the same published
+FAT format specification above. Microsoft's NtQueryDirectoryFile contract
+describes per-open enumeration state, initial/restart scans and packed
+directory information:
+https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile
+ReactOS drivers/filesystems/vfatfs/dir.c provides compatible architecture
+context for per-open search state. DeadOS implements its own bounded
+metadata residency, entry-set identities and cache ownership; no source
+implementation or runtime dependency is imported.
+
+
+Read-only exFAT on-demand lookup and enumeration extend the shared
+FAT directory provider with an independently authored stream descriptor
+and entry-set cursor. The Microsoft exFAT specification sections 7.6.4
+through 7.6.7 and 7.7 define name hash matching, initialized range,
+FirstCluster, DataLength and unique filename sets:
+https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification
+LiberNT drivers/filesystems/exfat/dirctl.c provides architecture context
+for per-open directory search and information packing. No implementation
+code or runtime dependency is imported.
+
+
+Read-only NTFS on-demand lookup and the index cursor cache are
+independently authored in Rust. Microsoft's MFT_SEGMENT_REFERENCE and
+FILE_RECORD_SEGMENT_HEADER declarations describe record identity,
+sequence validation and the base record reference:
+https://learn.microsoft.com/en-us/windows/win32/devnotes/mft-segment-reference
+https://learn.microsoft.com/en-us/windows/win32/devnotes/file-record-segment-header
+LiberNT drivers/filesystems/ntfs/btree.c provides compatible architecture
+context for the resident root and external index allocation. The
+read-only owner uses a bounded bitmap and compact cached index positions,
+not imported source code or a whole-volume file catalog.
+
+
+Larger read-only FAT geometry and temporary allocation ownership are
+independently authored in Rust using the FAT32 File System Specification
+version 1.03 BPB and FAT-entry contracts cited above. ReactOS
+drivers/filesystems/vfatfs/fsctl.c and fat.c provide compatible
+architecture context for deriving cluster count from the BPB and
+windowed FAT access. DeadOS uses a temporary physical-memory loan and
+streamed mirrored-FAT reconciliation rather than importing source code.
+
+
+Intel legacy Gigabit Ethernet DMA and PCH LAN initialization are independently
+authored in Rust from the Intel 82579 PHY datasheet v2.1, section 12:
+https://www.mouser.com/pdfdocs/82579datasheetvol21.pdf
+Intel 82574 GbE controller datasheet: https://device.report/m/131244c43904996ead6f52ee75722302620f1a9ac0b8b71e824534fc10bdeb4b
+ReactOS drivers/network/dd/e1000 and LiberNT drivers/network/dd/e1000e
+provide compatible miniport architecture context. Linux e1000e ich8lan.c
+and phy.c provide PCH2-specific reset and PHY addressing context. No
+implementation code, NVM image or runtime dependency is imported.
+
+The 82579 follow-up uses the documented CTRL_EXT DMA dynamic clock gating
+field, TARC descriptor enable, nonzero TIDV and TCTL read threshold from
+Intel datasheet sections 12.0.3.2.4, 12.0.3.5.1, 12.0.3.5.9 and
+12.0.3.5.10. Clear-on-read MAC statistics and standard MII status are
+reported by the native diagnostic owner.
+
+The physical 82579LM diagnostic showed RX DMA and PHY link working but
+TDH stuck at zero with queued TX descriptors. PCH2 TX setup uses
+Intel 82579 sections 12.0.3.5.9 through 12.0.3.5.12 for arbitration,
+thresholds and delay timers. The PCH-specific compatibility bits
+(TXDCTL bit 22, TARC0/TARC1 initialization, CTRL_EXT bit 17/22 and
+KABGTXD bias) are corroborated by LiberNT e1000e/pchlan.c and pchlan.h
+and Linux e1000e/ich8lan.c and e1000.h, not all defined in the public
+register table. These settings are narrow to PCH2. Independent Rust
+register-plan and ring code; no source implementation or third-party
+runtime is imported.
+
+FreeBSD Intel BSD-3-Clause shared driver and em integration reference
+(provided by user):
+https://raw.githubusercontent.com/freebsd/freebsd-src/main/sys/dev/e1000/e1000_ich8lan.c
+https://raw.githubusercontent.com/freebsd/freebsd-src/main/sys/dev/e1000/if_em.c
+https://raw.githubusercontent.com/freebsd/freebsd-src/main/sys/dev/e1000/e1000_mac.c
+https://raw.githubusercontent.com/freebsd/freebsd-src/main/sys/dev/e1000/e1000_phy.c
+The relevant behavior is pre-reset packet-buffer allocation, coherent
+DMA snoop selection, multi-request TX control and 82579 K1 workaround.
+Intel datasheet sections 9.3, 9.8, 12.0.3.2.18 and 12.0.3.2.19 define
+PHY page access, K1 bit, and SRAM partition/reset ordering. The reset
+branch preserves firmware-managed PHYs and those requiring an unavailable
+software OEM recipe. Independently authored Rust; no FreeBSD implementation
+files or runtime dependencies imported.
+
+
+Larger read-only exFAT and NTFS geometries extend the native Rust owners.
+Microsoft exFAT specification sections 3.1.10, 3.1.16, 4, 7.1, 7.2
+and 7.6 describe the cluster heap, allocation bitmap, up-case table and
+stream allocation:
+https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification
+NTFS volume and cluster bitmaps, nonresident data runs and MFT records
+follow the public NTFS format references above:
+https://learn.microsoft.com/en-us/windows/win32/devnotes/master-file-table
+https://www.dubeyko.com/development/FileSystems/NTFS/ntfsdoc.pdf
+A shared temporary mount-time ownership loan reconciles claims against
+streamed allocation metadata; the bounded writable profiles are not
+expanded. The volume/record/identity caps are DeadOS implementation limits,
+not filesystem-format maxima. No reference source or dependency is imported.
+
+
+The read-only MFT map and expanded record bitmap follow the documented
+$Mft unnamed $DATA record stream and $BITMAP semantics:
+https://learn.microsoft.com/en-us/windows/win32/devnotes/master-file-table
+https://flatcap.github.io/linux-ntfs/ntfs/files/mft.html
+https://flatcap.github.io/linux-ntfs/ntfs/concepts/data_runs.html
+The owner translates logical FILE record numbers through checked,
+non-overlapping physical runs with the existing mapping-pair parser.
+The run count, base-record-only limitation and bounded per-volume
+bitmaps are native implementation limits, not NTFS limits.
+
+
+Expanded read-only directory index capacity follows the public NTFS
+index allocation, index record and bitmap descriptions:
+https://flatcap.github.io/linux-ntfs/ntfs/attributes/index_allocation.html
+https://flatcap.github.io/linux-ntfs/ntfs/concepts/index_record.html
+https://flatcap.github.io/linux-ntfs/ntfs/attributes/bitmap.html
+The existing checked run map is shared by the MFT and the directory
+index reader. Compact in-order key locations and an eight-block decoded
+cache preserve cursor positions without holding the full index in RAM.
+The 256-block and 64-run caps are implementation bounds.
+
+
+LFS 1.1 read-only clean checkpoint admission is independently authored from
+the public NTFS journal layout and compatible open-source format contracts:
+https://flatcap.github.io/linux-ntfs/ntfs/files/logfile.html
+https://raw.githubusercontent.com/torvalds/linux/v6.6/fs/ntfs/logfile.h
+https://raw.githubusercontent.com/torvalds/linux/v6.6/fs/ntfs/logfile.c
+https://raw.githubusercontent.com/tuxera/ntfs-3g/master/libntfs-3g/logfile.c
+The native policy is deliberately stricter than accepting just one
+restart page or a clean flag: both copies and the referenced NTFS client
+restart record must agree; recovery tables must be absent. The public
+CC0 Windows 10 test samples from https://github.com/msuhanov/ntfs-samples
+corroborate the fields and cross-page read. They are host-only validation
+inputs, not shipped code or dependencies. The initial pass refused the
+unknown 0x0080 volume flag; its semantics remain unresolved.
+
+
+Read-only $Secure index, descriptor identity and empty nonresident stream
+admission follow public NTFS format descriptions and observed Windows
+10 build 18348 sample data:
+https://flatcap.github.io/linux-ntfs/ntfs/files/secure.html
+https://flatcap.github.io/linux-ntfs/ntfs/attributes/security_descriptor.html
+https://learn.microsoft.com/en-us/windows/win32/devnotes/attribute-record-header
+https://raw.githubusercontent.com/tuxera/ntfs-3g/master/include/ntfs-3g/layout.h
+https://raw.githubusercontent.com/tuxera/ntfs-3g/master/libntfs-3g/security.c
+https://github.com/msuhanov/ntfs-samples
+The NTFS-3G volume-status mask does not classify 0x0080. The unchanged
+sample passes independent NTFS-3G read-only and read/write probes;
+DeadOS admits only the exact 0x0080 combination read-only with a verified
+clean LFS checkpoint, without assigning meaning to the unknown bit.
+The native reader independently validates the numeric index and both
+descriptor copies, including the published descriptor hash algorithm.
+No reference source or runtime dependency is imported.
+
+
+Read-only NTFS filename collation and the volume-specific $UpCase stream
+follow the public format and pathname references:
+https://flatcap.github.io/linux-ntfs/ntfs/files/upcase.html
+https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
+https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation
+The Unicode admission profile requires well-formed UTF-16 and ordinary
+Win32-compatible components without normalization, and uses the disk's
+16-bit uppercase mapping for ordering and lookup. The table shape,
+idempotence, ASCII and surrogate checks are native admission invariants,
+not claims that Windows rejects all other mappings. Independent
+mkntfs/ntfs-3g fixtures verify ordinary and supplementary code units.
+No third-party implementation or runtime dependency is imported.
+
+
+Read-only NTFS DOS namespace pairs and shared directory alternate names
+follow public format and Windows interface contracts:
+https://flatcap.github.io/linux-ntfs/ntfs/concepts/filename_namespace.html
+https://flatcap.github.io/linux-ntfs/ntfs/concepts/file_record.html
+https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/4790f83b-c4ad-4240-af1e-2004344e56c6
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfilew
+https://github.com/tuxera/ntfs-3g/wiki/Using-Extended-Attributes
+The independent test volume confirms two FILE_NAME/index records for a
+Win32/DOS pair and a base-record reference count of two. The native
+profile requires the actual paired keys, not a guessed short-name
+algorithm. Native Windows 24H2 x64 public-API checks corroborate
+alternate names, short-name matching and shared open identity.
+No reference implementation or runtime dependency is imported.
+
+
+Ordinary NTFS hard-link reading and native per-open name/link counts:
+https://flatcap.github.io/linux-ntfs/ntfs/concepts/file_record.html
+https://flatcap.github.io/linux-ntfs/ntfs/concepts/filename_namespace.html
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createhardlinkw
+https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_file_standard_information
+https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/a64d92b8-038b-470b-ad53-dd2218516507
+The native reader distinguishes actual index-name counts from logical
+hard-link counts and checks complete index reachability. A single
+resident file owner provides data and sharing semantics; the open
+description retains the selected link. The independently authored
+mkntfs/ntfs-3g fixture and Windows 24H2 public-API reference corroborate
+the on-disk and exposed behavior, respectively. These bounds are
+DeadOS implementation limits. No third-party implementation imported.

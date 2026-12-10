@@ -1,6 +1,9 @@
 //! CPU and hardware primitives; no process, registry or GUI policy.
 use core::arch::{asm, global_asm};
 pub(crate) mod faults;
+pub(crate) mod interrupts;
+pub(crate) mod apic_irq;
+pub(crate) mod mmio;
 pub(crate) mod physical;
 pub(crate) mod snapshot;
 pub(crate) mod power;
@@ -32,28 +35,7 @@ pub(crate) unsafe fn initialize() {
     );
     unsafe {
         faults::install();
-        // Remap the PC PICs away from CPU exceptions. Only IRQ0 is admitted
-        // during idle or desktop user execution. Device owners poll with IF clear.
-        for (port, value) in [
-            (0x20, 0x11),
-            (0xa0, 0x11),
-            (0x21, 0x20),
-            (0xa1, 0x28),
-            (0x21, 4),
-            (0xa1, 2),
-            (0x21, 1),
-            (0xa1, 1),
-        ] {
-            out8(port, value);
-            out8(0x80, 0);
-        }
-        out8(0x21, 0xff);
-        out8(0xa1, 0xff);
-        // PIT channel0, binary rate generator, roughly ten milliseconds. The
-        // clock's channel2 calibration remains independent of this wake source.
-        out8(0x43, 0x34);
-        out8(0x40, (11932 & 255) as u8);
-        out8(0x40, (11932 >> 8) as u8);
+        interrupts::initialize();
     }
 }
 pub(crate) fn fault_probe() -> ! {
@@ -119,14 +101,7 @@ pub(crate) fn stop(code: u32) -> ! {
     }
 }
 pub(crate) fn idle() {
-    // SAFETY: the BSP has no runnable user work. A kernel-mode IRQ0 only
-    // acknowledges its PIC; the user-mode scheduling path is not entered.
-    // STI's interrupt shadow keeps a pending wake from falling before HLT.
-    unsafe {
-        out8(0x21, 0xfe);
-        asm!("sti", "hlt", "cli", options(nomem, nostack));
-        out8(0x21, 0xff);
-    }
+    interrupts::idle();
 }
 
 /// Turn the bootstrap identity entries for a device aperture into UC/NX pages.

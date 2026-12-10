@@ -26,6 +26,7 @@ pub enum FileError {
     Stale,
     Sharing,
     Unsupported,
+    Io,
 }
 impl FileError {
     pub fn status(self) -> u32 {
@@ -38,6 +39,7 @@ impl FileError {
             Self::Full => 0xc000007f,
             Self::Sharing => 0xc0000043,
             Self::Unsupported => 0xc00000bb,
+            Self::Io => 0xc0000185,
         }
     }
 }
@@ -56,6 +58,10 @@ pub struct FileDescription<'a> {
     options: u32,
     position: u64,
     scan: Option<super::directory::Scan>,
+    // For a multi-link immutable file, retain the selected link name
+    // separately from the shared node. Writable names remain live.
+    link_name: [u16; 512],
+    link_units: usize,
 }
 #[derive(Debug)]
 pub struct ReadPlan<'a> {
@@ -226,7 +232,24 @@ impl<'a> FileDescription<'a> {
             options,
             position: 0,
             scan: None,
+            link_name: [0; 512],
+            link_units: 0,
         })
+    }
+    pub fn with_link_name(mut self, name: &[u16]) -> Result<Self, FileError> {
+        if name.is_empty()
+            || name.len() > self.link_name.len()
+            || name.first() != Some(&92)
+            || name.contains(&0)
+        {
+            return Err(FileError::Parameter);
+        }
+        self.link_name[..name.len()].copy_from_slice(name);
+        self.link_units = name.len();
+        Ok(self)
+    }
+    pub fn link_name(&self) -> Option<&[u16]> {
+        (self.link_units != 0).then_some(&self.link_name[..self.link_units])
     }
     pub fn node(&self) -> Node<'a> {
         self.node
@@ -239,6 +262,18 @@ impl<'a> FileDescription<'a> {
         pattern: Option<&[u16]>,
         output: &mut [u8],
     ) -> Result<DirectoryPlan, FileError> {
+        self.prepare_directory_with(class, flags, pattern, output, |cursor| {
+            super::directory::Item::namespace(volume, self.node, cursor)
+        })
+    }
+    pub fn prepare_directory_with(
+        &self,
+        class: super::directory::Class,
+        flags: u32,
+        pattern: Option<&[u16]>,
+        output: &mut [u8],
+        next: impl FnMut(usize) -> Result<Option<super::directory::Item>, FileError>,
+    ) -> Result<DirectoryPlan, FileError> {
         if self.node.kind() != Kind::Directory {
             return Err(FileError::NotDirectory);
         }
@@ -249,7 +284,7 @@ impl<'a> FileDescription<'a> {
             Some(scan) => scan,
             None => super::directory::Scan::new(pattern)?,
         };
-        let completed = scan.query(volume, self.node, class, flags, output)?;
+        let completed = scan.query(class, flags, output, next)?;
         Ok(DirectoryPlan {
             description: self.id,
             before: self.scan,
@@ -447,7 +482,7 @@ impl<'a> FileDescription<'a> {
             .unwrap_or(length);
         output[..8].copy_from_slice(&allocation.to_le_bytes());
         output[8..16].copy_from_slice(&length.to_le_bytes());
-        output[16..20].copy_from_slice(&1u32.to_le_bytes());
+        output[16..20].copy_from_slice(&info.links.to_le_bytes());
         output[20] = u8::from(info.deleted);
         output[21] = u8::from(self.node.kind() == Kind::Directory);
         Ok(output)

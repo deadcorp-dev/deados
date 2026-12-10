@@ -1,11 +1,62 @@
 //! Poll the single started miniport under the kernel scheduler's device owner.
 //! The Ethernet and IPv4 protocol state never accesses I/O or DMA directly.
-use crate::drivers::{rtl8139::Rtl8139, serial::Serial};
+use crate::drivers::{intel_gigabit::IntelGigabit, rtl8139::Rtl8139, serial::Serial};
 use core::fmt::Write;
 use deados_kernel::net::{Client, Config, FRAME_BYTES, Gateway};
 
+enum Nic {
+    Realtek(Rtl8139),
+    Intel(IntelGigabit),
+}
+macro_rules! dispatch {
+    ($self:expr, $member:ident $(, $arg:expr)*) => {
+        match $self {
+            Nic::Realtek(nic) => nic.$member($($arg),*),
+            Nic::Intel(nic) => nic.$member($($arg),*),
+        }
+    };
+}
+impl Nic {
+    fn mac(&self) -> [u8; 6] {
+        match self {
+            Self::Realtek(nic) => nic.mac,
+            Self::Intel(nic) => nic.mac,
+        }
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Realtek(_) => "RTL8139",
+            Self::Intel(nic) => nic.model().name(),
+        }
+    }
+    fn ids(&self) -> (u16, u16) {
+        match self {
+            Self::Realtek(_) => (0x10ec, 0x8139),
+            Self::Intel(nic) => (0x8086, nic.model().device()),
+        }
+    }
+    fn counters(&self) -> (u64, u64, u64) {
+        match self {
+            Self::Realtek(nic) => (nic.received, nic.submitted, nic.dropped),
+            Self::Intel(nic) => (nic.received, nic.submitted, nic.dropped),
+        }
+    }
+    fn link(&self) -> bool {
+        dispatch!(self, link)
+    }
+    fn transmit(&mut self, frame: &[u8]) -> bool {
+        dispatch!(self, transmit, frame)
+    }
+    fn receive(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Result<Option<usize>, u32> {
+        dispatch!(self, receive, frame)
+    }
+    fn stop(&mut self) -> Result<(), u32> {
+        dispatch!(self, stop)
+    }
+}
+
 pub(crate) struct Network {
-    nic: Rtl8139,
+    nic: Nic,
     stack: Client,
     link: bool,
     last_config: Option<(Config, u64)>,
@@ -14,10 +65,20 @@ pub(crate) struct Network {
 }
 impl Network {
     pub(crate) fn new(nic: Rtl8139) -> Self {
-        let mac = nic.mac;
+        Self::with_nic(Nic::Realtek(nic))
+    }
+    pub(crate) fn intel(nic: IntelGigabit) -> Self {
+        Self::with_nic(Nic::Intel(nic))
+    }
+    pub(crate) fn name(&self) -> &'static str {
+        self.nic.name()
+    }
+    fn with_nic(nic: Nic) -> Self {
+        let mac = nic.mac();
         let _ = writeln!(
             Serial::emergency(),
-            "deados: RTL8139 MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            "deados: {} MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            nic.name(),
             mac[0],
             mac[1],
             mac[2],
@@ -41,10 +102,10 @@ impl Network {
         if !self.initialized {
             // Time and the firmware MAC distinguish successive boot requests.
             self.stack = Client::new(
-                self.nic.mac,
+                self.nic.mac(),
                 seed as u32
                     ^ (seed >> 32) as u32
-                    ^ u32::from_be_bytes(self.nic.mac[2..6].try_into().unwrap()),
+                    ^ u32::from_be_bytes(self.nic.mac()[2..6].try_into().unwrap()),
             );
             self.initialized = true;
         }
@@ -53,7 +114,8 @@ impl Network {
             self.link = link;
             let _ = writeln!(
                 Serial::emergency(),
-                "deados: RTL8139 link={}",
+                "deados: {} link={}",
+                self.nic.name(),
                 if link { "up" } else { "down" }
             );
         }
@@ -102,12 +164,10 @@ impl Network {
         if gateway != self.last_gateway {
             self.last_gateway = gateway;
             if matches!(gateway, Gateway::Reachable | Gateway::Timeout) {
+                let (rx, tx, dropped) = self.nic.counters();
                 let _ = writeln!(
                     Serial::emergency(),
-                    "deados: gateway echo={gateway:?} rx={} tx={} dropped={}",
-                    self.nic.received,
-                    self.nic.submitted,
-                    self.nic.dropped
+                    "deados: gateway echo={gateway:?} rx={rx} tx={tx} dropped={dropped}"
                 );
             }
         }
@@ -116,9 +176,47 @@ impl Network {
     pub(crate) fn stop(&mut self) -> Result<(), u32> {
         self.nic.stop()
     }
+    pub(crate) fn diagnostics(&mut self) -> deados_abi::NetworkDiagnosticsV3 {
+        use deados_abi::{
+            NET_DIAG_LINK_UP, NetworkDiagnostics, NetworkDiagnosticsV2, NetworkDiagnosticsV3,
+        };
+        let (received, submitted, dropped) = self.nic.counters();
+        let (dhcp_phase, dhcp_offers, dhcp_acks) = self.stack.diagnostics();
+        let mut info = NetworkDiagnosticsV3 {
+            v2: NetworkDiagnosticsV2 {
+                base: NetworkDiagnostics {
+                    flags: if self.link { NET_DIAG_LINK_UP } else { 0 },
+                    received,
+                    submitted,
+                    dropped,
+                    dhcp_phase,
+                    dhcp_offers,
+                    dhcp_acks,
+                    gateway: match self.stack.gateway() {
+                        Gateway::None => 0,
+                        Gateway::Arp => 1,
+                        Gateway::Echo => 2,
+                        Gateway::Reachable => 3,
+                        Gateway::Timeout => 4,
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if let Nic::Intel(nic) = &mut self.nic {
+            nic.diagnostics(&mut info);
+        }
+        info
+    }
+
     pub(crate) fn info(&self, now: u64, file_time: u64) -> deados_abi::NetworkInfo {
+        let (pci_vendor, pci_device) = self.nic.ids();
         let mut value = deados_abi::NetworkInfo {
-            mac: self.nic.mac,
+            pci_vendor,
+            pci_device,
+            mac: self.nic.mac(),
             link_up: u8::from(self.link),
             ..Default::default()
         };

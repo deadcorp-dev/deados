@@ -1,21 +1,24 @@
 //! Enumerate the proven firmware devices and start their matched built-ins.
 use crate::drivers::{
-    bootlog,
+    ahci, bootlog,
     display::Display,
+    hal::DmaPool,
     input::Controller,
+    pci, intel_gigabit,
     rtl8139::{Adapter, Rtl8139},
     serial::Serial,
-    storage::Ata,
-    virtblk::{self, Disk},
+    storage::{Ata, DISKS, Disk},
+    virtblk,
 };
 use crate::io::{Devices, Network};
 use core::fmt::Write;
 use deados_bootinfo::Framebuffer;
 use deados_kernel::{
     io::{
-        pnp::{DeviceId, Error, Manager, Resource},
+        pnp::{DeviceId, Error, Manager, Resource, State},
         storage,
     },
+    memory::PhysicalMemory,
     registry::Registry,
 };
 impl Devices {
@@ -27,8 +30,13 @@ impl Devices {
         bochs: Option<crate::drivers::bochs::Bochs>,
         device_start: u64,
         device_end: u64,
+        inventory: &pci::Inventory,
+        memory: &mut PhysicalMemory<'_>,
+        boot: &deados_bootinfo::BootInfo<'_>,
+        mapper: &mut crate::drivers::hal::BootMmio,
     ) -> (Self, Display, Option<Controller>, Option<Ata>) {
         let mut manager = Manager::new().expect("PnP owner");
+        let mut dma = DmaPool::new();
         let resources = [
             Resource::Memory {
                 start: device_start,
@@ -39,13 +47,23 @@ impl Devices {
                 count: 3,
             },
         ];
-        let display = manager
-            .discover(
-                "FIRMWARE\\FRAMEBUFFER\\0",
-                "DEADOS\\BOOTDISPLAY",
-                &resources[..if bochs.is_some() { 2 } else { 1 }],
+        let (display, display_service) = if let Some(bochs) = bochs {
+            (
+                manager.discover_pci(bochs.pci(), &resources).unwrap(),
+                "bochsvga",
             )
-            .unwrap();
+        } else {
+            (
+                manager
+                    .discover(
+                        "FIRMWARE\\FRAMEBUFFER\\0",
+                        "DEADOS\\BOOTDISPLAY",
+                        &resources[..1],
+                    )
+                    .unwrap(),
+                "bootdisplay",
+            )
+        };
         let input = manager
             .discover(
                 "LEGACY\\I8042\\0",
@@ -78,14 +96,16 @@ impl Devices {
                 ],
             )
             .unwrap();
-        let display_owner = manager.start(display, registry, "bootdisplay", || {
+        let display_owner = manager.start(display, registry, display_service, || {
             Ok(Some(unsafe { Display::claim(mode, bochs) }))
         });
         report(&manager, display);
         let display_owner = display_owner
             .expect("configured boot display")
             .expect("firmware display");
-        bootlog::line(format_args!("deados: boot: initializing i8042 keyboard/mouse"));
+        bootlog::line(format_args!(
+            "deados: boot: initializing i8042 keyboard/mouse"
+        ));
         let input_owner = manager.start(input, registry, "i8042", || {
             Controller::initialize().map(Some)
         });
@@ -93,7 +113,9 @@ impl Devices {
         let input_owner = match input_owner {
             Ok(owner) => owner,
             Err(error) => {
-                bootlog::line(format_args!("deados: boot: continuing without PS/2 input ({error:?})"));
+                bootlog::line(format_args!(
+                    "deados: boot: continuing without PS/2 input ({error:?})"
+                ));
                 None
             }
         };
@@ -110,95 +132,291 @@ impl Devices {
         let disk_owner = match disk_owner {
             Ok(disk) => disk,
             Err(Error::Disabled) => None,
-            Err(e) => panic!("ATA device start: {e:?}"),
+            Err(e) => {
+                bootlog::line(format_args!(
+                    "deados: boot: continuing without legacy ATA ({e:?})"
+                ));
+                None
+            }
         };
         let mut network_id = None;
         let mut network = None;
-        bootlog::line(format_args!("deados: boot: probing PCI RTL8139 Ethernet"));
-        if let Some(adapter) = Adapter::find() {
+        let mut external = core::array::from_fn(|_| None);
+        let mut external_ids = [None; DISKS];
+        let mut slot = 0;
+        let mut unbound = 0;
+        bootlog::line(format_args!("deados: boot: matching PCI inventory"));
+        for record in inventory.records() {
             let _ = writeln!(
                 Serial::emergency(),
-                "deados: PCI RTL8139 bus=0 device={} function={} ports={:#x}",
-                adapter.pci.device,
-                adapter.pci.function,
-                adapter.port
+                "deados: PCI {:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x} irq={:?} bars={:?} bridge={:?} ecam={} caps={:?}",
+                record.address.segment,
+                record.address.bus,
+                record.address.device,
+                record.address.function,
+                record.vendor,
+                record.device_id,
+                record.class,
+                record.subclass,
+                record.interface,
+                record.interrupt,
+                record.bars,
+                record.bridge_buses,
+                record.extended_config,
+                record.capabilities
             );
-            let id = manager
-                .discover(
-                    "PCI\\VEN_10EC&DEV_8139\\0",
-                    "PCI\\VEN_10EC&DEV_8139",
-                    &[Resource::Ports {
-                        start: adapter.port,
-                        count: 256,
-                    }],
-                )
-                .expect("network device identity");
-            network_id = Some(id);
-            let result = manager.start(id, registry, "rtl8139", || {
-                unsafe { Rtl8139::start(adapter) }.map(|nic| Some(Network::new(nic)))
-            });
-            report(&manager, id);
-            match result {
-                Ok(owner) => network = owner,
-                Err(e) => {
-                    let _ = writeln!(
-                        Serial::emergency(),
-                        "deados: optional RTL8139 start failed: {e:?}"
-                    );
+            if bochs.is_some_and(|video| video.pci().address == record.address) {
+                continue;
+            }
+            if let Some(model) = intel_gigabit::Model::from_record(record) {
+                if network.is_none() {
+                    if let Some(adapter) = intel_gigabit::Adapter::from_record(record, inventory) {
+                        let id = manager.discover_pci(record, &[Resource::Memory {
+                            start: adapter.base, bytes: intel_gigabit::BAR_BYTES,
+                        }]).unwrap();
+                        let result = manager.start(id, registry, model.service(), || {
+                            let mapping = unsafe { mapper.map_bar(boot, adapter.bar, intel_gigabit::BAR_BYTES) };
+                            mapping.and_then(|mapping| intel_gigabit::IntelGigabit::start(adapter, mapping, &mut dma, memory))
+                                .map(|nic| Some(Network::intel(nic)))
+                                .map_err(|error| {
+                                    bootlog::line(format_args!("deados: {} start failed: {error}", model.name()));
+                                    0xc0000185
+                                })
+                        });
+                        if manager.device(id).unwrap().state == State::Discovered {
+                            manager.resource_failure(id).unwrap();
+                        }
+                        report(&manager, id);
+                        if let Ok(Some(owner)) = result {
+                            network_id = Some(id);
+                            network = Some(owner);
+                        }
+                        continue;
+                    }
+                    let id = manager.discover_pci(record, &[]).unwrap();
+                    manager.resource_failure(id).unwrap();
+                    report(&manager, id);
+                    continue;
                 }
             }
+            if record.matches(0x10ec, 0x8139, 0x0200) && network.is_none() {
+                if let Some(adapter) = Adapter::from_record(record, inventory) {
+                    let id = manager
+                        .discover_pci(
+                            record,
+                            &[Resource::Ports {
+                                start: adapter.port,
+                                count: 256,
+                            }],
+                        )
+                        .unwrap();
+                    match manager.start(id, registry, "rtl8139", || {
+                        unsafe { Rtl8139::start(adapter, &mut dma, memory) }
+                            .map(|nic| Some(Network::new(nic)))
+                    }) {
+                        Ok(owner) => {
+                            if owner.is_some() { network_id = Some(id); }
+                            network = owner;
+                        },
+                        Err(error) => {
+                            if manager.device(id).unwrap().state == State::Discovered {
+                                manager.resource_failure(id).unwrap();
+                            }
+                            let _ = writeln!(
+                                Serial::emergency(),
+                                "deados: optional RTL8139 start failed: {error:?}"
+                            );
+                        }
+                    }
+                    report(&manager, id);
+                    continue;
+                }
+                let id = manager.discover_pci(record, &[]).unwrap();
+                manager.resource_failure(id).unwrap();
+                report(&manager, id);
+                continue;
+            }
+            if record.vendor == 0x1af4 && record.device_id == 0x1001 && slot < DISKS {
+                if let Some(adapter) = virtblk::Adapter::from_record(record, inventory) {
+                    let id = manager
+                        .discover_pci(
+                            record,
+                            &[Resource::Ports {
+                                start: adapter.port,
+                                count: 32,
+                            }],
+                        )
+                        .unwrap();
+                    external_ids[slot] = Some(id);
+                    match manager.start(id, registry, "virtblk", || {
+                        unsafe { virtblk::Disk::start(adapter, slot, &mut dma, memory) }
+                            .map(|disk| Some(Disk::Virtio(disk)))
+                            .map_err(|_| 0xc0000185)
+                    }) {
+                        Ok(owner) => external[slot] = owner,
+                        Err(error) => {
+                            if manager.device(id).unwrap().state == State::Discovered {
+                                manager.resource_failure(id).unwrap();
+                            }
+                            let _ = writeln!(
+                                Serial::emergency(),
+                                "deados: virtblk start failed {error:?}"
+                            );
+                        }
+                    }
+                    slot += 1;
+                    report(&manager, id);
+                    continue;
+                }
+                let id = manager.discover_pci(record, &[]).unwrap();
+                manager.resource_failure(id).unwrap();
+                report(&manager, id);
+                continue;
+            }
+            if ahci::matches(record) {
+                continue;
+            }
+            let id = manager.discover_pci(record, &[]).unwrap();
+            manager.unsupported(id).unwrap();
+            unbound += 1;
         }
-        if network_id.is_none() {
-            bootlog::line(format_args!("deados: boot: no RTL8139 detected"));
-        }
-        bootlog::line(format_args!("deados: boot: probing PCI VirtIO block devices"));
-        let mut external = core::array::from_fn(|_| None);
-        let mut external_ids = [None; virtblk::DISKS];
-        const INSTANCES: [&str; virtblk::DISKS] = [
-            "PCI\\VEN_1AF4&DEV_1001\\0",
-            "PCI\\VEN_1AF4&DEV_1001\\1",
-            "PCI\\VEN_1AF4&DEV_1001\\2",
-            "PCI\\VEN_1AF4&DEV_1001\\3",
-            "PCI\\VEN_1AF4&DEV_1001\\4",
-        ];
-        for (slot, adapter) in virtblk::adapters().take(virtblk::DISKS).enumerate() {
-            let id = manager
-                .discover(
-                    INSTANCES[slot],
-                    "PCI\\VEN_1AF4&DEV_1001",
-                    &[Resource::Ports {
-                        start: adapter.port,
-                        count: 32,
-                    }],
-                )
-                .expect("block device identity");
-            external_ids[slot] = Some(id);
-            match manager.start(id, registry, "virtblk", || {
-                unsafe { Disk::start(adapter, slot) }
-                    .map(Some)
-                    .map_err(|_| 0xc0000185)
-            }) {
-                Ok(owner) => external[slot] = owner,
+        // Existing VirtIO slots keep their original letters. SATA disks fill
+        // the remaining slots, in controller BDF and port order.
+        let mut ahci = [const { None }; crate::io::AHCI_CONTROLLERS];
+        for record in inventory.records().filter(|r| ahci::matches(*r)) {
+            let Some(controller_slot) = ahci.iter_mut().find(|slot| slot.is_none()) else {
+                let id = manager.discover_pci(record, &[]).unwrap();
+                manager.unsupported(id).unwrap();
+                report(&manager, id);
+                unbound += 1;
+                continue;
+            };
+            let probe = match ahci::Probe::inspect(record, inventory, boot, mapper) {
+                Ok(probe) => probe,
                 Err(error) => {
+                    let id = manager.discover_pci(record, &[]).unwrap();
+                    manager.resource_failure(id).unwrap();
+                    report(&manager, id);
                     let _ = writeln!(
                         Serial::emergency(),
-                        "deados: virtblk start failed {error:?}"
+                        "deados: AHCI admission refused {error}"
                     );
+                    continue;
                 }
+            };
+            let id = manager
+                .discover_pci(
+                    record,
+                    &[Resource::Memory {
+                        start: probe.base(),
+                        bytes: probe.bytes,
+                    }],
+                )
+                .unwrap();
+            let result = manager.start_pci_class(id, registry, "ahci", || {
+                probe.start(boot, mapper).map(Some).map_err(|error| {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: AHCI controller start failed {error}"
+                    );
+                    0xc0000185
+                })
+            });
+            if manager.device(id).unwrap().state == State::Discovered {
+                manager.resource_failure(id).unwrap();
             }
             report(&manager, id);
+            let Ok(Some((controller, ports))) = result else {
+                continue;
+            };
+            *controller_slot = Some((id, controller));
+            for port in ports.into_iter().flatten() {
+                let Some(signature) = port.signature() else {
+                    continue;
+                };
+                let address = record.address;
+                let mut name = deados_kernel::io::pnp::Identity::empty();
+                write!(
+                    name,
+                    "AHCI\\S{:04X}B{:02X}D{:02X}F{:X}\\P{:02X}",
+                    address.segment, address.bus, address.device, address.function, port.index
+                )
+                .unwrap();
+                let hardware = if ahci::Port::is_disk(signature) {
+                    "DEADOS\\AHCI_SATA_DISK"
+                } else if ahci::Port::is_packet(signature) {
+                    "DEADOS\\AHCI_ATAPI"
+                } else {
+                    "DEADOS\\AHCI_UNKNOWN"
+                };
+                let child = manager.discover(name.as_str(), hardware, &[]).unwrap();
+                let available = external_ids.iter().position(Option::is_none);
+                if !ahci::Port::is_disk(signature) || available.is_none() {
+                    manager.unsupported(child).unwrap();
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: AHCI port={} unsupported signature={signature:#x} slot={available:?}",
+                        port.index
+                    );
+                } else {
+                    let slot = available.unwrap();
+                    external_ids[slot] = Some(child);
+                    match manager.start(child, registry, "ahcidsk", || {
+                        port.start(&mut dma, memory)
+                            .map(|d| Some(Disk::Ahci(d)))
+                            .map_err(|error| {
+                                let _ = writeln!(
+                                    Serial::emergency(),
+                                    "deados: AHCI port start failed {error:?}"
+                                );
+                                match error {
+                                    storage::Error::Timeout => 0xc00000b5,
+                                    storage::Error::Unsupported => 0xc00000bb,
+                                    _ => 0xc0000185,
+                                }
+                            })
+                    }) {
+                        Ok(owner) => {
+                            if let Some(Disk::Ahci(disk)) = owner.as_ref() {
+                                if !disk.model().is_empty() {
+                                    manager.describe(child, disk.model()).expect("ATA model");
+                                }
+                            }
+                            external[slot] = owner;
+                        }
+                        Err(error) => {
+                            let _ = writeln!(
+                                Serial::emergency(),
+                                "deados: AHCI disk start failed {error:?}"
+                            );
+                        }
+                    }
+                }
+                report(&manager, child);
+            }
         }
+        bootlog::line(format_args!(
+            "deados: PCI inventory functions={} unsupported={} omitted={} DMA pages={}",
+            inventory.records().count(),
+            unbound,
+            inventory.dropped,
+            dma.pages()
+        ));
         (
             Self {
                 manager,
                 display,
-                bochs_video: bochs.is_some(),
+                _dma: dma,
+                verify_mmio: None,
+                interrupts: None,
                 input,
                 storage,
                 network_id,
                 network,
                 external,
                 external_ids,
+                ahci,
+                partitions: unsafe { crate::io::PartitionDisks::new() },
             },
             display_owner,
             input_owner,
@@ -207,11 +425,11 @@ impl Devices {
     }
 }
 
-fn report(manager: &Manager<9>, id: DeviceId) {
+fn report(manager: &Manager<{ crate::io::DEVICE_CAPACITY }>, id: DeviceId) {
     let device = manager.device(id).unwrap();
     bootlog::line(format_args!(
         "deados: device instance={} service={} state={:?} failure={:?}",
-        device.instance,
+        device.instance.as_str(),
         device.service.unwrap_or(""),
         device.state,
         device.failure

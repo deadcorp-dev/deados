@@ -45,6 +45,7 @@ impl Basic {
 pub struct Info {
     pub basic: Basic,
     pub length: Option<u64>,
+    pub links: u32,
     pub writable: bool,
     pub revision: u64,
     pub deleted: bool,
@@ -111,6 +112,9 @@ struct Entry<'a> {
     deleted: bool,
     linked: bool,
     mount: bool,
+    media_read_only: bool,
+    lazy: bool,
+    links: u32,
     id: u64,
 }
 /// A data-section owner pins the file separately from an executable image.
@@ -220,6 +224,9 @@ impl<'a, const N: usize> Volume<'a, N> {
             deleted: false,
             linked: true,
             mount: false,
+            media_read_only: false,
+            lazy: false,
+            links: 1,
             id: 1,
         });
         Ok(Self {
@@ -331,6 +338,9 @@ impl<'a, const N: usize> Volume<'a, N> {
                     deleted: false,
                     linked: true,
                     mount: false,
+                    media_read_only: false,
+                    lazy: false,
+                    links: 1,
                     id: self.fresh_id(index)?,
                 });
             }
@@ -348,6 +358,9 @@ impl<'a, const N: usize> Volume<'a, N> {
             deleted: false,
             linked: true,
             mount: false,
+            media_read_only: false,
+            lazy: false,
+            links: 1,
             id: self.fresh_id(index)?,
         });
         Ok(())
@@ -357,7 +370,9 @@ impl<'a, const N: usize> Volume<'a, N> {
         Ok(Info {
             basic: entry.basic,
             length: entry.data.length(),
-            writable: (entry.mount || matches!(entry.name, Path::Owned { .. }))
+            links: entry.links,
+            writable: !entry.media_read_only
+                && (entry.mount || matches!(entry.name, Path::Owned { .. }))
                 && (node.kind() == Kind::Directory || entry.basic.attributes & 1 == 0),
             revision: entry.revision,
             deleted: entry.deleted,
@@ -419,7 +434,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         bytes: &[u8],
         id: Option<u64>,
     ) -> Result<Node<'a>, Error> {
-        self.install(path, kind, basic, bytes, bytes.len(), None, id)
+        self.install(path, kind, basic, bytes, bytes.len(), None, id, false)
     }
     /// Publish validated persistent metadata without retaining a file-sized
     /// memory buffer. Names still use the donated, bounded namespace pool.
@@ -435,7 +450,89 @@ impl<'a, const N: usize> Volume<'a, N> {
         if length > limit {
             return Err(Error::Capacity);
         }
-        self.install(path, kind, basic, &[], length, Some(limit), Some(id))
+        self.install(path, kind, basic, &[], length, Some(limit), Some(id), false)
+    }
+    /// A filesystem import whose storage is read-only independently of
+    /// the per-file READONLY attribute. It still participates in persistent
+    /// cache, image and read-only data-section access.
+    pub fn install_read_only_persistent(
+        &mut self,
+        path: &[u16],
+        basic: Basic,
+        length: usize,
+        limit: usize,
+        id: u64,
+    ) -> Result<Node<'a>, Error> {
+        let node = self.install_persistent(path, Kind::File, basic, length, limit, id)?;
+        self.entry_mut(node)?.media_read_only = true;
+        Ok(node)
+    }
+    /// A validated foreign directory, with an owned namespace name and no
+    /// writable mount permission. It is installed before publishing the root.
+    pub fn install_read_only_directory(
+        &mut self,
+        path: &[u16],
+        basic: Basic,
+        id: u64,
+    ) -> Result<Node<'a>, Error> {
+        let node = self.install_persistent(path, Kind::Directory, basic, 0, 0, id)?;
+        self.entry_mut(node)?.media_read_only = true;
+        Ok(node)
+    }
+    /// Materialize immutable metadata without requiring resident ancestors.
+    pub fn install_lazy_read_only(
+        &mut self,
+        path: &[u16],
+        kind: Kind,
+        basic: Basic,
+        length: usize,
+        limit: usize,
+        id: u64,
+        links: u32,
+    ) -> Result<Node<'a>, Error> {
+        if length > limit {
+            return Err(Error::Capacity);
+        }
+        if links == 0 || kind == Kind::Directory && links != 1 {
+            return Err(Error::Name);
+        }
+        let node = self.install(path, kind, basic, &[], length, Some(limit), Some(id), true)?;
+        self.entry_mut(node)?.links = links;
+        Ok(node)
+    }
+    /// The namespace holds one resident owner for each read-only file
+    /// ID, even when the storage provider validates multiple paths.
+    pub fn lazy_node_by_id(&self, id: u64) -> Option<Node<'a>> {
+        self.entries
+            .iter()
+            .position(|entry| {
+                entry
+                    .as_ref()
+                    .is_some_and(|e| e.lazy && e.id == id && e.linked && !e.deleted)
+            })
+            .map(|i| self.node(i))
+    }
+    pub fn is_lazy(&self, node: Node<'a>) -> Result<bool, Error> {
+        Ok(self.entry(node)?.lazy)
+    }
+    pub fn lazy_count(&self) -> usize {
+        self.entries.iter().flatten().filter(|e| e.lazy).count()
+    }
+    pub fn idle_lazy(&self) -> Option<Node<'a>> {
+        self.entries
+            .iter()
+            .position(|e| {
+                e.as_ref().is_some_and(|e| {
+                    e.lazy && e.descriptions == 0 && e.images == 0 && e.sections == 0
+                })
+            })
+            .map(|i| self.node(i))
+    }
+    pub fn retire_lazy(&mut self, node: Node<'a>) -> Result<(), Error> {
+        if !self.is_lazy(node)? {
+            return Err(Error::ReadOnly);
+        }
+        self.remove(node)
     }
     fn install(
         &mut self,
@@ -446,8 +543,21 @@ impl<'a, const N: usize> Volume<'a, N> {
         length: usize,
         limit: Option<usize>,
         id: Option<u64>,
+        lazy: bool,
     ) -> Result<Node<'a>, Error> {
-        self.admit_name(path)?;
+        if lazy {
+            if path.len() > 1024
+                || !valid(path)
+                || core::char::decode_utf16(path.iter().copied()).any(|c| c.is_err())
+            {
+                return Err(Error::Name);
+            }
+            if !self.in_volume(path, true) || path.len() == self.root.len() {
+                return Err(Error::OutsideVolume);
+            }
+        } else {
+            self.admit_name(path)?;
+        }
         if self.find(path, true).is_some() {
             return Err(Error::Duplicate);
         }
@@ -508,6 +618,9 @@ impl<'a, const N: usize> Volume<'a, N> {
             deleted: false,
             linked: true,
             mount: false,
+            media_read_only: lazy,
+            lazy,
+            links: 1,
             id,
         });
         Ok(self.node(index))
@@ -561,7 +674,12 @@ impl<'a, const N: usize> Volume<'a, N> {
     /// Roll back an import before the mount root is published. Read-only
     /// attributes must not prevent retirement of a never-opened node.
     pub fn discard_import(&mut self, node: Node<'a>) -> Result<(), Error> {
-        if !self.persistent(node)? {
+        let entry = self.entry(node)?;
+        if !self.persistent(node)?
+            && !(entry.media_read_only
+                && matches!(entry.data, Data::Directory(Some(_)))
+                && matches!(entry.name, Path::Owned { .. }))
+        {
             return Err(Error::ReadOnly);
         }
         self.remove(node)
@@ -590,6 +708,9 @@ impl<'a, const N: usize> Volume<'a, N> {
             deleted: false,
             linked: true,
             mount: writable,
+            media_read_only: !writable,
+            lazy: false,
+            links: 1,
             id: self.fresh_id(index)?,
         });
         Ok(self.node(index))
@@ -1000,7 +1121,8 @@ impl<'a, const N: usize> Volume<'a, N> {
     }
     pub fn set_basic(&mut self, node: Node<'a>, basic: Basic) -> Result<(), Error> {
         let e = self.entry_mut(node)?;
-        if !matches!(e.name, Path::Owned { .. })
+        if e.media_read_only
+            || !matches!(e.name, Path::Owned { .. })
             || (basic.attributes & 16 != 0) != (node.kind() == Kind::Directory)
         {
             return Err(Error::ReadOnly);
@@ -1571,5 +1693,240 @@ mod tests {
                 .unwrap()
                 .same_file(source)
         );
+    }
+    #[test]
+    fn read_only_persistent_import_cannot_be_mutated_even_with_normal_attributes() {
+        let root = deados_abi::ascii_wide::<2>("\\R");
+        let mount = deados_abi::ascii_wide::<4>("\\R\\D");
+        let path = deados_abi::ascii_wide::<10>("\\R\\D\\A.TXT");
+        let new = deados_abi::ascii_wide::<10>("\\R\\D\\B.TXT");
+        let mut name = [0u16; 32];
+        let mut volume = Volume::<8>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut [],
+            })
+            .unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        let node = volume
+            .install_read_only_persistent(&path, basic, 7, 8, 17)
+            .unwrap();
+        let drive = volume.mount_directory(&mount, false).unwrap();
+        assert!(volume.persistent(node).unwrap());
+        assert!(!volume.info(node).unwrap().writable);
+        assert_eq!(volume.info(node).unwrap().basic, basic);
+        assert_eq!(volume.can_create(&new), Err(Error::ReadOnly));
+        assert_eq!(volume.can_delete(drive), Err(Error::ReadOnly));
+        assert_eq!(volume.can_delete(node), Err(Error::ReadOnly));
+        assert_eq!(volume.can_rename(node, &new), Err(Error::ReadOnly));
+        assert_eq!(
+            volume.set_basic(
+                node,
+                Basic {
+                    attributes: 0,
+                    ..basic
+                }
+            ),
+            Err(Error::ReadOnly)
+        );
+        assert_eq!(volume.can_publish_persistent(node, 7), Err(Error::ReadOnly));
+        assert_eq!(volume.write_at(node, 0, b"x", 0), Err(Error::ReadOnly));
+        assert_eq!(volume.set_len(node, 1, 0), Err(Error::ReadOnly));
+        assert!(matches!(
+            volume.retain_section(node, true),
+            Err(Error::ReadOnly)
+        ));
+        let lease = volume.retain_section(node, false).unwrap();
+        volume.release_section(lease).unwrap();
+        // Internal import rollback may release an unpublished read-only node.
+        volume.discard_import(node).unwrap();
+        assert!(volume.info(node).is_err());
+    }
+    #[test]
+    fn read_only_directory_import_retains_metadata_and_retires_owned_names() {
+        let root = deados_abi::ascii_wide::<2>("\\R");
+        let mount = deados_abi::ascii_wide::<4>("\\R\\D");
+        let directory = deados_abi::ascii_wide::<9>("\\R\\D\\DOCS");
+        let file = deados_abi::ascii_wide::<15>("\\R\\D\\DOCS\\A.TXT");
+        let other = deados_abi::ascii_wide::<15>("\\R\\D\\DOCS\\B.TXT");
+        let mut names = [[0u16; 32]; 2];
+        let mut volume = Volume::<8>::new(&root).unwrap();
+        for name in &mut names {
+            volume
+                .donate(Buffers {
+                    name,
+                    data: &mut [],
+                })
+                .unwrap();
+        }
+        let basic = Basic {
+            times: [1, 2, 3, 4],
+            attributes: 18,
+        };
+        let dir = volume
+            .install_read_only_directory(&directory, basic, 17)
+            .unwrap();
+        let node = volume
+            .install_read_only_persistent(
+                &file,
+                Basic {
+                    attributes: 32,
+                    ..basic
+                },
+                7,
+                8,
+                18,
+            )
+            .unwrap();
+        volume.mount_directory(&mount, false).unwrap();
+        assert_eq!(volume.info(dir).unwrap().basic, basic);
+        assert!(!volume.info(dir).unwrap().writable);
+        assert!(volume.parent(&file).unwrap().same_file(dir));
+        assert!(
+            volume
+                .lookup(Some(dir), &file[10..], true)
+                .unwrap()
+                .same_file(node)
+        );
+        assert_eq!(volume.can_create(&other), Err(Error::ReadOnly));
+        assert_eq!(volume.can_delete(dir), Err(Error::ReadOnly));
+        assert_eq!(
+            volume.set_basic(
+                dir,
+                Basic {
+                    attributes: 16,
+                    ..basic
+                }
+            ),
+            Err(Error::ReadOnly)
+        );
+        // Mount rollback releases both the file and directory's owned name.
+        volume.discard_import(node).unwrap();
+        volume.discard_import(dir).unwrap();
+        assert!(volume.info(dir).is_err());
+        assert!(volume.info(node).is_err());
+        volume
+            .install_read_only_directory(&directory, basic, 17)
+            .unwrap();
+        volume
+            .install_read_only_persistent(
+                &file,
+                Basic {
+                    attributes: 32,
+                    ..basic
+                },
+                7,
+                8,
+                18,
+            )
+            .unwrap();
+    }
+    #[test]
+    fn lazy_hardlink_owner_keeps_one_identity_and_actual_link_count() {
+        let root = [92, 82];
+        let path = [92, 82, 92, 68, 92, 65];
+        let mut name = [0; 32];
+        let mut volume = Volume::<4>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut [],
+            })
+            .unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        let first = volume
+            .install_lazy_read_only(&path, Kind::File, basic, 4, 8, 17, 3)
+            .unwrap();
+        let other = volume.lazy_node_by_id(17).unwrap();
+        assert!(first.same_file(other));
+        assert_eq!(volume.info(other).unwrap().links, 3);
+        assert!(!volume.info(other).unwrap().writable);
+        volume.retain(first).unwrap();
+        assert!(volume.idle_lazy().is_none());
+        volume.release(other).unwrap();
+        volume.retire_lazy(first).unwrap();
+        assert!(volume.lazy_node_by_id(17).is_none());
+        assert!(volume.info(other).is_err());
+    }
+
+    #[test]
+    fn validated_unicode_lazy_name_is_immutable_and_reclaimable() {
+        let root = [92, 82];
+        let path = [92, 82, 92, 68, 92, 0x00e9, 0xd83d, 0xde42];
+        let mut name = [0; 32];
+        let mut volume = Volume::<4>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut [],
+            })
+            .unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        assert!(matches!(
+            volume.install_persistent(&path, Kind::File, basic, 1, 8, 17),
+            Err(Error::Name)
+        ));
+        let node = volume
+            .install_lazy_read_only(&path, Kind::File, basic, 1, 8, 17, 1)
+            .unwrap();
+        assert_eq!(volume.name(node).unwrap(), &path);
+        assert_eq!(volume.lookup(None, &path, false).unwrap().identifier(), 17);
+        assert!(!volume.info(node).unwrap().writable);
+        volume.retire_lazy(node).unwrap();
+        assert!(volume.info(node).is_err());
+        assert!(matches!(
+            volume.install_lazy_read_only(&[92, 82, 92, 0xd800], Kind::File, basic, 1, 8, 18, 1),
+            Err(Error::Name)
+        ));
+    }
+
+    #[test]
+    fn lazy_nodes_retire_only_after_last_description_image_and_section() {
+        let root = deados_abi::ascii_wide::<2>("\\R");
+        let path = deados_abi::ascii_wide::<15>("\\R\\D\\DOCS\\A.TXT");
+        let mut name = [0; 32];
+        let mut volume = Volume::<4>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut [],
+            })
+            .unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        let node = volume
+            .install_lazy_read_only(&path, Kind::File, basic, 1, 8, 17, 1)
+            .unwrap();
+        volume.retain(node).unwrap();
+        volume.retain_image(node).unwrap();
+        let lease = volume.retain_section(node, false).unwrap();
+        assert!(volume.idle_lazy().is_none());
+        assert_eq!(volume.retire_lazy(node), Err(Error::Busy));
+        volume.release(node).unwrap();
+        volume.release_image(node).unwrap();
+        assert!(volume.idle_lazy().is_none());
+        volume.release_section(lease).unwrap();
+        assert_eq!(volume.idle_lazy().unwrap().identifier(), 17);
+        volume.retire_lazy(node).unwrap();
+        assert!(volume.info(node).is_err());
+        assert_eq!(volume.lazy_count(), 0);
+        let again = volume
+            .install_lazy_read_only(&path, Kind::File, basic, 1, 8, 17, 1)
+            .unwrap();
+        assert_eq!(again.identifier(), 17);
+        assert!(volume.info(node).is_err());
+        assert_eq!(volume.lazy_count(), 1);
     }
 }

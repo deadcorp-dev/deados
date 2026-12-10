@@ -15,6 +15,11 @@ pub enum Error {
 }
 pub trait Block {
     fn sectors(&self) -> u64;
+    /// Absolute media LBA of this logical range. Filesystem addresses remain
+    /// volume-relative; this only validates media-relative boot metadata.
+    fn media_offset(&self) -> u64 {
+        0
+    }
     fn read(&mut self, sector: u64, output: &mut [u8; SECTOR]) -> Result<(), Error>;
     fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error>;
     /// Exact contiguous sector transfer. Transports may combine requests;
@@ -467,7 +472,10 @@ mod tests {
             32
         }
         fn read(&mut self, n: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
-            assert_eq!(self.mask, 0, "source read must retire candidate writes first");
+            assert_eq!(
+                self.mask, 0,
+                "source read must retire candidate writes first"
+            );
             let at = n as usize * SECTOR;
             out.copy_from_slice(&self.data[at..at + SECTOR]);
             Ok(())
@@ -512,7 +520,9 @@ mod tests {
     fn replacement_stages_contiguous_runs_and_zero_pads_the_allocated_tail() {
         let mut disk = StagedDisk::new();
         let data = [0x62; 2 * STREAM_PAGE + 17];
-        let lbas: [u64; 17] = [2, 3, 4, 9, 10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 31];
+        let lbas: [u64; 17] = [
+            2, 3, 4, 9, 10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 31,
+        ];
         let mut observed = 0;
         stream_replacement(
             &mut disk,
@@ -589,7 +599,11 @@ mod tests {
             );
             assert_eq!(
                 result,
-                Err(if fail { StreamError::Device(Error::Device) } else { StreamError::Source(Error::Device) })
+                Err(if fail {
+                    StreamError::Device(Error::Device)
+                } else {
+                    StreamError::Source(Error::Device)
+                })
             );
             assert_eq!(disk.mask, 0);
             assert_eq!(disk.aborted, fail);

@@ -5,6 +5,7 @@ use crate::{
     arch::{in8, in16, in32, out8, out16, out32},
     drivers::{
         pci::{self, Function},
+        hal::{DmaBuffer, DmaPool},
         serial::Serial,
     },
 };
@@ -12,13 +13,13 @@ use core::{
     fmt::Write,
     sync::atomic::{Ordering, fence},
 };
+use deados_kernel::memory::PhysicalMemory;
 use deados_kernel::io::{
     storage::{Block, Error, SECTOR, check_sectors},
     virtqueue::{Batch, DESCRIPTORS, MAX_REQUESTS, depth},
 };
 
-pub(crate) const DATA_DISKS: usize = 4;
-pub(crate) const DISKS: usize = DATA_DISKS + 1;
+use super::storage::DISKS;
 const QUEUE_BYTES: usize = 3 * 4096;
 const DMA_BYTES: usize = 4096;
 const FLUSH: u32 = 1 << 9;
@@ -31,15 +32,6 @@ struct RequestDma {
     header: [u8; 16],
     data: [u8; DMA_BYTES],
     status: u8,
-}
-impl RequestDma {
-    const fn empty() -> Self {
-        Self {
-            header: [0; 16],
-            data: [0; DMA_BYTES],
-            status: 0,
-        }
-    }
 }
 #[repr(C, align(4096))]
 struct Dma {
@@ -54,38 +46,23 @@ const _: () = assert!(
         && core::mem::offset_of!(RequestDma, status) == 16 + DMA_BYTES
         && DMA_BYTES % SECTOR == 0
 );
-static mut DMA: [Dma; DISKS] = [const {
-    Dma {
-        queue: [0; QUEUE_BYTES],
-        requests: [const { RequestDma::empty() }; MAX_REQUESTS],
-    }
-}; DISKS];
-
 #[derive(Clone, Copy)]
 pub(crate) struct Adapter {
     pci: Function,
+    record: pci::Record,
     pub(crate) port: u16,
 }
-pub(crate) fn adapters() -> impl Iterator<Item = Adapter> {
-    pci::functions().filter_map(|pci| {
-        if pci.read(0) != 0x1001_1af4 {
-            return None;
-        }
-        let bar = pci.read(0x10);
-        let port = bar & !3;
-        if bar & 1 == 0 || !(0x1000..=0xffe0).contains(&port) {
-            return None;
-        }
-        Some(Adapter {
-            pci,
-            port: port as u16,
-        })
-    })
+impl Adapter {
+    pub(crate) fn from_record(record: pci::Record, inventory: &pci::Inventory) -> Option<Self> {
+        if record.vendor != 0x1af4 || record.device_id != 0x1001 { return None; }
+        let port = record.bars[0]?.ports(32, 32)?;
+        Some(Self { pci: inventory.function(record), record, port })
+    }
 }
 
 pub(crate) struct Disk {
     adapter: Adapter,
-    dma: *mut Dma,
+    dma: DmaBuffer<Dma>,
     count: usize,
     used: usize,
     next: u16,
@@ -117,17 +94,14 @@ enum Request<'a> {
 impl Disk {
     /// The PnP owner grants the entire assigned I/O range, and each slot
     /// donates distinct permanently pinned, supervisor identity-mapped DMA RAM.
-    pub(crate) unsafe fn start(adapter: Adapter, slot: usize) -> Result<Self, Error> {
+    pub(crate) unsafe fn start(adapter: Adapter, slot: usize, pool: &mut DmaPool, memory: &mut PhysicalMemory<'_>) -> Result<Self, Error> {
         if slot >= DISKS {
             return Err(Error::Range);
         }
-        let dma = unsafe { (&raw mut DMA).cast::<Dma>().add(slot) };
-        let address = dma as u64;
-        if address & 4095 != 0 || address + core::mem::size_of::<Dma>() as u64 > 1 << 32 {
-            return Err(Error::Unsupported);
-        }
+        let dma = pool.allocate::<Dma>(memory, 32).map_err(|_| Error::Unsupported)?;
+        let address = dma.bus_address();
         let port = adapter.port;
-        adapter.pci.set_command(adapter.pci.command() | 0x405);
+        adapter.pci.set_command((adapter.pci.command() | 0x401) & !4);
         unsafe {
             out8(port + 18, 0);
             if in8(port + 18) != 0 {
@@ -154,14 +128,14 @@ impl Disk {
             return Err(Error::Unsupported);
         }
         unsafe {
-            core::ptr::write_bytes(dma.cast::<u8>(), 0, core::mem::size_of::<Dma>());
             // The driver polls completion; suppress device interrupts.
-            dma.cast::<u8>()
+            dma.as_ptr().cast::<u8>()
                 .add(16 * count)
                 .cast::<u16>()
                 .write_volatile(1);
             fence(Ordering::SeqCst);
             out32(port + 8, (address >> 12) as u32);
+            adapter.pci.set_command(adapter.pci.command() | 4);
             out8(port + 18, 7);
         }
         let capacity =
@@ -195,11 +169,66 @@ impl Disk {
         Ok(disk)
     }
 
+    /// Explicit verification on a disposable QEMU transitional VirtIO
+    /// block fixture. Its BAR1 is the 4 KiB MSI-X table/PBA allocation.
+    /// Exercise read-only sector completion twice, then return to polling.
+    pub(crate) fn verify_msix(
+        &mut self, fabric: &mut crate::arch::apic_irq::Fabric,
+        boot: &deados_bootinfo::BootInfo<'_>, mapper: &mut super::hal::BootMmio,
+    ) -> Result<(), &'static str> {
+        use super::message_irq::{Msix, msix_layout};
+        let adapter = self.adapter;
+        let pci = adapter.pci;
+        let record = adapter.record;
+        let layout = msix_layout(pci,record)?;
+        if layout.table_bar != 1 || layout.pba_bar != 1 || !layout.fits(4096,4096) {
+            return Err("VirtIO test MSI-X BAR geometry");
+        }
+        let bar = record.bars[1].ok_or("VirtIO MSI-X BAR")?;
+        let table = unsafe { mapper.map_bar(boot,bar,4096) }?;
+        let binding = unsafe { Msix::bind(fabric,pci,record,table,None,0) }?;
+        let vector = binding.number();
+        let port = adapter.port;
+        let flags = unsafe { self.dma.as_ptr().cast::<u8>().add(16*self.count).cast::<u16>() };
+        let result = (|| -> Result<(), &'static str> {
+            unsafe {
+                out16(port+14,0);
+                out16(port+20,0xffff); // configuration notifications remain disabled
+                out16(port+22,0);      // queue uses MSI-X table entry zero
+                if in16(port+22) != 0 || in16(port+20) != 0xffff { return Err("VirtIO MSI-X vector assignment"); }
+                flags.write_volatile(0); // enable completion notification
+            }
+            let mut first = [0u8;SECTOR];
+            let mut second = [0u8;SECTOR];
+            self.read(0,&mut first).map_err(|_| "VirtIO MSI-X read")?;
+            // While function/entry masked, the device records the completion
+            // in the PBA; no vector is published to the CPU until unmasked.
+            if !binding.pending() || binding.take() { return Err("VirtIO MSI-X masked PBA"); }
+            unsafe { binding.arm()?; }
+            if !binding.wait() || binding.pending() { return Err("VirtIO MSI-X first message"); }
+            self.read(0,&mut second).map_err(|_| "VirtIO MSI-X read")?;
+            if !binding.wait() || binding.pending() || first != second { return Err("VirtIO MSI-X second message"); }
+            Ok(())
+        })();
+        // No pending batch on the normal path. On a transport error the
+        // disk's fail_transport already reset and disabled bus mastering.
+        unsafe {
+            flags.write_volatile(1);
+            out16(port+14,0);
+            out16(port+22,0xffff);
+            out16(port+20,0xffff);
+            binding.retire()?;
+        }
+        result?;
+        let _ = writeln!(Serial::emergency(),"deados: HAL MSI-X VirtIO vector={vector:#x} masked PBA and two read completions passed");
+        Ok(())
+    }
+
     fn descriptor(&self, index: usize, address: u64, bytes: u32, flags: u16, next: u16) {
         // SAFETY: preparation owns a disjoint three-descriptor chain.
         // No descriptor is modified while its published batch is live.
         unsafe {
-            let p = self.dma.cast::<u8>().add(index * 16);
+            let p = self.dma.as_ptr().cast::<u8>().add(index * 16);
             p.cast::<u64>().write_volatile(address);
             p.add(8).cast::<u32>().write_volatile(bytes);
             p.add(12).cast::<u16>().write_volatile(flags);
@@ -213,7 +242,7 @@ impl Disk {
         debug_assert!(slot < self.depth);
         // SAFETY: the pinned array contains MAX_REQUESTS distinct records.
         unsafe {
-            (&raw mut (*self.dma).requests)
+            (&raw mut (*self.dma.as_ptr()).requests)
                 .cast::<RequestDma>()
                 .add(slot)
         }
@@ -298,7 +327,7 @@ impl Disk {
         // and the prior group was drained. Hardware access is isolated from
         // Rust references and ordered at the available/used index boundaries.
         unsafe {
-            let q = self.dma.cast::<u8>();
+            let q = self.dma.as_ptr().cast::<u8>();
             let available = q.add(16 * self.count);
             let used = q.add(self.used);
             if used.add(2).cast::<u16>().read_volatile() != self.next {
@@ -396,7 +425,7 @@ impl Disk {
                 self.stats.reordered
             );
         }
-        if reset { Ok(()) } else { Err(Error::Device) }
+        if reset && self.adapter.pci.command() & 4 == 0 { Ok(()) } else { Err(Error::Device) }
     }
 }
 impl Block for Disk {

@@ -1,4 +1,4 @@
-//! FAT root directory records and checked VFAT long-name sets.
+//! FAT directory records and checked VFAT long-name sets.
 use super::super::{
     Basic,
     foreign::{Entry, Name},
@@ -160,6 +160,22 @@ fn basics(raw: &[u8]) -> Basic {
         attributes: 32,
     }
 }
+fn first_cluster(raw: &[u8], g: Geometry) -> Result<u32, Error> {
+    let hi = w(raw, 20);
+    if (g.root_cluster == 0 && hi != 0) || hi & 0xf000 != 0 {
+        return Err(Error::Unsupported);
+    }
+    Ok((u32::from(hi) << 16) | u32::from(w(raw, 26)))
+}
+pub(super) fn conflicts(file: &File, other: &File) -> Result<bool, Error> {
+    let alias = decode_short(&file.alias, 0)?;
+    let previous = decode_short(&other.alias, 0)?;
+    Ok([file.entry.name, alias].iter().any(|n| {
+        [other.entry.name, previous]
+            .iter()
+            .any(|x| n.as_str().eq_ignore_ascii_case(x.as_str()))
+    }))
+}
 fn set_basics(raw: &mut [u8], basic: Basic) {
     raw[11] = basic.attributes as u8;
     let (date, clock, inc) = pack(basic.times[0]);
@@ -204,6 +220,22 @@ impl Root {
         }
     }
     pub fn read(device: &mut impl Block, g: Geometry, claimed: &mut Bitmap) -> Result<Self, Error> {
+        Self::read_directory(device, g, g.root_cluster, claimed)
+    }
+    pub fn read_directory(
+        device: &mut impl Block,
+        g: Geometry,
+        first: u32,
+        claimed: &mut [u8],
+    ) -> Result<Self, Error> {
+        Self::read_directory_with(device, g, first, |cluster| claim(claimed, cluster))
+    }
+    pub fn read_directory_with(
+        device: &mut impl Block,
+        g: Geometry,
+        first: u32,
+        visit: impl FnMut(u32) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let mut root = Self {
             bytes: [0; ROOT_SECTORS * SECTOR],
             sectors: 0,
@@ -211,14 +243,14 @@ impl Root {
             cluster_len: 0,
             slots: 0,
         };
-        if g.root_cluster == 0 {
+        if first == 0 {
             root.slots = g.root_entries;
             root.sectors = (root.slots * SLOT).div_ceil(SECTOR);
         } else {
-            root.cluster_len = Reader::new(device, g).chain(
-                g.root_cluster,
+            root.cluster_len = Reader::new(device, g).chain_with(
+                first,
                 &mut root.clusters[..ROOT_SECTORS / g.spc],
-                claimed,
+                visit,
             )?;
             root.sectors = root.cluster_len * g.spc;
             root.slots = root.sectors * SECTOR / SLOT;
@@ -241,7 +273,7 @@ impl Root {
         if i >= self.sectors {
             return Err(Error::Range);
         }
-        if g.root_cluster == 0 {
+        if self.cluster_len == 0 {
             Ok(g.root_start + i as u64)
         } else {
             Ok(g.sector(self.clusters[i / g.spc])? + (i % g.spc) as u64)
@@ -261,14 +293,82 @@ impl Root {
     pub fn records(&self, g: Geometry, letter: u16) -> Result<[Option<File>; super::FILES], Error> {
         let mut result = [None; super::FILES];
         let mut count = 0;
+        self.walk(g, letter, false, None, |file| {
+            if count == result.len() {
+                return Err(Error::Full);
+            }
+            for other in result.iter().flatten() {
+                if conflicts(&file, other)? {
+                    return Err(Error::Corrupt);
+                }
+            }
+            result[count] = Some(file);
+            count += 1;
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    /// Child directories use the same record parser as the writable root,
+    /// but their first two records must refer to themselves and their parent.
+    pub fn walk(
+        &self,
+        g: Geometry,
+        letter: u16,
+        read_only: bool,
+        child: Option<(u32, u32)>,
+        mut emit: impl FnMut(File) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.walk_from(g, letter, read_only, child, 0, |file| {
+            emit(file)?;
+            Ok(true)
+        })
+    }
+    /// Resume at an on-disk entry-set boundary. The caller owns the cursor;
+    /// returning false stops before parsing any later directory record.
+    fn walk_from(
+        &self,
+        g: Geometry,
+        letter: u16,
+        read_only: bool,
+        child: Option<(u32, u32)>,
+        cursor: usize,
+        mut emit: impl FnMut(File) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let first_slot = if let Some((current, parent)) = child {
+            if self.slots < 2 {
+                return Err(Error::Corrupt);
+            }
+            for (i, (name, cluster)) in [(b".          ", current), (b"..         ", parent)]
+                .into_iter()
+                .enumerate()
+            {
+                let entry = self.raw(i);
+                if &entry[..11] != name
+                    || entry[11] & !0x37 != 0
+                    || entry[11] & 16 == 0
+                    || d(entry, 28) != 0
+                    || first_cluster(entry, g)? != cluster
+                {
+                    return Err(Error::Corrupt);
+                }
+            }
+            2
+        } else {
+            0
+        };
+        let mut count = 0;
         let mut start = 0;
         let mut total = 0usize;
         let mut remaining = 0usize;
         let mut expected = 0;
         let mut name = [0xffffu16; MAX_LFN * 13];
         let mut label = false;
-        for i in 0..self.end() {
+        for i in cursor.max(first_slot)..self.slots {
             let raw = self.raw(i);
+            if raw[0] == 0 {
+                break;
+            }
             if raw[0] == 0xe5 {
                 if remaining != 0 || total != 0 {
                     return Err(Error::Corrupt);
@@ -305,13 +405,20 @@ impl Root {
                 continue;
             }
             if raw[11] == 8 {
-                if total != 0 || label || w(raw, 20) != 0 || w(raw, 26) != 0 || d(raw, 28) != 0 {
+                if child.is_some()
+                    || total != 0
+                    || label
+                    || w(raw, 20) != 0
+                    || w(raw, 26) != 0
+                    || d(raw, 28) != 0
+                {
                     return Err(Error::Corrupt);
                 }
                 label = true;
                 continue;
             }
-            if raw[11] & !32 != 0 || raw[13] > 199 {
+            let allowed = if read_only { 0x37 } else { 32 };
+            if raw[11] & !allowed != 0 || raw[13] > 199 {
                 return Err(Error::Unsupported);
             }
             let short: [u8; 11] = raw[..11].try_into().unwrap();
@@ -334,44 +441,42 @@ impl Root {
                 start = i;
                 alias
             };
-            if count == result.len() {
-                return Err(Error::Full);
-            }
-            for other in result.iter().flatten() {
-                let other: &File = other;
-                let previous = decode_short(&other.alias, 0)?;
-                if [long, alias].iter().any(|n| {
-                    [other.entry.name, previous]
-                        .iter()
-                        .any(|x| n.as_str().eq_ignore_ascii_case(x.as_str()))
-                }) {
-                    return Err(Error::Corrupt);
-                }
-            }
-            let hi = w(raw, 20);
-            if (g.root_cluster == 0 && hi != 0) || hi & 0xf000 != 0 {
-                return Err(Error::Unsupported);
-            }
-            let first = (u32::from(hi) << 16) | u32::from(w(raw, 26));
+            let first = first_cluster(raw, g)?;
             let length = d(raw, 28) as usize;
+            let directory = raw[11] & 16 != 0;
             if length > super::super::foreign::CAPACITY
-                || ((length == 0) != (first == 0))
+                || (if directory {
+                    length != 0 || first == 0
+                } else {
+                    (length == 0) != (first == 0)
+                })
                 || first != 0 && !g.cluster(first)
             {
                 return Err(Error::Unsupported);
             }
-            result[count] = Some(File {
+            let mut basic = basics(raw);
+            if read_only {
+                basic.attributes = if raw[11] == 0 {
+                    0x80
+                } else {
+                    u32::from(raw[11])
+                };
+            }
+            if !emit(File {
                 entry: Entry {
+                    links: 1,
                     name: long,
                     id: super::ID_BASE | (u64::from(letter) << 48) | (count as u64 + 1),
                     length,
-                    basic: basics(raw),
+                    basic,
                 },
                 first,
                 start,
                 slots: total + 1,
                 alias: short,
-            });
+            })? {
+                return Ok(());
+            }
             count += 1;
             total = 0;
             remaining = 0;
@@ -379,7 +484,34 @@ impl Root {
         if total != 0 {
             return Err(Error::Corrupt);
         }
-        Ok(result)
+        Ok(())
+    }
+    pub(super) fn child(&self, g: Geometry, first: u32) -> Result<Option<(u32, u32)>, Error> {
+        if first == g.root_cluster {
+            return Ok(None);
+        }
+        if self.slots < 2 {
+            return Err(Error::Corrupt);
+        }
+        let parent = first_cluster(self.raw(1), g)?;
+        if parent != 0 && !g.cluster(parent) {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some((first, parent)))
+    }
+    pub(super) fn next_record(
+        &self,
+        g: Geometry,
+        letter: u16,
+        child: Option<(u32, u32)>,
+        cursor: usize,
+    ) -> Result<Option<File>, Error> {
+        let mut found = None;
+        self.walk_from(g, letter, true, child, cursor, |file| {
+            found = Some(file);
+            Ok(false)
+        })?;
+        Ok(found)
     }
     fn expand(&mut self, g: Geometry, occupied: &Bitmap) -> Result<(), Error> {
         if g.root_cluster == 0 || self.sectors + g.spc > ROOT_SECTORS {

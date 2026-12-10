@@ -14,6 +14,7 @@ use win32::{
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "status-probe")]
 mod regression;
+mod netdiag;
 struct Shell {
     out: Handle,
     code: u32,
@@ -68,6 +69,12 @@ impl Shell {
             ascii(&info.description)
         ));
         if all {
+            if let Ok(diag) = netdiag::snapshot() {
+                self.line(&format!(
+                    "   Media State . . . . . . : {}",
+                    if diag.v2.base.flags & deados_abi::NET_DIAG_LINK_UP != 0 { "Connected" } else { "Disconnected" }
+                ));
+            }
             self.line(&format!(
                 "   Physical Address. . . . : {:02X}-{:02X}-{:02X}-{:02X}-{:02X}-{:02X}",
                 info.address[0],
@@ -97,6 +104,7 @@ impl Shell {
         ));
         if ascii(&info.ip_address_list.address) == "0.0.0.0" {
             self.line("   No IPv4 address has been configured.");
+            self.line("   Run NETDIAG for link and DHCP diagnostics.");
         }
     }
     fn write(&self, text: &str) {
@@ -401,6 +409,7 @@ impl Shell {
                     "EXIT   Close Command Prompt.",
                     "HELP   Display this list.",
                     "IPCONFIG Display IPv4 adapter configuration (also /ALL).",
+                    "NETDIAG Show native Ethernet and DHCP diagnostics.",
                     "MD     Create a directory (also MKDIR).",
                     "SET    Display or set environment variables.",
                     "START  Launch a separate program.",
@@ -413,6 +422,7 @@ impl Shell {
             }
             "ver" => self.version(),
             "ipconfig" => self.ipconfig(&arg),
+            "netdiag" => self.netdiag(&arg),
             "cls" => self.clear(),
             "echo" => {
                 if arg.eq_ignore_ascii_case("off") {

@@ -1,5 +1,5 @@
 //! Directory expressions and native records over genuine filesystem children.
-use super::{Completion, FileError, Info, Kind, Node, Volume};
+use super::{Basic, Completion, FileError, Node, Volume};
 use deados_filename::matches;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Class {
@@ -7,6 +7,75 @@ pub enum Class {
     Full,
     Both,
     Names,
+}
+
+/// One provider-owned directory result. The continuation cursor belongs
+/// to the provider, not a resident namespace node or another open handle.
+pub struct Item {
+    name: [u16; 1024],
+    units: usize,
+    short: [u16; 12],
+    short_units: usize,
+    basic: Basic,
+    length: u64,
+    allocation: u64,
+    next: usize,
+}
+impl Item {
+    pub fn new(
+        name: &[u16],
+        basic: Basic,
+        length: u64,
+        allocation: u64,
+        next: usize,
+    ) -> Result<Self, FileError> {
+        if name.is_empty() || name.len() > 1024 {
+            return Err(FileError::Capacity);
+        }
+        let mut item = Self {
+            name: [0; 1024],
+            units: name.len(),
+            short: [0; 12],
+            short_units: 0,
+            basic,
+            length,
+            allocation,
+            next,
+        };
+        item.name[..name.len()].copy_from_slice(name);
+        Ok(item)
+    }
+    pub fn with_short_name(mut self, short: &[u16]) -> Result<Self, FileError> {
+        if short.len() > self.short.len() || short.contains(&0) {
+            return Err(FileError::Capacity);
+        }
+        self.short.fill(0);
+        self.short[..short.len()].copy_from_slice(short);
+        self.short_units = short.len();
+        Ok(self)
+    }
+    pub(super) fn namespace<const N: usize>(
+        volume: &Volume<'_, N>,
+        directory: Node<'_>,
+        ordinal: usize,
+    ) -> Result<Option<Self>, FileError> {
+        let Some((node, name)) = volume
+            .child(directory, ordinal)
+            .map_err(|_| FileError::Stale)?
+        else {
+            return Ok(None);
+        };
+        let info = volume.info(node).map_err(|_| FileError::Stale)?;
+        let length = info.length.unwrap_or(0);
+        let allocation = volume.capacity(node).map(|n| n as u64).unwrap_or(length);
+        Ok(Some(Self::new(
+            name,
+            info.basic,
+            length,
+            allocation,
+            ordinal.checked_add(1).ok_or(FileError::Capacity)?,
+        )?))
+    }
 }
 impl Class {
     pub fn from_native(value: u32) -> Result<Self, FileError> {
@@ -55,19 +124,15 @@ impl Scan {
         scan.pattern[..pattern.len()].copy_from_slice(pattern);
         Ok(scan)
     }
-    pub fn query<const N: usize>(
+    pub fn query(
         &mut self,
-        volume: &Volume<'_, N>,
-        directory: Node<'_>,
         class: Class,
         flags: u32,
         output: &mut [u8],
+        mut next: impl FnMut(usize) -> Result<Option<Item>, FileError>,
     ) -> Result<Completion, FileError> {
         if flags & !0x1b != 0 {
             return Err(FileError::Unsupported);
-        }
-        if directory.kind() != Kind::Directory {
-            return Err(FileError::NotDirectory);
         }
         let mut pending = *self;
         if flags & 0x11 != 0 {
@@ -85,44 +150,37 @@ impl Scan {
         let mut previous = None;
         let mut exhausted = true;
         let mut status = 0;
-        while let Some((node, name)) = volume
-            .child(directory, pending.next)
-            .map_err(|_| FileError::Stale)?
-        {
-            if !matches(&pending.pattern[..pending.length], name) {
-                pending.next += 1;
+        while let Some(item) = next(pending.next)? {
+            if item.next <= pending.next {
+                return Err(FileError::Stale);
+            }
+            let name = &item.name[..item.units];
+            let pattern = &pending.pattern[..pending.length];
+            if !matches(pattern, name)
+                && (item.short_units == 0 || !matches(pattern, &item.short[..item.short_units]))
+            {
+                pending.next = item.next;
                 continue;
             }
             let size = class.header() + name.len() * 2;
             let start = used.next_multiple_of(8);
-            let info = volume.info(node).map_err(|_| FileError::Stale)?;
-            let allocation = volume
-                .capacity(node)
-                .map(|bytes| bytes as u64)
-                .unwrap_or(info.length.unwrap_or(0));
             if size > output.len().saturating_sub(start) {
                 exhausted = false;
                 if used == 0 && initial {
-                    serialize(info, name, class, allocation, output);
+                    serialize(&item, class, output);
                     used = output.len();
                     status = 0x80000005;
                 }
                 break;
             }
             output[used..start].fill(0);
-            serialize(
-                info,
-                name,
-                class,
-                allocation,
-                &mut output[start..start + size],
-            );
+            serialize(&item, class, &mut output[start..start + size]);
             if let Some(at) = previous {
                 output[at..at + 4].copy_from_slice(&((start - at) as u32).to_le_bytes());
             }
             previous = Some(start);
             used = start + size;
-            pending.next += 1;
+            pending.next = item.next;
             if flags & 2 != 0 {
                 exhausted = false;
                 break;
@@ -140,19 +198,25 @@ impl Scan {
         })
     }
 }
-fn serialize(info: Info, name: &[u16], class: Class, allocation: u64, output: &mut [u8]) {
+fn serialize(item: &Item, class: Class, output: &mut [u8]) {
+    let name = &item.name[..item.units];
     output.fill(0);
     let header = class.header();
     let length_at = if class == Class::Names { 8 } else { 60 };
     output[length_at..length_at + 4].copy_from_slice(&((name.len() * 2) as u32).to_le_bytes());
     if class != Class::Names {
-        for (index, time) in info.basic.times.into_iter().enumerate() {
+        for (index, time) in item.basic.times.into_iter().enumerate() {
             output[8 + index * 8..16 + index * 8].copy_from_slice(&time.to_le_bytes());
         }
-        let length = info.length.unwrap_or(0);
-        output[40..48].copy_from_slice(&length.to_le_bytes());
-        output[48..56].copy_from_slice(&allocation.to_le_bytes());
-        output[56..60].copy_from_slice(&info.basic.attributes.to_le_bytes());
+        output[40..48].copy_from_slice(&item.length.to_le_bytes());
+        output[48..56].copy_from_slice(&item.allocation.to_le_bytes());
+        output[56..60].copy_from_slice(&item.basic.attributes.to_le_bytes());
+    }
+    if class == Class::Both {
+        output[68] = (item.short_units * 2) as u8;
+        for (pair, unit) in output[70..94].chunks_exact_mut(2).zip(item.short) {
+            pair.copy_from_slice(&unit.to_le_bytes());
+        }
     }
     for (index, byte) in output[header..].iter_mut().enumerate() {
         *byte = name[index / 2].to_le_bytes()[index % 2];
@@ -163,9 +227,54 @@ fn serialize(info: Info, name: &[u16], class: Class, allocation: u64, output: &m
 mod tests {
     use super::*;
     use crate::{
-        io::{Basic, FileDescription},
+        io::{Basic, FileDescription, Kind},
         security::{Sid, Token},
     };
+    #[test]
+    fn short_name_matches_once_and_serializes_both_directory_fields() {
+        let long = deados_abi::ascii_wide::<20>("Quarterly report.txt");
+        let short = deados_abi::ascii_wide::<12>("QUARTE~1.TXT");
+        let mask = deados_abi::ascii_wide::<12>("quarte~?.txt");
+        let mut scan = Scan::new(Some(&mask)).unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        let mut output = [0xaa; 256];
+        let result = scan
+            .query(Class::Both, 0, &mut output, |cursor| {
+                if cursor == 0 {
+                    Ok(Some(
+                        Item::new(&long, basic, 5, 8, 1)?.with_short_name(&short)?,
+                    ))
+                } else {
+                    Ok(None)
+                }
+            })
+            .unwrap();
+        assert_eq!(result.bytes, 94 + long.len() * 2);
+        assert_eq!(output[68], 24);
+        assert_eq!(output[69], 0);
+        assert!(
+            output[70..94]
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes(p.try_into().unwrap()))
+                .eq(short)
+        );
+        assert!(
+            output[94..result.bytes]
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes(p.try_into().unwrap()))
+                .eq(long)
+        );
+        assert_eq!(
+            scan.query(Class::Both, 0, &mut output, |_| Ok(None))
+                .unwrap()
+                .status,
+            0x80000006
+        );
+    }
+
     #[test]
     fn scan_publication_stale_plans_partial_names_and_direct_children_follow_the_same_owner() {
         const ROOT: [u16; 2] = [92, 86];
@@ -262,6 +371,50 @@ mod tests {
         assert_eq!(&output[40..48], &3u64.to_le_bytes());
         assert_eq!(&output[48..56], &64u64.to_le_bytes());
         assert_eq!(&output[48..56], &standard[..8]);
+    }
+    #[test]
+    fn physical_cursors_advance_only_on_successful_publication() {
+        let mut scan = Scan::new(None).unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        let provider = |cursor| match cursor {
+            0 => Item::new(&[65], basic, 1, 512, 7).map(Some),
+            7 => Item::new(&[66], basic, 2, 512, 19).map(Some),
+            19 => Ok(None),
+            _ => Err(FileError::Stale),
+        };
+        let mut out = [0; 80];
+        assert_eq!(
+            scan.query(Class::Directory, 2, &mut out[..65], provider)
+                .unwrap()
+                .status,
+            0x80000005
+        );
+        assert_eq!(scan.next, 0);
+        let first = scan.query(Class::Directory, 2, &mut out, provider).unwrap();
+        assert_eq!(first.bytes, 66);
+        assert_eq!(out[64], 65);
+        assert_eq!(&out[48..56], &512u64.to_le_bytes());
+        assert_eq!(scan.next, 7);
+        assert_eq!(
+            scan.query(Class::Directory, 2, &mut out, provider)
+                .unwrap()
+                .bytes,
+            66
+        );
+        assert_eq!(out[64], 66);
+        assert_eq!(scan.next, 19);
+        assert_eq!(
+            scan.query(Class::Directory, 2, &mut out, provider)
+                .unwrap()
+                .status,
+            0x80000006
+        );
+        scan.query(Class::Directory, 3, &mut out, provider).unwrap();
+        assert_eq!(out[64], 65);
+        assert_eq!(scan.next, 7);
     }
     #[test]
     fn nt_filename_expressions_handle_dos_tokens_and_final_periods() {

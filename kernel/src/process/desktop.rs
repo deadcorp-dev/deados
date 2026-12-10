@@ -37,12 +37,12 @@ const INLINE_MAPPINGS: usize = 0;
 mod affinity;
 #[path = "faults.rs"]
 mod faults;
-#[path = "loader.rs"]
-mod loader;
 #[path = "image_pool.rs"]
 mod image_pool;
 #[path = "image_sources.rs"]
 mod image_sources;
+#[path = "loader.rs"]
+mod loader;
 #[path = "sections.rs"]
 mod sections;
 #[path = "snapshot.rs"]
@@ -219,8 +219,17 @@ pub(crate) unsafe fn run(
     } = services;
     let [d, e, f, g, paging_disk] = core::mem::take(&mut devices.external);
     bootlog::line(format_args!("deados: boot: mounting storage volumes"));
-    let mut storage = unsafe { crate::init::storage::mount(&mut files, disk, [d, e, f, g]) }
-        .expect("owned data volume mount");
+    let mut storage = unsafe {
+        crate::init::storage::mount(
+            &mut files,
+            disk,
+            [d, e, f, g],
+            &mut devices.partitions,
+            &mut devices.manager,
+            &mut memory,
+        )
+    }
+    .expect("owned data volume mount");
     let paging = paging_disk.map(crate::io::PagingDevice::mount);
     if let Some(device) = &paging {
         if device.slots() != 0 {
@@ -392,8 +401,14 @@ pub(crate) unsafe fn run(
                 None,
             )
             .expect("initial process");
-        bootlog::line(format_args!("deados: boot: desktop process ready; handing off display"));
-        if boot.command().split_ascii_whitespace().any(|v| v == "verbose-boot") {
+        bootlog::line(format_args!(
+            "deados: boot: desktop process ready; handing off display"
+        ));
+        if boot
+            .command()
+            .split_ascii_whitespace()
+            .any(|v| v == "verbose-boot")
+        {
             crate::init::start_scanout(&mut world.display, &mut world.cursor);
         }
         world.next()
@@ -556,19 +571,35 @@ impl World {
     ) -> Result<R, SpaceError> {
         let task = self.runtimes[slot].as_mut().expect("live process runtime");
         let pool = &mut self.image_pool;
-        let result = task.space.as_mut().unwrap()
-            .edit_dynamic(&mut self.memory, &mut Physical, |editor| action(editor, pool, &self.files, self.storage.as_ref()));
+        let result =
+            task.space
+                .as_mut()
+                .unwrap()
+                .edit_dynamic(&mut self.memory, &mut Physical, |editor| {
+                    action(editor, pool, &self.files, self.storage.as_ref())
+                });
         let space = task.space.as_ref().unwrap();
-        self.processes.inspect_mut(self.process_refs[slot].as_ref().unwrap())
-            .unwrap().accounting.mapped(space.page_count(), space.private_page_count());
+        self.processes
+            .inspect_mut(self.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .accounting
+            .mapped(space.page_count(), space.private_page_count());
         result
     }
     /// Source data, table and ownership pages use ordinary RAM, never
     /// the paging pool. Reclaim toward their exact noncontiguous demand.
-    fn allocate_source_snapshot(&mut self, bytes: usize) -> Result<arch::snapshot::WritableSnapshot, u32> {
+    fn allocate_source_snapshot(
+        &mut self,
+        bytes: usize,
+    ) -> Result<arch::snapshot::WritableSnapshot, u32> {
         let pages = self.image_sources.required_pages(bytes).ok_or(8u32)?;
         let mut result = self.image_sources.allocate(&mut self.memory, bytes);
-        if matches!(result, Err(SpaceError::Physical(deados_kernel::memory::Error::Exhausted))) {
+        if matches!(
+            result,
+            Err(SpaceError::Physical(
+                deados_kernel::memory::Error::Exhausted
+            ))
+        ) {
             let reclaimed = self.reclaim_cache_for(pages, 0, None)
                 + self.reclaim_images_for(pages, 64, "source");
             if reclaimed != 0 {
@@ -579,31 +610,45 @@ impl World {
     }
     /// Capture a new source after its shared backing has acquired the file
     /// lease. Reuse is possible only through a live backing reference.
-    fn capture_image_source(&mut self, node: deados_kernel::io::Node<'static>) -> Result<deados_pe::File<'static>, u32> {
+    fn capture_image_source(
+        &mut self,
+        node: deados_kernel::io::Node<'static>,
+    ) -> Result<deados_pe::File<'static>, u32> {
         if let Some(bytes) = self.files.immutable_bytes(node) {
             return deados_pe::File::parse(bytes).map_err(|_| 193);
         }
         let info = self.files.info(node).map_err(|_| 126u32)?;
         let length = usize::try_from(info.length.ok_or(126u32)?).map_err(|_| 8u32)?;
-        if length == 0 { return Err(193); }
-        if !self.image_sources.has_slot() { return Err(8); }
+        if length == 0 {
+            return Err(193);
+        }
+        if !self.image_sources.has_slot() {
+            return Err(8);
+        }
         let mut bitmap = [0u8; 256];
         // C: persistent store is at most 1 MiB; the borrowed staging
         // capacity is checked independently. Non-disk sources stay full.
         if info.linked && self.files.data(node).is_err() {
             if let Some(store) = self.storage.as_mut() {
-                let bitmap = bitmap.get_mut(..length.div_ceil(4096).div_ceil(8)).ok_or(8u32)?;
+                let bitmap = bitmap
+                    .get_mut(..length.div_ceil(4096).div_ceil(8))
+                    .ok_or(8u32)?;
                 let bytes = store.stage_image_metadata(node, length, bitmap)?;
                 // Reclaim only cache/image frames, without staging IO;
                 // no other operation can overwrite the borrowed staging.
                 let mut snapshot = self.allocate_source_snapshot(bytes)?;
                 let source = &self.storage.as_ref().unwrap().scratch[..length];
-                if deados_pe::pack_discovered_metadata(source, bitmap, snapshot.bytes_mut()).is_err() {
+                if deados_pe::pack_discovered_metadata(source, bitmap, snapshot.bytes_mut())
+                    .is_err()
+                {
                     self.image_sources.discard(&mut self.memory, snapshot);
                     return Err(193);
                 }
                 let pages = bitmap.iter().map(|b| b.count_ones() as usize).sum();
-                return unsafe { self.image_sources.insert(&mut self.memory, node, snapshot, length, Some(pages)) };
+                return unsafe {
+                    self.image_sources
+                        .insert(&mut self.memory, node, snapshot, length, Some(pages))
+                };
             }
             return Err(126);
         }
@@ -611,15 +656,25 @@ impl World {
         let mut snapshot = self.allocate_source_snapshot(length)?;
         let output = snapshot.bytes_mut();
         let copied = if let Ok(bytes) = self.files.data(node) {
-            if bytes.len() == length { output.copy_from_slice(bytes); true } else { false }
+            if bytes.len() == length {
+                output.copy_from_slice(bytes);
+                true
+            } else {
+                false
+            }
         } else {
-            self.storage.as_ref().is_some_and(|store| store.copy_published(&self.files, node, output).is_ok())
+            self.storage
+                .as_ref()
+                .is_some_and(|store| store.copy_published(&self.files, node, output).is_ok())
         };
         if !copied {
             self.image_sources.discard(&mut self.memory, snapshot);
             return Err(126);
         }
-        unsafe { self.image_sources.insert(&mut self.memory, node, snapshot, length, None) }
+        unsafe {
+            self.image_sources
+                .insert(&mut self.memory, node, snapshot, length, None)
+        }
     }
     /// Acquire a shared immutable image backing. A native section or a
     /// staged/committed loader module owns one reference; only the backing
@@ -633,7 +688,10 @@ impl World {
             .retain_where(|image| image.node.same_file(node))
             .map_err(|_| 8u32)?
         {
-            let image = *self.image_backings.inspect(&reference).expect("retained image");
+            let image = *self
+                .image_backings
+                .inspect(&reference)
+                .expect("retained image");
             self.image_sources.report_reuse(node);
             return Ok((reference, image.file));
         }
@@ -645,7 +703,9 @@ impl World {
                 .map_err(|_| 8u32)
         });
         if result.is_err() {
-            self.files.release_image(node).expect("failed image backing");
+            self.files
+                .release_image(node)
+                .expect("failed image backing");
         }
         result
     }
@@ -656,7 +716,9 @@ impl World {
             .release(reference)
             .expect("retained image backing")
         {
-            self.files.release_image(image.node).expect("retired image backing");
+            self.files
+                .release_image(image.node)
+                .expect("retired image backing");
         }
     }
 
@@ -665,8 +727,9 @@ impl World {
         // catalogue copies and removed mappings have finished using them.
         let backings = &self.image_backings;
         unsafe {
-            self.image_sources.prune(&mut self.memory, |node|
-                backings.bodies().any(|image| image.node.same_file(node)));
+            self.image_sources.prune(&mut self.memory, |node| {
+                backings.bodies().any(|image| image.node.same_file(node))
+            });
         }
     }
 
@@ -674,7 +737,8 @@ impl World {
         &mut self,
         node: deados_kernel::io::Node<'static>,
     ) -> Result<deados_pe::File<'static>, u32> {
-        let index = self.staged_images
+        let index = self
+            .staged_images
             .iter()
             .position(Option::is_none)
             .ok_or(8u32)?;
@@ -686,7 +750,8 @@ impl World {
     fn loader_file_plan(&self, slot: usize) -> loader::ImageFiles {
         core::array::from_fn(|index| {
             self.image_files[slot][index].as_ref().map(|entry| {
-                let image = self.image_backings
+                let image = self
+                    .image_backings
                     .inspect(&entry.reference)
                     .expect("mapped image");
                 (entry.base, image.node)
@@ -698,12 +763,21 @@ impl World {
     /// transfers ownership without a fallible allocation or file open.
     fn publish_loader_images(&mut self, slot: usize, files: loader::ImageFiles) {
         for (base, node) in files.into_iter().flatten() {
-            if self.image_files[slot].iter().flatten().any(|entry| entry.base == base) {
+            if self.image_files[slot]
+                .iter()
+                .flatten()
+                .any(|entry| entry.base == base)
+            {
                 continue;
             }
-            let staged = self.staged_images
+            let staged = self
+                .staged_images
                 .iter_mut()
-                .find(|entry| entry.as_ref().is_some_and(|image| image.node.same_file(node)))
+                .find(|entry| {
+                    entry
+                        .as_ref()
+                        .is_some_and(|image| image.node.same_file(node))
+                })
                 .and_then(Option::take)
                 .expect("staged module backing");
             let entry = self.image_files[slot]
@@ -732,7 +806,14 @@ impl World {
         &self,
         slot: usize,
         address: u64,
-    ) -> Result<(deados_kernel::io::Node<'static>, u64, deados_pe::File<'static>), SpaceError> {
+    ) -> Result<
+        (
+            deados_kernel::io::Node<'static>,
+            u64,
+            deados_pe::File<'static>,
+        ),
+        SpaceError,
+    > {
         let page = address & !4095;
         let space = self.task(slot).space.as_ref().unwrap();
         if !space.is_image_pending(page) && space.image_data_pending(page).is_none() {
@@ -741,17 +822,47 @@ impl World {
         let catalog = &self.modules[slot];
         for index in 0..catalog.len() {
             let module = catalog.get(index).unwrap();
-            let Some(rva) = page.checked_sub(module.base).and_then(|r| u32::try_from(r).ok()) else { continue; };
-            if rva >= module.file.image_bytes { continue; }
-            let entry = self.image_files[slot].iter().flatten()
-                .find(|entry| entry.base == module.base).ok_or(SpaceError::Initialization)?;
-            let image = self.image_backings.inspect(&entry.reference).map_err(|_| SpaceError::Initialization)?;
+            let Some(rva) = page
+                .checked_sub(module.base)
+                .and_then(|r| u32::try_from(r).ok())
+            else {
+                continue;
+            };
+            if rva >= module.file.image_bytes {
+                continue;
+            }
+            let entry = self.image_files[slot]
+                .iter()
+                .flatten()
+                .find(|entry| entry.base == module.base)
+                .ok_or(SpaceError::Initialization)?;
+            let image = self
+                .image_backings
+                .inspect(&entry.reference)
+                .map_err(|_| SpaceError::Initialization)?;
             return Ok((image.node, u64::from(rva), image.file));
         }
-        self.section_image_source(slot, page).ok_or(SpaceError::Initialization)
+        self.section_image_source(slot, page)
+            .ok_or(SpaceError::Initialization)
     }
-    fn read_image_bytes(&self, node: deados_kernel::io::Node<'static>, file: deados_pe::File<'static>, rva: u64, within: usize, output: &mut [u8]) -> Result<(), SpaceError> {
-        loader::read_source_bytes(&self.files, self.storage.as_ref(), node, file, rva as u32, within, output, true)
+    fn read_image_bytes(
+        &self,
+        node: deados_kernel::io::Node<'static>,
+        file: deados_pe::File<'static>,
+        rva: u64,
+        within: usize,
+        output: &mut [u8],
+    ) -> Result<(), SpaceError> {
+        loader::read_source_bytes(
+            &self.files,
+            self.storage.as_ref(),
+            node,
+            file,
+            rva as u32,
+            within,
+            output,
+            true,
+        )
     }
     pub(super) fn resolve_image_page(
         &mut self,
@@ -764,15 +875,24 @@ impl World {
         self.read_image_bytes(node, file, rva, 0, &mut page)?;
         let attempt = |world: &mut Self| {
             world.edit_image_space(slot, |editor, pool, _, _| {
-                editor.attach_image(address, access, &page, &mut Physical, |memory, protection, bytes|
-                    pool.loan(memory, node, rva, protection, bytes))
+                editor.attach_image(
+                    address,
+                    access,
+                    &page,
+                    &mut Physical,
+                    |memory, protection, bytes| pool.loan(memory, node, rva, protection, bytes),
+                )
             })
         };
         let mut result = attempt(self);
         if result.is_err() {
             self.prune_image_pool();
-            if matches!(result, Err(SpaceError::Physical(deados_kernel::memory::Error::Exhausted)))
-                && self.reclaim_commit_metadata(1)
+            if matches!(
+                result,
+                Err(SpaceError::Physical(
+                    deados_kernel::memory::Error::Exhausted
+                ))
+            ) && self.reclaim_commit_metadata(1)
             {
                 result = attempt(self);
                 if result.is_err() {
@@ -786,22 +906,36 @@ impl World {
     /// separately charged COW leaf. First writes and index exhaustion
     /// initialize exclusively private frames without taking a shared loan.
     pub(super) fn resolve_image_data(
-        &mut self, slot: usize, address: u64, access: deados_kernel::memory::Access,
-        protected_start: u64, protected_end: u64,
+        &mut self,
+        slot: usize,
+        address: u64,
+        access: deados_kernel::memory::Access,
+        protected_start: u64,
+        protected_end: u64,
     ) -> Result<bool, SpaceError> {
         use deados_kernel::memory::Access;
         let space = self.task(slot).space.as_ref().unwrap();
-        if !space.permits(address, 1, access) { return Err(SpaceError::Initialization); }
-        let disk = space.image_data_pending(address).ok_or(SpaceError::Initialization)?;
+        if !space.permits(address, 1, access) {
+            return Err(SpaceError::Initialization);
+        }
+        let disk = space
+            .image_data_pending(address)
+            .ok_or(SpaceError::Initialization)?;
         let (node, rva, file) = self.pending_image_source(slot, address)?;
         let mut bytes = [0; 4096];
         self.read_image_bytes(node, file, rva, 0, &mut bytes)?;
         if access == Access::Read {
             let result = self.edit_image_space(slot, |editor, pool, _, _| {
                 let before = pool.counts();
-                let result = editor.attach_image_copy(address, access, &bytes, |memory, protection, bytes|
-                    pool.loan(memory, node, rva, protection, bytes));
-                if matches!(result, Ok(true)) { pool.report("writable", before); }
+                let result = editor.attach_image_copy(
+                    address,
+                    access,
+                    &bytes,
+                    |memory, protection, bytes| pool.loan(memory, node, rva, protection, bytes),
+                );
+                if matches!(result, Ok(true)) {
+                    pool.report("writable", before);
+                }
                 result
             });
             match result {
@@ -809,7 +943,10 @@ impl World {
                 Ok(false) => {}
                 Err(error) => {
                     self.prune_image_pool();
-                    if !matches!(error, SpaceError::Physical(deados_kernel::memory::Error::Exhausted)) {
+                    if !matches!(
+                        error,
+                        SpaceError::Physical(deados_kernel::memory::Error::Exhausted)
+                    ) {
                         return Err(error);
                     }
                 }
@@ -818,9 +955,16 @@ impl World {
         if disk {
             self.ensure_image_disk_frame(slot, protected_start, protected_end)?;
         }
-        self.edit_space(slot, |editor| editor.attach_image_data(address, access, &bytes, &mut Physical))
+        self.edit_space(slot, |editor| {
+            editor.attach_image_data(address, access, &bytes, &mut Physical)
+        })
     }
-    fn ensure_image_disk_frame(&mut self, slot: usize, start: u64, end: u64) -> Result<(), SpaceError> {
+    fn ensure_image_disk_frame(
+        &mut self,
+        slot: usize,
+        start: u64,
+        end: u64,
+    ) -> Result<(), SpaceError> {
         if self.memory.disk_frame_available() == 0 {
             self.reclaim_cache_for(1, 0, None);
             if self.memory.disk_frame_available() == 0 {
@@ -833,16 +977,26 @@ impl World {
     /// a physical output pointer. Disk replacement protects adjacent
     /// output pages and never reads an untouched reserved slot.
     pub(super) fn resolve_image_copy(
-        &mut self, slot: usize, address: u64, start: u64, end: u64,
+        &mut self,
+        slot: usize,
+        address: u64,
+        start: u64,
+        end: u64,
     ) -> Result<bool, SpaceError> {
         use deados_kernel::memory::Access;
         let space = self.task(slot).space.as_ref().unwrap();
-        let disk = space.image_copy(address).ok_or(SpaceError::Initialization)?;
-        if !space.permits(address, 1, Access::Write) { return Err(SpaceError::Initialization); }
+        let disk = space
+            .image_copy(address)
+            .ok_or(SpaceError::Initialization)?;
+        if !space.permits(address, 1, Access::Write) {
+            return Err(SpaceError::Initialization);
+        }
         if disk {
             self.ensure_image_disk_frame(slot, start, end)?;
         }
-        let result = self.edit_space(slot, |editor| editor.materialize(address, Access::Write, &mut Physical));
+        let result = self.edit_space(slot, |editor| {
+            editor.materialize(address, Access::Write, &mut Physical)
+        });
         self.prune_image_pool();
         result
     }
@@ -859,7 +1013,9 @@ impl World {
         second_chance: bool,
     ) -> Result<(usize, usize), SpaceError> {
         let ordinary = self.memory.commit_available();
-        let result = self.edit_space(slot, |editor| editor.trim_image_limited(budget, second_chance));
+        let result = self.edit_space(slot, |editor| {
+            editor.trim_image_limited(budget, second_chance)
+        });
         if !matches!(result, Ok(0)) {
             self.prune_image_pool();
         }
@@ -906,7 +1062,9 @@ impl World {
     fn maintain_image_pressure(&mut self) {
         let ordinary = self.memory.commit_available();
         let budget = self.image_pressure.budget(
-            self.clock.milliseconds(), self.memory.statistics().free_pages, ordinary,
+            self.clock.milliseconds(),
+            self.memory.statistics().free_pages,
+            ordinary,
         );
         self.reclaim_images_for(ordinary.saturating_add(budget), budget, "periodic");
     }
@@ -947,7 +1105,11 @@ impl World {
             // Speculative neighbors never trigger a replacement.
             self.reclaim_cache_for(1, 0, None);
             if self.memory.disk_frame_available() == 0 {
-                self.replace_disk_frame(slot, page.saturating_sub(4096), page.saturating_add(8192))?;
+                self.replace_disk_frame(
+                    slot,
+                    page.saturating_sub(4096),
+                    page.saturating_add(8192),
+                )?;
             }
         }
         let (loaded, extra) = self.edit_space_paged(slot, |editor, paging| {
@@ -1142,7 +1304,10 @@ impl World {
                 }
             }
         }
-        let reclaimed = self.memory.commit_available().saturating_sub(before_private);
+        let reclaimed = self
+            .memory
+            .commit_available()
+            .saturating_sub(before_private);
         if reclaimed != 0 {
             let _ = writeln!(
                 Serial::emergency(),
@@ -1242,7 +1407,14 @@ impl World {
                         .ok_or(SpaceError::PagingIo)?
                         .capture(page, (at & 4095) as usize, output)
                 } else if self.task(slot).space.as_ref().unwrap().is_image_pending(at)
-                    || self.task(slot).space.as_ref().unwrap().image_data_pending(at).is_some() {
+                    || self
+                        .task(slot)
+                        .space
+                        .as_ref()
+                        .unwrap()
+                        .image_data_pending(at)
+                        .is_some()
+                {
                     let (node, rva, file) = self.pending_image_source(slot, at)?;
                     self.read_image_bytes(node, file, rva, (at & 4095) as usize, output)
                 } else {
@@ -1300,7 +1472,11 @@ impl World {
         let needed = space.disk_pages_in_range(start, end);
         let deficit = needed.saturating_sub(self.memory.disk_resident_capacity());
         if deficit != 0 {
-            self.reclaim_cache_for(self.memory.commit_available().saturating_add(deficit), 0, None);
+            self.reclaim_cache_for(
+                self.memory.commit_available().saturating_add(deficit),
+                0,
+                None,
+            );
         }
         if needed > self.memory.disk_resident_capacity() {
             // A kernel write must keep the entire admitted output range
@@ -1311,12 +1487,32 @@ impl World {
         let mut attached = 0u32;
         let mut page = address & !4095;
         while page < end {
-            if self.task(slot).space.as_ref().unwrap().image_data_pending(page).is_some() {
-                if self.resolve_image_data(slot, page, Access::Write, start, end).map_err(|_| ())? {
+            if self
+                .task(slot)
+                .space
+                .as_ref()
+                .unwrap()
+                .image_data_pending(page)
+                .is_some()
+            {
+                if self
+                    .resolve_image_data(slot, page, Access::Write, start, end)
+                    .map_err(|_| ())?
+                {
                     attached = attached.saturating_add(1);
                 }
-            } else if self.task(slot).space.as_ref().unwrap().image_copy(page).is_some() {
-                if self.resolve_image_copy(slot, page, start, end).map_err(|_| ())? {
+            } else if self
+                .task(slot)
+                .space
+                .as_ref()
+                .unwrap()
+                .image_copy(page)
+                .is_some()
+            {
+                if self
+                    .resolve_image_copy(slot, page, start, end)
+                    .map_err(|_| ())?
+                {
                     attached = attached.saturating_add(1);
                 }
             } else if self.task(slot).space.as_ref().unwrap().disk_pending(page) {
@@ -1409,35 +1605,62 @@ impl World {
         mut attempt: impl FnMut(&mut Self, bool) -> Result<R, SpaceError>,
     ) -> Result<R, SpaceError> {
         let before = self.image_pool.counts();
-        if self.memory.commit_available() < demand.ordinary_minimum(self.memory.paging_available()) {
-            let reclaimed = self.reclaim_cache_for(demand.ordinary_bound(self.memory.paging_available()), 0, None)
-                + self.reclaim_images_for(demand.ordinary_bound(self.memory.paging_available()), 64, "loader");
+        if self.memory.commit_available() < demand.ordinary_minimum(self.memory.paging_available())
+        {
+            let reclaimed = self.reclaim_cache_for(
+                demand.ordinary_bound(self.memory.paging_available()),
+                0,
+                None,
+            ) + self.reclaim_images_for(
+                demand.ordinary_bound(self.memory.paging_available()),
+                64,
+                "loader",
+            );
             if reclaimed != 0 {
                 let _ = writeln!(
                     Serial::emergency(),
                     "deados: loader admission kind={kind} data={} bound={} reclaimed={reclaimed} phase=preflight",
-                    demand.ordinary_minimum(self.memory.paging_available()), demand.ordinary_bound(self.memory.paging_available())
+                    demand.ordinary_minimum(self.memory.paging_available()),
+                    demand.ordinary_bound(self.memory.paging_available())
                 );
             }
         }
-        if self.memory.commit_available() < demand.ordinary_minimum(self.memory.paging_available()) {
-            return Err(SpaceError::Physical(deados_kernel::memory::Error::Exhausted));
+        if self.memory.commit_available() < demand.ordinary_minimum(self.memory.paging_available())
+        {
+            return Err(SpaceError::Physical(
+                deados_kernel::memory::Error::Exhausted,
+            ));
         }
         let prefer_disk = demand.prefer_disk(&self.memory);
         let result = attempt(self, prefer_disk);
         if result.is_err() {
             self.prune_image_pool();
         }
-        if matches!(result, Err(SpaceError::Physical(deados_kernel::memory::Error::Exhausted))) {
-            let reclaimed = self.reclaim_cache_for(demand.ordinary_bound(self.memory.paging_available()), 0, None)
-                + self.reclaim_images_for(demand.ordinary_bound(self.memory.paging_available()), 64, "loader");
+        if matches!(
+            result,
+            Err(SpaceError::Physical(
+                deados_kernel::memory::Error::Exhausted
+            ))
+        ) {
+            let reclaimed = self.reclaim_cache_for(
+                demand.ordinary_bound(self.memory.paging_available()),
+                0,
+                None,
+            ) + self.reclaim_images_for(
+                demand.ordinary_bound(self.memory.paging_available()),
+                64,
+                "loader",
+            );
             if reclaimed != 0 {
                 let _ = writeln!(
                     Serial::emergency(),
                     "deados: loader admission kind={kind} data={} bound={} reclaimed={reclaimed} phase=retry",
-                    demand.ordinary_minimum(self.memory.paging_available()), demand.ordinary_bound(self.memory.paging_available())
+                    demand.ordinary_minimum(self.memory.paging_available()),
+                    demand.ordinary_bound(self.memory.paging_available())
                 );
-                if self.memory.commit_available() >= demand.ordinary_minimum(self.memory.paging_available()) {
+                if self.memory.commit_available()
+                    >= demand.ordinary_minimum(self.memory.paging_available())
+                {
                     let prefer_disk = demand.prefer_disk(&self.memory);
                     let retry = attempt(self, prefer_disk);
                     if retry.is_err() {
@@ -1550,7 +1773,10 @@ impl World {
             })
             .unwrap_or(4);
         let loader::Loaded {
-            catalog, stack, files, bootstrap,
+            catalog,
+            stack,
+            files,
+            bootstrap,
         } = loader::prepare(self, &token, node)?;
         let mut regions = deados_kernel::memory::Regions::<256>::new();
         for index in 0..catalog.len() {
@@ -1594,39 +1820,52 @@ impl World {
         let mut demand = MappingDemand::new_process();
         for index in 0..catalog.len() {
             let module = catalog.get(index).unwrap();
-            deados_kernel::process::include_image_demand(&module.file, module.base, &mut demand).map_err(|_| 8u32)?;
+            deados_kernel::process::include_image_demand(&module.file, module.base, &mut demand)
+                .map_err(|_| 8u32)?;
         }
-        demand.include(deados_kernel::process::startup::BASE, startup_bytes as u64)
+        demand
+            .include(deados_kernel::process::startup::BASE, startup_bytes as u64)
             .map_err(|_| 8u32)?;
-        demand.include(STACK + stack.reserve - stack.commit, stack.commit)
+        demand
+            .include(STACK + stack.reserve - stack.commit, stack.commit)
             .map_err(|_| 8u32)?;
         let identity = loader::validate_process(&catalog)?;
-        let space = self.loader_mapping("process", demand, |world, prefer_disk| {
-            let mut builder = SpaceBuilder::<INLINE_MAPPINGS>::new_dynamic(
-                physical::kernel_directories(),
-                &mut world.memory,
-                physical::mapping_metadata,
-                physical::table_io(),
-            )?;
-            builder.system_data(
-                world.shared_data.as_ref().expect("system-data owner"),
-                physical::system_supervisor_directory(),
-            )?;
-            let pool = &mut world.image_pool;
-            loader::map_images(&catalog, &files, &world.files, world.storage.as_ref(), pool, &mut builder, prefer_disk)?;
-            for offset in (0..startup_bytes).step_by(4096) {
-                builder.map(
-                    deados_kernel::process::startup::BASE + offset as u64,
-                    Protection::ReadWrite,
-                    &startup[offset..offset + 4096],
-                    &mut Physical,
+        let space = self
+            .loader_mapping("process", demand, |world, prefer_disk| {
+                let mut builder = SpaceBuilder::<INLINE_MAPPINGS>::new_dynamic(
+                    physical::kernel_directories(),
+                    &mut world.memory,
+                    physical::mapping_metadata,
+                    physical::table_io(),
                 )?;
-            }
-            for offset in (stack.reserve - stack.commit..stack.reserve).step_by(4096) {
-                builder.map(STACK + offset, Protection::ReadWrite, &[], &mut Physical)?;
-            }
-            Ok(builder.seal())
-        }).map_err(loader::mapping_error)?;
+                builder.system_data(
+                    world.shared_data.as_ref().expect("system-data owner"),
+                    physical::system_supervisor_directory(),
+                )?;
+                let pool = &mut world.image_pool;
+                loader::map_images(
+                    &catalog,
+                    &files,
+                    &world.files,
+                    world.storage.as_ref(),
+                    pool,
+                    &mut builder,
+                    prefer_disk,
+                )?;
+                for offset in (0..startup_bytes).step_by(4096) {
+                    builder.map(
+                        deados_kernel::process::startup::BASE + offset as u64,
+                        Protection::ReadWrite,
+                        &startup[offset..offset + 4096],
+                        &mut Physical,
+                    )?;
+                }
+                for offset in (stack.reserve - stack.commit..stack.reserve).step_by(4096) {
+                    builder.map(STACK + offset, Protection::ReadWrite, &[], &mut Physical)?;
+                }
+                Ok(builder.seal())
+            })
+            .map_err(loader::mapping_error)?;
         let entry = bootstrap;
         let owner = token.user();
         let mut process = match Process::<HANDLES>::from_image(identity, token.clone(), None) {
@@ -1837,7 +2076,10 @@ impl World {
         drop(self.processes.release(reference).unwrap());
     }
     fn final_process(&mut self, process: Process<'static, HANDLES>) {
-        let slot = self.pids.iter().enumerate()
+        let slot = self
+            .pids
+            .iter()
+            .enumerate()
             .position(|(slot, pid)| self.used[slot] && *pid == process.id().raw())
             .expect("final process slot identity");
         drop(process);
@@ -2071,9 +2313,19 @@ impl World {
                 self.exit(slot, 0);
             }
         }
-        assert!(self.image_pool.empty(), "all immutable image frames retired");
-        assert!(self.image_sources.empty(), "all persistent PE snapshots retired");
-        assert_eq!(self.image_backings.statistics().objects, 0, "all image backing owners retired");
+        assert!(
+            self.image_pool.empty(),
+            "all immutable image frames retired"
+        );
+        assert!(
+            self.image_sources.empty(),
+            "all persistent PE snapshots retired"
+        );
+        assert_eq!(
+            self.image_backings.statistics().objects,
+            0,
+            "all image backing owners retired"
+        );
         assert!(self.staged_images.iter().all(Option::is_none));
         assert_eq!(
             self.registry_objects.statistics().objects,
@@ -2452,6 +2704,35 @@ impl World {
     }
     /// Private VirtualAlloc and deferred writable image pages may use disk capacity.
     /// Report the actual allocator and mapping-table bounds.
+    /// Materialize immutable on-disk metadata using the stopped BSP's
+    /// namespace and cache owners.
+    pub(crate) fn lookup_lazy_file(
+        &mut self,
+        path: &[u16],
+        insensitive: bool,
+        canonical: &mut [u16; 512],
+    ) -> Result<Option<(deados_kernel::io::Node<'static>, usize)>, u32> {
+        if let Some(storage) = self.storage.as_mut() {
+            storage.lookup_lazy(
+                &mut self.files,
+                &mut self.memory,
+                path,
+                insensitive,
+                canonical,
+            )
+        } else {
+            Ok(None)
+        }
+    }
+    pub(crate) fn ensure_lazy_file(
+        &mut self,
+        node: deados_kernel::io::Node<'static>,
+    ) -> Result<(), u32> {
+        if let Some(storage) = self.storage.as_mut() {
+            storage.ensure_lazy_file(&self.files, &mut self.memory, node)?;
+        }
+        Ok(())
+    }
     pub(crate) fn memory_status(&self, slot: usize) -> [u64; 6] {
         let stats = self.memory.statistics();
         let total = self.memory.ram_pages() as u64 * 4096;

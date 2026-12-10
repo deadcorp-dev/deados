@@ -256,16 +256,59 @@ fn resolve_name(
     }
     Ok(captured)
 }
-fn name(world: &World, slot: usize, address: u64) -> Result<(Node<'static>, u32), u32> {
+fn lookup_native(
+    world: &mut World,
+    path: &[u16],
+    insensitive: bool,
+    canonical: &mut [u16; 512],
+) -> Result<(Node<'static>, usize), u32> {
+    // Non-ASCII foreign paths use their filesystem's own collation.
+    if path.iter().any(|&u| u > 127) {
+        if let Some(resolved) = world.lookup_lazy_file(path, insensitive, canonical)? {
+            return Ok(resolved);
+        }
+    }
+    match world.files.lookup(None, path, insensitive) {
+        Ok(node) => {
+            // The resident node owns a single canonical spelling. For
+            // hard links preserve which link was used by this open.
+            if world.files.info(node).map_err(lookup_error)?.links > 1 {
+                let name = world.files.name(node).map_err(lookup_error)?;
+                if name.len() > canonical.len() {
+                    return Err(0xc0000106);
+                }
+                canonical[..name.len()].copy_from_slice(name);
+                Ok((node, name.len()))
+            } else {
+                Ok((node, 0))
+            }
+        }
+        Err(error @ (LookupError::MissingName | LookupError::MissingPath)) => {
+            if let Some(resolved) = world.lookup_lazy_file(path, insensitive, canonical)? {
+                return Ok(resolved);
+            }
+            Err(lookup_error(error))
+        }
+        Err(error) => Err(lookup_error(error)),
+    }
+}
+fn name(
+    world: &mut World,
+    slot: usize,
+    address: u64,
+    canonical: &mut [u16; 512],
+) -> Result<(Node<'static>, u32, usize), u32> {
     let name = capture_name(world, slot, address)?;
-    let node = world
-        .files
-        .lookup(None, &name.path[..name.units], name.flags & 0x40 != 0)
-        .map_err(lookup_error)?;
+    let (node, len) = lookup_native(
+        world,
+        &name.path[..name.units],
+        name.flags & 0x40 != 0,
+        canonical,
+    )?;
     if name.trailing && node.kind() != deados_kernel::io::Kind::Directory {
         return Err(0xc0000103);
     }
-    Ok((node, name.flags))
+    Ok((node, name.flags, len))
 }
 fn publish(
     world: &mut World,
@@ -275,6 +318,7 @@ fn publish(
     desired: u32,
     share: u32,
     options: u32,
+    canonical: &[u16],
 ) -> Result<Handle, u32> {
     let process_ref = world.process_refs[slot].as_ref().unwrap();
     let token = world
@@ -283,8 +327,19 @@ fn publish(
         .unwrap()
         .token()
         .clone();
-    let description = FileDescription::new(&world.files, node, &token, desired, share, options)
+    let mut description = FileDescription::new(&world.files, node, &token, desired, share, options)
         .map_err(|e| e.status())?;
+    if world.files.info(node).map_err(lookup_error)?.links > 1 {
+        let prefix = deados_kernel::io::foreign::MOUNT_PREFIX;
+        // NT FileNameInformation is volume-relative, not relative to
+        // DeadOS's private namespace mount point.
+        if !canonical.starts_with(&prefix) || canonical.len() <= prefix.len() + 2 {
+            return Err(0xc0000185);
+        }
+        description = description
+            .with_link_name(&canonical[prefix.len() + 2..])
+            .map_err(|e| e.status())?;
+    }
     if world
         .file_objects
         .bodies()
@@ -292,6 +347,7 @@ fn publish(
     {
         return Err(0xc0000043);
     }
+    world.ensure_lazy_file(node)?;
     let process_ref = world.process_refs[slot].as_ref().unwrap();
     world.files.retain(node).map_err(lookup_error)?;
     let reference = match world.file_objects.create(description) {
@@ -341,8 +397,18 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     disjoint(world, slot, frame.r10, 8, frame.r9, 16)?;
     let share = stack(world, slot, frame, 0)? as u32;
     let options = stack(world, slot, frame, 1)? as u32;
-    let (node, flags) = name(world, slot, frame.r8)?;
-    let handle = publish(world, slot, node, flags, frame.rdx as u32, share, options)?;
+    let mut canonical = [0; 512];
+    let (node, flags, len) = name(world, slot, frame.r8, &mut canonical)?;
+    let handle = publish(
+        world,
+        slot,
+        node,
+        flags,
+        frame.rdx as u32,
+        share,
+        options,
+        &canonical[..len],
+    )?;
     world
         .write(slot, frame.r10, &u64::from(handle.raw()))
         .map_err(|_| FAULT)?;
@@ -377,18 +443,36 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         return Err(INVALID);
     }
     let name = capture_name(world, slot, frame.r8)?;
-    let existing = match world
-        .files
-        .lookup(None, &name.path[..name.units], name.flags & 0x40 != 0)
-    {
-        Ok(node) => Some(node),
-        Err(LookupError::MissingName) if matches!(disposition, 0 | 2 | 3 | 5) => None,
-        Err(error) => return Err(lookup_error(error)),
+    let mut canonical = [0; 512];
+    let mut canonical_len = 0;
+    let existing = match lookup_native(
+        world,
+        &name.path[..name.units],
+        name.flags & 0x40 != 0,
+        &mut canonical,
+    ) {
+        Ok((node, len)) => {
+            canonical_len = len;
+            Some(node)
+        }
+        Err(0xc0000034) if matches!(disposition, 0 | 2 | 3 | 5) => None,
+        Err(status) => return Err(status),
     };
     if disposition == 2 && existing.is_some() {
         return Err(0xc0000035);
     }
     let changing = existing.is_none() || matches!(disposition, 0 | 4 | 5);
+    if changing
+        && world.storage.as_ref().is_some_and(|s| {
+            s.store
+                .borrow()
+                .lazy_path(&name.path[..name.units])
+                .is_some()
+        })
+    {
+        return Err(0xc0000022);
+    }
+
     let capacity = if changing && existing.is_none_or(|node| node.kind() == Kind::File) {
         crate::io::Stores::file_limit(&name.path[..name.units]).map_err(storage_error)?
     } else {
@@ -540,6 +624,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         frame.rdx as u32,
         share,
         options,
+        &canonical[..canonical_len],
     )?;
     if information == 3 {
         let changed = (|| {
@@ -870,10 +955,13 @@ fn query_name(
     writable(world, slot, frame.r8, length)?;
     disjoint(world, slot, frame.rdx, 16, frame.r8, length)?;
     let description = file(world, slot, frame.r10, if class == 18 { 0x80 } else { 0 })?;
-    let name = world
-        .files
-        .relative_name(description.node())
-        .map_err(lookup_error)?;
+    let name = match description.link_name() {
+        Some(name) => name,
+        None => world
+            .files
+            .relative_name(description.node())
+            .map_err(lookup_error)?,
+    };
     let mut output = [0u8; 2148];
     let name_bytes = name.len() * 2;
     let copied = ((length - header) & !1).min(name_bytes);
@@ -1224,15 +1312,25 @@ fn enumerate(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
         Some(bytes / 2)
     };
     let mut staging = [0u8; 4096];
-    let plan = file(world, slot, frame.r10, 1)?
-        .prepare_directory(
-            &world.files,
-            class,
-            args[4] as u32,
-            count.map(|count| &expression[..count]),
-            &mut staging[..length.min(4096)],
-        )
-        .map_err(|e| e.status())?;
+    let plan = {
+        let desc = file(world, slot, frame.r10, 1)?;
+        let path = world.files.name(desc.node()).map_err(lookup_error)?;
+        let pattern = count.map(|count| &expression[..count]);
+        let output = &mut staging[..length.min(4096)];
+        if let Some(storage) = world.storage.as_ref() {
+            let mut store = storage.store.try_borrow_mut().map_err(|_| 0xc0000185u32)?;
+            if store.lazy_path(path).is_some() {
+                desc.prepare_directory_with(class, args[4] as u32, pattern, output, |cursor| {
+                    store.lazy_directory_item(path, desc.node().identifier(), cursor)
+                })
+            } else {
+                desc.prepare_directory(&world.files, class, args[4] as u32, pattern, output)
+            }
+        } else {
+            desc.prepare_directory(&world.files, class, args[4] as u32, pattern, output)
+        }
+        .map_err(|e| e.status())?
+    };
     let completed = plan.completion();
     if completed.bytes != 0 {
         world
@@ -1269,7 +1367,7 @@ fn attributes(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u3
     }
     let full = frame.rax == 0x151;
     writable(world, slot, frame.rdx, if full { 56 } else { 40 })?;
-    let (node, _) = name(world, slot, frame.r10)?;
+    let (node, _, _) = name(world, slot, frame.r10, &mut [0; 512])?;
     if full {
         let mut output = [0u8; 56];
         let basic = world.files.info(node).map_err(lookup_error)?.basic.wire();

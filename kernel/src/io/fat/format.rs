@@ -10,10 +10,10 @@ pub(super) const BITMAP_BYTES: usize = (MAX_CLUSTERS as usize + 2).div_ceil(8);
 pub(super) const ROOT_SECTORS: usize = 64;
 pub(super) const MAX_CHAIN: usize = super::super::foreign::CAPACITY / SECTOR;
 pub(super) type Bitmap = [u8; BITMAP_BYTES];
-pub(super) fn bit(map: &Bitmap, cluster: u32) -> bool {
+pub(super) fn bit(map: &[u8], cluster: u32) -> bool {
     map[cluster as usize / 8] & (1 << (cluster % 8)) != 0
 }
-pub(super) fn set(map: &mut Bitmap, cluster: u32, value: bool) {
+pub(super) fn set(map: &mut [u8], cluster: u32, value: bool) {
     let byte = &mut map[cluster as usize / 8];
     let mask = 1 << (cluster % 8);
     if value {
@@ -21,6 +21,16 @@ pub(super) fn set(map: &mut Bitmap, cluster: u32, value: bool) {
     } else {
         *byte &= !mask;
     }
+}
+pub(super) fn claim(map: &mut [u8], cluster: u32) -> Result<(), Error> {
+    if cluster as usize / 8 >= map.len() {
+        return Err(Error::Full);
+    }
+    if bit(map, cluster) {
+        return Err(Error::Corrupt);
+    }
+    set(map, cluster, true);
+    Ok(())
 }
 pub(super) fn w(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
@@ -52,6 +62,16 @@ pub(super) struct Geometry {
 }
 impl Geometry {
     pub fn read(device: &mut impl Block, layout: Layout) -> Result<Self, Error> {
+        Self::read_profile(device, layout, false)
+    }
+    pub fn read_only(device: &mut impl Block, layout: Layout) -> Result<Self, Error> {
+        Self::read_profile(device, layout, true)
+    }
+    fn read_profile(
+        device: &mut impl Block,
+        layout: Layout,
+        read_only: bool,
+    ) -> Result<Self, Error> {
         if !layout.fat() || foreign::probe(device)? != layout {
             return Err(Error::Corrupt);
         }
@@ -86,7 +106,7 @@ impl Geometry {
             fsinfo: [None; 2],
             media: boot[21],
         };
-        if count > MAX_CLUSTERS
+        if !read_only && count > MAX_CLUSTERS
             || count + 1 >= g.reserved_value()
             || spc > ROOT_SECTORS
             || root_sectors > ROOT_SECTORS
@@ -134,6 +154,9 @@ impl Geometry {
             }
         }
         Ok(g)
+    }
+    pub fn claim_bytes(self) -> usize {
+        (self.count as usize + 2).div_ceil(8)
     }
     pub fn cluster(self, n: u32) -> bool {
         (2..=self.count + 1).contains(&n)
@@ -385,13 +408,20 @@ impl<'a, D: Block> Reader<'a, D> {
         }
         Ok(self.geometry.value(n, bytes))
     }
-    pub fn scan(&mut self) -> Result<Bitmap, Error> {
+    pub fn validate_header(&mut self) -> Result<(), Error> {
         let g = self.geometry;
         if self.entry(0)? != (g.mask() & !255) | u32::from(g.media) || !g.end(self.entry(1)?) {
-            // For FAT16/32, an unset clean or I/O-error flag also fails
-            // the end-marker test. Repair must happen before writable mount.
+            // FAT16/32 dirty or I/O-error flags fail the end-marker check.
             return Err(Error::Corrupt);
         }
+        Ok(())
+    }
+    pub fn scan(&mut self) -> Result<Bitmap, Error> {
+        let g = self.geometry;
+        if g.claim_bytes() > BITMAP_BYTES {
+            return Err(Error::Unsupported);
+        }
+        self.validate_header()?;
         let mut map = [0; BITMAP_BYTES];
         for n in 2..=g.count + 1 {
             let value = self.entry(n)?;
@@ -409,17 +439,29 @@ impl<'a, D: Block> Reader<'a, D> {
         &mut self,
         start: u32,
         output: &mut [u32],
-        claimed: &mut Bitmap,
+        claimed: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.chain_with(start, output, |cluster| claim(claimed, cluster))
+    }
+    /// Traverse exactly the admitted bounded chain, applying the caller's
+    /// ownership policy before accepting a cluster. An immutable runtime
+    /// traversal need not allocate another volume-sized claim bitmap: a
+    /// cycle cannot reach an end marker within the supplied output bound.
+    pub fn chain_with(
+        &mut self,
+        start: u32,
+        output: &mut [u32],
+        mut visit: impl FnMut(u32) -> Result<(), Error>,
     ) -> Result<usize, Error> {
         if start == 0 {
             return Ok(0);
         }
         let mut current = start;
         for (i, slot) in output.iter_mut().enumerate() {
-            if !self.geometry.cluster(current) || bit(claimed, current) {
+            if !self.geometry.cluster(current) {
                 return Err(Error::Corrupt);
             }
-            set(claimed, current, true);
+            visit(current)?;
             *slot = current;
             let next = self.entry(current)?;
             if self.geometry.end(next) {
@@ -429,4 +471,74 @@ impl<'a, D: Block> Reader<'a, D> {
         }
         Err(Error::Unsupported)
     }
+}
+
+/// Full mount-time allocation reconciliation. The tree's one claim bit
+/// per cluster is sufficient: stream the FAT and compare its nonzero
+/// entries directly, including every consumed sector in each mirror.
+/// FAT32 uses sequential multi-sector I/O, not one request per sector.
+pub(super) fn verify_claims(
+    device: &mut impl Block,
+    g: Geometry,
+    claimed: &[u8],
+) -> Result<(), Error> {
+    if claimed.len() < g.claim_bytes() {
+        return Err(Error::Full);
+    }
+    let check = |n: u32, value: u32| -> Result<(), Error> {
+        if value != 0 && !g.cluster(value) && !g.end(value) {
+            return Err(Error::Unsupported);
+        }
+        if (value != 0) != bit(claimed, n) {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
+    };
+    if g.format != Format::Fat32 {
+        let mut reader = Reader::new(device, g);
+        reader.validate_header()?;
+        for n in 2..=g.count + 1 {
+            check(n, reader.entry(n)?)?;
+        }
+        return Ok(());
+    }
+    const WINDOW: usize = 32 * 1024;
+    let mut first = [0; WINDOW];
+    let mut other = [0; WINDOW];
+    let entries = u64::from(g.count) + 2;
+    let sectors = (entries * 4).div_ceil(SECTOR as u64);
+    if sectors > g.fat_sectors {
+        return Err(Error::Corrupt);
+    }
+    let mut sector = 0;
+    while sector < sectors {
+        let n = (sectors - sector).min((WINDOW / SECTOR) as u64);
+        let bytes = n as usize * SECTOR;
+        device.read_sectors(g.reserved + sector, &mut first[..bytes])?;
+        for copy in 1..g.copies {
+            device.read_sectors(
+                g.reserved + copy * g.fat_sectors + sector,
+                &mut other[..bytes],
+            )?;
+            if other[..bytes] != first[..bytes] {
+                return Err(Error::Corrupt);
+            }
+        }
+        let base = sector * (SECTOR / 4) as u64;
+        for (index, word) in first[..bytes].chunks_exact(4).enumerate() {
+            let cluster = base + index as u64;
+            if cluster >= entries {
+                break;
+            }
+            let value = u32::from_le_bytes(word.try_into().unwrap()) & g.mask();
+            match cluster {
+                0 if value != (g.mask() & !255) | u32::from(g.media) => return Err(Error::Corrupt),
+                1 if !g.end(value) => return Err(Error::Corrupt),
+                0 | 1 => {}
+                _ => check(cluster as u32, value)?,
+            }
+        }
+        sector += n;
+    }
+    Ok(())
 }

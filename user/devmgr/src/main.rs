@@ -38,6 +38,13 @@ fn category(class: &str) -> (&'static str, i32) {
         "hdc" => ("IDE ATA/ATAPI controllers", 2),
         "Net" => ("Network adapters", 6),
         "System" => ("System devices", 3),
+        "DiskDrive" => ("Disk drives", 2),
+        "Volume" => ("Disk partitions", 2),
+        "CDROM" => ("DVD/CD-ROM drives", 2),
+        "SCSIAdapter" => ("Storage controllers", 2),
+        "USB" => ("Universal Serial Bus controllers", 3),
+        "MEDIA" => ("Sound, video and game controllers", 4),
+        "Ports" => ("Ports (COM & LPT)", 3),
         _ => ("Other devices", 4),
     }
 }
@@ -188,7 +195,13 @@ unsafe fn refresh(window: Handle) -> bool {
                 }
                 last = title;
             }
-            let label = if d.problem != 0 {
+            let label = if d.problem == 28 {
+                format!(
+                    "{} [{}] (Code 28)",
+                    d.description,
+                    d.hardware.strip_prefix("PCI\\").unwrap_or(&d.hardware)
+                )
+            } else if d.problem != 0 {
                 format!("{} (Code {})", d.description, d.problem)
             } else {
                 d.description.clone()
@@ -226,7 +239,13 @@ unsafe fn selected(window: Handle) -> Option<usize> {
 }
 fn status_text(d: &Device) -> String {
     if d.status & DN_STARTED != 0 && d.problem == 0 {
-        String::from("This device is working properly.")
+        if d.class == "Volume" && d.service == "partmgr" {
+            String::from("Read-only partition. Mounted volumes show their drive letter.")
+        } else {
+            String::from("This device is working properly.")
+        }
+    } else if d.problem == 28 {
+        String::from("No compatible driver is installed for this device. (Code 28)")
     } else if d.problem != 0 {
         format!("This device is not started. (Code {})", d.problem)
     } else {

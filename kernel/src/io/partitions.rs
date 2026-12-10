@@ -1,0 +1,508 @@
+//! Boot partition discovery and physical-disk lifetime. Partition-bearing
+//! or ambiguous media never enter the writable whole-device mount or paging
+//! paths. Eligible data extents may loan a read-only logical volume.
+use super::DEVICE_CAPACITY;
+use crate::drivers::{
+    serial::Serial,
+    storage::{Ata, DISKS, Disk},
+};
+use core::{cell::RefCell, fmt::Write};
+use deados_kernel::{
+    io::{
+        foreign::{self, Format, Layout},
+        fs,
+        partition::{self, CAPACITY, Copies, Kind, ReadOnly, Scheme, SharedReadOnly, Table},
+        pnp::{DeviceId, Identity, Manager, State},
+        storage::{Block, Error, SECTOR},
+    },
+    registry::Registry,
+};
+
+pub(crate) const DISK_COUNT: usize = DISKS + 1; // legacy ATA and external slots
+struct Child {
+    id: DeviceId,
+    layout: Option<Layout>,
+    letter: Option<u16>,
+}
+enum Discovery {
+    Valid {
+        table: Table,
+        children: [Option<Child>; CAPACITY],
+    },
+    Rejected {
+        error: Error,
+        node: DeviceId,
+    },
+}
+pub(crate) struct PartitionDisks {
+    inventory: [Option<Discovery>; DISK_COUNT],
+    parents: [Option<DeviceId>; DISK_COUNT],
+    bank: &'static [RefCell<Option<PhysicalDisk>>; DISK_COUNT],
+}
+// Static backing gives logical volume loans stable addresses across the
+// boot-to-World move. Only the stopped BSP may access these non-Sync cells;
+// the sole PartitionDisks owner installs and retires their contents once.
+static mut PARTITION_BANK: [RefCell<Option<PhysicalDisk>>; DISK_COUNT] =
+    [const { RefCell::new(None) }; DISK_COUNT];
+pub(crate) enum PhysicalDisk {
+    Ata(Ata),
+    External(Disk),
+}
+impl Block for PhysicalDisk {
+    fn sectors(&self) -> u64 {
+        match self {
+            Self::Ata(d) => d.sectors(),
+            Self::External(d) => d.sectors(),
+        }
+    }
+    fn read(&mut self, lba: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+        match self {
+            Self::Ata(d) => d.read(lba, out),
+            Self::External(d) => d.read(lba, out),
+        }
+    }
+    fn read_sectors(&mut self, lba: u64, out: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::Ata(d) => d.read_sectors(lba, out),
+            Self::External(d) => d.read_sectors(lba, out),
+        }
+    }
+    fn write(&mut self, _: u64, _: &[u8; SECTOR]) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn stage_write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+/// All logical volume I/O routes through this transport-independent owner.
+/// A partition cannot expose a writable physical transport to filesystem code.
+pub(crate) enum MountDisk {
+    Whole(Disk),
+    Partition {
+        id: DeviceId,
+        view: SharedReadOnly<'static, PhysicalDisk>,
+    },
+}
+macro_rules! block {
+    ($this:expr,$d:ident=>$call:expr) => {
+        match $this {
+            MountDisk::Whole($d) => $call,
+            MountDisk::Partition { view: $d, .. } => $call,
+        }
+    };
+}
+impl MountDisk {
+    pub(crate) fn partition(&self) -> Option<DeviceId> {
+        match self {
+            Self::Partition { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+    pub(crate) fn writable(&self) -> bool {
+        match self {
+            Self::Whole(d) => d.writable(),
+            Self::Partition { .. } => false,
+        }
+    }
+    pub(crate) fn stop(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Whole(d) => d.stop(),
+            Self::Partition { .. } => Err(Error::Unsupported),
+        }
+    }
+}
+impl Block for MountDisk {
+    fn sectors(&self) -> u64 {
+        block!(self,d=>d.sectors())
+    }
+    fn media_offset(&self) -> u64 {
+        block!(self,d=>d.media_offset())
+    }
+    fn read(&mut self, lba: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+        block!(self,d=>d.read(lba,out))
+    }
+    fn read_sectors(&mut self, lba: u64, out: &mut [u8]) -> Result<(), Error> {
+        block!(self,d=>d.read_sectors(lba,out))
+    }
+    fn write(&mut self, lba: u64, data: &[u8; SECTOR]) -> Result<(), Error> {
+        block!(self,d=>d.write(lba,data))
+    }
+    fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
+        block!(self,d=>d.write_sectors(lba,data))
+    }
+    fn stage_write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
+        block!(self,d=>d.stage_write_sectors(lba,data))
+    }
+    fn complete_staged_writes(&mut self) -> Result<(), Error> {
+        block!(self,d=>d.complete_staged_writes())
+    }
+    fn abort_staged_writes(&mut self) {
+        block!(self,d=>d.abort_staged_writes())
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        block!(self,d=>d.flush())
+    }
+}
+impl PartitionDisks {
+    /// SAFETY: single boot invocation on the BSP before any runtime work.
+    pub(crate) unsafe fn new() -> Self {
+        let bank = unsafe { &*(&raw const PARTITION_BANK) };
+        assert!(bank.iter().all(|cell| cell.borrow().is_none()));
+        Self {
+            inventory: [const { None }; DISK_COUNT],
+            parents: [None; DISK_COUNT],
+            bank,
+        }
+    }
+    fn instance(
+        manager: &Manager<DEVICE_CAPACITY>,
+        parent: DeviceId,
+        number: Option<u32>,
+    ) -> Identity {
+        let parent = manager
+            .device(parent)
+            .expect("physical disk owner")
+            .instance;
+        let mut name = Identity::empty();
+        match number {
+            Some(number) => write!(name, "{}\\PART{number:04}", parent.as_str()),
+            None => write!(name, "{}\\PARTTABLE", parent.as_str()),
+        }
+        .expect("bounded partition instance");
+        name
+    }
+    fn node(
+        manager: &mut Manager<DEVICE_CAPACITY>,
+        parent: DeviceId,
+        number: Option<u32>,
+        description: &str,
+    ) -> DeviceId {
+        let instance = Self::instance(manager, parent, number);
+        let id = manager
+            .discover(instance.as_str(), "DEADOS\\DISK_PARTITION", &[])
+            .expect("reserved partition capacity");
+        manager
+            .describe(id, description)
+            .expect("partition description");
+        id
+    }
+    fn discover(
+        device: &mut impl Block,
+        parent: DeviceId,
+        manager: &mut Manager<DEVICE_CAPACITY>,
+        registry: &Registry<'static, 2>,
+    ) -> Option<Discovery> {
+        let instance = manager.device(parent).unwrap().instance;
+        let table = match partition::scan(device) {
+            Ok(None) => return None,
+            Ok(Some(table)) => table,
+            Err(error) => {
+                let description = match error {
+                    Error::Unsupported => "Partition table exceeds supported profile (not mounted)",
+                    Error::Corrupt => "Invalid or ambiguous partition table (not mounted)",
+                    _ => "Partition table read failure (not mounted)",
+                };
+                let node = Self::node(manager, parent, None, description);
+                let status = match error {
+                    Error::Corrupt => 0xc0000032,
+                    Error::Unsupported => 0xc00000bb,
+                    Error::Timeout => 0xc00000b5,
+                    _ => 0xc0000185,
+                };
+                let _ = manager.start::<()>(node, registry, "partmgr", || Err(status));
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: partition table disk={} rejected={error:?}; whole-device mount withheld",
+                    instance.as_str()
+                );
+                return Some(Discovery::Rejected { error, node });
+            }
+        };
+        let prefix = match table.scheme {
+            Scheme::Mbr { signature } => {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: partition table disk={} MBR signature={signature:08x} count={} read-only",
+                    instance.as_str(),
+                    table.count()
+                );
+                "MBR"
+            }
+            Scheme::Gpt { disk, copies } => {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: partition table disk={} GPT disk_guid={disk} copies={copies:?} count={} read-only",
+                    instance.as_str(),
+                    table.count()
+                );
+                match copies {
+                    Copies::Both => "GPT",
+                    Copies::PrimaryOnly => "GPT primary",
+                    Copies::BackupOnly => "GPT backup",
+                }
+            }
+        };
+        let mut children = [const { None }; CAPACITY];
+        for (slot, part) in table.entries().enumerate() {
+            // The range view enforces partition-relative LBA bounds even if
+            // a filesystem's BPB lies about its own size. Only probe boot
+            // records; no filesystem import, journal recovery or writes.
+            let result =
+                ReadOnly::new(device, part).and_then(|mut extent| foreign::probe(&mut extent));
+            let layout = result.ok();
+            let format = match layout.map(|l| l.format) {
+                Some(Format::Fat12) => "FAT12",
+                Some(Format::Fat16) => "FAT16",
+                Some(Format::Fat32) => "FAT32",
+                Some(Format::Ntfs) => "NTFS",
+                Some(Format::Exfat) => "exFAT",
+                Some(Format::Unknown) => "unknown",
+                None => "read error",
+            };
+            let mut desc = Identity::empty();
+            write!(
+                desc,
+                "{prefix} {} {} ({format}) {} MiB",
+                part.number,
+                part.kind.label(),
+                part.sectors / 2048
+            )
+            .expect("bounded partition description");
+            let id = Self::node(manager, parent, Some(part.number), desc.as_str());
+            let _ = manager.start(id, registry, "partmgr", || {
+                result.map(|_| Some(())).map_err(|_| 0xc0000185)
+            });
+            children[slot] = Some(Child {
+                id,
+                layout,
+                letter: None,
+            });
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: partition disk={} number={} start={} sectors={} format={format} mounted=false",
+                instance.as_str(),
+                part.number,
+                part.start,
+                part.sectors
+            );
+            match part.kind {
+                Kind::Mbr { type_id, bootable } => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: partition MBR type={type_id:02x} bootable={bootable}"
+                    );
+                }
+                Kind::Gpt {
+                    type_id,
+                    unique,
+                    attributes,
+                    name,
+                } => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: partition GPT type={type_id} id={unique} attributes={attributes:#018x} name_utf16={:?}",
+                        &name[..name.iter().position(|&v| v == 0).unwrap_or(name.len())]
+                    );
+                }
+            }
+        }
+        Some(Discovery::Valid { table, children })
+    }
+    fn authored_ata(disk: &mut Ata) -> bool {
+        if disk.sectors() != fs::SECTORS {
+            return false;
+        }
+        // Either alternating root may be the active one. Full DOSFS
+        // validation still belongs to Store::mount, never to this sniff.
+        let mut b = [0; SECTOR];
+        [0, (fs::ROOT_BYTES / SECTOR) as u64]
+            .into_iter()
+            .any(|lba| disk.read(lba, &mut b).is_ok() && &b[..8] == fs::MAGIC)
+    }
+    pub(crate) fn scan(
+        &mut self,
+        ata: &mut Option<Ata>,
+        external: &mut [Option<Disk>; DISKS],
+        ids: &mut [Option<DeviceId>; DISKS],
+        legacy: DeviceId,
+        manager: &mut Manager<DEVICE_CAPACITY>,
+        registry: &Registry<'static, 2>,
+    ) {
+        if let Some(disk) = ata.as_mut() {
+            self.inventory[0] = Self::discover(disk, legacy, manager, registry);
+            if self.inventory[0].is_some() || !Self::authored_ata(disk) {
+                self.parents[0] = Some(legacy);
+                *self.bank[0].borrow_mut() = ata.take().map(PhysicalDisk::Ata);
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: legacy ATA is not an admitted whole-device DOSFS store; C: persistence unavailable"
+                );
+            }
+        }
+        for slot in 0..DISKS {
+            let Some(disk) = external[slot].as_mut() else {
+                continue;
+            };
+            let id = ids[slot].expect("admitted disk owner");
+            self.inventory[slot + 1] = Self::discover(disk, id, manager, registry);
+            if self.inventory[slot + 1].is_some() {
+                // Take the transport itself, not just a flag which a later
+                // mount or pagefile path might accidentally ignore.
+                self.parents[slot + 1] = ids[slot].take();
+                *self.bank[slot + 1].borrow_mut() =
+                    external[slot].take().map(PhysicalDisk::External);
+            }
+        }
+    }
+    /// Preserve the original D:G whole-device slots. Select data partitions
+    /// in physical-disk/table order, using only unoccupied logical slots.
+    pub(crate) fn candidates(
+        &self,
+        manager: &Manager<DEVICE_CAPACITY>,
+        slots: &mut [Option<MountDisk>],
+    ) {
+        for (disk, discovery) in self.inventory.iter().enumerate() {
+            let Some(Discovery::Valid { table, children }) = discovery else {
+                continue;
+            };
+            // A degraded GPT remains diagnosable but is not assigned a drive
+            // letter; only mutually confirmed copies admit file access.
+            if matches!(
+                table.scheme,
+                Scheme::Gpt {
+                    copies: Copies::PrimaryOnly | Copies::BackupOnly,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            for (part, child) in table.entries().zip(children.iter().flatten()) {
+                let Some(layout) = child.layout else { continue };
+                if !part.kind.data_volume(layout.format)
+                    || manager.device(child.id).unwrap().state != State::Started
+                {
+                    continue;
+                }
+                let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: partition volume slots exhausted; remaining partitions stay unmounted"
+                    );
+                    return;
+                };
+                match SharedReadOnly::new(&self.bank[disk], part) {
+                    Ok(view) => *slot = Some(MountDisk::Partition { id: child.id, view }),
+                    Err(error) => {
+                        let _ = writeln!(
+                            Serial::emergency(),
+                            "deados: partition range rejected {error:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    pub(crate) fn mounted(
+        &mut self,
+        id: DeviceId,
+        letter: u16,
+        manager: &mut Manager<DEVICE_CAPACITY>,
+    ) {
+        let child = self
+            .inventory
+            .iter_mut()
+            .filter_map(|entry| match entry {
+                Some(Discovery::Valid { children, .. }) => Some(children),
+                _ => None,
+            })
+            .flatten()
+            .flatten()
+            .find(|c| c.id == id)
+            .expect("partition child owner");
+        assert!(child.letter.replace(letter).is_none());
+        let old = manager
+            .device(id)
+            .unwrap()
+            .description
+            .expect("partition description");
+        let mut new = Identity::empty();
+        let old = old.as_str();
+        write!(
+            new,
+            "{}: {}",
+            char::from(letter as u8),
+            &old[..old.len().min(60)]
+        )
+        .expect("letter description");
+        manager
+            .describe(id, new.as_str())
+            .expect("mounted partition description");
+    }
+    pub(crate) fn retire(&mut self, mounted: usize, manager: &mut Manager<DEVICE_CAPACITY>) {
+        let mut retired = 0;
+        // Retire all partition child identities before the parent hardware,
+        // without sending any flush/write to discovered-only media.
+        for discovery in self.inventory.iter_mut().filter_map(Option::take) {
+            match discovery {
+                Discovery::Rejected { error, node } => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: rejected partition table retained status={:?} error={error:?}",
+                        manager.device(node).unwrap().state
+                    );
+                }
+                Discovery::Valid { table, children } => {
+                    assert_eq!(table.count(), children.iter().flatten().count());
+                    let mut recognized = 0;
+                    let mut partitions_mounted = 0;
+                    for child in children.into_iter().flatten() {
+                        partitions_mounted += usize::from(child.letter.is_some());
+                        if child.layout.is_some_and(|l| l.format != Format::Unknown) {
+                            recognized += 1;
+                        }
+                        if manager.device(child.id).unwrap().state == State::Started {
+                            manager
+                                .stop(child.id, || Ok(()))
+                                .expect("partition child retirement");
+                        }
+                    }
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: partition inventory retired count={} recognized={recognized} mounted={partitions_mounted}",
+                        table.count()
+                    );
+                    retired += partitions_mounted;
+                }
+            }
+        }
+        assert_eq!(
+            retired, mounted,
+            "logical partition volumes retired before transport"
+        );
+        for (index, parent) in self.parents.iter_mut().enumerate() {
+            let Some(id) = parent.take() else { continue };
+            // All filesystem volume loans have retired. Take the one physical
+            // owner; any stale range would now report Absent.
+            let disk = self.bank[index]
+                .try_borrow_mut()
+                .expect("no live partition I/O")
+                .take()
+                .expect("bank owner");
+            if let Err(error) = manager.stop(id, || match disk {
+                PhysicalDisk::External(mut d) => d.stop().map_err(|_| 0xc0000185),
+                PhysicalDisk::Ata(_) => Ok(()),
+            }) {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: partitioned disk stop failed {error:?}"
+                );
+            }
+        }
+    }
+}

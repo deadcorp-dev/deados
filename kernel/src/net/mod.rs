@@ -49,6 +49,8 @@ pub struct Client {
     gateway_mac: Mac,
     gateway_next: u64,
     echo_after: u64,
+    dhcp_offers: u64,
+    dhcp_acks: u64,
 }
 impl Client {
     pub const fn new(mac: Mac, seed: u32) -> Self {
@@ -63,6 +65,8 @@ impl Client {
             gateway_mac: [0; 6],
             gateway_next: 0,
             echo_after: 0,
+            dhcp_offers: 0,
+            dhcp_acks: 0,
         }
     }
     pub fn config(&self) -> Option<(Config, u64)> {
@@ -70,6 +74,21 @@ impl Client {
             State::Bound(c, start, _) => Some((c, start)),
             _ => None,
         }
+    }
+    /// Phase and matched DHCP replies, retained across discovery retries.
+    pub fn diagnostics(&self) -> (u32, u64, u64) {
+        let phase = if !self.link {
+            0
+        } else {
+            match self.state {
+                State::Discover => 1,
+                State::Request(_) => 2,
+                State::Probe(..) => 3,
+                State::Bound(..) => 4,
+                State::Hold => 5,
+            }
+        };
+        (phase, self.dhcp_offers, self.dhcp_acks)
     }
     pub fn gateway(&self) -> Gateway {
         self.gateway
@@ -256,6 +275,11 @@ impl Client {
                             && self.config().is_none_or(|(c, _)| ip.dst != c.address))
                     {
                         return None;
+                    }
+                    match kind {
+                        2 => self.dhcp_offers = self.dhcp_offers.saturating_add(1),
+                        5 => self.dhcp_acks = self.dhcp_acks.saturating_add(1),
+                        _ => {}
                     }
                     match self.state {
                         State::Discover if kind == 2 && valid_offer(&lease) => {

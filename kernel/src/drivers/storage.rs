@@ -129,3 +129,57 @@ impl Block for Ata {
         Self::wait(false)
     }
 }
+
+// Common runtime block owner. Filesystems and paging do not select a PCI
+// transport themselves; the PnP/boot lane donates an already admitted disk.
+pub(crate) const DATA_DISKS: usize = 4;
+pub(crate) const DISKS: usize = DATA_DISKS + 1;
+pub(crate) enum Disk {
+    Virtio(super::virtblk::Disk),
+    Ahci(super::ahci::Disk),
+}
+macro_rules! transport {
+    ($this:expr, $d:ident => $call:expr) => {
+        match $this {
+            Disk::Virtio($d) => $call,
+            Disk::Ahci($d) => $call,
+        }
+    };
+}
+impl Disk {
+    pub(crate) fn writable(&self) -> bool {
+        transport!(self,d=>d.writable())
+    }
+    pub(crate) fn stop(&mut self) -> Result<(), Error> {
+        transport!(self,d=>d.stop())
+    }
+}
+impl Block for Disk {
+    fn sectors(&self) -> u64 {
+        transport!(self,d=>d.sectors())
+    }
+    fn read(&mut self, sector: u64, output: &mut [u8; SECTOR]) -> Result<(), Error> {
+        transport!(self,d=>d.read(sector,output))
+    }
+    fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
+        transport!(self,d=>d.write(sector,input))
+    }
+    fn read_sectors(&mut self, sector: u64, output: &mut [u8]) -> Result<(), Error> {
+        transport!(self,d=>d.read_sectors(sector,output))
+    }
+    fn write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
+        transport!(self,d=>d.write_sectors(sector,input))
+    }
+    fn stage_write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
+        transport!(self,d=>d.stage_write_sectors(sector,input))
+    }
+    fn complete_staged_writes(&mut self) -> Result<(), Error> {
+        transport!(self,d=>d.complete_staged_writes())
+    }
+    fn abort_staged_writes(&mut self) {
+        transport!(self,d=>d.abort_staged_writes())
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        transport!(self,d=>d.flush())
+    }
+}

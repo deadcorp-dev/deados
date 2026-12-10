@@ -7,6 +7,9 @@
 //! allocation or index ownership. An uncertain result poisons the mount;
 //! it never clears the dirty flag merely to make a failed write look clean.
 mod format;
+mod journal;
+mod readonly;
+mod security;
 use super::{
     Basic,
     foreign::{Entry, FILES, Format, ID_BASE, Layout, Name},
@@ -15,10 +18,13 @@ use super::{
     },
 };
 use format::*;
+pub use readonly::{NtfsReadStorage, ReadOnlyNtfs};
 
 const MAX_RECORDS: u32 = 4096;
+const MAX_READ_RECORDS: u32 = 262_144;
+const MAX_STREAM_RUNS: usize = 64;
 const MAX_SECURITY_IDS: usize = 32;
-const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_READ_SECURITY_IDS: usize = 1024;
 const FIRST_USER_RECORD: u32 = 24;
 const RESIDENT_LIMIT: usize = 192;
 
@@ -41,16 +47,133 @@ fn read_extent<D: Block>(device: &mut D, extent: Extent) -> Result<[u8; CLUSTER]
     read_at(device, extent.offset(), &mut result)?;
     Ok(result)
 }
-fn raw_record<D: Block>(device: &mut D, mft: Extent, number: u32) -> Result<[u8; RECORD], Error> {
-    let offset = u64::from(number) * RECORD as u64;
-    if offset + RECORD as u64 > mft.bytes() {
-        return Err(Error::Corrupt);
+// The writable owner keeps one physical extent. The read-only owner
+// resolves record numbers through a validated logical MFT run map.
+trait RecordAddress {
+    fn record_offset(self, number: u32) -> Result<u64, Error>;
+}
+impl RecordAddress for Extent {
+    fn record_offset(self, number: u32) -> Result<u64, Error> {
+        let offset = u64::from(number) * RECORD as u64;
+        if offset + RECORD as u64 > self.bytes() {
+            return Err(Error::Corrupt);
+        }
+        Ok(self.offset() + offset)
     }
+}
+
+#[derive(Clone, Copy)]
+struct RunMap {
+    runs: [Extent; MAX_STREAM_RUNS],
+    count: usize,
+    size: u64,
+}
+impl RunMap {
+    fn from_extent(extent: Extent) -> Self {
+        let mut runs = [Extent {
+            lcn: 0,
+            clusters: 0,
+        }; MAX_STREAM_RUNS];
+        runs[0] = extent;
+        Self {
+            runs,
+            count: 1,
+            size: extent.bytes(),
+        }
+    }
+
+    fn admit(attr: Attr<'_>, clusters: u32) -> Result<Self, Error> {
+        if !attr.nonresident
+            || attr.flags() != 0
+            || w(attr.bytes, 34) != 0
+            || attr.initialized() != attr.size()
+            || attr.size() == 0
+        {
+            return Err(Error::Unsupported);
+        }
+        let mut map = Self {
+            runs: [Extent {
+                lcn: 0,
+                clusters: 0,
+            }; MAX_STREAM_RUNS],
+            count: 0,
+            size: attr.size(),
+        };
+        let mut allocated = 0u64;
+        for run in attr.runs(clusters)? {
+            let extent = run?.ok_or(Error::Unsupported)?;
+            if map.runs[..map.count]
+                .iter()
+                .any(|r| r.lcn < extent.end() && extent.lcn < r.end())
+            {
+                return Err(Error::Corrupt);
+            }
+            *map.runs.get_mut(map.count).ok_or(Error::Unsupported)? = extent;
+            map.count += 1;
+            allocated = allocated
+                .checked_add(extent.bytes())
+                .ok_or(Error::Corrupt)?;
+        }
+        if map.count == 0 || allocated != q(attr.bytes, 40) || map.size > allocated {
+            return Err(Error::Corrupt);
+        }
+        Ok(map)
+    }
+
+    fn first(&self) -> Extent {
+        self.runs[0]
+    }
+
+    fn single(&self) -> Result<Extent, Error> {
+        if self.count == 1 {
+            Ok(self.first())
+        } else {
+            Err(Error::Unsupported)
+        }
+    }
+}
+impl RunMap {
+    // A FILE record or INDX block is a fixed aligned slice of one run.
+    // Refuse a partial range rather than reading across a physical gap.
+    fn physical_offset(&self, mut offset: u64, length: usize) -> Result<u64, Error> {
+        if offset
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.size)
+            || length == 0
+        {
+            return Err(Error::Corrupt);
+        }
+        for run in &self.runs[..self.count] {
+            if offset < run.bytes() {
+                if length as u64 > run.bytes() - offset {
+                    return Err(Error::Corrupt);
+                }
+                return Ok(run.offset() + offset);
+            }
+            offset -= run.bytes();
+        }
+        Err(Error::Corrupt)
+    }
+}
+impl RecordAddress for &RunMap {
+    fn record_offset(self, number: u32) -> Result<u64, Error> {
+        self.physical_offset(u64::from(number) * RECORD as u64, RECORD)
+    }
+}
+fn raw_record<D: Block>(
+    device: &mut D,
+    mft: impl RecordAddress,
+    number: u32,
+) -> Result<[u8; RECORD], Error> {
     let mut result = [0; RECORD];
-    read_at(device, mft.offset() + offset, &mut result)?;
+    read_at(device, mft.record_offset(number)?, &mut result)?;
     Ok(result)
 }
-fn read_record<D: Block>(device: &mut D, mft: Extent, number: u32) -> Result<[u8; RECORD], Error> {
+fn read_record<D: Block>(
+    device: &mut D,
+    mft: impl RecordAddress,
+    number: u32,
+) -> Result<[u8; RECORD], Error> {
     let mut record = raw_record(device, mft, number)?;
     decode(&mut record, b"FILE")?;
     if d(&record, 44) != number {
@@ -197,29 +320,21 @@ fn security_ids(
     }
     Ok(ids)
 }
-fn validate_uninitialized_log(
+fn validate_log(
     device: &mut impl Block,
-    mft: Extent,
+    mft: &RunMap,
     clusters: u32,
-) -> Result<(), Error> {
+    read_only: bool,
+) -> Result<journal::JournalState, Error> {
     let logfile = read_record(device, mft, 2)?;
     let data = find(&logfile, DATA, "")?;
-    if data.initialized() != data.size() || data.size() == 0 || data.size() > MAX_LOG_BYTES {
+    readonly::plain_stream(data, clusters)?;
+    if data.initialized() != data.size() {
         return Err(Error::Unsupported);
     }
-    // A fully erased log is the mkntfs format state. We do not guess
-    // whether a populated Windows restart area needs transaction replay.
-    let mut buffer = [0; CLUSTER];
-    let mut offset = 0u64;
-    while offset < data.size() {
-        let n = (data.size() - offset).min(CLUSTER as u64) as usize;
-        data.read(device, clusters, offset, &mut buffer[..n])?;
-        if buffer[..n].iter().any(|&b| b != 0xff) {
-            return Err(Error::Unsupported);
-        }
-        offset += n as u64;
-    }
-    Ok(())
+    journal::validate(data.size(), read_only, |offset, buffer| {
+        data.read(device, clusters, offset, buffer)
+    })
 }
 fn check_index_root(data: &[u8]) -> Result<(), Error> {
     if data.len() < 32
@@ -321,6 +436,7 @@ fn parse_file(
     };
     let file = File {
         entry: Entry {
+            links: 1,
             name,
             id,
             length,
@@ -338,11 +454,30 @@ fn parse_file(
     Ok(file)
 }
 
-fn admit(
+struct Metadata {
+    cluster_count: u32,
+    mft: RunMap,
+    records: u32,
+    mirror: Extent,
+    mft_record: [u8; RECORD],
+    mft_allocation: Option<(Extent, usize, [u8; CLUSTER])>,
+    allocation: Option<(Extent, [u8; CLUSTER])>,
+    ids: [u32; MAX_SECURITY_IDS],
+    read_id_count: usize,
+}
+
+struct ReadAdmission<'a> {
+    claims: &'a mut [u8],
+    mft_bitmap: &'a mut [u8],
+    security_ids: &'a mut [u32],
+}
+// The same checked boot geometry sizes the temporary read-only loan and
+// admits the volume. The writable profile retains its fixed bitmap.
+fn geometry(
     device: &mut impl Block,
     layout: Layout,
-    letter: u16,
-) -> Result<(State, [u16; 32]), Error> {
+    read_only: bool,
+) -> Result<(u32, u32, u32), Error> {
     if layout.format != Format::Ntfs || layout.sectors < 64 || layout.sectors >= device.sectors() {
         return Err(Error::Unsupported);
     }
@@ -359,7 +494,12 @@ fn admit(
         || boot[68] != 1
         || q(&boot, 40) != layout.sectors
         || count == 0
-        || count as usize > CLUSTER * 8
+        || (count as usize).div_ceil(8)
+            > if read_only {
+                super::foreign::MAX_VALIDATION_BITMAP
+            } else {
+                CLUSTER
+            }
         || backup[510..] != [0x55, 0xaa]
         || boot[3..84] != backup[3..84]
     {
@@ -370,56 +510,165 @@ fn admit(
     if mft_lcn >= count || mirror_lcn >= count {
         return Err(Error::Corrupt);
     }
+    Ok((count, mft_lcn, mirror_lcn))
+}
+
+fn claim_extent(claimed: &mut [u8], extent: Extent) -> Result<(), Error> {
+    let start = extent.lcn as usize;
+    let end = extent.end() as usize;
+    // One mask per covered byte, so a large extent doesn't require
+    // touching each cluster individually.
+    for byte in start / 8..end.div_ceil(8) {
+        let lo = start.saturating_sub(byte * 8).min(8);
+        let hi = (end - byte * 8).min(8);
+        let mask = (((1u16 << hi) - 1) ^ ((1u16 << lo) - 1)) as u8;
+        let slot = claimed.get_mut(byte).ok_or(Error::Corrupt)?;
+        if *slot & mask != 0 {
+            return Err(Error::Corrupt);
+        }
+        *slot |= mask;
+    }
+    Ok(())
+}
+
+fn verify_allocation(
+    device: &mut impl Block,
+    count: u32,
+    bitmap: Attr<'_>,
+    claimed: &[u8],
+) -> Result<(), Error> {
+    let mut buffer = [0; CLUSTER];
+    for (i, chunk) in claimed.chunks(CLUSTER).enumerate() {
+        bitmap.read(
+            device,
+            count,
+            (i * CLUSTER) as u64,
+            &mut buffer[..chunk.len()],
+        )?;
+        if chunk
+            .iter()
+            .zip(&buffer)
+            .any(|(&wanted, &actual)| wanted & !actual != 0)
+        {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+// The meaning of 0x0080 is unresolved: this is an observed read-only profile,
+// not a general interpretation of NTFS volume flags.
+fn admit_volume_flags(
+    flags: u16,
+    read_only: bool,
+    state: journal::JournalState,
+) -> Result<(), Error> {
+    if flags == 0 || read_only && flags == 0x0080 && state == journal::JournalState::Clean {
+        Ok(())
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+fn admit_metadata(
+    device: &mut impl Block,
+    layout: Layout,
+    read: Option<ReadAdmission<'_>>,
+) -> Result<(Metadata, [u16; 32]), Error> {
+    let read_only = read.is_some();
+    let (read_claims, read_bitmap, read_ids) = match read {
+        Some(read) => (
+            Some(read.claims),
+            Some(read.mft_bitmap),
+            Some(read.security_ids),
+        ),
+        None => (None, None, None),
+    };
+    let (count, mft_lcn, mirror_lcn) = geometry(device, layout, read_only)?;
+
     let provisional = Extent {
         lcn: mft_lcn,
         clusters: 1,
     };
     let mft_record = read_record(device, provisional, 0)?;
     let mft_data = find(&mft_record, DATA, "")?;
-    let mft = mft_data.extent(count)?;
+    let mft = if read_only {
+        RunMap::admit(mft_data, count)?
+    } else {
+        RunMap::from_extent(mft_data.extent(count)?)
+    };
     let records = u32::try_from(mft_data.size() / RECORD as u64).map_err(|_| Error::Unsupported)?;
-    if mft.lcn != mft_lcn
+    if mft.first().lcn != mft_lcn
         || mft_data.size() % RECORD as u64 != 0
         || records < FIRST_USER_RECORD
-        || records > MAX_RECORDS
+        || records
+            > if read_only {
+                MAX_READ_RECORDS
+            } else {
+                MAX_RECORDS
+            }
     {
         return Err(Error::Unsupported);
     }
+
     let mft_bitmap_attr = find(&mft_record, BITMAP, "")?;
-    let mft_bitmap_location = mft_bitmap_attr.extent(count)?;
     let mft_bitmap_bytes = usize::try_from(mft_bitmap_attr.size()).map_err(|_| Error::Corrupt)?;
+    let mut write_bitmap = [0; CLUSTER];
+    let mft_bitmap = read_bitmap.unwrap_or(&mut write_bitmap);
     if mft_bitmap_bytes == 0
-        || mft_bitmap_bytes > CLUSTER
+        || mft_bitmap_bytes > mft_bitmap.len()
         || mft_bitmap_bytes * 8 < records as usize
     {
         return Err(Error::Unsupported);
     }
-    let mft_bitmap = read_extent(device, mft_bitmap_location)?;
+    let mft_bitmap_location = if read_only {
+        readonly::plain_stream(mft_bitmap_attr, count)?;
+        if mft_bitmap_attr.initialized() != mft_bitmap_attr.size() {
+            return Err(Error::Unsupported);
+        }
+        mft_bitmap.fill(0);
+        mft_bitmap_attr.read(device, count, 0, &mut mft_bitmap[..mft_bitmap_bytes])?;
+        None
+    } else {
+        let location = mft_bitmap_attr.extent(count)?;
+        mft_bitmap.copy_from_slice(&read_extent(device, location)?);
+        Some(location)
+    };
     for n in records..(mft_bitmap_bytes * 8) as u32 {
-        if bit(&mft_bitmap, n) {
+        if bit(mft_bitmap, n) {
             return Err(Error::Corrupt);
         }
     }
     for n in 0..16 {
-        if !bit(&mft_bitmap, n) {
+        if !bit(mft_bitmap, n) {
             return Err(Error::Corrupt);
         }
     }
-    let mirror_record = read_record(device, mft, 1)?;
+
+    let mirror_record = read_record(device, &mft, 1)?;
     let mirror = find(&mirror_record, DATA, "")?.extent(count)?;
     if mirror.lcn != mirror_lcn || mirror.clusters != 1 {
         return Err(Error::Unsupported);
     }
     let mut main = [0; CLUSTER];
     let mut mirrored = [0; CLUSTER];
-    read_at(device, mft.offset(), &mut main)?;
+    read_at(device, mft.first().offset(), &mut main)?;
     read_at(device, mirror.offset(), &mut mirrored)?;
     if main != mirrored {
         return Err(Error::Corrupt);
     }
-    let volume = read_record(device, mft, 3)?;
+
+    let volume = read_record(device, &mft, 3)?;
     let info = find(&volume, VOLUME_INFO, "")?.resident()?;
-    if info.len() < 12 || info[8] != 3 || info[9] != 1 || w(info, 10) != 0 {
+    if info.len() < 12 || info[8] != 3 || info[9] != 1 {
+        return Err(Error::Unsupported);
+    }
+    let flags = w(info, 10);
+    // 0x0080 is observed on independently readable Windows 10 samples
+    // and is outside the published NTFS-3G status flag mask. Its actual
+    // meaning is unresolved. Admit only that exact observed combination,
+    // only read-only, and only with a positively verified clean checkpoint.
+    if flags != 0 && (!read_only || flags != 0x0080) {
         return Err(Error::Unsupported);
     }
     let mut label = [0u16; 32];
@@ -436,28 +685,57 @@ fn admit(
     {
         return Err(Error::Unsupported);
     }
-    validate_uninitialized_log(device, mft, count)?;
-    let bitmap_record = read_record(device, mft, 6)?;
+
+    let journal = validate_log(device, &mft, count, read_only)?;
+    admit_volume_flags(flags, read_only, journal)?;
+
+    let bitmap_record = read_record(device, &mft, 6)?;
     let bitmap_attr = find(&bitmap_record, DATA, "")?;
-    let bitmap_location = bitmap_attr.extent(count)?;
-    if bitmap_attr.size() < (u64::from(count)).div_ceil(8) || bitmap_attr.size() > CLUSTER as u64 {
+    let bytes = (count as usize).div_ceil(8);
+    if bitmap_attr.size() < bytes as u64 {
         return Err(Error::Unsupported);
     }
-    let bitmap = read_extent(device, bitmap_location)?;
+    let allocation = if read_only {
+        readonly::plain_stream(bitmap_attr, count)?;
+        if bitmap_attr.initialized() != bitmap_attr.size() {
+            return Err(Error::Unsupported);
+        }
+        None
+    } else {
+        if bitmap_attr.size() > CLUSTER as u64 {
+            return Err(Error::Unsupported);
+        }
+        let location = bitmap_attr.extent(count)?;
+        Some((location, read_extent(device, location)?))
+    };
     // Verify ownership of every non-sparse extent in allocated MFT records.
     // In particular a corrupted user record must not free a metadata cluster.
-    let mut claimed = [0u8; CLUSTER];
+    let mut write_claims = [0u8; CLUSTER];
+    let claimed = read_claims
+        .unwrap_or(&mut write_claims)
+        .get_mut(..bytes)
+        .ok_or(Error::Full)?;
+    claimed.fill(0);
     for n in 0..records {
-        if !bit(&mft_bitmap, n) {
+        if !bit(mft_bitmap, n) {
             continue;
         }
-        let record = read_record(device, mft, n)?;
+
+        let record = read_record(device, &mft, n)?;
         if w(&record, 22) & 1 == 0 {
             return Err(Error::Corrupt);
         }
-        for attr in attributes(&record)? {
+        let attrs = if read_only {
+            // Only the read-only owner can validate bounded directory
+            // attribute lists and their extension records.
+            readonly::validate_record_owner(device, &mft, count, records, mft_bitmap, n, &record)?;
+            attributes_of(&record)?
+        } else {
+            attributes(&record)?
+        };
+        for attr in attrs {
             let attr = attr?;
-            if attr.kind == ATTRIBUTE_LIST {
+            if attr.kind == ATTRIBUTE_LIST && !read_only {
                 return Err(Error::Unsupported);
             }
             if !attr.nonresident {
@@ -467,16 +745,25 @@ fn admit(
                 let Some(extent) = run? else {
                     continue;
                 };
-                for lcn in extent.lcn..extent.end() {
-                    if !bit(&bitmap, lcn) || bit(&claimed, lcn) {
-                        return Err(Error::Corrupt);
-                    }
-                    set(&mut claimed, lcn, true);
-                }
+                claim_extent(claimed, extent)?;
             }
         }
     }
-    let upcase = read_record(device, mft, 10)?;
+    // NTFS permits allocated clusters not named by admitted streams, but
+    // every claimed cluster must be set in the on-disk allocation bitmap.
+    if let Some((_, bitmap)) = &allocation {
+        if claimed
+            .iter()
+            .zip(bitmap)
+            .any(|(&wanted, &actual)| wanted & !actual != 0)
+        {
+            return Err(Error::Corrupt);
+        }
+    } else {
+        verify_allocation(device, count, bitmap_attr, claimed)?;
+    }
+
+    let upcase = read_record(device, &mft, 10)?;
     let upcase_data = find(&upcase, DATA, "")?;
     let mut table = [0; 256];
     upcase_data.read(device, count, 0, &mut table)?;
@@ -485,8 +772,55 @@ fn admit(
             return Err(Error::Unsupported);
         }
     }
-    let secure = read_record(device, mft, 9)?;
-    let ids = security_ids(device, &secure, count)?;
+
+    let secure = read_record(device, &mft, 9)?;
+    let (ids, read_id_count) = if let Some(read_ids) = read_ids {
+        (
+            [0; MAX_SECURITY_IDS],
+            security::read_ids(device, &secure, count, read_ids)?,
+        )
+    } else {
+        (security_ids(device, &secure, count)?, 0)
+    };
+
+    Ok((
+        Metadata {
+            cluster_count: count,
+            mft,
+            records,
+            mirror,
+            mft_record,
+            mft_allocation: mft_bitmap_location
+                .map(|location| (location, mft_bitmap_bytes, write_bitmap)),
+            allocation,
+            ids,
+            read_id_count,
+        },
+        label,
+    ))
+}
+
+fn admit(
+    device: &mut impl Block,
+    layout: Layout,
+    letter: u16,
+) -> Result<(State, [u16; 32]), Error> {
+    let (metadata, label) = admit_metadata(device, layout, None)?;
+    let Metadata {
+        cluster_count: count,
+        mft,
+        records,
+        mirror,
+        mft_record,
+        mft_allocation,
+        allocation,
+        ids,
+        read_id_count: _,
+    } = metadata;
+    let (bitmap_location, bitmap) = allocation.ok_or(Error::Corrupt)?;
+    let mft = mft.single()?;
+    let (mft_bitmap_location, mft_bitmap_bytes, mft_bitmap) =
+        mft_allocation.ok_or(Error::Corrupt)?;
     let mft_si = find(&mft_record, STANDARD, "")?.resident()?;
     let mut default_security = if mft_si.len() == 72 { d(mft_si, 52) } else { 0 };
     if default_security == 0 || !ids.contains(&default_security) {
@@ -908,6 +1242,7 @@ impl<D: Block> NtfsVolume<D> {
             .ok_or(Error::Full)?;
         let file = File {
             entry: Entry {
+                links: 1,
                 name,
                 id,
                 length: 0,

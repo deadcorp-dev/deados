@@ -1,7 +1,7 @@
-//! First exFAT mount profile: standard 512-byte sectors, single-cluster
-//! root and allocation bitmap, ordinary ASCII root files with contiguous
-//! extents. Refuse other layouts rather than guess at allocation ownership.
+//! exFAT geometry and the bounded writable whole-device root-file owner.
+//! Read-only directory trees use the same checked metadata parser.
 //! Microsoft exFAT specification sections 3, 5, 6 and 7.
+mod readonly;
 use super::{
     Basic,
     foreign::{Entry, FILES, Format, ID_BASE, Layout, Name},
@@ -9,6 +9,7 @@ use super::{
         Block, Error, ReplacementSource, SECTOR, StreamError, read_old_extent, stream_replacement,
     },
 };
+pub use readonly::{ExfatReadStorage, ReadOnlyExfat};
 
 const MAX_CLUSTER: usize = 4096;
 const DIR_ENTRY: usize = 32;
@@ -98,6 +99,42 @@ struct Geometry {
     root: u32,
 }
 impl Geometry {
+    fn admit(device: &mut impl Block, layout: Layout, read_only: bool) -> Result<Self, Error> {
+        if layout.format != Format::Exfat || super::foreign::probe(device)? != layout {
+            return Err(Error::Unsupported);
+        }
+        let boot = verify_boot(device, 0)?;
+        let backup = verify_boot(device, 12)?;
+        if boot[3..106] != backup[3..106]
+            || backup[510..] != [0x55, 0xaa]
+            || w(&boot, 104) != 0x100
+            || w(&boot, 106) != 0
+            || boot[109] > if read_only { 8 } else { 3 }
+            || boot[110] != 1
+            || boot[108] != 9
+            || q(&boot, 64) != 0 && q(&boot, 64) != device.media_offset()
+        {
+            return Err(Error::Unsupported);
+        }
+        let geo = Self {
+            sectors: layout.sectors,
+            spc: 1 << boot[109],
+            fat: u64::from(d(&boot, 80)),
+            heap: u64::from(d(&boot, 88)),
+            count: d(&boot, 92),
+            root: d(&boot, 96),
+        };
+        if geo.count == 0
+            || geo.count > 0xffff_fff5
+            || (!read_only && u64::from(geo.count).div_ceil(8) > geo.bytes() as u64)
+            || (read_only && readonly::claim_size(geo).is_err())
+            || (u64::from(geo.count) + 2) * 4 > u64::from(d(&boot, 84)) * 512
+        {
+            return Err(Error::Unsupported);
+        }
+        geo.lba(geo.root)?;
+        Ok(geo)
+    }
     fn bytes(self) -> usize {
         self.spc as usize * SECTOR
     }
@@ -125,7 +162,12 @@ impl Geometry {
         output: &mut [u8; MAX_CLUSTER],
     ) -> Result<(), Error> {
         let lba = self.lba(cluster)?;
-        for (i, dst) in output[..self.bytes()].chunks_exact_mut(SECTOR).enumerate() {
+        for (i, dst) in output
+            .get_mut(..self.bytes())
+            .ok_or(Error::Unsupported)?
+            .chunks_exact_mut(SECTOR)
+            .enumerate()
+        {
             device.read(lba + i as u64, dst.try_into().unwrap())?;
         }
         Ok(())
@@ -137,7 +179,7 @@ impl Geometry {
         input: &[u8; MAX_CLUSTER],
     ) -> Result<(), Error> {
         let lba = self.lba(cluster)?;
-        device.write_sectors(lba, &input[..self.bytes()])
+        device.write_sectors(lba, input.get(..self.bytes()).ok_or(Error::Unsupported)?)
     }
 }
 fn verify_boot(device: &mut impl Block, offset: u64) -> Result<[u8; SECTOR], Error> {
@@ -175,6 +217,162 @@ fn set_bit(bitmap: &mut [u8], cluster: u32, value: bool) {
         bitmap[at / 8] &= !(1 << (at % 8));
     }
 }
+#[derive(Clone, Copy)]
+struct Parsed {
+    file: File,
+    valid: usize,
+    contiguous: bool,
+}
+
+/// Parse and validate the mandatory File/Stream/Name entry set. No data
+/// allocation is admitted until the filesystem owner checks its bitmap.
+fn parse_file(
+    record: &[u8],
+    geo: Geometry,
+    id: u64,
+    start: usize,
+    read_only: bool,
+) -> Result<Parsed, Error> {
+    let slots = record.len() / DIR_ENTRY;
+    if !(3..=19).contains(&slots) || record.len() % DIR_ENTRY != 0 {
+        return Err(Error::Corrupt);
+    }
+    let item = &record[..32];
+    let stream = &record[32..64];
+    let length = q(stream, 24);
+    let valid = q(stream, 8);
+    let cluster = d(stream, 20);
+    let units = usize::from(stream[3]);
+    let attributes = w(item, 4);
+    let directory = attributes & 16 != 0;
+    if item[0] != 0x85
+        || usize::from(item[1]) + 1 != slots
+        || w(item, 2) != checksum(record)
+        || stream[0] != 0xc0
+        || units == 0
+        || slots != 2 + units.div_ceil(15)
+    {
+        return Err(Error::Corrupt);
+    }
+    if attributes & !(if read_only { 0x37 } else { 0x20 }) != 0
+        || valid > length
+        || length > super::foreign::CAPACITY as u64
+        || (length == 0 && (cluster != 0 || stream[1] != 1))
+        || (length != 0 && (cluster < 2 || !matches!(stream[1], 1 | 3)))
+        || (!read_only && (valid != length || length != 0 && stream[1] != 3))
+        || (directory && (valid != length || length % geo.bytes() as u64 != 0))
+    {
+        return Err(Error::Unsupported);
+    }
+    let mut name = [0; 255];
+    for (j, chunk) in record[64..].chunks_exact(32).enumerate() {
+        if chunk[0] != 0xc1 || chunk[1] != 0 {
+            return Err(Error::Corrupt);
+        }
+        for k in 0..15 {
+            if j * 15 + k < units {
+                name[j * 15 + k] = w(chunk, 2 + k * 2);
+            }
+        }
+    }
+    let name = Name::new(&name[..units])?;
+    if hash(name) != w(stream, 4) {
+        return Err(Error::Corrupt);
+    }
+    let written = unpack(d(item, 12), item[21], item[23]);
+    Ok(Parsed {
+        file: File {
+            entry: Entry {
+                links: 1,
+                name,
+                id,
+                length: length as usize,
+                basic: Basic {
+                    times: [
+                        unpack(d(item, 8), item[20], item[22]),
+                        unpack(d(item, 16), 0, item[24]),
+                        written,
+                        written,
+                    ],
+                    attributes: if !read_only {
+                        32
+                    } else if attributes == 0 {
+                        0x80
+                    } else {
+                        u32::from(attributes)
+                    },
+                },
+            },
+            start,
+            slots,
+            cluster,
+        },
+        valid: valid as usize,
+        contiguous: stream[1] == 3,
+    })
+}
+
+fn verify_upcase(
+    device: &mut impl Block,
+    geo: Geometry,
+    (mut cluster, mut length, expected): (u32, u64, u32),
+    mut claim: impl FnMut(u32) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if length == 0 || length > 131072 || length & 1 != 0 {
+        return Err(Error::Corrupt);
+    }
+    let mut sum = 0u32;
+    let mut codepoint = 0u32;
+    let mut skip = false;
+    while length != 0 {
+        claim(cluster)?;
+        let take = length.min(geo.bytes() as u64) as usize;
+        let lba = geo.lba(cluster)?;
+        let mut buf = [0; SECTOR];
+        for offset in (0..take).step_by(SECTOR) {
+            device.read(lba + (offset / SECTOR) as u64, &mut buf)?;
+            let n = (take - offset).min(SECTOR);
+            for chunk in buf[..n].chunks_exact(2) {
+                for &b in chunk {
+                    sum = sum.rotate_right(1).wrapping_add(u32::from(b));
+                }
+                let unit = u16::from_le_bytes(chunk.try_into().unwrap());
+                if skip {
+                    if unit == 0
+                        || codepoint < 128
+                            && (b'a' as u32..=b'z' as u32)
+                                .any(|c| (codepoint..codepoint + u32::from(unit)).contains(&c))
+                    {
+                        return Err(Error::Unsupported);
+                    }
+                    codepoint += u32::from(unit);
+                    skip = false;
+                } else if unit == 0xffff && codepoint != 65535 {
+                    skip = true;
+                } else {
+                    if codepoint < 128 && unit != u16::from((codepoint as u8).to_ascii_uppercase())
+                    {
+                        return Err(Error::Unsupported);
+                    }
+                    codepoint += 1;
+                }
+                if codepoint > 65536 {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
+        length -= take as u64;
+        let next = geo.chain(device, cluster)?;
+        if length == 0 && next != u32::MAX {
+            return Err(Error::Unsupported);
+        }
+        cluster = next;
+    }
+    if sum != expected || codepoint != 65536 || skip {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
 pub struct ExfatVolume<D> {
     device: D,
     pub layout: Layout,
@@ -190,34 +388,8 @@ pub struct ExfatVolume<D> {
 impl<D: Block> ExfatVolume<D> {
     pub fn mount(mut device: D, layout: Layout, letter: u16) -> Result<Self, (D, Error)> {
         let result = (|| {
-            if layout.format != Format::Exfat || layout.sectors > device.sectors() {
-                return Err(Error::Unsupported);
-            }
-            let boot = verify_boot(&mut device, 0)?;
-            let backup = verify_boot(&mut device, 12)?;
-            if boot[3..106] != backup[3..106]
-                || w(&boot, 104) != 0x100
-                || w(&boot, 106) != 0
-                || boot[109] > 3
-                || boot[110] != 1
-                || boot[108] != 9
-                || q(&boot, 64) != 0
-            {
-                return Err(Error::Unsupported);
-            }
-            let geo = Geometry {
-                sectors: layout.sectors,
-                spc: 1 << boot[109],
-                fat: u64::from(d(&boot, 80)),
-                heap: u64::from(d(&boot, 88)),
-                count: d(&boot, 92),
-                root: d(&boot, 96),
-            };
-            if geo.count == 0
-                || u64::from(geo.count).div_ceil(8) > geo.bytes() as u64
-                || u64::from(geo.count + 2) * 4 > u64::from(d(&boot, 84)) * 512
-                || geo.chain(&mut device, geo.root)? != u32::MAX
-            {
+            let geo = Geometry::admit(&mut device, layout, false)?;
+            if geo.chain(&mut device, geo.root)? != u32::MAX {
                 return Err(Error::Unsupported);
             }
             let mut root = [0; MAX_CLUSTER];
@@ -263,61 +435,18 @@ impl<D: Block> ExfatVolume<D> {
                             return Err(Error::Corrupt);
                         }
                         let record = &root[i * 32..(i + slots) * 32];
-                        let stream = &record[32..64];
-                        let length = q(stream, 24);
-                        let cluster = d(stream, 20);
-                        let units = usize::from(stream[3]);
-                        if w(item, 2) != checksum(record)
-                            || w(item, 4) & !0x20 != 0
-                            || stream[0] != 0xc0
-                            || units == 0
-                            || slots != 2 + units.div_ceil(15)
-                            || q(stream, 8) != length
-                            || length > super::foreign::CAPACITY as u64
-                            || (length == 0 && (cluster != 0 || stream[1] != 1))
-                            || (length != 0 && (cluster < 2 || stream[1] != 3))
-                        {
-                            return Err(Error::Unsupported);
-                        }
-                        let mut name = [0; 255];
-                        for (j, chunk) in record[64..].chunks_exact(32).enumerate() {
-                            if chunk[0] != 0xc1 || chunk[1] != 0 {
-                                return Err(Error::Corrupt);
-                            }
-                            for k in 0..15 {
-                                if j * 15 + k < units {
-                                    name[j * 15 + k] = w(chunk, 2 + k * 2);
-                                }
-                            }
-                        }
-                        let name = Name::new(&name[..units])?;
-                        if hash(name) != w(stream, 4) {
-                            return Err(Error::Corrupt);
-                        }
                         let index = entries
                             .iter()
                             .position(Option::is_none)
                             .ok_or(Error::Full)?;
-                        let written = unpack(d(item, 12), item[21], item[23]);
-                        entries[index] = Some(File {
-                            entry: Entry {
-                                name,
-                                id: ID_BASE | (u64::from(letter) << 48) | index as u64 + 1,
-                                length: length as usize,
-                                basic: Basic {
-                                    times: [
-                                        unpack(d(item, 8), item[20], item[22]),
-                                        unpack(d(item, 16), 0, item[24]),
-                                        written,
-                                        written,
-                                    ],
-                                    attributes: 32,
-                                },
-                            },
-                            start: i,
-                            slots,
-                            cluster,
-                        });
+                        let parsed = parse_file(
+                            record,
+                            geo,
+                            ID_BASE | (u64::from(letter) << 48) | index as u64 + 1,
+                            i,
+                            false,
+                        )?;
+                        entries[index] = Some(parsed.file);
                         i += slots;
                         continue;
                     }
@@ -341,56 +470,7 @@ impl<D: Block> ExfatVolume<D> {
             };
             claim(geo.root)?;
             claim(bitmap_cluster)?;
-            let (mut cluster, mut length, expected) = upcase.ok_or(Error::Corrupt)?;
-            if length == 0 || length > 131072 || length & 1 != 0 {
-                return Err(Error::Corrupt);
-            }
-            let mut sum = 0u32;
-            let mut codepoint = 0u32;
-            let mut skip = false;
-            while length != 0 {
-                claim(cluster)?;
-                let mut buf = [0; MAX_CLUSTER];
-                geo.read(&mut device, cluster, &mut buf)?;
-                let take = length.min(geo.bytes() as u64) as usize;
-                for chunk in buf[..take].chunks_exact(2) {
-                    for &b in chunk {
-                        sum = sum.rotate_right(1).wrapping_add(u32::from(b));
-                    }
-                    let unit = u16::from_le_bytes(chunk.try_into().unwrap());
-                    if skip {
-                        if codepoint < 128
-                            && (b'a' as u32..=b'z' as u32)
-                                .any(|c| (codepoint..codepoint + u32::from(unit)).contains(&c))
-                        {
-                            return Err(Error::Unsupported);
-                        }
-                        codepoint += u32::from(unit);
-                        skip = false;
-                    } else if unit == 0xffff && codepoint != 65535 {
-                        skip = true;
-                    } else {
-                        if codepoint < 128
-                            && unit != u16::from((codepoint as u8).to_ascii_uppercase())
-                        {
-                            return Err(Error::Unsupported);
-                        }
-                        codepoint += 1;
-                    }
-                    if codepoint > 65536 {
-                        return Err(Error::Corrupt);
-                    }
-                }
-                length -= take as u64;
-                let next = geo.chain(&mut device, cluster)?;
-                if length == 0 && next != u32::MAX {
-                    return Err(Error::Unsupported);
-                }
-                cluster = next;
-            }
-            if sum != expected || codepoint != 65536 || skip {
-                return Err(Error::Corrupt);
-            }
+            verify_upcase(&mut device, geo, upcase.ok_or(Error::Corrupt)?, &mut claim)?;
             for file in entries.iter().flatten() {
                 let count = file.entry.length.div_ceil(geo.bytes()) as u32;
                 for n in 0..count {
@@ -605,6 +685,7 @@ impl<D: Block> ExfatVolume<D> {
             &mut root,
             File {
                 entry: Entry {
+                    links: 1,
                     name,
                     id,
                     length: 0,
@@ -849,6 +930,541 @@ mod tests {
         times: [134098848000000000; 4],
         attributes: 32,
     };
+
+    // Construct a multi-cluster root, a fragmented directory, and a
+    // fragmented file with initialized data shorter than its allocation.
+    fn file_set(
+        name: &str,
+        attributes: u16,
+        flags: u8,
+        first: u32,
+        length: u64,
+        valid: u64,
+    ) -> std::vec::Vec<u8> {
+        let mut set = std::vec![0; (2 + name.len().div_ceil(15)) * 32];
+        set[0] = 0x85;
+        set[1] = (set.len() / 32 - 1) as u8;
+        put16(&mut set, 4, attributes);
+        set[32] = 0xc0;
+        set[33] = flags;
+        set[35] = name.len() as u8;
+        let n = Name::new(&name.encode_utf16().collect::<std::vec::Vec<_>>()).unwrap();
+        put16(&mut set, 36, hash(n));
+        put64(&mut set, 40, valid);
+        put32(&mut set, 52, first);
+        put64(&mut set, 56, length);
+        for (j, part) in name.as_bytes().chunks(15).enumerate() {
+            set[64 + j * 32] = 0xc1;
+            for (k, &byte) in part.iter().enumerate() {
+                put16(&mut set, 66 + j * 32 + k * 2, u16::from(byte));
+            }
+        }
+        let sum = checksum(&set);
+        put16(&mut set, 2, sum);
+        set
+    }
+    fn copy_clusters(disk: &mut Memory, chain: &[u32], data: &[u8]) {
+        assert_eq!(data.len(), chain.len() * MAX_CLUSTER);
+        for (&cluster, data) in chain.iter().zip(data.chunks_exact(MAX_CLUSTER)) {
+            let start = 32 + (cluster as usize - 2) * 8;
+            for (dst, src) in disk.bytes[start..start + 8]
+                .iter_mut()
+                .zip(data.chunks_exact(SECTOR))
+            {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+    fn tree_image() -> Memory {
+        let mut disk = image();
+        for (cluster, next) in [
+            (2, 10),
+            (10, u32::MAX),
+            (5, 7),
+            (7, u32::MAX),
+            (8, 12),
+            (12, 9),
+            (9, u32::MAX),
+        ] {
+            put32(&mut disk.bytes[24], cluster as usize * 4, next);
+        }
+        for cluster in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12] {
+            set_bit(&mut disk.bytes[40], cluster, true);
+        }
+        // NoFatChain for cluster 6: stale FAT contents must not be read.
+        put32(&mut disk.bytes[24], 6 * 4, 6);
+        let mut root = [0; MAX_CLUSTER * 2];
+        root[..64].copy_from_slice(&disk.bytes[32][..64]);
+        let docs = file_set("Docs", 0x10, 1, 5, 8192, 8192);
+        root[64..64 + docs.len()].copy_from_slice(&docs);
+        for entry in root[64 + docs.len()..MAX_CLUSTER - 32].chunks_exact_mut(32) {
+            entry[0] = 0x05;
+        }
+        let archive = file_set("Archive", 0x10, 1, 0, 0, 0);
+        root[MAX_CLUSTER - 32..MAX_CLUSTER - 32 + archive.len()].copy_from_slice(&archive);
+        copy_clusters(&mut disk, &[2, 10], &root);
+        let mut directory = [0; MAX_CLUSTER * 2];
+        let empty = file_set("Read me.txt", 0, 1, 0, 0, 0);
+        directory[..empty.len()].copy_from_slice(&empty);
+        for entry in directory[empty.len()..MAX_CLUSTER - 32].chunks_exact_mut(32) {
+            entry[0] = 0x05;
+        }
+        let reports = file_set("Reports", 0x12, 3, 6, 4096, 4096);
+        directory[MAX_CLUSTER - 32..MAX_CLUSTER - 32 + reports.len()].copy_from_slice(&reports);
+        copy_clusters(&mut disk, &[5, 7], &directory);
+        let mut directory = [0; MAX_CLUSTER];
+        let note = file_set("Read me.txt", 0x27, 1, 8, 8195, 4101);
+        directory[..note.len()].copy_from_slice(&note);
+        copy_clusters(&mut disk, &[6], &directory);
+        copy_clusters(&mut disk, &[8], &[b'A'; MAX_CLUSTER]);
+        copy_clusters(&mut disk, &[12], &[b'B'; MAX_CLUSTER]);
+        copy_clusters(&mut disk, &[9], &[b'C'; MAX_CLUSTER]);
+        disk
+    }
+
+    // Sparse synthetic volume: the root, directory and data use cluster
+    // numbers that could not fit the previous 16-bit parent identity.
+    fn large_image() -> (Sparse, u32, u64) {
+        let seed = image();
+        let count = 70_003u32;
+        let heap = 24 + (u64::from(count) + 2).div_ceil(128);
+        let sectors = heap + u64::from(count) * 8;
+        let mut disk = Sparse {
+            sectors,
+            data: std::collections::BTreeMap::new(),
+        };
+        let mut boot = seed.bytes[0];
+        put64(&mut boot, 72, sectors);
+        put32(&mut boot, 84, (heap - 24) as u32);
+        put32(&mut boot, 88, heap as u32);
+        put32(&mut boot, 92, count);
+        put32(&mut boot, 96, 65_540);
+        for base in [0, 12] {
+            disk.data.insert(base, boot);
+            let sum = boot
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !matches!(i, 106 | 107 | 112))
+                .fold(0u32, |s, (_, &b)| {
+                    s.rotate_right(1).wrapping_add(u32::from(b))
+                })
+                .rotate_right(5120 % 32);
+            let mut checksum = [0; SECTOR];
+            for word in checksum.chunks_exact_mut(4) {
+                word.copy_from_slice(&sum.to_le_bytes());
+            }
+            disk.data.insert(base + 11, checksum);
+        }
+        let lba = |c: u32| heap + u64::from(c - 2) * 8;
+        let bitmap_chain = [3, 61_000, 68_000];
+        for (c, next) in [
+            (65_540, u32::MAX),
+            (3, 61_000),
+            (61_000, 68_000),
+            (68_000, u32::MAX),
+            (4, u32::MAX),
+        ] {
+            put32(
+                disk.data
+                    .entry(24 + u64::from(c as u32 / 128))
+                    .or_insert([0; SECTOR]),
+                (c % 128) as usize * 4,
+                next,
+            );
+        }
+        let mut bitmap = std::vec![0; (count as usize).div_ceil(8)];
+        for c in [65_540, 3, 61_000, 68_000, 4, 69_000, 70_000] {
+            set_bit(&mut bitmap, c, true);
+        }
+        for (&c, cluster) in bitmap_chain.iter().zip(bitmap.chunks(MAX_CLUSTER)) {
+            for (n, bytes) in cluster.chunks(SECTOR).enumerate() {
+                let mut sector = [0; SECTOR];
+                sector[..bytes.len()].copy_from_slice(bytes);
+                disk.data.insert(lba(c) + n as u64, sector);
+            }
+        }
+        let mut root = seed.bytes[32];
+        put64(&mut root, 24, bitmap.len() as u64);
+        let docs = file_set("Docs", 16, 3, 69_000, 4096, 4096);
+        root[64..64 + docs.len()].copy_from_slice(&docs);
+        disk.data.insert(lba(65_540), root);
+        disk.data.insert(lba(4), seed.bytes[48]);
+        let mut child = [0; SECTOR];
+        let file = file_set("Note.txt", 32, 3, 70_000, 4, 4);
+        child[..file.len()].copy_from_slice(&file);
+        disk.data.insert(lba(69_000), child);
+        let mut contents = [0; SECTOR];
+        contents[..4].copy_from_slice(b"test");
+        disk.data.insert(lba(70_000), contents);
+        (disk, count, lba(68_000))
+    }
+    struct Sparse {
+        sectors: u64,
+        data: std::collections::BTreeMap<u64, [u8; SECTOR]>,
+    }
+    impl Block for Sparse {
+        fn sectors(&self) -> u64 {
+            self.sectors
+        }
+        fn read(&mut self, n: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+            if n >= self.sectors {
+                return Err(Error::Range);
+            }
+            *out = self.data.get(&n).copied().unwrap_or([0; SECTOR]);
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8; SECTOR]) -> Result<(), Error> {
+            panic!("read-only fixture")
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn larger_geometry_checks_fragmented_bitmap_and_high_directory_ids() {
+        let mut storage = ExfatReadStorage::new();
+        for bad in [false, true] {
+            let (mut disk, count, tail) = large_image();
+            if bad {
+                // Clear the allocated data cluster bit in the third bitmap cluster.
+                let index = (70_000usize - 2) / 8 - 8192;
+                disk.data
+                    .get_mut(&(tail + (index / SECTOR) as u64))
+                    .unwrap()[index % SECTOR] &= !(1 << ((70_000 - 2) % 8));
+            }
+            let layout = super::super::foreign::probe(&mut disk).unwrap();
+            assert!(Geometry::admit(&mut disk, layout, false).is_err());
+            let bytes = ReadOnlyExfat::claim_bytes(&mut disk, layout).unwrap();
+            assert_eq!(bytes, (count as usize).div_ceil(8));
+            let mut scratch = std::vec![0xa5; bytes];
+            let result = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut scratch);
+            if bad {
+                assert!(matches!(result, Err((_, Error::Corrupt))));
+                continue;
+            }
+            let mut volume = result.map_err(|(_, e)| e).unwrap();
+            drop(scratch);
+            let (entry, _) = volume
+                .lookup(
+                    &r"DOCS\NOTE.TXT"
+                        .encode_utf16()
+                        .collect::<std::vec::Vec<_>>(),
+                    true,
+                    &mut [0; 512],
+                )
+                .unwrap();
+            let mut contents = [0; 4];
+            assert_eq!(volume.read_at(entry.id, 0, &mut contents), Ok(4));
+            assert_eq!(&contents, b"test");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a clean independently formatted large exFAT image (DEADOS_EXFAT_LARGE_IMAGE)"]
+    fn readonly_large_geometry_image() {
+        use std::io::{Read, Seek, SeekFrom};
+        struct Image(std::fs::File, u64);
+        impl Block for Image {
+            fn sectors(&self) -> u64 {
+                self.1
+            }
+            fn read(&mut self, n: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+                self.read_sectors(n, out)
+            }
+            fn read_sectors(&mut self, n: u64, out: &mut [u8]) -> Result<(), Error> {
+                self.0
+                    .seek(SeekFrom::Start(n * SECTOR as u64))
+                    .map_err(|_| Error::Device)?;
+                self.0.read_exact(out).map_err(|_| Error::Device)
+            }
+            fn write(&mut self, _: u64, _: &[u8; SECTOR]) -> Result<(), Error> {
+                panic!("read-only fixture")
+            }
+            fn flush(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        let f = std::fs::File::open(std::env::var_os("DEADOS_EXFAT_LARGE_IMAGE").unwrap()).unwrap();
+        let sectors = f.metadata().unwrap().len() / SECTOR as u64;
+        let mut disk = Image(f, sectors);
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let bytes = ReadOnlyExfat::claim_bytes(&mut disk, layout).unwrap();
+        assert!(bytes > MAX_CLUSTER);
+        assert!(Geometry::admit(&mut disk, layout, false).is_err());
+        let mut claims = std::vec![0xa5; bytes];
+        let mut storage = ExfatReadStorage::new();
+        let mut volume = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut claims)
+            .map_err(|(_, e)| e)
+            .unwrap();
+        assert_eq!(volume.count(), 3);
+        drop(claims);
+        let (entry, _) = volume
+            .lookup(
+                &r"docs\large.bin"
+                    .encode_utf16()
+                    .collect::<std::vec::Vec<_>>(),
+                true,
+                &mut [0; 512],
+            )
+            .unwrap();
+        let mut data = [0; 8193];
+        assert_eq!(volume.read_at(entry.id, 0, &mut data), Ok(data.len()));
+        assert!(data.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+    }
+
+    #[test]
+    fn readonly_tree_checks_fragmented_directories_streams_and_uninitialized_tail() {
+        let mut disk = tree_image();
+        let before = disk.bytes.clone();
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let (disk, error) = match ExfatVolume::mount(disk, layout, 71) {
+            Ok(_) => panic!("writable tree"),
+            Err(pair) => pair,
+        };
+        assert_eq!(error, Error::Unsupported);
+        let mut storage = ExfatReadStorage::new();
+        let mut fs = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
+            .map_err(|(_, e)| e)
+            .unwrap();
+        assert_eq!(fs.count(), 5);
+        let mut path = [0; 512];
+        let (note, len) = fs
+            .lookup(
+                &"docs\\reports\\read me.txt"
+                    .encode_utf16()
+                    .collect::<std::vec::Vec<_>>(),
+                true,
+                &mut path,
+            )
+            .unwrap();
+        assert_eq!(
+            std::string::String::from_utf16(&path[..len]).unwrap(),
+            "\\Device\\BootVolume\\Volumes\\G\\Docs\\Reports\\Read me.txt"
+        );
+        assert_eq!(note.basic.attributes, 0x27);
+        assert_eq!(note.length, 8195);
+        let (empty, _) = fs
+            .lookup(
+                &"Docs\\Read me.txt"
+                    .encode_utf16()
+                    .collect::<std::vec::Vec<_>>(),
+                false,
+                &mut path,
+            )
+            .unwrap();
+        assert_ne!(note.id, empty.id);
+        assert_eq!(fs.read_at(empty.id, 0, &mut [0; 1]), Ok(0));
+        let (directory, _) = fs
+            .lookup(
+                &"Docs\\Reports".encode_utf16().collect::<std::vec::Vec<_>>(),
+                false,
+                &mut path,
+            )
+            .unwrap();
+        assert_eq!(directory.basic.attributes, 0x12);
+        assert_eq!(
+            fs.read_at(directory.id, 0, &mut [0; 1]),
+            Err(Error::Unsupported)
+        );
+        let mut actual = [0xa5; 8196];
+        assert_eq!(fs.read_at(note.id, 0, &mut actual), Ok(8195));
+        assert_eq!(&actual[..4096], &[b'A'; 4096]);
+        assert_eq!(&actual[4096..4101], &[b'B'; 5]);
+        assert!(actual[4101..8195].iter().all(|&b| b == 0));
+        assert_eq!(actual[8195], 0xa5);
+        let mut range = [0xa5; 17];
+        assert_eq!(fs.read_at(note.id, 4093, &mut range), Ok(17));
+        assert_eq!(&range[..3], &[b'A'; 3]);
+        assert_eq!(&range[3..8], &[b'B'; 5]);
+        assert_eq!(&range[8..], &[0; 9]);
+        fs.flush().unwrap();
+        assert_eq!(fs.into_device().bytes, before);
+    }
+    #[test]
+    fn readonly_mount_and_metadata_do_not_read_regular_stream_payloads() {
+        struct PayloadFailure(Memory);
+        impl Block for PayloadFailure {
+            fn sectors(&self) -> u64 {
+                self.0.sectors()
+            }
+            fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+                let cluster = if sector >= 32 {
+                    2 + (sector - 32) / 8
+                } else {
+                    0
+                };
+                if matches!(cluster, 8 | 12 | 9) {
+                    return Err(Error::Device);
+                }
+                self.0.read(sector, out)
+            }
+            fn write(&mut self, _: u64, _: &[u8; SECTOR]) -> Result<(), Error> {
+                panic!("immutable filesystem attempted a write")
+            }
+            fn flush(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        let mut disk = PayloadFailure(tree_image());
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let mut storage = ExfatReadStorage::new();
+        let mut fs = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let (entry, _) = fs
+            .lookup(
+                &"Docs\\Reports\\Read me.txt"
+                    .encode_utf16()
+                    .collect::<std::vec::Vec<_>>(),
+                true,
+                &mut [0; 512],
+            )
+            .unwrap();
+        assert_eq!(entry.length, 8195);
+        assert_eq!(fs.read_at(entry.id, 0, &mut [0; 1]), Err(Error::Device));
+        // Even an unreadable physical tail need not be accessed for zero fill.
+        let mut bytes = [0xa5; 17];
+        assert_eq!(fs.read_at(entry.id, 4110, &mut bytes), Ok(17));
+        assert_eq!(bytes, [0; 17]);
+    }
+
+    fn large_root(duplicate: bool) -> Memory {
+        let mut disk = tree_image();
+        let mut root = [0; MAX_CLUSTER * 2];
+        root[..64].copy_from_slice(&disk.bytes[32][..64]);
+        let mut at = 64;
+        for set in [
+            file_set("Docs", 16, 1, 5, 8192, 8192),
+            file_set("Archive", 16, 1, 0, 0, 0),
+        ] {
+            root[at..at + set.len()].copy_from_slice(&set);
+            at += set.len();
+        }
+        for n in 0..70 {
+            let name = if duplicate && n == 69 {
+                std::format!("file{:04}.txt", 4)
+            } else {
+                std::format!("FILE{n:04}.TXT")
+            };
+            let set = file_set(&name, 32, 1, 0, 0, 0);
+            root[at..at + set.len()].copy_from_slice(&set);
+            at += set.len();
+        }
+        copy_clusters(&mut disk, &[2, 10], &root);
+        disk
+    }
+
+    #[test]
+    fn readonly_large_root_keeps_independent_cursors_and_fragmented_parent_ids() {
+        let mut disk = large_root(false);
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let mut storage = ExfatReadStorage::new();
+        let mut fs = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
+            .map_err(|(_, e)| e)
+            .unwrap();
+        assert_eq!(fs.count(), 75);
+        let mut path = [0; 512];
+        let lookup = |fs: &mut ReadOnlyExfat<'_, Memory>, name: &str, out: &mut [u16; 512]| {
+            fs.lookup(
+                &name.encode_utf16().collect::<std::vec::Vec<_>>(),
+                true,
+                out,
+            )
+            .unwrap()
+            .0
+        };
+        let docs = lookup(&mut fs, "docs", &mut path);
+        let empty = lookup(&mut fs, "archive", &mut path);
+        assert!(fs.directory_next(Some(empty.id), 0).unwrap().is_none());
+        let (first, next, allocation) = fs.directory_next(None, 0).unwrap().unwrap();
+        assert_eq!(first.id, docs.id);
+        assert_eq!((first.length, allocation), (0, 0));
+        let (nested, nested_next, _) = fs.directory_next(Some(docs.id), 0).unwrap().unwrap();
+        assert_eq!(nested.name.as_str(), "Read me.txt");
+        let mut cursor = next;
+        let mut count = 1;
+        while let Some((entry, next, _)) = fs.directory_next(None, cursor).unwrap() {
+            assert!(next > cursor);
+            let again = lookup(&mut fs, entry.name.as_str(), &mut path);
+            assert_eq!(again.id, entry.id);
+            // Fragmented directory contains a second set across its cluster
+            // boundary. Its identity must remain usable after root scans.
+            let (reports, _, _) = fs
+                .directory_next(Some(docs.id), nested_next)
+                .unwrap()
+                .unwrap();
+            assert_eq!(reports.id, lookup(&mut fs, "Docs\\Reports", &mut path).id);
+            let (note, _, allocation) = fs.directory_next(Some(reports.id), 0).unwrap().unwrap();
+            assert_eq!(note.length, 8195);
+            assert_eq!(allocation, 12288);
+            let mut bytes = [1; 17];
+            assert_eq!(fs.read_at(note.id, 4093, &mut bytes), Ok(17));
+            assert_eq!(&bytes[..8], b"AAABBBBB");
+            assert!(bytes[8..].iter().all(|&b| b == 0));
+            count += 1;
+            cursor = next;
+        }
+        assert_eq!(count, 72);
+        assert!(matches!(
+            fs.lookup(
+                &"docs".encode_utf16().collect::<std::vec::Vec<_>>(),
+                false,
+                &mut path
+            ),
+            Err(super::super::foreign::LookupError::MissingName)
+        ));
+        assert!(matches!(
+            fs.lookup(
+                &"NOPE\\FILE".encode_utf16().collect::<std::vec::Vec<_>>(),
+                true,
+                &mut path
+            ),
+            Err(super::super::foreign::LookupError::MissingPath)
+        ));
+        let mut duplicate = large_root(true);
+        let layout = super::super::foreign::probe(&mut duplicate).unwrap();
+        assert!(matches!(
+            ReadOnlyExfat::mount(duplicate, layout, 71, &mut storage, &mut [0; MAX_CLUSTER]),
+            Err((_, Error::Corrupt))
+        ));
+    }
+
+    #[test]
+    fn readonly_tree_rejects_bad_extent_bitmap_checksum_and_cycles_without_modification() {
+        let mut storage = ExfatReadStorage::new();
+        for case in 0..6 {
+            let mut disk = tree_image();
+            match case {
+                0 => put32(&mut disk.bytes[24], 10 * 4, 2), // root cycle
+                1 => put32(&mut disk.bytes[24], 9 * 4, 8),  // overlong/cyclic stream
+                2 => set_bit(&mut disk.bytes[40], 12, false), // missing allocation
+                3 => set_bit(&mut disk.bytes[40], 15, true), // orphan allocation
+                4 => disk.bytes[64][2] ^= 1,                // nested file-set checksum
+                _ => {
+                    // File allocation overlaps the ancestor directory.
+                    let set = file_set("Read me.txt", 32, 3, 5, 4096, 4096);
+                    disk.bytes[64][..set.len()].copy_from_slice(&set);
+                }
+            }
+            let before = disk.bytes.clone();
+            let layout = super::super::foreign::probe(&mut disk).unwrap();
+            let (disk, err) =
+                match ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER]) {
+                    Ok(_) => panic!("invalid tree {case}"),
+                    Err(pair) => pair,
+                };
+            assert_eq!(
+                err,
+                if case == 3 {
+                    Error::Unsupported
+                } else {
+                    Error::Corrupt
+                }
+            );
+            assert_eq!(disk.bytes, before);
+        }
+    }
     #[test]
     fn contiguous_write_replace_and_remount_preserve_bytes_and_release_clusters() {
         let mut image = image();

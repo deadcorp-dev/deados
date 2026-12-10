@@ -19,7 +19,7 @@
       },
       "ReleaseVersion": {
         "type": "sz",
-        "data": "0.1.53"
+        "data": "0.1.78"
       },
       "SystemRoot": {
         "type": "sz",
@@ -71,6 +71,11 @@
       "Start": {"type": "dword", "data": 0},
       "HardwareID": {"type": "sz", "data": "DEADOS\\BOOTDISPLAY"}
     },
+    "CurrentControlSet\\Services\\bochsvga": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\VEN_1234&DEV_1111"}
+    },
     "CurrentControlSet\\Services\\i8042": {
       "Type": {"type": "dword", "data": 1},
       "Start": {"type": "dword", "data": 0},
@@ -81,6 +86,16 @@
       "Start": {"type": "dword", "data": 0},
       "HardwareID": {"type": "sz", "data": "DEADOS\\ATA_PIO"}
     },
+    "CurrentControlSet\\Services\\e1000pch": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\VEN_8086&DEV_1502"}
+    },
+    "CurrentControlSet\\Services\\e1000e": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\VEN_8086&DEV_10D3"}
+    },
     "CurrentControlSet\\Services\\rtl8139": {
       "Type": {"type": "dword", "data": 1},
       "Start": {"type": "dword", "data": 0},
@@ -90,6 +105,21 @@
       "Type": {"type": "dword", "data": 1},
       "Start": {"type": "dword", "data": 0},
       "HardwareID": {"type": "sz", "data": "PCI\\VEN_1AF4&DEV_1001"}
+    },
+    "CurrentControlSet\\Services\\ahci": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\CC_010601"}
+    },
+    "CurrentControlSet\\Services\\ahcidsk": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "DEADOS\\AHCI_SATA_DISK"}
+    },
+    "CurrentControlSet\\Services\\partmgr": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "DEADOS\\DISK_PARTITION"}
     },
     "CurrentControlSet\\Control\\Session Manager\\Environment": {
       "SystemRoot": {
