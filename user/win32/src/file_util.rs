@@ -14,7 +14,7 @@ pub fn terminated(path: &[u16]) -> Result<[u16; 512], u32> {
 }
 pub fn contents(path: &[u16], output: &mut [u8]) -> Result<usize, u32> {
     let path = terminated(path)?;
-    let file = unsafe { CreateFileW(path.as_ptr(), 0x80000000, 7, ptr::null(), 3, 0x80, 0) };
+    let file = unsafe { files::open(path.as_ptr(), 0x80000000, 7, ptr::null(), 3, 0x80, 0) };
     if file == usize::MAX {
         return Err(unsafe { GetLastError() });
     }
@@ -89,7 +89,7 @@ pub fn replace(path: &[u16], data: &[u8]) -> Result<(), u32> {
     )
     .map_err(|_| 206u32)?;
     let file = unsafe {
-        CreateFileW(
+        files::open(
             temporary.units.as_ptr(),
             0x40000000,
             0,

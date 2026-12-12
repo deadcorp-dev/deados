@@ -4,6 +4,7 @@
 use deados_pe::{Export, File, Symbol};
 mod lifecycle;
 use lifecycle::Lifecycle;
+pub use lifecycle::ThreadPass;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModuleName {
@@ -41,6 +42,52 @@ impl ModuleName {
             *out = byte.to_ascii_lowercase();
         }
         Ok(result)
+    }
+    /// Exact API set contracts with a shared host. Contracts with their own
+    /// installed forwarder DLLs retain ordinary module identity. Resolution
+    /// still requires a real host image and a matching PE export.
+    pub fn host(self) -> Self {
+        match self.as_str() {
+            "api-ms-win-core-console-l1-1-0.dll"
+            | "api-ms-win-core-datetime-l1-1-0.dll"
+            | "api-ms-win-core-datetime-l1-1-1.dll"
+            | "api-ms-win-core-debug-l1-1-0.dll"
+            | "api-ms-win-core-fibers-l1-1-0.dll"
+            | "api-ms-win-core-fibers-l1-1-1.dll"
+            | "api-ms-win-core-fibers-l1-1-2.dll"
+            | "api-ms-win-core-file-l1-1-0.dll"
+            | "api-ms-win-core-file-l1-2-0.dll"
+            | "api-ms-win-core-file-l2-1-0.dll"
+            | "api-ms-win-core-handle-l1-1-0.dll"
+            | "api-ms-win-core-heap-l1-1-0.dll"
+            | "api-ms-win-core-interlocked-l1-1-0.dll"
+            | "api-ms-win-core-kernel32-legacy-l1-1-1.dll"
+            | "api-ms-win-core-libraryloader-l1-1-0.dll"
+            | "api-ms-win-core-localization-l1-2-0.dll"
+            | "api-ms-win-core-localization-l1-2-1.dll"
+            | "api-ms-win-core-localization-obsolete-l1-2-0.dll"
+            | "api-ms-win-core-memory-l1-1-0.dll"
+            | "api-ms-win-core-namedpipe-l1-1-0.dll"
+            | "api-ms-win-core-processenvironment-l1-1-0.dll"
+            | "api-ms-win-core-processthreads-l1-1-1.dll"
+            | "api-ms-win-core-string-l1-1-0.dll"
+            | "api-ms-win-core-synch-l1-1-0.dll"
+            | "api-ms-win-core-sysinfo-l1-2-0.dll"
+            | "api-ms-win-core-timezone-l1-1-0.dll"
+            | "api-ms-win-core-util-l1-1-0.dll" => Self::new("kernel32.dll").expect("fixed host name"),
+            "api-ms-win-crt-convert-l1-1-0.dll"
+            | "api-ms-win-crt-environment-l1-1-0.dll"
+            | "api-ms-win-crt-filesystem-l1-1-0.dll"
+            | "api-ms-win-crt-heap-l1-1-0.dll"
+            | "api-ms-win-crt-locale-l1-1-0.dll"
+            | "api-ms-win-crt-math-l1-1-0.dll"
+            | "api-ms-win-crt-runtime-l1-1-0.dll"
+            | "api-ms-win-crt-stdio-l1-1-0.dll"
+            | "api-ms-win-crt-string-l1-1-0.dll"
+            | "api-ms-win-crt-time-l1-1-0.dll"
+            | "api-ms-win-crt-utility-l1-1-0.dll" => Self::new("ucrtbase.dll").expect("fixed host name"),
+            _ => self,
+        }
     }
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.length]).expect("validated ASCII module name")
@@ -146,6 +193,11 @@ impl<'f, const N: usize> Catalog<'f, N> {
     pub fn pin_loaded(&mut self) {
         self.pinned[..self.length].fill(true);
     }
+    pub fn pin(&mut self, base: u64) -> Result<(), Error> {
+        let index = self.index(base)?;
+        self.pinned[index] = true;
+        Ok(())
+    }
     pub fn retain(&mut self, base: u64) -> Result<(), Error> {
         let index = self.index(base)?;
         self.references[index] = self.references[index]
@@ -246,6 +298,9 @@ impl<'f, const N: usize> Catalog<'f, N> {
     }
     pub fn add(&mut self, name: &str, file: File<'f>, base: u64) -> Result<usize, Error> {
         let name = ModuleName::new(name)?;
+        if self.get(0).is_some_and(|m| m.file.machine() != file.machine()) {
+            return Err(Error::Pe(deados_pe::Error::Machine));
+        }
         if self.length == N {
             return Err(Error::Capacity);
         }
@@ -255,7 +310,9 @@ impl<'f, const N: usize> Catalog<'f, N> {
         let end = base
             .checked_add(u64::from(file.image_bytes))
             .ok_or(Error::Address)?;
-        if base < 0x10000 || base & 0xffff != 0 || end > 0x0000_7fff_ffff_0000 {
+        if base < 0x10000 || base & 0xffff != 0 || end > 0x0000_7fff_ffff_0000
+            || !file.machine().address_range(base, file.image_bytes)
+        {
             return Err(Error::Address);
         }
         for m in self.modules[..self.length].iter().flatten() {
@@ -266,7 +323,7 @@ impl<'f, const N: usize> Catalog<'f, N> {
         }
         let index = self.length;
         self.modules[index] = Some(Module { name, file, base });
-        self.lifecycle[index] = if file.characteristics & 0x2000 != 0 {
+        self.lifecycle[index] = if file.characteristics & 0x2000 != 0 || file.directory(9).is_some() {
             Lifecycle::PENDING
         } else {
             Lifecycle::EXECUTABLE
@@ -277,6 +334,13 @@ impl<'f, const N: usize> Catalog<'f, N> {
     /// Report only dependencies of imports that are actually requested.
     /// Unused forwarders do not cause unrelated libraries to be loaded.
     pub fn missing_dependency(&self) -> Result<Option<ModuleName>, Error> {
+        self.check_dependencies(|_, _, _| {})
+    }
+
+    pub fn check_dependencies(
+        &self,
+        mut unresolved: impl FnMut(&str, &str, Symbol<'_>),
+    ) -> Result<Option<ModuleName>, Error> {
         let mut missing = None;
         let mut failure = None;
         for module in self.modules[..self.length].iter().flatten() {
@@ -285,7 +349,10 @@ impl<'f, const N: usize> Catalog<'f, N> {
                     match self.resolve(library, symbol) {
                         Ok(_) => {}
                         Err(Error::Missing(name)) => missing = Some(name),
-                        Err(error) => failure = Some(error),
+                        Err(error) => {
+                            unresolved(module.name.as_str(), library, symbol);
+                            failure = Some(error);
+                        }
                     }
                 }
                 Ok(())
@@ -317,7 +384,7 @@ impl<'f, const N: usize> Catalog<'f, N> {
         let mut dependencies = [false; N];
         let mut visited = [None; 64];
         for depth in 0..visited.len() {
-            let name = ModuleName::new(library)?;
+            let name = ModuleName::new(library)?.host();
             let index = self.find(name.as_str()).ok_or(Error::Missing(name))?;
             dependencies[index] = true;
             if visited[..depth].contains(&Some((index, symbol))) {
@@ -386,6 +453,45 @@ mod tests {
         }
         b
     }
+    #[test]
+    fn contracts_bind_only_to_live_hosts_and_follow_forwarders() {
+        let api = "API-MS-WIN-CRT-string-l1-1-0";
+        let unknown = "api-ms-win-crt-string-l1-1-9.dll";
+        let forwarded = export(Some("api-ms-win-crt-string-l1-1-0.Test"));
+        let body = export(None);
+        let mut modules = Catalog::<2>::new();
+        modules.add("root", File::parse(&forwarded).unwrap(), 0x140000000).unwrap();
+        let symbol = Symbol::Name("Test");
+        assert_eq!(
+            modules.resolve(api, symbol),
+            Err(Error::Missing(ModuleName::new("ucrtbase.dll").unwrap()))
+        );
+        modules.add("ucrtbase", File::parse(&body).unwrap(), 0x180000000).unwrap();
+        assert_eq!(modules.resolve(api, symbol), Ok(0x180001000));
+        assert_eq!(modules.resolve("root", symbol), Ok(0x180001000));
+        assert_eq!(
+            modules.resolve(unknown, symbol),
+            Err(Error::Missing(ModuleName::new(unknown).unwrap()))
+        );
+        assert!(modules.resolve(api, Symbol::Name("Absent")).is_err());
+    }
+    #[test]
+    fn module_catalogue_refuses_mixed_machine_images_without_publication() {
+        let body = export(None);
+        let mut arm = body;
+        arm[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
+        let native = File::parse(&body).unwrap();
+        let foreign = File::parse(&arm).unwrap();
+        let mut modules = Catalog::<2>::new();
+        modules.add("root.exe", native, 0x140000000).unwrap();
+        assert_eq!(
+            modules.add("foreign.dll", foreign, 0x180000000),
+            Err(Error::Pe(deados_pe::Error::Machine))
+        );
+        assert_eq!(modules.len(), 1);
+        assert!(modules.find("foreign.dll").is_none());
+    }
+
     #[test]
     fn balanced_loads_forwarder_dependencies_and_collection_preserve_startup_modules() {
         let body = export(None);

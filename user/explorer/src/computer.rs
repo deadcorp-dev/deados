@@ -377,6 +377,71 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
     }
 }
 
+fn highlight(window: Handle, path: &str) {
+    unsafe {
+        let index = (&*(&raw const STATE)).as_ref().and_then(|state| {
+            state
+                .rows
+                .iter()
+                .position(|row| row.path.eq_ignore_ascii_case(path))
+        });
+        if let Some(i) = index {
+            let list = child(window, LIST);
+            let mut item: ListItem = core::mem::zeroed();
+            item.state_mask = LVIS_SELECTED | LVIS_FOCUSED;
+            item.state = item.state_mask;
+            SendMessageW(list, LVM_SETITEMSTATE, i, (&raw const item) as isize);
+            SendMessageW(list, LVM_ENSUREVISIBLE, i, 0);
+            SetFocus(list);
+        }
+    }
+}
+
+pub(crate) fn select_path(path: &str) {
+    let Some(split) = path.rfind('\\').filter(|i| *i >= 2) else {
+        return;
+    };
+    let parent = &path[..split.max(3)];
+    let Ok(rows) = contents(parent) else { return };
+    open();
+    unsafe {
+        if !WINDOW.is_null() {
+            publish(WINDOW, Some(parent.to_string()), rows);
+            highlight(WINDOW, path);
+        }
+    }
+}
+
+pub(crate) fn refresh_open() {
+    unsafe {
+        let w = WINDOW;
+        if w.is_null() {
+            return;
+        }
+        let list = child(w, LIST);
+        let index = SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED);
+        let Some((directory, selected)) = (&*(&raw const STATE)).as_ref().map(|state| {
+            (
+                state.directory.clone(),
+                state.rows.get(index as usize).map(|row| row.path.clone()),
+            )
+        }) else {
+            return;
+        };
+        let rows = match &directory {
+            Some(path) => {
+                let Ok(rows) = contents(path) else { return };
+                rows
+            }
+            None => drives(),
+        };
+        publish(w, directory, rows);
+        if let Some(path) = selected {
+            highlight(w, &path);
+        }
+    }
+}
+
 pub(crate) fn open() {
     unsafe {
         if !WINDOW.is_null() {

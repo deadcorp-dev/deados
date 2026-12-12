@@ -8,7 +8,7 @@ mod regions;
 mod space;
 pub use frame_list::{FRAMES_PER_LIST_PAGE, FrameList, FrameListPage, ListAllocation, ListSource};
 pub use physical::{
-    Error, Frame, FrameRun, PagingSlot, PhysicalMemory, Range, SharedCommitment, SharedFrame, Statistics,
+    Error, Frame, FrameRun, PAGE_BYTES, PagingSlot, PhysicalMemory, Range, SharedCommitment, SharedFrame, Statistics,
 };
 pub use pressure::{CachePressure, ImagePressure, PrivatePressure};
 pub use read_ahead::{Direction, PAGE_IN_BATCH, ReadAhead, StoredRun, speculative_budget};
@@ -18,4 +18,4 @@ pub use space::{
     PageIo, PageRead, PrivateVictim, RootRetirement, SpaceBuilder, SpaceEditor, SpaceError,
 };
 
-pub use deados_paging::{Protection, TableIo};
+pub use deados_paging::{KernelLinks, Protection, TableIo, UserLayout};

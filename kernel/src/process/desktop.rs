@@ -18,16 +18,29 @@ use deados_kernel::{
     },
     objects::{Handle, HandleFlags, ObjectStore, Reference, Secured},
     power::{Action, Manager, SleepState},
-    process::Process,
-    registry::{Key as RegistryKey, Registry},
+    process::{PriorityClass, Process},
+    registry::{Registry, profile::{Opened, Profile}},
     security::{Descriptor, GenericMapping, Privilege, Sid, Token},
     win32k::{session::Session, user::Cursor},
 };
+// The session owner is constructed once on the BSP. Keep the profile in
+// static storage to avoid copying the entire table onto the boot stack.
+static mut PROFILE: Profile = Profile::empty();
+use crate::syscall::file::streams::{Endpoint, Streams};
+static mut STREAMS: Streams = Streams::new();
+
 fn system_affinity() -> u64 {
     (1u64 << arch::smp::online_count()) - 1
 }
 const SLOTS: usize = 6;
+// The stopped BSP constructs a single session. Keep both live and rollback
+// catalogues out of the boot stack, including during World construction.
+type Catalogues = [deados_kernel::process::modules::Catalog<'static, { loader::MODULES }>; SLOTS];
+type Transactions = [Option<loader::Transaction>; SLOTS];
+static mut CATALOGUES: Catalogues = [const { deados_kernel::process::modules::Catalog::new() }; SLOTS];
+static mut TRANSACTIONS: Transactions = [const { None }; SLOTS];
 const THREAD_SLOTS: usize = 24;
+const USER_APC_SLOTS: usize = 16;
 const HANDLES: usize = 128;
 const TLS_SLOTS: usize = 1088;
 const STACK: u64 = 0x700000000;
@@ -35,8 +48,14 @@ const STACK: u64 = 0x700000000;
 const INLINE_MAPPINGS: usize = 0;
 #[path = "affinity.rs"]
 mod affinity;
+#[path = "atoms.rs"]
+mod atoms;
+#[path = "exception_dispatch.rs"]
+mod exception_dispatch;
 #[path = "faults.rs"]
 mod faults;
+#[path = "handles.rs"]
+mod handles;
 #[path = "image_pool.rs"]
 mod image_pool;
 #[path = "image_sources.rs"]
@@ -45,6 +64,8 @@ mod image_sources;
 mod loader;
 #[path = "sections.rs"]
 mod sections;
+#[path = "process_memory.rs"]
+mod process_memory;
 #[path = "snapshot.rs"]
 mod snapshot;
 #[path = "stack_growth.rs"]
@@ -57,12 +78,18 @@ mod threads;
 static mut ARENA: [u8; 24 * 1024 * 1024] = [0; 24 * 1024 * 1024];
 static mut FONT_SCRATCH: [i32; 8192] = [0; 8192];
 // Exclusive unpublished-process staging on the sole, non-reentrant boot CPU.
-static mut STARTUP: [u8; deados_kernel::process::startup::CAPACITY] =
-    [0; deados_kernel::process::startup::CAPACITY];
+// One buffer serves both the native and the 32-bit startup block.
+const STARTUP_BYTES: usize = {
+    use deados_kernel::process::startup::{CAPACITY, CAPACITY32};
+    if CAPACITY32 > CAPACITY { CAPACITY32 } else { CAPACITY }
+};
+static mut STARTUP: [u8; STARTUP_BYTES] = [0; STARTUP_BYTES];
 #[derive(Debug)]
 pub(crate) enum Pending {
-    Message(u64),
+    Message(u64, abi::MessageFilter),
     Wait(synchronization::WaitRequest),
+    /// Thread service 13: another thread owns the process loader.
+    Loader,
     Address {
         address: u64,
         deadline: Option<u64>,
@@ -73,18 +100,24 @@ pub(crate) enum Pending {
 enum Deferred {
     Syscall,
     PageFault(arch::faults::PageFault),
+    /// A CPU exception other than a resolvable page fault; the task's
+    /// registers hold the complete interrupted context.
+    Exception(arch::faults::UserFault),
 }
 #[derive(Debug)]
 pub(crate) struct Task {
     pub(crate) registers: Context,
     pub(crate) teb: u64,
+    /// The process's initial thread owns the loader-created stack region.
+    pub(crate) primary: bool,
     stack: deados_kernel::process::stack::Stack,
     pub(crate) slot: usize,
     pub(crate) pending: Option<Pending>,
     pub(crate) affinity: u64,
     deferred: Option<Deferred>,
-    terminal: Option<arch::faults::UserFault>,
     pub(crate) error_mode: u32,
+    execution_state: deados_kernel::power::ExecutionState,
+    user_apcs: [Option<abi::UserApc>; USER_APC_SLOTS],
     tls: [u64; TLS_SLOTS],
 }
 #[derive(Debug)]
@@ -94,7 +127,19 @@ pub(crate) struct ProcessRuntime {
     read_ahead: ReadAhead,
     file_read_ahead: ReadAhead,
     stack_layout: deados_kernel::process::StackLayout,
+    pub(crate) peb: u64,
+    /// Base of the primary thread's stack reservation.
+    primary_stack: u64,
+    pub(crate) layout: deados_kernel::memory::UserLayout,
+    /// ntdll's KiUserExceptionDispatcher, or zero when the process's ntdll
+    /// has none and faults end the process.
+    pub(crate) dispatcher: u64,
+    static_tls: loader::StaticTls,
     tls_mask: [u64; TLS_SLOTS / 64],
+    /// SetDllDirectoryW's caller-owned text (address, units), if set.
+    pub(crate) dll_directory: Option<(u64, u32)>,
+    /// One process queue, bound on first window creation or message use.
+    pub(crate) gui_thread: Option<ThreadId>,
 }
 struct LiveThread {
     tid: ThreadId,
@@ -140,6 +185,9 @@ pub(crate) struct World {
     pub(crate) processes: ObjectStore<Process<'static, HANDLES>, SLOTS>,
     thread_objects: ObjectStore<ThreadObject, 64>,
     sync_objects: ObjectStore<synchronization::SyncObject, 128>,
+    global_atoms: &'static mut atoms::GlobalAtoms,
+    user_names: &'static mut atoms::GlobalAtoms,
+    properties: &'static mut atoms::Properties,
     section_objects: ObjectStore<sections::Section, 8>,
     section_backings: ObjectStore<sections::Backing, 8>,
     section_views: [[Option<sections::View>; 32]; SLOTS],
@@ -152,7 +200,10 @@ pub(crate) struct World {
     snapshots: ObjectStore<snapshot::Snapshot, 16>,
     pub(crate) scheduler: Scheduler<Task, THREAD_SLOTS, { arch::smp::MAX_CPUS }>,
     pub(crate) registry: Registry<'static, 2>,
-    pub(crate) registry_objects: ObjectStore<RegistryKey<'static>, 64>,
+    pub(crate) registry_objects: ObjectStore<Opened<'static>, 64>,
+    pub(crate) profile: &'static mut Profile,
+    pub(crate) stream_objects: ObjectStore<Endpoint, 32>,
+    pub(crate) streams: &'static mut Streams,
     pub(crate) file_objects: ObjectStore<deados_kernel::io::FileDescription<'static>, 64>,
     pub(crate) process_refs: [Option<Reference>; SLOTS],
     live_threads: [Option<LiveThread>; THREAD_SLOTS],
@@ -161,11 +212,10 @@ pub(crate) struct World {
     used: [bool; SLOTS],
     pub(crate) pids: [u32; SLOTS],
     pub(crate) roles: [usize; SLOTS],
-    pub(crate) modules:
-        [deados_kernel::process::modules::Catalog<'static, { loader::MODULES }>; SLOTS],
+    pub(crate) modules: &'static mut Catalogues,
     image_files: [[Option<loader::OwnedImage>; loader::MODULES]; SLOTS],
     pub(crate) data_modules: [[Option<loader::DataModule>; loader::DATA_MODULES]; SLOTS],
-    pub(crate) module_transactions: [Option<loader::Transaction>; SLOTS],
+    pub(crate) module_transactions: &'static mut Transactions,
     pub(crate) files: crate::init::files::SystemVolume,
     pub(crate) storage: Option<crate::io::DataVolume>,
     // Capturing input buffers is a logical read of the address space,
@@ -304,9 +354,17 @@ pub(crate) unsafe fn run(
     features[2] = cpu.edx & (1 << 8) != 0;
     features[3] = cpu.edx & (1 << 23) != 0;
     features[6] = cpu.edx & (1 << 25) != 0;
+    features[8] = cpu.edx & (1 << 4) != 0; // RDTSC
+    features[9] = true; // Long mode requires PAE.
     features[10] = cpu.edx & (1 << 26) != 0;
     features[12] = true;
+    features[13] = cpu.ecx & 1 != 0; // SSE3
     features[14] = cpu.ecx & (1 << 13) != 0;
+    features[28] = cpu.ecx & (1 << 30) != 0; // RDRAND
+    features[32] = core::arch::x86_64::__cpuid(0x80000001).edx & (1 << 27) != 0; // RDTSCP
+    features[36] = cpu.ecx & (1 << 9) != 0; // SSSE3
+    features[37] = cpu.ecx & (1 << 19) != 0; // SSE4.1
+    features[38] = cpu.ecx & (1 << 20) != 0; // SSE4.2
     let root = deados_abi::ascii_wide::<10>("C:\\Windows");
     let initial = deados_kernel::process::shared_data::initial(
         boot_version,
@@ -333,6 +391,9 @@ pub(crate) unsafe fn run(
         processes: ObjectStore::new().unwrap(),
         thread_objects: ObjectStore::new().unwrap(),
         sync_objects: ObjectStore::new().unwrap(),
+        global_atoms: unsafe { atoms::boot_table() },
+        user_names: unsafe { atoms::boot_user_names() },
+        properties: unsafe { atoms::boot_properties() },
         section_objects: ObjectStore::new().unwrap(),
         section_backings: ObjectStore::new().unwrap(),
         section_views: core::array::from_fn(|_| core::array::from_fn(|_| None)),
@@ -348,6 +409,13 @@ pub(crate) unsafe fn run(
         boot_version,
         registry,
         registry_objects: ObjectStore::new().unwrap(),
+        profile: {
+            let profile = unsafe { &mut *(&raw mut PROFILE) };
+            profile.open(1, &abi::ascii_wide::<8>("Software"), true).unwrap();
+            profile
+        },
+        stream_objects: ObjectStore::new().unwrap(),
+        streams: unsafe { &mut *(&raw mut STREAMS) },
         file_objects: ObjectStore::new().unwrap(),
         process_refs: core::array::from_fn(|_| None),
         live_threads: core::array::from_fn(|_| None),
@@ -356,10 +424,10 @@ pub(crate) unsafe fn run(
         used: [false; SLOTS],
         pids: [0; SLOTS],
         roles: [0; SLOTS],
-        modules: [const { deados_kernel::process::modules::Catalog::new() }; SLOTS],
+        modules: unsafe { &mut *(&raw mut CATALOGUES) },
         image_files: [const { [const { None }; loader::MODULES] }; SLOTS],
         data_modules: [[None; loader::DATA_MODULES]; SLOTS],
-        module_transactions: [const { None }; SLOTS],
+        module_transactions: unsafe { &mut *(&raw mut TRANSACTIONS) },
         files,
         storage,
         paging: paging.map(RefCell::new),
@@ -417,7 +485,7 @@ pub(crate) unsafe fn run(
         crate::syscall::install(dispatch);
         arch::user::install_timer(timer_dispatch);
         arch::faults::install_recovery(stack_growth::recover_page_fault);
-        arch::faults::install_disposition(faults::terminate);
+        arch::faults::install_disposition(faults::dispose);
         arch::user::enter(root, context, teb)
     }
 }
@@ -508,7 +576,11 @@ impl World {
     }
     pub(crate) fn thread_of_pid(&self, pid: u32) -> Option<u32> {
         let slot = self.pids.iter().position(|p| *p == pid)?;
-        self.threads[slot].map(|tid| tid.raw())
+        self.runtimes[slot]
+            .as_ref()?
+            .gui_thread
+            .or(self.threads[slot])
+            .map(|tid| tid.raw())
     }
     pub(crate) fn task_mut(&mut self, slot: usize) -> &mut ProcessRuntime {
         self.runtimes[slot].as_mut().expect("live process runtime")
@@ -626,14 +698,18 @@ impl World {
             return Err(8);
         }
         let mut bitmap = [0u8; 256];
-        // C: persistent store is at most 1 MiB; the borrowed staging
-        // capacity is checked independently. Non-disk sources stay full.
+        // Disk images up to the mounted file owner's 8 MiB transfer bound
+        // retain only discovered metadata. The normal 1 MiB arena is reused;
+        // larger inputs borrow and return a temporary physical run.
         if info.linked && self.files.data(node).is_err() {
-            if let Some(store) = self.storage.as_mut() {
+            if self.storage.is_some() {
                 let bitmap = bitmap
                     .get_mut(..length.div_ceil(4096).div_ceil(8))
                     .ok_or(8u32)?;
-                let bytes = store.stage_image_metadata(node, length, bitmap)?;
+                if length > deados_kernel::io::fs::CAPACITY {
+                    return self.capture_large_disk_image(node, length, bitmap);
+                }
+                let bytes = self.storage.as_mut().unwrap().stage_image_metadata(node, length, bitmap)?;
                 // Reclaim only cache/image frames, without staging IO;
                 // no other operation can overwrite the borrowed staging.
                 let mut snapshot = self.allocate_source_snapshot(bytes)?;
@@ -676,6 +752,57 @@ impl World {
                 .insert(&mut self.memory, node, snapshot, length, None)
         }
     }
+    /// Large files need addressable discovery scratch, not a permanently
+    /// reserved source buffer. Return the exclusive run on every outcome
+    /// before publishing a compact snapshot. Only the marked raw pages are read.
+    fn capture_large_disk_image(
+        &mut self,
+        node: deados_kernel::io::Node<'static>,
+        length: usize,
+        bitmap: &mut [u8],
+    ) -> Result<deados_pe::File<'static>, u32> {
+        let pages = length.div_ceil(4096);
+        let mut allocation = self.memory.allocate_run(pages);
+        if matches!(allocation, Err(deados_kernel::memory::Error::Exhausted)) {
+            let reclaimed = self.reclaim_cache_for(pages, 0, None)
+                + self.reclaim_images_for(pages, 64, "large-source-staging");
+            if reclaimed != 0 {
+                allocation = self.memory.allocate_run(pages);
+            }
+        }
+        let run = allocation.map_err(|_| 8u32)?;
+        let result = (|| -> Result<arch::snapshot::WritableSnapshot, u32> {
+            // SAFETY: the run exclusively owns these RAM pages, reached through
+            // the kernel physical window.
+            // Initialize all bytes before creating a Rust slice; no DMA or
+            // user address space receives the loan. Only marked pages are used.
+            let staging = unsafe {
+                let address = crate::arch::physical::window::<u8>(run.address());
+                core::ptr::write_bytes(address, 0, length);
+                core::slice::from_raw_parts_mut(address, length)
+            };
+            let bytes = self.storage.as_mut().ok_or(126u32)?
+                .stage_large_image_metadata(node, staging, bitmap)?;
+            let mut snapshot = self.allocate_source_snapshot(bytes)?;
+            if deados_pe::pack_discovered_metadata(staging, bitmap, snapshot.bytes_mut()).is_err() {
+                self.image_sources.discard(&mut self.memory, snapshot);
+                return Err(193);
+            }
+            Ok(snapshot)
+        })();
+        self.memory.release_run(run).expect("temporary image staging");
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: large image staging file={:#x} bytes={length} temporary_pages={pages} released=true",
+            node.identifier()
+        );
+        let snapshot = result?;
+        let selected = bitmap.iter().map(|b| b.count_ones() as usize).sum();
+        unsafe {
+            self.image_sources.insert(&mut self.memory, node, snapshot, length, Some(selected))
+        }
+    }
+
     /// Acquire a shared immutable image backing. A native section or a
     /// staged/committed loader module owns one reference; only the backing
     /// owns the underlying volume lease, independent of file handles.
@@ -696,12 +823,16 @@ impl World {
             return Ok((reference, image.file));
         }
         self.files.retain_image(node).map_err(|_| 5u32)?;
-        let result = self.capture_image_source(node).and_then(|file| {
-            self.image_backings
-                .create(image_sources::ImageBacking { node, file })
-                .map(|reference| (reference, file))
-                .map_err(|_| 8u32)
-        });
+        let result = self
+            .ensure_lazy_file(node)
+            .map_err(crate::syscall::process::lookup_status)
+            .and_then(|()| self.capture_image_source(node))
+            .and_then(|file| {
+                self.image_backings
+                    .create(image_sources::ImageBacking { node, file })
+                    .map(|reference| (reference, file))
+                    .map_err(|_| 8u32)
+            });
         if result.is_err() {
             self.files
                 .release_image(node)
@@ -733,6 +864,35 @@ impl World {
         }
     }
 
+    /// A candidate DLL's COFF machine from its headers alone, or None when
+    /// they cannot be read. The module search passes over other machines
+    /// without capturing their images.
+    fn image_machine(&self, node: deados_kernel::io::Node<'static>) -> Option<u16> {
+        let mut header = [0u8; 1024];
+        let count = if let Ok(bytes) = self.files.data(node) {
+            let count = bytes.len().min(header.len());
+            header[..count].copy_from_slice(&bytes[..count]);
+            count
+        } else {
+            let length = self.files.info(node).ok()?.length?;
+            let count = usize::try_from(length).ok()?.min(header.len());
+            self.storage
+                .as_ref()?
+                .read_direct(node, 0, &mut header[..count])
+                .ok()?;
+            count
+        };
+        let header = &header[..count];
+        if header.get(..2)? != b"MZ" {
+            return None;
+        }
+        let at = u32::from_le_bytes(header.get(0x3c..0x40)?.try_into().ok()?) as usize;
+        if header.get(at..at.checked_add(4)?)? != b"PE\0\0" {
+            return None;
+        }
+        Some(u16::from_le_bytes(header.get(at + 4..at + 6)?.try_into().ok()?))
+    }
+
     fn stage_loader_image(
         &mut self,
         node: deados_kernel::io::Node<'static>,
@@ -743,6 +903,16 @@ impl World {
             .position(Option::is_none)
             .ok_or(8u32)?;
         let (reference, file) = self.acquire_image_backing(node)?;
+        // Process admission selects the layout from the executable machine;
+        // a catalogue refuses dependencies for another machine.
+        if !matches!(file.machine(), deados_pe::Machine::Amd64 | deados_pe::Machine::I386) {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: execution machine {:?} recognized but unsupported", file.machine()
+            );
+            self.release_image_backing(reference);
+            return Err(193);
+        }
         self.staged_images[index] = Some(loader::StagedImage { node, reference });
         Ok(file)
     }
@@ -1701,6 +1871,7 @@ impl World {
         let environment = self.boot_environment.clone();
         self.spawn_image(
             node,
+            &units[..path.len()],
             deados_parameters::Input {
                 directory,
                 dll_path: &[],
@@ -1712,25 +1883,30 @@ impl World {
                 environment: environment.view().units(),
             },
             parent,
+            None,
         )
         .map_err(|_| ())
     }
     pub(crate) fn spawn_image(
         &mut self,
         node: deados_kernel::io::Node<'static>,
+        native_path: &[u16],
         parameters: deados_parameters::Input<'_>,
         parent: Option<usize>,
+        class: Option<PriorityClass>,
     ) -> Result<abi::Spawned, u32> {
         assert!(self.staged_images.iter().all(Option::is_none));
-        let result = self.spawn_image_inner(node, parameters, parent);
+        let result = self.spawn_image_inner(node, native_path, parameters, parent, class);
         self.finish_loader_images();
         result
     }
     fn spawn_image_inner(
         &mut self,
         node: deados_kernel::io::Node<'static>,
+        native_path: &[u16],
         parameters: deados_parameters::Input<'_>,
         parent: Option<usize>,
+        class: Option<PriorityClass>,
     ) -> Result<abi::Spawned, u32> {
         if self.power.action().is_some() {
             return Err(1115);
@@ -1777,8 +1953,12 @@ impl World {
             stack,
             files,
             bootstrap,
-        } = loader::prepare(self, &token, node)?;
-        let mut regions = deados_kernel::memory::Regions::<256>::new();
+            dispatcher,
+            layout,
+            static_tls,
+        } = loader::prepare(self, &token, node, native_path)?;
+        let compat = layout == deados_kernel::memory::UserLayout::Compat32;
+        let mut regions = deados_kernel::memory::Regions::<256>::for_layout(layout);
         for index in 0..catalog.len() {
             let module = catalog.get(index).ok_or(193u32)?;
             regions
@@ -1790,58 +1970,111 @@ impl World {
                 })
                 .map_err(|_| 8u32)?;
         }
+        // Native processes keep their fixed stack and startup addresses; a
+        // 32-bit process places both below its 4 GiB layout limit.
+        let stack_base = if compat {
+            regions
+                .choose(0, stack.reserve, Protection::ReadWrite)
+                .map_err(|_| 8u32)?
+                .base
+        } else {
+            STACK
+        };
         regions
             .insert(deados_kernel::memory::Region {
-                base: STACK,
+                base: stack_base,
                 bytes: stack.reserve,
                 kind: deados_kernel::memory::RegionKind::Stack,
                 allocation_protection: Protection::ReadWrite,
             })
             .map_err(|_| 8u32)?;
+        let stack_top = stack_base + stack.reserve;
+        let image_base = catalog.get(0).expect("admitted executable").base;
         let startup = unsafe { &mut *(&raw mut STARTUP) };
-        let startup_bytes = deados_kernel::process::startup::build(
-            parameters,
-            catalog.get(0).expect("admitted executable").base,
-            STACK + stack.reserve - stack.commit,
-            stack.commit,
-            self.boot_version,
-            arch::smp::online_count(),
-            startup,
-        )
-        .map_err(|_| 8u32)?;
+        let (startup_base, startup_bytes, teb) = if compat {
+            use deados_kernel::process::startup;
+            let base = regions
+                .choose(0, static_tls.range(startup::CAPACITY32 as u64).end, Protection::ReadWrite)
+                .map_err(|_| 8u32)?
+                .base;
+            let placement = startup::build32(
+                parameters,
+                startup::Startup32 {
+                    base,
+                    image: image_base,
+                    stack_base,
+                    stack_limit: stack_top - stack.commit,
+                    stack_top,
+                    version: self.boot_version,
+                    processors: arch::smp::online_count(),
+                    // Replaced below once the process and thread IDs exist.
+                    process_id: u32::MAX,
+                    thread_id: u32::MAX,
+                },
+                (&mut startup[..startup::CAPACITY32]).try_into().unwrap(),
+            )
+            .map_err(|_| 8u32)?;
+            (base, placement.bytes, u64::from(placement.teb))
+        } else {
+            let bytes = deados_kernel::process::startup::build(
+                parameters,
+                image_base,
+                stack_top - stack.commit,
+                stack.commit,
+                self.boot_version,
+                arch::smp::online_count(),
+                (&mut startup[..deados_kernel::process::startup::CAPACITY])
+                    .try_into()
+                    .unwrap(),
+            )
+            .map_err(|_| 8u32)?;
+            (
+                deados_kernel::process::startup::BASE,
+                bytes,
+                deados_kernel::process::startup::TEB,
+            )
+        };
+        let tls_range = static_tls.range(startup_base + startup_bytes as u64);
+        if !tls_range.is_empty() {
+            use deados_kernel::process::startup::{TEB32_STATIC_TLS, TEB64_STATIC_TLS};
+            let (field, width) = if compat { (TEB32_STATIC_TLS, 4) } else { (TEB64_STATIC_TLS, 8) };
+            let offset = 4096 + field;
+            startup[offset..offset + width].copy_from_slice(&tls_range.start.to_le_bytes()[..width]);
+        }
         regions
             .insert(deados_kernel::memory::Region {
-                base: deados_kernel::process::startup::BASE,
-                bytes: startup_bytes as u64,
+                base: startup_base,
+                bytes: tls_range.end - startup_base,
                 kind: deados_kernel::memory::RegionKind::ProcessData,
                 allocation_protection: Protection::ReadWrite,
             })
             .map_err(|_| 8u32)?;
-        let mut demand = MappingDemand::new_process();
+        let mut demand = MappingDemand::new_process_for(layout);
         for index in 0..catalog.len() {
             let module = catalog.get(index).unwrap();
             deados_kernel::process::include_image_demand(&module.file, module.base, &mut demand)
                 .map_err(|_| 8u32)?;
         }
         demand
-            .include(deados_kernel::process::startup::BASE, startup_bytes as u64)
+            .include(startup_base, startup_bytes as u64)
             .map_err(|_| 8u32)?;
+        if !tls_range.is_empty() {
+            demand.include(tls_range.start, tls_range.end - tls_range.start).map_err(|_| 8u32)?;
+        }
         demand
-            .include(STACK + stack.reserve - stack.commit, stack.commit)
+            .include(stack_top - stack.commit, stack.commit)
             .map_err(|_| 8u32)?;
         let identity = loader::validate_process(&catalog)?;
         let space = self
             .loader_mapping("process", demand, |world, prefer_disk| {
-                let mut builder = SpaceBuilder::<INLINE_MAPPINGS>::new_dynamic(
-                    physical::kernel_directories(),
+                let mut builder = SpaceBuilder::<INLINE_MAPPINGS>::new_dynamic_for(
+                    layout,
+                    physical::kernel_links(),
                     &mut world.memory,
                     physical::mapping_metadata,
                     physical::table_io(),
                 )?;
-                builder.system_data(
-                    world.shared_data.as_ref().expect("system-data owner"),
-                    physical::system_supervisor_directory(),
-                )?;
+                builder.system_data(world.shared_data.as_ref().expect("system-data owner"))?;
                 let pool = &mut world.image_pool;
                 loader::map_images(
                     &catalog,
@@ -1854,14 +2087,17 @@ impl World {
                 )?;
                 for offset in (0..startup_bytes).step_by(4096) {
                     builder.map(
-                        deados_kernel::process::startup::BASE + offset as u64,
+                        startup_base + offset as u64,
                         Protection::ReadWrite,
                         &startup[offset..offset + 4096],
                         &mut Physical,
                     )?;
                 }
+                for address in tls_range.clone().step_by(4096) {
+                    builder.map(address, Protection::ReadWrite, &[], &mut Physical)?;
+                }
                 for offset in (stack.reserve - stack.commit..stack.reserve).step_by(4096) {
-                    builder.map(STACK + offset, Protection::ReadWrite, &[], &mut Physical)?;
+                    builder.map(stack_base + offset, Protection::ReadWrite, &[], &mut Physical)?;
                 }
                 Ok(builder.seal())
             })
@@ -1878,33 +2114,25 @@ impl World {
                 return Err(8);
             }
         };
-        let affinity = parent.map_or_else(system_affinity, |parent| {
+        let creator = parent.map(|parent| {
             self.processes
                 .inspect(self.process_refs[parent].as_ref().unwrap())
                 .unwrap()
-                .affinity()
         });
+        let affinity = creator.map_or_else(system_affinity, Process::affinity);
+        let class = class.unwrap_or_else(|| {
+            creator.map_or(PriorityClass::Normal, |p| p.priority_class().inherited())
+        });
+        process.set_priority_class(class);
         process.replace_affinity(affinity);
         process.accounting.created = self.clock.file_time().unwrap_or(0) as u64;
         process
             .accounting
             .mapped(space.page_count(), space.private_page_count());
         let pid = process.id().raw();
-        if let Some(parent) = parent {
-            process
-                .set_parent(
-                    self.processes
-                        .inspect(self.process_refs[parent].as_ref().unwrap())
-                        .unwrap()
-                        .id(),
-                )
-                .expect("unpublished process parent");
-            process.replace_error_mode(
-                self.processes
-                    .inspect(self.process_refs[parent].as_ref().unwrap())
-                    .unwrap()
-                    .error_mode(),
-            );
+        if let Some(creator) = creator {
+            process.set_parent(creator.id()).expect("unpublished process parent");
+            process.replace_error_mode(creator.error_mode());
         }
         let reference = match self.processes.create(process) {
             Ok(reference) => reference,
@@ -1923,24 +2151,40 @@ impl World {
             read_ahead: ReadAhead::default(),
             file_read_ahead: ReadAhead::default(),
             stack_layout: stack,
+            peb: startup_base,
+            primary_stack: stack_base,
+            layout,
+            dispatcher,
+            static_tls,
             tls_mask: [0; TLS_SLOTS / 64],
+            dll_directory: None,
+            gui_thread: None,
         });
+        // The 32-bit entry sees a return-address slot; the native entry also
+        // receives its four-register home area.
+        let registers = if compat {
+            Context::new32(entry as u32, (stack_top - 4) as u32)
+        } else {
+            Context::new(entry, stack_top - 40)
+        };
         let task = Task {
-            registers: Context::new(entry, STACK + stack.reserve - 40),
-            teb: deados_kernel::process::startup::TEB,
-            stack: deados_kernel::process::stack::Stack::new(STACK, stack)
+            registers,
+            teb,
+            primary: true,
+            stack: deados_kernel::process::stack::Stack::new(stack_base, stack)
                 .expect("validated stack reservation"),
             slot,
             pending: None,
             affinity,
             deferred: None,
-            terminal: None,
             error_mode: 0,
+            execution_state: Default::default(),
+            user_apcs: [None; USER_APC_SLOTS],
             tls: [0; TLS_SLOTS],
         };
         let tid = match self
             .scheduler
-            .spawn(&mut self.processes, &reference, task, 8)
+            .spawn(&mut self.processes, &reference, task, class.base())
         {
             Ok(tid) => tid,
             Err((_, _)) => {
@@ -2019,24 +2263,23 @@ impl World {
                 .handles_mut() = book;
         }
         let space = self.task(slot).space.as_ref().unwrap();
-        physical::write_user(
-            space,
-            deados_kernel::process::startup::TEB + 0x40,
-            &u64::from(pid).to_le_bytes(),
-        )
-        .expect("unpublished TEB process ID");
-        physical::write_user(
-            space,
-            deados_kernel::process::startup::TEB + 0x48,
-            &u64::from(tid.raw()).to_le_bytes(),
-        )
-        .expect("unpublished TEB thread ID");
+        // TEB.ClientId: two pointer-sized IDs at 0x40 (x64) or 0x20 (x86).
+        let written = if compat {
+            physical::write_user(space, teb + 0x20, &pid.to_le_bytes()).and_then(|()| {
+                physical::write_user(space, teb + 0x24, &tid.raw().to_le_bytes())
+            })
+        } else {
+            physical::write_user(space, teb + 0x40, &u64::from(pid).to_le_bytes()).and_then(
+                |()| physical::write_user(space, teb + 0x48, &u64::from(tid.raw()).to_le_bytes()),
+            )
+        };
+        written.expect("unpublished TEB client ID");
         self.used[slot] = true;
         self.pids[slot] = pid;
         self.roles[slot] = role;
         self.publish_loader_images(slot, files);
         self.modules[slot] = catalog;
-        self.module_transactions[slot] = Some(loader::Transaction::startup());
+        self.module_transactions[slot] = Some(loader::Transaction::startup(tid));
         self.threads[slot] = Some(tid);
         self.process_refs[slot] = Some(reference);
         self.live_threads[thread_index] = Some(LiveThread {
@@ -2129,11 +2372,15 @@ impl World {
             } else if self.section_objects.inspect(object).is_ok() {
                 self.close_section(&mut book, handle)?;
                 Ok(None)
+            } else if self.stream_objects.inspect(object).is_ok() {
+                let _ = book.close(&mut self.stream_objects, handle).map_err(|_| 0xc0000008u32)?;
+                Ok(None)
             } else if self.file_objects.inspect(object).is_ok() {
                 if let Some(description) = book
                     .close(&mut self.file_objects, handle)
                     .map_err(|_| 0xc0000008u32)?
                 {
+                    self.streams.retire(description.description_id());
                     let node = description.node();
                     let info = self.files.info(node).map_err(|_| 0xc0000008u32)?;
                     let removed = if info.deleted && info.linked && info.descriptions == 1 {
@@ -2183,6 +2430,7 @@ impl World {
             .accounting;
         accounting.exited = self.clock.file_time().unwrap_or(0) as u64;
         self.gui.remove_owner(self.pids[slot]);
+        self.retire_properties();
         self.gui.present(&mut self.display, &mut self.cursor);
         while let Some(handle) = self
             .processes
@@ -2337,6 +2585,8 @@ impl World {
             0,
             "all registry handles retired"
         );
+        assert_eq!(self.stream_objects.statistics().objects, 0, "pipe ends retired");
+        assert!(self.streams.unlocked(), "range locks retired");
         assert_eq!(
             self.file_objects.statistics().objects,
             0,
@@ -2394,6 +2644,7 @@ impl World {
         arch::power::finish(action, self.sleep)
     }
     pub(crate) fn pump(&mut self) {
+        self.clock.service_speaker();
         self.maintain_volume_cache();
         self.maintain_file_cache();
         self.maintain_image_pressure();
@@ -2404,6 +2655,7 @@ impl World {
             self.clock.file_time().unwrap_or(0) as u64,
         );
         while let Some(event) = self.input.as_mut().and_then(Controller::next) {
+            self.power.user_activity(self.clock.milliseconds());
             if let deados_kernel::drivers::input::Event::Pointer(pointer) = event {
                 let _ = self.cursor.move_relative(
                     &mut self.display,
@@ -2423,7 +2675,9 @@ impl World {
                 }
             }
         }
-        self.gui.tick(self.clock.milliseconds());
+        if self.gui.tick(self.clock.milliseconds()) {
+            self.gui.present(&mut self.display, &mut self.cursor);
+        }
         for index in 0..THREAD_SLOTS {
             let Some(thread) = self.live_threads[index].as_ref() else {
                 continue;
@@ -2431,8 +2685,15 @@ impl World {
             let (slot, tid) = (thread.slot, thread.tid);
             let pending = self.scheduler.context_mut(tid).unwrap().pending.take();
             match pending {
-                Some(Pending::Message(address)) => {
-                    if let Some(message) = self.gui.receive(self.pids[slot]) {
+                Some(Pending::Loader) => {
+                    if self.loader_waits(slot, tid) {
+                        self.scheduler.context_mut(tid).unwrap().pending = Some(Pending::Loader);
+                    } else {
+                        self.complete_wait(tid, 0);
+                    }
+                }
+                Some(Pending::Message(address, filter)) => {
+                    if let Some(message) = self.gui.read_message(self.pids[slot], filter, true) {
                         let delivered = self.write(slot, address, &message).is_ok();
                         let status = if !delivered {
                             u64::MAX
@@ -2444,7 +2705,7 @@ impl World {
                         self.complete_wait(tid, status);
                     } else {
                         self.scheduler.context_mut(tid).unwrap().pending =
-                            Some(Pending::Message(address));
+                            Some(Pending::Message(address, filter));
                     }
                 }
                 Some(Pending::Wait(request)) => {
@@ -2507,13 +2768,7 @@ impl World {
                     task.deferred = Some(Deferred::PageFault(fault));
                 }
                 arch::smp::UserReturn::Fault(fault) => {
-                    let _ = writeln!(
-                        Serial::emergency(),
-                        "deados: cpu {cpu} deferred user fault vector={} rip={:#x}",
-                        fault.vector,
-                        fault.rip
-                    );
-                    task.terminal = Some(fault);
+                    task.deferred = Some(Deferred::Exception(fault));
                 }
             }
             self.scheduler.yield_on(cpu).expect("joined AP context");
@@ -2525,22 +2780,6 @@ impl World {
             accounting.user_ticks = accounting.user_ticks.saturating_add(result.elapsed);
         }
         assert!(!arch::smp::user_roots_live());
-    }
-
-    /// Apply terminal AP exceptions only after every AP and the BSP user
-    /// root have been retired. All threads of the process are now stopped.
-    pub(crate) fn retire_remote_faults(&mut self) {
-        for slot in 0..SLOTS {
-            let fault = self
-                .live_threads
-                .iter()
-                .flatten()
-                .filter(|t| t.slot == slot)
-                .find_map(|t| self.scheduler.context(t.tid).unwrap().terminal);
-            if let Some(fault) = fault {
-                faults::kill(self, slot, fault);
-            }
-        }
     }
 
     /// Execute captured services under the BSP owner without executing user
@@ -2562,16 +2801,22 @@ impl World {
                 Deferred::Syscall => crate::syscall::session::service(self, frame),
                 Deferred::PageFault(fault) => {
                     if !self.recover_user_fault(fault) {
-                        faults::kill(
-                            self,
-                            slot,
-                            arch::faults::UserFault {
-                                vector: 14,
-                                error: fault.error,
-                                rip: fault.rip,
-                                address: fault.address,
-                            },
-                        );
+                        let fault = arch::faults::UserFault {
+                            vector: 14,
+                            error: fault.error,
+                            rip: fault.rip,
+                            address: fault.address,
+                        };
+                        let mut context = frame;
+                        if self.dispatch_fault(slot, fault, &mut context) {
+                            self.scheduler.current_context_mut().unwrap().registers = context;
+                        }
+                    }
+                }
+                Deferred::Exception(fault) => {
+                    let mut context = frame;
+                    if self.dispatch_fault(slot, fault, &mut context) {
+                        self.scheduler.current_context_mut().unwrap().registers = context;
                     }
                 }
             }
@@ -2610,7 +2855,7 @@ impl World {
                         task.deferred.is_none()
                             && task.affinity & (1u64 << (mask & ((1 << cpu) - 1)).count_ones()) != 0
                     },
-                    |task| task.teb != deados_kernel::process::startup::TEB,
+                    |task| !task.primary,
                 )
                 .expect("AP dispatch")
             else {
@@ -2630,7 +2875,6 @@ impl World {
 
     pub(crate) fn next(&mut self) -> (u64, *const Context, u64) {
         loop {
-            self.retire_remote_faults();
             self.pump();
             self.drain_deferred();
             self.pump();
@@ -2647,7 +2891,7 @@ impl World {
                     |task| {
                         arch::smp::online_count() > 1
                             && prefer
-                            && task.teb == deados_kernel::process::startup::TEB
+                            && task.primary
                     },
                 )
                 .expect("BSP dispatch")
@@ -2745,8 +2989,11 @@ impl World {
         let commit_available = limit
             .saturating_sub(mapped)
             .min(self.memory.private_commit_available());
-        // Regions admits reservations from 4 GiB up to the lower canonical end.
-        let virtual_total = (1u64 << 47) - (1u64 << 32);
+        // NT reports the span from the lowest to the highest user address
+        // (x64: 0x7FFFFFFE0000, WoW64 without large-address awareness:
+        // 0x7FFE0000).
+        let layout = task.regions.layout();
+        let virtual_total = layout.end() - layout.start();
         [
             total,
             free,
@@ -2854,7 +3101,6 @@ unsafe fn timer_dispatch(frame: Context) -> *const Context {
     assert_eq!(physical::current_root(), root);
     Physical.retire(root).expect("timer kernel root");
     world.scheduler.current_context_mut().unwrap().registers = frame;
-    world.retire_remote_faults();
     if world.scheduler.current().is_some() {
         world.scheduler.yield_current().expect("timer quantum");
     }

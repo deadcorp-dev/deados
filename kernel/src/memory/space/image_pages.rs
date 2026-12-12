@@ -55,6 +55,9 @@ pub(super) fn map_paged_image<const N: usize>(
         &[u8],
     ) -> Result<Option<SharedFrame>, SpaceError>,
 ) -> Result<(), SpaceError> {
+    if image.address_layout() != tables.layout() {
+        return Err(SpaceError::Initialization);
+    }
     let result = (|| {
         image.plan().patch_from(
             &mut Overlay {

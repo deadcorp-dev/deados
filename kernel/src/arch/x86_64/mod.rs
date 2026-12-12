@@ -1,5 +1,6 @@
 //! CPU and hardware primitives; no process, registry or GUI policy.
 use core::arch::{asm, global_asm};
+pub(crate) mod compatibility;
 pub(crate) mod faults;
 pub(crate) mod interrupts;
 pub(crate) mod apic_irq;
@@ -12,7 +13,7 @@ pub(crate) mod user;
 global_asm!(include_str!("entry.S"));
 
 /// Called once on the sole boot CPU, with interrupts disabled and permanent
-/// kernel storage identity mapped. No other CPU or descriptor writer exists.
+/// kernel storage mapped in the upper half. No other CPU or descriptor writer exists.
 pub(crate) unsafe fn initialize() {
     let control0: u64;
     let control4: u64;
@@ -35,6 +36,7 @@ pub(crate) unsafe fn initialize() {
     );
     unsafe {
         faults::install();
+        physical::retire_boot_identity();
         interrupts::initialize();
     }
 }
@@ -104,7 +106,8 @@ pub(crate) fn idle() {
     interrupts::idle();
 }
 
-/// Turn the bootstrap identity entries for a device aperture into UC/NX pages.
+/// Turn the boot directory entries for a device aperture into UC/NX pages.
+/// The directories back the kernel physical-memory window.
 /// The caller grants sole table ownership and an MMIO interval disjoint from
 /// executable code and ordinary RAM. No user mapping or active AP exists yet.
 pub(crate) unsafe fn map_mmio(start: u64, end: u64) {
@@ -119,23 +122,27 @@ pub(crate) unsafe fn map_mmio(start: u64, end: u64) {
         unsafe {
             let slot = entries.add(index);
             slot.write(slot.read() | (1 << 63) | 0x18);
-            asm!("invlpg [{}]", in(reg) (index as u64)<<21, options(nostack, preserves_flags));
+            asm!(
+                "invlpg [{}]",
+                in(reg) physical::window::<u8>((index as u64) << 21),
+                options(nostack, preserves_flags)
+            );
         }
     }
 }
 
-/// Borrow the bootloader's permanent, immutable information block. Entry's
-/// supervisor identity map covers the entire bounded interval.
+/// Borrow the bootloader's permanent, immutable information block through
+/// the kernel window, which covers the entire bounded interval.
 pub(crate) unsafe fn boot_bytes(address: u32) -> Result<&'static [u8], &'static str> {
     let start = u64::from(address);
     if start < 0x1000 || start & 7 != 0 || start >= (1 << 32) - 8 {
         return Err("boot pointer");
     }
     // SAFETY: the trusted assembly/GRUB handoff grants initialized header bytes.
-    let size = unsafe { (start as *const u32).read() } as u64;
+    let size = unsafe { physical::window::<u32>(start).read() } as u64;
     if !(16..=1 << 20).contains(&size) || start.checked_add(size).is_none_or(|end| end > 1 << 32) {
         return Err("boot extent");
     }
     // SAFETY: GRUB retains the complete declared block; only this boot owner borrows it.
-    Ok(unsafe { core::slice::from_raw_parts(start as *const u8, size as usize) })
+    Ok(unsafe { core::slice::from_raw_parts(physical::window::<u8>(start), size as usize) })
 }

@@ -27,6 +27,7 @@ impl Devices {
     pub(crate) unsafe fn start(
         registry: &Registry<'static, 2>,
         mode: Framebuffer,
+        screen: u64,
         bochs: Option<crate::drivers::bochs::Bochs>,
         device_start: u64,
         device_end: u64,
@@ -97,7 +98,7 @@ impl Devices {
             )
             .unwrap();
         let display_owner = manager.start(display, registry, display_service, || {
-            Ok(Some(unsafe { Display::claim(mode, bochs) }))
+            Ok(Some(unsafe { Display::claim(mode, screen, bochs) }))
         });
         report(&manager, display);
         let display_owner = display_owner

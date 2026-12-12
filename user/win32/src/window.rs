@@ -27,6 +27,10 @@ pub(crate) struct Position {
     pub height: i32,
     pub flags: u32,
 }
+const _: () = {
+    assert!(size_of::<Position>() == if cfg!(target_pointer_width = "64") { 40 } else { 28 });
+    assert!(core::mem::offset_of!(Position, flags) == size_of::<Handle>() * 2 + 16);
+};
 #[repr(C)]
 struct ClientCalculation {
     rectangles: [Rect; 3],
@@ -132,6 +136,56 @@ unsafe fn update_resize(drag: Resize, point: Point) {
     }
 }
 
+pub(super) const MINIMUM_TRACK: deados_bindings::Point = deados_bindings::Point { x: 120, y: 80 };
+
+pub(super) unsafe fn tracking_limits(window: Handle) -> deados_bindings::MinMaxInfo {
+    let screen = deados_bindings::Point {
+        x: unsafe { GetSystemMetrics(0) },
+        y: unsafe { GetSystemMetrics(1) },
+    };
+    let mut limits = deados_bindings::MinMaxInfo {
+        maximum_size: screen,
+        minimum_track_size: MINIMUM_TRACK,
+        maximum_track_size: screen,
+        ..deados_bindings::MinMaxInfo::default()
+    };
+    unsafe { SendMessageW(window, 0x24, 0, (&raw mut limits) as isize) };
+    limits
+}
+
+// The HWND must exist when the application receives WM_GETMINMAXINFO.
+// Resize the provisional surface without sending placement notifications
+// before WM_NCCREATE. A callback can destroy the window synchronously.
+pub(super) unsafe fn initial_size(
+    window: Handle,
+    requested: (i32, i32),
+    provisional: &abi::Create,
+) -> Option<(i32, i32)> {
+    let limits = unsafe { tracking_limits(window) };
+    unsafe { window_record(window) }?;
+    let min = limits.minimum_track_size;
+    let max = limits.maximum_track_size;
+    let width = requested.0.min(max.x).max(min.x).max(32);
+    let height = requested.1.min(max.y).max(min.y).max(48);
+    if (width, height) != (provisional.width, provisional.height) {
+        let position = abi::MoveWindow {
+            x: provisional.x,
+            y: provisional.y,
+            width,
+            height,
+            repaint: 0,
+        };
+        if native(abi::MOVE_WINDOW, window as u64, (&raw const position) as u64, 0) != 1 {
+            unsafe {
+                destroy(window, false);
+                SetLastError(8);
+            }
+            return None;
+        }
+    }
+    Some((width, height))
+}
+
 pub(crate) unsafe fn nonclient_sizing(
     window: Handle,
     msg: u32,
@@ -144,15 +198,7 @@ pub(crate) unsafe fn nonclient_sizing(
         }
         if msg == 0xa1 && (10..=17).contains(&wp) {
             let outer = sizing_target(window)?;
-            let mut limits = deados_bindings::MinMaxInfo {
-                minimum_track_size: deados_bindings::Point { x: 120, y: 80 },
-                maximum_track_size: deados_bindings::Point {
-                    x: GetSystemMetrics(0),
-                    y: GetSystemMetrics(1),
-                },
-                ..deados_bindings::MinMaxInfo::default()
-            };
-            SendMessageW(window, 0x24, 0, (&raw mut limits) as isize);
+            let limits = tracking_limits(window);
             if sizing_target(window).is_none() {
                 return Some(0);
             }
@@ -202,6 +248,9 @@ pub(crate) unsafe fn nonclient_sizing(
     }
 }
 pub(crate) fn insets(record: Window) -> (i32, i32) {
+    if record.full_client && record.style & WS_CAPTION == WS_CAPTION {
+        return (0, 0);
+    }
     let border = if record.style & WS_CAPTION == WS_CAPTION {
         abi::FRAME_BORDER
     } else {
@@ -285,11 +334,29 @@ pub unsafe extern "system" fn MoveWindow(
     height: i32,
     repaint: i32,
 ) -> i32 {
+    let mut position = Position {
+        window,
+        after: 0,
+        x,
+        y,
+        width,
+        height,
+        flags: 0x14 | if repaint == 0 { 8 } else { 0 },
+    };
+    unsafe { placement::apply(core::slice::from_mut(&mut position)) }
+}
+
+pub(super) unsafe fn prepare_position(position: &mut Position, mode: &mut u32) -> i32 {
+    let window = position.window;
     unsafe {
         let Some(record) = window_record(window) else {
             SetLastError(1400);
             return 0;
         };
+        if !placement::supported(record, position.after, position.flags) {
+            SetLastError(50);
+            return 0;
+        }
         let mut old = Rect::default();
         if GetWindowRect(window, &mut old) == 0 {
             return 0;
@@ -307,24 +374,15 @@ pub unsafe extern "system" fn MoveWindow(
             let (left, top) = insets(parent);
             origin = (rect.left + left, rect.top + top);
         }
-        let mut position = Position {
-            window,
-            after: 0,
-            x,
-            y,
-            width,
-            height,
-            flags: 0x14 | if repaint == 0 { 8 } else { 0 },
-        };
-        SendMessageW(window, 0x46, 0, &mut position as *mut Position as isize);
-        if window_record(window).is_none() {
+        if position.flags & 0x400 == 0 {
+            SendMessageW(window, 0x46, 0, position as *mut Position as isize);
+        }
+        let Some(record) = window_record(window) else {
             SetLastError(1400);
             return 0;
-        }
-        if position.flags & !0x1f != 0
-            || position.flags & 0x14 != 0x14
+        };
+        if !placement::supported(record, position.after, position.flags)
             || position.window != window
-            || position.after != 0
         {
             SetLastError(50);
             return 0;
@@ -336,6 +394,14 @@ pub unsafe extern "system" fn MoveWindow(
         if position.flags & 2 != 0 {
             position.x = old.left - origin.0;
             position.y = old.top - origin.1;
+        }
+        // An application may lay itself out again from WM_SIZE. Only notify
+        // changes that remain after WM_WINDOWPOSCHANGING and normalization.
+        if (position.width, position.height) == (old.right - old.left, old.bottom - old.top) {
+            position.flags |= 1;
+        }
+        if (position.x, position.y) == (old.left - origin.0, old.top - origin.1) {
+            position.flags |= 2;
         }
         let outer = Rect {
             left: position.x.saturating_add(origin.0),
@@ -349,11 +415,14 @@ pub unsafe extern "system" fn MoveWindow(
                 .saturating_add(origin.1)
                 .saturating_add(position.height),
         };
-        if position.width != old.right - old.left || position.height != old.bottom - old.top {
+        if position.flags & 0x20 != 0
+            || position.width != old.right - old.left
+            || position.height != old.bottom - old.top
+        {
             let expected = client_rectangle(record, outer);
             let mut calculation = ClientCalculation {
                 rectangles: [outer, old, client_rectangle(record, old)],
-                position: &mut position,
+                position,
             };
             let result = SendMessageW(window, 0x83, 1, &mut calculation as *mut _ as isize);
             if window_record(window).is_none() {
@@ -361,46 +430,35 @@ pub unsafe extern "system" fn MoveWindow(
                 return 0;
             }
             let client = calculation.rectangles[0];
-            if result != 0
-                || (client.left, client.top, client.right, client.bottom)
-                    != (expected.left, expected.top, expected.right, expected.bottom)
+            let bounds = |r: Rect| (r.left, r.top, r.right, r.bottom);
+            // The Windows comparison also accepts all four alignment bits
+            // with an unchanged outer rectangle. Repaint the full client in
+            // that case; no individual edge has unambiguous precedence.
+            let align_all = result == 0xf0 && position.flags & 8 == 0;
+            if (result == 0 || align_all)
+                && bounds(client) == bounds(outer)
+                && record.style & 0x40000000 == 0
+                && record.exstyle & 0x200 == 0
+                && record.menu == 0
             {
+                if !record.full_client {
+                    *mode |= abi::MOVE_CLIENT_ONLY;
+                } else if align_all {
+                    *mode |= abi::MOVE_DISCARD;
+                }
+            } else if result != 0 || bounds(client) != bounds(expected) {
                 SetLastError(50);
                 return 0;
-            }
-        }
-        let packet = abi::MoveWindow {
-            x: position.x,
-            y: position.y,
-            width: position.width,
-            height: position.height,
-            repaint: u32::from(position.flags & 8 == 0),
-        };
-        if native(
-            abi::MOVE_WINDOW,
-            window as u64,
-            &packet as *const _ as u64,
-            0,
-        ) == u64::MAX
-        {
-            SetLastError(8);
-            return 0;
-        }
-        SendMessageW(window, 0x47, 0, &position as *const _ as isize);
-        if packet.repaint != 0 && window_record(window).is_some() {
-            SendMessageW(window, 0xf, 0, 0);
-            if GetMenu(window) != 0 {
-                DrawMenuBar(window);
             }
         }
         1
     }
 }
 
-fn extra(record: Window, index: i32) -> Option<*mut isize> {
+fn extra<T>(record: Window, index: i32) -> Option<*mut T> {
     let offset = usize::try_from(index).ok()?;
-    (offset.checked_add(core::mem::size_of::<isize>())? <= record.extra_bytes)
-        .then(|| (record.extra + offset) as *mut isize)
+    (offset.checked_add(core::mem::size_of::<T>())? <= record.extra_bytes)
+        .then(|| (record.extra + offset) as *mut T)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetWindowLongPtrW(window: Handle, index: i32) -> isize {
@@ -429,7 +487,7 @@ pub unsafe extern "system" fn GetWindowLongPtrW(window: Handle, index: i32) -> i
         -8 => record.parent as isize,
         -6 => record.instance as isize,
         -4 => record.procedure.map_or(0, |p| p as usize as isize),
-        _ => match extra(record, index) {
+        _ => match extra::<isize>(record, index) {
             Some(pointer) => unsafe { pointer.read_unaligned() },
             None => {
                 unsafe { SetLastError(1413) };
@@ -453,12 +511,35 @@ pub unsafe extern "system" fn SetWindowLongPtrW(window: Handle, index: i32, valu
             unsafe { SetLastError(87) };
             return 0;
         }
+        -16 if record.style & WS_CAPTION == WS_CAPTION
+            && record.style & 0x40000000 == 0
+            && record.menu == 0
+            && record.exstyle & 0x200 == 0
+            && value as u32 == record.style & !WS_CAPTION =>
+        {
+            // STYLESTRUCT consists of two DWORDs, including on 64-bit Windows.
+            let mut styles = [record.style, value as u32];
+            unsafe {
+                SendMessageW(window, 0x7c, index as usize, styles.as_mut_ptr() as isize);
+            }
+            if !unsafe { window_record(window) }.is_some_and(|w| w.style == record.style)
+                || styles[1] != value as u32
+            {
+                unsafe { SetLastError(50) };
+                return 0;
+            }
+            unsafe {
+                change_window(window, |w| w.style = styles[1]);
+                SendMessageW(window, 0x7d, index as usize, styles.as_mut_ptr() as isize);
+            }
+            return record.style as isize;
+        }
         -20 | -16 | -8 => {
             unsafe { SetLastError(50) };
             return 0;
         }
         _ => {
-            let Some(pointer) = extra(record, index) else {
+            let Some(pointer) = extra::<isize>(record, index) else {
                 unsafe { SetLastError(1413) };
                 return 0;
             };
@@ -494,6 +575,20 @@ pub unsafe extern "system" fn CallWindowProcW(
         }
     }
 }
+/// Retire provider records while the owning thread can still run callbacks.
+/// The kernel separately retires any remaining windows at thread exit.
+pub(crate) unsafe fn detach_thread() {
+    if unsafe { GetCurrentThreadId() } != queue::thread() {
+        return;
+    }
+    for i in 0..WINDOW_CAPACITY {
+        let id = unsafe { (*(&raw const WINDOWS).cast::<Window>().add(i)).id };
+        if id != 0 {
+            unsafe { destroy(id, true) };
+        }
+    }
+}
+
 pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
     let Some(_) = (unsafe { window_record(window) }) else {
         unsafe { SetLastError(1400) };
@@ -534,6 +629,8 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
         return 1;
     };
     unsafe {
+        update::release(record);
+        modal::release_modeless(window);
         crate::menu::bar::release_window(window);
         if RESIZING.is_some_and(|drag| drag.window == window) {
             RESIZING = None;
@@ -546,5 +643,50 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
             HeapFree(GetProcessHeap(), 0, record.extra as *mut core::ffi::c_void);
         }
     }
+    crate::ole::remove_drop(window);
     i32::from(result != u64::MAX)
+}
+
+unsafe fn window_long(window: Handle, index: i32, value: Option<i32>) -> i32 {
+    if index < 0 {
+        if index == -4 && cfg!(target_pointer_width = "64") {
+            unsafe { SetLastError(1413) };
+            return 0;
+        }
+        return unsafe {
+            match value {
+                Some(v) => SetWindowLongPtrW(window, index, v as isize) as i32,
+                None => GetWindowLongPtrW(window, index) as i32,
+            }
+        };
+    }
+    let Some(record) = (unsafe { window_record(window) }) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    let Some(p) = extra::<i32>(record, index) else {
+        unsafe { SetLastError(1413) };
+        return 0;
+    };
+    let old = unsafe { p.read_unaligned() };
+    if let Some(v) = value {
+        unsafe { p.write_unaligned(v) }
+    }
+    old
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowLongW(window: Handle, index: i32) -> i32 {
+    unsafe { window_long(window, index, None) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowLongW(window: Handle, index: i32, value: i32) -> i32 {
+    unsafe { window_long(window, index, Some(value)) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowLongA(window: Handle, index: i32, value: i32) -> i32 {
+    if index == -4 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    unsafe { window_long(window, index, Some(value)) }
 }

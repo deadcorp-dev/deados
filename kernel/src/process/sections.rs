@@ -681,7 +681,7 @@ impl World {
                     let time = self.clock.file_time().ok_or(0xc0000185u32)?;
                     basic.times[2] = time;
                     basic.times[3] = time;
-                    basic.attributes |= 32;
+                    basic.mark_archived();
                     self.section_backings
                         .inspect_mut(&reference)
                         .unwrap()
@@ -1133,6 +1133,9 @@ impl World {
             }
         };
         let result = (|| {
+            if file.machine() != deados_pe::Machine::Amd64 {
+                return Err(BAD_IMAGE);
+            }
             // This profile maps ordinary x64, non-shared PE sections. Do not
             // silently weaken execute-only, writable-code or shared-write
             // section permissions.

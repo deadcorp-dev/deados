@@ -55,6 +55,9 @@ pub struct FileDescription<'a> {
     access: u32,
     allowed: u32,
     share: u8,
+    // FileBasicInformation time suppression follows the open description,
+    // including duplicates, and never becomes part of the on-disk record.
+    suppressed_times: [bool; 4],
     options: u32,
     position: u64,
     scan: Option<super::directory::Scan>,
@@ -151,9 +154,21 @@ impl Secured for FileDescription<'_> {
     }
 }
 impl<'a> FileDescription<'a> {
+    /// Access a new open may hold. Immutable media allow only reading. The
+    /// read-only attribute withholds writing and appending file data, as in
+    /// Windows; deletion, renaming and attribute changes stay possible.
+    pub fn grantable(kind: Kind, writable: bool, read_only: bool) -> u32 {
+        if !writable {
+            READ_ONLY
+        } else if read_only && kind == Kind::File {
+            MAPPING.all & !6
+        } else {
+            MAPPING.all
+        }
+    }
     pub fn admit<const G: usize>(
         kind: Kind,
-        writable: bool,
+        allowed: u32,
         token: &Token<G>,
         desired: u32,
         share: u32,
@@ -165,7 +180,6 @@ impl<'a> FileDescription<'a> {
         if options & !0x4071 != 0 {
             return Err(FileError::Unsupported);
         }
-        let allowed = if writable { MAPPING.all } else { READ_ONLY };
         let access = check_access(
             token,
             Descriptor {
@@ -197,16 +211,25 @@ impl<'a> FileDescription<'a> {
         share: u32,
         options: u32,
     ) -> Result<Self, FileError> {
+        Self::for_open(volume, node, token, desired, share, options, false)
+    }
+    /// Only the creating description may request data writes before the
+    /// new file's read-only attribute takes effect. Media rights still apply.
+    pub fn for_open<const G: usize, const N: usize>(
+        volume: &Volume<'a, N>,
+        node: Node<'a>,
+        token: &Token<G>,
+        desired: u32,
+        share: u32,
+        options: u32,
+        created: bool,
+    ) -> Result<Self, FileError> {
         let info = volume.info(node).map_err(|_| FileError::Stale)?;
         if info.deleted {
             return Err(FileError::Stale);
         }
-        let allowed = if info.writable {
-            MAPPING.all
-        } else {
-            READ_ONLY
-        };
-        let access = Self::admit(node.kind(), info.writable, token, desired, share, options)?;
+        let allowed = Self::grantable(node.kind(), info.writable, info.read_only && !created);
+        let access = Self::admit(node.kind(), allowed, token, desired, share, options)?;
         if info.images != 0 && access & 6 != 0 {
             return Err(FileError::Sharing);
         }
@@ -229,6 +252,7 @@ impl<'a> FileDescription<'a> {
             access,
             allowed,
             share: share as u8,
+            suppressed_times: [false; 4],
             options,
             position: 0,
             scan: None,
@@ -250,6 +274,10 @@ impl<'a> FileDescription<'a> {
     }
     pub fn link_name(&self) -> Option<&[u16]> {
         (self.link_units != 0).then_some(&self.link_name[..self.link_units])
+    }
+    /// Duplicated handles refer to the same open description.
+    pub fn description_id(&self) -> u64 {
+        self.id
     }
     pub fn node(&self) -> Node<'a> {
         self.node
@@ -302,11 +330,32 @@ impl<'a> FileDescription<'a> {
     pub fn access(&self) -> u32 {
         self.access
     }
+    pub fn set_time_updates(&mut self, times: [i64; 4]) {
+        for (suppressed, value) in self.suppressed_times.iter_mut().zip(times) {
+            match value {
+                -1 => *suppressed = true,
+                -2 => *suppressed = false,
+                _ => {}
+            }
+        }
+    }
+    pub fn written_basic(&self, mut basic: super::Basic, now: i64) -> super::Basic {
+        for index in [2, 3] {
+            if !self.suppressed_times[index] {
+                basic.times[index] = now;
+            }
+        }
+        basic.mark_archived();
+        basic
+    }
     pub fn options(&self) -> u32 {
         self.options
     }
+    /// NT share accounting covers only opens with read, write or delete
+    /// access: any other open neither needs nor grants sharing.
     pub fn compatible(&self, other: &Self) -> bool {
-        if !self.node.same_file(other.node) {
+        const DATA: u32 = 0x21 | 6 | 0x10000;
+        if !self.node.same_file(other.node) || self.access & DATA == 0 || other.access & DATA == 0 {
             return true;
         }
         (self.access & 0x21 == 0 || other.share & 1 != 0)
@@ -649,6 +698,80 @@ mod tests {
         first.close(&mut objects, handle).unwrap();
         assert!(second.close(&mut objects, duplicate).unwrap().is_some());
         assert_eq!(objects.statistics().references, 0);
+    }
+    #[test]
+    fn opens_without_data_or_delete_access_stay_outside_sharing() {
+        let mut name = [0; 32];
+        let mut data = [0; 16];
+        let mut volume = Volume::<2>::new(&ROOT).unwrap();
+        volume
+            .donate(crate::io::Buffers {
+                name: &mut name,
+                data: &mut data,
+            })
+            .unwrap();
+        let node = volume
+            .install_owned(
+                &PATH,
+                Kind::File,
+                Basic {
+                    times: [0; 4],
+                    attributes: 0x20,
+                },
+                &[1],
+                None,
+            )
+            .unwrap();
+        let token = Token::<0>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        let observer = FileDescription::new(&volume, node, &token, 0x100080, 0, 0x60).unwrap();
+        let deleter = FileDescription::new(&volume, node, &token, 0x110000, 0, 0x60).unwrap();
+        let writer = FileDescription::new(&volume, node, &token, 0x40000000, 0, 0x60).unwrap();
+        let reader = FileDescription::new(&volume, node, &token, 0x80000000, 3, 0x60).unwrap();
+        for open in [&deleter, &writer, &reader] {
+            assert!(observer.compatible(open));
+            assert!(open.compatible(&observer));
+        }
+        assert!(!deleter.compatible(&reader));
+        assert!(!reader.compatible(&deleter));
+        assert!(!writer.compatible(&reader));
+    }
+    #[test]
+    fn read_only_attribute_limits_later_opens_and_delete_without_revoking_a_writer() {
+        let mut name = [0; 32];
+        let mut data = [0; 16];
+        let mut volume = Volume::<2>::new(&ROOT).unwrap();
+        volume
+            .donate(crate::io::Buffers {
+                name: &mut name,
+                data: &mut data,
+            })
+            .unwrap();
+        let mut basic = Basic {
+            times: [0; 4],
+            attributes: 0x21,
+        };
+        let node = volume
+            .install_owned(&PATH, Kind::File, basic, &[], None)
+            .unwrap();
+        let token = Token::<0>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        let creator =
+            FileDescription::for_open(&volume, node, &token, 0x40000000, 7, 0x60, true).unwrap();
+        for access in [2, 4, 0x40000000] {
+            assert_eq!(
+                FileDescription::new(&volume, node, &token, access | 0x100000, 7, 0x60)
+                    .unwrap_err(),
+                FileError::Access
+            );
+        }
+        assert!(creator.prepare_write(&volume, 2, None, false, 1).is_ok());
+        assert!(FileDescription::new(&volume, node, &token, 0x110100, 7, 0x60).is_ok());
+        assert_eq!(volume.delete(node), Err(crate::io::Error::CannotDelete));
+        basic.attributes = 0x80;
+        volume.set_basic(node, basic).unwrap();
+        let writer = FileDescription::new(&volume, node, &token, 0x40000000, 7, 0x60).unwrap();
+        basic.attributes = 1;
+        volume.set_basic(node, basic).unwrap();
+        assert!(writer.prepare_write(&volume, 2, None, false, 1).is_ok());
     }
     #[test]
     fn sharing_zero_reads_eof_and_readonly_grants_preserve_actual_state() {

@@ -84,6 +84,55 @@ impl<'a> Font<'a> {
             },
         })
     }
+    pub fn details(&self, selection: u32) -> Option<deados_abi::FontDetails> {
+        let strike = self.catalog.bitmap(selection);
+        let (face, family) = if let Some(bitmap) = strike {
+            (bitmap.face(), "System")
+        } else {
+            let item = super::font::FACES.get((selection >> 16) as usize)?;
+            (self.catalog.face(selection)?, item.0)
+        };
+        let mut name = [0; 32];
+        for (out, unit) in name.iter_mut().zip(family.encode_utf16()) {
+            *out = unit;
+        }
+        let m = face.metrics();
+        let pixels = (selection & 65535) as i32;
+        let scale = |n: i32| {
+            rounded(i64::from(n) * i64::from(pixels), i64::from(m.units_per_em)) as i32
+        };
+        let height = self.cell_height(selection)?;
+        let ascent = strike.map_or_else(|| scale(i32::from(m.win_ascent)), |s| s.ascent());
+        let line = scale(i32::from(m.ascender) - i32::from(m.descender) + i32::from(m.line_gap));
+        Some(deados_abi::FontDetails {
+            name,
+            height,
+            ascent,
+            pixels,
+            line_gap: (line - height).max(0),
+            average: scale(i32::from(m.average_width)).max(1),
+            maximum: scale(i32::from(m.max_advance)).max(1),
+            weight: i32::from(m.weight),
+            first: m.first_char,
+            last: m.last_char,
+            default_char: m.default_char,
+            break_char: m.break_char,
+            pitch: u8::from(!m.fixed_pitch) | if strike.is_some() { 0 } else { 6 },
+            bitmap: u8::from(strike.is_some()),
+            glyphs: face.glyph_count(),
+        })
+    }
+
+    /// The catalog includes seven outlines followed by the System strike.
+    pub fn catalog_details(&self, index: u32) -> Option<deados_abi::FontDetails> {
+        let selection = match index {
+            0..=6 => (index << 16) | 16,
+            7 => Self::system_selection(),
+            _ => return None,
+        };
+        self.details(selection)
+    }
+
     pub fn cell_height(&self, selection: u32) -> Option<i32> {
         if let Some(bitmap) = self.catalog.bitmap(selection) {
             return Some(bitmap.cell_height());

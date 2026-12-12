@@ -28,7 +28,10 @@ pub struct RunDialogOptions {
     pub description: *const u16,
     pub initial_command: *const u16,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<RunDialogOptions>() == 56);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<RunDialogOptions>() == 32);
 struct Run {
     options: RunDialogOptions,
     instance: Handle,
@@ -80,7 +83,7 @@ fn history() -> Vec<String> {
         return Vec::new();
     };
     let path = terminated(path);
-    let file = unsafe { CreateFileW(path.as_ptr(), 0x80000000, 7, ptr::null(), 3, 0x80, 0) };
+    let file = unsafe { files::open(path.as_ptr(), 0x80000000, 7, ptr::null(), 3, 0x80, 0) };
     if file == usize::MAX {
         return Vec::new();
     }

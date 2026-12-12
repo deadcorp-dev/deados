@@ -154,6 +154,19 @@ fn item_rects(window: Handle) -> Result<Vec<Rect>, u32> {
     }
     Ok(rects)
 }
+pub(super) fn screen_rect(window: Handle, index: usize) -> Option<Rect> {
+    let area = caption_rect(window)?;
+    let cell = *item_rects(window).ok()?.get(index)?;
+    let left = area.left + cell.left;
+    let right = (area.left + cell.right).min(area.right);
+    (left < right).then_some(Rect {
+        left,
+        right,
+        top: area.top + cell.top,
+        bottom: area.top + cell.bottom,
+    })
+}
+
 fn hit(window: Handle, x: i32, y: i32) -> Option<usize> {
     let area = caption_rect(window)?;
     if x < area.left || x >= area.right || y < area.top || y >= area.bottom {

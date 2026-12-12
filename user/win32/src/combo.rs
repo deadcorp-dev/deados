@@ -223,7 +223,7 @@ unsafe fn paint(window: Handle) {
         let edit = (*raw).edit;
         let list = (*raw).list;
         let mut ps = PaintStruct::new();
-        let dc = BeginPaint(window, &mut ps);
+        let dc = crate::update::redraw_control(window, &mut ps);
         if dc == 0 {
             return;
         }

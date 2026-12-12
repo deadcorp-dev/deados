@@ -60,7 +60,7 @@ pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
         // PhysicalMemory reserves it for the complete filesystem/loader loan.
         let bytes = unsafe {
             core::slice::from_raw_parts(
-                module.start as *const u8,
+                crate::arch::physical::window::<u8>(module.start),
                 (module.end - module.start) as usize,
             )
         };
@@ -106,7 +106,7 @@ pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
             assert!(boot.usable_range(module.start, module.end - module.start));
             let bytes = unsafe {
                 core::slice::from_raw_parts(
-                    module.start as *const u8,
+                    crate::arch::physical::window::<u8>(module.start),
                     (module.end - module.start) as usize,
                 )
             };
@@ -147,7 +147,7 @@ pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
         assert!(boot.usable_range(module.start, module.end - module.start));
         let bytes = unsafe {
             core::slice::from_raw_parts(
-                module.start as *const u8,
+                crate::arch::physical::window::<u8>(module.start),
                 (module.end - module.start) as usize,
             )
         };

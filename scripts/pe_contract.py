@@ -3,6 +3,7 @@ from pathlib import Path
 import hashlib
 import json
 import struct
+from runtime import PROVIDER_ORDINALS
 
 
 class Image:
@@ -143,8 +144,9 @@ def verify(root):
                     raise ValueError(f'{library}!{name}: CRT state/implementation forwarded out of its owner')
             elif actual[name] != 'deados_runtime.'+name or not isinstance(common.get(name), int):
                 raise ValueError(f'{library}!{name}: missing implemented runtime export')
-        if library == 'shell32.dll' and image.export_ordinal(61) != 'deados_runtime.RunFileDlg':
-            raise ValueError('shell32 ordinal 61 does not resolve to the shared Run service')
+        for (dll, name), ordinal in PROVIDER_ORDINALS.items():
+            if library == dll and image.export_ordinal(ordinal) != 'deados_runtime.'+name:
+                raise ValueError(f'{dll} ordinal {ordinal} does not resolve to {name}')
         providers[library] = actual
         records[library] = image.identity()
     # CRT uses public heap/file APIs and the public NT targeted-unwind ABI.

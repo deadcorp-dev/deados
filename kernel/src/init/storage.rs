@@ -89,11 +89,13 @@ unsafe fn mount_boot(
             cache.register(node, &scratch[..rec.length])?;
         }
     }
+    const ROAMING: &str = "\\Device\\BootVolume\\Users\\Default\\AppData\\Roaming";
     for path in [
         "\\Device\\BootVolume\\Users",
         "\\Device\\BootVolume\\Users\\Default",
         "\\Device\\BootVolume\\Users\\Default\\AppData",
         "\\Device\\BootVolume\\Users\\Default\\AppData\\Local",
+        ROAMING,
     ] {
         let mut name = [0; 1024];
         for (unit, byte) in name.iter_mut().zip(path.bytes()) {
@@ -102,13 +104,19 @@ unsafe fn mount_boot(
         let name = &name[..path.len()];
         match volume.lookup(None, name, true) {
             Ok(node) if node.kind() == Kind::Directory => {}
+            Ok(_) if path == ROAMING => continue,
             Ok(_) => return Err(Error::Corrupt),
             Err(deados_kernel::io::Error::MissingName) => {
                 let basic = Basic {
                     times: [0; 4],
                     attributes: 16,
                 };
-                let id = store.create(name, Kind::Directory, basic)?;
+                // Older full disks can lack the roaming folder. Keep their
+                // existing contents accessible even without a free record.
+                let id = match store.create(name, Kind::Directory, basic) {
+                    Err(Error::Full) if path == ROAMING => continue,
+                    result => result?,
+                };
                 volume
                     .install_persistent(name, Kind::Directory, basic, 0, fs::CAPACITY, id)
                     .map_err(|_| Error::Full)?;

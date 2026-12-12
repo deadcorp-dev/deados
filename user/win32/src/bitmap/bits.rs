@@ -1,0 +1,330 @@
+//! BI_RGB scan lines. Rows are DWORD aligned. A positive height is bottom-up.
+use super::*;
+use deados_bindings::BitmapInfoHeader as Header;
+
+pub(super) fn rgb(value: u32) -> u32 {
+    (value & 0xff00) | ((value & 255) << 16) | ((value >> 16) & 255)
+}
+fn entry(q: RgbQuad) -> u32 {
+    u32::from_le_bytes([q.blue, q.green, q.red, 0])
+}
+impl Image {
+    pub(super) fn new(
+        width: i32,
+        height: i32,
+        depth: u16,
+        top_down: bool,
+        section: bool,
+        colors: &[RgbQuad],
+    ) -> Result<Self, u32> {
+        if !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
+            || !matches!(depth, 1 | 8 | 32)
+        {
+            return Err(50);
+        }
+        let (width, height) = (width as usize, height as usize);
+        if width * height > MAX_PIXELS {
+            return Err(8);
+        }
+        let words = (width * depth as usize).div_ceil(32) * height;
+        let mut data = Vec::new();
+        data.try_reserve_exact(words).map_err(|_| 8u32)?;
+        data.resize(words, 0);
+        let mut palette = Vec::new();
+        if depth < 32 {
+            let n = 1usize << depth;
+            if colors.len() > n {
+                return Err(87);
+            }
+            palette.try_reserve_exact(n).map_err(|_| 8u32)?;
+            palette.resize(n, RgbQuad::default());
+            if colors.is_empty() && depth == 1 {
+                palette[1] = RgbQuad {
+                    blue: 255,
+                    green: 255,
+                    red: 255,
+                    reserved: 0,
+                };
+            }
+            palette[..colors.len()].copy_from_slice(colors);
+        }
+        Ok(Self {
+            handle: 0,
+            width,
+            height,
+            depth,
+            top_down,
+            section,
+            palette,
+            data,
+        })
+    }
+    pub(super) fn stride(&self) -> usize {
+        self.data.len() * 4 / self.height
+    }
+    fn row(&self, y: usize) -> usize {
+        (if self.top_down {
+            y
+        } else {
+            self.height - 1 - y
+        }) * self.stride()
+    }
+    pub(super) fn read(&self, x: usize, y: usize) -> u32 {
+        let at = self.row(y);
+        if self.depth == 32 {
+            return self.data[at / 4 + x];
+        }
+        let b = unsafe {
+            self.data
+                .as_ptr()
+                .cast::<u8>()
+                .add(at + x * self.depth as usize / 8)
+                .read()
+        };
+        let index = if self.depth == 1 {
+            (b >> (7 - x % 8)) & 1
+        } else {
+            b
+        };
+        entry(self.palette[index as usize])
+    }
+    pub(super) fn write(&mut self, x: usize, y: usize, value: u32) {
+        let at = self.row(y);
+        if self.depth == 32 {
+            self.data[at / 4 + x] = value;
+            return;
+        }
+        let index = self
+            .palette
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, q)| {
+                let a = entry(**q).to_le_bytes();
+                let b = value.to_le_bytes();
+                (0..3)
+                    .map(|i| (i32::from(a[i]) - i32::from(b[i])).pow(2))
+                    .sum::<i32>()
+            })
+            .unwrap()
+            .0 as u8;
+        let p = unsafe {
+            self.data
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(at + x * self.depth as usize / 8)
+        };
+        unsafe {
+            if self.depth == 1 {
+                let shift = 7 - x % 8;
+                p.write((p.read() & !(1 << shift)) | (index << shift));
+            } else {
+                p.write(index);
+            }
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateDIBSection(
+    dc: Handle,
+    info: *const deados_bindings::BitmapInfoHeader,
+    usage: u32,
+    bits: *mut *mut c_void,
+    section: Handle,
+    offset: u32,
+) -> Handle {
+    if bits.is_null() || info.is_null() {
+        return error(87);
+    }
+    unsafe {
+        bits.write(core::ptr::null_mut());
+    }
+    let h = unsafe { &*info };
+    if section != 0
+        || offset != 0
+        || usage != 0
+        || h.size != 40
+        || h.compression != 0
+        || h.planes != 1
+        || !matches!(h.bit_count, 1 | 8 | 32)
+    {
+        return error(50);
+    }
+    if dc != 0 && !valid(dc) {
+        return error(6);
+    }
+    let colors = if h.bit_count < 32 {
+        let n = 1usize << h.bit_count;
+        let count = if h.colors_used == 0 {
+            n
+        } else {
+            h.colors_used as usize
+        };
+        if count > n {
+            return error(87);
+        }
+        unsafe { core::slice::from_raw_parts(info.add(1).cast::<RgbQuad>(), count) }
+    } else {
+        &[]
+    };
+    access(|t| {
+        let mut image = Image::new(
+            h.width,
+            h.height.checked_abs().ok_or(87u32)?,
+            h.bit_count,
+            h.height < 0,
+            true,
+            colors,
+        )?;
+        let p = image.data.as_mut_ptr();
+        let id = t.add(image)?;
+        unsafe {
+            bits.write(p.cast());
+        }
+        Ok(id)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDIBColorTable(
+    dc: Handle,
+    start: u32,
+    count: u32,
+    output: *mut deados_bindings::RgbQuad,
+) -> u32 {
+    if output.is_null() {
+        return error(87);
+    }
+    access(|t| {
+        let b = t.surface(dc)?;
+        if !b.section {
+            return Err(87);
+        }
+        let Some(colors) = b.palette.get(start as usize..) else {
+            return Ok(0);
+        };
+        let n = colors.len().min(count as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(colors.as_ptr(), output, n);
+        }
+        Ok(n as u32)
+    })
+}
+
+// A transfer buffer holds only the requested scan lines. Its orientation
+// is independent of the selected bitmap's internal storage.
+unsafe fn transfer(
+    b: &mut Image,
+    h: &Header,
+    start: u32,
+    count: u32,
+    p: *mut u8,
+    write: bool,
+) -> Result<i32, u32> {
+    if h.size != 40
+        || h.compression != 0
+        || h.planes != 1
+        || h.width as usize != b.width
+        || h.height.unsigned_abs() as usize != b.height
+        || h.bit_count != b.depth
+    {
+        return Err(50);
+    }
+    let stride = b.stride();
+    let n = (count as usize).min(b.height.saturating_sub(start as usize));
+    for row in 0..n {
+        let line = start as usize + row;
+        let y = if h.height < 0 {
+            line
+        } else {
+            b.height - 1 - line
+        };
+        let at = b.row(y);
+        unsafe {
+            let local = b.data.as_mut_ptr().cast::<u8>().add(at);
+            let caller = p.add(row * stride);
+            if write {
+                core::ptr::copy(caller, local, stride);
+            } else {
+                core::ptr::copy(local, caller, stride);
+            }
+        }
+    }
+    Ok(n as i32)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDIBits(
+    dc: Handle,
+    bitmap: Handle,
+    start: u32,
+    count: u32,
+    bits: *mut c_void,
+    info: *mut deados_bindings::BitmapInfoHeader,
+    usage: u32,
+) -> i32 {
+    if info.is_null() || usage != 0 || !valid(dc) {
+        return error(87);
+    }
+    access(|t| {
+        let b = t.image(bitmap)?;
+        let h = unsafe { &mut *info };
+        if h.size != 40 {
+            return Err(50);
+        }
+        let header_only = bits.is_null() && h.bit_count == 0;
+        let result = if bits.is_null() {
+            if h.bit_count == 0 {
+                *h = Header::top_down_32(b.width as i32, b.height as i32);
+                h.height = b.height as i32;
+                h.bit_count = b.depth;
+            }
+            if h.bit_count != b.depth {
+                return Err(50);
+            }
+            1
+        } else {
+            unsafe { transfer(b, h, start, count, bits.cast(), false)? }
+        };
+        h.size_image = (b.stride() * b.height) as u32;
+        if !header_only && !b.palette.is_empty() {
+            let n = if h.colors_used == 0 {
+                b.palette.len()
+            } else {
+                b.palette.len().min(h.colors_used as usize)
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    b.palette.as_ptr(),
+                    info.add(1).cast::<RgbQuad>(),
+                    n,
+                );
+            }
+        }
+        Ok(result)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetDIBits(
+    dc: Handle,
+    bitmap: Handle,
+    start: u32,
+    count: u32,
+    bits: *const c_void,
+    info: *const deados_bindings::BitmapInfoHeader,
+    usage: u32,
+) -> i32 {
+    if info.is_null() || bits.is_null() || usage != 0 || !valid(dc) {
+        return error(87);
+    }
+    access(|t| unsafe {
+        transfer(
+            t.image(bitmap)?,
+            &*info,
+            start,
+            count,
+            bits.cast_mut().cast(),
+            true,
+        )
+    })
+}

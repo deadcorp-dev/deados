@@ -41,6 +41,7 @@ pub fn destroy() {
     }
 }
 struct Tray {
+    icons: i32,
     outer: Rect,
     clock: Rect,
     desktop: Rect,
@@ -52,7 +53,8 @@ fn tray(window: Handle) -> Tray {
     }
     let right = client.right - TRAY_INSET;
     let clock_width = unsafe { CLOCK_WIDTH };
-    let left = (right - DESKTOP_WIDTH - CLOCK_GAP - clock_width - 2).max(START.right);
+    let icons = unsafe { shell32::SHDesktopService(shell32::HOST_COUNT, 0, 0) } as i32;
+    let left = (right - DESKTOP_WIDTH - CLOCK_GAP - clock_width - 2 - icons * 20).max(START.right);
     let outer = Rect {
         left,
         top: 4,
@@ -66,15 +68,29 @@ fn tray(window: Handle) -> Tray {
         bottom: outer.bottom - 1,
     };
     Tray {
+        icons,
         outer,
         clock: Rect {
-            left: outer.left + 1,
+            left: outer.left + 1 + icons * 20,
             right: desktop.left - CLOCK_GAP,
             ..desktop
         },
         desktop,
     }
 }
+pub fn notify(window: Handle, message: u32, lparam: isize) -> bool {
+    let (x, y) = win32::gui::coordinates(lparam);
+    let tray = tray(window);
+    if !contains(tray.outer, x, y) || x >= tray.clock.left || x <= tray.outer.left {
+        return false;
+    }
+    let index = (x - tray.outer.left - 1) / 20;
+    unsafe {
+        shell32::SHDesktopService(shell32::HOST_CLICK, index as usize, message as isize);
+    }
+    true
+}
+
 pub fn desktop(window: Handle) -> Rect {
     tray(window).desktop
 }
@@ -384,6 +400,10 @@ pub fn paint(
         SelectObject(dc, normal);
         let tray = tray(window);
         edge(dc, tray.outer, 16, 20);
+        for index in 0..tray.icons {
+            let item = [index, tray.outer.left + 3 + index * 20, (HEIGHT - 16) / 2];
+            shell32::SHDesktopService(shell32::HOST_DRAW, dc as usize, item.as_ptr() as isize);
+        }
         let mut text = tray.clock;
         DrawTextW(
             dc,

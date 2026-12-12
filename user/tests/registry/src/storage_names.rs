@@ -107,7 +107,7 @@ pub unsafe fn run() {
         assert_eq!(GetFileAttributesW(terminated.as_ptr()), u32::MAX);
         file_util::replace(&target, b"two").unwrap();
         assert_eq!(MoveFileExW(terminated.as_ptr(), moved_path.as_ptr(), 0), 0);
-        assert_eq!(GetLastError(), 80);
+        assert_eq!(GetLastError(), 183);
         let target_open = CreateFileW(moved_path.as_ptr(), 0x80000000, 7, ptr::null(), 3, 0x80, 0);
         assert_ne!(target_open, usize::MAX);
         assert_eq!(MoveFileExW(terminated.as_ptr(), moved_path.as_ptr(), 1), 0);

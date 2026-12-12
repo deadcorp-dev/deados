@@ -2,7 +2,7 @@
 use deados_abi::LogicalFont;
 use deados_truetype::{BitmapFace, Error, Face};
 pub(super) const SYSTEM: u32 = (7 << 16) | 16;
-const FACES: [(&str, u16, u16); 7] = [
+pub(super) const FACES: [(&str, u16, u16); 7] = [
     ("Selawik", 400, 400),
     ("Selawik", 700, 700),
     ("Selawik Light", 300, 300),

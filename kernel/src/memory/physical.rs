@@ -4,7 +4,7 @@ use core::{
     num::NonZeroU32,
     sync::atomic::{AtomicU64, Ordering},
 };
-use deados_bootinfo::BootInfo;
+use deados_bootinfo::{BootInfo, Region};
 
 pub const PAGE_BYTES: u64 = 4096;
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -119,7 +119,7 @@ impl SharedFrame {
 }
 #[derive(Clone, Copy, Debug)]
 struct SharedRecord {
-    // The managed physical range is bounded to 4 GiB by from_boot.
+    // The managed physical range is bounded to 4 GiB by from_regions.
     address: u32,
     references: NonZeroU32,
 }
@@ -149,16 +149,52 @@ pub struct PhysicalMemory<'a> {
     shared_limit: usize,
 }
 impl<'a> PhysicalMemory<'a> {
-    /// The bitmap's capacity selects the managed physical range, at most 4 GiB
-    /// for the initial PC profile. Caller-provided retained ranges include the
-    /// kernel and boot-information block. Modules and low firmware RAM are
-    /// reserved here, so no client can accidentally allocate those residents.
+    /// PC handoff adapter. Multiboot modules, display memory and low firmware
+    /// RAM stay reserved in addition to the caller's retained ranges.
     pub fn from_boot(
         boot: &BootInfo<'_>,
         bits: &'a mut [u64],
         retained: &[Range],
     ) -> Result<Self, Error> {
-        if bits.is_empty() || bits.len() > 16384 || retained.iter().any(|r| r.start > r.end) {
+        Self::from_regions(
+            || boot.regions(),
+            bits,
+            || {
+                core::iter::once(Range {
+                    start: 0,
+                    end: 0x100000,
+                })
+                .chain(retained.iter().copied())
+                .chain(boot.modules().map(|module| Range {
+                    start: module.start,
+                    end: module.end,
+                }))
+                .chain(boot.framebuffer().map(|display| Range {
+                    start: display.address,
+                    end: display.end(),
+                }))
+            },
+        )
+    }
+
+    /// Firmware-neutral physical memory admission. The two factories must
+    /// return the same immutable classification and reservations on each pass.
+    /// The bitmap still limits this allocator to the first 4 GiB. The caller
+    /// must reserve all retained boot objects; no PC-specific address is assumed.
+    pub fn from_regions<I, R>(
+        regions: impl Fn() -> I,
+        bits: &'a mut [u64],
+        retained: impl Fn() -> R,
+    ) -> Result<Self, Error>
+    where
+        I: Iterator<Item = Region>,
+        R: Iterator<Item = Range>,
+    {
+        if bits.is_empty()
+            || bits.len() > 16384
+            || regions().any(|r| r.base.checked_add(r.length).is_none())
+            || retained().any(|r| r.start > r.end)
+        {
             return Err(Error::Geometry);
         }
         let mut current = NEXT_OWNER.load(Ordering::Relaxed);
@@ -200,13 +236,13 @@ impl<'a> PhysicalMemory<'a> {
             shared_hint: 0,
             shared_limit: 0,
         };
-        for region in boot.regions().filter(|r| r.usable()) {
+        for region in regions().filter(|r| r.usable()) {
             let first = region.base.div_ceil(PAGE_BYTES);
             let end = region.end() / PAGE_BYTES;
             result.mark(first, end, false);
         }
         // Firmware reservations win over overlapping usable entries.
-        for region in boot.regions().filter(|r| !r.usable()) {
+        for region in regions().filter(|r| !r.usable()) {
             result.reserve(Range {
                 start: region.base,
                 end: region.end(),
@@ -220,24 +256,8 @@ impl<'a> PhysicalMemory<'a> {
             .iter()
             .map(|word| word.count_zeros() as usize)
             .sum();
-        result.reserve(Range {
-            start: 0,
-            end: 0x100000,
-        });
-        for range in retained {
-            result.reserve(*range);
-        }
-        for module in boot.modules() {
-            result.reserve(Range {
-                start: module.start,
-                end: module.end,
-            });
-        }
-        if let Some(display) = boot.framebuffer() {
-            result.reserve(Range {
-                start: display.address,
-                end: display.end(),
-            });
+        for range in retained() {
+            result.reserve(range);
         }
         result.free = result
             .bits
@@ -771,6 +791,77 @@ mod tests {
         bytes[..4].copy_from_slice(&length.to_le_bytes());
         bytes
     }
+    #[test]
+    fn firmware_neutral_admission_reserves_overlaps_and_restores_frame() {
+        let regions = [
+            Region {
+                base: 0x1000,
+                length: 0x6000,
+                kind: 1,
+            },
+            Region {
+                base: 0x2001,
+                length: 1,
+                kind: 2,
+            },
+            Region {
+                base: 0x9000,
+                length: 0x1000,
+                kind: 1,
+            },
+        ];
+        let retained = [Range {
+            start: 0x4000,
+            end: 0x6000,
+        }];
+        let mut bits = [0; 1];
+        let mut memory = PhysicalMemory::from_regions(
+            || regions.iter().copied(),
+            &mut bits,
+            || retained.iter().copied(),
+        )
+        .unwrap();
+        let before = memory.statistics();
+        assert_eq!(before.free_pages, 4);
+        let frames = [
+            memory.allocate().unwrap(),
+            memory.allocate().unwrap(),
+            memory.allocate().unwrap(),
+            memory.allocate().unwrap(),
+        ];
+        assert_eq!(
+            frames.each_ref().map(Frame::address),
+            [0x1000, 0x3000, 0x6000, 0x9000]
+        );
+        assert!(matches!(memory.allocate(), Err(Error::Exhausted)));
+        for frame in frames {
+            memory.release(frame).unwrap();
+        }
+        assert_eq!(memory.statistics().free_pages, before.free_pages);
+        assert_eq!(memory.statistics().allocated_pages, 0);
+    }
+
+    #[test]
+    fn firmware_neutral_admission_rejects_overflow_before_touching_bitmap() {
+        let mut bits = [0x5555; 1];
+        let invalid = [Region {
+            base: u64::MAX - 1,
+            length: 4,
+            kind: 1,
+        }];
+        assert!(matches!(
+            PhysicalMemory::from_regions(|| invalid.iter().copied(), &mut bits, core::iter::empty,),
+            Err(Error::Geometry)
+        ));
+        assert_eq!(bits, [0x5555]);
+        let invalid = [Range { start: 2, end: 1 }];
+        assert!(matches!(
+            PhysicalMemory::from_regions(core::iter::empty, &mut bits, || invalid.iter().copied(),),
+            Err(Error::Geometry)
+        ));
+        assert_eq!(bits, [0x5555]);
+    }
+
     #[test]
     fn contiguous_runs_preserve_ordinary_commitment_and_refuse_fragmentation_atomically() {
         let mut bytes = boot_map();

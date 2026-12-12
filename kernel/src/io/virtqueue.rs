@@ -75,10 +75,7 @@ impl Batch {
     /// Normal device errors do not end the group early: every DMA owner
     /// must be returned before the caller can reuse any of the buffers.
     /// A malformed completion instead requires a transport reset.
-    pub fn record_status(&mut self, expected: u32, length: u32, status: u8) -> Result<(), Error> {
-        if length != expected {
-            return Err(Error::Device);
-        }
+    pub fn record_status(&mut self, status: u8) -> Result<(), Error> {
         let result = match status {
             0 => None,
             1 => Some(Error::Device),
@@ -109,15 +106,15 @@ mod tests {
         assert_eq!(b.available_index(), 2);
         assert_eq!(b.reported(0), Ok(2));
         assert_eq!(b.accept_head(9), Ok(3));
-        b.record_status(4097, 4097, 0).unwrap();
+        b.record_status(0).unwrap();
         assert_eq!(b.accept_head(0), Ok(0));
-        b.record_status(1, 1, 0).unwrap();
+        b.record_status(0).unwrap();
         assert_eq!(b.used_index(), 0);
         assert_eq!(b.reported(2), Ok(2));
         assert_eq!(b.accept_head(6), Ok(2));
-        b.record_status(1, 1, 0).unwrap();
+        b.record_status(0).unwrap();
         assert_eq!(b.accept_head(3), Ok(1));
-        b.record_status(4097, 4097, 0).unwrap();
+        b.record_status(0).unwrap();
         assert_eq!(b.remaining(), 0);
         assert_eq!(b.finish(), Ok(()));
     }
@@ -135,8 +132,7 @@ mod tests {
         assert_eq!(b.accept_head(3), Ok(1));
         assert_eq!(b.accept_head(3), Err(Error::Device));
         assert_eq!(b.remaining(), 1);
-        assert_eq!(b.record_status(4097, 513, 0), Err(Error::Device));
-        assert_eq!(b.record_status(1, 1, 255), Err(Error::Device));
+        assert_eq!(b.record_status(255), Err(Error::Device));
         assert_eq!(b.finish(), Err(Error::Device));
     }
 
@@ -148,12 +144,12 @@ mod tests {
         assert_eq!(depth(256), MAX_REQUESTS);
         let mut b = Batch::new(0, 3).unwrap();
         assert_eq!(b.accept_head(3), Ok(1));
-        assert_eq!(b.record_status(1, 1, 1), Ok(()));
+        assert_eq!(b.record_status(1), Ok(()));
         assert_eq!(b.remaining(), 2);
         assert_eq!(b.accept_head(6), Ok(2));
-        assert_eq!(b.record_status(1, 1, 0), Ok(()));
+        assert_eq!(b.record_status(0), Ok(()));
         assert_eq!(b.accept_head(0), Ok(0));
-        assert_eq!(b.record_status(1, 1, 2), Ok(()));
+        assert_eq!(b.record_status(2), Ok(()));
         assert_eq!(b.remaining(), 0);
         assert_eq!(b.finish(), Err(Error::Device));
     }

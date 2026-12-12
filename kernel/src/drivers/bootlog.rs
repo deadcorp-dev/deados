@@ -16,6 +16,8 @@ const ERROR: u32 = 0x00ff9070;
 
 struct Console {
     mode: Framebuffer,
+    /// Supervisor mapping of the first pixel at `mode.address`.
+    screen: u64,
     column: u32,
     row: u32,
     ink: u32,
@@ -43,7 +45,7 @@ impl Drop for Guard {
 impl Console {
     fn pixel(&self, x: u32, y: u32, color: u32) {
         let address =
-            self.mode.address + u64::from(y) * u64::from(self.mode.pitch) + u64::from(x) * 4;
+            self.screen + u64::from(y) * u64::from(self.mode.pitch) + u64::from(x) * 4;
         // SAFETY: begin admits the exact mapped framebuffer. Callers bound
         // coordinates to its dimensions, and the guard excludes other writers.
         unsafe {
@@ -110,13 +112,14 @@ impl Write for Console {
 
 /// The boot CPU lends the already mapped, admitted BGRX framebuffer once.
 /// No normal display access is permitted until finish retires this loan.
-pub(crate) unsafe fn begin(mode: Framebuffer) {
+pub(crate) unsafe fn begin(mode: Framebuffer, screen: u64) {
     if mode.width < 8 || mode.height < 32 {
         return;
     }
     let _guard = Guard::acquire().expect("boot console owner");
     let mut console = Console {
         mode,
+        screen,
         column: 0,
         row: 0,
         ink: FOREGROUND,

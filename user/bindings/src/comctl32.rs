@@ -21,6 +21,7 @@ pub struct NotifyHeader {
     pub id: usize,
     pub code: u32,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     size_of::<InitCommonControls>() == 8
         && size_of::<TabItem>() == 40
@@ -28,6 +29,15 @@ const _: () = assert!(
         && core::mem::offset_of!(TabItem, parameter) == 32
         && size_of::<NotifyHeader>() == 24
         && core::mem::offset_of!(NotifyHeader, code) == 16
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    size_of::<InitCommonControls>() == 8
+        && size_of::<TabItem>() == 28
+        && core::mem::offset_of!(TabItem, text) == 12
+        && core::mem::offset_of!(TabItem, parameter) == 24
+        && size_of::<NotifyHeader>() == 12
+        && core::mem::offset_of!(NotifyHeader, code) == 8
 );
 #[link(name = "comctl32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -71,6 +81,7 @@ pub struct TreeNotification {
     pub new: TreeItem,
     pub point: crate::Point,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     size_of::<TreeItem>() == 56
         && core::mem::offset_of!(TreeItem, parameter) == 48
@@ -78,6 +89,15 @@ const _: () = assert!(
         && core::mem::offset_of!(TreeInsert, item) == 16
         && size_of::<TreeNotification>() == 152
         && core::mem::offset_of!(TreeNotification, old) == 32
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    size_of::<TreeItem>() == 40
+        && core::mem::offset_of!(TreeItem, parameter) == 36
+        && size_of::<TreeInsert>() == 68
+        && core::mem::offset_of!(TreeInsert, item) == 8
+        && size_of::<TreeNotification>() == 104
+        && core::mem::offset_of!(TreeNotification, old) == 16
 );
 pub const TVIF_TEXT: u32 = 1;
 pub const TVIF_IMAGE: u32 = 2;
@@ -199,9 +219,15 @@ pub struct ListActivation {
     pub notification: ListNotification,
     pub key_flags: u32,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     size_of::<ListActivation>() == 72 && core::mem::offset_of!(ListActivation, key_flags) == 64
 );
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    size_of::<ListActivation>() == 48 && core::mem::offset_of!(ListActivation, key_flags) == 44
+);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     size_of::<ListColumn>() == 56
         && core::mem::offset_of!(ListColumn, text) == 16
@@ -211,6 +237,17 @@ const _: () = assert!(
         && core::mem::offset_of!(ListItem, column_formats) == 72
         && size_of::<ListNotification>() == 64
         && core::mem::offset_of!(ListNotification, parameter) == 56
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    size_of::<ListColumn>() == 44
+        && core::mem::offset_of!(ListColumn, text) == 12
+        && size_of::<ListItem>() == 60
+        && core::mem::offset_of!(ListItem, text) == 20
+        && core::mem::offset_of!(ListItem, parameter) == 32
+        && core::mem::offset_of!(ListItem, column_formats) == 52
+        && size_of::<ListNotification>() == 44
+        && core::mem::offset_of!(ListNotification, parameter) == 40
 );
 pub const ICC_LISTVIEW_CLASSES: u32 = 1;
 pub const LVCF_FMT: u32 = 1;

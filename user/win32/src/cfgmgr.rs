@@ -2,16 +2,17 @@
 //! The public API uses CONFIGRET, character counts for the multi-string list,
 //! and byte counts/type codes for registry properties.
 use alloc::vec::Vec;
-use core::{arch::asm, ffi::c_void, mem::MaybeUninit, ptr};
+use core::{ffi::c_void, mem::MaybeUninit, ptr};
 use deados_abi as abi;
 use deados_bindings::cfgmgr32::*;
 
 fn query(index: usize) -> Result<Option<abi::DeviceQuery>, ConfigRet> {
     let mut result = MaybeUninit::<abi::DeviceQuery>::uninit();
-    let status: u64;
     unsafe {
-        asm!("syscall", inlateout("rax") abi::DEVICE_QUERY_SERVICE => status,
-            in("r10") index, in("rdx") result.as_mut_ptr(), lateout("rcx") _, lateout("r11") _);
+        let status = crate::arch::service(
+            abi::DEVICE_QUERY_SERVICE,
+            &[index as u64, result.as_mut_ptr() as u64],
+        );
         match status {
             0 => Ok(None),
             1 => Ok(Some(result.assume_init())),

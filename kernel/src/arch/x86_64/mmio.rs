@@ -15,6 +15,9 @@ struct Tables {
     pdpt: [u64; 512],
     directories: [[u64; 512]; DIRECTORIES],
 }
+// entry.S links PML4[509] to this PDPT before any user root exists, so
+// every root shares the aperture even when no device needs it yet.
+#[unsafe(export_name = "deados_mmio_tables")]
 static mut TABLES: Tables = Tables {
     pdpt: [0; 512],
     directories: [[0; 512]; DIRECTORIES],
@@ -43,8 +46,10 @@ pub(crate) unsafe fn install(plan: HighMmio) -> Result<(), &'static str> {
     let root = (&raw mut boot_root).cast::<u64>();
     let pdpt = unsafe { (&raw mut TABLES.pdpt).cast::<u64>() };
     let dirs = unsafe { (&raw mut TABLES.directories).cast::<u64>() };
-    let root_value = pdpt as u64 | TABLE;
-    if super::physical::current_root() != root as u64 {
+    // Table entries hold physical addresses of these kernel-image statics.
+    let image = super::physical::image_physical::<u64>;
+    let root_value = image(pdpt) | TABLE;
+    if super::physical::current_root() != super::physical::boot_root() {
         return Err("high MMIO boot root");
     }
     let physical = plan.physical;
@@ -76,7 +81,7 @@ pub(crate) unsafe fn install(plan: HighMmio) -> Result<(), &'static str> {
             return Err("high MMIO root conflict");
         }
         for index in first..last {
-            let parent = dirs.add(index / 512 * 512) as u64 | TABLE;
+            let parent = image(dirs.add(index / 512 * 512)) | TABLE;
             let existing = pdpt.add(index / 512).read_volatile();
             if existing != 0 && existing & !0x20 != parent || dirs.add(index).read_volatile() != 0 {
                 return Err("high MMIO overlap");
@@ -87,7 +92,7 @@ pub(crate) unsafe fn install(plan: HighMmio) -> Result<(), &'static str> {
             dirs.add(index).write_volatile(address | DEVICE);
             let entry = pdpt.add(index / 512);
             if entry.read_volatile() == 0 {
-                entry.write_volatile(dirs.add(index / 512 * 512) as u64 | TABLE);
+                entry.write_volatile(image(dirs.add(index / 512 * 512)) | TABLE);
             }
         }
         if old == 0 {

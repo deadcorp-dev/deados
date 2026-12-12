@@ -2,13 +2,13 @@
 //! is detached; retirement requires the architecture to end CPU translation use.
 use super::{
     Direction, Frame, PAGE_IN_BATCH, PagingSlot, PhysicalMemory, Protection, SharedFrame,
-    StoredRun,
+    StoredRun, UserLayout,
     physical::{Commitment, DiskFrame},
 };
 use crate::process::{PagedImage, ReadyImage};
 mod image_pages;
 pub use image_pages::ImagePatchStorage;
-use deados_paging::{Builder, Root, TableIo, TablePage};
+use deados_paging::{Builder, KernelLinks, Root, TableIo, TablePage};
 mod metadata;
 use metadata::MappingStore;
 pub use metadata::{MetadataAllocation, MetadataPage, MetadataSource};
@@ -29,18 +29,25 @@ pub enum SpaceError {
 /// place of an ordinary RAM commitment. Metadata can be counted twice.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MappingDemand {
+    layout: UserLayout,
     data: usize,
     deferred: usize,
     overhead: usize,
 }
 impl MappingDemand {
     pub fn new_process() -> Self {
-        // Two initial root tables; shared system data needs two more
+        Self::new_process_for(UserLayout::Native64)
+    }
+    pub fn for_layout(layout: UserLayout) -> Self {
+        Self { layout, ..Self::default() }
+    }
+    pub fn new_process_for(layout: UserLayout) -> Self {
+        // Two initial root tables; shared system data needs at most two more
         // tables and a mapping record group, but no new data frame.
-        Self { data: 0, deferred: 0, overhead: 5 }
+        Self { layout, overhead: 5, ..Self::default() }
     }
     pub fn include(&mut self, base: u64, bytes: u64) -> Result<(), SpaceError> {
-        let end = checked_range(base, bytes)?;
+        let end = checked_range(self.layout, base, bytes)?;
         let data = self.data.checked_add((bytes / 4096) as usize)
             .ok_or(SpaceError::Capacity)?;
         let mut overhead = self.overhead;
@@ -326,7 +333,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         writer: &mut impl PageInitializer,
     ) -> Result<(), SpaceError> {
         let length = bytes.len() as u64;
-        let end = checked_range(base, length)?;
+        let end = checked_range(self.tables.layout(), base, length)?;
         if self
             .pages
             .iter()
@@ -400,7 +407,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     ) -> Result<(), SpaceError> {
         let base = image.base();
         let bytes = image.byte_len();
-        let end = checked_range(base, bytes)?;
+        let end = checked_range(self.tables.layout(), base, bytes)?;
         if self.pages.iter().flatten().any(|m| (base..end).contains(&m.virtual_address)) {
             return Err(SpaceError::Initialization);
         }
@@ -419,7 +426,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         &mut self, file: &deados_pe::File<'_>, base: u64, offset: u64, bytes: u64,
         prefer_disk: bool, writer: &mut impl PageInitializer,
     ) -> Result<(), SpaceError> {
-        let end = checked_range(base, bytes)?;
+        let end = checked_range(self.tables.layout(), base, bytes)?;
         if offset & 4095 != 0
             || offset.checked_add(bytes).is_none_or(|n| n > u64::from(file.image_bytes))
             || self.pages.iter().flatten().any(|m| (base..end).contains(&m.virtual_address))
@@ -481,9 +488,12 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         mut shared: impl FnMut(&mut PhysicalMemory<'_>, u64, Protection, &[u8])
             -> Result<Option<SharedFrame>, SpaceError>,
     ) -> Result<(), SpaceError> {
+        if image.address_layout() != self.tables.layout() {
+            return Err(SpaceError::Initialization);
+        }
         let base = image.base();
         let bytes = image.bytes().len() as u64;
-        let end = checked_range(base, bytes)?;
+        let end = checked_range(self.tables.layout(), base, bytes)?;
         if self
             .pages
             .iter()
@@ -648,7 +658,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         let bytes = (frames.len() as u64)
             .checked_mul(4096)
             .ok_or(SpaceError::Initialization)?;
-        let end = checked_range(base, bytes)?;
+        let end = checked_range(self.tables.layout(), base, bytes)?;
         if frames.len() > self.pages.limit() {
             return Err(SpaceError::Capacity);
         }
@@ -727,7 +737,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         bytes: u64,
         protection: Protection,
     ) -> Result<(), SpaceError> {
-        let end = checked_range(base, bytes)?;
+        let end = checked_range(self.tables.layout(), base, bytes)?;
         let count = (bytes / 4096) as usize;
         if count > self.pages.limit() {
             return Err(SpaceError::Capacity);
@@ -1163,7 +1173,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         if !(1..=PAGE_IN_BATCH).contains(&run.pages) {
             return Err(SpaceError::Capacity);
         }
-        checked_range(run.base, run.pages as u64 * 4096)?;
+        checked_range(self.tables.layout(), run.base, run.pages as u64 * 4096)?;
         let mut indices = [0; PAGE_IN_BATCH];
         let mut first = None;
         for (i, index) in indices[..run.pages].iter_mut().enumerate() {
@@ -1266,7 +1276,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     }
 
     fn validate_view_range(&self, base: u64, bytes: u64) -> Result<u64, SpaceError> {
-        let end = checked_range(base, bytes)?;
+        let end = checked_range(self.tables.layout(), base, bytes)?;
         self.validate_range(base, bytes)?;
         let count = self
             .pages
@@ -1329,7 +1339,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     /// Unmap an entire checked section view. The fixed system-data page
     /// cannot enter checked_range and is never released by this operation.
     pub fn unmap_shared_range(&mut self, base: u64, bytes: u64) -> Result<(), SpaceError> {
-        let end = checked_range(base, bytes)?;
+        let end = checked_range(self.tables.layout(), base, bytes)?;
         self.validate_range(base, bytes)?;
         let count = self
             .pages
@@ -1400,7 +1410,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         protection: Protection,
         writer: &mut impl PageInitializer,
     ) -> Result<(), SpaceError> {
-        let end = checked_range(address, bytes)?;
+        let end = checked_range(self.tables.layout(), address, bytes)?;
         if protection == Protection::WriteCopy {
             return Err(SpaceError::Initialization);
         }
@@ -1455,7 +1465,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         bytes: u64,
         protection: Protection,
     ) -> Result<(), SpaceError> {
-        let end = checked_range(address, bytes)?;
+        let end = checked_range(self.tables.layout(), address, bytes)?;
         if protection == Protection::WriteCopy {
             return Err(SpaceError::Initialization);
         }
@@ -1711,7 +1721,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         bytes: u64,
         protection: Protection,
     ) -> Result<Protection, SpaceError> {
-        let end = checked_range(address, bytes)?;
+        let end = checked_range(self.tables.layout(), address, bytes)?;
         if protection == Protection::WriteCopy {
             return Err(SpaceError::Initialization);
         }
@@ -1758,7 +1768,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     /// Decommit a range after verifying every leaf against its retained owner.
     /// Uncommitted pages are allowed; unrelated mappings are never touched.
     pub fn validate_range(&self, address: u64, bytes: u64) -> Result<(), SpaceError> {
-        let end = checked_range(address, bytes)?;
+        let end = checked_range(self.tables.layout(), address, bytes)?;
         for m in self
             .pages
             .iter()
@@ -1817,11 +1827,11 @@ fn allows(protection: Protection, access: Access) -> bool {
         Access::Execute => protection.executable(),
     }
 }
-fn checked_range(address: u64, bytes: u64) -> Result<u64, SpaceError> {
+fn checked_range(layout: UserLayout, address: u64, bytes: u64) -> Result<u64, SpaceError> {
     let end = address
         .checked_add(bytes)
         .ok_or(SpaceError::Initialization)?;
-    if bytes == 0 || bytes & 4095 != 0 || address & 4095 != 0 || address < 1 << 32 || end > 1 << 47
+    if bytes & 4095 != 0 || address & 4095 != 0 || !layout.contains(address, bytes)
     {
         return Err(SpaceError::Initialization);
     }
@@ -2006,11 +2016,7 @@ fn map_image_page<const N: usize>(
     Ok(())
 }
 impl<'t, 'p, 'b, const N: usize> SpaceBuilder<'t, 'p, 'b, N> {
-    pub fn system_data(
-        &mut self,
-        frame: &SharedFrame,
-        supervisor: &[u64; 512],
-    ) -> Result<(), SpaceError> {
+    pub fn system_data(&mut self, frame: &SharedFrame) -> Result<(), SpaceError> {
         let tables = self.tables.as_mut().expect("unsealed tables");
         reserve_table_frames(tables, self.memory, 2)?;
         let index = self
@@ -2024,7 +2030,7 @@ impl<'t, 'p, 'b, const N: usize> SpaceBuilder<'t, 'p, 'b, N> {
             .tables
             .as_mut()
             .expect("unsealed tables")
-            .map_system_data(frame.address(), supervisor)
+            .map_system_data(frame.address())
         {
             self.memory
                 .release_shared(reference)
@@ -2042,7 +2048,7 @@ impl<'t, 'p, 'b, const N: usize> SpaceBuilder<'t, 'p, 'b, N> {
     pub fn new(
         words: &'t mut [[u64; 512]],
         physical: u64,
-        kernel: [u64; 4],
+        kernel: KernelLinks,
         memory: &'p mut PhysicalMemory<'b>,
     ) -> Result<Self, SpaceError> {
         let tables = Builder::new_fixed(words, physical, kernel).map_err(SpaceError::Paging)?;
@@ -2135,6 +2141,9 @@ impl<'t, 'p, 'b, const N: usize> SpaceBuilder<'t, 'p, 'b, N> {
         mut shared: impl FnMut(&mut PhysicalMemory<'_>, u64, Protection, &[u8])
             -> Result<Option<SharedFrame>, SpaceError>,
     ) -> Result<(), SpaceError> {
+        if image.address_layout() != self.tables.as_ref().expect("unsealed tables").layout() {
+            return Err(SpaceError::Initialization);
+        }
         for segment in image.segments() {
             for offset in (0..segment.bytes).step_by(4096) {
                 let address = segment.base + offset;
@@ -2174,7 +2183,7 @@ impl<'t, 'p, 'b> SpaceBuilder<'t, 'p, 'b, 0> {
     pub fn new_growing(
         words: &'t mut [[u64; 512]],
         physical: u64,
-        kernel: [u64; 4],
+        kernel: KernelLinks,
         memory: &'p mut PhysicalMemory<'b>,
         source: MetadataSource,
     ) -> Result<Self, SpaceError> {
@@ -2191,7 +2200,16 @@ impl<'p, 'b> SpaceBuilder<'static, 'p, 'b, 0> {
     /// Allocate CR3 and its initial PDPT from the ordinary physical owner.
     /// All subsequent table PFNs are donated only when a path needs them.
     pub fn new_dynamic(
-        kernel: [u64; 4],
+        kernel: KernelLinks,
+        memory: &'p mut PhysicalMemory<'b>,
+        metadata: MetadataSource,
+        io: TableIo<Frame>,
+    ) -> Result<Self, SpaceError> {
+        Self::new_dynamic_for(UserLayout::Native64, kernel, memory, metadata, io)
+    }
+    pub fn new_dynamic_for(
+        layout: UserLayout,
+        kernel: KernelLinks,
         memory: &'p mut PhysicalMemory<'b>,
         metadata: MetadataSource,
         io: TableIo<Frame>,
@@ -2213,7 +2231,7 @@ impl<'p, 'b> SpaceBuilder<'static, 'p, 'b, 0> {
             TablePage::new(first.address(), first),
             TablePage::new(second.address(), second),
         ];
-        let tables = match Builder::new_dynamic(kernel, io, roots) {
+        let tables = match Builder::new_dynamic_for(layout, kernel, io, roots) {
             Ok(tables) => tables,
             Err((error, roots)) => {
                 for page in roots {
@@ -2240,6 +2258,9 @@ impl<const N: usize> Drop for SpaceBuilder<'_, '_, '_, N> {
 impl<const N: usize> AddressSpace<N> {
     pub fn root(&self) -> u64 {
         self.root.physical()
+    }
+    pub fn layout(&self) -> UserLayout {
+        self.root.layout()
     }
     pub fn page_count(&self) -> usize {
         self.pages
@@ -2344,6 +2365,26 @@ impl<const N: usize> AddressSpace<N> {
             })
             .map_err(SpaceError::Paging)?
     }
+    /// Preflight changes to writable image data, including previously
+    /// sealed private pages. Immutable PE loans and section views keep
+    /// their original access. Caller checks the image reservation.
+    pub fn validate_image_data(&self, base: u64, bytes: u64) -> Result<(), SpaceError> {
+        let end = base.checked_add(bytes).ok_or(SpaceError::Initialization)?;
+        for page in (base..end).step_by(4096) {
+            let m = self.pages.find(page).ok_or(SpaceError::NotCommitted)?;
+            if m.frame.immutable_image()
+                || m.frame.is_view()
+                || !matches!(
+                    m.protection,
+                    Protection::Read | Protection::ReadWrite | Protection::WriteCopy
+                )
+            {
+                return Err(SpaceError::Initialization);
+            }
+        }
+        Ok(())
+    }
+
     /// Same-state/protection run beginning at a page in a reservation.
     /// The uncommitted case skips directly to the next committed leaf.
     pub fn protection_run(&self, start: u64, end: u64) -> (Option<Protection>, u64) {
@@ -2546,6 +2587,9 @@ impl<const N: usize> AddressSpace<N> {
 mod tests {
     extern crate std;
     use super::*;
+    pub(super) const TEST_KERNEL: KernelLinks = KernelLinks {
+        upper: [0x204000, 0x205000, 0x206000],
+    };
     use deados_bootinfo::BootInfo;
     use std::{vec, vec::Vec};
     #[test]
@@ -2645,6 +2689,77 @@ mod tests {
     }
 
     #[test]
+    fn compat_dynamic_owner_commits_edits_and_retires_low_pages_and_shared_data() {
+        let mut bytes = information();
+        bytes[32..40].copy_from_slice(&(32u64 * 1024 * 1024).to_le_bytes());
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 1024];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let before = memory.statistics();
+        let layout = UserLayout::Compat32;
+        let base = layout.start();
+        let mut demand = MappingDemand::new_process_for(layout);
+        demand.include(base, 8192).unwrap();
+        let admitted = demand;
+        assert_eq!(demand.include(layout.end() - 4096, 8192), Err(SpaceError::Initialization));
+        assert_eq!(demand, admitted);
+        assert_eq!(MappingDemand::default().include(base, 4096), Ok(()));
+        assert_eq!(MappingDemand::default().include(base - 4096, 4096), Err(SpaceError::Initialization));
+        let kernel = KernelLinks { upper: [0x80004000, 0x80005000, 0x80006000] };
+        let frame = memory.allocate().unwrap();
+        let address = frame.address();
+        let shared = memory.share(frame).unwrap();
+        let mut writer = Writer { initialized: 0 };
+        let mut builder = SpaceBuilder::<0>::new_dynamic_for(
+            layout, kernel, &mut memory, host_metadata, host_table_io(),
+        ).unwrap();
+        builder.system_data(&shared).unwrap();
+        assert!(builder.map(layout.end(), Protection::ReadWrite, &[], &mut writer).is_err());
+        assert_eq!(writer.initialized, 0);
+        let mut space = builder.seal();
+        let root = space.root();
+        let mut cpu = DynamicCpu { root, refuse: false };
+        assert_eq!(space.layout(), layout);
+        assert_eq!(space.translate(deados_paging::SYSTEM_DATA, Access::Read), Some(address));
+        assert!(!space.permits(deados_paging::SYSTEM_DATA, 1, Access::Write));
+        space.edit_dynamic(&mut memory, &mut cpu, |e| {
+            assert_eq!(e.commit_zeroed(layout.end()-4096, 8192, Protection::ReadWrite),
+                Err(SpaceError::Initialization));
+            assert_eq!(e.unmap(deados_paging::SYSTEM_DATA), Err(SpaceError::Initialization));
+            assert_eq!(e.protect_range(deados_paging::SYSTEM_DATA, 4096, Protection::ReadWrite),
+                Err(SpaceError::Initialization));
+            e.commit_zeroed(base, 8192, Protection::ReadWrite)
+        }).unwrap();
+        assert!(space.is_demand(base));
+        assert_eq!(memory.pending_commit_pages(), 2);
+        assert_eq!(space.translate(base, Access::Read), None);
+        space.edit_dynamic(&mut memory, &mut cpu, |e| {
+            assert!(e.materialize(base, Access::Write, &mut writer)?);
+            assert_eq!(e.protect_range(base, 8192, Protection::Read)?, Protection::ReadWrite);
+            Ok(())
+        }).unwrap();
+        assert_eq!(memory.pending_commit_pages(), 1);
+        assert!(space.translate(base, Access::Read).is_some());
+        assert!(!space.permits(base, 1, Access::Write));
+        let space = space.retire(&mut memory, &mut DynamicCpu { root, refuse: true })
+            .unwrap_err().1;
+        let mut space = space;
+        assert_eq!(space.page_count(), 2);
+        let tables = space.table_pages();
+        space.edit_dynamic(&mut memory, &mut cpu, |e| e.unmap_range(base, 8192)).unwrap();
+        // The low mapping has its own directory and leaf table. The PDPT
+        // remains live because it also leads to the shared-data page.
+        assert_eq!(space.table_pages(), tables - 2);
+        assert_eq!(memory.pending_commit_pages(), 0);
+        assert_eq!(space.page_count(), 1);
+        assert_eq!(space.translate(deados_paging::SYSTEM_DATA, Access::Read), Some(address));
+        memory.release_shared(shared).unwrap();
+        space.retire(&mut memory, &mut cpu).unwrap();
+        assert_eq!(memory.statistics().free_pages, before.free_pages);
+        assert_eq!(memory.statistics().allocated_pages, before.allocated_pages);
+    }
+
+    #[test]
     fn dynamic_root_owns_noncontiguous_tables_and_releases_reclaimed_branches() {
         let mut bytes = information();
         bytes[32..40].copy_from_slice(&(32u64 * 1024 * 1024).to_le_bytes());
@@ -2652,7 +2767,7 @@ mod tests {
         let mut bits = [0; 1024];
         let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
         let free = memory.statistics().free_pages;
-        let kernel = [0x80000000, 0x80001000, 0x80002000, 0x80003000];
+        let kernel = KernelLinks { upper: [0x80004000, 0x80005000, 0x80006000] };
         let mut space =
             SpaceBuilder::<0>::new_dynamic(kernel, &mut memory, host_metadata, host_table_io())
                 .unwrap()
@@ -2712,7 +2827,7 @@ mod tests {
         let mut bits = [0; 8];
         let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
         let free = memory.statistics().free_pages;
-        let kernel = [0x80000000, 0x80001000, 0x80002000, 0x80003000];
+        let kernel = KernelLinks { upper: [0x80004000, 0x80005000, 0x80006000] };
         let mut writer = Writer { initialized: 0 };
         {
             let mut build =
@@ -2775,7 +2890,7 @@ mod tests {
         let mut space = SpaceBuilder::<0>::new_growing(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
             host_metadata,
         )
@@ -2833,7 +2948,7 @@ mod tests {
             let mut builder = SpaceBuilder::<0>::new_growing(
                 &mut words,
                 0x800000,
-                [0x200000, 0x201000, 0x202000, 0x203000],
+                TEST_KERNEL,
                 &mut memory,
                 host_metadata,
             )
@@ -2849,7 +2964,7 @@ mod tests {
         let mut space = SpaceBuilder::<0>::new_growing(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
             host_metadata,
         )
@@ -2920,7 +3035,7 @@ mod tests {
         let mut space = SpaceBuilder::<8>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -3056,7 +3171,7 @@ mod tests {
         let mut space = SpaceBuilder::<32>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -3221,7 +3336,7 @@ mod tests {
         let mut space = SpaceBuilder::<32>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -3426,7 +3541,7 @@ mod tests {
         let mut space = SpaceBuilder::<128>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -3502,26 +3617,25 @@ mod tests {
         let frame = memory.allocate().unwrap();
         let address = frame.address();
         let shared = memory.share(frame).unwrap();
-        let supervisor = core::array::from_fn(|i| 0x40000000 + i as u64 * 0x200000 | 0x83);
         let mut first_words = [[0; 512]; 8];
         let mut second_words = [[0; 512]; 8];
         let mut first = SpaceBuilder::<4>::new(
             &mut first_words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap();
-        first.system_data(&shared, &supervisor).unwrap();
+        first.system_data(&shared).unwrap();
         let first = first.seal();
         let mut second = SpaceBuilder::<4>::new(
             &mut second_words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap();
-        second.system_data(&shared, &supervisor).unwrap();
+        second.system_data(&shared).unwrap();
         let mut second = second.seal();
         assert_eq!(
             first.translate(deados_paging::SYSTEM_DATA, Access::Read),
@@ -3618,7 +3732,7 @@ mod tests {
         let mut bits = [0; 8];
         let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
         let free = memory.statistics().free_pages;
-        let kernel = [0x200000, 0x201000, 0x202000, 0x203000];
+        let kernel = TEST_KERNEL;
         let mut tables = [[0; 512]; 8];
         let mut writer = Writer { initialized: 0 };
         let mut patches = Patches { slots: [const { None }; 2], limit: 1 };
@@ -3743,7 +3857,7 @@ mod tests {
             let free = memory.statistics().free_pages;
             if prefer_disk { memory.enable_paging(8).unwrap(); }
             let mut tables = [[0;512];8];
-            let mut space = SpaceBuilder::<8>::new(&mut tables, 0x800000, [0x200000,0x201000,0x202000,0x203000], &mut memory).unwrap().seal();
+            let mut space = SpaceBuilder::<8>::new(&mut tables, 0x800000, TEST_KERNEL, &mut memory).unwrap().seal();
             let mut cpu = Cpu { refuse: false };
             let mut writer = Capture(Vec::new());
             let mut patches = Patch(None);
@@ -3858,7 +3972,7 @@ mod tests {
         let free = memory.statistics().free_pages;
         let mut words = [[0;512];8];
         let mut space = SpaceBuilder::<8>::new(&mut words, 0x800000,
-            [0x200000,0x201000,0x202000,0x203000], &mut memory).unwrap().seal();
+            TEST_KERNEL, &mut memory).unwrap().seal();
         let base = 0x140000000;
         let mut writer = Writer { initialized: 0 };
         let mut cpu = Cpu { refuse: false };
@@ -3952,7 +4066,7 @@ mod tests {
             let owner = memory.share(frame).unwrap();
             let mut a_words = [[0;512];8];
             let mut b_words = [[0;512];8];
-            let kernel = [0x200000,0x201000,0x202000,0x203000];
+            let kernel = TEST_KERNEL;
             let mut a = SpaceBuilder::<4>::new(&mut a_words, 0x800000, kernel, &mut memory).unwrap().seal();
             let mut b = SpaceBuilder::<4>::new(&mut b_words, 0x800000, kernel, &mut memory).unwrap().seal();
             let mut cpu = Cpu { refuse: false };
@@ -4013,6 +4127,20 @@ mod tests {
             let private = a.translate(base,Access::Write).unwrap();
             assert_ne!(private,owner.address());
             assert_eq!(writer.copied,1);
+            // Sealing a private image page must not change its backing or
+            // the other process's copy-on-write alias, with or without paging.
+            a.validate_image_data(base, 4096).unwrap();
+            a.edit(&mut a_words, 0x800000, &mut memory, &mut cpu, |e| {
+                assert_eq!(e.protect_range(base, 4096, Protection::Read)?, Protection::ReadWrite);
+                Ok(())
+            }).unwrap();
+            assert_eq!(a.translate(base, Access::Read), Some(private));
+            assert_eq!(a.translate(base, Access::Write), None);
+            assert_eq!(b.protection_run(base, base + 4096).0, Some(Protection::WriteCopy));
+            a.edit(&mut a_words, 0x800000, &mut memory, &mut cpu, |e| {
+                assert_eq!(e.protect_range(base, 4096, Protection::ReadWrite)?, Protection::Read);
+                Ok(())
+            }).unwrap();
             assert_eq!(b.translate(base,Access::Read),Some(owner.address()));
             assert_eq!(memory.shared_reference_count(&owner),Some(2));
             // Clean exclusive fallback trim returns the exact prior charge.
@@ -4074,7 +4202,7 @@ mod tests {
         let image = crate::process::UnboundImage::prepare(&source, &mut storage, 0x140000000)
             .unwrap().bind(&mut [], |_, _| unreachable!()).unwrap();
         let mut tables = [[0; 512]; 8];
-        let kernel = [0x200000, 0x201000, 0x202000, 0x203000];
+        let kernel = TEST_KERNEL;
         let mut writer = Writer { initialized: 0 };
         let mut builder = SpaceBuilder::<4>::new(&mut tables, 0x800000, kernel, &mut memory).unwrap();
         builder.demand_image_with(&image, &mut writer, |_, _, _, _| panic!("defer both pages")).unwrap();
@@ -4083,7 +4211,7 @@ mod tests {
         assert_eq!(space.page_count(), 0);
         assert_eq!(space.private_page_count(), 0);
         assert_eq!(memory.statistics().free_pages, free);
-        let entry = image.entry();
+        let entry = image.entry().unwrap();
         let data: &[u8; 4096] = image.bytes()[4096..8192].try_into().unwrap();
         assert!(space.is_image_pending(entry));
         assert!(space.permits(entry, 1, Access::Execute));
@@ -4127,7 +4255,7 @@ mod tests {
         let mut storage = [0; 8192];
         let image = crate::process::UnboundImage::prepare(&source, &mut storage, 0x140000000)
             .unwrap().bind(&mut [], |_, _| unreachable!()).unwrap();
-        let kernel = [0x200000, 0x201000, 0x202000, 0x203000];
+        let kernel = TEST_KERNEL;
         let mut a_tables = [[0; 512]; 8];
         let mut b_tables = [[0; 512]; 8];
         let mut writer = Writer { initialized: 0 };
@@ -4142,11 +4270,11 @@ mod tests {
         let code = memory.share(code).unwrap();
         let mut b = SpaceBuilder::<4>::new(&mut b_tables, 0x800000, kernel, &mut memory).unwrap();
         b.image_with(&image, &mut writer, |m, address, _, _| {
-            if address == image.entry() { m.retain_shared(&code).map(Some).map_err(SpaceError::Physical) }
+            if Some(address) == image.entry() { m.retain_shared(&code).map(Some).map_err(SpaceError::Physical) }
             else { Ok(None) }
         }).unwrap();
         let mut b = b.seal();
-        let entry = image.entry();
+        let entry = image.entry().unwrap();
         let data: &[u8; 4096] = image.bytes()[4096..8192].try_into().unwrap();
         let header: &[u8; 4096] = image.bytes()[..4096].try_into().unwrap();
         a.edit(&mut a_tables, 0x800000, &mut memory, &mut Cpu { refuse: false }, |e| {
@@ -4197,6 +4325,7 @@ mod tests {
         let mut image_bytes = [0; 8192];
         let image = crate::process::UnboundImage::prepare(&source, &mut image_bytes, 0x140000000)
             .unwrap().bind(&mut [], |_, _| unreachable!()).unwrap();
+        let entry = image.entry().unwrap();
         let header = memory.allocate().unwrap();
         let code = memory.allocate().unwrap();
         let header = memory.share(header).unwrap();
@@ -4206,7 +4335,7 @@ mod tests {
             memory.retain_shared(if address == image.base() { &header } else { &code })
                 .map(Some).map_err(SpaceError::Physical)
         };
-        let kernel = [0x200000, 0x201000, 0x202000, 0x203000];
+        let kernel = TEST_KERNEL;
         let mut a_tables = [[0; 512]; 8];
         let mut b_tables = [[0; 512]; 8];
         let mut writer = Writer { initialized: 0 };
@@ -4220,15 +4349,16 @@ mod tests {
         assert_eq!(writer.initialized, 0);
         assert_eq!(a.private_page_count(), 0);
         assert_eq!(b.private_page_count(), 0);
-        assert_eq!(a.translate(image.entry(), Access::Execute), Some(code.address()));
-        assert_eq!(b.translate(image.entry(), Access::Execute), Some(code.address()));
-        assert!(!b.permits(image.entry(), 1, Access::Write));
+        assert_eq!(a.translate(entry, Access::Execute), Some(code.address()));
+        assert_eq!(b.translate(entry, Access::Execute), Some(code.address()));
+        assert_eq!(b.validate_image_data(entry, 4096), Err(SpaceError::Initialization));
+        assert!(!b.permits(entry, 1, Access::Write));
         assert_eq!(memory.shared_reference_count(&code), Some(3));
         assert_eq!(b.edit(&mut b_tables, 0x800000, &mut memory, &mut Cpu { refuse: false }, |edit|
-            edit.protect_range(image.entry(), 4096, Protection::ReadWrite)), Err(SpaceError::Initialization));
+            edit.protect_range(entry, 4096, Protection::ReadWrite)), Err(SpaceError::Initialization));
         a.retire(&mut memory, &mut Cpu { refuse: false }).unwrap();
         assert_eq!(memory.shared_reference_count(&code), Some(2));
-        assert_eq!(b.translate(image.entry(), Access::Execute), Some(code.address()));
+        assert_eq!(b.translate(entry, Access::Execute), Some(code.address()));
         b.edit(&mut b_tables, 0x800000, &mut memory, &mut Cpu { refuse: false }, |edit|
             edit.unmap_range(image.base(), image.bytes().len() as u64)).unwrap();
         assert_eq!(memory.shared_reference_count(&code), Some(1));
@@ -4258,7 +4388,7 @@ mod tests {
         let mut builder = SpaceBuilder::<8>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap();
@@ -4423,7 +4553,7 @@ mod tests {
         let mut first = SpaceBuilder::<4>::new(
             &mut first_words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -4431,7 +4561,7 @@ mod tests {
         let mut second = SpaceBuilder::<4>::new(
             &mut second_words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -4513,7 +4643,7 @@ mod tests {
         let mut space = SpaceBuilder::<8>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -4635,7 +4765,7 @@ mod tests {
         let mut space = SpaceBuilder::<8>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -4723,7 +4853,7 @@ mod tests {
         let mut space = SpaceBuilder::<8>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -4854,7 +4984,7 @@ mod tests {
         let mut space = SpaceBuilder::<8>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap()
@@ -4993,7 +5123,7 @@ mod tests {
         let mut builder = SpaceBuilder::<8>::new(
             &mut words,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap();
@@ -5078,7 +5208,7 @@ mod tests {
         let mut builder = SpaceBuilder::<8>::new(
             &mut tables,
             0x800000,
-            [0x200000, 0x201000, 0x202000, 0x203000],
+            TEST_KERNEL,
             &mut memory,
         )
         .unwrap();
@@ -5121,7 +5251,7 @@ mod tests {
             let mut builder = SpaceBuilder::<8>::new(
                 &mut tables,
                 0x800000,
-                [0x200000, 0x201000, 0x202000, 0x203000],
+                TEST_KERNEL,
                 &mut memory,
             )
             .unwrap();

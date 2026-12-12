@@ -21,7 +21,15 @@ unsafe fn get(handle: Handle) -> Option<Icon> {
     None
 }
 
-fn parse(bytes: &[u8]) -> Option<abi::CaptionIcon> {
+pub(super) unsafe fn pixels(handle: Handle) -> Option<abi::CaptionIcon> {
+    unsafe { get(handle) }.map(|icon| icon.pixels)
+}
+
+pub(super) unsafe fn same(handle: Handle, pixels: &abi::CaptionIcon) -> bool {
+    unsafe { get(handle) }.is_some_and(|image| image.pixels == *pixels)
+}
+
+pub(super) fn parse(bytes: &[u8]) -> Option<abi::CaptionIcon> {
     let u32_at = |i: usize| u32::from_le_bytes(bytes.get(i..i + 4).unwrap().try_into().unwrap());
     if bytes.len() != 40 + 16 * 16 * 4 + 16 * 4
         || u32_at(0) != 40
@@ -85,6 +93,12 @@ pub unsafe extern "system" fn CreateIconFromResourceEx(
             SetLastError(50);
             return 0;
         };
+        insert(pixels)
+    }
+}
+
+pub(super) unsafe fn insert(pixels: abi::CaptionIcon) -> Handle {
+    unsafe {
         for i in 0..COUNT {
             let slot = (&raw mut ICONS).cast::<Option<Icon>>().add(i);
             if (*slot).is_none() {
@@ -101,6 +115,10 @@ pub unsafe extern "system" fn CreateIconFromResourceEx(
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DestroyIcon(handle: Handle) -> i32 {
+    if handle != 0 && unsafe { pointer::shared_icon(handle) } {
+        unsafe { SetLastError(170) };
+        return 0;
+    }
     unsafe {
         for i in 0..WINDOW_CAPACITY {
             let w = (&raw const WINDOWS).cast::<Window>().add(i).read();
@@ -160,4 +178,39 @@ pub(crate) unsafe fn window_icon(window: Handle, message: u32, wp: usize, lp: is
         change_window(window, |w| w.small_icon = lp as Handle);
         w.small_icon as isize
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DrawIconEx(
+    dc: Handle,
+    x: i32,
+    y: i32,
+    icon: Handle,
+    width: i32,
+    height: i32,
+    step: u32,
+    brush: Handle,
+    flags: u32,
+) -> i32 {
+    if !matches!(width, 0 | 16)
+        || !matches!(height, 0 | 16)
+        || step != 0
+        || brush != 0
+        || flags & !0x40 != 3
+    {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let Some(image) = (unsafe { get(icon) }) else {
+        unsafe { SetLastError(1402) };
+        return 0;
+    };
+    i32::from(
+        native(
+            abi::DRAW_ICON,
+            dc as u64,
+            drawing::coordinates(x, y),
+            image.pixels.as_ptr() as u64,
+        ) == 1,
+    )
 }

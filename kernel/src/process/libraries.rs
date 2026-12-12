@@ -1,17 +1,19 @@
 //! Later DLL loads are staged against ordinary files, reservations and real
 //! export dependencies. Only a complete mapped graph becomes process state.
 use super::super::World;
-use super::lifecycle::Transaction;
+use super::lifecycle::{Mode, Transaction};
 use super::{BINDINGS, ImageFiles, MODULES, PatchPages, bound};
 use crate::{arch::physical::Physical, drivers::serial::Serial};
 use core::fmt::Write;
 use deados_kernel::{
     io::Node,
-    memory::{MappingDemand, Regions},
+    memory::{MappingDemand, Regions, UserLayout},
     process::{
         modules::{Catalog, Error, ModuleName},
+        startup,
     },
 };
+use deados_parameters::PointerWidth;
 use deados_pe::{Binding, Symbol};
 type Modules = Catalog<'static, MODULES>;
 fn module_error(error: Error) -> u32 {
@@ -44,16 +46,39 @@ pub(super) fn basename(path: &[u16]) -> Result<ModuleName, u32> {
 pub(super) fn qualified(path: &[u16]) -> bool {
     path.iter().any(|c| matches!(*c, 47 | 92 | 58))
 }
+fn read_pointer(world: &World, slot: usize, address: u64, width: PointerWidth) -> Result<u64, u32> {
+    match width {
+        PointerWidth::Bits32 => world.read::<u32>(slot, address).map(u64::from),
+        PointerWidth::Bits64 => world.read::<u64>(slot, address),
+    }
+    .map_err(|_| 998)
+}
+/// The caller's own process parameters: a 32-bit process searches through
+/// its PEB32 and 32-bit RTL_USER_PROCESS_PARAMETERS, as WoW64 ntdll does.
+fn process_parameters(world: &World, slot: usize) -> Result<(u64, PointerWidth), u32> {
+    let task = world.task(slot);
+    let (width, field) = match task.layout {
+        UserLayout::Native64 => (PointerWidth::Bits64, startup::PEB64_PARAMETERS),
+        UserLayout::Compat32 => (PointerWidth::Bits32, startup::PEB32_PARAMETERS),
+    };
+    let address = task.peb.checked_add(field).ok_or(998u32)?;
+    Ok((read_pointer(world, slot, address, width)?, width))
+}
 fn current_directory(world: &World, slot: usize) -> Result<([u16; 512], usize), u32> {
-    let parameters: u64 = world
-        .read(slot, deados_kernel::process::startup::BASE + 0x20)
-        .map_err(|_| 998u32)?;
-    let descriptor: [u8; 16] = world.read(slot, parameters + 0x38).map_err(|_| 998u32)?;
-    let length = usize::from(u16::from_le_bytes([descriptor[0], descriptor[1]]));
+    let (parameters, width) = process_parameters(world, slot)?;
+    let descriptor = parameters
+        .checked_add(width.current_directory_offset() as u64)
+        .ok_or(998u32)?;
+    let length = usize::from(world.read::<u16>(slot, descriptor).map_err(|_| 998u32)?);
     if length & 1 != 0 {
         return Err(87);
     }
-    let pointer = u64::from_le_bytes(descriptor[8..].try_into().unwrap());
+    let pointer = read_pointer(
+        world,
+        slot,
+        descriptor + width.buffer_offset() as u64,
+        width,
+    )?;
     let text = world.text(slot, pointer, length / 2).map_err(|_| 998u32)?;
     Ok((text, length / 2))
 }
@@ -82,26 +107,16 @@ pub(super) fn native_path(
     }
     let mut absolute = [0; 512];
     let count = deados_filename::path::absolute(&expanded[..count], &cwd[..length], &mut absolute)?;
-    if count < 3 || !matches!(absolute[0], 67 | 99) || absolute[1] != 58 {
-        return Err(126);
-    }
-    let prefix = deados_abi::ascii_wide::<18>("\\Device\\BootVolume");
-    let length = prefix.len() + count - 2;
-    if length > 512 {
-        return Err(206);
-    }
     let mut native = [0; 512];
-    native[..prefix.len()].copy_from_slice(&prefix);
-    native[prefix.len()..length].copy_from_slice(&absolute[2..count]);
+    let length = crate::syscall::file::dos_native(world, &absolute[..count], &mut native)
+        .map_err(|status| if status == 0xc0000106 { 206u32 } else { 126 })?;
+    redirect(world.task(slot).layout, &mut native[..length]);
     Ok((native, length))
 }
-fn join_lookup(
-    world: &World,
-    directory: &[u16],
-    name: ModuleName,
-    native: bool,
-) -> Option<Node<'static>> {
-    let mut path = [0; 1024];
+
+/// `directory\name`, or None when it exceeds the path capacity.
+fn joined(directory: &[u16], name: ModuleName, path: &mut [u16; 1024]) -> Option<usize> {
+    let directory = directory.strip_suffix(&[92]).unwrap_or(directory);
     let length = directory.len() + 1 + name.as_str().len();
     if length > path.len() {
         return None;
@@ -114,50 +129,147 @@ fn join_lookup(
     {
         *out = u16::from(byte);
     }
-    if native {
-        world.files.lookup(None, &path[..length], false).ok()
-    } else {
-        crate::syscall::process::lookup(world, &path[..length]).ok()
+    Some(length)
+}
+/// Replace a leading `from` directory with `to`, which has the same length.
+fn swap_directory(path: &mut [u16], from: &[u16], to: &[u16]) {
+    if path.len() > from.len() && path[from.len()] == 92 && same(&path[..from.len()], from) {
+        path[..from.len()].copy_from_slice(to);
     }
 }
+/// WoW64 file redirection for module files: a 32-bit process names its
+/// system directory System32 and the files come from SysWOW64.
+pub(super) fn redirect(layout: UserLayout, path: &mut [u16]) {
+    if layout == UserLayout::Compat32 {
+        let native = super::system_directory(UserLayout::Native64);
+        swap_directory(path, &native, &super::system_directory(layout));
+    }
+}
+/// The module path a process sees: the inverse of `redirect`.
+fn present(layout: UserLayout, path: &mut [u16]) {
+    if layout == UserLayout::Compat32 {
+        let native = super::system_directory(UserLayout::Native64);
+        swap_directory(path, &super::system_directory(layout), &native);
+    }
+}
+fn lookup_file(world: &mut World, layout: UserLayout, path: &mut [u16]) -> Option<Node<'static>> {
+    redirect(layout, path);
+    crate::syscall::file::lookup_native(world, path, true, &mut [0; 512])
+        .ok()
+        .map(|(node, _)| node)
+}
+/// Look up `name` in a native directory.
+pub(super) fn join_lookup(
+    world: &mut World,
+    layout: UserLayout,
+    directory: &[u16],
+    name: ModuleName,
+) -> Option<Node<'static>> {
+    let mut path = [0; 1024];
+    let length = joined(directory, name, &mut path)?;
+    lookup_file(world, layout, &mut path[..length])
+}
+/// Look up `name` in a DOS directory, which may be relative to `cwd`.
+fn join_lookup_dos(
+    world: &mut World,
+    layout: UserLayout,
+    directory: &[u16],
+    cwd: &[u16],
+    name: ModuleName,
+) -> Option<Node<'static>> {
+    let mut path = [0; 1024];
+    let length = joined(directory, name, &mut path)?;
+    let mut absolute = [0; 512];
+    let count = deados_filename::path::absolute(&path[..length], cwd, &mut absolute).ok()?;
+    let mut native = [0; 512];
+    let length = crate::syscall::file::dos_native(world, &absolute[..count], &mut native).ok()?;
+    lookup_file(world, layout, &mut native[..length])
+}
+/// A search passes over a DLL built for another machine, as Windows does,
+/// and reports ERROR_BAD_EXE_FORMAT only when no other candidate matches.
+/// A data-file search (`machine` None) takes any image.
+pub(super) fn accept(
+    world: &mut World,
+    found: Option<Node<'static>>,
+    machine: Option<u16>,
+    other: &mut bool,
+) -> Option<Node<'static>> {
+    let node = found?;
+    match (machine, world.image_machine(node)) {
+        (Some(machine), Some(candidate)) if candidate != machine => {
+            *other = true;
+            None
+        }
+        _ => Some(node),
+    }
+}
+/// The standard search order: the application directory, the DLL directory
+/// if set, the system directory, the 16-bit system directory, the Windows
+/// directory, the current directory unless a DLL directory is set, then PATH.
 pub(super) fn search(
-    world: &World,
+    world: &mut World,
     slot: usize,
     name: ModuleName,
     system_only: bool,
+    image: bool,
 ) -> Result<Node<'static>, u32> {
-    let application = world.modules[slot].path(0).ok_or(126u32)?;
-    let parent = &application[..application.iter().rposition(|c| *c == 92).ok_or(126u32)?];
-    let system = deados_abi::ascii_wide::<35>("\\Device\\BootVolume\\Windows\\System32");
-    if !system_only {
-        if let Some(node) = join_lookup(world, parent, name, true) {
-            return Ok(node);
-        }
+    let layout = world.task(slot).layout;
+    let machine = image.then(|| super::machine_for(layout));
+    let mut other = false;
+    let missing = |other: bool| if other { 193 } else { 126 };
+    let system = super::system_directory(layout);
+    if system_only {
+        let found = join_lookup(world, layout, &system, name);
+        return accept(world, found, machine, &mut other).ok_or(missing(other));
     }
-    if let Some(node) = join_lookup(world, &system, name, true) {
+    let application = world.modules[slot].path(0).ok_or(126u32)?;
+    let parent_len = application.iter().rposition(|c| *c == 92).ok_or(126u32)?;
+    let mut parent = [0; 512];
+    if parent_len > parent.len() {
+        return Err(206);
+    }
+    parent[..parent_len].copy_from_slice(&application[..parent_len]);
+    let parent = &parent[..parent_len];
+    let found = join_lookup(world, layout, parent, name);
+    if let Some(node) = accept(world, found, machine, &mut other) {
         return Ok(node);
     }
-    if system_only {
-        return Err(126);
+    let (cwd, count) = current_directory(world, slot)?;
+    let cwd = &cwd[..count];
+    let directory = world.task(slot).dll_directory;
+    if let Some((address, units)) = directory.filter(|(_, units)| *units != 0) {
+        // A directory beyond the path capacity cannot name a loadable file.
+        if let Ok(text) = world.text(slot, address, units as usize) {
+            let found = join_lookup_dos(world, layout, &text[..units as usize], cwd, name);
+            if let Some(node) = accept(world, found, machine, &mut other) {
+                return Ok(node);
+            }
+        }
+    }
+    let found = join_lookup(world, layout, &system, name);
+    if let Some(node) = accept(world, found, machine, &mut other) {
+        return Ok(node);
     }
     for directory in ["C:\\Windows\\System", "C:\\Windows"] {
         let mut units = [0; 32];
         for (out, byte) in units.iter_mut().zip(directory.bytes()) {
             *out = u16::from(byte);
         }
-        if let Some(node) = join_lookup(world, &units[..directory.len()], name, false) {
+        let found = join_lookup_dos(world, layout, &units[..directory.len()], cwd, name);
+        if let Some(node) = accept(world, found, machine, &mut other) {
             return Ok(node);
         }
     }
-    let (cwd, count) = current_directory(world, slot)?;
-    if let Some(node) = join_lookup(world, &cwd[..count], name, false) {
-        return Ok(node);
+    if directory.is_none() {
+        let found = join_lookup_dos(world, layout, cwd, cwd, name);
+        if let Some(node) = accept(world, found, machine, &mut other) {
+            return Ok(node);
+        }
     }
-    let parameters: u64 = world
-        .read(slot, deados_kernel::process::startup::BASE + 0x20)
-        .map_err(|_| 998u32)?;
-    let address: u64 = world.read(slot, parameters + 0x80).map_err(|_| 998u32)?;
-    let bytes: usize = world.read(slot, parameters + 0x3f0).map_err(|_| 998u32)?;
+    let (parameters, width) = process_parameters(world, slot)?;
+    let (pointer_field, size_field) = width.environment_fields();
+    let address = read_pointer(world, slot, parameters + pointer_field as u64, width)?;
+    let bytes = read_pointer(world, slot, parameters + size_field as u64, width)? as usize;
     if bytes < 4 || bytes > 8192 || bytes & 1 != 0 {
         return Err(87);
     }
@@ -179,12 +291,13 @@ pub(super) fn search(
             } else {
                 directory
             };
-            if let Some(node) = join_lookup(world, directory, name, false) {
+            let found = join_lookup_dos(world, layout, directory, cwd, name);
+            if let Some(node) = accept(world, found, machine, &mut other) {
                 return Ok(node);
             }
         }
     }
-    Err(126)
+    Err(missing(other))
 }
 fn add_node(
     world: &mut World,
@@ -209,7 +322,9 @@ fn add_node(
         .token();
     super::admit_image(&world.files, &world.file_objects, token, node)?;
     let file = world.stage_loader_image(node)?;
-    if file.characteristics & 0x2000 == 0 {
+    if file.characteristics & 0x2000 == 0
+        || catalog.get(0).is_some_and(|module| module.file.machine() != file.machine())
+    {
         return Err(193);
     }
     let reservation = regions
@@ -235,7 +350,7 @@ fn dependencies(
     system: bool,
 ) -> Result<(), u32> {
     while let Some(name) = catalog.missing_dependency().map_err(module_error)? {
-        let node = search(world, slot, name, system)?;
+        let node = search(world, slot, name, system, true)?;
         add_node(world, slot, catalog, regions, files, node)?;
     }
     for index in 0..catalog.len() {
@@ -256,7 +371,7 @@ fn publish(
         let mut demand = MappingDemand::default();
         // Validate every new image before the first published leaf.
         for index in first..catalog.len() {
-            bound(&catalog, index, &mut bindings)?;
+            bound(&catalog, index, &mut bindings, false)?;
             let module = catalog.get(index).unwrap();
             deados_kernel::process::include_image_demand(&module.file, module.base, &mut demand).map_err(|_| 8u32)?;
         }
@@ -264,7 +379,7 @@ fn publish(
             let mut patches = PatchPages::new();
             for index in first..catalog.len() {
                 let module = catalog.get(index).unwrap();
-                let image = bound(&catalog, index, &mut bindings).expect("preflighted DLL");
+                let image = bound(&catalog, index, &mut bindings, false).expect("preflighted DLL");
                 let node = files.iter().flatten().find(|(base, _)| *base == module.base)
                     .expect("staged DLL file identity").1;
                 if let Err(error) = edit.demand_paged_image_from_with(
@@ -302,6 +417,38 @@ fn publish(
     Ok(())
 }
 impl World {
+    /// The DOS path a process sees for one of its modules. A 32-bit process
+    /// sees its SysWOW64 modules under System32, as WoW64 presents them.
+    pub(crate) fn module_file_name(
+        &self,
+        slot: usize,
+        base: u64,
+        output: &mut [u16; 512],
+    ) -> Result<usize, u32> {
+        let index = self.modules[slot].index(base).map_err(|_| 126u32)?;
+        let path = self.modules[slot].path(index).ok_or(126u32)?;
+        let mut native = [0; 512];
+        let native = native.get_mut(..path.len()).ok_or(206u32)?;
+        native.copy_from_slice(path);
+        present(self.task(slot).layout, native);
+        deados_kernel::io::paths::native_to_dos(native, output)
+    }
+    /// SetDllDirectoryW. The provider owns the text and keeps it until it
+    /// registers a replacement; each search reads it from the process.
+    /// Address zero restores the default search; zero units only removes the
+    /// current directory from it.
+    pub(crate) fn set_dll_directory(
+        &mut self,
+        slot: usize,
+        address: u64,
+        units: u32,
+    ) -> Result<(), u32> {
+        if address & 1 != 0 || units > 32766 || address == 0 && units != 0 {
+            return Err(87);
+        }
+        self.task_mut(slot).dll_directory = (address != 0).then_some((address, units));
+        Ok(())
+    }
     pub(crate) fn module_handle(&self, slot: usize, requested: Option<&[u16]>) -> Result<u64, u32> {
         let Some(name) = requested else {
             return self.modules[slot].get(0).map(|m| m.base).ok_or(126);
@@ -319,7 +466,7 @@ impl World {
             Err(126)
         } else {
             self.modules[slot]
-                .find(basename(name)?.as_str())
+                .find(basename(name)?.host().as_str())
                 .and_then(|i| self.modules[slot].get(i))
                 .map(|m| m.base)
                 .ok_or(126)
@@ -342,9 +489,14 @@ impl World {
         name: &[u16],
         flags: u32,
     ) -> Result<u64, u32> {
-        if self.module_transactions[slot].is_some() {
-            return Err(50);
+        // Startup has already pinned the complete import graph. The owner
+        // may take a reference without mapping or dispatching callbacks.
+        if self.loader_phase(slot) == Mode::Startup as u64 && matches!(flags, 0 | 0x800) {
+            let base = self.module_handle(slot, Some(name)).map_err(|_| 50u32)?;
+            self.modules[slot].retain(base).map_err(module_error)?;
+            return Ok(base);
         }
+        self.loader_gate(slot)?;
         if matches!(flags, 0x40 | 0x60) {
             if self.module_handle(slot, Some(name)).is_ok() {
                 return self.load_library_inner(slot, name, 0);
@@ -362,21 +514,20 @@ impl World {
         let mut regions = self.task(slot).regions.clone();
         let mut files = self.loader_file_plan(slot);
         let base = if !qualified(name) {
-            let key = basename(name)?;
+            let key = basename(name)?.host();
             if let Some(index) = catalog.find(key.as_str()) {
                 catalog.get(index).unwrap().base
             } else {
-                let node = search(self, slot, key, flags == 0x800)?;
+                let node = search(self, slot, key, flags == 0x800, true)?;
                 add_node(self, slot, &mut catalog, &mut regions, &mut files, node)?
             }
         } else if let Ok(base) = self.module_handle(slot, Some(name)) {
             base
         } else {
             let (path, count) = native_path(self, slot, name)?;
-            let node = self
-                .files
-                .lookup(None, &path[..count], false)
-                .map_err(|_| 126u32)?;
+            let (node, _) =
+                crate::syscall::file::lookup_native(self, &path[..count], true, &mut [0; 512])
+                    .map_err(|_| 126u32)?;
             add_node(self, slot, &mut catalog, &mut regions, &mut files, node)?
         };
         dependencies(
@@ -389,7 +540,8 @@ impl World {
         )?;
         catalog.retain(base).map_err(module_error)?;
         publish(self, slot, catalog, regions, files)?;
-        self.module_transactions[slot] = Some(Transaction::loading(before));
+        self.module_transactions[slot] =
+            Some(Transaction::loading(before, self.loader_caller()));
         Ok(base)
     }
     pub(crate) fn procedure_address(
@@ -412,7 +564,11 @@ impl World {
         self.modules[slot].index(base).map_err(module_error)?;
         // DllMain may query an existing export, but may not initialize another
         // DLL recursively while the process loader transaction is active.
+        // Another thread waits for the owner instead of linking mid-load.
         if self.module_transactions[slot].is_some() {
+            if self.loader_phase(slot) == 0 {
+                return Err(deados_abi::LOADER_BUSY);
+            }
             return self.modules[slot]
                 .link_symbol(base, symbol)
                 .map_err(module_error);
@@ -425,11 +581,12 @@ impl World {
             match catalog.link_symbol(base, symbol) {
                 Ok(address) => {
                     publish(self, slot, catalog, regions, files)?;
-                    self.module_transactions[slot] = Some(Transaction::loading(before));
+                    self.module_transactions[slot] =
+                        Some(Transaction::loading(before, self.loader_caller()));
                     return Ok(address);
                 }
                 Err(Error::Missing(name)) => {
-                    let node = search(self, slot, name, false)?;
+                    let node = search(self, slot, name, false, true)?;
                     add_node(self, slot, &mut catalog, &mut regions, &mut files, node)?;
                     dependencies(self, slot, &mut catalog, &mut regions, &mut files, false)?;
                 }
@@ -438,9 +595,7 @@ impl World {
         }
     }
     pub(crate) fn free_library(&mut self, slot: usize, base: u64, output: u64) -> Result<(), u32> {
-        if self.module_transactions[slot].is_some() {
-            return Err(50);
-        }
+        self.loader_gate(slot)?;
         if base & 3 != 0 {
             return self.free_resource_file(slot, base, output);
         }
@@ -454,7 +609,7 @@ impl World {
             }
         }
         self.modules[slot] = catalog;
-        self.module_transactions[slot] = Some(Transaction::unloading());
+        self.module_transactions[slot] = Some(Transaction::unloading(self.loader_caller()));
         Ok(())
     }
     pub(crate) fn collect_libraries(&mut self, slot: usize, output: u64) -> Result<(), u32> {

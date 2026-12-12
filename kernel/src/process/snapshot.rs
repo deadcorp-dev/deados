@@ -40,7 +40,7 @@ impl World {
         let mut entries = [None; SLOTS];
         let mut count = 0;
         for slot in 0..SLOTS {
-            let (Some(process), Some(thread)) = (&self.process_refs[slot], self.threads[slot])
+            let (Some(process), Some(_)) = (&self.process_refs[slot], self.threads[slot])
             else {
                 continue;
             };
@@ -62,7 +62,7 @@ impl World {
                 pid: process.id().raw(),
                 parent: process.parent().map_or(0, |id| id.raw()),
                 threads: self.thread_count(slot) as u32,
-                priority: i32::from(self.scheduler.priority(thread).map_err(|_| 31u32)?),
+                priority: i32::from(process.priority_class().base()),
                 image,
             });
             count += 1;

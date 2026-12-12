@@ -539,6 +539,39 @@ mod tests {
         assert_eq!(processes.statistics().objects, 0);
     }
     #[test]
+    fn changing_levels_while_suspended_and_waiting_affects_next_dispatch() {
+        use crate::process::PriorityClass::{High, Idle, Normal};
+
+        let source = fixtures::executable();
+        let mut storage = [0; 0x2000];
+        let image = UnboundImage::prepare(&source, &mut storage, 0x140000000)
+            .unwrap()
+            .bind(&mut [], |_, _| panic!())
+            .unwrap();
+        let process = Process::<4>::new(image, Token::new(Sid::LOCAL_SYSTEM, 0, 1), None).unwrap();
+        let mut processes = ObjectStore::<_, 2>::new().unwrap();
+        let owner = processes.create(process).unwrap();
+        let mut s = Scheduler::<u64, 4>::new();
+        let a = s.spawn(&mut processes, &owner, 1, Normal.base()).unwrap();
+        let b = s.spawn(&mut processes, &owner, 2, Idle.base()).unwrap();
+        assert_eq!(s.suspend(b), Ok(0));
+        s.set_priority(b, High.thread_level(-2).unwrap()).unwrap();
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, a);
+        s.yield_current().unwrap();
+        assert_eq!(s.resume(b), Ok(1));
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, b);
+        s.wait_current(7).unwrap();
+        s.set_priority(b, Idle.thread_level(-2).unwrap()).unwrap();
+        assert_eq!(s.wake(7), Ok(1));
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, a);
+        processes.release(owner).unwrap();
+        for tid in [a, b] {
+            s.terminate(&mut processes, tid, 0).unwrap();
+            s.reap(&mut processes, tid).unwrap();
+        }
+        assert_eq!(processes.statistics().objects, 0);
+    }
+    #[test]
     fn priority_wait_and_exit_keep_exact_process_references_until_reaping() {
         let source = fixtures::executable();
         let mut storage = [0; 0x2000];

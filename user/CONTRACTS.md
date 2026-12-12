@@ -25,6 +25,238 @@ An application built in another language needs the public DLL ABI, not these
 Rust crates. Rust applications using another runtime may use the bindings
 without linking DeadOS's allocator and panic handler.
 
+## Registry, verification contexts and token membership
+
+ADVAPI32 reads the mounted machine SOFTWARE and SYSTEM hives. The class
+root resolves through the machine Software\Classes branch. The current
+user has a session-wide volatile profile, initially containing Software.
+New keys require REG_OPTION_VOLATILE. Persistent creation and writes to
+machine hives return errors. There is one shared view for both machines.
+The profile holds 64 keys and 96 values with up to 2 KiB per value.
+Case-insensitive lookup covers ASCII names, with 255 units per profile
+component or value name. Key handles use process access grants. Deleting a
+leaf invalidates its identity even when another handle survives deletion.
+The native query path remains limited to mounted machine hives.
+
+CryptAcquireContextA supports unnamed verification-only contexts for
+PROV_RSA_FULL and PROV_RSA_AES. CryptGenRandom requires RDRAND and
+reports failure if the instruction is unavailable or retries run out.
+Key containers and other cryptographic operations are outside this subset.
+SHELL32 IsUserAnAdmin (also ordinal 680) tests enabled Administrators
+membership on the process token. Thread impersonation is unavailable.
+
+## COM and Automation
+
+OLE32 supports per-thread initialization counts, STA/MTA exclusion,
+task memory, GUIDs and same-thread in-process multiple-use factories.
+Class monikers accept the clsid:GUID: syntax without bind options.
+Each apartment has 16 registrations and 32 local drop-target slots.
+Registration retains the interface until revocation or cleanup.
+Cross-thread marshaling, external servers and OLE drag transport are
+outside this profile.
+
+OLEAUT32 supplies length-prefixed UTF-16 strings, variant initialization
+and cleanup, and owned one-dimensional arrays of scalars, BSTRs and
+variants. Array access tracks locks. Deep copies retain interface
+values inside variants. Interface arrays, foreign descriptors and
+multidimensional arrays are unsupported. DispGetParam handles reversed
+positional and named arguments, exact copies and selected integral
+conversions including conversion to double.
+
+## Shell path utilities and RPC UUIDs
+
+SHLWAPI supplies the selected legacy `MAX_PATH` path operations, string
+comparison and integer conversion, URL classification and extraction, and
+ANSI file-URL conversion. File and directory tests query the shared file
+provider with caller-width NT attributes. The string comparison profile
+covers simple English and Latin ordering. Locale-specific collation, DBCS
+paths and general URL canonicalization remain outside this profile.
+`IsCharSpaceW` is also exported at ordinal 29.
+
+RPCRT4 supplies `UuidCreate`, `UuidFromStringW`, `UuidToStringW` and
+`RpcStringFreeW`. It parses canonical UUID text, returns lowercase text in
+process-heap allocations, and clears the string pointer on release. Generation
+uses the CPU's advertised RDRAND and produces version-4 UUIDs. An unavailable
+random source returns `RPC_S_CANNOT_SUPPORT` and leaves the UUID unchanged.
+RPC bindings and transport remain outside this profile.
+
+## DOS path names
+
+`GetShortPathNameA/W` and `GetLongPathNameW` validate local paths through the
+shared file provider. They use the alternate names exposed by mounted NTFS
+directories and preserve components for which the provider supplies no
+alternate spelling. Relative paths, current-drive rooted paths, and local drive
+paths preserve the caller's separators and dot components in the result.
+Size queries include the terminator. Successful writes report the name length
+and support in-place conversion. A separate undersized wide buffer can receive
+complete components before the size is returned.
+
+The current profile uses bounded DOS paths and ASCII directory lookups.
+The ANSI entry point uses Windows-1252. UNC paths, per-drive working-directory
+history, and aliases beyond those exposed by the filesystem provider remain
+outside this profile.
+
+`GetFullPathNameW` expands local DOS paths, conventional UNC paths, and
+device spellings lexically. It preserves the trailing directory separator
+when applicable and returns the final component pointer inside the caller's
+buffer. Qualification and size queries do not open the path or its volume.
+The qualified spelling is bounded to 512 UTF-16 units. Per-drive working
+directory history and UNC file access are outside this profile.
+
+File operations resolve bare and relative drive names on the current
+drive against the process working directory. CreateFile accepts default
+security attributes and propagates the inheritance flag to the new
+handle. Explicit security descriptors remain unsupported.
+
+The desktop environment publishes USERPROFILE, APPDATA and LOCALAPPDATA
+for the Default profile. The corresponding Shell paths can be used for
+writes when a writable system data volume supplies those directories.
+
+## Temporary files and legacy file seek
+
+`GetTempPathW` selects `TMP`, `TEMP`, `USERPROFILE`, then the Windows directory.
+It expands relative local DOS paths against the current directory and appends
+a trailing backslash without querying the filesystem. GetTempPath2W uses
+the same search order for the current non-SYSTEM desktop identity.
+UNC paths and per-drive
+directory history are outside this profile.
+
+`GetTempFileNameW` validates the supplied directory, uses up to three prefix
+units and formats the low 16 bits of the supplied value. A nonzero value
+formats the name alone. An automatic value reserves an empty file with
+exclusive creation, retries name collisions and closes the file before
+returning. Creation follows the mounted volume's filename and attribute limits.
+
+`SetFilePointer` joins the optional high word with the low word and checks the
+result before updating the shared file offset. A successful low-word result
+of `0xffffffff` clears last error. Negative seeks report
+`ERROR_NEGATIVE_SEEK` for both seek APIs.
+
+`MulDiv` uses a wide intermediate, rounds halfway results away from zero,
+and preserves last error. The x86 and AMD64 entries follow their respective
+NT 10 behavior at the signed 32-bit extrema.
+
+## ANSI file names, file size and directories
+
+`CreateFileA`, `GetFileAttributesA` and `SetCurrentDirectoryA` decode the name
+through Windows-1252 and call the Unicode entry point; a NULL name stays NULL.
+Names of 32,767 bytes or more fail with `ERROR_INVALID_PARAMETER`, and names of
+65,535 bytes or more with `ERROR_FILENAME_EXCED_RANGE`, before the Unicode
+entry point runs. The Unicode path functions report a NULL or empty name as
+`ERROR_PATH_NOT_FOUND`, except that `ReplaceFileW` rejects NULL names with
+`ERROR_INVALID_PARAMETER`. `SetCurrentDirectoryW` reports NULL as
+`ERROR_INVALID_PARAMETER`, an empty name as `ERROR_INVALID_NAME`, and a name of
+`MAX_PATH` or more units as `ERROR_FILENAME_EXCED_RANGE`. A successful
+`CreateFileA/W` sets the last error to `ERROR_ALREADY_EXISTS` when
+`CREATE_ALWAYS` or `OPEN_ALWAYS` found the file, and to zero otherwise. Every
+handle it opens also holds `SYNCHRONIZE` and `FILE_READ_ATTRIBUTES`, so access
+0 still opens a handle that can query the file. The file functions remove all
+trailing dots and spaces from the final name component, and one trailing dot
+from an earlier component unless another dot precedes it, as Windows full-path
+resolution does. Windows passes `\\?\` names through literally; DeadOS still
+resolves their dot components and trailing characters.
+
+`GetFileSize` returns the low word of the size and stores the high word when
+asked; a low word of `0xffffffff` sets the last error to zero. Other successes
+leave it unchanged. `GetSystemDirectoryW` returns `system32` under the Windows
+directory published in the shared data page, for 32-bit processes as well. A
+short buffer is left untouched, and the size returned includes the
+terminator.
+
+`RemoveDirectoryW` deletes an empty directory. Another handle that reads or
+traverses the directory without sharing delete access makes the call fail
+with `ERROR_SHARING_VIOLATION`, as does the calling process's current
+directory under any spelling. As in Windows, share checks ignore handles
+without read, write or delete access, such as one that only reads
+attributes. The volume root fails with
+`ERROR_ACCESS_DENIED`. Windows also refuses other processes' current
+directories, because every process holds its current directory open; DeadOS
+holds no such handle. When other handles share delete access, Windows
+removes the name at once; DeadOS keeps it pending until the last handle
+closes, as `DeleteFileW` does.
+
+### File metadata, copying and renaming
+
+On the writable DOSFS boot volume, `SetFileAttributesW` changes a file or
+directory without rewriting its data. Zero resets a regular file to
+`FILE_ATTRIBUTE_NORMAL`. The directory bit follows the object type. Setting
+the temporary attribute on a directory fails. Read-only files refuse new
+data writes and appends, but an existing writer keeps its access, including
+the handle that created a read-only file. Read-only files and directories
+can be renamed. Deletion fails with `STATUS_CANNOT_DELETE`
+(`ERROR_ACCESS_DENIED`). `TRUNCATE_EXISTING` requires `GENERIC_WRITE` and
+preserves hidden and system attributes.
+
+`NtSetInformationFile` accepts the 40-byte `FileBasicInformation` record
+with `FILE_WRITE_ATTRIBUTES`. Zero fields retain their previous values.
+For ordinary writes and EOF changes, -1 suppresses automatic last-write or
+change time updates on that open description and -2 restores them. DeadOS
+does not maintain automatic last-access updates.
+
+`CopyFileW` copies the default data stream in bounded chunks. It preserves
+the source last-write time and selected attributes, adds archive and omits
+offline and not-content-indexed. An existing destination retains its creation
+time. The provider checks file identity before truncation and refuses a
+read-only destination or loss of hidden or system attributes. If writing
+fails, it requests deletion of a newly created destination. Overwrites are
+not transactional. ACLs, encryption and alternate data streams are outside
+this profile.
+
+`MoveFileW` and `MoveFileExW` support same-volume renames. A destination
+collision without replacement gives `ERROR_ALREADY_EXISTS`. DOSFS renames
+a directory and its descendants in one root update. An open descendant
+blocks the move. File replacement requires a closed, writable target.
+Cross-volume moves fail even with `MOVEFILE_COPY_ALLOWED`. External
+filesystems retain their own storage restrictions on renaming, replacement
+and metadata updates.
+
+## Operating system version
+
+`GetVersionExA/W`, `GetVersion` and `VerifyVersionInfoW` apply the main
+executable's embedded process manifest (RT_MANIFEST 1). Without a Windows 8.1
+or Windows 10 `supportedOS` entry, a newer system reports 6.2.9200. A Windows
+8.1 entry reports 6.3.9600. A Windows 10 entry reports the real version.
+Platform, service pack, suite mask and product type stay real.
+`RtlGetVersion` and `RtlVerifyVersionInfo` always use the real version
+recorded in the PEB.
+
+`GetVersionExA/W` accept only their base and extended record sizes. Other
+sizes fail with `ERROR_INSUFFICIENT_BUFFER`. Success leaves last error
+unchanged and writes only the first service-pack character. `RtlGetVersion`
+fills the base record for any size. It writes the extended fields only for
+`RTL_OSVERSIONINFOEXW` and leaves that record's reserved byte unchanged. A null
+record faults.
+
+`VerSetConditionMask` sets bit 63 in every nonzero result. The highest
+requested type bit selects the condition slot. The x86 and AMD64 entries
+differ beyond bit 63, as on NT 10. `VerifyVersionInfoW` reports
+`ERROR_OLD_WIN_VERSION` for an unmet request and `ERROR_BAD_ARGUMENTS` for an
+invalid one. It checks the suite with AND or OR, then product type, platform,
+and build. Major, minor and service-pack numbers compare as one ordered
+version. A zero condition mask compares every field with condition zero.
+
+External manifest files, activation contexts and application compatibility
+modes are not read. A nonzero condition mask without bit 63 is rejected as
+invalid; Windows reads it in a layout this profile does not reproduce.
+Undocumented results for other record sizes are not reproduced. These include
+`GetVersionExW` with 300 bytes and `RtlGetVersion` with 292 or 300 bytes. Below
+the Windows 10 manifest level, Windows inverts some minor-version comparisons
+in `VerifyVersionInfoW`. DeadOS does not reproduce this. The suite mask comes
+from shared OS data, which DeadOS leaves at zero; how Windows masks the
+terminal-server suite bit there is unresolved.
+
+## Private profiles
+
+KERNEL32 provides the A and W private-profile string, integer and structure
+APIs and whole-section writes for standalone INI files. Reads use the first
+matching section and key, return double-NUL enumerations, and verify binary
+structure checksums. Writes serialize across the session and publish through
+the shared file replacement path. They preserve the file's CP1252 or
+BOM-marked UTF-16LE encoding and unrelated lines. New files use CP1252.
+Bare filenames resolve in the Windows directory. Files are bounded to 1 MiB.
+Registry IniFileMapping, profile caching and ANSI best-fit conversion remain
+outside this profile.
+
 ## Resources and service ownership
 
 Author dialogs, strings and menus in `.rc` files. The build compiles them to COFF
@@ -54,7 +286,12 @@ actions out of that implementation.
 
 ## DLL initialization belongs to the loader
 
-The kernel captures and maps the complete image graph. The first user-mode
+The kernel captures and maps the complete image graph, with up to 32
+images per process including the executable. Selected API set names
+resolve to the corresponding shared host for imports and unqualified
+loads. Core contracts use KERNEL32 or installed forwarder DLLs. CRT
+contracts require an available ucrtbase.dll, which the OS does not ship.
+Missing hosts and absent exports fail resolution. The first user-mode
 entry is the owned NTDLL `DeadosProcessStart` bootstrap, which initializes DLLs
 in dependency order before calling the executable's actual PE entry. This is
 an internal DeadOS loader contract, not an implementation of a differently
@@ -70,11 +307,49 @@ status C0000142 without entering the application or running a detach pass.
 ExitProcess notifies DLLs before handle and mapping cleanup; NtTerminateProcess
 ends the process directly. 
 
+GetModuleHandleExW looks up the current image, a module name or an
+address in the mapped catalogue. A retained reference and optional pin
+are applied during lookup. A pin keeps the image and its dependencies
+reachable for the rest of the process. FreeLibraryAndExitThread performs
+release and thread exit from the resident runtime.
+
 The private module transport and statically linked verification clients move
-together; applications should use the stable DLL contracts. Loader callbacks
-are serialized. Loading or freeing another DLL from a callback is unsupported
-and reports error 50. TLS directories, delay imports and new-thread callbacks
-remain outside the current profile.
+together; applications should use the stable DLL contracts. The thread that
+loads, frees, resolves an export or runs a thread notification owns the process
+loader until it finishes; another thread entering the loader waits for it,
+like the NT loader lock, so concurrent LoadLibrary calls for one DLL both
+succeed after a single attach. During static process attach the owner can
+acquire a reference to an already mapped dependency without reentering
+initialization. Recursive mapping and unloading still report error 50. A thread terminated during its own load
+or unload leaves the loader owned, as TerminateThread on Windows does not
+release a critical section the thread owns.
+
+The loader does not process the delay-import directory. As on Windows, the
+image's linked helper resolves a delay-loaded import on its first call through
+LoadLibraryExW and GetProcAddress, including the helper's missing-module path.
+
+Executables and DLLs in the startup graph may carry a static TLS directory.
+Each thread receives one block per such module, placed in initialization order
+with the declared alignment (up to 8 KiB): the template bytes, then zero fill.
+TEB ThreadLocalStoragePointer (0x58) addresses the block vector, and each
+module's index variable receives its vector index before any callback runs.
+TLS callbacks run before the module's DllMain for every notification. A DLL
+with a TLS directory loaded after startup is refused with error 193 (Windows
+allocates its blocks on every live thread).
+
+Each thread after the first notifies initialized DLLs before its start routine:
+TLS callbacks and then DllMain with DLL_THREAD_ATTACH, in load order, followed
+by the executable's TLS callbacks. ExitThread notifies DLL_THREAD_DETACH in
+reverse initialization order, again followed by the executable's TLS
+callbacks; TerminateThread sends no notification. lpReserved is NULL and the
+DllMain result is ignored. A thread created during process initialization or
+another loader operation waits until it completes. DisableThreadLibraryCalls
+returns TRUE without changing the last error; it has no effect on a DLL with
+static TLS, and an unknown handle fails with ERROR_MOD_NOT_FOUND. Windows
+10.0.26100 x64 walks a load-order list that its parallel loader may permute
+(observed in 1 of 10 runs); DeadOS load order is deterministic. When the last
+thread leaves through ExitThread, DLLs receive DLL_THREAD_DETACH and the
+process ends without a DLL_PROCESS_DETACH pass.
 
 ## Stack growth and selected C runtime contracts
 
@@ -84,8 +359,7 @@ zeroed RW/NX page and update TEB.StackLimit before retrying the instruction.
 Recovery saves every general register, FPU/SIMD state and interrupted flags.
 Growth retains an inaccessible bottom page. Skipped-page, protection, execute,
 foreign-stack and exhausted-reservation faults do not enter this recovery path.
-General user exception dispatch and user-created PAGE_GUARD mappings are not
-implemented by this stack mechanism. Syscall buffers must be logically committed;
+User-created PAGE_GUARD mappings remain unsupported. Syscall buffers must be logically committed;
 demand-zero destinations are materialized by the stopped kernel owner.
 
 The owned msvcrt DLL exposes actual writable `_commode`, `_fmode` and
@@ -131,13 +405,52 @@ These conventional DLL contracts are independent of opt-in Rust startup helpers.
 
 ## Current compatibility profile
 
-GetModuleFileNameW returns the actual retained module path, including the main
-executable, with bounded output and native truncation errors. The current
-namespace reports canonical DOS paths for the mounted C drive.
+GetModuleFileNameW and GetModuleFileNameA return the retained module path,
+including the main executable; the A form converts it through the ANSI code
+page and counts bytes. The namespace reports canonical DOS paths for C: and
+admitted mounted drives. A buffer that cannot hold the path and its NUL
+receives a NUL-terminated prefix, and the call returns the buffer size with
+ERROR_INSUFFICIENT_BUFFER. A size of zero fails with that error without
+writing. Success sets the last error to zero, as Windows 11 24H2 does in both
+forms. An unwritable buffer raises an access violation, and a value that is
+not a module base fails with ERROR_MOD_NOT_FOUND.
+
+LoadLibraryA and LoadLibraryExA convert the name through the ANSI code page
+and continue as LoadLibraryExW. A NULL or empty name, or a file handle, fails
+with ERROR_INVALID_PARAMETER. An ANSI name of 32767 bytes or more fails with
+ERROR_INVALID_PARAMETER, and one of 65535 or more with
+ERROR_FILENAME_EXCED_RANGE, as the ANSI_STRING conversion does on Windows.
+A name longer than 512 units fails with ERROR_FILENAME_EXCED_RANGE; Windows
+searches longer names and reports ERROR_MOD_NOT_FOUND up to about 32,600
+units. A load reports success without changing the last error.
+
+A bare name that matches a loaded module's base name, in any case and with or
+without ".dll", returns that module. Otherwise the search order is the
+executable's directory; the SetDllDirectoryW directory, if any; the system
+directory; \Windows\System; \Windows; the current directory, unless
+SetDllDirectoryW set a directory or an empty string; then each PATH entry.
+LOAD_LIBRARY_SEARCH_SYSTEM32 searches only the system directory. Dependencies
+of a loaded DLL and exports forwarded to an unloaded DLL use the same order;
+a process's startup imports search only the executable's directory and the
+system directory. The search passes over a DLL built for another machine, as
+Windows does. If no candidate for the process machine remains, the load fails
+with ERROR_BAD_EXE_FORMAT; with no candidate at all, ERROR_MOD_NOT_FOUND.
+A raw-data or image-resource view takes the first file found, whatever its
+machine. KnownDLLs are not modeled: a copy of a system DLL in the
+executable's directory is loaded before the system one.
+
+SetDllDirectoryW keeps the path as given, so a relative directory resolves
+against the current directory at each load. A ';' or a path of 32767 units or
+more fails with ERROR_INVALID_PARAMETER and leaves the previous setting. NULL
+restores the default order. Success leaves the last error unchanged. Child
+processes start with the default order; Windows inheritance was not checked.
+FreeResource returns FALSE and leaves the last error unchanged, as on Windows:
+resource data lasts as long as its module.
 
 LoadLibraryExW supports exclusive raw-data (0x40) and image-resource (0x60) views
-in a distinct kernel catalogue. ResourceFile accepts PE32 and PE32+ data layouts;
-normal executable admission remains AMD64-only. Views have real read-only NX
+in a distinct kernel catalogue. ResourceFile accepts x86 PE32 and AMD64/ARM64
+PE32+ data layouts; executable SEC_IMAGE admission remains AMD64-only, and
+I386 execution is limited to the 32-bit process profile below. Views have real read-only NX
 pages, retained file identity, independent handles and explicit unload/exit
 cleanup. They neither resolve imports nor invoke DLL entry. They are excluded
 from GetModuleHandle/GetProcAddress and return error 126 for module-file-name
@@ -163,6 +476,16 @@ address to distinguish these cases. No caller filename selects loader behavior.
 VirtualAlloc/VirtualFree call the same genuine NT reservation/commit/decommit/
 release services used by the process heap. Their supported flags/protections
 follow that service's documented profile; errors retain native status mappings.
+The native allocation, protection and free calls read and update their
+base-address and region-size fields in the caller's pointer width.
+
+ReadProcessMemory accepts the current process or a process handle with
+PROCESS_VM_READ. It checks the source range before copying and uses the
+normal demand-zero, image, paging and section read paths. A failed transfer
+reports the number of bytes copied in the caller's pointer width. Copies
+stop at the first inaccessible destination page. Short, faulting writes
+can differ from Windows at instruction boundaries.
+
 VirtualProtect/VirtualProtectEx and NtProtectVirtualMemory change the
 permissions of fully committed ranges inside one private reservation. They
 preserve the backing frames, return the first page's previous protection,
@@ -180,9 +503,12 @@ return the real free/reserved/committed runs, initial reservation protection,
 current page protection, and mapping type. Cross-process protection changes
 require PROCESS_VM_OPERATION. Queries require PROCESS_QUERY_INFORMATION as
 specified by the public VirtualQueryEx contract; query-limited-only handles
-are not admitted by this initial profile. This profile does not allow
-protection changes to loader-owned images, managed stacks, resource views or
-system data. Loader-owned image allocation protection reports DeadOS's
+are not admitted by this initial profile. The caller receives a 28-byte
+I386 or 48-byte AMD64 basic information record and a native-width length.
+The current process can seal writable PE data as read-only and restore
+read-write access. Clean copy-on-write aliases become private before the
+change. Immutable image frames, managed stacks, resource views and system
+data keep their existing permissions. Loader-owned image allocation protection reports DeadOS's
 loader policy; native SEC_IMAGE views report PAGE_EXECUTE_WRITECOPY. Guard, private-memory
 PAGE_WRITECOPY protection and cache modifiers remain unsupported; data-section
 copy-on-write views and optional private paging are described below.
@@ -513,7 +839,8 @@ reported queue size (three descriptors per chain). Each has its own
 pinned header, data and status record. Batches advance the available
 index once and send one queue notification; completions are identified
 by descriptor head, not assumed to be in submission order. The driver
-validates wrapping indices, returned heads, lengths and status, drains
+validates wrapping indices, returned heads and status, ignores used lengths
+on the legacy block interface, drains
 every chain on normal I/O errors, and resets/disables bus mastering on
 malformed completion or timeout. Small queues fall back to a smaller
 batch, including one request. This path is synchronously drained by its
@@ -555,9 +882,8 @@ required group, without extending beyond the validated destination.
 A group failure cannot publish partially read pages or change the
 destination bytes before complete admission. Protection changes, decommit, release and process exit preserve or
 retire the exact slot capability, and shutdown verifies all slots returned.
-An unresolved permitted user paging fault terminates with
-STATUS_IN_PAGE_ERROR rather than returning fabricated data. This is not
-yet a complete user-mode NT exception dispatcher.
+An unresolved permitted user paging fault reports STATUS_IN_PAGE_ERROR through
+the exception path.
 
 Slot identities are volatile, reset on every boot, and full pages are
 overwritten before reuse. The dedicated device contains unencrypted
@@ -735,8 +1061,7 @@ at storage-page boundaries even when PE FileAlignment
 is smaller than 4 KiB. Direct reads verify published data against the
 volume cache baseline or page checksum, and errors never substitute
 stale cached data or attach an incomplete image leaf. Virtual zero-fill
-needs no disk read. A failed permitted fault takes the existing default
-STATUS_IN_PAGE_ERROR path (not a complete user exception dispatcher).
+needs no disk read. A failed permitted fault reports STATUS_IN_PAGE_ERROR.
 A dynamically populated supervisor-only aperture in the boot page-table
 root gives the stopped BSP a contiguous virtual byte view for the PE
 parser. Each snapshot owns its data pages, lower-level tables and sparse
@@ -952,9 +1277,74 @@ after enabling it. Ordinary allocation exhaustion still returns failure. This
 profile starts with the policy disabled; it does not claim every Windows heap
 implementation's defaults, LFH, heap optimization or WER integration.
 
+HeapQueryInformation reports the standard heap compatibility mode.
+HeapWalk enumerates committed regions and busy and free blocks. Each call
+holds the allocator lock. Callers need a stable heap across calls for a
+consistent walk. HeapValidate checks a busy allocation or the segment and
+block chain. HeapCompact reports the largest available payload after the
+allocator's ordinary coalescing on release and shrink.
+
+The Global and Local memory APIs use the shared process heap. Fixed
+allocations return directly usable pointers. Movable allocations have
+process-owned handles and lock counts. Resizing preserves data and keeps
+the movable handle stable. A zero-byte movable allocation starts discarded.
+Explicit discard releases the backing allocation and retains the handle.
+GlobalReAlloc can convert a fixed allocation into a movable object with
+GMEM_MODIFY and GMEM_MOVEABLE. Obsolete sharing flags leave allocations
+process-local.
+
 GetStdHandle and SetStdHandle read and update the real process parameters.
 Replacing a value neither duplicates nor closes a handle. File APIs still
 validate the selected handle; custom child handle inheritance is not implied.
+
+FindFirstFileExW supports standard and basic name searches. Basic searches
+suppress alternate names. The handle metadata service reads basic, standard
+and file ID information and sets basic, disposition and end-of-file data.
+Boot drive space queries count 512-byte allocation units and available
+DOSFS slots. Other mounted volumes do not supply these space queries.
+Writable volumes cannot create hard links or reparse points. The desktop
+token lacks the symbolic link creation privilege.
+
+Anonymous pipes use up to 16 independent 4 KiB byte queues, with separate
+read and write handles. Synchronous ReadFile and WriteFile retry empty and
+full queues at millisecond intervals. PeekNamedPipe copies without consuming.
+Duplicate handles keep their endpoint alive. Named pipe creation, custom
+security descriptors and overlapped transfers are outside this profile.
+
+LockFileEx and UnlockFileEx support synchronous disk handles with an offset
+in OVERLAPPED and a null event. Up to 128 byte ranges share the session.
+Locks belong to an open description and disappear on its final close.
+Read and write requests check overlapping ranges before transfer. A mapped
+view does not take this path. Blocking lock acquisition retries on contention
+without an ordering guarantee.
+
+The process-local console reports OEM 437 through `GetConsoleOutputCP`.
+`WriteConsoleA` decodes this single-byte page and shares processed output
+with `WriteConsoleW`. Both calls accept an optional count pointer and leave
+it untouched on failure. Line feed starts the next row at column zero.
+The bell occupies no cell and produces no sound. `ReadConsoleOutputCharacterW`
+reads across rows without moving the cursor, clips at the buffer end and
+zero-fills the unused part of the request. These calls support up to 65,536
+input or output units per request. Changing the console code page and sharing
+a console between processes remain unsupported.
+
+The console's keyboard queue supports event counts, OEM peeks, UTF-16
+reads and record injection on its GUI thread. Up to 16 control handlers
+run in reverse order for processed Ctrl+C input on that thread. The existing
+line editor handles an unclaimed interrupt. Console control threads,
+cross-process control signals and the complete mouse and focus event stream
+are outside this profile. Beep programs PC speaker channel 2 and waits for
+the requested duration. Audible output depends on the device and VM settings.
+
+DuplicateHandle creates an independently owned handle to the same object,
+including across live process tables with PROCESS_DUP_HANDLE access. Real
+handles can retain or reduce their access grant. File duplicates share the
+open description and cursor. Current-process and current-thread pseudo
+handles can become real handles. Close-source requests close eligible source
+handles even when the destination is invalid. GetHandleInformation and
+SetHandleInformation expose the inherit and protect-from-close flags.
+The file service captures OBJECT_ATTRIBUTES and UNICODE_STRING and returns
+file handles and IO_STATUS_BLOCK in the caller's pointer width.
 
 The CRT owns app/error policy and callback state in its own DLL. The legacy
 default diagnostic sink follows the executable's PE subsystem, independently
@@ -990,7 +1380,7 @@ Partial/debug/extended contexts, longjmp and C++ unwind consolidation are
 explicitly unsupported. RtlUnwindEx supports a non-null target frame; exit,
 collided and nested unwind dispatch are not claimed. Malformed metadata and
 unsupported dispositions terminate explicitly. Direct C-scope calls and actual
-catch/finally transfers do not establish general CPU-fault exception dispatch.
+catch/finally transfers use the targeted-unwind profile described above.
 
 RtlCaptureContext captures the caller's x64 integer/control and floating-point
 state, including all XMM registers. RtlLookupFunctionEntry searches the actual
@@ -1006,15 +1396,47 @@ locations and returns handler/data addresses for the requested handler kind.
 Authored native/guest probes also check the native FAR integer-pointer and RET
 immediate behaviors. Malformed or unsupported metadata terminates this profile
 with STATUS_BAD_FUNCTION_TABLE; it does not report a successful unwind.
-Unwind v2/v3 and general user exception raising/dispatch remain unsupported.
+Unwind v2/v3 remain unsupported.
+
+The AMD64 kernel delivers selected synchronous CPU faults and software raises
+to the current thread's NTDLL dispatcher. It saves the machine's CONTEXT and
+EXCEPTION_RECORD on the user's stack. The AMD64 dispatcher searches PE unwind
+metadata, and the I386 dispatcher searches the stack registration chain at
+FS:[0]. Both can resume a modified context through NtContinue. RaiseException
+copies the exception arguments into the record and uses NtRaiseException to
+enter first-chance dispatch. An unhandled exception takes the last-chance path
+and ends the process with the exception status. An image without a dispatcher,
+or a fault whose dispatcher frame cannot be written, keeps the terminal fault
+path. I386 RtlCaptureContext captures integer, control, segment and legacy and
+extended floating-point state. I386 RtlRestoreContext uses the context service.
+RtlUnwind uses the AMD64 targeted unwind provider. On I386 it removes
+intervening stack registrations while invoking their unwind handlers, then
+resumes the caller with the return value in EAX. RtlCaptureStackBackTrace
+walks AMD64 unwind metadata or the I386 caller and available frame pointers.
+Optimized I386 frames may be absent. Vectored handlers, debugger notification,
+nested and collided dispatch and extended processor state remain unsupported.
+
+The KERNEL32 lstrlen, lstrcpy, lstrcpyn and lstrcat families operate on bytes
+for A calls and UTF-16 code units for W calls. lstrcpyn counts the terminator
+against the supplied capacity. Their memory accesses run under the thread's
+exception dispatcher. A failing access returns zero length or a null pointer,
+preserves last error, and leaves any already copied units in the destination.
+Copy and append require a destination that can hold the requested result.
+
+OutputDebugStringA and OutputDebugStringW send application diagnostics to the
+system serial debug sink. Each record carries the process ID and up to 512
+bytes or UTF-16 code units. Control characters are escaped and Unicode text is
+emitted as UTF-8. Calls preserve last error. IsDebuggerPresent reads the
+process's user-debugger flag. User-mode debugger attachment and event delivery
+remain outside this profile.
 
 SetUnhandledExceptionFilter retains and returns the actual per-process callback.
 UnhandledExceptionFilter invokes it with the caller's supplied exception/context,
 honors its continuation/handler result, and uses the shared error dialog for
 default handling unless the process mode suppresses it. Kernel-owned error modes
 are inherited by child processes; callback addresses are not inherited. The x64
-profile ignores the architecture-dependent alignment-fixup mode. Direct helper
-tests do not establish CPU-fault dispatch, debugger attachment or general SEH.
+profile ignores the architecture-dependent alignment-fixup mode. The exception
+dispatcher consults the top-level filter when frame search declines the record.
 
 Core process contracts expose the actual process/thread IDs, current-process
 pseudo handle and retained startup metadata. Sleep yields or waits through the
@@ -1022,8 +1444,121 @@ scheduler, including an infinite wait. TerminateProcess checks an owned process
 handle and its termination right, retires the target and signals its waiters;
 it skips DLL detach notifications. Authored native/guest probes check self and
 external termination, actual exit codes, waiting and invalid handles.
-CreateProcessW still rejects non-default startup options; GetStartupInfoW does
-not imply those options are supported yet.
+CreateProcessA converts application, command line, current directory and
+ANSI environment strings through Windows-1252. CREATE_UNICODE_ENVIRONMENT
+passes a UTF-16 block through unchanged. Both A and W use the common
+4096-unit environment limit and reject non-default startup options.
+
+SetThreadExecutionState tracks continuous system and display requests per
+thread. One-shot requests reset idle timers. Exit releases outstanding
+requests, and explicit shutdown remains independent. This profile has no
+automatic suspend or display blanking policy. Away mode is unsupported.
+InitializeSListHead initializes aligned 8-byte I386 and 16-byte AMD64
+headers. This does not add interlocked list operations.
+Drive-qualified executable and module names now use the same file namespace
+and mount admission as ordinary file opens. A mounted D: through K: volume can
+supply an AMD64 process image, its current directory, startup dependencies
+and later executable or data-file DLL loads. The loader reports the actual
+drive-qualified image/module path instead of exposing the internal mount
+point as a C: path. On-demand read-only filesystem nodes receive their
+ordinary cache admission and image lease before bytes are captured. The
+existing ASCII module-name, path length and module count limits still apply.
+Disk PE discovery supports up to 8 MiB of admitted foreign-file bytes.
+Files exceeding the normal 1 MiB I/O scratch use a temporary contiguous
+physical run, returned on success or failure; only selected raw metadata pages
+remain retained. The C: DOSFS file-length bound is unchanged. Fragmented or
+insufficient physical RAM can still refuse the temporary loan.
+
+The common PE decoder recognizes I386 (PE32), AMD64 (PE32+) and ARM64
+(PE32+), enforces the matching optional header, uses 4- or 8-byte import
+thunks and IAT writes, and validates HIGHLOW x86 or DIR64 AMD64/ARM64 base
+fixups. Complete buffers and compact streamed sources share the same
+checked geometry and relocation policy. Other machine IDs and unsupported
+relocation forms are rejected; ARM64EC/ARM64X and ARM64 unwind handling are
+not implemented. Module catalogues forbid mixing machine types. The AMD64
+executive rejects ARM64 executables, and I386 executables when no 32-bit
+ntdll.dll is installed, before publishing processes or callable modules
+(Win32 error 193). The decoder's ability to construct their image bytes does
+not imply WoW64 or ARM64 user-mode execution. The AMD64 kernel's opt-in compat32 boot verifier now executes a
+freestanding I386 PE at CPL3 in IA-32e compatibility mode, including a
+relocated image. Explicit layout selection admits I386 image construction
+through the common eager/streamed loader policy and retains its machine
+identity. The shared address-space and reservation owners support
+0x10000 through 0x7ffeffff for I386. The system-data page at 0x7ffe0000
+is read-only and its entire 64 KiB allocation unit is unavailable for
+application mappings. Ordinary 32-bit processes use the
+same layout (see below). A shared pointer-width-aware parameter serializer and selected x86
+PEB/TEB fields are available: four-byte normalized string
+and environment pointers, initial stack and client IDs, version facts,
+FS-relative self/PEB and LastError. The x86 parameter header is the pinned
+Wine RTL_USER_PROCESS_PARAMETERS32 declaration, not a claim of full
+NT 10.0.26100 private-layout parity. Distinct TEBs can share one PEB with
+separate stack bounds and LastError; the diagnostic explicitly transitions
+between them, not through a production scheduler.
+
+### 32-bit processes
+
+CreateProcessW admits an I386 executable as a 32-bit process in the low
+aperture. I386 callers inherit the current directory and environment through
+their 32-bit process parameters and receive 32-bit PROCESS_INFORMATION.
+The executable keeps a usable preferred base, including
+0x00400000 for fixed images. A relocatable executable whose preferred
+range is unavailable falls back to 0x10000 if the image fits. An image with
+IMAGE_FILE_RELOCS_STRIPPED requires its preferred base (error 487 on a
+base conflict). The current I386 layout also applies to large-address-aware
+images. DLLs keep a free preferred base
+inside the aperture or are relocated upward from 0x50000000. Dependencies
+follow the module search order above with \Windows\SysWOW64 as the system
+directory; ntdll.dll and kernel32.dll are always loaded. The production image
+installs the I386 build of the shared providers in SysWOW64. LoadLibrary and
+SetDllDirectoryW work as for native processes; the search reads the current
+directory and PATH from the process's own PEB32 parameters.
+
+Module loading applies WoW64 file-system redirection. A 32-bit process's path
+in \Windows\System32 names the file in \Windows\SysWOW64, and its SysWOW64
+modules are reported under System32, as GetModuleFileName shows them in a
+Windows 11 24H2 WoW64 process. A 32-bit executable stored in System32 therefore
+binds the SysWOW64 providers. Only module loads, module-name queries and
+GetModuleHandle path matching are redirected: file APIs, the System32
+subdirectories that Windows exempts and Sysnative are not. A DLL loaded
+through an explicit SysWOW64 path is also reported under System32, where
+Windows keeps the path it loaded.
+
+The initial thread starts at the 32-bit ntdll!DeadosProcessStart in
+compatibility mode with ESP at the stack top minus 4. The PEB32, TEB32 and
+four-byte parameters come from the shared serializer; TEB32 ClientId holds
+the real process and thread IDs, and stack growth updates the TEB32
+StackLimit. Selectors match the NT KGDT64 values in the SDK's ksamd64.inc:
+CS 0x23, DS/ES/SS 0x2b and FS 0x53 (native CS 0x33). FS selects a per-CPU
+descriptor whose base is rewritten to the running thread's TEB32 on each
+return to 32-bit code, so threads sharing a processor each see their own
+FS:[0x18].
+
+System services enter through INT 0x2E (a DPL3 gate; the legacy PIC moved to
+vectors 0x30..0x3f). EAX holds the native service number. The caller stores
+the four register arguments as 64-bit values at [ESP+8..ESP+40) and later
+arguments at [ESP+40+8n], exactly as an x64 caller's home and stack slots,
+and passes native x64 structure layouts. Handles and NTSTATUS arguments are
+sign-extended. This conversion belongs to the 32-bit ntdll, as wow64.dll's
+does on Windows; the kernel performs none. EDX:EAX carries 64-bit results.
+SYSCALL from 32-bit code reports STATUS_ILLEGAL_INSTRUCTION on Intel
+(#UD) and AMD (CSTAR) processors. Unhandled processor faults end the process
+with the same NT status as a native process.
+
+Delay imports are resolved by the image, as for native processes. For static
+TLS the kernel reserves each thread's blocks and points TEB32
+ThreadLocalStoragePointer (0x2c) at the vector; copying templates, assigning
+indexes and running callbacks belong to the shared loader in the production
+providers. The minimal test providers omit these services.
+
+The I386 build exposes a subset of the native provider surface. The owned
+MSVCRT, UCRT, and Visual C++ runtimes are unavailable for I386. Loading DLLs
+with static TLS after process startup and WoW64 process-information
+translation remain outside this profile.
+user/tests/modules/compat32_ntdll.rs and compat32_kernel32.rs are minimal
+test-only providers for user/tests/compat32_process_services.rs.
+
+
 
 KERNEL32 CreateThread, ExitThread, GetExitCodeThread and GetCurrentThread
 provide initial local worker-thread support. Threads share their process image,
@@ -1031,11 +1566,15 @@ heap, handle table and PEB but have separately committed stacks, TEBs, IDs,
 LastError, general-register and FPU/SIMD state. Returning from a worker routine
 ends only that thread; a retained thread handle signals at exit. Closing it
 while running does not terminate the thread. Exiting the last thread retires
-the process; ExitProcess/TerminateProcess retire all its threads. The primary
-thread owns the process GUI queue. Secondary GUI threads, PE static TLS and DLL thread
-notifications, custom thread security attributes, and fully synchronized
-loader and CRT state are not
-implemented. Initial stack commitments or reservation sizes are supported
+the process. ExitProcess and TerminateProcess retire all its threads.
+A process has one GUI queue. The original thread or a worker can bind it
+by creating a window or retrieving messages. Posting on the original
+thread before another thread acquires the queue also binds it. Owner exit
+retires the windows and releases the queue. Multiple simultaneous GUI
+threads, custom thread security attributes and fully synchronized CRT
+state remain unsupported.
+DllMain thread notifications and loader serialization follow the module
+loading contract. Initial stack commitments or reservation sizes are supported
 within the bounded stack and mapping capacities (six live processes, 24
 total live threads). Worker code should use the implemented native/Win32
 memory, file and process/thread contracts; this is not a general thread-safe
@@ -1053,15 +1592,32 @@ and pending waits independently retain objects. Closing the last reference
 removes the object and its name. Mutex owner death sets abandoned state and
 the next acquirer receives WAIT_ABANDONED.
 
-WaitForSingleObject and WaitForMultipleObjects support process/thread
-objects and these dispatcher types. Wait-any selects the lowest ready
-index, wait-all first checks every distinct object then commits acquisition
+WaitForSingleObject, WaitForMultipleObjects and their Ex variants support
+process/thread objects and the implemented dispatcher types. Wait-any selects
+the lowest ready index, wait-all first checks every distinct object then commits acquisition
 atomically, and zero/finite/infinite waits use the scheduler. A wait owns
 counted references until completion, timeout or thread retirement. The
-process handle table admits 128 handles and the dispatcher store 128
-objects. Named security-attribute customization, handle inheritance,
-alertable waits/APCs, absolute wait times, I/O-completion waits and
-waitable timers remain outside this profile.
+process handle table admits 128 handles and the dispatcher store 128 objects.
+Same-process QueueUserAPC checks the thread handle's THREAD_SET_CONTEXT access
+and queues up to 16 callbacks per thread. An alertable Ex wait delivers queued
+callbacks FIFO in the target thread and returns WAIT_IO_COMPLETION before
+consuming a signaled object. New workers deliver pre-start callbacks after
+loader initialization. Exiting threads discard their queue. Cross-process
+APCs, I/O-completion APCs, absolute NT wait times, custom synchronization
+security attributes and handle inheritance remain outside this profile.
+
+Waitable timers share the dispatcher store and named-object namespace. They
+support manual and synchronization reset, relative or absolute UTC due times,
+periodic signaling, cancellation, and SYNCHRONIZE handles opened by name.
+Cancellation preserves an already signaled timer. An absolute due time is
+converted to the scheduler clock when armed. Timer callbacks and system wake
+on timer expiration remain outside this profile.
+
+GlobalAddAtomW, GlobalFindAtomW and GlobalDeleteAtom share a desktop-session
+table across processes. Integer atoms consume no slots. String atoms retain
+references beyond process exit until explicit deletion and compare with
+single-code-unit case folding. The session admits 256 live string atoms of
+up to 255 UTF-16 code units each.
 
 WaitOnAddress and WakeByAddressSingle/All expose process-scoped address
 waits through the synchronization API-set. Comparison and registration
@@ -1071,27 +1627,66 @@ x64 layouts, atomic user-mode fast paths and these scheduler waits under
 contention. They require valid lock lifetimes and do not implement Windows
 private lock encodings, debug allocation or performance spin-count hints.
 
-Dynamic TLS allocates up to 1088 process indexes with independent per-thread
+Condition variables use address waits with a generation counter and
+reacquire the caller's SRW lock or critical section after a wake or timeout. InitOnce supports
+synchronous callbacks. Interlocked lists support push and flush. Thread pool
+work, waits and timers accept the default callback environment. Each object
+uses one worker, with a second worker for work submissions when capacity
+permits. Workers hold references through callback return, including deferred
+DLL release. Closing a public handle does not wait for executing callbacks.
+
+FLS provides 127 indexes independent of TLS for the implicit fiber of each
+ordinary thread. FlsFree and normal thread exit call registered destructors
+for non-null values outside the table lock. Fiber conversion and switching
+are unavailable. EncodePointer and DecodePointer share a process-local key.
+Without hardware random support the fallback only provides obfuscation.
+
+I386 workers enter with a caller-width stack frame and independent TEB32,
+and share the process PEB32. Dynamic TLS allocates up to 1088 process indexes with independent per-thread
 values, clearing live slots on free and on new-thread creation. TlsGetValue
-sets last error to zero on success. PE static TLS and DLL thread notifications
-are still unsupported. GetThreadErrorMode and SetThreadErrorMode own
+sets last error to zero on success. PE static TLS follows the module loading
+contract above. GetThreadErrorMode and SetThreadErrorMode own
 independent per-thread state (initial zero, valid mask 0x8003), while the
 process error mode remains a separate contract. CreateThread supports
 CREATE_SUSPENDED; SuspendThread/ResumeThread manipulate counted suspension
-without discarding a pending wait. GetThreadPriority/SetThreadPriority
-expose the documented relative priority levels for the normal process class;
-the executive chooses actual priority before equal-priority placement
-preferences. Other process priority classes, boosts and background mode
-remain unsupported. Single-group processor affinity is enforced by the scheduler.
+without discarding a pending wait. Single-group processor affinity is
+enforced by the scheduler.
+
+GetPriorityClass and SetPriorityClass support idle, below normal, normal,
+above normal and high. CreateProcessW accepts class flags and otherwise
+inherits idle or below normal, defaulting to normal for other parents.
+Toolhelp process snapshots report the process base. GetThreadPriority and
+SetThreadPriority use relative levels. Changing the class recalculates
+each live thread's scheduling level, including suspended and waiting
+threads, without changing its relative priority. At dispatch, priority
+takes precedence over placement preferences. The current token profile lacks
+SeIncreaseBasePriorityPrivilege, so real-time requests resolve to high as
+observed on Windows build 26100. Privileged real-time scheduling, dynamic
+boosts and background mode remain unsupported.
 
 The selected PC profile interprets CMOS as UTC and has a UTC local time zone,
-without daylight-saving transitions. A calibrated TSC advances wall time after
+without daylight-saving transitions. `GetTimeZoneInformation` and
+`GetDynamicTimeZoneInformation` return `TIME_ZONE_ID_UNKNOWN`, zero biases
+and transition dates, and “Coordinated Universal Time” for both display
+names. The dynamic record reports the key `UTC` and a clear
+`DynamicDaylightTimeDisabled` flag. A calibrated TSC advances wall time after
 the boot sample and supplies the performance counter/frequency and uptime.
+GetSystemTimePreciseAsFileTime reads the same counter-based UTC clock.
+Absolute accuracy is limited by the boot sample and counter calibration.
 Gregorian conversions validate dates, apply century leap rules and compute
 weekdays; FILETIME fractions are truncated to SYSTEMTIME milliseconds. Time-zone
-configuration and other local zones are not yet exposed. Selected API-set DLL
+configuration is fixed. Explicit zone conversions accept fixed offsets
+and absolute or recurring transition rules. SetLocalTime rejects invalid
+dates and the desktop token lacks the privilege to change the clock. Selected API-set DLL
 names forward to these real implementations; this is not a general API-set
 schema implementation.
+
+GetCommandLineA caches an ANSI conversion for the process lifetime.
+FormatMessageA/W accept a bounded English system message catalogue or a
+direct string, string inserts, escapes and local allocation. Module message
+tables, numeric formats and arbitrary wrapping widths remain unsupported.
+Named comparison, locale information and casing accept English, invariant
+and default locale names. Casing handles one UTF-16 code unit at a time.
 
 GetDateFormatW/GetTimeFormatW implement English Gregorian picture tokens,
 quoting, date names, 12/24-hour clocks, required-length queries and bounded
@@ -1101,6 +1696,59 @@ marks, pre-1601 dates and time-field suppression options report unsupported
 operation. Invalid parameters, flags and short output buffers report their
 corresponding errors. Locale data and preferences are versioned OS policy;
 this profile does not install every Windows locale or user override.
+
+`CompareStringA/W` and `lstrcmpA/W` and `lstrcmpiA/W` use the installed en-US
+and invariant collation profile. ANSI input uses Windows-1252, the code page
+reported by `GetACP`. The comparison supports ASCII, selected Latin letters
+and symbols, single supported combining accents after a base letter, and
+fullwidth ASCII letters and digits. It implements word and string sorting with the
+supported case, accent, symbol and width options. Unsupported text or numeric
+sorting through `CompareStringW` reports `ERROR_NOT_SUPPORTED`. The positive
+counts in `CompareString` include any embedded NULs in the input range.
+`GetLocaleInfoA/W` expose selected identity, code page, number, currency,
+Gregorian date and time fields, including size queries and numeric output
+for supported fields. User and system defaults resolve to en-US.
+
+`MultiByteToWideChar` and `WideCharToMultiByte` convert Windows-1252
+(`CP_ACP`, `CP_THREAD_ACP`), OEM 437 (`CP_OEMCP`) and UTF-8. Other code pages,
+including `CP_MACCP`, `CP_SYMBOL` and UTF-7, fail with
+`ERROR_INVALID_PARAMETER`, as a code page that is not installed does on
+Windows. Byte, best-fit and `MB_USEGLYPHCHARS` mappings, `MB_COMPOSITE`
+decompositions and the `WC_COMPOSITECHECK` compositions follow Windows 11
+24H2 for these pages. Composite checking treats units that have
+`C3_NONSPACING` without `C3_ALPHA` as marks. Only the first mark after a base
+can compose, and a composed result does not compose again; `WC_DISCARDNS`,
+`WC_DEFAULTCHAR` or separate conversion handles the rest of the cluster.
+UTF-8 decoding replaces ill-formed input with U+FFFD using the Windows
+grouping, and lone surrogates encode as U+FFFD. The `*_ERR_INVALID_CHARS`
+flags finish the conversion and then fail with
+`ERROR_NO_UNICODE_TRANSLATION`. Each page accepts its Windows flag set;
+other flags fail with `ERROR_INVALID_FLAGS` after the parameter checks. A
+negative source length includes the terminating NUL. A short buffer receives
+the units that fit, whole sequences for UTF-8 output, and the call fails with
+`ERROR_INSUFFICIENT_BUFFER`. Overlapping buffers convert as a forward stream;
+identical source and destination pointers fail with
+`ERROR_INVALID_PARAMETER`. Single-byte pages use the first byte of
+`lpDefaultChar`, or `?`, and store `*lpUsedDefaultChar` even when the buffer
+is short; a best-fit mapping does not count as a default. UTF-8 ignores
+`lpDefaultChar` and stores the flag only when the conversion finishes. A
+successful call leaves the last error unchanged, including a `WC_DISCARDNS`
+result of zero. The provider's other ANSI entry points still convert through
+code page 1252 without best-fit mapping.
+
+`GetStringTypeW`, `GetStringTypeExW`, `GetStringTypeA` and
+`GetStringTypeExA` return the Windows 11 24H2 `CT_CTYPE1`, `CT_CTYPE2` and
+`CT_CTYPE3` classes of each UTF-16 code unit. A surrogate pair receives the
+classes of its two units; supplementary characters have no classes of their
+own. A zero count, a null pointer or identical source and output pointers fail
+with `ERROR_INVALID_PARAMETER`, as does a locale that `GetLocaleInfoA/W` do not
+resolve; other information types then fail with `ERROR_INVALID_FLAGS`. Windows
+accepts its other installed locales too. A negative count includes the
+terminating NUL, and a positive count includes embedded NULs. The ANSI forms
+decode each byte through code page 1252, the ANSI code page of every supported
+locale, and return one value per byte. Overlapping buffers classify as a
+forward stream in the Unicode forms; the ANSI forms classify a copy of the
+input. A successful call leaves the last error unchanged.
 
 The mounted system namespace has a shared 320-node budget. Writable data buffers,
 handles, loaded-image tables and individual object pools retain separate bounds.
@@ -1122,6 +1770,38 @@ kernel and scheduler activity including the BSP's user-mode timer interrupt,
 so a busy user loop no longer prevents time advancement.
 Unimplemented extended shared-data facilities remain outside this profile.
 
+ShellExecuteW uses the same process launch and association support as
+ShellExecuteExW. DragQueryPoint, DragQueryFileW and DragFinish read and
+release an existing HDROP with UTF-16 or Windows-1252 paths. Producing
+drag gestures is outside this profile. SHGetFolderPathW and
+SHGetSpecialFolderPathW support Windows, System, local and roaming
+AppData, profile, Desktop directory and Documents on the single local
+profile. Folder creation covers the last path component. Alternate tokens
+and redirected profile folders are unsupported.
+
+The Shell desktop folder exposes IUnknown and the IShellFolder methods
+for parsing, comparing and querying local filesystem items. Other
+interface methods return E_NOTIMPL. PIDLs use private, self-contained
+SHITEMID data for absolute drive paths shorter than MAX_PATH. Use ILFree
+for lists returned by this provider. The virtual namespace and shell
+extensions are absent.
+The classic folder picker supports local directories, root restriction,
+an address field, list navigation and Unicode selection messages.
+SHOpenFolderAndSelectItems queues one absolute item (zero child count)
+for selection in the shell browser. SHChangeNotify coalesces filesystem
+refreshes for that browser. There is no general subscription service.
+
+SHFileOperationW supports one fully qualified source and a single
+destination for silent, unconfirmed file copy, move or rename. Deletion
+supports a file or empty directory. Wildcards, recursive copies, undo,
+replacement and confirmation UI are unsupported. SHAppBarMessage reads
+the current bottom taskbar's position and state. Shell_NotifyIconW
+supports up to eight window-and-ID entries with 16-pixel icons, legacy
+mouse callbacks, modification and removal. GUIDs, tooltips, balloons
+and newer notification versions are unsupported. The private
+SHDesktopService interface connects the registered taskbar to copied
+icon data, click delivery and folder selection requests.
+
 DeadOS Shell32 owns the displayed OS version, branding and shared dialog
 presentation.
 
@@ -1129,9 +1809,130 @@ This foundation does not implement every Windows API. Unsupported imports fail
 resolution; unsupported admitted options must report failure rather than fake
 success. Expand the DLL implementation behind the existing ABI as support grows.
 
+USER monitor selection covers the single primary DISPLAY1 framebuffer and
+its work area above the 28-pixel taskbar. GetMonitorInfoA/W accepts the
+40-byte base record or the corresponding 72/104-byte extended record.
+Mapping uses screen-space client origins and left-to-right coordinates.
+ChildWindowFromPointEx tests immediate children in stacking order, with
+optional hidden, disabled and transparent exclusions. WindowFromPoint
+descends into visible enabled children. Application-defined hit-test
+overrides, static-text pass-through and a separate desktop HWND are outside
+this profile. GA_PARENT on a top-level window returns NULL. EnumChildWindows
+captures a subtree before callbacks and skips handles destroyed before use.
+
+RegisterClassW shares Unicode registration with RegisterClassExW. Class
+names, window extra bytes and dialog-item messages are local to the GUI
+process. GetWindowLongW and SetWindowLongA/W use four-byte extra slots on
+both architectures. Style changes and ANSI subclassing remain unsupported.
+ANSI text uses Windows-1252. Character navigation skips supported nonspacing
+marks in UTF-16. Case mapping is limited to one unit per input unit.
+SendMessageA translates WM_SETTEXT, WM_GETTEXT, character input and common
+control string inputs. ANSI creation structures and list/combo text output
+are unsupported. CheckDlgButton supports unchecked and checked states.
+GetDlgItemInt uses a 512-unit buffer. On the observed Windows 26100 profile,
+a numeric prefix followed by other text returns the prefix with the
+translation flag clear.
+
+RegisterWindowMessageA/W and RegisterClipboardFormatW share up to 256
+session name registrations, separate from the reference-counted global
+atom table. The GUI thread can open the shared clipboard for CF_UNICODETEXT
+and Windows-1252 CF_TEXT. The session captures up to 32767 UTF-16 units.
+The caller relinquishes the movable memory handle on successful publication.
+Replacement, emptying and close release local clipboard handles. Custom
+formats, delayed rendering and owner notifications remain unsupported.
+
+GetMessagePos reports the packed position of the last retrieved message on
+the process GUI queue.
+
+GetClassInfoW and GetClassInfoExW query the process class table by atom
+or name. Class extra storage remains unsupported. GetClassLongW exposes
+class metadata and SetClassLongW can toggle CS_DBLCLKS for current and
+future windows.
+
+Overlapped windows acquire WS_CAPTION even with a zero initial style.
+A borderless child can start at zero size and acquire pixels on resize.
+Captioned overlapped windows receive WM_GETMINMAXINFO before WM_NCCREATE.
+The classic desktop uses a default minimum tracking size of 120 by 80.
+Applications may change the tracking limits within the supported surface
+dimensions. The same default limits apply during nonclient resizing.
+
+SetWindowPos requires SWP_NOACTIVATE and either SWP_NOZORDER or
+HWND_NOTOPMOST for an ordinary non-topmost window. SWP_NOMOVE, SWP_NOSIZE,
+SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOOWNERZORDER, SWP_NOCOPYBITS and
+SWP_FRAMECHANGED are supported. A top-level window without a menu or
+client edge can remove its caption through GWL_STYLE and a frame refresh,
+or request the whole window as its client in WM_NCCALCSIZE. General style
+changes, arbitrary insets and WVR_VALIDRECTS are unsupported.
+
+The GUI process can hold 16 deferred
+batches, each with up to 64 distinct sibling windows. EndDeferWindowPos
+detaches the batch before notifying applications. USER validates every
+placement and checks available surface space before publishing the group.
+A repeated geometry-only request with no effective change does not issue
+WM_WINDOWPOSCHANGED, WM_MOVE or WM_SIZE.
+A failed DeferWindowPos discards its batch. Callback side effects are
+outside the placement transaction.
+
+LISTBOX accepts LBS_NODATA with LBS_OWNERDRAWFIXED and without LBS_SORT
+or LBS_HASSTRINGS. LB_SETCOUNT changes the virtual row count.
+The parent measures and draws rows. WM_SETREDRAW controls redraw.
+Individual virtual item insertion, deletion and storage are unsupported.
+
+Window properties use a session pool of 256 associations for process-owned
+windows. Each named association retains its global atom. Removal and
+window teardown release the name and leave the data handle to the caller.
+SendNotifyMessageW, SendMessageCallbackW and SendMessageTimeoutW dispatch
+directly on the calling GUI thread. Cross-thread sends and broadcasts
+are unsupported. The timeout does not interrupt a same-thread procedure.
+
+GetPixel and SetPixel cover the current window DC bounds. GetNearestColor
+accepts RGB triples on the true-color target. DrawIconEx supports normal
+drawing of provider-owned 16-by-16 icons with no animation or background
+brush. DrawFocusRect uses the same XOR border as the controls. DrawTextA
+and GetTextExtentPoint32A convert up to 512 Windows-1252 bytes and use
+the same single-line layout and font measurements as the Unicode paths.
+
+GDI regions support signed 27-bit rectangle coordinates, offsets, the
+five CombineRgn modes and solid brush fills. CreatePolyPolygonRgn uses
+alternate or winding fill with up to 128 polygons, 1024 vertices and
+8192 scan lines. The process GUI queue holds up to 128 regions with
+a 1024-rectangle working limit per region. SetWindowRgn accepts empty
+or rectangular regions, consumes the caller's region on success and clips
+both the window and its descendants during composition and hit testing.
+GetWindowRgn writes an independent copy. NULL clears the window region.
+CreateBrushIndirect and GetObjectW cover solid LOGBRUSH records only.
+
+Resource dialogs share an eight-entry table for modal and modeless
+windows. DestroyWindow releases a modeless slot and its font. Tab traversal
+uses direct controls. MapDialogRect uses the dialog's retained base units.
+DWLP_DLGPROC is at offset 4 on I386 and 8 on AMD64. FindWindowExW follows
+sibling order. Class matching is process-local and foreign title matching
+is limited to stored captions. CallWindowProcA converts supported messages
+for registered Unicode procedures. Standalone ANSI callbacks receive the
+original arguments. SystemParametersInfoW supports SPI_GETWORKAREA.
+MessageBoxIndirectW accepts strings and resource IDs within MessageBoxW's
+profile. Custom icons, callbacks and language selection remain limited.
+
+LoadAcceleratorsA/W retains up to 32 distinct PE tables of up to 64 KiB
+each for the process lifetime. TranslateAcceleratorW sends WM_COMMAND
+for matching keys. System menu accelerators are outside this profile.
+wsprintfW uses the C variadic convention, a 1024-unit output limit and
+Windows-1252 for narrow strings. Floating point formatting is unsupported.
+
 The current menus support text, separators, checks, disabled/default items and
 popup tracking and single-row captioned window menu bars (SetMenu/GetMenu,
 DrawMenuBar and dialog MENU resources), with mouse and keyboard navigation.
+InsertMenuA/W and ModifyMenuW share item storage with AppendMenuW.
+InsertMenuItemW, SetMenuItemInfoW and GetMenuItemInfoW accept the current
+and pre-bitmap MENUITEMINFOW layouts. Supported fields include IDs, text,
+separator and popup owner-draw types, checked/disabled/default states,
+submenus and pointer-sized application data. GetMenuStringW supports
+length queries and bounded copies. Replacing a submenu destroys the
+previous tree. RemoveMenu detaches it. A ModifyMenuW label change without
+MF_POPUP keeps the existing submenu, as observed on Windows 26100.
+GetMenuItemRect uses screen coordinates for a single-row bar or a visible
+tracked popup row. LoadMenuA accepts numeric and Windows-1252 resource names.
+
 Class menu resources, bitmap items, owner-drawn menu bars, wrapping menu bars
 and right-to-left layout remain unsupported. Popup owner-drawn items use
 MEASUREITEMSTRUCT/DRAWITEMSTRUCT callbacks and WM_MENUCHAR, with bounds and
@@ -1141,15 +1942,102 @@ objects are bounded to 64 per process; template parsing permits 256 items and
 32 nested levels. The current classic theme follows ReactOS settings with DeadOS branding.
 It is not a claim of pixel parity with every Windows theme.
 
+GetMessageW and PeekMessageW support window, thread-only and numeric
+filters on the process GUI queue. PeekMessageW can inspect a message
+without advancing delivered keyboard state. PostThreadMessageW targets
+the process GUI thread. MsgWaitForMultipleObjectsEx admits up to 63
+dispatcher objects plus the queue and supports alertable and wait-all
+modes. Queue masks cover posted messages, keyboard, mouse, paint, timers
+and hotkeys. Independent worker queues and synchronous foreign sends are
+unsupported. Hooks are limited to 32 GUI-thread WH_GETMESSAGE and
+WH_MSGFILTER callbacks. ShowWindowAsync queues local show requests.
+SetActiveWindow and BringWindowToTop use the foreground activation rules.
+GetWindowDC and GetDCEx support owned windows and the DCX_WINDOW and
+DCX_CACHE flags. Screen DCs and external clipping regions are unsupported.
+
+GetMessageW converts the internal message to the caller's MSG layout
+(28 bytes on I386, 48 on AMD64). TranslateMessage uses the latest
+retrieved key-down translation for that window. Delayed translation after
+retrieving a newer key-down for the same window and independent keyboard
+layouts are outside this profile.
+
+GetKeyboardState returns the 256-byte snapshot associated with the last
+retrieved input for the process GUI queue. GetKeyState uses the same
+snapshot. GetAsyncKeyState reads the physical state and consumes the
+session's recent-press bit for that key. The input profile tracks left
+and right modifiers, three mouse buttons and the Caps Lock toggle.
+Other lock toggles and independent GUI queues per thread are unsupported.
+
 The session has one GUI thread per process. Window timers work while hidden
 or disabled, have independent IDs and reset when replaced; timer callbacks and
 thread timers remain unsupported. PostMessageW currently supports the current
 process's window/thread queue and a foreground-authorized pointer-free WM_CLOSE
 request to a foreign top-level window. General cross-process routing and
-broadcast remain unsupported. English is the current resource-language fallback. Shared icon
-objects and non-null caller HICON support in About/Run remain unimplemented.
+broadcast remain unsupported. English is the current resource-language fallback.
+About and Run still lack non-null caller HICON support.
+
+LoadCursorW and LoadImageW support shared system arrow, cross, I-beam
+and sizing cursors. CreateIconIndirect takes a 16x16 32-bit color bitmap
+and a monochrome mask. Icons support opaque or transparent pixels and
+private cursors support black, white and transparent pixels. LoadIconW
+and LoadImageW share the small application icon and support 16x16
+32-bit DIB entries in executable icon groups. Disk files, resizing and
+application cursor resources remain unsupported. The GUI thread has a
+cursor visibility counter and a selected client cursor. TrackMouseEvent
+covers client hover and leave, query and cancellation. FlashWindowEx
+supports caption flashing and stopping. Taskbar flashing is unsupported.
 
 ## Classic desktop and initial Task Manager profile
+
+LoadImageW accepts original-size module bitmap resources with zero flags.
+The decoder supports a 40-byte BITMAPINFOHEADER with 8-, 24- or 32-bit
+BI_RGB or bottom-up BI_RLE8. It returns a caller-owned display bitmap.
+File loading, scaling and LR_CREATEDIBSECTION for bitmaps are unsupported.
+
+The runtime supports 64 memory DCs and 192 bitmap slots per process,
+including each DC's initial monochrome bitmap. A bitmap can be selected
+into one DC at a time. Deleting the DC releases its stock bitmap and
+leaves caller-owned bitmaps intact. Anonymous BI_RGB sections support
+1, 8 and 32 bits per pixel, either row orientation, a maximum side of
+8192 and up to 16,777,216 pixels. GetDIBits and SetDIBits require matching
+dimensions and depth. GetObjectW supports the BITMAP view. File-backed
+sections and the full DIBSECTION view are unsupported. BitBlt and
+StretchBlt support positive-size SRCCOPY with overlap, clipping at the
+destination and stretch modes 1 through 3. Memory DCs support pixel
+operations and bitmap transfer. GetDeviceCaps covers display technology,
+resolution, color depth, planes, color count and logical DPI.
+
+The desktop HWND covers the primary display for geometry and enumeration.
+Reparenting supports existing child windows between local parents and
+preserves parent-relative coordinates. The per-window system menu can
+be edited and reset. EnableMenuItem on Close also updates the caption.
+Input attachment supports disjoint pairs of primary queues with live
+windows, sharing delivered key state and focus until detach or exit.
+No synchronous cross-thread sender can currently wait for ReplyMessage.
+MessageBeep uses the PC speaker fallback on the PC hardware profile.
+
+Client invalidation tracks region bands until validation or BeginPaint.
+RedrawWindow supports local client updates, internal paint, erasure and
+immediate dispatch. Nonclient flags, recursive child updates and global
+redraw are unsupported. The paint DC uses the drawing provider's region
+clip for supported operations. A procedure that ignores a dequeued
+WM_PAINT does not receive automatic repeats until another invalidation.
+
+The drawing provider keeps the pen, brush, logical palette, brush
+origin, current point and clipping bands per DC. LineTo and Rectangle
+use a solid cosmetic or null pen. Pattern brushes snapshot a color
+bitmap. Region clips cover shapes, fills, SetPixel and SRCCOPY.
+Palette indices resolve through the selected logical palette. The
+true-color display has no physical palette. RealizePalette maps no
+hardware entries and UpdateColors reports failure. Monochrome pattern
+brushes and explicit or reserved palette entries are unsupported.
+
+Font enumeration and text metrics use the installed outline faces and
+the System bitmap font. CreateFontA decodes its face name as Windows-1252.
+Window DC text supports horizontal and vertical alignment, updating
+the current point, explicit character advances, opaque backgrounds and
+rectangular clipping. Language flags cover simple glyph availability.
+Complex shaping, glyph-index output and memory DC text are unsupported.
 
 The classic 96-DPI palette and metrics follow the pinned ReactOS sources listed
 in `licenses/reactos/NOTICE.md`. Tahoma regular/bold are the unmodified files
@@ -1254,8 +2142,8 @@ queries are labeled N/A.
 Report views currently support single-selection text columns, column widths,
 and vertical/horizontal scrolling; icon modes, multiple selection,
 owner-data/owner-draw and header images remain unsupported. Task Manager
-shows active titled windows, but hung-window diagnostics, process
-priority classes, task tiling and session/logon/tray actions remain unsupported.
+shows active titled windows. Its UI does not yet support changing priority
+classes, diagnosing hung windows, task tiling or session/logon/tray actions.
 The Processes report supports Set Affinity through its context menu and View menu.
 
 ## Initial multi-processor support
@@ -1291,6 +2179,11 @@ concurrently with each other and the BSP between rendezvous boundaries.
 PEB NumberOfProcessors and KUSER_SHARED_DATA ActiveProcessorCount describe
 successfully started processors. KERNEL32 GetActiveProcessorCount and
 GetActiveProcessorGroupCount expose the single admitted group.
+GetSystemInfo describes the caller's architecture and address bounds.
+GetNativeSystemInfo reports AMD64 through both ABIs. Processor family,
+model and stepping come from CPUID. IsProcessorFeaturePresent reads
+the shared processor feature table. It reports the selected CPU and
+OS-enabled subset, leaving unsupported features including AVX clear.
 GetCurrentProcessorNumber observes the executing logical CPU, with contiguous
 group-relative numbers even if a firmware AP failed startup.
 GetProcessAffinityMask, SetProcessAffinityMask and SetThreadAffinityMask

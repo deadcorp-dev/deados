@@ -1,6 +1,6 @@
 use super::Error;
-use crate::memory::{MappingDemand, Protection, SpaceError};
-use deados_pe::{Binding, File, ImageLayout, Mapped, PagePlan, Symbol};
+use crate::memory::{MappingDemand, Protection, SpaceError, UserLayout};
+use deados_pe::{Binding, File, ImageLayout, Mapped, Machine, PagePlan, Symbol};
 /// A PE reserves virtual stack space separately from its initially committed
 /// pages. The loader maps only `commit` bytes at the top of the reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,47 +40,57 @@ pub struct Segment {
 pub struct ProcessImage {
     base: u64,
     entry: u64,
+    machine: Machine,
 }
 impl ProcessImage {
     pub fn base(&self) -> u64 { self.base }
     pub fn entry(&self) -> u64 { self.entry }
+    pub fn machine(&self) -> Machine { self.machine }
 }
 #[derive(Debug)]
 pub struct UnboundImage<'s, 'f> {
     file: File<'f>,
     image: Mapped<'s, 'f>,
+    address_layout: UserLayout,
 }
 #[derive(Debug)]
 pub struct ReadyImage<'s, 'f> {
     file: File<'f>,
     image: Mapped<'s, 'f>,
+    address_layout: UserLayout,
 }
 impl<'s, 'f> UnboundImage<'s, 'f> {
     /// Validate executable policy before changing private image storage. Memory
     /// owns page placement; this process owner controls image construction.
     pub fn prepare(source: &'f [u8], storage: &'s mut [u8], base: u64) -> Result<Self, Error> {
-        Self::prepare_kind(source, storage, base, false)
+        Self::prepare_for_layout(source, storage, base, UserLayout::Native64, false)
     }
     /// A mapped DLL still requires the loader's acknowledged user-mode entry
-    /// callback before publication to its caller. TLS/delay imports remain
+    /// callback before publication to its caller. Static TLS remains
     /// unsupported; an entry RVA is validated by the PE parser as executable.
     pub fn prepare_library(
         source: &'f [u8],
         storage: &'s mut [u8],
         base: u64,
     ) -> Result<Self, Error> {
-        Self::prepare_kind(source, storage, base, true)
+        Self::prepare_for_layout(source, storage, base, UserLayout::Native64, true)
     }
-    fn prepare_kind(
+    /// Explicit machine-matched construction for an admitted address layout.
+    /// This does not authorize scheduling or native process publication.
+    pub fn prepare_for_layout(
         source: &'f [u8],
         storage: &'s mut [u8],
         base: u64,
+        address_layout: UserLayout,
         library: bool,
     ) -> Result<Self, Error> {
         let file = File::parse(source).map_err(Error::Image)?;
-        validate_policy(&file, base, library)?;
+        if file.directory(9).is_some() {
+            return Err(Error::UnsupportedImage);
+        }
+        validate_policy(&file, base, address_layout, library)?;
         let image = file.map(storage, base).map_err(Error::Image)?;
-        Ok(Self { file, image })
+        Ok(Self { file, image, address_layout })
     }
     /// Keep the exact unbound owner on resolution failure, permitting a real
     /// dependency retry without publishing a runnable process.
@@ -100,6 +110,7 @@ impl<'s, 'f> UnboundImage<'s, 'f> {
         Ok(ReadyImage {
             file: this.file,
             image: this.image,
+            address_layout: this.address_layout,
         })
     }
 }
@@ -111,10 +122,14 @@ impl<'s, 'f> ReadyImage<'s, 'f> {
         if self.is_library() {
             return Err(Error::UnsupportedImage);
         }
-        Ok(ProcessImage { base: self.base(), entry: self.entry() })
+        let entry = self.entry().ok_or(Error::UnsupportedImage)?;
+        Ok(ProcessImage { base: self.base(), entry, machine: self.file.machine() })
     }
-    pub fn entry(&self) -> u64 {
-        self.image.entry().expect("admitted executable entry")
+    pub fn address_layout(&self) -> UserLayout { self.address_layout }
+    /// Mapped entry point. A bound DLL may have none (AddressOfEntryPoint
+    /// zero); executable admission requires one.
+    pub fn entry(&self) -> Option<u64> {
+        self.image.entry()
     }
     pub fn base(&self) -> u64 {
         self.image.base()
@@ -138,20 +153,22 @@ impl<'s, 'f> ReadyImage<'s, 'f> {
         image_segments(&self.file, self.base())
     }
 }
-fn validate_policy(file: &File<'_>, base: u64, library: bool) -> Result<(), Error> {
-    if (file.characteristics & 0x2000 != 0) != library
+fn validate_policy(file: &File<'_>, base: u64, layout: UserLayout, library: bool) -> Result<(), Error> {
+    // Match the validated machine with the explicitly selected address layout.
+    let machine = match layout {
+        UserLayout::Native64 => Machine::Amd64,
+        UserLayout::Compat32 => Machine::I386,
+    };
+    if file.machine() != machine
+        || (file.characteristics & 0x2000 != 0) != library
         || !matches!(file.subsystem, 2 | 3)
         || (!library && file.entry_rva == 0)
-        || file.directory(9).is_some()
-        || file.directory(13).is_some()
     {
         return Err(Error::UnsupportedImage);
     }
-    if base < 0x10000
-        || base
-            .checked_add(u64::from(file.image_bytes))
-            .is_none_or(|end| end > 0x0000_7fff_ffff_0000)
-    {
+    // The image's delay-load helper owns directory 13 and the delay IAT.
+    // Only ordinary imports participate in the loader's dependency graph.
+    if !layout.admits(base, u64::from(file.image_bytes)) {
         return Err(Error::Address);
     }
     if file.sections().any(|s| s.writable() && s.executable()) {
@@ -165,16 +182,31 @@ fn validate_policy(file: &File<'_>, base: u64, library: bool) -> Result<(), Erro
 pub struct UnboundPages<'f> {
     file: File<'f>,
     layout: ImageLayout<'f>,
+    address_layout: UserLayout,
 }
 #[derive(Debug)]
 pub struct PagedImage<'s, 'f> {
     plan: PagePlan<'s, 'f>,
+    address_layout: UserLayout,
 }
 impl<'f> UnboundPages<'f> {
     pub fn prepare(file: File<'f>, base: u64, library: bool) -> Result<Self, Error> {
-        validate_policy(&file, base, library)?;
+        Self::prepare_for_layout(file, base, UserLayout::Native64, library)
+    }
+    pub fn prepare_for_layout(
+        file: File<'f>, base: u64, address_layout: UserLayout, library: bool,
+    ) -> Result<Self, Error> {
+        if file.directory(9).is_some() {
+            return Err(Error::UnsupportedImage);
+        }
+        Self::prepare_startup(file, base, address_layout, library)
+    }
+    pub fn prepare_startup(
+        file: File<'f>, base: u64, address_layout: UserLayout, library: bool,
+    ) -> Result<Self, Error> {
+        validate_policy(&file, base, address_layout, library)?;
         let layout = file.stream_layout(base).map_err(Error::Image)?;
-        Ok(Self { file, layout })
+        Ok(Self { file, layout, address_layout })
     }
     pub fn bind<'s>(
         self,
@@ -183,11 +215,12 @@ impl<'f> UnboundPages<'f> {
     ) -> Result<PagedImage<'s, 'f>, Error> {
         let imports = self.file.resolve_stream_imports(scratch, resolve).map_err(Error::Image)?;
         let plan = self.layout.bind(imports).map_err(Error::Image)?;
-        Ok(PagedImage { plan })
+        Ok(PagedImage { plan, address_layout: self.address_layout })
     }
 }
 impl<'s, 'f> PagedImage<'s, 'f> {
     pub fn base(&self) -> u64 { self.plan.base() }
+    pub fn address_layout(&self) -> UserLayout { self.address_layout }
     pub fn byte_len(&self) -> u64 { u64::from(self.plan.file().image_bytes) }
     pub fn plan(&self) -> &PagePlan<'s, 'f> { &self.plan }
     pub fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
@@ -198,7 +231,7 @@ impl<'s, 'f> PagedImage<'s, 'f> {
         if file.characteristics & 0x2000 != 0 || file.entry_rva == 0 {
             return Err(Error::UnsupportedImage);
         }
-        Ok(ProcessImage { base: self.base(), entry: self.base() + u64::from(file.entry_rva) })
+        Ok(ProcessImage { base: self.base(), entry: self.base() + u64::from(file.entry_rva), machine: file.machine() })
     }
 }
 /// The exact page ranges populated by both the executable and DLL mapper.
@@ -281,7 +314,7 @@ mod tests {
         let ready = image
             .bind(&mut [], |_, _| panic!("fixture has no imports"))
             .unwrap();
-        assert_eq!(ready.entry(), 0x140001000);
+        assert_eq!(ready.entry(), Some(0x140001000));
         let mut segments = ready.segments();
         assert_eq!(segments.next().unwrap().protection, Protection::Read);
         assert_eq!(segments.next().unwrap().protection, Protection::ExecuteRead);
@@ -306,6 +339,69 @@ mod tests {
         }
         assert!(!ready.unchanged_page(ready.base() + 8192, &[0; 4096]));
     }
+    #[test]
+    fn recognized_foreign_machines_cannot_publish_executable_pages() {
+        let mut arm = fixtures::executable();
+        arm[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
+        let file = File::parse(&arm).unwrap();
+        assert_eq!(file.machine(), deados_pe::Machine::Arm64);
+        let mut storage = [0xa5; 0x2000];
+        assert_eq!(
+            UnboundImage::prepare(&arm, &mut storage, 0x140000000).unwrap_err(),
+            Error::UnsupportedImage
+        );
+        assert_eq!(
+            UnboundPages::prepare(file, 0x140000000, false).unwrap_err(),
+            Error::UnsupportedImage
+        );
+        assert!(storage.iter().all(|b| *b == 0xa5));
+        let mut x86 = fixtures::executable();
+        x86[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+        x86[0x98..0x9a].copy_from_slice(&0x10bu16.to_le_bytes());
+        x86[0xb4..0xb8].copy_from_slice(&0x400000u32.to_le_bytes());
+        x86[0xf4..0xf8].copy_from_slice(&0u32.to_le_bytes());
+        let file = File::parse(&x86).unwrap();
+        assert_eq!(file.machine(), deados_pe::Machine::I386);
+        assert_eq!(
+            UnboundPages::prepare(file, 0x400000, false).unwrap_err(),
+            Error::UnsupportedImage
+        );
+    }
+
+    #[test]
+    fn compat_layout_admits_a_fixed_pe32_image_at_its_low_preferred_base() {
+        let mut x86 = fixtures::executable();
+        x86[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+        x86[0x98..0x9a].copy_from_slice(&0x10bu16.to_le_bytes());
+        x86[0x96] |= 1; // IMAGE_FILE_RELOCS_STRIPPED
+        x86[0xb4..0xb8].copy_from_slice(&0x400000u32.to_le_bytes());
+        x86[0xf4..0xf8].copy_from_slice(&0u32.to_le_bytes());
+        let file = File::parse(&x86).unwrap();
+        let mut storage = [0xa5; 0x2000];
+        let layout = UserLayout::Compat32;
+        let base = 0x400000;
+        assert_eq!(UnboundImage::prepare(&x86, &mut storage, base).unwrap_err(),
+            Error::UnsupportedImage);
+        assert_eq!(UnboundImage::prepare_for_layout(&x86, &mut storage, 0xf000, layout, false)
+            .unwrap_err(), Error::Address);
+        assert!(storage.iter().all(|b| *b == 0xa5));
+        let ready = UnboundImage::prepare_for_layout(&x86, &mut storage, base, layout, false)
+            .unwrap().bind(&mut [], |_,_| Err(deados_pe::Error::Unresolved)).unwrap();
+        assert_eq!(ready.address_layout(), layout);
+        let identity = ready.process_identity().unwrap();
+        assert_eq!(identity.machine(), Machine::I386);
+        assert_eq!((identity.base(), identity.entry()), (base, base+4096));
+        assert_eq!(ready.bytes()[4096], 0xc3);
+        let paged = UnboundPages::prepare_for_layout(file, base, layout, false)
+            .unwrap().bind(&mut [], |_,_| Err(deados_pe::Error::Unresolved)).unwrap();
+        assert_eq!(paged.address_layout(), layout);
+        assert_eq!(paged.process_identity().unwrap().machine(), Machine::I386);
+        assert_eq!(UnboundPages::prepare(file, base, false).unwrap_err(), Error::UnsupportedImage);
+        let native = fixtures::executable();
+        assert_eq!(UnboundPages::prepare_for_layout(File::parse(&native).unwrap(), base, layout, false)
+            .unwrap_err(), Error::UnsupportedImage);
+    }
+
     #[test]
     fn writable_code_refuses_before_mutating_owned_storage() {
         let mut source = fixtures::executable();
@@ -346,13 +442,14 @@ mod tests {
             .bind(&mut [], |_, _| unreachable!())
             .unwrap();
         assert!(image.is_library());
-        assert_eq!(image.entry(), 0x140001000);
+        assert_eq!(image.entry(), Some(0x140001000));
         source[0xa8..0xac].copy_from_slice(&0u32.to_le_bytes());
         let image = UnboundImage::prepare_library(&source, &mut storage, 0x140000000)
             .unwrap()
             .bind(&mut [], |_, _| unreachable!())
             .unwrap();
         assert!(image.is_library());
+        assert_eq!(image.entry(), None);
         source[0x150..0x154].copy_from_slice(&0x1000u32.to_le_bytes());
         source[0x154..0x158].copy_from_slice(&8u32.to_le_bytes());
         assert_eq!(

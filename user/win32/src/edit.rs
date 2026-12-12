@@ -350,7 +350,7 @@ unsafe fn paint(window: Handle) {
     }
     unsafe {
         let mut ps = PaintStruct::new();
-        let dc = BeginPaint(window, &mut ps);
+        let dc = crate::update::redraw_control(window, &mut ps);
         if dc == 0 {
             return;
         }

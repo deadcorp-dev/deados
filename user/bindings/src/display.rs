@@ -64,7 +64,8 @@ pub const DISP_CHANGE_BADMODE: i32 = -2;
 pub const DISP_CHANGE_NOTUPDATED: i32 = -3;
 pub const DISP_CHANGE_BADFLAGS: i32 = -4;
 pub const DISP_CHANGE_BADPARAM: i32 = -5;
-#[link(name = "user32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "user32", kind = "raw-dylib"))]
 unsafe extern "system" {
     pub fn EnumDisplaySettingsW(device: *const u16, mode: u32, output: *mut DevModeW) -> i32;
     pub fn ChangeDisplaySettingsW(mode: *const DevModeW, flags: u32) -> i32;

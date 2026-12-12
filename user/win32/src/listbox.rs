@@ -14,6 +14,9 @@ struct Item {
 }
 struct List {
     items: Vec<Item>,
+    // LBS_NODATA stores a count, never an item or a caller data pointer.
+    virtual_count: Option<usize>,
+    redraw: bool,
     selected: Option<usize>,
     top: usize,
     height: i32,
@@ -22,6 +25,11 @@ struct List {
     thumb: Option<i32>,
     search: Vec<u16>,
     searched: u64,
+}
+impl List {
+    fn count(&self) -> usize {
+        self.virtual_count.unwrap_or(self.items.len())
+    }
 }
 unsafe fn state(window: Handle) -> *mut List {
     if unsafe { window_record(window) }.is_none() {
@@ -68,7 +76,7 @@ unsafe fn area(window: Handle, list: &List) -> (Rect, usize, i32) {
         GetClientRect(window, &mut rect);
     }
     let rows = max(1, rect.bottom / max(1, list.height)) as usize;
-    let bar = if list.items.len() > rows { 17 } else { 0 };
+    let bar = if list.count() > rows { 17 } else { 0 };
     (rect, rows, bar)
 }
 fn visible(list: &mut List, rows: usize) {
@@ -80,15 +88,18 @@ fn visible(list: &mut List, rows: usize) {
             list.top = index + 1 - rows;
         }
     }
-    list.top = min(list.top, list.items.len().saturating_sub(rows));
+    list.top = min(list.top, list.count().saturating_sub(rows));
 }
 unsafe fn select(window: Handle, index: Option<usize>, notification: bool) -> isize {
     let raw = unsafe { state(window) };
     if raw.is_null() {
         return -1;
     }
+    if unsafe { window_record(window) }.is_some_and(|w| w.style & 0x4000 != 0) {
+        return -1;
+    }
     let list = unsafe { &mut *raw };
-    if index.is_some_and(|i| i >= list.items.len()) {
+    if index.is_some_and(|i| i >= list.count()) {
         return -1;
     }
     let changed = list.selected != index;
@@ -131,12 +142,13 @@ unsafe fn paint(window: Handle) {
     let Some(record) = (unsafe { window_record(window) }) else {
         return;
     };
-    if unsafe { state(window) }.is_null() {
+    let raw = unsafe { state(window) };
+    if raw.is_null() || !unsafe { (*raw).redraw } {
         return;
     }
     unsafe {
         let mut ps = PaintStruct::new();
-        let dc = BeginPaint(window, &mut ps);
+        let dc = crate::update::redraw_control(window, &mut ps);
         if dc == 0 {
             return;
         }
@@ -164,15 +176,57 @@ unsafe fn paint(window: Handle) {
                 brush
             },
         );
-        for index in list.top..min(list.items.len(), list.top + rows + 1) {
-            let top = (index - list.top) as i32 * list.height;
+        let (first, height, count, selected, owner_draw) = (
+            list.top,
+            list.height,
+            list.count(),
+            list.selected,
+            list.virtual_count.is_some(),
+        );
+        for index in first..min(count, first + rows + 1) {
+            let top = (index - first) as i32 * height;
+            if top >= rect.bottom {
+                break;
+            }
             let row = Rect {
                 left: 0,
                 top,
                 right: rect.right - bar,
-                bottom: min(rect.bottom, top + list.height),
+                bottom: min(rect.bottom, top + height),
             };
-            let selected = list.selected == Some(index);
+            let selected = selected == Some(index);
+            if owner_draw {
+                // No borrow of the list survives the owner's callback.
+                let info = deados_bindings::DrawItem {
+                    control_type: 2,
+                    control_id: record.control_id as u32,
+                    item_id: index as u32,
+                    action: 1,
+                    state: u32::from(selected) | if record.style & 0x08000000 != 0 { 4 } else { 0 },
+                    window: window as deados_bindings::Handle,
+                    dc: dc as deados_bindings::Handle,
+                    rect: deados_bindings::Rect {
+                        left: 0,
+                        top,
+                        right: row.right,
+                        bottom: top + height,
+                    },
+                    data: 0,
+                };
+                SendMessageW(
+                    record.parent,
+                    0x2b,
+                    record.control_id,
+                    (&raw const info) as isize,
+                );
+                if state(window) != raw {
+                    return;
+                }
+                if (*raw).count() != count || (*raw).top != first || (*raw).height != height {
+                    break;
+                }
+                continue;
+            }
             if selected {
                 FillRect(dc, &row, GetSysColorBrush(13));
             }
@@ -186,12 +240,13 @@ unsafe fn paint(window: Handle) {
                     8
                 }),
             );
-            clipped(dc, &list.items[index].text, 2, top, row);
+            clipped(dc, &(&*raw).items[index].text, 2, top, row);
             if selected && GetFocus() == window {
                 native(abi::FOCUS_RECT, dc as u64, &row as *const _ as u64, 0);
             }
         }
         if bar != 0 {
+            let list = &*raw;
             let strip = Rect {
                 left: rect.right - bar,
                 right: rect.right,
@@ -223,9 +278,9 @@ unsafe fn paint(window: Handle) {
                 }
             }
             let track = max(1, rect.bottom - 34);
-            let height = max(10, track * rows as i32 / max(1, list.items.len()) as i32).min(track);
-            let offset = (track - height) * list.top as i32
-                / max(1, list.items.len().saturating_sub(rows)) as i32;
+            let height = max(10, track * rows as i32 / max(1, list.count()) as i32).min(track);
+            let offset = (i64::from(track - height) * list.top as i64
+                / max(1, list.count().saturating_sub(rows)) as i64) as i32;
             controls::edge(
                 dc,
                 Rect {
@@ -253,7 +308,7 @@ unsafe fn hit(window: Handle, lp: isize) -> Option<usize> {
         return None;
     }
     let index = list.top + (y / max(1, list.height)) as usize;
-    (index < list.items.len()).then_some(index)
+    (index < list.count()).then_some(index)
 }
 pub(crate) unsafe extern "system" fn procedure(
     window: Handle,
@@ -264,7 +319,12 @@ pub(crate) unsafe extern "system" fn procedure(
     unsafe {
         if message == 0x81 {
             let record = window_record(window).unwrap();
-            if record.style & (8 | 0x10 | 0x20 | 0x800 | 0x2000) != 0 {
+            let nodata = record.style & 0x2000 != 0;
+            let fixed = record.style & 0x10 != 0;
+            if record.style & (8 | 0x20 | 0x800) != 0
+                || fixed != nodata
+                || nodata && record.style & (2 | 0x40) != 0
+            {
                 SetLastError(50);
                 return 0;
             }
@@ -277,6 +337,8 @@ pub(crate) unsafe extern "system" fn procedure(
             let creation = &*(lp as *const window::Creation);
             pointer.write(List {
                 items: Vec::new(),
+                virtual_count: nodata.then_some(0),
+                redraw: record.style & 4 == 0,
                 selected: None,
                 top: 0,
                 height: 18,
@@ -299,13 +361,66 @@ pub(crate) unsafe extern "system" fn procedure(
             HeapFree(GetProcessHeap(), 0, raw.cast());
             return 0;
         }
+        if message == 0xb {
+            (*raw).redraw = wp != 0;
+            return 0;
+        }
+        if (*raw).virtual_count.is_some() {
+            match message {
+                1 => {
+                    let record = window_record(window).unwrap();
+                    let mut measure = deados_bindings::MeasureItem {
+                        control_type: 2,
+                        control_id: record.control_id as u32,
+                        item_id: 0,
+                        width: 0,
+                        height: (*raw).height as u32,
+                        data: 0,
+                    };
+                    SendMessageW(
+                        record.parent,
+                        0x2c,
+                        record.control_id,
+                        (&raw mut measure) as isize,
+                    );
+                    if state(window) != raw {
+                        return -1;
+                    }
+                    (*raw).height = measure.height.clamp(1, 8192) as i32;
+                    return 0;
+                }
+                0x184 | 0x1a7 => {
+                    let count = if message == 0x184 { 0 } else { wp };
+                    if count > i32::MAX as usize {
+                        return -1;
+                    }
+                    (*raw).virtual_count = Some(count);
+                    if (*raw).selected.is_some_and(|i| i >= count) {
+                        (*raw).selected = None;
+                    }
+                    let (_, rows, _) = area(window, &*raw);
+                    visible(&mut *raw, rows);
+                    paint(window);
+                    return 0;
+                }
+                // No string lookup or per-item storage. Mixed insertion
+                // and deletion on a virtual list are not implemented.
+                0x180..=0x182 | 0x189 | 0x18a | 0x18c | 0x18f | 0x199 | 0x19a | 0x1a2 => return -1,
+                0x102 => return 0,
+                _ => {}
+            }
+        } else if message == 0x1a7 {
+            return -1;
+        }
         if message == 0x30 {
             controls::control_font(window, message, wp, 0);
             let mut size = Size::default();
             if let Some(dc) = controls::FontDc::new(window) {
                 GetTextExtentPoint32W(dc.handle, wide::<1>("M").as_ptr(), 1, &mut size);
             }
-            (*raw).height = max(1, size.height + 2);
+            if (*raw).virtual_count.is_none() {
+                (*raw).height = max(1, size.height + 2);
+            }
             if lp != 0 {
                 paint(window);
             }
@@ -336,9 +451,9 @@ pub(crate) unsafe extern "system" fn procedure(
                         compare(&item.text, &text) != core::cmp::Ordering::Greater
                     })
                 } else if message == 0x180 || wp == usize::MAX {
-                    list.items.len()
+                    list.count()
                 } else {
-                    min(wp, list.items.len())
+                    min(wp, list.count())
                 };
                 list.items.insert(at, Item { text, data: 0 });
                 if let Some(index) = list.selected {
@@ -351,7 +466,7 @@ pub(crate) unsafe extern "system" fn procedure(
             }
             0x182 => {
                 let list = &mut *raw;
-                if wp >= list.items.len() {
+                if wp >= list.count() {
                     return -1;
                 }
                 list.items.remove(wp);
@@ -362,8 +477,8 @@ pub(crate) unsafe extern "system" fn procedure(
                         Some(if index > wp { index - 1 } else { index })
                     };
                 }
-                list.top = min(list.top, list.items.len().saturating_sub(1));
-                let count = list.items.len();
+                list.top = min(list.top, list.count().saturating_sub(1));
+                let count = list.count();
                 paint(window);
                 count as isize
             }
@@ -394,13 +509,13 @@ pub(crate) unsafe extern "system" fn procedure(
             0x18a => (&(*raw).items)
                 .get(wp)
                 .map_or(-1, |item| item.text.len() as isize),
-            0x18b => (*raw).items.len() as isize,
+            0x18b => (*raw).count() as isize,
             0x18c | 0x18f | 0x1a2 => {
                 let Ok(text) = edit::capture(lp as *const u16) else {
                     return -1;
                 };
                 let list = &*raw;
-                let count = list.items.len();
+                let count = list.count();
                 let start = if wp == usize::MAX {
                     0
                 } else {
@@ -424,17 +539,17 @@ pub(crate) unsafe extern "system" fn procedure(
             }
             0x18e => (*raw).top as isize,
             0x197 => {
-                if wp >= (*raw).items.len() {
+                if wp >= (*raw).count() {
                     return -1;
                 }
                 let (_, rows, _) = area(window, &*raw);
-                (*raw).top = min(wp, (*raw).items.len().saturating_sub(rows));
+                (*raw).top = min(wp, (*raw).count().saturating_sub(rows));
                 paint(window);
                 0
             }
             0x198 => {
                 let list = &*raw;
-                if wp >= list.items.len() || lp == 0 {
+                if wp >= list.count() || lp == 0 {
                     return -1;
                 }
                 let (rect, _, bar) = area(window, list);
@@ -475,7 +590,7 @@ pub(crate) unsafe extern "system" fn procedure(
                 0
             }
             0x100 => {
-                let count = (*raw).items.len();
+                let count = (*raw).count();
                 if count == 0 {
                     return 0;
                 }
@@ -538,7 +653,7 @@ pub(crate) unsafe extern "system" fn procedure(
             0x20a => {
                 let delta = (wp >> 16) as i16;
                 let (_, rows, _) = area(window, &*raw);
-                let maximum = (*raw).items.len().saturating_sub(rows);
+                let maximum = (*raw).count().saturating_sub(rows);
                 (*raw).top = if delta > 0 {
                     (*raw).top.saturating_sub(3)
                 } else {
@@ -552,11 +667,13 @@ pub(crate) unsafe extern "system" fn procedure(
                 let (x, y) = (i32::from(lp as i16), i32::from((lp >> 16) as i16));
                 if bar != 0 && x >= rect.right - bar && x < rect.right && y >= 0 && y < rect.bottom
                 {
-                    let maximum = (*raw).items.len().saturating_sub(rows);
+                    let maximum = (*raw).count().saturating_sub(rows);
                     let track = max(1, rect.bottom - 34);
                     let thumb =
-                        max(10, track * rows as i32 / max(1, (*raw).items.len()) as i32).min(track);
-                    let top = 17 + (track - thumb) * (*raw).top as i32 / max(1, maximum) as i32;
+                        max(10, track * rows as i32 / max(1, (*raw).count()) as i32).min(track);
+                    let top = 17
+                        + (i64::from(track - thumb) * (*raw).top as i64 / max(1, maximum) as i64)
+                            as i32;
                     (*raw).top = if y < 17 {
                         (*raw).top.saturating_sub(1)
                     } else if y >= rect.bottom - 17 {
@@ -597,11 +714,11 @@ pub(crate) unsafe extern "system" fn procedure(
                     let (rect, rows, _) = area(window, &*raw);
                     let track = max(1, rect.bottom - 34);
                     let thumb =
-                        max(10, track * rows as i32 / max(1, (*raw).items.len()) as i32).min(track);
-                    let maximum = (*raw).items.len().saturating_sub(rows);
+                        max(10, track * rows as i32 / max(1, (*raw).count()) as i32).min(track);
+                    let maximum = (*raw).count().saturating_sub(rows);
                     let y = i32::from((lp >> 16) as i16) - 17 - grab;
-                    (*raw).top = (y.clamp(0, track - thumb) as usize * maximum)
-                        / max(1, track - thumb) as usize;
+                    (*raw).top = ((y.clamp(0, track - thumb) as u64 * maximum as u64)
+                        / max(1, track - thumb) as u64) as usize;
                     paint(window);
                 } else if (*raw).dragging {
                     if let Some(index) = hit(window, lp) {

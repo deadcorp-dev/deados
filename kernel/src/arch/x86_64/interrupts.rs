@@ -16,8 +16,10 @@ pub(super) unsafe fn initialize() {
         for (port, value) in [
             (0x20, 0x11),
             (0xa0, 0x11),
-            (0x21, 0x20),
-            (0xa1, 0x28),
+            // ICW2: IRQ0-7 at 0x30, IRQ8-15 at 0x38. 0x20-0x2f stays clear
+            // for the NT user-callable vectors (see faults.S).
+            (0x21, 0x30),
+            (0xa1, 0x38),
             (0x21, 4),
             (0xa1, 2),
             (0x21, 1),

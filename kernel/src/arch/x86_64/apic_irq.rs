@@ -151,12 +151,10 @@ impl Fabric {
         };
         let admission = (|| -> Result<(), &'static str> {
             for (i, io) in topology.io_apics().enumerate() {
+                // ISR may run under a process root. Both the physical window
+                // and the high MMIO aperture are shared supervisor slots of
+                // every root, so the returned address is valid in each.
                 let registers = unsafe { mapper.map(boot, io.physical, 4096) }?;
-                // ISR may run under a process root; the I/O APIC is a
-                // supervisor identity mapping (MADT contains a 32-bit address).
-                if registers.virtual_start() != io.physical {
-                    return Err("IOAPIC not identity mapped");
-                }
                 let mut controller = Controller {
                     registers,
                     first: io.gsi_base,

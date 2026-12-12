@@ -39,21 +39,66 @@ fn protect(value: u64) -> Result<Protection, u32> {
         _ => Err(UNSUPPORTED),
     }
 }
-fn operands(world: &World, slot: usize, base: u64, size: u64) -> Result<(u64, u64), u32> {
-    let space = world.task(slot).space.as_ref().unwrap();
-    if base & 7 != 0 || size & 7 != 0 {
-        return Err(0x80000002);
+struct RangeOperands {
+    base: u64,
+    size: u64,
+    word: u64,
+}
+
+impl RangeOperands {
+    fn new(frame: &Context, size: u64) -> Self {
+        Self {
+            base: frame.rdx,
+            size,
+            word: if frame.is_compat() { 4 } else { 8 },
+        }
     }
-    if !space.permits(base, 8, Access::Write) || !space.permits(size, 8, Access::Write) {
-        return Err(FAULT);
+
+    fn capture(&self, world: &World, slot: usize) -> Result<(u64, u64), u32> {
+        let space = world.task(slot).space.as_ref().unwrap();
+        if (self.base | self.size) & (self.word - 1) != 0 {
+            return Err(0x80000002);
+        }
+        if !space.permits(self.base, self.word, Access::Write)
+            || !space.permits(self.size, self.word, Access::Write)
+        {
+            return Err(FAULT);
+        }
+        if overlaps(self.base, self.word, self.size, self.word) {
+            return Err(INVALID);
+        }
+        let read = |address| {
+            if self.word == 4 {
+                world.read::<u32>(slot, address).map(u64::from)
+            } else {
+                world.read::<u64>(slot, address)
+            }
+            .map_err(|_| FAULT)
+        };
+        Ok((read(self.base)?, read(self.size)?))
     }
-    if base < size.saturating_add(8) && size < base.saturating_add(8) {
-        return Err(INVALID);
+
+    fn check_width(&self, base: u64, size: u64) -> Result<(), u32> {
+        if self.word == 4 && (base | size) > u64::from(u32::MAX) {
+            return Err(CONFLICT);
+        }
+        Ok(())
     }
-    Ok((
-        world.read(slot, base).map_err(|_| FAULT)?,
-        world.read(slot, size).map_err(|_| FAULT)?,
-    ))
+
+    fn overlaps(&self, base: u64, size: u64) -> bool {
+        overlaps(self.base, self.word, base, size) || overlaps(self.size, self.word, base, size)
+    }
+
+    fn publish(&self, world: &mut World, slot: usize, base: u64, size: u64) -> Result<(), u32> {
+        // Every operation checks the rounded outputs before changing mappings.
+        if self.word == 4 {
+            world.write(slot, self.base, &(base as u32)).map_err(|_| FAULT)?;
+            world.write(slot, self.size, &(size as u32)).map_err(|_| FAULT)
+        } else {
+            world.write(slot, self.base, &base).map_err(|_| FAULT)?;
+            world.write(slot, self.size, &size).map_err(|_| FAULT)
+        }
+    }
 }
 fn page_range(base: u64, bytes: u64) -> Result<(u64, u64), u32> {
     if bytes == 0 {
@@ -72,7 +117,8 @@ fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> 
     if frame.r10 != u64::MAX || frame.r8 != 0 {
         return Err(UNSUPPORTED);
     }
-    let (requested, bytes) = operands(world, slot, frame.rdx, frame.r9)?;
+    let operands = RangeOperands::new(frame, frame.r9);
+    let (requested, bytes) = operands.capture(world, slot)?;
     let flags: u64 = world
         .read(slot, frame.rsp.checked_add(40).ok_or(FAULT)?)
         .map_err(|_| FAULT)?;
@@ -103,12 +149,9 @@ fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> 
         }
         (base, count, None)
     };
+    operands.check_width(base, count)?;
     if flags & 0x1000 != 0 {
-        if !protection.writable()
-            && [frame.rdx, frame.r9]
-                .iter()
-                .any(|&out| overlaps(out, 8, base, count))
-        {
+        if !protection.writable() && operands.overlaps(base, count) {
             return Err(INVALID);
         }
         let mut result = world.edit_space(slot, |edit| edit.commit_zeroed(base, count, protection));
@@ -132,8 +175,7 @@ fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> 
             .insert(region)
             .expect("admitted reservation on sole syscall lane");
     }
-    world.write(slot, frame.rdx, &base).map_err(|_| FAULT)?;
-    world.write(slot, frame.r9, &count).map_err(|_| FAULT)?;
+    operands.publish(world, slot, base, count)?;
     let _ = writeln!(
         crate::drivers::serial::Serial::emergency(),
         "deados: VM allocated pid={} base={base:#x} bytes={count} reserve={reserve} commit={}",
@@ -146,7 +188,8 @@ fn free(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
     if frame.r10 != u64::MAX {
         return Err(UNSUPPORTED);
     }
-    let (requested, size) = operands(world, slot, frame.rdx, frame.r8)?;
+    let operands = RangeOperands::new(frame, frame.r8);
+    let (requested, size) = operands.capture(world, slot)?;
     if !matches!(frame.r9, 0x4000 | 0x8000) {
         return Err(UNSUPPORTED);
     }
@@ -167,11 +210,10 @@ fn free(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
     if !region.contains(base, bytes) {
         return Err(INVALID);
     }
+    operands.check_width(base, bytes)?;
     // Both output operands must remain writable when the operation completes.
-    for pointer in [frame.rdx, frame.r8] {
-        if pointer < base + bytes && base < pointer + 8 {
-            return Err(INVALID);
-        }
+    if operands.overlaps(base, bytes) {
+        return Err(INVALID);
     }
     world
         .edit_space(slot, |edit| edit.unmap_range(base, bytes))
@@ -183,8 +225,7 @@ fn free(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
             .release(region.base)
             .expect("retired private reservation");
     }
-    world.write(slot, frame.rdx, &base).map_err(|_| FAULT)?;
-    world.write(slot, frame.r8, &bytes).map_err(|_| FAULT)?;
+    operands.publish(world, slot, base, bytes)?;
     let _ = writeln!(
         crate::drivers::serial::Serial::emergency(),
         "deados: VM freed pid={} base={base:#x} bytes={bytes} kind={:#x}",
@@ -214,7 +255,8 @@ fn target(world: &World, caller: usize, handle: u64, rights: u32) -> Result<usiz
 
 fn change_protection(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
     let protection = protect(frame.r9)?;
-    let (requested, size) = operands(world, caller, frame.rdx, frame.r8)?;
+    let operands = RangeOperands::new(frame, frame.r8);
+    let (requested, size) = operands.capture(world, caller)?;
     let old_pointer: u64 = world
         .read(caller, frame.rsp.checked_add(40).ok_or(FAULT)?)
         .map_err(|_| FAULT)?;
@@ -225,38 +267,77 @@ fn change_protection(world: &mut World, caller: usize, frame: &Context) -> Resul
     if !caller_space.permits(old_pointer, 4, Access::Write) {
         return Err(FAULT);
     }
-    if overlaps(old_pointer, 4, frame.rdx, 8) || overlaps(old_pointer, 4, frame.r8, 8) {
+    if operands.overlaps(old_pointer, 4) {
         return Err(INVALID);
     }
     let (base, bytes) = page_range(requested, size)?;
+    operands.check_width(base, bytes)?;
     let target = target(world, caller, frame.r10, 8)?; // PROCESS_VM_OPERATION
     let region = world
         .task(target)
         .regions
         .containing(base, bytes)
         .ok_or(CONFLICT)?;
-    // Loader-owned images, resource views and managed stacks retain their
-    // existing protection/lifetime policy in this initial private-VM profile.
-    if !region.private() {
+    let image = region.kind == deados_kernel::memory::RegionKind::Image && target == caller;
+    if !region.private() && !image {
         return Err(UNSUPPORTED);
     }
     if target == caller
         && !protection.writable()
-        && [(frame.rdx, 8), (frame.r8, 8), (old_pointer, 4)]
-            .iter()
-            .any(|&(out, length)| overlaps(out, length, base, bytes))
+        && (operands.overlaps(base, bytes) || overlaps(old_pointer, 4, base, bytes))
     {
         return Err(INVALID);
     }
-    let old = world
-        .edit_space(target, |edit| edit.protect_range(base, bytes, protection))
-        .map_err(space_error)?;
-    world.write(caller, frame.rdx, &base).map_err(|_| FAULT)?;
-    world.write(caller, frame.r8, &bytes).map_err(|_| FAULT)?;
+    let old = if image {
+        protect_image(world, target, base, bytes, protection)?
+    } else {
+        world
+            .edit_space(target, |edit| edit.protect_range(base, bytes, protection))
+            .map_err(space_error)?
+    };
+    operands.publish(world, caller, base, bytes)?;
     world
         .write(caller, old_pointer, &old.win32())
         .map_err(|_| FAULT)?;
     Ok(())
+}
+
+/// A writable PE initializer may still be a shared clean page. Retire
+/// those aliases through the normal write-fault owner before sealing data.
+/// The edit itself never grants write access to an immutable image frame.
+fn protect_image(
+    world: &mut World,
+    slot: usize,
+    base: u64,
+    bytes: u64,
+    protection: Protection,
+) -> Result<Protection, u32> {
+    let end = base + bytes;
+    let space = world.task(slot).space.as_ref().unwrap();
+    let (old, next) = space.protection_run(base, end);
+    let old = old.ok_or(0xc000002du32)?;
+    if next == end && protection == old {
+        return Ok(old);
+    }
+    if !matches!(protection, Protection::Read | Protection::ReadWrite) {
+        return Err(UNSUPPORTED);
+    }
+    // Reject gaps and immutable pages before touching any initializer.
+    space
+        .validate_image_data(base, bytes)
+        .map_err(space_error)?;
+    for page in (base..end).step_by(4096) {
+        let space = world.task(slot).space.as_ref().unwrap();
+        if space.protection_run(page, page + 4096).0 == Some(Protection::WriteCopy) {
+            world
+                .prepare_user_write(slot, page, 4096)
+                .map_err(|_| 0xc0000017u32)?;
+        }
+    }
+    world
+        .edit_space(slot, |edit| edit.protect_range(base, bytes, protection))
+        .map_err(space_error)?;
+    Ok(old)
 }
 
 fn basic_information(
@@ -264,18 +345,18 @@ fn basic_information(
     slot: usize,
     address: u64,
 ) -> Result<MemoryBasicInformation, u32> {
-    const USER_END: u64 = 1 << 47;
-    const SHARED_DATA: u64 = 0x7ffe0000;
+    use deados_paging::SYSTEM_DATA;
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
     const MEM_FREE: u32 = 0x10000;
-    if address >= USER_END {
+    let runtime = world.task(slot);
+    let user_end = runtime.regions.layout().end();
+    if address >= user_end {
         return Err(INVALID);
     }
     let base = address & !4095;
-    let runtime = world.task(slot);
     let space = runtime.space.as_ref().unwrap();
-    if base == SHARED_DATA {
+    if base == SYSTEM_DATA {
         return Ok(MemoryBasicInformation {
             base,
             allocation_base: base,
@@ -311,9 +392,9 @@ fn basic_information(
             ..MemoryBasicInformation::default()
         });
     }
-    let mut end = runtime.regions.next_base(base).unwrap_or(USER_END);
-    if base < SHARED_DATA {
-        end = end.min(SHARED_DATA);
+    let mut end = runtime.regions.next_base(base).unwrap_or(user_end);
+    if base < SYSTEM_DATA {
+        end = end.min(SYSTEM_DATA);
     }
     Ok(MemoryBasicInformation {
         base,
@@ -334,24 +415,46 @@ fn query(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
     let returned: u64 = world
         .read(caller, frame.rsp.checked_add(48).ok_or(FAULT)?)
         .map_err(|_| FAULT)?;
-    const LENGTH: u64 = core::mem::size_of::<MemoryBasicInformation>() as u64;
-    if length < LENGTH {
+    let (required, word) = if frame.is_compat() {
+        (size_of::<abi::MemoryBasicInformation32>() as u64, 4)
+    } else {
+        (size_of::<MemoryBasicInformation>() as u64, 8)
+    };
+    if length < required {
         return Err(0xc0000004);
     }
-    let caller_space = world.task(caller).space.as_ref().unwrap();
-    if !caller_space.permits(frame.r9, LENGTH, Access::Write)
-        || returned != 0 && !caller_space.permits(returned, 8, Access::Write)
-    {
-        return Err(FAULT);
-    }
-    if returned != 0 && overlaps(frame.r9, LENGTH, returned, 8) {
+    if returned != 0 && overlaps(frame.r9, required, returned, word) {
         return Err(INVALID);
     }
-    let target = target(world, caller, frame.r10, 0x400)?; // PROCESS_QUERY_INFORMATION
-    let info = basic_information(world, target, frame.rdx)?;
-    world.write(caller, frame.r9, &info).map_err(|_| FAULT)?;
+    world
+        .prepare_user_write(caller, frame.r9, required)
+        .map_err(|_| FAULT)?;
     if returned != 0 {
-        world.write(caller, returned, &LENGTH).map_err(|_| FAULT)?;
+        world
+            .prepare_user_write(caller, returned, word)
+            .map_err(|_| FAULT)?;
+    }
+    let target = target(world, caller, frame.r10, 0x400)?;
+    let info = basic_information(world, target, frame.rdx)?;
+    if frame.is_compat() {
+        let narrow = |value| u32::try_from(value).map_err(|_| 0xc0000095u32);
+        let info = abi::MemoryBasicInformation32 {
+            base: narrow(info.base)?,
+            allocation_base: narrow(info.allocation_base)?,
+            allocation_protection: info.allocation_protection,
+            region_size: narrow(info.region_size)?,
+            state: info.state,
+            protection: info.protection,
+            kind: info.kind,
+        };
+        world.write(caller, frame.r9, &info).map_err(|_| FAULT)?;
+    } else {
+        world.write(caller, frame.r9, &info).map_err(|_| FAULT)?;
+    }
+    if returned != 0 {
+        world
+            .copy_to_user(caller, returned, &required.to_le_bytes()[..word as usize])
+            .map_err(|_| FAULT)?;
     }
     Ok(())
 }

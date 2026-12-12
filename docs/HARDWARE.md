@@ -12,6 +12,137 @@ on COM1 (115200 baud). PS/2 keyboard and mouse are admitted independently;
 the desktop can start without either. USB HID, advanced touchpad modes,
 general PCI INTx routing, modern USB and audio are outside this profile.
 
+## Experimental ARM64 boot
+
+The optional ARM64 ELF target brings up the first CPU on QEMU `virt` with
+secure and virtualization modes disabled. It requires an EL1, MMU-off
+entry and firmware-generated version-17-compatible flattened device tree
+at the start of RAM. It discovers one RAM bank (below 4 GiB), one direct
+PL011 serial controller and its fixed clock rather than using PC firmware
+or x86 port I/O. The tree is bounded to 2 MiB. Separate reserved-memory
+nodes, initrds, translated serial buses and multiple banks/controllers
+are not admitted by this bootstrap. Firmware reservation records and
+the retained DTB and kernel image are excluded from the shared allocator.
+
+Build from the repository root in PowerShell:
+
+```powershell
+rustup target add aarch64-unknown-none
+cargo build -p deados-kernel --release --locked --offline --target aarch64-unknown-none --bin deados-kernel
+```
+
+From WSL (with the host package `qemu-system-arm` installed):
+
+```sh
+qemu-system-aarch64 -machine virt,secure=off,virtualization=off \
+  -cpu cortex-a57 -m 256M -smp 1 -nographic -nodefaults -serial stdio \
+  -kernel target/aarch64-unknown-none/release/deados-kernel
+```
+
+Success is the serial checkpoint `arm64 early boot PASS; executive unavailable`
+after a real physical page allocation, write/read and release. The CPU
+then parks; terminate the emulator with Ctrl+C. This is not an ARM64 desktop
+or Raspberry Pi image. ARM64 page tables, exception vectors, timer/GIC,
+SMP, runtime drivers, user-mode execution and Pi firmware/board support
+remain unimplemented. The standard AMD64 ISO is unchanged as the distribution
+format.
+
+Interface references: [QEMU virt boot contract](https://www.qemu.org/docs/master/system/arm/virt.html#hardware-configuration-information-for-bare-metal-programming),
+[Devicetree Specification, flattened format](https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html),
+[Arm DDI 0183G (PL011)](https://support.arm.com/documentation/ddi0183/g/).
+
+## AMD64 address translation and 32-bit execution
+
+The kernel image, physical-memory window and high MMIO aperture share
+supervisor slots in the upper half of the address space. The boot CPU
+retires its low identity map after loading its permanent GDT. Secondary
+CPUs use a startup root that identity-maps only the selected SIPI pages
+and switch to the kernel root after installing their descriptors. The
+physical-memory window and RAM allocator currently cover addresses below
+4 GiB.
+
+The explicit `verify-compat32` boot profile uses a separate inactive
+four-level page-table root with the ordinary I386 user layout. The
+shared executive mapping owner allocates noncontiguous table/data/metadata
+frames on demand, and the reservation and image-loader policies share the
+same layout. General reservations can use 0x10000 through 0x7ffdffff;
+the 64 KiB unit at 0x7ffe0000 holds the read-only system facts page. The permanent GDT
+holds the NT KGDT64 compatibility code (0x23) and data (0x2b) selectors; a
+private interrupt-return gate is installed solely for this stopped-BSP
+verification, before AP/device startup. The verifier restores the boot CR3
+and IDT on return. The import-free PE32 passes through the shared
+PE image-admission and binding path, and its machine identity survives
+construction. The executable's stack reserve and commit are distinct.
+The probe checks the actual return value and CS/SS/ESP, protection and stack
+guard faults, a read-only shared page with a fixture marker, demand-zero
+commit/materialization, protection changes, unmapping, and retirement of all
+owned frames. Native AMD64 user addresses range from 0x10000 through
+0x7ffffffeffff with the same shared-data unit reserved.
+
+The same shared normalized process-parameter planner now supports four-byte
+pointer slots. The initial x86 PEB and two-page TEB allocation contain the
+selected image, process-parameter, stack, self, client identity, version and
+LastError fields. The boot lane installs a bounded DPL3 FS data descriptor
+with the current TEB base, restores the kernel's original FS selector and MSR
+base on every return, and clears the temporary descriptor. Two explicit
+user transitions with distinct TEBs and stacks share one PEB and independently
+retain LastError; these are not scheduled threads. IDs in this diagnostic
+are fixture-local. The reference NT version fields come from the guest's
+authored registry, not from the Windows test host.
+
+To repeat the check, build the normal ISO first (`python scripts/build.py
+--iso`), then compile the authored freestanding I386 fixture in PowerShell:
+
+```powershell
+$sysroot = rustc --print sysroot
+$linker = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe'
+rustc --edition 2024 --target i686-pc-windows-msvc --cfg large_image `
+  -C panic=abort -C opt-level=2 -C lto=fat -C codegen-units=1 `
+  -C "linker=$linker" `
+  -C link-arg=/entry:start -C link-arg=/nodefaultlib `
+  -C link-arg=/subsystem:windows -C link-arg=/base:0x51000000 `
+  -C link-arg=/stack:16384,16384 user/tests/modules/compat32_startup_probe.rs `
+  -o target/compat32-startup-probe.exe
+```
+
+From WSL at the repository root, with a fresh output path:
+
+```sh
+python3 scripts/image.py . --output target/compat32-verification.iso \
+  --compat32-fixture target/compat32-startup-probe.exe
+qemu-system-x86_64 -machine pc -m 256M -smp 1 -display none \
+  -serial stdio -monitor none -no-reboot -nic none \
+  -device isa-debug-exit,iobase=0xf4,iosize=4 \
+  -cdrom target/compat32-verification.iso -boot order=d
+```
+
+The fixture is mapped at 0x50000000 (not its preferred base) and reads its
+distant data pages, FS-relative fields and normalized UTF-16 startup data
+before returning 42. The same import-free binary can run under Windows WoW64
+with the argument `-compat32-startup` and environment variables
+`DEADOS_COMPAT32=probe` and `DEADOS_COMPAT32_BUILD` set to the reference
+Windows build number. It reports 42 for all 14 checks, or a failure mask
+with bit 28 set. The test also checks a low private
+reservation using the actual detached/stopped-root memory APIs. Expect the
+serial checkpoints `compat32 FS-backed startup` and
+`compat32 separate TEBs` (including boot_fs_restored=true and
+last_error_isolated=true), plus
+`compat32 shared address space` with stack_guard=true, system_data=true and
+commit_materialize_protect_unmap=true, plus
+`compat32 PE32 return=42 ring3=true`, denied protection checks,
+`frames_retired=true` and QEMU exit 33. The production ISO excludes the fixture, and normal
+boot never installs the private return gate. See the ordinary 32-bit process
+profile in [user/CONTRACTS.md](../user/CONTRACTS.md) for runtime support and limits.
+
+Reference: [Intel 64 and IA-32 SDM](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html),
+volumes 1 and 3A (IA-32e compatibility mode, interrupt gates, segment
+descriptors and paging). ABI references:
+[PEB](https://learn.microsoft.com/windows/win32/api/winternl/ns-winternl-peb),
+[TEB](https://learn.microsoft.com/windows/win32/api/winternl/ns-winternl-teb),
+[RTL_USER_PROCESS_PARAMETERS](https://learn.microsoft.com/windows/win32/api/winternl/ns-winternl-rtl_user_process_parameters)
+and the selected compatible x86 declarations referenced in the
+[Wine notices](../licenses/wine/NOTICE.md).
+
 ## Hardware abstraction and device inventory
 
 The boot hardware owner validates the checksummed ACPI MCFG table and
@@ -43,7 +174,7 @@ The common MMIO mapper owns permanent pre-SMP translated device intervals.
 It rejects overflow, out-of-range addresses (including the CPU physical
 address width), overlap with retained boot memory, RAM, ACPI/NVS/bad
 memory and already claimed registers. Validation covers the entire
-2 MiB mapping span. Below 4 GiB it uses UC/NX identity pages. Above 4 GiB
+2 MiB mapping span. Below 4 GiB it uses the UC/NX physical-memory window. Above 4 GiB
 it grants a checked virtual address from a 16 GiB supervisor-only UC/NX
 aperture in boot-root PML4 slot 509, separate from the snapshot aperture
 (slot 510) and absent from user roots. High MMIO is accessed by the
@@ -59,7 +190,7 @@ The shared DMA pool obtains exclusive contiguous FrameRun allocations from
 ordinary physical memory, zeroes them before publication, checks page
 alignment and the requested DMA address width, and retains the pins for
 the complete boot. RTL8139, VirtIO block and AHCI drivers use this owner instead
-of separate static arrays. The current identity-mapped coherent profile
+of separate static arrays. The current coherent DMA profile
 uses at most 32 buffers below 4 GiB; no IOMMU, scatter/gather, bounce buffers
 or runtime DMA recycling yet. No possibly device-owned PFN returns to the
 ordinary allocator after an error.
@@ -543,6 +674,10 @@ The selected QEMU profile admits four whole-disk data-volume slots (D: through G
 for transitional PCI VirtIO or native AHCI disks. VirtIO assignments are
 retained in PCI enumeration order; SATA disks fill unused slots. The original
 primary-master owned data disk and C: boot namespace retain their format.
+A fresh DOSFS volume uses five of its sixteen records for the Default user
+directory tree, including Local and Roaming under AppData. A full older
+volume without a roaming directory stays mounted without that directory.
+
 FAT12/16/32, exFAT and NTFS are first-party Rust implementations based on
 published on-disk format documentation and independently formatted test
 disks. No third-party Cargo dependencies, native libraries or FFI are used.

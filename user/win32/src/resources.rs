@@ -81,6 +81,15 @@ unsafe fn find(
         .map_err(error)?;
     Ok(instance + found.entry_rva as usize)
 }
+/// The data of a numbered resource in a mapped module, in the neutral
+/// request's language order. Leaves the thread's last error unchanged.
+pub(crate) unsafe fn bytes(instance: Handle, kind: u32, resource: u32) -> Option<&'static [u8]> {
+    let resources = unsafe { tree(instance) }.ok()?;
+    let found = resources
+        .find(Name::Id(kind), Name::Id(resource), &[0, 0x409, 9], true)
+        .ok()?;
+    unsafe { modules::mapped_bytes(instance, found.data_rva, found.bytes as usize) }
+}
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FindResourceExW(
     instance: Handle,
@@ -156,6 +165,12 @@ pub unsafe extern "system" fn SizeofResource(instance: Handle, resource: Handle)
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn LockResource(resource: Handle) -> *const c_void {
     resource as *const c_void
+}
+/// Obsolete since 32-bit Windows: resource data lives as long as its
+/// module. FreeResource returns FALSE and leaves the last error unchanged.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FreeResource(_resource: Handle) -> i32 {
+    0
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn LoadStringW(

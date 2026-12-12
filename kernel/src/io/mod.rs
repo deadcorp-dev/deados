@@ -7,6 +7,7 @@ mod file;
 pub mod foreign;
 pub mod fs;
 pub mod ntfs;
+pub mod paths;
 pub mod pnp;
 pub mod storage;
 pub mod virtqueue;

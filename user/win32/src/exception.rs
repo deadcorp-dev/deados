@@ -1,19 +1,13 @@
 //! Process error modes and top-level exception filters over genuine shared UI.
-//! General CPU-fault dispatch and debugger attachment are separate, unsupported
-//! facilities. These public helpers act on the caller's supplied exception.
-use core::{
-    arch::asm,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+mod dispatch;
+pub use dispatch::{RaiseException, RtlUnwind};
+#[cfg(target_arch = "x86")]
+pub use dispatch::{RtlCaptureContext, RtlRestoreContext};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use deados_bindings::{ExceptionFilter, ExceptionPointers};
 static FILTER: AtomicUsize = AtomicUsize::new(0);
 fn mode(operation: u64, value: u64) -> u64 {
-    let result: u64;
-    unsafe {
-        asm!("syscall",inlateout("rax")deados_abi::ERROR_MODE_SERVICE=>result,in("r10")operation,in("rdx")value,
-        lateout("rcx")_,lateout("r11")_,options(nostack));
-    }
-    result
+    unsafe { crate::arch::service(deados_abi::ERROR_MODE_SERVICE, &[operation, value]) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetErrorMode() -> u32 {
@@ -76,9 +70,7 @@ pub unsafe extern "system" fn UnhandledExceptionFilter(exception: *mut Exception
             crate::SetLastError(87);
             return 0;
         }
-        let peb: u64;
-        asm!("mov {},gs:[0x60]",out(reg)peb,options(nostack,readonly,preserves_flags));
-        if ((peb + 2) as *const u8).read() != 0 {
+        if crate::IsDebuggerPresent() != 0 {
             return 0;
         }
         let callback = FILTER.load(Ordering::Acquire);

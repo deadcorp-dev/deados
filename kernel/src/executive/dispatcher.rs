@@ -5,6 +5,7 @@ pub enum Kind {
     Event,
     Mutex,
     Semaphore,
+    Timer,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -30,11 +31,66 @@ pub enum State {
         count: i32,
         limit: i32,
     },
+    Timer {
+        manual: bool,
+        signaled: bool,
+        deadline: Option<u64>,
+        period: u64,
+    },
 }
 
 impl State {
     pub fn event(manual: bool, signaled: bool) -> Self {
         Self::Event { manual, signaled }
+    }
+    pub fn timer(manual: bool) -> Self {
+        Self::Timer {
+            manual,
+            signaled: false,
+            deadline: None,
+            period: 0,
+        }
+    }
+    pub fn set_timer(&mut self, due: u64, interval: u64) -> Result<(), Error> {
+        let Self::Timer {
+            signaled,
+            deadline,
+            period,
+            ..
+        } = self
+        else {
+            return Err(Error::WrongKind);
+        };
+        *signaled = false;
+        *deadline = Some(due);
+        *period = interval;
+        Ok(())
+    }
+    pub fn cancel_timer(&mut self, now: u64) -> Result<(), Error> {
+        self.advance_timer(now);
+        let Self::Timer { deadline, .. } = self else {
+            return Err(Error::WrongKind);
+        };
+        *deadline = None;
+        Ok(())
+    }
+    pub fn advance_timer(&mut self, now: u64) {
+        if let Self::Timer {
+            signaled,
+            deadline,
+            period,
+            ..
+        } = self
+            && let Some(due) = *deadline
+            && due <= now
+        {
+            *signaled = true;
+            *deadline = if *period == 0 {
+                None
+            } else {
+                now.checked_add(*period - (now - due) % *period)
+            };
+        }
     }
     pub fn mutex(owner: Option<u32>) -> Self {
         Self::Mutex {
@@ -54,13 +110,14 @@ impl State {
             Self::Event { .. } => Kind::Event,
             Self::Mutex { .. } => Kind::Mutex,
             Self::Semaphore { .. } => Kind::Semaphore,
+            Self::Timer { .. } => Kind::Timer,
         }
     }
     /// None is not ready, Some(false) normally ready, Some(true) abandoned.
     /// Does not mutate state; WaitAll must check every object before acquisition.
     pub fn ready(&self, tid: u32) -> Result<Option<bool>, Error> {
         Ok(match *self {
-            Self::Event { signaled, .. } => signaled.then_some(false),
+            Self::Event { signaled, .. } | Self::Timer { signaled, .. } => signaled.then_some(false),
             Self::Semaphore { count, .. } => (count > 0).then_some(false),
             Self::Mutex {
                 owner: None,
@@ -83,7 +140,7 @@ impl State {
     pub fn acquire(&mut self, tid: u32) -> Result<bool, Error> {
         let abandoned = self.ready(tid)?.ok_or(Error::NotOwner)?;
         match self {
-            Self::Event { manual, signaled } => {
+            Self::Event { manual, signaled } | Self::Timer { manual, signaled, .. } => {
                 if !*manual {
                     *signaled = false;
                 }

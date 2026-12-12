@@ -87,19 +87,35 @@ fn section_query_metadata_matches_retained_full_and_compact_headers() {
     assert_eq!(compact.preferred_base, file.preferred_base);
     assert_eq!(compact.entry_rva, file.entry_rva);
 }
-#[test]
-fn pe32_resource_layout_does_not_admit_x86_execution() {
-    let mut raw = fixture();
-    put16(&mut raw, 0x84, 0x14c);
+fn to_x86(mut raw: Vec<u8>) -> Vec<u8> {
     let optional = 0x98;
+    put16(&mut raw, 0x84, 0x14c);
     put16(&mut raw, optional, 0x10b);
     put32(&mut raw, optional + 28, 0x400000);
-    // PE32 data directories start sixteen bytes earlier than PE32+.
+    put32(&mut raw, optional + 72, 0x100000);
+    put32(&mut raw, optional + 76, 0x1000);
+    // PE32 directories and the section table start sixteen bytes earlier.
     raw.copy_within(optional + 112..optional + 240, optional + 96);
+    raw.copy_within(optional + 240..optional + 320, optional + 224);
+    put16(&mut raw, 0x94, 224);
     put32(&mut raw, optional + 92, 16);
+    put32(&mut raw, 0x210, 0x401080);
+    put32(&mut raw, 0x214, 0xaabbccdd);
+    put16(&mut raw, 0x408, 0x3010);
+    raw
+}
+
+#[test]
+fn pe32_executable_and_resource_layouts_share_validated_geometry() {
+    let mut raw = to_x86(fixture());
+    let optional = 0x98;
     put32(&mut raw, optional + 96 + 16, 0x2000);
     put32(&mut raw, optional + 96 + 20, 12);
-    assert_eq!(File::parse(&raw).unwrap_err(), Error::Machine);
+    let pe = File::parse(&raw).unwrap();
+    assert_eq!(pe.machine(), Machine::I386);
+    assert_eq!(pe.stack_reserve, 0x100000);
+    assert_eq!(pe.stack_commit, 0x1000);
+    assert_eq!(pe.preferred_base, 0x400000);
     let data = ResourceFile::parse(&raw).unwrap();
     assert_eq!(data.image_bytes(), 0x3000);
     assert_eq!(
@@ -203,6 +219,201 @@ fn imported_fixture() -> Vec<u8> {
     raw[0x3b2..0x3b9].copy_from_slice(b"NtTest\0");
     raw
 }
+fn x86_imported_fixture() -> Vec<u8> {
+    let mut raw = to_x86(imported_fixture());
+    put32(&mut raw, 0x380, 0x11b0);
+    put32(&mut raw, 0x384, 0x80000011);
+    put32(&mut raw, 0x388, 0);
+    put32(&mut raw, 0x38c, 0);
+    put32(&mut raw, 0x3a8, 0x11223344);
+    raw
+}
+
+#[test]
+fn pe32_mapping_and_imports_use_only_four_byte_words() {
+    let raw = x86_imported_fixture();
+    let file = File::parse(&raw).unwrap();
+    let mut memory = vec![0xa5; 0x3000];
+    let mut mapped = file.map(&mut memory, 0x500000).unwrap();
+    assert_eq!(mapped.entry(), Some(0x501000));
+    assert_eq!(u32_at(mapped.bytes(), 0x1010), Ok(0x501080));
+    assert_eq!(u32_at(mapped.bytes(), 0x1014), Ok(0xaabbccdd));
+    let mut bindings = [Binding::EMPTY; 2];
+    let mut seen = Vec::new();
+    file.imports(|dll, symbol, rva| {
+        assert_eq!(dll, "deados-runtime.dll");
+        seen.push((symbol, rva));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        seen,
+        [
+            (Symbol::Name("NtTest"), 0x11a0),
+            (Symbol::Ordinal(17), 0x11a4)
+        ]
+    );
+    let before = mapped.bytes().to_vec();
+    assert_eq!(
+        file.resolve_imports(&mut bindings, |_, _| Ok(1u64 << 32))
+            .unwrap_err(),
+        Error::Address
+    );
+    assert_eq!(mapped.bytes(), before);
+    file.resolve_imports(&mut bindings, |_, symbol| {
+        Ok(match symbol {
+            Symbol::Name("NtTest") => 0x70001000,
+            Symbol::Ordinal(17) => 0x70002000,
+            _ => unreachable!(),
+        })
+    })
+    .unwrap()
+    .apply(&mut mapped)
+    .unwrap();
+    assert_eq!(u32_at(mapped.bytes(), 0x11a0), Ok(0x70001000));
+    assert_eq!(u32_at(mapped.bytes(), 0x11a4), Ok(0x70002000));
+    assert_eq!(u32_at(mapped.bytes(), 0x11a8), Ok(0x11223344));
+    let mut refused = vec![0xa5; 0x3000];
+    assert_eq!(
+        file.map(&mut refused, 0x100000000).unwrap_err(),
+        Error::Address
+    );
+    assert!(refused.iter().all(|b| *b == 0xa5));
+    // Rebase downward: HIGHLOW arithmetic is modulo 2^32.
+    let down = file.map(&mut refused, 0x300000).unwrap();
+    assert_eq!(u32_at(down.bytes(), 0x1010), Ok(0x301080));
+}
+
+#[test]
+fn arm64_pe32plus_and_machine_format_mismatches() {
+    let mut raw = imported_fixture();
+    put16(&mut raw, 0x84, 0xaa64);
+    raw[0x200..0x204].copy_from_slice(&0xd65f03c0u32.to_le_bytes()); // RET
+    let pe = File::parse(&raw).unwrap();
+    assert_eq!(pe.machine(), Machine::Arm64);
+    assert_eq!(pe.image_metadata().unwrap().machine, 0xaa64);
+    let mut memory = vec![0; 0x3000];
+    let mut image = pe.map(&mut memory, 0x180000000).unwrap();
+    assert_eq!(image.entry(), Some(0x180001000));
+    assert_eq!(u64_at(image.bytes(), 0x1010), Ok(0x180001080));
+    let mut bindings = [Binding::EMPTY; 2];
+    pe.resolve_imports(&mut bindings, |_, _| Ok(0x1_1234_5678))
+        .unwrap()
+        .apply(&mut image)
+        .unwrap();
+    assert_eq!(u64_at(image.bytes(), 0x11a0), Ok(0x1_1234_5678));
+    assert!(ResourceFile::parse(&raw).is_ok());
+    let mut invalid = raw.clone();
+    put32(&mut invalid, 0x98 + 16, 0x1001);
+    assert_eq!(File::parse(&invalid).unwrap_err(), Error::Address);
+    put16(&mut raw, 0x98, 0x10b);
+    assert_eq!(File::parse(&raw).unwrap_err(), Error::OptionalHeader);
+    put16(&mut raw, 0x84, 0xa641); // ARM64EC is not plain ARM64.
+    assert_eq!(File::parse(&raw).unwrap_err(), Error::Machine);
+    let mut x86 = to_x86(fixture());
+    put16(&mut x86, 0x98, 0x20b);
+    assert_eq!(File::parse(&x86).unwrap_err(), Error::OptionalHeader);
+    put16(&mut x86, 0x98, 0x10b);
+    put32(&mut x86, 0x98 + 28, 0xfffff000);
+    assert_eq!(File::parse(&x86).unwrap_err(), Error::Address);
+}
+
+#[test]
+fn pe32_and_arm64_compact_discovery_preserve_machine_and_patch_width() {
+    struct Overlay(std::collections::BTreeMap<u32, [u8; 4096]>);
+    impl PatchOverlay for Overlay {
+        type Error = Error;
+        fn page(&self, rva: u32) -> Option<&[u8; 4096]> {
+            self.0.get(&rva)
+        }
+        fn page_mut(&mut self, rva: u32, prefix: &[u8]) -> Result<&mut [u8; 4096], Error> {
+            Ok(self.0.entry(rva).or_insert_with(|| {
+                let mut page = [0; 4096];
+                page[..prefix.len()].copy_from_slice(prefix);
+                page
+            }))
+        }
+    }
+    let mut arm = imported_fixture();
+    put16(&mut arm, 0x84, 0xaa64);
+    for (raw, machine, base) in [
+        (x86_imported_fixture(), Machine::I386, 0x500000),
+        (arm, Machine::Arm64, 0x180000000),
+    ] {
+        let original = File::parse(&raw).unwrap();
+        let mut staged = vec![0; raw.len()];
+        let mut bitmap = vec![0; original.metadata_bitmap_bytes()];
+        let size = loop {
+            match discover_metadata(&staged, &bitmap) {
+                Ok(n) => break n,
+                Err(DiscoveryError::Need { offset, length }) => {
+                    for page in offset / 4096..(offset + length).div_ceil(4096) {
+                        let start = page * 4096;
+                        let end = (start + 4096).min(raw.len());
+                        staged[start..end].copy_from_slice(&raw[start..end]);
+                        bitmap[page / 8] |= 1 << (page % 8);
+                    }
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        let mut packed = vec![0; size];
+        pack_discovered_metadata(&staged, &bitmap, &mut packed).unwrap();
+        let compact = File::parse_compact(&packed, raw.len()).unwrap();
+        assert_eq!(compact.machine(), machine);
+        let resolve = |_: &str, symbol| {
+            Ok(match symbol {
+                Symbol::Name(_) => 0x70001000,
+                Symbol::Ordinal(_) => 0x70002000,
+            })
+        };
+        let mut full = vec![0; original.image_bytes as usize];
+        let mut bindings = [Binding::EMPTY; 2];
+        original
+            .resolve_imports(&mut bindings, resolve)
+            .unwrap()
+            .apply(&mut original.map(&mut full, base).unwrap())
+            .unwrap();
+        let mut bindings = [Binding::EMPTY; 2];
+        let plan = compact
+            .stream_layout(base)
+            .unwrap()
+            .bind(
+                compact
+                    .resolve_stream_imports(&mut bindings, resolve)
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut pages = Overlay(Default::default());
+        plan.patch_from(&mut pages, |rva, buffer| {
+            let prefix = original.image_page_prefix(rva).ok_or(Error::Address)?;
+            buffer.fill(0);
+            buffer[..prefix.len()].copy_from_slice(prefix);
+            Ok(())
+        })
+        .unwrap();
+        for (rva, page) in pages.0 {
+            assert_eq!(&page[..], &full[rva as usize..rva as usize + 4096]);
+        }
+    }
+}
+
+#[test]
+fn wrong_machine_relocation_and_invalid_pe32_ordinal_refuse() {
+    let mut raw = x86_imported_fixture();
+    put16(&mut raw, 0x408, 0xa010);
+    let file = File::parse(&raw).unwrap();
+    let mut memory = vec![0xa5; 0x3000];
+    assert_eq!(
+        file.map(&mut memory, 0x500000).unwrap_err(),
+        Error::Unsupported
+    );
+    assert!(memory.iter().all(|b| *b == 0xa5));
+    put32(&mut raw, 0x384, 0x80010011);
+    let file = File::parse(&raw).unwrap();
+    assert_eq!(file.imports(|_, _, _| Ok(())), Err(Error::Import));
+}
+
 #[test]
 fn import_resolution_is_atomic_and_bound_to_the_actual_source_file() {
     let raw = imported_fixture();

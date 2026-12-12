@@ -57,6 +57,10 @@ fn equal(a: &[u16], b: &[u16]) -> bool {
     let fold = |u: u16| if (97..=122).contains(&u) { u - 32 } else { u };
     a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| fold(a) == fold(b))
 }
+/// `path` names a record inside the directory `parent`.
+fn below(path: &[u16], parent: &[u16]) -> bool {
+    path.len() > parent.len() && path[parent.len()] == 92 && equal(&path[..parent.len()], parent)
+}
 fn valid_name(name: &[u16]) -> bool {
     const PREFIX: [u16; 19] = deados_abi::ascii_wide("\\Device\\BootVolume\\");
     name.len() > PREFIX.len()
@@ -243,6 +247,18 @@ impl<'a, D: Block> Store<'a, D> {
             }
         }
         Ok(Some(u64_at(&self.roots[bank], 16)))
+    }
+    /// Each DOSFS directory or file reserves a complete slot. Only one
+    /// data bank per slot is usable, the other is a transactional shadow.
+    pub fn free_slots(&self) -> Result<usize, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let mut free = 0;
+        for slot in 0..FILES {
+            free += usize::from(self.entry(slot)?.is_none());
+        }
+        Ok(free)
     }
     pub fn entry(&self, slot: usize) -> Result<Option<Record>, Error> {
         record(&self.roots[self.active], slot)
@@ -444,17 +460,41 @@ impl<'a, D: Block> Store<'a, D> {
         put_record(&mut self.roots[next], slot, &rec);
         self.commit(next)
     }
-    pub fn rename(&mut self, id: u64, name: &[u16]) -> Result<(), Error> {
-        self.rename_over(id, name, None)
+    /// Times and attributes only; the data extent stays where it is.
+    pub fn set_basic(&mut self, id: u64, basic: Basic) -> Result<(), Error> {
+        let slot = self.slot(id)?;
+        let mut rec = self.entry(slot)?.unwrap();
+        if (basic.attributes & 16 != 0) != (rec.kind == Kind::Directory) {
+            return Err(Error::Range);
+        }
+        let next = self.stage()?;
+        rec.basic = basic;
+        put_record(&mut self.roots[next], slot, &rec);
+        self.commit(next)
     }
-    pub fn rename_over(&mut self, id: u64, name: &[u16], target: Option<u64>) -> Result<(), Error> {
+    pub fn rename(&mut self, id: u64, name: &[u16]) -> Result<(), Error> {
+        let basic = self.entry(self.slot(id)?)?.unwrap().basic;
+        self.rename_over(id, name, None, basic)
+    }
+    /// Renames a file, optionally over `target`, or a directory together
+    /// with every record below it, and stores `basic` for the renamed
+    /// record, all in one root.
+    pub fn rename_over(
+        &mut self,
+        id: u64,
+        name: &[u16],
+        target: Option<u64>,
+        basic: Basic,
+    ) -> Result<(), Error> {
         if !valid_name(name) {
             return Err(Error::Range);
         }
         let slot = self.slot(id)?;
         let mut rec = self.entry(slot)?.unwrap();
-        if rec.kind != Kind::File {
-            return Err(Error::Unsupported);
+        if (basic.attributes & 16 != 0) != (rec.kind == Kind::Directory)
+            || rec.kind == Kind::Directory && target.is_some()
+        {
+            return Err(Error::Range);
         }
         let target_slot = target.map(|id| self.slot(id)).transpose()?;
         if let Some(index) = target_slot {
@@ -474,9 +514,36 @@ impl<'a, D: Block> Store<'a, D> {
         if let Some(index) = target_slot {
             self.roots[next][64 + index * RECORD_BYTES..64 + (index + 1) * RECORD_BYTES].fill(0);
         }
+        if rec.kind == Kind::Directory {
+            let old = &rec.name[..rec.units];
+            for i in 0..FILES {
+                let Some(mut child) = record(&self.roots[next], i)? else {
+                    continue;
+                };
+                if !below(&child.name[..child.units], old) {
+                    continue;
+                }
+                let units = name.len() + child.units - old.len();
+                let mut moved = [0; 1024];
+                // A refused rename leaves the staged bank unused; the next
+                // change copies the active root again.
+                if units > moved.len() {
+                    return Err(Error::Range);
+                }
+                moved[..name.len()].copy_from_slice(name);
+                moved[name.len()..units].copy_from_slice(&child.name[old.len()..child.units]);
+                if !valid_name(&moved[..units]) {
+                    return Err(Error::Range);
+                }
+                child.name = moved;
+                child.units = units;
+                put_record(&mut self.roots[next], i, &child);
+            }
+        }
         rec.name.fill(0);
         rec.name[..name.len()].copy_from_slice(name);
         rec.units = name.len();
+        rec.basic = basic;
         put_record(&mut self.roots[next], slot, &rec);
         self.commit(next)
     }
@@ -644,6 +711,16 @@ mod tests {
         }
     }
     #[test]
+    fn available_slots_follow_creation_and_deletion() {
+        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut store = Store::mount(Disk::empty(), &mut roots).unwrap();
+        assert_eq!(store.free_slots(), Ok(FILES));
+        let id = store.create(&PATH, Kind::File, basic()).unwrap();
+        assert_eq!(store.free_slots(), Ok(FILES - 1));
+        store.remove(id).unwrap();
+        assert_eq!(store.free_slots(), Ok(FILES));
+    }
+    #[test]
     fn streamed_candidate_refusal_leaves_old_root_and_retry_commits_ranges() {
         use crate::io::storage::test_source::Patch;
         let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
@@ -674,6 +751,43 @@ mod tests {
         expected[4093..4102].copy_from_slice(b"new bytes");
         assert_eq!(fs.load(id, &mut read), Ok(read.len()));
         assert_eq!(read, expected);
+    }
+    #[test]
+    fn directory_rename_publishes_all_descendants_and_keeps_file_metadata() {
+        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
+        let dir = fs.create(&PATH, Kind::Directory, basic()).unwrap();
+        let child = deados_abi::ascii_wide::<22>("\\Device\\BootVolume\\A\\x");
+        let sibling = deados_abi::ascii_wide::<21>("\\Device\\BootVolume\\ab");
+        let file = fs.create(&child, Kind::File, basic()).unwrap();
+        fs.create(&sibling, Kind::File, basic()).unwrap();
+        fs.replace_data(file, b"bytes", basic()).unwrap();
+        let updated = Basic {
+            times: [12; 4],
+            attributes: 3,
+        };
+        fs.set_basic(file, updated).unwrap();
+        assert_eq!(fs.set_basic(dir, updated), Err(Error::Range));
+
+        let renamed = deados_abi::ascii_wide::<23>("\\Device\\BootVolume\\long");
+        let moved = deados_abi::ascii_wide::<25>("\\Device\\BootVolume\\long\\x");
+        fs.device.fail = Some(fs.device.writes + 3);
+        assert_eq!(fs.rename(dir, &renamed), Err(Error::Device));
+        let disk = fs.into_device().power_loss(true);
+        let mut fs = Store::mount(disk, &mut roots).unwrap();
+        assert_eq!(&fs.entry(0).unwrap().unwrap().name[..20], &PATH);
+        assert_eq!(&fs.entry(1).unwrap().unwrap().name[..22], &child);
+        fs.rename(dir, &renamed).unwrap();
+        let disk = fs.into_device().power_loss(false);
+        let mut fs = Store::mount(disk, &mut roots).unwrap();
+        assert_eq!(&fs.entry(0).unwrap().unwrap().name[..23], &renamed);
+        let record = fs.entry(1).unwrap().unwrap();
+        assert_eq!(&record.name[..record.units], &moved);
+        assert_eq!(record.basic, updated);
+        assert_eq!(&fs.entry(2).unwrap().unwrap().name[..21], &sibling);
+        let mut data = [0; 5];
+        assert_eq!(fs.load(file, &mut data), Ok(5));
+        assert_eq!(&data, b"bytes");
     }
     #[test]
     fn committed_names_data_and_removal_survive_new_mounts() {

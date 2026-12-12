@@ -142,3 +142,158 @@ pub unsafe extern "system" fn GetVolumeInformationW(
     }
     1
 }
+
+fn space_error(code: u32) -> i32 {
+    unsafe { SetLastError(code) };
+    0
+}
+fn space(letter: Option<u16>) -> Result<[u64; 2], u32> {
+    let letter = letter.ok_or(3u32)?;
+    if letter != 67 {
+        return Err(match query(letter) {
+            None => 3,
+            Some(v) if v.mounted == 0 => 1005,
+            _ => 50,
+        });
+    }
+    let mut units = [0u64; 2];
+    let status =
+        unsafe { arch::service(abi::BOOT_SPACE_SERVICE, &[(&raw mut units) as u64]) } as u32;
+    if status == 0 { Ok(units) } else { Err(status) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDiskFreeSpaceW(
+    root: *const u16,
+    sectors: *mut u32,
+    bytes: *mut u32,
+    free: *mut u32,
+    total: *mut u32,
+) -> i32 {
+    let [all, unused] = match space(unsafe { self::root(root) }) {
+        Ok(units) => units,
+        Err(code) => return space_error(code),
+    };
+    if all > u32::MAX as u64 {
+        return space_error(534);
+    }
+    unsafe {
+        for (dst, value) in [
+            (sectors, 1),
+            (bytes, 512),
+            (free, unused as u32),
+            (total, all as u32),
+        ] {
+            if !dst.is_null() {
+                dst.write_unaligned(value)
+            }
+        }
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDiskFreeSpaceExW(
+    directory: *const u16,
+    available: *mut u64,
+    total: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    let mut path = [0u16; 512];
+    let drive = if directory.is_null() {
+        unsafe { root(directory) }
+    } else {
+        let n =
+            unsafe { GetFullPathNameW(directory, 512, path.as_mut_ptr(), core::ptr::null_mut()) };
+        if n < 3 || n >= 512 {
+            return space_error(3);
+        }
+        if n > 3 {
+            let attributes = unsafe { GetFileAttributesW(path.as_ptr()) };
+            if attributes == u32::MAX {
+                return 0;
+            }
+            if attributes & 16 == 0 {
+                return space_error(267);
+            }
+        }
+        path[3] = 0;
+        unsafe { root(path.as_ptr()) }
+    };
+    let [all, unused] = match space(drive) {
+        Ok(units) => units,
+        Err(code) => return space_error(code),
+    };
+    unsafe {
+        for (dst, value) in [(available, unused), (total, all), (free, unused)] {
+            if !dst.is_null() {
+                dst.write_unaligned(value * 512)
+            }
+        }
+    }
+    1
+}
+
+// Bounded DOS paths on the mounted volumes. None of the current file
+// providers implement shared file identities or reparse points.
+unsafe fn link_volume(name: *const u16) -> Result<u16, u32> {
+    let mut native = [0; 512];
+    let n = unsafe { files::path(name, &mut native) }.map_err(files::status_error)?;
+    if n < 7 || native[..4] != [92, 63, 63, 92] || native[5..7] != [58, 92] {
+        return Err(123);
+    }
+    let letter = native[4];
+    let volume = query(letter).ok_or(3u32)?;
+    if volume.mounted == 0 {
+        return Err(1005);
+    }
+    Ok(letter)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateHardLinkW(
+    link: *const u16,
+    target: *const u16,
+    security: *mut core::ffi::c_void,
+) -> i32 {
+    let _ = security; // Reserved and ignored.
+    if link.is_null() || target.is_null() {
+        return space_error(87);
+    }
+    let source = match unsafe { link_volume(target) } {
+        Ok(v) => v,
+        Err(e) => return space_error(e),
+    };
+    let attrs = unsafe { GetFileAttributesW(target) };
+    if attrs == u32::MAX {
+        return 0;
+    }
+    if attrs & 16 != 0 {
+        return space_error(5);
+    }
+    match unsafe { link_volume(link) } {
+        Err(e) => space_error(e),
+        Ok(v) if v != source => space_error(17),
+        Ok(_) if unsafe { GetFileAttributesW(link) } != u32::MAX => space_error(183),
+        Ok(_) => match unsafe { GetLastError() } {
+            2 => space_error(50),
+            error => space_error(error),
+        },
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateSymbolicLinkW(
+    link: *const u16,
+    target: *const u16,
+    flags: u32,
+) -> u8 {
+    if link.is_null() || target.is_null() || flags & !3 != 0 {
+        return space_error(87) as u8;
+    }
+    // The desktop token has no SeCreateSymbolicLinkPrivilege.
+    if flags & 2 == 0 {
+        return space_error(1314) as u8;
+    }
+    if unsafe { target.read() } == 0 {
+        return space_error(123) as u8;
+    }
+    space_error(unsafe { link_volume(link) }.err().unwrap_or(50)) as u8
+}

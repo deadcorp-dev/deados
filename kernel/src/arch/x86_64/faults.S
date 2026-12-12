@@ -119,7 +119,72 @@ exception_31:
     push 0
     push 31
     jmp exception_common
+/* Vectors 0x20-0x2f are not device vectors. NT reserves 0x29 (fast fail),
+   0x2c (assertion), 0x2d (debug service) and 0x2e (system service) for
+   user-mode INT; the legacy PIC therefore delivers at 0x30-0x3f. */
 exception_32:
+    push 0
+    push 32
+    jmp exception_common
+exception_33:
+    push 0
+    push 33
+    jmp exception_common
+exception_34:
+    push 0
+    push 34
+    jmp exception_common
+exception_35:
+    push 0
+    push 35
+    jmp exception_common
+exception_36:
+    push 0
+    push 36
+    jmp exception_common
+exception_37:
+    push 0
+    push 37
+    jmp exception_common
+exception_38:
+    push 0
+    push 38
+    jmp exception_common
+exception_39:
+    push 0
+    push 39
+    jmp exception_common
+exception_40:
+    push 0
+    push 40
+    jmp exception_common
+exception_41:
+    push 0
+    push 41
+    jmp exception_common
+exception_42:
+    push 0
+    push 42
+    jmp exception_common
+exception_43:
+    push 0
+    push 43
+    jmp exception_common
+exception_44:
+    push 0
+    push 44
+    jmp exception_common
+exception_45:
+    push 0
+    push 45
+    jmp exception_common
+exception_46:
+    jmp system_service_entry
+exception_47:
+    push 0
+    push 47
+    jmp exception_common
+exception_48:
     /* Kernel idle wake never enters the scheduler. A CPL3 IRQ owns the
        stopped user frame, and can safely call the BSP's dispatch policy. */
     test byte ptr [rsp+8], 3
@@ -135,7 +200,7 @@ user_timer_entry:
        The CPU slot selects the proper acknowledgement and dispatch lane. */
     /* The aligned RSP0 hardware frame is five qwords. The extra eight
        bytes align the saved FXSAVE area and the SysV call boundary. */
-    sub rsp, 664
+    sub rsp, 680
     mov [rsp+0], r15
     mov [rsp+8], r14
     mov [rsp+16], r13
@@ -151,12 +216,16 @@ user_timer_entry:
     mov [rsp+96], rax
     mov [rsp+128], rcx
     mov [rsp+136], r11
-    mov rax, [rsp+664]
-    mov [rsp+104], rax
     mov rax, [rsp+680]
-    mov [rsp+112], rax
+    mov [rsp+104], rax
     mov rax, [rsp+688]
+    mov [rsp+656], rax
+    mov rax, [rsp+696]
+    mov [rsp+112], rax
+    mov rax, [rsp+704]
     mov [rsp+120], rax
+    mov rax, [rsp+712]
+    mov [rsp+664], rax
     fxsave64 [rsp+144]
     cld
     cmp qword ptr gs:[24], 0
@@ -183,21 +252,21 @@ exception_\vector:
     mov ecx, \line
     jmp legacy_irq_entry
 .endm
-LEGACY_IRQ 33, 1
-LEGACY_IRQ 34, 2
-LEGACY_IRQ 35, 3
-LEGACY_IRQ 36, 4
-LEGACY_IRQ 37, 5
-LEGACY_IRQ 38, 6
-LEGACY_IRQ 39, 7
-LEGACY_IRQ 40, 8
-LEGACY_IRQ 41, 9
-LEGACY_IRQ 42, 10
-LEGACY_IRQ 43, 11
-LEGACY_IRQ 44, 12
-LEGACY_IRQ 45, 13
-LEGACY_IRQ 46, 14
-LEGACY_IRQ 47, 15
+LEGACY_IRQ 49, 1
+LEGACY_IRQ 50, 2
+LEGACY_IRQ 51, 3
+LEGACY_IRQ 52, 4
+LEGACY_IRQ 53, 5
+LEGACY_IRQ 54, 6
+LEGACY_IRQ 55, 7
+LEGACY_IRQ 56, 8
+LEGACY_IRQ 57, 9
+LEGACY_IRQ 58, 10
+LEGACY_IRQ 59, 11
+LEGACY_IRQ 60, 12
+LEGACY_IRQ 61, 13
+LEGACY_IRQ 62, 14
+LEGACY_IRQ 63, 15
 
 legacy_irq_entry:
     /* Detect spurious IRQ7/15 using the in-service register. */
@@ -243,70 +312,6 @@ legacy_irq_entry:
     pop rcx
     pop rax
     iretq
-exception_48:
-    push 0
-    push 48
-    jmp exception_common
-exception_49:
-    push 0
-    push 49
-    jmp exception_common
-exception_50:
-    push 0
-    push 50
-    jmp exception_common
-exception_51:
-    push 0
-    push 51
-    jmp exception_common
-exception_52:
-    push 0
-    push 52
-    jmp exception_common
-exception_53:
-    push 0
-    push 53
-    jmp exception_common
-exception_54:
-    push 0
-    push 54
-    jmp exception_common
-exception_55:
-    push 0
-    push 55
-    jmp exception_common
-exception_56:
-    push 0
-    push 56
-    jmp exception_common
-exception_57:
-    push 0
-    push 57
-    jmp exception_common
-exception_58:
-    push 0
-    push 58
-    jmp exception_common
-exception_59:
-    push 0
-    push 59
-    jmp exception_common
-exception_60:
-    push 0
-    push 60
-    jmp exception_common
-exception_61:
-    push 0
-    push 61
-    jmp exception_common
-exception_62:
-    push 0
-    push 62
-    jmp exception_common
-exception_63:
-    push 0
-    push 63
-    jmp exception_common
 exception_64:
     push 0
     push 64
@@ -1028,6 +1033,26 @@ exception_254:
 exception_255:
     /* LAPIC spurious interrupts have no in-service bit and need no EOI. */
     iretq
+/* CSTAR target. AMD64 accepts SYSCALL from compatibility mode; Intel 64
+   raises #UD (Intel SDM vol. 2B, SYSCALL). Report #UD at the 2-byte SYSCALL
+   on both vendors. SFMASK has cleared IF; RCX holds the next EIP and R11 the
+   user RFLAGS. Build the CPL3 hardware frame and restore user GS like a
+   hardware fault does before entering the shared report path. */
+.global compat_syscall_entry
+compat_syscall_entry:
+    swapgs
+    mov gs:[8], rsp
+    mov rsp, gs:[0]
+    push 0x2b
+    push qword ptr gs:[8]
+    push r11
+    push 0x23
+    sub ecx, 2
+    push rcx
+    swapgs
+    push 0
+    push 6
+    jmp exception_common
 /* A user data-page fault may be retried after policy maps its stack page.
    Keep the complete interrupted register/FPU state, including RCX and R11
    which SYSCALL would normally consume. Kernel faults remain fatal. */
@@ -1085,12 +1110,43 @@ page_fault_fatal:
     lea rdi, [rbx + 120]
     call exception_report
     ud2
+.global exception_common
 exception_common:
     cli
     cld
+    test byte ptr [rsp + 24], 3
+    jnz user_exception_entry
     mov rdi, rsp
     and rsp, -16
     call exception_report
+    ud2
+/* A CPL3 exception keeps the complete interrupted register/FPU state in the
+   page-fault layout, so its owner can deliver it to the thread's dispatcher.
+   The capture routine never returns here. */
+user_exception_entry:
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rsp
+    sub rsp, 512
+    and rsp, -16
+    fxsave64 [rsp]
+    swapgs
+    lea rdi, [rbx + 120]
+    mov rsi, rsp
+    call user_exception_capture
     ud2
 .section .rodata,"a"
 .balign 8

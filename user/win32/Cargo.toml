@@ -10,9 +10,11 @@ exports = []
 deados-abi = {path="../../crates/abi"}
 deados-parameters = {path="../../crates/parameters"}
 deados-filename = {path="../../crates/filename"}
+deados-nls = {path="../../crates/nls"}
 deados-pe = {path="../../crates/pe"}
 deados-branding = {path="../branding"}
 deados-time = {path="../../crates/time"}
+deados-version = {path="../../crates/version"}
 deados-bindings = {path="../bindings"}
 [lib]
 test = false

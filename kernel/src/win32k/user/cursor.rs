@@ -80,6 +80,10 @@ const SIZE_NWSE: [&[u8]; 15] = [
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shape {
+    Hidden,
+    Cross,
+    IBeam,
+    Custom(deados_abi::CursorGlyph),
     Arrow,
     SizeWe,
     SizeNs,
@@ -98,6 +102,9 @@ impl Shape {
     }
     fn geometry(self) -> (usize, usize, i32, i32) {
         match self {
+            Self::Hidden => (0, 0, 0, 0),
+            Self::Cross | Self::IBeam => (17, 17, 8, 8),
+            Self::Custom(g) => (16, 16, i32::from(g.hot_x), i32::from(g.hot_y)),
             Self::Arrow => (WIDTH, HEIGHT, 0, 0),
             Self::SizeWe => (21, 11, 10, 5),
             Self::SizeNs => (11, 21, 5, 10),
@@ -106,6 +113,23 @@ impl Shape {
     }
     fn ink(self, x: usize, y: usize) -> u8 {
         match self {
+            Self::Hidden => b' ',
+            Self::Cross => match x.abs_diff(8).min(y.abs_diff(8)) {
+                0 => b'X',
+                1 => b'.',
+                _ => b' ',
+            },
+            Self::IBeam => match (x.abs_diff(8), y.abs_diff(8)) {
+                (0, 0..=7) | (1..=4, 7) => b'X',
+                (1, _) | (0..=5, 6..=8) => b'.',
+                _ => b' ',
+            },
+            Self::Custom(g) => {
+                let bit = 1 << x;
+                if g.opaque[y] & bit == 0 { b' ' }
+                else if g.white[y] & bit == 0 { b'X' }
+                else { b'.' }
+            }
             Self::Arrow => ARROW[y][x],
             Self::SizeWe => SIZE_WE[y][x],
             Self::SizeNs => SIZE_NS[y][x],

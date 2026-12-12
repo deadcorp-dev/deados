@@ -8,6 +8,8 @@ static mut SCANOUT_CACHE: [u32; CACHE_PIXELS] = [0; CACHE_PIXELS];
 
 pub(crate) struct Display {
     mode: Framebuffer,
+    /// Supervisor mapping of the first pixel at `mode.address`.
+    screen: u64,
     bochs: Option<Bochs>,
     cache: &'static mut [u32],
     cache_valid: bool,
@@ -16,12 +18,13 @@ impl Display {
     /// Init retains sole ownership of the bootloader's actual device aperture,
     /// mapped before the diagnostic console starts. No drawing may occur
     /// until the temporary boot console has retired.
-    pub(crate) unsafe fn claim(mode: Framebuffer, bochs: Option<Bochs>) -> Self {
+    pub(crate) unsafe fn claim(mode: Framebuffer, screen: u64, bochs: Option<Bochs>) -> Self {
         // SAFETY: boot transfers this disjoint RAM backing once alongside
         // the sole device owner. The cache is never exposed to processes.
         let cache = unsafe { &mut *(&raw mut SCANOUT_CACHE) };
         Self {
             mode,
+            screen,
             bochs,
             cache,
             cache_valid: false,
@@ -78,7 +81,7 @@ impl Display {
         }
         let count = pixels.len().min((self.mode.width - x) as usize);
         let row = y as usize * self.mode.width as usize + x as usize;
-        let address = (self.mode.address
+        let address = (self.screen
             + u64::from(y) * u64::from(self.mode.pitch)
             + u64::from(x) * 4) as *mut u32;
         if self.cache_fits() {
@@ -124,7 +127,7 @@ impl deados_kernel::win32k::gdi::Pixels for Display {
         }
         let offset = u64::from(y) * u64::from(self.mode.pitch) + u64::from(x) * 4;
         // SAFETY: the display owner retains this bounded, aligned MMIO mapping.
-        Some(unsafe { ((self.mode.address + offset) as *const u32).read_volatile() } & 0x00ff_ffff)
+        Some(unsafe { ((self.screen + offset) as *const u32).read_volatile() } & 0x00ff_ffff)
     }
     fn write(&mut self, x: u32, y: u32, bgrx: u32) {
         self.pixel(x, y, bgrx);

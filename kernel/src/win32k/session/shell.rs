@@ -1,0 +1,215 @@
+//! Session-owned copies for the shell host. No foreign pointers or
+//! process-local icon handles survive a call into this module.
+use super::*;
+use deados_abi::{ShellIcon, ShellPath};
+
+#[derive(Default)]
+pub(super) struct Host {
+    window: u32,
+    message: u32,
+    icons: [Option<ShellIcon>; 8],
+    selection: Option<ShellPath>,
+}
+
+impl Session<'_> {
+    fn host(&self, owner: Option<u32>) -> Result<Window, Error> {
+        let w = self
+            .windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == self.shell.window)
+            .ok_or(Error::Handle)?;
+        if owner.is_some_and(|id| id != w.owner) {
+            return Err(Error::Owner);
+        }
+        Ok(*w)
+    }
+
+    pub fn register_shell(&mut self, owner: u32, id: u32, message: u32) -> Result<(), Error> {
+        let w = self.windows[self.index(owner, id)?].unwrap();
+        if self.shell.window != 0
+            || w.child
+            || !w.topmost
+            || !w.no_activate
+            || !(0x8000..=0xbffd).contains(&message)
+        {
+            return Err(Error::Handle);
+        }
+        self.shell.window = id;
+        self.shell.message = message;
+        Ok(())
+    }
+    pub fn taskbar(&self) -> Result<Rect, Error> {
+        let w = self.host(None)?;
+        self.window_rect(w.owner, w.id)
+    }
+    pub fn shell_refresh(&mut self) -> Result<(), Error> {
+        let w = self.host(None)?;
+        let message = self.shell.message + 2;
+        if self.queue[..self.queued]
+            .iter()
+            .flatten()
+            .any(|q| q.message.window == u64::from(w.id) && q.message.message == message)
+        {
+            return Ok(());
+        }
+        self.send(w, message, 0, 0, 0)
+    }
+    pub fn shell_select(&mut self, path: ShellPath) -> Result<(), Error> {
+        let w = self.host(None)?;
+        if path[0] == 0 || path[259] != 0 || self.shell.selection.is_some() {
+            return Err(Error::Capacity);
+        }
+        self.send(w, self.shell.message + 1, 0, 0, 0)?;
+        self.shell.selection = Some(path);
+        Ok(())
+    }
+    pub fn shell_selection(&self, owner: u32) -> Result<ShellPath, Error> {
+        self.host(Some(owner))?;
+        self.shell.selection.ok_or(Error::Handle)
+    }
+    pub fn finish_selection(&mut self, owner: u32) -> Result<(), Error> {
+        self.host(Some(owner))?;
+        self.shell.selection = None;
+        Ok(())
+    }
+
+    pub fn notify_icon(&mut self, owner: u32, op: u64, mut icon: ShellIcon) -> Result<(), Error> {
+        let host = self.host(None)?;
+        self.index(owner, icon.window)?;
+        if icon.flags & !3 != 0
+            || (op != 2 && icon.flags & 1 != 0 && !(0x400..=0xbfff).contains(&icon.callback))
+        {
+            return Err(Error::Handle);
+        }
+        let slots = &self.shell.icons;
+        let existing = slots
+            .iter()
+            .position(|v| v.is_some_and(|v| v.window == icon.window && v.id == icon.id));
+        let index = match (op, existing) {
+            (0, None) if icon.flags & 2 != 0 => slots
+                .iter()
+                .position(Option::is_none)
+                .ok_or(Error::Capacity)?,
+            (1 | 2, Some(i)) => i,
+            _ => return Err(Error::Handle),
+        };
+        if op == 1 {
+            let old = slots[index].unwrap();
+            if icon.flags & 2 == 0 {
+                icon.pixels = old.pixels;
+            }
+            if icon.flags & 1 == 0 {
+                icon.callback = old.callback;
+            }
+            icon.flags |= old.flags;
+        }
+        self.send(host, self.shell.message, 0, 0, 0)?;
+        self.shell.icons[index] = (op != 2).then_some(icon);
+        Ok(())
+    }
+    pub fn shell_count(&self, owner: u32) -> Result<usize, Error> {
+        self.host(Some(owner))?;
+        Ok(self.shell.icons.iter().flatten().count())
+    }
+    pub fn shell_icon(&self, owner: u32, index: usize) -> Result<deados_abi::CaptionIcon, Error> {
+        self.host(Some(owner))?;
+        self.shell
+            .icons
+            .iter()
+            .flatten()
+            .nth(index)
+            .map(|v| v.pixels)
+            .ok_or(Error::Handle)
+    }
+    pub fn shell_click(&mut self, owner: u32, index: usize, event: u32) -> Result<(), Error> {
+        self.host(Some(owner))?;
+        if !matches!(event, 0x201 | 0x202 | 0x204 | 0x205) {
+            return Err(Error::Handle);
+        }
+        let icon = self
+            .shell
+            .icons
+            .iter()
+            .flatten()
+            .nth(index)
+            .ok_or(Error::Handle)?;
+        if icon.flags & 1 != 0 {
+            let w = self
+                .windows
+                .iter()
+                .flatten()
+                .find(|w| w.id == icon.window)
+                .ok_or(Error::Handle)?;
+            self.send(*w, icon.callback, u64::from(icon.id), i64::from(event), 0)?;
+        }
+        Ok(())
+    }
+    pub(super) fn remove_shell_window(&mut self, id: u32) {
+        if id == self.shell.window {
+            self.shell = Host::default();
+            return;
+        }
+        let mut changed = false;
+        for icon in &mut self.shell.icons {
+            if icon.is_some_and(|v| v.window == id) {
+                *icon = None;
+                changed = true;
+            }
+        }
+        if changed && let Ok(w) = self.host(None) {
+            let _ = self.send(w, self.shell.message, 0, 0, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shell_owns_icon_pixels_and_delivers_only_to_the_registered_window() {
+        super::super::tests::session(|gui| {
+            let bar = gui
+                .create(
+                    1,
+                    Create {
+                        x: 0,
+                        y: 210,
+                        width: 320,
+                        height: 30,
+                        style: 0x80000000,
+                        exstyle: 0x08000008,
+                        ..Default::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            let client = super::super::tests::window(gui, 2, 20);
+            gui.register_shell(1, bar, 0x8100).unwrap();
+            let icon = ShellIcon {
+                window: client,
+                id: 43,
+                callback: 0x8080,
+                flags: 3,
+                pixels: [0xff003344; 256],
+            };
+            assert!(gui.notify_icon(1, 0, icon).is_err());
+            gui.notify_icon(2, 0, icon).unwrap();
+            assert!(gui.notify_icon(2, 0, icon).is_err());
+            assert_eq!(gui.shell_icon(1, 0).unwrap(), icon.pixels);
+            assert!(gui.shell_click(2, 0, 0x202).is_err());
+            gui.shell_click(1, 0, 0x202).unwrap();
+            let m = gui.receive(2).unwrap();
+            assert_eq!((m.message, m.wparam, m.lparam), (0x8080, 43, 0x202));
+            gui.destroy(2, client).unwrap();
+            assert_eq!(gui.shell_count(1), Ok(0));
+            let mut path = [0; 260];
+            path[0] = 65;
+            gui.shell_select(path).unwrap();
+            assert!(gui.shell_selection(2).is_err());
+            assert_eq!(gui.shell_selection(1).unwrap(), path);
+            gui.destroy(1, bar).unwrap();
+            assert!(gui.shell_selection(1).is_err());
+        });
+    }
+}

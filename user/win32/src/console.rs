@@ -5,16 +5,26 @@ use crate::*;
 use alloc::vec::Vec;
 use core::{ffi::c_void, ptr};
 use deados_bindings::{ConsoleScreenBufferInfo, Coord, SmallRect};
+use deados_nls::codepage::OEM_437;
 #[path = "console_codepage.rs"]
 mod codepage;
+mod input;
+pub use input::*;
 const GLYPHS: &[u8; 4096] = include_bytes!("console_font.bin");
 const COLS: usize = 80;
 const ROWS: usize = 300;
 const CELL_W: i32 = 8;
 const CELL_H: i32 = 16;
 const SCROLL: i32 = 16;
+// Private console pseudo handles: positive, never kernel handle values.
+#[cfg(target_pointer_width = "64")]
 const INPUT: Handle = 0x7fff_ffff_ffff_f101;
+#[cfg(target_pointer_width = "64")]
 const OUTPUT: Handle = 0x7fff_ffff_ffff_f102;
+#[cfg(target_pointer_width = "32")]
+const INPUT: Handle = 0x7fff_f101;
+#[cfg(target_pointer_width = "32")]
+const OUTPUT: Handle = 0x7fff_f102;
 const CLASS: [u16; 19] = wide("ConsoleWindowClass\0");
 const COLORS: [u32; 16] = [
     0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xc0c0c0, 0x808080,
@@ -39,6 +49,7 @@ struct Console {
     top: usize,
     attr: u16,
     input_mode: u32,
+    records: alloc::collections::VecDeque<deados_bindings::InputRecord>,
     output_mode: u32,
     edit: Option<Edit>,
     ready: Vec<u16>,
@@ -47,6 +58,9 @@ struct Console {
     scroll: Option<(i32, usize)>,
 }
 static mut CONSOLE: Option<Console> = None;
+pub(crate) fn owns_handle(handle: Handle) -> bool {
+    matches!(handle, INPUT | OUTPUT) && unsafe { console() }.is_some_and(|c| c.window != 0)
+}
 unsafe fn console() -> Option<&'static mut Console> {
     unsafe { (&mut *(&raw mut CONSOLE)).as_mut() }
 }
@@ -91,7 +105,8 @@ impl Console {
     fn put(&mut self, ch: u16) {
         let next = match ch {
             13 => self.cursor / COLS * COLS,
-            10 => self.cursor + COLS,
+            10 => (self.cursor / COLS + 1) * COLS,
+            7 => return, // BEL occupies no screen cell.
             8 => self.cursor.saturating_sub(1),
             9 => {
                 let spaces = 8 - self.cursor % 8;
@@ -101,6 +116,11 @@ impl Console {
                 return;
             }
             _ => {
+                let ch = match ch {
+                    0 => 32,
+                    1..=31 | 127 => OEM_437.decode_glyph(ch as u8),
+                    _ => ch,
+                };
                 self.cells[self.cursor] = Cell {
                     ch,
                     attr: self.attr,
@@ -278,6 +298,9 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 0
             }
             WM_CHAR => {
+                if wp == 3 && input::control(0) {
+                    return 0;
+                }
                 let Some(c) = console() else { return 0 };
                 let Some(edit) = c.edit.as_mut() else {
                     return 0;
@@ -307,6 +330,10 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     _ => return 0,
                 }
                 c.draw_edit();
+                0
+            }
+            WM_KEYDOWN | 0x101 if console().is_some_and(|c| c.edit.is_none()) => {
+                input::keyboard(window, msg, wp, lp);
                 0
             }
             WM_KEYDOWN => {
@@ -470,6 +497,7 @@ pub unsafe extern "system" fn AllocConsole() -> i32 {
             top: 0,
             attr: 7,
             input_mode: 7,
+            records: Default::default(),
             output_mode: 3,
             edit: None,
             ready: Vec::new(),
@@ -501,6 +529,7 @@ pub unsafe extern "system" fn AllocConsole() -> i32 {
             return 0;
         }
         console().unwrap().window = window;
+        input::reset();
         SetStdHandle(-10i32 as u32, INPUT);
         SetStdHandle(-11i32 as u32, OUTPUT);
         SetStdHandle(-12i32 as u32, OUTPUT);
@@ -517,6 +546,7 @@ pub unsafe extern "system" fn FreeConsole() -> i32 {
                 DestroyWindow(c.window);
             }
         }
+        input::reset();
         for (id, h) in [(-10, INPUT), (-11, OUTPUT), (-12, OUTPUT)] {
             if GetStdHandle(id as u32) == h {
                 SetStdHandle(id as u32, 0);
@@ -567,40 +597,121 @@ pub unsafe extern "system" fn SetConsoleTitleW(title: *const u16) -> i32 {
     unsafe { SetWindowTextW(w, title) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetConsoleCP() -> u32 {
+    // Both sides use the console's fixed OEM code page.
+    unsafe { GetConsoleOutputCP() }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetConsoleOutputCP() -> u32 {
+    if unsafe { console() }.is_some_and(|c| c.window != 0) {
+        437
+    } else {
+        fail(6) as u32
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WriteConsoleA(
+    handle: Handle,
+    data: *const u8,
+    count: u32,
+    written: *mut u32,
+    _reserved: *mut c_void,
+) -> i32 {
+    unsafe { write_output(handle, data, count, written, |byte| OEM_437.decode(byte)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn WriteConsoleW(
     handle: Handle,
     data: *const u16,
     count: u32,
     written: *mut u32,
-    reserved: *const c_void,
+    _reserved: *const c_void,
 ) -> i32 {
-    if !written.is_null() {
-        unsafe { written.write(0) }
-    }
-    if handle != OUTPUT {
-        return fail(6);
-    }
-    if !reserved.is_null() || data.is_null() && count != 0 || count > 65536 {
-        return fail(87);
-    }
+    unsafe { write_output(handle, data, count, written, |unit| unit) }
+}
+
+/// The installed OEM code page consumes exactly one byte per character.
+/// Decode directly into the same processed output path as WriteConsoleW.
+unsafe fn write_output<T: Copy>(
+    handle: Handle,
+    data: *const T,
+    count: u32,
+    written: *mut u32,
+    decode: impl Fn(T) -> u16,
+) -> i32 {
     let Some(c) = (unsafe { console() }) else {
         return fail(6);
     };
-    if c.window == 0 {
+    if handle != OUTPUT || c.window == 0 {
         return fail(6);
     }
-    if count != 0 {
-        for &ch in unsafe { core::slice::from_raw_parts(data, count as usize) } {
-            c.put(ch);
-        }
+    if count > 65536 {
+        return fail(87);
     }
-    c.follow();
-    c.repaint();
+    if data.is_null() && count != 0 {
+        return fail(998);
+    }
+    if count != 0 {
+        // The caller supplies count input units. Unaligned buffers are
+        // permitted, and the optional count may overlap the input.
+        for i in 0..count as usize {
+            c.put(decode(unsafe { data.add(i).read_unaligned() }));
+        }
+        c.follow();
+        c.repaint();
+    }
     if !written.is_null() {
-        unsafe { written.write(count) }
+        unsafe { written.write_unaligned(count) }
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReadConsoleOutputCharacterW(
+    handle: Handle,
+    data: *mut u16,
+    count: u32,
+    position: Coord,
+    read: *mut u32,
+) -> i32 {
+    if read.is_null() {
+        let details = [1usize, 0];
+        unsafe { RaiseException(0xc0000005, 0, 2, details.as_ptr()) };
+        return 0;
+    }
+    unsafe { read.write_unaligned(0) };
+    let Some(c) = (unsafe { console() }) else {
+        return fail(6);
+    };
+    if handle != OUTPUT || c.window == 0 {
+        return fail(6);
+    }
+    if count > 65536 {
+        return fail(87);
+    }
+    if data.is_null() && count != 0 {
+        return fail(998);
+    }
+    let start = if (0..COLS as i16).contains(&position.x) && (0..ROWS as i16).contains(&position.y)
+    {
+        position.y as usize * COLS + position.x as usize
+    } else {
+        c.cells.len()
+    };
+    let cells = &c.cells[start..];
+    let actual = cells.len().min(count as usize);
+    // The caller supplies count WCHARs. A clipped read on build 26100
+    // clears the unused part of the request, even for an invalid position.
+    for i in 0..count as usize {
+        let ch = cells.get(i).map_or(0, |cell| cell.ch);
+        unsafe { data.add(i).write_unaligned(ch) };
+    }
+    unsafe { read.write_unaligned(actual as u32) };
+    1
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ReadConsoleW(
     handle: Handle,
@@ -645,6 +756,17 @@ pub unsafe extern "system" fn ReadConsoleW(
                     drawn: 0,
                     history_at: None,
                 });
+            }
+            if let Some(record) = c.records.pop_front() {
+                let window = c.window;
+                if record.kind == 1 && record.event.key.down != 0 {
+                    let key = record.event.key;
+                    procedure(window, WM_KEYDOWN, key.virtual_key as usize, 0);
+                    if key.character != 0 {
+                        procedure(window, WM_CHAR, key.character as usize, 0);
+                    }
+                }
+                continue;
             }
             // Do not retain a state reference across application/window callbacks.
             let mut message = Message::default();

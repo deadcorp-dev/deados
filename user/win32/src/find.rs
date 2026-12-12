@@ -4,7 +4,7 @@ use crate::{
     files::{self, IoStatusBlock, NtOpenFile, NtQueryDirectoryFileEx},
     ntdll::{NtClose, ObjectAttributes, UnicodeString},
 };
-use core::ptr;
+use core::{ffi::c_void, ptr};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FileTime {
@@ -41,13 +41,18 @@ impl Default for FindDataW {
         }
     }
 }
-const _: () = assert!(core::mem::size_of::<FindDataW>() == 592);
+const _: () = {
+    assert!(core::mem::size_of::<FindDataW>() == 592);
+    assert!(core::mem::offset_of!(FindDataW, name) == 44);
+    assert!(core::mem::offset_of!(FindDataW, alternate) == 564);
+};
 #[derive(Clone, Copy)]
 struct Search {
     id: Handle,
     file: Handle,
+    basic: bool,
 }
-static mut SEARCHES: [Search; 16] = [Search { id: 0, file: 0 }; 16];
+static mut SEARCHES: [Search; 16] = [Search { id: 0, file: 0, basic: false }; 16];
 static mut NEXT: Handle = 0x40000000;
 fn failure(error: u32) -> i32 {
     unsafe {
@@ -55,11 +60,8 @@ fn failure(error: u32) -> i32 {
     }
     0
 }
-unsafe fn query(file: Handle, expression: *const UnicodeString, data: *mut FindDataW) -> i32 {
+fn read_entry(file: Handle, expression: Option<&UnicodeString>) -> Result<FindDataW, u32> {
     unsafe {
-        if data.is_null() {
-            return failure(87);
-        }
         let mut record = [0u64; 128];
         let mut io = IoStatusBlock::default();
         let status = NtQueryDirectoryFileEx(
@@ -72,13 +74,16 @@ unsafe fn query(file: Handle, expression: *const UnicodeString, data: *mut FindD
             1024,
             3,
             2,
-            expression,
+            expression.map_or(ptr::null(), |value| value),
         );
         if status < 0 {
-            return failure(files::status_error(status));
+            return Err(files::status_error(status));
         }
         if io.information < 94 {
-            return failure(18);
+            return Err(18);
+        }
+        if io.information > size_of_val(&record) {
+            return Err(13);
         }
         let bytes = core::slice::from_raw_parts(record.as_ptr().cast::<u8>(), io.information);
         let dword = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
@@ -86,7 +91,7 @@ unsafe fn query(file: Handle, expression: *const UnicodeString, data: *mut FindD
         let name = dword(60) as usize;
         let short = usize::from(bytes[68]);
         if name % 2 != 0 || name > 518 || 94 + name > bytes.len() || short % 2 != 0 || short > 24 {
-            return failure(206);
+            return Err(206);
         }
         output.attributes = dword(56);
         output.creation = FileTime {
@@ -117,10 +122,57 @@ unsafe fn query(file: Handle, expression: *const UnicodeString, data: *mut FindD
         {
             *unit = u16::from_le_bytes([pair[0], pair[1]]);
         }
-        ptr::write(data, output);
-        1
+        Ok(output)
     }
 }
+
+unsafe fn query(file: Handle, expression: Option<&UnicodeString>, data: *mut FindDataW) -> i32 {
+    if data.is_null() {
+        return failure(87);
+    }
+    match read_entry(file, expression) {
+        Ok(entry) => {
+            unsafe { data.write(entry) };
+            1
+        }
+        Err(error) => failure(error),
+    }
+}
+
+fn open_directory(native: &[u16]) -> Result<Handle, u32> {
+    let name = UnicodeString::from_slice(native);
+    let attributes = ObjectAttributes::new(0, &name);
+    let mut file = 0;
+    let mut io = IoStatusBlock::default();
+    let status = unsafe { NtOpenFile(&mut file, 0x100001, &attributes, &mut io, 7, 0x21) };
+    if status < 0 {
+        Err(files::status_error(status))
+    } else {
+        Ok(file)
+    }
+}
+
+pub(crate) fn exact_entry(parent: &[u16], name: &[u16]) -> Result<FindDataW, u32> {
+    if name.len() > 128 {
+        return Err(206);
+    }
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|&u| matches!(u, 0 | 34 | 42 | 47 | 58 | 60 | 62 | 63 | 92))
+    {
+        return Err(123);
+    }
+    let directory = open_directory(parent)?;
+    let expression = UnicodeString::from_slice(name);
+    let entry = read_entry(directory, Some(&expression));
+    let status = unsafe { NtClose(directory) };
+    if status < 0 {
+        return Err(files::status_error(status));
+    }
+    entry
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut FindDataW) -> Handle {
     unsafe {
@@ -186,15 +238,13 @@ pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut Fin
                 return usize::MAX;
             }
         };
-        let name = UnicodeString::from_slice(&native[..length]);
-        let attributes = ObjectAttributes::new(0, &name);
-        let mut file = 0;
-        let mut io = IoStatusBlock::default();
-        let status = NtOpenFile(&mut file, 0x100001, &attributes, &mut io, 7, 0x21);
-        if status < 0 {
-            failure(files::status_error(status));
-            return usize::MAX;
-        }
+        let file = match open_directory(&native[..length]) {
+            Ok(file) => file,
+            Err(error) => {
+                failure(error);
+                return usize::MAX;
+            }
+        };
         let mut expression = [0u16; 128];
         let count = match deados_filename::from_win32(mask, &mut expression) {
             Ok(n) => n,
@@ -205,14 +255,14 @@ pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut Fin
             }
         };
         let expression = UnicodeString::from_slice(&expression[..count]);
-        if query(file, &expression, data) == 0 {
+        if query(file, Some(&expression), data) == 0 {
             NtClose(file);
             return usize::MAX;
         }
         (&raw mut SEARCHES)
             .cast::<Search>()
             .add(index)
-            .write(Search { id, file });
+            .write(Search { id, file, basic: false });
         NEXT = next;
         id
     }
@@ -223,7 +273,11 @@ pub unsafe extern "system" fn FindNextFileW(search: Handle, data: *mut FindDataW
         for index in 0..16 {
             let entry = (&raw const SEARCHES).cast::<Search>().add(index).read();
             if entry.id == search && search != 0 {
-                return query(entry.file, ptr::null(), data);
+                let found = query(entry.file, None, data);
+                if found != 0 && entry.basic {
+                    (*data).alternate = [0; 14];
+                }
+                return found;
             }
         }
         failure(6)
@@ -240,10 +294,43 @@ pub unsafe extern "system" fn FindClose(search: Handle) -> i32 {
                 if status < 0 {
                     return failure(files::status_error(status));
                 }
-                entry.write(Search { id: 0, file: 0 });
+                entry.write(Search { id: 0, file: 0, basic: false });
                 return 1;
             }
         }
         failure(6)
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindFirstFileExW(
+    pattern: *const u16,
+    level: u32,
+    data: *mut c_void,
+    search: u32,
+    filter: *const c_void,
+    flags: u32,
+) -> Handle {
+    if level > 1 || search > 2 || !filter.is_null() || flags & !7 != 0 {
+        failure(87);
+        return usize::MAX;
+    }
+    if search != 0 || flags & 1 != 0 {
+        failure(50);
+        return usize::MAX;
+    }
+    let handle = unsafe { FindFirstFileW(pattern, data.cast()) };
+    if handle != usize::MAX && level == 1 {
+        unsafe {
+            (*data.cast::<FindDataW>()).alternate = [0; 14];
+            for i in 0..16 {
+                let entry = (&raw mut SEARCHES).cast::<Search>().add(i);
+                if (*entry).id == handle {
+                    (*entry).basic = true;
+                    break;
+                }
+            }
+        }
+    }
+    handle
 }

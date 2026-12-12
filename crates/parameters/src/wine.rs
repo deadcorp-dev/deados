@@ -38,12 +38,86 @@ const FIELDS: [usize; 7] = [
     offset_of!(Parameters, title), offset_of!(Parameters, desktop),
     offset_of!(Parameters, shell),
 ];
-const ALIGNMENT: usize = 8;
+/// Wine's explicit RTL_USER_PROCESS_PARAMETERS32 declaration. All pointer
+/// fields are fixed-width and independent of the Rust compilation target.
+#[repr(C)]
+struct UnicodeString32 { length: u16, maximum: u16, buffer: u32 }
+#[repr(C)]
+struct Directory32 { path: UnicodeString32, handle: u32 }
+#[repr(C)]
+struct DriveDirectory32 { flags: u16, length: u16, timestamp: u32, path: UnicodeString32 }
+#[repr(C)]
+struct Parameters32 {
+    allocation: u32, size: u32, flags: u32, debug_flags: u32,
+    console: u32, console_flags: u32,
+    input: u32, output: u32, error: u32,
+    current: Directory32, dll: UnicodeString32, image: UnicodeString32,
+    command: UnicodeString32, environment: u32,
+    window: [u32; 9], title: UnicodeString32, desktop: UnicodeString32,
+    shell: UnicodeString32, runtime: UnicodeString32,
+    drives: [DriveDirectory32; 32], environment_size: u32,
+    environment_version: u32, package: u32, group: u32, loader_threads: u32,
+}
+pub const HEADER_SIZE32: usize = size_of::<Parameters32>();
+const FIELDS32: [usize; 7] = [
+    offset_of!(Parameters32, current), offset_of!(Parameters32, dll),
+    offset_of!(Parameters32, image), offset_of!(Parameters32, command),
+    offset_of!(Parameters32, title), offset_of!(Parameters32, desktop),
+    offset_of!(Parameters32, shell),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PointerWidth {
+    Bits32,
+    Bits64,
+}
+impl PointerWidth {
+    pub const fn bytes(self) -> usize {
+        match self { Self::Bits32 => 4, Self::Bits64 => 8 }
+    }
+    pub const fn header_size(self) -> usize {
+        match self { Self::Bits32 => HEADER_SIZE32, Self::Bits64 => HEADER_SIZE }
+    }
+    fn fields(self) -> [usize; 7] {
+        match self { Self::Bits32 => FIELDS32, Self::Bits64 => FIELDS }
+    }
+    pub fn current_directory_offset(self) -> usize {
+        self.fields()[0]
+    }
+    pub fn buffer_offset(self) -> usize {
+        match self {
+            Self::Bits32 => offset_of!(UnicodeString32, buffer),
+            Self::Bits64 => offset_of!(UnicodeString, buffer),
+        }
+    }
+    pub fn environment_fields(self) -> (usize, usize) {
+        match self {
+            Self::Bits32 => (offset_of!(Parameters32, environment), offset_of!(Parameters32, environment_size)),
+            Self::Bits64 => (offset_of!(Parameters, environment), offset_of!(Parameters, environment_size)),
+        }
+    }
+    fn address_end(self) -> u64 {
+        match self { Self::Bits32 => 1 << 32, Self::Bits64 => 1 << 47 }
+    }
+}
 const DIRECTORY_CAPACITY: usize = 260 * size_of::<u16>();
 const _: () = {
     assert!(HEADER_SIZE == 0x410);
     assert!(offset_of!(Parameters, environment) == 0x80);
     assert!(offset_of!(Parameters, environment_size) == 0x3f0);
+    assert!(size_of::<UnicodeString32>() == 8);
+    assert!(offset_of!(UnicodeString32, buffer) == 4);
+    assert!(size_of::<Directory32>() == 12);
+    assert!(size_of::<DriveDirectory32>() == 16);
+    assert!(HEADER_SIZE32 == 0x2a4);
+    assert!(offset_of!(Parameters32, current) == 0x24);
+    assert!(offset_of!(Parameters32, image) == 0x38);
+    assert!(offset_of!(Parameters32, command) == 0x40);
+    assert!(offset_of!(Parameters32, environment) == 0x48);
+    assert!(offset_of!(Parameters32, environment_size) == 0x290);
+    assert!(offset_of!(Parameters, flags) == offset_of!(Parameters32, flags));
+    assert!(offset_of!(Parameters, allocation) == offset_of!(Parameters32, allocation));
+    assert!(offset_of!(Parameters, size) == offset_of!(Parameters32, size));
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,13 +146,18 @@ struct Slot { offset: usize, length: u16, capacity: u16 }
 pub struct Plan<'a> {
     input: Input<'a>, slots: [Slot; 7], parameters: u32,
     environment: usize, total: usize,
+    width: PointerWidth,
 }
-fn aligned(length: usize) -> Result<usize, Error> {
-    length.checked_add(ALIGNMENT - 1).map(|v| v & !(ALIGNMENT - 1))
+fn aligned(length: usize, width: PointerWidth) -> Result<usize, Error> {
+    let alignment = width.bytes();
+    length.checked_add(alignment - 1).map(|v| v & !(alignment - 1))
         .ok_or(Error("parameter allocation overflow"))
 }
 impl<'a> Plan<'a> {
     pub fn new(input: Input<'a>) -> Result<Self, Error> {
+        Self::new_for_width(input, PointerWidth::Bits64)
+    }
+    pub fn new_for_width(input: Input<'a>, width: PointerWidth) -> Result<Self, Error> {
         if input.directory.is_empty() || input.directory.last() != Some(&92)
             || input.directory.len() >= 260 {
             return Err(Error("current directory must fit MAX_PATH and end in a separator"));
@@ -88,7 +167,7 @@ impl<'a> Plan<'a> {
             return Err(Error("environment must contain one final double NUL"));
         }
         let mut slots = [Slot::default(); 7];
-        let mut cursor = HEADER_SIZE;
+        let mut cursor = width.header_size();
         // Wine alloc_process_params / append_unicode_string: the published
         // header, independently aligned descriptor capacities, then environment.
         for (index, text) in input.strings().into_iter().enumerate() {
@@ -101,18 +180,18 @@ impl<'a> Plan<'a> {
                 length: u16::try_from(length).map_err(|_| Error("UNICODE_STRING length overflow"))?,
                 capacity: u16::try_from(capacity).map_err(|_| Error("UNICODE_STRING capacity overflow"))?,
             };
-            cursor = cursor.checked_add(aligned(capacity)?).ok_or(Error("parameter allocation overflow"))?;
+            cursor = cursor.checked_add(aligned(capacity, width)?).ok_or(Error("parameter allocation overflow"))?;
         }
         let parameters = u32::try_from(cursor).map_err(|_| Error("ULONG allocation overflow"))?;
-        let environment = aligned(input.environment.len().checked_mul(2).ok_or(Error("environment overflow"))?)?;
+        let environment = aligned(input.environment.len().checked_mul(2).ok_or(Error("environment overflow"))?, width)?;
         let total = cursor.checked_add(environment).ok_or(Error("parameter allocation overflow"))?;
-        Ok(Self { input, slots, parameters, environment, total })
+        Ok(Self { input, slots, parameters, environment, total, width })
     }
     pub const fn storage_bytes(self) -> usize { self.total }
     pub const fn parameter_bytes(self) -> u32 { self.parameters }
     pub fn admit(self, capacity: usize, base: u64) -> Result<(), Error> {
-        if capacity < self.total || base == 0 || base % ALIGNMENT as u64 != 0
-            || base.checked_add(self.total as u64).is_none_or(|end| end > 1 << 47) {
+        if capacity < self.total || base == 0 || base % self.width.bytes() as u64 != 0
+            || base.checked_add(self.total as u64).is_none_or(|end| end > self.width.address_end()) {
             Err(Error("invalid backing storage or normalized user range"))
         } else { Ok(()) }
     }
@@ -126,20 +205,23 @@ impl<'a> Plan<'a> {
         }
         out[offset_of!(Parameters, flags)..offset_of!(Parameters, flags)+4]
             .copy_from_slice(&1u32.to_le_bytes());
-        for ((text, slot), field) in self.input.strings().into_iter().zip(self.slots).zip(FIELDS) {
+        for ((text, slot), field) in self.input.strings().into_iter().zip(self.slots).zip(self.width.fields()) {
             out[field..field+2].copy_from_slice(&slot.length.to_le_bytes());
             out[field+2..field+4].copy_from_slice(&slot.capacity.to_le_bytes());
-            put_pointer(out, field + offset_of!(UnicodeString, buffer), base + slot.offset as u64);
+            put_pointer(out, field + self.width.buffer_offset(), base + slot.offset as u64, self.width);
             encode(&mut out[slot.offset..slot.offset+usize::from(slot.length)], text);
         }
-        put_pointer(out, offset_of!(Parameters, environment), base + u64::from(self.parameters));
-        put_pointer(out, offset_of!(Parameters, environment_size), self.environment as u64);
+        let (environment, environment_size) = self.width.environment_fields();
+        put_pointer(out, environment, base + u64::from(self.parameters), self.width);
+        put_pointer(out, environment_size, self.environment as u64, self.width);
         encode(&mut out[self.parameters as usize..], self.input.environment);
         Ok(())
     }
 }
-fn put_pointer(out: &mut [u8], field: usize, value: u64) {
-    out[field..field+8].copy_from_slice(&value.to_le_bytes());
+fn put_pointer(out: &mut [u8], field: usize, value: u64, width: PointerWidth) {
+    // Admission verifies the complete allocation fits in the pointer range.
+    let bytes = width.bytes();
+    out[field..field+bytes].copy_from_slice(&value.to_le_bytes()[..bytes]);
 }
 fn encode(out: &mut [u8], text: &[u16]) {
     for (bytes, unit) in out.chunks_exact_mut(2).zip(text) { bytes.copy_from_slice(&unit.to_le_bytes()); }
@@ -168,6 +250,35 @@ mod tests {
         assert_eq!(word(0x3f0),16);
         assert!(out[plan.storage_bytes()..].iter().all(|v|*v==0xa5));
     }
+    #[test]
+    fn pe32_parameters_have_four_byte_pointers_and_transactional_range_checks() {
+        let plan = Plan::new_for_width(input(), PointerWidth::Bits32).unwrap();
+        let mut out = [0xa5; 2048];
+        let base = 0x61002000;
+        plan.build(&mut out, base).unwrap();
+        let word = |at| u32::from_le_bytes(out[at..at+4].try_into().unwrap());
+        assert_eq!(word(0), plan.parameter_bytes());
+        assert_eq!(word(4), plan.parameter_bytes());
+        assert_eq!(word(8), 1);
+        assert_eq!(word(0x28), base as u32 + HEADER_SIZE32 as u32);
+        assert_eq!(word(0x2c), 0); // CurrentDirectory.Handle, not a high pointer word.
+        assert_eq!(word(0x3c) & 3, 0);
+        let command = (word(0x44) - base as u32) as usize;
+        assert_eq!(&out[command..command+8], &[120,0,32,0,97,0,0,0]);
+        let env = (word(0x48) - base as u32) as usize;
+        assert_eq!(env, plan.parameter_bytes() as usize);
+        assert_eq!(word(0x290), 12);
+        assert_eq!(&out[env..env+12], &[65,0,61,0,66,0,0,0,0,0,0,0]);
+        assert!(out[plan.storage_bytes()..].iter().all(|v| *v == 0xa5));
+        let before = out;
+        for invalid in [0, 2, 0xffff_fffc, 1<<32, u64::MAX-3] {
+            assert!(plan.build(&mut out, invalid).is_err());
+            assert_eq!(out, before);
+        }
+        assert!(plan.build(&mut out[..plan.storage_bytes()-1], base).is_err());
+        assert_eq!(out, before);
+    }
+
     #[test]
     fn invalid_ranges_leave_the_callers_buffer_unchanged() {
         let plan=Plan::new(input()).unwrap(); let mut out=[0xa5;2048];

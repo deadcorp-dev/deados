@@ -123,12 +123,19 @@ impl World {
                     .is_ok();
             }
         }
-        if !space.permits(fault.rip, 1, deados_kernel::memory::Access::Execute)
-            || !space.permits(teb + 16, 8, deados_kernel::memory::Access::Write)
+        // NT_TIB.StackLimit is pointer-sized. Upper register halves are
+        // undefined after 32-bit code, so compare only the 32-bit IP/SP.
+        let (limit, width, rip, rsp) = if task.layout == deados_kernel::memory::UserLayout::Compat32 {
+            (teb + 8, 4, fault.rip & 0xffff_ffff, fault.rsp & 0xffff_ffff)
+        } else {
+            (teb + 16, 8, fault.rip, fault.rsp)
+        };
+        if !space.permits(rip, 1, deados_kernel::memory::Access::Execute)
+            || !space.permits(limit, width, deados_kernel::memory::Access::Write)
         {
             return false;
         }
-        let Some(page) = stack.growth_page(fault.address, fault.error, fault.rsp) else {
+        let Some(page) = stack.growth_page(fault.address, fault.error, rsp) else {
             return false;
         };
         let mapped = world.edit_space(slot, |editor| {
@@ -146,8 +153,8 @@ impl World {
             .expect("adjacent stack commit");
         physical::write_user(
             world.task(slot).space.as_ref().unwrap(),
-            teb + 16,
-            &page.to_le_bytes(),
+            limit,
+            &page.to_le_bytes()[..width as usize],
         )
         .expect("prevalidated retained TEB stack limit");
         let _ = writeln!(

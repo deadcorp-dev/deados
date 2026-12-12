@@ -1,6 +1,9 @@
 //! Process identity, primary security, handle book, and image lifetime.
+pub mod exceptions;
 mod image;
 pub mod modules;
+mod priority;
+pub use priority::PriorityClass;
 pub mod shared_data;
 pub mod stack;
 pub mod startup;
@@ -70,6 +73,7 @@ pub struct Process<'f, const H: usize = 64> {
     parent: Option<ProcessId>,
     error_mode: u32,
     affinity: u64,
+    priority_class: PriorityClass,
     pub accounting: Accounting,
 }
 const MAPPING: GenericMapping = GenericMapping {
@@ -126,6 +130,7 @@ impl<'f, const H: usize> Process<'f, H> {
             parent: None,
             error_mode: 0,
             affinity: 1,
+            priority_class: PriorityClass::Normal,
             accounting: Accounting::default(),
         })
     }
@@ -144,6 +149,12 @@ impl<'f, const H: usize> Process<'f, H> {
     }
     pub fn state(&self) -> State {
         self.state
+    }
+    pub fn priority_class(&self) -> PriorityClass {
+        self.priority_class
+    }
+    pub fn set_priority_class(&mut self, class: PriorityClass) {
+        self.priority_class = class;
     }
     pub fn affinity(&self) -> u64 {
         self.affinity

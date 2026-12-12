@@ -21,20 +21,12 @@
 
 ## Overview
 
-DeadOS **0.1.78** is an early-stage NT 10 compatibility project for x86-64,
-written in Rust without third-party Cargo dependencies.
+DeadOS is an experimental Rust operating system targeting NT 10 and Windows
+application compatibility on x86-64. The desktop runs on the AMD64 target.
+An experimental ARM64 target boots on QEMU virt.
 
-| Area | Supported profile |
-| --- | --- |
-| Desktop | Explorer, Task Manager, Device Manager, Command Prompt, Notepad, Calculator and Minefield |
-| NT/Win32 | PE loading, shared DLL providers, synchronization, private memory, mapped sections and optional paging |
-| Hardware | AMD64 SMP, BIOS framebuffer, PS/2 input, PCI/PCIe inventory, AHCI, VirtIO block and legacy ATA |
-| Storage | Persistent system disk; bounded FAT, exFAT and NTFS access; read-only MBR/GPT partitions and directory trees |
-| Network | RTL8139 and Intel 82574L Ethernet, initial 82579LM support, DHCP IPv4, ARP and local ICMP |
-
-Application, filesystem and physical-hardware support remain limited.
-See [hardware and storage](docs/HARDWARE.md) and
-[user-mode contracts](user/README.md) for current boundaries.
+See [hardware and storage](docs/HARDWARE.md) and [user-mode contracts](user/README.md)
+for supported devices, applications and interfaces.
 
 ## Build
 
@@ -51,7 +43,7 @@ sudo apt install python3 grub-common grub-pc-bin xorriso qemu-system-x86 \
 In PowerShell, from the repository root:
 
 ```powershell
-rustup target add x86_64-unknown-none
+rustup target add x86_64-unknown-none i686-pc-windows-msvc
 python scripts/build.py --iso
 ```
 

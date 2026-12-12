@@ -2,6 +2,7 @@
 //! handle grants and publication remain with syscall and object owners.
 pub mod hive;
 pub mod query;
+pub mod profile;
 use crate::{
     objects::Secured,
     security::{Descriptor, GenericMapping, Sid},

@@ -1,8 +1,7 @@
 //! User-mode callback lane for the process owner's module transactions.
 //! Ordinary imported callers never receive a module before this work finishes.
 use crate::{modules::request, ntdll::NtTerminateProcess};
-use core::arch::asm;
-use deados_abi::{ModuleInitialization, ModuleRequest};
+use deados_abi::{ModuleInitialization, ModuleRequest, ModuleTls};
 fn operation(operation: u32, flags: u32) -> Result<usize, u32> {
     request(ModuleRequest {
         operation,
@@ -11,11 +10,86 @@ fn operation(operation: u32, flags: u32) -> Result<usize, u32> {
     })
 }
 fn reserved() -> usize {
-    let peb: usize;
-    unsafe {
-        asm!("mov {}, gs:[0x60]",out(reg)peb,options(nostack,readonly,preserves_flags));
+    crate::arch::peb() as usize
+}
+fn tls_vector() -> *mut usize {
+    crate::arch::teb_word(crate::arch::offsets::TEB_TLS_POINTER) as *mut usize
+}
+fn tls_module(ordinal: u32, module: u64) -> Result<Option<ModuleTls>, u32> {
+    let mut tls = ModuleTls::default();
+    request(ModuleRequest {
+        operation: 13,
+        ordinal,
+        module,
+        name: (&raw mut tls) as u64,
+        ..ModuleRequest::default()
+    }).map(|available| (available != 0).then_some(tls))
+}
+fn initialize_tls(primary: bool) -> Result<u32, u32> {
+    let vector = tls_vector();
+    if vector.is_null() {
+        return Ok(0);
     }
-    peb
+    let mut index = 0;
+    while let Some(tls) = tls_module(index, 0)? {
+        let module = tls.module as usize;
+        // The layout is checked before mapping. The block is private to the
+        // current thread, and its tail was zeroed by the VM owner.
+        unsafe {
+            let block = vector.cast::<u8>().add(tls.block_offset as usize);
+            if tls.initialized != 0 {
+                core::ptr::copy_nonoverlapping(
+                    (module + tls.template_rva as usize) as *const u8,
+                    block,
+                    tls.initialized as usize,
+                );
+            }
+            if primary {
+                ((module + tls.index_rva as usize) as *mut u32).write_unaligned(index);
+            }
+            vector.add(index as usize).write(block as usize);
+        }
+        index += 1;
+    }
+    Ok(index)
+}
+fn tls_callbacks(tls: ModuleTls, reason: u32) {
+    let module = tls.module as usize;
+    let table = (module + tls.callbacks_rva as usize) as *const usize;
+    for index in 0..tls.callback_count as usize {
+        unsafe {
+            let entry = table.add(index).read_unaligned();
+            if entry == 0 {
+                break;
+            }
+            let callback: unsafe extern "system" fn(usize, u32, usize) = core::mem::transmute(entry);
+            callback(module, reason, 0);
+        }
+    }
+}
+/// New-thread initialization under the process loader: static TLS blocks,
+/// then TLS callbacks and DLL_THREAD_ATTACH in load order, the executable's
+/// TLS callbacks last. A thread created by a process-attach callback waits
+/// here until the owner finishes.
+pub(crate) fn attach_thread() -> Result<(), u32> {
+    let due = operation(14, 0)? != 0;
+    let mut result = initialize_tls(false).map(|_| ());
+    if due {
+        result = result.and_then(|()| callbacks(false));
+        operation(8, 0)?;
+    }
+    result
+}
+/// ExitThread: TLS callbacks and DLL_THREAD_DETACH in reverse
+/// initialization order, the executable's TLS callbacks last.
+pub(crate) fn detach_thread() {
+    crate::fls::detach();
+    crate::ole::detach();
+    // Exit inside the caller's own loader transaction skips the pass.
+    if operation(14, 1) == Ok(1) {
+        let _ = callbacks(true);
+        let _ = operation(8, 0);
+    }
 }
 fn callbacks(detach: bool) -> Result<(), u32> {
     loop {
@@ -29,14 +103,23 @@ fn callbacks(detach: bool) -> Result<(), u32> {
         if next == 0 {
             return Ok(());
         }
-        let callback: unsafe extern "system" fn(usize, u32, usize) -> i32 =
-            unsafe { core::mem::transmute(call.entry as usize) };
-        let result = unsafe {
-            callback(
-                call.module as usize,
-                call.reason,
-                if call.static_load != 0 { reserved() } else { 0 },
-            )
+        if !tls_vector().is_null() {
+            if let Some(tls) = tls_module(0, call.module)? {
+                tls_callbacks(tls, call.reason);
+            }
+        }
+        let result = if call.entry == 0 {
+            1
+        } else {
+            let callback: unsafe extern "system" fn(usize, u32, usize) -> i32 =
+                unsafe { core::mem::transmute(call.entry as usize) };
+            unsafe {
+                callback(
+                    call.module as usize,
+                    call.reason,
+                    if call.static_load != 0 { reserved() } else { 0 },
+                )
+            }
         };
         request(ModuleRequest {
             operation: 7,
@@ -44,7 +127,8 @@ fn callbacks(detach: bool) -> Result<(), u32> {
             flags: u32::from(result != 0),
             ..ModuleRequest::default()
         })?;
-        if !detach && result == 0 {
+        // Only DLL_PROCESS_ATTACH can fail; thread results are ignored.
+        if call.reason == 1 && result == 0 {
             return Err(1114);
         }
     }
@@ -80,6 +164,8 @@ pub(crate) fn finish_unloading() -> Result<(), u32> {
     Ok(())
 }
 pub(crate) fn shutdown() -> Result<(), u32> {
+    crate::fls::detach();
+    crate::ole::detach();
     operation(9, 0)?;
     finish_unloading()
 }
@@ -93,7 +179,7 @@ fn terminate(status: u32) -> ! {
 /// dispatch and reads the executable entry from checked module metadata.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeadosProcessStart() -> ! {
-    if finish_loading().is_err() {
+    if initialize_tls(true).is_err() || finish_loading().is_err() {
         terminate(0xc0000142);
     }
     let result = (|| -> Result<usize, u32> {

@@ -24,10 +24,7 @@ const TABLE_FLAGS: u64 = PRESENT | WRITE | NX;
 const _: () = assert!((BASE >> 39) & 511 == ROOT_INDEX as u64);
 
 fn stopped_root() -> u64 {
-    unsafe extern "C" {
-        static boot_root: u8;
-    }
-    let root = (&raw const boot_root) as u64;
+    let root = physical::boot_root();
     assert_eq!(smp::current_slot(), 0, "snapshot BSP ownership");
     assert!(
         !smp::user_roots_live(),
@@ -45,12 +42,12 @@ fn table_read(address: u64, index: usize) -> u64 {
     // SAFETY: the snapshot owner provides the physical address of a retained
     // table (or boot_root), and the exclusive dispatcher owns its software
     // writes. Volatile loads also preserve hardware A/D updates.
-    unsafe { (address as *const u64).add(index).read_volatile() }
+    unsafe { physical::window::<u64>(address).add(index).read_volatile() }
 }
 fn table_write(address: u64, index: usize, value: u64) {
     check_frame(address);
     assert!(index < ENTRIES);
-    unsafe { (address as *mut u64).add(index).write_volatile(value) }
+    unsafe { physical::window::<u64>(address).add(index).write_volatile(value) }
 }
 fn metadata(owner: Frame) -> Result<ListAllocation, (SpaceError, Frame)> {
     let address = owner.address();
@@ -58,7 +55,7 @@ fn metadata(owner: Frame) -> Result<ListAllocation, (SpaceError, Frame)> {
     // SAFETY: the fresh frame owns one initialized metadata page and no
     // other mapping or typed borrow can access this exclusive storage.
     let page = unsafe {
-        let p = address as *mut FrameListPage;
+        let p = physical::window::<FrameListPage>(address);
         p.write(FrameListPage::new());
         &mut *p
     };

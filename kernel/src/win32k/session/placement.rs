@@ -1,6 +1,7 @@
 //! Transactionally admit a new window surface, preserving the overlapping
 //! rectangle even when the arena allocation and row pitch both change.
 use super::*;
+use deados_abi::{MOVE_CLIENT_ONLY, MOVE_DISCARD, MOVE_REPAINT};
 impl Session<'_> {
     /// Reserve enough notification slots before changing physical scanout.
     pub fn can_change_display(&self) -> bool {
@@ -20,7 +21,7 @@ impl Session<'_> {
         self.height = height;
         self.pointer.0 = self.pointer.0.clamp(0, width as i32 - 1);
         self.pointer.1 = self.pointer.1.clamp(0, height as i32 - 1);
-        let work_height = (height as i32 - 28).max(48);
+        let work_height = (height as i32 - deados_abi::TASKBAR_HEIGHT).max(48);
         for i in 0..WINDOWS {
             let Some(mut old) = self.windows[i].filter(|w| !w.child) else {
                 continue;
@@ -109,25 +110,74 @@ impl Session<'_> {
         self.popup = Some((id, anchor));
         Ok(())
     }
-    pub fn move_window(
+    /// Preflight each placement against earlier reservations. Only the two
+    /// fields read by surface_space are borrowed for the simulation. Restore
+    /// them on every return path, before touching any retained pixels.
+    pub fn move_windows(
         &mut self,
+        owner: u32,
+        moves: &[deados_abi::Placement],
+    ) -> Result<(), Error> {
+        if moves.len() > deados_abi::MAX_MOVES {
+            return Err(Error::Capacity);
+        }
+        let mut saved = [(0usize, 0usize, 0usize); deados_abi::MAX_MOVES];
+        let mut used = 0;
+        let mut parent = None;
+        let check = (|| {
+            for item in moves {
+                let (index, offset, bytes) = self.admit_move(owner, item.window, item.position)?;
+                let window = self.windows[index].as_mut().unwrap();
+                let group = if window.child { window.parent } else { 0 };
+                if parent.is_some_and(|id| id != group)
+                    || saved[..used].iter().any(|entry| entry.0 == index)
+                {
+                    return Err(Error::Geometry);
+                }
+                parent = Some(group);
+                saved[used] = (index, window.offset, window.bytes);
+                used += 1;
+                window.offset = offset;
+                window.bytes = bytes;
+            }
+            Ok(())
+        })();
+        for &(index, offset, bytes) in &saved[..used] {
+            let window = self.windows[index].as_mut().unwrap();
+            window.offset = offset;
+            window.bytes = bytes;
+        }
+        check?;
+        // No callback, allocation or present can intervene between this
+        // preflight and the identical sequence of arena reservations.
+        for item in moves {
+            self.move_window(owner, item.window, item.position)?;
+        }
+        Ok(())
+    }
+
+    fn admit_move(
+        &self,
         owner: u32,
         id: u32,
         placement: deados_abi::MoveWindow,
-    ) -> Result<(), Error> {
+    ) -> Result<(usize, usize, usize), Error> {
         let index = self.index(owner, id)?;
         let old = self.windows[index].unwrap();
         let (left, top, right, bottom) = old.insets();
         let (width, height) = (placement.width, placement.height);
-        if placement.repaint > 1
+        let borderless_child = old.child && old.border == 0;
+        if placement.repaint & !(MOVE_REPAINT | MOVE_DISCARD | MOVE_CLIENT_ONLY) != 0
+            || placement.repaint & MOVE_CLIENT_ONLY != 0
+                && (old.child || old.menu_bar || old.client_edge || old.maximized)
             || placement.x.unsigned_abs() > 8192
             || placement.y.unsigned_abs() > 8192
-            || width < if old.child { 1 } else { 32 }
-            || height < 1
+            || width < if old.child { 0 } else { 32 }
+            || height < 0
             || width > 8192
             || height > 8192
-            || width as usize <= left + right
-            || height as usize <= top + bottom
+            || !borderless_child
+                && (width as usize <= left + right || height as usize <= top + bottom)
         {
             return Err(Error::Geometry);
         }
@@ -136,6 +186,46 @@ impl Session<'_> {
             .checked_mul(height)
             .and_then(|n| n.checked_mul(4))
             .ok_or(Error::Geometry)?;
+        let offset = if old.width as usize == width && old.height as usize == height {
+            old.offset
+        } else {
+            self.surface_space(bytes, Some(id))?
+        };
+        Ok((index, offset, bytes))
+    }
+
+    pub fn move_window(
+        &mut self,
+        owner: u32,
+        id: u32,
+        placement: deados_abi::MoveWindow,
+    ) -> Result<(), Error> {
+        let (index, offset, bytes) = self.admit_move(owner, id, placement)?;
+        let old = self.windows[index].unwrap();
+        let (width, height) = (placement.width as usize, placement.height as usize);
+        if placement.repaint & (MOVE_DISCARD | MOVE_CLIENT_ONLY) != 0 {
+            let mut window = old;
+            window.x = placement.x;
+            window.y = placement.y;
+            window.width = width as u32;
+            window.height = height as u32;
+            window.offset = offset;
+            window.bytes = bytes;
+            if placement.repaint & MOVE_CLIENT_ONLY != 0 {
+                window.caption = false;
+                window.border = 0;
+                window.resizable = false;
+            }
+            // No old nonclient pixels may show through a newly exposed client.
+            for pixel in self.arena[offset..offset + bytes].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&window.surface_color.to_le_bytes());
+            }
+            self.windows[index] = Some(window);
+            if placement.repaint & MOVE_REPAINT != 0 && bytes != 0 {
+                self.repaint_frame(window)?;
+            }
+            return Ok(());
+        }
         // Moving without resizing does not touch a single retained pixel.
         // A paint snapshot remains valid in the window's client coordinates.
         if old.width as usize == width && old.height as usize == height {
@@ -148,11 +238,13 @@ impl Session<'_> {
             }
             return Ok(());
         }
-        let offset = self.surface_space(bytes, Some(id))?;
         // Pack the retained rows in the old allocation before relocating.
         // The packed rectangle fits both allocations; memmove handles overlap.
-        let columns = width.min(old.width as usize);
-        let rows = height.min(old.height as usize);
+        // The old trailing edges are nonclient pixels. When the client
+        // grows, fill the newly exposed area instead of copying the frame.
+        let (_, _, right, bottom) = old.insets();
+        let columns = width.min(old.width as usize - right);
+        let rows = height.min(old.height as usize - bottom);
         let packed_pitch = columns * 4;
         for row in 0..rows {
             let source = old.offset + row * old.width as usize * 4;
@@ -175,6 +267,10 @@ impl Session<'_> {
         window.height = height as u32;
         window.offset = offset;
         window.bytes = bytes;
+        if bytes == 0 {
+            self.windows[index] = Some(window);
+            return Ok(());
+        }
         let mut surface = Surface::new(
             &mut self.arena[offset..offset + bytes],
             width as u32,

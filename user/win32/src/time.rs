@@ -1,14 +1,9 @@
 //! UTC PC clock, calibrated performance counter and Gregorian conversions.
 //! The current machine profile has no daylight-saving transitions or UTC bias.
 use crate::{FileTime, SetLastError, SystemTime};
-use core::{arch::asm, ptr};
+use core::ptr;
 fn clock(operation: u64) -> u64 {
-    let result: u64;
-    unsafe {
-        asm!("syscall",inlateout("rax")deados_abi::CLOCK_SERVICE=>result,in("r10")operation,
-             lateout("rcx")_,lateout("r11")_,options(nostack));
-    }
-    result
+    unsafe { crate::arch::service(deados_abi::CLOCK_SERVICE, &[operation]) }
 }
 fn split(value: u64) -> FileTime {
     FileTime {
@@ -110,24 +105,74 @@ pub unsafe extern "system" fn GetSystemTime(output: *mut SystemTime) {
     }
     unsafe { SetLastError(87) };
 }
-#[repr(C)]
-pub struct TimeZoneInformation {
-    pub bias: i32,
-    pub standard_name: [u16; 32],
-    pub standard_date: SystemTime,
-    pub standard_bias: i32,
-    pub daylight_name: [u16; 32],
-    pub daylight_date: SystemTime,
-    pub daylight_bias: i32,
+pub use deados_bindings::{DynamicTimeZoneInformation, TimeZoneInformation};
+
+const UTC_NAME: [u16; 27] = crate::wide("Coordinated Universal Time\0");
+const UTC_KEY: [u16; 4] = crate::wide("UTC\0");
+const TIME_ZONE_ID_UNKNOWN: u32 = 0;
+
+/// Windows reports a write access violation for a null time-zone output.
+/// Use the exception dispatcher rather than dereferencing a null Rust pointer.
+fn null_zone_output() -> u32 {
+    let details = [1usize, 0];
+    unsafe { crate::RaiseException(0xc0000005, 0, 2, details.as_ptr()) };
+    u32::MAX
 }
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetTimeZoneInformation(output: *mut TimeZoneInformation) -> u32 {
     if output.is_null() {
-        unsafe { SetLastError(87) };
-        return u32::MAX;
+        return null_zone_output();
     }
-    let mut value: TimeZoneInformation = unsafe { core::mem::zeroed() };
-    value.standard_name[..3].copy_from_slice(&[85, 84, 67]);
-    unsafe { ptr::write_unaligned(output, value) };
-    0 // TIME_ZONE_ID_UNKNOWN: UTC profile has no daylight-saving transition.
+    // Zero biases and transition dates describe the fixed UTC clock.
+    let mut name = [0; 32];
+    name[..UTC_NAME.len()].copy_from_slice(&UTC_NAME);
+    let value = TimeZoneInformation {
+        bias: 0,
+        standard_name: name,
+        standard_date: Default::default(),
+        standard_bias: 0,
+        daylight_name: name,
+        daylight_date: Default::default(),
+        daylight_bias: 0,
+    };
+    unsafe { output.write_unaligned(value) };
+    TIME_ZONE_ID_UNKNOWN
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDynamicTimeZoneInformation(
+    output: *mut DynamicTimeZoneInformation,
+) -> u32 {
+    if output.is_null() {
+        return null_zone_output();
+    }
+    let mut key = [0; 128];
+    key[..UTC_KEY.len()].copy_from_slice(&UTC_KEY);
+    // NT 10 build 26100 writes the two display names through the NUL,
+    // leaving their tails and the three trailing padding bytes untouched.
+    // The output may be unaligned, so never form references into it.
+    unsafe {
+        (&raw mut (*output).bias).write_unaligned(0);
+        (&raw mut (*output).standard_name)
+            .cast::<[u16; 27]>()
+            .write_unaligned(UTC_NAME);
+        (&raw mut (*output).standard_date).write_unaligned(Default::default());
+        (&raw mut (*output).standard_bias).write_unaligned(0);
+        (&raw mut (*output).daylight_name)
+            .cast::<[u16; 27]>()
+            .write_unaligned(UTC_NAME);
+        (&raw mut (*output).daylight_date).write_unaligned(Default::default());
+        (&raw mut (*output).daylight_bias).write_unaligned(0);
+        (&raw mut (*output).time_zone_key_name).write_unaligned(key);
+        (&raw mut (*output).dynamic_daylight_time_disabled).write(0);
+    }
+    TIME_ZONE_ID_UNKNOWN
+}
+
+// The clock already computes FILETIME directly from the calibrated TSC
+// on every call, without rounding to the scheduler interval.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSystemTimePreciseAsFileTime(output: *mut FileTime) {
+    unsafe { GetSystemTimeAsFileTime(output) }
 }

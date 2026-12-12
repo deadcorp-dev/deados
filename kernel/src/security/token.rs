@@ -88,6 +88,9 @@ impl<const G: usize> Token<G> {
         self.set_privilege(privilege, enabled);
         Ok(previous)
     }
+    pub fn is_member(&self, sid: Sid) -> bool {
+        self.matches(sid, false)
+    }
     pub(crate) fn matches(&self, sid: Sid, deny: bool) -> bool {
         self.user == sid
             || self.groups.iter().flatten().any(|g| {
@@ -107,5 +110,34 @@ impl<const G: usize> Token<G> {
                     && g.attributes.enabled
                     && !g.attributes.deny_only
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn membership_requires_an_enabled_group() {
+        let sid = Sid::ADMINISTRATORS;
+        assert_eq!(
+            sid.bytes(),
+            &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]
+        );
+        for (attributes, expected) in [
+            (GroupAttributes::ENABLED, true),
+            (GroupAttributes::DENY_ONLY, false),
+            (
+                GroupAttributes {
+                    enabled: false,
+                    ..GroupAttributes::ENABLED
+                },
+                false,
+            ),
+        ] {
+            let mut token = Token::<1>::new(Sid::LOCAL_SYSTEM, 0, 1);
+            assert!(!token.is_member(sid));
+            token.add_group(sid, attributes).unwrap();
+            assert_eq!(token.is_member(sid), expected);
+        }
     }
 }

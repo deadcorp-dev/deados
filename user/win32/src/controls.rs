@@ -380,7 +380,7 @@ unsafe fn clicked(window: Handle, _record: Window) {
 unsafe fn paint_button(window: Handle, record: Window) {
     unsafe {
         let mut paint = PaintStruct::new();
-        let dc = BeginPaint(window, &mut paint);
+        let dc = crate::update::redraw_control(window, &mut paint);
         if dc == 0 {
             return;
         }

@@ -3,7 +3,7 @@
 use crate::*;
 use alloc::vec::Vec;
 use core::ptr;
-use deados_bindings::{comctl32::*, types::MinMaxInfo};
+use deados_bindings::comctl32::*;
 
 static CLASS: [u16; 19] = wide("msctls_statusbar32\0");
 const VERTICAL_BORDER: i32 = 2;
@@ -253,15 +253,7 @@ unsafe fn begin_drag(window: Handle, lp: isize) {
             return;
         };
         // Query the parent's tracking limits before taking capture.
-        let mut limits = MinMaxInfo {
-            minimum_track_size: deados_bindings::Point { x: 120, y: 80 },
-            maximum_track_size: deados_bindings::Point {
-                x: GetSystemMetrics(0),
-                y: GetSystemMetrics(1),
-            },
-            ..MinMaxInfo::default()
-        };
-        SendMessageW(parent, 0x24, 0, (&raw mut limits) as isize);
+        let limits = crate::window::tracking_limits(parent);
         SetCapture(window);
         let p = state(window);
         if !p.is_null() && GetCapture() == window {

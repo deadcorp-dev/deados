@@ -7,6 +7,8 @@ const BAD_HANDLE: u32 = 0xc0000008;
 const DENIED: u32 = 0xc0000022;
 const BAD_TYPE: u32 = 0xc0000024;
 const BAD_ADDRESS: u32 = 0xc0000005;
+const THREAD_SET_AFFINITY_RIGHTS: u32 = 0x0020 | 0x0400;
+const THREAD_QUERY_AFFINITY_RIGHTS: u32 = 0x0040 | 0x0800;
 
 impl World {
     pub(crate) fn process_reference(
@@ -90,7 +92,10 @@ impl World {
                         .thread_objects
                         .inspect(reference)
                         .map_err(|_| BAD_TYPE)?;
-                    if book.granted_access(handle).map_err(|_| BAD_HANDLE)? & (0x20 | 0x400) == 0 {
+                    let access = book.granted_access(handle).map_err(|_| BAD_HANDLE)?;
+                    if access & THREAD_SET_AFFINITY_RIGHTS == 0
+                        || access & THREAD_QUERY_AFFINITY_RIGHTS == 0
+                    {
                         return Err(DENIED);
                     }
                     if thread.exit.is_some() {

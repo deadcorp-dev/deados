@@ -12,9 +12,12 @@ use deados_kernel::{
     objects::{self, Handle, HandleFlags},
     registry::{
         Key,
+        profile::Opened,
         query::{Class, Information},
     },
 };
+mod win32;
+pub(super) use win32::win32;
 const FAULT: u32 = 0xc0000005;
 const INVALID: u32 = 0xc000000d;
 const HANDLE: u32 = 0xc0000008;
@@ -28,6 +31,12 @@ fn object_error(error: objects::Error) -> u32 {
     }
 }
 fn key(world: &World, slot: usize, raw: u64, access: u32) -> Result<Key<'static>, u32> {
+    match opened(world, slot, raw, access)? {
+        Opened::Machine(key) => Ok(key),
+        Opened::User(_) => Err(0xc00000bb),
+    }
+}
+fn opened(world: &World, slot: usize, raw: u64, access: u32) -> Result<Opened<'static>, u32> {
     if raw > u32::MAX as u64 {
         return Err(HANDLE);
     }
@@ -44,6 +53,53 @@ fn key(world: &World, slot: usize, raw: u64, access: u32) -> Result<Key<'static>
         .inspect(reference)
         .copied()
         .map_err(object_error)
+}
+fn publish(
+    world: &mut World,
+    slot: usize,
+    opened: Opened<'static>,
+    access: u32,
+    inherit: bool,
+) -> Result<Handle, u32> {
+    let reference = world
+        .registry_objects
+        .create(opened)
+        .map_err(|(e, _)| object_error(e))?;
+    let process_ref = world.process_refs[slot].as_ref().unwrap();
+    let token = world
+        .processes
+        .inspect(process_ref)
+        .unwrap()
+        .token()
+        .clone();
+    let mut book = core::mem::take(
+        world
+            .processes
+            .inspect_mut(process_ref)
+            .unwrap()
+            .handles_mut(),
+    );
+    let result = book.open(
+        &mut world.registry_objects,
+        &reference,
+        &token,
+        access,
+        HandleFlags {
+            inherit,
+            protect_close: false,
+        },
+    );
+    *world
+        .processes
+        .inspect_mut(process_ref)
+        .unwrap()
+        .handles_mut() = book;
+    let _ = world
+        .registry_objects
+        .release(reference)
+        .expect("original key owner");
+    let handle = result.map_err(object_error)?;
+    Ok(handle)
 }
 fn unicode(
     world: &World,
@@ -99,44 +155,13 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
         .registry
         .open(root, &path[..count], flags & 0x40 != 0)
         .map_err(|e| e.status())?;
-    let reference = world
-        .registry_objects
-        .create(opened)
-        .map_err(|(e, _)| object_error(e))?;
-    let process_ref = world.process_refs[slot].as_ref().unwrap();
-    let token = world
-        .processes
-        .inspect(process_ref)
-        .unwrap()
-        .token()
-        .clone();
-    let mut book = core::mem::take(
-        world
-            .processes
-            .inspect_mut(process_ref)
-            .unwrap()
-            .handles_mut(),
-    );
-    let result = book.open(
-        &mut world.registry_objects,
-        &reference,
-        &token,
+    let handle = publish(
+        world,
+        slot,
+        Opened::Machine(opened),
         frame.rdx as u32,
-        HandleFlags {
-            inherit: flags & 2 != 0,
-            protect_close: false,
-        },
-    );
-    *world
-        .processes
-        .inspect_mut(process_ref)
-        .unwrap()
-        .handles_mut() = book;
-    let _ = world
-        .registry_objects
-        .release(reference)
-        .expect("original key owner");
-    let handle = result.map_err(object_error)?;
+        flags & 2 != 0,
+    )?;
     world
         .write(slot, frame.r10, &u64::from(handle.raw()))
         .map_err(|_| FAULT)?;

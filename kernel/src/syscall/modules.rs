@@ -3,9 +3,18 @@ use crate::process::desktop::World;
 use deados_abi::ModuleRequest;
 use deados_kernel::memory::Access;
 use deados_pe::Symbol;
+fn containing_module(world: &World, slot: usize, address: u64) -> u64 {
+    let modules = &world.modules[slot];
+    (0..modules.len())
+        .filter_map(|index| modules.get(index))
+        .find(|image| {
+            address >= image.base && address - image.base < u64::from(image.file.image_bytes)
+        })
+        .map_or(0, |image| image.base)
+}
 fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
     let packet: ModuleRequest = world.read(slot, address).map_err(|_| 998u32)?;
-    if (packet.operation != 4 && packet.units > 512)
+    if (!matches!(packet.operation, 4 | 16) && packet.units > 512)
         || !world
             .task(slot)
             .space
@@ -210,14 +219,55 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
             if packet.flags != 0 || packet.module != 0 || packet.units != 0 || packet.ordinal != 0 {
                 return Err(87);
             }
-            let modules = &world.modules[slot];
-            (0..modules.len())
-                .filter_map(|index| modules.get(index))
-                .find(|image| {
-                    packet.name >= image.base
-                        && packet.name - image.base < u64::from(image.file.image_bytes)
-                })
-                .map_or(0, |image| image.base)
+            containing_module(world, slot, packet.name)
+        }
+        17 => {
+            if packet.flags & !7 != 0
+                || packet.flags & 3 == 3
+                || packet.module != 0
+                || packet.ordinal != 0
+            {
+                return Err(87);
+            }
+            if world.loader_waits(slot, world.scheduler.current().expect("module caller")) {
+                return Err(deados_abi::LOADER_BUSY);
+            }
+            let base = if packet.flags & 4 != 0 || packet.name == 0 {
+                if packet.units != 0 {
+                    return Err(87);
+                }
+                if packet.flags & 4 == 0 {
+                    world.module_handle(slot, None)?
+                } else {
+                    containing_module(world, slot, packet.name)
+                }
+            } else {
+                if packet.name & 1 != 0 {
+                    return Err(87);
+                }
+                let text = world
+                    .text(slot, packet.name, packet.units as usize)
+                    .map_err(|_| 998u32)?;
+                let text = &text[..packet.units as usize];
+                if text.contains(&0) {
+                    return Err(87);
+                }
+                world.module_handle(slot, Some(text))?
+            };
+            if base == 0 {
+                return Err(126);
+            }
+            if packet.flags & 2 == 0 {
+                world
+                    .prepare_user_write(slot, packet.output, 8)
+                    .map_err(|_| 998u32)?;
+                let catalog = &mut world.modules[slot];
+                catalog.retain(base).map_err(|_| 8u32)?;
+                if packet.flags & 1 != 0 {
+                    catalog.pin(base).expect("retained module");
+                }
+            }
+            base
         }
         12 => {
             if packet.flags != 0 || packet.ordinal != 0 || packet.name & 1 != 0 || packet.units == 0
@@ -229,19 +279,11 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
             } else {
                 packet.module
             };
-            let index = world.modules[slot].index(base).map_err(|_| 126u32)?;
-            let path = world.modules[slot].path(index).ok_or(126u32)?;
-            let prefix: [u16; 18] = deados_abi::ascii_wide("\\Device\\BootVolume");
-            if !path.starts_with(&prefix) {
-                return Err(50);
-            }
             let mut dos = [0u16; 512];
-            let length = path.len() - prefix.len() + 2;
+            let length = world.module_file_name(slot, base, &mut dos)?;
             if length >= dos.len() {
                 return Err(206);
             }
-            dos[..2].copy_from_slice(&[67, 58]);
-            dos[2..length].copy_from_slice(&path[prefix.len()..]);
             let count = (packet.units as usize).min(length + 1);
             if !world.task(slot).space.as_ref().unwrap().permits(
                 packet.name,
@@ -259,6 +301,41 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
             // Return the full required character count. The public wrapper
             // applies native nSize/truncation/error behavior.
             length as u64
+        }
+        13 => {
+            if packet.flags != 0 || packet.units != 0 || packet.module != 0 && packet.ordinal != 0 {
+                return Err(87);
+            }
+            if let Some(tls) = world.startup_tls(slot, packet.ordinal as usize, packet.module) {
+                world.write(slot, packet.name, &tls).map_err(|_| 998u32)?;
+                1
+            } else {
+                0
+            }
+        }
+        14 | 15 => {
+            if packet.name != 0 || packet.units != 0 || packet.ordinal != 0 {
+                return Err(87);
+            }
+            if packet.operation == 14 {
+                if packet.flags > 1 || packet.module != 0 {
+                    return Err(87);
+                }
+                u64::from(world.begin_thread_notification(slot, packet.flags != 0)?)
+            } else {
+                if packet.flags != 0 {
+                    return Err(87);
+                }
+                world.disable_thread_calls(slot, packet.module)?;
+                1
+            }
+        }
+        16 => {
+            if packet.flags != 0 || packet.module != 0 || packet.ordinal != 0 {
+                return Err(87);
+            }
+            world.set_dll_directory(slot, packet.name, packet.units)?;
+            1
         }
         _ => return Err(87),
     };

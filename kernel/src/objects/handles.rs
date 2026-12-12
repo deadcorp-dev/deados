@@ -104,6 +104,26 @@ impl<const N: usize> HandleTable<N> {
         self.entries[index].as_mut().expect("live handle").flags = flags;
         Ok(())
     }
+    pub fn flags(&self, handle: Handle) -> Result<HandleFlags, Error> {
+        Ok(self.entries[self.slot(handle)?]
+            .as_ref()
+            .expect("live handle")
+            .flags)
+    }
+
+    fn duplicate_entry<T, const O: usize>(
+        source: &Entry,
+        objects: &mut ObjectStore<T, O>,
+        desired: u32,
+        flags: HandleFlags,
+    ) -> Result<Entry, Error> {
+        Ok(Entry {
+            reference: objects.retain(&source.reference)?,
+            access: desired,
+            flags,
+        })
+    }
+
     pub fn duplicate_into<T, const O: usize, const D: usize>(
         &self,
         target: &mut HandleTable<D>,
@@ -119,12 +139,32 @@ impl<const N: usize> HandleTable<N> {
             return Err(Error::AccessDenied);
         }
         let index = target.vacant()?;
-        let reference = objects.retain(&source.reference)?;
-        target.entries[index] = Some(Entry {
-            reference,
-            access: desired,
-            flags,
-        });
+        target.entries[index] = Some(Self::duplicate_entry(source, objects, desired, flags)?);
+        Ok(Handle((index as u32 + 1) * 4))
+    }
+
+    pub fn duplicate_within<T, const O: usize>(
+        &mut self,
+        objects: &mut ObjectStore<T, O>,
+        handle: Handle,
+        desired: u32,
+        flags: HandleFlags,
+        replace: bool,
+    ) -> Result<Handle, Error> {
+        let slot = self.slot(handle)?;
+        let source = self.entries[slot].as_mut().expect("live handle");
+        if desired & !source.access != 0 {
+            return Err(Error::AccessDenied);
+        }
+        if replace && !source.flags.protect_close {
+            objects.inspect(&source.reference)?;
+            source.access = desired;
+            source.flags = flags;
+            return Ok(handle);
+        }
+        let index = self.vacant()?;
+        let source = self.entries[slot].as_ref().expect("live handle");
+        self.entries[index] = Some(Self::duplicate_entry(source, objects, desired, flags)?);
         Ok(Handle((index as u32 + 1) * 4))
     }
     pub fn close<T, const O: usize>(
@@ -242,5 +282,33 @@ mod tests {
         assert_eq!(table.len(), 1);
         table.close(&mut objects, handle).unwrap();
         assert_eq!(objects.release(reference).unwrap(), Some(Event(7)));
+    }
+
+    #[test]
+    fn replacing_an_unprotected_handle_works_in_a_full_table() {
+        let mut objects = ObjectStore::<Event, 1>::new().unwrap();
+        let reference = objects.create(Event(9)).unwrap();
+        let token = Token::<0>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        let mut table = HandleTable::<1>::new();
+        let handle = table
+            .open(&mut objects, &reference, &token, 3, HandleFlags::default())
+            .unwrap();
+        let flags = HandleFlags {
+            inherit: true,
+            protect_close: false,
+        };
+        assert_eq!(
+            table.duplicate_within(&mut objects, handle, 1, flags, false),
+            Err(Error::Capacity)
+        );
+        assert_eq!(
+            table.duplicate_within(&mut objects, handle, 1, flags, true),
+            Ok(handle)
+        );
+        assert_eq!(table.flags(handle), Ok(flags));
+        assert_eq!(table.reference(handle, 2), Err(Error::AccessDenied));
+        assert_eq!(objects.statistics().references, 2);
+        assert_eq!(table.close(&mut objects, handle).unwrap(), None);
+        assert_eq!(objects.release(reference).unwrap(), Some(Event(9)));
     }
 }

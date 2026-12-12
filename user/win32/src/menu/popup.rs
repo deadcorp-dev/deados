@@ -257,6 +257,29 @@ fn rectangle(track: Track, menu: &Menu, index: usize) -> Option<Rect> {
     }
     None
 }
+pub(super) fn screen_rect(handle: Handle, menu: &Menu, index: usize) -> Option<Rect> {
+    // The tracker stack lives for the duration of the nested popup loops.
+    let mut at = unsafe { ACTIVE };
+    while !at.is_null() {
+        let track = unsafe { read(at) };
+        if track.menu == handle && track.window != 0 {
+            let row = rectangle(track, menu, index)?;
+            let mut bounds = Rect::default();
+            if unsafe { GetWindowRect(track.window, &mut bounds) } == 0 {
+                return None;
+            }
+            return Some(Rect {
+                left: bounds.left + row.left,
+                right: bounds.left + row.right,
+                top: bounds.top + row.top,
+                bottom: bounds.top + row.bottom,
+            });
+        }
+        at = track.parent;
+    }
+    None
+}
+
 fn hit(track: Track, menu: &Menu, x: i32, y: i32) -> Option<usize> {
     (0..menu.items.len()).find(|i| {
         rectangle(track, menu, *i)

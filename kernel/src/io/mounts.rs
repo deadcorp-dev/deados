@@ -280,8 +280,30 @@ impl DataVolume {
         length: usize,
         bitmap: &mut [u8],
     ) -> Result<usize, u32> {
-        use deados_pe::DiscoveryError;
         let output = self.scratch.get_mut(..length).ok_or(8u32)?;
+        Self::discover_image_metadata(&self.cache, self.store.get_mut(), node, output, bitmap)
+    }
+
+    /// The loader may provide separately owned temporary staging for a file
+    /// larger than the ordinary I/O arena. The same checked discovery runs.
+    pub(crate) fn stage_large_image_metadata(
+        &mut self,
+        node: Node<'static>,
+        output: &mut [u8],
+        bitmap: &mut [u8],
+    ) -> Result<usize, u32> {
+        Self::discover_image_metadata(&self.cache, self.store.get_mut(), node, output, bitmap)
+    }
+
+    fn discover_image_metadata(
+        cache: &Cache,
+        store: &mut Stores,
+        node: Node<'static>,
+        output: &mut [u8],
+        bitmap: &mut [u8],
+    ) -> Result<usize, u32> {
+        use deados_pe::DiscoveryError;
+        let length = output.len();
         bitmap.fill(0);
         loop {
             match deados_pe::discover_metadata(output, bitmap) {
@@ -302,8 +324,8 @@ impl DataVolume {
                         }
                         let start = page * 4096;
                         let end = (start + 4096).min(length);
-                        self.cache
-                            .direct_read(self.store.get_mut(), node, start, &mut output[start..end])
+                        cache
+                            .direct_read(store, node, start, &mut output[start..end])
                             .map_err(|_| 126u32)?;
                         bitmap[page / 8] |= bit;
                         progress = true;
@@ -599,11 +621,12 @@ fn mount_with_claims(
     let pages = run.pages();
     let result = {
         // SAFETY: the physical-memory owner has exclusively allocated
-        // this identity-mapped ordinary RAM run (not DMA or user memory).
+        // this ordinary RAM run (not DMA or user memory), reached through
+        // the kernel physical window.
         // Initialize it before creating the slice, which cannot outlive
         // mount; release the run only after the loan ends.
         let claims = unsafe {
-            let ptr = run.address() as *mut u8;
+            let ptr = crate::arch::physical::window::<u8>(run.address());
             core::ptr::write_bytes(ptr, 0, bytes);
             core::slice::from_raw_parts_mut(ptr, bytes)
         };
@@ -976,6 +999,11 @@ impl Stores {
         })
         .map(Some)
     }
+    pub(crate) fn boot_space(&self) -> Result<(u64, u64), Error> {
+        let Some(store) = &self.boot else { return Ok((0, 0)) };
+        let sectors = (fs::CAPACITY / 512) as u64;
+        Ok((fs::FILES as u64 * sectors, store.free_slots()? as u64 * sectors))
+    }
     pub(crate) fn has_boot(&self) -> bool {
         self.boot.is_some()
     }
@@ -1079,21 +1107,40 @@ impl Stores {
             self.boot()?.remove(id)
         }
     }
+    /// The boot store also records `basic` with the new name. External
+    /// volumes keep their stored attributes.
     pub(crate) fn rename_over(
         &mut self,
         id: u64,
         path: &[u16],
         target: Option<u64>,
+        basic: Basic,
     ) -> Result<(), Error> {
         match (letter_from_id(id), path_index(path)?) {
             (Some(i), Some((j, name))) if i == j && target.is_none() => {
                 self.writable_fs(i)?.rename(id, name)
             }
             (None, None) if target.and_then(letter_from_id).is_none() => {
-                self.boot()?.rename_over(id, path, target)
+                self.boot()?.rename_over(id, path, target, basic)
             }
             _ => Err(Error::Unsupported),
         }
+    }
+    /// The stored object `id` and the path name the same volume.
+    pub(crate) fn same_volume(id: u64, path: &[u16]) -> Result<bool, Error> {
+        Ok(letter_from_id(id) == volume_path(path)?.map(|(index, _)| index))
+    }
+    /// The object lives on an external volume.
+    pub(crate) fn external(id: u64) -> bool {
+        letter_from_id(id).is_some()
+    }
+    /// Times and attributes of a boot-store file or directory. External
+    /// volumes store only the archive attribute, which changes with data.
+    pub(crate) fn set_basic(&mut self, id: u64, basic: Basic) -> Result<(), Error> {
+        if letter_from_id(id).is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.boot()?.set_basic(id, basic)
     }
     pub(crate) fn replace_file(
         &mut self,

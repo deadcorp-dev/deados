@@ -1,7 +1,43 @@
-//! Selected English Gregorian formatting from public date/time picture rules.
-//! Locale data is owned OS policy. Other locales/calendars are not yet installed.
+//! National language services for the installed en-US and invariant locales.
+pub(crate) mod codepage;
+mod collation;
+mod locale_info;
+mod named;
+pub use named::*;
+mod string_type;
+
+pub use codepage::{MultiByteToWideChar, WideCharToMultiByte};
+pub use collation::{CompareStringA, CompareStringW, lstrcmpA, lstrcmpW, lstrcmpiA, lstrcmpiW};
+pub use locale_info::{GetLocaleInfoA, GetLocaleInfoW};
+pub use string_type::{GetStringTypeA, GetStringTypeExA, GetStringTypeExW, GetStringTypeW};
+
 use crate::{GetLocalTime, SetLastError, SystemTime};
 use core::ptr;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Locale {
+    EnglishUs,
+    Invariant,
+}
+
+impl Locale {
+    fn resolve(lcid: u32) -> Result<Self, u32> {
+        match lcid {
+            0 | 0x9 | 0x400 | 0x409 | 0x800 | 0xc00 | 0x1000 => Ok(Self::EnglishUs),
+            0x7f => Ok(Self::Invariant),
+            _ => Err(87),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetACP() -> u32 {
+    codepage::ACP
+}
+
+const US_TIME: &str = "h:mm:ss tt";
+const INVARIANT_TIME: &str = "HH:mm:ss";
+
 const DAYS: [&str; 7] = [
     "Sunday",
     "Monday",
@@ -202,9 +238,9 @@ unsafe fn format(
             _ => "M/d/yyyy",
         }
     } else if invariant {
-        "HH:mm:ss"
+        INVARIANT_TIME
     } else {
-        "h:mm:ss tt"
+        US_TIME
     };
     let mut default_wide = [0u16; 32];
     for (out, byte) in default_wide.iter_mut().zip(default.bytes()) {

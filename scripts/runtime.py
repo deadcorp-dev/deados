@@ -8,14 +8,87 @@ import struct
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = "x86_64-pc-windows-msvc"
+# Each machine gets the same provider set from the same sources. The i386 set
+# is what a 32-bit process loads from SysWOW64.
+MACHINES = {
+    "x64": {"target": "x86_64-pc-windows-msvc", "coff": 0x8664, "output": "target/user",
+            "build": "target/runtime-build", "runtime": 0x180000000,
+            "forwarder": lambda index: 0x180000000 + index * 0x1000000},
+    "x86": {"target": "i686-pc-windows-msvc", "coff": 0x14c, "output": "target/user32",
+            "build": "target/runtime-build-i686", "runtime": 0x6b000000,
+            "forwarder": lambda index: 0x70000000 + index * 0x100000},
+}
+# Interfaces the i386 Windows ABI does not define: table-based unwinding and
+# the C scope handler are AMD64 contracts.
+AMD64_ONLY = {"RtlLookupFunctionEntry", "RtlVirtualUnwind", "RtlUnwindEx", "__C_specific_handler"}
+# The owned msvcrt.dll implements AMD64 scope handling only.
+X86_ABSENT = {"msvcrt.dll"}
+PROVIDER_ORDINALS = {
+    ("shell32.dll", "RunFileDlg"): 61,
+    ("shell32.dll", "IsUserAnAdmin"): 680,
+    ("shlwapi.dll", "IsCharSpaceW"): 29,
+    ("oleaut32.dll", "SysAllocString"): 2,
+    ("oleaut32.dll", "SysAllocStringLen"): 4,
+    ("oleaut32.dll", "SysFreeString"): 6,
+    ("oleaut32.dll", "SysStringLen"): 7,
+    ("oleaut32.dll", "VariantInit"): 8,
+    ("oleaut32.dll", "VariantClear"): 9,
+    ("oleaut32.dll", "SafeArrayDestroy"): 16,
+    ("oleaut32.dll", "SafeArrayAccessData"): 23,
+    ("oleaut32.dll", "SafeArrayUnaccessData"): 24,
+    ("oleaut32.dll", "SafeArrayCopy"): 27,
+    ("oleaut32.dll", "DispGetParam"): 28,
+    ("oleaut32.dll", "SafeArrayCreateVector"): 411,
+}
+
+
+def provider_exports(root, machine):
+    exports = json.loads((root / "user/runtime/exports.json").read_text(encoding="utf-8"))
+    if machine == "x86":
+        return {library: [name for name in names if name not in AMD64_ONLY]
+                for library, names in exports.items() if library not in X86_ABSENT}
+    return exports
+
+
+def exported_names(path):
+    """Names in a PE export directory, for checking forwarder targets."""
+    data = Path(path).read_bytes()
+    header = struct.unpack_from("<I", data, 0x3C)[0]
+    optional = header + 24
+    magic = struct.unpack_from("<H", data, optional)[0]
+    rva = struct.unpack_from("<I", data, optional + (96 if magic == 0x10B else 112))[0]
+    count, size = struct.unpack_from("<HH", data, header + 6)[0], struct.unpack_from("<H", data, header + 20)[0]
+    sections = [struct.unpack_from("<IIII", data, optional + size + 40 * index + 8) for index in range(count)]
+
+    def offset(address):
+        for virtual_size, virtual, raw_size, raw in sections:
+            if virtual <= address < virtual + max(virtual_size, raw_size):
+                return address - virtual + raw
+        raise ValueError("export RVA outside sections")
+    if not rva:
+        return set()
+    directory = offset(rva)
+    names, table = struct.unpack_from("<I", data, directory + 24)[0], struct.unpack_from("<I", data, directory + 32)[0]
+    result = set()
+    for index in range(names):
+        start = offset(struct.unpack_from("<I", data, offset(table) + 4 * index)[0])
+        result.add(data[start:data.index(b"\0", start)].decode("ascii"))
+    return result
 
 
 def build():
+    providers = build_machine("x64")
+    build_machine("x86")
+    return providers
+
+
+def build_machine(machine):
+    profile = MACHINES[machine]
+    TARGET = profile["target"]
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
     host = next(line.split(": ", 1)[1] for line in subprocess.check_output(["rustc", "-Vv"], text=True).splitlines() if line.startswith("host: "))
     linker = sysroot / "lib/rustlib" / host / "bin" / ("rust-lld.exe" if os.name == "nt" else "rust-lld")
-    target = ROOT / "target/runtime-build"
+    target = ROOT / profile["build"]
     environment = dict(os.environ)
     environment.pop("CARGO_ENCODED_RUSTFLAGS", None)
     # Capture real build provenance. SOURCE_DATE_EPOCH permits reproducible release builds.
@@ -27,16 +100,21 @@ def build():
     environment["DEADOS_RELEASE_ID"] = f"{date}-{version}-release-g{revision}" + ("-dirty" if dirty else "")
     environment["RUSTFLAGS"] = " ".join([
         "-Clinker=" + str(linker), "-Clink-arg=/noentry", "-Clink-arg=/nodefaultlib",
-        "-Clink-arg=/subsystem:windows", "-Clink-arg=/base:0x180000000", "-Clink-arg=/Brepro",
+        "-Clink-arg=/subsystem:windows", "-Clink-arg=/base:" + hex(profile["runtime"]), "-Clink-arg=/Brepro",
     ])
     subprocess.run([
         "cargo", "build", "--release", "--locked", "--offline", "--target", TARGET,
         "--manifest-path", str(ROOT / "user/runtime/Cargo.toml"), "--target-dir", str(target),
     ], cwd=ROOT, env=environment, check=True)
-    output = ROOT / "target/user"
+    output = ROOT / profile["output"]
     output.mkdir(exist_ok=True)
     shutil.copyfile(target / TARGET / "release/deados_runtime.dll", output / "deados_runtime.dll")
-    exports = json.loads((ROOT / "user/runtime/exports.json").read_text(encoding="utf-8"))
+    exports = provider_exports(ROOT, machine)
+    if machine == "x86":
+        available = exported_names(output / "deados_runtime.dll")
+        missing = sorted({name for names in exports.values() for name in names} - available)
+        if missing:
+            raise RuntimeError("i386 runtime lacks declared exports: " + ", ".join(missing))
     definitions = target / "definitions"
     definitions.mkdir(exist_ok=True)
     # lld produces only an import library for a .def with no object input.
@@ -45,28 +123,30 @@ def build():
     marker = b"DeadOS runtime export provider\0"
     metadata = definitions / "provider.obj"
     metadata.write_bytes(
-        struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 0, 0)
+        struct.pack("<HHIIIHH", profile["coff"], 1, 0, 0, 0, 0, 0)
         + struct.pack("<8sIIIIIIHHI", b".rdata\0\0", 0, 0, len(marker), 60, 0, 0, 0, 0, 0x40000040)
         + marker
     )
     for index, (library, names) in enumerate(exports.items(), start=1):
         if library == 'msvcrt.dll':
             from crt_runtime import build as build_crt
-            build_crt(ROOT,linker,output,0x180000000+index*0x1000000)
+            build_crt(ROOT,linker,output,profile["forwarder"](index))
             continue
         resources = []
         if library == 'shell32.dll':
             from resources import build as build_resources
-            resources.append(str(build_resources(ROOT/'user/resources/shell32.rc',definitions/'shell32-resources.obj')))
+            resources.append(str(build_resources(ROOT/'user/resources/shell32.rc',definitions/'shell32-resources.obj',machine)))
         definition = definitions / (library + ".def")
         definition.write_text("LIBRARY " + library + "\nEXPORTS\n" + "".join(
             "    " + name + "=deados_runtime." + name
-            + (" @61" if library == 'shell32.dll' and name == 'RunFileDlg' else "")
+            + (f" @{PROVIDER_ORDINALS[library, name]}" if (library, name) in PROVIDER_ORDINALS else "")
             + "\n" for name in names
         ), encoding="utf-8")
         subprocess.run([
-            str(linker), "-flavor", "link", "/dll", "/noentry", "/nodefaultlib", "/machine:x64",
-            "/subsystem:windows", "/Brepro", "/base:" + hex(0x180000000 + index * 0x1000000),
+            str(linker), "-flavor", "link", "/dll", "/noentry", "/nodefaultlib", "/machine:" + machine,
+            # The generated PE contains forwarders and data only, with no handlers.
+            *(["/safeseh:no"] if machine == "x86" else []),
+            "/subsystem:windows", "/Brepro", "/base:" + hex(profile["forwarder"](index)),
             "/def:" + str(definition), "/out:" + str(output / library),
             str(metadata), *resources,
         ], cwd=ROOT, check=True)

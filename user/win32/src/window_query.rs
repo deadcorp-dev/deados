@@ -10,10 +10,40 @@ pub(crate) fn query(window: Handle) -> Option<abi::WindowInfo> {
         owner_window: 0,
         title: [0; 64],
     };
+    if window == update::DESKTOP {
+        data.visible = 1;
+        return Some(data);
+    }
     (native(abi::WINDOW_INFO, window as u64, (&raw mut data) as u64, 0) == 1).then_some(data)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn EnumWindows(
+    callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
+    lp: isize,
+) -> i32 {
+    unsafe { enumerate(0, None, callback, lp) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumChildWindows(
+    parent: Handle,
+    callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
+    parameter: isize,
+) -> i32 {
+    let parent = if parent == update::DESKTOP { 0 } else { parent };
+    unsafe { enumerate(parent, None, callback, parameter) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumThreadWindows(
+    thread: u32,
+    callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
+    parameter: isize,
+) -> i32 {
+    unsafe { enumerate(0, Some(thread), callback, parameter) }
+}
+unsafe fn enumerate(
+    parent: Handle,
+    thread: Option<u32>,
     callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
     lp: isize,
 ) -> i32 {
@@ -26,18 +56,26 @@ pub unsafe extern "system" fn EnumWindows(
         abi::ENUM_WINDOWS,
         windows.as_mut_ptr() as u64,
         windows.len() as u64,
-        0,
+        parent as u64,
     ) != 1
     {
         unsafe { SetLastError(31) };
         return 0;
     }
+    let mut matched = false;
     for window in windows.into_iter().take_while(|w| *w != 0) {
-        if query(window as Handle).is_some() && unsafe { callback(window as Handle, lp) } == 0 {
+        let Some(info) = query(window as Handle) else {
+            continue;
+        };
+        if thread.is_some_and(|tid| tid != info.tid) {
+            continue;
+        }
+        matched = true;
+        if unsafe { callback(window as Handle, lp) } == 0 {
             return 0;
         }
     }
-    1
+    i32::from(matched || thread.is_none())
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetWindowThreadProcessId(window: Handle, pid: *mut u32) -> u32 {

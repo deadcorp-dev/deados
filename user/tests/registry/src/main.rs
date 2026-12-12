@@ -20,11 +20,11 @@ pub extern "system" fn start() -> ! {
     unsafe {
         let cs: u16;
         asm!("mov {value:x}, cs",value=out(reg)cs);
-        assert_eq!(cs, 0x23);
+        assert_eq!(cs, 0x33);
         let expected_pid = GetCurrentProcessId();
         // A permitted user data-selector load must not poison the native
         // return's TEB base or a subsequently dispatched process.
-        asm!("mov ax, 0x1b","mov gs, ax",out("ax") _,options(nostack,preserves_flags));
+        asm!("mov ax, 0x2b","mov gs, ax",out("ax") _,options(nostack,preserves_flags));
         let mut basic = [0u64; 6];
         let mut basic_bytes = 0;
         assert_eq!(

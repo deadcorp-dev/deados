@@ -1,6 +1,11 @@
 //! Shared USER menu objects, resource loading and interaction.
 pub(crate) mod bar;
 mod popup;
+mod items;
+pub use items::{
+    GetMenuItemInfoW, GetMenuItemRect, GetMenuStringW, InsertMenuA, InsertMenuItemW, InsertMenuW,
+    LoadMenuA, ModifyMenuW, SetMenuItemInfoW,
+};
 pub use bar::{DrawMenuBar, GetMenu, SetMenu};
 mod template;
 use crate::*;
@@ -8,7 +13,16 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 pub use popup::{EndMenu, TrackParameters, TrackPopupMenu, TrackPopupMenuEx};
 
+/// HMENU encoding: tag, slot generation from bit 6 and slot index. A slot
+/// retires (generation 0) once its generation is exhausted.
+#[cfg(target_pointer_width = "64")]
 const TAG: usize = 0x4d4e_0000_0000_0000;
+#[cfg(target_pointer_width = "64")]
+const GENERATIONS: u32 = u32::MAX;
+#[cfg(target_pointer_width = "32")]
+const TAG: usize = 0x4d00_0000;
+#[cfg(target_pointer_width = "32")]
+const GENERATIONS: u32 = 0x3_ffff;
 const CAPACITY: usize = 64;
 pub(super) const SEPARATOR: u32 = 0x800;
 pub(super) const DISABLED: u32 = 3;
@@ -46,7 +60,7 @@ fn encode(index: usize, generation: u32) -> Handle {
 }
 fn slot(handle: Handle) -> Result<usize, u32> {
     let index = handle & 63;
-    let generation = ((handle >> 6) & 0xffff_ffff) as u32;
+    let generation = ((handle >> 6) as u32) & GENERATIONS;
     if generation == 0 || encode(index, generation) != handle {
         return Err(1401);
     }
@@ -151,11 +165,23 @@ fn locate(menu: Handle, item: u32, position: bool, depth: usize) -> Result<(Hand
     }
     Err(1456)
 }
-fn append(menu: Handle, mut item: Item) -> Result<(), u32> {
+fn append(menu: Handle, item: Item) -> Result<(), u32> {
+    store_item(menu, None, false, item)
+}
+
+// Check capacity and ownership before publishing a change. Replacing a
+// submenu destroys the previous tree, while RemoveMenu only detaches it.
+fn store_item(menu: Handle, index: Option<usize>, replace: bool, mut item: Item) -> Result<(), u32> {
     let root = snapshot(menu)?;
-    if root.items.len() >= 256 {
+    let index = index.unwrap_or(root.items.len());
+    if !replace && root.items.len() >= 256 {
         return Err(8);
     }
+    let old = if replace {
+        root.items.get(index).ok_or(1456u32)?.submenu
+    } else {
+        0
+    };
     if item.flags & !(SEPARATOR | DISABLED | 8 | 0x1000 | OWNERDRAW) != 0
         || (item.flags & OWNERDRAW != 0 && (!root.popup || item.flags & SEPARATOR != 0))
     {
@@ -164,82 +190,49 @@ fn append(menu: Handle, mut item: Item) -> Result<(), u32> {
     if item.flags & SEPARATOR != 0 {
         item.flags |= DISABLED;
     }
-    if item.submenu != 0 {
-        let child = snapshot(item.submenu)?;
-        if child.parent != 0 || child.attached != 0 {
+    let child = item.submenu;
+    if child != old && child != 0 {
+        let value = snapshot(child)?;
+        if value.parent != 0 || value.attached != 0 {
             return Err(87);
         }
         let mut parent = menu;
-        for _ in 0..CAPACITY {
-            if parent == item.submenu {
+        while parent != 0 {
+            if parent == child {
                 return Err(87);
             }
             parent = snapshot(parent)?.parent;
-            if parent == 0 {
-                break;
-            }
         }
     }
-    let child = item.submenu;
     edit(menu, |m| -> Result<(), u32> {
-        m.items.try_reserve(1).map_err(|_| 8u32)?;
-        m.items.push(item);
+        if replace {
+            m.items[index] = item;
+        } else {
+            m.items.try_reserve(1).map_err(|_| 8u32)?;
+            m.items.insert(index, item);
+        }
         Ok(())
     })??;
-    if child != 0 {
-        edit(child, |m| m.parent = menu)?;
+    if child != old {
+        if child != 0 {
+            edit(child, |m| m.parent = menu)?;
+        }
+        if old != 0 {
+            edit(old, |m| m.parent = 0)?;
+            unsafe { DestroyMenu(old) };
+        }
     }
     Ok(())
 }
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn AppendMenuW(
     menu: Handle,
-    mut flags: u32,
+    flags: u32,
     id: usize,
     text: *const u16,
 ) -> i32 {
-    let result = (|| -> Result<(), u32> {
-        if flags & !(SEPARATOR | DISABLED | 8 | 0x1000 | 0x10 | OWNERDRAW) != 0 {
-            return Err(50);
-        }
-        if flags & 0x10 != 0 && id == 0 {
-            return Err(1401);
-        }
-        if text.is_null() && flags & (0x10 | OWNERDRAW) == 0 {
-            flags |= SEPARATOR;
-        }
-        let submenu = if flags & 0x10 != 0 { id } else { 0 };
-        let data = if flags & OWNERDRAW != 0 {
-            text as usize
-        } else {
-            0
-        };
-        let text = if flags & (SEPARATOR | OWNERDRAW) != 0 {
-            Vec::new()
-        } else {
-            unsafe { process::units(text, 32767) }
-                .ok_or(87u32)?
-                .to_vec()
-        };
-        append(
-            menu,
-            Item {
-                flags: flags & !0x10,
-                id: if submenu != 0 {
-                    u32::MAX
-                } else {
-                    u32::try_from(id).map_err(|_| 87u32)?
-                },
-                text,
-                submenu,
-                data,
-            },
-        )
-    })();
-    match result {
-        Ok(()) => 1,
-        Err(e) => fail(e),
-    }
+    unsafe { InsertMenuW(menu, u32::MAX, flags | 0x400, id, text) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetMenuItemCount(menu: Handle) -> i32 {
@@ -312,6 +305,12 @@ pub unsafe extern "system" fn EnableMenuItem(menu: Handle, item: u32, flags: u32
         edit(menu, |m| {
             let old = m.items[index].flags & 3;
             m.items[index].flags = (m.items[index].flags & !3) | (flags & 3);
+            (old, m.items[index].id)
+        })
+        .map(|(old, command)| {
+            if command == 0xf060 {
+                unsafe { update::sync_close(menu, flags & 3 == 0) };
+            }
             old
         })
     })();
@@ -387,7 +386,11 @@ pub unsafe extern "system" fn DestroyMenu(menu: Handle) -> i32 {
         let owned = {
             let slot = unsafe { &mut *(&raw mut MENUS).cast::<Slot>().add(index) };
             let owned = slot.value.take().unwrap();
-            slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+            slot.generation = slot
+                .generation
+                .checked_add(1)
+                .filter(|g| *g <= GENERATIONS)
+                .unwrap_or(0);
             owned
         };
         if owned.parent != 0 {

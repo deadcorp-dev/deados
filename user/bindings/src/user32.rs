@@ -3,8 +3,247 @@ use core::ffi::c_void;
 
 use crate::{DialogProc, Handle, Message, PaintStruct, Rect, TimerProc, WindowClass};
 
-#[link(name = "user32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "user32", kind = "raw-dylib"))]
 unsafe extern "system" {
+    pub fn MessageBeep(kind: u32) -> i32;
+    pub fn GetDesktopWindow() -> Handle;
+    pub fn GetSystemMenu(window: Handle, revert: i32) -> Handle;
+    pub fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
+    pub fn ReplyMessage(result: isize) -> i32;
+    pub fn RedrawWindow(window: Handle, rect: *const Rect, region: Handle, flags: u32) -> i32;
+    pub fn ValidateRect(window: Handle, rect: *const Rect) -> i32;
+    pub fn GetUpdateRgn(window: Handle, region: Handle, erase: i32) -> i32;
+    pub fn UpdateWindow(window: Handle) -> i32;
+    pub fn GetUpdateRect(window: Handle, rect: *mut Rect, erase: i32) -> i32;
+    pub fn SetParent(window: Handle, parent: Handle) -> Handle;
+    pub fn DestroyCursor(cursor: Handle) -> i32;
+    pub fn ShowCursor(show: i32) -> i32;
+    pub fn SetCursorPos(x: i32, y: i32) -> i32;
+    pub fn FlashWindowEx(info: *const crate::FlashWindowInfo) -> i32;
+    pub fn SetCursor(cursor: Handle) -> Handle;
+    pub fn TrackMouseEvent(event: *mut crate::MouseTracking) -> i32;
+    pub fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
+    pub fn LoadImageW(
+        instance: Handle,
+        name: *const u16,
+        kind: u32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> Handle;
+    pub fn CreateIconIndirect(info: *const crate::IconInfo) -> Handle;
+    pub fn PeekMessageW(
+        message: *mut Message,
+        window: Handle,
+        first: u32,
+        last: u32,
+        flags: u32,
+    ) -> i32;
+    pub fn PostThreadMessageW(thread: u32, message: u32, wp: usize, lp: isize) -> i32;
+    pub fn MsgWaitForMultipleObjectsEx(
+        count: u32,
+        handles: *const Handle,
+        timeout: u32,
+        mask: u32,
+        flags: u32,
+    ) -> u32;
+    pub fn GetWindowDC(window: Handle) -> Handle;
+    pub fn GetDCEx(window: Handle, region: Handle, flags: u32) -> Handle;
+    pub fn SetActiveWindow(window: Handle) -> Handle;
+    pub fn BringWindowToTop(window: Handle) -> i32;
+    pub fn ShowWindowAsync(window: Handle, show: i32) -> i32;
+    pub fn SetWindowsHookExW(
+        kind: i32,
+        callback: Option<crate::HookProc>,
+        module: Handle,
+        thread: u32,
+    ) -> Handle;
+    pub fn UnhookWindowsHookEx(hook: Handle) -> i32;
+    pub fn CallMsgFilterW(message: *mut Message, code: i32) -> i32;
+    pub fn CallNextHookEx(hook: Handle, code: i32, wp: usize, lp: isize) -> isize;
+    pub fn CallWindowProcA(
+        previous: Option<crate::WindowProc>,
+        window: Handle,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize;
+    pub fn DefWindowProcA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
+    pub fn FindWindowExW(
+        parent: Handle,
+        after: Handle,
+        class: *const u16,
+        title: *const u16,
+    ) -> Handle;
+    pub fn FindWindowW(class: *const u16, title: *const u16) -> Handle;
+    pub fn LoadAcceleratorsW(instance: Handle, name: *const u16) -> Handle;
+    pub fn LoadAcceleratorsA(instance: Handle, name: *const u8) -> Handle;
+    pub fn TranslateAcceleratorW(window: Handle, table: Handle, message: *mut Message) -> i32;
+    pub fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
+    pub fn MessageBoxIndirectW(params: *const crate::MsgBoxParamsW) -> i32;
+    pub fn CreateDialogParamW(
+        instance: Handle,
+        name: *const u16,
+        parent: Handle,
+        callback: Option<DialogProc>,
+        parameter: isize,
+    ) -> Handle;
+    pub fn CreateDialogParamA(
+        instance: Handle,
+        name: *const u8,
+        parent: Handle,
+        callback: Option<DialogProc>,
+        parameter: isize,
+    ) -> Handle;
+    pub fn DialogBoxParamA(
+        instance: Handle,
+        name: *const u8,
+        parent: Handle,
+        callback: Option<DialogProc>,
+        parameter: isize,
+    ) -> isize;
+    pub fn MapDialogRect(window: Handle, rect: *mut Rect) -> i32;
+    pub fn GetNextDlgTabItem(window: Handle, control: Handle, previous: i32) -> Handle;
+    pub fn SetWindowRgn(window: Handle, region: Handle, redraw: i32) -> i32;
+    pub fn GetWindowRgn(window: Handle, region: Handle) -> i32;
+    pub fn BeginDeferWindowPos(count: i32) -> Handle;
+    pub fn DeferWindowPos(
+        batch: Handle,
+        window: Handle,
+        after: Handle,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> Handle;
+    pub fn EndDeferWindowPos(batch: Handle) -> i32;
+    pub fn GetClassInfoW(instance: Handle, name: *const u16, output: *mut crate::WndClassW) -> i32;
+    pub fn GetClassInfoExW(
+        instance: Handle,
+        name: *const u16,
+        output: *mut crate::WindowClass,
+    ) -> i32;
+    pub fn GetClassLongW(window: Handle, index: i32) -> u32;
+    pub fn SetClassLongW(window: Handle, index: i32, value: i32) -> u32;
+    pub fn DrawIconEx(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        icon: Handle,
+        width: i32,
+        height: i32,
+        step: u32,
+        brush: Handle,
+        flags: u32,
+    ) -> i32;
+    pub fn DrawFocusRect(dc: Handle, rect: *const Rect) -> i32;
+    pub fn DrawTextA(dc: Handle, text: *const u8, count: i32, rect: *mut Rect, format: u32) -> i32;
+    pub fn SetRectEmpty(rect: *mut Rect) -> i32;
+    pub fn SendNotifyMessageW(window: Handle, message: u32, wp: usize, lp: isize) -> i32;
+    pub fn SendMessageCallbackW(
+        window: Handle,
+        message: u32,
+        wp: usize,
+        lp: isize,
+        callback: Option<unsafe extern "system" fn(Handle, u32, usize, isize)>,
+        data: usize,
+    ) -> i32;
+    pub fn SendMessageTimeoutW(
+        window: Handle,
+        message: u32,
+        wp: usize,
+        lp: isize,
+        flags: u32,
+        timeout: u32,
+        result: *mut usize,
+    ) -> isize;
+    pub fn SetPropW(window: Handle, name: *const u16, value: Handle) -> i32;
+    pub fn SetPropA(window: Handle, name: *const u8, value: Handle) -> i32;
+    pub fn GetPropW(window: Handle, name: *const u16) -> Handle;
+    pub fn RemovePropW(window: Handle, name: *const u16) -> Handle;
+    pub fn RemovePropA(window: Handle, name: *const u8) -> Handle;
+    pub fn MonitorFromPoint(point: crate::Point, flags: u32) -> Handle;
+    pub fn MonitorFromRect(rect: *const Rect, flags: u32) -> Handle;
+    pub fn MonitorFromWindow(window: Handle, flags: u32) -> Handle;
+    pub fn GetMonitorInfoA(monitor: Handle, info: *mut crate::MonitorInfo) -> i32;
+    pub fn GetMonitorInfoW(monitor: Handle, info: *mut crate::MonitorInfo) -> i32;
+    pub fn SetRect(rect: *mut Rect, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    pub fn CopyRect(output: *mut Rect, source: *const Rect) -> i32;
+    pub fn EqualRect(first: *const Rect, second: *const Rect) -> i32;
+    pub fn OffsetRect(rect: *mut Rect, x: i32, y: i32) -> i32;
+    pub fn InflateRect(rect: *mut Rect, x: i32, y: i32) -> i32;
+    pub fn PtInRect(rect: *const Rect, point: crate::Point) -> i32;
+    pub fn IsWindow(window: Handle) -> i32;
+    pub fn IsWindowUnicode(window: Handle) -> i32;
+    pub fn IsWindowEnabled(window: Handle) -> i32;
+    pub fn GetParent(window: Handle) -> Handle;
+    pub fn GetAncestor(window: Handle, flags: u32) -> Handle;
+    pub fn IsChild(parent: Handle, child: Handle) -> i32;
+    pub fn ChildWindowFromPoint(parent: Handle, point: crate::Point) -> Handle;
+    pub fn ChildWindowFromPointEx(parent: Handle, point: crate::Point, flags: u32) -> Handle;
+    pub fn WindowFromPoint(point: crate::Point) -> Handle;
+    pub fn GetActiveWindow() -> Handle;
+    pub fn GetCursorPos(point: *mut crate::Point) -> i32;
+    pub fn GetMessagePos() -> u32;
+    pub fn MapWindowPoints(from: Handle, to: Handle, points: *mut crate::Point, count: u32) -> i32;
+    pub fn ClientToScreen(window: Handle, point: *mut crate::Point) -> i32;
+    pub fn ScreenToClient(window: Handle, point: *mut crate::Point) -> i32;
+    pub fn EnumChildWindows(
+        parent: Handle,
+        callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
+        parameter: isize,
+    ) -> i32;
+    pub fn EnumThreadWindows(
+        thread: u32,
+        callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
+        parameter: isize,
+    ) -> i32;
+    pub fn RegisterWindowMessageW(name: *const u16) -> u32;
+    pub fn RegisterWindowMessageA(name: *const u8) -> u32;
+    pub fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    pub fn CharPrevA(start: *const u8, current: *const u8) -> *mut u8;
+    pub fn CharPrevW(start: *const u16, current: *const u16) -> *mut u16;
+    pub fn CharNextA(current: *const u8) -> *mut u8;
+    pub fn CharNextW(current: *const u16) -> *mut u16;
+    pub fn CharUpperBuffA(text: *mut u8, count: u32) -> u32;
+    pub fn CharUpperBuffW(text: *mut u16, count: u32) -> u32;
+    pub fn CharLowerBuffW(text: *mut u16, count: u32) -> u32;
+    pub fn CharUpperW(text: *mut u16) -> *mut u16;
+    pub fn RegisterClassW(class: *const crate::WndClassW) -> u16;
+    pub fn GetClassNameW(window: Handle, text: *mut u16, count: i32) -> i32;
+    pub fn GetClassNameA(window: Handle, text: *mut u8, count: i32) -> i32;
+    pub fn GetWindowLongW(window: Handle, index: i32) -> i32;
+    pub fn SetWindowLongW(window: Handle, index: i32, value: i32) -> i32;
+    pub fn SetWindowLongA(window: Handle, index: i32, value: i32) -> i32;
+    pub fn SetWindowTextA(window: Handle, text: *const u8) -> i32;
+    pub fn GetWindowTextA(window: Handle, text: *mut u8, count: i32) -> i32;
+    pub fn SendMessageA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
+    pub fn SetDlgItemTextA(window: Handle, id: i32, text: *const u8) -> i32;
+    pub fn SetDlgItemTextW(window: Handle, id: i32, text: *const u16) -> i32;
+    pub fn GetDlgItemTextA(window: Handle, id: i32, text: *mut u8, count: i32) -> u32;
+    pub fn GetDlgItemTextW(window: Handle, id: i32, text: *mut u16, count: i32) -> u32;
+    pub fn SendDlgItemMessageA(
+        window: Handle,
+        id: i32,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize;
+    pub fn SendDlgItemMessageW(
+        window: Handle,
+        id: i32,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize;
+    pub fn CheckDlgButton(window: Handle, id: i32, check: u32) -> i32;
+    pub fn IsDlgButtonChecked(window: Handle, id: i32) -> u32;
+    pub fn SetDlgItemInt(window: Handle, id: i32, value: u32, signed: i32) -> i32;
+    pub fn GetDlgItemInt(window: Handle, id: i32, translated: *mut i32, signed: i32) -> u32;
+    pub fn LoadStringA(instance: Handle, id: u32, buffer: *mut u8, count: i32) -> i32;
+    pub fn MessageBoxA(owner: Handle, text: *const u8, caption: *const u8, kind: u32) -> i32;
     pub fn CreateIconFromResourceEx(
         bits: *mut u8,
         size: u32,
@@ -115,11 +354,22 @@ unsafe extern "system" {
     pub fn IsDialogMessageW(window: Handle, message: *mut Message) -> i32;
     pub fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
     pub fn GetKeyState(key: i32) -> i16;
+    pub fn GetKeyboardState(state: *mut u8) -> i32;
+    pub fn GetAsyncKeyState(key: i32) -> i16;
     pub fn EnableWindow(window: Handle, enabled: i32) -> i32;
     pub fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
     pub fn GetWindowLongPtrW(window: Handle, index: i32) -> isize;
     pub fn CreateMenu() -> Handle;
     pub fn CreatePopupMenu() -> Handle;
+    pub fn LoadMenuA(instance: Handle, name: *const u8) -> Handle;
+    pub fn InsertMenuW(menu: Handle, item: u32, flags: u32, id: usize, text: *const u16) -> i32;
+    pub fn InsertMenuA(menu: Handle, item: u32, flags: u32, id: usize, text: *const u8) -> i32;
+    pub fn ModifyMenuW(menu: Handle, item: u32, flags: u32, id: usize, text: *const u16) -> i32;
+    pub fn GetMenuStringW(menu: Handle, item: u32, text: *mut u16, count: i32, flags: u32) -> i32;
+    pub fn GetMenuItemRect(window: Handle, menu: Handle, index: u32, rect: *mut Rect) -> i32;
+    pub fn GetMenuItemInfoW(menu: Handle, item: u32, by_position: i32, info: *mut crate::MenuItemInfo) -> i32;
+    pub fn InsertMenuItemW(menu: Handle, item: u32, by_position: i32, info: *const crate::MenuItemInfo) -> i32;
+    pub fn SetMenuItemInfoW(menu: Handle, item: u32, by_position: i32, info: *const crate::MenuItemInfo) -> i32;
     pub fn LoadMenuW(instance: Handle, name: *const u16) -> Handle;
     pub fn LoadMenuIndirectW(template: *const c_void) -> Handle;
     pub fn IsMenu(menu: Handle) -> i32;
@@ -161,6 +411,8 @@ unsafe extern "system" {
     pub fn OpenClipboard(window: Handle) -> i32;
     pub fn CloseClipboard() -> i32;
     pub fn GetClipboardData(format: u32) -> Handle;
+    pub fn EmptyClipboard() -> i32;
+    pub fn SetClipboardData(format: u32, data: Handle) -> Handle;
     pub fn SetWindowPos(
         window: Handle,
         after: Handle,
@@ -280,3 +532,8 @@ pub const BUTTON: u16 = 0x80;
 pub const EDIT: u16 = 0x81;
 pub const STATIC: u16 = 0x82;
 pub const COMBOBOX: u16 = 0x85;
+
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "C" {
+    pub fn wsprintfW(output: *mut u16, format: *const u16, ...) -> i32;
+}

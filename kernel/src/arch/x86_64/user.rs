@@ -23,9 +23,27 @@ pub(crate) struct Context {
     pub rcx: u64,
     pub r11: u64,
     pub fx: [u8; 512],
+    /// Interrupted user code selector: `USER_CODE` or `COMPAT_CODE`. Restore
+    /// admits only those two; any other value resumes as 64-bit user code.
+    pub cs: u64,
+    pub ss: u64,
 }
+/// User selectors (WDK KGDT64_R3_CODE/R3_CMCODE/R3_DATA/R3_CMTEB, RPL 3).
+pub(crate) const USER_CODE: u64 = 0x33;
+pub(crate) const COMPAT_CODE: u64 = 0x23;
+pub(crate) const USER_DATA: u64 = 0x2b;
 impl Context {
     pub(crate) fn new(entry: u64, stack: u64) -> Self {
+        Self::with_code(entry, stack, USER_CODE)
+    }
+    /// Initial IA-32e compatibility-mode thread. Entry and stack are 32-bit.
+    pub(crate) fn new32(entry: u32, stack: u32) -> Self {
+        Self::with_code(u64::from(entry), u64::from(stack), COMPAT_CODE)
+    }
+    pub(crate) fn is_compat(&self) -> bool {
+        self.cs == COMPAT_CODE
+    }
+    fn with_code(entry: u64, stack: u64, cs: u64) -> Self {
         let mut result = Self {
             r15: 0,
             r14: 0,
@@ -46,6 +64,8 @@ impl Context {
             rcx: 0,
             r11: 0,
             fx: [0; 512],
+            cs,
+            ss: USER_DATA,
         };
         result.fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
         result.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -58,6 +78,10 @@ struct Cpu {
     user_rsp: u64,
     user_base: u64,
     slot: u64,
+    /// CMTEB descriptor for the selected thread, installed on 32-bit return.
+    teb_descriptor: u64,
+    /// This CPU's GDT base (the CMTEB slot is at `CMTEB_INDEX`).
+    gdt: u64,
 }
 impl Cpu {
     const fn new() -> Self {
@@ -66,8 +90,15 @@ impl Cpu {
             user_rsp: 0,
             user_base: 0,
             slot: 0,
+            teb_descriptor: 0,
+            gdt: 0,
         }
     }
+}
+/// A 32-bit thread's TEB base selects its FS descriptor. A 64-bit TEB above
+/// 4 GiB yields the inert zero-base descriptor, never a truncated base.
+fn teb_descriptor(base: u64) -> u64 {
+    super::faults::teb_descriptor(u32::try_from(base).unwrap_or(0))
 }
 #[repr(C, align(16))]
 struct Stack([u8; 2097152]);
@@ -78,17 +109,23 @@ struct ApStack([u8; AP_STACK_BYTES]);
 static mut AP_STACKS: [ApStack; super::smp::MAX_CPUS - 1] =
     [const { ApStack([0; AP_STACK_BYTES]) }; super::smp::MAX_CPUS - 1];
 static mut STACK: Stack = Stack([0; 2097152]);
+// user.S and faults.S address these fields by constant offset.
 const _: () = {
-    assert!(core::mem::size_of::<Context>() == 656);
+    assert!(core::mem::size_of::<Context>() == 672);
     assert!(core::mem::offset_of!(Context, rip) == 104);
     assert!(core::mem::offset_of!(Context, flags) == 112);
     assert!(core::mem::offset_of!(Context, rsp) == 120);
     assert!(core::mem::offset_of!(Context, rcx) == 128);
     assert!(core::mem::offset_of!(Context, r11) == 136);
     assert!(core::mem::offset_of!(Context, fx) == 144);
+    assert!(core::mem::offset_of!(Context, cs) == 656);
+    assert!(core::mem::offset_of!(Context, ss) == 664);
     assert!(core::mem::offset_of!(Cpu, user_rsp) == 8);
     assert!(core::mem::offset_of!(Cpu, user_base) == 16);
     assert!(core::mem::offset_of!(Cpu, slot) == 24);
+    assert!(core::mem::offset_of!(Cpu, teb_descriptor) == 32);
+    assert!(core::mem::offset_of!(Cpu, gdt) == 40);
+    assert!(super::faults::CMTEB_INDEX * 8 == 0x50);
 };
 type TimerDispatch = unsafe fn(Context) -> *const Context;
 static mut TIMER: Option<TimerDispatch> = None;
@@ -113,12 +150,10 @@ unsafe extern "C" fn user_timer_dispatch(context: *const Context) -> *const Cont
 pub(crate) fn select_user_base(base: u64) {
     // The desktop dispatch owner runs only on the stopped BSP.
     unsafe {
-        (&raw mut CPUS)
-            .cast::<Cpu>()
-            .cast::<u64>()
-            .add(2)
-            .write(base)
-    };
+        let cpu = (&raw mut CPUS).cast::<Cpu>();
+        (&raw mut (*cpu).user_base).write(base);
+        (&raw mut (*cpu).teb_descriptor).write(teb_descriptor(base));
+    }
 }
 
 unsafe fn msr(index: u32, value: u64) {
@@ -143,6 +178,7 @@ pub(super) unsafe fn enter_on(
     unsafe extern "C" {
         fn user_restore(context: *const Context) -> !;
         fn syscall_entry();
+        fn compat_syscall_entry();
     }
     assert!(slot < super::smp::MAX_CPUS);
     let stack = if slot == 0 {
@@ -157,13 +193,20 @@ pub(super) unsafe fn enter_on(
             user_rsp: 0,
             user_base,
             slot: slot as u64,
+            teb_descriptor: teb_descriptor(user_base),
+            gdt: super::faults::gdt(slot),
         });
         let low: u32;
         let high: u32;
         asm!("rdmsr",in("ecx")0xc0000080u32,out("eax")low,out("edx")high,options(nomem,nostack));
         msr(0xc0000080, ((u64::from(high) << 32) | u64::from(low)) | 1);
-        msr(0xc0000081, 0x0013_0008_0000_0000);
+        // STAR: SYSCALL CS=0x08/SS=0x10; SYSRET base 0x23 selects the user
+        // selectors CS32=0x23, SS=0x2b and CS64=0x33.
+        msr(0xc0000081, 0x0023_0008_0000_0000);
         msr(0xc0000082, syscall_entry as *const () as u64);
+        // CSTAR: AMD processors accept SYSCALL in compatibility mode. Intel
+        // raises #UD for it; this entry reports the same #UD on both vendors.
+        msr(0xc0000083, compat_syscall_entry as *const () as u64);
         msr(
             0xc0000084,
             (1 << 9) | (1 << 10) | (1 << 8) | (1 << 14) | (1 << 18),

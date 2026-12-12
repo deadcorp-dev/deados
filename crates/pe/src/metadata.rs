@@ -127,6 +127,7 @@ pub enum DiscoveryError {
     Imports(Error),
     Relocations(Error),
     Exports(Error),
+    Tls(Error),
 }
 fn valid_bitmap(bitmap: &[u8], length: usize) -> bool {
     let pages = length.div_ceil(PAGE);
@@ -164,6 +165,7 @@ pub fn discover_metadata(bytes: &[u8], bitmap: &[u8]) -> Result<usize, Discovery
         file.validate_relocations()
             .map_err(DiscoveryError::Relocations)?;
         file.discover_exports().map_err(DiscoveryError::Exports)?;
+        file.static_tls().map_err(DiscoveryError::Tls)?;
         packed_size(bitmap).map_err(DiscoveryError::Header)
     })();
     missing.get().map_or(result, Err)
@@ -226,6 +228,7 @@ impl<'a> File<'a> {
             count: self.count,
             directories: self.directories,
             directory_count: self.directory_count,
+            machine: self.machine,
             preferred_base: self.preferred_base,
             image_bytes: self.image_bytes,
             header_bytes: self.header_bytes,
@@ -262,6 +265,7 @@ impl<'a> File<'a> {
         let traced = self.reback(Backing::Full(bytes), self.headers, Some(Trace(&mark)));
         traced.imports(|_, _, _| Ok(()))?;
         traced.trace_exports()?;
+        traced.static_tls()?;
         let bitmap = marks.borrow();
         Ok(bitmap.len()
             + bitmap

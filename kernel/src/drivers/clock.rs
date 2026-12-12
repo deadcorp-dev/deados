@@ -5,6 +5,7 @@ pub(crate) struct Clock {
     start: u64,
     hz: u64,
     utc_at_start: u64,
+    speaker_until: Option<u64>,
 }
 pub(crate) fn ticks() -> u64 {
     let lo: u32;
@@ -54,8 +55,33 @@ impl Clock {
             start: ticks(),
             hz,
             utc_at_start,
+            speaker_until: None,
         })
     }
+    /// Channel 2 is free after boot calibration. Channel 0 keeps ticking.
+    pub(crate) fn tone(&mut self, frequency: u32, duration: u32) {
+        let divisor = (1_193_182u32 / frequency) as u16;
+        unsafe {
+            let control = in8(0x61);
+            out8(0x61, control & !3);
+            out8(0x43, 0xb6);
+            out8(0x42, divisor as u8);
+            out8(0x42, (divisor >> 8) as u8);
+            out8(0x61, control | 3);
+        }
+        self.speaker_until = Some(self.milliseconds() + u64::from(duration));
+    }
+
+    pub(crate) fn service_speaker(&mut self) {
+        if self
+            .speaker_until
+            .is_some_and(|end| self.milliseconds() >= end)
+        {
+            unsafe { out8(0x61, in8(0x61) & !3) };
+            self.speaker_until = None;
+        }
+    }
+
     pub(crate) fn performance_count(&self) -> u64 {
         ticks() - self.start
     }

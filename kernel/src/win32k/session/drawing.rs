@@ -26,18 +26,31 @@ pub(super) struct DeviceContext {
     pub owner: u32,
     pub window: u32,
     pub menu: bool,
+    outer: bool,
     pub painting: bool,
     pub dirty: bool,
     pub font: u32,
     pub text_color: u32,
     pub background_color: u32,
     pub background_mode: u32,
+    stretch_mode: u32,
 }
 
 impl DeviceContext {
     pub(super) fn geometry(self, window: Window) -> (usize, usize, deados_abi::Rect) {
         let (left, top, right, bottom) = window.insets();
-        if self.menu {
+        if self.outer {
+            (
+                0,
+                0,
+                deados_abi::Rect {
+                    left: 0,
+                    top: 0,
+                    right: window.width as i32,
+                    bottom: window.height as i32,
+                },
+            )
+        } else if self.menu {
             (
                 left,
                 top - deados_abi::MENU_BAR_HEIGHT as usize,
@@ -84,12 +97,14 @@ impl Session<'_> {
             owner,
             window,
             menu: false,
+            outer: false,
             painting: false,
             dirty: false,
             font: SYSTEM_FONT.id,
             text_color: 0,
             background_color: 0xffffff,
             background_mode: 2,
+            stretch_mode: 1,
         });
         Ok(id)
     }
@@ -127,6 +142,24 @@ impl Session<'_> {
         }
         let dc_index = self.dc_index(owner, dc)?;
         self.contexts[dc_index].as_mut().unwrap().painting = true;
+        Ok(dc)
+    }
+    pub fn stretch_mode(&mut self, owner: u32, dc: u32, mode: u64) -> Result<u32, Error> {
+        if !matches!(mode, 0..=3) {
+            return Err(Error::Geometry);
+        }
+        let index = self.dc_index(owner, dc)?;
+        let dc = self.contexts[index].as_mut().unwrap();
+        let old = dc.stretch_mode;
+        if mode != 0 {
+            dc.stretch_mode = mode as u32;
+        }
+        Ok(old)
+    }
+    pub fn acquire_window_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
+        let dc = self.acquire_dc(owner, window)?;
+        let index = self.dc_index(owner, dc)?;
+        self.contexts[index].as_mut().unwrap().outer = true;
         Ok(dc)
     }
     pub fn acquire_menu_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {

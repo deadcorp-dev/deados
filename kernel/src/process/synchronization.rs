@@ -55,19 +55,29 @@ enum WaitTarget {
     Thread(Reference),
     Sync(Reference),
 }
+#[derive(Clone, Copy, Debug)]
+struct QueueWait {
+    owner: u32,
+    mask: u32,
+    include_seen: bool,
+}
 #[derive(Debug)]
 pub(crate) struct WaitRequest {
     targets: [Option<WaitTarget>; abi::MAX_WAIT_OBJECTS],
+    queue: Option<QueueWait>,
     count: usize,
     all: bool,
+    alertable: bool,
     pub(super) deadline: Option<u64>,
 }
 impl WaitRequest {
-    fn new(count: usize, all: bool, deadline: Option<u64>) -> Self {
+    fn new(count: usize, flags: u64, deadline: Option<u64>) -> Self {
         Self {
             targets: core::array::from_fn(|_| None),
+            queue: None,
             count,
-            all,
+            all: flags & abi::WAIT_ALL != 0,
+            alertable: flags & abi::WAIT_ALERTABLE != 0,
             deadline,
         }
     }
@@ -93,6 +103,7 @@ fn kind(raw: u32) -> Result<Kind, u32> {
         0 => Ok(Kind::Event),
         1 => Ok(Kind::Mutex),
         2 => Ok(Kind::Semaphore),
+        3 => Ok(Kind::Timer),
         _ => Err(INVALID),
     }
 }
@@ -142,19 +153,29 @@ impl World {
 
     pub(crate) fn sync_call(&mut self, slot: usize, operation: u64, a: u64, b: u64, c: u64) -> u32 {
         let result = match operation {
-            abi::SYNC_CREATE | abi::SYNC_OPEN => {
-                self.sync_create(slot, a, operation == abi::SYNC_OPEN)
+            abi::SYNC_CREATE | abi::SYNC_OPEN | abi::SYNC_CREATE_EX => {
+                let access = (operation == abi::SYNC_CREATE_EX).then_some(b as u32);
+                self.sync_create(slot, a, operation == abi::SYNC_OPEN, access)
             }
             abi::SYNC_SET_EVENT
             | abi::SYNC_RESET_EVENT
             | abi::SYNC_RELEASE_MUTEX
             | abi::SYNC_RELEASE_SEMAPHORE => self.sync_modify(slot, operation, a, b, c).map(|_| 0),
+            abi::SYNC_SET_TIMER | abi::SYNC_CANCEL_TIMER => {
+                self.timer_control(slot, operation, a, b, c).map(|()| 0)
+            }
             _ => Err(INVALID),
         };
         result.unwrap_or_else(|e| e)
     }
 
-    fn sync_create(&mut self, slot: usize, address: u64, open: bool) -> Result<u32, u32> {
+    fn sync_create(
+        &mut self,
+        slot: usize,
+        address: u64,
+        open: bool,
+        access: Option<u32>,
+    ) -> Result<u32, u32> {
         let request: abi::SyncCreate = self.read(slot, address).map_err(|_| ACCESS_VIOLATION)?;
         let kind = kind(request.kind)?;
         if !self
@@ -195,6 +216,7 @@ impl World {
                 Kind::Semaphore if request.flags == 0 => {
                     State::semaphore(request.initial, request.maximum).map_err(state_error)?
                 }
+                Kind::Timer if request.flags <= 1 => State::timer(request.flags != 0),
                 _ => return Err(INVALID),
             })
         };
@@ -232,6 +254,8 @@ impl World {
         };
         let desired = if open {
             request.flags
+        } else if let Some(mask) = access {
+            mask
         } else {
             self.sync_objects
                 .inspect(&reference)
@@ -411,19 +435,27 @@ impl World {
         &mut self,
         slot: usize,
         handles: &[u64],
-        all: bool,
+        flags: u64,
         deadline: Option<u64>,
     ) -> Option<u32> {
-        if handles.is_empty() || handles.len() > abi::MAX_WAIT_OBJECTS {
+        let messages = flags & abi::WAIT_MESSAGES != 0;
+        if !(1..=abi::MAX_WAIT_OBJECTS).contains(&(handles.len() + usize::from(messages))) {
             return Some(INVALID);
         }
         let tid = self.scheduler.current().unwrap();
-        let mut request = WaitRequest::new(handles.len(), all, deadline);
+        let mut request = WaitRequest::new(handles.len(), flags, deadline);
+        if messages {
+            request.queue = Some(QueueWait {
+                owner: self.pids[slot],
+                mask: (flags >> 16) as u32,
+                include_seen: flags & abi::WAIT_INPUT_AVAILABLE != 0,
+            });
+        }
         for (index, &handle) in handles.iter().enumerate() {
             match self.retain_wait_target(slot, handle, tid) {
                 Ok(target) => {
                     // A wait-all cannot consume the same object twice.
-                    let duplicate = all
+                    let duplicate = request.all
                         && request.targets[..index]
                             .iter()
                             .flatten()
@@ -461,6 +493,10 @@ impl World {
         tid: ThreadId,
         request: &WaitRequest,
     ) -> Result<Option<u32>, u32> {
+        if request.alertable && self.scheduler.context(tid).unwrap().user_apcs[0].is_some() {
+            return Ok(Some(abi::WAIT_IO_COMPLETION));
+        }
+        let mut timer_now = None;
         let mut ready = [None; abi::MAX_WAIT_OBJECTS];
         for (index, target) in request.targets[..request.count].iter().enumerate() {
             ready[index] = match target.as_ref().expect("captured wait target") {
@@ -476,18 +512,37 @@ impl World {
                     .exit
                     .is_some()
                     .then_some(false),
-                WaitTarget::Sync(reference) => self
-                    .sync_objects
-                    .inspect(reference)
-                    .unwrap()
-                    .state
-                    .ready(tid.raw())
-                    .map_err(state_error)?,
+                WaitTarget::Sync(reference) => {
+                    let state = &mut self.sync_objects.inspect_mut(reference).unwrap().state;
+                    if state.kind() == Kind::Timer {
+                        let now = timer_now.get_or_insert_with(|| self.clock.milliseconds());
+                        state.advance_timer(*now);
+                    }
+                    state.ready(tid.raw()).map_err(state_error)?
+                }
             };
         }
-        let Some(plan) = dispatcher::plan(&ready[..request.count], request.all) else {
+        let mut count = request.count;
+        if let Some(q) = request.queue {
+            if self.gui.input_available(q.owner, q.mask, q.include_seen) {
+                // With MWMO_INPUTAVAILABLE, Windows 26100 reports existing
+                // input before consuming a simultaneously ready event.
+                if q.include_seen && !request.all {
+                    self.gui.observe_input(q.owner, q.mask);
+                    return Ok(Some(count as u32));
+                }
+                ready[count] = Some(false);
+            }
+            count += 1;
+        }
+        let Some(plan) = dispatcher::plan(&ready[..count], request.all) else {
             return Ok(None);
         };
+        if let Some(q) = request.queue {
+            if plan.index.is_none_or(|selected| selected == request.count) {
+                self.gui.observe_input(q.owner, q.mask);
+            }
+        }
         // No other thread can change the signal states between planning and
         // acquisition. Every reference in a wait-all is distinct.
         for (index, target) in request.targets[..request.count].iter().enumerate() {
@@ -503,6 +558,51 @@ impl World {
             }
         }
         Ok(Some(plan.status))
+    }
+
+    fn timer_control(
+        &mut self,
+        slot: usize,
+        op: u64,
+        handle: u64,
+        due: u64,
+        period: u64,
+    ) -> Result<(), u32> {
+        let handle = u32::try_from(handle).map_err(|_| INVALID_HANDLE)?;
+        let now = self.clock.milliseconds();
+        let deadline = if op == abi::SYNC_SET_TIMER {
+            if period > i32::MAX as u64 {
+                return Err(INVALID);
+            }
+            let ticks: i64 = self.read(slot, due).map_err(|_| ACCESS_VIOLATION)?;
+            let relative = if ticks < 0 {
+                ticks.unsigned_abs()
+            } else {
+                let wall = self.clock.file_time().ok_or(0xc00000bbu32)?;
+                ticks.saturating_sub(wall).max(0) as u64
+            };
+            Some(now.saturating_add(relative.div_ceil(10000)))
+        } else {
+            None
+        };
+        let process = self
+            .processes
+            .inspect(self.process_refs[slot].as_ref().unwrap())
+            .unwrap();
+        let reference = process
+            .handles()
+            .reference(Handle::from_raw(handle), 2)
+            .map_err(handle_error)?;
+        let state = &mut self
+            .sync_objects
+            .inspect_mut(reference)
+            .map_err(|_| TYPE_MISMATCH)?
+            .state;
+        if let Some(deadline) = deadline {
+            state.set_timer(deadline, period).map_err(state_error)
+        } else {
+            state.cancel_timer(now).map_err(state_error)
+        }
     }
 
     pub(super) fn release_wait(&mut self, request: WaitRequest) {
@@ -530,7 +630,11 @@ impl World {
         }
     }
     pub(super) fn complete_wait(&mut self, tid: ThreadId, status: u64) {
-        self.scheduler.context_mut(tid).unwrap().registers.rax = status;
+        let registers = &mut self.scheduler.context_mut(tid).unwrap().registers;
+        registers.rax = status;
+        if registers.is_compat() {
+            registers.rdx = status >> 32;
+        }
         self.scheduler
             .wake(u64::from(tid.raw()))
             .expect("waiting thread");

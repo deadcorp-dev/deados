@@ -1,0 +1,9 @@
+101 MENU
+BEGIN
+    MENUITEM "Numeric", 81
+END
+
+SAMPLE MENU
+BEGIN
+    MENUITEM "Named", 82
+END

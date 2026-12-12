@@ -100,6 +100,7 @@ impl Decoder {
             0x2b => Some(0xdc),
             0x33 => Some(0xbc),
             0x34 => Some(0xbe),
+            0x35 if extended => Some(0x6f),
             0x35 => Some(0xbf),
             0x3b..=0x44 => Some(0x70 + u16::from(scan - 0x3b)),
             0x57 => Some(0x7a),
@@ -142,6 +143,7 @@ impl Decoder {
                     9 => Some(9),
                     13 => Some(13),
                     0x1b => Some(27),
+                    0x6f => Some(u16::from(b'/')),
                     _ => None,
                 })
         };
@@ -196,6 +198,25 @@ fn character(scan: u8, shift: bool) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keypad_divide_is_distinct_from_the_oem_slash() {
+        let mut d = Decoder::default();
+        d.feed(0x2a);
+        assert_eq!(d.feed(0xe0), None);
+        let divide = d.feed(0x35).unwrap();
+        assert!(divide.extended && divide.pressed);
+        assert_eq!(divide.virtual_key, 0x6f);
+        assert_eq!(divide.character, Some(u16::from(b'/')));
+        assert_eq!(d.feed(0xe0), None);
+        let release = d.feed(0xb5).unwrap();
+        assert!(release.extended && !release.pressed);
+        assert_eq!(release.virtual_key, 0x6f);
+        assert_eq!(release.character, None);
+        let slash = d.feed(0x35).unwrap();
+        assert_eq!(slash.virtual_key, 0xbf);
+        assert_eq!(slash.character, Some(u16::from(b'?')));
+    }
+
     #[test]
     fn both_shifts_and_caps_repeat_keep_exact_state() {
         let mut d = Decoder::default();

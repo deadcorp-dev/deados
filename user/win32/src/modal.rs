@@ -1,7 +1,8 @@
-//! Win32 modal dialogs over standard HWND controls and the application DLGPROC.
+//! Win32 modal and modeless dialogs over standard HWND controls and the application DLGPROC.
 use crate::template::{Template, Value};
 use crate::*;
 use core::{ffi::c_void, ptr};
+const DWLP_DLGPROC: i32 = size_of::<isize>() as i32;
 static CLASS: [u16; 7] = wide("#32770\0");
 static BUTTON: [u16; 7] = wide("Button\0");
 static STATIC: [u16; 7] = wide("Static\0");
@@ -12,6 +13,8 @@ static EMPTY: [u16; 1] = [0];
 #[derive(Clone, Copy)]
 struct Dialog {
     used: bool,
+    modeless: bool,
+    units: (i32, i32),
     window: Handle,
     procedure: Option<WindowProc>,
     done: bool,
@@ -22,6 +25,8 @@ struct Dialog {
 impl Dialog {
     const EMPTY: Self = Self {
         used: false,
+        modeless: false,
+        units: (0, 0),
         window: 0,
         procedure: None,
         done: false,
@@ -227,6 +232,10 @@ pub unsafe extern "system" fn EndDialog(window: Handle, result: isize) -> i32 {
         unsafe { SetLastError(6) };
         return 0;
     };
+    if unsafe { state(index).modeless } {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
     unsafe {
         change(index, |state| {
             state.done = true;
@@ -258,7 +267,7 @@ unsafe extern "system" fn procedure(
             change(index, |state| state.window = window);
             SetWindowLongPtrW(
                 window,
-                8,
+                DWLP_DLGPROC,
                 current.procedure.map_or(0, |p| p as usize as isize),
             );
         }
@@ -278,7 +287,7 @@ unsafe extern "system" fn procedure(
         }
     }
     let current = unsafe { state(index) };
-    let pointer = unsafe { GetWindowLongPtrW(window, 8) };
+    let pointer = unsafe { GetWindowLongPtrW(window, DWLP_DLGPROC) };
     if pointer != 0 {
         let callback = unsafe { core::mem::transmute::<isize, WindowProc>(pointer) };
         unsafe { SetWindowLongPtrW(window, 0, 0) };
@@ -351,7 +360,9 @@ unsafe extern "system" fn procedure(
         WM_CLOSE => {
             unsafe {
                 SendMessageW(window, 0x111, 2, GetDlgItem(window, 2) as isize);
-                if !state(index).done {
+                if current.modeless && find(window) == Some(index) {
+                    DestroyWindow(window);
+                } else if !current.modeless && !state(index).done {
                     EndDialog(window, 2);
                 }
             }
@@ -487,6 +498,7 @@ unsafe fn construct(
     }
     let horizontal = ((metrics.width / 26 + 1) / 2).max(1);
     let vertical = metrics.height.max(1);
+    unsafe { change(index, |s| s.units = (horizontal, vertical)) };
     let width = scale(template.rect[2], horizontal, 4)? + 2 * abi::FRAME_BORDER;
     let height = scale(template.rect[3], vertical, 8)?
         + 2 * abi::FRAME_BORDER
@@ -536,7 +548,8 @@ unsafe fn construct(
         }
         return Err(error);
     }
-    for item in &template.items[..template.count] {
+    let mut controls = [0; WINDOW_CAPACITY];
+    for (slot, item) in controls.iter_mut().zip(&template.items[..template.count]) {
         let child = unsafe {
             CreateWindowExW(
                 item.exstyle,
@@ -559,6 +572,7 @@ unsafe fn construct(
         unsafe {
             SendMessageW(child, 0x30, font, 0);
         }
+        *slot = child;
         if item.style & 0xf == 1 && unsafe { SendMessageW(child, 0x87, 0, 0) } & 0x2000 != 0 {
             unsafe {
                 change(index, |state| {
@@ -567,6 +581,13 @@ unsafe fn construct(
                     }
                 });
             }
+        }
+    }
+    // Creation stacks each new child above its siblings. Restore template
+    // order before WM_INITDIALOG, including controls that start out hidden.
+    for &child in controls[..template.count].iter().rev() {
+        if native(abi::RAISE_CHILD, child as u64, 0, 0) != 1 {
+            return Err(1400);
         }
     }
     unsafe {
@@ -614,28 +635,27 @@ pub unsafe extern "system" fn DialogBoxParamW(
     }
 }
 
-unsafe fn modal(
+unsafe fn create(
     instance: Handle,
     pointer: *const c_void,
     parent: Handle,
     callback: Option<WindowProc>,
-    parameter: isize,
     limit: usize,
-) -> isize {
+) -> Result<(usize, Handle, bool), isize> {
     if parent != 0 && unsafe { window_record(parent) }.is_none() {
         unsafe { SetLastError(6) };
-        return 0;
+        return Err(0);
     }
     let parsed = match unsafe { crate::template::parse(pointer, limit) } {
         Ok(t) => t,
         Err(_) => {
             unsafe { SetLastError(87) };
-            return -1;
+            return Err(-1);
         }
     };
     let Some(index) = (0..8).find(|index| !unsafe { state(*index) }.used) else {
         unsafe { SetLastError(8) };
-        return -1;
+        return Err(-1);
     };
     unsafe {
         register();
@@ -662,28 +682,47 @@ unsafe fn modal(
                 change(index, |state| *state = Dialog::EMPTY);
                 SetLastError(error);
             }
-            return -1;
+            return Err(-1);
         }
     };
-    let previous_focus = unsafe { GetFocus() };
-    let owner_was_enabled = parent != 0 && unsafe { EnableWindow(parent, 0) } == 0;
+    Ok((index, window, parsed.style & 0x10000000 != 0))
+}
+
+unsafe fn initialize(window: Handle, parameter: isize) -> Handle {
     let (tabs, count) = unsafe { children(window, true) };
     let first = if count == 0 { 0 } else { tabs[0] };
-    let pointer = unsafe { GetWindowLongPtrW(window, 8) };
+    let pointer = unsafe { GetWindowLongPtrW(window, DWLP_DLGPROC) };
     let automatic = if pointer != 0 {
         let callback = unsafe { core::mem::transmute::<isize, WindowProc>(pointer) };
         (unsafe { callback(window, 0x110, first, parameter) }) != 0
     } else {
         true
     };
-    let chosen = if automatic {
+    if automatic {
         // WM_INITDIALOG may disable, hide or destroy the first tab stop.
         // Select from the controls that are still eligible after that callback.
         let (tabs, count) = unsafe { children(window, true) };
         if count == 0 { 0 } else { tabs[0] }
     } else {
         unsafe { GetFocus() }
+    }
+}
+
+unsafe fn modal(
+    instance: Handle,
+    pointer: *const c_void,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+    limit: usize,
+) -> isize {
+    let (index, window, _) = match unsafe { create(instance, pointer, parent, callback, limit) } {
+        Ok(result) => result,
+        Err(code) => return code,
     };
+    let previous_focus = unsafe { GetFocus() };
+    let owner_was_enabled = parent != 0 && unsafe { EnableWindow(parent, 0) } == 0;
+    let chosen = unsafe { initialize(window, parameter) };
     let mut quit = None;
     if !unsafe { state(index) }.done {
         unsafe {
@@ -741,4 +780,178 @@ unsafe fn modal(
         }
     }
     final_state.result
+}
+
+/// Called after final WM_NCDESTROY, including when a parent is torn down.
+/// The modal loop owns its own slot until it has recovered the result.
+pub(super) unsafe fn release_modeless(window: Handle) {
+    if let Some(index) = unsafe { find(window) } {
+        let d = unsafe { state(index) };
+        if d.modeless {
+            unsafe { change(index, |s| *s = Dialog::EMPTY) };
+            if d.font != 0 {
+                unsafe { DeleteObject(d.font) };
+            }
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateDialogParamW(
+    instance: Handle,
+    name: *const u16,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+) -> Handle {
+    let resource = unsafe { FindResourceW(instance, name, 5usize as *const u16) };
+    if resource == 0 {
+        return 0;
+    }
+    let limit = unsafe { SizeofResource(instance, resource) } as usize;
+    let data = unsafe { LoadResource(instance, resource) };
+    if data == 0 {
+        return 0;
+    }
+    let Ok((index, window, visible)) =
+        (unsafe { create(instance, data as *const c_void, parent, callback, limit) })
+    else {
+        return 0;
+    };
+    unsafe { change(index, |s| s.modeless = true) };
+    let chosen = unsafe { initialize(window, parameter) };
+    if unsafe { find(window) } != Some(index) {
+        return 0;
+    }
+    if visible {
+        unsafe {
+            if chosen != 0 {
+                SetFocus(chosen);
+            }
+            if find(window) == Some(index) {
+                ShowWindow(window, SW_SHOW);
+                update_default(window, GetFocus());
+            }
+        }
+    }
+    if unsafe { find(window) } == Some(index) {
+        window
+    } else {
+        0
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateDialogParamA(
+    instance: Handle,
+    name: *const u8,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+) -> Handle {
+    if name.addr() <= 65535 {
+        return unsafe { CreateDialogParamW(instance, name.cast(), parent, callback, parameter) };
+    }
+    match unsafe { files::WideName::from_ansi(name) } {
+        Ok(text) => unsafe {
+            CreateDialogParamW(instance, text.as_ptr(), parent, callback, parameter)
+        },
+        Err(e) => {
+            unsafe { SetLastError(e) };
+            0
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DialogBoxParamA(
+    instance: Handle,
+    name: *const u8,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+) -> isize {
+    if name.addr() <= 65535 {
+        return unsafe { DialogBoxParamW(instance, name.cast(), parent, callback, parameter) };
+    }
+    match unsafe { files::WideName::from_ansi(name) } {
+        Ok(text) => unsafe {
+            DialogBoxParamW(instance, text.as_ptr(), parent, callback, parameter)
+        },
+        Err(e) => {
+            unsafe { SetLastError(e) };
+            -1
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MapDialogRect(window: Handle, rect: *mut Rect) -> i32 {
+    let Some(index) = (unsafe { find(window) }) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    let Some(r) = (unsafe { rect.as_mut() }) else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    let (x, y) = unsafe { state(index).units };
+    let convert = |n: i32, base: i32, divisor: i64| {
+        let product = i64::from(n) * i64::from(base);
+        i32::try_from((product + product.signum() * (divisor / 2)) / divisor).unwrap_or(-1)
+    };
+    *r = Rect {
+        left: convert(r.left, x, 4),
+        top: convert(r.top, y, 8),
+        right: convert(r.right, x, 4),
+        bottom: convert(r.bottom, y, 8),
+    };
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetNextDlgTabItem(
+    window: Handle,
+    control: Handle,
+    previous: i32,
+) -> Handle {
+    if unsafe { window_record(window) }.is_none() {
+        unsafe { SetLastError(1400) };
+        return 0;
+    }
+    let start = if control == 0 {
+        0
+    } else {
+        unsafe { tab_root(window, control) }
+    };
+    if control != 0 && start == 0 {
+        return 0;
+    }
+    let mut order = [0; WINDOW_CAPACITY];
+    let mut count = 0;
+    let mut from = None;
+    for i in 0..WINDOW_CAPACITY {
+        let w = unsafe { &*(&raw const WINDOWS).cast::<Window>().add(i) };
+        if w.id != 0 && w.parent == window && w.style & 0x40000000 != 0 {
+            if w.id == start {
+                from = Some(count)
+            }
+            if w.style & 0x18010000 == 0x10010000 {
+                order[count] = w.id;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 0;
+    }
+    let mut at = from.unwrap_or(if previous != 0 { 0 } else { count - 1 });
+    for _ in 0..count {
+        at = if previous != 0 {
+            (at + count - 1) % count
+        } else {
+            (at + 1) % count
+        };
+        if order[at] != 0 {
+            return order[at];
+        }
+    }
+    control
 }

@@ -8,6 +8,23 @@ use crate::{
 use core::fmt::Write;
 use deados_abi as abi;
 use deados_kernel::{memory::Access, objects::Handle, security::Privilege};
+/// Only one thread can dispatch USER callbacks in a process. A worker
+/// can acquire the queue before the original thread starts using it.
+/// Read-only identity and screen queries do not acquire the queue.
+pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
+    if matches!(op, abi::GUI_THREAD | abi::WINDOW_INFO | abi::SCREEN) {
+        return true;
+    }
+    let current = world.scheduler.current().unwrap();
+    match world.task(slot).gui_thread {
+        Some(owner) => owner == current,
+        None => {
+            matches!(op, abi::CREATE | abi::RECEIVE | abi::PEEK_MESSAGE)
+                || world.scheduler.context(current).unwrap().primary
+        }
+    }
+}
+
 pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Option<u64>, ()> {
     let owner = world.pids[slot];
     let op = frame.r10;
@@ -21,9 +38,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             | abi::SET_CAPTURE
             | abi::WINDOW_RECT
             | abi::BACKGROUND_COLOR
+            | abi::STRETCH_MODE
             | abi::BACKGROUND_MODE
             | abi::SET_TITLE
             | abi::FOCUS_RECT
+            | abi::WINDOW_PROPERTY
+            | abi::READ_PIXEL
+            | abi::WRITE_PIXEL
+            | abi::DRAW_ICON
+            | abi::SOLID_BRUSH_COLOR
+            | abi::WINDOW_REGION
             | abi::TEXT_CLIPPED
             | abi::IS_VISIBLE
             | abi::SHOW
@@ -49,10 +73,13 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             | abi::TRACK_POPUP
             | abi::CLOSE_ENABLED
             | abi::WINDOW_INFO
+            | abi::WINDOW_GEOMETRY
+            | abi::CHILD_AT_POINT
             | abi::SET_MENU_BAR
             | abi::MENU_DC
             | abi::REGISTER_HOTKEY
             | abi::UNREGISTER_HOTKEY
+            | abi::RAISE_CHILD
             | abi::SET_FOREGROUND_WINDOW
             | abi::CAPTION_ACTIVE
             | abi::CAPTION_ICON
@@ -112,7 +139,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::MENU_DC => world.gui.acquire_menu_dc(owner, a as u32).map_err(|_| ())? as u64,
         abi::ENUM_WINDOWS => {
-            let windows = world.gui.enumerate_windows();
+            let windows = if c == 0 {
+                world.gui.enumerate_windows()
+            } else {
+                world
+                    .gui
+                    .enumerate_children(u32::try_from(c).map_err(|_| ())?)
+                    .map_err(|_| ())?
+            };
             // Keep the original private provider buffer size valid for
             // callers that do not advertise the larger snapshot capacity.
             if b == 0 {
@@ -125,6 +159,63 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             }
             1
         }
+        abi::WINDOW_GEOMETRY => {
+            let geometry = world.gui.window_geometry(a as u32).map_err(|_| ())?;
+            world.write(slot, b, &geometry)?;
+            1
+        }
+        abi::CURSOR_MOVE => {
+            let now = world.clock.milliseconds();
+            let moved = world.gui.warp(a as i32, b as i32, now);
+            let point = world.gui.cursor_position();
+            let old = world.cursor.position();
+            world.cursor.move_relative(&mut world.display, point.x - old.0 as i32, point.y - old.1 as i32)
+                .map_err(|_| ())?;
+            world.gui.present(&mut world.display, &mut world.cursor);
+            moved.map_err(|_| ())?;
+            1
+        }
+        abi::CURSOR_SHAPE | abi::CURSOR_COUNT => {
+            let result = if op == abi::CURSOR_SHAPE {
+                let glyph = if a == 1 { Some(world.read(slot, b)?) } else { None };
+                world.gui.select_cursor(owner, a, glyph).map_err(|_| ())?;
+                1
+            } else {
+                u64::from(world.gui.show_cursor(owner, a != 0).map_err(|_| ())? as u32)
+            };
+            world.cursor.set_shape(&mut world.display, world.gui.cursor_shape()).map_err(|_| ())?;
+            result
+        }
+        abi::MOUSE_TRACKING => {
+            let request: [u32; 3] = world.read(slot, a)?;
+            let now = world.clock.milliseconds();
+            let result = world.gui.track(owner, request, now).map_err(|_| ())?;
+            if request[1] == 0x40000000 {
+                world.write(slot, a, &result)?;
+            }
+            1
+        }
+        abi::FLASH_CAPTION => {
+            let request: [u32; 4] = world.read(slot, a)?;
+            let now = world.clock.milliseconds();
+            let result = world.gui.flash(owner, request, now).map_err(|_| ())?;
+            world.gui.present(&mut world.display, &mut world.cursor);
+            u64::from(result)
+        }
+        abi::CURSOR_POSITION => {
+            world.write(slot, a, &world.gui.cursor_position())?;
+            1
+        }
+        abi::WINDOW_AT_POINT => u64::from(world.gui.window_at_point((a as i32, b as i32))),
+        abi::CHILD_AT_POINT if c <= 7 => {
+            let point = (b as i32, (b >> 32) as i32);
+            u64::from(
+                world
+                    .gui
+                    .child_at_point(a as u32, point, c as u32)
+                    .map_err(|_| ())?,
+            )
+        }
         abi::WINDOW_INFO => {
             let mut info = world.gui.window_information(a as u32).map_err(|_| ())?;
             info.tid = world.thread_of_pid(info.pid).ok_or(())?;
@@ -132,6 +223,10 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             1
         }
         abi::FOREGROUND_WINDOW => u64::from(world.gui.foreground_window()),
+        abi::RAISE_CHILD => {
+            world.gui.raise_child(owner, a as u32).map_err(|_| ())?;
+            1
+        }
         abi::SET_FOREGROUND_WINDOW => {
             let success = world
                 .gui
@@ -176,6 +271,29 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .map_err(|_| ())?;
             1
         }
+        abi::CLASS_DOUBLE_CLICKS if (1..=abi::WINDOW_CAPACITY as u64).contains(&b) && c <= 1 => {
+            let mut ids = [0u32; abi::WINDOW_CAPACITY];
+            let ids = &mut ids[..b as usize];
+            for (i, id) in ids.iter_mut().enumerate() {
+                *id = world.read(slot, a.checked_add((i * 4) as u64).ok_or(())?)?;
+            }
+            world
+                .gui
+                .class_double_clicks(owner, ids, c != 0)
+                .map_err(|_| ())?;
+            1
+        }
+        abi::MOVE_WINDOWS if (1..=abi::MAX_MOVES as u64).contains(&b) => {
+            let mut list = [abi::Placement::default(); abi::MAX_MOVES];
+            let moves = &mut list[..b as usize];
+            for (i, item) in moves.iter_mut().enumerate() {
+                let offset = (i * size_of::<abi::Placement>()) as u64;
+                *item = world.read(slot, a.checked_add(offset).ok_or(())?)?;
+            }
+            world.gui.move_windows(owner, moves).map_err(|_| ())?;
+            world.gui.present(&mut world.display, &mut world.cursor);
+            1
+        }
         abi::MOVE_WINDOW => {
             let packet: abi::MoveWindow = world.read(slot, b)?;
             world
@@ -194,7 +312,21 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             );
             1
         }
+        abi::CLIPBOARD_CONTROL => {
+            let window = u32::try_from(b).map_err(|_| ())?;
+            if world.scheduler.current().map(|tid| tid.raw()) != world.thread_of_pid(owner) {
+                50
+            } else if a == abi::CLIP_OPEN && window != 0
+                && world.gui.window_information(window).is_err() {
+                1400
+            } else {
+                u64::from(world.gui.clipboard.control(owner, a, window))
+            }
+        }
         abi::CLIPBOARD_WRITE => {
+            if !world.gui.clipboard.permits(owner, c != 0, true) {
+                return Err(());
+            }
             use deados_kernel::win32k::user::clipboard::CAPACITY;
             if b >= CAPACITY as u64 || a & 1 != 0 {
                 return Err(());
@@ -208,6 +340,9 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             1
         }
         abi::CLIPBOARD_READ => {
+            if !world.gui.clipboard.permits(owner, c != 0, false) {
+                return Err(());
+            }
             let Some(text) = world.gui.clipboard.text() else {
                 return Ok(Some(0));
             };
@@ -257,6 +392,52 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             world.gui.present(&mut world.display, &mut world.cursor);
             1
         }
+        abi::WINDOW_PROPERTY => world.window_property(slot, a as u32, b, c)?,
+        abi::READ_PIXEL | abi::WRITE_PIXEL => {
+            let value = (op == abi::WRITE_PIXEL).then_some(c as u32);
+            u64::from(
+                world
+                    .gui
+                    .pixel(owner, a as u32, (b as i32, (b >> 32) as i32), value)
+                    .map_err(|_| ())?,
+            )
+        }
+        // Selection probes generic handles that may also denote a font.
+        abi::SOLID_BRUSH_COLOR if b == 1 => world.gui.brush_color(owner, a as u32).map_or(u64::MAX, u64::from),
+        abi::SOLID_BRUSH_COLOR => {
+            u64::from(world.gui.brush_color(owner, a as u32).map_err(|_| ())?)
+        }
+        abi::WINDOW_REGION if c == 2 => {
+            if let Some(rect) = world.gui.window_region(owner, a as u32).map_err(|_| ())? {
+                world.write(slot, b, &rect)?;
+                1
+            } else {
+                0
+            }
+        }
+        abi::WINDOW_REGION if c <= 1 => {
+            let rect = if b == 0 {
+                None
+            } else {
+                Some(world.read::<abi::Rect>(slot, b)?)
+            };
+            world
+                .gui
+                .set_window_region(owner, a as u32, rect)
+                .map_err(|_| ())?;
+            if c != 0 {
+                world.gui.present(&mut world.display, &mut world.cursor);
+            }
+            1
+        }
+        abi::DRAW_ICON => {
+            let icon = world.read::<abi::CaptionIcon>(slot, c)?;
+            world
+                .gui
+                .draw_icon(owner, a as u32, (b as i32, (b >> 32) as i32), &icon)
+                .map_err(|_| ())?;
+            1
+        }
         abi::FOCUS_RECT => {
             let rect: abi::Rect = world.read(slot, b)?;
             world
@@ -266,6 +447,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             1
         }
         abi::GET_FOCUS => u64::from(world.gui.get_focus(owner)),
+        abi::FONT_DETAILS => {
+            let font = u32::try_from(a).map_err(|_| ())?;
+            let entry = u32::try_from(b).map_err(|_| ())?;
+            let info = world.gui.font_details(owner, font, entry).map_err(|_| ())?;
+            world.write(slot, c, &info)?;
+            1
+        }
+        abi::DC_BACKGROUND => u64::from(world.gui.dc_background(owner, u32::try_from(a).map_err(|_| ())?).map_err(|_| ())?),
         abi::FONT_EXTENT => {
             if a > u64::from(u32::MAX) {
                 return Err(());
@@ -305,6 +494,11 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             .map_err(|_| ())?,
         ),
         abi::KEY_STATE => u64::from(world.gui.key_state(owner, a as u32) as u16),
+        abi::KEYBOARD_STATE => {
+            let keys = world.gui.keyboard_state(owner);
+            u64::from(world.copy_to_user(slot, a, &keys).is_ok())
+        }
+        abi::ASYNC_KEY_STATE => u64::from(world.gui.async_key_state(a as u32) as u16),
         abi::WINDOW_RECT => {
             let rect = world.gui.window_rect(owner, a as u32).map_err(|_| ())?;
             world.write(slot, b, &rect)?;
@@ -316,6 +510,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .background_color(owner, a as u32, b as u32)
                 .map_err(|_| ())?,
         ),
+        abi::STRETCH_MODE => u64::from(world.gui.stretch_mode(owner, a as u32, b).map_err(|_| ())?),
         abi::BACKGROUND_MODE => u64::from(
             world
                 .gui
@@ -382,6 +577,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .gui
                 .create(owner, packet, &text[..packet.title_units as usize])
                 .map_err(|_| ())?;
+            world.task_mut(slot).gui_thread = world.scheduler.current();
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: window created role={} pid={owner} hwnd={id}",
@@ -421,6 +617,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::DESTROY => {
             world.gui.destroy(owner, a as u32).map_err(|_| ())?;
+            world.retire_properties();
             world.gui.present(&mut world.display, &mut world.cursor);
             let _ = writeln!(
                 Serial::emergency(),
@@ -429,20 +626,29 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             );
             1
         }
-        abi::RECEIVE => {
-            if !world.task(slot).space.as_ref().unwrap().permits(
-                a,
-                core::mem::size_of::<abi::Message>() as u64,
-                Access::Write,
-            ) {
+        abi::GUI_THREAD => u64::from(world.thread_of_pid(owner).ok_or(())?),
+        abi::RECEIVE | abi::PEEK_MESSAGE => {
+            let filter: abi::MessageFilter = if c == 0 {
+                abi::MessageFilter::default()
+            } else {
+                world.read(slot, c)?
+            };
+            let peek = op == abi::PEEK_MESSAGE;
+            let space = world.task(slot).space.as_ref().unwrap();
+            let public_size = if frame.is_compat() { 28 } else { 48 };
+            if !space.permits(a, size_of::<abi::Message>() as u64, Access::Write)
+                || !space.permits(b, public_size, Access::Write) {
                 return Err(());
             }
-            if let Some(message) = world.gui.receive(owner) {
+            world.task_mut(slot).gui_thread = world.scheduler.current();
+            if let Some(message) = world.gui.read_message(owner, filter, !peek || filter.flags & 1 != 0) {
                 world.write(slot, a, &message)?;
-                if message.message == 0x12 { 0 } else { 1 }
+                u64::from(peek || message.message != 0x12)
+            } else if peek {
+                0
             } else {
                 world.scheduler.current_context_mut().unwrap().pending =
-                    Some(crate::process::desktop::Pending::Message(a));
+                    Some(crate::process::desktop::Pending::Message(a, filter));
                 let tid = world.scheduler.current().unwrap();
                 world.scheduler.wait_current(u64::from(tid.raw())).unwrap();
                 return Ok(None);
@@ -450,7 +656,12 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::POST => {
             let message: abi::Message = world.read(slot, a)?;
+            if message.padding != 0 && (message.padding != abi::ASYNC_SHOW
+                || message.window == 0 || message.message != 0 || message.wparam > 9) {
+                return Err(());
+            }
             world.gui.post(owner, message).map_err(|_| ())?;
+            world.task_mut(slot).gui_thread = world.scheduler.current();
             1
         }
         abi::BEGIN_PAINT => world
@@ -468,7 +679,8 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             );
             1
         }
-        abi::GET_DC => world.gui.acquire_dc(owner, a as u32).map_err(|_| ())? as u64,
+        abi::GET_DC if b == 1 => world.gui.acquire_window_dc(owner, a as u32).map_err(|_| ())? as u64,
+        abi::GET_DC if b == 0 => world.gui.acquire_dc(owner, a as u32).map_err(|_| ())? as u64,
         abi::RELEASE_DC => {
             if world.gui.release_dc(owner, b as u32).map_err(|_| ())? {
                 world.gui.present(&mut world.display, &mut world.cursor);
@@ -619,6 +831,101 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             .gui
             .text_color(owner, a as u32, b as u32)
             .map_err(|_| ())? as u64,
+        abi::PAINT_STATE => u64::from(
+            world
+                .gui
+                .paint_state(owner, u32::try_from(a).map_err(|_| ())?, b)
+                .map_err(|_| ())?,
+        ),
+        abi::REPARENT => {
+            let previous = world
+                .gui
+                .reparent(
+                    owner,
+                    u32::try_from(a).map_err(|_| ())?,
+                    u32::try_from(b).map_err(|_| ())?,
+                )
+                .map_err(|_| ())?;
+            world.gui.present(&mut world.display, &mut world.cursor);
+            u64::from(previous)
+        }
+        abi::INPUT_LINK if c == 2 => u64::from(
+            world
+                .gui
+                .shares_input(owner, u32::try_from(a).map_err(|_| ())?),
+        ),
+        abi::INPUT_LINK => {
+            let pid = |tid| {
+                world
+                    .pids
+                    .iter()
+                    .copied()
+                    .find(|&p| p != 0 && world.thread_of_pid(p).map(u64::from) == Some(tid))
+            };
+            match (pid(a), pid(b)) {
+                (Some(x), Some(y)) if (x == owner || y == owner) && c <= 1 => {
+                    match world.gui.link_input(x, y, c != 0) {
+                        Ok(()) => 0,
+                        Err(deados_kernel::win32k::session::Error::Capacity) => 50,
+                        Err(_) => 87,
+                    }
+                }
+                _ => 87,
+            }
+        }
+        abi::SHELL_HOST => match a {
+            0 => u64::from(
+                world
+                    .gui
+                    .register_shell(
+                        owner,
+                        u32::try_from(b).map_err(|_| ())?,
+                        u32::try_from(c).map_err(|_| ())?,
+                    )
+                    .is_ok(),
+            ),
+            1 => world.gui.shell_count(owner).unwrap_or(0) as u64,
+            2 => {
+                let pixels = world.gui.shell_icon(owner, b as usize).map_err(|_| ())?;
+                world.write(slot, c, &pixels)?;
+                1
+            }
+            3 => u64::from(
+                world
+                    .gui
+                    .shell_click(owner, b as usize, u32::try_from(c).map_err(|_| ())?)
+                    .is_ok(),
+            ),
+            4 => {
+                let path = world.gui.shell_selection(owner).map_err(|_| ())?;
+                world.write(slot, b, &path)?;
+                world.gui.finish_selection(owner).map_err(|_| ())?;
+                1
+            }
+            abi::SHELL_POS => {
+                let rect = world.gui.taskbar().map_err(|_| ())?;
+                world.write(slot, b, &rect)?;
+                1
+            }
+            abi::SHELL_SELECT => {
+                let path = world.read(slot, b)?;
+                u64::from(world.gui.shell_select(path).is_ok())
+            }
+            abi::SHELL_REFRESH => u64::from(world.gui.shell_refresh().is_ok()),
+            abi::SHELL_NOTIFY => {
+                let icon = world.read(slot, c)?;
+                u64::from(world.gui.notify_icon(owner, b, icon).is_ok())
+            }
+            _ => return Err(()),
+        },
+        abi::ALERT_TONE => {
+            match (a, b) {
+                (0, 0) => world.clock.tone(880, 100),
+                (37..=32767, 0..=0xffff_ffff) => world.clock.tone(a as u32, b as u32),
+                _ => return Err(()),
+            }
+            1
+        }
         abi::INVALIDATE => {
             world.gui.invalidate(owner, a as u32).map_err(|_| ())?;
             1

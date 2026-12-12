@@ -1,19 +1,56 @@
 //! Selected Win32 process APIs over actual per-process PEB/TEB and parameters.
 use crate::{ProcessInformation, SetLastError, StartupInfo, native};
-use core::{arch::asm, ffi::c_void, ptr, slice};
+use crate::arch::{ProcessParameters, parameters};
+use core::{ffi::c_void, mem::offset_of, ptr, slice};
 use deados_parameters::environment::{Block, View};
-pub(crate) unsafe fn parameters() -> *mut u8 {
+// Publish a single process-lifetime ANSI view. Concurrent first callers
+// release their losing allocations before returning the published pointer.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCommandLineA() -> *mut u8 {
+    use core::sync::atomic::{AtomicPtr, Ordering};
+    static COMMAND: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+    let existing = COMMAND.load(Ordering::Acquire);
+    if !existing.is_null() {
+        return existing;
+    }
     unsafe {
-        let peb: u64;
-        asm!("mov {}, gs:[0x60]",out(reg)peb,options(nostack,readonly,preserves_flags));
-        ptr::read((peb as *const u8).add(0x20).cast::<*mut u8>())
+        let source = GetCommandLineW();
+        let convert = |out, len| {
+            crate::WideCharToMultiByte(0, 0, source, -1, out, len, ptr::null(), ptr::null_mut())
+        };
+        let length = convert(ptr::null_mut(), 0);
+        if length <= 0 {
+            return ptr::null_mut();
+        }
+        let heap = crate::GetProcessHeap();
+        let text = crate::HeapAlloc(heap, 0, length as usize).cast::<u8>();
+        if text.is_null() {
+            SetLastError(8);
+            return text;
+        }
+        if convert(text, length) != length {
+            crate::HeapFree(heap, 0, text.cast());
+            return ptr::null_mut();
+        }
+        match COMMAND.compare_exchange(ptr::null_mut(), text, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => text,
+            Err(other) => {
+                crate::HeapFree(heap, 0, text.cast());
+                other
+            }
+        }
     }
 }
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AreFileApisANSI() -> i32 {
+    1
+}
+
 fn standard_offset(kind: u32) -> Option<usize> {
     match kind as i32 {
-        -10 => Some(0x20),
-        -11 => Some(0x28),
-        -12 => Some(0x30),
+        -10 => Some(offset_of!(ProcessParameters, input)),
+        -11 => Some(offset_of!(ProcessParameters, output)),
+        -12 => Some(offset_of!(ProcessParameters, error)),
         _ => None,
     }
 }
@@ -23,7 +60,7 @@ pub unsafe extern "system" fn GetStdHandle(kind: u32) -> crate::Handle {
         unsafe { SetLastError(87) };
         return usize::MAX;
     };
-    unsafe { parameters().add(offset).cast::<crate::Handle>().read() }
+    unsafe { parameters().cast::<u8>().add(offset).cast::<crate::Handle>().read() }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetStdHandle(kind: u32, handle: crate::Handle) -> i32 {
@@ -35,6 +72,7 @@ pub unsafe extern "system" fn SetStdHandle(kind: u32, handle: crate::Handle) -> 
     // API validates actual handle rights when the stream is subsequently used.
     unsafe {
         parameters()
+            .cast::<u8>()
             .add(offset)
             .cast::<crate::Handle>()
             .write(handle)
@@ -44,8 +82,8 @@ pub unsafe extern "system" fn SetStdHandle(kind: u32, handle: crate::Handle) -> 
 unsafe fn environment() -> Option<View<'static>> {
     unsafe {
         let parameters = parameters();
-        let address = ptr::read(parameters.add(0x80).cast::<*const u16>());
-        let bytes = ptr::read(parameters.add(0x3f0).cast::<usize>());
+        let address = (*parameters).environment.cast_const();
+        let bytes = (*parameters).environment_size;
         if address.is_null() || bytes < 4 || bytes > 8192 || bytes % 2 != 0 {
             return None;
         }
@@ -67,7 +105,7 @@ pub(crate) unsafe fn units<'a>(address: *const u16, maximum: usize) -> Option<&'
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetCommandLineW() -> *mut u16 {
-    unsafe { ptr::read(parameters().add(0x78).cast()) }
+    unsafe { (*parameters()).command.buffer }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetCurrentProcess() -> crate::Handle {
@@ -95,26 +133,25 @@ pub unsafe extern "system" fn GetStartupInfoW(output: *mut StartupInfo) {
             SetLastError(87);
             return;
         }
-        let p = parameters();
-        let dword = |at| p.add(at).cast::<u32>().read();
+        let p = &*parameters();
         let mut value: StartupInfo = core::mem::zeroed();
         value.size = core::mem::size_of::<StartupInfo>() as u32;
-        value.desktop = p.add(0xc8).cast::<*mut u16>().read();
-        value.title = p.add(0xb8).cast::<*mut u16>().read();
-        value.x = dword(0x88);
-        value.y = dword(0x8c);
-        value.width = dword(0x90);
-        value.height = dword(0x94);
-        value.x_count = dword(0x98);
-        value.y_count = dword(0x9c);
-        value.fill = dword(0xa0);
-        value.flags = dword(0xa4);
-        value.show = dword(0xa8) as u16;
-        value.reserved_bytes = p.add(0xe0).cast::<u16>().read();
-        value.reserved_data = p.add(0xe8).cast::<*mut u8>().read();
-        value.input = p.add(0x20).cast::<crate::Handle>().read();
-        value.output = p.add(0x28).cast::<crate::Handle>().read();
-        value.error = p.add(0x30).cast::<crate::Handle>().read();
+        value.desktop = p.desktop.buffer;
+        value.title = p.title.buffer;
+        value.x = p.window[0];
+        value.y = p.window[1];
+        value.width = p.window[2];
+        value.height = p.window[3];
+        value.x_count = p.window[4];
+        value.y_count = p.window[5];
+        value.fill = p.window[6];
+        value.flags = p.window[7];
+        value.show = p.window[8] as u16;
+        value.reserved_bytes = p.runtime.length;
+        value.reserved_data = p.runtime.buffer.cast();
+        value.input = p.input;
+        value.output = p.output;
+        value.error = p.error;
         output.write(value);
     }
 }
@@ -143,19 +180,11 @@ pub unsafe extern "system" fn Sleep(milliseconds: u32) {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetCurrentProcessId() -> u32 {
-    unsafe {
-        let id: u32;
-        asm!("mov {0:e}, gs:[0x40]",out(reg)id,options(nostack,readonly,preserves_flags));
-        id
-    }
+    crate::arch::teb_u32(crate::arch::offsets::TEB_PROCESS_ID)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetCurrentThreadId() -> u32 {
-    unsafe {
-        let id: u32;
-        asm!("mov {0:e}, gs:[0x48]",out(reg)id,options(nostack,readonly,preserves_flags));
-        id
-    }
+    crate::arch::teb_u32(crate::arch::offsets::TEB_THREAD_ID)
 }
 /// The native start boundary invokes the application's entry and routes a
 /// normal return through the thread exit path instead of terminating the process.
@@ -163,6 +192,13 @@ unsafe extern "system" fn thread_start(
     entry: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
     parameter: *mut core::ffi::c_void,
 ) -> ! {
+    if crate::loader::attach_thread().is_err() {
+        terminate_thread(0xc0000142);
+    }
+    let status = crate::synchronization::run_user_apcs();
+    if status < 0 {
+        terminate_thread(status as u32);
+    }
     unsafe { ExitThread(entry(parameter)) }
 }
 
@@ -212,6 +248,12 @@ pub unsafe extern "system" fn CreateThread(
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ExitThread(status: u32) -> ! {
+    unsafe { crate::window::detach_thread() };
+    crate::loader::detach_thread();
+    terminate_thread(status)
+}
+
+fn terminate_thread(status: u32) -> ! {
     unsafe {
         crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 1, u64::from(status), 0, 0, 0, 0);
         // A successful termination cannot return to this thread.
@@ -272,13 +314,39 @@ pub unsafe extern "system" fn ResumeThread(thread: crate::Handle) -> u32 {
     })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetPriorityClass(process: crate::Handle) -> u32 {
+    let class = thread_result(unsafe {
+        crate::ntdll::invoke(
+            deados_abi::THREAD_SERVICE,
+            14,
+            crate::arch::signed(process),
+            0, 0, 0, 0,
+        )
+    });
+    if class == u32::MAX { 0 } else { class }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetPriorityClass(process: crate::Handle, class: u32) -> i32 {
+    i32::from(
+        thread_result(unsafe {
+            crate::ntdll::invoke(
+                deados_abi::THREAD_SERVICE,
+                15,
+                crate::arch::signed(process),
+                u64::from(class),
+                0, 0, 0,
+            )
+        }) != u32::MAX,
+    )
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetThreadPriority(thread: crate::Handle) -> i32 {
     let mut priority = 0i32;
     let result = thread_result(unsafe {
         crate::ntdll::invoke(
             deados_abi::THREAD_SERVICE,
             11,
-            thread as u64,
+            crate::arch::signed(thread),
             (&raw mut priority) as u64,
             0,
             0,
@@ -298,7 +366,7 @@ pub unsafe extern "system" fn SetThreadPriority(thread: crate::Handle, priority:
             crate::ntdll::invoke(
                 deados_abi::THREAD_SERVICE,
                 12,
-                thread as u64,
+                crate::arch::signed(thread),
                 priority as u32 as u64,
                 0,
                 0,
@@ -440,6 +508,14 @@ pub unsafe extern "system" fn GetExitCodeProcess(process: crate::Handle, output:
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn WaitForSingleObject(handle: crate::Handle, milliseconds: u32) -> u32 {
+    unsafe { WaitForSingleObjectEx(handle, milliseconds, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WaitForSingleObjectEx(
+    handle: crate::Handle,
+    milliseconds: u32,
+    alertable: i32,
+) -> u32 {
     unsafe {
         let ticks = -i64::from(milliseconds) * 10000;
         let timeout = if milliseconds == u32::MAX {
@@ -447,7 +523,8 @@ pub unsafe extern "system" fn WaitForSingleObject(handle: crate::Handle, millise
         } else {
             &raw const ticks
         };
-        let status = crate::ntdll::NtWaitForSingleObject(handle, 0, timeout);
+        let status =
+            crate::ntdll::NtWaitForSingleObject(handle, u8::from(alertable != 0), timeout);
         if status < 0 {
             SetLastError(crate::files::status_error(status));
             return u32::MAX;
@@ -490,10 +567,10 @@ pub unsafe extern "system" fn SetEnvironmentVariableW(name: *const u16, value: *
             return 0;
         }
         let parameters = parameters();
-        let destination = ptr::read(parameters.add(0x80).cast::<*mut u16>());
+        let destination = (*parameters).environment;
         let units = block.view().units();
         ptr::copy_nonoverlapping(units.as_ptr(), destination, units.len());
-        ptr::write(parameters.add(0x3f0).cast::<usize>(), units.len() * 2);
+        (*parameters).environment_size = units.len() * 2;
         1
     }
 }
@@ -543,9 +620,9 @@ pub unsafe extern "system" fn ExpandEnvironmentStringsW(
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetCurrentDirectoryW(capacity: u32, output: *mut u16) -> u32 {
     unsafe {
-        let parameters = parameters();
-        let count = ptr::read(parameters.add(0x38).cast::<u16>()) as usize / 2;
-        let address = ptr::read(parameters.add(0x40).cast::<*const u16>());
+        let current = (*parameters()).current.path;
+        let count = usize::from(current.length) / 2;
+        let address = current.buffer.cast_const();
         let directory = slice::from_raw_parts(address, count);
         let count = if count > 3 && directory.last() == Some(&92) {
             count - 1
@@ -564,11 +641,17 @@ pub unsafe extern "system" fn GetCurrentDirectoryW(capacity: u32, output: *mut u
         count as u32
     }
 }
+/// A NULL name fails with ERROR_INVALID_PARAMETER and a name of MAX_PATH or
+/// more units with ERROR_FILENAME_EXCED_RANGE.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetCurrentDirectoryW(name: *const u16) -> i32 {
     unsafe {
-        let Some(input) = units(name, 258) else {
+        if name.is_null() {
             SetLastError(87);
+            return 0;
+        }
+        let Some(input) = units(name, 259) else {
+            SetLastError(206);
             return 0;
         };
         let mut current = [0u16; 260];
@@ -578,14 +661,13 @@ pub unsafe extern "system" fn SetCurrentDirectoryW(name: *const u16) -> i32 {
             return 0;
         }
         let mut next = [0u16; 260];
-        let mut count =
-            match deados_filename::path::absolute(input, &current[..len], &mut next[..259]) {
-                Ok(n) => n,
-                Err(e) => {
-                    SetLastError(e);
-                    return 0;
-                }
-            };
+        let mut count = match deados_filename::path::absolute(input, &current[..len], &mut next) {
+            Ok(n) => n,
+            Err(e) => {
+                SetLastError(e);
+                return 0;
+            }
+        };
         next[count] = 0;
         let attrs = crate::GetFileAttributesW(next.as_ptr());
         if attrs == u32::MAX {
@@ -599,17 +681,27 @@ pub unsafe extern "system" fn SetCurrentDirectoryW(name: *const u16) -> i32 {
             next[count] = 92;
             count += 1;
         }
-        let p = parameters();
-        let capacity = usize::from(p.add(0x3a).cast::<u16>().read()) / 2;
+        let current = &mut (*parameters()).current.path;
+        let capacity = usize::from(current.maximum) / 2;
         if count >= capacity {
             SetLastError(206);
             return 0;
         }
-        let out = p.add(0x40).cast::<*mut u16>().read();
+        let out = current.buffer;
         ptr::copy_nonoverlapping(next.as_ptr(), out, count);
         out.add(count).write(0);
-        p.add(0x38).cast::<u16>().write((count * 2) as u16);
+        current.length = (count * 2) as u16;
         1
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetCurrentDirectoryA(name: *const u8) -> i32 {
+    match unsafe { crate::files::WideName::from_ansi(name) } {
+        Ok(wide) => unsafe { SetCurrentDirectoryW(wide.as_ptr()) },
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -629,7 +721,7 @@ pub unsafe extern "system" fn CreateProcessW(
         if !process_attributes.is_null()
             || !thread_attributes.is_null()
             || inherit != 0
-            || flags & !0x400 != 0
+            || flags & !(0x400 | deados_abi::PRIORITY_CLASS_MASK) != 0
         {
             SetLastError(50);
             return 0;
@@ -729,4 +821,117 @@ pub unsafe extern "system" fn CreateProcessW(
         }
         1
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateProcessA(
+    application: *const u8,
+    command: *mut u8,
+    process_attributes: *const c_void,
+    thread_attributes: *const c_void,
+    inherit: i32,
+    flags: u32,
+    environment: *const c_void,
+    directory: *const u8,
+    startup: *const deados_bindings::StartupInfoA,
+    information: *mut ProcessInformation,
+) -> i32 {
+    use crate::{files::WideName, nls::codepage::decode_byte};
+    use alloc::vec::Vec;
+
+    let convert = || unsafe {
+        let app = WideName::from_ansi(application)?;
+        let line = WideName::from_ansi(command)?;
+        let dir = WideName::from_ansi(directory)?;
+        let mut block = Vec::new();
+        if !environment.is_null() && flags & 0x400 == 0 {
+            // The common spawn contract admits 4096 UTF-16 units including
+            // the double NUL. The selected ACP is single-byte Windows-1252.
+            block.try_reserve_exact(4096).map_err(|_| 8u32)?;
+            for index in 0..4096 {
+                let byte = environment.cast::<u8>().add(index).read();
+                block.push(decode_byte(byte));
+                if block.ends_with(&[0, 0]) {
+                    break;
+                }
+            }
+            if !block.ends_with(&[0, 0]) {
+                return Err(10u32);
+            }
+        }
+        Ok((app, line, dir, block))
+    };
+    let (app, line, dir, block) = match convert() {
+        Ok(values) => values,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            return 0;
+        }
+    };
+    let (flags, environment) = if block.is_empty() {
+        (flags, environment)
+    } else {
+        (flags | 0x400, block.as_ptr().cast())
+    };
+    // A and W share the layout. The common path only admits null startup
+    // string fields, and captures the command line without modifying it.
+    const _: () = {
+        use deados_bindings::StartupInfoA;
+        assert!(size_of::<StartupInfoA>() == size_of::<StartupInfo>());
+        assert!(align_of::<StartupInfoA>() == align_of::<StartupInfo>());
+        assert!(offset_of!(StartupInfoA, flags) == offset_of!(StartupInfo, flags));
+        assert!(offset_of!(StartupInfoA, standard_input) == offset_of!(StartupInfo, input));
+    };
+    unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            line.as_ptr().cast_mut(),
+            process_attributes,
+            thread_attributes,
+            inherit,
+            flags,
+            environment,
+            dir.as_ptr(),
+            startup.cast(),
+            information,
+        )
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReadProcessMemory(
+    process: crate::Handle,
+    address: *const c_void,
+    buffer: *mut c_void,
+    bytes: usize,
+    copied: *mut usize,
+) -> i32 {
+    let status = unsafe {
+        crate::ntdll::invoke(
+            deados_abi::READ_PROCESS_MEMORY_SERVICE,
+            crate::arch::signed(process),
+            address as u64,
+            buffer as u64,
+            bytes as u64,
+            copied as u64,
+            0,
+        )
+    };
+    if status != 0 {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+        return 0;
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadExecutionState(flags: u32) -> u32 {
+    let previous = unsafe {
+        crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 16, u64::from(flags), 0, 0, 0, 0)
+    } as u32;
+    if previous & 0x80000000 == 0 {
+        unsafe { SetLastError(previous) };
+        return 0;
+    }
+    previous
 }

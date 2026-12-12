@@ -61,11 +61,11 @@ impl World {
             .ok_or(8u32)?;
         let node = if libraries::qualified(name) {
             let (path, length) = libraries::native_path(self, slot, name)?;
-            self.files
-                .lookup(None, &path[..length], false)
+            crate::syscall::file::lookup_native(self, &path[..length], true, &mut [0; 512])
                 .map_err(|_| 126u32)?
+                .0
         } else {
-            libraries::search(self, slot, libraries::basename(name)?, false)?
+            libraries::search(self, slot, libraries::basename(name)?, false, false)?
         };
         let token = self
             .processes
@@ -88,6 +88,8 @@ impl World {
         {
             return Err(32);
         }
+        self.ensure_lazy_file(node)
+            .map_err(crate::syscall::process::lookup_status)?;
         let image_layout = flags & 0x20 != 0;
         let span = self.with_resource_source(node, |source| {
             let file = ResourceFile::parse(source).map_err(|_| 193u32)?;

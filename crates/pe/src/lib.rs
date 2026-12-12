@@ -1,4 +1,4 @@
-//! AMD64 PE decoding and image construction, with no process or VM ownership.
+//! PE32/PE32+ decoding and image construction, with no process or VM ownership.
 //! Parsed file metadata remains immutable throughout mapping and relocation.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -7,11 +7,13 @@ mod image;
 mod imports;
 mod metadata;
 pub mod resources;
+mod tls;
 pub mod unwind;
 pub use exports::Export;
 pub use image::{ImageLayout, Mapped, PagePlan, PatchOverlay};
 pub use imports::{Binding, ResolvedImports, Symbol};
 pub use metadata::{DiscoveryError, discover_metadata, pack_discovered_metadata};
+pub use tls::StaticTls;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -30,6 +32,40 @@ pub enum Error {
     Import,
     Unresolved,
 }
+/// Machine identifiers from the PE/COFF image header. Recognition of an
+/// image does not grant permission to execute it on the current processor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
+pub enum Machine {
+    I386 = 0x014c,
+    Amd64 = 0x8664,
+    Arm64 = 0xaa64,
+}
+
+impl Machine {
+    fn from_coff(value: u16) -> Result<Self, Error> {
+        match value {
+            0x014c => Ok(Self::I386),
+            0x8664 => Ok(Self::Amd64),
+            0xaa64 => Ok(Self::Arm64),
+            _ => Err(Error::Machine),
+        }
+    }
+    pub const fn pointer_bytes(self) -> usize {
+        match self {
+            Self::I386 => 4,
+            Self::Amd64 | Self::Arm64 => 8,
+        }
+    }
+    pub const fn ordinal_flag(self) -> u64 {
+        1 << (self.pointer_bytes() * 8 - 1)
+    }
+    pub fn address_range(self, base: u64, bytes: u32) -> bool {
+        base.checked_add(u64::from(bytes))
+            .is_some_and(|end| self != Self::I386 || end <= 1u64 << 32)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Directory {
     pub rva: u32,
@@ -82,6 +118,7 @@ pub struct File<'a> {
     count: usize,
     directories: usize,
     directory_count: usize,
+    machine: Machine,
     pub preferred_base: u64,
     pub image_bytes: u32,
     pub header_bytes: u32,
@@ -112,11 +149,8 @@ impl<'a> File<'a> {
             return Err(Error::Signature);
         }
         let coff = read(nt, 24)?;
-        let machine = u16_at(coff, 4)?;
-        let pe32 = resource_data && machine == 0x14c;
-        if machine != 0x8664 && !pe32 {
-            return Err(Error::Machine);
-        }
+        let machine = Machine::from_coff(u16_at(coff, 4)?)?;
+        let pe32 = machine == Machine::I386;
         let count = u16_at(coff, 6)? as usize;
         let optional_bytes = u16_at(coff, 20)? as usize;
         let directory_start = if pe32 { 96 } else { 112 };
@@ -167,6 +201,7 @@ impl<'a> File<'a> {
             count,
             directories: optional + directory_start,
             directory_count,
+            machine,
             preferred_base: if pe32 {
                 u64::from(u32_at(opt, 28)?)
             } else {
@@ -188,10 +223,9 @@ impl<'a> File<'a> {
             },
             characteristics: u16_at(coff, 22)?,
         };
-        result
-            .preferred_base
-            .checked_add(u64::from(image_bytes))
-            .ok_or(Error::Address)?;
+        if !machine.address_range(result.preferred_base, image_bytes) {
+            return Err(Error::Address);
+        }
         for (index, section) in result.sections().enumerate() {
             if section.rva % section_align != 0
                 || section.rva < header_bytes
@@ -236,16 +270,21 @@ impl<'a> File<'a> {
         }
         if !resource_data
             && result.entry_rva != 0
-            && !result.sections().any(|s| {
-                s.executable()
-                    && result.entry_rva >= s.rva
-                    && result.entry_rva - s.rva < s.file_bytes
-            })
+            && ((machine == Machine::Arm64 && result.entry_rva & 3 != 0)
+                || !result.sections().any(|s| {
+                    s.executable()
+                        && result.entry_rva >= s.rva
+                        && result.entry_rva - s.rva < s.file_bytes
+                }))
         {
             return Err(Error::Address);
         }
         Ok(result)
     }
+    pub const fn machine(&self) -> Machine {
+        self.machine
+    }
+
     /// Only a complete source can construct an image. Compact sources
     /// retain checked loader metadata, never pretend to be a full file.
     pub fn full_bytes(&self) -> Option<&'a [u8]> {
@@ -265,7 +304,7 @@ impl<'a> File<'a> {
             _ => return Err(Error::OptionalHeader),
         };
         Ok(ImageMetadata {
-            machine: u16_at(self.headers, nt + 4)?,
+            machine: self.machine as u16,
             dll_characteristics: u16_at(self.headers, opt + 70)?,
             subsystem_major: u16_at(self.headers, opt + 48)?,
             subsystem_minor: u16_at(self.headers, opt + 50)?,
@@ -349,8 +388,8 @@ impl<'a> File<'a> {
 }
 
 /// A checked resource-file layout, deliberately separate from executable PE
-/// admission. PE32 resources can be read by an AMD64 process without admitting
-/// x86 execution, resolving imports, applying relocations or calling an entry.
+/// admission. Resources can be read across the supported PE architectures
+/// without resolving imports, applying relocations or calling an entry.
 #[derive(Clone, Copy, Debug)]
 pub struct ResourceFile<'a>(File<'a>);
 impl<'a> ResourceFile<'a> {

@@ -19,7 +19,7 @@
       },
       "ReleaseVersion": {
         "type": "sz",
-        "data": "0.1.78"
+        "data": "0.1.86"
       },
       "SystemRoot": {
         "type": "sz",
@@ -133,6 +133,14 @@
       "PATH": {
         "type": "expand_sz",
         "data": "%SystemRoot%\\System32"
+      },
+      "USERPROFILE": {
+        "type": "sz",
+        "data": "C:\\Users\\Default"
+      },
+      "APPDATA": {
+        "type": "sz",
+        "data": "C:\\Users\\Default\\AppData\\Roaming"
       },
       "LOCALAPPDATA": {
         "type": "sz",

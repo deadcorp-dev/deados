@@ -33,6 +33,8 @@ const STACK_BYTES: usize = 64 * 1024;
 const WORK_VECTOR: u32 = 0xf1;
 const STOP_VECTOR: u32 = 0xf2;
 const PAGE: u64 = 4096;
+const TRAMPOLINE_START: u64 = 0x10000;
+const TRAMPOLINE_END: u64 = 0xa0000;
 const APIC_MSR: u32 = 0x1b;
 const BASE_MASK: u64 = 0x000f_ffff_ffff_f000;
 const APIC_ENABLE: u64 = 1 << 11;
@@ -128,8 +130,23 @@ static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
 #[repr(C, align(16))]
 struct Stack([u8; STACK_BYTES]);
 static mut STACKS: [Stack; MAX_CPUS - 1] = [const { Stack([0; STACK_BYTES]) }; MAX_CPUS - 1];
+#[repr(C, align(4096))]
+struct StartupTables {
+    pml4: [u64; 512],
+    pdpt: [u64; 512],
+    directory: [u64; 512],
+    leaves: [u64; 512],
+}
+static mut STARTUP_TABLES: StartupTables = StartupTables {
+    pml4: [0; 512],
+    pdpt: [0; 512],
+    directory: [0; 512],
+    leaves: [0; 512],
+};
 static ONLINE: AtomicU32 = AtomicU32::new(1);
 static APIC: AtomicU64 = AtomicU64::new(0);
+// Supervisor UC mapping of the LAPIC page, published with `APIC`.
+static APIC_REGISTERS: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 // Immutable after publish, read by the fixed-vector assembly ISR. A
 // spurious interrupt has no EOI; all other PIC paths remain BSP-only.
@@ -184,13 +201,13 @@ unsafe fn write_msr(index: u32, value: u64) {
         asm!("wrmsr",in("ecx")index,in("eax")value as u32,in("edx")(value>>32) as u32,options(nomem,nostack));
     }
 }
-fn read_apic(base: u64, offset: u64) -> u32 {
+fn read_apic(registers: u64, offset: u64) -> u32 {
     // Boot admission granted a UC supervisor mapping of this LAPIC page.
-    unsafe { ((base + offset) as *const u32).read_volatile() }
+    unsafe { ((registers + offset) as *const u32).read_volatile() }
 }
-fn write_apic(base: u64, offset: u64, value: u32) {
+fn write_apic(registers: u64, offset: u64, value: u32) {
     unsafe {
-        ((base + offset) as *mut u32).write_volatile(value);
+        ((registers + offset) as *mut u32).write_volatile(value);
     }
 }
 fn interval(us: u64) -> u64 {
@@ -214,7 +231,7 @@ fn delay(us: u64) {
     let _ = wait(us, || false);
 }
 fn ipi(id: u8, command: u32) -> bool {
-    let base = APIC.load(Acquire);
+    let base = APIC_REGISTERS.load(Acquire);
     if base == 0 || !wait(100_000, || read_apic(base, ICR_LOW) & PENDING == 0) {
         return false;
     }
@@ -245,7 +262,7 @@ fn start_ipi(id: u8, page: u64) -> bool {
 /// reserves all RAM below 1 MiB; separate pages are retained for each AP so a
 /// late startup cannot consume another slot's bootstrap arguments.
 fn low_page(boot: &BootInfo<'_>, info_start: u64, info_end: u64, start: u64) -> Option<u64> {
-    (start.max(0x10000)..0xa0000)
+    (start..TRAMPOLINE_END)
         .step_by(PAGE as usize)
         .find(|&p| {
             let end = p + PAGE;
@@ -259,7 +276,27 @@ fn low_page(boot: &BootInfo<'_>, info_start: u64, info_end: u64, start: u64) -> 
                     .is_some_and(|f| p < f.end() && f.address < end)
         })
 }
-unsafe fn prepare_trampoline(page: u64, slot: usize) -> bool {
+/// Build the AP-only root before any SIPI. All selected pages are in the
+/// first 2 MiB. Keep the root and pages for a delayed SIPI after a timeout.
+fn startup_root(pages: &[u64]) -> u64 {
+    let links = physical::kernel_links();
+    // SAFETY: this is the sole BSP initialization, before any AP may walk
+    // these tables. No subsequent caller modifies the published entries.
+    let tables = unsafe { &mut *(&raw mut STARTUP_TABLES) };
+    for (index, slot) in deados_paging::KERNEL_SLOTS.into_iter().enumerate() {
+        tables.pml4[slot] = links.upper[index] | deados_paging::KERNEL_SLOT_FLAGS[index];
+    }
+    tables.pml4[0] = physical::image_physical(&raw const tables.pdpt) | 3;
+    tables.pdpt[0] = physical::image_physical(&raw const tables.directory) | 3;
+    tables.directory[0] = physical::image_physical(&raw const tables.leaves) | 3;
+    for &page in pages {
+        assert!((TRAMPOLINE_START..TRAMPOLINE_END).contains(&page) && page % PAGE == 0);
+        tables.leaves[(page / PAGE) as usize] = page | 1;
+    }
+    physical::image_physical(&raw const tables.pml4)
+}
+
+unsafe fn prepare_trampoline(page: u64, slot: usize, root: u64) -> bool {
     unsafe extern "C" {
         static ap_start: u8;
         static ap_end: u8;
@@ -273,12 +310,10 @@ unsafe fn prepare_trampoline(page: u64, slot: usize) -> bool {
         static ap_stack: u8;
         static ap_slot: u8;
         static ap_entry: u8;
-        static boot_root: u8;
     }
     let source = &raw const ap_start;
     let base = source as usize;
     let size = (&raw const ap_end) as usize - base;
-    let root = (&raw const boot_root) as u64;
     if size > PAGE as usize
         || size == 0
         || root >= 1 << 32
@@ -306,10 +341,10 @@ unsafe fn prepare_trampoline(page: u64, slot: usize) -> bool {
     }
     // The boot owner granted this one retained low-RAM page, disjoint from
     // firmware, modules and other APs. No processor can execute it before SIPI.
+    let dst = physical::window::<u8>(page);
     unsafe {
-        core::ptr::write_bytes(page as *mut u8, 0, PAGE as usize);
-        core::ptr::copy_nonoverlapping(source, page as *mut u8, size);
-        let dst = page as *mut u8;
+        core::ptr::write_bytes(dst, 0, PAGE as usize);
+        core::ptr::copy_nonoverlapping(source, dst, size);
         let physical = |p: *const u8| (page + off(p) as u64) as u32;
         for (at, value) in [
             (off(&raw const ap_jump32), physical(&raw const ap_pm32)),
@@ -356,8 +391,10 @@ pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64, mm
         if (unsafe { registers.read32(0x20) }.ok_or("APIC register")? >> 24) as u8 != bsp {
             return Err("BSP APIC identity");
         }
+        let virtual_base = registers.virtual_start();
+        APIC_REGISTERS.store(virtual_base, Release);
         APIC.store(base, Release);
-        apic_eoi_address.store(base + 0xb0, Release);
+        apic_eoi_address.store(virtual_base + 0xb0, Release);
         // BSP retains BIOS virtual-wire LINT0/PIC configuration; no I/O APIC
         // routing changes. Enable the software LAPIC and use its spurious gate.
         unsafe {
@@ -370,14 +407,23 @@ pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64, mm
         }
         let clock = Clock::new().map_err(|_| "startup clock")?;
         TSC_HZ.store(clock.frequency(), Relaxed);
-        let mut next = 0x10000;
-        for (slot, p) in topology.processors().iter().enumerate().skip(1) {
+        let mut pages = [0; MAX_CPUS - 1];
+        let mut count = 0;
+        let mut next = TRAMPOLINE_START;
+        for slot in 1..topology.processors().len() {
             let Some(page) = low_page(boot, info_start, info_end, next) else {
                 let _ = writeln!(serial, "deados: cpu {slot} has no low RAM trampoline");
                 break;
             };
+            pages[count] = page;
+            count += 1;
             next = page + PAGE;
-            if !unsafe { prepare_trampoline(page, slot) } {
+        }
+        let pages = &pages[..count];
+        let root = startup_root(pages);
+        for (index, (p, &page)) in topology.processors()[1..].iter().zip(pages).enumerate() {
+            let slot = index + 1;
+            if !unsafe { prepare_trampoline(page, slot, root) } {
                 return Err("AP trampoline geometry");
             }
             let cpu = &CPUS[slot];
@@ -444,8 +490,10 @@ unsafe extern "C" fn ap_main(slot: u32) -> ! {
     }
     let cpu = &CPUS[slot];
     let base = APIC.load(Acquire);
+    let registers = APIC_REGISTERS.load(Acquire);
     if cpu.state.load(Acquire) != STARTING
         || base == 0
+        || registers == 0
         || current_apic_id() != cpu.apic_id.load(Relaxed)
     {
         halt_forever();
@@ -454,6 +502,7 @@ unsafe extern "C" fn ap_main(slot: u32) -> ! {
     // The World stays on CPU 0; user slices retire to the boot root on return.
     unsafe {
         faults::install_ap(slot, stack_top(slot));
+        physical::activate(physical::boot_root());
     }
     let msr = read_msr(APIC_MSR);
     if msr & BASE_MASK != base || msr & X2APIC != 0 {
@@ -465,26 +514,26 @@ unsafe extern "C" fn ap_main(slot: u32) -> ! {
             write_msr(APIC_MSR, msr | APIC_ENABLE);
         }
     }
-    if (read_apic(base, 0x20) >> 24) as u8 != cpu.apic_id.load(Relaxed) {
+    if (read_apic(registers, 0x20) >> 24) as u8 != cpu.apic_id.load(Relaxed) {
         cpu.state.store(FAILED, Release);
         halt_forever();
     }
     // APIC version's maximum LVT index describes the optional entries.
-    let max = (read_apic(base, 0x30) >> 16) & 0xff;
+    let max = (read_apic(registers, 0x30) >> 16) & 0xff;
     for offset in [0x320, 0x350, 0x360, 0x370] {
-        write_apic(base, offset, 1 << 16);
+        write_apic(registers, offset, 1 << 16);
     }
     if max >= 4 {
-        write_apic(base, 0x340, 1 << 16);
+        write_apic(registers, 0x340, 1 << 16);
     }
     if max >= 5 {
-        write_apic(base, 0x330, 1 << 16);
+        write_apic(registers, 0x330, 1 << 16);
     }
     if max >= 6 {
-        write_apic(base, 0x2f0, 1 << 16);
+        write_apic(registers, 0x2f0, 1 << 16);
     }
-    write_apic(base, 0x80, 0);
-    write_apic(base, 0xf0, 0x1ff);
+    write_apic(registers, 0x80, 0);
+    write_apic(registers, 0xf0, 0x1ff);
     if cpu
         .state
         .compare_exchange(STARTING, IDLE, AcqRel, Acquire)
@@ -628,16 +677,13 @@ pub(crate) fn join_user(slot: usize) -> UserResult {
 /// completely saved or terminal. CR3 reload drops all non-global user TLB
 /// entries (PCID disabled); publish DONE only after the root is retired.
 pub(crate) fn finish_user(cause: UserReturn, context: Option<Context>) -> ! {
-    unsafe extern "C" {
-        static boot_root: u8;
-    }
     let slot = current_slot();
     assert!(slot > 0);
     let cpu = &CPUS[slot];
     assert_eq!(cpu.state.load(Acquire), USER_RUNNING);
     let elapsed = ticks().wrapping_sub(cpu.user_started.load(Relaxed));
     unsafe {
-        physical::activate((&raw const boot_root) as u64);
+        physical::activate(physical::boot_root());
         let slice = cpu.user.get();
         if let Some(context) = context {
             (&raw mut (*slice).context).write(context);
@@ -684,7 +730,6 @@ pub(crate) fn fill(buffer: &mut [u8], value: u8) {
 }
 fn fill_with_min(buffer: &mut [u8], value: u8, min: usize) {
     unsafe extern "C" {
-        static boot_root: u8;
         static __kernel_start: u8;
         static __kernel_end: u8;
     }
@@ -693,7 +738,7 @@ fn fill_with_min(buffer: &mut [u8], value: u8, min: usize) {
     if mask == 1
         || buffer.len() < min * 2
         || current_apic_id() != CPUS[0].apic_id.load(Relaxed)
-        || physical::current_root() != (&raw const boot_root) as u64
+        || physical::current_root() != physical::boot_root()
         || start < (&raw const __kernel_start) as usize
         || start
             .checked_add(buffer.len())

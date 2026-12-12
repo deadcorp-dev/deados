@@ -40,6 +40,9 @@ static mut DESKTOP: Option<alloc::vec::Vec<(Handle, bool)>> = None;
 static mut DESKTOP_FOREGROUND: Handle = core::ptr::null_mut();
 /// Checks the clock once a second and repaints it when the minute changes.
 const CLOCK_TIMER: usize = 1;
+const TRAY_CHANGED: u32 = 0x8100;
+const SELECT_FILE: u32 = TRAY_CHANGED + 1;
+const REFRESH_FOLDER: u32 = TRAY_CHANGED + 2;
 const CLASS: [u16; 14] = wide("Shell_TrayWnd\0");
 /// The window procedure's absolute address, read from data. Like any ordinary
 /// DYNAMICBASE image, explorer thereby carries a base relocation table, which
@@ -120,6 +123,28 @@ unsafe extern "system" fn taskbar(
 ) -> isize {
     unsafe {
         match message {
+            TRAY_CHANGED => {
+                InvalidateRect(window, core::ptr::null(), 0);
+                0
+            }
+            SELECT_FILE => {
+                let mut path = [0u16; 260];
+                if shell32::SHDesktopService(shell32::HOST_SELECTION, path.as_mut_ptr() as usize, 0)
+                    != 0
+                {
+                    computer::select_path(&runtime::string(&path));
+                }
+                0
+            }
+            REFRESH_FOLDER => {
+                computer::refresh_open();
+                0
+            }
+            0x201 | 0x202 | 0x204 | 0x205
+                if PRESSED == Press::None && paint::notify(window, message, lparam) =>
+            {
+                0
+            }
             WM_DISPLAYCHANGE => {
                 let width = GetSystemMetrics(SM_CXSCREEN);
                 let height = GetSystemMetrics(SM_CYSCREEN);
@@ -332,6 +357,14 @@ pub extern "system" fn start() -> ! {
             ExitProcess(2)
         }
         if !paint::init() || !menu::create(instance, height - HEIGHT) {
+            ExitProcess(3)
+        }
+        if shell32::SHDesktopService(
+            shell32::HOST_REGISTER,
+            window as usize,
+            TRAY_CHANGED as isize,
+        ) == 0
+        {
             ExitProcess(3)
         }
         // Hardware shortcuts use ordinary window-bound WM_HOTKEY dispatch.

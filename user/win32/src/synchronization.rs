@@ -5,6 +5,14 @@ use core::{
     sync::atomic::{AtomicI32, AtomicUsize, Ordering},
 };
 use deados_abi as abi;
+mod dispatch;
+pub use dispatch::*;
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InitializeSListHead(head: *mut deados_bindings::SListHeader) {
+    // The caller supplies aligned, unshared header storage before first use.
+    unsafe { head.write(deados_bindings::SListHeader { words: [0; 2] }) };
+}
 
 unsafe fn create(
     kind: u32,
@@ -13,6 +21,7 @@ unsafe fn create(
     maximum: i32,
     name: *const u16,
     open: bool,
+    desired: Option<u32>,
 ) -> Handle {
     let mut handle = 0u64;
     let request = abi::SyncCreate {
@@ -28,11 +37,13 @@ unsafe fn create(
             abi::SYNC_SERVICE,
             if open {
                 abi::SYNC_OPEN
+            } else if desired.is_some() {
+                abi::SYNC_CREATE_EX
             } else {
                 abi::SYNC_CREATE
             },
             (&raw const request) as u64,
-            0,
+            u64::from(desired.unwrap_or(0)),
             0,
             0,
             0,
@@ -92,7 +103,7 @@ pub unsafe extern "system" fn CreateEventW(
     if !attributes_allowed(attributes) {
         return 0;
     }
-    unsafe { create(0, u32::from(manual != 0), initial, 0, name, false) }
+    unsafe { create(0, u32::from(manual != 0), initial, 0, name, false, None) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateMutexW(
@@ -103,7 +114,7 @@ pub unsafe extern "system" fn CreateMutexW(
     if !attributes_allowed(attributes) {
         return 0;
     }
-    unsafe { create(1, 0, initial, 0, name, false) }
+    unsafe { create(1, 0, initial, 0, name, false, None) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateSemaphoreW(
@@ -121,7 +132,67 @@ pub unsafe extern "system" fn CreateSemaphoreW(
         }
         return 0;
     }
-    unsafe { create(2, 0, initial, maximum, name, false) }
+    unsafe { create(2, 0, initial, maximum, name, false, None) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateWaitableTimerW(
+    attributes: *const c_void,
+    manual: i32,
+    name: *const u16,
+) -> Handle {
+    if !attributes_allowed(attributes) {
+        return 0;
+    }
+    unsafe { create(3, u32::from(manual != 0), 0, 0, name, false, None) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenWaitableTimerW(
+    access: u32,
+    inherit: i32,
+    name: *const u16,
+) -> Handle {
+    unsafe { open(3, access, inherit, name) }
+}
+
+type TimerRoutine = unsafe extern "system" fn(*mut c_void, u32, u32);
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWaitableTimer(
+    timer: Handle,
+    due: *const i64,
+    period: i32,
+    callback: Option<TimerRoutine>,
+    _: *mut c_void,
+    resume: i32,
+) -> i32 {
+    if callback.is_some() || resume != 0 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let status = unsafe {
+        invoke(
+            abi::SYNC_SERVICE,
+            abi::SYNC_SET_TIMER,
+            timer as u64,
+            due as u64,
+            period as u32 as u64,
+            0,
+            0,
+        )
+    };
+    if status < 0 {
+        unsafe { SetLastError(status_error(status)) };
+        0
+    } else {
+        1
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CancelWaitableTimer(timer: Handle) -> i32 {
+    unsafe { modify(abi::SYNC_CANCEL_TIMER, timer, 0, ptr::null_mut()) }
 }
 unsafe fn ansi_name(name: *const u8, output: &mut [u16; 260]) -> Result<*const u16, ()> {
     if name.is_null() {
@@ -196,7 +267,7 @@ unsafe fn open(kind: u32, access: u32, inherit: i32, name: *const u16) -> Handle
         }
         return 0;
     }
-    unsafe { create(kind, access, 0, 0, name, true) }
+    unsafe { create(kind, access, 0, 0, name, true, None) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle {
@@ -241,17 +312,49 @@ pub unsafe extern "system" fn WaitForMultipleObjects(
     all: i32,
     timeout: u32,
 ) -> u32 {
+    unsafe { WaitForMultipleObjectsEx(count, handles, all, timeout, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WaitForMultipleObjectsEx(
+    count: u32,
+    handles: *const Handle,
+    all: i32,
+    timeout: u32,
+    alertable: i32,
+) -> u32 {
+    let flags = u64::from(all != 0) * abi::WAIT_ALL | u64::from(alertable != 0) * abi::WAIT_ALERTABLE;
+    unsafe { wait_many(count, handles, timeout, flags) }
+}
+
+pub(super) unsafe fn wait_many(count: u32, handles: *const Handle, timeout: u32, flags: u64) -> u32 {
+    // The service reads 64-bit handle slots. As on WoW64, this layer widens a
+    // 32-bit caller's array; sign extension keeps pseudo handles negative so
+    // the kernel rejects them as it does for a 64-bit caller. An invalid count
+    // passes the caller's pointer unread for the kernel to reject.
+    #[cfg(target_pointer_width = "32")]
+    let mut slots = [0u64; abi::MAX_WAIT_OBJECTS];
+    #[cfg(target_pointer_width = "32")]
+    let handles = match usize::try_from(count) {
+        Ok(count @ 1..=abi::MAX_WAIT_OBJECTS) if !handles.is_null() => {
+            for (index, slot) in slots[..count].iter_mut().enumerate() {
+                *slot = crate::arch::signed(unsafe { handles.add(index).read() });
+            }
+            slots.as_ptr().cast::<Handle>()
+        }
+        _ => handles,
+    };
     let status = unsafe {
         invoke(
             abi::WAIT_MANY_SERVICE,
             u64::from(count),
             handles as u64,
-            u64::from(all != 0),
+            flags,
             u64::from(timeout),
             0,
             0,
         )
     };
+    let status = finish_alertable_wait(status);
     if status < 0 {
         unsafe {
             SetLastError(status_error(status));
@@ -259,6 +362,46 @@ pub unsafe extern "system" fn WaitForMultipleObjects(
         u32::MAX
     } else {
         status as u32
+    }
+}
+
+type ApcRoutine = unsafe extern "system" fn(usize);
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn QueueUserAPC(callback: Option<ApcRoutine>, thread: Handle, data: usize) -> u32 {
+    let status = unsafe {
+        invoke(abi::APC_SERVICE, 0, crate::arch::signed(thread),
+            callback.map_or(0, |routine| routine as usize as u64), data as u64, 0, 0)
+    };
+    if status < 0 {
+        let error = if status as u32 == 0xc000004b { 31 } else { status_error(status) };
+        unsafe { SetLastError(error) };
+        0
+    } else {
+        1
+    }
+}
+
+pub(crate) fn finish_alertable_wait(status: i32) -> i32 {
+    if status as u32 == abi::WAIT_IO_COMPLETION {
+        let result = run_user_apcs();
+        if result < 0 {
+            return result;
+        }
+    }
+    status
+}
+
+pub(crate) fn run_user_apcs() -> i32 {
+    loop {
+        let mut apc = abi::UserApc::default();
+        let status = unsafe { invoke(abi::APC_SERVICE, 1, (&raw mut apc) as u64, 0, 0, 0, 0) };
+        if status != 1 {
+            return status;
+        }
+        // The queuing application supplies a routine in this same process.
+        let routine = unsafe { core::mem::transmute::<usize, ApcRoutine>(apc.callback as usize) };
+        unsafe { routine(apc.data as usize) };
     }
 }
 

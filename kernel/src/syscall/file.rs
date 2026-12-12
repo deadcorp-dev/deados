@@ -4,13 +4,22 @@ use crate::{arch::user::Context, drivers::serial::Serial, process::desktop::Worl
 use core::fmt::Write;
 use deados_kernel::{
     io::{Error as LookupError, FileDescription, Node},
-    memory::Access,
+    memory::{Access, UserLayout},
     objects::{self, Handle, HandleFlags},
 };
+pub(crate) mod streams;
 const FAULT: u32 = 0xc0000005;
 const INVALID: u32 = 0xc000000d;
 const ALIGN: u32 = 0x80000002;
 const UNSUPPORTED: u32 = 0xc00000bb;
+/// Attribute bits NtCreateFile accepts; Windows rejects the others with
+/// STATUS_INVALID_PARAMETER.
+const VALID_ATTRIBUTES: u32 = 0x5affb7;
+/// Attribute bits a created or overwritten file keeps (read-only, hidden,
+/// system, archive, temporary and offline); ARCHIVE is always added.
+const KEPT_ATTRIBUTES: u32 = 0x1127;
+/// Attribute bits FileBasicInformation can change.
+const SETTABLE_ATTRIBUTES: u32 = 0x1a3127;
 fn object_error(error: objects::Error) -> u32 {
     match error {
         objects::Error::Capacity | objects::Error::CounterExhausted => 0xc000009a,
@@ -33,6 +42,7 @@ pub(crate) fn lookup_error(error: LookupError) -> u32 {
         LookupError::Image => 0xc0000121,
         LookupError::Deleted => 0xc0000056,
         LookupError::DirectoryNotEmpty => 0xc0000101,
+        LookupError::CannotDelete => 0xc0000121,
     }
 }
 pub(crate) fn storage_error(error: deados_kernel::io::storage::Error) -> u32 {
@@ -100,8 +110,23 @@ fn disjoint(world: &World, slot: usize, a: u64, an: usize, b: u64, bn: usize) ->
     }
     Ok(())
 }
+fn word_size(world: &World, slot: usize) -> usize {
+    if world.task(slot).layout == UserLayout::Compat32 {
+        4
+    } else {
+        8
+    }
+}
+
+fn read_word(bytes: &[u8], at: usize, word: usize) -> u64 {
+    let mut value = [0; 8];
+    value[..word].copy_from_slice(&bytes[at..at + word]);
+    u64::from_le_bytes(value)
+}
+
 struct IoStatus {
     address: u64,
+    word: usize,
     before: [u8; 16],
 }
 impl IoStatus {
@@ -109,11 +134,21 @@ impl IoStatus {
         if address & 3 != 0 {
             return Err(ALIGN);
         }
-        writable(world, slot, address, 16)?;
+        let word = word_size(world, slot);
+        let mut before = [0; 16];
+        writable(world, slot, address, word * 2)?;
+        world
+            .capture_user(slot, address, &mut before[..word * 2])
+            .map_err(|_| FAULT)?;
         Ok(Self {
             address,
-            before: world.read(slot, address).map_err(|_| FAULT)?,
+            word,
+            before,
         })
+    }
+
+    fn bytes(&self) -> usize {
+        self.word * 2
     }
     fn publish(
         mut self,
@@ -123,9 +158,10 @@ impl IoStatus {
         bytes: usize,
     ) -> Result<(), u32> {
         self.before[..4].copy_from_slice(&status.to_le_bytes());
-        self.before[8..].copy_from_slice(&(bytes as u64).to_le_bytes());
+        self.before[self.word..self.word * 2]
+            .copy_from_slice(&(bytes as u64).to_le_bytes()[..self.word]);
         world
-            .write(slot, self.address, &self.before)
+            .copy_to_user(slot, self.address, &self.before[..self.word * 2])
             .map_err(|_| FAULT)
     }
 }
@@ -136,36 +172,53 @@ struct CapturedName {
     trailing: bool,
 }
 fn capture_name(world: &World, slot: usize, address: u64) -> Result<CapturedName, u32> {
-    if address & 7 != 0 {
+    // OBJECT_ATTRIBUTES uses one caller-width slot per member, including
+    // the padding after Length and Attributes on AMD64.
+    let word = word_size(world, slot);
+    if address & (word as u64 - 1) != 0 {
         return Err(ALIGN);
     }
-    let attributes: [u8; 48] = world.read(slot, address).map_err(|_| FAULT)?;
+    let mut attributes = [0u8; 48];
+    world
+        .capture_user(slot, address, &mut attributes[..6 * word])
+        .map_err(|_| FAULT)?;
     let dword = |at| u32::from_le_bytes(attributes[at..at + 4].try_into().unwrap());
-    let qword = |at| u64::from_le_bytes(attributes[at..at + 8].try_into().unwrap());
-    if dword(0) != 48 {
+    let pointer = |field| read_word(&attributes, field * word, word);
+    if dword(0) as usize != 6 * word {
         return Err(INVALID);
     }
-    let flags = dword(24) & !0x200;
+    let flags = dword(3 * word) & !0x200;
     if flags & !0x11ff2 != 0 {
         return Err(INVALID);
     }
-    if flags & !0x1842 != 0 || qword(32) != 0 || qword(40) != 0 {
+    if flags & !0x1842 != 0 || pointer(4) != 0 || pointer(5) != 0 {
         return Err(UNSUPPORTED);
     }
-    let descriptor: [u8; 16] = world.read(slot, qword(16)).map_err(|_| FAULT)?;
-    let count = u16::from_le_bytes([descriptor[0], descriptor[1]]) as usize;
+    let (count, buffer) = capture_unicode(world, slot, pointer(2))?;
     if count & 1 != 0 {
         return Err(0xc0000033);
     }
     if count > 1024 {
         return Err(0xc0000106);
     }
-    let pointer = u64::from_le_bytes(descriptor[8..].try_into().unwrap());
-    if count != 0 && pointer & 1 != 0 {
+    if count != 0 && buffer & 1 != 0 {
         return Err(ALIGN);
     }
-    let units = world.text(slot, pointer, count / 2).map_err(|_| FAULT)?;
-    resolve_name(world, slot, qword(8), flags, &units[..count / 2])
+    let units = world.text(slot, buffer, count / 2).map_err(|_| FAULT)?;
+    resolve_name(world, slot, pointer(1), flags, &units[..count / 2])
+}
+
+fn capture_unicode(world: &World, slot: usize, address: u64) -> Result<(usize, u64), u32> {
+    let word = word_size(world, slot);
+    if address & (word as u64 - 1) != 0 {
+        return Err(ALIGN);
+    }
+    let mut descriptor = [0u8; 16];
+    world
+        .capture_user(slot, address, &mut descriptor[..word * 2])
+        .map_err(|_| FAULT)?;
+    let bytes = usize::from(u16::from_le_bytes([descriptor[0], descriptor[1]]));
+    Ok((bytes, read_word(&descriptor, word, word)))
 }
 fn resolve_name(
     world: &World,
@@ -190,31 +243,7 @@ fn resolve_name(
         {
             return Err(0xc000003a);
         }
-        const PREFIX: [u16; 18] = deados_abi::ascii_wide("\\Device\\BootVolume");
-        let letter = (path[4] as u8).to_ascii_uppercase() as u16;
-        let prefix_len = if letter == b'C' as u16 {
-            translated[..PREFIX.len()].copy_from_slice(&PREFIX);
-            PREFIX.len()
-        } else {
-            let Some(storage) = world.storage.as_ref() else {
-                return Err(0xc000003a);
-            };
-            if storage.store.borrow().info(letter).is_none() {
-                return Err(0xc000003a);
-            }
-            if !storage.store.borrow().mounted(letter) {
-                return Err(0xc000014f);
-            }
-            let prefix = deados_kernel::io::foreign::MOUNT_PREFIX;
-            translated[..prefix.len()].copy_from_slice(&prefix);
-            translated[prefix.len()..prefix.len() + 2].copy_from_slice(&[92, letter]);
-            prefix.len() + 2
-        };
-        let length = prefix_len + path.len() - 6;
-        if length > translated.len() {
-            return Err(0xc0000106);
-        }
-        translated[prefix_len..length].copy_from_slice(&path[6..]);
+        let length = dos_native(world, &path[4..], &mut translated)?;
         path = &translated[..length];
     }
     let trailing = path.last() == Some(&92) && path.len() > 1;
@@ -256,7 +285,25 @@ fn resolve_name(
     }
     Ok(captured)
 }
-fn lookup_native(
+/// The same mounted-drive admission is used by file opens and the loader.
+pub(crate) fn dos_native(world: &World, path: &[u16], output: &mut [u16]) -> Result<usize, u32> {
+    let length = deados_kernel::io::paths::dos_to_native(path, output)
+        .map_err(|e| if e == 206 { 0xc0000106u32 } else { 0xc000003a })?;
+    let letter = (path[0] as u8).to_ascii_uppercase() as u16;
+    if letter != 67 {
+        let storage = world.storage.as_ref().ok_or(0xc000003au32)?;
+        let store = storage.store.borrow();
+        if store.info(letter).is_none() {
+            return Err(0xc000003a);
+        }
+        if !store.mounted(letter) {
+            return Err(0xc000014f);
+        }
+    }
+    Ok(length)
+}
+
+pub(crate) fn lookup_native(
     world: &mut World,
     path: &[u16],
     insensitive: bool,
@@ -319,6 +366,7 @@ fn publish(
     share: u32,
     options: u32,
     canonical: &[u16],
+    created: bool,
 ) -> Result<Handle, u32> {
     let process_ref = world.process_refs[slot].as_ref().unwrap();
     let token = world
@@ -327,8 +375,9 @@ fn publish(
         .unwrap()
         .token()
         .clone();
-    let mut description = FileDescription::new(&world.files, node, &token, desired, share, options)
-        .map_err(|e| e.status())?;
+    let mut description =
+        FileDescription::for_open(&world.files, node, &token, desired, share, options, created)
+            .map_err(|e| e.status())?;
     if world.files.info(node).map_err(lookup_error)?.links > 1 {
         let prefix = deados_kernel::io::foreign::MOUNT_PREFIX;
         // NT FileNameInformation is volume-relative, not relative to
@@ -391,10 +440,19 @@ fn publish(
     }
     result.map_err(object_error)
 }
+fn write_handle(world: &mut World, slot: usize, address: u64, handle: Handle) -> Result<(), u32> {
+    let word = word_size(world, slot);
+    let bytes = u64::from(handle.raw()).to_le_bytes();
+    world
+        .copy_to_user(slot, address, &bytes[..word])
+        .map_err(|_| FAULT)
+}
+
 fn open(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
-    writable(world, slot, frame.r10, 8)?;
+    let word = word_size(world, slot);
+    writable(world, slot, frame.r10, word)?;
     let io = IoStatus::capture(world, slot, frame.r9)?;
-    disjoint(world, slot, frame.r10, 8, frame.r9, 16)?;
+    disjoint(world, slot, frame.r10, word, frame.r9, io.bytes())?;
     let share = stack(world, slot, frame, 0)? as u32;
     let options = stack(world, slot, frame, 1)? as u32;
     let mut canonical = [0; 512];
@@ -408,10 +466,9 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         share,
         options,
         &canonical[..len],
+        false,
     )?;
-    world
-        .write(slot, frame.r10, &u64::from(handle.raw()))
-        .map_err(|_| FAULT)?;
+    write_handle(world, slot, frame.r10, handle)?;
     io.publish(world, slot, 0, 1)?;
     let _ = writeln!(
         Serial::emergency(),
@@ -424,9 +481,10 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
 }
 fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     use deados_kernel::io::{Basic, Kind};
-    writable(world, slot, frame.r10, 8)?;
+    let word = word_size(world, slot);
+    writable(world, slot, frame.r10, word)?;
     let io = IoStatus::capture(world, slot, frame.r9)?;
-    disjoint(world, slot, frame.r10, 8, frame.r9, 16)?;
+    disjoint(world, slot, frame.r10, word, frame.r9, io.bytes())?;
     let args: [u64; 7] = world
         .read(slot, frame.rsp.checked_add(40).ok_or(FAULT)?)
         .map_err(|_| FAULT)?;
@@ -479,8 +537,8 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         deados_kernel::io::fs::CAPACITY
     };
     if changing {
-        if args[1] as u32 & !0xb7 != 0 {
-            return Err(UNSUPPORTED);
+        if args[1] as u32 & !VALID_ATTRIBUTES != 0 {
+            return Err(INVALID);
         }
         if args[0] != 0 {
             if args[0] & 7 != 0 {
@@ -512,12 +570,14 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     if name.trailing && kind != Kind::Directory {
         return Err(0xc0000103);
     }
-    let can_write = if let Some(node) = existing {
-        world.files.info(node).map_err(lookup_error)?.writable
+    // The handle that creates a read-only file may still write it.
+    let allowed = if let Some(node) = existing {
+        let info = world.files.info(node).map_err(lookup_error)?;
+        FileDescription::grantable(kind, info.writable, info.read_only)
     } else {
-        kind == Kind::Directory || args[1] & 1 == 0
+        FileDescription::grantable(kind, true, false)
     };
-    let access = FileDescription::admit(kind, can_write, &token, frame.rdx as u32, share, options)
+    let access = FileDescription::admit(kind, allowed, &token, frame.rdx as u32, share, options)
         .map_err(|e| e.status())?;
     if changing
         && (world.file_objects.statistics().objects >= 64
@@ -539,11 +599,22 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             if access & if disposition == 0 { 0x10000 } else { 2 } == 0 {
                 return Err(0xc0000022);
             }
+            // Replacing a read-only file, or dropping its hidden or system
+            // attribute, is refused as in Windows.
+            let current = world
+                .files
+                .info(node)
+                .map_err(lookup_error)?
+                .basic
+                .attributes;
+            if current & 1 != 0 || current & 6 & !(args[1] as u32) != 0 {
+                return Err(0xc0000022);
+            }
         }
         if disposition == 0 {
             FileDescription::admit(
                 Kind::File,
-                args[1] & 1 == 0,
+                FileDescription::grantable(Kind::File, true, false),
                 &token,
                 frame.rdx as u32,
                 share,
@@ -567,7 +638,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             let time = world.clock.file_time().ok_or(0xc0000185u32)?;
             let basic = Basic {
                 times: [time; 4],
-                attributes: (args[1] as u32 & 0x27) | 32,
+                attributes: (args[1] as u32 & KEPT_ATTRIBUTES) | 32,
             };
             world.preserve_unlinked_file(node)?;
             let id = world
@@ -598,7 +669,11 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         let time = world.clock.file_time().ok_or(0xc0000185u32)?;
         let basic = Basic {
             times: [time; 4],
-            attributes: (args[1] as u32 & 0x27) | if kind == Kind::Directory { 16 } else { 32 },
+            attributes: if kind == Kind::Directory {
+                (args[1] as u32 & 0x27) | 16
+            } else {
+                (args[1] as u32 & KEPT_ATTRIBUTES) | 32
+            },
         };
         let id = world
             .storage
@@ -625,6 +700,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         share,
         options,
         &canonical[..canonical_len],
+        matches!(information, 0 | 2),
     )?;
     if information == 3 {
         let changed = (|| {
@@ -635,7 +711,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             info.revision.checked_add(2).ok_or(0xc000009au32)?;
             let time = world.clock.file_time().ok_or(0xc0000185u32)?;
             let mut basic = info.basic;
-            basic.attributes |= (args[1] as u32 & 0x27) | 32;
+            basic.attributes = (args[1] as u32 & KEPT_ATTRIBUTES) | 32;
             basic.times[2] = time;
             basic.times[3] = time;
             world
@@ -650,9 +726,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             return Err(status);
         }
     }
-    world
-        .write(slot, frame.r10, &u64::from(handle.raw()))
-        .map_err(|_| FAULT)?;
+    write_handle(world, slot, frame.r10, handle)?;
     io.publish(world, slot, 0, information)?;
     Ok(0)
 }
@@ -682,9 +756,10 @@ fn read(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let plan = description
         .prepare_read(&world.files, offset, length)
         .map_err(|e| e.status())?;
+    world.streams.check_io(description, plan.offset(), plan.bytes(), false)?;
     let io = IoStatus::capture(world, slot, args[0])?;
     writable(world, slot, args[1], length)?;
-    disjoint(world, slot, args[0], 16, args[1], length)?;
+    disjoint(world, slot, args[0], io.bytes(), args[1], length)?;
     if !world.read_file_cache(slot, node, plan.offset(), plan.bytes(), args[1])? {
         let mut output = [0; 512];
         let mut at = 0;
@@ -746,7 +821,8 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let length = args[2] as u32 as usize;
     let description = file(world, slot, frame.r10, 0)?;
     let node = description.node();
-    let durable = world.files.info(node).map_err(lookup_error)?.linked;
+    let info = world.files.info(node).map_err(lookup_error)?;
+    let durable = info.linked;
     let plan = description
         .prepare_write(
             &world.files,
@@ -756,6 +832,7 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             length,
         )
         .map_err(|e| e.status())?;
+    world.streams.check_io(description, plan.offset(), length, true)?;
     let io = IoStatus::capture(world, slot, args[0])?;
     if length != 0
         && !world
@@ -770,18 +847,9 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     if length != 0 {
         let at = plan.offset() as usize;
         let end = at + length;
-        let size = (world
-            .files
-            .info(node)
-            .map_err(lookup_error)?
-            .length
-            .unwrap() as usize)
-            .max(end);
+        let size = (info.length.unwrap() as usize).max(end);
         let time = world.clock.file_time().ok_or(0xc0000185u32)?;
-        let mut basic = world.files.info(node).map_err(lookup_error)?.basic;
-        basic.times[2] = time;
-        basic.times[3] = time;
-        basic.attributes |= 32;
+        let basic = file(world, slot, frame.r10, 0)?.written_basic(info.basic, time);
         if length > deados_kernel::io::fs::CAPACITY {
             world.write_large_file(slot, node, size, basic, at, length, args[1])?;
         } else {
@@ -853,7 +921,8 @@ fn end_of_file(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
     if length < 0 {
         return Err(INVALID);
     }
-    let node = file(world, slot, frame.r10, 2)?.node();
+    let description = file(world, slot, frame.r10, 2)?;
+    let node = description.node();
     let info = world.files.info(node).map_err(lookup_error)?;
     if !info.writable {
         return Err(0xc0000022);
@@ -868,10 +937,7 @@ fn end_of_file(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
         .ok_or(0xc000007fu32)?;
     info.revision.checked_add(1).ok_or(0xc000009au32)?;
     let time = world.clock.file_time().ok_or(0xc0000185u32)?;
-    let mut basic = info.basic;
-    basic.times[2] = time;
-    basic.times[3] = time;
-    basic.attributes |= 32;
+    let basic = description.written_basic(info.basic, time);
     world.commit_persistent_file(node, length, basic, 0, 0)?;
     io.publish(world, slot, 0, 0)?;
     Ok(0)
@@ -899,7 +965,7 @@ fn query(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     }
     let io = IoStatus::capture(world, slot, frame.rdx)?;
     writable(world, slot, frame.r8, length)?;
-    disjoint(world, slot, frame.rdx, 16, frame.r8, length)?;
+    disjoint(world, slot, frame.rdx, io.bytes(), frame.r8, length)?;
     let description = file(world, slot, frame.r10, if class == 4 { 0x80 } else { 0 })?;
     match class {
         4 => {
@@ -953,7 +1019,7 @@ fn query_name(
     }
     let io = IoStatus::capture(world, slot, frame.rdx)?;
     writable(world, slot, frame.r8, length)?;
-    disjoint(world, slot, frame.rdx, 16, frame.r8, length)?;
+    disjoint(world, slot, frame.rdx, io.bytes(), frame.r8, length)?;
     let description = file(world, slot, frame.r10, if class == 18 { 0x80 } else { 0 })?;
     let name = match description.link_name() {
         Some(name) => name,
@@ -1005,33 +1071,57 @@ fn query_name(
 }
 fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let length = frame.r9 as u32 as usize;
-    if length < 24 {
+    // FILE_RENAME_INFORMATION contains a pointer-sized RootDirectory.
+    // The UTF-16 name begins at byte 12 for I386 and byte 20 for AMD64.
+    let word = word_size(world, slot);
+    let offset = 2 * word + 4;
+    if length < offset + 2 {
         return Err(0xc0000004);
     }
-    if frame.r8 & 7 != 0 {
+    if frame.r8 & (word as u64 - 1) != 0 {
         return Err(ALIGN);
     }
     let io = IoStatus::capture(world, slot, frame.rdx)?;
-    let header: [u8; 20] = world.read(slot, frame.r8).map_err(|_| FAULT)?;
-    let root = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let bytes = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    let mut header = [0; 20];
+    world
+        .capture_user(slot, frame.r8, &mut header[..offset])
+        .map_err(|_| FAULT)?;
+    let root = read_word(&header, word, word);
+    let bytes = read_word(&header, 2 * word, 4) as usize;
     if bytes == 0 || bytes & 1 != 0 {
         return Err(INVALID);
     }
     if bytes > 1024 {
         return Err(0xc0000106);
     }
-    if 20 + bytes > length {
+    if offset + bytes > length {
         return Err(0xc0000004);
     }
     let units = world
-        .text(slot, frame.r8.checked_add(20).ok_or(FAULT)?, bytes / 2)
+        .text(
+            slot,
+            frame.r8.checked_add(offset as u64).ok_or(FAULT)?,
+            bytes / 2,
+        )
         .map_err(|_| FAULT)?;
     let name = resolve_name(world, slot, root, 0x40, &units[..bytes / 2])?;
     if name.trailing {
         return Err(0xc0000103);
     }
     let node = file(world, slot, frame.r10, 0x10000)?.node();
+    if !crate::io::Stores::same_volume(node.identifier(), &name.path[..name.units])
+        .map_err(storage_error)?
+    {
+        return Err(0xc00000d4);
+    }
+    if node.kind() == deados_kernel::io::Kind::Directory
+        && world
+            .files
+            .parent(&name.path[..name.units])
+            .is_ok_and(|parent| parent.same_file(node))
+    {
+        return Err(INVALID);
+    }
     let target = match world.files.lookup(None, &name.path[..name.units], true) {
         Ok(other) if other.same_file(node) => None,
         Ok(_) if header[0] == 0 => return Err(0xc0000035),
@@ -1049,6 +1139,15 @@ fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         .files
         .can_rename_over(node, &name.path[..name.units], target)
         .map_err(lookup_error)?;
+    // Renaming a file sets its archive attribute, as on Windows.
+    let info = world.files.info(node).map_err(lookup_error)?;
+    info.revision.checked_add(2).ok_or(0xc000009au32)?;
+    let mut basic = info.basic;
+    if node.kind() == deados_kernel::io::Kind::File
+        && !crate::io::Stores::external(node.identifier())
+    {
+        basic.mark_archived();
+    }
     world
         .storage
         .as_mut()
@@ -1059,12 +1158,102 @@ fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             node.identifier(),
             &name.path[..name.units],
             target.map(|n| n.identifier()),
+            basic,
         )
         .map_err(storage_error)?;
     world
         .files
         .rename_over(node, &name.path[..name.units], target)
         .expect("admitted durable rename publication");
+    world
+        .files
+        .set_basic(node, basic)
+        .expect("admitted rename attributes");
+    io.publish(world, slot, 0, 0)?;
+    Ok(0)
+}
+/// FileBasicInformation. A zero time or attribute value leaves it as it is,
+/// as do the times -1 and -2 that suspend or resume automatic updates.
+fn basic_information(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
+    use deados_kernel::io::Kind;
+    if (frame.r9 as u32) < 40 {
+        return Err(0xc0000004);
+    }
+    if frame.r8 & 7 != 0 {
+        return Err(ALIGN);
+    }
+    let io = IoStatus::capture(world, slot, frame.rdx)?;
+    let input: [u8; 40] = world.read(slot, frame.r8).map_err(|_| FAULT)?;
+    let node = file(world, slot, frame.r10, 0x100)?.node();
+    let info = world.files.info(node).map_err(lookup_error)?;
+    let mut basic = info.basic;
+    let times =
+        core::array::from_fn(|i| i64::from_le_bytes(input[i * 8..i * 8 + 8].try_into().unwrap()));
+    for (time, value) in basic.times.iter_mut().zip(times) {
+        match value {
+            -2..=0 => {}
+            value if value > 0 => *time = value,
+            _ => return Err(INVALID),
+        }
+    }
+    let requested = u32::from_le_bytes(input[32..36].try_into().unwrap());
+    if requested != 0 {
+        basic.attributes = if node.kind() == Kind::Directory {
+            if requested & 0x100 != 0 {
+                return Err(INVALID);
+            }
+            (requested & SETTABLE_ATTRIBUTES) | 16
+        } else if requested & 16 != 0 {
+            return Err(INVALID);
+        } else {
+            match requested & SETTABLE_ATTRIBUTES {
+                0 => 0x80,
+                kept => kept,
+            }
+        };
+    }
+    if basic != info.basic {
+        if node.kind() == Kind::File
+            && (!info.linked || crate::io::Stores::external(node.identifier()))
+        {
+            // External volumes store times with the data and refuse
+            // attributes other than ARCHIVE.
+            let length = info.length.unwrap_or(0) as usize;
+            world.commit_persistent_file(node, length, basic, 0, 0)?;
+        } else {
+            world
+                .files
+                .can_set_basic(node, basic)
+                .map_err(lookup_error)?;
+            world
+                .storage
+                .as_mut()
+                .ok_or(UNSUPPORTED)?
+                .store
+                .get_mut()
+                .set_basic(node.identifier(), basic)
+                .map_err(storage_error)?;
+            world
+                .files
+                .set_basic(node, basic)
+                .expect("admitted basic information");
+        }
+    }
+    // Commit per-open settings only after the entire request succeeds.
+    if times.iter().any(|time| *time < 0) {
+        let reference = world
+            .processes
+            .inspect(world.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .handles()
+            .reference(Handle::from_raw(frame.r10 as u32), 0x100)
+            .map_err(object_error)?;
+        world
+            .file_objects
+            .inspect_mut(reference)
+            .map_err(object_error)?
+            .set_time_updates(times);
+    }
     io.publish(world, slot, 0, 0)?;
     Ok(0)
 }
@@ -1224,6 +1413,7 @@ fn replace(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> 
 }
 fn set(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     match stack(world, slot, frame, 0)? as u32 {
+        4 => return basic_information(world, slot, frame),
         10 => return rename(world, slot, frame),
         13 => return disposition(world, slot, frame),
         _ => {}
@@ -1284,23 +1474,18 @@ fn enumerate(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
     }
     let io = IoStatus::capture(world, slot, args[0])?;
     writable(world, slot, args[1], length)?;
-    disjoint(world, slot, args[0], 16, args[1], length)?;
+    disjoint(world, slot, args[0], io.bytes(), args[1], length)?;
     let mut expression = [0u16; 128];
     let count = if args[5] == 0 {
         None
     } else {
-        if args[5] & 7 != 0 {
-            return Err(ALIGN);
-        }
-        let descriptor: [u8; 16] = world.read(slot, args[5]).map_err(|_| FAULT)?;
-        let bytes = u16::from_le_bytes([descriptor[0], descriptor[1]]) as usize;
+        let (bytes, address) = capture_unicode(world, slot, args[5])?;
         if bytes & 1 != 0 {
             return Err(INVALID);
         }
         if bytes > 256 {
             return Err(0xc0000106);
         }
-        let address = u64::from_le_bytes(descriptor[8..].try_into().unwrap());
         if bytes != 0 && address & 1 != 0 {
             return Err(ALIGN);
         }

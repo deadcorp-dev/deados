@@ -7,6 +7,52 @@ use deados_kernel::memory::{
     SharedFrame, SpaceError,
 };
 pub(crate) struct Physical;
+/// Supervisor window over physical memory, shared by every root through
+/// PML4 slot 256: virtual = WINDOW + physical.
+pub(crate) const WINDOW: u64 = 0xffff_8000_0000_0000;
+/// Physical span the window covers (the boot directories' 4 GiB).
+pub(crate) const WINDOW_BYTES: u64 = 1 << 32;
+/// Kernel image link offset (linker.ld KERNEL_VMA): virtual = IMAGE +
+/// physical. PML4 slot 511, PDPT slot 510 maps the first physical GiB here.
+pub(crate) const IMAGE: u64 = 0xffff_ffff_8000_0000;
+/// The image mapping is one boot directory (1 GiB of 2 MiB pages).
+const IMAGE_BYTES: u64 = 1 << 30;
+const _: () = assert!((WINDOW >> 39) & 511 == deados_paging::KERNEL_SLOTS[0] as u64);
+const _: () = assert!((IMAGE >> 39) & 511 == deados_paging::KERNEL_SLOTS[2] as u64);
+const _: () = assert!((IMAGE >> 30) & 511 == 510);
+/// Supervisor pointer to physical memory through the shared window. Valid
+/// under every root; the caller owns the frame or device range.
+pub(crate) fn window<T>(physical: u64) -> *mut T {
+    assert!(physical < WINDOW_BYTES, "physical address outside the window");
+    (WINDOW + physical) as *mut T
+}
+/// Physical address of an object in the kernel image (code, data or bss).
+pub(crate) fn image_physical<T: ?Sized>(object: *const T) -> u64 {
+    let address = object.cast::<u8>() as u64;
+    address
+        .checked_sub(IMAGE)
+        .filter(|&physical| physical < IMAGE_BYTES)
+        .expect("kernel image address")
+}
+/// Physical address of the permanent kernel root (the boot PML4).
+pub(crate) fn boot_root() -> u64 {
+    unsafe extern "C" {
+        static boot_root: u8;
+    }
+    image_physical(&raw const boot_root)
+}
+/// Retire the BSP's temporary low mapping after it installs its high GDT.
+/// The caller is the only running CPU and uses the permanent boot root.
+pub(super) unsafe fn retire_boot_identity() {
+    let root = boot_root();
+    assert_eq!(current_root(), root);
+    // The low entries are non-global. Reloading CR3 also retires cached
+    // translations and paging-structure entries for the old mapping.
+    unsafe {
+        window::<u64>(root).write_volatile(0);
+        activate(root);
+    }
+}
 impl PageInitializer for Physical {
     fn initialize(&mut self, physical: u64, prefix: &[u8]) -> Result<(), SpaceError> {
         if physical < 0x100000
@@ -17,10 +63,10 @@ impl PageInitializer for Physical {
             return Err(SpaceError::Initialization);
         }
         // SAFETY: SpaceBuilder grants the fresh, exclusive firmware-RAM page.
-        // The supervisor identity map covers it and no user mapping exists yet.
+        // The kernel window covers it and no user mapping exists yet.
         unsafe {
-            core::ptr::write_bytes(physical as *mut u8, 0, 4096);
-            core::ptr::copy_nonoverlapping(prefix.as_ptr(), physical as *mut u8, prefix.len());
+            core::ptr::write_bytes(window::<u8>(physical), 0, 4096);
+            core::ptr::copy_nonoverlapping(prefix.as_ptr(), window::<u8>(physical), prefix.len());
         }
         Ok(())
     }
@@ -36,7 +82,7 @@ impl PageInitializer for Physical {
         // SAFETY: the editor owns a fresh distinct private frame and the
         // source's counted reference, with every user root retired.
         unsafe {
-            core::ptr::copy_nonoverlapping(address as *const u8, physical as *mut u8, 4096);
+            core::ptr::copy_nonoverlapping(address as *const u8, window::<u8>(physical), 4096);
         }
         Ok(())
     }
@@ -48,9 +94,9 @@ pub(crate) fn mapping_metadata(frame: Frame) -> Result<MetadataAllocation, (Spac
     if physical < 0x100000 || physical & 4095 != 0 || physical > (1 << 32) - 4096 {
         return Err((SpaceError::Initialization, frame));
     }
-    let ptr = physical as *mut MetadataPage;
+    let ptr = window::<MetadataPage>(physical);
     // SAFETY: the transferred Frame is the exclusive allocator capability;
-    // it has no user mapping, and the supervisor identity map covers it.
+    // it has no user mapping, and the kernel window covers it.
     // Initialize typed Option records and grant the only mutable reference.
     let storage = unsafe {
         ptr.write(MetadataPage::new());
@@ -65,7 +111,7 @@ pub(crate) fn table_io() -> deados_kernel::memory::TableIo<Frame> {
     fn address(frame: &Frame) -> *mut u64 {
         let address = frame.address();
         assert!(address >= 0x100000 && address & 4095 == 0 && address <= (1 << 32) - 4096);
-        address as *mut u64
+        window::<u64>(address)
     }
     fn read(frame: &Frame, slot: usize) -> u64 {
         assert!(slot < 512);
@@ -96,18 +142,27 @@ pub(crate) fn table_io() -> deados_kernel::memory::TableIo<Frame> {
         empty,
     }
 }
-pub(crate) fn kernel_directories() -> [u64; 4] {
+/// Supervisor tables every user root links: the boot root's shared upper
+/// PML4 slots. The lower half belongs entirely to the process.
+pub(crate) fn kernel_links() -> deados_kernel::memory::KernelLinks {
     unsafe extern "C" {
-        static boot_directories: [u64; 2048];
+        static boot_root: [u64; 512];
     }
-    let base = (&raw const boot_directories) as u64;
-    [base, base + 4096, base + 8192, base + 12288]
-}
-/// Called after boot MMIO setup has finished. The returned supervisor snapshot
-/// is copied into process-owned tables; the permanent directories stay intact.
-pub(crate) fn system_supervisor_directory() -> &'static [u64; 512] {
-    let page = kernel_directories()[(deados_paging::SYSTEM_DATA >> 30) as usize];
-    unsafe { &*(page as *const [u64; 512]) }
+    const ACCESSED: u64 = 1 << 5;
+    const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+    let root = (&raw const boot_root).cast::<u64>();
+    let mut upper = [0; 3];
+    for (index, slot) in deados_paging::KERNEL_SLOTS.iter().enumerate() {
+        // SAFETY: entry.S published these permanent links before Rust ran.
+        let entry = unsafe { root.add(*slot).read_volatile() } & !ACCESSED;
+        // Every root must copy the boot root's exact supervisor links.
+        assert!(
+            entry & ADDRESS != 0 && entry & !ADDRESS == deados_paging::KERNEL_SLOT_FLAGS[index],
+            "shared kernel PML4 slot {slot}"
+        );
+        upper[index] = entry & ADDRESS;
+    }
+    deados_kernel::memory::KernelLinks { upper }
 }
 pub(crate) fn update_system_data(frame: &SharedFrame, offset: usize, value: &[u8]) {
     assert!(
@@ -120,16 +175,13 @@ pub(crate) fn update_system_data(frame: &SharedFrame, offset: usize, value: &[u8
             .is_some_and(|end| end <= 4096)
     );
     assert!(frame.address() >= 0x100000 && frame.address() < (1 << 32));
-    unsafe extern "C" {
-        static boot_root: u8;
-    }
-    assert_eq!(current_root(), (&raw const boot_root) as u64);
+    assert_eq!(current_root(), boot_root());
     assert_eq!(value.len(), 4);
     assert_eq!(offset & 3, 0);
-    // The counted capability owns this RAM page; the caller uses the permanent
-    // kernel root's physical alias, never a writable user mapping.
+    // The counted capability owns this RAM page; the caller uses the
+    // kernel window alias, never a writable user mapping.
     unsafe {
-        ((frame.address() + offset as u64) as *mut u32)
+        window::<u32>(frame.address() + offset as u64)
             .write_volatile(u32::from_le_bytes(value.try_into().expect("system word")));
     }
 }
@@ -138,13 +190,10 @@ pub(crate) fn update_system_data(frame: &SharedFrame, offset: usize, value: &[u8
 /// borrows the backing, including during ordinary file I/O.
 fn stopped_alias(address: u64, offset: usize, len: usize) -> u64 {
     assert!(!super::smp::user_roots_live());
-    unsafe extern "C" {
-        static boot_root: u8;
-    }
-    assert_eq!(current_root(), (&raw const boot_root) as u64);
+    assert_eq!(current_root(), boot_root());
     assert!(offset.checked_add(len).is_some_and(|end| end <= 4096));
     assert!(address >= 0x100000 && address <= (1 << 32) - 4096);
-    address + offset as u64
+    window::<u8>(address + offset as u64) as u64
 }
 fn shared_alias(frame: &SharedFrame, offset: usize, len: usize) -> u64 {
     stopped_alias(frame.address(), offset, len)
@@ -197,9 +246,6 @@ pub(crate) fn current_root() -> u64 {
 }
 impl RootRetirement for Physical {
     fn retire(&mut self, root: u64) -> Result<(), SpaceError> {
-        unsafe extern "C" {
-            static boot_root: u8;
-        }
         let control: u64;
         unsafe {
             asm!("mov {}, cr4",out(reg)control,options(nomem,nostack,preserves_flags));
@@ -212,7 +258,7 @@ impl RootRetirement for Physical {
             // Without PCID, every user leaf is non-global. The
             // permanent boot root maps this exact kernel code and current stack.
             unsafe {
-                asm!("mov cr3, {}",in(reg)(&raw const boot_root) as u64,options(nostack,preserves_flags));
+                asm!("mov cr3, {}",in(reg)boot_root(),options(nostack,preserves_flags));
             }
         }
         Ok(())
@@ -248,7 +294,7 @@ pub(crate) fn read_user_with<const N: usize>(
             // SAFETY: the stopped process retains the RAM capability.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    physical as *const u8,
+                    window::<u8>(physical),
                     destination.as_mut_ptr().add(offset),
                     count,
                 );
@@ -285,7 +331,7 @@ pub(crate) fn write_user<const N: usize>(
             .ok_or(SpaceError::Initialization)?;
         let count = (4096 - (address as usize & 4095)).min(source.len() - offset);
         unsafe {
-            core::ptr::copy_nonoverlapping(source.as_ptr().add(offset), physical as *mut u8, count);
+            core::ptr::copy_nonoverlapping(source.as_ptr().add(offset), window::<u8>(physical), count);
         }
         offset += count;
     }

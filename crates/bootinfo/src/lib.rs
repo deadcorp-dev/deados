@@ -1,7 +1,9 @@
-//! Borrowed, allocation-free Multiboot2 decoding. Payload ownership stays with
+//! Borrowed, allocation-free firmware handoff decoding. Payload ownership stays with
 //! the boot owner; a module descriptor never grants access to its address.
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod fdt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

@@ -10,6 +10,9 @@ use deados_abi::{Create, Message, Rect};
 mod drawing;
 mod hierarchy;
 mod placement;
+mod queue;
+mod pointer;
+mod shell;
 use drawing::DeviceContext;
 const WINDOWS: usize = deados_abi::WINDOW_CAPACITY;
 
@@ -44,8 +47,12 @@ struct Window {
     client_edge: bool,
     system_menu: bool,
     close_enabled: bool,
+    full_paint: bool,
     double_clicks: bool,
     child: bool,
+    popup: bool,
+    transparent: bool,
+    region: Option<Rect>,
     no_activate: bool,
     topmost: bool,
     last_focus: u32,
@@ -76,11 +83,25 @@ struct Hotkey {
     modifiers: u32,
     key: u32,
 }
+#[derive(Clone, Copy, Default)]
+struct KeySnapshot {
+    down: [u64; 4],
+    caps_lock: bool,
+}
+impl KeySnapshot {
+    fn byte(&self, key: usize) -> u8 {
+        let down = self.down[key / 64] & (1u64 << (key % 64)) != 0;
+        (u8::from(down) << 7) | u8::from(key == 0x14 && self.caps_lock)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Queued {
     owner: u32,
     message: Message,
-    keys: Option<[u64; 4]>,
+    keys: Option<KeySnapshot>,
+    seen: bool,
+    category: u32,
 }
 #[derive(Clone, Copy)]
 struct GdiObject {
@@ -124,8 +145,13 @@ pub struct Session<'a> {
     capture: u32,
     buttons: u8,
     pointer: (i32, i32),
+    pointers: pointer::Pointers,
+    shell: shell::Host,
     keys: [bool; 256],
-    delivered_keys: [(u32, [u64; 4]); 64],
+    caps_lock: bool,
+    pressed_keys: [u64; 4],
+    delivered_keys: [(u32, KeySnapshot); 64],
+    input_pairs: [(u32, u32); 32],
     width: u32,
     height: u32,
     drag: Option<(u32, i32, i32)>,
@@ -141,14 +167,14 @@ mod tests {
     extern crate std;
     use super::*;
     use crate::drivers::input::{KeyEvent, Modifiers, PointerEvent};
-    fn session(test: impl FnOnce(&mut Session<'_>)) {
+    pub(super) fn session(test: impl FnOnce(&mut Session<'_>)) {
         let mut arena = [0; 65536];
         let mut scratch = [0; 8192];
         let font = Font::from_files(crate::win32k::gdi::font::files(), &mut scratch).unwrap();
         let mut session = Session::new(&mut arena, font, 320, 240);
         test(&mut session);
     }
-    fn window(gui: &mut Session<'_>, owner: u32, x: i32) -> u32 {
+    pub(super) fn window(gui: &mut Session<'_>, owner: u32, x: i32) -> u32 {
         gui.create(
             owner,
             Create {
@@ -163,6 +189,37 @@ mod tests {
             &[65],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn peeking_filters_owners_and_keeps_observed_input_available_until_removed() {
+        session(|gui| {
+            let w = window(gui, 1, 0);
+            let thread = deados_abi::MessageFilter {
+                window: u32::MAX,
+                first: 0x8002,
+                last: 0x8002,
+                ..Default::default()
+            };
+            for (owner, hwnd) in [(2, 0), (1, w), (1, 0)] {
+                gui.post(owner, Message {
+                    window: u64::from(hwnd),
+                    message: 0x8002,
+                    ..Default::default()
+                }).unwrap();
+            }
+            assert_eq!(gui.read_message(1, thread, false).unwrap().window, 0);
+            assert!(gui.input_available(1, 8, false));
+            gui.observe_input(1, 8);
+            assert!(!gui.input_available(1, 8, false));
+            assert!(gui.input_available(1, 8, true));
+            assert!(gui.input_available(2, 8, false));
+            assert_eq!(gui.read_message(1, thread, true).unwrap().window, 0);
+            assert!(gui.read_message(1, thread, true).is_none());
+            assert_eq!(gui.receive(1).unwrap().window, u64::from(w));
+            assert!(gui.receive(1).is_none());
+            assert!(gui.receive(2).is_some());
+        });
     }
 
     #[test]
@@ -1210,6 +1267,43 @@ mod tests {
         });
     }
     #[test]
+    fn enlarged_client_does_not_inherit_the_old_frame() {
+        session(|gui| {
+            let id = gui
+                .create(
+                    1,
+                    Create {
+                        style: 0x00ca0000,
+                        width: 120,
+                        height: 80,
+                        background: 0xf0f0f0,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            gui.move_window(
+                1,
+                id,
+                deados_abi::MoveWindow {
+                    x: 0,
+                    y: 0,
+                    width: 150,
+                    height: 100,
+                    repaint: 1,
+                },
+            )
+            .unwrap();
+            let window = gui.windows[gui.index(1, id).unwrap()].unwrap();
+            for (x, y) in [(119, 40), (60, 79)] {
+                let at = window.offset + (y * 150 + x) * 4;
+                let pixel = u32::from_le_bytes(gui.arena[at..at + 4].try_into().unwrap());
+                assert_eq!(pixel, window.surface_color);
+            }
+        });
+    }
+
+    #[test]
     fn resize_preserves_pixels_across_pitch_changes_and_relocation_and_rolls_back_capacity_failure()
     {
         session(|gui| {
@@ -1353,6 +1447,53 @@ mod tests {
         });
     }
     #[test]
+    fn input_pairs_share_focus_and_delivered_keys_until_detach_or_exit() {
+        session(|gui| {
+            let a = window(gui, 1, 10);
+            let b = window(gui, 2, 20);
+            gui.show(1, a, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            assert!(gui.link_input(1, 1, true).is_err());
+            assert!(gui.link_input(1, 3, true).is_err());
+            gui.link_input(1, 2, true).unwrap();
+            assert_eq!(gui.get_focus(2), a);
+            gui.input(key()).unwrap();
+            assert_eq!(gui.receive(1).unwrap().wparam, 65);
+            assert!(gui.key_state(2, 65) < 0);
+            assert!(gui.destroy(1, b).is_err());
+            gui.link_input(2, 1, false).unwrap();
+            assert_eq!((gui.get_focus(2), gui.key_state(1, 65)), (0, 0));
+            gui.link_input(2, 1, true).unwrap();
+            gui.remove_owner(2);
+            assert!(!gui.shares_input(1, 2));
+        });
+    }
+
+    #[test]
+    fn validating_a_full_paint_preserves_ordinary_posted_messages() {
+        session(|gui| {
+            let a = window(gui, 1, 10);
+            gui.show(1, a, 4).unwrap();
+            assert!(gui.paint_state(1, a, 0).unwrap());
+            assert!(gui.paint_state(2, a, 2).is_err());
+            gui.paint_state(1, a, 2).unwrap();
+            assert!(!gui.paint_state(1, a, 0).unwrap());
+            gui.post(
+                1,
+                Message {
+                    window: a.into(),
+                    message: 15,
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+            gui.paint_state(1, a, 2).unwrap();
+            assert_eq!(gui.receive(1).unwrap().message, 15);
+            assert!(gui.receive(1).is_none());
+        });
+    }
+
+    #[test]
     fn retrieved_input_keeps_its_modifier_state_after_physical_key_release() {
         session(|gui| {
             let id = window(gui, 1, 10);
@@ -1381,6 +1522,44 @@ mod tests {
             assert_eq!(gui.key_state(1, 17), 0);
         });
     }
+    #[test]
+    fn key_table_tracks_delivery_while_async_reads_consume_edges() {
+        session(|gui| {
+            let id = window(gui, 1, 10);
+            gui.show(1, id, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            let shift = |scan, pressed| {
+                Event::Key(KeyEvent {
+                    scan,
+                    extended: false,
+                    pressed,
+                    virtual_key: 16,
+                    character: None,
+                    modifiers: Modifiers::default(),
+                })
+            };
+            gui.input(shift(0x2a, true)).unwrap();
+            gui.input(shift(0x36, true)).unwrap();
+            gui.input(shift(0x2a, false)).unwrap();
+            assert_eq!(gui.async_key_state(0xa0), 1);
+            assert_eq!(gui.async_key_state(0xa0), 0);
+            assert_eq!(gui.async_key_state(16), i16::MIN | 1);
+            assert_eq!(gui.async_key_state(16), i16::MIN);
+            assert_eq!(gui.keyboard_state(1)[16], 0);
+            gui.receive(1).unwrap();
+            let state = gui.keyboard_state(1);
+            assert_eq!((state[16], state[0xa0], state[0xa1]), (128, 128, 0));
+            gui.receive(1).unwrap();
+            gui.receive(1).unwrap();
+            let state = gui.keyboard_state(1);
+            assert_eq!((state[16], state[0xa0], state[0xa1]), (128, 0, 128));
+            assert_eq!(gui.keyboard_state(2), [0; 256]);
+            gui.remove_owner(1);
+            assert_eq!(gui.keyboard_state(1), [0; 256]);
+            assert_eq!(gui.async_key_state(256), 0);
+        });
+    }
+
     #[test]
     fn border_and_client_edge_insets_own_nonclient_pixels_and_child_origins() {
         fn coordinates(rect: Rect) -> (i32, i32, i32, i32) {
@@ -2050,6 +2229,42 @@ mod tests {
         });
     }
     #[test]
+    fn deferred_moves_release_reservations_before_returning_a_late_failure() {
+        session(|gui| {
+            let a = window(gui, 1, 10);
+            let b = window(gui, 1, 120);
+            let placement = |window, x, width| deados_abi::Placement {
+                window,
+                position: deados_abi::MoveWindow {
+                    x,
+                    y: 30,
+                    width,
+                    height: 64,
+                    repaint: 1,
+                },
+            };
+            let first = placement(a, 20, 84);
+            let before = gui.windows[gui.index(1, a).unwrap()].unwrap();
+            let pixels = gui.arena.to_vec();
+            assert_eq!(
+                gui.move_windows(1, &[first, placement(b, 140, 400)]),
+                Err(Error::Capacity)
+            );
+            let after = gui.windows[gui.index(1, a).unwrap()].unwrap();
+            assert_eq!(
+                (after.offset, after.bytes, after.x),
+                (before.offset, before.bytes, before.x)
+            );
+            assert_eq!(gui.arena, pixels.as_slice());
+            assert_eq!(gui.move_windows(1, &[first, first]), Err(Error::Geometry));
+            gui.move_windows(1, &[first, placement(b, 140, 80)])
+                .unwrap();
+            assert_eq!(gui.window_geometry(a).unwrap().bounds.right, 104);
+            assert_eq!(gui.window_geometry(b).unwrap().bounds.left, 140);
+        });
+    }
+
+    #[test]
     fn disabled_owners_reject_input_and_owned_popups_retire_with_the_parent() {
         session(|gui| {
             let parent = window(gui, 1, 10);
@@ -2122,7 +2337,10 @@ impl<'a> Session<'a> {
             buttons: 0,
             pointer: ((width / 2) as i32, (height / 2) as i32),
             keys: [false; 256],
-            delivered_keys: [(0, [0; 4]); 64],
+            caps_lock: false,
+            pressed_keys: [0; 4],
+            delivered_keys: [(0, KeySnapshot::default()); 64],
+            input_pairs: [(0, 0); 32],
             width,
             height,
             drag: None,
@@ -2131,6 +2349,8 @@ impl<'a> Session<'a> {
             size_press: None,
             popup: None,
             input_time: 0,
+            pointers: pointer::Pointers::new(),
+            shell: shell::Host::default(),
             last_click: None,
         }
     }
@@ -2169,6 +2389,8 @@ impl<'a> Session<'a> {
             owner,
             message,
             keys: None,
+            seen: false,
+            category: queue::category(message.message),
         });
         self.queued += 1;
         Ok(())
@@ -2204,15 +2426,20 @@ impl<'a> Session<'a> {
                     keys[index / 64] |= 1u64 << (index % 64);
                 }
             }
-            self.queue[self.queued - 1].as_mut().unwrap().keys = Some(keys);
+            self.queue[self.queued - 1].as_mut().unwrap().keys = Some(KeySnapshot {
+                down: keys,
+                caps_lock: self.caps_lock,
+            });
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn receive(&mut self, owner: u32) -> Option<Message> {
-        let index = self.queue[..self.queued]
-            .iter()
-            .position(|q| q.is_some_and(|q| q.owner == owner))?;
+        self.read_message(owner, deados_abi::MessageFilter::default(), true)
+    }
+    fn remove_message(&mut self, index: usize) -> Option<Message> {
         let queued = self.queue[index].take().unwrap();
+        let owner = queued.owner;
         if let Some(keys) = queued.keys {
             let index = self
                 .delivered_keys
@@ -2221,6 +2448,12 @@ impl<'a> Session<'a> {
                 .or_else(|| self.delivered_keys.iter().position(|(id, _)| *id == 0))
                 .expect("keyboard owners bounded by process slots");
             self.delivered_keys[index] = (owner, keys);
+            if let Some(peer) = self.input_peer(owner) {
+                let slot = self.delivered_keys.iter().position(|v| v.0 == peer)
+                    .or_else(|| self.delivered_keys.iter().position(|v| v.0 == 0))
+                    .expect("keyboard owners bounded by process slots");
+                self.delivered_keys[slot] = (peer, keys);
+            }
         }
         let result = queued.message;
         self.queue.copy_within(index + 1..self.queued, index);
@@ -2325,7 +2558,12 @@ impl<'a> Session<'a> {
                 return self.send(target, 0x10, 0, 0, 0);
             }
         }
-        self.enqueue(owner, message)
+        let before = self.queued;
+        self.enqueue(owner, message)?;
+        if self.queued > before {
+            self.queue[before].as_mut().unwrap().category = queue::POSTED;
+        }
+        Ok(())
     }
     fn surface_space(&self, bytes: usize, replace: Option<u32>) -> Result<usize, Error> {
         let mut offset = 0usize;
@@ -2376,21 +2614,23 @@ impl<'a> Session<'a> {
         if child && create.parent == 0 {
             return Err(Error::Handle);
         }
-        if create.width < if child { 1 } else { 32 }
-            || create.height < if caption { 48 } else { 1 }
+        let borderless_child = child && border == 0;
+        if create.width < if child { 0 } else { 32 }
+            || create.height < if caption { 48 } else { 0 }
             || create.width > 8192
             || create.height > 8192
             || create.x.unsigned_abs() > 8192
             || create.y.unsigned_abs() > 8192
             || title.len() > 64
-            || create.width as usize <= border * 2
-            || create.height as usize
-                <= border * 2
-                    + if caption {
-                        deados_abi::CAPTION_HEIGHT as usize
-                    } else {
-                        0
-                    }
+            || !borderless_child
+                && (create.width as usize <= border * 2
+                    || create.height as usize
+                        <= border * 2
+                            + if caption {
+                                deados_abi::CAPTION_HEIGHT as usize
+                            } else {
+                                0
+                            })
         {
             return Err(Error::Geometry);
         }
@@ -2428,8 +2668,12 @@ impl<'a> Session<'a> {
             client_edge,
             system_menu: create.style & 0x00080000 != 0,
             close_enabled: true,
+            full_paint: false,
             double_clicks: create.class_style & 8 != 0,
             child,
+            popup: create.style & 0x80000000 != 0,
+            transparent: create.exstyle & 0x20 != 0,
+            region: None,
             no_activate: create.exstyle & 0x08000000 != 0,
             topmost: !child && create.exstyle & 8 != 0,
             last_focus: 0,
@@ -2444,6 +2688,12 @@ impl<'a> Session<'a> {
             title_len: title.len(),
             surface_color: color(create.background),
         };
+        // An empty child has geometry and an HWND but needs no pixels
+        // until its first nonempty placement.
+        if bytes == 0 {
+            self.windows[index] = Some(window);
+            return Ok(id);
+        }
         self.arena[offset..offset + bytes].fill(0);
         let mut surface = Surface::new(
             &mut self.arena[offset..offset + bytes],
@@ -2531,7 +2781,7 @@ impl<'a> Session<'a> {
                             x: 0,
                             y: 0,
                             width: self.width as i32,
-                            height: (self.height as i32 - 28).max(48),
+                            height: (self.height as i32 - deados_abi::TASKBAR_HEIGHT).max(48),
                             repaint: 1,
                         },
                     )?;
@@ -2583,10 +2833,12 @@ impl<'a> Session<'a> {
         }
         if window.visible && !window.minimized {
             self.send(window, 15, 0, 0, 0)?;
+            self.windows[index].as_mut().unwrap().full_paint = true;
             for index in 0..WINDOWS {
                 if let Some(child) = self.windows[index] {
                     if child.id != id && self.belongs_to(child, id) && self.visible(child) {
                         self.send(child, 15, 0, 0, 0)?;
+                        self.windows[index].as_mut().unwrap().full_paint = true;
                     }
                 }
             }
@@ -2801,6 +3053,8 @@ impl<'a> Session<'a> {
             self.popup = None;
         }
         self.index(owner, id)?;
+        self.pointers.destroy(id);
+        self.remove_shell_window(id);
         if self.close_press.is_some_and(|(pressed, _)| pressed == id)
             || self.size_press.is_some_and(|(pressed, _, _)| pressed == id)
         {
@@ -2878,6 +3132,11 @@ impl<'a> Session<'a> {
         Ok(())
     }
     pub fn remove_owner(&mut self, owner: u32) {
+        self.clipboard.remove_owner(owner);
+        self.pointers.remove_owner(owner);
+        if let Some(peer) = self.input_peer(owner) {
+            let _ = self.link_input(owner, peer, false);
+        }
         for grant in &mut self.startup_grants {
             if *grant == Some(owner) {
                 *grant = None;
@@ -2885,7 +3144,7 @@ impl<'a> Session<'a> {
         }
         for item in &mut self.delivered_keys {
             if item.0 == owner {
-                *item = (0, [0; 4]);
+                *item = (0, KeySnapshot::default());
             }
         }
         while let Some(id) = self
@@ -3126,6 +3385,9 @@ impl<'a> Session<'a> {
             .copied()
             .ok_or(Error::Handle)
     }
+    pub fn brush_color(&self, owner: u32, id: u32) -> Result<u32, Error> {
+        Ok(color(self.object(owner, id, 2)?.value))
+    }
     pub fn create_gdi(&mut self, owner: u32, kind: u8, value: u32) -> Result<u32, Error> {
         if kind != 2 {
             return Err(Error::Handle);
@@ -3293,6 +3555,16 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+    pub fn font_details(&self, owner: u32, font: u32, entry: u32) -> Result<deados_abi::FontDetails, Error> {
+        if entry != 0 {
+            return self.font.catalog_details(entry - 1).ok_or(Error::Font);
+        }
+        let selection = self.object(owner, font, 1)?.value;
+        self.font.details(selection).ok_or(Error::Font)
+    }
+    pub fn dc_background(&self, owner: u32, dc: u32) -> Result<u32, Error> {
+        Ok(color(self.dc_window(owner, dc)?.0.background_color))
+    }
     pub fn font_extent(
         &self,
         owner: u32,
@@ -3400,6 +3672,62 @@ impl<'a> Session<'a> {
         let window = *window;
         self.repaint_frame(window)
     }
+    pub fn pixel(
+        &mut self,
+        owner: u32,
+        id: u32,
+        point: (i32, i32),
+        value: Option<u32>,
+    ) -> Result<u32, Error> {
+        let (dc, w) = self.dc_window(owner, id)?;
+        let (left, top, client) = dc.geometry(w);
+        let (x, y) = point;
+        if !(0..client.right).contains(&x) || !(0..client.bottom).contains(&y) {
+            return Err(Error::Geometry);
+        }
+        let offset = w.offset + ((top + y as usize) * w.width as usize + left + x as usize) * 4;
+        let bytes = &mut self.arena[offset..offset + 4];
+        if let Some(rgb) = value {
+            bytes.copy_from_slice(&color(rgb).to_le_bytes());
+            self.mark_dc_dirty(owner, id)?;
+            return Ok(rgb & 0x00ff_ffff);
+        }
+        Ok(color(u32::from_le_bytes(bytes.try_into().unwrap())))
+    }
+
+    pub fn draw_icon(
+        &mut self,
+        owner: u32,
+        id: u32,
+        point: (i32, i32),
+        icon: &deados_abi::CaptionIcon,
+    ) -> Result<(), Error> {
+        let (dc, w) = self.dc_window(owner, id)?;
+        let (left, top, client) = dc.geometry(w);
+        let start = w.offset + (top * w.width as usize + left) * 4;
+        let mut surface = Surface::new(
+            &mut self.arena[start..w.offset + w.bytes],
+            client.right as u32,
+            client.bottom as u32,
+            w.width as usize * 4,
+        )
+        .map_err(|_| Error::Geometry)?;
+        let mut dirty = false;
+        for (i, &pixel) in icon.iter().enumerate() {
+            let x = point.0.saturating_add((i % 16) as i32) as u32;
+            let y = point.1.saturating_add((i / 16) as i32) as u32;
+            if let Some(previous) = surface.read(x, y) {
+                let mask = if pixel & 0x80000000 != 0 { previous } else { 0 };
+                surface.write(x, y, mask ^ (pixel & 0xffffff));
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.mark_dc_dirty(owner, id)?;
+        }
+        Ok(())
+    }
+
     pub fn focus_rect(&mut self, owner: u32, id: u32, rect: Rect) -> Result<(), Error> {
         let (dc, w) = self.dc_window(owner, id)?;
         let (left, top, client) = dc.geometry(w);
@@ -3496,6 +3824,29 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+    /// USER owns precise client bands. A show from another process can
+    /// supersede them with a full repaint, even after dequeuing WM_PAINT.
+    pub fn paint_state(&mut self, owner: u32, id: u32, action: u64) -> Result<bool, Error> {
+        let index = self.index(owner, id)?;
+        let full = self.windows[index].unwrap().full_paint;
+        match action {
+            0 => return Ok(full),
+            1 => self.invalidate(owner, id)?,
+            2 => {
+                if let Some(i) = self.queue[..self.queued].iter().position(|q| {
+                    q.is_some_and(|v| {
+                        v.owner == owner && v.message.window == u64::from(id) && v.category == 0x20
+                    })
+                }) {
+                    self.remove_message(i);
+                }
+            }
+            _ => return Err(Error::Handle),
+        }
+        self.windows[index].as_mut().unwrap().full_paint = false;
+        Ok(full)
+    }
+
     pub fn invalidate(&mut self, owner: u32, id: u32) -> Result<(), Error> {
         let w = self.windows[self.index(owner, id)?].unwrap();
         self.send(w, 15, 0, 0, 0)
@@ -3527,7 +3878,7 @@ impl<'a> Session<'a> {
         });
         Ok(timer.max(1))
     }
-    pub fn tick(&mut self, now: u64) {
+    pub fn tick(&mut self, now: u64) -> bool {
         self.input_time = now as u32;
         for index in 0..self.timers.len() {
             if let Some(timer) = self.timers[index] {
@@ -3551,6 +3902,8 @@ impl<'a> Session<'a> {
                 }
             }
         }
+        self.track_pointer(now);
+        self.flash_tick(now)
     }
     pub fn kill_timer(&mut self, owner: u32, id: u32, timer: u64) -> Result<bool, Error> {
         self.index(owner, id)?;

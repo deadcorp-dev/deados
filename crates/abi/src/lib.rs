@@ -13,10 +13,16 @@ pub const fn ascii_wide<const N: usize>(text: &str) -> [u16; N] {
     }
     output
 }
+pub mod registry;
+pub const REGISTRY_SERVICE: u64 = 0x1020;
+pub const ADMIN_MEMBERSHIP_SERVICE: u64 = 0x1021;
 pub const GUI_SERVICE: u64 = 0x1000;
 pub const FILE_REPLACE_SERVICE: u64 = 0x1001;
 pub const TICK_SERVICE: u64 = 0x1002;
 pub const MODULE_SERVICE: u64 = 0x1003;
+/// Module-service status: another thread owns the process loader. The caller
+/// waits with thread service 13 and retries; it never reaches applications.
+pub const LOADER_BUSY: u32 = 0xffff_0001;
 // Clock values only: operation 0 UTC FILETIME, 1 performance count, 2 frequency.
 pub const CLOCK_SERVICE: u64 = 0x1004;
 // Current-process error-mode state: operation 0 read, 1 replace, returning old.
@@ -26,7 +32,8 @@ pub const PROCESS_SNAPSHOT_SERVICE: u64 = 0x1006;
 pub const SYSTEM_TIMES_SERVICE: u64 = 0x1007;
 /// NtQuerySystemInformation's processor-performance subset.
 pub const PROCESSOR_TIMES_SERVICE: u64 = 0x100d;
-/// Private thread creation, current-thread exit and exit-status query.
+/// Private thread creation, current-thread exit and exit-status query;
+/// operation 13 waits while another thread owns the process loader.
 pub const THREAD_SERVICE: u64 = 0x100e;
 /// CPU-local query; no World or user argument buffers are accessed.
 pub const CURRENT_PROCESSOR_SERVICE: u64 = 0x100f;
@@ -38,7 +45,18 @@ pub const SYNC_RESET_EVENT: u64 = 2;
 pub const SYNC_RELEASE_MUTEX: u64 = 3;
 pub const SYNC_RELEASE_SEMAPHORE: u64 = 4;
 pub const SYNC_OPEN: u64 = 5;
+pub const SYNC_SET_TIMER: u64 = 6;
+pub const SYNC_CANCEL_TIMER: u64 = 7;
+pub const SYNC_CREATE_EX: u64 = 8;
+pub const SYNC_FLUSH_WRITES: u64 = 9;
+pub const SYNC_YIELD: u64 = 10;
 pub const WAIT_MANY_SERVICE: u64 = 0x1011;
+pub const WAIT_ALL: u64 = 1;
+pub const WAIT_ALERTABLE: u64 = 2;
+pub const WAIT_MESSAGES: u64 = 4;
+pub const WAIT_INPUT_AVAILABLE: u64 = 8;
+pub const WAIT_QUEUE_MASK: u64 = 0xffff_0000;
+pub const WAIT_IO_COMPLETION: u32 = 0xc0;
 pub const ADDRESS_WAIT_SERVICE: u64 = 0x1012;
 pub const ADDRESS_WAKE_SERVICE: u64 = 0x1013;
 pub const AFFINITY_SERVICE: u64 = 0x1014;
@@ -47,6 +65,51 @@ pub const MEMORY_QUERY_SERVICE: u64 = 0x1016;
 pub const SECTION_SERVICE: u64 = 0x1017;
 /// Private KERNEL32 working-set trim transport; 0=quota trim, 1=PSAPI trim.
 pub const WORKING_SET_SERVICE: u64 = 0x1018;
+/// Private NTDLL exception transport. Operation 0 is NtContinue (context,
+/// alert); operation 1 is NtRaiseException (record, context, first chance).
+/// Records and contexts use the caller's own machine layout. A successful
+/// call resumes the thread at the context or its exception dispatcher.
+pub const EXCEPTION_SERVICE: u64 = 0x101a;
+/// Same-process user APC transport. Operation 0 queues (thread, callback,
+/// data). Operation 1 copies and removes the current thread's first APC.
+pub const APC_SERVICE: u64 = 0x101b;
+/// Global string atom service. Operations 0 and 1 add and look up a
+/// counted UTF-16 name. Operation 2 drops a reference to an atom ID.
+pub const ATOM_SERVICE: u64 = 0x101c;
+/// Counted application diagnostics for the system serial debug sink.
+pub const DEBUG_STRING_SERVICE: u64 = 0x101d;
+pub const DEBUG_STRING_UNITS: usize = 512;
+/// Process handle, source, destination, length and optional caller-sized count.
+pub const READ_PROCESS_MEMORY_SERVICE: u64 = 0x101f;
+pub const HANDLE_SERVICE: u64 = 0x101e;
+pub const HANDLE_DUPLICATE: u64 = 0;
+pub const HANDLE_GET_INFORMATION: u64 = 1;
+pub const HANDLE_SET_INFORMATION: u64 = 2;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HandleDuplicate {
+    pub source_process: u64,
+    pub source: u64,
+    pub target_process: u64,
+    pub output: u64,
+    pub desired_access: u32,
+    pub inherit: u32,
+    pub options: u32,
+    pub reserved: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<HandleDuplicate>() == 48);
+    assert!(core::mem::offset_of!(HandleDuplicate, output) == 24);
+    assert!(core::mem::offset_of!(HandleDuplicate, desired_access) == 32);
+};
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserApc {
+    pub callback: u64,
+    pub data: u64,
+}
+/// Byte offset of the exception record from RSP at the native dispatcher entry.
+pub const NATIVE_EXCEPTION_RECORD_OFFSET: u64 = 0x4f0;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SectionCreate {
@@ -165,6 +228,25 @@ const _: () = {
     assert!(core::mem::offset_of!(SectionImageInformation, loader_flags) == 52);
     assert!(core::mem::offset_of!(SectionImageInformation, image_file_size) == 56);
     assert!(core::mem::offset_of!(SectionImageInformation, checksum) == 60);
+};
+
+/// I386 MEMORY_BASIC_INFORMATION (winnt.h). No PartitionId on I386.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemoryBasicInformation32 {
+    pub base: u32,
+    pub allocation_base: u32,
+    pub allocation_protection: u32,
+    pub region_size: u32,
+    pub state: u32,
+    pub protection: u32,
+    pub kind: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<MemoryBasicInformation32>() == 28);
+    assert!(core::mem::align_of::<MemoryBasicInformation32>() == 4);
+    assert!(core::mem::offset_of!(MemoryBasicInformation32, region_size) == 12);
+    assert!(core::mem::offset_of!(MemoryBasicInformation32, kind) == 24);
 };
 
 /// AMD64 MemoryBasicInformation output. Padding is explicitly initialized.
@@ -328,6 +410,21 @@ const _: () = assert!(core::mem::offset_of!(NetworkDiagnosticsV3, chipset_flags)
 /// Logical drive query: operation 0 returns assigned-letter bitmask;
 /// operation ASCII uppercase letter writes the retained volume descriptor.
 pub const VOLUME_QUERY_SERVICE: u64 = 0x100c;
+/// Returns the boot namespace total and available 512-byte units.
+pub const BOOT_SPACE_SERVICE: u64 = 0x1022;
+/// Private synchronous stream transport. Successful transfers return
+/// (bytes available before the read, bytes transferred) in the two halves.
+pub const STREAM_SERVICE: u64 = 0x1023;
+pub const PIPE_CREATE: u64 = 0;
+pub const PIPE_QUERY: u64 = 1;
+pub const PIPE_READ: u64 = 2;
+pub const PIPE_WRITE: u64 = 3;
+pub const PIPE_PEEK: u64 = 4;
+pub const RANGE_SHARED: u64 = 5;
+pub const RANGE_EXCLUSIVE: u64 = 6;
+pub const RANGE_UNLOCK: u64 = 7;
+pub const STREAM_ERROR: u64 = 1 << 63;
+pub const STREAM_WAIT: u64 = u64::MAX;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VolumeQuery {
@@ -380,8 +477,14 @@ pub struct ModuleRequest {
     // 5 PE metadata (ordinal 0..15 directories, 16 size, 17 entry);
     // 6 next callback (flags 0 attach, 1 detach; name points to ModuleInitialization),
     // 7 acknowledge callback (module, flags success), 8 finish/abort transaction
-    // (flags 0 commit, 1 rollback), 9 begin process detach, 10 loader phase;
-    // 11 mapped module containing the address in name (zero when absent).
+    // (flags 0 commit, 1 rollback), 9 begin process detach, 10 loader phase
+    // owned by the caller; 11 mapped module containing the address in name
+    // (zero when absent); 12 module path; 13 startup TLS; 14 begin a thread
+    // notification pass (flags 0 attach, 1 detach; result 0 when none is
+    // due); 15 disable thread notifications for module; 16 DLL search
+    // directory (name 0 restores the default search, otherwise name/units
+    // address caller-owned text kept until replaced; zero units only removes
+    // the current directory).
     pub operation: u32,
     pub flags: u32,
     pub module: u64,
@@ -398,6 +501,22 @@ pub struct ModuleInitialization {
     pub reason: u32,
     pub static_load: u32,
 }
+/// Internal loader packet for a startup module with static TLS.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ModuleTls {
+    pub module: u64,
+    pub template_rva: u32,
+    pub initialized: u32,
+    pub index_rva: u32,
+    pub block_offset: u32,
+    pub callbacks_rva: u32,
+    pub callback_count: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<ModuleTls>() == 32);
+    assert!(core::mem::offset_of!(ModuleTls, block_offset) == 20);
+};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FilePath {
@@ -489,6 +608,141 @@ pub const DISPLAY_CHANGE: u64 = 62;
 /// Replace an owned caption's 16x16 mask/XOR image. A null image clears it.
 /// Each pixel stores AND in bit 31 and RGB XOR in bits 0..23.
 pub const CAPTION_ICON: u64 = 63;
+pub const KEYBOARD_STATE: u64 = 64;
+pub const ASYNC_KEY_STATE: u64 = 65;
+pub const WINDOW_GEOMETRY: u64 = 66;
+pub const CURSOR_POSITION: u64 = 67;
+pub const WINDOW_AT_POINT: u64 = 68;
+pub const CHILD_AT_POINT: u64 = 69;
+pub const READ_PIXEL: u64 = 70;
+pub const WRITE_PIXEL: u64 = 71;
+pub const DRAW_ICON: u64 = 72;
+pub const WINDOW_PROPERTY: u64 = 73;
+pub const MOVE_WINDOWS: u64 = 74;
+pub const CLASS_DOUBLE_CLICKS: u64 = 75;
+pub const WINDOW_REGION: u64 = 76;
+pub const SOLID_BRUSH_COLOR: u64 = 77;
+pub const RAISE_CHILD: u64 = 78;
+pub const PEEK_MESSAGE: u64 = 79;
+pub const GUI_THREAD: u64 = 80;
+pub const CLIPBOARD_CONTROL: u64 = 81;
+pub const STRETCH_MODE: u64 = 82;
+pub const CURSOR_MOVE: u64 = 83;
+pub const CURSOR_SHAPE: u64 = 84;
+pub const CURSOR_COUNT: u64 = 85;
+pub const MOUSE_TRACKING: u64 = 86;
+pub const FLASH_CAPTION: u64 = 87;
+pub const FONT_DETAILS: u64 = 88;
+pub const DC_BACKGROUND: u64 = 89;
+pub const PAINT_STATE: u64 = 90;
+pub const REPARENT: u64 = 91;
+pub const INPUT_LINK: u64 = 92;
+pub const ALERT_TONE: u64 = 93;
+pub const SHELL_HOST: u64 = 94;
+pub const SHELL_POS: u64 = 5;
+pub const SHELL_SELECT: u64 = 6;
+pub const SHELL_REFRESH: u64 = 7;
+pub const SHELL_NOTIFY: u64 = 8;
+pub type ShellPath = [u16; 260];
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShellIcon {
+    pub window: u32,
+    pub id: u32,
+    pub flags: u32,
+    pub callback: u32,
+    pub pixels: CaptionIcon,
+}
+const _: () = assert!(size_of::<ShellIcon>() == 1040);
+
+/// Private physical face information. USER converts it to the caller's
+/// TEXTMETRICW and LOGFONTW layouts.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FontDetails {
+    pub name: [u16; 32],
+    pub height: i32,
+    pub ascent: i32,
+    pub pixels: i32,
+    pub line_gap: i32,
+    pub average: i32,
+    pub maximum: i32,
+    pub weight: i32,
+    pub first: u16,
+    pub last: u16,
+    pub default_char: u16,
+    pub break_char: u16,
+    pub pitch: u8,
+    pub bitmap: u8,
+    pub glyphs: u16,
+}
+const _: () = assert!(core::mem::size_of::<FontDetails>() == 104);
+
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct CursorGlyph {
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub opaque: [u16; 16],
+    pub white: [u16; 16],
+}
+const _: () = assert!(core::mem::size_of::<CursorGlyph>() == 68);
+
+pub const CLIP_OPEN: u64 = 1;
+pub const CLIP_CLOSE: u64 = 2;
+pub const CLIP_EMPTY: u64 = 3;
+pub const CLIP_ACCESS: u64 = 4;
+pub const CLIP_PUBLISH: u64 = 5;
+pub const ASYNC_SHOW: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MessageFilter {
+    pub window: u32,
+    pub first: u32,
+    pub last: u32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<MessageFilter>() == 16);
+
+pub const MAX_MOVES: usize = 64;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Placement {
+    pub window: u32,
+    pub position: MoveWindow,
+}
+const _: () = assert!(core::mem::size_of::<Placement>() == 24);
+
+pub const PROP_GET: u64 = 0;
+pub const PROP_SET: u64 = 1;
+pub const PROP_REMOVE: u64 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PropertyRequest {
+    pub name: u64,
+    pub length: u64,
+    pub value: u64,
+}
+const _: () = assert!(core::mem::size_of::<PropertyRequest>() == 24);
+
+pub const TASKBAR_HEIGHT: i32 = 28;
+
+/// Read-only USER geometry in screen coordinates. WINDOW_INFO retains its
+/// original buffer size for existing clients.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WindowGeometry {
+    pub bounds: Rect,
+    pub client: Rect,
+    pub parent: u32,
+    pub owner: u32,
+    pub enabled: u32,
+    pub popup: u32,
+}
+const _: () = assert!(core::mem::size_of::<WindowGeometry>() == 48);
 pub type CaptionIcon = [u32; 16 * 16];
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -519,6 +773,10 @@ pub struct MoveWindow {
     pub height: i32,
     pub repaint: u32,
 }
+/// Flags in the internal MoveWindow repaint field. Bit zero keeps its original meaning.
+pub const MOVE_REPAINT: u32 = 1;
+pub const MOVE_DISCARD: u32 = 2;
+pub const MOVE_CLIENT_ONLY: u32 = 4;
 pub const FRAME_BORDER: i32 = 3;
 pub const CAPTION_HEIGHT: i32 = 19;
 pub const MENU_BAR_HEIGHT: i32 = 19;
@@ -677,6 +935,9 @@ pub struct Fill {
     pub rect: Rect,
     pub brush: u64,
 }
+/// Win32 priority-class bits carried unchanged in Spawn.flags.
+pub const PRIORITY_CLASS_MASK: u32 = 0x20 | 0x40 | 0x80 | 0x100 | 0x4000 | 0x8000;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Spawn {
@@ -692,6 +953,7 @@ pub struct Spawn {
     pub environment: u64,
     pub environment_units: u32,
     pub reserved3: u32,
+    /// Points to Spawned32 for a 32-bit caller or Spawned for a 64-bit caller.
     pub output: u64,
 }
 #[repr(C)]
@@ -702,3 +964,24 @@ pub struct Spawned {
     pub pid: u32,
     pub tid: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spawned32 {
+    pub process: u32,
+    pub thread: u32,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<Spawn>() == 72);
+    assert!(offset_of!(Spawn, output) == 64);
+    assert!(size_of::<Spawned>() == 24);
+    assert!(offset_of!(Spawned, thread) == 8);
+    assert!(offset_of!(Spawned, pid) == 16);
+    assert!(size_of::<Spawned32>() == 16);
+    assert!(offset_of!(Spawned32, thread) == 4);
+    assert!(offset_of!(Spawned32, pid) == 8);
+};

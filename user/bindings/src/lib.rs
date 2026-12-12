@@ -4,6 +4,7 @@
 //! live in the separately loaded runtime providers.
 #![no_std]
 
+pub mod advapi32;
 pub mod cfgmgr32;
 pub mod comctl32;
 pub mod comdlg32;
@@ -13,12 +14,18 @@ pub mod gdi32;
 pub mod iphlpapi;
 pub mod kernel32;
 pub mod ntdll;
+pub mod ole32;
+pub mod oleaut32;
+pub mod rpcrt4;
 pub mod shell32;
 pub mod types;
+pub use exception::{Context, ExceptionFilter, ExceptionPointers, ExceptionRecord};
+#[cfg(target_arch = "x86_64")]
 pub use exception::{
-    Context, DispatcherContext, ExceptionFilter, ExceptionPointers, ExceptionRecord,
-    ExceptionRoutine, NonvolatileContextPointers, RuntimeFunction, ScopeRecord,
+    DispatcherContext, ExceptionRoutine, NonvolatileContextPointers, RuntimeFunction, ScopeRecord,
 };
+#[cfg(target_arch = "x86")]
+pub use exception::{ExceptionRegistration, FloatingSaveArea};
 pub mod user32;
 
 pub use gdi32::*;

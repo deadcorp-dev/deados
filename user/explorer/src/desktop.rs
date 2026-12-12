@@ -10,7 +10,7 @@ const WIDTH: i32 = 96;
 const ROW: i32 = 76;
 const ITEMS: [(Icon, &str); 4] = [
     (Icon::Computer, "My Computer"),
-    (Icon::Network, "Network"),
+    (Icon::Network, "My Network Places"),
     (Icon::RecycleBin, "Recycle Bin"),
     (Icon::CommandPrompt, "Command Prompt"),
 ];
@@ -118,43 +118,54 @@ unsafe fn paint(window: Handle) {
                 }
             }
             blit(dc, x, y + 8, 32, 32, &pixels);
-            let units = wide(label);
-            let count = units.len() as i32 - 1;
-            let mut size = Size::default();
-            GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut size);
-            let width = (size.width + 4).clamp(4, WIDTH);
-            let mut rect = Rect {
-                left: (WIDTH - width) / 2,
-                top: y + 43,
-                right: (WIDTH + width) / 2,
-                bottom: y + 59,
+            let lines: &[&str] = match icon {
+                Icon::Network => &["My Network", "Places"],
+                _ => &[label],
             };
-            if SELECTED == Some(index) {
-                FillRect(dc, &rect, GetSysColorBrush(13));
-            } else if p.background != 0 {
-                let mut shadow = Rect {
-                    left: rect.left + 1,
-                    right: rect.right + 1,
-                    top: rect.top + 1,
-                    bottom: rect.bottom + 1,
+            for (row, line) in lines.iter().enumerate() {
+                let (top, height) = if lines.len() == 2 {
+                    (41 + 14 * row as i32, 14)
+                } else {
+                    (43, 16)
                 };
-                SetTextColor(dc, 0);
+                let units = wide(line);
+                let count = units.len() as i32 - 1;
+                let mut size = Size::default();
+                GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut size);
+                let width = (size.width + 4).clamp(4, WIDTH);
+                let mut rect = Rect {
+                    left: (WIDTH - width) / 2,
+                    top: y + top,
+                    right: (WIDTH + width) / 2,
+                    bottom: y + top + height,
+                };
+                if SELECTED == Some(index) {
+                    FillRect(dc, &rect, GetSysColorBrush(13));
+                } else if p.background != 0 {
+                    let mut shadow = Rect {
+                        left: rect.left + 1,
+                        right: rect.right + 1,
+                        top: rect.top + 1,
+                        bottom: rect.bottom + 1,
+                    };
+                    SetTextColor(dc, 0);
+                    DrawTextW(
+                        dc,
+                        units.as_ptr(),
+                        count,
+                        &mut shadow,
+                        DT_SINGLELINE | DT_VCENTER | 1 | DT_NOPREFIX,
+                    );
+                }
+                SetTextColor(dc, GetSysColor(14));
                 DrawTextW(
                     dc,
                     units.as_ptr(),
                     count,
-                    &mut shadow,
+                    &mut rect,
                     DT_SINGLELINE | DT_VCENTER | 1 | DT_NOPREFIX,
                 );
             }
-            SetTextColor(dc, GetSysColor(14));
-            DrawTextW(
-                dc,
-                units.as_ptr(),
-                count,
-                &mut rect,
-                DT_SINGLELINE | DT_VCENTER | 1 | DT_NOPREFIX,
-            );
         }
         SetBkMode(dc, mode);
         if !old.is_null() {

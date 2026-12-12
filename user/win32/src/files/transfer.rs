@@ -1,0 +1,270 @@
+//! Win32 attribute, copy and rename operations on synchronous file handles.
+use super::*;
+
+#[repr(C)]
+#[derive(Default)]
+struct BasicInformation {
+    creation: i64,
+    access: i64,
+    write: i64,
+    change: i64,
+    attributes: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+struct RenameInformation {
+    replace: u32,
+    root: Handle,
+    bytes: u32,
+    name: [u16; 512],
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<BasicInformation>() == 40);
+    assert!(offset_of!(BasicInformation, attributes) == 32);
+    assert!(offset_of!(RenameInformation, root) == size_of::<Handle>());
+    assert!(offset_of!(RenameInformation, name) == 2 * size_of::<Handle>() + 4);
+    assert!(size_of::<RenameInformation>() == 1024 + 3 * size_of::<Handle>());
+};
+
+fn query_basic(handle: Handle) -> Result<BasicInformation, i32> {
+    let mut info = BasicInformation::default();
+    let mut io = IoStatusBlock::default();
+    let status = unsafe { NtQueryInformationFile(handle, &mut io, (&raw mut info).cast(), 40, 4) };
+    if status < 0 { Err(status) } else { Ok(info) }
+}
+
+fn set_basic(handle: Handle, attributes: u32, write: i64) -> i32 {
+    let info = BasicInformation {
+        attributes,
+        write,
+        ..Default::default()
+    };
+    let mut io = IoStatusBlock::default();
+    unsafe { NtSetInformationFile(handle, &mut io, (&raw const info).cast(), 40, 4) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32 {
+    let mut buffer = [0; 512];
+    let length = match unsafe { path(name, &mut buffer) } {
+        Ok(length) => length,
+        Err(status) => return failure(status),
+    };
+    // Windows accepts a trailing separator even for a regular file here.
+    let mut native = &buffer[..length];
+    if length > 7 && native.last() == Some(&92) {
+        native = &native[..length - 1];
+    }
+    let handle = match open_native(native, 0x100100, 0x4020) {
+        Ok(handle) => handle,
+        Err(status) => return failure(status),
+    };
+    // Win32 ignores DIRECTORY. Native zero leaves attributes unchanged,
+    // whereas a Win32 zero resets the file to NORMAL.
+    let status = set_basic(handle, (attributes & !16) | 0x80, 0);
+    let closed = unsafe { ntdll::NtClose(handle) };
+    if status < 0 {
+        failure(status)
+    } else if closed < 0 {
+        failure(closed)
+    } else {
+        1
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MoveFileW(from: *const u16, to: *const u16) -> i32 {
+    unsafe { MoveFileExW(from, to, 2) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
+    if flags & !11 != 0 {
+        return failure(0xc00000bbu32 as i32);
+    }
+    let mut packet = RenameInformation {
+        replace: flags & 1,
+        root: 0,
+        bytes: 0,
+        name: [0; 512],
+    };
+    let units = match unsafe { path(to, &mut packet.name) } {
+        Ok(n) => n,
+        Err(status) => return failure(status),
+    };
+    packet.bytes = (units * 2) as u32;
+    let handle = unsafe { open(from, 0x110000, 7, ptr::null(), 3, 0x02000000, 0) };
+    if handle == usize::MAX {
+        return 0;
+    }
+    // Holding the current directory also blocks a rename of its ancestors.
+    let current = current_directory_handle();
+    let mut io = IoStatusBlock::default();
+    let status = if current
+        .is_some_and(|h| file_identity(h).is_ok_and(|id| file_identity(handle) == Ok(id)))
+    {
+        0xc0000043u32 as i32
+    } else {
+        unsafe {
+            NtSetInformationFile(
+                handle,
+                &mut io,
+                (&raw const packet).cast(),
+                (core::mem::offset_of!(RenameInformation, name) as u32) + packet.bytes,
+                10,
+            )
+        }
+    };
+    if let Some(h) = current {
+        unsafe { ntdll::NtClose(h) };
+    }
+    let closed = unsafe { ntdll::NtClose(handle) };
+    if status as u32 == 0xc0000035 {
+        unsafe { crate::SetLastError(183) };
+        0
+    } else if status < 0 {
+        failure(status)
+    } else if closed < 0 {
+        failure(closed)
+    } else {
+        1
+    }
+}
+
+fn transfer(
+    input: Handle,
+    output: Handle,
+    buffer: &mut [u8],
+    mut remaining: u64,
+) -> Result<(), u32> {
+    while remaining != 0 {
+        let request = remaining.min(buffer.len() as u64) as u32;
+        let mut read = 0;
+        if unsafe {
+            ReadFile(
+                input,
+                buffer.as_mut_ptr().cast(),
+                request,
+                &mut read,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(unsafe { crate::GetLastError() });
+        }
+        if read == 0 {
+            return Err(38);
+        }
+        let mut written = 0;
+        while written < read {
+            let mut count = 0;
+            if unsafe {
+                WriteFile(
+                    output,
+                    buffer[written as usize..].as_ptr().cast(),
+                    read - written,
+                    &mut count,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(unsafe { crate::GetLastError() });
+            }
+            if count == 0 {
+                return Err(29);
+            }
+            written += count;
+        }
+        remaining -= u64::from(read);
+    }
+    Ok(())
+}
+
+unsafe fn copy_to(input: Handle, destination: *const u16, exclusive: bool) -> Result<(), u32> {
+    let source = query_basic(input).map_err(status_error)?;
+    let mut size = 0;
+    if unsafe { GetFileSizeEx(input, &mut size) } == 0 {
+        return Err(unsafe { crate::GetLastError() });
+    }
+    let mut buffer = Vec::new();
+    let length = size.min(65536) as usize;
+    buffer.try_reserve_exact(length).map_err(|_| 8u32)?;
+    buffer.resize(length, 0);
+
+    // Request DELETE only on a newly created file so a failed copy can
+    // remove that exact object without a second path lookup.
+    let mut output = unsafe { open(destination, 0x40010000, 3, ptr::null(), 1, 0, 0) };
+    let created = output != usize::MAX;
+    if !created {
+        let error = unsafe { crate::GetLastError() };
+        if error != 80 || exclusive {
+            return Err(error);
+        }
+        output = unsafe { open(destination, 0x40000000, 3, ptr::null(), 3, 0, 0) };
+        if output == usize::MAX {
+            return Err(unsafe { crate::GetLastError() });
+        }
+    }
+    let result = (|| {
+        if !created {
+            if file_identity(input).map_err(status_error)?
+                == file_identity(output).map_err(status_error)?
+            {
+                return Err(32);
+            }
+            let target = query_basic(output).map_err(status_error)?;
+            if target.attributes & 6 & !source.attributes != 0 {
+                return Err(5);
+            }
+            // Check the volume's length limit before changing any bytes.
+            let mut io = IoStatusBlock::default();
+            let status =
+                unsafe { NtSetInformationFile(output, &mut io, (&raw const size).cast(), 8, 20) };
+            if status < 0 {
+                return Err(status_error(status));
+            }
+        }
+        transfer(input, output, &mut buffer, size as u64)?;
+        // The Windows NTFS copy preserves last write time, adds ARCHIVE
+        // and omits the source's OFFLINE and NOT_CONTENT_INDEXED bits.
+        let attributes = (source.attributes & 0x1a0127) | 32;
+        let status = set_basic(output, attributes, source.write);
+        if status < 0 {
+            Err(status_error(status))
+        } else {
+            Ok(())
+        }
+    })();
+    if created && result.is_err() {
+        let mut io = IoStatusBlock::default();
+        let delete = 1u8;
+        unsafe { NtSetInformationFile(output, &mut io, (&raw const delete).cast(), 1, 13) };
+    }
+    let closed = unsafe { ntdll::NtClose(output) };
+    result?;
+    if closed < 0 {
+        Err(status_error(closed))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CopyFileW(
+    from: *const u16,
+    to: *const u16,
+    fail_if_exists: i32,
+) -> i32 {
+    let input = unsafe { open(from, 0x80000000, 7, ptr::null(), 3, 0, 0) };
+    if input == usize::MAX {
+        return 0;
+    }
+    let result = unsafe { copy_to(input, to, fail_if_exists != 0) };
+    let closed = unsafe { ntdll::NtClose(input) };
+    let error = result.err().unwrap_or_else(|| status_error(closed));
+    unsafe { crate::SetLastError(error) };
+    i32::from(error == 0)
+}

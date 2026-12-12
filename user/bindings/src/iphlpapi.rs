@@ -29,6 +29,17 @@ pub struct IpAdapterInfo {
     pub lease_obtained: i64,
     pub lease_expires: i64,
 }
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(core::mem::size_of::<IpAddressString>() == 40);
+    assert!(core::mem::size_of::<IpAdapterInfo>() == 648);
+    assert!(core::mem::align_of::<IpAdapterInfo>() == 8);
+    assert!(core::mem::offset_of!(IpAdapterInfo, name) == 8);
+    assert!(core::mem::offset_of!(IpAdapterInfo, current_ip_address) == 424);
+    assert!(core::mem::offset_of!(IpAdapterInfo, ip_address_list) == 428);
+    assert!(core::mem::offset_of!(IpAdapterInfo, lease_obtained) == 632);
+};
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(core::mem::size_of::<IpAddressString>() == 48);
     assert!(core::mem::size_of::<IpAdapterInfo>() == 704);

@@ -1,17 +1,38 @@
 //! Public module APIs over the process owner's real catalogue and mappings.
 use crate::{Handle, SetLastError, process::units};
-use core::{arch::asm, ffi::c_void};
-use deados_abi::{MODULE_SERVICE, ModuleRequest};
-pub(crate) fn request(mut packet: ModuleRequest) -> Result<usize, u32> {
+use core::ffi::c_void;
+use deados_abi::{LOADER_BUSY, MODULE_SERVICE, ModuleRequest};
+/// A loader operation while another thread owns the process loader waits
+/// for that transaction to end and retries, like the NT loader lock.
+pub(crate) fn request(packet: ModuleRequest) -> Result<usize, u32> {
+    request_wide(packet).map(|value| value as usize)
+}
+
+// A lookup or retained startup module must not finish its caller's
+// transaction and recursively run the remaining initialization callbacks.
+fn in_callback() -> Result<bool, u32> {
+    request(ModuleRequest {
+        operation: 10,
+        ..ModuleRequest::default()
+    })
+    .map(|phase| phase != 0)
+}
+
+/// The kernel's whole 64-bit output. Some operations pack two 32-bit values,
+/// which a 32-bit `usize` would truncate.
+fn request_wide(mut packet: ModuleRequest) -> Result<u64, u32> {
     let mut output = 0u64;
     packet.output = (&raw mut output) as u64;
-    let status: u64;
-    unsafe {
-        asm!("syscall",inlateout("rax")MODULE_SERVICE=>status,in("r10")(&raw const packet) as u64,
-        lateout("rcx")_,lateout("r11")_,options(nostack));
+    let mut status: u64;
+    loop {
+        status = unsafe { crate::arch::service(MODULE_SERVICE, &[(&raw const packet) as u64]) } as u32 as u64;
+        if status != u64::from(LOADER_BUSY) {
+            break;
+        }
+        unsafe { crate::ntdll::invoke(deados_abi::THREAD_SERVICE, 13, 0, 0, 0, 0, 0) };
     }
     if status == 0 {
-        Ok(output as usize)
+        Ok(output)
     } else {
         Err(status as u32)
     }
@@ -20,12 +41,12 @@ pub(crate) fn request(mut packet: ModuleRequest) -> Result<usize, u32> {
 /// A checked module data-directory descriptor. No image-wide Rust slice is
 /// formed: PE section gaps need not be mapped or readable.
 pub(crate) fn directory(module: Handle, index: u32) -> Result<Option<deados_pe::Directory>, u32> {
-    let value = request(ModuleRequest {
+    let value = request_wide(ModuleRequest {
         operation: 5,
         module: module as u64,
         ordinal: index,
         ..ModuleRequest::default()
-    })? as u64;
+    })?;
     Ok((value != 0).then_some(deados_pe::Directory {
         rva: value as u32,
         bytes: (value >> 32) as u32,
@@ -80,6 +101,17 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, file: Handle, fla
         unsafe { SetLastError(206) };
         return 0;
     };
+    if text.is_empty() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let nested = match in_callback() {
+        Ok(value) => value,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            return 0;
+        }
+    };
     match request(ModuleRequest {
         operation: 1,
         flags,
@@ -87,6 +119,7 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, file: Handle, fla
         units: text.len() as u32,
         ..ModuleRequest::default()
     }) {
+        Ok(handle) if nested => handle,
         Ok(handle) => match crate::loader::finish_loading() {
             Ok(()) => handle,
             Err(error) => {
@@ -101,12 +134,29 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, file: Handle, fla
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn GetProcAddress(module: Handle, symbol: *const u8) -> *const c_void {
-    let nested = match request(ModuleRequest {
-        operation: 10,
+pub unsafe extern "system" fn LoadLibraryW(name: *const u16) -> Handle {
+    unsafe { LoadLibraryExW(name, 0, 0) }
+}
+/// TRUE leaves the last error unchanged. A module with static TLS keeps its
+/// thread notifications; an unknown module fails with ERROR_MOD_NOT_FOUND.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DisableThreadLibraryCalls(module: Handle) -> i32 {
+    match request(ModuleRequest {
+        operation: 15,
+        module: module as u64,
         ..ModuleRequest::default()
     }) {
-        Ok(phase) => phase != 0,
+        Ok(_) => 1,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetProcAddress(module: Handle, symbol: *const u8) -> *const c_void {
+    let nested = match in_callback() {
+        Ok(value) => value,
         Err(error) => {
             unsafe { SetLastError(error) };
             return core::ptr::null();
@@ -168,6 +218,22 @@ pub unsafe extern "system" fn FreeLibrary(module: Handle) -> i32 {
         }
     }
 }
+/// A module's full path, NUL-terminated, for provider callers; it does not
+/// change the last error.
+pub(crate) fn file_name(module: Handle, output: &mut [u16; 512]) -> Result<usize, u32> {
+    request(ModuleRequest {
+        operation: 12,
+        module: module as u64,
+        name: output.as_mut_ptr() as u64,
+        units: output.len() as u32,
+        ..ModuleRequest::default()
+    })
+}
+
+/// The module's full path, NUL-terminated, into at most `size` units.
+/// Truncation keeps a NUL-terminated prefix and reports `size` with
+/// ERROR_INSUFFICIENT_BUFFER; success sets the last error to zero, as
+/// Windows does. An unwritable buffer faults like the native copy.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetModuleFileNameW(
     module: Handle,
@@ -176,10 +242,6 @@ pub unsafe extern "system" fn GetModuleFileNameW(
 ) -> u32 {
     if size == 0 {
         unsafe { SetLastError(122) };
-        return 0;
-    }
-    if buffer.is_null() {
-        unsafe { SetLastError(87) };
         return 0;
     }
     match request(ModuleRequest {
@@ -193,7 +255,160 @@ pub unsafe extern "system" fn GetModuleFileNameW(
             unsafe { SetLastError(122) };
             size
         }
-        Ok(length) => length as u32,
+        Ok(length) => {
+            unsafe { SetLastError(0) };
+            length as u32
+        }
+        Err(998) => {
+            // The kernel could not write the result: store it here instead,
+            // raising the caller's access violation.
+            unsafe { buffer.write_volatile(0) };
+            unsafe { SetLastError(998) };
+            0
+        }
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+
+/// GetModuleFileNameW converted to the ANSI code page, with the same size,
+/// truncation and last-error rules counted in bytes.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetModuleFileNameA(
+    module: Handle,
+    buffer: *mut u8,
+    size: u32,
+) -> u32 {
+    if size == 0 {
+        unsafe { SetLastError(122) };
+        return 0;
+    }
+    let mut wide = [0u16; 512];
+    let length = match file_name(module, &mut wide) {
+        Ok(length) => length,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            return 0;
+        }
+    };
+    let bytes = char::decode_utf16(wide[..length].iter().copied())
+        .map(|value| value.map_or(b'?', crate::nls::codepage::encode_scalar));
+    let count = bytes.clone().count();
+    let copied = count.min(size as usize - 1);
+    for (index, byte) in bytes.take(copied).enumerate() {
+        unsafe { buffer.add(index).write(byte) };
+    }
+    unsafe { buffer.add(copied).write(0) };
+    if count >= size as usize {
+        unsafe { SetLastError(122) };
+        size
+    } else {
+        unsafe { SetLastError(0) };
+        count as u32
+    }
+}
+
+/// An ANSI module name in the UTF-16 form LoadLibraryExW takes. Names the
+/// ANSI_STRING conversion cannot hold fail as on Windows: 65535 bytes or
+/// more with ERROR_FILENAME_EXCED_RANGE, 32767 or more with
+/// ERROR_INVALID_PARAMETER. Longer names than LoadLibraryExW accepts fail
+/// as it would.
+unsafe fn wide_module_name(name: *const u8, output: &mut [u16; 513]) -> Result<*const u16, u32> {
+    if name.is_null() {
+        return Err(87);
+    }
+    let mut length = 0;
+    while unsafe { name.add(length).read() } != 0 {
+        length += 1;
+        if length == 65535 {
+            return Err(206);
+        }
+    }
+    if length >= 32767 {
+        return Err(87);
+    }
+    if length >= output.len() {
+        return Err(206);
+    }
+    for index in 0..length {
+        output[index] = crate::nls::codepage::decode_byte(unsafe { name.add(index).read() });
+    }
+    output[length] = 0;
+    Ok(output.as_ptr())
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadLibraryExA(name: *const u8, file: Handle, flags: u32) -> Handle {
+    let mut wide = [0; 513];
+    match unsafe { wide_module_name(name, &mut wide) } {
+        Ok(name) => unsafe { LoadLibraryExW(name, file, flags) },
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadLibraryA(name: *const u8) -> Handle {
+    unsafe { LoadLibraryExA(name, 0, 0) }
+}
+
+/// The registered DLL directory text, owned here until replaced.
+static mut DLL_DIRECTORY: Option<alloc::boxed::Box<[u16]>> = None;
+static mut DLL_DIRECTORY_LOCK: deados_bindings::SrwLock = deados_bindings::SrwLock { ptr: 0 };
+
+/// SetDllDirectoryW: a path follows the application directory in the
+/// search and replaces the current directory; an empty string only removes
+/// the current directory; NULL restores the default. The path is kept as
+/// given, so a relative one resolves against the current directory at each
+/// load. A ';' or a length of 32767 units or more is ERROR_INVALID_PARAMETER.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetDllDirectoryW(path: *const u16) -> i32 {
+    let copy = if path.is_null() {
+        None
+    } else {
+        let Some(text) = (unsafe { units(path, 32766) }) else {
+            unsafe { SetLastError(87) };
+            return 0;
+        };
+        if text.contains(&59) {
+            unsafe { SetLastError(87) };
+            return 0;
+        }
+        let mut copy = alloc::vec::Vec::new();
+        if copy.try_reserve_exact(text.len().max(1)).is_err() {
+            unsafe { SetLastError(8) };
+            return 0;
+        }
+        copy.extend_from_slice(text);
+        copy.resize(copy.capacity().max(1), 0);
+        Some((copy.into_boxed_slice(), text.len()))
+    };
+    let lock = &raw mut DLL_DIRECTORY_LOCK;
+    unsafe { crate::synchronization::AcquireSRWLockExclusive(lock) };
+    let (address, count) = copy.as_ref().map_or((0, 0), |(text, length)| {
+        (text.as_ptr() as u64, *length as u32)
+    });
+    let result = request(ModuleRequest {
+        operation: 16,
+        name: address,
+        units: count,
+        ..ModuleRequest::default()
+    });
+    // The kernel no longer reads the previous text once it has the new one.
+    let previous = match result {
+        Ok(_) => unsafe {
+            core::mem::replace(&mut *(&raw mut DLL_DIRECTORY), copy.map(|(text, _)| text))
+        },
+        Err(_) => None,
+    };
+    unsafe { crate::synchronization::ReleaseSRWLockExclusive(lock) };
+    drop(previous);
+    match result {
+        Ok(_) => 1,
         Err(error) => {
             unsafe { SetLastError(error) };
             0

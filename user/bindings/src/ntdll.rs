@@ -22,25 +22,23 @@ const _: () = {
     assert!(core::mem::offset_of!(ProcessorPerformanceInformation, reserved2) == 40);
 };
 
-/// Native x64 UNICODE_STRING and OBJECT_ATTRIBUTES.
+/// UNICODE_STRING and OBJECT_ATTRIBUTES in the caller's pointer width.
 #[repr(C)]
 pub struct UnicodeString {
     pub length: u16,
     pub maximum_length: u16,
-    pub padding: u32,
     pub buffer: *const u16,
 }
 #[repr(C)]
 pub struct ObjectAttributes {
     pub length: u32,
-    pub padding: u32,
     pub root_directory: crate::Handle,
     pub object_name: *const UnicodeString,
     pub attributes: u32,
-    pub padding2: u32,
     pub security_descriptor: *const c_void,
     pub security_quality_of_service: *const c_void,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(core::mem::size_of::<UnicodeString>() == 16);
     assert!(core::mem::offset_of!(UnicodeString, buffer) == 8);
@@ -48,13 +46,21 @@ const _: () = {
     assert!(core::mem::offset_of!(ObjectAttributes, object_name) == 16);
     assert!(core::mem::offset_of!(ObjectAttributes, security_descriptor) == 32);
 };
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(core::mem::size_of::<UnicodeString>() == 8);
+    assert!(core::mem::offset_of!(UnicodeString, buffer) == 4);
+    assert!(core::mem::size_of::<ObjectAttributes>() == 24);
+    assert!(core::mem::offset_of!(ObjectAttributes, object_name) == 8);
+    assert!(core::mem::offset_of!(ObjectAttributes, security_descriptor) == 16);
+};
 
-/// Native x64 IO_STATUS_BLOCK and FILE_STANDARD_INFORMATION.
+/// IO_STATUS_BLOCK (status/pointer union, then Information) and
+/// FILE_STANDARD_INFORMATION.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct IoStatusBlock {
     pub status: i32,
-    pub padding: u32,
     pub information: usize,
 }
 #[repr(C)]
@@ -67,8 +73,14 @@ pub struct FileStandardInformation {
     pub directory: u8,
     pub padding: [u8; 2],
 }
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    core::mem::size_of::<IoStatusBlock>() == 8 && core::mem::offset_of!(IoStatusBlock, information) == 4
+);
 const _: () = {
+    #[cfg(target_pointer_width = "64")]
     assert!(core::mem::size_of::<IoStatusBlock>() == 16);
+    #[cfg(target_pointer_width = "64")]
     assert!(core::mem::offset_of!(IoStatusBlock, information) == 8);
     assert!(core::mem::size_of::<FileStandardInformation>() == 24);
     assert!(core::mem::offset_of!(FileStandardInformation, number_of_links) == 16);
@@ -135,8 +147,16 @@ const _: () = {
     assert!(core::mem::offset_of!(SectionImageInformation, checksum) == 60);
 };
 
-#[link(name = "ntdll", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
+    pub fn NtSetInformationFile(
+        file: crate::Handle,
+        io: *mut IoStatusBlock,
+        input: *const c_void,
+        length: u32,
+        class: u32,
+    ) -> i32;
     pub fn NtQueryInformationFile(
         file: crate::Handle,
         io: *mut IoStatusBlock,
@@ -199,10 +219,17 @@ unsafe extern "system" {
         length: u32,
         return_length: *mut u32,
     ) -> i32;
+    pub fn NtContinue(context: *mut crate::Context, alert: u8) -> i32;
+    pub fn NtRaiseException(
+        record: *mut crate::ExceptionRecord,
+        context: *mut crate::Context,
+        first_chance: u8,
+    ) -> i32;
     pub fn RtlRestoreContext(
         context: *mut crate::Context,
         record: *mut crate::ExceptionRecord,
     ) -> !;
+    #[cfg(target_arch = "x86_64")]
     pub fn RtlUnwindEx(
         target_frame: *mut core::ffi::c_void,
         target_ip: *mut core::ffi::c_void,
@@ -212,11 +239,13 @@ unsafe extern "system" {
         history: *mut core::ffi::c_void,
     ) -> !;
     pub fn RtlCaptureContext(context: *mut crate::Context);
+    #[cfg(target_arch = "x86_64")]
     pub fn RtlLookupFunctionEntry(
         pc: u64,
         image_base: *mut u64,
         history: *mut core::ffi::c_void,
     ) -> *mut crate::RuntimeFunction;
+    #[cfg(target_arch = "x86_64")]
     pub fn RtlVirtualUnwind(
         handler_type: u32,
         image_base: u64,
@@ -228,6 +257,11 @@ unsafe extern "system" {
         pointers: *mut crate::NonvolatileContextPointers,
     ) -> *mut core::ffi::c_void;
     pub fn RtlGetVersion(information: *mut OsVersionInfo) -> i32;
+    pub fn RtlVerifyVersionInfo(
+        information: *const crate::OsVersionInfoEx,
+        type_mask: u32,
+        condition_mask: u64,
+    ) -> i32;
     pub fn RtlAdjustPrivilege(privilege: u32, enable: u8, thread: u8, previous: *mut u8) -> i32;
     pub fn NtShutdownSystem(action: u32) -> i32;
 }
@@ -239,7 +273,8 @@ pub const SHUTDOWN_POWER_OFF: u32 = 2;
 
 // Code generation calls these for buffer zeroing and copies, and there is no
 // CRT. Declaring them here imports them from ntdll for every program.
-#[link(name = "ntdll", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "C" {
     pub fn memset(destination: *mut c_void, value: i32, count: usize) -> *mut c_void;
     pub fn memcpy(destination: *mut c_void, source: *const c_void, count: usize) -> *mut c_void;

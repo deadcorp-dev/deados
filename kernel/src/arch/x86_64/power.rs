@@ -29,10 +29,14 @@ impl acpi::Physical for Firmware<'_> {
         {
             return Err(acpi::Error::Read);
         }
-        // SAFETY: immutable firmware-owned ranges under the boot identity map;
-        // capture precedes allocation, user execution and any firmware writer.
+        // SAFETY: immutable firmware-owned ranges below 4 GiB in the kernel
+        // window; capture precedes allocation, user execution and any firmware writer.
         unsafe {
-            core::ptr::copy_nonoverlapping(address as *const u8, out.as_mut_ptr(), out.len());
+            core::ptr::copy_nonoverlapping(
+                super::physical::window::<u8>(address),
+                out.as_mut_ptr(),
+                out.len(),
+            );
         }
         Ok(())
     }

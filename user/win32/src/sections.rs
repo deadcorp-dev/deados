@@ -147,16 +147,13 @@ unsafe fn named<R>(
     let string = UnicodeString {
         length: (length * 2) as u16,
         maximum_length: (length * 2) as u16,
-        padding: 0,
         buffer: path.as_ptr(),
     };
     let attributes = ObjectAttributes {
-        length: 48,
-        padding: 0,
+        length: core::mem::size_of::<ObjectAttributes>() as u32,
         root_directory: ptr::null_mut(),
         object_name: &string,
         attributes: if open_if { 0x80 } else { 0 },
-        padding2: 0,
         security_descriptor: ptr::null(),
         security_quality_of_service: ptr::null(),
     };

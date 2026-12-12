@@ -1,6 +1,6 @@
 //! Per-module MUI association and lifetime, using the ordinary data-image API.
 use super::{error, tree};
-use crate::{FreeLibrary, GetModuleFileNameW, Handle, LoadLibraryExW, modules};
+use crate::{FreeLibrary, Handle, LoadLibraryExW, modules};
 use deados_pe::resources::{Name, mui::Config};
 const LANGUAGE: [u16; 5] = [101, 110, 45, 85, 83];
 #[derive(Clone, Copy)]
@@ -89,10 +89,7 @@ pub(super) unsafe fn owner(instance: Handle, kind: Name<'_>, language: u16) -> R
     }
     let at = vacant.ok_or(8u32)?;
     let mut original = [0u16; 512];
-    let length = unsafe { GetModuleFileNameW(instance, original.as_mut_ptr(), 512) } as usize;
-    if length == 0 {
-        return Err(unsafe { crate::GetLastError() });
-    }
+    let length = modules::file_name(instance, &mut original)?;
     let split = original[..length]
         .iter()
         .rposition(|u| *u == 92)

@@ -8,6 +8,15 @@ pub struct Sid {
 impl Sid {
     pub const WORLD: Self = Self::single(1, 0);
     pub const LOCAL_SYSTEM: Self = Self::single(5, 18);
+    /// S-1-5-32-544 (SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS).
+    pub const ADMINISTRATORS: Self = {
+        let mut sid = Self::single(5, 32);
+        sid.bytes[1] = 2;
+        sid.bytes[12] = 0x20;
+        sid.bytes[13] = 2;
+        sid.length = 16;
+        sid
+    };
     pub const AUTHENTICATED_USERS: Self = Self::single(5, 11);
     pub(crate) const OWNER_RIGHTS: Self = Self::single(3, 4);
     pub const fn single(authority: u8, rid: u32) -> Self {

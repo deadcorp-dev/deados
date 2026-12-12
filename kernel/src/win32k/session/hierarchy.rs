@@ -79,7 +79,7 @@ fn intersect(a: Rect, b: Rect) -> Rect {
         bottom: a.bottom.min(b.bottom),
     }
 }
-fn contains(rect: Rect, point: (i32, i32)) -> bool {
+pub(super) fn contains(rect: Rect, point: (i32, i32)) -> bool {
     point.0 >= rect.left && point.0 < rect.right && point.1 >= rect.top && point.1 < rect.bottom
 }
 impl Session<'_> {
@@ -161,7 +161,38 @@ impl Session<'_> {
             bottom: y + window.height as i32,
         }
     }
-    fn client_bounds(&self, window: Window) -> Rect {
+    pub fn window_region(&self, owner: u32, id: u32) -> Result<Option<Rect>, Error> {
+        Ok(self.windows[self.index(owner, id)?].unwrap().region)
+    }
+    pub fn set_window_region(
+        &mut self,
+        owner: u32,
+        id: u32,
+        region: Option<Rect>,
+    ) -> Result<(), Error> {
+        let index = self.index(owner, id)?;
+        self.windows[index].as_mut().unwrap().region = region;
+        Ok(())
+    }
+    // A window region uses outer window coordinates. Keep the uncut
+    // surface origin for pixel addressing and client coordinate mapping.
+    fn clipped_bounds(&self, window: Window) -> Rect {
+        let bounds = self.bounds(window);
+        let Some(r) = window.region else {
+            return bounds;
+        };
+        intersect(
+            bounds,
+            Rect {
+                left: bounds.left.saturating_add(r.left),
+                top: bounds.top.saturating_add(r.top),
+                right: bounds.left.saturating_add(r.right),
+                bottom: bounds.top.saturating_add(r.bottom),
+            },
+        )
+    }
+
+    pub(super) fn client_bounds(&self, window: Window) -> Rect {
         let bounds = self.bounds(window);
         let (l, t, r, b) = window.insets();
         Rect {
@@ -171,11 +202,161 @@ impl Session<'_> {
             bottom: bounds.bottom - b as i32,
         }
     }
+    pub fn window_geometry(&self, id: u32) -> Result<deados_abi::WindowGeometry, Error> {
+        let w = self
+            .windows
+            .iter()
+            .flatten()
+            .find(|w| w.id == id)
+            .copied()
+            .ok_or(Error::Handle)?;
+        Ok(deados_abi::WindowGeometry {
+            bounds: self.bounds(w),
+            client: self.client_bounds(w),
+            parent: if w.child { w.parent } else { 0 },
+            owner: if w.child { 0 } else { w.parent },
+            enabled: u32::from(w.enabled),
+            popup: u32::from(w.popup),
+        })
+    }
+
+    pub fn class_double_clicks(
+        &mut self,
+        owner: u32,
+        ids: &[u32],
+        enabled: bool,
+    ) -> Result<(), Error> {
+        for &id in ids {
+            self.index(owner, id)?;
+        }
+        for window in self.windows.iter_mut().flatten() {
+            if ids.contains(&window.id) {
+                window.double_clicks = enabled;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cursor_position(&self) -> deados_abi::Point {
+        deados_abi::Point {
+            x: self.pointer.0,
+            y: self.pointer.1,
+        }
+    }
+
+    /// Change sibling order without changing activation or keyboard focus.
+    pub fn raise_child(&mut self, owner: u32, id: u32) -> Result<(), Error> {
+        let index = self.index(owner, id)?;
+        let child = self.windows[index].as_mut().ok_or(Error::Handle)?;
+        if !child.child {
+            return Err(Error::Handle);
+        }
+        self.z += 1;
+        child.z = self.z;
+        Ok(())
+    }
+
+    // Snapshot the complete subtree before any user callback can mutate it.
+    // Append siblings in z order, then insert descendants directly after
+    // their parent. Each live child occupies at most one snapshot slot.
+    pub fn enumerate_children(&self, parent: u32) -> Result<[u32; WINDOWS], Error> {
+        self.window_geometry(parent)?;
+        let mut ids = [0; WINDOWS];
+        let mut length = 0;
+        let mut at = 0;
+        loop {
+            let id = if at == 0 { parent } else { ids[at - 1] };
+            let mut end = at;
+            for child in self
+                .windows
+                .iter()
+                .flatten()
+                .filter(|w| w.child && w.parent == id)
+            {
+                ids.copy_within(end..length, end + 1);
+                ids[end] = child.id;
+                end += 1;
+                length += 1;
+            }
+            ids[at..end].sort_unstable_by_key(|id| {
+                core::cmp::Reverse(
+                    self.windows
+                        .iter()
+                        .flatten()
+                        .find(|w| w.id == *id)
+                        .unwrap()
+                        .z,
+                )
+            });
+            if at == length {
+                break;
+            }
+            at += 1;
+        }
+        Ok(ids)
+    }
+
+    fn child_at(&self, parent: u32, point: (i32, i32), skip: u32) -> Option<Window> {
+        self.windows
+            .iter()
+            .flatten()
+            .filter(|w| {
+                w.child
+                    && w.parent == parent
+                    && (skip & 1 == 0 || w.visible)
+                    && (skip & 2 == 0 || w.enabled)
+                    && (skip & 4 == 0 || !w.transparent)
+                    && contains(self.clipped_bounds(**w), point)
+            })
+            .max_by_key(|w| w.z)
+            .copied()
+    }
+
+    pub fn child_at_point(&self, parent: u32, point: (i32, i32), skip: u32) -> Result<u32, Error> {
+        let client = self.window_geometry(parent)?.client;
+        let screen = (
+            point.0.saturating_add(client.left),
+            point.1.saturating_add(client.top),
+        );
+        if !contains(client, screen) {
+            return Ok(0);
+        }
+        Ok(self.child_at(parent, screen, skip).map_or(parent, |w| w.id))
+    }
+
+    pub fn window_at_point(&self, point: (i32, i32)) -> u32 {
+        let Some(mut w) = self
+            .windows
+            .iter()
+            .flatten()
+            .filter(|w| {
+                !w.child
+                    && w.visible
+                    && !w.minimized
+                    && w.enabled
+                    && contains(self.clipped_bounds(**w), point)
+            })
+            .max_by_key(|w| self.stack_key(**w))
+            .copied()
+        else {
+            return 0;
+        };
+        while contains(self.client_bounds(w), point) {
+            let Some(child) = self.child_at(w.id, point, 3) else {
+                break;
+            };
+            w = child;
+        }
+        w.id
+    }
+
     fn top_at(&self, point: (i32, i32)) -> Option<Window> {
         self.windows
             .iter()
             .flatten()
-            .filter(|w| !w.child && w.visible && !w.minimized && contains(self.bounds(**w), point))
+            .filter(|w| {
+                !w.child && w.visible && !w.minimized && contains(self.clipped_bounds(**w), point)
+            })
             .max_by_key(|w| self.stack_key(**w))
             .copied()
     }
@@ -197,14 +378,20 @@ impl Session<'_> {
         if let Some((_, hit)) = self.resize_press {
             return Shape::from_hit(hit);
         }
-        if self.capture != 0
-            || self.drag.is_some()
+        if self.capture != 0 {
+            return self.selected_shape(self.capture);
+        }
+        if self.drag.is_some()
             || self.close_press.is_some()
             || self.size_press.is_some()
         {
             return Shape::Arrow;
         }
-        Shape::from_hit(self.top_at(self.pointer).map_or(0, |w| self.resize_hit(w)))
+        let hit = self.top_at(self.pointer).map_or(0, |w| self.resize_hit(w));
+        if hit != 0 {
+            return Shape::from_hit(hit);
+        }
+        self.selected_shape(self.window_at_point(self.pointer))
     }
     pub(super) fn cancel_resize(&mut self) -> Result<(), Error> {
         if let Some((id, _)) = self.resize_press.take() {
@@ -231,11 +418,39 @@ impl Session<'_> {
         self.windows[index].as_mut().unwrap().close_enabled = enabled;
         self.repaint_frame(self.windows[index].unwrap())
     }
+    pub fn reparent(&mut self, owner: u32, id: u32, parent: u32) -> Result<u32, Error> {
+        let index = self.index(owner, id)?;
+        let child = self.windows[index].unwrap();
+        if !child.child {
+            return Err(Error::Geometry);
+        }
+        // Follow owner links too. Destruction walks both kinds of links.
+        let mut ancestor = parent;
+        while ancestor != 0 {
+            if ancestor == id {
+                return Err(Error::Geometry);
+            }
+            ancestor = self.windows[self.index(owner, ancestor)?].unwrap().parent;
+        }
+        let target = self.windows[self.index(owner, parent)?].unwrap();
+        if child.parent != parent {
+            self.send(child, 15, 0, 0, 0)?;
+            self.z += 1;
+            let w = self.windows[index].as_mut().unwrap();
+            w.parent = target.id;
+            w.full_paint = true;
+            w.z = self.z;
+        }
+        Ok(child.parent)
+    }
+
     pub fn get_focus(&self, owner: u32) -> u32 {
         self.windows
             .iter()
             .flatten()
-            .find(|w| w.id == self.focus && w.owner == owner)
+            .find(|w| {
+                w.id == self.focus && (w.owner == owner || self.input_peer(owner) == Some(w.owner))
+            })
             .map_or(0, |w| w.id)
     }
     pub fn set_focus(&mut self, owner: u32, id: u32) -> Result<u32, Error> {
@@ -250,8 +465,14 @@ impl Session<'_> {
         let old = self.get_focus(owner);
         if id == 0 {
             if old != 0 {
-                let window = self.windows[self.index(owner, old)?].unwrap();
-                if !inline {
+                let window = self
+                    .windows
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|w| w.id == old)
+                    .ok_or(Error::Handle)?;
+                if !inline || window.owner != owner {
                     self.send(window, 8, 0, 0, 0)?;
                 }
                 self.focus = 0;
@@ -270,7 +491,16 @@ impl Session<'_> {
             }
             return Ok(old);
         }
-        let window = self.windows[self.index(owner, id)?].unwrap();
+        let window = self
+            .windows
+            .iter()
+            .flatten()
+            .copied()
+            .find(|w| w.id == id)
+            .ok_or(Error::Handle)?;
+        if window.owner != owner && self.input_peer(owner) != Some(window.owner) {
+            return Err(Error::Owner);
+        }
         if !self.input_enabled(window) {
             return Err(Error::Handle);
         }
@@ -329,19 +559,44 @@ impl Session<'_> {
         self.capture = 0;
         Ok(true)
     }
-    pub fn key_state(&self, owner: u32, key: u32) -> i16 {
-        if key < 256
-            && self
-                .delivered_keys
-                .iter()
-                .find(|(id, _)| *id == owner)
-                .is_some_and(|(_, keys)| keys[key as usize / 64] & (1u64 << (key % 64)) != 0)
-        {
-            i16::MIN
-        } else {
-            0
-        }
+    fn delivered(&self, owner: u32) -> KeySnapshot {
+        self.delivered_keys
+            .iter()
+            .find(|(id, _)| *id == owner)
+            .map_or_else(KeySnapshot::default, |(_, keys)| *keys)
     }
+
+    pub fn key_state(&self, owner: u32, key: u32) -> i16 {
+        if key >= 256 {
+            return 0;
+        }
+        let state = self.delivered(owner).byte(key as usize);
+        (i16::from(state & 0x80) << 8) | i16::from(state & 1)
+    }
+
+    pub fn keyboard_state(&self, owner: u32) -> [u8; 256] {
+        let keys = self.delivered(owner);
+        core::array::from_fn(|index| keys.byte(index))
+    }
+
+    fn set_physical_key(&mut self, key: usize, down: bool) {
+        if down && !self.keys[key] {
+            self.pressed_keys[key / 64] |= 1u64 << (key % 64);
+        }
+        self.keys[key] = down;
+    }
+
+    pub fn async_key_state(&mut self, key: u32) -> i16 {
+        let key = key as usize;
+        if key >= 256 {
+            return 0;
+        }
+        let mask = 1u64 << (key % 64);
+        let pressed = self.pressed_keys[key / 64] & mask != 0;
+        self.pressed_keys[key / 64] &= !mask;
+        (if self.keys[key] { i16::MIN } else { 0 }) | i16::from(pressed)
+    }
+
     fn collect_scene(
         &self,
         window: Window,
@@ -353,7 +608,7 @@ impl Session<'_> {
             return;
         }
         let bounds = self.bounds(window);
-        let visible = intersect(bounds, clip);
+        let visible = intersect(self.clipped_bounds(window), clip);
         if visible.left >= visible.right || visible.top >= visible.bottom {
             return;
         }
@@ -366,7 +621,7 @@ impl Session<'_> {
             client,
         });
         *count += 1;
-        let child_clip = intersect(clip, client);
+        let child_clip = intersect(visible, client);
         let mut previous = 0;
         while let Some(child) = self
             .windows
@@ -434,7 +689,7 @@ impl Session<'_> {
                     w.child
                         && w.parent == window.id
                         && w.visible
-                        && contains(self.bounds(**w), point)
+                        && contains(self.clipped_bounds(**w), point)
                 })
                 .max_by_key(|w| w.z)
                 .copied()
@@ -446,12 +701,20 @@ impl Session<'_> {
     }
     pub fn input_at(&mut self, event: Event, milliseconds: u64) -> Result<bool, Error> {
         self.input_time = milliseconds as u32;
-        self.input(event)
+        let pointer = matches!(event, Event::Pointer(_));
+        let result = self.input(event);
+        if pointer {
+            self.track_pointer(milliseconds);
+        }
+        result
     }
     pub fn input(&mut self, event: Event) -> Result<bool, Error> {
         let mut changed = false;
         match event {
             Event::Pointer(p) => {
+                for (button, key) in [(1, 1), (2, 2), (4, 4)] {
+                    self.set_physical_key(key, p.buttons & button != 0);
+                }
                 let previous = self.pointer;
                 self.pointer.0 = (self.pointer.0 + i32::from(p.dx)).clamp(0, self.width as i32 - 1);
                 self.pointer.1 =
@@ -493,8 +756,8 @@ impl Session<'_> {
                             .find(|w| w.id == anchor)
                             .copied();
                         if let (Some(popup), Some(anchor)) = (popup, anchor) {
-                            if !contains(self.bounds(popup), self.pointer)
-                                && !contains(self.bounds(anchor), self.pointer)
+                            if !contains(self.clipped_bounds(popup), self.pointer)
+                                && !contains(self.clipped_bounds(anchor), self.pointer)
                             {
                                 self.popup = None;
                                 self.send(popup, 0x1f, 0, 0, 0)?;
@@ -827,8 +1090,15 @@ impl Session<'_> {
                     .get(key.virtual_key as usize)
                     .copied()
                     .unwrap_or(false);
-                if let Some(state) = self.keys.get_mut(key.virtual_key as usize) {
-                    *state = key.pressed;
+                self.caps_lock = key.modifiers.caps_lock();
+                let vk = usize::from(key.virtual_key);
+                if (16..=18).contains(&vk) {
+                    let left = 0xa0 + (vk - 16) * 2;
+                    let right = if vk == 16 { key.scan == 0x36 } else { key.extended };
+                    self.set_physical_key(left + usize::from(right), key.pressed);
+                    self.set_physical_key(vk, self.keys[left] || self.keys[left + 1]);
+                } else if vk < 256 {
+                    self.set_physical_key(vk, key.pressed);
                 }
                 if key.pressed && self.hotkey(key.virtual_key, previous)? {
                     return Ok(true);
@@ -881,6 +1151,8 @@ impl Session<'_> {
                 }
                 self.buttons = 0;
                 self.keys.fill(false);
+                self.pressed_keys.fill(0);
+                self.caps_lock = false;
                 self.drag = None;
                 self.cancel_resize()?;
             }

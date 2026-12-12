@@ -1,6 +1,6 @@
 //! Sparse temporary relocation/IAT pages. Each data or bookkeeping page
 //! owns a distinct physical capability; no contiguous run is required.
-use crate::arch::physical::Physical;
+use crate::arch::physical::{Physical, window};
 use deados_kernel::memory::{
     Frame, ImagePatchStorage, PageInitializer, PhysicalMemory, SpaceError,
 };
@@ -21,18 +21,18 @@ impl Group {
         // SAFETY: the fresh exclusive frame belongs only to this metadata
         // owner. Install initialized Option records in its supervisor alias.
         unsafe {
-            (owner.address() as *mut Records).write([const { None }; GROUP_PAGES]);
+            window::<Records>(owner.address()).write([const { None }; GROUP_PAGES]);
         }
         Ok(Self { owner, used: 0 })
     }
     fn records(&self) -> &Records {
         // SAFETY: the group owns initialized records for this entire loan.
-        unsafe { &*(self.owner.address() as *const Records) }
+        unsafe { &*window::<Records>(self.owner.address()) }
     }
     fn records_mut(&mut self) -> &mut Records {
         // SAFETY: exclusive group borrow; neither metadata nor patch data
         // has a user alias.
-        unsafe { &mut *(self.owner.address() as *mut Records) }
+        unsafe { &mut *window::<Records>(self.owner.address()) }
     }
     fn release(mut self, memory: &mut PhysicalMemory<'_>) {
         for page in self.records_mut().iter_mut().filter_map(Option::take) {
@@ -62,7 +62,7 @@ impl ImagePatchStorage for PatchPages {
         let frame = self.groups[group].as_ref()?.records()[slot].as_ref()?;
         // SAFETY: the retained frame contains one initialized patch page,
         // and this shared borrow prevents any mutation or retirement.
-        Some(unsafe { &*(frame.address() as *const [u8; 4096]) })
+        Some(unsafe { &*window::<[u8; 4096]>(frame.address()) })
     }
     fn page_mut(
         &mut self,
@@ -86,7 +86,7 @@ impl ImagePatchStorage for PatchPages {
         }
         let frame = group.records_mut()[slot].as_mut().unwrap();
         // SAFETY: the patch owner is unique and every byte was initialized.
-        Ok(unsafe { &mut *(frame.address() as *mut [u8; 4096]) })
+        Ok(unsafe { &mut *window::<[u8; 4096]>(frame.address()) })
     }
     fn release_page(&mut self, memory: &mut PhysicalMemory<'_>, rva: u32) {
         let (index, slot) = Self::index(rva).expect("mapped patch RVA");

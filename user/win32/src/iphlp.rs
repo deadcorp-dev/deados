@@ -1,6 +1,5 @@
 //! IP Helper's read-only IPv4 adapter snapshot over the native network owner.
 use core::{
-    arch::asm,
     mem::{MaybeUninit, size_of},
 };
 use deados_abi as abi;
@@ -8,10 +7,8 @@ use deados_bindings::iphlpapi::{IpAdapterInfo, IpAddressString};
 
 fn snapshot() -> Result<Option<abi::NetworkInfo>, u32> {
     let mut data = MaybeUninit::<abi::NetworkInfo>::uninit();
-    let result: u64;
     unsafe {
-        asm!("syscall", inlateout("rax") abi::NETWORK_INFO_SERVICE => result,
-            in("r10") data.as_mut_ptr(), lateout("rcx") _, lateout("r11") _);
+        let result = crate::arch::service(abi::NETWORK_INFO_SERVICE, &[data.as_mut_ptr() as u64]);
         match result {
             0 => Ok(None),
             1 => Ok(Some(data.assume_init())),
@@ -135,11 +132,9 @@ pub unsafe extern "system" fn DeadosQueryNetworkDiagnostics(
     {
         return 87;
     }
-    let result: u64;
-    unsafe {
-        asm!("syscall", inlateout("rax") abi::NETWORK_DIAGNOSTICS_SERVICE => result,
-            in("r10") data, in("rdx") u64::from(bytes), lateout("rcx") _, lateout("r11") _);
-    }
+    let result = unsafe {
+        crate::arch::service(abi::NETWORK_DIAGNOSTICS_SERVICE, &[data as u64, u64::from(bytes)])
+    };
     match result {
         0 => 232,
         1 => 0,

@@ -51,7 +51,7 @@ pub(crate) unsafe fn verify(boot: &BootInfo<'static>, mut memory: PhysicalMemory
     );
     let source = unsafe {
         core::slice::from_raw_parts(
-            module.start as *const u8,
+            physical::window::<u8>(module.start),
             (module.end - module.start) as usize,
         )
     };
@@ -61,12 +61,12 @@ pub(crate) unsafe fn verify(boot: &BootInfo<'static>, mut memory: PhysicalMemory
         .expect("private executable image")
         .bind(&mut [], |_, _| Err(deados_pe::Error::Unresolved))
         .expect("complete PE imports");
-    let entry = image.entry();
+    let entry = image.entry().expect("admitted executable entry");
     let tables = (&raw mut TABLES).cast::<[[u64; 512]; 16]>();
-    let physical = tables as u64;
+    let tables_physical = physical::image_physical(tables);
     let words = unsafe { &mut *tables };
     let mut space =
-        SpaceBuilder::<128>::new(words, physical, physical::kernel_directories(), &mut memory)
+        SpaceBuilder::<128>::new(words, tables_physical, physical::kernel_links(), &mut memory)
             .expect("detached process tables");
     space.image(&image, &mut Physical).expect("actual PE pages");
     for offset in (0..STACK_BYTES).step_by(4096) {
@@ -157,7 +157,7 @@ unsafe fn handle(mut frame: Context) -> *const Context {
         .expect("executing thread") = frame;
     match service {
         0x46 => {
-            assert_eq!(frame.r10, 0x23, "executed CPL3 selector");
+            assert_eq!(frame.r10, 0x33, "executed CPL3 selector (KGDT64_R3_CODE | 3)");
             runtime.yielded = true;
             let _ = writeln!(
                 Serial::emergency(),

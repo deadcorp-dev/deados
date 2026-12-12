@@ -25,6 +25,8 @@ pub enum Error {
     Image,
     Deleted,
     DirectoryNotEmpty,
+    /// The read-only attribute protects the name from deletion.
+    CannotDelete,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Basic {
@@ -32,6 +34,10 @@ pub struct Basic {
     pub attributes: u32,
 }
 impl Basic {
+    /// NORMAL is valid only when no other attribute is present.
+    pub fn mark_archived(&mut self) {
+        self.attributes = (self.attributes & !0x80) | 0x20;
+    }
     pub fn wire(self) -> [u8; 40] {
         let mut out = [0; 40];
         for (dst, time) in out[..32].chunks_exact_mut(8).zip(self.times) {
@@ -46,7 +52,10 @@ pub struct Info {
     pub basic: Basic,
     pub length: Option<u64>,
     pub links: u32,
+    /// The media and name accept changes. The read-only attribute is
+    /// separate: it limits new opens and deletion, not existing handles.
     pub writable: bool,
+    pub read_only: bool,
     pub revision: u64,
     pub deleted: bool,
     pub linked: bool,
@@ -168,6 +177,12 @@ fn fold(unit: u16) -> u16 {
     } else {
         unit
     }
+}
+/// `path` names an entry inside the directory `parent`.
+fn below(path: &[u16], parent: &[u16]) -> bool {
+    path.len() > parent.len()
+        && path[parent.len()] == 92
+        && equal(&path[..parent.len()], parent, true)
 }
 fn equal(a: &[u16], b: &[u16], insensitive: bool) -> bool {
     a.len() == b.len()
@@ -365,6 +380,17 @@ impl<'a, const N: usize> Volume<'a, N> {
         });
         Ok(())
     }
+    /// Allocation units occupied by immutable boot files. External mounts
+    /// and the separately accounted writable store are excluded.
+    pub fn boot_sectors(&self) -> u64 {
+        self.entries.iter().flatten().filter_map(|entry| {
+            if let Data::Immutable(source) = &entry.data {
+                Some(source.len().div_ceil(512))
+            } else {
+                None
+            }
+        }).sum()
+    }
     pub fn info(&self, node: Node<'a>) -> Result<Info, Error> {
         let entry = self.entry(node)?;
         Ok(Info {
@@ -372,8 +398,8 @@ impl<'a, const N: usize> Volume<'a, N> {
             length: entry.data.length(),
             links: entry.links,
             writable: !entry.media_read_only
-                && (entry.mount || matches!(entry.name, Path::Owned { .. }))
-                && (node.kind() == Kind::Directory || entry.basic.attributes & 1 == 0),
+                && (entry.mount || matches!(entry.name, Path::Owned { .. })),
+            read_only: entry.basic.attributes & 1 != 0,
             revision: entry.revision,
             deleted: entry.deleted,
             linked: entry.linked,
@@ -1007,7 +1033,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         e.revision = next;
         e.basic.times[2] = time;
         e.basic.times[3] = time;
-        e.basic.attributes |= 32;
+        e.basic.mark_archived();
         Ok(())
     }
     pub fn set_len(&mut self, node: Node<'a>, length: u64, time: i64) -> Result<(), Error> {
@@ -1042,7 +1068,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         e.revision = next;
         e.basic.times[2] = time;
         e.basic.times[3] = time;
-        e.basic.attributes |= 32;
+        e.basic.mark_archived();
         Ok(())
     }
     pub fn capacity(&self, node: Node<'a>) -> Result<usize, Error> {
@@ -1068,19 +1094,48 @@ impl<'a, const N: usize> Volume<'a, N> {
         if e.sections != 0 {
             return Err(Error::Busy);
         }
-        if !self.info(node)?.writable || node.kind() != Kind::File {
+        if !self.info(node)?.writable {
             return Err(Error::ReadOnly);
         }
-        if !self.info(self.parent(path)?)?.writable {
-            return Err(Error::ReadOnly);
-        }
-        let Path::Owned { units, .. } = &e.name else {
+        let Path::Owned { units, length } = &e.name else {
             return Err(Error::ReadOnly);
         };
         if path.len() > units.len() {
             return Err(Error::Capacity);
         }
         e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        if node.kind() == Kind::Directory {
+            // Everything below moves with the directory. Windows refuses
+            // the move while anything below is open, and refuses a
+            // destination inside the directory itself.
+            let name = &units[..*length];
+            if target.is_some() || below(path, name) {
+                return Err(Error::ReadOnly);
+            }
+            for child in self.entries.iter().flatten() {
+                if !below(child.name.units(), name) {
+                    continue;
+                }
+                let Path::Owned { units, length } = &child.name else {
+                    return Err(Error::ReadOnly);
+                };
+                if child.mount
+                    || child.descriptions != 0
+                    || child.images != 0
+                    || child.sections != 0
+                {
+                    return Err(Error::ReadOnly);
+                }
+                let moved = path.len() + *length - name.len();
+                if moved > 1024 || moved > units.len() {
+                    return Err(Error::Capacity);
+                }
+                child.revision.checked_add(1).ok_or(Error::Capacity)?;
+            }
+        }
+        if !self.info(self.parent(path)?)?.writable {
+            return Err(Error::ReadOnly);
+        }
         match (self.find(path, true), target) {
             (Some(index), Some(target))
                 if index != node.index && self.node(index).same_file(target) =>
@@ -1109,6 +1164,25 @@ impl<'a, const N: usize> Volume<'a, N> {
         if let Some(target) = target {
             self.unlink(target)?;
         }
+        if node.kind() == Kind::Directory {
+            let mut old = [0; 1024];
+            let name = self.name(node)?;
+            let prefix = name.len();
+            old[..prefix].copy_from_slice(name);
+            for child in self.entries.iter_mut().flatten() {
+                if !below(child.name.units(), &old[..prefix]) {
+                    continue;
+                }
+                let Path::Owned { units, length } = &mut child.name else {
+                    unreachable!("admitted directory rename");
+                };
+                let end = path.len() + *length - prefix;
+                units.copy_within(prefix..*length, path.len());
+                units[..path.len()].copy_from_slice(path);
+                *length = end;
+                child.revision += 1;
+            }
+        }
         let e = self.entry_mut(node)?;
         let next = e.revision.checked_add(1).ok_or(Error::Capacity)?;
         let Path::Owned { units, length } = &mut e.name else {
@@ -1119,17 +1193,22 @@ impl<'a, const N: usize> Volume<'a, N> {
         e.revision = next;
         Ok(())
     }
-    pub fn set_basic(&mut self, node: Node<'a>, basic: Basic) -> Result<(), Error> {
-        let e = self.entry_mut(node)?;
+    pub fn can_set_basic(&self, node: Node<'a>, basic: Basic) -> Result<(), Error> {
+        let e = self.entry(node)?;
         if e.media_read_only
             || !matches!(e.name, Path::Owned { .. })
             || (basic.attributes & 16 != 0) != (node.kind() == Kind::Directory)
         {
             return Err(Error::ReadOnly);
         }
-        let next = e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        e.revision.checked_add(1).ok_or(Error::Capacity)?;
+        Ok(())
+    }
+    pub fn set_basic(&mut self, node: Node<'a>, basic: Basic) -> Result<(), Error> {
+        self.can_set_basic(node, basic)?;
+        let e = self.entry_mut(node)?;
         e.basic = basic;
-        e.revision = next;
+        e.revision += 1;
         Ok(())
     }
     pub fn restore(&mut self, node: Node<'a>) -> Result<(), Error> {
@@ -1163,15 +1242,17 @@ impl<'a, const N: usize> Volume<'a, N> {
         if !self.info(node)?.writable {
             return Err(Error::ReadOnly);
         }
+        if self.info(node)?.read_only {
+            return Err(Error::CannotDelete);
+        }
         if node.kind() == Kind::Directory {
             let parent = self.name(node)?;
-            if self.entries.iter().flatten().any(|e| {
-                let path = e.name.units();
-                e.linked
-                    && path.len() > parent.len()
-                    && path[parent.len()] == 92
-                    && equal(&path[..parent.len()], parent, true)
-            }) {
+            if self
+                .entries
+                .iter()
+                .flatten()
+                .any(|e| e.linked && below(e.name.units(), parent))
+            {
                 return Err(Error::DirectoryNotEmpty);
             }
         }

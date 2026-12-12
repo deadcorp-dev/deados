@@ -40,7 +40,10 @@ pub struct OpenFileName {
     pub reserved_flags: u32,
     pub extended_flags: u32,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<OpenFileName>() == 152);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<OpenFileName>() == 88);
 struct Filter {
     label: Vec<u16>,
     pattern: Vec<u16>,
@@ -203,6 +206,17 @@ fn rows(directory: &[u16], pattern: &[u16]) -> Result<Vec<Row>, u32> {
     });
     Ok(result)
 }
+pub(super) fn subdirectories(path: &[u16]) -> Result<Vec<Vec<u16>>, u32> {
+    let mut names = Vec::new();
+    for row in rows(path, &[])? {
+        if row.attributes & 16 != 0 {
+            names.try_reserve(1).map_err(|_| 8u32)?;
+            names.push(terminated(&row.name)?);
+        }
+    }
+    Ok(names)
+}
+
 unsafe fn state(window: Handle) -> *mut Picker {
     if unsafe { window_record(window) }.is_none() {
         return ptr::null_mut();
@@ -461,7 +475,7 @@ unsafe fn accept(window: Handle, from_list: bool) -> Result<(), u32> {
             }
         } else if attr.is_ok() {
             let terminated = file_util::terminated(&path)?;
-            let file = CreateFileW(terminated.as_ptr(), 0x80000000, 7, ptr::null(), 3, 0x80, 0);
+            let file = files::open(terminated.as_ptr(), 0x80000000, 7, ptr::null(), 3, 0x80, 0);
             if file == usize::MAX {
                 return Err(GetLastError());
             }

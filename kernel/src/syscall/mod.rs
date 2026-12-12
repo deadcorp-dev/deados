@@ -17,7 +17,21 @@ pub(crate) unsafe fn install(handler: Handler) {
 unsafe extern "C" fn syscall_dispatch(context: *const Context) -> *const Context {
     // SAFETY: user.S initializes an aligned complete frame on this CPU's
     // permanent kernel stack. Only the BSP enters the executive handler.
-    let frame = unsafe { context.read() };
+    let mut frame = unsafe { context.read() };
+    if frame.is_compat() {
+        // The upper halves of general registers are undefined after
+        // compatibility-mode execution (Intel SDM vol. 1, 3.4.1.1).
+        // RSP locates the argument slots and RIP is reported in faults.
+        frame.rax &= 0xffff_ffff;
+        frame.rsp &= 0xffff_ffff;
+        frame.rip &= 0xffff_ffff;
+        unsafe {
+            let context = context.cast_mut();
+            (&raw mut (*context).rax).write(frame.rax);
+            (&raw mut (*context).rsp).write(frame.rsp);
+            (&raw mut (*context).rip).write(frame.rip);
+        }
+    }
     if frame.rax == deados_abi::CURRENT_PROCESSOR_SERVICE {
         // No World or user-buffer access: answer on the originating CPU.
         // SAFETY: the assembly entry owns this writable aligned frame.
@@ -35,6 +49,7 @@ unsafe extern "C" fn syscall_dispatch(context: *const Context) -> *const Context
     unsafe { handler(frame) }
 }
 
+mod debug;
 pub(crate) mod desktop;
 pub(crate) mod file;
 pub(crate) mod memory;

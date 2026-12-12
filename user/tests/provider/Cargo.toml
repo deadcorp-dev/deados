@@ -231,3 +231,18 @@ test = false
 name = "section-query-services"
 path = "../section_query_services.rs"
 test = false
+
+[[bin]]
+name = "mounted-launch-services"
+path = "../mounted_launch_services.rs"
+test = false
+
+[[bin]]
+name = "multiarch-pe-services"
+path = "../multiarch_pe_services.rs"
+test = false
+
+[[bin]]
+name = "compat32-process-services"
+path = "../compat32_process_services.rs"
+test = false

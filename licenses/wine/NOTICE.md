@@ -5,8 +5,8 @@ The files listed below adapt the Wine project at commit
 
 | DeadOS file | Original source / scope | Original copyright |
 | --- | --- | --- |
-| `kernel/src/process/startup.rs` | `include/winternl.h` and `include/winnt.h`: selected win64 PEB/TEB/NT_TIB field declarations and offsets; DeadOS owns page placement and supplied state | the Wine project |
-| `crates/parameters/src/wine.rs` | `dlls/ntdll/env.c`: `alloc_process_params`, `append_unicode_string`, explicit-input portion of `RtlCreateProcessParametersEx`; `include/winternl.h`: AMD64 parameter declarations | 1996, 1998 Alexandre Julliard; 2003 Eric Pouech; the Wine project |
+| `kernel/src/process/startup.rs` | `include/winternl.h` and `include/winnt.h`: selected win64 and win32 PEB/TEB/NT_TIB field declarations and offsets; DeadOS owns page placement and supplied state | the Wine project |
+| `crates/parameters/src/wine.rs` | `dlls/ntdll/env.c`: `alloc_process_params`, `append_unicode_string`, explicit-input portion of `RtlCreateProcessParametersEx`; `include/winternl.h`: AMD64 and I386 parameter declarations | 1996, 1998 Alexandre Julliard; 2003 Eric Pouech; the Wine project |
 | `user/msvcrt/src/seh.rs` | `dlls/ntdll/unwind.c`: AMD64 `__C_specific_handler` | 1999, 2005, 2019, 2024 Alexandre Julliard; 2021 Martin Storsjö |
 | `user/win32/src/unwind/dispatch.rs` | `dlls/ntdll/signal_x86_64.c`: targeted `RtlUnwindEx` flow; existing DeadOS restore validation/assembly retained | 1999, 2005 Alexandre Julliard |
 | `user/msvcrt/src/lib.rs` | `dlls/msvcrt/data.c`: `_initterm` and `_initterm_e` only; remaining state/lifecycle code is project-owned | 2000 Jon Griffiths |
@@ -23,7 +23,7 @@ distributed under the root `LICENSE`; the original LGPL text is retained in
 or change the licenses of upstream Wine.
 
 Changes: Rust conversion, checked caller-owned storage instead of heap allocation,
-explicit supplied strings/environment, fixed-width AMD64 pointer slots and bounded
+explicit supplied strings/environment, fixed-width 64- and 32-bit pointer slots and bounded
 validation. Environment inheritance and native directory handles are not
 implemented. Process parameters use the published Wine header size.
 

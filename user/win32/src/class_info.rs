@@ -1,0 +1,149 @@
+//! Class queries use the metadata retained by Unicode registration.
+use crate::*;
+use deados_bindings::WndClassW;
+
+unsafe fn find(instance: Handle, name: *const u16) -> Option<*mut Class> {
+    if name.is_null() {
+        unsafe { SetLastError(87) };
+        return None;
+    }
+    unsafe { controls::register_builtin(name) };
+    for i in 0..16 {
+        let p = unsafe { (&raw mut CLASSES).cast::<Class>().add(i) };
+        let c = unsafe { &*p };
+        if c.procedure.is_none() || (instance != 0 && c.instance != instance) {
+            continue;
+        }
+        if name.addr() == i + 1 || (name.addr() > 65535 && unsafe { equal(name, c.name.as_ptr()) })
+        {
+            return Some(p);
+        }
+    }
+    unsafe { SetLastError(1411) };
+    None
+}
+
+unsafe fn information(c: &Class) -> WndClassW {
+    WndClassW {
+        style: c.style,
+        procedure: unsafe {
+            core::mem::transmute::<Option<WindowProc>, Option<deados_bindings::WindowProc>>(
+                c.procedure,
+            )
+        },
+        class_extra: 0,
+        window_extra: c.window_extra as i32,
+        instance: c.instance as _,
+        icon: c.icon as _,
+        cursor: c.cursor as _,
+        background: c.brush as _,
+        menu_name: core::ptr::null(),
+        class_name: c.name.as_ptr(),
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClassInfoW(
+    instance: Handle,
+    name: *const u16,
+    output: *mut deados_bindings::WndClassW,
+) -> i32 {
+    if output.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let Some(p) = (unsafe { find(instance, name) }) else {
+        return 0;
+    };
+    unsafe { output.write(information(&*p)) };
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClassInfoExW(
+    instance: Handle,
+    name: *const u16,
+    output: *mut deados_bindings::WindowClass,
+) -> i32 {
+    if output.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let Some(p) = (unsafe { find(instance, name) }) else {
+        return 0;
+    };
+    let c = unsafe { information(&*p) };
+    unsafe {
+        output.write(deados_bindings::WindowClass {
+            size: size_of::<deados_bindings::WindowClass>() as u32,
+            style: c.style,
+            procedure: c.procedure,
+            class_extra: c.class_extra,
+            window_extra: c.window_extra,
+            instance: c.instance,
+            icon: c.icon,
+            cursor: c.cursor,
+            background: c.background,
+            menu_name: c.menu_name,
+            class_name: c.class_name,
+            small_icon: (*p).small_icon as _,
+        })
+    };
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClassLongW(window: Handle, index: i32) -> u32 {
+    let Some(w) = (unsafe { window_record(window) }) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    let c = unsafe { &*(&raw const CLASSES).cast::<Class>().add(w.class_index) };
+    match index {
+        -32 => (w.class_index + 1) as u32,
+        -26 => c.style,
+        -20 => 0,
+        -18 => c.window_extra as u32,
+        -34 => c.small_icon as u32,
+        -14 => c.icon as u32,
+        -12 => c.cursor as u32,
+        -24 if cfg!(target_pointer_width = "32") => c.procedure.map_or(0, |p| p as usize as u32),
+        -16 if cfg!(target_pointer_width = "32") => c.instance as u32,
+        -10 if cfg!(target_pointer_width = "32") => c.brush as u32,
+        -8 if cfg!(target_pointer_width = "32") => 0,
+        _ => {
+            unsafe { SetLastError(1413) };
+            0
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetClassLongW(window: Handle, index: i32, value: i32) -> u32 {
+    let Some(w) = (unsafe { window_record(window) }) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    let c = unsafe { &mut *(&raw mut CLASSES).cast::<Class>().add(w.class_index) };
+    // CS_DBLCLKS is the class flag consumed by the current input owner.
+    if index != -26 || (value as u32 ^ c.style) & !8 != 0 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let mut ids = [0u32; WINDOW_CAPACITY];
+    let mut count = 0;
+    for i in 0..WINDOW_CAPACITY {
+        let member = unsafe { &*(&raw const WINDOWS).cast::<Window>().add(i) };
+        if member.id != 0 && member.class_index == w.class_index {
+            ids[count] = member.id as u32;
+            count += 1;
+        }
+    }
+    if native(
+        abi::CLASS_DOUBLE_CLICKS,
+        ids.as_ptr() as u64,
+        count as u64,
+        u64::from(value & 8 != 0),
+    ) != 1
+    {
+        unsafe { SetLastError(1400) };
+        return 0;
+    }
+    core::mem::replace(&mut c.style, value as u32)
+}

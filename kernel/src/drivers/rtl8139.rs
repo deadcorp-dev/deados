@@ -115,11 +115,14 @@ impl Rtl8139 {
         self.reset()?;
         let rx = unsafe { (&raw mut (*self.dma.as_ptr()).rx).cast::<u8>() };
         let tx = unsafe { (&raw mut (*self.dma.as_ptr()).tx).cast::<u8>() };
-        self.w32(0x30, rx as u32);
+        // The device receives bus addresses; the allocator keeps them below 4 GiB.
+        let rx_bus = self.dma.bus_address_of(rx);
+        let tx_bus = self.dma.bus_address_of(tx);
+        self.w32(0x30, rx_bus as u32);
         for index in 0..TX_SLOTS {
             self.w32(
                 0x20 + (index * 4) as u16,
-                (tx as usize + index * TX_BYTES) as u32,
+                (tx_bus + (index * TX_BYTES) as u64) as u32,
             );
         }
         self.rx_offset = 0;

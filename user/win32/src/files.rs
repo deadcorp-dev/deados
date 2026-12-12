@@ -2,16 +2,24 @@
 #![allow(non_snake_case)]
 use crate::{
     Handle,
+    nls::codepage::decode_byte,
     ntdll::{self, ObjectAttributes, UnicodeString},
 };
+use alloc::vec::Vec;
 use core::{ffi::c_void, ptr};
 #[repr(C)]
 #[derive(Default)]
 pub struct IoStatusBlock {
     pub status: u32,
+    #[cfg(target_pointer_width = "64")]
     pub padding: u32,
     pub information: usize,
 }
+const _: () = {
+    let word = size_of::<usize>();
+    assert!(size_of::<IoStatusBlock>() == 2 * word);
+    assert!(core::mem::offset_of!(IoStatusBlock, information) == word);
+};
 pub type IoApcRoutine = unsafe extern "system" fn(*mut c_void, *mut IoStatusBlock, u32);
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtQueryDirectoryFileEx(
@@ -203,21 +211,32 @@ pub unsafe extern "system" fn NtSetInformationFile(
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtQueryAttributesFile(
-    attributes: *const ObjectAttributes,
+    attributes: *const deados_bindings::ntdll::ObjectAttributes,
     output: *mut c_void,
 ) -> i32 {
-    unsafe { ntdll::invoke(0x3d, attributes as u64, output as u64, 0, 0, 0, 0) }
+    unsafe { query_attributes(0x3d, attributes, output) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtQueryFullAttributesFile(
-    attributes: *const ObjectAttributes,
+    attributes: *const deados_bindings::ntdll::ObjectAttributes,
     output: *mut c_void,
 ) -> i32 {
-    unsafe { ntdll::invoke(0x151, attributes as u64, output as u64, 0, 0, 0, 0) }
+    unsafe { query_attributes(0x151, attributes, output) }
+}
+
+unsafe fn query_attributes(
+    service: u64,
+    attributes: *const deados_bindings::ntdll::ObjectAttributes,
+    output: *mut c_void,
+) -> i32 {
+    unsafe { ntdll::invoke(service, attributes as u64, output as u64, 0, 0, 0, 0) }
 }
 pub fn status_error(status: i32) -> u32 {
     match status as u32 {
         0 => 0,
+        0x8000000d => 299,
+        0xc0000054 | 0xc0000055 => 33,
+        0xc000007e => 158,
         0xc0000005 => 998,
         0xc0000008 | 0xc0000024 => 6,
         0xc000000d | 0xc0000045 => 87,
@@ -254,7 +273,8 @@ pub fn status_error(status: i32) -> u32 {
         0xc000007f => 112,
         0xc0000185 => 1117,
         0xc000009a => 8,
-        0xc00000ba => 267,
+        0xc00000ba => 5,
+        0xc00000d4 => 17,
         0xc0000103 => 267,
         0xc000014f => 1005,
         0xc00000bb => 50,
@@ -268,9 +288,11 @@ fn failure(status: i32) -> i32 {
     }
     0
 }
+/// Converts a Win32 name to an NT path. Windows reports a NULL or empty name
+/// as a missing path.
 pub(crate) unsafe fn path(name: *const u16, output: &mut [u16; 512]) -> Result<usize, i32> {
-    if name.is_null() {
-        return Err(0xc000000du32 as i32);
+    if name.is_null() || unsafe { name.read() } == 0 {
+        return Err(0xc000003au32 as i32);
     }
     let mut length = 0;
     while length < 508 && unsafe { *name.add(length) } != 0 {
@@ -292,7 +314,7 @@ pub(crate) unsafe fn path(name: *const u16, output: &mut [u16; 512]) -> Result<u
         return Err(0xc000003au32 as i32);
     }
     output[..4].copy_from_slice(&[92, 63, 63, 92]);
-    deados_filename::path::absolute(input, &directory[..count as usize], &mut output[4..])
+    deados_filename::path::full_name(input, &directory[..count as usize], &mut output[4..])
         .map(|n| n + 4)
         .map_err(|error| match error {
             206 => 0xc0000106u32 as i32,
@@ -301,8 +323,44 @@ pub(crate) unsafe fn path(name: *const u16, output: &mut [u16; 512]) -> Result<u
         })
 }
 
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn CreateFileW(
+/// A file name from an ANSI entry point, decoded through the ANSI code page.
+pub(crate) struct WideName(Option<Vec<u16>>);
+
+impl WideName {
+    /// A NULL name stays NULL. Windows converts names of up to 32,766 bytes;
+    /// longer names fail with ERROR_INVALID_PARAMETER, and names of 65,535
+    /// bytes or more with ERROR_FILENAME_EXCED_RANGE.
+    pub(crate) unsafe fn from_ansi(name: *const u8) -> Result<Self, u32> {
+        if name.is_null() {
+            return Ok(Self(None));
+        }
+        let mut length = 0;
+        while unsafe { name.add(length).read() } != 0 {
+            length += 1;
+            if length == 65535 {
+                return Err(206);
+            }
+        }
+        if length >= 32767 {
+            return Err(87);
+        }
+        let mut wide = Vec::new();
+        wide.try_reserve_exact(length + 1).map_err(|_| 8u32)?;
+        wide.extend((0..length).map(|index| decode_byte(unsafe { name.add(index).read() })));
+        wide.push(0);
+        Ok(Self(Some(wide)))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const u16 {
+        self.0.as_ref().map_or(ptr::null(), |wide| wide.as_ptr())
+    }
+}
+
+/// `CreateFileW` for provider callers: the last error changes only on
+/// failure, or to report whether CREATE_ALWAYS and OPEN_ALWAYS found a file.
+/// Like Windows, every handle also receives SYNCHRONIZE and
+/// FILE_READ_ATTRIBUTES, so access 0 opens a handle for synchronous queries.
+pub(crate) unsafe fn open(
     name: *const u16,
     access: u32,
     share: u32,
@@ -311,11 +369,25 @@ pub unsafe extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    if !security.is_null()
-        || !(1..=5).contains(&creation)
-        || template != 0
-        || flags & !0x0a00ffff != 0
-    {
+    if !(1..=5).contains(&creation) || creation == 5 && access & 0x40000000 == 0 {
+        failure(0xc000000du32 as i32);
+        return usize::MAX;
+    }
+    let inherit = if security.is_null() {
+        false
+    } else {
+        let security = unsafe {
+            security
+                .cast::<deados_bindings::SecurityAttributes>()
+                .read_unaligned()
+        };
+        if !security.descriptor.is_null() {
+            failure(0xc00000bbu32 as i32);
+            return usize::MAX;
+        }
+        security.inherit != 0
+    };
+    if template != 0 || flags & !0x0a00ffff != 0 {
         failure(0xc00000bbu32 as i32);
         return usize::MAX;
     }
@@ -328,7 +400,10 @@ pub unsafe extern "system" fn CreateFileW(
         }
     };
     let unicode = UnicodeString::from_slice(&buffer[..length]);
-    let attributes = ObjectAttributes::new(0, &unicode);
+    let mut attributes = ObjectAttributes::new(0, &unicode);
+    if inherit {
+        attributes.attributes |= 2; // OBJ_INHERIT
+    }
     let mut output = 0;
     let mut io = IoStatusBlock::default();
     let options = 0x20
@@ -340,7 +415,7 @@ pub unsafe extern "system" fn CreateFileW(
     let status = unsafe {
         NtCreateFile(
             &mut output,
-            access,
+            access | 0x100080,
             &attributes,
             &mut io,
             ptr::null(),
@@ -351,7 +426,9 @@ pub unsafe extern "system" fn CreateFileW(
                 2 => 5,
                 3 => 1,
                 4 => 3,
-                5 => 4,
+                // TRUNCATE_EXISTING preserves hidden/system attributes.
+                // Open first and set EOF, independent of the creation flags.
+                5 => 1,
                 _ => unreachable!(),
             },
             options,
@@ -363,6 +440,10 @@ pub unsafe extern "system" fn CreateFileW(
         failure(status);
         usize::MAX
     } else {
+        if creation == 5 && unsafe { SetEndOfFile(output) } == 0 {
+            unsafe { ntdll::NtClose(output) };
+            return usize::MAX;
+        }
         if creation == 4 || creation == 2 {
             unsafe {
                 crate::SetLastError(if matches!(io.information, 1 | 3) {
@@ -375,45 +456,63 @@ pub unsafe extern "system" fn CreateFileW(
         output
     }
 }
+/// A successful call sets the last error to ERROR_ALREADY_EXISTS when
+/// CREATE_ALWAYS or OPEN_ALWAYS found the file, and to zero otherwise.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
-    if flags & !9 != 0 {
-        return failure(0xc00000bbu32 as i32);
+pub unsafe extern "system" fn CreateFileW(
+    name: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    creation: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    let handle = unsafe { open(name, access, share, security, creation, flags, template) };
+    if handle != usize::MAX && !matches!(creation, 2 | 4) {
+        unsafe { crate::SetLastError(0) };
     }
-    let mut name = [0; 512];
-    let units = match unsafe { path(to, &mut name) } {
-        Ok(n) => n,
-        Err(status) => return failure(status),
-    };
-    let handle = unsafe { CreateFileW(from, 0x110000, 7, ptr::null(), 3, 0x80, 0) };
-    if handle == usize::MAX {
-        return 0;
-    }
-    let mut packet = [0u64; 132];
-    let bytes = unsafe { core::slice::from_raw_parts_mut(packet.as_mut_ptr().cast::<u8>(), 1056) };
-    bytes[0] = u8::from(flags & 1 != 0);
-    bytes[16..20].copy_from_slice(&((units * 2) as u32).to_le_bytes());
-    for (out, unit) in bytes[20..20 + units * 2].chunks_exact_mut(2).zip(&name) {
-        out.copy_from_slice(&unit.to_le_bytes());
-    }
-    let mut io = IoStatusBlock::default();
-    let status = unsafe {
-        NtSetInformationFile(
-            handle,
-            &mut io,
-            packet.as_ptr().cast(),
-            (24 + units * 2) as u32,
-            10,
-        )
-    };
-    unsafe {
-        ntdll::NtClose(handle);
-    }
-    if status < 0 { failure(status) } else { 1 }
+    handle
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateFileA(
+    name: *const u8,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    creation: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    match unsafe { WideName::from_ansi(name) } {
+        Ok(wide) => unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                share,
+                security,
+                creation,
+                flags,
+                template,
+            )
+        },
+        Err(error) => {
+            unsafe { crate::SetLastError(error) };
+            usize::MAX
+        }
+    }
+}
+mod metadata;
+pub use metadata::{
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, SetFileInformationByHandle,
+    SetFileTime,
+};
+mod transfer;
+pub use transfer::{CopyFileW, MoveFileExW, MoveFileW, SetFileAttributesW};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeleteFileW(name: *const u16) -> i32 {
-    let handle = unsafe { CreateFileW(name, 0x110000, 7, ptr::null(), 3, 0x80, 0) };
+    let handle = unsafe { open(name, 0x110000, 7, ptr::null(), 3, 0x80, 0) };
     if handle == usize::MAX {
         return 0;
     }
@@ -441,6 +540,9 @@ pub unsafe extern "system" fn ReplaceFileW(
 ) -> i32 {
     if flags & !6 != 0 || !exclude.is_null() || !reserved.is_null() {
         return failure(0xc00000bbu32 as i32);
+    }
+    if destination.is_null() || source.is_null() {
+        return failure(0xc000000du32 as i32);
     }
     let mut dest_name = [0; 512];
     let mut src_name = [0; 512];
@@ -533,6 +635,80 @@ pub unsafe extern "system" fn CreateDirectoryW(name: *const u16, security: *cons
     }
     1
 }
+/// Opens a directory for deletion and removes it when the handle closes.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RemoveDirectoryW(name: *const u16) -> i32 {
+    let mut buffer = [0; 512];
+    let length = match unsafe { path(name, &mut buffer) } {
+        Ok(length) => length,
+        Err(status) => return failure(status),
+    };
+    let directory = match open_directory(&buffer[..length], 0x110000) {
+        Ok(handle) => handle,
+        Err(status) => return failure(status),
+    };
+    // Windows holds each process's current directory open without delete
+    // sharing, so removing it fails with ERROR_SHARING_VIOLATION.
+    let status = if is_current_directory(directory) {
+        0xc0000043u32 as i32
+    } else {
+        let mut io = IoStatusBlock::default();
+        let deleting = 1u8;
+        unsafe { NtSetInformationFile(directory, &mut io, (&raw const deleting).cast(), 1, 13) }
+    };
+    let closed = unsafe { ntdll::NtClose(directory) };
+    if status < 0 {
+        failure(status)
+    } else if closed < 0 {
+        failure(closed)
+    } else {
+        1
+    }
+}
+
+/// Opens an NT directory path with backup intent.
+fn open_directory(name: &[u16], access: u32) -> Result<Handle, i32> {
+    open_native(name, access, 0x4021)
+}
+
+fn open_native(name: &[u16], access: u32, options: u32) -> Result<Handle, i32> {
+    let unicode = UnicodeString::from_slice(name);
+    let attributes = ObjectAttributes::new(0, &unicode);
+    let mut handle = 0;
+    let mut io = IoStatusBlock::default();
+    let status = unsafe { NtOpenFile(&mut handle, access, &attributes, &mut io, 7, options) };
+    if status < 0 { Err(status) } else { Ok(handle) }
+}
+
+/// Compares the volume and file identity of `directory` with the process's
+/// current directory.
+fn is_current_directory(directory: Handle) -> bool {
+    let Some(handle) = current_directory_handle() else {
+        return false;
+    };
+    let same = file_identity(handle).is_ok_and(|current| file_identity(directory) == Ok(current));
+    unsafe { ntdll::NtClose(handle) };
+    same
+}
+
+fn file_identity(handle: Handle) -> Result<[u64; 3], i32> {
+    let mut output = [0u64; 3];
+    let mut io = IoStatusBlock::default();
+    let status =
+        unsafe { NtQueryInformationFile(handle, &mut io, output.as_mut_ptr().cast(), 24, 59) };
+    if status < 0 { Err(status) } else { Ok(output) }
+}
+
+fn current_directory_handle() -> Option<Handle> {
+    let mut current = [0u16; 512];
+    let count = unsafe { crate::GetCurrentDirectoryW(512, current.as_mut_ptr()) } as usize;
+    let mut native = [0u16; 512];
+    if count == 0 || count >= current.len() {
+        return None;
+    }
+    let length = unsafe { path(current.as_ptr(), &mut native) }.ok()?;
+    open_directory(&native[..length], 0x100080).ok()
+}
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ReadFile(
     handle: Handle,
@@ -548,6 +724,9 @@ pub unsafe extern "system" fn ReadFile(
     }
     if !overlapped.is_null() {
         return failure(0xc00000bbu32 as i32);
+    }
+    if crate::streams::pipe(handle) {
+        return unsafe { crate::streams::transfer(handle, output as *mut c_void, length, returned, false) };
     }
     let mut io = IoStatusBlock::default();
     let status = unsafe {
@@ -588,6 +767,9 @@ pub unsafe extern "system" fn WriteFile(
     }
     if !overlapped.is_null() {
         return failure(0xc00000bbu32 as i32);
+    }
+    if crate::streams::pipe(handle) {
+        return unsafe { crate::streams::transfer(handle, input as *mut c_void, length, returned, true) };
     }
     let mut io = IoStatusBlock::default();
     let status = unsafe {
@@ -650,13 +832,34 @@ pub unsafe extern "system" fn GetFileSizeEx(handle: Handle, output: *mut i64) ->
     }
     1
 }
+/// Returns the low word of the size and stores the high word. A low word of
+/// INVALID_FILE_SIZE sets the last error to zero so callers can tell it from
+/// a failure.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn SetFilePointerEx(
+pub unsafe extern "system" fn GetFileSize(handle: Handle, high: *mut u32) -> u32 {
+    let mut packet = [0u64; 3];
+    let mut io = IoStatusBlock::default();
+    let status =
+        unsafe { NtQueryInformationFile(handle, &mut io, packet.as_mut_ptr().cast(), 24, 5) };
+    if status < 0 {
+        failure(status);
+        return u32::MAX;
+    }
+    let size = packet[1];
+    if !high.is_null() {
+        unsafe { high.write_unaligned((size >> 32) as u32) };
+    }
+    if size as u32 == u32::MAX {
+        unsafe { crate::SetLastError(0) };
+    }
+    size as u32
+}
+fn seek(
     handle: Handle,
     distance: i64,
-    position: *mut i64,
     method: u32,
-) -> i32 {
+    maximum: u64,
+) -> Result<u64, u32> {
     let mut io = IoStatusBlock::default();
     let mut packet = [0u64; 3];
     let origin = match method {
@@ -672,48 +875,126 @@ pub unsafe extern "system" fn SetFilePointerEx(
                 )
             };
             if status < 0 {
-                return failure(status);
+                return Err(status_error(status));
             }
             packet[if method == 1 { 0 } else { 1 }]
         }
-        _ => return failure(0xc000000du32 as i32),
+        _ => return Err(87),
     };
-    let Some(next) = origin
-        .checked_add_signed(distance)
-        .filter(|n| *n <= i64::MAX as u64)
-    else {
-        return failure(0xc000000du32 as i32);
-    };
+    let next = origin.checked_add_signed(distance).ok_or(if distance < 0 { 131u32 } else { 87 })?;
+    if next > maximum {
+        return Err(87);
+    }
     let status = unsafe { NtSetInformationFile(handle, &mut io, (&raw const next).cast(), 8, 14) };
     if status < 0 {
-        return failure(status);
+        return Err(status_error(status));
     }
-    if !position.is_null() {
-        unsafe {
-            position.write(next as i64);
+    Ok(next)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetFilePointerEx(
+    handle: Handle,
+    distance: i64,
+    position: *mut i64,
+    method: u32,
+) -> i32 {
+    let next = match seek(handle, distance, method, i64::MAX as u64) {
+        Ok(next) => next,
+        Err(error) => {
+            unsafe { crate::SetLastError(error) };
+            return 0;
         }
+    };
+    if !position.is_null() {
+        unsafe { position.write_unaligned(next as i64) };
     }
     1
 }
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn GetFileAttributesW(name: *const u16) -> u32 {
-    let mut buffer = [0; 512];
-    let length = match unsafe { path(name, &mut buffer) } {
-        Ok(n) => n,
-        Err(status) => {
-            failure(status);
+pub unsafe extern "system" fn SetFilePointer(
+    handle: Handle,
+    low: i32,
+    high: *mut i32,
+    method: u32,
+) -> u32 {
+    let (distance, maximum) = if high.is_null() {
+        (i64::from(low), u64::from(u32::MAX))
+    } else {
+        let upper = unsafe { high.read_unaligned() };
+        ((i64::from(upper) << 32) | i64::from(low as u32), i64::MAX as u64)
+    };
+    let next = match seek(handle, distance, method, maximum) {
+        Ok(next) => next,
+        Err(error) => {
+            unsafe { crate::SetLastError(error) };
             return u32::MAX;
         }
     };
-    let unicode = UnicodeString::from_slice(&buffer[..length]);
-    let attributes = ObjectAttributes::new(0, &unicode);
+    if !high.is_null() {
+        unsafe { high.write_unaligned((next >> 32) as i32) };
+    }
+    let low = next as u32;
+    if low == u32::MAX {
+        unsafe { crate::SetLastError(0) };
+    }
+    low
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetFileAttributesW(name: *const u16) -> u32 {
     let mut output = [0u64; 5];
-    let status = unsafe { NtQueryAttributesFile(&attributes, output.as_mut_ptr().cast()) };
+    let status = unsafe { query_path_attributes(0x3d, name, output.as_mut_ptr().cast()) };
     if status < 0 {
         failure(status);
         u32::MAX
     } else {
         output[4] as u32
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetFileAttributesA(name: *const u8) -> u32 {
+    match unsafe { WideName::from_ansi(name) } {
+        Ok(wide) => unsafe { GetFileAttributesW(wide.as_ptr()) },
+        Err(error) => {
+            unsafe { crate::SetLastError(error) };
+            u32::MAX
+        }
+    }
+}
+
+unsafe fn query_path_attributes(service: u64, name: *const u16, output: *mut c_void) -> i32 {
+    let mut buffer = [0; 512];
+    let length = match unsafe { path(name, &mut buffer) } {
+        Ok(length) => length,
+        Err(status) => return status,
+    };
+    unsafe { query_native_path_attributes(service, &buffer[..length], output) }
+}
+
+unsafe fn query_native_path_attributes(service: u64, name: &[u16], output: *mut c_void) -> i32 {
+    use deados_bindings::ntdll::{ObjectAttributes, UnicodeString};
+    let length = (name.len() * 2) as u16;
+    let unicode = UnicodeString { length, maximum_length: length, buffer: name.as_ptr() };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: ptr::null_mut(),
+        object_name: &unicode,
+        attributes: 0x40,
+        security_descriptor: ptr::null(),
+        security_quality_of_service: ptr::null(),
+    };
+    unsafe { query_attributes(service, &attributes, output) }
+}
+
+pub(crate) fn native_path_attributes(name: &[u16]) -> Result<u32, u32> {
+    let mut output = [0u64; 5];
+    let status = unsafe { query_native_path_attributes(0x3d, name, output.as_mut_ptr().cast()) };
+    if status < 0 {
+        Err(status_error(status))
+    } else {
+        Ok(output[4] as u32)
     }
 }
 #[repr(C)]
@@ -734,15 +1015,8 @@ pub unsafe extern "system" fn GetFileAttributesExW(
     if class != 0 || output.is_null() {
         return failure(0xc000000du32 as i32);
     }
-    let mut buffer = [0; 512];
-    let length = match unsafe { path(name, &mut buffer) } {
-        Ok(n) => n,
-        Err(status) => return failure(status),
-    };
-    let unicode = UnicodeString::from_slice(&buffer[..length]);
-    let attributes = ObjectAttributes::new(0, &unicode);
     let mut packet = [0u64; 7];
-    let status = unsafe { NtQueryFullAttributesFile(&attributes, packet.as_mut_ptr().cast()) };
+    let status = unsafe { query_path_attributes(0x151, name, packet.as_mut_ptr().cast()) };
     if status < 0 {
         return failure(status);
     }

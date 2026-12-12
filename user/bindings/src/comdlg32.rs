@@ -29,7 +29,10 @@ pub struct OpenFileName {
     pub reserved_flags: u32,
     pub extended_flags: u32,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<OpenFileName>() == 152);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<OpenFileName>() == 88);
 
 #[link(name = "comdlg32", kind = "raw-dylib")]
 unsafe extern "system" {

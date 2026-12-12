@@ -7,10 +7,11 @@ use crate::{
 use core::fmt::Write;
 use deados_kernel::memory::{Access, RootRetirement};
 
-/// The architecture proves a synchronous CPL3 exception with interrupts masked.
-/// No kernel Rust borrower is suspended on this CPU. Stack retry has already
-/// declined the fault; this terminal path discards the interrupted context.
-pub(super) unsafe fn terminate(fault: arch::faults::UserFault) -> ! {
+/// The architecture proves a synchronous CPL3 exception with interrupts masked
+/// and hands over the complete interrupted context. No kernel Rust borrower
+/// is suspended on this CPU. Stack retry has already declined a page fault.
+/// The thread resumes at its exception dispatcher, or its process ends.
+pub(super) unsafe fn dispose(fault: arch::faults::UserFault, mut context: arch::user::Context) -> ! {
     let (root, context, teb) = {
         let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
         world.stop_users();
@@ -28,7 +29,10 @@ pub(super) unsafe fn terminate(fault: arch::faults::UserFault) -> ! {
             .root();
         assert_eq!(physical::current_root(), active, "faulting root owner");
         Physical.retire(active).expect("fault kernel root");
-        kill(world, slot, fault);
+        if world.dispatch_fault(slot, fault, &mut context) {
+            world.scheduler.current_context_mut().unwrap().registers = context;
+            world.scheduler.yield_current().expect("dispatched fault");
+        }
         world.next()
     };
     // Normalize CPU/GS/MSR state through the existing common entry boundary.
@@ -36,13 +40,10 @@ pub(super) unsafe fn terminate(fault: arch::faults::UserFault) -> ! {
     unsafe { arch::user::enter(root, context, teb) }
 }
 
-/// The BSP owns the stopped process and runs this with all user roots retired.
-pub(super) fn kill(world: &mut World, slot: usize, fault: arch::faults::UserFault) {
-    // These hardware causes have unambiguous default NT status identities.
-    // Other synchronous vectors remain a generic unhandled exception until
-    // their detailed classification is implemented. This is not a user SEH
-    // dispatcher or an emulation of a registered exception filter.
-    let in_page = fault.vector == 14 && {
+/// Whether a page fault was a permitted access whose backing could not be
+/// read, NT's in-page error rather than an access violation.
+pub(super) fn in_page(world: &World, slot: usize, fault: arch::faults::UserFault) -> bool {
+    fault.vector == 14 && {
         let task = world.task(slot);
         let space = task.space.as_ref().unwrap();
         let image_write = fault.error == 7
@@ -66,14 +67,10 @@ pub(super) fn kill(world: &mut World, slot: usize, fault: arch::faults::UserFaul
                 || space.image_data_pending(fault.address).is_some()
                 || world.persistent_section_pending(slot, fault.address))
             && space.permits(fault.address, 1, access)
-    };
-    let status: u32 = match fault.vector {
-        0 => 0xc0000094,             // STATUS_INTEGER_DIVIDE_BY_ZERO
-        6 => 0xc000001d,             // STATUS_ILLEGAL_INSTRUCTION
-        14 if in_page => 0xc0000006, // STATUS_IN_PAGE_ERROR
-        14 => 0xc0000005,            // STATUS_ACCESS_VIOLATION
-        _ => 0xc0000144,             // STATUS_UNHANDLED_EXCEPTION
-    };
+    }
+}
+
+pub(super) fn report(world: &World, slot: usize, fault: arch::faults::UserFault, status: u32) {
     let _ = writeln!(
         Serial::emergency(),
         "deados: user fault pid={} vector={} error={:#x} rip={:#x} address={:#x} status={status:#x}",
@@ -83,7 +80,4 @@ pub(super) fn kill(world: &mut World, slot: usize, fault: arch::faults::UserFaul
         fault.rip,
         fault.address
     );
-    // Common termination retires windows, handles, image/file leases,
-    // address-space capabilities, process/thread objects and scheduler state.
-    world.exit(slot, status as i32);
 }

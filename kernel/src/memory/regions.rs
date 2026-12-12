@@ -1,5 +1,5 @@
 //! Virtual reservations are distinct from committed physical-page mappings.
-use super::Protection;
+use super::{Protection, UserLayout};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegionKind {
     Private,
@@ -51,6 +51,7 @@ pub enum RegionError {
 #[derive(Clone, Debug)]
 pub struct Regions<const N: usize> {
     entries: [Option<Region>; N],
+    layout: UserLayout,
 }
 impl<const N: usize> Default for Regions<N> {
     fn default() -> Self {
@@ -59,17 +60,22 @@ impl<const N: usize> Default for Regions<N> {
 }
 impl<const N: usize> Regions<N> {
     pub const fn new() -> Self {
-        Self { entries: [None; N] }
+        Self::for_layout(UserLayout::Native64)
+    }
+    pub const fn for_layout(layout: UserLayout) -> Self {
+        Self {
+            entries: [None; N],
+            layout,
+        }
+    }
+    pub fn layout(&self) -> UserLayout {
+        self.layout
     }
     pub fn insert(&mut self, region: Region) -> Result<(), RegionError> {
         if region.bytes == 0
             || region.base & 4095 != 0
             || region.bytes & 4095 != 0
-            || region.base < 1 << 32
-            || region
-                .base
-                .checked_add(region.bytes)
-                .is_none_or(|end| end > 1 << 47)
+            || !self.layout.admits(region.base, region.bytes)
         {
             return Err(RegionError::Invalid);
         }
@@ -99,7 +105,11 @@ impl<const N: usize> Regions<N> {
             return Err(RegionError::Capacity);
         }
         let initial = if requested == 0 {
-            0x1000000000
+            match self.layout {
+                UserLayout::Native64 => 0x1000000000,
+                // NT 10 WoW64 places unhinted reservations bottom-up.
+                UserLayout::Compat32 => self.layout.start(),
+            }
         } else {
             requested
         };
@@ -109,7 +119,7 @@ impl<const N: usize> Regions<N> {
             .and_then(|end| end.checked_add(4095))
             .map(|end| end & !4095)
             .ok_or(RegionError::Invalid)?;
-        if bytes == 0 || base < 1 << 32 || end > 1 << 47 {
+        if bytes == 0 || base < self.layout.start() || end > self.layout.end() {
             return Err(RegionError::Invalid);
         }
         let bytes = end - base;
@@ -117,14 +127,9 @@ impl<const N: usize> Regions<N> {
         loop {
             let end = candidate
                 .checked_add(bytes)
-                .filter(|end| *end <= 1 << 47)
+                .filter(|end| *end <= self.layout.end())
                 .ok_or(RegionError::Invalid)?;
-            let overlap = self
-                .entries
-                .iter()
-                .flatten()
-                .find(|r| r.base < end && candidate < r.end());
-            match overlap {
+            match self.occupied(candidate, end) {
                 None => {
                     return Ok(Region {
                         base: candidate,
@@ -134,15 +139,27 @@ impl<const N: usize> Regions<N> {
                     });
                 }
                 Some(_) if requested != 0 => return Err(RegionError::Conflict),
-                Some(r) => {
-                    candidate = r
-                        .end()
+                Some(end) => {
+                    candidate = end
                         .checked_add(65535)
                         .map(|end| end & !65535)
                         .ok_or(RegionError::Invalid)?
                 }
             }
         }
+    }
+    /// End of the furthest occupied interval overlapping `base..end`: an
+    /// existing reservation or the system-owned shared-data unit, which NT
+    /// refuses to every user reservation.
+    fn occupied(&self, base: u64, end: u64) -> Option<u64> {
+        let (system, system_end) = self.layout.system_reserved();
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|r| r.base < end && base < r.end())
+            .map(|r| r.end())
+            .chain((system < end && base < system_end).then_some(system_end))
+            .max()
     }
     pub fn next_base(&self, after: u64) -> Option<u64> {
         self.entries
@@ -175,29 +192,25 @@ impl<const N: usize> Regions<N> {
         if bytes == 0 || bytes & 4095 != 0 {
             return Err(RegionError::Invalid);
         }
-        let mut base = if preferred >= 1 << 32
+        let mut base = if preferred >= self.layout.start()
             && preferred & 65535 == 0
             && preferred
                 .checked_add(bytes)
-                .is_some_and(|end| end <= 1 << 47)
+                .is_some_and(|end| end <= self.layout.end())
         {
             preferred
         } else {
-            0x180000000
+            match self.layout {
+                UserLayout::Native64 => 0x180000000,
+                UserLayout::Compat32 => 0x50000000,
+            }
         };
         loop {
             let end = base
                 .checked_add(bytes)
-                .filter(|end| *end <= 1 << 47)
+                .filter(|end| *end <= self.layout.end())
                 .ok_or(RegionError::Invalid)?;
-            let overlap = self
-                .entries
-                .iter()
-                .flatten()
-                .filter(|r| r.base < end && base < r.end())
-                .map(|r| r.end())
-                .max();
-            match overlap {
+            match self.occupied(base, end) {
                 None => {
                     return Ok(Region {
                         base,
@@ -235,6 +248,76 @@ impl<const N: usize> Regions<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compat_reservations_use_low_layout_without_crossing_the_shared_page() {
+        let mut regions = Regions::<8>::for_layout(UserLayout::Compat32);
+        let layout = regions.layout();
+        let heap = regions.choose(0, 4097, Protection::ReadWrite).unwrap();
+        assert_eq!((heap.base, heap.bytes), (layout.start(), 8192));
+        regions.insert(heap).unwrap();
+        assert_eq!(
+            regions.choose(0, 1, Protection::Read).unwrap().base,
+            heap.base + 65536
+        );
+        // The typical PE32 preferred base is ordinary user memory; only a
+        // conflict relocates the image.
+        let image = regions.choose_image(0x400000, 8192).unwrap();
+        assert_eq!(image.base, 0x400000);
+        regions.insert(image).unwrap();
+        assert_ne!(
+            regions.choose_image(image.base, 8192).unwrap().base,
+            image.base
+        );
+        // The shared-data allocation unit refuses every user reservation
+        // (NT 10 reports ERROR_INVALID_ADDRESS there for both bitnesses).
+        let (system, system_end) = layout.system_reserved();
+        for base in [system, system + 0x1000, system_end - 0x1000] {
+            assert_eq!(
+                regions.insert(Region { base, bytes: 4096, ..heap }),
+                Err(RegionError::Invalid)
+            );
+            assert_eq!(
+                regions.choose(base, 1, Protection::Read),
+                Err(RegionError::Conflict)
+            );
+        }
+        assert_eq!(
+            regions.choose(system - 0x10000, 0x20000, Protection::Read),
+            Err(RegionError::Conflict)
+        );
+        let below = Region { base: system - 0x10000, bytes: 0x10000, ..heap };
+        regions.insert(below).unwrap();
+        assert_eq!(
+            regions.choose_image(system - 0x10000, 0x10000),
+            Err(RegionError::Invalid)
+        );
+        assert_eq!(regions.release(below.base).unwrap(), below);
+        for invalid in [layout.start() - 4096, layout.end(), 1 << 32] {
+            assert_eq!(
+                regions.insert(Region {
+                    base: invalid,
+                    ..heap
+                }),
+                Err(RegionError::Invalid)
+            );
+        }
+        assert_eq!(
+            regions.choose(layout.end() - 4096, 8192, Protection::Read),
+            Err(RegionError::Invalid)
+        );
+        let mut native = Regions::<4>::new();
+        assert_eq!(native.insert(heap), Ok(()));
+        assert_eq!(
+            native.choose(system, 1, Protection::Read),
+            Err(RegionError::Conflict)
+        );
+        assert_eq!(regions.release(heap.base).unwrap(), heap);
+        assert_eq!(
+            regions.choose(0, 4097, Protection::ReadWrite).unwrap(),
+            heap
+        );
+    }
+
     #[test]
     fn reservations_include_uncommitted_pages_and_pinned_images_cannot_be_freed() {
         let mut regions = Regions::<4>::new();

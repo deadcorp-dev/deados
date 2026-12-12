@@ -2,10 +2,10 @@
 use crate::process::desktop::World;
 use deados_kernel::{
     io::{Kind, Node},
-    memory::Access,
+    memory::{Access, UserLayout},
     process::startup,
 };
-use deados_parameters::{command, environment::View};
+use deados_parameters::{PointerWidth, command, environment::View};
 fn capture(
     world: &World,
     slot: usize,
@@ -23,40 +23,81 @@ fn capture(
         unsafe { core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<u8>(), count * 2) };
     world.capture_user(slot, address, bytes).map_err(|_| 998)
 }
-pub(crate) fn lookup(world: &World, path: &[u16]) -> Result<Node<'static>, u32> {
-    if path.len() < 3 || !matches!(path[0], 67 | 99) || path[1] != 58 || path[2] != 92 {
-        return Err(3);
+
+fn read_word(
+    world: &World,
+    slot: usize,
+    base: u64,
+    offset: u64,
+    width: PointerWidth,
+) -> Result<u64, u32> {
+    let address = base.checked_add(offset).ok_or(998u32)?;
+    match width {
+        PointerWidth::Bits32 => world.read::<u32>(slot, address).map(u64::from),
+        PointerWidth::Bits64 => world.read::<u64>(slot, address),
     }
-    let path = if path.last() == Some(&92) {
-        &path[..path.len() - 1]
-    } else {
-        path
-    };
-    const PREFIX: [u16; 18] = deados_abi::ascii_wide("\\Device\\BootVolume");
-    let mut native = [0; 1024];
-    let length = PREFIX.len() + path.len() - 2;
-    if length > native.len() {
-        return Err(206);
+    .map_err(|_| 998)
+}
+/// Translate native lookup failures to the Win32 process/module boundary.
+pub(crate) fn lookup_status(status: u32) -> u32 {
+    match status {
+        0xc0000034 | 0xc000000f => 2,
+        0xc0000008 => 6,
+        0xc000000d => 87,
+        0xc0000056 => 303,
+        0xc000003a => 3,
+        0xc0000033 => 123,
+        0xc0000106 => 206,
+        0xc0000103 => 267,
+        0xc000014f => 1005,
+        0xc000009a | 0xc0000017 => 8,
+        0xc000007f => 112,
+        0xc0000022 | 0xc0000121 => 5,
+        0xc0000043 => 32,
+        0xc00000bb => 50,
+        0xc0000185 => 1117,
+        _ => 317,
     }
-    native[..PREFIX.len()].copy_from_slice(&PREFIX);
-    native[PREFIX.len()..length].copy_from_slice(&path[2..]);
-    world
-        .files
-        .lookup(None, &native[..length], true)
-        .map_err(|e| match e {
-            deados_kernel::io::Error::MissingName => 2,
-            deados_kernel::io::Error::Name => 123,
-            _ => 3,
-        })
+}
+struct ResolvedFile {
+    node: Node<'static>,
+    path: [u16; 512],
+    len: usize,
+}
+fn resolve(world: &mut World, path: &[u16]) -> Result<ResolvedFile, u32> {
+    let mut native = [0; 512];
+    let length = super::file::dos_native(world, path, &mut native).map_err(lookup_status)?;
+    // A root's trailing slash is not part of its namespace node name.
+    let length = length - usize::from(native[length - 1] == 92);
+    let mut canonical = [0; 512];
+    let (node, mut len) =
+        super::file::lookup_native(world, &native[..length], true, &mut canonical)
+            .map_err(lookup_status)?;
+    if len == 0 {
+        let path = world.files.name(node).map_err(|_| 3u32)?;
+        if path.len() > canonical.len() {
+            return Err(206);
+        }
+        canonical[..path.len()].copy_from_slice(path);
+        len = path.len();
+    }
+    Ok(ResolvedFile {
+        node,
+        path: canonical,
+        len,
+    })
+}
+pub(crate) fn lookup(world: &mut World, path: &[u16]) -> Result<Node<'static>, u32> {
+    resolve(world, path).map(|resolved| resolved.node)
 }
 use deados_filename::path::absolute;
 
 fn executable(
-    world: &World,
+    world: &mut World,
     name: &[u16],
     cwd: &[u16],
     environment: View<'_>,
-) -> Result<Node<'static>, u32> {
+) -> Result<ResolvedFile, u32> {
     let mut filename = [0; 512];
     if name.is_empty() || name.len() + 4 > filename.len() {
         return Err(206);
@@ -72,9 +113,9 @@ fn executable(
     let mut path = [0; 512];
     let length = absolute(name, cwd, &mut path)?;
     if name.contains(&92) || name.contains(&47) || name.contains(&58) {
-        return lookup(world, &path[..length]);
+        return resolve(world, &path[..length]);
     }
-    if let Ok(node) = lookup(world, &path[..length]) {
+    if let Ok(node) = resolve(world, &path[..length]) {
         return Ok(node);
     }
     let search = environment.get(&[80, 65, 84, 72]).unwrap_or(&[]);
@@ -95,7 +136,7 @@ fn executable(
         full[directory.len()] = 92;
         full[directory.len() + 1..directory.len() + 1 + name.len()].copy_from_slice(name);
         let length = absolute(&full[..directory.len() + 1 + name.len()], cwd, &mut path)?;
-        if let Ok(node) = lookup(world, &path[..length]) {
+        if let Ok(node) = resolve(world, &path[..length]) {
             return Ok(node);
         }
     }
@@ -103,19 +144,32 @@ fn executable(
 }
 fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
     let packet: deados_abi::Spawn = world.read(slot, address).map_err(|_| 998u32)?;
-    if packet.flags & !0x400 != 0
+    if packet.flags & !(0x400 | deados_abi::PRIORITY_CLASS_MASK) != 0
         || packet.reserved != 0
         || packet.reserved2 != 0
         || packet.reserved3 != 0
     {
         return Err(87);
     }
-    if !world
-        .task(slot)
+    let task = world.task(slot);
+    let (width, parameters_offset, output_size) = if task.layout == UserLayout::Compat32 {
+        (
+            PointerWidth::Bits32,
+            startup::PEB32_PARAMETERS,
+            size_of::<deados_abi::Spawned32>(),
+        )
+    } else {
+        (
+            PointerWidth::Bits64,
+            startup::PEB64_PARAMETERS,
+            size_of::<deados_abi::Spawned>(),
+        )
+    };
+    if !task
         .space
         .as_ref()
         .unwrap()
-        .permits(packet.output, 24, Access::Write)
+        .permits(packet.output, output_size as u64, Access::Write)
     {
         return Err(998);
     }
@@ -151,17 +205,19 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
         line[1 + app.len()] = 34;
         line_len = app.len() + 2;
     }
-    let parameters: u64 = world.read(slot, startup::BASE + 0x20).map_err(|_| 998u32)?;
+    let parameters = read_word(world, slot, world.task(slot).peb, parameters_offset, width)?;
     let mut inherited_directory = [0; 260];
-    let descriptor: [u8; 16] = world
-        .read(slot, parameters.checked_add(0x38).ok_or(998u32)?)
+    let descriptor = parameters
+        .checked_add(width.current_directory_offset() as u64)
+        .ok_or(998u32)?;
+    let dir_bytes = world
+        .read::<u16>(slot, descriptor)
         .map_err(|_| 998u32)?;
-    let dir_bytes = u16::from_le_bytes([descriptor[0], descriptor[1]]) as usize;
     if dir_bytes % 2 != 0 {
         return Err(87);
     }
-    let dir_pointer = u64::from_le_bytes(descriptor[8..].try_into().unwrap());
-    let mut dir_count = dir_bytes / 2;
+    let dir_pointer = read_word(world, slot, descriptor, width.buffer_offset() as u64, width)?;
+    let mut dir_count = usize::from(dir_bytes / 2);
     capture(
         world,
         slot,
@@ -209,12 +265,9 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
         environment_pointer = packet.environment;
         environment_count = packet.environment_units as usize;
     } else {
-        environment_pointer = world
-            .read::<u64>(slot, parameters.checked_add(0x80).ok_or(998u32)?)
-            .map_err(|_| 998u32)?;
-        let bytes: u64 = world
-            .read(slot, parameters.checked_add(0x3f0).ok_or(998u32)?)
-            .map_err(|_| 998u32)?;
+        let (pointer_offset, size_offset) = width.environment_fields();
+        environment_pointer = read_word(world, slot, parameters, pointer_offset as u64, width)?;
+        let bytes = read_word(world, slot, parameters, size_offset as u64, width)?;
         if bytes % 2 != 0 || bytes > 8192 {
             return Err(10);
         }
@@ -243,28 +296,39 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
     } else {
         &application[..packet.application_units as usize]
     };
-    let node = executable(world, name, &directory[..dir_count], environment)?;
-    let mut image = [0; 512];
-    let relative = world.files.relative_name(node).map_err(|_| 3u32)?;
-    if relative.len() + 2 > image.len() {
-        return Err(206);
+    let resolved = executable(world, name, &directory[..dir_count], environment)?;
+    if resolved.node.kind() != Kind::File {
+        return Err(5);
     }
-    image[..2].copy_from_slice(&[67, 58]);
-    image[2..2 + relative.len()].copy_from_slice(relative);
+    let native_path = &resolved.path[..resolved.len];
+    let mut image = [0; 512];
+    let count = deados_kernel::io::paths::native_to_dos(native_path, &mut image)?;
     let input = deados_parameters::Input {
         directory: &directory[..dir_count],
         dll_path: &[],
-        image_path: &image[..relative.len() + 2],
+        image_path: &image[..count],
         command_line: &line[..line_len],
         window_title: &[],
         desktop: &[],
         shell: &[],
         environment: environment.units(),
     };
-    let information = world.spawn_image(node, input, Some(slot))?;
-    world
-        .write(slot, packet.output, &information)
-        .map_err(|_| 998u32)?;
+    let class = deados_kernel::process::PriorityClass::from_flags(packet.flags);
+    let information = world.spawn_image(resolved.node, native_path, input, Some(slot), class)?;
+    match width {
+        PointerWidth::Bits32 => world.write(
+            slot,
+            packet.output,
+            &deados_abi::Spawned32 {
+                process: information.process as u32,
+                thread: information.thread as u32,
+                pid: information.pid,
+                tid: information.tid,
+            },
+        ),
+        PointerWidth::Bits64 => world.write(slot, packet.output, &information),
+    }
+    .map_err(|_| 998u32)?;
     Ok(())
 }
 pub(crate) fn spawn(world: &mut World, slot: usize, address: u64) -> u64 {
@@ -335,9 +399,7 @@ pub(crate) fn wait(
     frame: &crate::arch::user::Context,
 ) -> Option<u32> {
     let result = (|| -> Result<Option<u32>, u32> {
-        if frame.rdx as u8 != 0 {
-            return Err(0xc00000bb);
-        }
+        let flags = if frame.rdx as u8 != 0 { deados_abi::WAIT_ALERTABLE } else { 0 };
         let now = world.clock.milliseconds();
         let deadline = if frame.r8 == 0 {
             None
@@ -351,7 +413,7 @@ pub(crate) fn wait(
                     .ok_or(0xc000000du32)?,
             )
         };
-        Ok(world.wait_handles(slot, &[frame.r10], false, deadline))
+        Ok(world.wait_handles(slot, &[frame.r10], flags, deadline))
     })();
     match result {
         Ok(status) => status,

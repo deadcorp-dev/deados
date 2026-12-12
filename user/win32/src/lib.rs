@@ -11,29 +11,56 @@ mod comdlg;
 pub use comdlg::{CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OpenFileName};
 mod edit;
 mod icon;
+mod update;
+pub use update::*;
+mod pointer;
+pub use pointer::*;
+mod bitmap;
+pub use bitmap::*;
 mod imagelist;
-pub use icon::{CreateIconFromResourceEx, DestroyIcon};
+pub use icon::{CreateIconFromResourceEx, DestroyIcon, DrawIconEx};
 mod iphlp;
 mod listbox;
 mod listview;
+mod legacy_strings;
 mod treeview;
-use core::arch::asm;
+mod arch;
+mod atoms;
+pub use atoms::{RegisterClipboardFormatW, RegisterWindowMessageA, RegisterWindowMessageW};
+#[cfg(any(target_arch = "x86", test))]
+mod arith32;
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(include_str!("stack.S"));
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(include_str!("stack32.S"));
 use deados_abi as abi;
 mod cfgmgr;
 mod console;
 mod controls;
 mod display;
+mod debug;
 mod formatted;
 mod menu;
 mod messagebox;
 pub use menu::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DeleteMenu, DestroyMenu, DrawMenuBar,
     EnableMenuItem, EndMenu, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetSubMenu,
-    IsMenu, LoadMenuIndirectW, LoadMenuW, RemoveMenu, SetMenu, TrackParameters, TrackPopupMenu,
-    TrackPopupMenuEx,
+    GetMenuItemInfoW, GetMenuItemRect, GetMenuStringW, InsertMenuA, InsertMenuItemW, InsertMenuW,
+    IsMenu, LoadMenuA, LoadMenuIndirectW, LoadMenuW, ModifyMenuW, RemoveMenu, SetMenu,
+    SetMenuItemInfoW, TrackParameters, TrackPopupMenu, TrackPopupMenuEx,
 };
 mod modal;
+mod forms;
+mod hooks;
+mod queue;
+pub use hooks::*;
+pub use queue::*;
+mod accelerators;
+mod wsprintf;
+pub use forms::*;
+pub use accelerators::*;
+pub use wsprintf::wsprintfW;
+pub use modal::{CreateDialogParamA, CreateDialogParamW, DialogBoxParamA, MapDialogRect, GetNextDlgTabItem};
 pub use messagebox::MessageBoxW;
 mod statusbar;
 mod tab;
@@ -43,23 +70,46 @@ pub use controls::{GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindow
 pub use formatted::DrawTextW;
 pub use modal::{DialogBoxIndirectParamW, DialogBoxParamW, EndDialog, IsDialogMessageW};
 pub mod file_util;
+mod namespace;
+pub use namespace::*;
 pub mod shell;
-pub use shell::ShellExecuteExW;
+pub use shell::{ShellExecuteExW, ShellExecuteW};
+mod clipboard;
+pub use clipboard::*;
+mod drop_files;
+pub use drop_files::*;
+mod folders;
+pub use folders::*;
 mod shell_about;
 pub use shell_about::ShellAboutW;
 mod shell_run;
 mod shell_ui;
+mod shlwapi;
 pub use shell_run::{RunDialogOptions, RunFileDlg, SHRunDialogW};
+mod directories;
 pub mod files;
+mod full_path;
+pub use full_path::GetFullPathNameW;
+mod version;
+pub use version::{
+    GetVersion, GetVersionExA, GetVersionExW, RtlVerifyVersionInfo, VerSetConditionMask,
+    VerifyVersionInfoW,
+};
+mod temp_files;
+pub use temp_files::{GetTempFileNameW, GetTempPath2W, GetTempPathW};
+mod path_names;
+pub use path_names::{GetLongPathNameW, GetShortPathNameA, GetShortPathNameW};
 mod volumes;
 pub use volumes::{
+    GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
     GetDriveTypeW, GetLogicalDriveStringsW, GetLogicalDrives, GetVolumeInformationW,
 };
 pub mod find;
 pub mod ntdll;
 pub mod text;
-pub use find::{FileTime, FindClose, FindDataW, FindFirstFileW, FindNextFileW};
+pub use find::{FileTime, FindClose, FindDataW, FindFirstFileExW, FindFirstFileW, FindNextFileW};
 mod heap;
+mod handles;
 mod sections;
 pub use sections::*;
 mod loader;
@@ -67,67 +117,149 @@ mod modules;
 pub use loader::DeadosProcessStart;
 mod exception;
 mod nls;
+mod profile;
+#[cfg(target_arch = "x86_64")]
 mod unwind;
 pub use exception::{
-    GetErrorMode, GetThreadErrorMode, SetErrorMode, SetThreadErrorMode,
+    GetErrorMode, GetThreadErrorMode, RaiseException, RtlUnwind, SetErrorMode, SetThreadErrorMode,
     SetUnhandledExceptionFilter, UnhandledExceptionFilter,
 };
+#[cfg(target_arch = "x86")]
+pub use exception::{RtlCaptureContext, RtlRestoreContext};
+#[cfg(target_arch = "x86_64")]
 pub use unwind::{
     RtlCaptureContext, RtlLookupFunctionEntry, RtlRestoreContext, RtlUnwindEx, RtlVirtualUnwind,
 };
 mod resources;
+mod automation;
+pub use automation::*;
+mod ole;
+pub use ole::{
+    CoCreateGuid, CoCreateInstance, CoGetObject, CoInitialize, CoInitializeEx, CoRegisterClassObject,
+    CoRevokeClassObject, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, OleInitialize, OleUninitialize,
+    RegisterDragDrop, RevokeDragDrop, StringFromGUID2,
+};
+mod advapi;
+pub use advapi::*;
+mod random;
+mod rpc;
+mod streams;
+pub use streams::*;
+mod zone;
+pub use zone::*;
 mod time;
-pub use nls::{GetDateFormatW, GetTimeFormatW};
+pub use console::{GetConsoleCP, GetNumberOfConsoleInputEvents, PeekConsoleInputA, ReadConsoleInputW, SetConsoleCtrlHandler, WriteConsoleInputW};
+pub use process::{AreFileApisANSI, GetCommandLineA};
+pub use nls::{
+    CompareStringEx, EnumSystemLocalesW, GetCPInfo, GetLocaleInfoEx, GetOEMCP, GetUserDefaultLCID,
+    IsValidCodePage, IsValidLocale, LCMapStringEx, LCMapStringW,
+    CompareStringA, CompareStringW, GetACP, GetDateFormatW, GetLocaleInfoA, GetLocaleInfoW,
+    GetStringTypeA, GetStringTypeExA, GetStringTypeExW, GetStringTypeW, GetTimeFormatW,
+    MultiByteToWideChar, WideCharToMultiByte, lstrcmpA, lstrcmpW, lstrcmpiA, lstrcmpiW,
+};
 pub use resources::{
-    FindResourceExW, FindResourceW, LoadResource, LoadStringW, LockResource, SizeofResource,
+    FindResourceExW, FindResourceW, FreeResource, LoadResource, LoadStringW, LockResource,
+    SizeofResource,
 };
 pub use time::{
-    FileTimeToLocalFileTime, FileTimeToSystemTime, GetSystemTime, GetSystemTimeAsFileTime,
-    GetTickCount, GetTimeZoneInformation, QueryPerformanceCounter, QueryPerformanceFrequency,
-    SystemTimeToFileTime, TimeZoneInformation,
+    DynamicTimeZoneInformation, FileTimeToLocalFileTime, FileTimeToSystemTime,
+    GetDynamicTimeZoneInformation, GetSystemTime, GetSystemTimeAsFileTime,
+    GetSystemTimePreciseAsFileTime, GetTickCount,
+    GetTimeZoneInformation, QueryPerformanceCounter, QueryPerformanceFrequency, SystemTimeToFileTime,
+    TimeZoneInformation,
 };
 mod window;
 mod window_query;
+mod geometry;
+mod placement;
+mod class_info;
+pub use placement::{BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, SetWindowPos};
+pub use class_info::{GetClassInfoExW, GetClassInfoW, GetClassLongW, SetClassLongW};
+mod drawing;
+mod regions;
+pub use regions::*;
+mod window_messages;
+pub use drawing::*;
+pub use window_messages::*;
+mod user_text;
+mod dialog_items;
+pub use geometry::*;
+pub use user_text::*;
+pub use dialog_items::*;
 pub use combo::{ComboBoxInfo, GetComboBoxInfo};
-pub use window::{CallWindowProcW, GetWindowLongPtrW, MoveWindow, SetWindowLongPtrW};
+pub use window::{GetWindowLongW, SetWindowLongW, SetWindowLongA, CallWindowProcW, GetWindowLongPtrW, MoveWindow, SetWindowLongPtrW};
 pub use window_query::{
-    EnumWindows, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsIconic, IsZoomed,
+    EnumChildWindows, EnumThreadWindows, EnumWindows, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsIconic, IsZoomed,
     SetForegroundWindow,
 };
 pub mod process;
 mod processors;
 mod snapshot;
 mod synchronization;
+mod fls;
+pub use fls::*;
+mod trace;
+pub use trace::*;
+mod messages;
+pub use messages::*;
+mod threadpool;
+pub use threadpool::*;
 pub use abi::Size;
-pub use abi::{Message, Point, Rect};
+pub use abi::{Point, Rect};
+pub use deados_bindings::Message;
+pub use debug::{IsDebuggerPresent, OutputDebugStringA, OutputDebugStringW};
+pub use directories::GetSystemDirectoryW;
 pub use files::{
-    CreateDirectoryW, CreateFileW, DeleteFileW, FlushFileBuffers, GetFileAttributesExW,
-    GetFileAttributesW, GetFileSizeEx, MoveFileExW, ReadFile, ReplaceFileW, SetEndOfFile,
-    SetFilePointerEx, WriteFile,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, SetFileInformationByHandle,
+    SetFileTime,
+    CopyFileW, CreateDirectoryW, CreateFileA, CreateFileW, DeleteFileW, FlushFileBuffers,
+    GetFileAttributesA, GetFileAttributesExW, GetFileAttributesW, GetFileSize, GetFileSizeEx,
+    MoveFileExW, MoveFileW, ReadFile, RemoveDirectoryW, ReplaceFileW, SetEndOfFile, SetFileAttributesW,
+    SetFilePointer, SetFilePointerEx, WriteFile,
 };
+pub use handles::{DuplicateHandle, GetHandleInformation, SetHandleInformation};
 pub use heap::{
-    GetProcessHeap, HeapAlloc, HeapFree, HeapReAlloc, HeapSetInformation, HeapSize,
+    GetProcessHeap, HeapAlloc, HeapCompact, HeapFree, HeapQueryInformation, HeapReAlloc,
+    HeapSetInformation, HeapSize, HeapValidate, HeapWalk,
     NtAllocateVirtualMemory, NtFreeVirtualMemory, NtProtectVirtualMemory, NtQueryVirtualMemory,
     VirtualAlloc, VirtualFree, VirtualProtect, VirtualProtectEx, VirtualQuery, VirtualQueryEx,
 };
+pub use heap::legacy::{
+    GlobalAlloc, GlobalFlags, GlobalFree, GlobalHandle, GlobalLock, GlobalReAlloc, GlobalSize,
+    GlobalUnlock, LocalAlloc, LocalFlags, LocalFree, LocalHandle, LocalLock, LocalReAlloc, LocalSize,
+    LocalUnlock,
+};
+pub use legacy_strings::{
+    lstrcatA, lstrcatW, lstrcpyA, lstrcpyW, lstrcpynA, lstrcpynW, lstrlenA, lstrlenW,
+};
 pub use modules::{
-    FreeLibrary, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+    FreeLibrary, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
+    LoadLibraryA, LoadLibraryExA, LoadLibraryExW, SetDllDirectoryW,
 };
 pub use ntdll::{NtClose, NtOpenKey, NtQueryKey, NtQueryValueKey, OsVersionInfo, RtlGetVersion};
 pub use process::{
-    CreateProcessW, ExpandEnvironmentStringsW, FreeEnvironmentStringsW, GetCommandLineW,
+    CreateProcessA, CreateProcessW, ExpandEnvironmentStringsW, FreeEnvironmentStringsW, GetCommandLineW,
     GetCurrentDirectoryW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
     GetEnvironmentStringsW, GetEnvironmentVariableW, GetStartupInfoW, GetStdHandle,
-    SetCurrentDirectoryW, SetEnvironmentVariableW, SetStdHandle, Sleep, TerminateProcess,
+    ReadProcessMemory, SetCurrentDirectoryA, SetCurrentDirectoryW, SetEnvironmentVariableW,
+    SetStdHandle, SetThreadExecutionState, Sleep, TerminateProcess,
+};
+pub use profile::{
+    GetPrivateProfileIntA, GetPrivateProfileIntW, GetPrivateProfileStringA, GetPrivateProfileStringW,
+    GetPrivateProfileStructA, GetPrivateProfileStructW, WritePrivateProfileSectionA,
+    WritePrivateProfileSectionW, WritePrivateProfileStringA, WritePrivateProfileStringW,
+    WritePrivateProfileStructA, WritePrivateProfileStructW,
 };
 pub use process::{
     CreateThread, ExitThread, GetCurrentThread, GetExitCodeProcess, GetExitCodeThread,
-    GetThreadPriority, ResumeThread, SetThreadPriority, SuspendThread, TlsAlloc, TlsFree,
-    TlsGetValue, TlsSetValue, WaitForSingleObject,
+    GetPriorityClass, GetThreadPriority, ResumeThread, SetPriorityClass, SetThreadPriority,
+    SuspendThread, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue, WaitForSingleObject,
+    WaitForSingleObjectEx,
 };
 pub use processors::{
     GetActiveProcessorCount, GetActiveProcessorGroupCount, GetCurrentProcessorNumber,
-    GetProcessAffinityMask, SetProcessAffinityMask, SetThreadAffinityMask,
+    GetNativeSystemInfo, GetProcessAffinityMask, GetSystemInfo, IsProcessorFeaturePresent,
+    SetProcessAffinityMask, SetThreadAffinityMask,
 };
 pub use snapshot::{
     CreateToolhelp32Snapshot, GetProcessTimes, GetSystemTimes, GlobalMemoryStatusEx,
@@ -250,6 +382,10 @@ impl BitmapInfoHeader {
 }
 #[derive(Clone, Copy)]
 struct Class {
+    instance: Handle,
+    icon: Handle,
+    small_icon: Handle,
+    cursor: Handle,
     name: [u16; 256],
     procedure: Option<WindowProc>,
     background: u32,
@@ -257,16 +393,29 @@ struct Class {
     window_extra: usize,
     style: u32,
 }
+// Character translation is private to the input owner. Neither the x86
+// MSG nor the padding of the x64 MSG belongs to the provider.
+#[derive(Clone, Copy)]
+struct KeyTranslation {
+    message: u32,
+    key: usize,
+    time: u32,
+    character: u16,
+}
+
 #[derive(Clone, Copy)]
 struct Window {
     id: Handle,
+    class_index: usize,
     procedure: Option<WindowProc>,
     parent: Handle,
     control_id: Handle,
     menu: Handle,
     menu_selected: i32,
+    translation: Option<KeyTranslation>,
     small_icon: Handle,
     style: u32,
+    full_client: bool,
     font: Handle,
     brush: Handle,
     text: [u16; 512],
@@ -274,6 +423,8 @@ struct Window {
     state: u32,
     exstyle: u32,
     close_enabled: bool,
+    system_menu: Handle,
+    default_close: bool,
     instance: Handle,
     user_data: isize,
     extra: usize,
@@ -283,6 +434,10 @@ struct Window {
 // table. Leave room for nested dialogs without exhausting loader image space.
 const WINDOW_CAPACITY: usize = 128;
 static mut CLASSES: [Class; 16] = [Class {
+    instance: 0,
+    icon: 0,
+    small_icon: 0,
+    cursor: 0,
     name: [0; 256],
     procedure: None,
     background: 0xf0f0f0,
@@ -293,13 +448,16 @@ static mut CLASSES: [Class; 16] = [Class {
 impl Window {
     const EMPTY: Self = Self {
         id: 0,
+        class_index: 0,
         procedure: None,
         parent: 0,
         control_id: 0,
         menu: 0,
         menu_selected: -1,
+        translation: None,
         small_icon: 0,
         style: 0,
+        full_client: false,
         font: 0,
         brush: 0,
         text: [0; 512],
@@ -307,6 +465,8 @@ impl Window {
         state: 0,
         exstyle: 0,
         close_enabled: true,
+        system_menu: 0,
+        default_close: true,
         instance: 0,
         user_data: 0,
         extra: 0,
@@ -373,20 +533,36 @@ unsafe fn equal(a: *const u16, b: *const u16) -> bool {
     true
 }
 fn native(op: u64, a: u64, b: u64, c: u64) -> u64 {
-    let mut result = abi::GUI_SERVICE;
-    unsafe {
-        asm!("syscall",inlateout("rax")result,in("r10")op,in("rdx")a,in("r8")b,in("r9")c,
-        lateout("rcx") _,lateout("r11") _,options(nostack));
-    }
-    result
+    unsafe { arch::service(abi::GUI_SERVICE, &[op, a, b, c]) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetTickCount64() -> u64 {
-    let result: u64;
-    unsafe {
-        asm!("syscall",inlateout("rax")abi::TICK_SERVICE=>result,lateout("rcx")_,lateout("r11")_);
+    unsafe { arch::service(abi::TICK_SERVICE, &[]) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn MulDiv(number: i32, numerator: i32, denominator: i32) -> i32 {
+    if denominator == 0 {
+        return -1;
     }
-    result
+    let wow64 = cfg!(target_arch = "x86");
+    // The Windows AMD64 entry point rejects nonzero products with a
+    // multiplicand whose signed magnitude cannot be represented.
+    if !wow64 && number != 0 && numerator != 0 && (number == i32::MIN || numerator == i32::MIN) {
+        return -1;
+    }
+    let product = i64::from(number) * i64::from(numerator);
+    let divisor = u64::from(denominator.unsigned_abs());
+    // WOW64 adds one to the rounded magnitude for the minimum divisor.
+    let rounded = (product.unsigned_abs() + divisor / 2) / divisor
+        + u64::from(wow64 && denominator == i32::MIN);
+    let Ok(value) = i32::try_from(rounded) else {
+        return -1;
+    };
+    if (number < 0) ^ (numerator < 0) ^ (denominator < 0) {
+        -value
+    } else {
+        value
+    }
 }
 pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
@@ -401,6 +577,8 @@ pub unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         15 => abi::MENU_BAR_HEIGHT,
         2 | 3 | 9 | 10 => 16,
         20 | 21 => abi::CAPTION_BUTTON_WIDTH,
+        28 | 34 => window::MINIMUM_TRACK.x,
+        29 | 35 => window::MINIMUM_TRACK.y,
         5 | 6 => 1,
         7 | 8 | 32 | 33 => abi::FRAME_BORDER,
         45 | 46 => 2,
@@ -499,6 +677,10 @@ pub unsafe extern "system" fn RegisterClassExW(class: *const WindowClass) -> u16
         if unsafe { (*slot).procedure.is_none() } {
             unsafe {
                 slot.write(Class {
+                    instance: class.instance,
+                    icon: class.icon,
+                    small_icon: class.small_icon,
+                    cursor: class.cursor,
                     name: owned_name,
                     procedure: class.procedure,
                     brush: class.background,
@@ -532,6 +714,10 @@ pub unsafe extern "system" fn CreateWindowExW(
     instance: Handle,
     parameter: *const core::ffi::c_void,
 ) -> Handle {
+    // An overlapped window has a caption even when WS_OVERLAPPED (0)
+    // is the only style specified. An owner HWND does not make it a child.
+    let overlapped = style & (WS_POPUP | 0x40000000) == 0;
+    let style = if overlapped { style | WS_CAPTION } else { style };
     let class_selector = class;
     if style & 0x40000000 == 0 && menu != 0 {
         if let Err(error) = menu::bar::can_attach(menu) {
@@ -551,11 +737,11 @@ pub unsafe extern "system" fn CreateWindowExW(
             && (class as usize == index + 1
                 || class as usize > 65535 && unsafe { equal(value.name.as_ptr(), class) })
         {
-            selected = Some(value);
+            selected = Some((index, value));
             break;
         }
     }
-    let Some(class) = selected else {
+    let Some((class_index, class)) = selected else {
         unsafe {
             SetLastError(1407);
         }
@@ -578,8 +764,16 @@ pub unsafe extern "system" fn CreateWindowExW(
     let packet = abi::Create {
         x,
         y,
-        width,
-        height,
+        width: if overlapped {
+            width.max(window::MINIMUM_TRACK.x)
+        } else {
+            width
+        },
+        height: if overlapped {
+            height.max(window::MINIMUM_TRACK.y)
+        } else {
+            height
+        },
         style,
         exstyle,
         title: title as u64,
@@ -616,13 +810,16 @@ pub unsafe extern "system" fn CreateWindowExW(
             unsafe {
                 slot.write(Window {
                     id,
+                    class_index,
                     procedure: class.procedure,
                     parent,
                     control_id: if style & 0x40000000 != 0 { menu } else { 0 },
                     menu: 0,
                     menu_selected: -1,
+                    translation: None,
                     small_icon: 0,
                     style,
+                    full_client: style & WS_CAPTION == 0,
                     font: 0,
                     brush: class.brush,
                     text,
@@ -630,6 +827,8 @@ pub unsafe extern "system" fn CreateWindowExW(
                     state: 0,
                     exstyle,
                     close_enabled: true,
+                    system_menu: 0,
+                    default_close: true,
                     instance,
                     user_data: 0,
                     extra,
@@ -645,7 +844,17 @@ pub unsafe extern "system" fn CreateWindowExW(
                     return 0;
                 }
             }
-            let callback = class.procedure.unwrap();
+            let (width, height) = if overlapped {
+                let Some(size) = (unsafe { window::initial_size(id, (width, height), &packet) }) else {
+                    return 0;
+                };
+                size
+            } else {
+                (width, height)
+            };
+            let Some(callback) = (unsafe { procedure(id) }) else {
+                return 0;
+            };
             use crate::window::Creation;
             let creation = Creation {
                 parameter,
@@ -713,6 +922,13 @@ pub unsafe extern "system" fn DefWindowProcW(
         return result;
     }
     match message {
+        WM_PAINT => {
+            let mut paint = PaintStruct::new();
+            if unsafe { BeginPaint(window, &mut paint) } != 0 {
+                unsafe { EndPaint(window, &paint) };
+            }
+            0
+        }
         0x7f | 0x80 => unsafe { icon::window_icon(window, message, wparam, lparam) },
         0x104 if wparam == 115 && lparam & (1 << 29) != 0 => {
             let mut root = window;
@@ -882,7 +1098,7 @@ pub unsafe extern "system" fn SetFocus(window: Handle) -> Handle {
     } else {
         if old as Handle != window {
             unsafe {
-                if old != 0 {
+                if window_record(old as Handle).is_some() {
                     SendMessageW(old as Handle, 8, window, 0);
                 }
                 // A WM_KILLFOCUS callback can redirect or destroy the target.
@@ -930,6 +1146,9 @@ pub unsafe extern "system" fn GetWindowRect(window: Handle, output: *mut Rect) -
         unsafe { SetLastError(87) };
         return 0;
     }
+    if window == update::DESKTOP {
+        return unsafe { GetClientRect(window, output) };
+    }
     let result = native(abi::WINDOW_RECT, window as u64, output as u64, 0);
     if result == u64::MAX {
         unsafe { SetLastError(6) };
@@ -937,6 +1156,21 @@ pub unsafe extern "system" fn GetWindowRect(window: Handle, output: *mut Rect) -
     } else {
         result as i32
     }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetKeyboardState(state: *mut u8) -> i32 {
+    if native(abi::KEYBOARD_STATE, state as u64, 0, 0) != 1 {
+        unsafe { SetLastError(998) };
+        return 0;
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetAsyncKeyState(key: i32) -> i16 {
+    if !(0..256).contains(&key) {
+        return 0;
+    }
+    native(abi::ASYNC_KEY_STATE, key as u64, 0, 0) as i16
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetKeyState(key: i32) -> i16 {
@@ -960,28 +1194,61 @@ pub unsafe extern "system" fn SetBkMode(dc: Handle, mode: i32) -> i32 {
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn GetMessageW(message: *mut Message, _: Handle, _: u32, _: u32) -> i32 {
-    native(abi::RECEIVE, message as u64, 0, 0) as i32
+pub unsafe extern "system" fn GetMessageW(
+    message: *mut Message,
+    window: Handle,
+    first: u32,
+    last: u32,
+) -> i32 {
+    unsafe { queue::retrieve(message, window, first, last, None) }
+}
+unsafe fn publish_message(message: *mut Message, packet: abi::Message) {
+    let value = Message {
+        window: packet.window as _,
+        message: packet.message,
+        wparam: packet.wparam as usize,
+        lparam: packet.lparam as isize,
+        time: packet.time,
+        point: deados_bindings::Point { x: packet.point.x, y: packet.point.y },
+    };
+    geometry::MESSAGE_POSITION.store(
+        packet.point.x as u16 as u32 | ((packet.point.y as u32) << 16),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    if matches!(value.message, WM_KEYDOWN | 0x104) {
+        let translation = (packet.private & 0x80000000 != 0).then_some(KeyTranslation {
+            message: value.message,
+            key: value.wparam,
+            time: value.time,
+            character: packet.private as u16,
+        });
+        unsafe { change_window(value.window as Handle, |w| w.translation = translation) };
+    }
+    unsafe { message.write(value) };
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn TranslateMessage(message: *const Message) -> i32 {
     let message = unsafe { &*message };
-    if matches!(message.message, WM_KEYDOWN | 0x104) && message.private & 0x80000000 != 0 {
-        let next = Message {
-            message: if message.message == 0x104 {
-                0x106
-            } else {
-                WM_CHAR
-            },
-            wparam: (message.private & 0xffff) as u64,
-            private: 0,
-            ..*message
-        };
-        native(abi::POST, (&raw const next) as u64, 0, 0);
-        1
-    } else {
-        0
+    if !matches!(message.message, WM_KEYDOWN | 0x104) {
+        return 0;
     }
+    let Some(key) = unsafe { window_record(message.window as Handle) }.and_then(|w| w.translation)
+    else {
+        return 0;
+    };
+    if key.message != message.message || key.key != message.wparam || key.time != message.time {
+        return 0;
+    }
+    let next = abi::Message {
+        window: message.window as u64,
+        message: if message.message == 0x104 { 0x106 } else { WM_CHAR },
+        wparam: u64::from(key.character),
+        lparam: message.lparam as i64,
+        time: message.time,
+        point: Point { x: message.point.x, y: message.point.y },
+        ..abi::Message::default()
+    };
+    i32::from(native(abi::POST, (&raw const next) as u64, 0, 0) == 1)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DispatchMessageW(message: *const Message) -> isize {
@@ -1010,10 +1277,10 @@ pub unsafe extern "system" fn DispatchMessageW(message: *const Message) -> isize
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn PostQuitMessage(status: i32) {
-    let message = Message {
+    let message = abi::Message {
         message: 0x12,
         wparam: status as u64,
-        ..Message::default()
+        ..abi::Message::default()
     };
     native(abi::POST, (&raw const message) as u64, 0, 0);
 }
@@ -1046,12 +1313,12 @@ pub unsafe extern "system" fn PostMessageW(
         unsafe { SetLastError(87) };
         return 0;
     }
-    let packet = Message {
+    let packet = abi::Message {
         window: window as u64,
         message,
         wparam: wp as u64,
         lparam: lp as i64,
-        ..Message::default()
+        ..abi::Message::default()
     };
     if native(abi::POST, (&raw const packet) as u64, 0, 0) != 1 {
         unsafe { SetLastError(if foreign { 5 } else { 1816 }) };
@@ -1065,23 +1332,14 @@ pub unsafe extern "system" fn BeginPaint(window: Handle, paint: *mut PaintStruct
         unsafe { SetLastError(87) };
         return 0;
     }
-    let dc = native(abi::BEGIN_PAINT, window as u64, 0, 0) as Handle;
-    if dc == usize::MAX {
-        unsafe { SetLastError(6) };
-        return 0;
-    }
-    unsafe {
-        *paint = PaintStruct::new();
-        (*paint).dc = dc;
-        GetClientRect(window, &mut (*paint).rect);
-    }
-    dc
+    unsafe { update::begin(window, paint) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn EndPaint(window: Handle, paint: *const PaintStruct) -> i32 {
     if paint.is_null() {
         return 0;
     }
+    bitmap::release_style(unsafe { (*paint).dc } as Handle);
     // EndPaint's documented return is always nonzero, including a DC already
     // released by ReleaseDC. The kernel still validates and retires a live DC.
     native(
@@ -1103,14 +1361,31 @@ pub unsafe extern "system" fn GetDC(window: Handle) -> Handle {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ReleaseDC(window: Handle, dc: Handle) -> i32 {
-    i32::from(native(abi::RELEASE_DC, window as u64, dc as u64, 0) != u64::MAX)
+    let ok = native(abi::RELEASE_DC, window as u64, dc as u64, 0) != u64::MAX;
+    if ok {
+        bitmap::release_style(dc);
+    }
+    i32::from(ok)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetClientRect(window: Handle, rect: *mut Rect) -> i32 {
+    if window == update::DESKTOP {
+        if let Some(area) = geometry::screen().filter(|_| !rect.is_null()) {
+            unsafe { rect.write(area) };
+            return 1;
+        }
+        return 0;
+    }
     i32::from(native(abi::CLIENT_RECT, window as u64, rect as u64, 0) != u64::MAX)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32 {
+    if rect.is_null() {
+        return 0;
+    }
+    if let Some(result) = bitmap::fill(dc, unsafe { *rect }, brush) {
+        return result;
+    }
     let fill = abi::Fill {
         rect: unsafe { *rect },
         brush: brush as u64,
@@ -1227,6 +1502,12 @@ pub unsafe fn create_font(height: i32, weight: i32) -> Handle {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SelectObject(dc: Handle, font: Handle) -> Handle {
+    if let Some(previous) = bitmap::select_tool(dc, font) {
+        return previous;
+    }
+    if bitmap::local(dc) {
+        return bitmap::select(dc, font);
+    }
     let result = native(abi::SELECT_FONT, dc as u64, font as u64, 0);
     if result == u64::MAX {
         0
@@ -1236,6 +1517,9 @@ pub unsafe extern "system" fn SelectObject(dc: Handle, font: Handle) -> Handle {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetStockObject(index: i32) -> Handle {
+    if let Some(h) = bitmap::stock(index) {
+        return h;
+    }
     let result = native(abi::STOCK_OBJECT, index as u64, 0, 0);
     if result == u64::MAX {
         0
@@ -1245,6 +1529,12 @@ pub unsafe extern "system" fn GetStockObject(index: i32) -> Handle {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetCurrentObject(dc: Handle, kind: u32) -> Handle {
+    if matches!(kind, 1 | 2 | 5) {
+        return bitmap::selected(dc, kind);
+    }
+    if bitmap::local(dc) {
+        return bitmap::current(dc, kind);
+    }
     let result = native(abi::CURRENT_OBJECT, dc as u64, kind as u64, 0);
     if result == u64::MAX {
         0
@@ -1254,6 +1544,15 @@ pub unsafe extern "system" fn GetCurrentObject(dc: Handle, kind: u32) -> Handle 
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeleteObject(object: Handle) -> i32 {
+    if let Some(result) = bitmap::delete_tool(object) {
+        return result;
+    }
+    if bitmap::local(object) {
+        return bitmap::delete(object);
+    }
+    if unsafe { regions::delete(object) } {
+        return 1;
+    }
     i32::from(native(abi::DELETE_OBJECT, object as u64, 0, 0) != u64::MAX)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -1271,14 +1570,7 @@ pub unsafe extern "system" fn TextOutW(
     if units < 0 {
         return 0;
     }
-    let packet = abi::Text {
-        x,
-        y,
-        text: text as u64,
-        units: units as u32,
-        reserved: 0,
-    };
-    i32::from(native(abi::TEXT, dc as u64, (&raw const packet) as u64, 0) != u64::MAX)
+    unsafe { ExtTextOutW(dc, x, y, 0, core::ptr::null(), text, units as u32, core::ptr::null()) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetTextExtentPoint32W(
@@ -1339,6 +1631,9 @@ pub unsafe extern "system" fn SetDIBitsToDevice(
     {
         return 0;
     }
+    if bitmap::local(dc) {
+        return unsafe { bitmap::upload(dc, x, y, info, bits.cast()) };
+    }
     let packet = abi::Blit {
         x,
         y,
@@ -1374,8 +1669,8 @@ pub unsafe fn dib(dc: Handle, x: i32, y: i32, width: usize, height: usize, pixel
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn InvalidateRect(window: Handle, _: *const Rect, _: i32) -> i32 {
-    i32::from(native(abi::INVALIDATE, window as u64, 0, 0) != u64::MAX)
+pub unsafe extern "system" fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32 {
+    unsafe { RedrawWindow(window, rect, 0, if erase != 0 { 5 } else { 1 }) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RegisterHotKey(
@@ -1496,17 +1791,11 @@ pub unsafe extern "system" fn CloseHandle(handle: Handle) -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetLastError() -> u32 {
-    let value: u32;
-    unsafe {
-        asm!("mov {0:e}, gs:[0x68]",out(reg)value,options(nostack,readonly,preserves_flags));
-    }
-    value
+    arch::teb_u32(arch::offsets::TEB_LAST_ERROR)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetLastError(value: u32) {
-    unsafe {
-        asm!("mov gs:[0x68], {0:e}",in(reg)value,options(nostack,preserves_flags));
-    }
+    arch::set_teb_u32(arch::offsets::TEB_LAST_ERROR, value)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RtlAdjustPrivilege(
@@ -1532,12 +1821,7 @@ pub unsafe extern "system" fn RtlAdjustPrivilege(
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtShutdownSystem(action: u32) -> i32 {
-    let result: u64;
-    unsafe {
-        asm!("syscall",inlateout("rax")0x1c6u64=>result,in("r10")action as u64,
-        lateout("rcx") _,lateout("r11") _,options(nostack));
-    }
-    result as i32
+    unsafe { arch::service(0x1c6, &[u64::from(action)]) as i32 }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ExitProcess(status: u32) -> ! {
@@ -1661,9 +1945,17 @@ pub unsafe extern "C" fn memcmp(
 }
 #[unsafe(no_mangle)]
 pub static _fltused: i32 = 0;
-/// This freestanding provider uses abort semantics; it never claims to unwind
-/// C++ frames. An unexpected language-handler invocation terminates the process.
+/// Prebuilt core/alloc code carries MSVC exception metadata naming this
+/// personality. Rust panics abort in this provider, so it never unwinds C++
+/// frames; an OS exception passing a provider frame continues its search.
+/// The i386 personality is cdecl; the AMD64 one uses the native convention.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn __CxxFrameHandler3(_: usize, _: usize, _: usize, _: usize) -> i32 {
-    unsafe { ExitProcess(0xc0000005) }
+    1
+}
+#[cfg(target_arch = "x86")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __CxxFrameHandler3(_: usize, _: usize, _: usize, _: usize) -> i32 {
+    1
 }

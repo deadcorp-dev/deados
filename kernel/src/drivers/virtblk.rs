@@ -71,7 +71,6 @@ pub(crate) struct Disk {
     // avail.idx. All device-visible requests are drained within that call.
     staged: usize,
     staged_ranges: [(u64, u64); MAX_REQUESTS],
-    expected: [u32; MAX_REQUESTS],
     slot: usize,
     stats: QueueStats,
     capacity: u64,
@@ -93,7 +92,7 @@ enum Request<'a> {
 }
 impl Disk {
     /// The PnP owner grants the entire assigned I/O range, and each slot
-    /// donates distinct permanently pinned, supervisor identity-mapped DMA RAM.
+    /// donates distinct permanently pinned DMA RAM mapped in the kernel window.
     pub(crate) unsafe fn start(adapter: Adapter, slot: usize, pool: &mut DmaPool, memory: &mut PhysicalMemory<'_>) -> Result<Self, Error> {
         if slot >= DISKS {
             return Err(Error::Range);
@@ -150,7 +149,6 @@ impl Disk {
             depth: depth(count),
             staged: 0,
             staged_ranges: [(0, 0); MAX_REQUESTS],
-            expected: [0; MAX_REQUESTS],
             slot,
             stats: QueueStats::default(),
             capacity: sectors,
@@ -281,12 +279,20 @@ impl Disk {
             let buffer = (&raw mut (*record).data).cast::<u8>();
             if let Request::Write(data) = request {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), buffer, bytes);
+            } else if operation == 0 {
+                // Legacy devices need not report a reliable used length.
+                // Do not let an incomplete DMA overwrite expose prior data.
+                buffer.write_bytes(0, bytes);
             }
             let status = &raw mut (*record).status;
             status.write_volatile(255);
+            // Descriptors carry bus addresses, not the CPU window pointers.
+            let header_bus = self.dma.bus_address_of(header);
+            let buffer_bus = self.dma.bus_address_of(buffer);
+            let status_bus = self.dma.bus_address_of(status);
             self.descriptor(
                 head,
-                header as u64,
+                header_bus,
                 16,
                 1,
                 (head + if operation == 4 { 2 } else { 1 }) as u16,
@@ -294,15 +300,14 @@ impl Disk {
             if operation != 4 {
                 self.descriptor(
                     head + 1,
-                    buffer as u64,
+                    buffer_bus,
                     bytes as u32,
                     1 | if operation == 0 { 2 } else { 0 },
                     (head + 2) as u16,
                 );
             }
-            self.descriptor(head + 2, status as u64, 1, 2, 0);
+            self.descriptor(head + 2, status_bus, 1, 2, 0);
         }
-        self.expected[slot] = if operation == 0 { bytes as u32 + 1 } else { 1 };
         Ok(())
     }
 
@@ -370,14 +375,15 @@ impl Disk {
                 for _ in 0..reported {
                     let item = used.add(4 + 8 * (usize::from(batch.used_index()) % self.count));
                     let id = item.cast::<u32>().read_volatile();
-                    let length = item.add(4).cast::<u32>().read_volatile();
+                    // VIRTIO 1.2 section 5.2.6.3 says to ignore used lengths
+                    // for the legacy block interface.
                     let ordinal = count - batch.remaining();
                     let slot = match batch.accept_head(id) {
                         Ok(slot) => slot,
                         Err(error) => return self.fail_transport(error),
                     };
                     let status = (&raw const (*self.record(slot)).status).read_volatile();
-                    if let Err(error) = batch.record_status(self.expected[slot], length, status) {
+                    if let Err(error) = batch.record_status(status) {
                         return self.fail_transport(error);
                     }
                     self.stats.completed += 1;

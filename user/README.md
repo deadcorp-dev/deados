@@ -1,6 +1,6 @@
 # User-mode architecture
 
-DeadOS applications are ordinary x86-64 PE executables using NT/Win32 DLLs.
+DeadOS applications are ordinary AMD64 or I386 PE executables using NT/Win32 DLLs.
 Programs own application content, resources and state; shared providers own
 controls, dialogs, file and process APIs, and reusable Shell services.
 

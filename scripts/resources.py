@@ -1,13 +1,13 @@
-"""Compile authored .rc resources to AMD64 COFF with GNU windres."""
+"""Compile authored .rc resources to AMD64 or i386 COFF with GNU windres."""
 from pathlib import Path
 import os
 import subprocess
 
 
-def build(source, output):
+def build(source, output, machine="x64"):
     source, output = Path(source).resolve(), Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    command = ["x86_64-w64-mingw32-windres", "--target=pe-x86-64",
+    command = ["x86_64-w64-mingw32-windres", "--target=" + {"x64": "pe-x86-64", "x86": "pe-i386"}[machine],
                "--preprocessor=/usr/bin/cpp", "--input-format=rc", "--output-format=coff"]
     if os.name == "nt":
         def linux(path):

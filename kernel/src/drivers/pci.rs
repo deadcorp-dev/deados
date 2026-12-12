@@ -110,12 +110,9 @@ impl Function {
     }
 }
 fn assert_boot_root() {
-    unsafe extern "C" {
-        static boot_root: u8;
-    }
     assert_eq!(
         crate::arch::physical::current_root(),
-        (&raw const boot_root) as u64
+        crate::arch::physical::boot_root()
     );
 }
 

@@ -1,5 +1,6 @@
 //! Boot-owned translated MMIO and pinned coherent DMA resources.
-//! Low devices use the identity map; high devices use a permanent kernel aperture.
+//! Devices below 4 GiB use the kernel window; higher devices use a permanent
+//! kernel aperture. Both are shared by every root.
 use core::{
     marker::PhantomData,
     mem::{align_of, size_of},
@@ -77,7 +78,7 @@ impl BootMmio {
             .rounded(HUGE, physical_limit)
             .ok_or("MMIO address limit")?;
         if pages.start < LIMIT && pages.end > LIMIT {
-            return Err("MMIO crosses identity boundary");
+            return Err("MMIO crosses the kernel window limit");
         }
         if boot
             .regions()
@@ -102,7 +103,7 @@ impl BootMmio {
         // tables are exclusively owned by the pre-SMP caller.
         let virtual_start = if pages.end <= LIMIT {
             unsafe { crate::arch::map_mmio(start, extent.end) };
-            start
+            crate::arch::physical::window::<u8>(start) as u64
         } else {
             let plan = HighMmio::plan(extent, self.high_used, physical_limit)
                 .ok_or("high MMIO aperture")?;
@@ -209,19 +210,29 @@ pub(crate) fn verify_retained_mmio(mapping: MmioMapping) -> Result<(), &'static 
     Ok(())
 }
 
-/// A driver receives an exclusive typed buffer address; the pool retains the
-/// non-copyable physical allocation. A failed reset cannot recycle DMA-active
-/// RAM. The pool is deliberately pinned until terminal firmware handoff.
+/// A driver receives an exclusive typed buffer: a CPU pointer through the
+/// kernel window and the separate bus address a device must be given. The
+/// pool retains the non-copyable physical allocation. A failed reset cannot
+/// recycle DMA-active RAM. The pool is deliberately pinned until terminal
+/// firmware handoff.
 pub(crate) struct DmaBuffer<T> {
     address: u64,
     _layout: PhantomData<T>,
 }
 impl<T> DmaBuffer<T> {
     pub(crate) fn as_ptr(&self) -> *mut T {
-        self.address as *mut T
+        crate::arch::physical::window(self.address)
     }
     pub(crate) fn bus_address(&self) -> u64 {
         self.address
+    }
+    /// Bus address of a CPU pointer inside this buffer.
+    pub(crate) fn bus_address_of<U>(&self, pointer: *const U) -> u64 {
+        let offset = (pointer as u64)
+            .checked_sub(self.as_ptr() as u64)
+            .filter(|offset| offset + size_of::<U>() as u64 <= size_of::<T>() as u64)
+            .expect("pointer outside its DMA buffer");
+        self.address + offset
     }
 }
 pub(crate) struct DmaPool {
@@ -258,7 +269,13 @@ impl DmaPool {
         let address = run.address();
         // The new contiguous RAM is not mapped into userspace and has not
         // been published to a device. Drivers access only through raw pointers.
-        unsafe { core::ptr::write_bytes(address as *mut u8, 0, run.pages() * PAGE) };
+        unsafe {
+            core::ptr::write_bytes(
+                crate::arch::physical::window::<u8>(address),
+                0,
+                run.pages() * PAGE,
+            )
+        };
         *slot = Some(run);
         Ok(DmaBuffer {
             address,

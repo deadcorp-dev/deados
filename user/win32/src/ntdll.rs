@@ -3,7 +3,8 @@
 //! https://github.com/j00ru/windows-syscalls/blob/master/x64/csv/nt.csv
 #![allow(non_snake_case)]
 use crate::Handle;
-use core::{arch::asm, ffi::c_void};
+use crate::arch::service;
+use core::ffi::c_void;
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtQuerySystemInformation(
@@ -12,16 +13,18 @@ pub unsafe extern "system" fn NtQuerySystemInformation(
     length: u32,
     return_length: *mut u32,
 ) -> i32 {
-    let mut status = deados_abi::PROCESSOR_TIMES_SERVICE;
     unsafe {
-        asm!("syscall",inlateout("rax") status,in("r10") u64::from(class),in("rdx") information,in("r8") u64::from(length),in("r9") return_length,lateout("rcx") _,lateout("r11") _,options(nostack));
+        service(
+            deados_abi::PROCESSOR_TIMES_SERVICE,
+            &[u64::from(class), information as u64, u64::from(length), return_length as u64],
+        ) as i32
     }
-    status as i32
 }
 #[repr(C)]
 pub struct UnicodeString {
     pub length: u16,
     pub maximum: u16,
+    #[cfg(target_pointer_width = "64")]
     pub padding: u32,
     pub buffer: *const u16,
 }
@@ -31,6 +34,7 @@ impl UnicodeString {
         Self {
             length: (text.len() * 2) as u16,
             maximum: (text.len() * 2) as u16,
+            #[cfg(target_pointer_width = "64")]
             padding: 0,
             buffer: text.as_ptr(),
         }
@@ -39,10 +43,12 @@ impl UnicodeString {
 #[repr(C)]
 pub struct ObjectAttributes {
     pub length: u32,
+    #[cfg(target_pointer_width = "64")]
     pub padding: u32,
     pub root: Handle,
     pub name: *const UnicodeString,
     pub attributes: u32,
+    #[cfg(target_pointer_width = "64")]
     pub padding2: u32,
     pub security: *const c_void,
     pub qos: *const c_void,
@@ -50,17 +56,28 @@ pub struct ObjectAttributes {
 impl ObjectAttributes {
     pub fn new(root: Handle, name: &UnicodeString) -> Self {
         Self {
-            length: 48,
+            length: size_of::<Self>() as u32,
+            #[cfg(target_pointer_width = "64")]
             padding: 0,
             root,
             name,
             attributes: 0x40,
+            #[cfg(target_pointer_width = "64")]
             padding2: 0,
             security: core::ptr::null(),
             qos: core::ptr::null(),
         }
     }
 }
+const _: () = {
+    use core::mem::offset_of;
+    use deados_bindings::ntdll;
+    assert!(size_of::<UnicodeString>() == size_of::<ntdll::UnicodeString>());
+    assert!(offset_of!(UnicodeString, buffer) == offset_of!(ntdll::UnicodeString, buffer));
+    assert!(size_of::<ObjectAttributes>() == size_of::<ntdll::ObjectAttributes>());
+    assert!(offset_of!(ObjectAttributes, name) == offset_of!(ntdll::ObjectAttributes, object_name));
+    assert!(offset_of!(ObjectAttributes, security) == offset_of!(ntdll::ObjectAttributes, security_descriptor));
+};
 #[repr(C)]
 pub struct OsVersionInfo {
     pub size: u32,
@@ -82,30 +99,35 @@ impl OsVersionInfo {
         }
     }
 }
-pub(super) unsafe fn invoke(service: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
-    let result: u64;
-    unsafe {
-        asm!("sub rsp, 56","mov [rsp + 40], {fifth}","mov [rsp + 48], {sixth}","syscall","add rsp, 56",
-        fifth=in(reg)e,sixth=in(reg)f,inlateout("rax")service=>result,in("r10")a,in("rdx")b,in("r8")c,in("r9")d,
-        lateout("rcx") _,lateout("r11") _);
-    }
-    result as i32
+pub(super) unsafe fn invoke(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
+    unsafe { service(number, &[a, b, c, d, e, f]) as i32 }
 }
-pub(super) unsafe fn invoke9(service: u64, a: u64, b: u64, c: u64, d: u64, extra: [u64; 5]) -> i32 {
-    let result: u64;
-    unsafe {
-        asm!("sub rsp, 88","mov [rsp+40], {e}","mov [rsp+48], {f}","mov [rsp+56], {g}",
-        "mov [rsp+64], {h}","mov [rsp+72], {i}","syscall","add rsp, 88",
-        e=in(reg)extra[0],f=in(reg)extra[1],g=in(reg)extra[2],h=in(reg)extra[3],i=in(reg)extra[4],
-        inlateout("rax")service=>result,in("r10")a,in("rdx")b,in("r8")c,in("r9")d,lateout("rcx") _,lateout("r11") _);
-    }
-    result as i32
+pub(super) unsafe fn invoke9(number: u64, a: u64, b: u64, c: u64, d: u64, extra: [u64; 5]) -> i32 {
+    let [e, f, g, h, i] = extra;
+    unsafe { service(number, &[a, b, c, d, e, f, g, h, i]) as i32 }
 }
 /// Termination transport: current pseudo handle or an owned process handle
 /// granted PROCESS_TERMINATE. Kernel process ownership determines the target.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtTerminateProcess(process: Handle, status: i32) -> i32 {
-    unsafe { invoke(0x2c, process as u64, status as u32 as u64, 0, 0, 0, 0) }
+    unsafe { invoke(0x2c, crate::arch::signed(process), status as u32 as u64, 0, 0, 0, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtContinue(context: *mut deados_bindings::Context, alert: u8) -> i32 {
+    unsafe { invoke(deados_abi::EXCEPTION_SERVICE, 0, context as u64, u64::from(alert), 0, 0, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtRaiseException(
+    record: *mut deados_bindings::ExceptionRecord,
+    context: *mut deados_bindings::Context,
+    first_chance: u8,
+) -> i32 {
+    unsafe {
+        invoke(
+            deados_abi::EXCEPTION_SERVICE, 1, record as u64, context as u64,
+            u64::from(first_chance), 0, 0,
+        )
+    }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtOpenKey(
@@ -126,24 +148,15 @@ pub unsafe extern "system" fn NtOpenKey(
     }
 }
 pub(super) unsafe fn invoke11(
-    service: u64,
+    number: u64,
     a: u64,
     b: u64,
     c: u64,
     d: u64,
     extra: [u64; 7],
 ) -> i32 {
-    let result: u64;
-    unsafe {
-        asm!("sub rsp, 104",
-        "mov rcx, [{extra}]","mov [rsp+40], rcx","mov rcx, [{extra}+8]","mov [rsp+48], rcx",
-        "mov rcx, [{extra}+16]","mov [rsp+56], rcx","mov rcx, [{extra}+24]","mov [rsp+64], rcx",
-        "mov rcx, [{extra}+32]","mov [rsp+72], rcx","mov rcx, [{extra}+40]","mov [rsp+80], rcx",
-        "mov rcx, [{extra}+48]","mov [rsp+88], rcx","syscall","add rsp, 104",
-        extra=in(reg)extra.as_ptr(),inlateout("rax")service=>result,in("r10")a,in("rdx")b,in("r8")c,in("r9")d,
-        out("rcx") _,lateout("r11") _);
-    }
-    result as i32
+    let [e, f, g, h, i, j, k] = extra;
+    unsafe { service(number, &[a, b, c, d, e, f, g, h, i, j, k]) as i32 }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtQueryInformationProcess(
@@ -171,17 +184,18 @@ pub unsafe extern "system" fn NtWaitForSingleObject(
     alertable: u8,
     timeout: *const i64,
 ) -> i32 {
-    unsafe {
+    let status = unsafe {
         invoke(
             0x4,
-            handle as u64,
+            crate::arch::signed(handle),
             alertable as u64,
             timeout as u64,
             0,
             0,
             0,
         )
-    }
+    };
+    crate::synchronization::finish_alertable_wait(status)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtQueryValueKey(
@@ -278,61 +292,9 @@ pub unsafe fn query_dword(key: Handle, name: &str) -> Result<u32, i32> {
     }
     Ok(u32::from_le_bytes(bytes))
 }
+/// Contract: Microsoft `RtlGetVersion`; the version recorded in the PEB,
+/// without manifest compatibility.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RtlGetVersion(output: *mut OsVersionInfo) -> i32 {
-    if output.is_null() || unsafe { (*output).size } != 276 {
-        return 0xc000000du32 as i32;
-    }
-    let mut path = [0u16; 80];
-    let text = "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion";
-    for (out, unit) in path.iter_mut().zip(text.encode_utf16()) {
-        *out = unit;
-    }
-    let result = (|| -> Result<(), i32> {
-        unsafe {
-            let key = open_key(0, &path[..text.encode_utf16().count()], 0x20019)?;
-            let values = (|| -> Result<(u32, u32, u32), i32> {
-                let major = query_dword(key, "CurrentMajorVersionNumber")?;
-                let minor = query_dword(key, "CurrentMinorVersionNumber")?;
-                let mut bytes = [0; 64];
-                let (kind, count) = query_value(key, "CurrentBuildNumber", &mut bytes)?;
-                if kind != 1 || count & 1 != 0 {
-                    return Err(0xc0000024u32 as i32);
-                }
-                let mut build = 0u32;
-                for pair in bytes[..count].chunks_exact(2) {
-                    let unit = u16::from_le_bytes([pair[0], pair[1]]);
-                    if unit == 0 {
-                        break;
-                    }
-                    if !(48..=57).contains(&unit) {
-                        return Err(0xc000000du32 as i32);
-                    }
-                    build = build
-                        .checked_mul(10)
-                        .and_then(|b| b.checked_add(u32::from(unit - 48)))
-                        .ok_or(0xc0000095u32 as i32)?;
-                }
-                Ok((major, minor, build))
-            })();
-            let close = NtClose(key);
-            let (major, minor, build) = values?;
-            if close < 0 {
-                return Err(close);
-            }
-            output.write(OsVersionInfo {
-                size: 276,
-                major,
-                minor,
-                build,
-                platform: 2,
-                service_pack: [0; 128],
-            });
-            Ok(())
-        }
-    })();
-    match result {
-        Ok(()) => 0,
-        Err(status) => status,
-    }
+    unsafe { crate::version::rtl_get_version(output.cast()) }
 }

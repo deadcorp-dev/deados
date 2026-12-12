@@ -1,8 +1,8 @@
 /* AMD64 AP trampoline. Inspired by LiberNT's GPL-2.0-or-later AP
  * startup at hal/halx86/smp/amd64/{apentry.S,lowstub.c}, revision
  * 8987d721ced02111ca356d3199dc5979a975d9db (Justin Miller, Ahmed ARIF).
- * DeadOS uses its existing identity-mapped bootstrap tables and Rust
- * worker entry instead of restoring an NT processor-state record. */
+ * DeadOS uses a bootstrap root that maps the SIPI pages and enters a
+ * Rust worker instead of restoring an NT processor-state record. */
 .section .rodata.ap,"a"
 .balign 8
 .code16

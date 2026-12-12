@@ -64,9 +64,10 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         static __kernel_start: u8;
         static __kernel_end: u8;
     }
+    // Physical extent of the loaded image, including the low entry code.
     let kernel = Range {
-        start: (&raw const __kernel_start) as u64,
-        end: (&raw const __kernel_end) as u64,
+        start: arch::physical::image_physical(&raw const __kernel_start),
+        end: arch::physical::image_physical(&raw const __kernel_end),
     };
     let information = Range {
         start: u64::from(address),
@@ -94,7 +95,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     };
     let bochs = crate::drivers::bochs::Bochs::probe(mode, &pci);
     let _ = writeln!(serial, "deados: display runtime modes={}", bochs.is_some());
-    let aperture = unsafe {
+    let framebuffer = unsafe {
         if let Some(video) = bochs {
             mmio.map_bar(
                 &boot,
@@ -105,10 +106,13 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
             mmio.map(&boot, mode.address, mode.bytes())
         }
     }
-    .expect("framebuffer MMIO")
-    .pages();
+    .expect("framebuffer MMIO");
+    // Bochs admission requires BAR0 to start at the firmware framebuffer, so
+    // either mapping places the first pixel at its virtual start.
+    let screen = framebuffer.virtual_start();
+    let aperture = framebuffer.pages();
     if verbose {
-        unsafe { bootlog::begin(mode) };
+        unsafe { bootlog::begin(mode, screen) };
     }
     bootlog::line(format_args!(
         "deados: boot: AMD64 entry and Multiboot2 handoff OK"
@@ -143,11 +147,17 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     bootlog::line(format_args!(
         "deados: registry mounted authored SYSTEM/SOFTWARE"
     ));
+    if boot.command().split_ascii_whitespace().any(|v| v == "verify-compat32") {
+        // Before device initialization, AP startup, or normal user execution.
+        unsafe { arch::compatibility::verify(&boot, &mut memory, environment::version(&registry)) };
+        arch::stop(0x10);
+    }
     bootlog::line(format_args!("deados: boot: enumerating built-in devices"));
     let (mut devices, mut display, mut input, mut disk) = unsafe {
         crate::io::Devices::start(
             &registry,
             mode,
+            screen,
             bochs,
             aperture.start,
             aperture.end,

@@ -1,10 +1,11 @@
-use crate::{Error, File, ResolvedImports, u16_at, u32_at, u64_at};
+use crate::{Error, File, Machine, ResolvedImports, u16_at, u32_at, u64_at};
 
 #[derive(Debug)]
 pub struct Mapped<'a, 'f> {
     bytes: &'a mut [u8],
     base: u64,
     entry: Option<u64>,
+    machine: Machine,
     pub(crate) source: &'f [u8],
 }
 impl Mapped<'_, '_> {
@@ -18,7 +19,9 @@ impl Mapped<'_, '_> {
         self.entry
     }
     pub(crate) fn write_import(&mut self, rva: u32, address: u64) {
-        self.bytes[rva as usize..rva as usize + 8].copy_from_slice(&address.to_le_bytes());
+        let width = self.machine.pointer_bytes();
+        self.bytes[rva as usize..rva as usize + width]
+            .copy_from_slice(&address.to_le_bytes()[..width]);
     }
 }
 impl<'f> File<'f> {
@@ -79,10 +82,14 @@ impl<'f> File<'f> {
             let delta = base.wrapping_sub(self.preferred_base);
             self.relocations(|rva| {
                 let at = rva as usize;
-                let value = u64_at(image, at)
-                    .expect("preflighted relocation")
-                    .wrapping_add(delta);
-                image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                let width = self.machine().pointer_bytes();
+                let value = if width == 4 {
+                    u64::from(u32_at(image, at).expect("preflighted relocation"))
+                } else {
+                    u64_at(image, at).expect("preflighted relocation")
+                }
+                .wrapping_add(delta);
+                image[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
                 Ok::<(), Error>(())
             })
             .expect("immutable relocation preflight");
@@ -91,6 +98,7 @@ impl<'f> File<'f> {
             bytes: image,
             base,
             entry: (self.entry_rva != 0).then_some(base + self.entry_rva as u64),
+            machine: self.machine(),
             source: source_bytes,
         })
     }
@@ -110,7 +118,7 @@ impl<'f> File<'f> {
         self.relocations(|_| Ok::<(), Error>(()))
     }
     fn validate_mapping(&self, base: u64) -> Result<(), Error> {
-        if base & 0xffff != 0 || base.checked_add(self.image_bytes as u64).is_none() {
+        if base & 0xffff != 0 || !self.machine().address_range(base, self.image_bytes) {
             return Err(Error::Address);
         }
         // IMAGE_FILE_RELOCS_STRIPPED requires the preferred base; an absent
@@ -144,11 +152,13 @@ impl<'f> File<'f> {
                 let entry = u16_at(data, at)?;
                 match entry >> 12 {
                     0 => {}
-                    10 => {
+                    kind if (kind == 3 && self.machine() == Machine::I386)
+                        || (kind == 10 && self.machine() != Machine::I386) =>
+                    {
                         let rva = page
                             .checked_add(u32::from(entry & 0xfff))
                             .ok_or(Error::Relocation)?;
-                        if !self.mapped_range(rva, 8) {
+                        if !self.mapped_range(rva, self.machine().pointer_bytes() as u32) {
                             return Err(Error::Relocation.into());
                         }
                         visit(rva)?;
@@ -228,14 +238,15 @@ impl<'s, 'f> PagePlan<'s, 'f> {
     fn current_word<O: PatchOverlay>(
         overlay: &mut O,
         rva: u32,
+        width: usize,
         read: &mut impl FnMut(u32, &mut [u8; 4096]) -> Result<(), O::Error>,
     ) -> Result<u64, O::Error> {
         let mut value = [0; 8];
         let mut done = 0;
-        while done < value.len() {
+        while done < width {
             let at = rva + done as u32;
             let offset = (at & 4095) as usize;
-            let count = (4096 - offset).min(value.len() - done);
+            let count = (4096 - offset).min(width - done);
             let bytes = Self::target(overlay, at & !4095, read)?;
             value[done..done + count].copy_from_slice(&bytes[offset..offset + count]);
             done += count;
@@ -246,14 +257,15 @@ impl<'s, 'f> PagePlan<'s, 'f> {
         overlay: &mut O,
         rva: u32,
         value: u64,
+        width: usize,
         read: &mut impl FnMut(u32, &mut [u8; 4096]) -> Result<(), O::Error>,
     ) -> Result<(), O::Error> {
         let value = value.to_le_bytes();
         let mut done = 0;
-        while done < value.len() {
+        while done < width {
             let at = rva + done as u32;
             let offset = (at & 4095) as usize;
-            let count = (4096 - offset).min(value.len() - done);
+            let count = (4096 - offset).min(width - done);
             Self::target(overlay, at & !4095, read)?[offset..offset + count]
                 .copy_from_slice(&value[done..done + count]);
             done += count;
@@ -271,14 +283,15 @@ impl<'s, 'f> PagePlan<'s, 'f> {
         mut read: impl FnMut(u32, &mut [u8; 4096]) -> Result<(), O::Error>,
     ) -> Result<(), O::Error> {
         let delta = self.base().wrapping_sub(self.file().preferred_base);
+        let width = self.file().machine().pointer_bytes();
         if delta != 0 {
             self.file().relocations(|rva| {
-                let value = Self::current_word(overlay, rva, &mut read)?.wrapping_add(delta);
-                Self::write_word(overlay, rva, value, &mut read)
+                let value = Self::current_word(overlay, rva, width, &mut read)?.wrapping_add(delta);
+                Self::write_word(overlay, rva, value, width, &mut read)
             })?;
         }
         for binding in self.imports.entries {
-            Self::write_word(overlay, binding.rva, binding.address, &mut read)?;
+            Self::write_word(overlay, binding.rva, binding.address, width, &mut read)?;
         }
         Ok(())
     }

@@ -1,0 +1,103 @@
+//! Compare the profile environment with Shell folders and exercise a unique roaming path.
+#![no_std]
+#![no_main]
+
+use core::{
+    ffi::c_void,
+    ptr::{null, null_mut},
+};
+use deados_bindings::*;
+
+fn require(ok: bool, code: u32) {
+    if !ok {
+        unsafe { ExitProcess(code) }
+    }
+}
+
+const fn wide<const N: usize>(s: &[u8; N]) -> [u16; N] {
+    let mut a = [0; N];
+    let mut i = 0;
+    while i < N {
+        a[i] = s[i] as u16;
+        i += 1;
+    }
+    a
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn start() -> ! {
+    unsafe {
+        for (name, folder) in [
+            (wide(b"APPDATA\0").as_slice(), 0x1a),
+            (&wide(b"USERPROFILE\0"), 0x28),
+            (&wide(b"LOCALAPPDATA\0"), 0x1c),
+        ] {
+            let mut path = [0; 260];
+            let count = GetEnvironmentVariableW(name.as_ptr(), path.as_mut_ptr(), 260);
+            require((3..260).contains(&count), 1);
+            let mut shell = [0; 260];
+            require(
+                shell32::SHGetFolderPathW(null_mut(), folder, null_mut(), 0, shell.as_mut_ptr())
+                    == 0,
+                2,
+            );
+            require(lstrcmpiW(shell.as_ptr(), path.as_ptr()) == 0, 3);
+            if folder == 0x1a {
+                let mut file = [0; 260];
+                require(
+                    GetTempFileNameW(path.as_ptr(), wide(b"dos\0").as_ptr(), 0, file.as_mut_ptr())
+                        != 0,
+                    4,
+                );
+                require(DeleteFileW(file.as_ptr()) != 0, 5);
+                require(CreateDirectoryW(file.as_ptr(), null()) != 0, 6);
+                require(RemoveDirectoryW(file.as_ptr()) != 0, 7);
+                require(GetFileAttributesW(file.as_ptr()) == u32::MAX, 8);
+            }
+        }
+        ExitProcess(0)
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn memcpy(
+    output: *mut c_void,
+    input: *const c_void,
+    count: usize,
+) -> *mut c_void {
+    let dest = output.cast::<u8>();
+    let source = input.cast::<u8>();
+    for index in 0..count {
+        unsafe {
+            dest.add(index)
+                .write_volatile(source.add(index).read_volatile())
+        };
+    }
+    output
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn memset(output: *mut c_void, value: i32, count: usize) -> *mut c_void {
+    let dest = output.cast::<u8>();
+    for index in 0..count {
+        unsafe { dest.add(index).write_volatile(value as u8) };
+    }
+    output
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, count: usize) -> i32 {
+    let left = left.cast::<u8>();
+    let right = right.cast::<u8>();
+    for index in 0..count {
+        let left = unsafe { left.add(index).read_volatile() };
+        let right = unsafe { right.add(index).read_volatile() };
+        if left != right {
+            return i32::from(left) - i32::from(right);
+        }
+    }
+    0
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    unsafe { ExitProcess(255) }
+}

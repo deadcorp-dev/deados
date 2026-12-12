@@ -1,6 +1,6 @@
 //! Explorer supplies the classic Start menu's content and owner-drawn artwork.
 //! USER owns geometry, tracking, capture, nested popup and callback delivery.
-use branding::{WORDMARK, blend, classic::Icon, colorref, dib_pixel};
+use branding::{RED, WORDMARK, blend, classic::Icon, dib_pixel};
 use core::ptr;
 use win32::*;
 
@@ -368,7 +368,8 @@ fn banner(dc: Handle, r: Rect) {
     for y in 0..height {
         let global = r.top + y as i32;
         let step = ((global - 3) * 255 / (total - 3)).clamp(0, 255) as u8;
-        let bg = blend(colorref(149, 193, 223), colorref(50, 90, 140), step);
+        // Keep the existing vertical gradient, tinted from the authored mark.
+        let bg = blend(blend(RED, 0xffffff, 92), RED, step);
         for x in 0..width {
             let coverage = if global >= start && global < total - 5 && (2..20).contains(&x) {
                 let sx = (total - 6 - global) as usize * WORDMARK.width / 88;

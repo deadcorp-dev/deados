@@ -1,6 +1,12 @@
 //! Selected ShellExecute provider over actual registry classes and process APIs.
 use crate::{files, ntdll, *};
 use core::{ffi::c_void, ptr};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsUserAnAdmin() -> i32 {
+    unsafe { arch::service(abi::ADMIN_MEMBERSHIP_SERVICE, &[]) as i32 }
+}
+
 #[repr(C)]
 pub struct ExecuteInfo {
     pub size: u32,
@@ -19,7 +25,10 @@ pub struct ExecuteInfo {
     pub icon: Handle,
     pub process: Handle,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<ExecuteInfo>() == 112);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<ExecuteInfo>() == 60);
 struct Work {
     target: [u16; 32767],
     template: [u16; 32767],
@@ -353,5 +362,40 @@ pub unsafe fn open(window: Handle, target: *const u16, parameters: *const u16) -
         Err(unsafe { GetLastError() })
     } else {
         Ok(())
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ShellExecuteW(
+    owner: Handle,
+    verb: *const u16,
+    file: *const u16,
+    parameters: *const u16,
+    directory: *const u16,
+    show: i32,
+) -> Handle {
+    let mut info = ExecuteInfo {
+        size: size_of::<ExecuteInfo>() as u32,
+        window: owner,
+        verb,
+        file,
+        parameters,
+        directory,
+        show,
+        ..unsafe { core::mem::zeroed() }
+    };
+    if unsafe { ShellExecuteExW(&raw mut info) } != 0 {
+        return info.instance;
+    }
+    match unsafe { GetLastError() } {
+        2 => 2,
+        3 => 3,
+        5 | 740 => 5,
+        8 | 14 => 8,
+        11 | 193 => 11,
+        32 => 26,
+        126 => 32,
+        1155 => 31,
+        _ => 0,
     }
 }

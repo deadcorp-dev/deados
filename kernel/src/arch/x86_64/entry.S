@@ -17,6 +17,9 @@ header:
 .long 8
 header_end:
 
+/* The image is linked at KERNEL_VMA (see linker.ld). Until paging enables
+ * the image mapping, 32-bit code reaches every high symbol physically. */
+.set KERNEL_VMA, 0xffffffff80000000
 .section .text.boot,"ax"
 .code32
 .global _start
@@ -25,12 +28,12 @@ _start:
     cld
     mov ebp, eax
     mov esi, ebx
-    lea edi, [__bss_start]
-    mov ecx, offset __bss_end
+    lea edi, [__bss_start - KERNEL_VMA]
+    lea ecx, [__bss_end - KERNEL_VMA]
     sub ecx, edi
     xor eax, eax
     rep stosb
-    lea esp, [stack_top]
+    lea esp, [stack_top - KERNEL_VMA]
     mov eax, 0x80000000
     cpuid
     cmp eax, 0x80000001
@@ -41,16 +44,33 @@ _start:
     and eax, (1<<29)|(1<<20)
     cmp eax, (1<<29)|(1<<20)
     jne failed
-    lea eax, [pdpt]
+    lea eax, [pdpt - KERNEL_VMA]
     or eax, 3
-    mov [pml4], eax
+    /* PML4[0] is temporary, until the BSP loads its high GDT. */
+    mov [pml4 - KERNEL_VMA], eax
+    /* Supervisor slots shared by every user root, with the exact flags of
+     * deados_paging::KERNEL_SLOT_FLAGS: the NX physical-memory window
+     * (256), the NX high MMIO aperture (509) and the kernel image (511,
+     * whose PDPT slot 510 maps the first physical GiB at KERNEL_VMA). */
+    mov [pml4 - KERNEL_VMA + 256*8], eax
+    mov dword ptr [pml4 - KERNEL_VMA + 256*8 + 4], 0x80000000
+    lea eax, [deados_mmio_tables - KERNEL_VMA]
+    or eax, 3
+    mov [pml4 - KERNEL_VMA + 509*8], eax
+    mov dword ptr [pml4 - KERNEL_VMA + 509*8 + 4], 0x80000000
+    lea eax, [image_pdpt - KERNEL_VMA]
+    or eax, 3
+    mov [pml4 - KERNEL_VMA + 511*8], eax
+    lea eax, [directories - KERNEL_VMA]
+    or eax, 3
+    mov [image_pdpt - KERNEL_VMA + 510*8], eax
     xor ecx, ecx
 1:
     mov eax, ecx
     shl eax, 12
-    add eax, offset directories
+    add eax, offset directories - KERNEL_VMA
     or eax, 3
-    mov [pdpt + ecx*8], eax
+    mov [pdpt - KERNEL_VMA + ecx*8], eax
     inc ecx
     cmp ecx, 4
     jne 1b
@@ -59,11 +79,11 @@ _start:
     mov eax, ecx
     shl eax, 21
     or eax, 0x83
-    mov [directories + ecx*8], eax
+    mov [directories - KERNEL_VMA + ecx*8], eax
     inc ecx
     cmp ecx, 2048
     jne 2b
-    lea eax, [pml4]
+    lea eax, [pml4 - KERNEL_VMA]
     mov cr3, eax
     mov eax, cr4
     and eax, ~((1<<12)|(1<<16)|(1<<17))
@@ -89,6 +109,18 @@ failed:
     jmp 3b
 .code64
 start64:
+    movabs rax, offset start_high
+    jmp rax
+.section .rodata.boot,"a"
+.balign 8
+gdt:
+.quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
+gdt_end:
+gdt_pointer:
+.short gdt_end-gdt-1
+.long gdt
+.section .text,"ax"
+start_high:
     mov ax, 16
     mov ds, ax
     mov es, ax
@@ -103,20 +135,13 @@ start64:
     fninit
     call kernel_main
     ud2
-.section .rodata,"a"
-.balign 8
-gdt:
-.quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
-gdt_end:
-gdt_pointer:
-.short gdt_end-gdt-1
-.long gdt
 .section .bss,"aw",@nobits
 .balign 4096
 .global boot_root
 boot_root:
 pml4: .skip 4096
 pdpt: .skip 4096
+image_pdpt: .skip 4096
 .global boot_directories
 boot_directories:
 directories: .skip 16384

@@ -105,6 +105,25 @@ pub extern "system" fn start() -> ! {
         );
         require(CloseHandle(query) != 0, 10);
 
+        for (access, allowed) in [
+            (0x0020, false),
+            (0x0800, false),
+            (0x0020 | 0x0040, true),
+        ] {
+            let mut handle = null_mut();
+            require(
+                DuplicateHandle(process, thread, process, &mut handle, access, 0, 0) != 0,
+                32,
+            );
+            let previous = SetThreadAffinityMask(handle, original);
+            if allowed {
+                require(previous == original, 33);
+            } else {
+                require(previous == 0 && GetLastError() == 5, 34);
+            }
+            require(CloseHandle(handle) != 0, 35);
+        }
+
         require(SetThreadAffinityMask(thread, last) == original, 11);
         cpu(last, 12);
         stack();

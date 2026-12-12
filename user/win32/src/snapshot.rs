@@ -1,14 +1,9 @@
 //! Toolhelp process snapshots are retained kernel objects, closed by CloseHandle.
 use crate::{Handle, SetLastError, abi};
-use core::arch::asm;
 use deados_bindings::ProcessEntry;
 
 fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u32, u32> {
-    let mut value = abi::PROCESS_SNAPSHOT_SERVICE;
-    unsafe {
-        asm!("syscall", inlateout("rax") value, in("r10") op, in("rdx") a,
-            in("r8") b, in("r9") c, lateout("rcx") _, lateout("r11") _, options(nostack));
-    }
+    let value = unsafe { crate::arch::service(abi::PROCESS_SNAPSHOT_SERVICE, &[op, a, b, c]) };
     if value >> 32 != 0 {
         Err((value >> 32) as u32)
     } else {
@@ -99,11 +94,7 @@ pub unsafe extern "system" fn GetSystemTimes(
     user: *mut deados_bindings::FileTime,
 ) -> i32 {
     let mut times = [0u64; 3];
-    let mut result = abi::SYSTEM_TIMES_SERVICE;
-    unsafe {
-        asm!("syscall", inlateout("rax") result, in("r10") times.as_mut_ptr(),
-            lateout("rcx") _, lateout("r11") _, options(nostack));
-    }
+    let result = unsafe { crate::arch::service(abi::SYSTEM_TIMES_SERVICE, &[times.as_mut_ptr() as u64]) };
     if result != 1 {
         unsafe { SetLastError(998) };
         return 0;
@@ -132,11 +123,7 @@ pub unsafe extern "system" fn GlobalMemoryStatusEx(
         return 0;
     }
     let mut data = [0u64; 6];
-    let mut result = abi::MEMORY_STATUS_SERVICE;
-    unsafe {
-        asm!("syscall", inlateout("rax") result, in("r10") data.as_mut_ptr(),
-            lateout("rcx") _, lateout("r11") _, options(nostack));
-    }
+    let result = unsafe { crate::arch::service(abi::MEMORY_STATUS_SERVICE, &[data.as_mut_ptr() as u64]) };
     if result != 1 || data[0] == 0 {
         unsafe { SetLastError(31) };
         return 0;
@@ -234,11 +221,12 @@ pub unsafe extern "system" fn K32GetProcessMemoryInfo(
 }
 
 fn trim_working_set(process: Handle, query_required: bool) -> i32 {
-    let mut status = abi::WORKING_SET_SERVICE;
-    unsafe {
-        asm!("syscall", inlateout("rax") status, in("r10") process as u64,
-            in("rdx") u64::from(query_required), lateout("rcx") _, lateout("r11") _, options(nostack));
-    }
+    let status = unsafe {
+        crate::arch::service(
+            abi::WORKING_SET_SERVICE,
+            &[crate::arch::signed(process), u64::from(query_required)],
+        )
+    };
     if status != 0 {
         unsafe {
             SetLastError(crate::files::status_error(status as i32));
@@ -285,11 +273,7 @@ pub unsafe extern "system" fn K32GetPerformanceInfo(
         return 0;
     }
     let mut data = [0u64; 13];
-    let mut result = abi::PERFORMANCE_INFO_SERVICE;
-    unsafe {
-        asm!("syscall", inlateout("rax") result, in("r10") data.as_mut_ptr(),
-            lateout("rcx") _, lateout("r11") _, options(nostack));
-    }
+    let result = unsafe { crate::arch::service(abi::PERFORMANCE_INFO_SERVICE, &[data.as_mut_ptr() as u64]) };
     if result != 1 {
         unsafe {
             SetLastError(998);

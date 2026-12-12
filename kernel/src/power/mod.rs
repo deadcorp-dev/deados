@@ -28,9 +28,13 @@ pub enum Error {
     Firmware,
     Unsupported,
 }
+mod execution;
+pub use execution::ExecutionState;
+
 #[derive(Default)]
 pub struct Manager {
     action: Option<Action>,
+    idle: [execution::IdleTimer; 2],
 }
 impl Manager {
     pub fn begin<const G: usize>(&mut self, token: &Token<G>, action: Action) -> Result<(), Error> {
