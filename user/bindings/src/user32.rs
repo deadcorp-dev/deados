@@ -7,6 +7,10 @@ use crate::{DialogProc, Handle, Message, PaintStruct, Rect, TimerProc, WindowCla
 #[cfg_attr(not(target_arch = "x86"), link(name = "user32", kind = "raw-dylib"))]
 unsafe extern "system" {
     pub fn MessageBeep(kind: u32) -> i32;
+    pub fn GetProcessWindowStation() -> Handle;
+    pub fn GetUserObjectInformationW(
+        handle: Handle, index: i32, data: *mut core::ffi::c_void, size: u32, needed: *mut u32,
+    ) -> i32;
     pub fn GetDesktopWindow() -> Handle;
     pub fn GetSystemMenu(window: Handle, revert: i32) -> Handle;
     pub fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
@@ -535,5 +539,6 @@ pub const COMBOBOX: u16 = 0x85;
 
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "C" {
+    pub fn wsprintfA(output: *mut u8, format: *const u8, ...) -> i32;
     pub fn wsprintfW(output: *mut u16, format: *const u16, ...) -> i32;
 }

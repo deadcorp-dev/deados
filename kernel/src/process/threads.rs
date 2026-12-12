@@ -199,6 +199,7 @@ impl World {
         let task = Task {
             registers,
             teb,
+            tls_vector: tls,
             primary: false,
             stack,
             slot,

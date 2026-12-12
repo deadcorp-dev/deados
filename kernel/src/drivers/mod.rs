@@ -12,4 +12,5 @@ pub(crate) mod virtblk;
 pub(crate) mod hal;
 pub(crate) mod message_irq;
 pub(crate) mod ahci;
+pub(crate) mod hda;
 pub(crate) mod intel_gigabit;

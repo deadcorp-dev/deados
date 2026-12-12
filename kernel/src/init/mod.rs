@@ -171,6 +171,24 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     if boot
         .command()
         .split_ascii_whitespace()
+        .any(|v| v == "verify-hda")
+    {
+        let Some((id, mut audio)) = devices.audio.take() else {
+            bootlog::line(format_args!("deados: HDA verification unavailable"));
+            arch::stop(0x11);
+        };
+        let playback = audio.verify();
+        devices
+            .manager
+            .stop(id, || audio.stop().map_err(|_| 0xc0000185))
+            .expect("HDA verification shutdown");
+        playback.expect("HDA verification playback");
+        bootlog::line(format_args!("deados: HDA verification passed, DMA stopped"));
+        arch::stop(0x10);
+    }
+    if boot
+        .command()
+        .split_ascii_whitespace()
         .any(|v| v == "verify-ahci-error")
     {
         // Explicit disposable fixture: QEMU blkdebug injects EIO at the

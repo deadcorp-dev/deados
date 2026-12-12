@@ -369,17 +369,22 @@ fn publish(
     if first < catalog.len() {
         let mut bindings = [Binding::EMPTY; BINDINGS];
         let mut demand = MappingDemand::default();
-        // Validate every new image before the first published leaf.
+        // Stage slot assignments with the graph. A bad directory or lack
+        // of per-thread space must leave all live slots untouched.
+        let mut tls = world.task(slot).static_tls.clone();
         for index in first..catalog.len() {
-            bound(&catalog, index, &mut bindings, false)?;
             let module = catalog.get(index).unwrap();
+            if let Some(directory) = module.file.static_tls().map_err(|_| 193u32)? {
+                tls.stage(module.base, directory)?;
+            }
+            bound(&catalog, index, &mut bindings)?;
             deados_kernel::process::include_image_demand(&module.file, module.base, &mut demand).map_err(|_| 8u32)?;
         }
         world.loader_mapping("library", demand, |world, prefer_disk| world.edit_image_space(slot, |edit, pool, volume, storage| {
             let mut patches = PatchPages::new();
             for index in first..catalog.len() {
                 let module = catalog.get(index).unwrap();
-                let image = bound(&catalog, index, &mut bindings, false).expect("preflighted DLL");
+                let image = bound(&catalog, index, &mut bindings).expect("preflighted DLL");
                 let node = files.iter().flatten().find(|(base, _)| *base == module.base)
                     .expect("staged DLL file identity").1;
                 if let Err(error) = edit.demand_paged_image_from_with(
@@ -399,6 +404,7 @@ fn publish(
             }
             Ok(())
         })).map_err(super::mapping_error)?;
+        world.task_mut(slot).static_tls = tls;
         for index in first..catalog.len() {
             let module = catalog.get(index).unwrap();
             let _ = writeln!(
@@ -648,6 +654,7 @@ impl World {
                     .find(|entry| entry.as_ref().is_some_and(|image| image.base == module.base))
                     .expect("mapped DLL file identity");
                 let image = entry.take().unwrap();
+                self.retire_static_tls(slot, module.base);
                 self.release_image_backing(image.reference);
                 catalog.remove(module.base).map_err(module_error)?;
                 regions

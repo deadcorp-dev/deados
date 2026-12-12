@@ -10,7 +10,54 @@ Verbose boot reports CPU, memory and device checkpoints once the BGRX
 framebuffer is validated; earlier failures may only be visible in GRUB or
 on COM1 (115200 baud). PS/2 keyboard and mouse are admitted independently;
 the desktop can start without either. USB HID, advanced touchpad modes,
-general PCI INTx routing, modern USB and audio are outside this profile.
+general PCI INTx routing and modern USB are outside this profile.
+Analog playback is limited to the HD Audio profiles below.
+
+## Intel HD Audio playback
+
+The AMD64 boot driver supports a single polled analog output at 48 kHz,
+16-bit stereo. It serves Beep, MessageBeep and a single
+[WASAPI render client](../user/CONTRACTS.md#wasapi-rendering).
+Capture, HDMI and mixing are unsupported.
+
+| Controller and PCI subsystem | Codec profile |
+| --- | --- |
+| HP EliteBook 8460p, 8086:1c20 and 103c:161c | Experimental IDT 92HD81B1X5, codec 111d:7605 at address 0 with subsystem 103c:3587 |
+| QEMU intel-hda or ich9-intel-hda, 1af4:1100 | Direct analog stereo output, short connection list |
+
+The HP profile uses the observed speaker connection from DAC 0x13 to
+pin 0x0d. If the headphone jack reports presence at initialization,
+it selects DAC 0x14 and pin 0x0b instead. The driver validates the
+connection, format and pin controls and enables the external amplifier
+where advertised. Jack changes after initialization are unsupported.
+The physical wiring was inspected under Linux. DeadOS playback on
+the actual laptop remains unverified.
+
+The driver requires a decoded, aligned 16 KiB BAR0, idle DMA engines,
+inactive firmware MSI/MSI-X, 256-entry command and response rings and
+a dedicated output stream. It polls the response ring with interrupt
+delivery disabled. The two-entry buffer descriptor list addresses two
+seconds of interleaved audio in pinned low memory. The PCM queue holds
+up to one second. The kernel captures user packets outside the descriptor
+list, polls link position, clears consumed frames and halts on drain.
+A service gap of one second invalidates a running stream. A delay of a
+full revolution can replay stale audio before the driver detects the gap.
+Controller shutdown stops DMA and disables PCI bus mastering.
+
+After building the regular ISO, run `python3 scripts/verify_hda.py`
+from the repository root in WSL. It creates a separate test ISO under
+`target` and checks captured PCM and shutdown without attaching a disk.
+The verification boot option `verify-hda` plays two short tones and
+halts. Ordinary boot does not play a test tone.
+
+The separate user probe `user/tests/modules/audio_services.rs` defaults to
+silent packets. Pass `p` for native 48 kHz stereo PCM or `r` for 44.1 kHz
+PCM with conversion. Both swap channels after one second. Pass `s` for
+silent 44.1 kHz packets. Check a 48 kHz stereo QEMU capture with
+`python scripts/verify_hda.py --render capture.wav`.
+
+See the [Intel High Definition Audio specification, revision 1.0a](https://www.intel.fr/content/dam/www/public/us/en/documents/product-specifications/high-definition-audio-specification.pdf),
+sections 3, 4 and 7 for controller registers, stream descriptors and codec verbs.
 
 ## Experimental ARM64 boot
 

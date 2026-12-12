@@ -1,18 +1,24 @@
-//! Threads use their implicit fiber's values until fiber switching exists.
+//! Active rows belong to a thread. Suspended fibers retain a row with no thread.
 //! Never call client code with the table locked.
+mod fiber;
 use crate::*;
 use core::{ffi::c_void, ptr};
 use deados_bindings::SrwLock;
+pub use fiber::*;
 const SLOTS: usize = 128;
 const THREADS: usize = 24;
 type Callback = unsafe extern "system" fn(*mut c_void);
 #[derive(Clone, Copy)]
 struct Row {
     tid: u32,
+    fiber: usize,
+    deleting: bool,
     values: [usize; SLOTS],
 }
 const EMPTY: Row = Row {
     tid: 0,
+    fiber: 0,
+    deleting: false,
     values: [0; SLOTS],
 };
 struct State {
@@ -36,8 +42,7 @@ fn with_table<T>(f: impl FnOnce(&mut State) -> T) -> T {
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn IsThreadAFiber() -> i32 {
-    // All threads in the current provider start and remain ordinary threads.
-    0
+    i32::from(fiber::current() != 0)
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -82,7 +87,7 @@ pub unsafe extern "system" fn FlsSetValue(index: u32, value: *mut c_void) -> i32
             .rows
             .iter()
             .position(|r| r.tid == tid)
-            .or_else(|| s.rows.iter().position(|r| r.tid == 0))
+            .or_else(|| s.rows.iter().position(|r| r.tid == 0 && r.fiber == 0))
         else {
             unsafe { SetLastError(8) };
             return 0;
@@ -123,12 +128,23 @@ pub unsafe extern "system" fn FlsFree(index: u32) -> i32 {
 
 pub(crate) fn detach() {
     let tid = unsafe { GetCurrentThreadId() };
+    let active = fiber::current();
+    destroy(tid, active);
+    if active != 0 {
+        unsafe { fiber::release_active(active) };
+    }
+}
+
+fn destroy(tid: u32, fiber: usize) {
     // Clear each value before invoking user code, so a recursive free
     // cannot run the destructor twice for the same value.
     for i in 1..SLOTS {
         let call = with_table(|s| {
             let callback = s.slots[i]??;
-            let row = s.rows.iter_mut().find(|r| r.tid == tid)?;
+            let row = s
+                .rows
+                .iter_mut()
+                .find(|r| r.tid == tid && r.fiber == fiber)?;
             let value = core::mem::take(&mut row.values[i]);
             (value != 0).then_some((callback, value))
         });
@@ -137,7 +153,7 @@ pub(crate) fn detach() {
         }
     }
     with_table(|s| {
-        if let Some(row) = s.rows.iter_mut().find(|r| r.tid == tid) {
+        if let Some(row) = s.rows.iter_mut().find(|r| r.tid == tid && r.fiber == fiber) {
             *row = EMPTY;
         }
     });

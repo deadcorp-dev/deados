@@ -108,6 +108,7 @@ enum Deferred {
 pub(crate) struct Task {
     pub(crate) registers: Context,
     pub(crate) teb: u64,
+    tls_vector: u64,
     /// The process's initial thread owns the loader-created stack region.
     pub(crate) primary: bool,
     stack: deados_kernel::process::stack::Stack,
@@ -2170,6 +2171,7 @@ impl World {
         let task = Task {
             registers,
             teb,
+            tls_vector: tls_range.start,
             primary: true,
             stack: deados_kernel::process::stack::Stack::new(stack_base, stack)
                 .expect("validated stack reservation"),
@@ -2429,6 +2431,9 @@ impl World {
             .unwrap()
             .accounting;
         accounting.exited = self.clock.file_time().unwrap_or(0) as u64;
+        if let Some((_, audio)) = &mut self.devices.audio {
+            audio.release_owner(self.pids[slot]);
+        }
         self.gui.remove_owner(self.pids[slot]);
         self.retire_properties();
         self.gui.present(&mut self.display, &mut self.cursor);
@@ -2645,6 +2650,9 @@ impl World {
     }
     pub(crate) fn pump(&mut self) {
         self.clock.service_speaker();
+        if let Some((_, audio)) = &mut self.devices.audio {
+            audio.service();
+        }
         self.maintain_volume_cache();
         self.maintain_file_cache();
         self.maintain_image_pressure();

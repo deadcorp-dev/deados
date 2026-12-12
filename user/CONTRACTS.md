@@ -38,12 +38,46 @@ component or value name. Key handles use process access grants. Deleting a
 leaf invalidates its identity even when another handle survives deletion.
 The native query path remains limited to mounted machine hives.
 
-CryptAcquireContextA supports unnamed verification-only contexts for
-PROV_RSA_FULL and PROV_RSA_AES. CryptGenRandom requires RDRAND and
-reports failure if the instruction is unavailable or retries run out.
-Key containers and other cryptographic operations are outside this subset.
+CryptAcquireContextA/W support verification-only PROV_RSA_FULL and
+PROV_RSA_AES contexts with the default provider or its enumerated name.
+BCryptGenRandom accepts the system-preferred flag with a null handle or
+the RNG pseudo-handle without that flag. The
+legacy input-entropy flag is ignored. For nonempty requests, both
+CryptGenRandom and BCryptGenRandom use RDRAND directly and report failure
+if the instruction is unavailable or retries run out. This limited random
+source does not implement the Windows default provider's DRBG. Algorithm
+provider creation and persisted key containers are unavailable.
+
+ADVAPI32 exposes provider names and types, incremental SHA-1 and
+PROV_RSA_AES SHA-256 hashes, hash value injection and retrieval, and
+legacy RC4 plaintext key blob import, export and decryption. RC4 is
+for legacy interoperation only. Verification contexts return NTE_NO_KEY
+for user keys and NTE_BAD_KEYSET for signing. Local Unicode event sources
+send type, category, event ID and insertion strings to the serial diagnostic
+sink within 512 UTF-16 units. Remote logging, SID and binary attachments
+and persistent event logs are unsupported.
+
+CRYPT32 memory stores support adding encoded certificates, enumeration,
+find-any and SHA-1/SHA-256 thumbprint searches, context reference counting
+and hash properties. The DER subset handles extension-free certificates
+with RSA or EC public keys and SHA-256 RSA or ECDSA signature identifiers.
+Decoding does not verify signatures. System stores, chain construction
+and trust decisions are unavailable. Closing a store ordinarily leaves
+outstanding contexts usable until their last reference is freed.
+
 SHELL32 IsUserAnAdmin (also ordinal 680) tests enabled Administrators
 membership on the process token. Thread impersonation is unavailable.
+
+## Windows Sockets
+
+WS2_32 provides IPv4 stream and datagram endpoints within one process.
+It supports local bind, listen, connect and accept, blocking and nonblocking
+I/O, shutdown, readiness with up to 64 sockets per set, and selected
+socket options. Up to 256 endpoints share a process, including pending
+connections. The last WSACleanup drops all endpoints. Legacy name queries
+cover the local host, numeric IPv4 addresses and a small service table.
+No cross-process traffic, external TCP or UDP, DNS or IPv6 is available.
+Connections outside IPv4 loopback fail with WSAENETUNREACH.
 
 ## COM and Automation
 
@@ -62,6 +96,45 @@ values inside variants. Interface arrays, foreign descriptors and
 multidimensional arrays are unsupported. DispGetParam handles reversed
 positional and named arguments, exact copies and selected integral
 conversions including conversion to double.
+
+## WASAPI rendering
+
+CoCreateInstance supports the in-process MMDeviceEnumerator after COM
+initialization. GetDefaultAudioEndpoint exposes the active HD Audio render
+endpoint for all three roles. Without a supported controller and codec the
+request returns E_NOTFOUND. EnumAudioEndpoints returns a snapshot of
+matching devices, including an empty collection for capture. GetId returns
+a caller-owned opaque string. GetDevice reopens the logical analog endpoint
+by that ID. Free returned ID strings with CoTaskMemFree.
+Activate supports IAudioClient. GetMixFormat
+returns caller-owned WAVEFORMATEXTENSIBLE PCM allocated with CoTaskMemAlloc.
+
+The polling shared-mode profile accepts one client system-wide, zero
+periodicity and a null session identifier. The native format is signed
+16-bit stereo PCM at 48 kHz, either WAVE_FORMAT_PCM or matching extensible
+PCM. Initialize also accepts 44.1 kHz stereo S16 with
+[AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants).
+The converter uses linear interpolation and preserves phase between packets.
+Other stream flags and sample formats are unsupported.
+Initialize provides 100 to 1000 ms of capacity. GetBufferSize and
+GetCurrentPadding report frames at the client rate. IAudioRenderClient
+permits one outstanding packet. ReleaseBuffer accepts the full reservation,
+cancellation with zero frames, or AUDCLNT_BUFFERFLAGS_SILENT. Stop preserves
+pending samples, Reset discards stopped data, and Start resumes playback.
+The device is released on process exit or when all client and service
+references are gone.
+
+[IAudioClock](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)
+reports consumed device frames at 48,000 units per second, including for
+converted streams. GetPosition can also return the performance counter in
+100 ns units. The position freezes on Stop and returns to zero on Reset.
+When the queue drains, DMA stops and the clock holds its last position until
+more samples play. It does not extrapolate through underruns.
+
+Exclusive mode, event callbacks, mixing, capture, property stores,
+notifications and latency queries are unsupported. The device period is a
+nominal 10 ms polling interval. See [IAudioClient](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclient)
+and [render packets](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudiorenderclient).
 
 ## Shell path utilities and RPC UUIDs
 
@@ -158,7 +231,7 @@ resolves their dot components and trailing characters.
 
 `GetFileSize` returns the low word of the size and stores the high word when
 asked; a low word of `0xffffffff` sets the last error to zero. Other successes
-leave it unchanged. `GetSystemDirectoryW` returns `system32` under the Windows
+leave it unchanged. `GetSystemDirectoryA/W` return `system32` under the Windows
 directory published in the shared data page, for 32-bit processes as well. A
 short buffer is left untouched, and the size returned includes the
 terminator.
@@ -176,6 +249,10 @@ removes the name at once; DeadOS keeps it pending until the last handle
 closes, as `DeleteFileW` does.
 
 ### File metadata, copying and renaming
+
+`GetFileTime` reads the three optional timestamps from one native basic
+information query. Query failure leaves the outputs untouched.
+`CompareFileTime` compares the high and low DWORDs as unsigned values.
 
 On the writable DOSFS boot volume, `SetFileAttributesW` changes a file or
 directory without rewriting its data. Zero resets a regular file to
@@ -328,14 +405,21 @@ The loader does not process the delay-import directory. As on Windows, the
 image's linked helper resolves a delay-loaded import on its first call through
 LoadLibraryExW and GetProcAddress, including the helper's missing-module path.
 
-Executables and DLLs in the startup graph may carry a static TLS directory.
-Each thread receives one block per such module, placed in initialization order
-with the declared alignment (up to 8 KiB): the template bytes, then zero fill.
-TEB ThreadLocalStoragePointer (0x58) addresses the block vector, and each
-module's index variable receives its vector index before any callback runs.
-TLS callbacks run before the module's DllMain for every notification. A DLL
-with a TLS directory loaded after startup is refused with error 193 (Windows
-allocates its blocks on every live thread).
+Executables and DLLs can carry a PE static TLS directory. Each thread has
+a 32-slot vector at TEB.ThreadLocalStoragePointer (0x58 on AMD64 and 0x2c
+on I386). Each block starts with the relocated template and ends in zero
+fill. Startup assigns slots in initialization order. LoadLibrary assigns
+stable slots to new modules and initializes every live thread before the
+first process-attach callback. Existing threads receive no retroactive
+thread-attach notification. TLS callbacks precede DllMain. Detach and
+failed-attach rollback retain the blocks until the DLL is unmapped.
+
+The per-thread area has a fixed size. A process without startup TLS uses
+one 4 KiB page per thread including the vector. Startup templates increase
+this reservation in page increments. Later loads use aligned free space
+without relocating live blocks. A valid block that cannot fit fails with
+ERROR_NOT_ENOUGH_MEMORY. A malformed TLS directory fails with
+ERROR_BAD_EXE_FORMAT.
 
 Each thread after the first notifies initialized DLLs before its start routine:
 TLS callbacks and then DllMain with DLL_THREAD_ATTACH, in load order, followed
@@ -1318,6 +1402,9 @@ Read and write requests check overlapping ranges before transfer. A mapped
 view does not take this path. Blocking lock acquisition retries on contention
 without an ordering guarantee.
 
+The session has one visible interactive window station, WinSta0.
+GetUserObjectInformationW provides its name, type and flags.
+ReadConsoleA converts up to 512 cooked characters per call to OEM 437.
 The process-local console reports OEM 437 through `GetConsoleOutputCP`.
 `WriteConsoleA` decodes this single-byte page and shares processed output
 with `WriteConsoleW`. Both calls accept an optional count pointer and leave
@@ -1333,8 +1420,11 @@ reads and record injection on its GUI thread. Up to 16 control handlers
 run in reverse order for processed Ctrl+C input on that thread. The existing
 line editor handles an unclaimed interrupt. Console control threads,
 cross-process control signals and the complete mouse and focus event stream
-are outside this profile. Beep programs PC speaker channel 2 and waits for
-the requested duration. Audible output depends on the device and VM settings.
+are outside this profile. Beep waits for the requested duration. The
+kernel uses a started [HD Audio endpoint](../docs/HARDWARE.md#intel-hd-audio-playback)
+below 24 kHz when no PCM client owns it. Higher frequencies, an occupied
+endpoint and systems without a supported endpoint use PC speaker channel 2.
+Audible output depends on device and VM settings.
 
 DuplicateHandle creates an independently owned handle to the same object,
 including across live process tables with PROCESS_DUP_HANDLE access. Real
@@ -1547,14 +1637,14 @@ with the same NT status as a native process.
 
 Delay imports are resolved by the image, as for native processes. For static
 TLS the kernel reserves each thread's blocks and points TEB32
-ThreadLocalStoragePointer (0x2c) at the vector; copying templates, assigning
-indexes and running callbacks belong to the shared loader in the production
-providers. The minimal test providers omit these services.
+ThreadLocalStoragePointer (0x2c) at the vector. The shared loader copies
+templates at startup and thread creation and runs the callbacks. The kernel
+installs late arrivals across live threads under the loader transaction.
+The minimal test providers omit these services.
 
 The I386 build exposes a subset of the native provider surface. The owned
-MSVCRT, UCRT, and Visual C++ runtimes are unavailable for I386. Loading DLLs
-with static TLS after process startup and WoW64 process-information
-translation remain outside this profile.
+MSVCRT, UCRT, and Visual C++ runtimes are unavailable for I386. WoW64
+process-information translation remains outside this profile.
 user/tests/modules/compat32_ntdll.rs and compat32_kernel32.rs are minimal
 test-only providers for user/tests/compat32_process_services.rs.
 
@@ -1635,10 +1725,15 @@ uses one worker, with a second worker for work submissions when capacity
 permits. Workers hold references through callback return, including deferred
 DLL release. Closing a public handle does not wait for executing callbacks.
 
-FLS provides 127 indexes independent of TLS for the implicit fiber of each
-ordinary thread. FlsFree and normal thread exit call registered destructors
-for non-null values outside the table lock. Fiber conversion and switching
-are unavailable. EncodePointer and DecodePointer share a process-local key.
+FLS provides 127 indexes across up to 24 active threads and suspended
+fibers. Thread conversion preserves FLS values. Cooperative switches save
+the nonvolatile registers, floating-point state, exception chain and TIB
+stack bounds. FlsFree, fiber deletion and normal thread exit call cleanup
+callbacks outside the table lock. Created fibers use fully committed stacks
+with a default 1 MiB reservation and no guard growth. Deleting a suspended
+fiber releases its stack. A stack still active at thread exit remains
+mapped until process exit.
+EncodePointer and DecodePointer share a process-local key.
 Without hardware random support the fallback only provides obfuscation.
 
 I386 workers enter with a caller-width stack frame and independent TEB32,
@@ -1773,7 +1868,7 @@ Unimplemented extended shared-data facilities remain outside this profile.
 ShellExecuteW uses the same process launch and association support as
 ShellExecuteExW. DragQueryPoint, DragQueryFileW and DragFinish read and
 release an existing HDROP with UTF-16 or Windows-1252 paths. Producing
-drag gestures is outside this profile. SHGetFolderPathW and
+drag gestures is outside this profile. SHGetFolderPathA/W and
 SHGetSpecialFolderPathW support Windows, System, local and roaming
 AppData, profile, Desktop directory and Documents on the single local
 profile. Folder creation covers the last path component. Alternate tokens
@@ -1782,9 +1877,11 @@ and redirected profile folders are unsupported.
 The Shell desktop folder exposes IUnknown and the IShellFolder methods
 for parsing, comparing and querying local filesystem items. Other
 interface methods return E_NOTIMPL. PIDLs use private, self-contained
-SHITEMID data for absolute drive paths shorter than MAX_PATH. Use ILFree
-for lists returned by this provider. The virtual namespace and shell
-extensions are absent.
+SHITEMID data for absolute drive paths shorter than MAX_PATH.
+SHGetPathFromIDListA/W recover the local path. Lists returned by this
+provider can be freed with ILFree or the IMalloc interface returned by
+SHGetMalloc. Shell and COM task allocations share the process heap.
+The virtual namespace and shell extensions are absent.
 The classic folder picker supports local directories, root restriction,
 an address field, list navigation and Unicode selection messages.
 SHOpenFolderAndSelectItems queues one absolute item (zero child count)
@@ -1916,8 +2013,10 @@ profile. Custom icons, callbacks and language selection remain limited.
 LoadAcceleratorsA/W retains up to 32 distinct PE tables of up to 64 KiB
 each for the process lifetime. TranslateAcceleratorW sends WM_COMMAND
 for matching keys. System menu accelerators are outside this profile.
-wsprintfW uses the C variadic convention, a 1024-unit output limit and
-Windows-1252 for narrow strings. Floating point formatting is unsupported.
+wsprintfA/W use the C variadic convention and Windows-1252 for narrow
+text. The formatter caps output at 1024 units plus the terminator. Callers
+must supply enough space. Overlong cross-encoding fields can differ from
+Windows. Floating point formatting is unsupported.
 
 The current menus support text, separators, checks, disabled/default items and
 popup tracking and single-row captioned window menu bars (SetMenu/GetMenu,
@@ -2014,7 +2113,7 @@ be edited and reset. EnableMenuItem on Close also updates the caption.
 Input attachment supports disjoint pairs of primary queues with live
 windows, sharing delivered key state and focus until detach or exit.
 No synchronous cross-thread sender can currently wait for ReplyMessage.
-MessageBeep uses the PC speaker fallback on the PC hardware profile.
+MessageBeep requests a short asynchronous alert on the same output as Beep.
 
 Client invalidation tracks region bands until validation or BeginPaint.
 RedrawWindow supports local client updates, internal paint, erasure and

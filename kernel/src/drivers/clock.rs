@@ -77,8 +77,13 @@ impl Clock {
             .speaker_until
             .is_some_and(|end| self.milliseconds() >= end)
         {
+            self.silence();
+        }
+    }
+
+    pub(crate) fn silence(&mut self) {
+        if self.speaker_until.take().is_some() {
             unsafe { out8(0x61, in8(0x61) & !3) };
-            self.speaker_until = None;
         }
     }
 

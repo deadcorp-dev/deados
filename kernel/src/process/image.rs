@@ -199,9 +199,10 @@ impl<'f> UnboundPages<'f> {
         if file.directory(9).is_some() {
             return Err(Error::UnsupportedImage);
         }
-        Self::prepare_startup(file, base, address_layout, library)
+        Self::prepare_with_tls(file, base, address_layout, library)
     }
-    pub fn prepare_startup(
+    /// The caller owns TLS directory validation and per-thread installation.
+    pub fn prepare_with_tls(
         file: File<'f>, base: u64, address_layout: UserLayout, library: bool,
     ) -> Result<Self, Error> {
         validate_policy(&file, base, address_layout, library)?;

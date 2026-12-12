@@ -7,6 +7,8 @@ use deados_bindings::shell32::{
 mod browse;
 mod desktop;
 mod host;
+mod malloc;
+pub use malloc::SHGetMalloc;
 pub use browse::*;
 pub use desktop::*;
 pub use host::*;
@@ -108,6 +110,16 @@ unsafe fn decode(item: *const IdList) -> Result<abi::ShellPath, u32> {
 pub unsafe extern "system" fn ILFree(item: *mut IdList) {
     if !item.is_null() {
         unsafe { HeapFree(GetProcessHeap(), 0, item.cast()) };
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetPathFromIDListA(item: *const IdList, path: *mut u8) -> i32 {
+    if path.is_null() {
+        return fail(87) as i32;
+    }
+    match unsafe { decode(item) } {
+        Ok(value) => i32::from(unsafe { crate::folders::ansi_path(&value, path) }),
+        Err(e) => fail(e) as i32,
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

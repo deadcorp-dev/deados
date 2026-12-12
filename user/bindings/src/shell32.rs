@@ -220,6 +220,8 @@ unsafe extern "system" {
         children: *const *const IdList,
         flags: u32,
     ) -> i32;
+    pub fn SHGetMalloc(allocator: *mut *mut c_void) -> i32;
+    pub fn SHGetPathFromIDListA(item: *const IdList, path: *mut u8) -> i32;
     pub fn SHGetPathFromIDListW(item: *const IdList, path: *mut u16) -> i32;
     pub fn SHChangeNotify(event: i32, flags: u32, first: *const c_void, second: *const c_void);
     pub fn SHFileOperationW(operation: *mut FileOperation) -> i32;
@@ -234,6 +236,13 @@ unsafe extern "system" {
         output: *mut u16,
         folder: i32,
         create: i32,
+    ) -> i32;
+    pub fn SHGetFolderPathA(
+        owner: Handle,
+        folder: i32,
+        token: Handle,
+        flags: u32,
+        output: *mut u8,
     ) -> i32;
     pub fn SHGetFolderPathW(
         owner: Handle,

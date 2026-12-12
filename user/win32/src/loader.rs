@@ -33,6 +33,11 @@ fn initialize_tls(primary: bool) -> Result<u32, u32> {
     let mut index = 0;
     while let Some(tls) = tls_module(index, 0)? {
         let module = tls.module as usize;
+        // Unloading a DLL leaves a hole. Later modules keep their indexes.
+        if module == 0 {
+            index += 1;
+            continue;
+        }
         // The layout is checked before mapping. The block is private to the
         // current thread, and its tail was zeroed by the VM owner.
         unsafe {
@@ -73,17 +78,20 @@ fn tls_callbacks(tls: ModuleTls, reason: u32) {
 /// here until the owner finishes.
 pub(crate) fn attach_thread() -> Result<(), u32> {
     let due = operation(14, 0)? != 0;
-    let mut result = initialize_tls(false).map(|_| ());
-    if due {
-        result = result.and_then(|()| callbacks(false));
-        operation(8, 0)?;
+    if !due {
+        // No static TLS module is present. The kernel did not acquire the
+        // loader transaction, so a concurrent load owns any new blocks.
+        return Ok(());
     }
+    let result = initialize_tls(false).and_then(|_| callbacks(false));
+    operation(8, 0)?;
     result
 }
 /// ExitThread: TLS callbacks and DLL_THREAD_DETACH in reverse
 /// initialization order, the executable's TLS callbacks last.
 pub(crate) fn detach_thread() {
     crate::fls::detach();
+    crate::winsock::detach();
     crate::ole::detach();
     // Exit inside the caller's own loader transaction skips the pass.
     if operation(14, 1) == Ok(1) {
@@ -165,6 +173,7 @@ pub(crate) fn finish_unloading() -> Result<(), u32> {
 }
 pub(crate) fn shutdown() -> Result<(), u32> {
     crate::fls::detach();
+    crate::winsock::detach();
     crate::ole::detach();
     operation(9, 0)?;
     finish_unloading()

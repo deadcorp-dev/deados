@@ -26,6 +26,7 @@ const _: () = assert!(DEVICE_CAPACITY == deados_abi::DEVICE_NODE_LIMIT);
 pub(crate) struct Devices {
     pub(crate) manager: Manager<DEVICE_CAPACITY>,
     pub(crate) display: DeviceId,
+    pub(crate) audio: Option<(DeviceId, crate::drivers::hda::Controller)>,
     pub(crate) _dma: crate::drivers::hal::DmaPool,
     pub(crate) verify_mmio: Option<crate::drivers::hal::MmioMapping>,
     pub(crate) interrupts: Option<crate::arch::apic_irq::Fabric>,
@@ -105,6 +106,11 @@ impl Devices {
         storage: Option<&mut DataVolume>,
         mut paging: Option<&mut PagingDevice>,
     ) {
+        if let Some((id, audio)) = self.audio.take() {
+            self.manager
+                .stop(id, || audio.stop().map_err(|_| 0xc0000185))
+                .expect("audio DMA quiescence");
+        }
         if let (Some(id), Some(mut net)) = (self.network_id, self.network.take()) {
             self.manager
                 .stop(id, || net.stop())

@@ -186,6 +186,9 @@ impl World {
         if detach != matches!(mode, Mode::Unloading | Mode::Shutdown) {
             return Err(87);
         }
+        if mode == Mode::Loading {
+            self.install_late_tls(slot)?;
+        }
         let module = if detach {
             self.modules[slot].next_detach(mode == Mode::Shutdown)
         } else {

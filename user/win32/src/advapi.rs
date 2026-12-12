@@ -1,10 +1,6 @@
 //! ADVAPI32 registry handles and ephemeral verification contexts.
 use crate::{Handle, SetLastError, arch, random};
-use core::{
-    ffi::c_void,
-    ptr,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::{ffi::c_void, ptr};
 use deados_abi::{REGISTRY_SERVICE, registry::*};
 
 const MAXIMUM_ALLOWED: u32 = 0x02000000;
@@ -279,84 +275,10 @@ pub unsafe extern "system" fn RegSetValueExW(
     call(SET, key, &mut r)
 }
 
-// No keys or containers are retained by a verification-only provider.
-// Retiring a slot cannot make its old handle valid again.
-static NEXT: AtomicUsize = AtomicUsize::new(1);
-static PROVIDERS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 fn failure(error: u32) -> i32 {
     unsafe { SetLastError(error) };
     0
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn CryptAcquireContextA(
-    result: *mut usize,
-    container: *const u8,
-    provider: *const u8,
-    kind: u32,
-    flags: u32,
-) -> i32 {
-    if result.is_null() {
-        return failure(87);
-    }
-    if !matches!(kind, 1 | 24) {
-        return failure(0x80090014);
-    }
-    if flags & !0x40 != 0xf0000000 {
-        return failure(0x80090009);
-    }
-    if !container.is_null() || !provider.is_null() {
-        return failure(50);
-    }
-    let Ok(id) = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_add(1))
-    else {
-        return failure(8);
-    };
-    for slot in &PROVIDERS {
-        if slot
-            .compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            unsafe { result.write(id) };
-            return 1;
-        }
-    }
-    failure(8)
-}
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn CryptReleaseContext(provider: usize, flags: u32) -> i32 {
-    if flags != 0 {
-        return failure(0x80090009);
-    }
-    if provider != 0
-        && PROVIDERS.iter().any(|slot| {
-            slot.compare_exchange(provider, 0, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        })
-    {
-        1
-    } else {
-        failure(87)
-    }
-}
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn CryptGenRandom(provider: usize, size: u32, bytes: *mut u8) -> i32 {
-    if provider == 0
-        || !PROVIDERS
-            .iter()
-            .any(|slot| slot.load(Ordering::Relaxed) == provider)
-        || bytes.is_null()
-    {
-        return failure(87);
-    }
-    let mut block = [0u8; 256];
-    let mut offset = 0;
-    while offset < size as usize {
-        let count = block.len().min(size as usize - offset);
-        if !random::fill(&mut block[..count]) {
-            return failure(0x80090020);
-        }
-        unsafe { ptr::copy_nonoverlapping(block.as_ptr(), bytes.add(offset), count) }
-        offset += count;
-    }
-    1
-}
+
+mod crypto;
+pub use crypto::*;

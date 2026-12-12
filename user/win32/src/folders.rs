@@ -98,6 +98,45 @@ pub unsafe extern "system" fn SHGetFolderPathW(
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetFolderPathA(
+    owner: Handle,
+    folder: i32,
+    token: Handle,
+    flags: u32,
+    output: *mut u8,
+) -> i32 {
+    if output.is_null() {
+        return INVALID;
+    }
+    let mut path = [0; MAX];
+    let status = unsafe { SHGetFolderPathW(owner, folder, token, flags, path.as_mut_ptr()) };
+    if status != 0 {
+        return status;
+    }
+    if unsafe { ansi_path(&path, output) } {
+        0
+    } else {
+        (0x80070000 | (unsafe { GetLastError() } & 65535)) as i32
+    }
+}
+
+// Both Shell A APIs require a MAX_PATH byte destination.
+pub(crate) unsafe fn ansi_path(path: &[u16; MAX], output: *mut u8) -> bool {
+    unsafe {
+        WideCharToMultiByte(
+            0,
+            0,
+            path.as_ptr(),
+            -1,
+            output,
+            MAX as i32,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        ) != 0
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SHGetSpecialFolderPathW(
     owner: Handle,
     output: *mut u16,

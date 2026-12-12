@@ -43,6 +43,29 @@ unsafe fn copy_directory(parts: [&[u16]; 2], output: *mut u16, capacity: u32) ->
     length as u32
 }
 
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSystemDirectoryA(output: *mut u8, capacity: u32) -> u32 {
+    let mut path = [0; MAX_PATH + SYSTEM32.len()];
+    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) };
+    // A system directory in this profile uses one Windows-1252 byte per unit.
+    if capacity <= length {
+        return length + 1;
+    }
+    let bytes = unsafe {
+        crate::WideCharToMultiByte(
+            0,
+            0,
+            path.as_ptr(),
+            -1,
+            output,
+            length as i32 + 1,
+            ptr::null(),
+            ptr::null_mut(),
+        )
+    };
+    (bytes as u32).saturating_sub(1)
+}
+
 /// Windows returns `system32` under the Windows directory to 32-bit
 /// processes as well.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

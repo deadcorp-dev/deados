@@ -1,28 +1,58 @@
-//! USER's legacy wide formatter. Callers must supply sufficient writable
+//! USER's legacy A/W formatters. Callers must supply sufficient writable
 //! space and arguments of the types described by the format string.
-use crate::nls::codepage::decode_byte;
+use crate::nls::codepage::{decode_byte, encode_scalar};
 use core::arch::naked_asm;
 
 // cdecl on I386. Windows AMD64 reserves four home slots so R8 and R9
 // can be made contiguous with the caller's remaining stack arguments.
-#[unsafe(naked)]
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "C" fn wsprintfW(_out: *mut u16, _format: *const u16) -> i32 {
-    #[cfg(target_arch = "x86_64")]
-    naked_asm!("mov [rsp+24], r8","mov [rsp+32], r9","lea r8, [rsp+24]","jmp {format}",format=sym format);
-    #[cfg(target_arch = "x86")]
-    naked_asm!("lea eax, [esp+12]","push eax","push dword ptr [esp+12]","push dword ptr [esp+12]","call {format}","add esp, 12","ret",format=sym format);
+macro_rules! formatter {
+    ($name:ident, $unit:ty) => {
+        #[unsafe(naked)]
+        #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+        pub unsafe extern "C" fn $name(_out: *mut $unit, _format: *const $unit) -> i32 {
+            #[cfg(target_arch = "x86_64")]
+            naked_asm!("mov [rsp+24], r8","mov [rsp+32], r9","lea r8, [rsp+24]","jmp {format}",format=sym format::<$unit>);
+            #[cfg(target_arch = "x86")]
+            naked_asm!("lea eax, [esp+12]","push eax","push dword ptr [esp+12]","push dword ptr [esp+12]","call {format}","add esp, 12","ret",format=sym format::<$unit>);
+        }
+    };
+}
+formatter!(wsprintfA, u8);
+formatter!(wsprintfW, u16);
+
+trait Unit: Copy {
+    const ANSI: bool;
+    fn decode(self) -> u16;
+    fn encode(unit: u16) -> Self;
+}
+impl Unit for u16 {
+    const ANSI: bool = false;
+    fn decode(self) -> u16 {
+        self
+    }
+    fn encode(unit: u16) -> Self {
+        unit
+    }
+}
+impl Unit for u8 {
+    const ANSI: bool = true;
+    fn decode(self) -> u16 {
+        decode_byte(self)
+    }
+    fn encode(unit: u16) -> Self {
+        char::from_u32(u32::from(unit)).map_or(b'?', encode_scalar)
+    }
 }
 
 const LIMIT: usize = 1024;
-struct Output {
-    ptr: *mut u16,
+struct Output<T> {
+    ptr: *mut T,
     len: usize,
 }
-impl Output {
+impl<T: Unit> Output<T> {
     fn put(&mut self, c: u16) {
         if self.len < LIMIT {
-            unsafe { self.ptr.add(self.len).write(c) };
+            unsafe { self.ptr.add(self.len).write(T::encode(c)) };
             self.len += 1
         }
     }
@@ -52,9 +82,9 @@ impl Args {
     }
 }
 
-unsafe fn digits(fmt: &mut *const u16) -> usize {
+unsafe fn digits<T: Unit>(fmt: &mut *const T) -> usize {
     let mut value = 0;
-    while let Some(d) = (unsafe { (*fmt).read() })
+    while let Some(d) = (unsafe { (*fmt).read().decode() })
         .checked_sub(48)
         .filter(|n| *n <= 9)
     {
@@ -63,15 +93,15 @@ unsafe fn digits(fmt: &mut *const u16) -> usize {
     }
     value
 }
-unsafe extern "C" fn format(out: *mut u16, mut fmt: *const u16, args: *const usize) -> i32 {
+unsafe extern "C" fn format<T: Unit>(out: *mut T, mut fmt: *const T, args: *const usize) -> i32 {
     if out.is_null() || fmt.is_null() {
         return 0;
     }
     let mut output = Output { ptr: out, len: 0 };
     let mut args = Args(args);
     unsafe {
-        while output.len < LIMIT && *fmt != 0 {
-            let unit = *fmt;
+        while output.len < LIMIT && fmt.read().decode() != 0 {
+            let unit = fmt.read().decode();
             fmt = fmt.add(1);
             if unit != 37 {
                 output.put(unit);
@@ -80,8 +110,8 @@ unsafe extern "C" fn format(out: *mut u16, mut fmt: *const u16, args: *const usi
             let mut left = false;
             let mut zero = false;
             let mut prefix = false;
-            while matches!(*fmt, 45 | 35 | 48) {
-                match *fmt {
+            while matches!(fmt.read().decode(), 45 | 35 | 48) {
+                match fmt.read().decode() {
                     45 => left = true,
                     35 => prefix = true,
                     _ => zero = true,
@@ -89,7 +119,7 @@ unsafe extern "C" fn format(out: *mut u16, mut fmt: *const u16, args: *const usi
                 fmt = fmt.add(1);
             }
             let width = digits(&mut fmt);
-            let precision = if *fmt == 46 {
+            let precision = if fmt.read().decode() == 46 {
                 fmt = fmt.add(1);
                 Some(digits(&mut fmt))
             } else {
@@ -97,7 +127,7 @@ unsafe extern "C" fn format(out: *mut u16, mut fmt: *const u16, args: *const usi
             };
             let mut size = 4;
             let mut encoding = None;
-            match *fmt {
+            match fmt.read().decode() {
                 104 => {
                     size = 2;
                     encoding = Some(true);
@@ -110,17 +140,17 @@ unsafe extern "C" fn format(out: *mut u16, mut fmt: *const u16, args: *const usi
                 73 => {
                     fmt = fmt.add(1);
                     size = size_of::<usize>();
-                    if *fmt == 54 && *fmt.add(1) == 52 {
+                    if fmt.read().decode() == 54 && fmt.add(1).read().decode() == 52 {
                         size = 8;
                         fmt = fmt.add(2)
-                    } else if *fmt == 51 && *fmt.add(1) == 50 {
+                    } else if fmt.read().decode() == 51 && fmt.add(1).read().decode() == 50 {
                         size = 4;
                         fmt = fmt.add(2)
                     }
                 }
                 _ => {}
             }
-            let kind = *fmt;
+            let kind = fmt.read().decode();
             if kind == 0 {
                 break;
             }
@@ -128,7 +158,7 @@ unsafe extern "C" fn format(out: *mut u16, mut fmt: *const u16, args: *const usi
             let start = output.len;
             match kind {
                 83 | 115 | 67 | 99 => {
-                    let ansi = encoding.unwrap_or(matches!(kind, 83 | 67));
+                    let ansi = encoding.unwrap_or(T::ANSI ^ matches!(kind, 83 | 67));
                     let arg = args.word();
                     let character = matches!(kind, 67 | 99);
                     let read = |i: usize| -> u16 {
@@ -219,7 +249,7 @@ unsafe extern "C" fn format(out: *mut u16, mut fmt: *const u16, args: *const usi
                 output.repeat(b' ', width.saturating_sub(output.len - start))
             }
         }
-        out.add(output.len).write(0);
+        out.add(output.len).write(T::encode(0));
     }
     output.len as i32
 }

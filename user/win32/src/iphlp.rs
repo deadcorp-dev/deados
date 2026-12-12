@@ -16,7 +16,7 @@ fn snapshot() -> Result<Option<abi::NetworkInfo>, u32> {
         }
     }
 }
-fn dotted(ip: [u8; 4]) -> [u8; 16] {
+pub(crate) fn dotted(ip: [u8; 4]) -> [u8; 16] {
     let mut text = [0; 16];
     let mut at = 0;
     for (index, part) in ip.into_iter().enumerate() {

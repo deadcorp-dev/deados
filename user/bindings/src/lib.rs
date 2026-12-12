@@ -5,6 +5,9 @@
 #![no_std]
 
 pub mod advapi32;
+pub mod audio;
+pub mod bcrypt;
+pub mod crypt32;
 pub mod cfgmgr32;
 pub mod comctl32;
 pub mod comdlg32;
@@ -27,6 +30,7 @@ pub use exception::{
 #[cfg(target_arch = "x86")]
 pub use exception::{ExceptionRegistration, FloatingSaveArea};
 pub mod user32;
+pub mod ws2_32;
 
 pub use gdi32::*;
 pub use kernel32::*;

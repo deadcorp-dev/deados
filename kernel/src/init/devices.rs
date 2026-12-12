@@ -1,6 +1,6 @@
 //! Enumerate the proven firmware devices and start their matched built-ins.
 use crate::drivers::{
-    ahci, bootlog,
+    ahci, bootlog, hda,
     display::Display,
     hal::DmaPool,
     input::Controller,
@@ -140,6 +140,7 @@ impl Devices {
                 None
             }
         };
+        let mut audio = None;
         let mut network_id = None;
         let mut network = None;
         let mut external = core::array::from_fn(|_| None);
@@ -273,6 +274,50 @@ impl Devices {
                 manager.resource_failure(id).unwrap();
                 report(&manager, id);
                 continue;
+            }
+            if audio.is_none() && record.class == 4 && record.subclass == 3 {
+                let pci = inventory.function(record);
+                if let Some(profile) = hda::profile(record, pci) {
+                    let Some(pci::Bar::Memory {
+                        base,
+                        prefetch: false,
+                        ..
+                    }) = record.bars[0].filter(|b| {
+                        matches!(b, pci::Bar::Memory { base, .. }
+                            if *base != 0 && *base % hda::BAR_BYTES == 0)
+                    })
+                    else {
+                        let id = manager.discover_pci(record, &[]).unwrap();
+                        manager.resource_failure(id).unwrap();
+                        report(&manager, id);
+                        continue;
+                    };
+                    let resource = Resource::Memory {
+                        start: base,
+                        bytes: hda::BAR_BYTES,
+                    };
+                    let id = manager.discover_pci(record, &[resource]).unwrap();
+                    let result = manager.start_pci_class(id, registry, "hdaudio", || {
+                        let regs = unsafe { mapper.map(boot, base, hda::BAR_BYTES) };
+                        regs.and_then(|m| {
+                            hda::Controller::start(profile, record, pci, m, &mut dma, memory)
+                        })
+                        .map(Some)
+                        .map_err(|error| {
+                            let _ =
+                                writeln!(Serial::emergency(), "deados: HDA start failed {error}");
+                            0xc0000185
+                        })
+                    });
+                    if manager.device(id).unwrap().state == State::Discovered {
+                        manager.resource_failure(id).unwrap();
+                    }
+                    report(&manager, id);
+                    if let Ok(Some(owner)) = result {
+                        audio = Some((id, owner));
+                    }
+                    continue;
+                }
             }
             if ahci::matches(record) {
                 continue;
@@ -408,6 +453,7 @@ impl Devices {
                 manager,
                 display,
                 _dma: dma,
+                audio,
                 verify_mmio: None,
                 interrupts: None,
                 input,

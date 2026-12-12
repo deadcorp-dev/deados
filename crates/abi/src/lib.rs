@@ -639,6 +639,18 @@ pub const REPARENT: u64 = 91;
 pub const INPUT_LINK: u64 = 92;
 pub const ALERT_TONE: u64 = 93;
 pub const SHELL_HOST: u64 = 94;
+// Private PCM transport. Results are zero on refusal, otherwise 1 + padding.
+pub const AUDIO_RENDER: u64 = 95;
+pub const AUDIO_PRESENT: u64 = 0;
+pub const AUDIO_OPEN: u64 = 1;
+pub const AUDIO_CLOSE: u64 = 2;
+pub const AUDIO_START: u64 = 3;
+pub const AUDIO_STOP: u64 = 4;
+pub const AUDIO_RESET: u64 = 5;
+pub const AUDIO_PADDING: u64 = 6;
+pub const AUDIO_WRITE: u64 = 7;
+/// Maximum queued stereo frames, one second at the hardware rate.
+pub const AUDIO_FRAMES: u32 = 48_000;
 pub const SHELL_POS: u64 = 5;
 pub const SHELL_SELECT: u64 = 6;
 pub const SHELL_REFRESH: u64 = 7;

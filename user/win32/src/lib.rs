@@ -20,6 +20,7 @@ pub use bitmap::*;
 mod imagelist;
 pub use icon::{CreateIconFromResourceEx, DestroyIcon, DrawIconEx};
 mod iphlp;
+pub mod winsock;
 mod listbox;
 mod listview;
 mod legacy_strings;
@@ -59,7 +60,7 @@ mod accelerators;
 mod wsprintf;
 pub use forms::*;
 pub use accelerators::*;
-pub use wsprintf::wsprintfW;
+pub use wsprintf::{wsprintfA, wsprintfW};
 pub use modal::{CreateDialogParamA, CreateDialogParamW, DialogBoxParamA, MapDialogRect, GetNextDlgTabItem};
 pub use messagebox::MessageBoxW;
 mod statusbar;
@@ -134,21 +135,25 @@ mod resources;
 mod automation;
 pub use automation::*;
 mod ole;
+mod audio;
 pub use ole::{
     CoCreateGuid, CoCreateInstance, CoGetObject, CoInitialize, CoInitializeEx, CoRegisterClassObject,
     CoRevokeClassObject, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, OleInitialize, OleUninitialize,
     RegisterDragDrop, RevokeDragDrop, StringFromGUID2,
 };
+mod digest;
+pub mod cert;
 mod advapi;
 pub use advapi::*;
 mod random;
+pub use random::BCryptGenRandom;
 mod rpc;
 mod streams;
 pub use streams::*;
 mod zone;
 pub use zone::*;
 mod time;
-pub use console::{GetConsoleCP, GetNumberOfConsoleInputEvents, PeekConsoleInputA, ReadConsoleInputW, SetConsoleCtrlHandler, WriteConsoleInputW};
+pub use console::{GetConsoleCP, GetNumberOfConsoleInputEvents, PeekConsoleInputA, ReadConsoleA, ReadConsoleInputW, SetConsoleCtrlHandler, WriteConsoleInputW};
 pub use process::{AreFileApisANSI, GetCommandLineA};
 pub use nls::{
     CompareStringEx, EnumSystemLocalesW, GetCPInfo, GetLocaleInfoEx, GetOEMCP, GetUserDefaultLCID,
@@ -196,6 +201,8 @@ pub mod process;
 mod processors;
 mod snapshot;
 mod synchronization;
+mod station;
+pub use station::*;
 mod fls;
 pub use fls::*;
 mod trace;
@@ -208,10 +215,10 @@ pub use abi::Size;
 pub use abi::{Point, Rect};
 pub use deados_bindings::Message;
 pub use debug::{IsDebuggerPresent, OutputDebugStringA, OutputDebugStringW};
-pub use directories::GetSystemDirectoryW;
+pub use directories::{GetSystemDirectoryA, GetSystemDirectoryW};
 pub use files::{
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, SetFileInformationByHandle,
-    SetFileTime,
+    CompareFileTime, GetFileTime, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFileType, SetFileInformationByHandle, SetFileTime,
     CopyFileW, CreateDirectoryW, CreateFileA, CreateFileW, DeleteFileW, FlushFileBuffers,
     GetFileAttributesA, GetFileAttributesExW, GetFileAttributesW, GetFileSize, GetFileSizeEx,
     MoveFileExW, MoveFileW, ReadFile, RemoveDirectoryW, ReplaceFileW, SetEndOfFile, SetFileAttributesW,

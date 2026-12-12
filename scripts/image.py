@@ -8,7 +8,12 @@ parser.add_argument('root',type=Path)
 parser.add_argument('--output',type=Path)
 parser.add_argument('--compat32-fixture',type=Path,
     help='Explicit verification-only PE32 boot module; requires a separate output ISO')
+parser.add_argument('--verify-hda', action='store_true',
+    help='Run the HDA tone fixture on a separate verification ISO')
 args=parser.parse_args()
+if args.verify_hda and (args.compat32_fixture or not args.output or args.output.exists()
+        or args.output.resolve() == (args.root/'target/deados.iso').resolve()):
+    parser.error('HDA verification requires a new, separate ISO')
 root=args.root.resolve()
 if args.compat32_fixture and (args.output is None or
         args.output.resolve()==(root/'target/deados.iso').resolve()):
@@ -61,6 +66,10 @@ for family,names in [('wine-system',['README.md','system.sfd','genttf.ff'])]:
     destination=licenses/family/'source';destination.mkdir(parents=True,exist_ok=True)
     for name in names:shutil.copyfile(root/'fonts'/family/'source'/name,destination/name)
 shutil.copytree(root/'fonts/reactos-vga',licenses/'reactos-vga')
+if args.verify_hda:
+    original='    start_deados verbose-boot\n'
+    if config.count(original)!=1:raise SystemExit('Expected default verbose boot entry')
+    config=config.replace(original,'    start_deados verbose-boot verify-hda\n')
 if args.compat32_fixture:
     name='deados-compat32-test.exe'
     shutil.copyfile(args.compat32_fixture,image/'boot'/name)
@@ -77,6 +86,6 @@ output=args.output or root/'target/deados.iso'
 subprocess.run(['grub-mkrescue','-d','/usr/lib/grub/i386-pc',
     '--install-modules=biosdisk iso9660 normal multiboot2 all_video search search_fs_uuid configfile echo sleep test',
     '--fonts=','--themes=','--locales=','-o',str(output),str(image)],check=True)
-if not args.compat32_fixture and not (root/'target/deados-data.raw').exists():
+if not args.verify_hda and not args.compat32_fixture and not (root/'target/deados-data.raw').exists():
     from storage_image import create
     create(root/'target/deados-data.raw')

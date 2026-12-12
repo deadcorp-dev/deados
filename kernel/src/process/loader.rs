@@ -310,16 +310,12 @@ pub(super) fn bound<'s>(
     catalog: &Catalog<'static, MODULES>,
     index: usize,
     bindings: &'s mut [Binding],
-    startup: bool,
 ) -> Result<PagedImage<'s, 'static>, u32> {
     let module = catalog.get(index).ok_or(193u32)?;
     let layout = layout_for(catalog.get(0).ok_or(193u32)?.file.machine())?;
-    let prepare = if startup {
-        UnboundPages::prepare_startup
-    } else {
-        UnboundPages::prepare_for_layout
-    };
-    let image = prepare(module.file, module.base, layout, index != 0).map_err(|_| 193u32)?;
+    // Both startup and late-load callers have staged a static TLS plan.
+    let image = UnboundPages::prepare_with_tls(module.file, module.base, layout, index != 0)
+        .map_err(|_| 193u32)?;
     image
         .bind(bindings, |library, symbol| {
             catalog.resolve(library, symbol).map_err(ModuleError::pe)
@@ -328,11 +324,11 @@ pub(super) fn bound<'s>(
 }
 pub(super) fn validate_process(catalog: &Catalog<'static, MODULES>) -> Result<ProcessImage, u32> {
     let mut bindings = [Binding::EMPTY; BINDINGS];
-    let identity = bound(catalog, 0, &mut bindings, true)?
+    let identity = bound(catalog, 0, &mut bindings)?
         .process_identity()
         .map_err(|_| 193u32)?;
     for index in 1..catalog.len() {
-        bound(catalog, index, &mut bindings, true)?;
+        bound(catalog, index, &mut bindings)?;
     }
     Ok(identity)
 }
@@ -350,7 +346,7 @@ pub(super) fn map_images<const P: usize>(
     let mut bindings = [Binding::EMPTY; BINDINGS];
     let mut patches = PatchPages::new();
     for index in 0..catalog.len() {
-        let image = bound(catalog, index, &mut bindings, true).map_err(|_| SpaceError::Initialization)?;
+        let image = bound(catalog, index, &mut bindings).map_err(|_| SpaceError::Initialization)?;
         let node = files[index].ok_or(SpaceError::Initialization)?.1;
         builder.demand_paged_image_from_with(
             &image,

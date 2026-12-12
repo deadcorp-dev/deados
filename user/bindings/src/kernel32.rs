@@ -219,6 +219,13 @@ unsafe extern "system" {
         filter: *const c_void,
         flags: u32,
     ) -> Handle;
+    pub fn CompareFileTime(first: *const FileTime, second: *const FileTime) -> i32;
+    pub fn GetFileTime(
+        file: Handle,
+        created: *mut FileTime,
+        accessed: *mut FileTime,
+        written: *mut FileTime,
+    ) -> i32;
     pub fn GetFileType(file: Handle) -> u32;
     pub fn GetFileInformationByHandle(file: Handle, info: *mut ByHandleFileInformation) -> i32;
     pub fn GetFileInformationByHandleEx(
@@ -346,6 +353,14 @@ unsafe extern "system" {
     pub fn FlsFree(index: u32) -> i32;
     pub fn FlsGetValue(index: u32) -> *mut c_void;
     pub fn FlsSetValue(index: u32, value: *mut c_void) -> i32;
+    pub fn ConvertThreadToFiberEx(data: *mut c_void, flags: u32) -> *mut c_void;
+    pub fn ConvertFiberToThread() -> i32;
+    pub fn CreateFiberEx(
+        commit: usize, reserve: usize, flags: u32,
+        start: unsafe extern "system" fn(*mut c_void), data: *mut c_void,
+    ) -> *mut c_void;
+    pub fn SwitchToFiber(fiber: *mut c_void);
+    pub fn DeleteFiber(fiber: *mut c_void);
     pub fn IsThreadAFiber() -> i32;
     pub fn HeapQueryInformation(
         heap: Handle,
@@ -795,6 +810,9 @@ unsafe extern "system" {
     pub fn FreeConsole() -> i32;
     pub fn GetConsoleWindow() -> Handle;
     pub fn SetConsoleMode(console: Handle, mode: u32) -> i32;
+    pub fn ReadConsoleA(
+        handle: Handle, data: *mut u8, count: u32, read: *mut u32, control: *const c_void,
+    ) -> i32;
     pub fn ReadConsoleW(
         console: Handle,
         data: *mut u16,
@@ -845,6 +863,7 @@ unsafe extern "system" {
     pub fn GetCurrentDirectoryW(size: u32, path: *mut u16) -> u32;
     pub fn SetCurrentDirectoryW(path: *const u16) -> i32;
     pub fn SetCurrentDirectoryA(path: *const u8) -> i32;
+    pub fn GetSystemDirectoryA(buffer: *mut u8, size: u32) -> u32;
     pub fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     pub fn FindFirstFileW(pattern: *const u16, data: *mut FindData) -> Handle;
     pub fn FindNextFileW(search: Handle, data: *mut FindData) -> i32;

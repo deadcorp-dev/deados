@@ -1,0 +1,750 @@
+//! In-process MMDevice activation and polling WASAPI render provider.
+#[path = "resample.rs"]
+mod resample;
+use crate::{CoTaskMemAlloc, CoTaskMemFree, native};
+use core::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    ptr::{self, null_mut},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
+use deados_abi as abi;
+use deados_bindings::{audio::*, ole32::UnknownVtable, rpcrt4::Uuid};
+use resample::Converter;
+type Obj = *mut c_void;
+type Out = *mut Obj;
+const INVALID: i32 = 0x80070057u32 as i32;
+const POINTER: i32 = 0x80004003u32 as i32;
+const MEMORY: i32 = 0x8007000eu32 as i32;
+const NOT_FOUND: i32 = 0x80070490u32 as i32;
+const NO_INTERFACE: i32 = 0x80004002u32 as i32;
+const UNSUPPORTED: i32 = 0x80004001u32 as i32;
+const AUDIO: i32 = 0x88890000u32 as i32;
+const UNINITIALIZED: i32 = AUDIO | 1;
+const LOST: i32 = AUDIO | 4;
+const RUNNING: i32 = AUDIO | 5;
+const ORDER: i32 = AUDIO | 7;
+const PENDING: i32 = AUDIO | 11;
+
+#[repr(C)]
+struct Object {
+    table: *const c_void,
+    refs: AtomicU32,
+    iid: Uuid,
+    collection_size: u32,
+    // Render services retain the client and share its packet reservation.
+    parent: Obj,
+    busy: AtomicBool,
+    state: UnsafeCell<State>,
+}
+#[derive(Default)]
+struct State {
+    buffer: *mut u8,
+    converter: Option<Converter>,
+    frames: u32,
+    reserved: u32,
+    running: bool,
+    dirty: bool,
+    // Cumulative device frames accepted since the last reset, after resampling.
+    submitted: u64,
+}
+
+impl State {
+    fn padding(&self) -> Result<u32, i32> {
+        let device = command(abi::AUDIO_PADDING)?;
+        Ok(self
+            .converter
+            .as_ref()
+            .map_or(device, |c| c.padding(device)))
+    }
+    unsafe fn submit(&mut self, frames: u32, silent: bool) -> Result<(), i32> {
+        if let Some(mut converter) = self.converter {
+            // The input reservation and private output area are disjoint
+            // parts of the initialized allocation. A packet of N frames
+            // produces at most ceil(N * 160/147) interleaved stereo frames.
+            let (src, dst) = unsafe {
+                let base = self.buffer.cast::<[i16; 2]>();
+                (
+                    core::slice::from_raw_parts(base, frames as usize),
+                    core::slice::from_raw_parts_mut(
+                        base.add(self.frames as usize),
+                        (self.frames as usize * 160).div_ceil(147),
+                    ),
+                )
+            };
+            let n = converter.convert(src, dst, silent);
+            transport(abi::AUDIO_WRITE, dst.as_mut_ptr().cast(), n as u32)?;
+            self.submitted += n as u64;
+            self.converter = Some(converter);
+        } else {
+            if silent {
+                unsafe {
+                    self.buffer.write_bytes(0, frames as usize * 4);
+                }
+            }
+            transport(abi::AUDIO_WRITE, self.buffer, frames)?;
+            self.submitted += u64::from(frames);
+        }
+        Ok(())
+    }
+}
+fn transport(op: u64, buffer: *mut u8, frames: u32) -> Result<u32, i32> {
+    let value = native(abi::AUDIO_RENDER, op, buffer as u64, u64::from(frames));
+    if value == 0 || value > u64::from(abi::AUDIO_FRAMES) + 1 {
+        Err(LOST)
+    } else {
+        Ok(value as u32 - 1)
+    }
+}
+fn command(op: u64) -> Result<u32, i32> {
+    transport(op, null_mut(), 0)
+}
+
+// The caller holds a live interface reference for the duration of a method.
+// The guard protects packet state across threads. No method invokes client
+// callbacks or waits for the application while holding it.
+unsafe fn access(obj: Obj, f: impl FnOnce(&mut State) -> i32) -> i32 {
+    unsafe {
+        let object = &*obj.cast::<Object>();
+        let client = if object.parent.is_null() {
+            object
+        } else {
+            &*object.parent.cast::<Object>()
+        };
+        // A clock or padding query can overlap packet submission. Contention
+        // is internal, not an outstanding buffer. Yield until the current
+        // method finishes so a valid ReleaseBuffer cannot lose its turn.
+        while client
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            crate::SwitchToThread();
+        }
+        let hr = f(&mut *client.state.get());
+        client.busy.store(false, Ordering::Release);
+        hr
+    }
+}
+unsafe fn initialized(obj: Obj, f: impl FnOnce(&mut State) -> i32) -> i32 {
+    unsafe { access(obj, |s| if s.frames == 0 { UNINITIALIZED } else { f(s) }) }
+}
+unsafe fn create<T>(table: &'static T, iid: Uuid, parent: Obj, out: Out) -> i32 {
+    unsafe {
+        let obj = CoTaskMemAlloc(size_of::<Object>()).cast::<Object>();
+        if obj.is_null() {
+            return MEMORY;
+        }
+        if !parent.is_null() {
+            add_ref(parent);
+        }
+        obj.write(Object {
+            table: ptr::from_ref(table).cast(),
+            refs: AtomicU32::new(1),
+            iid,
+            collection_size: 0,
+            parent,
+            busy: AtomicBool::new(false),
+            state: UnsafeCell::new(State::default()),
+        });
+        out.write(obj.cast());
+        0
+    }
+}
+unsafe extern "system" fn query(obj: Obj, iid: *const Uuid, out: Out) -> i32 {
+    if out.is_null() || iid.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(null_mut());
+        if *iid != IID_UNKNOWN && *iid != (*obj.cast::<Object>()).iid {
+            return NO_INTERFACE;
+        }
+        add_ref(obj);
+        out.write(obj);
+        0
+    }
+}
+unsafe extern "system" fn add_ref(obj: Obj) -> u32 {
+    unsafe { (*obj.cast::<Object>()).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+unsafe extern "system" fn release(obj: Obj) -> u32 {
+    unsafe {
+        let this = &*obj.cast::<Object>();
+        let count = this.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if count == 0 {
+            if !this.parent.is_null() {
+                release(this.parent);
+            }
+            let s = &*this.state.get();
+            if s.frames != 0 {
+                let _ = command(abi::AUDIO_CLOSE);
+                CoTaskMemFree(s.buffer.cast());
+            }
+            CoTaskMemFree(obj);
+        }
+        count
+    }
+}
+const UNKNOWN: UnknownVtable = UnknownVtable {
+    query,
+    add_ref,
+    release,
+};
+pub(super) unsafe fn enumerator(outer: Obj, iid: Uuid, out: Out) -> i32 {
+    if !outer.is_null() {
+        return 0x80040110u32 as i32;
+    }
+    if iid != IID_UNKNOWN && iid != IID_ENUMERATOR {
+        return NO_INTERFACE;
+    }
+    unsafe { create(&ENUMERATOR, IID_ENUMERATOR, null_mut(), out) }
+}
+unsafe extern "system" fn default_endpoint(_: Obj, flow: i32, role: i32, out: Out) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(null_mut());
+    }
+    if !(0..=2).contains(&role) || !(0..=1).contains(&flow) {
+        return INVALID;
+    }
+    if flow != 0 || command(abi::AUDIO_PRESENT).is_err() {
+        return NOT_FOUND;
+    }
+    unsafe { create(&DEVICE, IID_DEVICE, null_mut(), out) }
+}
+unsafe extern "system" fn endpoints(_: Obj, flow: i32, mask: u32, out: Out) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(null_mut());
+    }
+    if !(0..=2).contains(&flow) || mask == 0 || mask & !15 != 0 {
+        return INVALID;
+    }
+    let active = flow != 1 && mask & 1 != 0 && command(abi::AUDIO_PRESENT).is_ok();
+    // A collection is a snapshot, including when there are no matches.
+    unsafe {
+        let mut collection = null_mut();
+        let hr = create(&COLLECTION, IID_COLLECTION, null_mut(), &mut collection);
+        if hr == 0 {
+            (*collection.cast::<Object>()).collection_size = u32::from(active);
+            out.write(collection);
+        }
+        hr
+    }
+}
+unsafe extern "system" fn count(obj: Obj, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write((*obj.cast::<Object>()).collection_size);
+    }
+    0
+}
+unsafe extern "system" fn item(obj: Obj, index: u32, out: Out) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(null_mut());
+        if index >= (*obj.cast::<Object>()).collection_size {
+            return INVALID;
+        }
+        create(&DEVICE, IID_DEVICE, null_mut(), out)
+    }
+}
+static COLLECTION: CollectionVtable = CollectionVtable {
+    unknown: UNKNOWN,
+    count,
+    item,
+};
+
+// The controller exposes one logical analog output. Jack selection changes
+// its routing, not the identity saved by endpoint clients.
+const ENDPOINT_ID: &[u8] = b"DeadOS.HDA.Analog.Render.0\0";
+unsafe extern "system" fn device(_: Obj, name: *const u16, out: Out) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(null_mut());
+        if name.is_null() {
+            return POINTER;
+        }
+        // Windows 11 build 26100 distinguishes malformed names from
+        // well-formed IDs that no longer resolve. Only parse our own IDs.
+        let mut matched = true;
+        for (i, &byte) in ENDPOINT_ID.iter().enumerate() {
+            let unit = name.add(i).read();
+            if i == ENDPOINT_ID.len() - 2 && (48..=57).contains(&unit) {
+                matched = unit == u16::from(byte);
+            } else if unit != u16::from(byte) {
+                return INVALID;
+            }
+        }
+        if !matched {
+            return NOT_FOUND;
+        }
+        if command(abi::AUDIO_PRESENT).is_err() {
+            return NOT_FOUND;
+        }
+        create(&DEVICE, IID_DEVICE, null_mut(), out)
+    }
+}
+unsafe extern "system" fn notification(_: Obj, _: Obj) -> i32 {
+    UNSUPPORTED
+}
+unsafe fn unsupported_output(out: Out) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write(null_mut()) };
+    UNSUPPORTED
+}
+static ENUMERATOR: EnumeratorVtable = EnumeratorVtable {
+    unknown: UNKNOWN,
+    endpoints,
+    default_endpoint,
+    device,
+    register: notification,
+    unregister: notification,
+};
+unsafe extern "system" fn activate(
+    _: Obj,
+    iid: *const Uuid,
+    context: u32,
+    params: Obj,
+    out: Out,
+) -> i32 {
+    if out.is_null() || iid.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(null_mut());
+        if *iid != IID_CLIENT {
+            return NO_INTERFACE;
+        }
+        if !params.is_null() || context & 1 == 0 {
+            return UNSUPPORTED;
+        }
+        create(&CLIENT, IID_CLIENT, null_mut(), out)
+    }
+}
+unsafe extern "system" fn properties(_: Obj, _: u32, out: Out) -> i32 {
+    unsafe { unsupported_output(out) }
+}
+unsafe extern "system" fn id(_: Obj, out: *mut *mut u16) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        let value = CoTaskMemAlloc(ENDPOINT_ID.len() * size_of::<u16>()).cast::<u16>();
+        out.write(value);
+        if value.is_null() {
+            return MEMORY;
+        }
+        for (i, &byte) in ENDPOINT_ID.iter().enumerate() {
+            value.add(i).write(u16::from(byte));
+        }
+    }
+    0
+}
+unsafe extern "system" fn state(_: Obj, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(1);
+    }
+    0
+}
+static DEVICE: DeviceVtable = DeviceVtable {
+    unknown: UNKNOWN,
+    activate,
+    properties,
+    id,
+    state,
+};
+
+const MIX: WaveExtensible = WaveExtensible {
+    format: WaveFormat {
+        tag: 0xfffe,
+        channels: 2,
+        rate: 48000,
+        bytes_per_second: 192000,
+        block: 4,
+        bits: 16,
+        extra: 22,
+    },
+    valid_bits: 16,
+    mask: 3,
+    subtype: SUBTYPE_PCM,
+};
+unsafe fn accepts(format: *const WaveFormat, rate: u32) -> bool {
+    // WAVE_FORMAT_PCM callers may supply a 16-byte PCMWAVEFORMAT.
+    unsafe {
+        if (*format).channels != 2
+            || (*format).rate != rate
+            || (*format).bits != 16
+            || (*format).block != 4
+            || (*format).bytes_per_second != rate * 4
+        {
+            return false;
+        }
+        if (*format).tag == 1 {
+            return true;
+        }
+        if (*format).tag != 0xfffe || (*format).extra < 22 {
+            return false;
+        }
+        let ext = format.cast::<WaveExtensible>().read_unaligned();
+        let kind = ext.subtype;
+        ext.valid_bits == 16 && (ext.mask == 3 || ext.mask == 0) && kind == SUBTYPE_PCM
+    }
+}
+unsafe extern "system" fn mix(_: Obj, out: *mut *mut WaveFormat) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        let p = CoTaskMemAlloc(size_of::<WaveExtensible>()).cast::<WaveExtensible>();
+        out.write(p.cast());
+        if p.is_null() {
+            return MEMORY;
+        }
+        p.write(MIX);
+        0
+    }
+}
+unsafe extern "system" fn supported(
+    obj: Obj,
+    mode: i32,
+    format: *const WaveFormat,
+    closest: *mut *mut WaveFormat,
+) -> i32 {
+    if format.is_null() || mode == 0 && closest.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        if !closest.is_null() {
+            closest.write(null_mut());
+        }
+        if mode == 1 {
+            return AUDIO | 8;
+        }
+        if mode != 0 {
+            return INVALID;
+        }
+        if accepts(format, 48000) {
+            return 0;
+        }
+        if !matches!((*format).tag, 1 | 3 | 0xfffe)
+            || (*format).channels != 2
+            || (*format).rate != 48000
+        {
+            return AUDIO | 8;
+        }
+        let hr = mix(obj, closest);
+        if hr == 0 { 1 } else { hr }
+    }
+}
+unsafe extern "system" fn initialize(
+    obj: Obj,
+    mode: i32,
+    flags: u32,
+    duration: i64,
+    period: i64,
+    format: *const WaveFormat,
+    session: *const Uuid,
+) -> i32 {
+    if format.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        access(obj, |s| {
+            if s.frames != 0 {
+                return AUDIO | 2;
+            }
+            if mode == 1 {
+                return AUDIO | 14;
+            }
+            if mode != 0 || duration < 0 || period != 0 {
+                return INVALID;
+            }
+            if flags & !AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM != 0 || !session.is_null() {
+                return UNSUPPORTED;
+            }
+            let convert =
+                flags & AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM != 0 && (*format).rate == 44100;
+            let rate = if convert { 44100 } else { 48000 };
+            if !accepts(format, rate) {
+                return AUDIO | 8;
+            }
+            if duration > 10_000_000 {
+                return AUDIO | 0x16;
+            }
+            let frames =
+                (((duration as u64) * u64::from(rate)).div_ceil(10_000_000) as u32).max(rate / 10);
+            let extra = if convert {
+                (frames * 160).div_ceil(147)
+            } else {
+                0
+            };
+            let bytes = (frames + extra) as usize * 4;
+            let buffer = CoTaskMemAlloc(bytes).cast::<u8>();
+            if buffer.is_null() {
+                return MEMORY;
+            }
+            if command(abi::AUDIO_OPEN).is_err() {
+                CoTaskMemFree(buffer.cast());
+                return AUDIO | 10;
+            }
+            buffer.write_bytes(0, bytes);
+            s.converter = convert.then(Converter::default);
+            s.frames = frames;
+            s.buffer = buffer;
+            0
+        })
+    }
+}
+unsafe extern "system" fn size(obj: Obj, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        initialized(obj, |s| {
+            out.write(s.frames);
+            0
+        })
+    }
+}
+unsafe extern "system" fn latency(obj: Obj, out: *mut i64) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { initialized(obj, |_| UNSUPPORTED) }
+}
+unsafe extern "system" fn padding(obj: Obj, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        initialized(obj, |s| match s.padding() {
+            Ok(n) => {
+                out.write(n);
+                0
+            }
+            Err(hr) => hr,
+        })
+    }
+}
+unsafe extern "system" fn period(_: Obj, default: *mut i64, minimum: *mut i64) -> i32 {
+    if default.is_null() && minimum.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        if !default.is_null() {
+            default.write(100_000);
+        }
+        if !minimum.is_null() {
+            minimum.write(100_000);
+        }
+    }
+    0
+}
+unsafe extern "system" fn start(obj: Obj) -> i32 {
+    unsafe {
+        initialized(obj, |s| {
+            if s.running {
+                return RUNNING;
+            }
+            if let Err(hr) = command(abi::AUDIO_START) {
+                return hr;
+            }
+            s.running = true;
+            s.dirty = true;
+            0
+        })
+    }
+}
+unsafe extern "system" fn stop(obj: Obj) -> i32 {
+    unsafe {
+        initialized(obj, |s| {
+            if !s.running {
+                return 1;
+            }
+            if let Err(hr) = command(abi::AUDIO_STOP) {
+                return hr;
+            }
+            s.running = false;
+            0
+        })
+    }
+}
+unsafe extern "system" fn reset(obj: Obj) -> i32 {
+    unsafe {
+        initialized(obj, |s| {
+            if s.running {
+                return RUNNING;
+            }
+            if s.reserved != 0 {
+                return PENDING;
+            }
+            if !s.dirty {
+                return 1;
+            }
+            if let Err(hr) = command(abi::AUDIO_RESET) {
+                return hr;
+            }
+            if let Some(c) = &mut s.converter {
+                *c = Converter::default();
+            }
+            s.submitted = 0;
+            s.dirty = false;
+            0
+        })
+    }
+}
+unsafe extern "system" fn event(obj: Obj, _: Obj) -> i32 {
+    unsafe { initialized(obj, |_| AUDIO | 0x11) }
+}
+unsafe extern "system" fn service(obj: Obj, iid: *const Uuid, out: Out) -> i32 {
+    if out.is_null() || iid.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(null_mut());
+        initialized(obj, |_| match *iid {
+            IID_RENDER => create(&RENDER, IID_RENDER, obj, out),
+            IID_CLOCK => create(&CLOCK, IID_CLOCK, obj, out),
+            _ => NO_INTERFACE,
+        })
+    }
+}
+unsafe extern "system" fn frequency(_: Obj, out: *mut u64) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write_unaligned(48_000) };
+    0
+}
+
+unsafe extern "system" fn characteristics(_: Obj, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write(AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ) };
+    0
+}
+
+unsafe extern "system" fn position(obj: Obj, out: *mut u64, qpc: *mut u64) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        initialized(obj, |s| {
+            // Device padding and submitted frames use the same 48 kHz
+            // units, even for a converted stream. A stopped queue is frozen.
+            let mut stamp = 0u64;
+            let target = if qpc.is_null() {
+                null_mut()
+            } else {
+                ptr::addr_of_mut!(stamp).cast()
+            };
+            let Ok(pad) = transport(abi::AUDIO_PADDING, target, 0) else {
+                return LOST;
+            };
+            let Some(played) = s.submitted.checked_sub(u64::from(pad)) else {
+                return LOST;
+            };
+            out.write_unaligned(played);
+            if !qpc.is_null() {
+                qpc.write_unaligned(stamp);
+            }
+            0
+        })
+    }
+}
+static CLOCK: ClockVtable = ClockVtable {
+    unknown: UNKNOWN,
+    frequency,
+    position,
+    characteristics,
+};
+
+static CLIENT: ClientVtable = ClientVtable {
+    unknown: UNKNOWN,
+    initialize,
+    size,
+    latency,
+    padding,
+    supported,
+    mix,
+    period,
+    start,
+    stop,
+    reset,
+    event,
+    service,
+};
+
+unsafe extern "system" fn get(obj: Obj, frames: u32, out: *mut *mut u8) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        initialized(obj, |s| {
+            if s.reserved != 0 {
+                return ORDER;
+            }
+            if frames == 0 {
+                return 0;
+            }
+            let pad = match s.padding() {
+                Ok(n) => n,
+                Err(hr) => return hr,
+            };
+            if frames > s.frames.saturating_sub(pad) {
+                return AUDIO | 6;
+            }
+            s.reserved = frames;
+            out.write(s.buffer);
+            0
+        })
+    }
+}
+unsafe extern "system" fn release_buffer(obj: Obj, frames: u32, flags: u32) -> i32 {
+    unsafe {
+        initialized(obj, |s| {
+            if frames == 0 {
+                s.reserved = 0;
+                return 0;
+            }
+            if s.reserved == 0 {
+                return ORDER;
+            }
+            if frames != s.reserved {
+                return AUDIO | 9;
+            }
+            if flags & !2 != 0 {
+                return INVALID;
+            }
+            if let Err(hr) = s.submit(frames, flags & 2 != 0) {
+                return hr;
+            }
+            s.reserved = 0;
+            s.dirty = true;
+            0
+        })
+    }
+}
+static RENDER: RenderVtable = RenderVtable {
+    unknown: UNKNOWN,
+    get,
+    release: release_buffer,
+};

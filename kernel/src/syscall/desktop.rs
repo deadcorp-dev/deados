@@ -10,9 +10,12 @@ use deados_abi as abi;
 use deados_kernel::{memory::Access, objects::Handle, security::Privilege};
 /// Only one thread can dispatch USER callbacks in a process. A worker
 /// can acquire the queue before the original thread starts using it.
-/// Read-only identity and screen queries do not acquire the queue.
+/// Identity, screen queries and PCM transport do not acquire the queue.
 pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
-    if matches!(op, abi::GUI_THREAD | abi::WINDOW_INFO | abi::SCREEN) {
+    if matches!(
+        op,
+        abi::GUI_THREAD | abi::WINDOW_INFO | abi::SCREEN | abi::AUDIO_RENDER
+    ) {
         return true;
     }
     let current = world.scheduler.current().unwrap();
@@ -918,12 +921,46 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             }
             _ => return Err(()),
         },
-        abi::ALERT_TONE => {
-            match (a, b) {
-                (0, 0) => world.clock.tone(880, 100),
-                (37..=32767, 0..=0xffff_ffff) => world.clock.tone(a as u32, b as u32),
-                _ => return Err(()),
+        abi::AUDIO_RENDER => {
+            // Detach the single BSP-owned device while capturing caller memory.
+            let Some((id, mut audio)) = world.devices.audio.take() else {
+                return Ok(Some(0));
+            };
+            let result = audio.render(owner, a, c, |buffer| {
+                world.capture_user(slot, b, buffer).map_err(|_| "PCM capture")
+            });
+            world.devices.audio = Some((id, audio));
+            // A clock query needs the render cursor and performance counter
+            // from the same observation, without a trip back to user mode.
+            if a == abi::AUDIO_PADDING && b != 0 && result.is_ok() {
+                let counter = u128::from(world.clock.performance_count());
+                let frequency = u128::from(world.clock.frequency());
+                let stamp = (counter * 10_000_000 / frequency) as u64;
+                if world.write(slot, b, &stamp).is_err() {
+                    return Ok(Some(0));
+                }
             }
+            result.map_or(0, |padding| 1 + u64::from(padding))
+        }
+        abi::ALERT_TONE => {
+            let (hz, ms) = match (a, b) {
+                (0, 0) => (880, 100),
+                (37..=32767, 0..=0xffff_ffff) => (a as u32, b as u32),
+                _ => return Err(()),
+            };
+            if let Some((_, audio)) = &mut world.devices.audio {
+                if audio.claimed() {
+                    world.clock.tone(hz, ms);
+                    return Ok(Some(1));
+                }
+                if hz < 24_000 {
+                    world.clock.silence();
+                    audio.tone(hz, ms).map_err(|_| ())?;
+                    return Ok(Some(1));
+                }
+                audio.halt().map_err(|_| ())?;
+            }
+            world.clock.tone(hz, ms);
             1
         }
         abi::INVALIDATE => {

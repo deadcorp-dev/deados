@@ -23,6 +23,34 @@ fn time(value: u64) -> FileTime {
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CompareFileTime(
+    first: *const FileTime,
+    second: *const FileTime,
+) -> i32 {
+    let a = unsafe { first.read_unaligned() };
+    let b = unsafe { second.read_unaligned() };
+    (a.high, a.low).cmp(&(b.high, b.low)) as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetFileTime(
+    file: Handle,
+    created: *mut FileTime,
+    accessed: *mut FileTime,
+    written: *mut FileTime,
+) -> i32 {
+    // Capture FileBasicInformation once before touching any caller output.
+    let basic = match query(file, 4, 40) {
+        Ok(value) => value,
+        Err(status) => return failure(status),
+    };
+    for (out, value) in [created, accessed, written].into_iter().zip(basic) {
+        if !out.is_null() {
+            unsafe { out.write_unaligned(time(value)) };
+        }
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetFileType(file: Handle) -> u32 {
     if crate::streams::pipe(file) {
         return 3;

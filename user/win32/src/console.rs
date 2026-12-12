@@ -713,6 +713,30 @@ pub unsafe extern "system" fn ReadConsoleOutputCharacterW(
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReadConsoleA(
+    handle: Handle,
+    data: *mut u8,
+    count: u32,
+    read: *mut u32,
+    control: *const c_void,
+) -> i32 {
+    // The local console is single-byte CP437. Only consume characters we
+    // can return, leaving the rest of the cooked line for the next call.
+    let mut units = [0u16; 512];
+    let limit = count.min(units.len() as u32);
+    let dst = if data.is_null() { ptr::null_mut() } else { units.as_mut_ptr() };
+    unsafe {
+        if ReadConsoleW(handle, dst, limit, read, control) == 0 {
+            return 0;
+        }
+        for (i, &unit) in units[..*read as usize].iter().enumerate() {
+            data.add(i).write(OEM_437.encode_exact(unit).unwrap_or(b'?'));
+        }
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ReadConsoleW(
     handle: Handle,
     data: *mut u16,

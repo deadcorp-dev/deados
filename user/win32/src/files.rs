@@ -504,8 +504,8 @@ pub unsafe extern "system" fn CreateFileA(
 }
 mod metadata;
 pub use metadata::{
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, SetFileInformationByHandle,
-    SetFileTime,
+    CompareFileTime, GetFileTime, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFileType, SetFileInformationByHandle, SetFileTime,
 };
 mod transfer;
 pub use transfer::{CopyFileW, MoveFileExW, MoveFileW, SetFileAttributesW};

@@ -6,4 +6,5 @@ pub mod pci_bus;
 pub mod resources;
 pub mod interrupt;
 pub mod ahci_protocol;
+pub mod hda_protocol;
 pub mod intel_gigabit_protocol;

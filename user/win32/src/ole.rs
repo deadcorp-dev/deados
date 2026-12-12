@@ -341,6 +341,9 @@ pub unsafe extern "system" fn CoCreateInstance(
     unsafe {
         let mut factory = ptr::null_mut();
         let hr = bind(class.read(), &FACTORY, &mut factory);
+        if hr == NOT_REGISTERED && class.read() == deados_bindings::audio::CLSID_ENUMERATOR {
+            return crate::audio::enumerator(outer, iid.read(), output);
+        }
         if hr < 0 {
             return hr;
         }

@@ -9,6 +9,20 @@ pub struct UnknownVtable {
     pub release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 #[repr(C)]
+pub struct MallocVtable {
+    pub unknown: UnknownVtable,
+    pub alloc: unsafe extern "system" fn(*mut c_void, usize) -> *mut c_void,
+    pub realloc: unsafe extern "system" fn(*mut c_void, *mut c_void, usize) -> *mut c_void,
+    pub free: unsafe extern "system" fn(*mut c_void, *mut c_void),
+    pub get_size: unsafe extern "system" fn(*mut c_void, *mut c_void) -> usize,
+    pub did_alloc: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    pub heap_minimize: unsafe extern "system" fn(*mut c_void),
+}
+const _: () = {
+    assert!(size_of::<MallocVtable>() == 9 * size_of::<usize>());
+    assert!(core::mem::offset_of!(MallocVtable, free) == 5 * size_of::<usize>());
+};
+#[repr(C)]
 pub struct ClassFactoryVtable {
     pub unknown: UnknownVtable,
     pub create:

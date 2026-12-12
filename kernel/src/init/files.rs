@@ -8,8 +8,9 @@ pub(crate) const NAMESPACE_NODES: usize = 320;
 pub(crate) type SystemVolume = Volume<'static, NAMESPACE_NODES>;
 pub(crate) const ROOT: &str = "\\Device\\BootVolume";
 // Boot mounts once and donates these names for the filesystem's lifetime.
-// Each admitted PE uses a distinct slot; no published name is mutated.
-static mut PE_NAMES: [[u16; 128]; 64] = [[0; 128]; 64];
+// Every dynamic boot name belongs to one volume node. Use that same
+// bound for DLLs, programs and file:/ data, including both PE machines.
+static mut BOOT_NAMES: [[u16; 128]; NAMESPACE_NODES] = [[0; 128]; NAMESPACE_NODES];
 pub(crate) const PROGRAMS: [&str; 6] = [
     "\\Device\\BootVolume\\Windows\\System32\\explorer.exe",
     "\\Device\\BootVolume\\Windows\\System32\\run.exe",
@@ -77,7 +78,7 @@ pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
     }
     // Executables and DLLs are ordinary declared boot files. Adding another PE
     // to the manifest does not require an application-specific kernel branch.
-    let names: &'static mut [[u16; 128]; 64] = unsafe { &mut *(&raw mut PE_NAMES) };
+    let names = unsafe { &mut *(&raw mut BOOT_NAMES) };
     let mut names = names.iter_mut();
     for module in boot.modules() {
         let name = module.command;
