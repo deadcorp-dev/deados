@@ -250,7 +250,8 @@ fn parse_framebuffer(tag: &[u8]) -> Result<Framebuffer, Error> {
         width: u32_at(tag, 20)?,
         height: u32_at(tag, 24)?,
     };
-    if value.address & 3 != 0
+    if value.address == 0
+        || value.address & 3 != 0
         || value.width == 0
         || value.height == 0
         || value.width > 8192
@@ -313,6 +314,27 @@ mod tests {
         out[..4].copy_from_slice(&length.to_le_bytes());
         out
     }
+    #[test]
+    fn framebuffer_requires_owned_address_and_complete_bgrx_rows() {
+        let mut tag = [0; 38];
+        tag[8..16].copy_from_slice(&0xe0000000u64.to_le_bytes());
+        tag[16..20].copy_from_slice(&4096u32.to_le_bytes());
+        tag[20..24].copy_from_slice(&800u32.to_le_bytes());
+        tag[24..28].copy_from_slice(&600u32.to_le_bytes());
+        tag[28..].copy_from_slice(&[32, 1, 0, 0, 16, 8, 8, 8, 0, 8]);
+        assert_eq!(parse_framebuffer(&tag).unwrap().bytes(), 4096 * 600);
+        for address in [0, 0xe0000002, 0xfffff000, u64::MAX - 3] {
+            let mut bad = tag;
+            bad[8..16].copy_from_slice(&address.to_le_bytes());
+            assert_eq!(parse_framebuffer(&bad), Err(Error::Framebuffer));
+        }
+        for (index, value) in [(16, 1), (17, 12), (28, 24), (29, 0), (32, 0)] {
+            let mut bad = tag;
+            bad[index] = value;
+            assert_eq!(parse_framebuffer(&bad), Err(Error::Framebuffer));
+        }
+    }
+
     #[test]
     fn usable_coverage_preserves_holes_and_reserved_overlaps() {
         let bytes = input(&[(0x1000, 0x2000, 1), (0x3000, 0x1000, 1), (0x2800, 0x100, 2)]);

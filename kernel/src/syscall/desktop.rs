@@ -14,7 +14,7 @@ use deados_kernel::{memory::Access, objects::Handle, security::Privilege};
 pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
     if matches!(
         op,
-        abi::GUI_THREAD | abi::WINDOW_INFO | abi::SCREEN | abi::AUDIO_RENDER
+        abi::GUI_THREAD | abi::WINDOW_INFO | abi::SCREEN | abi::AUDIO_RENDER | abi::GRAPHICS | abi::COMPOSITOR
     ) {
         return true;
     }
@@ -127,7 +127,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .gui
                 .set_caption_icon(owner, a as u32, icon)
                 .map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             1
         }
         abi::SET_MENU_BAR => {
@@ -174,7 +174,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             let old = world.cursor.position();
             world.cursor.move_relative(&mut world.display, point.x - old.0 as i32, point.y - old.1 as i32)
                 .map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             moved.map_err(|_| ())?;
             1
         }
@@ -202,7 +202,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             let request: [u32; 4] = world.read(slot, a)?;
             let now = world.clock.milliseconds();
             let result = world.gui.flash(owner, request, now).map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             u64::from(result)
         }
         abi::CURSOR_POSITION => {
@@ -236,7 +236,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .set_foreground_window(owner, a as u32)
                 .map_err(|_| ())?;
             if success {
-                world.gui.present(&mut world.display, &mut world.cursor);
+                world.present_desktop();
             }
             u64::from(success)
         }
@@ -249,7 +249,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .caption_activation(owner, a as u32, b != 0, c != 0)
                 .map_err(|_| ())?;
             if c != 0 {
-                world.gui.present(&mut world.display, &mut world.cursor);
+                world.present_desktop();
             }
             1
         }
@@ -261,7 +261,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .gui
                 .close_enabled(owner, a as u32, b != 0)
                 .map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             1
         }
         abi::TRACK_POPUP => {
@@ -294,7 +294,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 *item = world.read(slot, a.checked_add(offset).ok_or(())?)?;
             }
             world.gui.move_windows(owner, moves).map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             1
         }
         abi::MOVE_WINDOW => {
@@ -303,7 +303,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .gui
                 .move_window(owner, a as u32, packet)
                 .map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             let rect = world.gui.window_rect(owner, a as u32).map_err(|_| ())?;
             let _ = writeln!(
                 Serial::emergency(),
@@ -392,7 +392,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .gui
                 .set_title(owner, a as u32, &text[..c as usize])
                 .map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             1
         }
         abi::WINDOW_PROPERTY => world.window_property(slot, a as u32, b, c)?,
@@ -429,7 +429,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .set_window_region(owner, a as u32, rect)
                 .map_err(|_| ())?;
             if c != 0 {
-                world.gui.present(&mut world.display, &mut world.cursor);
+                world.present_desktop();
             }
             1
         }
@@ -541,15 +541,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             if !world.display.supports(w, h) {
                 return Ok(Some((-2i64) as u64));
             }
-            if c == 1 || world.display.dimensions() == (w, h) {
+            if c == 1 || (world.display.online() && world.display.dimensions() == (w, h)) {
                 return Ok(Some(0));
             }
             if !world.gui.can_change_display() {
                 return Ok(Some(u64::MAX));
             }
             world.cursor.hide(&mut world.display).map_err(|_| ())?;
+            world.invalidate_desktop();
             if !world.display.change_mode(w, h) {
-                world.gui.present(&mut world.display, &mut world.cursor);
+                world.present_desktop();
                 return Ok(Some(u64::MAX));
             }
             world
@@ -560,7 +561,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .gui
                 .change_display(w, h)
                 .expect("preflight display notifications");
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: display mode changed {w}x{h}x32"
@@ -610,7 +611,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .gui
                 .show_from(owner, a as u32, b as u32)
                 .map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: window show role={} hwnd={a} mode={b}",
@@ -621,7 +622,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         abi::DESTROY => {
             world.gui.destroy(owner, a as u32).map_err(|_| ())?;
             world.retire_properties();
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: window destroyed role={} pid={owner} hwnd={a}",
@@ -673,7 +674,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             .map_err(|_| ())? as u64,
         abi::END_PAINT => {
             if world.gui.release_dc(owner, b as u32).map_err(|_| ())? {
-                world.gui.present(&mut world.display, &mut world.cursor);
+                world.present_desktop();
             }
             let _ = writeln!(
                 Serial::emergency(),
@@ -686,7 +687,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         abi::GET_DC if b == 0 => world.gui.acquire_dc(owner, a as u32).map_err(|_| ())? as u64,
         abi::RELEASE_DC => {
             if world.gui.release_dc(owner, b as u32).map_err(|_| ())? {
-                world.gui.present(&mut world.display, &mut world.cursor);
+                world.present_desktop();
             }
             1
         }
@@ -849,7 +850,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     u32::try_from(b).map_err(|_| ())?,
                 )
                 .map_err(|_| ())?;
-            world.gui.present(&mut world.display, &mut world.cursor);
+            world.present_desktop();
             u64::from(previous)
         }
         abi::INPUT_LINK if c == 2 => u64::from(
@@ -921,6 +922,8 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             }
             _ => return Err(()),
         },
+        abi::COMPOSITOR => return world.compositor_call(slot, a, b, c),
+        abi::GRAPHICS => world.graphics_call(slot, a, b, c),
         abi::AUDIO_RENDER => {
             // Detach the single BSP-owned device while capturing caller memory.
             let Some((id, mut audio)) = world.devices.audio.take() else {

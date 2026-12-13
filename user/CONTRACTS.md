@@ -122,7 +122,9 @@ permits one outstanding packet. ReleaseBuffer accepts the full reservation,
 cancellation with zero frames, or AUDCLNT_BUFFERFLAGS_SILENT. Stop preserves
 pending samples, Reset discards stopped data, and Start resumes playback.
 The device is released on process exit or when all client and service
-references are gone.
+references are gone. Polling and packet submission serialize on the
+client. A contending thread parks on the client's busy byte so the owner
+can run and release it even when the polling thread has higher priority.
 
 [IAudioClock](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)
 reports consumed device frames at 48,000 units per second, including for
@@ -1665,8 +1667,9 @@ threads, custom thread security attributes and fully synchronized CRT
 state remain unsupported.
 DllMain thread notifications and loader serialization follow the module
 loading contract. Initial stack commitments or reservation sizes are supported
-within the bounded stack and mapping capacities (six live processes, 24
-total live threads). Worker code should use the implemented native/Win32
+within the bounded stack and mapping capacities (seven live processes, 25
+total live threads, including one process and thread for the compositor).
+Worker code should use the implemented native/Win32
 memory, file and process/thread contracts; this is not a general thread-safe
 Win32 provider profile.
 
@@ -2182,19 +2185,15 @@ preferences are saved to the default user's local data directory when a
 writable volume is available. Screen saver and theme changes are not yet
 implemented.
 
-The Bochs VBE extension of QEMU Standard VGA is detected only when the PCI
-adapter, firmware framebuffer address, linear mode, pixel format and
-aperture agree. The kernel maps the validated VRAM range, owns its I/O ports,
-and exposes an initial USER32 EnumDisplaySettingsW/ChangeDisplaySettingsW
-32-bpp subset. Supported modes are 800x600, 1024x768, 1280x720, 1280x800
-and 1280x1024, subject to VRAM. Other framebuffer drivers retain their
-only firmware mode. CDS_TEST checks validity without changing scanout;
-registry reset/update, multiple monitors, rotation and other pixel formats
-are not implemented. The chooser confirms live changes within fifteen
-seconds or restores the previous mode. USER updates its screen bounds,
-cursor, reachable window geometry and WM_DISPLAYCHANGE notifications; the
-shell resizes its desktop and taskbar. Maximize reflow is bounded by the
-surface arena, which admits up to 24 MiB of retained surfaces.
+USER32 exposes a 32-bpp subset of EnumDisplaySettingsW and
+ChangeDisplaySettingsW for the [active display miniport](../docs/HARDWARE.md#desktop-display).
+CDS_TEST checks the requested mode without changing scanout. Registry
+reset/update, multiple monitors, rotation and other pixel formats are
+unsupported. The chooser confirms live changes within fifteen seconds
+or restores the previous mode. USER updates screen bounds, cursor,
+reachable window geometry and WM_DISPLAYCHANGE notifications. The shell
+resizes its desktop and taskbar. Maximize reflow is bounded by the
+24 MiB retained surface arena.
 
 USER32 now exposes selected EnumWindows, GetWindowThreadProcessId, GetWindow
 (GW_OWNER), GetForegroundWindow, SetForegroundWindow, IsIconic and foreign
@@ -2212,6 +2211,169 @@ scrolling; image lists load 16x16 uncompressed bitmap resource strips.
 Other common controls, tooltips, tree label editing/drag-drop, additional
 image-list operations, status bar icons/owner-draw/simple mode and additional
 styles are not implemented.
+
+## Graphics kernel and GDI32 thunks
+
+DeadOS separates adapter discovery, resource ownership, scheduling and
+presentation in [kernel/src/graphics](../kernel/src/graphics). The design
+uses the division of responsibilities in Microsoft's
+[WDDM architecture](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/windows-vista-and-later-display-driver-model-architecture).
+The current implementation is a CPU engine with a small Windows ABI
+subset. It cannot load Windows display drivers or run Direct3D or DXGI.
+
+### Adapters and memory
+
+The session registers one display-only adapter and one software
+render-only BasicRender adapter. Locally unique identifiers stay stable
+across mode changes. Opening an adapter creates a process handle. A
+device keeps its adapter identity after that handle closes. Contexts,
+allocations and fences belong to a device. Handles have checked kinds
+and owners. A session never reissues a retired value. The private
+graphics service captures scalar requests for the calling process and
+resolves every handle before use.
+
+The [display miniport](../docs/HARDWARE.md#desktop-display) owns source
+zero, target zero and the framebuffer segment, including the primary
+plane. This segment is supervisor-only. BasicRender allocations use
+exclusive contiguous runs of 4 KiB RAM pages in the kernel window.
+Pages are initialized before use and stay resident through the last
+reference. A fragmented system can refuse an allocation even with enough
+total free memory. Framebuffer, back buffer and WIN32K storage are
+separate from the BasicRender budget.
+
+| Resource | Session default | Per-process ceiling |
+| --- | ---: | ---: |
+| Page-rounded BasicRender storage | 64 MiB | 32 MiB |
+| Allocation backings | 64 | 32 |
+| Graphics handles, including mappings | 256 | 128 |
+| Contexts | 16 | 8 |
+
+The engine accepts byte budgets and a stall interval at construction.
+The creator retains the memory charge for a shared allocation. An
+explicit grant from the creator to a target device gives that process
+an independent reference with read or read/write access. A CPU mapping
+is an exclusive bounded kernel view. It excludes queued users, hides
+page slack and never returns a physical address. Resize requires a
+unique idle allocation, charges both blocks during the copy and preserves
+their intersecting pixels. Failed admission leaves the original intact.
+Device destruction cancels queues, removes CPU views and releases
+references. Process exit applies the same teardown to every device.
+Sharing, mapping and resize are currently internal interfaces.
+
+### Rendering and scheduling
+
+BasicRender accepts BGRX8888 or premultiplied BGRA8888 surfaces with
+dimensions from 1 to 8192, four-byte-aligned byte pitch covering every
+pixel, and power-of-two allocation alignment between 4 and 4096 bytes.
+Source rectangles must fit. Signed half-open destinations are clipped
+without shifting the nearest-neighbor sampling grid. Copies, AND, OR,
+XOR and source-over are available. Overlapping copies traverse in safe
+order. Scaled self-copies reserve a charged snapshot before mutation.
+
+Each context accepts eight packets, including at most two pending
+presents. Submission validates and pins the referenced allocations.
+Full queues return a busy status. The session services runnable queues
+in round-robin order with an eight-packet budget per service call.
+Completion numbers advance only after execution. A fence signal writes
+a 64-bit value in queue order. A wait parks that queue until the value
+reaches the requested threshold. A wait still blocked after two seconds
+at the head faults the context, cancels remaining packets and releases
+pins. A client can recreate the context. The watchdog covers dependency
+stalls. CPU operations themselves run to completion without preemption.
+
+Windowed presents resolve the destination again at execution, enforce
+process ownership and update only the retained client area. A successful
+queued submission does not guarantee physical refresh.
+
+### Desktop compositor
+
+The normal desktop starts [dwm.exe](dwm/src/main.rs) as an independent
+AMD64 process. The boot manifest selects one immutable compositor module.
+The session binds the channel to the process it starts and its primary
+thread. The session starts this process at above-normal priority.
+Running another copy grants no authority. The private
+`DeadOSCompositor` import lives in `deados_runtime.dll`. It exposes no
+public DWM API. Foreign process handles are limited to query, synchronize
+and terminate rights. The compositor reserves 32 MiB of private address
+space. It commits a 64 KiB prefix and grows it in 64 KiB increments as
+needed for the snapshot and any output scratch space. Commitment stays
+at the high-water mark until process exit. If a snapshot would exceed the
+committed prefix, acquisition returns the required word count without
+publishing a fence. The session keeps the original wakeup time and damage
+while the compositor grows the buffer and retries.
+
+WIN32K tracks up to 16 disjoint damage rectangles, including the previous
+and current footprints of moved, reordered or hidden windows. It wakes
+the waiting compositor and exports clipped layers in stacking order while
+the boot processor owns the session. For each rectangle the session skips
+layers below the highest opaque layer covering the entire rectangle.
+An unfinished paint contributes its last published client pixels. The
+[private stream](../crates/abi/src/compositor.rs) contains only checked
+descriptors and packed BGRX copies. Neither the live
+arena nor the framebuffer is mapped into the compositor. The compositor
+places opaque layers over the desktop background. For a single rectangle
+with a complete opaque base, it composes in that private copy. Otherwise
+it packs the completed rectangles after the snapshot. Only completed
+damage pixels are returned. The kernel retains the destination rectangles,
+updates the cursor underlay and copies changed spans to the display.
+
+Each window publication is identified by its window ID and a 64-bit frame
+fence. The session keeps the owner and window IDs until the frame retires.
+One frame can be outstanding. Later changes coalesce into the next wakeup.
+A wrong or repeated fence cannot publish. Destroying a contributing window
+or switching modes invalidates the corresponding frame and forces a
+complete redraw. Presentation returns the matching fence after CPU
+publication, zero for discarded work, or an error on an invalid transfer.
+This feedback is independent of BasicRender command completion and
+provides no vertical blank or physical refresh guarantee.
+
+The back buffer holds 1920 x 1080 pixels across at most 2048 rows.
+Larger firmware surfaces use kernel composition with direct row writes.
+If the compositor exits or leaves pending work or a borrowed frame stalled
+for five seconds of boot processor user or idle time, the session
+discards the frame, repaints synchronously and attempts one restart per
+session. The watchdog excludes kernel service time when the desktop
+cannot run. Startup failure or a second exit leaves the kernel compositor
+active. Shutdown suppresses restart.
+See the [guest verification results](../docs/audits/compositor.md)
+and [performance checks](../docs/audits/compositor-performance.md).
+
+### Windows ABI subset
+
+GDI32 forwards the following calls on AMD64 and I386. The
+[ABI declarations](bindings/src/d3dkmt.rs) include size, alignment and
+offset checks against SDK 10.0.26100.0. The provider handles native
+pointers and uses the same private scalar transport on both architectures.
+
+| Entry points, all prefixed with `D3DKMT` | Admitted behavior |
+| --- | --- |
+| `EnumAdapters`, `EnumAdapters2`, `OpenAdapterFromLuid`, `CloseAdapter`, `QueryAdapterInfo` | Enumerate and open handles, query adapter type only. A null array in EnumAdapters2 requests registry capacity. |
+| `CreateDevice`, `DestroyDevice`, `CreateContext`, `DestroyContext` | BasicRender, explicit contexts, node zero, default or first engine, no flags or private context data. |
+| `CreateAllocation`, `DestroyAllocation` | One standalone allocation per call. No resource group, preallocated system memory or global handle. |
+| `CreateSynchronizationObject2`, `SignalSynchronizationObject2`, `WaitForSynchronizationObject2`, `DestroySynchronizationObject` | One unshared D3DDDI_FENCE per operation, no broadcast or CPU event. |
+| `Render`, `Present` | One BasicRender command at offset zero or a windowed Blt with explicit source and destination rectangles and at most one matching source subrectangle. |
+
+Driver-private allocation data consists of six little-endian 32-bit
+words, starting with the four bytes `BR01`, then width, height, pitch,
+format (0 for BGRX or 1 for BGRA) and alignment. The context exposes a
+52-byte command buffer in process memory. A fill contains opcode 1,
+destination handle, packed color and four rectangle coordinates. A blit
+contains opcode 2, source and destination handles, operation (0 copy,
+1 AND, 2 OR, 3 XOR, 4 source-over), opacity (0 through 255 for source-over,
+zero otherwise), source rectangle and target rectangle. Coordinates are
+left, top, right and bottom. Unsupported flags, patch lists, hardware
+flips and other driver payloads are refused. The
+[graphics probe](tests/modules/graphics.rs) uses public calls by default.
+Run it with argument `b` only in DeadOS to test the private driver.
+
+### Remaining work
+
+The desktop path currently supports a single display and opaque window
+layers. Shared GPU textures, public DWM effects and hardware-timed flips
+remain outside this profile. Hardware acceleration
+requires a real user-mode driver interface, GPU address spaces, pageable
+residency, DMA validation, interrupts, preemption, device reset and
+hardware-specific timing support.
 
 ## Process and system information
 
@@ -2329,17 +2491,11 @@ The shared scrollbar renderer uses a classic stippled track with
 proportional thumbs, disabled arrows when there is no scrolling range,
 and multiline Edit handles page clicks and thumb dragging.
 
-WIN32K composes the complete hierarchy of visible windows into RAM
-scanlines before publishing them: lower surfaces never temporarily
-replace foreground pixels on scanout. The display owner retains a
-bounded cache for the admitted QEMU modes, so unchanged pixels are
-not written to VRAM. The cursor is included in each composed row and
-its underlay remains valid when it moves. BeginPaint retains a packed
-snapshot of that window's client pixels until the last paint context
-is released, allowing unrelated windows to refresh without exposing
-a partially erased client. Read-only common device contexts do not
-request a display refresh. This removes intermediate-layer blinking;
-scanout is not hardware-vsync synchronized.
+WIN32K retains window pixels in its session arena. A paint transaction
+keeps the previous packed client image visible until the last paint DC
+is released. Ordinary read-only DCs do not request a refresh. The
+[graphics presentation path](#graphics-kernel-and-gdi32-thunks) also
+accepts owned client updates from the software renderer.
 
 Small window icons support owned 16x16 32-bpp RT_ICON images via CreateIconFromResourceEx,
 DestroyIcon and WM_SETICON/WM_GETICON (small icons only; no scaling, large

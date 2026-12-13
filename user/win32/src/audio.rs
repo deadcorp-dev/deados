@@ -6,7 +6,7 @@ use core::{
     cell::UnsafeCell,
     ffi::c_void,
     ptr::{self, null_mut},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, Ordering},
 };
 use deados_abi as abi;
 use deados_bindings::{audio::*, ole32::UnknownVtable, rpcrt4::Uuid};
@@ -34,7 +34,7 @@ struct Object {
     collection_size: u32,
     // Render services retain the client and share its packet reservation.
     parent: Obj,
-    busy: AtomicBool,
+    busy: AtomicU8,
     state: UnsafeCell<State>,
 }
 #[derive(Default)]
@@ -111,18 +111,35 @@ unsafe fn access(obj: Obj, f: impl FnOnce(&mut State) -> i32) -> i32 {
         } else {
             &*object.parent.cast::<Object>()
         };
-        // A clock or padding query can overlap packet submission. Contention
-        // is internal, not an outstanding buffer. Yield until the current
-        // method finishes so a valid ReleaseBuffer cannot lose its turn.
-        while client
-            .busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        // Polling and packet submission may run at different priorities.
+        // A yielding waiter can immediately win dispatch again and starve
+        // the holder. Park on the busy byte and recheck after every wake.
+        const LOCKED: u8 = 1;
+        const CONTENDED: u8 = 2;
+        let busy = &client.busy;
+        if busy
+            .compare_exchange(0, LOCKED, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            crate::SwitchToThread();
+            // Keep the contended state on acquisition so that a chain of
+            // waiters drains even when a new caller takes the fast path.
+            let expected = CONTENDED;
+            while busy.swap(CONTENDED, Ordering::Acquire) != 0 {
+                if crate::WaitOnAddress(
+                    busy.as_ptr().cast(),
+                    (&raw const expected).cast(),
+                    1,
+                    u32::MAX,
+                ) == 0
+                {
+                    crate::Sleep(1);
+                }
+            }
         }
         let hr = f(&mut *client.state.get());
-        client.busy.store(false, Ordering::Release);
+        if busy.swap(0, Ordering::Release) == CONTENDED {
+            crate::WakeByAddressSingle(busy.as_ptr().cast());
+        }
         hr
     }
 }
@@ -144,7 +161,7 @@ unsafe fn create<T>(table: &'static T, iid: Uuid, parent: Obj, out: Out) -> i32 
             iid,
             collection_size: 0,
             parent,
-            busy: AtomicBool::new(false),
+            busy: AtomicU8::new(0),
             state: UnsafeCell::new(State::default()),
         });
         out.write(obj.cast());

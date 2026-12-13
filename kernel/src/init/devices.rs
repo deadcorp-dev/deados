@@ -101,9 +101,23 @@ impl Devices {
             Ok(Some(unsafe { Display::claim(mode, screen, bochs) }))
         });
         report(&manager, display);
-        let display_owner = display_owner
-            .expect("configured boot display")
-            .expect("firmware display");
+        // Configuration failures precede reservation and device access.
+        // Leave the PCI node visible with its failure and bind the fixed
+        // firmware plane independently. Never take over a partial start.
+        let (display, display_owner) = match display_owner {
+            Ok(Some(owner)) => (display, owner),
+            Err(Error::Disabled | Error::Configuration) if bochs.is_some() => {
+                let fixed = manager
+                    .discover("FIRMWARE\\FRAMEBUFFER\\0", "DEADOS\\BOOTDISPLAY", &resources[..1])
+                    .expect("firmware display node");
+                let started = manager.start(fixed, registry, "bootdisplay", || {
+                    Ok(Some(unsafe { Display::claim(mode, screen, None) }))
+                });
+                report(&manager, fixed);
+                (fixed, started.expect("configured fallback").expect("fixed display"))
+            }
+            _ => panic!("no configured boot display"),
+        };
         bootlog::line(format_args!(
             "deados: boot: initializing i8042 keyboard/mouse"
         ));

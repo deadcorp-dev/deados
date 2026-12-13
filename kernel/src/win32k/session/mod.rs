@@ -8,8 +8,12 @@ use crate::{
 };
 use deados_abi::{Create, Message, Rect};
 mod drawing;
+#[cfg(test)]
+mod measurements;
 mod hierarchy;
+pub use hierarchy::{Fragment, Frame, Scene};
 mod placement;
+mod presentation;
 mod queue;
 mod pointer;
 mod shell;
@@ -123,6 +127,7 @@ pub enum Error {
 pub struct Session<'a> {
     pub clipboard: crate::win32k::user::clipboard::Clipboard,
     arena: &'a mut [u8],
+    publication: hierarchy::Publication,
     font: Font<'a>,
     windows: [Option<Window>; WINDOWS],
     caption_icons: [Option<deados_abi::CaptionIcon>; 16],
@@ -349,6 +354,69 @@ mod tests {
                 self.writes[index] += 1;
             }
         }
+    }
+
+    #[test]
+    fn compositor_publication_is_clipped_immutable_and_retired_as_a_unit() {
+        use crate::graphics::compositor::Channel;
+        session(|gui| {
+            let w = window(gui, 1, -8);
+            gui.show(1, w, 5).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            let old = display.read(12, 50).unwrap();
+            assert_ne!(old, 0xffffff);
+            let dc = gui.acquire_paint_dc(1, w).unwrap();
+            gui.fill(1, dc, Rect { left: 0, top: 0, right: 74, bottom: 39 }, 0x80000005)
+                .unwrap();
+            let mut channel = Channel::default();
+            channel.bind(9, 0);
+            let mut scene = Scene::default();
+            gui.prepare_scene(&display, &cursor, &mut scene);
+            let words = scene.input_words();
+            let fence = channel.begin().unwrap();
+            let mut data = std::vec::Vec::new();
+            let frame = gui.export_scene(&mut scene, fence, |part| {
+                match part {
+                    Fragment::Words(words) => data.extend_from_slice(words),
+                    Fragment::Pixels(bytes) => data.extend(bytes.chunks_exact(4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))),
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(data.len(), words);
+            assert_eq!(&data[..13], &[1, 0, 1, 0, 0, 320, 240, 1, 0, 20, 72, 64, w]);
+            assert_eq!(data[13 + 30 * 72 + 12], old);
+            assert_eq!(frame.output_words(), 320 * 240);
+            channel.publish(1, frame);
+            assert!(channel.request(2));
+            assert_eq!(channel.begin(), None);
+            assert!(channel.lookup(fence + 1).is_none());
+            assert!(gui.frame_live(channel.lookup(fence).unwrap()));
+            gui.release_dc(1, dc).unwrap();
+            gui.destroy(1, w).unwrap();
+            assert!(!gui.frame_live(channel.lookup(fence).unwrap()));
+            assert_eq!(data[13 + 30 * 72 + 12], old);
+            channel.retire(false);
+            assert!(channel.lookup(fence).is_none());
+            assert_eq!(channel.counts(), (0, 1));
+            assert_eq!(channel.begin(), Some(2));
+            gui.invalidate_frame();
+            gui.prepare_scene(&display, &cursor, &mut scene);
+            assert!(gui.export_scene(&mut scene, 2, |_| Err(())).is_err());
+            let frame = gui.export_scene(&mut scene, 2, |_| Ok(())).unwrap();
+            channel.publish(3, frame);
+            gui.present_frame(channel.lookup(2).unwrap(), &mut display, &mut cursor, |row| {
+                row.fill(0x998877);
+                Ok(())
+            }).unwrap();
+            channel.retire(true);
+            assert_eq!(channel.counts(), (1, 1));
+            assert!(channel.lookup(2).is_none());
+            cursor.move_relative(&mut display, 50, 0).unwrap();
+            assert_eq!(display.read(160, 120), Some(0x998877));
+        });
     }
 
     #[test]
@@ -2316,6 +2384,7 @@ impl<'a> Session<'a> {
         Self {
             clipboard: crate::win32k::user::clipboard::Clipboard::new(),
             arena,
+            publication: hierarchy::Publication::default(),
             font,
             windows: [None; WINDOWS],
             caption_icons: [None; 16],
@@ -3282,6 +3351,7 @@ impl<'a> Session<'a> {
         if self.contexts.iter().flatten().any(|dc| dc.window == id) {
             return Err(Error::Geometry);
         }
+        self.damage_window(window);
         window.menu_bar = attached;
         self.windows[index] = Some(window);
         let y = window.border + deados_abi::CAPTION_HEIGHT as usize;
@@ -3495,7 +3565,7 @@ impl<'a> Session<'a> {
             value,
         );
         if written != 0 {
-            self.mark_dc_dirty(owner, id)?;
+            self.damage_dc(owner, id, rect)?;
         }
         Ok(())
     }
@@ -3582,6 +3652,7 @@ impl<'a> Session<'a> {
         if !window.caption && window.border == 0 {
             return Ok(());
         }
+        self.damage_window(window);
         let mut surface = Surface::new(
             &mut self.arena[window.offset..window.offset + window.bytes],
             window.width,
@@ -3689,7 +3760,16 @@ impl<'a> Session<'a> {
         let bytes = &mut self.arena[offset..offset + 4];
         if let Some(rgb) = value {
             bytes.copy_from_slice(&color(rgb).to_le_bytes());
-            self.mark_dc_dirty(owner, id)?;
+            self.damage_dc(
+                owner,
+                id,
+                Rect {
+                    left: x,
+                    top: y,
+                    right: x + 1,
+                    bottom: y + 1,
+                },
+            )?;
             return Ok(rgb & 0x00ff_ffff);
         }
         Ok(color(u32::from_le_bytes(bytes.try_into().unwrap())))
@@ -3820,7 +3900,16 @@ impl<'a> Session<'a> {
             && x < client.right
             && x.saturating_add(pixels.len() as i32) > 0
         {
-            self.mark_dc_dirty(owner, id)?;
+            self.damage_dc(
+                owner,
+                id,
+                Rect {
+                    left: x,
+                    top: y,
+                    right: x + pixels.len() as i32,
+                    bottom: y + 1,
+                },
+            )?;
         }
         Ok(())
     }

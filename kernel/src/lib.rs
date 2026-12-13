@@ -4,6 +4,7 @@
 #[path = "drivers/library.rs"]
 pub mod drivers;
 pub mod executive;
+pub mod graphics;
 pub mod io;
 pub mod memory;
 pub mod net;

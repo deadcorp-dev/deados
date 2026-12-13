@@ -1,12 +1,25 @@
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    Geometry,
-    Storage,
-}
+pub use crate::graphics::surface::{Error, Rect, Surface};
 pub trait Pixels {
+    fn begin_frame(&mut self) {}
+    /// Opt in only when the previous frame persists between calls and the
+    /// target is invalidated on a mode change or loss of its contents.
+    fn retains_frame(&self) -> bool {
+        false
+    }
     fn dimensions(&self) -> (u32, u32);
     fn read(&self, x: u32, y: u32) -> Option<u32>;
     fn write(&mut self, x: u32, y: u32, bgrx: u32);
+    fn solid(&mut self, rect: Rect, color: u32) -> usize {
+        let Some(r) = rect.clipped(self.dimensions()) else {
+            return 0;
+        };
+        for y in r.top..r.bottom {
+            for x in r.left..r.right {
+                self.write(x as u32, y as u32, color);
+            }
+        }
+        r.area()
+    }
     /// A complete, already composited scanline span. Device implementations
     /// may compare with their last published pixels or transfer it in bulk.
     fn write_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
@@ -16,15 +29,8 @@ pub trait Pixels {
             }
         }
     }
-    /// All rows of the current mode have been composed and published.
+    /// All damaged spans of the current frame have been published.
     fn finish_frame(&mut self) {}
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Rect {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
 }
 /// A drawing clip in the underlying surface's coordinate system.
 pub struct Clipped<'a, P> {
@@ -49,69 +55,22 @@ impl<P: Pixels> Pixels for Clipped<'_, P> {
         }
     }
 }
-#[derive(Debug)]
-pub struct Surface<'a> {
-    bytes: &'a mut [u8],
-    width: u32,
-    height: u32,
-    pitch: usize,
-}
-impl<'a> Surface<'a> {
-    pub fn new(bytes: &'a mut [u8], width: u32, height: u32, pitch: usize) -> Result<Self, Error> {
-        if width == 0
-            || height == 0
-            || width > 8192
-            || height > 8192
-            || pitch & 3 != 0
-            || pitch < (width as usize) * 4
-        {
-            return Err(Error::Geometry);
-        }
-        let length = pitch.checked_mul(height as usize).ok_or(Error::Geometry)?;
-        if bytes.len() < length {
-            return Err(Error::Storage);
-        }
-        Ok(Self {
-            bytes: &mut bytes[..length],
-            width,
-            height,
-            pitch,
-        })
-    }
-}
 impl Pixels for Surface<'_> {
     fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
+        self.layout().dimensions()
     }
     fn read(&self, x: u32, y: u32) -> Option<u32> {
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        let at = y as usize * self.pitch + x as usize * 4;
-        Some(u32::from_le_bytes(self.bytes[at..at + 4].try_into().ok()?) & 0x00ff_ffff)
+        self.pixel(x, y)
     }
     fn write(&mut self, x: u32, y: u32, value: u32) {
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let at = y as usize * self.pitch + x as usize * 4;
-        self.bytes[at..at + 4].copy_from_slice(&(value & 0x00ff_ffff).to_le_bytes());
+        self.put(x, y, value);
+    }
+    fn solid(&mut self, rect: Rect, color: u32) -> usize {
+        self.fill(rect, color)
     }
 }
 pub fn fill_rect(surface: &mut impl Pixels, rect: Rect, bgrx: u32) -> usize {
-    let (width, height) = surface.dimensions();
-    let left = i64::from(rect.left).max(0).min(i64::from(width)) as u32;
-    let right = i64::from(rect.right).max(0).min(i64::from(width)) as u32;
-    let top = i64::from(rect.top).max(0).min(i64::from(height)) as u32;
-    let bottom = i64::from(rect.bottom).max(0).min(i64::from(height)) as u32;
-    let mut written = 0;
-    for y in top..bottom {
-        for x in left..right {
-            surface.write(x, y, bgrx);
-            written += 1;
-        }
-    }
-    written
+    surface.solid(rect, bgrx)
 }
 #[cfg(test)]
 mod tests {

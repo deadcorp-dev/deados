@@ -15,6 +15,7 @@ mod update;
 pub use update::*;
 mod pointer;
 pub use pointer::*;
+mod d3dkmt;
 mod bitmap;
 pub use bitmap::*;
 mod imagelist;
@@ -542,6 +543,15 @@ unsafe fn equal(a: *const u16, b: *const u16) -> bool {
 fn native(op: u64, a: u64, b: u64, c: u64) -> u64 {
     unsafe { arch::service(abi::GUI_SERVICE, &[op, a, b, c]) }
 }
+
+/// Private AMD64 session transport, exported only by the runtime DLL.
+/// Authorization and all pointer checks belong to the kernel session.
+#[cfg(all(feature = "exports", target_arch = "x86_64"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn DeadOSCompositor(command: u64, buffer: *mut u32, argument: u64) -> u64 {
+    native(abi::COMPOSITOR, command, buffer as u64, argument)
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetTickCount64() -> u64 {
     unsafe { arch::service(abi::TICK_SERVICE, &[]) }

@@ -17,6 +17,7 @@ impl Session<'_> {
         if !self.can_change_display() {
             return Err(Error::Queue);
         }
+        self.publication = Default::default();
         self.width = width;
         self.height = height;
         self.pointer.0 = self.pointer.0.clamp(0, width as i32 - 1);
@@ -202,6 +203,14 @@ impl Session<'_> {
     ) -> Result<(), Error> {
         let (index, offset, bytes) = self.admit_move(owner, id, placement)?;
         let old = self.windows[index].unwrap();
+        // Resizing or discard can replace pixels even if a later move
+        // restores the original bounds before the next presentation.
+        if placement.width != old.width as i32
+            || placement.height != old.height as i32
+            || placement.repaint & (MOVE_DISCARD | MOVE_CLIENT_ONLY) != 0
+        {
+            self.damage_window(old);
+        }
         let (width, height) = (placement.width as usize, placement.height as usize);
         if placement.repaint & (MOVE_DISCARD | MOVE_CLIENT_ONLY) != 0 {
             let mut window = old;

@@ -242,24 +242,32 @@ impl Cursor {
         }
         Ok(())
     }
-    /// A complete scene composition replaces every screen row. Overlay the
-    /// cursor in RAM, rebuilding its saved underlay without ever erasing it
-    /// from live scanout in the middle of a present.
+    /// Direct moves restore and re-save the underlay synchronously. A
+    /// different shape needs a fresh overlay, including its previous area.
+    pub(crate) fn retained_shape(&self, shape: Shape) -> bool {
+        self.visible && self.shape == shape
+    }
+
+    /// Keep the saved pixels outside the damage when updating only part
+    /// of the cursor. A complete present rebuilds the entire underlay.
     pub(crate) fn begin_composite(
         &mut self,
         width: u32,
         height: u32,
         shape: Shape,
+        full: bool,
     ) -> Result<(), Error> {
         if (width, height) != (self.width, self.height) {
             return Err(Error::Mode);
         }
         self.shape = shape;
-        self.under.fill(None);
+        if full {
+            self.under.fill(None);
+        }
         self.visible = true;
         Ok(())
     }
-    pub(crate) fn composite_row(&mut self, y: u32, row: &mut [u32]) {
+    pub(crate) fn composite_row(&mut self, y: u32, left: i32, row: &mut [u32]) {
         let (width, height, hx, hy) = self.shape.geometry();
         let local_y = y as i64 - (self.y as i64 - hy as i64);
         if !(0..height as i64).contains(&local_y) {
@@ -267,7 +275,7 @@ impl Cursor {
         }
         let local_y = local_y as usize;
         for column in 0..width {
-            let x = self.x as i64 + column as i64 - hx as i64;
+            let x = self.x as i64 + column as i64 - hx as i64 - i64::from(left);
             if x < 0 {
                 continue;
             }

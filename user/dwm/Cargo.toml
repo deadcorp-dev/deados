@@ -1,0 +1,16 @@
+[package]
+name = "deados-dwm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+deados-abi = {path="../../crates/abi"}
+deados-bindings = {path="../bindings"}
+deados-startup = {path="../startup"}
+
+[[bin]]
+name = "dwm"
+path = "src/main.rs"
+test = false

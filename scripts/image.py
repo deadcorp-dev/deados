@@ -46,6 +46,8 @@ for name in build(root,output=image/'boot'):
 for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','cmd.exe','winmine.exe','notepad.exe','calc.exe']:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)
     modules.append('    module2 /boot/'+name+' '+name)
+shutil.copyfile(root/'target/user/dwm.exe',image/'boot/dwm.exe')
+modules.append('    module2 /boot/dwm.exe compositor:dwm.exe')
 providers=['deados_runtime.dll',*provider_exports(root,'x64')]
 for name in providers:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)

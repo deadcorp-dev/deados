@@ -32,14 +32,14 @@ static mut STREAMS: Streams = Streams::new();
 fn system_affinity() -> u64 {
     (1u64 << arch::smp::online_count()) - 1
 }
-const SLOTS: usize = 6;
+const SLOTS: usize = 7;
 // The stopped BSP constructs a single session. Keep both live and rollback
 // catalogues out of the boot stack, including during World construction.
 type Catalogues = [deados_kernel::process::modules::Catalog<'static, { loader::MODULES }>; SLOTS];
 type Transactions = [Option<loader::Transaction>; SLOTS];
 static mut CATALOGUES: Catalogues = [const { deados_kernel::process::modules::Catalog::new() }; SLOTS];
 static mut TRANSACTIONS: Transactions = [const { None }; SLOTS];
-const THREAD_SLOTS: usize = 24;
+const THREAD_SLOTS: usize = 25;
 const USER_APC_SLOTS: usize = 16;
 const HANDLES: usize = 128;
 const TLS_SLOTS: usize = 1088;
@@ -54,6 +54,10 @@ mod atoms;
 mod exception_dispatch;
 #[path = "faults.rs"]
 mod faults;
+#[path = "compositor.rs"]
+mod compositor;
+#[path = "graphics.rs"]
+mod graphics;
 #[path = "handles.rs"]
 mod handles;
 #[path = "image_pool.rs"]
@@ -75,7 +79,7 @@ mod synchronization;
 #[path = "threads.rs"]
 mod threads;
 // Desktop and application surfaces coexist at the largest admitted mode.
-static mut ARENA: [u8; 24 * 1024 * 1024] = [0; 24 * 1024 * 1024];
+static mut ARENA: [u8; abi::compositor::ARENA_BYTES] = [0; abi::compositor::ARENA_BYTES];
 static mut FONT_SCRATCH: [i32; 8192] = [0; 8192];
 // Exclusive unpublished-process staging on the sole, non-reentrant boot CPU.
 // One buffer serves both the native and the 32-bit startup block.
@@ -86,6 +90,7 @@ const STARTUP_BYTES: usize = {
 static mut STARTUP: [u8; STARTUP_BYTES] = [0; STARTUP_BYTES];
 #[derive(Debug)]
 pub(crate) enum Pending {
+    Composition,
     Message(u64, abi::MessageFilter),
     Wait(synchronization::WaitRequest),
     /// Thread service 13: another thread owns the process loader.
@@ -228,6 +233,8 @@ pub(crate) struct World {
     boot_version: [u32; 3],
     verify_registry: bool,
     verify_providers: bool,
+    graphics: graphics::Engine,
+    compositor: compositor::Service,
     pub(crate) gui: Session<'static>,
     pub(crate) display: Display,
     input: Option<Controller>,
@@ -381,6 +388,7 @@ pub(crate) unsafe fn run(
         .expect("system-data initialization");
     let shared_data = Some(memory.share(frame).expect("system-data shared owner"));
     let world = World {
+        graphics: graphics::Engine::new(Default::default()),
         memory,
         shared_data,
         image_pool: unsafe { image_pool::ImagePool::new() },
@@ -435,6 +443,7 @@ pub(crate) unsafe fn run(
         devices,
         verify_registry,
         verify_providers,
+        compositor: compositor::Service::new(boot),
         gui,
         display,
         input,
@@ -470,6 +479,9 @@ pub(crate) unsafe fn run(
                 None,
             )
             .expect("initial process");
+        if !verify_registry {
+            world.start_compositor();
+        }
         bootlog::line(format_args!(
             "deados: boot: desktop process ready; handing off display"
         ));
@@ -1850,6 +1862,15 @@ impl World {
     }
     pub(crate) fn spawn(&mut self, role: usize, parent: Option<usize>) -> Result<abi::Spawned, ()> {
         let path = crate::init::files::PROGRAMS.get(role).ok_or(())?;
+        self.spawn_path(path, parent, None)
+    }
+
+    fn spawn_path(
+        &mut self,
+        path: &str,
+        parent: Option<usize>,
+        class: Option<PriorityClass>,
+    ) -> Result<abi::Spawned, ()> {
         let mut units = [0; 512];
         for (unit, byte) in units.iter_mut().zip(path.bytes()) {
             *unit = byte as u16;
@@ -1884,7 +1905,7 @@ impl World {
                 environment: environment.view().units(),
             },
             parent,
-            None,
+            class,
         )
         .map_err(|_| ())
     }
@@ -2434,9 +2455,11 @@ impl World {
         if let Some((_, audio)) = &mut self.devices.audio {
             audio.release_owner(self.pids[slot]);
         }
+        self.detach_compositor(slot);
+        self.retire_graphics(slot);
         self.gui.remove_owner(self.pids[slot]);
         self.retire_properties();
-        self.gui.present(&mut self.display, &mut self.cursor);
+        self.present_desktop();
         while let Some(handle) = self
             .processes
             .inspect(self.process_refs[slot].as_ref().unwrap())
@@ -2638,6 +2661,12 @@ impl World {
             "all paging slots retired"
         );
         self.maintain_volume_cache();
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: display tsc_hz={} graphics={:?}",
+            self.clock.frequency(),
+            self.graphics.usage(),
+        );
         self.devices.quiesce(
             &mut self.display,
             &mut self.input,
@@ -2650,6 +2679,9 @@ impl World {
     }
     pub(crate) fn pump(&mut self) {
         self.clock.service_speaker();
+        if self.graphics.pending() != 0 {
+            self.service_graphics();
+        }
         if let Some((_, audio)) = &mut self.devices.audio {
             audio.service();
         }
@@ -2672,7 +2704,7 @@ impl World {
                 );
             }
             match self.gui.input_at(event, self.clock.milliseconds()) {
-                Ok(true) => self.gui.present(&mut self.display, &mut self.cursor),
+                Ok(true) => self.present_desktop(),
                 Ok(false) => {
                     let _ = self
                         .cursor
@@ -2684,7 +2716,7 @@ impl World {
             }
         }
         if self.gui.tick(self.clock.milliseconds()) {
-            self.gui.present(&mut self.display, &mut self.cursor);
+            self.present_desktop();
         }
         for index in 0..THREAD_SLOTS {
             let Some(thread) = self.live_threads[index].as_ref() else {
@@ -2693,6 +2725,13 @@ impl World {
             let (slot, tid) = (thread.slot, thread.tid);
             let pending = self.scheduler.context_mut(tid).unwrap().pending.take();
             match pending {
+                Some(Pending::Composition) => {
+                    if self.compositor.channel.ready() {
+                        self.complete_wait(tid, 1);
+                    } else {
+                        self.scheduler.context_mut(tid).unwrap().pending = Some(Pending::Composition);
+                    }
+                }
                 Some(Pending::Loader) => {
                     if self.loader_waits(slot, tid) {
                         self.scheduler.context_mut(tid).unwrap().pending = Some(Pending::Loader);
@@ -2883,6 +2922,9 @@ impl World {
 
     pub(crate) fn next(&mut self) -> (u64, *const Context, u64) {
         loop {
+            // Recovery may retire a process. Only run it at a dispatch
+            // boundary, never in the syscall fast path resuming a task.
+            self.service_compositor();
             self.pump();
             self.drain_deferred();
             self.pump();

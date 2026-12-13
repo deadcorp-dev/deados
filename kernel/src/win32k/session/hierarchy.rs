@@ -1,12 +1,87 @@
 //! USER child geometry, clipping, focus and captured input for this session.
 use super::*;
+#[path = "exchange.rs"]
+mod exchange;
+pub use exchange::{Frame, Scene, Fragment};
 
 #[derive(Clone, Copy)]
 struct SceneLayer {
-    window: Window,
+    id: u32,
+    owner: u32,
+    width: u32,
+    offset: usize,
+    paint_snapshot: Option<PaintSnapshot>,
+    surface_color: u32,
     bounds: Rect,
     visible: Rect,
     client: Rect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Footprint {
+    id: u32,
+    origin: (i32, i32),
+    visible: [i32; 4],
+}
+impl From<&SceneLayer> for Footprint {
+    fn from(layer: &SceneLayer) -> Self {
+        let v = layer.visible;
+        Self {
+            id: layer.id,
+            origin: (layer.bounds.left, layer.bounds.top),
+            visible: [v.left, v.top, v.right, v.bottom],
+        }
+    }
+}
+impl Footprint {
+    fn rect(self) -> Rect {
+        let [left, top, right, bottom] = self.visible;
+        Rect { left, top, right, bottom }
+    }
+}
+
+pub(super) struct Publication {
+    previous: [Option<Footprint>; WINDOWS],
+    pending: crate::graphics::present::Damage,
+    initialized: bool,
+}
+impl Default for Publication {
+    fn default() -> Self {
+        Self {
+            previous: [None; WINDOWS],
+            pending: Default::default(),
+            initialized: false,
+        }
+    }
+}
+
+impl Session<'_> {
+    pub(super) fn damage_window(&mut self, w: Window) {
+        self.publication.pending.add(self.bounds(w));
+    }
+
+    pub(super) fn damage_plane(&mut self, w: Window, left: usize, top: usize, r: Rect) {
+        let (x, y) = self.origin(w);
+        let x = x.saturating_add(left as i32);
+        let y = y.saturating_add(top as i32);
+        self.publication.pending.add(Rect {
+            left: x.saturating_add(r.left),
+            top: y.saturating_add(r.top),
+            right: x.saturating_add(r.right),
+            bottom: y.saturating_add(r.bottom),
+        });
+    }
+
+    pub(super) fn damage_dc(&mut self, owner: u32, id: u32, rect: Rect) -> Result<(), Error> {
+        let index = self.dc_index(owner, id)?;
+        let dc = self.contexts[index].unwrap();
+        let w = self.windows[self.index(owner, dc.window)?].unwrap();
+        let (left, top, client) = dc.geometry(w);
+        let r = intersect(rect, client);
+        self.damage_plane(w, left, top, r);
+        self.contexts[index].as_mut().unwrap().dirty = true;
+        Ok(())
+    }
 }
 
 fn copy_scene_pixels(arena: &[u8], offset: usize, pixels: &mut [u32]) {
@@ -18,20 +93,23 @@ fn copy_scene_pixels(arena: &[u8], offset: usize, pixels: &mut [u32]) {
 }
 
 impl SceneLayer {
-    fn composite(self, arena: &[u8], y: i32, row: &mut [u32]) {
-        let v = self.visible;
-        if y < v.top || y >= v.bottom {
+    fn offset(&self, x: i32, y: i32) -> usize {
+        let local_x = (x - self.bounds.left) as usize;
+        let local_y = (y - self.bounds.top) as usize;
+        self.offset + (local_y * self.width as usize + local_x) * 4
+    }
+
+    fn composite(&self, arena: &[u8], y: i32, damage: Rect, row: &mut [u32]) {
+        let v = intersect(self.visible, damage);
+        if y < v.top || y >= v.bottom || v.left >= v.right {
             return;
         }
-        let w = self.window;
-        let x = (v.left - self.bounds.left) as usize;
-        let local_y = (y - self.bounds.top) as usize;
-        let offset = w.offset + (local_y * w.width as usize + x) * 4;
+        let offset = self.offset(v.left, y);
         copy_scene_pixels(arena, offset, &mut row[v.left as usize..v.right as usize]);
 
         // While GDI paints a window, its new working client is not visible.
         // The frame and menu continue to come from the current live surface.
-        if let Some(snapshot) = w.paint_snapshot {
+        if let Some(snapshot) = self.paint_snapshot {
             let client = intersect(v, self.client);
             if y >= client.top && y < client.bottom && client.left < client.right {
                 let clipped = &mut row[client.left as usize..client.right as usize];
@@ -41,10 +119,10 @@ impl SceneLayer {
                     let count = clipped.len().min(snapshot.width as usize - sx);
                     let source = snapshot.offset + (sy * snapshot.width as usize + sx) * 4;
                     copy_scene_pixels(arena, source, &mut clipped[..count]);
-                    clipped[count..].fill(w.surface_color);
+                    clipped[count..].fill(self.surface_color);
                 } else {
                     // A resize may expose new client pixels before EndPaint.
-                    clipped.fill(w.surface_color);
+                    clipped.fill(self.surface_color);
                 }
             }
         }
@@ -615,7 +693,12 @@ impl Session<'_> {
         let client = self.client_bounds(window);
         // Each visible window is enumerated at most once via its parent.
         layers[*count] = Some(SceneLayer {
-            window,
+            id: window.id,
+            owner: window.owner,
+            width: window.width,
+            offset: window.offset,
+            paint_snapshot: window.paint_snapshot,
+            surface_color: window.surface_color,
             bounds,
             visible,
             client,
@@ -635,17 +718,22 @@ impl Session<'_> {
             previous = child.z;
         }
     }
-    pub fn present(&mut self, display: &mut impl Pixels, cursor: &mut Cursor) {
-        if display.dimensions() != (self.width, self.height) || self.width > 8192 {
-            return;
-        }
+    pub fn invalidate_frame(&mut self) {
+        self.publication.initialized = false;
+    }
+
+    /// Take accumulated damage exactly once, under the session owner. Both
+    /// consumers use identical geometry, clipping and paint visibility.
+    pub fn prepare_scene(&mut self, display: &impl Pixels, cursor: &Cursor, scene: &mut Scene) {
         let screen = Rect {
             left: 0,
             top: 0,
             right: self.width as i32,
             bottom: self.height as i32,
         };
-        let mut layers = [None; WINDOWS];
+        scene.frame = Frame::default();
+        let layers = &mut scene.layers;
+        layers[..scene.count].fill(None);
         let mut count = 0;
         let mut previous = (false, 0);
         while let Some(window) = self
@@ -656,26 +744,61 @@ impl Session<'_> {
             .min_by_key(|w| self.stack_key(**w))
             .copied()
         {
-            self.collect_scene(window, screen, &mut layers, &mut count);
+            self.collect_scene(window, screen, layers, &mut count);
             previous = self.stack_key(window);
         }
-        let overlay = cursor
-            .begin_composite(self.width, self.height, self.cursor_shape())
-            .is_ok();
-        // Compose each row off-device. Never overwrite a visible foreground
-        // pixel with wallpaper or a lower window during the same present.
-        // The scanout owner can skip pixels that have not changed at all.
+        scene.count = count;
+        let shape = self.cursor_shape();
+        let full = !display.retains_frame()
+            || !self.publication.initialized
+            || !cursor.retained_shape(shape);
+        let mut changes = core::mem::take(&mut self.publication.pending);
+        if full {
+            changes = Default::default();
+            changes.add(screen);
+        }
+        // Compare in stacking order. A move, hide, reparent or reorder
+        // invalidates both footprints, even if neither client repainted.
+        for (old, layer) in self.publication.previous.iter_mut().zip(layers.iter()) {
+            let new = layer.as_ref().map(Footprint::from);
+            if !full && *old != new {
+                for area in [*old, new].into_iter().flatten() {
+                    changes.add(area.rect());
+                }
+            }
+            *old = new;
+        }
+        self.publication.initialized = true;
+        scene.frame.full = full;
+        for &rect in changes.rectangles() {
+            scene.frame.damage.add(intersect(rect, screen));
+        }
+    }
+
+    pub fn present(&mut self, display: &mut impl Pixels, cursor: &mut Cursor) {
+        if display.dimensions() != (self.width, self.height) || self.width > 8192 {
+            return;
+        }
+        let mut scene = Scene::default();
+        self.prepare_scene(display, cursor, &mut scene);
+        let shape = self.cursor_shape();
+        let full = scene.frame.full;
+        display.begin_frame();
+        let overlay = cursor.begin_composite(self.width, self.height, shape, full).is_ok();
         let mut row = [0u32; 8192];
-        let row = &mut row[..self.width as usize];
-        for y in 0..self.height {
-            row.fill(0x3a6ea5);
-            for layer in layers[..count].iter().flatten() {
-                layer.composite(self.arena, y as i32, row);
+        for &area in scene.frame.damage.rectangles() {
+            for y in area.top..area.bottom {
+                let pixels = &mut row[area.left as usize..area.right as usize];
+                pixels.fill(0x3a6ea5);
+                for layer in scene.layers[..scene.count].iter().flatten() {
+                    layer.composite(self.arena, y, area, &mut row);
+                }
+                let span = &mut row[area.left as usize..area.right as usize];
+                if overlay {
+                    cursor.composite_row(y as u32, area.left, span);
+                }
+                display.write_row(area.left as u32, y as u32, span);
             }
-            if overlay {
-                cursor.composite_row(y, row);
-            }
-            display.write_row(0, y, row);
         }
         display.finish_frame();
     }

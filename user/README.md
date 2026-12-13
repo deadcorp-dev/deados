@@ -13,6 +13,7 @@ controls, dialogs, file and process APIs, and reusable Shell services.
 | `deados-startup` | Optional freestanding Rust startup, heap and stack support |
 | `deados-runtime` | Shared implementations exported via conventional DLLs |
 | `deados-win32` | Shared provider implementation and static verification clients |
+| `deados-dwm` | AMD64 session compositor for [retained desktop windows](CONTRACTS.md#desktop-compositor) |
 
 Applications can use another language or runtime through the public ABI.
 Load resources from their owning PE and extend shared providers rather than
@@ -26,6 +27,7 @@ selected runtime contracts, and the classic desktop. Unsupported operations
 must report failure rather than imitate success.
 
 - [NT/Win32 contracts and limits](CONTRACTS.md)
+- [GDI32 graphics thunks and software rendering](CONTRACTS.md#graphics-kernel-and-gdi32-thunks)
 - [Hardware, storage and networking](../docs/HARDWARE.md)
 - [MSVCRT provider](msvcrt/README.md)
 - [Contribution requirements](../CONTRIBUTING.md)

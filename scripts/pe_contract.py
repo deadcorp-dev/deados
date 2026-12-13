@@ -170,6 +170,7 @@ def verify(root):
         'devmgmt': {'InitCommonControlsEx','CM_Get_Device_ID_List_SizeW','CM_Get_Device_ID_ListW','CM_Locate_DevNodeW','CM_Get_DevNode_Status','CM_Get_DevNode_Registry_PropertyW','ImageList_LoadImageW','CreateWindowExW','LoadMenuW'},
         'winmine': {'CreateWindowExW','DrawTextW','GetTickCount64','CreateMenu','SetMenu'},
         'notepad': {'CreateWindowExW','CreateFileW','ReadFile','WriteFile','SetMenu'},
+        'dwm': {'VirtualAlloc', 'ExitProcess', 'DeadOSCompositor'},
         'calc': {'CreateWindowExW','SetWindowTextW','GetMessageW','SetMenu'},
         'cmd': {'AllocConsole','FreeConsole','ReadConsoleW','WriteConsoleW','GetStdHandle','GetCurrentDirectoryW','SetCurrentDirectoryW','FindFirstFileW','CreateProcessW'},
     }
@@ -181,6 +182,10 @@ def verify(root):
         if not functions <= {name for names in imports.values() for name in names}:
             raise ValueError(f'{program}: original imported application path missing')
         for library, names in imports.items():
+            if program == 'dwm' and library == 'deados_runtime.dll':
+                if set(names) != {'DeadOSCompositor'} or not isinstance(common.get('DeadOSCompositor'), int):
+                    raise ValueError('Missing private compositor transport')
+                continue
             if library not in providers:
                 raise ValueError(f'{program}: unresolved provider imports from {library}')
             provider = Image(output/library)

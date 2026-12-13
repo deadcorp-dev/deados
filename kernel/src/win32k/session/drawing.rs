@@ -193,11 +193,19 @@ impl Session<'_> {
         } else {
             context.dirty && (context.menu || w.paint_snapshot.is_none())
         };
+        if context.painting && publish {
+            // Damage recorded during painting may already have been
+            // consumed while composing the old snapshot.
+            let window = *w;
+            self.damage_window(window);
+        }
         self.reap_deleted_fonts();
         Ok(publish)
     }
     pub(super) fn mark_dc_dirty(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
         let index = self.dc_index(owner, dc)?;
+        let window = self.contexts[index].unwrap().window;
+        self.damage_window(self.windows[self.index(owner, window)?].unwrap());
         self.contexts[index].as_mut().unwrap().dirty = true;
         Ok(())
     }

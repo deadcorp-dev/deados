@@ -369,7 +369,7 @@ impl World {
             self.task_mut(slot).gui_thread = None;
             self.gui.remove_owner(self.pids[slot]);
             self.retire_properties();
-            self.gui.present(&mut self.display, &mut self.cursor);
+            self.present_desktop();
         }
         let index = self
             .live_threads

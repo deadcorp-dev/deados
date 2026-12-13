@@ -13,6 +13,54 @@ the desktop can start without either. USB HID, advanced touchpad modes,
 general PCI INTx routing and modern USB are outside this profile.
 Analog playback is limited to the HD Audio profiles below.
 
+## Desktop display
+
+The AMD64 BIOS profile requires a Multiboot2 linear RGB framebuffer with
+32-bit pixels, 8-bit components at offsets 16, 8 and 0, and a nonzero,
+four-byte-aligned base. Width and height must each be 1 through 8192.
+Pitch must be four-byte aligned and cover the visible row. The entire
+pitch times height must fit below 4 GiB. Boot MMIO checks the rounded
+mapping against retained memory, RAM and other claims. Early serial and
+framebuffer diagnostics remain separate from WIN32K. Boot retires the
+diagnostic display writer before desktop scanout starts.
+
+**BasicDisplay** keeps the firmware mode, including any row padding.
+The kernel command line option `basic-display` skips the runtime VGA probe.
+The fixed path also handles an unmatched adapter, inconsistent mode
+registers or a refused larger mapping. If PnP rejects the Bochs service
+configuration before startup, the firmware service can still bind. A
+missing or unsafe boot framebuffer cannot provide a graphical desktop.
+
+**QEMU Standard VGA** requires PCI 1234:1111, class 0300, memory decode,
+a matching 32-bit memory BAR0 and an active linear DISPI ID4 or ID5
+mode with 32-bit tightly packed rows and zero offsets. The miniport
+owns the index and data ports at 0x1ce and 0x1cf. ID5 reports video
+memory in 64 KiB units. ID4 uses the number of complete virtual rows at
+the boot pitch. The mapping stops at the largest admitted plane. Device
+Manager reports the PCI adapter when the miniport starts.
+
+| Mode group | 32-bit modes, subject to available video memory |
+| --- | --- |
+| Standard and 5:4 | 800x600, 1024x768, 1280x1024 |
+| Widescreen | 1280x720, 1280x800, 1360x768, 1440x900, 1600x900, 1920x1080 |
+
+Programming verifies geometry, pitch, enable bits and offsets by readback.
+A failed change attempts to restore the previous mode. If that fails too,
+the path goes offline and blocks framebuffer access until reprogrammed.
+Shutdown attempts to restore the boot mode.
+
+The firmware handoff has no refresh event. [QEMU Standard VGA](https://www.qemu.org/docs/master/specs/standard-vga.html)
+exposes the [Bochs DISPI viewport registers](https://github.com/bochs-emu/VGABIOS/blob/master/vgabios/vbe_display_api.txt).
+Their offsets can select a different visible region of virtual storage,
+but the interface gives no vertical-blank latch or flip completion
+guarantee. DeadOS uses immediate CPU copies with a fixed viewport.
+It does not poll for retrace, synthesize a refresh rate or promise
+tear-free display. Frame statistics use elapsed TSC ticks through CPU
+publication. Physical monitor latency is unknown.
+
+See [graphics resource and presentation contracts](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks)
+for software rendering, memory limits and ownership.
+
 ## Intel HD Audio playback
 
 The AMD64 boot driver supports a single polled analog output at 48 kHz,

@@ -1,0 +1,130 @@
+//! Single consumer, one outstanding publication and a coalesced wakeup.
+//! The BSP serializes transitions with process teardown and display changes.
+use crate::win32k::session::Frame;
+
+#[derive(Default)]
+pub struct Channel {
+    owner: Option<u32>,
+    pending: Option<u64>,
+    acquired: Option<(u64, Frame)>,
+    issued: u64,
+    presented: u64,
+    discarded: u64,
+}
+
+impl Channel {
+    /// Count only time when user execution is possible. A synchronous
+    /// image load can hold the stopped desktop for seconds. Charging that
+    /// interval would evict a healthy compositor before its next timeslice.
+    pub fn service_time([idle, _kernel, user]: [u64; 3], frequency: u64) -> u64 {
+        ((u128::from(idle) + u128::from(user)) * 1000 / u128::from(frequency)) as u64
+    }
+
+    pub fn bind(&mut self, pid: u32, now: u64) {
+        assert!(self.owner.is_none());
+        self.owner = Some(pid);
+        self.pending = Some(now);
+    }
+
+    pub fn owns(&self, pid: u32) -> bool {
+        self.owner == Some(pid)
+    }
+
+    pub fn request(&mut self, now: u64) -> bool {
+        if self.owner.is_none() {
+            return false;
+        }
+        self.pending.get_or_insert(now);
+        true
+    }
+
+    pub fn ready(&self) -> bool {
+        self.pending.is_some() && self.acquired.is_none()
+    }
+
+    pub fn stalled(&self, now: u64) -> Option<u32> {
+        let since = self
+            .acquired
+            .as_ref()
+            .map(|(time, _)| *time)
+            .or(self.pending)?;
+        self.owner.filter(|_| now.saturating_sub(since) >= 5000)
+    }
+
+    pub fn begin(&mut self) -> Option<u64> {
+        if !self.ready() || self.issued >= u64::MAX - 1 {
+            return None;
+        }
+        self.pending = None;
+        self.issued += 1;
+        Some(self.issued)
+    }
+
+    pub fn publish(&mut self, now: u64, frame: Frame) {
+        assert!(self.owner.is_some() && self.acquired.is_none());
+        assert_eq!(frame.fence(), self.issued);
+        self.acquired = Some((now, frame));
+    }
+
+    pub fn lookup(&self, fence: u64) -> Option<&Frame> {
+        self.acquired
+            .as_ref()
+            .map(|(_, frame)| frame)
+            .filter(|frame| frame.fence() == fence)
+    }
+
+    pub fn retire(&mut self, submitted: bool) {
+        if self.acquired.take().is_some() {
+            if submitted {
+                self.presented += 1;
+            } else {
+                self.discarded += 1;
+            }
+        }
+    }
+
+    pub fn detach(&mut self) {
+        self.retire(false);
+        self.owner = None;
+        self.pending = None;
+    }
+
+    pub fn counts(&self) -> (u64, u64) {
+        (self.presented, self.discarded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stopped_image_load_does_not_consume_the_watchdog() {
+        let mut channel = Channel::default();
+        channel.bind(7, Channel::service_time([400, 2000, 100], 1000));
+        assert_eq!(
+            channel.stalled(Channel::service_time([400, 14000, 100], 1000)),
+            None
+        );
+        assert_eq!(
+            channel.stalled(Channel::service_time([4900, 14000, 600], 1000)),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn wakeups_coalesce_without_extending_timeout_or_reusing_fences() {
+        let mut channel = Channel::default();
+        assert!(!channel.request(0));
+        channel.bind(7, 1);
+        assert!(channel.request(4999));
+        assert_eq!(channel.stalled(5000), None);
+        assert_eq!(channel.stalled(5001), Some(7));
+        assert_eq!(channel.begin(), Some(1));
+        assert!(!channel.ready());
+        assert_eq!(channel.stalled(9999), None);
+        channel.detach();
+        channel.bind(8, 10000);
+        assert!(!channel.owns(7));
+        assert_eq!(channel.begin(), Some(2));
+    }
+}

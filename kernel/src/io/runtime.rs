@@ -46,9 +46,9 @@ impl Devices {
         let node = self.manager.devices().nth(index)?;
         let (description, class) = match node.hardware.as_str() {
             "PCI\\VEN_1234&DEV_1111" if node.service == Some("bochsvga") => {
-                ("Bochs Graphics Adapter", "Display")
+                ("QEMU Standard VGA (Bochs VBE)", "Display")
             }
-            "DEADOS\\BOOTDISPLAY" => ("Firmware framebuffer", "Display"),
+            "DEADOS\\BOOTDISPLAY" => ("BasicDisplay (firmware)", "Display"),
             "DEADOS\\I8042" => ("i8042 keyboard and mouse controller", "System"),
             "DEADOS\\DISK_PARTITION" => ("Disk partition (unmounted)", "Volume"),
             "DEADOS\\AHCI_SATA_DISK" => ("SATA disk", "DiskDrive"),
@@ -193,7 +193,7 @@ impl Devices {
         }
         self.manager
             .stop(self.display, || {
-                display.clear(0);
+                display.shutdown();
                 Ok(())
             })
             .expect("display quiescence");

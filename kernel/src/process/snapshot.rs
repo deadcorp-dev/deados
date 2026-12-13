@@ -147,6 +147,13 @@ impl World {
         if self.threads[target].is_none() {
             return Err(87);
         }
+        // The session compositor holds private cross-process snapshots.
+        // Foreign handles may query, synchronize or terminate only.
+        if caller != target && self.compositor.channel.owns(self.pids[target])
+            && access & !(0x100000 | 0x1000 | 0x400 | 1) != 0
+        {
+            return Err(5);
+        }
         let subject = self.process_refs[caller].as_ref().unwrap();
         let token = self.processes.inspect(subject).unwrap().token().clone();
         let reference = self.process_refs[target].as_ref().ok_or(87u32)?;

@@ -123,6 +123,7 @@ pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
                 .expect("declared boot data");
             continue;
         }
+        let name = name.strip_prefix("compositor:").unwrap_or(name);
         if !name
             .as_bytes()
             .get(name.len().saturating_sub(4)..)

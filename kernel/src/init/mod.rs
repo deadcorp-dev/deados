@@ -93,20 +93,23 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     } else {
         None
     };
-    let bochs = crate::drivers::bochs::Bochs::probe(mode, &pci);
+    // A rejected larger linear aperture leaves the boot plane available.
+    // The same fixed firmware path also allows testing BasicDisplay on QEMU.
+    let firmware_only = boot.command().split_ascii_whitespace().any(|v| v == "basic-display");
+    let runtime_modes = (!firmware_only)
+        .then(|| crate::drivers::bochs::Bochs::probe(mode, &pci))
+        .flatten()
+        .and_then(|video| {
+            let bar = video.pci().bars[0]?;
+            let mapping = unsafe { mmio.map_bar(&boot, bar, video.bytes()) }.ok()?;
+            Some((Some(video), mapping))
+        });
+    let (bochs, framebuffer) = runtime_modes.unwrap_or_else(|| {
+        let mapping = unsafe { mmio.map(&boot, mode.address, mode.bytes()) }
+            .expect("validated firmware framebuffer MMIO");
+        (None, mapping)
+    });
     let _ = writeln!(serial, "deados: display runtime modes={}", bochs.is_some());
-    let framebuffer = unsafe {
-        if let Some(video) = bochs {
-            mmio.map_bar(
-                &boot,
-                video.pci().bars[0].expect("matched VGA BAR"),
-                video.bytes(),
-            )
-        } else {
-            mmio.map(&boot, mode.address, mode.bytes())
-        }
-    }
-    .expect("framebuffer MMIO");
     // Bochs admission requires BAR0 to start at the firmware framebuffer, so
     // either mapping places the first pixel at its virtual start.
     let screen = framebuffer.virtual_start();

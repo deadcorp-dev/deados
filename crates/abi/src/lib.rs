@@ -639,6 +639,35 @@ pub const REPARENT: u64 = 91;
 pub const INPUT_LINK: u64 = 92;
 pub const ALERT_TONE: u64 = 93;
 pub const SHELL_HOST: u64 = 94;
+/// Private graphics transport. Input consists of checked 32-bit words.
+/// Results pack NTSTATUS in the high word and a value in the low word.
+pub const GRAPHICS: u64 = 96;
+pub const COMPOSITOR: u64 = 97;
+pub mod compositor;
+pub mod graphics {
+    pub const COUNT: u64 = 1;
+    pub const INFO: u64 = 2;
+    pub const OPEN: u64 = 3;
+    pub const CLOSE: u64 = 4;
+    pub const DEVICE: u64 = 5;
+    pub const DESTROY_DEVICE: u64 = 6;
+    pub const CONTEXT: u64 = 7;
+    pub const DESTROY_CONTEXT: u64 = 8;
+    pub const ALLOCATE: u64 = 9;
+    pub const DESTROY_ALLOCATION: u64 = 10;
+    pub const FENCE: u64 = 11;
+    pub const DESTROY_FENCE: u64 = 12;
+    pub const SIGNAL: u64 = 13;
+    pub const WAIT: u64 = 14;
+    pub const PRESENT: u64 = 15;
+    pub const FILL: u64 = 16;
+    pub const BLIT: u64 = 17;
+    pub const MAX_WORDS: usize = 13;
+    pub const CONTEXT_SLOTS: usize = 16;
+    pub const CONTEXT_INDEX: u64 = 18;
+    pub const QUEUED: u64 = 19;
+    pub const ADAPTER_TYPE: u64 = 20;
+}
 // Private PCM transport. Results are zero on refusal, otherwise 1 + padding.
 pub const AUDIO_RENDER: u64 = 95;
 pub const AUDIO_PRESENT: u64 = 0;

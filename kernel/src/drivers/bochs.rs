@@ -4,12 +4,21 @@
 use crate::arch::{in16, out16};
 use deados_bootinfo::Framebuffer;
 
-const MODES: [(u32, u32); 5] = [
+use deados_kernel::graphics::{
+    adapter::{Adapter, Kind, Miniport},
+    surface::{Format, Layout},
+};
+
+const MODES: [(u32, u32); 9] = [
     (800, 600),
     (1024, 768),
     (1280, 720),
     (1280, 800),
     (1280, 1024),
+    (1360, 768),
+    (1440, 900),
+    (1600, 900),
+    (1920, 1080),
 ];
 
 #[derive(Clone, Copy)]
@@ -35,10 +44,12 @@ impl Bochs {
     pub(crate) fn probe(mode: Framebuffer, inventory: &super::pci::Inventory) -> Option<Self> {
         let pci = inventory.find(0x1234, 0x1111, 0x0300)?;
         if !matches!(pci.bars[0], Some(super::pci::Bar::Memory { base, wide: false, .. }) if base == mode.address)
-            || inventory.function(pci).command() & 2 == 0 {
+            || inventory.function(pci).command() & 2 == 0
+        {
             return None;
         }
-        if !matches!(read(0), 0xb0c4 | 0xb0c5)
+        let revision = read(0);
+        if !matches!(revision, 0xb0c4 | 0xb0c5)
             || read(4) & 0x41 != 0x41
             || u32::from(read(1)) != mode.width
             || u32::from(read(2)) != mode.height
@@ -51,7 +62,13 @@ impl Bochs {
         {
             return None;
         }
-        let vram = u64::from(read(10)) * 65536;
+        // VIDEO_MEMORY_64K is defined from DISPI ID5. On ID4 use
+        // only complete virtual rows at the verified boot stride.
+        let vram = if revision == 0xb0c5 {
+            u64::from(read(10)) * 65536
+        } else {
+            u64::from(read(7)) * u64::from(mode.pitch)
+        };
         if vram < mode.bytes() {
             return None;
         }
@@ -67,23 +84,39 @@ impl Bochs {
         Some(Self { bytes, pci })
     }
 
-    pub(crate) fn pci(self) -> super::pci::Record { self.pci }
+    pub(crate) fn pci(self) -> super::pci::Record {
+        self.pci
+    }
 
     pub(crate) fn bytes(self) -> u64 {
         self.bytes
     }
-    pub(crate) fn mode(self, index: usize) -> Option<(u32, u32)> {
-        MODES
+    fn supports(self, width: u32, height: u32) -> bool {
+        MODES.contains(&(width, height)) && u64::from(width) * u64::from(height) * 4 <= self.bytes
+    }
+}
+
+impl Miniport for Bochs {
+    fn adapter(&self) -> Adapter {
+        Adapter {
+            kind: Kind::StandardVga,
+            framebuffer_bytes: self.bytes,
+        }
+    }
+    fn mode(&self, index: usize) -> Option<Layout> {
+        let (width, height) = MODES
             .iter()
             .copied()
             .filter(|&(w, h)| u64::from(w) * u64::from(h) * 4 <= self.bytes)
-            .nth(index)
+            .nth(index)?;
+        Layout::new(width, height, width as usize * 4, Format::Bgrx).ok()
     }
-    pub(crate) fn supports(self, width: u32, height: u32) -> bool {
-        MODES.contains(&(width, height)) && u64::from(width) * u64::from(height) * 4 <= self.bytes
-    }
-    pub(crate) fn program(self, width: u32, height: u32) -> bool {
-        if !self.supports(width, height) {
+    fn program(&mut self, mode: Layout) -> bool {
+        let (width, height) = mode.dimensions();
+        if !self.supports(width, height)
+            || mode.pitch() != width as usize * 4
+            || mode.format() != Format::Bgrx
+        {
             return false;
         }
         write(4, 0); // disable extensions before changing geometry
