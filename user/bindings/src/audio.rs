@@ -2,6 +2,7 @@
 use crate::{ole32::UnknownVtable, rpcrt4::Uuid};
 use core::{ffi::c_void, mem::offset_of};
 
+pub const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x00040000;
 pub const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x80000000;
 pub const CLSID_ENUMERATOR: Uuid = Uuid {
     data1: 0xbcde0395,

@@ -216,3 +216,30 @@ pub unsafe extern "system" fn DrawIconEx(
         ) == 1,
     )
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateIcon(
+    _: Handle,
+    width: i32,
+    height: i32,
+    planes: u8,
+    depth: u8,
+    and: *const u8,
+    xor: *const u8,
+) -> Handle {
+    if and.is_null() || xor.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if (width, height, planes, depth) != (16, 16, 1, 32) {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let mut pixels = [0u32; 256];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let color = unsafe { xor.cast::<u32>().add(i).read_unaligned() };
+        let mask = unsafe { *and.add(i / 8) } & (0x80 >> (i % 8)) != 0;
+        *pixel = color & 0xffffff | if mask { 0x80000000 } else { 0 };
+    }
+    unsafe { insert(pixels) }
+}

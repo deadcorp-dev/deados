@@ -273,46 +273,57 @@ pub unsafe extern "system" fn SetupDiGetDevicePropertyW(
         {
             return Err(87);
         }
-        let n = node(info.id).map_err(|_| 1168u32)?;
-        let (text, ty): (&[u16], u32) = match unsafe { key.read() } {
-            [0x78c34fc8, 0x4aca104a, 0x4d52a49e, 0x576e9952, 256] => (&n.instance, 18),
-            [0xa45c254e, 0x4efddf1c, 0xd1672080, 0xe050a846, pid] => match pid {
-                2 => (&n.description, 18),
-                3 => (&n.hardware, 0x2012),
-                6 => (&n.service, 18),
-                9 => (&n.class, 18),
-                10 => (&[], 13),
-                _ => return Err(1168),
-            },
-            _ => return Err(1168),
-        };
-        let guid = class(&n.class);
-        let text = counted(text);
-        if ty != 13 && text.is_empty() {
-            return Err(1168);
-        }
-        let size = if ty == 13 {
-            16
-        } else {
-            (text.len() + 1 + usize::from(ty == 0x2012)) * 2
-        };
-        unsafe {
-            kind.write(ty);
-            if !required.is_null() {
-                required.write(size as u32)
-            }
-            if (bytes as usize) < size {
-                return Err(122);
-            }
-            if ty == 13 {
-                buffer.cast::<Guid>().write_unaligned(guid)
-            } else {
-                core::ptr::write_bytes(buffer, 0, size);
-                core::ptr::copy_nonoverlapping(text.as_ptr().cast::<u8>(), buffer, text.len() * 2);
-            }
-        }
-        Ok(())
+        unsafe { device_property(info.id, key, kind, buffer, bytes, required) }
     })
+}
+
+pub(super) unsafe fn device_property(
+    id: u32,
+    key: *const [u32; 5],
+    kind: *mut u32,
+    buffer: *mut u8,
+    bytes: u32,
+    required: *mut u32,
+) -> Result<(), u32> {
+    let n = node(id).map_err(|_| 1168u32)?;
+    let (text, ty): (&[u16], u32) = match unsafe { key.read() } {
+        [0x78c34fc8, 0x4aca104a, 0x4d52a49e, 0x576e9952, 256] => (&n.instance, 18),
+        [0xa45c254e, 0x4efddf1c, 0xd1672080, 0xe050a846, pid] => match pid {
+            2 => (&n.description, 18),
+            3 => (&n.hardware, 0x2012),
+            6 => (&n.service, 18),
+            9 => (&n.class, 18),
+            10 => (&[], 13),
+            _ => return Err(1168),
+        },
+        _ => return Err(1168),
+    };
+    let guid = class(&n.class);
+    let text = counted(text);
+    if ty != 13 && text.is_empty() {
+        return Err(1168);
+    }
+    let size = if ty == 13 {
+        16
+    } else {
+        (text.len() + 1 + usize::from(ty == 0x2012)) * 2
+    };
+    unsafe {
+        kind.write(ty);
+        if !required.is_null() {
+            required.write(size as u32)
+        }
+        if (bytes as usize) < size {
+            return Err(122);
+        }
+        if ty == 13 {
+            buffer.cast::<Guid>().write_unaligned(guid)
+        } else {
+            core::ptr::write_bytes(buffer, 0, size);
+            core::ptr::copy_nonoverlapping(text.as_ptr().cast::<u8>(), buffer, text.len() * 2);
+        }
+    }
+    Ok(())
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -373,4 +384,128 @@ pub unsafe extern "system" fn SetupDiOpenDevRegKey(
 ) -> Handle {
     with_set(h, |_| Err(50));
     Handle::MAX
+}
+
+fn device_id(s: &Set, info: *const DeviceInfo) -> Result<u32, u32> {
+    if info.is_null() {
+        return Err(87);
+    }
+    let data = unsafe { &*info };
+    if data.size != size_of::<DeviceInfo>() as u32
+        || data.reserved != s.id
+        || !s.ids[..s.count].contains(&data.id)
+    {
+        return Err(87);
+    }
+    Ok(data.id)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetupDiGetDeviceInstanceIdW(
+    h: Handle,
+    info: *const DeviceInfo,
+    out: *mut u16,
+    cap: u32,
+    required: *mut u32,
+) -> i32 {
+    with_set(h, |s| {
+        let n = node(device_id(s, info)?).map_err(|_| 1168u32)?;
+        let size = counted(&n.instance).len() + 1;
+        unsafe {
+            if !required.is_null() {
+                required.write(size as u32)
+            }
+            if cap < size as u32 {
+                return Err(122);
+            }
+            if out.is_null() {
+                return Err(87);
+            }
+            core::ptr::copy_nonoverlapping(n.instance.as_ptr(), out, size - 1);
+            out.add(size - 1).write(0);
+        }
+        Ok(())
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetupDiGetDeviceRegistryPropertyW(
+    h: Handle,
+    info: *const DeviceInfo,
+    property: u32,
+    kind: *mut u32,
+    buf: *mut c_void,
+    cap: u32,
+    required: *mut u32,
+) -> i32 {
+    with_set(h, |s| {
+        let id = device_id(s, info)?;
+        let mut n = cap;
+        let code = unsafe {
+            crate::cfgmgr::CM_Get_DevNode_Registry_PropertyW(
+                id,
+                property.checked_add(1).ok_or(87u32)?,
+                kind,
+                buf,
+                &mut n,
+                0,
+            )
+        };
+        if matches!(code, 0 | 0x1a) && !required.is_null() {
+            unsafe { required.write(n) }
+        }
+        match code {
+            0 => Ok(()),
+            0x1a => Err(122),
+            _ => Err(13),
+        }
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetupDiClassGuidsFromNameW(
+    name: *const u16,
+    out: *mut Guid,
+    cap: u32,
+    required: *mut u32,
+) -> i32 {
+    if name.is_null() || required.is_null() || cap != 0 && out.is_null() {
+        return fail(87);
+    }
+    let Some(name) = (unsafe { crate::process::units(name, 256) }) else {
+        return fail(87);
+    };
+    for class_name in [
+        "CDROM",
+        "DiskDrive",
+        "Display",
+        "hdc",
+        "MEDIA",
+        "Net",
+        "Ports",
+        "SCSIAdapter",
+        "System",
+        "USB",
+        "Volume",
+        "Unknown",
+        "HIDClass",
+    ] {
+        let mut utf = [0; 32];
+        for (u, b) in utf.iter_mut().zip(class_name.bytes()) {
+            *u = u16::from(b)
+        }
+        if !same(name, counted(&utf)) {
+            continue;
+        }
+        unsafe { required.write(1) }
+        if cap == 0 {
+            return fail(122);
+        }
+        let value = if class_name == "HIDClass" {
+            [0x745a17a0, 0x11d074d3, 0xa000feb6, 0xda571090]
+        } else {
+            class(&utf)
+        };
+        unsafe { out.write(value) }
+        return 1;
+    }
+    unsafe { required.write(0) };
+    1
 }

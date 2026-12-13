@@ -1,4 +1,4 @@
-//! In-process MMDevice activation and polling WASAPI render provider.
+//! In-process MMDevice activation and polling and event-driven WASAPI render provider.
 #[path = "resample.rs"]
 pub(crate) mod resample;
 use crate::{CoTaskMemAlloc, CoTaskMemFree, native};
@@ -44,6 +44,8 @@ struct State {
     frames: u32,
     reserved: u32,
     running: bool,
+    event_driven: bool,
+    registered: bool,
     dirty: bool,
     // Cumulative device frames accepted since the last reset, after resampling.
     submitted: u64,
@@ -493,7 +495,7 @@ unsafe extern "system" fn initialize(
             if mode != 0 || duration < 0 || period != 0 {
                 return INVALID;
             }
-            if flags & !AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM != 0 || !session.is_null() {
+            if flags & !(AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0 || !session.is_null() {
                 return UNSUPPORTED;
             }
             let convert =
@@ -523,6 +525,7 @@ unsafe extern "system" fn initialize(
             }
             buffer.write_bytes(0, bytes);
             s.converter = convert.then(Converter::default);
+            s.event_driven = flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK != 0;
             s.frames = frames;
             s.buffer = buffer;
             0
@@ -580,6 +583,9 @@ unsafe extern "system" fn start(obj: Obj) -> i32 {
             if s.running {
                 return RUNNING;
             }
+            if s.event_driven && !s.registered {
+                return AUDIO | 0x14;
+            }
             if let Err(hr) = command(abi::AUDIO_START) {
                 return hr;
             }
@@ -627,8 +633,27 @@ unsafe extern "system" fn reset(obj: Obj) -> i32 {
         })
     }
 }
-unsafe extern "system" fn event(obj: Obj, _: Obj) -> i32 {
-    unsafe { initialized(obj, |_| AUDIO | 0x11) }
+unsafe extern "system" fn event(obj: Obj, handle: Obj) -> i32 {
+    unsafe {
+        initialized(obj, |s| {
+            if !s.event_driven {
+                return AUDIO | 0x11;
+            }
+            if s.running {
+                return RUNNING;
+            }
+            let frames = if s.converter.is_some() {
+                (s.frames * 160).div_ceil(147)
+            } else {
+                s.frames
+            };
+            if native(abi::AUDIO_RENDER, abi::AUDIO_EVENT, handle as u64, u64::from(frames)) == 0 {
+                return INVALID;
+            }
+            s.registered = true;
+            0
+        })
+    }
 }
 unsafe extern "system" fn service(obj: Obj, iid: *const Uuid, out: Out) -> i32 {
     if out.is_null() || iid.is_null() {

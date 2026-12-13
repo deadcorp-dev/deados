@@ -327,3 +327,40 @@ pub(super) unsafe fn apply(items: &mut [Position]) -> i32 {
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowPlacement(
+    window: Handle,
+    input: *const WindowPlacement,
+) -> i32 {
+    if input.is_null() {
+        return error(87);
+    }
+    let p = unsafe { input.read_unaligned() };
+    if p.length != size_of::<WindowPlacement>() as u32 {
+        return error(87);
+    }
+    if p.flags != 0 || !matches!(p.show,0..=3|5..=9) {
+        return error(50);
+    }
+    let r = p.normal;
+    let (Some(w), Some(h)) = (r.right.checked_sub(r.left), r.bottom.checked_sub(r.top)) else {
+        return error(87);
+    };
+    if w <= 0 || h <= 0 {
+        return error(87);
+    }
+    unsafe {
+        if IsWindow(window) == 0 {
+            return error(1400);
+        }
+        if IsIconic(window) != 0 || IsZoomed(window) != 0 {
+            return error(50);
+        }
+        if SetWindowPos(window, 0, r.left, r.top, w, h, 0x14) == 0 {
+            return 0;
+        }
+        ShowWindow(window, p.show as i32);
+        IsWindow(window)
+    }
+}

@@ -192,3 +192,24 @@ pub unsafe extern "system" fn GetDynamicTimeZoneInformation(
 pub unsafe extern "system" fn GetSystemTimePreciseAsFileTime(output: *mut FileTime) {
     unsafe { GetSystemTimeAsFileTime(output) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetTimeZoneInformationForYear(
+    _: u16,
+    zone: *const DynamicTimeZoneInformation,
+    out: *mut TimeZoneInformation,
+) -> i32 {
+    if out.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if !zone.is_null() {
+        let key = unsafe { (&raw const (*zone).time_zone_key_name).read_unaligned() };
+        if !key.starts_with(&UTC_KEY) {
+            unsafe { SetLastError(50) };
+            return 0;
+        }
+    }
+    unsafe { GetTimeZoneInformation(out) };
+    1
+}

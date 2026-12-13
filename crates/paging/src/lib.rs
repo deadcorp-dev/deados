@@ -147,8 +147,8 @@ pub struct TableIo<T> {
     pub empty: fn(&T) -> bool,
 }
 /// Bounded descriptors, not preallocated table storage. The current
-/// runtime admits at most 512 actual hardware tables in one root.
-pub const DYNAMIC_TABLE_LIMIT: usize = 512;
+/// runtime admits at most 1024 actual hardware tables in one root.
+pub const DYNAMIC_TABLE_LIMIT: usize = 1024;
 #[derive(Debug)]
 struct Bank<T> {
     pages: [Option<TablePage<T>>; DYNAMIC_TABLE_LIMIT],

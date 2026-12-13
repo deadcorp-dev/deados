@@ -9,9 +9,9 @@ extern crate std;
 const GROUP_SLOTS: usize = 64;
 const _: () = assert!(GROUP_SLOTS <= u8::MAX as usize);
 pub(super) const GROUP_BYTES: u64 = GROUP_SLOTS as u64 * 4096;
-// A descriptor covers 256 KiB. The 3072-group ceiling admits up to
-// 768 MiB of logical leaves without preallocating their contents.
-const GROUPS: usize = 3072;
+// A descriptor covers 256 KiB. The 6144-group ceiling admits up to
+// 1536 MiB of logical leaves without preallocating their contents.
+const GROUPS: usize = 6144;
 /// Even a fully populated directory cannot commit more process pages.
 pub const MAX_DYNAMIC_BYTES:u64=GROUPS as u64*GROUP_BYTES;
 type Records = [Option<Mapping>; GROUP_SLOTS];
@@ -149,7 +149,12 @@ impl Group {
 #[derive(Debug)]
 struct Dynamic {
     source: MetadataSource,
+    #[cfg(not(test))]
     groups: [Option<Group>; GROUPS],
+    // Host tests run on small worker stacks. Keep the same bounded
+    // directory and indexing while moving its storage off those stacks.
+    #[cfg(test)]
+    groups: std::boxed::Box<[Option<Group>]>,
     count: usize,
     limit: usize,
     prune: bool,
@@ -231,7 +236,10 @@ impl<const N: usize> MappingStore<N> {
             owner,
             dynamic: Some(Dynamic {
                 source,
+                #[cfg(not(test))]
                 groups: [const { None }; GROUPS],
+                #[cfg(test)]
+                groups: core::iter::repeat_with(|| None).take(GROUPS).collect(),
                 count: 0,
                 limit,
                 prune: false,

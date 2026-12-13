@@ -83,6 +83,7 @@ PROVIDER_ORDINALS = {
     ("oleaut32.dll", "SysStringByteLen"): 149,
     ("oleaut32.dll", "SysAllocStringByteLen"): 150,
     ("oleaut32.dll", "LoadRegTypeLib"): 162,
+    ("oleaut32.dll", "GetErrorInfo"): 200,
     ("oleaut32.dll", "VarBstrCmp"): 314,
     ("oleaut32.dll", "SafeArrayCreateVector"): 411,
 }

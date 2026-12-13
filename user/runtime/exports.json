@@ -529,7 +529,12 @@
     "OpenFileMappingA",
     "GetFullPathNameA",
     "CreateRemoteThreadEx",
-    "FlushInstructionCache"
+    "FlushInstructionCache",
+    "CopyFileExW",
+    "GetTimeZoneInformationForYear",
+    "ReadFileEx",
+    "SetThreadStackGuarantee",
+    "WriteFileEx"
   ],
   "user32.dll": [
     "OpenClipboard",
@@ -832,7 +837,10 @@
     "ToUnicodeEx",
     "SetKeyboardState",
     "WindowFromDC",
-    "GetWindowRgnBox"
+    "GetWindowRgnBox",
+    "ChangeDisplaySettingsExW",
+    "CreateIcon",
+    "SetWindowPlacement"
   ],
   "gdi32.dll": [
     "D3DKMTEnumAdapters",
@@ -920,7 +928,12 @@
     "GetWorldTransform",
     "SelectClipRgn",
     "GetClipRgn",
-    "GetClipBox"
+    "GetClipBox",
+    "ChoosePixelFormat",
+    "DescribePixelFormat",
+    "GetPixelFormat",
+    "SetPixelFormat",
+    "SwapBuffers"
   ],
   "ntdll.dll": [
     "KiUserExceptionDispatcher",
@@ -983,7 +996,8 @@
     "RtlInitUnicodeString",
     "RtlNtStatusToDosError",
     "NtQueryObject",
-    "NtQueryVolumeInformationFile"
+    "NtQueryVolumeInformationFile",
+    "NtCreateNamedPipeFile"
   ],
   "shell32.dll": [
     "RunFileDlg",
@@ -1178,7 +1192,12 @@
     "CM_Get_Device_IDW",
     "CM_Get_Child",
     "CM_Get_Sibling",
-    "CM_Open_DevNode_Key"
+    "CM_Open_DevNode_Key",
+    "CM_Get_DevNode_PropertyW",
+    "CM_Get_Device_Interface_PropertyW",
+    "CM_Get_Parent",
+    "CM_Get_Device_Interface_ListW",
+    "CM_Get_Device_Interface_List_SizeW"
   ],
   "iphlpapi.dll": [
     "GetAdaptersInfo",
@@ -1271,7 +1290,8 @@
     "CreateProcessAsUserW",
     "SetThreadToken",
     "OpenThreadToken",
-    "RevertToSelf"
+    "RevertToSelf",
+    "RegNotifyChangeKeyValue"
   ],
   "ole32.dll": [
     "CoCreateGuid",
@@ -1291,7 +1311,10 @@
     "StringFromGUID2",
     "PropVariantClear",
     "CoGetApartmentType",
-    "CoRegisterMessageFilter"
+    "CoRegisterMessageFilter",
+    "CoCreateFreeThreadedMarshaler",
+    "CoIncrementMTAUsage",
+    "CoDecrementMTAUsage"
   ],
   "oleaut32.dll": [
     "DispGetParam",
@@ -1316,7 +1339,8 @@
     "SafeArrayGetVartype",
     "SysStringByteLen",
     "SysAllocStringByteLen",
-    "VarBstrCmp"
+    "VarBstrCmp",
+    "GetErrorInfo"
   ],
   "bcrypt.dll": [
     "BCryptGenRandom"
@@ -1550,7 +1574,8 @@
     "DwmGetWindowAttribute",
     "DwmSetWindowAttribute",
     "DwmExtendFrameIntoClientArea",
-    "DwmGetCompositionTimingInfo"
+    "DwmGetCompositionTimingInfo",
+    "DwmEnableBlurBehindWindow"
   ],
   "imm32.dll": [
     "ImmGetIMEFileNameW"
@@ -1573,10 +1598,51 @@
     "SetupDiGetDevicePropertyW",
     "SetupDiOpenDevRegKey",
     "SetupDiOpenDeviceInfoW",
-    "SetupDiOpenDeviceInterfaceW"
+    "SetupDiOpenDeviceInterfaceW",
+    "CM_Get_DevNode_Status",
+    "CM_Get_Device_IDW",
+    "CM_Get_Device_Interface_ListW",
+    "CM_Get_Device_Interface_List_SizeW",
+    "CM_Get_Parent",
+    "CM_Locate_DevNodeW",
+    "SetupDiClassGuidsFromNameW",
+    "SetupDiGetDeviceInstanceIdW",
+    "SetupDiGetDeviceRegistryPropertyW"
   ],
   "dxgi.dll": [
     "CreateDXGIFactory",
     "CreateDXGIFactory1"
+  ],
+  "avrt.dll": [
+    "AvRevertMmThreadCharacteristics",
+    "AvSetMmThreadCharacteristicsW",
+    "AvSetMmThreadPriority"
+  ],
+  "d3d11.dll": [
+    "D3D11CreateDevice"
+  ],
+  "hid.dll": [
+    "HidD_FreePreparsedData",
+    "HidD_GetAttributes",
+    "HidD_GetHidGuid",
+    "HidD_GetManufacturerString",
+    "HidD_GetPreparsedData",
+    "HidD_GetProductString",
+    "HidD_GetSerialNumberString",
+    "HidD_SetFeature",
+    "HidD_SetNumInputBuffers",
+    "HidP_GetCaps",
+    "HidP_GetSpecificValueCaps",
+    "HidP_GetUsageValue",
+    "HidP_GetUsages",
+    "HidP_GetValueCaps",
+    "HidP_MaxUsageListLength"
+  ],
+  "opengl32.dll": [
+    "wglCreateContext",
+    "wglDeleteContext",
+    "wglGetCurrentContext",
+    "wglGetProcAddress",
+    "wglMakeCurrent"
   ]
 }

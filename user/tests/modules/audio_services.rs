@@ -9,7 +9,7 @@ use core::{
     ptr::{null, null_mut},
 };
 use deados_bindings::{
-    CloseHandle, CreateThread, ExitProcess, GetCommandLineW, GetExitCodeThread, Sleep,
+    CloseHandle, CreateEventW, CreateThread, ExitProcess, GetCommandLineW, GetExitCodeThread, Sleep,
     WaitForSingleObject, audio::*, ole32::*,
 };
 
@@ -196,6 +196,11 @@ pub extern "C" fn start() -> ! {
             };
             // Exercise a one-second render queue and reacquire a shorter
             // queue on the next client after all references are released.
+            let flags = if pass == 0 {
+                flags
+            } else {
+                flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            };
             let duration = if pass == 0 { 10_000_000 } else { 2_000_000 };
             require(
                 (c.initialize)(client, 0, flags, duration, 0, format, null()) == 0,
@@ -329,6 +334,24 @@ pub extern "C" fn start() -> ! {
                     (k.position)(clock, &mut end, null_mut()) >= 0 && end == 0,
                     51,
                 );
+            } else {
+                // A new event stream needs a registered handle before Start.
+                require((c.start)(client) as u32 == 0x88890014, 54);
+                let event = CreateEventW(null(), 0, 0, null());
+                require(!event.is_null() && (c.event)(client, event) == 0, 55);
+                require(WaitForSingleObject(event, 0) == 258, 56);
+                require((r.get)(render, size, &mut p) == 0, 57);
+                require((r.release)(render, size, 2) == 0, 58);
+                require((c.start)(client) == 0, 59);
+                require(WaitForSingleObject(event, 2000) == 0, 60);
+                require(WaitForSingleObject(event, 2000) == 0, 61);
+                require((c.padding)(client, &mut pad) == 0 && pad < size, 62);
+                require((c.stop)(client) == 0 && (c.reset)(client) >= 0, 63);
+                (k.unknown.release)(clock);
+                (r.unknown.release)(render);
+                (c.unknown.release)(client);
+                require(CloseHandle(event) != 0, 64);
+                continue;
             }
             (k.unknown.release)(clock);
             (r.unknown.release)(render);

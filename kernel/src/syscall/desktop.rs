@@ -1066,6 +1066,9 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         abi::COMPOSITOR => return world.compositor_call(slot, a, b, c),
         abi::GRAPHICS => world.graphics_call(slot, a, b, c),
         abi::AUDIO_RENDER => {
+            if a == abi::AUDIO_EVENT {
+                return Ok(Some(u64::from(world.set_audio_event(slot, b, c).is_ok())));
+            }
             // Detach the single BSP-owned device while capturing caller memory.
             let Some((id, mut audio)) = world.devices.audio.take() else {
                 return Ok(Some(0));
@@ -1074,6 +1077,9 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 world.capture_user(slot, b, buffer).map_err(|_| "PCM capture")
             });
             world.devices.audio = Some((id, audio));
+            if a == abi::AUDIO_CLOSE {
+                world.clear_audio_event(owner);
+            }
             // A clock query needs the render cursor and performance counter
             // from the same observation, without a trip back to user mode.
             if a == abi::AUDIO_PADDING && b != 0 && result.is_ok() {

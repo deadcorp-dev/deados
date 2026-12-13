@@ -242,7 +242,58 @@ impl Secured for ThreadObject {
         0x1fffff
     }
 }
+// The audio client owns the event reference, independent of the calling
+// thread's handle table. Service it only while hardware space is available.
+struct AudioEvent {
+    owner: u32,
+    event: Reference,
+    capacity: u32,
+    next: u64,
+}
+
+impl World {
+    pub(crate) fn set_audio_event(&mut self, slot: usize, raw: u64, capacity: u64) -> Result<(), ()> {
+        let owner = self.pids[slot];
+        let (_, device) = self.devices.audio.as_ref().ok_or(())?;
+        if !device.can_register_event(owner) || !(480..=abi::AUDIO_FRAMES as u64).contains(&capacity) {
+            return Err(());
+        }
+        let process = self.processes.inspect(self.process_refs[slot].as_ref().unwrap()).unwrap();
+        let handle = Handle::from_raw(u32::try_from(raw).map_err(|_| ())?);
+        let reference = process.handles().reference(handle, 2).map_err(|_| ())?;
+        let state = &self.sync_objects.inspect(reference).map_err(|_| ())?.state;
+        if state.kind() != deados_kernel::executive::dispatcher::Kind::Event {
+            return Err(());
+        }
+        let event = self.sync_objects.retain(reference).map_err(|_| ())?;
+        self.clear_audio_event(owner);
+        self.audio_event = Some(AudioEvent { owner, event, capacity: capacity as u32, next: 0 });
+        Ok(())
+    }
+
+    pub(crate) fn clear_audio_event(&mut self, owner: u32) {
+        if self.audio_event.as_ref().is_some_and(|e| e.owner == owner) {
+            let event = self.audio_event.take().unwrap().event;
+            self.sync_objects.release(event).ok().expect("PCM event reference");
+        }
+    }
+
+    fn notify_audio(&mut self) {
+        let Some(event) = &mut self.audio_event else { return };
+        let now = self.clock.milliseconds();
+        if now < event.next {
+            return;
+        }
+        let Some((_, device)) = &self.devices.audio else { return };
+        if device.period_ready(event.owner, event.capacity) {
+            self.sync_objects.inspect_mut(&event.event).unwrap().state.set_event(true).unwrap();
+            event.next = now.saturating_add(10);
+        }
+    }
+}
+
 pub(crate) struct World {
+    audio_event: Option<AudioEvent>,
     memory: PhysicalMemory<'static>,
     shared_data: Option<SharedFrame>,
     image_pool: image_pool::ImagePool,
@@ -485,6 +536,7 @@ pub(crate) unsafe fn run(
         .expect("system-data initialization");
     let shared_data = Some(memory.share(frame).expect("system-data shared owner"));
     let world = World {
+        audio_event: None,
         graphics: graphics::Engine::new(Default::default()),
         memory,
         shared_data,
@@ -2714,6 +2766,7 @@ impl World {
         if let Some((_, audio)) = &mut self.devices.audio {
             audio.release_owner(self.pids[slot]);
         }
+        self.clear_audio_event(self.pids[slot]);
         self.stations.exit(slot);
         self.console_detach(slot);
         self.cancel_slot_io(slot);
@@ -2956,6 +3009,7 @@ impl World {
         if let Some((_, audio)) = &mut self.devices.audio {
             audio.service();
         }
+        self.notify_audio();
         self.maintain_volume_cache();
         self.maintain_file_cache();
         self.maintain_image_pressure();

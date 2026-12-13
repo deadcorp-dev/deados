@@ -4,7 +4,7 @@
 use deados_bootinfo::BootInfo;
 use deados_kernel::io::{Basic, Volume};
 // Boot DLLs, ordinary data files and writable names share one namespace budget.
-pub(crate) const NAMESPACE_NODES: usize = 320;
+pub(crate) const NAMESPACE_NODES: usize = 2048;
 pub(crate) type SystemVolume = Volume<'static, NAMESPACE_NODES>;
 pub(crate) const ROOT: &str = "\\Device\\BootVolume";
 // Boot mounts once and donates these names for the filesystem's lifetime.
@@ -39,6 +39,56 @@ macro_rules! path {
         &PATH[..]
     }};
 }
+// Verification trees use a single Multiboot module to avoid a loader
+// command per texture. Each record holds a relative ASCII path and a
+// page-aligned payload. Only the name is copied into kernel storage.
+fn mount_tree(
+    volume: &mut SystemVolume,
+    names: &mut core::slice::IterMut<'static, [u16; 128]>,
+    mut bytes: &'static [u8],
+) -> Result<(), &'static str> {
+    bytes = bytes
+        .strip_prefix(b"DOSTREE1")
+        .ok_or("bad fixture signature")?;
+    let mut offset = 8usize;
+    while !bytes.is_empty() {
+        let header = bytes.get(..8).ok_or("short fixture header")?;
+        let name_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        let path = names.next().ok_or("fixture file capacity")?;
+        let prefix = ROOT.len() + 1;
+        if name_len == 0 || name_len > path.len() - prefix {
+            return Err("fixture path length");
+        }
+        let name = bytes.get(8..8 + name_len).ok_or("short fixture name")?;
+        if !name.iter().all(|b| b.is_ascii_graphic() || *b == b' ') || name.contains(&b'\\') {
+            return Err("invalid fixture character");
+        }
+        for (out, b) in path
+            .iter_mut()
+            .zip(ROOT.bytes().chain([b'\\']).chain(name.iter().copied()))
+        {
+            *out = u16::from(if b == b'/' { b'\\' } else { b });
+        }
+        let start = (offset + 8 + name_len).next_multiple_of(4096) - offset;
+        let end = start.checked_add(size).ok_or("fixture size overflow")?;
+        let data = bytes.get(start..end).ok_or("short fixture payload")?;
+        volume
+            .add_file(
+                &path[..prefix + name_len],
+                data,
+                Basic {
+                    times: [0; 4],
+                    attributes: 0x21,
+                },
+            )
+            .map_err(|_| "invalid fixture file")?;
+        offset += end;
+        bytes = &bytes[end..];
+    }
+    Ok(())
+}
+
 pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
     let mut volume = SystemVolume::new(path!(ROOT)).expect("boot-volume identity");
     for (name, path) in [
@@ -82,6 +132,18 @@ pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
     let mut names = names.iter_mut();
     for module in boot.modules() {
         let name = module.command;
+        if name == "fixture-tree" && crate::init::trace_loader() {
+            assert!(boot.usable_range(module.start, module.end - module.start));
+            // The physical owner pins the complete module just like file:/.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    crate::arch::physical::window::<u8>(module.start),
+                    (module.end - module.start) as usize,
+                )
+            };
+            mount_tree(&mut volume, &mut names, bytes).expect("verification file tree");
+            continue;
+        }
         if let Some(relative) = name.strip_prefix("file:/") {
             if relative.is_empty()
                 || relative.split('/').any(|p| {

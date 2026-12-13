@@ -268,3 +268,23 @@ pub unsafe extern "system" fn CopyFileW(
     unsafe { crate::SetLastError(error) };
     i32::from(error == 0)
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CopyFileExW(
+    from: *const u16,
+    to: *const u16,
+    progress: usize,
+    _: usize,
+    cancel: *const i32,
+    flags: u32,
+) -> i32 {
+    if progress != 0 || flags & !1 != 0 {
+        unsafe { crate::SetLastError(50) };
+        return 0;
+    }
+    if !cancel.is_null() && unsafe { cancel.read_volatile() } != 0 {
+        unsafe { crate::SetLastError(1235) };
+        return 0;
+    }
+    unsafe { CopyFileW(from, to, (flags & 1) as i32) }
+}

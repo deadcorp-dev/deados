@@ -130,3 +130,17 @@ pub unsafe extern "system" fn UnregisterSuspendResumeNotification(_token: crate:
     unsafe { SetLastError(6) };
     0
 }
+
+// The stack grower does not reserve a recoverable overflow region.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadStackGuarantee(bytes: *mut u32) -> i32 {
+    if bytes.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if unsafe { bytes.read() } == 0 {
+        return 1;
+    }
+    unsafe { SetLastError(50) };
+    0
+}

@@ -300,7 +300,9 @@ Connections outside IPv4 loopback fail with WSAENETUNREACH.
 OLE32 supports per-thread initialization counts, STA/MTA exclusion,
 task memory, GUIDs and same-thread in-process multiple-use factories.
 CoGetApartmentType distinguishes the first STA, secondary STAs and
-explicit or implicit MTA membership. Neutral and application STAs are
+explicit or implicit MTA membership. CoIncrementMTAUsage supports up to
+64 outstanding process-wide cookies. CoDecrementMTAUsage releases a cookie
+on any thread. Neutral and application STAs are
 unsupported. CoRegisterMessageFilter retains one filter per STA, transfers
 the old reference on request and releases the filter on teardown.
 There is no cross-apartment call dispatcher to invoke the filter.
@@ -374,12 +376,16 @@ by that ID. Free returned ID strings with CoTaskMemFree.
 Activate supports IAudioClient. GetMixFormat
 returns caller-owned WAVEFORMATEXTENSIBLE PCM allocated with CoTaskMemAlloc.
 
-The polling shared-mode profile accepts one client system-wide, zero
+The shared-mode render profile accepts one client system-wide, zero
 periodicity and a null session identifier. The native format is signed
 16-bit stereo PCM at 48 kHz, either WAVE_FORMAT_PCM or matching extensible
 PCM. Initialize also accepts 44.1 kHz stereo S16 with
 [AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants).
 The converter uses linear interpolation and preserves phase between packets.
+AUDCLNT_STREAMFLAGS_EVENTCALLBACK enables event-driven rendering. Register
+an event with SetEventHandle before Start. While running, the device signals
+it at most once per 10 ms when at least 480 device frames are free. The
+kernel retains a reference until replacement, stream close or process exit.
 Other stream flags and sample formats are unsupported.
 Initialize provides 100 to 1000 ms of capacity. GetBufferSize and
 GetCurrentPadding report frames at the client rate. IAudioRenderClient
@@ -398,9 +404,9 @@ converted streams. GetPosition can also return the performance counter in
 When the queue drains, DMA stops and the clock holds its last position until
 more samples play. It does not extrapolate through underruns.
 
-Exclusive mode, event callbacks, mixing, capture, property stores,
+Exclusive mode, mixing, capture, property stores,
 notifications and latency queries are unsupported. The device period is a
-nominal 10 ms polling interval. See [IAudioClient](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclient)
+nominal 10 ms interval. See [IAudioClient](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclient)
 and [render packets](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudiorenderclient).
 
 ## Shell path utilities and RPC UUIDs
@@ -1166,8 +1172,8 @@ Dirty bits do not have long-lived mutable Rust aliases.
 
 Each process can track 512 virtual address regions, shared among images,
 stacks, process data, mapped views and private reservations.
-The current owner-directory ceilings are 512 hardware table descriptors
-and 3072 logical metadata groups (at most 196608 leaves, or 768 MiB,
+The current owner-directory ceilings are 1024 hardware table descriptors
+and 6144 logical metadata groups (at most 393216 leaves, or 1536 MiB,
 including process startup/image mappings). They are descriptor limits,
 not preallocated physical tables. Sparse layout, available ordinary RAM,
 commitment and region capacity can reduce admission earlier. Both
@@ -2291,7 +2297,7 @@ locale, and return one value per byte. Overlapping buffers classify as a
 forward stream in the Unicode forms; the ANSI forms classify a copy of the
 input. A successful call leaves the last error unchanged.
 
-The mounted system namespace has a shared 320-node budget. Writable data buffers,
+The mounted system namespace has a shared 2048-node budget. Writable data buffers,
 handles, loaded-image tables and individual object pools retain separate bounds.
 The writable data-volume format has 16 records.
 
@@ -2604,7 +2610,9 @@ leaves caller-owned bitmaps intact. BI_RGB sections support
 1, 8 and 32 bits per pixel, either row orientation, a maximum side of
 8192 and up to 16,777,216 pixels. GetDIBits and SetDIBits require matching
 dimensions and depth. CreateDIBSection accepts anonymous pixel storage or
-a writable shared mapping with a DWORD-aligned offset. The bitmap owns
+a writable shared mapping with a DWORD-aligned offset. It also accepts
+32-bit BI_BITFIELDS with a 40-byte header and RGB masks 0x00ff0000,
+0x0000ff00 and 0x000000ff, stored as native BI_RGB. The bitmap owns
 a separate view through deletion. The caller retains its section handle
 and must synchronize access to shared pixels. Copy-on-write DIBs are
 unsupported. GetObjectW supports BITMAP and the BI_RGB DIBSECTION view

@@ -2955,15 +2955,15 @@ mod tests {
         )
         .unwrap();
         let base = 0x1000000000;
-        let end = base + 768 * 1024 * 1024;
+        let end = base + 1536 * 1024 * 1024;
         pages.prepare_range(base, end, 0, &mut memory).unwrap();
-        assert_eq!(pages.metadata_pages(), 3072);
-        assert_eq!(memory.statistics().free_pages, free - 3072);
+        assert_eq!(pages.metadata_pages(), 6144);
+        assert_eq!(memory.statistics().free_pages, free - 6144);
         assert_eq!(
             pages.prepare_slot(end, &mut memory),
             Err(SpaceError::Capacity)
         );
-        assert_eq!(pages.prepare_slot(end - 4096, &mut memory), Ok(196607));
+        assert_eq!(pages.prepare_slot(end - 4096, &mut memory), Ok(393215));
         pages.prune_empty(&mut memory);
         assert_eq!(pages.metadata_pages(), 0);
         assert_eq!(memory.statistics().free_pages, free);

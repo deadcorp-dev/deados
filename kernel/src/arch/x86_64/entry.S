@@ -148,5 +148,5 @@ directories: .skip 16384
 .balign 4096
 /* Allow space for the desktop owner and the first sparse address space
    to coexist while the initial process is constructed. */
-stack_bottom: .skip 6291456
+stack_bottom: .skip 10485760
 stack_top:

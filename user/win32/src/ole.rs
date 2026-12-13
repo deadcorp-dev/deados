@@ -539,3 +539,67 @@ pub unsafe extern "system" fn RevokeDragDrop(window: Handle) -> i32 {
     }
     remove_drop(window)
 }
+
+// Usage leases keep the implicit MTA active independently of explicit
+// apartments. Cookies may be returned on a different thread.
+static LEASES: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+static NEXT_LEASE: AtomicU32 = AtomicU32::new(1);
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoIncrementMTAUsage(out: *mut usize) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write(0) }
+    let Ok(cookie) =
+        NEXT_LEASE.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    else {
+        return MEMORY;
+    };
+    for lease in &LEASES {
+        if lease
+            .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            MTA_THREADS.fetch_add(1, Ordering::AcqRel);
+            unsafe { out.write(cookie as usize) }
+            return 0;
+        }
+    }
+    MEMORY
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoDecrementMTAUsage(cookie: usize) -> i32 {
+    let Ok(id) = u32::try_from(cookie) else {
+        return INVALID;
+    };
+    if id == 0 {
+        return INVALID;
+    }
+    for lease in &LEASES {
+        if lease
+            .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            MTA_THREADS.fetch_sub(1, Ordering::AcqRel);
+            return 0;
+        }
+    }
+    INVALID
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoCreateFreeThreadedMarshaler(_: Handle, out: *mut Handle) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write(0) };
+    UNSUPPORTED
+}
+// No provider publishes an IErrorInfo object yet.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetErrorInfo(reserved: u32, out: *mut Handle) -> i32 {
+    if out.is_null() || reserved != 0 {
+        return INVALID;
+    }
+    unsafe { out.write(0) };
+    1
+}

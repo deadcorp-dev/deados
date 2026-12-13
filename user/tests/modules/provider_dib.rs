@@ -51,6 +51,32 @@ pub unsafe fn test() -> u32 {
         }};
     }
     unsafe {
+        let fields = [
+            40, 854, -480, 0x200001, 3, 0, 0, 0, 0, 0, 0xff0000, 0xff00, 0xff,
+        ];
+        let mut pixels = core::ptr::null_mut();
+        let image = CreateDIBSection(0, fields.as_ptr(), 0, &mut pixels, 0, 0);
+        let surface = CreateCompatibleDC(0);
+        check!(
+            "dib.bitfields",
+            image != 0 && !pixels.is_null() && surface != 0
+        );
+        if image != 0 && !pixels.is_null() && surface != 0 {
+            let old = SelectObject(surface, image);
+            pixels.write(0x123456);
+            pixels.add(854 * 480 - 1).write(0x654321);
+            check!(
+                "dib.bitfields.rgb",
+                old != 0
+                    && GetPixel(surface, 0, 0) == 0x563412
+                    && GetPixel(surface, 853, 479) == 0x214365
+            );
+            check!("dib.bitfields.restore", SelectObject(surface, old) == image);
+        }
+        check!(
+            "dib.bitfields.free",
+            DeleteDC(surface) != 0 && DeleteObject(image) != 0
+        );
         let info = [40, 3, -2, 0x200001, 0, 0, 0, 0, 0, 0];
         let mapping =
             CreateFileMappingW(H::MAX, core::ptr::null(), 4, 0, 131072, core::ptr::null());

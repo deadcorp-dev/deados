@@ -1083,3 +1083,21 @@ pub unsafe extern "system" fn GetFileAttributesExW(
     }
     1
 }
+
+// APC-based file completion cannot be delivered by the current dispatcher.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReadFileEx(_: usize, _: *mut u8, _: u32, _: usize, _: usize) -> i32 {
+    unsafe { crate::SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WriteFileEx(
+    _: usize,
+    _: *const u8,
+    _: u32,
+    _: usize,
+    _: usize,
+) -> i32 {
+    unsafe { crate::SetLastError(50) };
+    0
+}

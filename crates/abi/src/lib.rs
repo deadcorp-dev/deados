@@ -836,6 +836,7 @@ pub const AUDIO_STOP: u64 = 4;
 pub const AUDIO_RESET: u64 = 5;
 pub const AUDIO_PADDING: u64 = 6;
 pub const AUDIO_WRITE: u64 = 7;
+pub const AUDIO_EVENT: u64 = 8;
 /// Maximum queued stereo frames, one second at the hardware rate.
 pub const AUDIO_FRAMES: u32 = 48_000;
 pub const SHELL_POS: u64 = 5;

@@ -106,3 +106,10 @@ pub unsafe extern "system" fn DwmGetCompositionTimingInfo(hwnd: Handle, info: *m
     }
     NOT_IMPL
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DwmEnableBlurBehindWindow(window:Handle,blur:*const c_void)->i32{
+ if blur.is_null(){return INVALID}
+ if unsafe{IsWindow(window)}==0{return BAD_HANDLE}
+ NOT_IMPL
+}

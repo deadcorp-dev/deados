@@ -342,3 +342,112 @@ pub unsafe extern "system" fn CM_Open_DevNode_Key(
         CR_NO_SUCH_REGISTRY_KEY
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_Parent(
+    out: *mut DevInst,
+    id: DevInst,
+    flags: u32,
+) -> ConfigRet {
+    if out.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    if flags != 0 {
+        return CR_INVALID_FLAG;
+    }
+    if id == 0 || node(id).is_err() {
+        return CR_INVALID_DEVNODE;
+    }
+    if id == ROOT {
+        return CR_NO_SUCH_DEVNODE;
+    }
+    unsafe { out.write(ROOT) };
+    CR_SUCCESS
+}
+
+// No device interface links are published. An empty MULTI_SZ takes
+// one WCHAR, as observed on NT 10 for an unregistered interface class.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_Device_Interface_List_SizeW(
+    out: *mut u32,
+    g: *const [u32; 4],
+    _: *const u16,
+    flags: u32,
+) -> ConfigRet {
+    if out.is_null() || g.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    if flags > 1 {
+        return CR_INVALID_FLAG;
+    }
+    unsafe { out.write(1) };
+    CR_SUCCESS
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_Device_Interface_ListW(
+    g: *const [u32; 4],
+    id: *const u16,
+    out: *mut u16,
+    count: u32,
+    flags: u32,
+) -> ConfigRet {
+    if out.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    let mut size = 0;
+    let status = unsafe { CM_Get_Device_Interface_List_SizeW(&mut size, g, id, flags) };
+    if status != 0 {
+        return status;
+    }
+    if count < size {
+        return CR_BUFFER_SMALL;
+    }
+    unsafe { out.write(0) };
+    CR_SUCCESS
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_Device_Interface_PropertyW(
+    path: *const u16,
+    key: *const [u32; 5],
+    kind: *mut u32,
+    _: *mut u8,
+    size: *mut u32,
+    flags: u32,
+) -> ConfigRet {
+    if path.is_null() || key.is_null() || kind.is_null() || size.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    if flags != 0 {
+        return CR_INVALID_FLAG;
+    }
+    0x37 // CR_NO_SUCH_DEVICE_INTERFACE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_DevNode_PropertyW(
+    id: DevInst,
+    key: *const [u32; 5],
+    kind: *mut u32,
+    buf: *mut u8,
+    size: *mut u32,
+    flags: u32,
+) -> ConfigRet {
+    if key.is_null() || kind.is_null() || size.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    if flags != 0 {
+        return CR_INVALID_FLAG;
+    }
+    if node(id).is_err() {
+        return CR_NO_SUCH_DEVNODE;
+    }
+    let cap = if buf.is_null() {
+        0
+    } else {
+        unsafe { size.read() }
+    };
+    match unsafe { crate::setupapi::device_property(id, key, kind, buf, cap, size) } {
+        Ok(()) => CR_SUCCESS,
+        Err(122) => CR_BUFFER_SMALL,
+        Err(_) => CR_NO_SUCH_VALUE,
+    }
+}

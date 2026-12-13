@@ -6,6 +6,9 @@
 extern crate alloc;
 mod allocation;
 mod dxgi;
+mod hid;
+mod avrt;
+mod graphics_api;
 mod setupapi;
 mod pdh;
 mod dwm;

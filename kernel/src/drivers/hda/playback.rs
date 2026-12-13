@@ -19,6 +19,17 @@ pub(super) struct Stream {
     queue: Queue,
 }
 impl Controller {
+    pub(crate) fn can_register_event(&self, pid: u32) -> bool {
+        self.pcm.as_ref().is_some_and(|s| s.owner == pid && !s.started && !s.failed)
+    }
+
+    pub(crate) fn period_ready(&self, pid: u32, capacity: u32) -> bool {
+        // One 10 ms render period at the device rate of 48 kHz.
+        self.pcm.as_ref().is_some_and(|s| {
+            s.owner == pid && s.started && !s.failed && s.queue.padding() <= capacity - 480
+        })
+    }
+
     pub(crate) fn claimed(&self) -> bool {
         self.pcm.is_some()
     }

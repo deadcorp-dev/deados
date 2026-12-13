@@ -263,3 +263,25 @@ pub unsafe extern "system" fn TransactNamedPipe(
 ) -> i32 {
     unsafe { transfer(11, h, input.cast_mut(), len, done, ov, output, capacity) }
 }
+
+// Native object attributes and pipe options are not interchangeable with
+// the Win32 name packet used by CreateNamedPipeW.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtCreateNamedPipeFile(
+    _: *mut Handle,
+    _: u32,
+    _: *const c_void,
+    _: *mut c_void,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: *const i64,
+) -> u32 {
+    0xc00000bb
+}

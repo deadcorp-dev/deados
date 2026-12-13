@@ -74,3 +74,20 @@ pub unsafe extern "system" fn ChangeDisplaySettingsW(mode: *const DevModeW, flag
         u64::from(flags == CDS_TEST),
     ) as i64 as i32
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ChangeDisplaySettingsExW(
+    name: *const u16,
+    mode: *const DevModeW,
+    window: Handle,
+    flags: u32,
+    param: *mut core::ffi::c_void,
+) -> i32 {
+    if window != 0 || !param.is_null() {
+        return DISP_CHANGE_BADPARAM;
+    }
+    if !name.is_null() && !unsafe { equal(name, wide::<13>("\\\\.\\DISPLAY1\0").as_ptr()) } {
+        return DISP_CHANGE_BADPARAM;
+    }
+    unsafe { ChangeDisplaySettingsW(mode, flags) }
+}

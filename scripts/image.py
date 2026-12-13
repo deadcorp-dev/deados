@@ -1,6 +1,6 @@
 """Assemble the production BIOS ISO from explicit DeadOS build inputs."""
 from pathlib import Path
-import argparse,json,shutil,subprocess,tempfile
+import argparse,json,shutil,struct,subprocess,tempfile
 from runtime import provider_exports
 
 parser=argparse.ArgumentParser(description=__doc__)
@@ -101,18 +101,29 @@ if args.fixture_tree:
         '    start_deados verbose-boot\n', '    start_deados verbose-boot trace-loader\n')
     # Avoid scrolling the emulated framebuffer for each staged file.
     config = config.replace('set deados_verbose="$1"', 'set deados_verbose=""')
-    for source in sorted(args.fixture_tree.rglob('*')):
-        if source.is_symlink():
-            parser.error('Verification files cannot be symlinks')
-        if not source.is_file():
-            continue
-        name = source.relative_to(args.fixture_tree).as_posix()
-        if (len(name) > 109 or not name.isascii() or not source.stat().st_size
-                or any(not (c.isalnum() or c in '-._/') for c in name)):
-            parser.error(f'Unsupported boot file {name}')
-        leaf = f'fixture-{len(modules)}'
-        shutil.copyfile(source, image/'boot'/leaf)
-        modules.append(f'    module2 /boot/{leaf} file:/{name}')
+    # Keep the executable, configuration and media in the same immutable
+    # volume. A single module also preserves spaces in asset names.
+    with (image/'boot/fixture-tree').open('xb') as archive:
+        archive.write(b'DOSTREE1')
+        for source in sorted(args.fixture_tree.rglob('*')):
+            if source.is_symlink():
+                parser.error('Verification files cannot be symlinks')
+            if not source.is_file():
+                continue
+            name = source.relative_to(args.fixture_tree).as_posix()
+            size = source.stat().st_size
+            if (len(name) > 109 or not name.isascii() or not name.isprintable()
+                    or any(c in name for c in '\\:*?"<>|') or size >= 1 << 32):
+                parser.error(f'Unsupported boot file {name}')
+            archive.write(struct.pack('<II', len(name), size))
+            archive.write(name.encode('ascii'))
+            archive.write(bytes(-archive.tell() % 4096))
+            start = archive.tell()
+            with source.open('rb') as data:
+                shutil.copyfileobj(data, archive)
+            if archive.tell() - start != size:
+                parser.error(f'File changed during verification build: {name}')
+    modules.append('    module2 /boot/fixture-tree fixture-tree')
 if args.provider_fixture:
     shutil.copyfile(args.provider_fixture, image/'boot/ct.exe')
     modules.append('    module2 /boot/ct.exe file:/ct.exe')

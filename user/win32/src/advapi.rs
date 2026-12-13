@@ -326,3 +326,15 @@ fn failure(error: u32) -> i32 {
 
 mod crypto;
 pub use crypto::*;
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegNotifyChangeKeyValue(
+    _: usize,
+    _: i32,
+    _: u32,
+    _: usize,
+    _: i32,
+) -> i32 {
+    // The registry has no notification queue. Do not promise delivery.
+    50
+}

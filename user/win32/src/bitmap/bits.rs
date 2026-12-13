@@ -216,13 +216,20 @@ pub unsafe extern "system" fn CreateDIBSection(
         bits.write(core::ptr::null_mut());
     }
     let h = unsafe { &*info };
-    if usage != 0
-        || h.size != 40
-        || h.compression != 0
-        || h.planes != 1
-        || !matches!(h.bit_count, 1 | 8 | 32)
-    {
+    if usage != 0 || h.size != 40 || h.planes != 1 || !matches!(h.bit_count, 1 | 8 | 32) {
         return error(50);
+    }
+    // A 40-byte BI_BITFIELDS header is followed by three DWORD masks.
+    // These masks already have the session's native BGRX byte order.
+    match (h.compression, h.bit_count) {
+        (0, _) => {}
+        (3, 32) => {
+            let masks = unsafe { info.add(1).cast::<[u32; 3]>().read_unaligned() };
+            if masks != [0x00ff0000, 0x0000ff00, 0x000000ff] {
+                return error(50);
+            }
+        }
+        _ => return error(50),
     }
     if dc != 0 && !valid(dc) {
         return error(6);
