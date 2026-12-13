@@ -1,0 +1,413 @@
+//! Local resolution for the same IPv4 and service namespace as
+//! gethostbyname/getservbyname. Result nodes own their address and name.
+use super::*;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Hints {
+    flags: u32,
+    family: i32,
+    kind: i32,
+    protocol: i32,
+}
+
+#[repr(C)]
+pub struct AddrInfo {
+    hints: Hints,
+    len: usize,
+    name: *mut u8,
+    addr: *mut SockAddrIn,
+    next: *mut Self,
+}
+#[repr(C)]
+pub struct AddrInfoEx {
+    hints: Hints,
+    len: usize,
+    name: *mut u16,
+    addr: *mut SockAddrIn,
+    blob: *mut c_void,
+    blob_len: usize,
+    provider: *mut c_void,
+    next: *mut Self,
+}
+const _: () = {
+    assert!(size_of::<Hints>() == 16);
+    assert!(size_of::<AddrInfo>() == 16 + 4 * size_of::<usize>());
+    assert!(size_of::<AddrInfoEx>() == 16 + 7 * size_of::<usize>());
+    assert!(core::mem::offset_of!(AddrInfoEx, addr) == 16 + 2 * size_of::<usize>());
+    assert!(core::mem::offset_of!(AddrInfoEx, next) == 16 + 6 * size_of::<usize>());
+};
+
+#[repr(C)]
+struct Node<I, T> {
+    public: I,
+    address: SockAddrIn,
+    canonical: [T; 256],
+}
+
+fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, h: Hints) -> Result<SockAddrIn> {
+    if !locked(|n| n.users != 0) {
+        return Err(NOT_STARTED);
+    }
+    if node.is_none() && service.is_none() {
+        return Err(11001);
+    }
+    if !matches!(h.family, 0 | 2) {
+        return Err(10047);
+    }
+    if h.flags & !0x80f != 0 {
+        return Err(10022);
+    }
+    if !matches!(h.kind, 0 | TCP | UDP) {
+        return Err(10044);
+    }
+    if !matches!(h.protocol, 0 | 6 | 17) || matches!((h.kind, h.protocol), (TCP, 17) | (UDP, 6)) {
+        return Err(10043);
+    }
+    let ip = match node {
+        None if h.flags & 1 != 0 => 0,
+        None => LOCAL,
+        Some(name)
+            if h.flags & 4 == 0
+                && (name.is_empty()
+                    || name.eq_ignore_ascii_case(COMPUTER)
+                    || name.eq_ignore_ascii_case(b"localhost")) =>
+        {
+            LOCAL
+        }
+        Some(name) => parse(name).ok_or(11001u32)?,
+    };
+    let port = match service {
+        None | Some([]) => 0,
+        Some(digits) if digits.iter().all(u8::is_ascii_digit) => digits
+            .iter()
+            .try_fold(0u16, |n, &c| {
+                n.checked_mul(10)?.checked_add((c - b'0') as u16)
+            })
+            .ok_or(10109u32)?,
+        Some(_) if h.flags & 8 != 0 => return Err(11001),
+        Some(s) => SERVICES
+            .iter()
+            .find(|(name, _, proto)| {
+                let tcp = *proto == b"tcp\0";
+                s.eq_ignore_ascii_case(&name[..name.len() - 1])
+                    && (h.kind == 0 || h.kind == if tcp { TCP } else { UDP })
+                    && (h.protocol == 0 || h.protocol == if tcp { 6 } else { 17 })
+            })
+            .map(|(_, port, _)| *port)
+            .ok_or(10109u32)?,
+    };
+    Ok(SockAddrIn {
+        family: 2,
+        ip,
+        port: port.to_be(),
+        zero: [0; 8],
+    })
+}
+
+unsafe fn allocate<I, T: Copy + From<u8>>(
+    name: Option<&[u8]>,
+    service: Option<&[u8]>,
+    h: Hints,
+    build: impl FnOnce(Hints, *mut SockAddrIn, *mut T) -> I,
+) -> Result<*mut I> {
+    let address = resolve(name, service, h)?;
+    let memory =
+        unsafe { HeapAlloc(GetProcessHeap(), 8, size_of::<Node<I, T>>()) }.cast::<Node<I, T>>();
+    if memory.is_null() {
+        return Err(8);
+    }
+    // The returned record is the first field. The heap owns the complete
+    // node and the paired free never depends on mutable caller fields.
+    unsafe {
+        let addr = &raw mut (*memory).address;
+        addr.write(address);
+        let mut canon = ptr::null_mut();
+        if h.flags & 2 != 0
+            && let Some(s) = name
+        {
+            canon = (&raw mut (*memory).canonical).cast::<T>();
+            for (i, &c) in s.iter().enumerate() {
+                canon.add(i).write(c.into());
+            }
+        }
+        let public = &raw mut (*memory).public;
+        public.write(build(
+            Hints {
+                family: 2,
+                flags: 0,
+                ..h
+            },
+            addr,
+            canon,
+        ));
+        Ok(public)
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn getaddrinfo(
+    node: *const u8,
+    service: *const u8,
+    hints: *const AddrInfo,
+    result: *mut *mut AddrInfo,
+) -> i32 {
+    if result.is_null() {
+        return fail(FAULT, FAULT as i32);
+    }
+    unsafe { result.write(ptr::null_mut()) };
+    let read = |s: *const u8| {
+        if s.is_null() {
+            Ok(None)
+        } else {
+            unsafe { text(s) }.map(Some)
+        }
+    };
+    let r = (|| unsafe {
+        let h = if hints.is_null() {
+            Hints::default()
+        } else {
+            (*hints).hints
+        };
+        allocate(read(node)?, read(service)?, h, |hints, addr, name| {
+            AddrInfo {
+                hints,
+                len: 16,
+                name,
+                addr,
+                next: ptr::null_mut(),
+            }
+        })
+    })();
+    match r {
+        Ok(v) => {
+            unsafe { result.write(v) };
+            0
+        }
+        Err(e) => fail(e, e as i32),
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn freeaddrinfo(info: *mut AddrInfo) {
+    if !info.is_null() {
+        unsafe { HeapFree(GetProcessHeap(), 0, info.cast()) };
+    }
+}
+
+unsafe fn ascii<'a>(s: *const u16, buf: &'a mut [u8; 256]) -> Result<Option<&'a [u8]>> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    let txt = unsafe { process::units(s, 255) }.ok_or(11001u32)?;
+    for (i, &c) in txt.iter().enumerate() {
+        buf[i] = u8::try_from(c).map_err(|_| 11001u32)?;
+    }
+    Ok(Some(&buf[..txt.len()]))
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetAddrInfoExW(
+    node: *const u16,
+    service: *const u16,
+    namespace: u32,
+    provider: *const c_void,
+    hints: *const AddrInfoEx,
+    result: *mut *mut AddrInfoEx,
+    timeout: *const TimeVal,
+    overlapped: *mut c_void,
+    callback: *const c_void,
+    cancel: *mut Handle,
+) -> i32 {
+    if result.is_null() {
+        return fail(FAULT, FAULT as i32);
+    }
+    unsafe { result.write(ptr::null_mut()) };
+    if !matches!(namespace, 0 | 12)
+        || !provider.is_null()
+        || !timeout.is_null()
+        || !callback.is_null()
+        || (overlapped.is_null() && !cancel.is_null())
+    {
+        return fail(UNSUPPORTED, UNSUPPORTED as i32);
+    }
+    let mut request = Request {
+        hints: if hints.is_null() {
+            Hints::default()
+        } else {
+            unsafe { (*hints).hints }
+        },
+        host: [0; 256],
+        service: [0; 256],
+        host_len: None,
+        service_len: None,
+    };
+    let setup = (|| unsafe {
+        request.host_len = ascii(node, &mut request.host)?.map(|s| s.len());
+        request.service_len = ascii(service, &mut request.service)?.map(|s| s.len());
+        Ok::<(), u32>(())
+    })();
+    if let Err(e) = setup {
+        return fail(e, e as i32);
+    }
+    if !overlapped.is_null() {
+        return unsafe { begin(request, result, overlapped.cast(), cancel) };
+    }
+    let r = request.run();
+    match r {
+        Ok(v) => {
+            unsafe { result.write(v) };
+            0
+        }
+        Err(e) => fail(e, e as i32),
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FreeAddrInfoExW(info: *mut AddrInfoEx) {
+    if !info.is_null() {
+        unsafe { HeapFree(GetProcessHeap(), 0, info.cast()) };
+    }
+}
+
+use deados_bindings::kernel32::Overlapped;
+#[derive(Clone, Copy)]
+struct Request {
+    hints: Hints,
+    host: [u8; 256],
+    service: [u8; 256],
+    host_len: Option<usize>,
+    service_len: Option<usize>,
+}
+impl Request {
+    fn run(&self) -> Result<*mut AddrInfoEx> {
+        unsafe {
+            allocate(
+                self.host_len.map(|n| &self.host[..n]),
+                self.service_len.map(|n| &self.service[..n]),
+                self.hints,
+                |hints, addr, name| AddrInfoEx {
+                    hints,
+                    len: 16,
+                    name,
+                    addr,
+                    blob: ptr::null_mut(),
+                    blob_len: 0,
+                    provider: ptr::null_mut(),
+                    next: ptr::null_mut(),
+                },
+            )
+        }
+    }
+}
+pub(super) struct Resolution {
+    id: usize,
+    request: Request,
+    ov: *mut Overlapped,
+    out: *mut *mut AddrInfoEx,
+    event: Handle,
+}
+impl Resolution {
+    // Removing the request from the table transfers exclusive ownership
+    // of the caller's completion record to the winner of the race.
+    fn finish(self, value: Result<*mut AddrInfoEx>) {
+        unsafe {
+            self.out.write(value.unwrap_or(ptr::null_mut()));
+            (&raw mut (*self.ov).offset)
+                .cast::<usize>()
+                .write_unaligned(self.out as usize);
+            (*self.ov).internal_high = 0;
+            (*self.ov).internal = value.err().unwrap_or(0) as usize;
+            SetEvent(self.event);
+            CloseHandle(self.event);
+        }
+    }
+}
+fn take(n: &mut Net, id: usize) -> Option<Resolution> {
+    let i = n.resolutions.iter().position(|v| v.id == id)?;
+    Some(n.resolutions.swap_remove(i))
+}
+pub(super) fn cancel_all(n: &mut Net) {
+    for v in n.resolutions.drain(..) {
+        v.finish(Err(10111))
+    }
+}
+unsafe extern "system" fn worker(arg: *mut c_void) -> u32 {
+    let id = arg as usize;
+    let Some(input) = locked(|n| n.resolutions.iter().find(|r| r.id == id).map(|r| r.request))
+    else {
+        return 0;
+    };
+    let result = input.run();
+    locked(|n| {
+        if let Some(item) = take(n, id) {
+            item.finish(result)
+        } else if let Ok(p) = result {
+            unsafe { FreeAddrInfoExW(p) }
+        }
+    });
+    0
+}
+unsafe fn begin(
+    request: Request,
+    out: *mut *mut AddrInfoEx,
+    ov: *mut Overlapped,
+    cancel: *mut Handle,
+) -> i32 {
+    let result = locked(|net| unsafe {
+        if net.users == 0 {
+            return Err(NOT_STARTED);
+        }
+        if net.resolutions.iter().any(|r| r.ov == ov) {
+            return Err(INVALID);
+        }
+        if net.resolutions.len() >= 32 {
+            return Err(10055);
+        }
+        net.resolutions.try_reserve(1).map_err(|_| 10055u32)?;
+        let id = net.next;
+        net.next = net.next.checked_add(1).ok_or(10024u32)?;
+        let event = extended::event_for(ov)?;
+        let thread = CreateThread(
+            ptr::null(),
+            0,
+            Some(worker),
+            id as *mut c_void,
+            0,
+            ptr::null_mut(),
+        );
+        if thread == 0 {
+            CloseHandle(event);
+            return Err(10055);
+        }
+        CloseHandle(thread);
+        (*ov).internal = 997;
+        if !cancel.is_null() {
+            cancel.write(id)
+        }
+        net.resolutions.push(Resolution {
+            id,
+            request,
+            ov,
+            out,
+            event,
+        });
+        Ok(997u32)
+    });
+    let code = result.unwrap_or_else(|e| e);
+    fail(code, code as i32)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetAddrInfoExCancel(handle: *const Handle) -> i32 {
+    if handle.is_null() {
+        return fail(6, 6);
+    }
+    let id = unsafe { handle.read() };
+    locked(|n| {
+        if let Some(item) = take(n, id) {
+            item.finish(Err(10111));
+            0
+        } else {
+            fail(6, 6)
+        }
+    })
+}

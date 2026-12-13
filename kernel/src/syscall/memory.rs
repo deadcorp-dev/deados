@@ -78,6 +78,13 @@ impl RangeOperands {
         Ok((read(self.base)?, read(self.size)?))
     }
 
+    fn prepare(&self, world: &mut World, caller: usize) -> Result<(), u32> {
+        for address in [self.base, self.size] {
+            world.prepare_user_write(caller, address, self.word).map_err(|_| FAULT)?;
+        }
+        Ok(())
+    }
+
     fn check_width(&self, base: u64, size: u64) -> Result<(), u32> {
         if self.word == 4 && (base | size) > u64::from(u32::MAX) {
             return Err(CONFLICT);
@@ -113,22 +120,65 @@ fn page_range(base: u64, bytes: u64) -> Result<(u64, u64), u32> {
         .ok_or(INVALID)?;
     Ok((start, end - start))
 }
-fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
-    if frame.r10 != u64::MAX || frame.r8 != 0 {
+/// Keep operand storage in the caller's address space even when a
+/// creator supplies a private startup buffer to a suspended child.
+fn allocation_owner(world: &World, caller: usize, handle: u64) -> Result<usize, u32> {
+    if handle == u64::MAX {
+        return Ok(caller);
+    }
+    let child = target(world, caller, handle, 8)?; // PROCESS_VM_OPERATION
+    if child == caller {
         return Err(UNSUPPORTED);
     }
+    world.check_startup_child(caller, child)?;
+    Ok(child)
+}
+
+fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
+    if frame.r8 != 0 {
+        return Err(UNSUPPORTED);
+    }
+    let slot = allocation_owner(world, caller, frame.r10)?;
     let operands = RangeOperands::new(frame, frame.r9);
-    let (requested, bytes) = operands.capture(world, slot)?;
+    let (requested, bytes) = operands.capture(world, caller)?;
     let flags: u64 = world
-        .read(slot, frame.rsp.checked_add(40).ok_or(FAULT)?)
+        .read(caller, frame.rsp.checked_add(40).ok_or(FAULT)?)
         .map_err(|_| FAULT)?;
     let protection: u64 = world
-        .read(slot, frame.rsp.checked_add(48).ok_or(FAULT)?)
+        .read(caller, frame.rsp.checked_add(48).ok_or(FAULT)?)
         .map_err(|_| FAULT)?;
     if flags & !0x3000 != 0 || flags & 0x3000 == 0 {
         return Err(UNSUPPORTED);
     }
     let protection = protect(protection)?;
+    if protection.executable() && world.task(slot).prohibit_dynamic_code {
+        return Err(0xc0000604);
+    }
+    if slot != caller {
+        // The separate reservation may acquire demand-zero pages, but
+        // never becomes a destination for transfers from another process.
+        let child = world.task(slot);
+        let allowed = match (flags, protection) {
+            (0x1000, _) if requested != 0 => !protection.executable(),
+            (0x1000 | 0x3000, Protection::ReadWrite) => {
+                child.startup_data.is_none() && requested == 0
+            }
+            (0x2000, Protection::NoAccess) => child.startup_reservation.is_none(),
+            _ => false,
+        };
+        if !allowed || bytes > 65536 {
+            if crate::init::trace_loader() {
+                let _ = writeln!(
+                    crate::drivers::serial::Serial::emergency(),
+                    "deados: unsupported startup allocation pid={} bytes={bytes} flags={flags:#x} protection={protection:?}",
+                    world.pids[slot]
+                );
+            }
+            return Err(UNSUPPORTED);
+        }
+        operands.prepare(world, caller)?;
+    }
+    let priority = world.allocation_priority(slot);
     let reserve = flags & 0x2000 != 0 || requested == 0;
     let (base, count, pending) = if reserve {
         let region = world
@@ -150,11 +200,33 @@ fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> 
         (base, count, None)
     };
     operands.check_width(base, count)?;
+    let mut added = 0u16;
+    if slot != caller {
+        if count > 65536 {
+            return Err(UNSUPPORTED);
+        }
+        if !reserve {
+            let child = world.task(slot);
+            if !child.startup_reservation.is_some_and(|region| region.contains(base, count)) {
+                return Err(CONFLICT);
+            }
+            // Only admit zero-filled pages and identical recommits. On
+            // output failure retire just the newly charged pages.
+            let space = child.space.as_ref().unwrap();
+            for (index, page) in (base..base + count).step_by(4096).enumerate() {
+                match space.protection_run(page, page + 4096).0 {
+                    None => added |= 1 << index,
+                    Some(old) if old == protection => {}
+                    Some(_) => return Err(UNSUPPORTED),
+                }
+            }
+        }
+    }
     if flags & 0x1000 != 0 {
-        if !protection.writable() && operands.overlaps(base, count) {
+        if slot == caller && !protection.writable() && operands.overlaps(base, count) {
             return Err(INVALID);
         }
-        let mut result = world.edit_space(slot, |edit| edit.commit_zeroed(base, count, protection));
+        let mut result = world.edit_space(slot, |edit| edit.commit_private(base, count, protection, priority));
         // Admission is transactional, including cleanup of unused metadata
         // and hardware tables. Retry once after reclaiming ordinary RAM.
         if matches!(
@@ -164,7 +236,7 @@ fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> 
             ))
         ) && world.reclaim_commit_metadata((count / 4096) as usize)
         {
-            result = world.edit_space(slot, |edit| edit.commit_zeroed(base, count, protection));
+            result = world.edit_space(slot, |edit| edit.commit_private(base, count, protection, priority));
         }
         result.map_err(space_error)?;
     }
@@ -175,7 +247,30 @@ fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> 
             .insert(region)
             .expect("admitted reservation on sole syscall lane");
     }
-    operands.publish(world, slot, base, count)?;
+    if let Err(status) = operands.publish(world, caller, base, count) {
+        if slot != caller && reserve {
+            world.edit_space(slot, |edit| edit.unmap_range(base, count))
+                .map_err(space_error)?;
+            world.task_mut(slot).regions.release(base).map_err(region_error)?;
+        } else if added != 0 {
+            world.edit_space(slot, |edit| {
+                for (index, page) in (base..base + count).step_by(4096).enumerate() {
+                    if added & (1 << index) != 0 {
+                        edit.unmap_range(page, 4096)?;
+                    }
+                }
+                Ok(())
+            }).map_err(space_error)?;
+        }
+        return Err(status);
+    }
+    if slot != caller && reserve {
+        if protection == Protection::NoAccess {
+            world.task_mut(slot).startup_reservation = pending;
+        } else {
+            world.task_mut(slot).startup_data = pending;
+        }
+    }
     let _ = writeln!(
         crate::drivers::serial::Serial::emergency(),
         "deados: VM allocated pid={} base={base:#x} bytes={count} reserve={reserve} commit={}",
@@ -184,12 +279,10 @@ fn allocate(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> 
     );
     Ok(())
 }
-fn free(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
-    if frame.r10 != u64::MAX {
-        return Err(UNSUPPORTED);
-    }
+fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
+    let slot = allocation_owner(world, caller, frame.r10)?;
     let operands = RangeOperands::new(frame, frame.r8);
-    let (requested, size) = operands.capture(world, slot)?;
+    let (requested, size) = operands.capture(world, caller)?;
     if !matches!(frame.r9, 0x4000 | 0x8000) {
         return Err(UNSUPPORTED);
     }
@@ -212,7 +305,15 @@ fn free(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
     }
     operands.check_width(base, bytes)?;
     // Both output operands must remain writable when the operation completes.
-    if operands.overlaps(base, bytes) {
+    if slot != caller {
+        let child = world.task(slot);
+        if frame.r9 != 0x8000
+            || !(child.startup_data == Some(region) || child.startup_reservation == Some(region))
+        {
+            return Err(UNSUPPORTED);
+        }
+        operands.prepare(world, caller)?;
+    } else if operands.overlaps(base, bytes) {
         return Err(INVALID);
     }
     world
@@ -225,7 +326,15 @@ fn free(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
             .release(region.base)
             .expect("retired private reservation");
     }
-    operands.publish(world, slot, base, bytes)?;
+    if slot != caller {
+        let child = world.task_mut(slot);
+        if child.startup_reservation == Some(region) {
+            child.startup_reservation = None;
+        } else {
+            child.startup_data = None;
+        }
+    }
+    operands.publish(world, caller, base, bytes)?;
     let _ = writeln!(
         crate::drivers::serial::Serial::emergency(),
         "deados: VM freed pid={} base={base:#x} bytes={bytes} kind={:#x}",
@@ -273,11 +382,20 @@ fn change_protection(world: &mut World, caller: usize, frame: &Context) -> Resul
     let (base, bytes) = page_range(requested, size)?;
     operands.check_width(base, bytes)?;
     let target = target(world, caller, frame.r10, 8)?; // PROCESS_VM_OPERATION
+    if protection.executable() && world.task(target).prohibit_dynamic_code {
+        return Err(0xc0000604);
+    }
     let region = world
         .task(target)
         .regions
         .containing(base, bytes)
         .ok_or(CONFLICT)?;
+    if target != caller
+        && (world.task(target).startup_reservation == Some(region)
+            || (world.task(target).startup_data == Some(region) && protection.executable()))
+    {
+        return Err(UNSUPPORTED);
+    }
     let image = region.kind == deados_kernel::memory::RegionKind::Image && target == caller;
     if !region.private() && !image {
         return Err(UNSUPPORTED);
@@ -482,4 +600,102 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> u32 {
             status
         }
     }
+}
+
+/// Private residency transport. Query writes one pointer-sized PSAPI
+/// attribute word. Other operations take a byte count in the same slot.
+pub(crate) fn residency(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
+    let op = frame.rdx;
+    let slot = match op {
+        0 => target(world, caller, frame.r10, 0x400)?,
+        3 => target(world, caller, frame.r10, 0x8)?,
+        1 | 2 | 4 if frame.r10 == u64::MAX => caller,
+        _ => return Err(INVALID),
+    };
+    let address = frame.r8;
+    let task = world.task(slot);
+    let space = task.space.as_ref().unwrap();
+    if op == 0 {
+        let flags = if address & !4095 == deados_paging::SYSTEM_DATA {
+            1 | (2 << 4) | (1 << 15)
+        } else if let Some((protection, locked, shared)) = space.residency(address) {
+            1 | (protection.win32() << 4) | (u32::from(shared) << 15) | (u32::from(locked) << 22)
+        } else {
+            0
+        };
+        return if frame.is_compat() {
+            world.write(caller, frame.r9, &flags)
+        } else {
+            world.write(caller, frame.r9, &u64::from(flags))
+        }.map_err(|_| FAULT);
+    }
+    let (base, bytes) = page_range(address, frame.r9)?;
+    if !task.regions.containing(base, bytes).is_some_and(|region| region.private()) {
+        return Err(INVALID);
+    }
+    if op == 2 {
+        return world.edit_space(slot, |e| e.set_private_lock(base, bytes, false))
+            .map_err(|_| 0xc000002au32); // STATUS_NOT_LOCKED
+    }
+    if op == 4 {
+        if address != base || frame.r9 != bytes {
+            return Err(INVALID);
+        }
+        let (protection, end) = space.protection_run(base, base + bytes);
+        if protection != Some(Protection::ReadWrite) || end != base + bytes
+            || (base..end).step_by(4096).any(|p| space.residency(p).is_some_and(|v| v.1))
+        {
+            return Err(INVALID);
+        }
+        // Keep the commitment and invalidate the old contents. Demand-zero
+        // pages already have the desired state and require no physical page.
+        let zero = [0u8; 4096];
+        for page in (base..end).step_by(4096) {
+            if !world.task(slot).space.as_ref().unwrap().is_demand(page) {
+                world.copy_to_user(slot, page, &zero).map_err(|_| FAULT)?;
+            }
+        }
+        return Ok(());
+    }
+    if op == 1 && bytes > 256 * 4096 {
+        return Err(0xc00000a1); // STATUS_WORKING_SET_QUOTA
+    }
+    world.prepare_user_access(slot, base, bytes, Access::Read).map_err(|_| FAULT)?;
+    if op == 1 {
+        world.edit_space(slot, |e| e.set_private_lock(base, bytes, true))
+            .map_err(|e| match e {
+                SpaceError::Capacity => 0xc00000a1,
+                _ => INVALID,
+            })?;
+    }
+    Ok(())
+}
+
+/// Access-checked process policies, indexed by live process identity.
+pub(crate) fn policy(world: &mut World, caller: usize, frame: &Context) -> Result<u32, u32> {
+    let arg = u32::try_from(frame.r8).map_err(|_| INVALID)?;
+    let op = frame.rdx;
+    let slot = match op {
+        0 | 5 => target(world, caller, frame.r10, 0x1000 | 0x400)?,
+        1 => target(world, caller, frame.r10, 0x200)?,
+        2 => target(world, caller, frame.r10, 0x400)?,
+        3 | 4 if frame.r10 == u64::MAX => caller,
+        _ => return Err(INVALID),
+    };
+    let task = world.task_mut(slot);
+    match op {
+        0 => return Ok(u32::from(task.memory_priority)),
+        1 if (1..=5).contains(&arg) => task.memory_priority = arg as u8,
+        2 => return Ok(u32::from(task.prohibit_dynamic_code)),
+        3 if arg > 1 => return Err(UNSUPPORTED),
+        3 if arg == 0 && task.prohibit_dynamic_code => return Err(0xc0000022),
+        3 => task.prohibit_dynamic_code = arg != 0,
+        4 if arg <= 0x3ff && frame.r9 <= 1 => task.shutdown_level = arg,
+        5 => return Ok(match task.layout {
+            deados_kernel::memory::UserLayout::Native64 => 0x8664,
+            deados_kernel::memory::UserLayout::Compat32 => 0x14c,
+        }),
+        _ => return Err(INVALID),
+    }
+    Ok(0)
 }

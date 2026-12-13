@@ -1,6 +1,6 @@
 //! In-process MMDevice activation and polling WASAPI render provider.
 #[path = "resample.rs"]
-mod resample;
+pub(crate) mod resample;
 use crate::{CoTaskMemAlloc, CoTaskMemFree, native};
 use core::{
     cell::UnsafeCell,
@@ -88,7 +88,7 @@ impl State {
         Ok(())
     }
 }
-fn transport(op: u64, buffer: *mut u8, frames: u32) -> Result<u32, i32> {
+pub(crate) fn transport(op: u64, buffer: *mut u8, frames: u32) -> Result<u32, i32> {
     let value = native(abi::AUDIO_RENDER, op, buffer as u64, u64::from(frames));
     if value == 0 || value > u64::from(abi::AUDIO_FRAMES) + 1 {
         Err(LOST)
@@ -96,7 +96,7 @@ fn transport(op: u64, buffer: *mut u8, frames: u32) -> Result<u32, i32> {
         Ok(value as u32 - 1)
     }
 }
-fn command(op: u64) -> Result<u32, i32> {
+pub(crate) fn command(op: u64) -> Result<u32, i32> {
     transport(op, null_mut(), 0)
 }
 
@@ -402,7 +402,7 @@ const MIX: WaveExtensible = WaveExtensible {
     mask: 3,
     subtype: SUBTYPE_PCM,
 };
-unsafe fn accepts(format: *const WaveFormat, rate: u32) -> bool {
+pub(crate) unsafe fn accepts(format: *const WaveFormat, rate: u32) -> bool {
     // WAVE_FORMAT_PCM callers may supply a 16-byte PCMWAVEFORMAT.
     unsafe {
         if (*format).channels != 2

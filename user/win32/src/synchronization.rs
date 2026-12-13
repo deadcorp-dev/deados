@@ -568,7 +568,31 @@ pub unsafe extern "system" fn DeleteCriticalSection(section: *mut CriticalSectio
         });
     }
 }
-const EXCLUSIVE: usize = usize::MAX;
+// Only a contended lock needs a kernel wake. Publish the waiter bit
+// before compare-and-park so that the last holder cannot miss a sleeper.
+const WAITERS: usize = 1 << (usize::BITS - 1);
+const EXCLUSIVE: usize = WAITERS - 1;
+unsafe fn wait_srw(word: &AtomicUsize, shared: bool) {
+    let current = word.load(Ordering::Relaxed);
+    let holders = current & !WAITERS;
+    if holders == 0 || (shared && holders < EXCLUSIVE - 1) {
+        return;
+    }
+    let marked = current | WAITERS;
+    if current != marked
+        && word.compare_exchange(current, marked, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    unsafe {
+        WaitOnAddress(
+            word.as_ptr().cast(),
+            (&raw const marked).cast(),
+            core::mem::size_of::<usize>(),
+            u32::MAX,
+        );
+    }
+}
 unsafe fn srw<'a>(lock: *mut SrwLock) -> &'a AtomicUsize {
     unsafe { AtomicUsize::from_ptr(&raw mut (*lock).ptr) }
 }
@@ -590,7 +614,7 @@ pub unsafe extern "system" fn TryAcquireSRWLockExclusive(lock: *mut SrwLock) -> 
 pub unsafe extern "system" fn TryAcquireSRWLockShared(lock: *mut SrwLock) -> u8 {
     let word = unsafe { srw(lock) };
     let mut current = word.load(Ordering::Relaxed);
-    while current < EXCLUSIVE - 1 {
+    while (current & !WAITERS) < EXCLUSIVE - 1 {
         match word.compare_exchange_weak(current, current + 1, Ordering::Acquire, Ordering::Relaxed)
         {
             Ok(_) => return 1,
@@ -606,16 +630,7 @@ pub unsafe extern "system" fn AcquireSRWLockExclusive(lock: *mut SrwLock) {
             if TryAcquireSRWLockExclusive(lock) != 0 {
                 return;
             }
-            let word = srw(lock);
-            let observed = word.load(Ordering::Relaxed);
-            if observed != 0 {
-                WaitOnAddress(
-                    word.as_ptr().cast(),
-                    (&raw const observed).cast(),
-                    core::mem::size_of::<usize>(),
-                    u32::MAX,
-                );
-            }
+            wait_srw(srw(lock), false);
         }
     }
 }
@@ -626,33 +641,33 @@ pub unsafe extern "system" fn AcquireSRWLockShared(lock: *mut SrwLock) {
             if TryAcquireSRWLockShared(lock) != 0 {
                 return;
             }
-            let word = srw(lock);
-            let observed = word.load(Ordering::Relaxed);
-            if observed >= EXCLUSIVE - 1 {
-                WaitOnAddress(
-                    word.as_ptr().cast(),
-                    (&raw const observed).cast(),
-                    core::mem::size_of::<usize>(),
-                    u32::MAX,
-                );
-            }
+            wait_srw(srw(lock), true);
         }
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ReleaseSRWLockExclusive(lock: *mut SrwLock) {
     let word = unsafe { srw(lock) };
-    word.store(0, Ordering::Release);
-    unsafe {
-        WakeByAddressAll(word.as_ptr().cast());
+    if word.swap(0, Ordering::Release) & WAITERS != 0 {
+        unsafe { WakeByAddressAll(word.as_ptr().cast()) };
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ReleaseSRWLockShared(lock: *mut SrwLock) {
     let word = unsafe { srw(lock) };
-    if word.fetch_sub(1, Ordering::Release) == 1 {
-        unsafe {
-            WakeByAddressAll(word.as_ptr().cast());
+    let mut current = word.load(Ordering::Relaxed);
+    loop {
+        // Remove the waiter bit atomically with the final shared holder.
+        let last = current & !WAITERS == 1;
+        let next = if last { 0 } else { current.wrapping_sub(1) };
+        match word.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => {
+                if last && current & WAITERS != 0 {
+                    unsafe { WakeByAddressAll(word.as_ptr().cast()) };
+                }
+                return;
+            }
+            Err(actual) => current = actual,
         }
     }
 }

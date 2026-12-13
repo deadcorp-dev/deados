@@ -52,8 +52,10 @@ pub unsafe extern "system" fn GetFileTime(
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetFileType(file: Handle) -> u32 {
-    if crate::streams::pipe(file) {
-        return 3;
+    match crate::channels::kind(file) {
+        1 | 2 => return 3,
+        3 => return 2,
+        _ => {}
     }
     if crate::console::owns_handle(file) {
         return 2;

@@ -104,10 +104,19 @@ pub unsafe extern "system" fn NtQuerySection(
 unsafe fn named<R>(
     name: *const u16,
     open_if: bool,
+    descriptor: *const c_void,
     op: impl FnOnce(*const ObjectAttributes) -> R,
 ) -> Result<R, u32> {
-    if name.is_null() {
-        return Ok(op(ptr::null()));
+    if name.is_null() || unsafe { name.read() } == 0 {
+        let attributes = ObjectAttributes {
+            length: core::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: ptr::null_mut(),
+            object_name: ptr::null(),
+            attributes: 0,
+            security_descriptor: descriptor,
+            security_quality_of_service: ptr::null(),
+        };
+        return Ok(op(if descriptor.is_null() { ptr::null() } else { &attributes }));
     }
     let mut leaf = [0u16; 260];
     let mut count = 0;
@@ -118,9 +127,6 @@ unsafe fn named<R>(
         }
         leaf[count] = unit;
         count += 1;
-    }
-    if count == 0 {
-        return Ok(op(ptr::null()));
     }
     if count == leaf.len() {
         return Err(123);
@@ -154,7 +160,7 @@ unsafe fn named<R>(
         root_directory: ptr::null_mut(),
         object_name: &string,
         attributes: if open_if { 0x80 } else { 0 },
-        security_descriptor: ptr::null(),
+        security_descriptor: descriptor,
         security_quality_of_service: ptr::null(),
     };
     Ok(op(&attributes))
@@ -168,9 +174,19 @@ pub unsafe extern "system" fn CreateFileMappingW(
     low: u32,
     name: *const u16,
 ) -> Handle {
+    use deados_bindings::SecurityAttributes as Attributes;
+    let mut descriptor = ptr::null();
     if !security.is_null() {
-        unsafe { SetLastError(50) };
-        return 0;
+        let attrs = security.cast::<Attributes>();
+        if unsafe { (*attrs).length } as usize != size_of::<Attributes>() {
+            unsafe { SetLastError(87) };
+            return 0;
+        }
+        if unsafe { (*attrs).inherit } != 0 || cfg!(target_pointer_width = "32") {
+            unsafe { SetLastError(50) };
+            return 0;
+        }
+        descriptor = unsafe { (*attrs).descriptor };
     }
     let allocation = protect & !0xff;
     if !matches!(allocation, 0 | 0x08000000 | 0x01000000) {
@@ -202,7 +218,7 @@ pub unsafe extern "system" fn CreateFileMappingW(
     }
     let file = if file == usize::MAX { 0 } else { file };
     let status = unsafe {
-        named(name, true, |attributes| {
+        named(name, true, descriptor, |attributes| {
             NtCreateSection(
                 &mut handle,
                 desired,
@@ -262,7 +278,7 @@ pub unsafe extern "system" fn OpenFileMappingW(
         access
     };
     let status = unsafe {
-        named(name, false, |attrs| {
+        named(name, false, ptr::null(), |attrs| {
             NtOpenSection(&mut handle, desired, attrs)
         })
     };

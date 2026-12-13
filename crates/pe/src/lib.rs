@@ -2,11 +2,13 @@
 //! Parsed file metadata remains immutable throughout mapping and relocation.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod assembly;
 mod exports;
 mod image;
 mod imports;
 mod metadata;
 pub mod resources;
+pub mod version;
 mod tls;
 pub mod unwind;
 pub use exports::Export;

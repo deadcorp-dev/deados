@@ -1,6 +1,6 @@
 //! Selected Win32 process APIs over actual per-process PEB/TEB and parameters.
-use crate::{ProcessInformation, SetLastError, StartupInfo, native};
 use crate::arch::{ProcessParameters, parameters};
+use crate::{ProcessInformation, SetLastError, StartupInfo, native};
 use core::{ffi::c_void, mem::offset_of, ptr, slice};
 use deados_parameters::environment::{Block, View};
 // Publish a single process-lifetime ANSI view. Concurrent first callers
@@ -60,7 +60,13 @@ pub unsafe extern "system" fn GetStdHandle(kind: u32) -> crate::Handle {
         unsafe { SetLastError(87) };
         return usize::MAX;
     };
-    unsafe { parameters().cast::<u8>().add(offset).cast::<crate::Handle>().read() }
+    unsafe {
+        parameters()
+            .cast::<u8>()
+            .add(offset)
+            .cast::<crate::Handle>()
+            .read()
+    }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetStdHandle(kind: u32, handle: crate::Handle) -> i32 {
@@ -122,6 +128,17 @@ pub unsafe extern "system" fn TerminateProcess(process: crate::Handle, code: u32
         0
     } else {
         1
+    }
+}
+
+pub(crate) fn startup_show(request: i32) -> i32 {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    let params = unsafe { &*parameters() };
+    if params.window[7] & 1 != 0 && (FIRST.swap(false, Ordering::Relaxed) || request == 10) {
+        params.window[8] as i32
+    } else {
+        request
     }
 }
 
@@ -320,7 +337,10 @@ pub unsafe extern "system" fn GetPriorityClass(process: crate::Handle) -> u32 {
             deados_abi::THREAD_SERVICE,
             14,
             crate::arch::signed(process),
-            0, 0, 0, 0,
+            0,
+            0,
+            0,
+            0,
         )
     });
     if class == u32::MAX { 0 } else { class }
@@ -334,7 +354,9 @@ pub unsafe extern "system" fn SetPriorityClass(process: crate::Handle, class: u3
                 15,
                 crate::arch::signed(process),
                 u64::from(class),
-                0, 0, 0,
+                0,
+                0,
+                0,
             )
         }) != u32::MAX,
     )
@@ -523,8 +545,7 @@ pub unsafe extern "system" fn WaitForSingleObjectEx(
         } else {
             &raw const ticks
         };
-        let status =
-            crate::ntdll::NtWaitForSingleObject(handle, u8::from(alertable != 0), timeout);
+        let status = crate::ntdll::NtWaitForSingleObject(handle, u8::from(alertable != 0), timeout);
         if status < 0 {
             SetLastError(crate::files::status_error(status));
             return u32::MAX;
@@ -718,9 +739,70 @@ pub unsafe extern "system" fn CreateProcessW(
     information: *mut ProcessInformation,
 ) -> i32 {
     unsafe {
+        create_process(
+            0,
+            application,
+            command,
+            process_attributes,
+            thread_attributes,
+            inherit,
+            flags,
+            environment,
+            directory,
+            startup,
+            information,
+        )
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateProcessAsUserW(
+    token: crate::Handle,
+    application: *const u16,
+    command: *mut u16,
+    process_attributes: *const c_void,
+    thread_attributes: *const c_void,
+    inherit: i32,
+    flags: u32,
+    environment: *const c_void,
+    directory: *const u16,
+    startup: *const StartupInfo,
+    information: *mut ProcessInformation,
+) -> i32 {
+    unsafe {
+        create_process(
+            token,
+            application,
+            command,
+            process_attributes,
+            thread_attributes,
+            inherit,
+            flags,
+            environment,
+            directory,
+            startup,
+            information,
+        )
+    }
+}
+unsafe fn create_process(
+    token: crate::Handle,
+    application: *const u16,
+    command: *mut u16,
+    process_attributes: *const c_void,
+    thread_attributes: *const c_void,
+    inherit: i32,
+    flags: u32,
+    environment: *const c_void,
+    directory: *const u16,
+    startup: *const StartupInfo,
+    information: *mut ProcessInformation,
+) -> i32 {
+    unsafe {
+        let extended = flags & 0x80000 != 0;
+        let suspended = u32::from(flags & 4 != 0);
+        let flags = flags & !0x8000c;
         if !process_attributes.is_null()
             || !thread_attributes.is_null()
-            || inherit != 0
             || flags & !(0x400 | deados_abi::PRIORITY_CLASS_MASK) != 0
         {
             SetLastError(50);
@@ -728,16 +810,53 @@ pub unsafe extern "system" fn CreateProcessW(
         }
         if information.is_null()
             || startup.is_null()
-            || (*startup).size as usize != core::mem::size_of::<StartupInfo>()
+            || (*startup).size as usize
+                != core::mem::size_of::<StartupInfo>() + usize::from(extended) * size_of::<usize>()
         {
             SetLastError(87);
             return 0;
         }
+        let mut options = deados_abi::SpawnOptions {
+            suspended,
+            ..Default::default()
+        };
+        options.token = match u32::try_from(token) {
+            Ok(v) => v,
+            Err(_) => {
+                SetLastError(6);
+                return 0;
+            }
+        };
+        if extended {
+            let list = startup
+                .add(1)
+                .cast::<*const crate::attributes::List>()
+                .read();
+            if let Err(e) = crate::attributes::validate(list, &mut options) {
+                SetLastError(e);
+                return 0;
+            }
+        }
+        if (inherit != 0) != (options.handle_count != 0) {
+            SetLastError(if inherit != 0 { 50 } else { 87 });
+            return 0;
+        }
         let startup = &*startup;
+        options.startup_flags = startup.flags;
+        options.show = u32::from(startup.show);
+        if !startup.desktop.is_null() {
+            let Some(name) = units(startup.desktop, 255) else {
+                SetLastError(87);
+                return 0;
+            };
+            if !name.is_empty() {
+                options.desktop = startup.desktop as u64;
+                options.desktop_units = name.len() as u32;
+            }
+        }
         if !startup.reserved.is_null()
-            || !startup.desktop.is_null()
             || !startup.title.is_null()
-            || startup.flags != 0
+            || !options.valid_window()
             || startup.x != 0
             || startup.y != 0
             || startup.width != 0
@@ -745,7 +864,6 @@ pub unsafe extern "system" fn CreateProcessW(
             || startup.x_count != 0
             || startup.y_count != 0
             || startup.fill != 0
-            || startup.show != 0
             || startup.reserved_bytes != 0
             || !startup.reserved_data.is_null()
             || startup.input != 0
@@ -810,7 +928,12 @@ pub unsafe extern "system" fn CreateProcessW(
             output: information as u64,
             ..deados_abi::Spawn::default()
         };
-        let result = native(deados_abi::SPAWN, (&raw const packet) as u64, 0, 0);
+        let result = native(
+            deados_abi::SPAWN,
+            (&raw const packet) as u64,
+            (&raw const options) as u64,
+            0,
+        );
         if result != 0 {
             SetLastError(if result > u32::MAX as u64 {
                 998
@@ -873,8 +996,12 @@ pub unsafe extern "system" fn CreateProcessA(
     } else {
         (flags | 0x400, block.as_ptr().cast())
     };
-    // A and W share the layout. The common path only admits null startup
-    // string fields, and captures the command line without modifying it.
+    // The W path can now read the desktop string. Never reinterpret
+    // an ANSI desktop name as UTF-16 through the shared layout.
+    if !startup.is_null() && unsafe { !(*startup).desktop.is_null() } {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
     const _: () = {
         use deados_bindings::StartupInfoA;
         assert!(size_of::<StartupInfoA>() == size_of::<StartupInfo>());
@@ -934,4 +1061,107 @@ pub unsafe extern "system" fn SetThreadExecutionState(flags: u32) -> u32 {
         return 0;
     }
     previous
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WriteProcessMemory(
+    process: crate::Handle,
+    destination: *mut c_void,
+    source: *const c_void,
+    bytes: usize,
+    copied: *mut usize,
+) -> i32 {
+    let args = [
+        source as u64,
+        destination as u64,
+        bytes as u64,
+        copied as u64,
+    ];
+    let status = unsafe {
+        crate::ntdll::invoke(
+            deados_abi::SELF_PROCESS_SERVICE,
+            0,
+            crate::arch::signed(process),
+            args.as_ptr() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    if status < 0 {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+        return 0;
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FlushInstructionCache(
+    process: crate::Handle,
+    _base: *const c_void,
+    _size: usize,
+) -> i32 {
+    if process != usize::MAX {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    crate::arch::serialize_instructions();
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateRemoteThreadEx(
+    process: crate::Handle,
+    attributes: *const c_void,
+    stack_bytes: usize,
+    entry: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+    parameter: *mut c_void,
+    flags: u32,
+    list: *const c_void,
+    tid: *mut u32,
+) -> crate::Handle {
+    if !list.is_null() {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    // Reuse the same kernel-enforced caller-only process check.
+    unsafe {
+        CreateRemoteThread(
+            process,
+            attributes,
+            stack_bytes,
+            entry,
+            parameter,
+            flags,
+            tid,
+        )
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateRemoteThread(
+    process: crate::Handle,
+    attributes: *const c_void,
+    stack_bytes: usize,
+    entry: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+    parameter: *mut c_void,
+    flags: u32,
+    tid: *mut u32,
+) -> crate::Handle {
+    let status = unsafe {
+        crate::ntdll::invoke(
+            deados_abi::SELF_PROCESS_SERVICE,
+            1,
+            crate::arch::signed(process),
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if status < 0 {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+        return 0;
+    }
+    unsafe { CreateThread(attributes, stack_bytes, entry, parameter, flags, tid) }
 }

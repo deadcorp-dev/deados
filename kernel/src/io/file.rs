@@ -177,7 +177,7 @@ impl<'a> FileDescription<'a> {
         if share & !7 != 0 || options & 0x41 == 0x41 || options & 0x30 == 0x30 {
             return Err(FileError::Parameter);
         }
-        if options & !0x4071 != 0 {
+        if options & !0x5071 != 0 || options & 0x1000 != 0 && kind != Kind::File {
             return Err(FileError::Unsupported);
         }
         let access = check_access(
@@ -192,6 +192,9 @@ impl<'a> FileDescription<'a> {
         )
         .map_err(|_| FileError::Access)?
         .mask();
+        if options & 0x1000 != 0 && access & 0x10000 == 0 {
+            return Err(FileError::Parameter);
+        }
         if options & 0x30 != 0 && access & 0x100000 == 0 {
             return Err(FileError::Parameter);
         }
@@ -253,7 +256,8 @@ impl<'a> FileDescription<'a> {
             allowed,
             share: share as u8,
             suppressed_times: [false; 4],
-            options,
+            // Validate delete access above but defer cleanup until publication.
+            options: options & !0x1000,
             position: 0,
             scan: None,
             link_name: [0; 512],
@@ -347,6 +351,10 @@ impl<'a> FileDescription<'a> {
         }
         basic.mark_archived();
         basic
+    }
+    /// Arm deletion only after the open and any initial overwrite succeed.
+    pub fn arm_delete_on_close(&mut self) {
+        self.options |= 0x1000;
     }
     pub fn options(&self) -> u32 {
         self.options

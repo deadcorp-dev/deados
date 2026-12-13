@@ -20,7 +20,7 @@ MACHINES = {
 }
 # Interfaces the i386 Windows ABI does not define: table-based unwinding and
 # the C scope handler are AMD64 contracts.
-AMD64_ONLY = {"RtlLookupFunctionEntry", "RtlVirtualUnwind", "RtlUnwindEx", "__C_specific_handler"}
+AMD64_ONLY = {"RtlAddFunctionTable", "RtlDeleteFunctionTable", "RtlLookupFunctionEntry", "RtlVirtualUnwind", "RtlUnwindEx", "__C_specific_handler"}
 # The owned msvcrt.dll implements AMD64 scope handling only.
 X86_ABSENT = {"msvcrt.dll"}
 PROVIDER_ORDINALS = {
@@ -28,6 +28,7 @@ PROVIDER_ORDINALS = {
     ("ws2_32.dll", "bind"): 2,
     ("ws2_32.dll", "closesocket"): 3,
     ("ws2_32.dll", "connect"): 4,
+    ("ws2_32.dll", "getpeername"): 5,
     ("ws2_32.dll", "getsockname"): 6,
     ("ws2_32.dll", "getsockopt"): 7,
     ("ws2_32.dll", "htonl"): 8,
@@ -36,6 +37,7 @@ PROVIDER_ORDINALS = {
     ("ws2_32.dll", "inet_addr"): 11,
     ("ws2_32.dll", "inet_ntoa"): 12,
     ("ws2_32.dll", "listen"): 13,
+    ("ws2_32.dll", "ntohl"): 14,
     ("ws2_32.dll", "ntohs"): 15,
     ("ws2_32.dll", "recv"): 16,
     ("ws2_32.dll", "recvfrom"): 17,
@@ -58,17 +60,30 @@ PROVIDER_ORDINALS = {
     ("shell32.dll", "RunFileDlg"): 61,
     ("shell32.dll", "IsUserAnAdmin"): 680,
     ("shlwapi.dll", "IsCharSpaceW"): 29,
+    ("shlwapi.dll", "QISearch"): 219,
+    ("shlwapi.dll", "IsOS"): 437,
     ("oleaut32.dll", "SysAllocString"): 2,
     ("oleaut32.dll", "SysAllocStringLen"): 4,
     ("oleaut32.dll", "SysFreeString"): 6,
     ("oleaut32.dll", "SysStringLen"): 7,
     ("oleaut32.dll", "VariantInit"): 8,
     ("oleaut32.dll", "VariantClear"): 9,
+    ("oleaut32.dll", "VariantCopy"): 10,
     ("oleaut32.dll", "SafeArrayDestroy"): 16,
+    ("oleaut32.dll", "SafeArrayGetDim"): 17,
+    ("oleaut32.dll", "SafeArrayGetUBound"): 19,
+    ("oleaut32.dll", "SafeArrayGetLBound"): 20,
     ("oleaut32.dll", "SafeArrayAccessData"): 23,
     ("oleaut32.dll", "SafeArrayUnaccessData"): 24,
+    ("oleaut32.dll", "SafeArrayGetElement"): 25,
+    ("oleaut32.dll", "SafeArrayPutElement"): 26,
     ("oleaut32.dll", "SafeArrayCopy"): 27,
     ("oleaut32.dll", "DispGetParam"): 28,
+    ("oleaut32.dll", "SafeArrayGetVartype"): 77,
+    ("oleaut32.dll", "SysStringByteLen"): 149,
+    ("oleaut32.dll", "SysAllocStringByteLen"): 150,
+    ("oleaut32.dll", "LoadRegTypeLib"): 162,
+    ("oleaut32.dll", "VarBstrCmp"): 314,
     ("oleaut32.dll", "SafeArrayCreateVector"): 411,
 }
 
@@ -111,6 +126,45 @@ def build():
     providers = build_machine("x64")
     build_machine("x86")
     return providers
+
+
+def base_version_resource(directory, library, machine):
+    """Use the same NT compatibility version as the boot profile and PEB."""
+    from resources import build as build_resources
+    registry = json.loads((ROOT / "boot/registry.json").read_text(encoding="utf-8"))
+    profile = registry["SOFTWARE"][r"Microsoft\Windows NT\CurrentVersion"]
+    parts = [int(profile[field]["data"]) for field in (
+        "CurrentMajorVersionNumber", "CurrentMinorVersionNumber", "CurrentBuildNumber"
+    )] + [0]
+    if not all(0 <= n <= 65535 for n in parts):
+        raise ValueError("NT file version components must fit in WORDs")
+    version = ".".join(map(str, parts))
+    numbers = ",".join(map(str, parts))
+    source = directory / (library + ".rc")
+    source.write_text(fr"""1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEOS 0x40004
+FILETYPE 2
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "ProductName", "DeadOS\0"
+            VALUE "FileDescription", "DeadOS base API provider\0"
+            VALUE "OriginalFilename", "{library}\0"
+            VALUE "FileVersion", "{version}\0"
+            VALUE "ProductVersion", "{version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+""", encoding="ascii")
+    return build_resources(source, directory / (library + "-version.obj"), machine)
 
 
 def build_machine(machine):
@@ -164,6 +218,8 @@ def build_machine(machine):
             build_crt(ROOT,linker,output,profile["forwarder"](index))
             continue
         resources = []
+        if library in ("kernel32.dll", "kernelbase.dll"):
+            resources.append(str(base_version_resource(definitions, library, machine)))
         if library == 'shell32.dll':
             from resources import build as build_resources
             resources.append(str(build_resources(ROOT/'user/resources/shell32.rc',definitions/'shell32-resources.obj',machine)))

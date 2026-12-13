@@ -1,5 +1,7 @@
 //! Process error modes and top-level exception filters over genuine shared UI.
 mod dispatch;
+mod reporting;
+mod vectored;
 pub use dispatch::{RaiseException, RtlUnwind};
 #[cfg(target_arch = "x86")]
 pub use dispatch::{RtlCaptureContext, RtlRestoreContext};
@@ -88,7 +90,10 @@ pub unsafe extern "system" fn UnhandledExceptionFilter(exception: *mut Exception
                 }
             }
         }
-        if (GetErrorMode() | GetThreadErrorMode()) & 2 == 0 {
+        reporting::report();
+        // The job suppresses the dialog independently of the visible
+        // process mode on the tested NT 10 build.
+        if (GetErrorMode() | GetThreadErrorMode()) & 2 == 0 && mode(2,0)==0 {
             let mut text = crate::text::Text::<160>::new();
             text.push("An unhandled exception (0x");
             let digits = b"0123456789ABCDEF";

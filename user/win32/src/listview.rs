@@ -113,7 +113,7 @@ unsafe fn state(window: Handle) -> *mut View {
     unsafe { GetWindowLongPtrW(window, 0) as *mut View }
 }
 pub(crate) unsafe fn register() -> bool {
-    for i in 0..16 {
+    for i in 0..crate::CLASS_CAPACITY {
         let class = unsafe { (&raw const CLASSES).cast::<Class>().add(i).read() };
         if class.procedure.is_some() && unsafe { equal(class.name.as_ptr(), CLASS.as_ptr()) } {
             return true;

@@ -246,14 +246,17 @@ pub fn to_wide<S: Source<u8> + ?Sized, O: Target<u16> + ?Sized>(
     Ok(output.length)
 }
 
+/// One step of canonical decomposition. The base may itself be composed.
+pub fn decomposition(unit: u16) -> Option<(u16, u16)> {
+    DECOMPOSE.binary_search_by_key(&unit, |v| v.0).ok().map(|i| (DECOMPOSE[i].1, DECOMPOSE[i].2))
+}
+
 fn decompose<O: Target<u16> + ?Sized>(unit: u16, output: &mut Output<O>) -> Result<(), Error> {
-    match DECOMPOSE.binary_search_by_key(&unit, |&(composed, _, _)| composed) {
-        Ok(index) => {
-            let (_, base, mark) = DECOMPOSE[index];
-            decompose(base, output)?;
-            output.push(mark)
-        }
-        Err(_) => output.push(unit),
+    if let Some((base, mark)) = decomposition(unit) {
+        decompose(base, output)?;
+        output.push(mark)
+    } else {
+        output.push(unit)
     }
 }
 
@@ -499,7 +502,8 @@ impl<O: Target<u8> + ?Sized> SingleByteEncoder<'_, O> {
     }
 }
 
-fn compose(base: u16, mark: u16) -> Option<u16> {
+/// Canonical pair from the installed composition table.
+pub fn compose(base: u16, mark: u16) -> Option<u16> {
     COMPOSE
         .binary_search_by_key(&(base, mark), |&(base, mark, _)| (base, mark))
         .ok()

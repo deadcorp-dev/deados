@@ -1,0 +1,249 @@
+# Static AMD64 imports missing at 3906aaa, Chrome 159.0.8154.58.
+# DLL!symbol followed by importing images. Delay imports are excluded.
+crypt32.dll!CertAddCertificateContextToStore chrome.dll
+crypt32.dll!CertAddStoreToCollection chrome.dll
+crypt32.dll!CertCompareCertificateName chrome.dll
+crypt32.dll!CertControlStore chrome.dll
+crypt32.dll!CertFindChainInStore chrome.dll
+crypt32.dll!CertGetEnhancedKeyUsage chrome.dll
+crypt32.dll!CertGetIntendedKeyUsage chrome.dll
+crypt32.dll!CertGetNameStringW chrome.dll
+crypt32.dll!CertOpenSystemStoreW chrome.dll
+crypt32.dll!CertVerifyTimeValidity chrome.dll
+crypt32.dll!CryptAcquireCertificatePrivateKey chrome.dll
+crypt32.dll!CryptMsgClose chrome.dll
+crypt32.dll!CryptMsgGetParam chrome.dll
+crypt32.dll!CryptProtectData chrome.dll
+crypt32.dll!CryptProtectMemory chrome.dll
+crypt32.dll!CryptQueryObject chrome.dll
+crypt32.dll!CryptUnprotectData chrome.dll
+crypt32.dll!CryptUnprotectMemory chrome.dll
+crypt32.dll!CryptVerifyCertificateSignatureEx chrome.dll
+dwrite.dll!DWriteCreateFactory chrome.dll
+kernel32.dll!AddVectoredExceptionHandler chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!AssignProcessToJobObject chrome.dll
+kernel32.dll!AttachConsole chrome.dll
+kernel32.dll!CancelIo chrome.dll
+kernel32.dll!CancelIoEx chrome.exe chrome.dll
+kernel32.dll!CheckRemoteDebuggerPresent chrome.dll
+kernel32.dll!ClearCommError chrome.dll
+kernel32.dll!CompareStringOrdinal chrome.dll
+kernel32.dll!ConnectNamedPipe chrome.exe chrome.dll
+kernel32.dll!CreateFileMappingA chrome.dll
+kernel32.dll!CreateIoCompletionPort chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!CreateJobObjectW chrome.exe chrome.dll
+kernel32.dll!CreateNamedPipeW chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!CreateRemoteThread chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!CreateWaitableTimerExW chrome.dll
+kernel32.dll!DebugBreak chrome.exe chrome.dll
+kernel32.dll!DeleteFileA chrome.dll
+kernel32.dll!DeleteProcThreadAttributeList chrome.exe chrome.dll
+kernel32.dll!DeviceIoControl chrome.dll
+kernel32.dll!DiscardVirtualMemory chrome_elf.dll chrome.dll
+kernel32.dll!DisconnectNamedPipe chrome.exe
+kernel32.dll!EnumResourceNamesW chrome.dll
+kernel32.dll!EnumSystemLocalesEx chrome.exe chrome.dll
+kernel32.dll!EscapeCommFunction chrome.dll
+kernel32.dll!FindFirstFileExA chrome.dll
+kernel32.dll!FindFirstVolumeW chrome.dll
+kernel32.dll!FindNextFileA chrome.dll
+kernel32.dll!FindNextVolumeW chrome.dll
+kernel32.dll!FindVolumeClose chrome.dll
+kernel32.dll!FoldStringW chrome.dll
+kernel32.dll!GetCommModemStatus chrome.dll
+kernel32.dll!GetCommState chrome.dll
+kernel32.dll!GetComputerNameExW chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetComputerNameW chrome.dll
+kernel32.dll!GetConsoleDisplayMode chrome.dll
+kernel32.dll!GetCurrencyFormatEx chrome.dll
+kernel32.dll!GetCurrentThreadStackLimits chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetDateFormatEx chrome.dll
+kernel32.dll!GetEnvironmentVariableA chrome.dll
+kernel32.dll!GetFinalPathNameByHandleW chrome.dll
+kernel32.dll!GetFirmwareType chrome.dll
+kernel32.dll!GetGeoInfoW chrome.dll
+kernel32.dll!GetLogicalProcessorInformation chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetLogicalProcessorInformationEx chrome.dll
+kernel32.dll!GetMaximumProcessorCount chrome.dll
+kernel32.dll!GetMaximumProcessorGroupCount chrome.dll
+kernel32.dll!GetModuleHandleA chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetModuleHandleExA chrome.dll
+kernel32.dll!GetNamedPipeClientProcessId chrome.dll
+kernel32.dll!GetNamedPipeInfo chrome.exe chrome.dll
+kernel32.dll!GetNamedPipeServerProcessId chrome.dll
+kernel32.dll!GetNumberFormatEx chrome.dll
+kernel32.dll!GetOverlappedResult chrome.exe chrome.dll
+kernel32.dll!GetPackagePathByFullName chrome.dll
+kernel32.dll!GetPackagesByPackageFamily chrome.dll
+kernel32.dll!GetProcessHandleCount chrome.exe chrome.dll
+kernel32.dll!GetProcessHeaps chrome.exe chrome.dll
+kernel32.dll!GetProcessId chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetProcessInformation chrome.dll
+kernel32.dll!GetProcessMitigationPolicy chrome.exe chrome.dll
+kernel32.dll!GetProductInfo chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetQueuedCompletionStatus chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetSystemDefaultLCID chrome.exe
+kernel32.dll!GetSystemFirmwareTable chrome.dll
+kernel32.dll!GetSystemPowerStatus chrome.dll
+kernel32.dll!GetTempFileNameA chrome.dll
+kernel32.dll!GetTempPathA chrome.dll
+kernel32.dll!GetThreadContext chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetThreadGroupAffinity chrome.dll
+kernel32.dll!GetThreadId chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetThreadLocale chrome.exe
+kernel32.dll!GetThreadPreferredUILanguages chrome.dll
+kernel32.dll!GetThreadPriorityBoost chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetThreadTimes chrome.dll
+kernel32.dll!GetTimeFormatEx chrome.dll
+kernel32.dll!GetUserDefaultLangID chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!GetUserDefaultLocaleName chrome.exe chrome.dll
+kernel32.dll!GetUserDefaultUILanguage chrome.dll
+kernel32.dll!GetUserGeoID chrome.dll
+kernel32.dll!GetUserPreferredUILanguages chrome.dll
+kernel32.dll!GetVolumeNameForVolumeMountPointW chrome.dll
+kernel32.dll!GetVolumePathNameW chrome.dll
+kernel32.dll!GetVolumePathNamesForVolumeNameW chrome.dll
+kernel32.dll!GetWindowsDirectoryA chrome.dll
+kernel32.dll!GetWindowsDirectoryW chrome.exe chrome.dll
+kernel32.dll!HeapCreate chrome.dll
+kernel32.dll!HeapDestroy chrome.exe chrome.dll
+kernel32.dll!HeapLock chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!HeapUnlock chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!InitOnceBeginInitialize chrome.dll
+kernel32.dll!InitOnceComplete chrome.dll
+kernel32.dll!InitializeProcThreadAttributeList chrome.exe chrome.dll
+kernel32.dll!IsWow64Process chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!K32EnumProcessModules chrome.dll
+kernel32.dll!K32GetMappedFileNameW chrome_elf.dll chrome.dll
+kernel32.dll!K32GetModuleFileNameExW chrome.dll
+kernel32.dll!K32GetModuleInformation chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!K32QueryWorkingSetEx chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!LCIDToLocaleName chrome.dll
+kernel32.dll!LocalFileTimeToFileTime chrome.dll
+kernel32.dll!LocaleNameToLCID chrome.dll
+kernel32.dll!Module32FirstW chrome.dll
+kernel32.dll!Module32NextW chrome.dll
+kernel32.dll!OpenThread chrome.dll
+kernel32.dll!PostQueuedCompletionStatus chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!PowerClearRequest chrome.dll
+kernel32.dll!PowerCreateRequest chrome.dll
+kernel32.dll!PowerSetRequest chrome.dll
+kernel32.dll!PrefetchVirtualMemory chrome.exe chrome.dll
+kernel32.dll!ProcessIdToSessionId chrome.dll
+kernel32.dll!PurgeComm chrome.dll
+kernel32.dll!QueryDosDeviceW chrome.dll
+kernel32.dll!QueryFullProcessImageNameA chrome.dll
+kernel32.dll!QueryFullProcessImageNameW chrome.dll
+kernel32.dll!QueryInformationJobObject chrome.exe chrome.dll
+kernel32.dll!QueryProcessCycleTime chrome.dll
+kernel32.dll!QueryThreadCycleTime chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!ReadDirectoryChangesW chrome.dll
+kernel32.dll!RegisterWaitForSingleObject chrome.exe chrome.dll
+kernel32.dll!RemoveVectoredExceptionHandler chrome.exe chrome_elf.dll
+kernel32.dll!ResolveLocaleName chrome.dll
+kernel32.dll!RtlAddFunctionTable chrome.dll
+kernel32.dll!RtlDeleteFunctionTable chrome.dll
+kernel32.dll!RtlPcToFileHeader chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!SetCommState chrome.dll
+kernel32.dll!SetCommTimeouts chrome.dll
+kernel32.dll!SetDefaultDllDirectories chrome.exe chrome.dll
+kernel32.dll!SetEnvironmentVariableA chrome.dll
+kernel32.dll!SetFileCompletionNotificationModes chrome.dll
+kernel32.dll!SetInformationJobObject chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!SetNamedPipeHandleState chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!SetProcessInformation chrome.dll
+kernel32.dll!SetProcessMitigationPolicy chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!SetProcessShutdownParameters chrome.exe chrome.dll
+kernel32.dll!SetThreadInformation chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!SetThreadPriorityBoost chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!SleepEx chrome.exe chrome_elf.dll
+kernel32.dll!TerminateJobObject chrome.exe chrome.dll
+kernel32.dll!TransactNamedPipe chrome.exe chrome_elf.dll
+kernel32.dll!UnregisterWait chrome.dll
+kernel32.dll!UnregisterWaitEx chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!UpdateProcThreadAttribute chrome.exe chrome.dll
+kernel32.dll!VirtualAllocEx chrome.exe chrome.dll
+kernel32.dll!VirtualFreeEx chrome.exe chrome.dll
+kernel32.dll!VirtualLock chrome.dll
+kernel32.dll!VirtualUnlock chrome.dll
+kernel32.dll!WTSGetActiveConsoleSessionId chrome.dll
+kernel32.dll!WaitNamedPipeW chrome.exe chrome_elf.dll chrome.dll
+kernel32.dll!WerRegisterRuntimeExceptionModule chrome_elf.dll
+kernel32.dll!Wow64GetThreadContext chrome.exe
+kernel32.dll!WriteProcessMemory chrome.exe chrome_elf.dll chrome.dll
+ntdll.dll!NtCreateKey chrome_elf.dll chrome.dll
+ntdll.dll!NtDeleteKey chrome_elf.dll chrome.dll
+ntdll.dll!NtOpenKeyEx chrome_elf.dll
+ntdll.dll!NtQueryObject chrome.exe chrome.dll
+ntdll.dll!NtQueryVolumeInformationFile chrome.dll
+ntdll.dll!NtSetValueKey chrome_elf.dll chrome.dll
+ntdll.dll!RtlFormatCurrentUserKeyPath chrome_elf.dll chrome.dll
+ntdll.dll!RtlFreeUnicodeString chrome_elf.dll chrome.dll
+ntdll.dll!RtlGetLastNtStatus chrome.dll
+ntdll.dll!RtlInitUnicodeString chrome.exe chrome_elf.dll chrome.dll
+ntdll.dll!RtlNtStatusToDosError chrome.dll
+version.dll!GetFileVersionInfoSizeW chrome.exe chrome_elf.dll chrome.dll
+version.dll!GetFileVersionInfoW chrome.exe chrome_elf.dll chrome.dll
+version.dll!VerQueryValueW chrome.exe chrome_elf.dll chrome.dll
+winmm.dll!midiInAddBuffer chrome.dll
+winmm.dll!midiInClose chrome.dll
+winmm.dll!midiInGetDevCapsW chrome.dll
+winmm.dll!midiInGetNumDevs chrome.dll
+winmm.dll!midiInOpen chrome.dll
+winmm.dll!midiInPrepareHeader chrome.dll
+winmm.dll!midiInReset chrome.dll
+winmm.dll!midiInStart chrome.dll
+winmm.dll!midiInUnprepareHeader chrome.dll
+winmm.dll!midiOutClose chrome.dll
+winmm.dll!midiOutGetDevCapsW chrome.dll
+winmm.dll!midiOutGetNumDevs chrome.dll
+winmm.dll!midiOutLongMsg chrome.dll
+winmm.dll!midiOutOpen chrome.dll
+winmm.dll!midiOutPrepareHeader chrome.dll
+winmm.dll!midiOutReset chrome.dll
+winmm.dll!midiOutShortMsg chrome.dll
+winmm.dll!midiOutUnprepareHeader chrome.dll
+winmm.dll!timeBeginPeriod chrome.dll
+winmm.dll!timeEndPeriod chrome.dll
+winmm.dll!timeGetTime chrome.dll
+winmm.dll!waveInGetNumDevs chrome.dll
+winmm.dll!waveOutClose chrome.dll
+winmm.dll!waveOutGetNumDevs chrome.dll
+winmm.dll!waveOutOpen chrome.dll
+winmm.dll!waveOutPause chrome.dll
+winmm.dll!waveOutPrepareHeader chrome.dll
+winmm.dll!waveOutReset chrome.dll
+winmm.dll!waveOutRestart chrome.dll
+winmm.dll!waveOutUnprepareHeader chrome.dll
+winmm.dll!waveOutWrite chrome.dll
+ws2_32.dll!#14 chrome.dll
+ws2_32.dll!#5 chrome.dll
+ws2_32.dll!FreeAddrInfoExW chrome.dll
+ws2_32.dll!GetAddrInfoExCancel chrome.dll
+ws2_32.dll!GetAddrInfoExW chrome.dll
+ws2_32.dll!WSACloseEvent chrome.dll
+ws2_32.dll!WSACreateEvent chrome.dll
+ws2_32.dll!WSADuplicateSocketW chrome.dll
+ws2_32.dll!WSAEnumNameSpaceProvidersW chrome.dll
+ws2_32.dll!WSAEnumNetworkEvents chrome.dll
+ws2_32.dll!WSAEnumProtocolsW chrome.dll
+ws2_32.dll!WSAEventSelect chrome.dll
+ws2_32.dll!WSAGetOverlappedResult chrome.dll
+ws2_32.dll!WSAIoctl chrome.dll
+ws2_32.dll!WSALookupServiceBeginW chrome.dll
+ws2_32.dll!WSALookupServiceEnd chrome.dll
+ws2_32.dll!WSALookupServiceNextW chrome.dll
+ws2_32.dll!WSARecv chrome.dll
+ws2_32.dll!WSARecvFrom chrome.dll
+ws2_32.dll!WSAResetEvent chrome.dll
+ws2_32.dll!WSASend chrome.dll
+ws2_32.dll!WSASendTo chrome.dll
+ws2_32.dll!WSASetEvent chrome.dll
+ws2_32.dll!WSASetServiceW chrome.dll
+ws2_32.dll!WSASocketW chrome.dll
+ws2_32.dll!WSAWaitForMultipleEvents chrome.dll
+ws2_32.dll!WSCEnumProtocols chrome.dll
+ws2_32.dll!WSCGetProviderPath chrome.dll
+ws2_32.dll!freeaddrinfo chrome.dll
+ws2_32.dll!getaddrinfo chrome.dll
+ws2_32.dll!inet_ntop chrome.dll

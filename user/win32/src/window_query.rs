@@ -122,3 +122,45 @@ pub unsafe extern "system" fn GetWindow(window: Handle, command: u32) -> Handle 
         |info| info.owner_window as Handle,
     )
 }
+
+// Only snapped windows are arranged. USER supports min/max/restore
+// but has no snap operation. Invalid HWNDs set 87 on build 26100.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsWindowArranged(hwnd: Handle) -> i32 {
+    if hwnd == 0 || query(hwnd).is_none() {
+        unsafe { SetLastError(87) };
+    }
+    0
+}
+
+// The framebuffer compositor has no protected capture path. Build 26100
+// also returned WDA_NONE for an ordinary non-layered top-level window.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowDisplayAffinity(hwnd: Handle, affinity: *mut u32) -> i32 {
+    if hwnd == 0 || query(hwnd).is_none() {
+        unsafe { SetLastError(1400) };
+        return 0;
+    }
+    if affinity.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    unsafe { affinity.write(0) };
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowDisplayAffinity(hwnd: Handle, affinity: u32) -> i32 {
+    let Some(window) = (unsafe { window_record(hwnd) }) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    if window.style & 0x40000000 != 0 || !matches!(affinity, 0 | 1 | 0x11) {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if affinity != 0 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    1
+}

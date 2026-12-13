@@ -8,6 +8,50 @@ pub(super) fn rgb(value: u32) -> u32 {
 fn entry(q: RgbQuad) -> u32 {
     u32::from_le_bytes([q.blue, q.green, q.red, 0])
 }
+// Own the view, never the caller's section handle. The pixel address
+// can be DWORD-aligned inside a view with a 64 KiB-aligned file offset.
+pub(super) struct DibView {
+    base: *mut c_void,
+    pixels: *mut u32,
+    pub(super) section: Handle,
+    pub(super) offset: u32,
+}
+
+impl DibView {
+    fn map(section: Handle, offset: u32, bytes: usize) -> Result<Self, u32> {
+        if offset & 3 != 0 {
+            return Err(87);
+        }
+        let delta = (offset & 65535) as usize;
+        let mut start = i64::from(offset & !65535);
+        let mut size = bytes.checked_add(delta).ok_or(87u32)?;
+        let mut base = core::ptr::null_mut();
+        let status = unsafe {
+            crate::sections::NtMapViewOfSection(
+                section, usize::MAX, &mut base, 0, 0, &mut start, &mut size, 2, 0, 4,
+            )
+        };
+        if status < 0 {
+            return Err(if status as u32 == 0xc000001f {
+                87
+            } else {
+                crate::files::status_error(status)
+            });
+        }
+        Ok(Self {
+            base,
+            pixels: unsafe { base.cast::<u8>().add(delta).cast() },
+            section,
+            offset,
+        })
+    }
+}
+impl Drop for DibView {
+    fn drop(&mut self) {
+        unsafe { crate::sections::UnmapViewOfFile(self.base) };
+    }
+}
+
 impl Image {
     pub(super) fn new(
         width: i32,
@@ -16,6 +60,18 @@ impl Image {
         top_down: bool,
         section: bool,
         colors: &[RgbQuad],
+    ) -> Result<Self, u32> {
+        Self::with_mapping(width, height, depth, top_down, section, colors, 0, 0)
+    }
+    fn with_mapping(
+        width: i32,
+        height: i32,
+        depth: u16,
+        top_down: bool,
+        section: bool,
+        colors: &[RgbQuad],
+        handle: Handle,
+        offset: u32,
     ) -> Result<Self, u32> {
         if !(1..=8192).contains(&width)
             || !(1..=8192).contains(&height)
@@ -29,8 +85,13 @@ impl Image {
         }
         let words = (width * depth as usize).div_ceil(32) * height;
         let mut data = Vec::new();
-        data.try_reserve_exact(words).map_err(|_| 8u32)?;
-        data.resize(words, 0);
+        let mapping = if handle == 0 {
+            data.try_reserve_exact(words).map_err(|_| 8u32)?;
+            data.resize(words, 0);
+            None
+        } else {
+            Some(DibView::map(handle, offset, words * 4)?)
+        };
         let mut palette = Vec::new();
         if depth < 32 {
             let n = 1usize << depth;
@@ -58,10 +119,24 @@ impl Image {
             section,
             palette,
             data,
+            mapping,
         })
     }
     pub(super) fn stride(&self) -> usize {
-        self.data.len() * 4 / self.height
+        (self.width * self.depth as usize).div_ceil(32) * 4
+    }
+    // Never form a Vec or a Rust slice over storage shared with a caller.
+    pub(super) fn pixel_ptr(&mut self) -> *mut u32 {
+        match &self.mapping {
+            Some(view) => view.pixels,
+            None => self.data.as_mut_ptr(),
+        }
+    }
+    fn pixels(&self) -> *const u32 {
+        match &self.mapping {
+            Some(view) => view.pixels,
+            None => self.data.as_ptr(),
+        }
     }
     fn row(&self, y: usize) -> usize {
         (if self.top_down {
@@ -71,13 +146,13 @@ impl Image {
         }) * self.stride()
     }
     pub(super) fn read(&self, x: usize, y: usize) -> u32 {
+        assert!(x < self.width && y < self.height);
         let at = self.row(y);
         if self.depth == 32 {
-            return self.data[at / 4 + x];
+            return unsafe { self.pixels().add(at / 4 + x).read() };
         }
         let b = unsafe {
-            self.data
-                .as_ptr()
+            self.pixels()
                 .cast::<u8>()
                 .add(at + x * self.depth as usize / 8)
                 .read()
@@ -90,9 +165,10 @@ impl Image {
         entry(self.palette[index as usize])
     }
     pub(super) fn write(&mut self, x: usize, y: usize, value: u32) {
+        assert!(x < self.width && y < self.height);
         let at = self.row(y);
         if self.depth == 32 {
-            self.data[at / 4 + x] = value;
+            unsafe { self.pixel_ptr().add(at / 4 + x).write(value) };
             return;
         }
         let index = self
@@ -109,8 +185,7 @@ impl Image {
             .unwrap()
             .0 as u8;
         let p = unsafe {
-            self.data
-                .as_mut_ptr()
+            self.pixel_ptr()
                 .cast::<u8>()
                 .add(at + x * self.depth as usize / 8)
         };
@@ -141,9 +216,7 @@ pub unsafe extern "system" fn CreateDIBSection(
         bits.write(core::ptr::null_mut());
     }
     let h = unsafe { &*info };
-    if section != 0
-        || offset != 0
-        || usage != 0
+    if usage != 0
         || h.size != 40
         || h.compression != 0
         || h.planes != 1
@@ -169,15 +242,17 @@ pub unsafe extern "system" fn CreateDIBSection(
         &[]
     };
     access(|t| {
-        let mut image = Image::new(
+        let mut image = Image::with_mapping(
             h.width,
             h.height.checked_abs().ok_or(87u32)?,
             h.bit_count,
             h.height < 0,
             true,
             colors,
+            section,
+            offset,
         )?;
-        let p = image.data.as_mut_ptr();
+        let p = image.pixel_ptr();
         let id = t.add(image)?;
         unsafe {
             bits.write(p.cast());
@@ -241,7 +316,7 @@ unsafe fn transfer(
         };
         let at = b.row(y);
         unsafe {
-            let local = b.data.as_mut_ptr().cast::<u8>().add(at);
+            let local = b.pixel_ptr().cast::<u8>().add(at);
             let caller = p.add(row * stride);
             if write {
                 core::ptr::copy(caller, local, stride);

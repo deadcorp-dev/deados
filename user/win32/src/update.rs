@@ -71,6 +71,7 @@ pub unsafe extern "system" fn SetParent(window: Handle, parent: Handle) -> Handl
 
 pub(super) unsafe fn sync_close(menu: Handle, enabled: bool) {
     for i in 0..WINDOW_CAPACITY {
+        if !crate::local_slot(i) { continue; }
         let w = unsafe { (&raw mut WINDOWS).cast::<Window>().add(i) };
         if unsafe { (*w).id != 0 && (*w).system_menu == menu } {
             unsafe {
@@ -165,7 +166,7 @@ static mut PAINT: [Pending; WINDOW_CAPACITY] = [const {
 fn slot(window: Handle) -> Result<*mut Pending, u32> {
     if window != 0 {
         for i in 0..WINDOW_CAPACITY {
-            if unsafe { (*(&raw const WINDOWS).cast::<Window>().add(i)).id == window } {
+            if crate::local_window(i).id == window {
                 return Ok(unsafe { (&raw mut PAINT).cast::<Pending>().add(i) });
             }
         }
@@ -261,11 +262,13 @@ unsafe fn acquire(
     if dc == usize::MAX {
         return fail(6) as Handle;
     }
-    if clip.is_some_and(|bands| bitmap::set_clip(dc, Some(bands), 5) == 0)
-        || store(window, Pending::default()).is_err()
-    {
-        bitmap::release_style(dc);
-        native(abi::END_PAINT, window as u64, dc as u64, 0);
+    let installed = clip.is_none_or(|bands| bitmap::begin_clip(dc, bands));
+    if !installed || store(window, Pending::default()).is_err() {
+        match native(abi::END_PAINT, window as u64, dc as u64, 0) {
+            1 => bitmap::release_style(dc),
+            2 if installed => bitmap::end_clip(dc),
+            _ => {}
+        }
         return fail(8) as Handle;
     }
     unsafe {
@@ -288,10 +291,11 @@ fn erase_now(window: Handle, mut p: Pending) -> Result<(), u32> {
     if dc == 0 {
         return Err(6);
     }
+    if !bitmap::begin_clip(dc, clip) {
+        unsafe { ReleaseDC(window, dc) };
+        return Err(8);
+    }
     let result = (|| {
-        if bitmap::set_clip(dc, Some(clip), 5) == 0 {
-            return Err(8);
-        }
         // Transfer any full-window request into local bands before the
         // callback. A nested query must not start another erase.
         p.erase = false;
@@ -305,6 +309,7 @@ fn erase_now(window: Handle, mut p: Pending) -> Result<(), u32> {
         }
         Ok(())
     })();
+    bitmap::end_clip(dc);
     unsafe { ReleaseDC(window, dc) };
     result
 }

@@ -8,6 +8,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use deados_bindings::{ConditionVariable, PoolCallback, PoolWaitCallback, SrwLock};
+mod registered;
 type Opaque = *mut c_void;
 const INFINITE: u32 = u32::MAX;
 const TIMEOUT: u32 = 258;
@@ -17,6 +18,7 @@ enum Callback {
     Work(PoolCallback),
     Timer(PoolCallback),
     Wait(PoolWaitCallback),
+    Registered(registered::Registration),
 }
 struct Instance {
     module: Handle,
@@ -63,6 +65,7 @@ struct Arm {
     period: u32,
 }
 struct State {
+    completion: Handle,
     closed: bool,
     pending: u32,
     active: u32,
@@ -116,6 +119,7 @@ unsafe fn invoke_callback(object: *mut Object, status: u32) {
         match (*object).callback {
             Callback::Work(f) | Callback::Timer(f) => f(token, context, object.cast()),
             Callback::Wait(f) => f(token, context, object.cast(), status),
+            Callback::Registered(r) => (r.callback)(context, u8::from(status == TIMEOUT)),
         }
         if instance.module != 0 {
             FreeLibrary(instance.module);
@@ -176,7 +180,9 @@ unsafe extern "system" fn worker(context: Opaque) -> u32 {
                 state.arm = None;
                 continue;
             }
-            state.arm = if arm.period == 0 {
+            state.arm = if let Callback::Registered(registration) = (*object).callback {
+                registration.next()
+            } else if arm.period == 0 {
                 None
             } else {
                 Some(Arm {
@@ -189,6 +195,14 @@ unsafe extern "system" fn worker(context: Opaque) -> u32 {
             state.active += 1;
             drop(guard);
             invoke_callback(object, if result == TIMEOUT { TIMEOUT } else { 0 });
+        }
+        if let Callback::Registered(r) = (*object).callback {
+            CloseHandle(r.handle);
+            let completion = Guard::take(object).state().completion;
+            if completion != 0 {
+                SetEvent(completion);
+                CloseHandle(completion);
+            }
         }
         release(object);
     }
@@ -226,6 +240,7 @@ unsafe fn create(
             lock: SrwLock { ptr: 0 },
             drained: ConditionVariable { ptr: 0 },
             state: State {
+                completion: 0,
                 closed: false,
                 pending: 0,
                 active: 0,

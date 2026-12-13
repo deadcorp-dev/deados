@@ -31,6 +31,15 @@ impl Sid {
         bytes[11] = rid[3];
         Self { bytes, length: 12 }
     }
+    /// S-1-5-5-X-Y identifies one logon, shared by its derived tokens.
+    pub fn logon(authentication_id:u64) -> Self {
+        let mut sid = Self::single(5,5);
+        sid.bytes[1]=3;
+        sid.bytes[12..16].copy_from_slice(&((authentication_id>>32) as u32).to_le_bytes());
+        sid.bytes[16..20].copy_from_slice(&(authentication_id as u32).to_le_bytes());
+        sid.length=20;
+        sid
+    }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < 8
             || bytes[0] != 1

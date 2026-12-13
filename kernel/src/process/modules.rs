@@ -190,6 +190,10 @@ impl<'f, const N: usize> Catalog<'f, N> {
         self.path_lengths[index] = path.len();
         Ok(())
     }
+    pub fn load_count(&self,index:usize)->Option<u32>{
+        self.get(index)?;
+        Some(if self.pinned[index]{u16::MAX as u32}else{self.references[index].max(1)})
+    }
     pub fn pin_loaded(&mut self) {
         self.pinned[..self.length].fill(true);
     }

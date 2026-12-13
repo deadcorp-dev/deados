@@ -33,6 +33,12 @@ impl Manager {
         })
     }
 
+    /// System and display requests held across all threads and handles.
+    pub fn execution_requirements(&self) -> u32 {
+        u32::from(self.idle[0].holds != 0) * SYSTEM
+            | u32::from(self.idle[1].holds != 0) * DISPLAY
+    }
+
     pub fn set_execution_state(
         &mut self,
         thread: &mut ExecutionState,
@@ -82,6 +88,7 @@ mod tests {
         let mut a = ExecutionState::default();
         let mut b = ExecutionState::default();
         power.user_activity(10);
+        assert_eq!(power.execution_requirements(), 0);
         assert_eq!(
             power.set_execution_state(&mut a, CONTINUOUS | SYSTEM, 15),
             Ok(CONTINUOUS)
@@ -104,8 +111,10 @@ mod tests {
             Ok(CONTINUOUS)
         );
         power.release_execution_state(a, 35);
+        assert_eq!(power.execution_requirements(), SYSTEM);
         assert_eq!(power.idle_milliseconds(40), [0, 20]);
         power.release_execution_state(b, 45);
+        assert_eq!(power.execution_requirements(), 0);
         assert_eq!(power.idle_milliseconds(50), [5, 30]);
     }
 }

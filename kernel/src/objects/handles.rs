@@ -1,9 +1,10 @@
 use super::{Error, ObjectStore, Reference};
-use crate::security::{Descriptor, GenericMapping, Token, check_access};
+use crate::security::{Descriptor, GenericMapping, Token, check_labeled_access};
 pub trait Secured {
     fn descriptor(&self) -> Descriptor<'_>;
     fn mapping(&self) -> GenericMapping;
     fn valid_access(&self) -> u32;
+    fn write_level(&self)->u32{0x2000}
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle(u32);
@@ -68,12 +69,13 @@ impl<const N: usize> HandleTable<N> {
     ) -> Result<Handle, Error> {
         let index = self.vacant()?;
         let object = objects.inspect(reference)?;
-        let grant = check_access(
+        let grant = check_labeled_access(
             subject,
             object.descriptor(),
             desired,
             object.mapping(),
             object.valid_access(),
+            object.write_level(),
         )
         .map_err(Error::Security)?;
         let reference = objects.retain(reference)?;
@@ -81,6 +83,23 @@ impl<const N: usize> HandleTable<N> {
             reference,
             access: grant.mask(),
             flags,
+        });
+        Ok(Handle((index as u32 + 1) * 4))
+    }
+    /// Install the creator's initial handle to a newly constructed object.
+    /// Only for creation paths that grant full access by contract. Subsequent
+    /// opens must independently evaluate the published security descriptor.
+    pub fn publish_created<T: Secured, const O: usize>(
+        &mut self,
+        objects: &mut ObjectStore<T, O>,
+        reference: &Reference,
+    ) -> Result<Handle, Error> {
+        let index = self.vacant()?;
+        let access = objects.inspect(reference)?.valid_access();
+        self.entries[index] = Some(Entry {
+            reference: objects.retain(reference)?,
+            access,
+            flags: HandleFlags::default(),
         });
         Ok(Handle((index as u32 + 1) * 4))
     }
@@ -92,6 +111,9 @@ impl<const N: usize> HandleTable<N> {
             return Err(Error::AccessDenied);
         }
         Ok(&entry.reference)
+    }
+    pub fn count_references(&self, reference: &Reference) -> u32 {
+        self.entries.iter().flatten().filter(|e| &e.reference == reference).count() as u32
     }
     pub fn granted_access(&self, handle: Handle) -> Result<u32, Error> {
         Ok(self.entries[self.slot(handle)?]
@@ -122,6 +144,30 @@ impl<const N: usize> HandleTable<N> {
             access: desired,
             flags,
         })
+    }
+
+    /// Retain the same object at the parent's numeric handle, with its exact grant.
+    pub fn inherit_into<T, const O: usize>(
+        &self,
+        target: &mut Self,
+        objects: &mut ObjectStore<T, O>,
+        handle: Handle,
+    ) -> Result<Handle, Error> {
+        let index = self.slot(handle)?;
+        let source = self.entries[index].as_ref().expect("live handle");
+        if !source.flags.inherit {
+            return Err(Error::AccessDenied);
+        }
+        if target.entries[index].is_some() {
+            return Err(Error::InvalidHandle);
+        }
+        target.entries[index] = Some(Self::duplicate_entry(
+            source,
+            objects,
+            source.access,
+            source.flags,
+        )?);
+        Ok(handle)
     }
 
     pub fn duplicate_into<T, const O: usize, const D: usize>(
@@ -229,6 +275,29 @@ mod tests {
             3
         }
     }
+    #[test]
+    fn explicit_inheritance_preserves_slots_grants_and_lifetime() {
+        let mut objects = ObjectStore::<Event, 1>::new().unwrap();
+        let token = Token::<0>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        let reference = objects.create(Event(42)).unwrap();
+        let mut parent = HandleTable::<2>::new();
+        let mut child = HandleTable::<2>::new();
+        let flags = HandleFlags { inherit: true, protect_close: false };
+        let excluded = parent.open(&mut objects, &reference, &token, 3, HandleFlags::default()).unwrap();
+        let h = parent.open(&mut objects, &reference, &token, 1, flags).unwrap();
+        assert_eq!(parent.inherit_into(&mut child, &mut objects, excluded), Err(Error::AccessDenied));
+        assert_eq!(parent.inherit_into(&mut child, &mut objects, h), Ok(h));
+        assert_eq!(parent.inherit_into(&mut child, &mut objects, h), Err(Error::InvalidHandle));
+        assert_eq!(child.flags(h), Ok(flags));
+        assert_eq!(child.reference(h, 2), Err(Error::AccessDenied));
+        assert_eq!(child.reference(excluded, 0), Err(Error::InvalidHandle));
+        assert_eq!(objects.release(reference).unwrap(), None);
+        assert_eq!(parent.close(&mut objects, excluded).unwrap(), None);
+        assert_eq!(parent.close(&mut objects, h).unwrap(), None);
+        assert_eq!(child.close(&mut objects, h).unwrap(), Some(Event(42)));
+        assert_eq!(objects.statistics().references, 0);
+    }
+
     #[test]
     fn independent_handles_retain_one_body_and_cannot_escalate_grants() {
         let mut objects = ObjectStore::<Event, 2>::new().unwrap();

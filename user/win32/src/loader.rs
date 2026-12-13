@@ -111,6 +111,13 @@ fn callbacks(detach: bool) -> Result<(), u32> {
         if next == 0 {
             return Ok(());
         }
+        // The executable's initial TLS callback observes an unowned
+        // loader critical section on AMD64 Windows build 26100.
+        let initial_exe = call.reason == 1 && call.static_load != 0
+            && call.module as usize == unsafe {
+                crate::arch::peb().add(crate::arch::offsets::PEB_IMAGE_BASE).cast::<usize>().read()
+            };
+        let _lock = (!initial_exe).then(crate::loader_lists::enter);
         if !tls_vector().is_null() {
             if let Some(tls) = tls_module(0, call.module)? {
                 tls_callbacks(tls, call.reason);
@@ -146,7 +153,7 @@ pub(crate) fn finish_loading() -> Result<(), u32> {
     if phase == 0 {
         return Ok(());
     }
-    match callbacks(false) {
+    match crate::loader_lists::refresh().and_then(|_| callbacks(false)) {
         Ok(()) => {
             operation(8, 0)?;
             Ok(())
@@ -160,6 +167,7 @@ pub(crate) fn finish_loading() -> Result<(), u32> {
             operation(8, 1)?;
             callbacks(true)?;
             operation(8, 0)?;
+            let _ = crate::loader_lists::refresh();
             crate::resources::collect_stale();
             Err(error)
         }
@@ -168,6 +176,7 @@ pub(crate) fn finish_loading() -> Result<(), u32> {
 pub(crate) fn finish_unloading() -> Result<(), u32> {
     callbacks(true)?;
     operation(8, 0)?;
+    let _ = crate::loader_lists::refresh();
     crate::resources::collect_stale();
     Ok(())
 }
@@ -188,6 +197,7 @@ fn terminate(status: u32) -> ! {
 /// dispatch and reads the executable entry from checked module metadata.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeadosProcessStart() -> ! {
+    crate::loader_lists::initialize_lock();
     if initialize_tls(true).is_err() || finish_loading().is_err() {
         terminate(0xc0000142);
     }

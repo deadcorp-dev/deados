@@ -14,7 +14,7 @@ pub use pressure::{CachePressure, ImagePressure, PrivatePressure};
 pub use read_ahead::{Direction, PAGE_IN_BATCH, ReadAhead, StoredRun, speculative_budget};
 pub use regions::{Region, RegionError, RegionKind, Regions};
 pub use space::{
-    Access, AddressSpace, ImagePatchStorage, MappingDemand, MetadataAllocation, MetadataPage, MetadataSource, PageInitializer,
+    Access, AddressSpace, MAX_DYNAMIC_BYTES, ImagePatchStorage, MappingDemand, MetadataAllocation, MetadataPage, MetadataSource, PageInitializer,
     PageIo, PageRead, PrivateVictim, RootRetirement, SpaceBuilder, SpaceEditor, SpaceError,
 };
 

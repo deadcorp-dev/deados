@@ -786,7 +786,7 @@ pub(crate) unsafe extern "system" fn procedure(
                 (*raw).dragging = false;
                 (*raw).scroll_drag = None;
                 if message == 7 && GetFocus() == window {
-                    (*raw).blink_due = GetTickCount64() + 500;
+                    (*raw).blink_due = GetTickCount64() + u64::from(GetCaretBlinkTime());
                     SetTimer(window, TIMER, 50, None);
                 } else {
                     KillTimer(window, TIMER);
@@ -822,7 +822,7 @@ pub(crate) unsafe extern "system" fn procedure(
                     let mut redraw = false;
                     if now >= (*raw).blink_due {
                         (*raw).blink = !(*raw).blink;
-                        (*raw).blink_due = now + 500;
+                        (*raw).blink_due = now + u64::from(GetCaretBlinkTime());
                         redraw = true;
                     }
                     if !multiline::enabled(window) && (*raw).dragging && GetCapture() == window {
@@ -1019,4 +1019,9 @@ pub(crate) unsafe extern "system" fn procedure(
             _ => DefWindowProcW(window, message, wp, lp),
         }
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn GetCaretBlinkTime() -> u32 {
+    500
 }

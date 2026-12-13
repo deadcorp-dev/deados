@@ -5,6 +5,51 @@
 #![allow(non_snake_case)]
 extern crate alloc;
 mod allocation;
+mod dxgi;
+mod setupapi;
+mod pdh;
+mod dwm;
+mod oleacc;
+mod netapi;
+mod winevent;
+mod window_properties;
+mod restart;
+mod keyboard;
+mod tbs;
+mod accounts;
+mod winhttp;
+mod notifications;
+mod raw_input;
+mod monitors;
+mod digitizer;
+mod wts;
+mod dpi;
+mod winrt;
+mod userenv;
+mod tracing;
+mod token;
+mod shell_args;
+mod sddl;
+mod access;
+mod dwrite;
+mod serial;
+mod channels;
+mod completion;
+mod protection;
+mod jobs;
+mod power;
+mod process_policy;
+mod residency;
+mod attributes;
+mod packages;
+mod native_support;
+mod topology;
+mod winmm;
+mod thread_information;
+mod process_images;
+mod system_profile;
+mod file_version;
+mod ansi;
 mod builder;
 mod combo;
 mod comdlg;
@@ -66,6 +111,7 @@ pub use modal::{CreateDialogParamA, CreateDialogParamW, DialogBoxParamA, MapDial
 pub use messagebox::MessageBoxW;
 mod statusbar;
 mod tab;
+mod classic;
 pub use tab::InitCommonControlsEx;
 mod template;
 pub use controls::{GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW};
@@ -115,6 +161,7 @@ mod handles;
 mod sections;
 pub use sections::*;
 mod loader;
+mod loader_lists;
 mod modules;
 pub use loader::DeadosProcessStart;
 mod exception;
@@ -142,7 +189,7 @@ pub use ole::{
     CoRevokeClassObject, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, OleInitialize, OleUninitialize,
     RegisterDragDrop, RevokeDragDrop, StringFromGUID2,
 };
-mod digest;
+use deados_protection::digest;
 pub mod cert;
 mod advapi;
 pub use advapi::*;
@@ -441,7 +488,8 @@ struct Window {
 // This process-local metadata table is separate from the session-wide HWND
 // table. Leave room for nested dialogs without exhausting loader image space.
 const WINDOW_CAPACITY: usize = 128;
-static mut CLASSES: [Class; 16] = [Class {
+const CLASS_CAPACITY: usize = 64;
+static mut CLASSES: [Class; CLASS_CAPACITY] = [Class {
     instance: 0,
     icon: 0,
     small_icon: 0,
@@ -452,7 +500,7 @@ static mut CLASSES: [Class; 16] = [Class {
     brush: 0,
     window_extra: 0,
     style: 0,
-}; 16];
+}; CLASS_CAPACITY];
 impl Window {
     const EMPTY: Self = Self {
         id: 0,
@@ -482,27 +530,59 @@ impl Window {
     };
 }
 static mut WINDOWS: [Window; WINDOW_CAPACITY] = [Window::EMPTY; WINDOW_CAPACITY];
+// Each queue alone can read or mutate its callback state. Other threads
+// identify live classes from the atomic reservation and query HWNDs in
+// the kernel. A slot is released only after WM_NCDESTROY returns.
+static WINDOW_OWNERS: [core::sync::atomic::AtomicU64; WINDOW_CAPACITY] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; WINDOW_CAPACITY];
+
+fn window_owner(index: usize) -> u64 {
+    WINDOW_OWNERS[index].load(core::sync::atomic::Ordering::Acquire)
+}
+fn local_slot(index: usize) -> bool {
+    let owner = window_owner(index);
+    owner != 0 && (owner >> 32) as u32 == unsafe { GetCurrentThreadId() }
+}
+fn local_window(index: usize) -> Window {
+    if local_slot(index) {
+        unsafe { (&raw const WINDOWS).cast::<Window>().add(index).read() }
+    } else {
+        Window::EMPTY
+    }
+}
 unsafe fn window_record(id: Handle) -> Option<Window> {
     if id == 0 {
         return None;
     }
     for index in 0..WINDOW_CAPACITY {
-        let ptr = unsafe { (&raw const WINDOWS).cast::<Window>().add(index) };
-        if unsafe { (*ptr).id == id } {
-            return Some(unsafe { ptr.read() });
+        let record = local_window(index);
+        if record.id == id {
+            return Some(record);
         }
     }
     None
 }
 unsafe fn change_window(id: Handle, change: impl FnOnce(&mut Window)) -> bool {
     for index in 0..WINDOW_CAPACITY {
+        if !local_slot(index) { continue; }
         let ptr = unsafe { (&raw mut WINDOWS).cast::<Window>().add(index) };
         if id != 0 && unsafe { (*ptr).id == id } {
             change(unsafe { &mut *ptr });
+            if unsafe { (*ptr).id == 0 } {
+                WINDOW_OWNERS[index].store(0, core::sync::atomic::Ordering::Release);
+            }
             return true;
         }
     }
     false
+}
+// Convert the canonical hexadecimal spelling to the SDK GUID byte layout.
+const fn guid(id: u128) -> [u8; 16] {
+    let b = id.to_be_bytes();
+    [
+        b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15],
+    ]
 }
 pub const fn wide<const N: usize>(text: &str) -> [u16; N] {
     let bytes = text.as_bytes();
@@ -593,6 +673,8 @@ pub unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         4 => abi::CAPTION_HEIGHT,
         15 => abi::MENU_BAR_HEIGHT,
         2 | 3 | 9 | 10 => 16,
+        11 | 12 => 32,
+        49 | 50 => 16,
         20 | 21 => abi::CAPTION_BUTTON_WIDTH,
         28 | 34 => window::MINIMUM_TRACK.x,
         29 | 35 => window::MINIMUM_TRACK.y,
@@ -669,7 +751,7 @@ pub unsafe extern "system" fn RegisterClassExW(class: *const WindowClass) -> u16
         return 0;
     }
     if class.class_extra != 0
-        || class.style & (0x20 | 0x40 | 0x80) != 0
+        || class.style & (0x40 | 0x80) != 0
         || !class.menu_name.is_null()
     {
         unsafe { SetLastError(50) };
@@ -682,14 +764,14 @@ pub unsafe extern "system" fn RegisterClassExW(class: *const WindowClass) -> u16
     // Registration retains the class independently of the caller's buffer.
     let mut owned_name = [0; 256];
     owned_name[..name.len()].copy_from_slice(name);
-    for index in 0..16 {
+    for index in 0..crate::CLASS_CAPACITY {
         let value = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
         if value.procedure.is_some() && unsafe { equal(value.name.as_ptr(), owned_name.as_ptr()) } {
             unsafe { SetLastError(1410) };
             return 0;
         }
     }
-    for index in 0..16 {
+    for index in 0..crate::CLASS_CAPACITY {
         let slot = unsafe { (&raw mut CLASSES).cast::<Class>().add(index) };
         if unsafe { (*slot).procedure.is_none() } {
             unsafe {
@@ -735,6 +817,28 @@ pub unsafe extern "system" fn CreateWindowExW(
     // is the only style specified. An owner HWND does not make it a child.
     let overlapped = style & (WS_POPUP | 0x40000000) == 0;
     let style = if overlapped { style | WS_CAPTION } else { style };
+    // Resolve CW_USEDEFAULT before allocating a surface or publishing
+    // CREATESTRUCT. Under WS_VISIBLE, y may instead carry a show command.
+    let show = if overlapped && x == i32::MIN && y != i32::MIN { y } else { SW_SHOW };
+    let (x, y) = if x == i32::MIN {
+        (0, 0)
+    } else {
+        (x, y)
+    };
+    let (width, height) = if width != i32::MIN {
+        (width, height)
+    } else if overlapped {
+        let Some(screen) = geometry::screen() else {
+            unsafe { SetLastError(1461) };
+            return 0;
+        };
+        (
+            screen.right.saturating_sub(x).min(screen.right),
+            (screen.bottom - abi::TASKBAR_HEIGHT).saturating_sub(y).min(screen.bottom),
+        )
+    } else {
+        (0, 0)
+    };
     let class_selector = class;
     if style & 0x40000000 == 0 && menu != 0 {
         if let Err(error) = menu::bar::can_attach(menu) {
@@ -748,7 +852,7 @@ pub unsafe extern "system" fn CreateWindowExW(
         controls::register_builtin(class);
     }
     let mut selected = None;
-    for index in 0..16 {
+    for index in 0..crate::CLASS_CAPACITY {
         let value = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
         if value.procedure.is_some()
             && (class as usize == index + 1
@@ -778,6 +882,13 @@ pub unsafe extern "system" fn CreateWindowExW(
     if text_len != 0 {
         unsafe { core::ptr::copy_nonoverlapping(title, text.as_mut_ptr(), text_len) };
     }
+    // An explicit desktop is not an owner for a top-level window.
+    // Preserve the supplied HWND in CREATESTRUCT during both callbacks.
+    let relation = if parent == update::DESKTOP && style & 0x40000000 == 0 {
+        0
+    } else {
+        parent
+    };
     let packet = abi::Create {
         x,
         y,
@@ -800,8 +911,8 @@ pub unsafe extern "system" fn CreateWindowExW(
             0
         },
         background: class.background,
-        parent: parent as u64,
-        class_style: class.style & 8,
+        parent: relation as u64,
+        class_style: class.style & 0x28,
         reserved: 0,
     };
     let extra = if class.window_extra == 0 {
@@ -821,15 +932,18 @@ pub unsafe extern "system" fn CreateWindowExW(
         }
         return 0;
     }
+    let reservation = (u64::from(unsafe { GetCurrentThreadId() }) << 32) | (class_index as u64 + 1);
     for index in 0..WINDOW_CAPACITY {
         let slot = unsafe { (&raw mut WINDOWS).cast::<Window>().add(index) };
-        if unsafe { (*slot).id == 0 } {
+        if WINDOW_OWNERS[index].compare_exchange(
+            0, reservation, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire,
+        ).is_ok() {
             unsafe {
                 slot.write(Window {
                     id,
                     class_index,
                     procedure: class.procedure,
-                    parent,
+                    parent: relation,
                     control_id: if style & 0x40000000 != 0 { menu } else { 0 },
                     menu: 0,
                     menu_selected: -1,
@@ -904,7 +1018,7 @@ pub unsafe extern "system" fn CreateWindowExW(
             }
             if style & 0x10000000 != 0 {
                 unsafe {
-                    ShowWindow(id, SW_SHOW);
+                    ShowWindow(id, show);
                 }
             }
             return id;
@@ -918,7 +1032,7 @@ pub unsafe extern "system" fn CreateWindowExW(
 }
 unsafe fn procedure(window: Handle) -> Option<WindowProc> {
     for i in 0..WINDOW_CAPACITY {
-        let value = unsafe { (&raw const WINDOWS).cast::<Window>().add(i).read() };
+        let value = crate::local_window(i);
         if value.id == window {
             return value.procedure;
         }
@@ -1028,6 +1142,7 @@ pub unsafe extern "system" fn DestroyWindow(window: Handle) -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ShowWindow(window: Handle, show: i32) -> i32 {
+    let show = process::startup_show(show);
     let result = native(abi::SHOW, window as u64, show as u64, 0);
     if result == u64::MAX {
         unsafe {
@@ -1088,7 +1203,7 @@ pub unsafe extern "system" fn GetDlgItem(parent: Handle, id: i32) -> Handle {
         return 0;
     }
     for index in 0..WINDOW_CAPACITY {
-        let window = unsafe { (&raw const WINDOWS).cast::<Window>().add(index).read() };
+        let window = crate::local_window(index);
         if window.id != 0 && window.parent == parent && window.control_id as i32 == id {
             return window.id;
         }
@@ -1098,7 +1213,7 @@ pub unsafe extern "system" fn GetDlgItem(parent: Handle, id: i32) -> Handle {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetDlgCtrlID(window: Handle) -> i32 {
     for index in 0..WINDOW_CAPACITY {
-        let item = unsafe { (&raw const WINDOWS).cast::<Window>().add(index).read() };
+        let item = crate::local_window(index);
         if item.id == window && window != 0 {
             return item.control_id as i32;
         }
@@ -1228,10 +1343,6 @@ unsafe fn publish_message(message: *mut Message, packet: abi::Message) {
         time: packet.time,
         point: deados_bindings::Point { x: packet.point.x, y: packet.point.y },
     };
-    geometry::MESSAGE_POSITION.store(
-        packet.point.x as u16 as u32 | ((packet.point.y as u32) << 16),
-        core::sync::atomic::Ordering::Relaxed,
-    );
     if matches!(value.message, WM_KEYDOWN | 0x104) {
         let translation = (packet.private & 0x80000000 != 0).then_some(KeyTranslation {
             message: value.message,
@@ -1301,7 +1412,7 @@ pub unsafe extern "system" fn PostQuitMessage(status: i32) {
     };
     native(abi::POST, (&raw const message) as u64, 0, 0);
 }
-/// Each process owns one GUI queue. For foreign top-level windows the
+/// Posts follow the target window?s queue. For foreign top-level windows the
 /// interactive kernel admits only a pointer-free WM_CLOSE request. Broadcast
 /// and other cross-process messages remain unsupported.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -1315,7 +1426,8 @@ pub unsafe extern "system" fn PostMessageW(
         unsafe { SetLastError(50) };
         return 0;
     }
-    let foreign = window != 0 && unsafe { window_record(window) }.is_none();
+    let foreign = window != 0 && unsafe { window_record(window) }.is_none()
+        && !window_query::query(window).is_some_and(|info| info.pid == unsafe { GetCurrentProcessId() });
     if foreign
         && (window_query::query(window).is_none() || message != WM_CLOSE || wp != 0 || lp != 0)
     {
@@ -1356,20 +1468,20 @@ pub unsafe extern "system" fn EndPaint(window: Handle, paint: *const PaintStruct
     if paint.is_null() {
         return 0;
     }
-    bitmap::release_style(unsafe { (*paint).dc } as Handle);
+    let dc = unsafe { (*paint).dc } as Handle;
     // EndPaint's documented return is always nonzero, including a DC already
     // released by ReleaseDC. The kernel still validates and retires a live DC.
-    native(
-        abi::END_PAINT,
-        window as u64,
-        unsafe { (*paint).dc } as u64,
-        0,
-    );
+    match native(abi::END_PAINT, window as u64, dc as u64, 0) {
+        1 => bitmap::release_style(dc),
+        2 => bitmap::end_clip(dc),
+        _ => {}
+    }
     1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetDC(window: Handle) -> Handle {
-    let result = native(abi::GET_DC, window as u64, 0, 0);
+    let op = if window == 0 { abi::SCREEN_DC } else { abi::GET_DC };
+    let result = native(op, window as u64, 0, 0);
     if result == u64::MAX {
         0
     } else {
@@ -1377,12 +1489,24 @@ pub unsafe extern "system" fn GetDC(window: Handle) -> Handle {
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WindowFromDC(dc: Handle) -> Handle {
+    match native(abi::SCREEN_DC, 3, dc as u64, 0) {
+        u64::MAX => 0,
+        0 => update::DESKTOP,
+        window => window as Handle,
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ReleaseDC(window: Handle, dc: Handle) -> i32 {
-    let ok = native(abi::RELEASE_DC, window as u64, dc as u64, 0) != u64::MAX;
-    if ok {
+    let result = if window == 0 {
+        native(abi::SCREEN_DC, 2, dc as u64, 0)
+    } else {
+        native(abi::RELEASE_DC, window as u64, dc as u64, 0)
+    };
+    if result == 1 {
         bitmap::release_style(dc);
     }
-    i32::from(ok)
+    i32::from(matches!(result, 1 | 2))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetClientRect(window: Handle, rect: *mut Rect) -> i32 {

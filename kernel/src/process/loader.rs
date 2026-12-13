@@ -28,7 +28,7 @@ mod static_tls;
 pub(super) use static_tls::StaticTls;
 
 // Includes the executable, startup providers, API sets and dynamic DLLs.
-pub(super) const MODULES: usize = 32;
+pub(super) const MODULES: usize = deados_abi::PROCESS_MODULE_CAPACITY;
 pub(super) type ImageFiles = [Option<(u64, Node<'static>)>; MODULES];
 /// Tentative ownership is separate from the copyable mapping plan.
 pub(super) struct StagedImage {
@@ -102,10 +102,16 @@ fn admit_image<const G: usize>(
 fn library(
     world: &mut World,
     executable: &[u16],
+    private: Option<&deados_pe::assembly::Dependencies<'_>>,
     name: ModuleName,
     layout: UserLayout,
 ) -> Result<Node<'static>, u32> {
     let parent = &executable[..executable.iter().rposition(|u| *u == 92).ok_or(126u32)?];
+    if let Some(deps) = private {
+        if let Some(found) = libraries::private_file(world, layout, parent, deps, name) {
+            return found;
+        }
+    }
     let system = system_directory(layout);
     let mut other = false;
     for directory in [parent, &system[..]] {
@@ -170,6 +176,7 @@ pub(super) fn prepare<const G: usize>(
     admit_image(&world.files, &world.file_objects, token, node)?;
     let file = world.stage_loader_image(node)?;
     let layout = layout_for(file.machine())?;
+    let private = deados_pe::assembly::dependencies(file);
     let stack = StackLayout::from_pe(&file).map_err(|_| 193u32)?;
     // Keep virtual stack reservations inside the user range; commitment is
     // separately bounded by actual address-space/physical-memory capacity.
@@ -198,7 +205,7 @@ pub(super) fn prepare<const G: usize>(
             continue;
         }
         let name = ModuleName::new(name).map_err(|_| 193u32)?;
-        let dependency = match library(world, path, name, layout) {
+        let dependency = match library(world, path, private.as_ref(), name, layout) {
             // Without installed 32-bit system DLLs the image type has no
             // subsystem; keep the ordinary bad-format result.
             Err(126) if layout == UserLayout::Compat32 => return Err(193),
@@ -239,7 +246,7 @@ pub(super) fn prepare<const G: usize>(
         let Some(name) = needed else {
             break;
         };
-        let dependency = library(world, path, name, layout)?;
+        let dependency = library(world, path, private.as_ref(), name, layout)?;
         admit_image(&world.files, &world.file_objects, token, dependency)?;
         let file = world.stage_loader_image(dependency)?;
         let (index, base) = add_library(&mut catalog, name, file, layout)?;

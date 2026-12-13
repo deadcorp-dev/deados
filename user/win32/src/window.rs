@@ -578,14 +578,15 @@ pub unsafe extern "system" fn CallWindowProcW(
 /// Retire provider records while the owning thread can still run callbacks.
 /// The kernel separately retires any remaining windows at thread exit.
 pub(crate) unsafe fn detach_thread() {
-    if unsafe { GetCurrentThreadId() } != queue::thread() {
-        return;
-    }
     for i in 0..WINDOW_CAPACITY {
-        let id = unsafe { (*(&raw const WINDOWS).cast::<Window>().add(i)).id };
+        let id = crate::local_window(i).id;
         if id != 0 {
             unsafe { destroy(id, true) };
         }
+    }
+    if unsafe { GetCurrentThreadId() } == queue::thread() {
+        crate::oleacc::detach();
+        crate::winevent::detach();
     }
 }
 
@@ -608,7 +609,7 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
     }
     loop {
         let child = (0..WINDOW_CAPACITY).find_map(|i| {
-            let child = unsafe { (&raw const WINDOWS).cast::<Window>().add(i).read() };
+            let child = crate::local_window(i);
             (child.id != 0 && child.parent == window).then_some(child.id)
         });
         let Some(child) = child else {
@@ -630,18 +631,26 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
     };
     unsafe {
         update::release(record);
-        modal::release_modeless(window);
-        crate::menu::bar::release_window(window);
-        if RESIZING.is_some_and(|drag| drag.window == window) {
-            RESIZING = None;
+        if GetCurrentThreadId() == queue::thread() {
+            modal::release_modeless(window);
+            crate::menu::bar::release_window(window);
+            if RESIZING.is_some_and(|drag| drag.window == window) {
+                RESIZING = None;
+            }
         }
     }
     let result = native(abi::DESTROY, window as u64, 0, 0);
+    if result != u64::MAX && result >> 32 != 0 {
+        bitmap::release_style((result >> 32) as Handle);
+    }
     unsafe {
         change_window(window, |record| *record = Window::EMPTY);
         if record.extra != 0 {
             HeapFree(GetProcessHeap(), 0, record.extra as *mut core::ffi::c_void);
         }
+    }
+    if unsafe { GetCurrentThreadId() } == queue::thread() {
+        crate::window_properties::remove(window);
     }
     crate::ole::remove_drop(window);
     i32::from(result != u64::MAX)

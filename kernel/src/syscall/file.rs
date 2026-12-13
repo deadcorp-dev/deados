@@ -368,13 +368,11 @@ fn publish(
     canonical: &[u16],
     created: bool,
 ) -> Result<Handle, u32> {
-    let process_ref = world.process_refs[slot].as_ref().unwrap();
-    let token = world
-        .processes
-        .inspect(process_ref)
-        .unwrap()
-        .token()
+    let token = world.effective_token(slot)
         .clone();
+    if options & 0x1000 != 0 {
+        world.files.can_delete(node).map_err(lookup_error)?;
+    }
     let mut description =
         FileDescription::for_open(&world.files, node, &token, desired, share, options, created)
             .map_err(|e| e.status())?;
@@ -440,6 +438,23 @@ fn publish(
     }
     result.map_err(object_error)
 }
+fn arm_cleanup(world: &mut World, slot: usize, handle: Handle, options: u32) -> Result<(), u32> {
+    if options & 0x1000 == 0 {
+        return Ok(());
+    }
+    let result = (|| {
+        let process = world.processes.inspect(world.process_refs[slot].as_ref().unwrap()).unwrap();
+        let object = process.handles().reference(handle, 0x10000).map_err(object_error)?;
+        let description = world.file_objects.inspect_mut(object).map_err(object_error)?;
+        world.files.arm_delete_on_close(description.node()).map_err(lookup_error)?;
+        description.arm_delete_on_close();
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = world.close(slot, handle, false);
+    }
+    result
+}
 fn write_handle(world: &mut World, slot: usize, address: u64, handle: Handle) -> Result<(), u32> {
     let word = word_size(world, slot);
     let bytes = u64::from(handle.raw()).to_le_bytes();
@@ -468,6 +483,7 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         &canonical[..len],
         false,
     )?;
+    arm_cleanup(world, slot, handle, options)?;
     write_handle(world, slot, frame.r10, handle)?;
     io.publish(world, slot, 0, 1)?;
     let _ = writeln!(
@@ -553,11 +569,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             }
         }
     }
-    let token = world
-        .processes
-        .inspect(world.process_refs[slot].as_ref().unwrap())
-        .unwrap()
-        .token()
+    let token = world.effective_token(slot)
         .clone();
     let kind = existing.map_or(
         if options & 1 != 0 {
@@ -579,6 +591,12 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     };
     let access = FileDescription::admit(kind, allowed, &token, frame.rdx as u32, share, options)
         .map_err(|e| e.status())?;
+    if options & 0x1000 != 0 {
+        if changing && args[1] & 1 != 0 { return Err(0xc0000121); }
+        if let Some(node) = existing {
+            world.files.can_delete(node).map_err(lookup_error)?;
+        }
+    }
     if changing
         && (world.file_objects.statistics().objects >= 64
             || world
@@ -726,8 +744,14 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             return Err(status);
         }
     }
+    arm_cleanup(world, slot, handle, options)?;
     write_handle(world, slot, frame.r10, handle)?;
     io.publish(world, slot, 0, information)?;
+    match information {
+        2 => world.file_changed(node, 1, 0),
+        0 | 3 => world.file_changed(node, 3, 0x1c),
+        _ => {}
+    }
     Ok(0)
 }
 fn read(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
@@ -883,6 +907,10 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         .complete_write(&world.files, plan)
         .map_err(|e| e.status())?;
     io.publish(world, slot, completed.status, completed.bytes)?;
+    if completed.bytes != 0 && durable {
+        let resized = world.files.info(node).is_ok_and(|after| after.length != info.length);
+        world.file_changed(node, 3, if resized { 0x18 } else { 0x10 });
+    }
     let _ = writeln!(
         Serial::emergency(),
         "deados: file written pid={} bytes={} durable={durable}",
@@ -939,6 +967,7 @@ fn end_of_file(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
     let time = world.clock.file_time().ok_or(0xc0000185u32)?;
     let basic = description.written_basic(info.basic, time);
     world.commit_persistent_file(node, length, basic, 0, 0)?;
+    world.file_changed(node, 3, 0x18);
     io.publish(world, slot, 0, 0)?;
     Ok(0)
 }
@@ -1161,6 +1190,7 @@ fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             basic,
         )
         .map_err(storage_error)?;
+    world.file_changed(node, 4, 0);
     world
         .files
         .rename_over(node, &name.path[..name.units], target)
@@ -1169,6 +1199,7 @@ fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         .files
         .set_basic(node, basic)
         .expect("admitted rename attributes");
+    world.file_changed(node, 5, 0);
     io.publish(world, slot, 0, 0)?;
     Ok(0)
 }
@@ -1239,6 +1270,15 @@ fn basic_information(world: &mut World, slot: usize, frame: &Context) -> Result<
                 .expect("admitted basic information");
         }
     }
+    if basic != info.basic {
+        let mut mask = u32::from(basic.attributes != info.basic.attributes) * 4;
+        for (i, flag) in [64, 32, 16].into_iter().enumerate() {
+            if basic.times[i] != info.basic.times[i] {
+                mask |= flag;
+            }
+        }
+        world.file_changed(node, 3, mask);
+    }
     // Commit per-open settings only after the entire request succeeds.
     if times.iter().any(|time| *time < 0) {
         let reference = world
@@ -1267,9 +1307,14 @@ fn disposition(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
     if deleting != 0 {
         if !world.files.info(node).map_err(lookup_error)?.deleted {
             world.files.delete(node).map_err(lookup_error)?;
+            world.file_changed(node, 2, 0);
         }
     } else {
+        let deleted = world.files.info(node).map_err(lookup_error)?.deleted;
         world.files.restore(node).map_err(lookup_error)?;
+        if deleted {
+            world.file_changed(node, 1, 0);
+        }
     }
     io.publish(world, slot, 0, 0)?;
     Ok(0)
@@ -1318,11 +1363,7 @@ fn replace(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> 
     {
         return Err(INVALID);
     }
-    let token = world
-        .processes
-        .inspect(world.process_refs[slot].as_ref().unwrap())
-        .unwrap()
-        .token();
+    let token = world.effective_token(slot);
     for (node, access, share) in [(source, 0xc0150000, 0), (destination, 0x80110000, 7)] {
         let opened = FileDescription::new(&world.files, node, token, access, share, 0x60)
             .map_err(|e| e.status())?;
@@ -1386,6 +1427,7 @@ fn replace(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> 
             old_backup.map(|n| n.identifier()),
         )
         .map_err(storage_error)?;
+    world.file_changed(source, 4, 0);
     if let Some(backup) = &backup {
         world
             .files
@@ -1409,6 +1451,10 @@ fn replace(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> 
         .files
         .set_basic(source, basic)
         .expect("admitted creation-time merge");
+    world.file_changed(source, 5, 0);
+    if backup.is_some() {
+        world.file_changed(destination, 1, 0);
+    }
     Ok(0)
 }
 fn set(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {

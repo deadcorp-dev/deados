@@ -7,7 +7,7 @@ use deados_kernel::process::exceptions::{
     self as layout, Fault, Record, Registers, STATUS_ACCESS_VIOLATION, amd64, i386,
 };
 
-fn registers(context: &Context) -> Registers {
+pub(super) fn registers(context: &Context) -> Registers {
     let c = context;
     Registers {
         gpr: [
@@ -128,6 +128,38 @@ impl World {
             &code[..length],
             in_page,
         );
+        if crate::init::trace_loader() {
+            use core::fmt::Write;
+            let _ = writeln!(
+                crate::drivers::serial::Serial::emergency(),
+                "deados: user exception pid={} vector={} rip={:#x} address={:#x} error={:#x}",
+                self.pids[slot], fault.vector, state.rip, fault.address, fault.error,
+            );
+            // On a diagnostic AMD64 boot, report only possible same-image
+            // RVAs for symbol lookup. These are candidates, not an unwind.
+            if !state.compat() && matches!(fault.vector, 3 | 13 | 14) {
+                let modules = &self.modules[slot];
+                if let Some(image) = (0..modules.len())
+                    .filter_map(|index| modules.get(index))
+                    .find(|m| state.rip.wrapping_sub(m.base) < u64::from(m.file.image_bytes))
+                {
+                    let mut remaining = 32;
+                    let mut serial = crate::drivers::serial::Serial::emergency();
+                    let _ = write!(serial, "deados: image candidates base={:#x}", image.base);
+                    for i in 0..512 {
+                        let Some(p) = context.rsp.checked_add(i * 8) else { break };
+                        let Ok(pc) = self.read::<u64>(slot, p) else { break };
+                        let rva = pc.wrapping_sub(image.base);
+                        if rva < u64::from(image.file.image_bytes) {
+                            let _ = write!(serial, " {i}:{rva:x}");
+                            remaining -= 1;
+                            if remaining == 0 { break; }
+                        }
+                    }
+                    let _ = writeln!(serial);
+                }
+            }
+        }
         let status = match disposition {
             Fault::Deliver { record, rip } => {
                 let mut redirected = *context;
@@ -190,6 +222,14 @@ impl World {
                 self.read(slot, record_address).map_err(|_| STATUS_ACCESS_VIOLATION)?;
             layout::parse_record(&bytes, false)?
         };
+        if crate::init::trace_loader() {
+            use core::fmt::Write;
+            let _ = writeln!(
+                crate::drivers::serial::Serial::emergency(),
+                "deados: raised exception pid={} code={:#x} address={:#x} first={first_chance}",
+                self.pids[slot], record.code, record.address
+            );
+        }
         if !first_chance {
             self.exit(slot, record.code as i32);
             return Ok(());

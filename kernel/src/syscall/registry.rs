@@ -17,6 +17,7 @@ use deados_kernel::{
     },
 };
 mod win32;
+mod native;
 pub(super) use win32::win32;
 const FAULT: u32 = 0xc0000005;
 const INVALID: u32 = 0xc000000d;
@@ -66,11 +67,7 @@ fn publish(
         .create(opened)
         .map_err(|(e, _)| object_error(e))?;
     let process_ref = world.process_refs[slot].as_ref().unwrap();
-    let token = world
-        .processes
-        .inspect(process_ref)
-        .unwrap()
-        .token()
+    let token = world.effective_token(slot)
         .clone();
     let mut book = core::mem::take(
         world

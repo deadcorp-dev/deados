@@ -6,7 +6,7 @@ use core::{ffi::c_void, mem::MaybeUninit, ptr};
 use deados_abi as abi;
 use deados_bindings::cfgmgr32::*;
 
-fn query(index: usize) -> Result<Option<abi::DeviceQuery>, ConfigRet> {
+pub(super) fn query(index: usize) -> Result<Option<abi::DeviceQuery>, ConfigRet> {
     let mut result = MaybeUninit::<abi::DeviceQuery>::uninit();
     unsafe {
         let status = crate::arch::service(
@@ -20,7 +20,7 @@ fn query(index: usize) -> Result<Option<abi::DeviceQuery>, ConfigRet> {
         }
     }
 }
-fn counted(units: &[u16]) -> &[u16] {
+pub(super) fn counted(units: &[u16]) -> &[u16] {
     &units[..units.iter().position(|&u| u == 0).unwrap_or(units.len())]
 }
 fn list(filter: *const u16, flags: u32) -> Result<Vec<u16>, ConfigRet> {
@@ -48,7 +48,29 @@ fn list(filter: *const u16, flags: u32) -> Result<Vec<u16>, ConfigRet> {
     }
     Err(CR_FAILURE)
 }
-fn node(id: DevInst) -> Result<abi::DeviceQuery, ConfigRet> {
+// The retained device manager has a flat discovery list. The local
+// configuration tree has one root and one level of present devices.
+const ROOT: DevInst = abi::DEVICE_NODE_LIMIT as u32 + 1;
+const ROOT_NAME: &[u8] = br"HTREE\ROOT\0";
+
+pub(super) fn node(id: DevInst) -> Result<abi::DeviceQuery, ConfigRet> {
+    if id == ROOT {
+        let mut instance = [0; 128];
+        for (u, &c) in instance.iter_mut().zip(ROOT_NAME) {
+            *u = u16::from(c);
+        }
+        return Ok(abi::DeviceQuery {
+            devinst: ROOT,
+            instance,
+            present: 1,
+            status: DN_STARTED,
+            problem: 0,
+            hardware: [0; 128],
+            service: [0; 32],
+            description: [0; 64],
+            class: [0; 32],
+        });
+    }
     if id == 0 {
         return Err(CR_NO_SUCH_DEVNODE);
     }
@@ -98,15 +120,28 @@ pub unsafe extern "system" fn CM_Locate_DevNodeW(
     instance: *const u16,
     flags: u32,
 ) -> ConfigRet {
-    if output.is_null() || instance.is_null() {
+    if output.is_null() {
         return CR_INVALID_POINTER;
     }
     if flags != 0 && flags != 1 {
         return CR_INVALID_FLAG;
     }
+    if instance.is_null() {
+        unsafe { output.write(ROOT) };
+        return CR_SUCCESS;
+    }
     let Some(name) = (unsafe { crate::process::units(instance, 127) }) else {
         return CR_NO_SUCH_DEVNODE;
     };
+    if name.is_empty()
+        || name
+            .iter()
+            .copied()
+            .eq(ROOT_NAME.iter().copied().map(u16::from))
+    {
+        unsafe { output.write(ROOT) };
+        return CR_SUCCESS;
+    }
     for index in 0..=abi::DEVICE_NODE_LIMIT {
         match query(index) {
             Ok(Some(n)) => {
@@ -198,4 +233,112 @@ pub unsafe extern "system" fn CM_Get_DevNode_Registry_PropertyW(
         ptr::write_bytes(buffer.cast::<u8>().add(units.len() * 2), 0, terminators * 2);
     }
     CR_SUCCESS
+}
+
+unsafe fn relative(out: *mut DevInst, id: DevInst, flags: u32, child: bool) -> ConfigRet {
+    if out.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    if id == 0 {
+        return CR_INVALID_DEVNODE;
+    }
+    if flags != 0 {
+        return CR_INVALID_FLAG;
+    }
+    unsafe { out.write(0) };
+    if node(id).is_err() {
+        return CR_INVALID_DEVNODE;
+    }
+    if child != (id == ROOT) {
+        return CR_NO_SUCH_DEVNODE;
+    }
+    let start = if child { 0 } else { id as usize };
+    for index in start..=abi::DEVICE_NODE_LIMIT {
+        match query(index) {
+            Ok(Some(n)) if n.present != 0 => {
+                unsafe { out.write(n.devinst) };
+                return CR_SUCCESS;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => return e,
+        }
+    }
+    CR_NO_SUCH_DEVNODE
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_Child(
+    out: *mut DevInst,
+    id: DevInst,
+    flags: u32,
+) -> ConfigRet {
+    unsafe { relative(out, id, flags, true) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_Sibling(
+    out: *mut DevInst,
+    id: DevInst,
+    flags: u32,
+) -> ConfigRet {
+    unsafe { relative(out, id, flags, false) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_Device_IDW(
+    id: DevInst,
+    out: *mut u16,
+    count: u32,
+    flags: u32,
+) -> ConfigRet {
+    if id == 0 {
+        return CR_INVALID_DEVNODE;
+    }
+    if out.is_null() || count == 0 {
+        return CR_INVALID_POINTER;
+    }
+    if flags != 0 {
+        return CR_INVALID_FLAG;
+    }
+    let Ok(device) = node(id) else {
+        return CR_INVALID_DEVNODE;
+    };
+    let len = counted(&device.instance).len() + 1;
+    let n = len.min(count as usize);
+    unsafe { ptr::copy_nonoverlapping(device.instance.as_ptr(), out, n) };
+    if n < len { CR_BUFFER_SMALL } else { CR_SUCCESS }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Open_DevNode_Key(
+    id: DevInst,
+    _access: u32,
+    _profile: u32,
+    disposition: u32,
+    out: *mut crate::Handle,
+    flags: u32,
+) -> ConfigRet {
+    if id == 0 {
+        return CR_INVALID_DEVNODE;
+    }
+    if out.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    if flags & !0x301 != 0 || flags & 0x300 == 0x300 {
+        return CR_INVALID_FLAG;
+    }
+    if disposition > 1 {
+        return CR_INVALID_DATA;
+    }
+    if id == ROOT || node(id).is_err() {
+        return CR_INVALID_DEVNODE;
+    }
+    // The local inventory owns no hardware or software registry keys.
+    // The read-only boot hives cannot create one on demand.
+    if disposition == 0 {
+        CR_FAILURE
+    } else {
+        CR_NO_SUCH_REGISTRY_KEY
+    }
 }

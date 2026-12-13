@@ -12,6 +12,11 @@ pub(super) enum Tool {
     Pattern(usize, Vec<u32>),
     Palette(Vec<PaletteEntry>),
 }
+struct PaintClip {
+    update: Vec<Rect>,
+    selected: Option<Vec<Rect>>,
+}
+
 pub(super) struct Style {
     pub(super) dc: Handle,
     pen: Handle,
@@ -22,6 +27,8 @@ pub(super) struct Style {
     pub(super) position: Point,
     pub(super) align: u32,
     pub(super) clip: Option<Vec<Rect>>,
+    paint: Option<PaintClip>,
+    graphics_mode: i32,
 }
 impl Table {
     fn add_tool(&mut self, tool: Tool) -> Result<Handle, u32> {
@@ -62,6 +69,8 @@ impl Table {
             position: Point::default(),
             align: 0,
             clip: None,
+            paint: None,
+            graphics_mode: 1,
         });
         Ok(self.styles.last_mut().unwrap())
     }
@@ -286,20 +295,117 @@ pub unsafe extern "system" fn MoveToEx(dc: Handle, x: i32, y: i32, old: *mut Poi
     move_point(dc, x, y, old, false)
 }
 
+// XFORM contains six consecutive FLOAT values. Only identity coordinates
+// are implemented across all raster paths. Reject other transforms before
+// changing state, including multiplication by a non-identity matrix.
+type Transform = [f32; 6];
+const IDENTITY: Transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+const _: () = assert!(size_of::<Transform>() == 24 && align_of::<Transform>() == 4);
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetGraphicsMode(dc: Handle) -> i32 {
+    access(|t| Ok(t.style(dc)?.graphics_mode))
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetGraphicsMode(dc: Handle, mode: i32) -> i32 {
+    if !matches!(mode, 1 | 2) {
+        return error(87);
+    }
+    access(|t| Ok(core::mem::replace(&mut t.style(dc)?.graphics_mode, mode)))
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWorldTransform(dc: Handle, out: *mut Transform) -> i32 {
+    if out.is_null() {
+        return error(87);
+    }
+    access(|t| {
+        t.style(dc)?;
+        unsafe { out.write(IDENTITY) };
+        Ok(1)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWorldTransform(dc: Handle, matrix: *const Transform) -> i32 {
+    unsafe { ModifyWorldTransform(dc, matrix, 2) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ModifyWorldTransform(
+    dc: Handle,
+    matrix: *const Transform,
+    mode: u32,
+) -> i32 {
+    access(|t| {
+        if t.style(dc)?.graphics_mode != 2 || !matches!(mode, 1..=3) {
+            return Err(87);
+        }
+        if mode != 1 {
+            if matrix.is_null() {
+                return Err(87);
+            }
+            if unsafe { matrix.read() } != IDENTITY {
+                return Err(50);
+            }
+        }
+        Ok(1)
+    })
+}
+
+fn visible(update: &[Rect], selected: Option<&[Rect]>) -> Result<Vec<Rect>, u32> {
+    match selected {
+        Some(clip) => regions::combine(update, clip, 1),
+        None => regions::combine(update, &[], 5),
+    }
+}
+
+// A paint region limits drawing without replacing the application's selected
+// region. In particular a private DC survives EndPaint with its selections.
+pub(crate) fn begin_clip(dc: Handle, update: Vec<Rect>) -> bool {
+    access(|t| {
+        let s = t.style(dc)?;
+        if s.paint.is_some() {
+            return Err(170);
+        }
+        let effective = visible(&update, s.clip.as_deref())?;
+        let selected = s.clip.replace(effective);
+        s.paint = Some(PaintClip { update, selected });
+        Ok(true)
+    })
+}
+pub(crate) fn end_clip(dc: Handle) {
+    access(|t| {
+        if let Some(s) = t.styles.iter_mut().find(|s| s.dc == dc)
+            && let Some(paint) = s.paint.take()
+        {
+            s.clip = paint.selected;
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn set_clip(dc: Handle, region: Option<Vec<Rect>>, mode: i32) -> i32 {
     access(|t| {
         let s = t.style(dc)?;
-        if mode == 5 {
-            s.clip = region;
+        let prior = match &s.paint {
+            Some(paint) => &paint.selected,
+            None => &s.clip,
+        };
+        let selected = if mode == 5 {
+            region
         } else {
             let other = region.as_deref().ok_or(6u32)?;
-            s.clip = Some(if let Some(prev) = s.clip.as_ref() {
+            Some(if let Some(prev) = prior.as_ref() {
                 regions::combine(prev, other, mode)?
             } else if mode == 1 {
                 region.unwrap()
             } else {
                 return Err(50);
-            });
+            })
+        };
+        if let Some(paint) = &mut s.paint {
+            s.clip = Some(visible(&paint.update, selected.as_deref())?);
+            paint.selected = selected;
+        } else {
+            s.clip = selected;
         }
         Ok(s.clip.as_deref().map_or(2, regions::kind))
     })
@@ -327,6 +433,48 @@ pub unsafe extern "system" fn IntersectClipRect(
         }
     };
     set_clip(dc, Some(rects), 1)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SelectClipRgn(dc: Handle, region: Handle) -> i32 {
+    unsafe { ExtSelectClipRgn(dc, region, 5) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClipRgn(dc: Handle, region: Handle) -> i32 {
+    access(|t| {
+        let s = t.style(dc)?;
+        let selected = match &s.paint {
+            Some(paint) => &paint.selected,
+            None => &s.clip,
+        };
+        let Some(bands) = selected else { return Ok(Some(0)) };
+        unsafe { regions::assign(region, bands)? };
+        Ok(Some(1))
+    }).unwrap_or(-1)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClipBox(dc: Handle, out: *mut Rect) -> i32 {
+    if out.is_null() {
+        return error(87);
+    }
+    access(|t| {
+        let mut extent = Rect::default();
+        if local(dc) {
+            let image = t.surface(dc)?;
+            extent.right = image.width as i32;
+            extent.bottom = image.height as i32;
+        } else {
+            let window = unsafe { WindowFromDC(dc) };
+            if window == 0 || unsafe { GetClientRect(window, &mut extent) } == 0 {
+                return Err(6);
+            }
+        }
+        let visible = match t.style(dc)?.clip.as_deref() {
+            Some(clip) => regions::combine(clip, &[extent], 1)?,
+            None => regions::rectangle(extent)?,
+        };
+        unsafe { out.write(regions::bounds(&visible)) };
+        Ok(regions::kind(&visible))
+    })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ExtSelectClipRgn(dc: Handle, region: Handle, mode: i32) -> i32 {

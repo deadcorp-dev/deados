@@ -119,7 +119,10 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, file: Handle, fla
         units: text.len() as u32,
         ..ModuleRequest::default()
     }) {
-        Ok(handle) if nested => handle,
+        Ok(handle) if nested => {
+            let _ = crate::loader_lists::refresh();
+            handle
+        }
         Ok(handle) => match crate::loader::finish_loading() {
             Ok(()) => handle,
             Err(error) => {
@@ -408,6 +411,17 @@ pub unsafe extern "system" fn SetDllDirectoryW(path: *const u16) -> i32 {
     unsafe { crate::synchronization::ReleaseSRWLockExclusive(lock) };
     drop(previous);
     match result {
+        Ok(_) => 1,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetDefaultDllDirectories(flags: u32) -> i32 {
+    match request(ModuleRequest { operation: 18, flags, ..Default::default() }) {
         Ok(_) => 1,
         Err(error) => {
             unsafe { SetLastError(error) };

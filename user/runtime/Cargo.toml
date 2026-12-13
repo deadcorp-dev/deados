@@ -1,6 +1,6 @@
 [package]
 name = "deados-runtime"
-version = "0.1.108"
+version = "0.1.385"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -20,6 +20,8 @@ default = ["exports"]
 exports = []
 
 [dependencies]
+deados-protection = { path = "../../crates/protection" }
+deados-truetype = { path = "../../crates/truetype" }
 deados-abi = {path = "../../crates/abi"}
 deados-parameters = {path = "../../crates/parameters"}
 deados-filename = {path = "../../crates/filename"}

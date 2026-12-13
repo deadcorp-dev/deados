@@ -285,6 +285,22 @@ impl<'a> Face<'a> {
         found
     }
 
+    /// Return the original OpenType table bytes using the on-disk tag order.
+    /// A missing table and a malformed table directory are distinct results.
+    pub fn table(&self, tag: &[u8; 4]) -> Result<Option<&'a [u8]>, Error> {
+        find_table(self.data, tag)
+    }
+
+    /// Glyph header bounds in design units, ordered xMin, yMin, xMax, yMax.
+    /// A contourless glyph can have an empty entry in the loca table.
+    pub fn design_bounds(&self, glyph: u16) -> Result<[i16; 4], Error> {
+        let bytes = self.glyph_data(glyph)?;
+        if bytes.is_empty() {
+            return Ok([0; 4]);
+        }
+        Ok([i16_at(bytes, 2)?, i16_at(bytes, 4)?, i16_at(bytes, 6)?, i16_at(bytes, 8)?])
+    }
+
     fn glyph_data(&self, glyph: u16) -> Result<&'a [u8], Error> {
         if glyph >= self.glyphs {
             return Err(Error::Glyph);

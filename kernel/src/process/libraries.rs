@@ -1,13 +1,13 @@
 //! Later DLL loads are staged against ordinary files, reservations and real
 //! export dependencies. Only a complete mapped graph becomes process state.
-use super::super::World;
+use super::super::{ProcessRegions, World};
 use super::lifecycle::{Mode, Transaction};
 use super::{BINDINGS, ImageFiles, MODULES, PatchPages, bound};
 use crate::{arch::physical::Physical, drivers::serial::Serial};
 use core::fmt::Write;
 use deados_kernel::{
     io::Node,
-    memory::{MappingDemand, Regions, UserLayout},
+    memory::{MappingDemand, UserLayout},
     process::{
         modules::{Catalog, Error, ModuleName},
         startup,
@@ -203,6 +203,53 @@ pub(super) fn accept(
         _ => Some(node),
     }
 }
+/// Probe language-neutral loose manifests only for the application's
+/// declared private dependencies. A file entry redirects that basename
+/// alone. The assembly directory is never a general DLL search path.
+pub(super) fn private_file(
+    world: &mut World,
+    layout: UserLayout,
+    parent: &[u16],
+    dependencies: &deados_pe::assembly::Dependencies<'_>,
+    name: ModuleName,
+) -> Option<Result<Node<'static>, u32>> {
+    let architecture = match layout {
+        UserLayout::Native64 => "amd64",
+        UserLayout::Compat32 => "x86",
+    };
+    for dependency in dependencies.iter().flatten() {
+        let mut path = [0u16; 512];
+        if parent.len() + 2 * dependency.name.len() + 11 > path.len() {
+            continue;
+        }
+        path[..parent.len()].copy_from_slice(parent);
+        let mut len = parent.len();
+        for _ in 0..2 {
+            path[len] = 92;
+            len += 1;
+            for b in dependency.name.bytes() {
+                path[len] = u16::from(b);
+                len += 1;
+            }
+            let suffix = deados_abi::ascii_wide::<9>(".manifest");
+            path[len..len + 9].copy_from_slice(&suffix);
+            let Ok(manifest) = world.files.lookup(None, &path[..len + 9], true) else {
+                continue;
+            };
+            let Ok(xml) = world.files.data(manifest) else { break };
+            if dependency.provides(xml, architecture, name.as_str()) {
+                let folder = &path[..len - dependency.name.len() - 1];
+                let candidate = join_lookup(world, layout, folder, name);
+                let mut other = false;
+                let found = accept(world, candidate, Some(super::machine_for(layout)), &mut other);
+                return Some(found.ok_or(if other { 193 } else { 126 }));
+            }
+            break;
+        }
+    }
+    None
+}
+
 /// The standard search order: the application directory, the DLL directory
 /// if set, the system directory, the 16-bit system directory, the Windows
 /// directory, the current directory unless a DLL directory is set, then PATH.
@@ -213,15 +260,29 @@ pub(super) fn search(
     system_only: bool,
     image: bool,
 ) -> Result<Node<'static>, u32> {
+    search_from(world, slot, name, if system_only { 0x800 } else { 0 }, image, None)
+}
+
+fn search_from(
+    world: &mut World,
+    slot: usize,
+    name: ModuleName,
+    flags: u32,
+    image: bool,
+    alternate: Option<&[u16]>,
+) -> Result<Node<'static>, u32> {
     let layout = world.task(slot).layout;
     let machine = image.then(|| super::machine_for(layout));
     let mut other = false;
     let missing = |other: bool| if other { 193 } else { 126 };
     let system = super::system_directory(layout);
-    if system_only {
+    if flags == 0x800 {
         let found = join_lookup(world, layout, &system, name);
         return accept(world, found, machine, &mut other).ok_or(missing(other));
     }
+    // Explicit DEFAULT_DIRS applies to this load only. Never fall through
+    // to the current directory or PATH for this dependency graph.
+    let search = if flags == 0x1100 { 0xe00 } else { world.task(slot).dll_search };
     let application = world.modules[slot].path(0).ok_or(126u32)?;
     let parent_len = application.iter().rposition(|c| *c == 92).ok_or(126u32)?;
     let mut parent = [0; 512];
@@ -230,14 +291,36 @@ pub(super) fn search(
     }
     parent[..parent_len].copy_from_slice(&application[..parent_len]);
     let parent = &parent[..parent_len];
-    let found = join_lookup(world, layout, parent, name);
-    if let Some(node) = accept(world, found, machine, &mut other) {
-        return Ok(node);
+    if image {
+        if let Some(deps) = world.modules[slot].get(0)
+            .and_then(|module| deados_pe::assembly::dependencies(module.file))
+        {
+            if let Some(found) = private_file(world, layout, parent, &deps, name) {
+                return found;
+            }
+        }
+    }
+    if flags == 0x1100 {
+        let found = join_lookup(world, layout, alternate.ok_or(87u32)?, name);
+        if let Some(node) = accept(world, found, machine, &mut other) {
+            return Ok(node);
+        }
+    }
+    if search == 0 || search & 0x200 != 0 {
+        // LOAD_WITH_ALTERED_SEARCH_PATH changes just this search step.
+        // Private assembly lookup above remains tied to the executable.
+        let dir = if flags == 8 { alternate.unwrap_or(parent) } else { parent };
+        let found = join_lookup(world, layout, dir, name);
+        if let Some(node) = accept(world, found, machine, &mut other) {
+            return Ok(node);
+        }
     }
     let (cwd, count) = current_directory(world, slot)?;
     let cwd = &cwd[..count];
     let directory = world.task(slot).dll_directory;
-    if let Some((address, units)) = directory.filter(|(_, units)| *units != 0) {
+    if let Some((address, units)) = directory.filter(|(_, units)| {
+        *units != 0 && (search == 0 || search & 0x400 != 0)
+    }) {
         // A directory beyond the path capacity cannot name a loadable file.
         if let Ok(text) = world.text(slot, address, units as usize) {
             let found = join_lookup_dos(world, layout, &text[..units as usize], cwd, name);
@@ -246,9 +329,14 @@ pub(super) fn search(
             }
         }
     }
-    let found = join_lookup(world, layout, &system, name);
-    if let Some(node) = accept(world, found, machine, &mut other) {
-        return Ok(node);
+    if search == 0 || search & 0x800 != 0 {
+        let found = join_lookup(world, layout, &system, name);
+        if let Some(node) = accept(world, found, machine, &mut other) {
+            return Ok(node);
+        }
+    }
+    if search != 0 {
+        return Err(missing(other));
     }
     for directory in ["C:\\Windows\\System", "C:\\Windows"] {
         let mut units = [0; 32];
@@ -303,7 +391,7 @@ fn add_node(
     world: &mut World,
     slot: usize,
     catalog: &mut Modules,
-    regions: &mut Regions<256>,
+    regions: &mut ProcessRegions,
     files: &mut ImageFiles,
     node: Node<'static>,
 ) -> Result<u64, u32> {
@@ -315,11 +403,7 @@ fn add_node(
         }
         return Ok(catalog.get(index).unwrap().base);
     }
-    let token = world
-        .processes
-        .inspect(world.process_refs[slot].as_ref().ok_or(6u32)?)
-        .map_err(|_| 6u32)?
-        .token();
+    let token = world.effective_token(slot);
     super::admit_image(&world.files, &world.file_objects, token, node)?;
     let file = world.stage_loader_image(node)?;
     if file.characteristics & 0x2000 == 0
@@ -345,12 +429,20 @@ fn dependencies(
     world: &mut World,
     slot: usize,
     catalog: &mut Modules,
-    regions: &mut Regions<256>,
+    regions: &mut ProcessRegions,
     files: &mut ImageFiles,
-    system: bool,
+    flags: u32,
+    top: Option<u64>,
 ) -> Result<(), u32> {
     while let Some(name) = catalog.missing_dependency().map_err(module_error)? {
-        let node = search(world, slot, name, system, true)?;
+        let alternate = if let Some(base) = top {
+            let path = catalog.path(catalog.index(base).map_err(module_error)?).ok_or(126u32)?;
+            let end = path.iter().rposition(|c| *c == 92).ok_or(126u32)?;
+            Some(&path[..end])
+        } else {
+            None
+        };
+        let node = search_from(world, slot, name, flags, true, alternate)?;
         add_node(world, slot, catalog, regions, files, node)?;
     }
     for index in 0..catalog.len() {
@@ -362,7 +454,7 @@ fn publish(
     world: &mut World,
     slot: usize,
     catalog: Modules,
-    regions: Regions<256>,
+    regions: ProcessRegions,
     files: ImageFiles,
 ) -> Result<(), u32> {
     let first = world.modules[slot].len();
@@ -495,22 +587,28 @@ impl World {
         name: &[u16],
         flags: u32,
     ) -> Result<u64, u32> {
-        // Startup has already pinned the complete import graph. The owner
-        // may take a reference without mapping or dispatching callbacks.
-        if self.loader_phase(slot) == Mode::Startup as u64 && matches!(flags, 0 | 0x800) {
-            let base = self.module_handle(slot, Some(name)).map_err(|_| 50u32)?;
-            self.modules[slot].retain(base).map_err(module_error)?;
-            return Ok(base);
+        let phase = self.loader_phase(slot);
+        let nested = (phase == Mode::Startup as u64 || phase == Mode::Loading as u64)
+            && matches!(flags, 0 | 0x800);
+        if nested {
+            if let Ok(base) = self.module_handle(slot, Some(name)) {
+                self.modules[slot].retain(base).map_err(module_error)?;
+                return Ok(base);
+            }
+        } else {
+            self.loader_gate(slot)?;
         }
-        self.loader_gate(slot)?;
         if matches!(flags, 0x40 | 0x60) {
             if self.module_handle(slot, Some(name)).is_ok() {
                 return self.load_library_inner(slot, name, 0);
             }
             return self.load_resource_file(slot, name, flags);
         }
-        if !matches!(flags, 0 | 0x800) {
+        if !matches!(flags, 0 | 8 | 0x800 | 0x1100) {
             return Err(50);
+        }
+        if matches!(flags, 8 | 0x1100) && !matches!(name, [_, 58, 47 | 92, ..] | [92, 92, ..]) {
+            return Err(87);
         }
         if name.is_empty() {
             return Err(126);
@@ -542,12 +640,26 @@ impl World {
             &mut catalog,
             &mut regions,
             &mut files,
-            flags == 0x800,
+            flags,
+            matches!(flags, 8 | 0x1100).then_some(base),
         )?;
+        // The attach owner may extend its graph with callback-free DLLs.
+        // Check the entire new closure before mapping. The outer attach pass
+        // will mark these modules ready after its current callback returns.
+        if nested {
+            for index in before.len()..catalog.len() {
+                let file = catalog.get(index).unwrap().file;
+                if file.entry_rva != 0 || file.directory(9).is_some() {
+                    return Err(50);
+                }
+            }
+        }
         catalog.retain(base).map_err(module_error)?;
         publish(self, slot, catalog, regions, files)?;
-        self.module_transactions[slot] =
-            Some(Transaction::loading(before, self.loader_caller()));
+        if !nested {
+            self.module_transactions[slot] =
+                Some(Transaction::loading(before, self.loader_caller()));
+        }
         Ok(base)
     }
     pub(crate) fn procedure_address(
@@ -594,7 +706,7 @@ impl World {
                 Err(Error::Missing(name)) => {
                     let node = search(self, slot, name, false, true)?;
                     add_node(self, slot, &mut catalog, &mut regions, &mut files, node)?;
-                    dependencies(self, slot, &mut catalog, &mut regions, &mut files, false)?;
+                    dependencies(self, slot, &mut catalog, &mut regions, &mut files, 0, None)?;
                 }
                 Err(error) => return Err(module_error(error)),
             }

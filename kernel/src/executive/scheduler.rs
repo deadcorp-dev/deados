@@ -70,10 +70,10 @@ impl<C, const N: usize, const CPUS: usize> Default for Scheduler<C, N, CPUS> {
     }
 }
 impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         assert!(CPUS != 0);
         Self {
-            threads: core::array::from_fn(|_| None),
+            threads: [const { None }; N],
             current: [None; CPUS],
             order: 0,
         }
@@ -83,6 +83,9 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             .iter()
             .position(|v| v.as_ref().is_some_and(|t| t.id == id))
             .ok_or(Error::NotFound)
+    }
+    pub fn suspended(&self, id: ThreadId) -> Result<bool, Error> {
+        Ok(self.threads[self.index(id)?].as_ref().unwrap().suspend_count != 0)
     }
     pub fn state(&self, id: ThreadId) -> Result<ThreadState, Error> {
         Ok(self.threads[self.index(id)?]
@@ -211,7 +214,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     pub fn dispatch_on(&mut self, cpu: usize) -> Result<Option<Dispatch<'_, C>>, Error> {
         self.dispatch_where(cpu, |_| true)
     }
-    /// Select the highest-priority oldest ready context admitted by the CPU's
+    /// Select the highest effective priority, then oldest ready context admitted by the CPU's
     /// current execution policy. The predicate does not change thread state.
     pub fn dispatch_where(
         &mut self,
@@ -230,6 +233,15 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         if self.current_on(cpu)?.is_some() {
             return Err(Error::Running);
         }
+        // A low-priority owner can otherwise stall every waiter while
+        // normal-priority threads repeatedly yield. Give a long-waiting
+        // variable-priority thread one turn at level 15. This bound is a
+        // local scheduling policy, independent of the reported base level.
+        let rank = |t: &Thread<C>| {
+            let aged = t.priority < 16 && self.order - t.order > 4 * N as u64;
+            let priority = if aged { 15 } else { t.priority };
+            (priority, aged, !aged && prefer(&t.context))
+        };
         let index = self
             .threads
             .iter()
@@ -244,9 +256,8 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
                     .map(|t| (i, t))
             })
             .max_by(|(_, a), (_, b)| {
-                a.priority
-                    .cmp(&b.priority)
-                    .then_with(|| prefer(&a.context).cmp(&prefer(&b.context)))
+                rank(a)
+                    .cmp(&rank(b))
                     .then_with(|| b.order.cmp(&a.order))
             })
             .map(|(i, _)| i);
@@ -538,6 +549,45 @@ mod tests {
         }
         assert_eq!(processes.statistics().objects, 0);
     }
+    #[test]
+    fn background_thread_eventually_runs_amid_normal_priority_yields() {
+        let source = fixtures::executable();
+        let mut storage = [0; 0x2000];
+        let image = UnboundImage::prepare(&source, &mut storage, 0x140000000)
+            .unwrap()
+            .bind(&mut [], |_, _| panic!())
+            .unwrap();
+        let process = Process::<4>::new(image, Token::new(Sid::LOCAL_SYSTEM, 0, 1), None).unwrap();
+        let mut processes = ObjectStore::<_, 2>::new().unwrap();
+        let owner = processes.create(process).unwrap();
+        let mut s = Scheduler::<u64, 4>::new();
+        let low = s.spawn(&mut processes, &owner, 1, 4).unwrap();
+        let high = s.spawn(&mut processes, &owner, 2, 16).unwrap();
+        for _ in 0..32 {
+            assert_eq!(s.dispatch().unwrap().unwrap().thread, high);
+            s.yield_current().unwrap();
+        }
+        s.set_priority(high, 8).unwrap();
+        let mut ran = false;
+        for _ in 0..32 {
+            let next = s.dispatch_preferred(0, |_| true, |c| *c == 2).unwrap().unwrap();
+            ran = next.thread == low;
+            s.yield_current().unwrap();
+            if ran {
+                break;
+            }
+        }
+        assert!(ran);
+        assert_eq!(s.priority(low).unwrap(), 4);
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, high);
+        processes.release(owner).unwrap();
+        for tid in [high, low] {
+            s.terminate(&mut processes, tid, 0).unwrap();
+            s.reap(&mut processes, tid).unwrap();
+        }
+        assert_eq!(processes.statistics().objects, 0);
+    }
+
     #[test]
     fn changing_levels_while_suspended_and_waiting_affects_next_dispatch() {
         use crate::process::PriorityClass::{High, Idle, Normal};

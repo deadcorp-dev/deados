@@ -13,7 +13,7 @@ const INVALID: i32 = 0xc000000du32 as i32;
 const UNSUPPORTED: i32 = 0xc00000bbu32 as i32;
 const SMALL: i32 = 0xc0000023u32 as i32;
 
-fn call(code: u64, words: &[u32]) -> Result<u32> {
+pub(crate) fn call(code: u64, words: &[u32]) -> Result<u32> {
     let v = crate::native(
         deados_abi::GRAPHICS,
         code,

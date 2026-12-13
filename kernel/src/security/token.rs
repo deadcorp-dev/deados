@@ -22,6 +22,7 @@ pub enum Privilege {
     Security = 8,
     TakeOwnership = 9,
     Shutdown = 19,
+    ChangeNotify = 23,
 }
 #[derive(Clone, Copy, Debug)]
 struct Group {
@@ -29,11 +30,15 @@ struct Group {
     attributes: GroupAttributes,
 }
 
-/// Ordinary primary-token state. Restricted/AppContainer policy is not implied
-/// by this representation; those require their own explicit subject boundary.
+/// Primary-token state. A restricting SID list is an additional condition
+/// on discretionary access, never a source of extra group membership.
 #[derive(Clone, Debug)]
 pub struct Token<const G: usize = 16> {
     user: Sid,
+    deny_user: bool,
+    integrity: u32,
+    filtered: bool,
+    restricting: [Option<Sid>; 8],
     groups: [Option<Group>; G],
     privileges: u64,
     available_privileges: u64,
@@ -44,6 +49,14 @@ impl<const G: usize> Token<G> {
     pub fn new(user: Sid, session: u32, authentication_id: u64) -> Self {
         Self {
             user,
+            deny_user: false,
+            integrity: if user == Sid::LOCAL_SYSTEM {
+                0x4000
+            } else {
+                0x2000
+            },
+            filtered: false,
+            restricting: [None; 8],
             groups: [None; G],
             privileges: 0,
             available_privileges: 0,
@@ -51,6 +64,19 @@ impl<const G: usize> Token<G> {
             authentication_id,
         }
     }
+    pub fn integrity(&self) -> u32 {
+        self.integrity
+    }
+
+    /// Lowering a derived token must never raise the subject's integrity.
+    pub fn lower_integrity(&mut self, level: u32) -> Result<(), Error> {
+        if level > self.integrity {
+            return Err(Error::AccessDenied);
+        }
+        self.integrity = level;
+        Ok(())
+    }
+
     pub fn user(&self) -> Sid {
         self.user
     }
@@ -75,6 +101,18 @@ impl<const G: usize> Token<G> {
             self.privileges &= !bit;
         }
     }
+    /// Privileges assigned to this subject and the enabled subset.
+    pub fn privilege_masks(&self) -> [u64; 2] {
+        [self.available_privileges, self.privileges]
+    }
+
+    /// Removal is permanent for this subject, unlike temporary disabling.
+    pub fn remove_privileges(&mut self, mask: u64) -> bool {
+        let all_present = mask & !self.available_privileges == 0;
+        self.available_privileges &= !mask;
+        self.privileges &= !mask;
+        all_present
+    }
     pub fn privilege_enabled(&self, privilege: Privilege) -> bool {
         self.privileges & (1u64 << (privilege as u32)) != 0
     }
@@ -88,11 +126,61 @@ impl<const G: usize> Token<G> {
         self.set_privilege(privilege, enabled);
         Ok(previous)
     }
+    pub fn filtered(&self) -> bool {
+        self.filtered
+    }
+
+    pub fn user_deny_only(&self) -> bool {
+        self.deny_user
+    }
+
+    pub fn groups(&self) -> impl Iterator<Item = (Sid, GroupAttributes)> + '_ {
+        self.groups.iter().flatten().map(|g| (g.sid, g.attributes))
+    }
+
+    pub fn restrictions(&self) -> impl Iterator<Item = Sid> + '_ {
+        self.restricting.iter().flatten().copied()
+    }
+
+    /// Build a separate, monotonically less privileged subject. Reject a
+    /// disjoint intersection since an empty list would remove the second check.
+    pub fn restrict(
+        &self,
+        disable: &[Sid],
+        restricting: &[Sid],
+        remove_privileges: u64,
+    ) -> Result<Self, Error> {
+        let mut token = self.clone();
+        token.filtered = true;
+        token.deny_user |= disable.contains(&self.user);
+        for group in token.groups.iter_mut().flatten() {
+            if disable.contains(&group.sid) {
+                group.attributes = GroupAttributes::DENY_ONLY;
+            }
+        }
+        token.remove_privileges(remove_privileges);
+        if !restricting.is_empty() {
+            token.restricting.fill(None);
+            let mut used = 0;
+            for &sid in restricting {
+                if self.restricting[0].is_some() && !self.restricting.contains(&Some(sid)) {
+                    continue;
+                }
+                *token.restricting.get_mut(used).ok_or(Error::Capacity)? = Some(sid);
+                used += 1;
+            }
+            if used == 0 {
+                return Err(Error::UnsupportedPolicy);
+            }
+        }
+        Ok(token)
+    }
+
     pub fn is_member(&self, sid: Sid) -> bool {
         self.matches(sid, false)
     }
     pub(crate) fn matches(&self, sid: Sid, deny: bool) -> bool {
-        self.user == sid
+        (self.user == sid && (deny || !self.deny_user))
             || self.groups.iter().flatten().any(|g| {
                 g.sid == sid
                     && if g.attributes.deny_only {
@@ -103,7 +191,7 @@ impl<const G: usize> Token<G> {
             })
     }
     pub(crate) fn owns(&self, sid: Sid) -> bool {
-        self.user == sid
+        (self.user == sid && !self.deny_user)
             || self.groups.iter().flatten().any(|g| {
                 g.sid == sid
                     && g.attributes.owner

@@ -70,6 +70,7 @@ pub struct Process<'f, const H: usize = 64> {
     token: Token,
     handles: HandleTable<H>,
     dacl: Option<&'f [u8]>,
+    token_default:[u8;1024],
     parent: Option<ProcessId>,
     error_mode: u32,
     affinity: u64,
@@ -127,6 +128,7 @@ impl<'f, const H: usize> Process<'f, H> {
             token,
             handles: HandleTable::new(),
             dacl,
+            token_default:[0;1024],
             parent: None,
             error_mode: 0,
             affinity: 1,
@@ -168,6 +170,16 @@ impl<'f, const H: usize> Process<'f, H> {
     }
     pub fn replace_error_mode(&mut self, mode: u32) -> u32 {
         core::mem::replace(&mut self.error_mode, mode)
+    }
+    pub fn token_default_dacl(&self)->&[u8;1024]{&self.token_default}
+    pub fn set_token_default(&mut self,bytes:[u8;1024]) -> Result<(),Error>{
+        let n=u16::from_le_bytes([bytes[2],bytes[3]]) as usize;
+        if n!=0 {
+            let acl=bytes.get(..n).ok_or(Error::Identity)?;
+            crate::security::validate_dacl(acl).map_err(Error::Security)?;
+        }
+        self.token_default=bytes;
+        Ok(())
     }
     pub fn token(&self) -> &Token {
         &self.token
@@ -219,10 +231,14 @@ impl<'f, const H: usize> Process<'f, H> {
     }
 }
 impl<const H: usize> Secured for Process<'_, H> {
+    fn write_level(&self)->u32{self.token.integrity()}
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.token.user(),
-            dacl: self.dacl,
+            dacl: self.dacl.or_else(||{
+                let n=u16::from_le_bytes([self.token_default[2],self.token_default[3]]) as usize;
+                (n!=0).then(||&self.token_default[..n])
+            }),
         }
     }
     fn mapping(&self) -> GenericMapping {

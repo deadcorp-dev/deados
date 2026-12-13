@@ -1,4 +1,4 @@
-//! Initial private, single-process console host. Console APIs own the cooked
+//! Per-process console host with attached output clients. Console APIs own the cooked
 //! input, screen buffer, history and window; cmd.exe only parses commands.
 //! Handles are local to the attached console, not kernel file descriptions.
 use crate::*;
@@ -9,6 +9,7 @@ use deados_nls::codepage::OEM_437;
 #[path = "console_codepage.rs"]
 mod codepage;
 mod input;
+mod attachment;
 pub use input::*;
 const GLYPHS: &[u8; 4096] = include_bytes!("console_font.bin");
 const COLS: usize = 80;
@@ -59,10 +60,14 @@ struct Console {
 }
 static mut CONSOLE: Option<Console> = None;
 pub(crate) fn owns_handle(handle: Handle) -> bool {
-    matches!(handle, INPUT | OUTPUT) && unsafe { console() }.is_some_and(|c| c.window != 0)
+    matches!(handle, INPUT | OUTPUT) && unsafe { GetConsoleWindow() } != 0
 }
 unsafe fn console() -> Option<&'static mut Console> {
-    unsafe { (&mut *(&raw mut CONSOLE)).as_mut() }
+    let c = unsafe { (&mut *(&raw mut CONSOLE)).as_mut()? };
+    if c.window != 0 {
+        attachment::drain(c);
+    }
+    Some(c)
 }
 fn fail(error: u32) -> i32 {
     unsafe { SetLastError(error) };
@@ -271,6 +276,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 0
             }
             WM_DESTROY => {
+                attachment::detach();
                 if let Some(c) = console() {
                     c.window = 0;
                 }
@@ -455,11 +461,11 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn AllocConsole() -> i32 {
     unsafe {
-        if console().is_some() {
+        if console().is_some() || attachment::window() != 0 {
             return fail(5);
         }
         let mut registered = false;
-        for i in 0..16 {
+        for i in 0..crate::CLASS_CAPACITY {
             let c = (&raw const CLASSES).cast::<Class>().add(i).read();
             if c.procedure.is_some() && equal(c.name.as_ptr(), CLASS.as_ptr()) {
                 registered = true;
@@ -528,6 +534,11 @@ pub unsafe extern "system" fn AllocConsole() -> i32 {
             CONSOLE = None;
             return 0;
         }
+        if let Err(e) = attachment::host(window) {
+            DestroyWindow(window);
+            CONSOLE = None;
+            return fail(e);
+        }
         console().unwrap().window = window;
         input::reset();
         SetStdHandle(-10i32 as u32, INPUT);
@@ -540,6 +551,7 @@ pub unsafe extern "system" fn AllocConsole() -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FreeConsole() -> i32 {
+    attachment::detach();
     unsafe {
         if let Some(c) = (&mut *(&raw mut CONSOLE)).take() {
             if c.window != 0 {
@@ -557,12 +569,21 @@ pub unsafe extern "system" fn FreeConsole() -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetConsoleWindow() -> Handle {
-    unsafe { console().map_or(0, |c| c.window) }
+    unsafe { console().map_or_else(attachment::window, |c| c.window) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetConsoleMode(handle: Handle, mode: *mut u32) -> i32 {
     if mode.is_null() {
         return fail(87);
+    }
+    if attachment::window() != 0 {
+        let value = match handle {
+            INPUT => 7,
+            OUTPUT => 3,
+            _ => return fail(6),
+        };
+        unsafe { mode.write(value) };
+        return 1;
     }
     let Some(c) = (unsafe { console() }) else {
         return fail(6);
@@ -603,7 +624,7 @@ pub unsafe extern "system" fn GetConsoleCP() -> u32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetConsoleOutputCP() -> u32 {
-    if unsafe { console() }.is_some_and(|c| c.window != 0) {
+    if unsafe { GetConsoleWindow() } != 0 {
         437
     } else {
         fail(6) as u32
@@ -641,6 +662,9 @@ unsafe fn write_output<T: Copy>(
     written: *mut u32,
     decode: impl Fn(T) -> u16,
 ) -> i32 {
+    if handle == OUTPUT && attachment::window() != 0 {
+        return unsafe { attachment::write(data, count, written, decode) };
+    }
     let Some(c) = (unsafe { console() }) else {
         return fail(6);
     };

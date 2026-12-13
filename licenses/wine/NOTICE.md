@@ -5,6 +5,7 @@ The files listed below adapt the Wine project at commit
 
 | DeadOS file | Original source / scope | Original copyright |
 | --- | --- | --- |
+| `user/win32/src/loader_lists.rs` | `include/winternl.h` loader list and entry prefixes for AMD64 and I386. DeadOS owns list storage and publication. | the Wine project |
 | `kernel/src/process/startup.rs` | `include/winternl.h` and `include/winnt.h`: selected win64 and win32 PEB/TEB/NT_TIB field declarations and offsets; DeadOS owns page placement and supplied state | the Wine project |
 | `crates/parameters/src/wine.rs` | `dlls/ntdll/env.c`: `alloc_process_params`, `append_unicode_string`, explicit-input portion of `RtlCreateProcessParametersEx`; `include/winternl.h`: AMD64 and I386 parameter declarations | 1996, 1998 Alexandre Julliard; 2003 Eric Pouech; the Wine project |
 | `user/msvcrt/src/seh.rs` | `dlls/ntdll/unwind.c`: AMD64 `__C_specific_handler` | 1999, 2005, 2019, 2024 Alexandre Julliard; 2021 Martin Storsjö |

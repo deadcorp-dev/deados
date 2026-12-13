@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Offline rendering check</title>
+<style>
+  body { margin: 56px; background: #e6edf6; color: #17314c; font: 20px/1.5 sans-serif }
+  main { max-width: 600px; margin: auto; padding: 32px; border-top: 8px solid #166979; background: white }
+  h1 { margin: 0; font-size: 32px }
+  button { font: inherit; background: #166979; color: white; border: 0; padding: 8px 20px }
+  .active { background: #f5dfac }
+</style>
+<main>
+  <h1>Offline rendering check</h1>
+  <p>Regular text, <strong>bold text</strong> and <em>italics</em>. 0123456789</p>
+  <p id="status">Waiting for JavaScript</p>
+  <button type="button" autofocus>Change color</button>
+</main>
+<script>
+  const statusLine = document.getElementById("status");
+  statusLine.textContent = "JavaScript loaded";
+  document.querySelector("button").onclick = () => {
+    const active = document.body.classList.toggle("active");
+    statusLine.textContent = active ? "Button activated" : "Color restored";
+    document.title = statusLine.textContent;
+  };
+</script>
+</html>

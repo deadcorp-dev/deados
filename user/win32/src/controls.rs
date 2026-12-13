@@ -53,7 +53,7 @@ pub(crate) unsafe fn register_builtin(name: *const u16) {
     } else {
         return;
     };
-    for index in 0..16 {
+    for index in 0..crate::CLASS_CAPACITY {
         let existing = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
         if existing.procedure.is_some() && unsafe { equal(existing.name.as_ptr(), class) } {
             return;

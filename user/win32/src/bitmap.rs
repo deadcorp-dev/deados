@@ -8,6 +8,7 @@ use core::{
 };
 use deados_bindings::{Bitmap, RgbQuad};
 mod bits;
+mod display_dc;
 mod lettering;
 mod shapes;
 pub use lettering::*;
@@ -28,9 +29,16 @@ fn error<T: Default>(code: u32) -> T {
     unsafe { SetLastError(code) };
     T::default()
 }
+pub(crate) fn resource_count() -> Option<u32> {
+    access(|t| {
+        // Count each DC in place of its private stock bitmap.
+        let images = t.images.iter().flatten().count();
+        Ok(Some((images + t.tools.len()) as u32))
+    })
+}
 fn valid(dc: Handle) -> bool {
     if local(dc) {
-        current(dc, 7) != 0
+        access(|t| t.dc(dc).map(|_| true))
     } else {
         dc != 0 && unsafe { GetCurrentObject(dc, 6) } != 0
     }
@@ -52,6 +60,7 @@ struct Image {
     section: bool,
     palette: Vec<RgbQuad>,
     data: Vec<u32>,
+    mapping: Option<bits::DibView>,
 }
 struct Table {
     next: Handle,
@@ -149,6 +158,13 @@ pub unsafe extern "system" fn CreateCompatibleDC(source: Handle) -> Handle {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeleteDC(dc: Handle) -> i32 {
+    if !local(dc) {
+        if native(abi::DELETE_DISPLAY_DC, dc as u64, 0, 0) != 1 {
+            return error(6);
+        }
+        release_style(dc);
+        return 1;
+    }
     access(|t| {
         let index =
             t.dc.iter()
@@ -213,6 +229,22 @@ pub(super) fn delete(h: Handle) -> i32 {
         Ok(1)
     })
 }
+#[repr(C)]
+struct DibSection {
+    bitmap: Bitmap,
+    header: deados_bindings::BitmapInfoHeader,
+    masks: [u32; 3],
+    section: Handle,
+    offset: u32,
+}
+const _: () = {
+    let wide = size_of::<Handle>() == 8;
+    assert!(size_of::<DibSection>() == if wide { 104 } else { 84 });
+    assert!(core::mem::offset_of!(DibSection, header) == if wide { 32 } else { 24 });
+    assert!(core::mem::offset_of!(DibSection, section) == if wide { 88 } else { 76 });
+    assert!(core::mem::offset_of!(DibSection, offset) == if wide { 96 } else { 80 });
+};
+
 pub(super) unsafe fn describe(h: Handle, count: i32, out: *mut c_void) -> i32 {
     access(|t| {
         let b = t.image(h)?;
@@ -227,7 +259,7 @@ pub(super) unsafe fn describe(h: Handle, count: i32, out: *mut c_void) -> i32 {
                 (b.width * b.depth as usize).div_ceil(16) * 2
             };
             unsafe {
-                out.cast::<Bitmap>().write_unaligned(Bitmap {
+                let bitmap = Bitmap {
                     kind: 0,
                     width: b.width as i32,
                     height: b.height as i32,
@@ -235,11 +267,27 @@ pub(super) unsafe fn describe(h: Handle, count: i32, out: *mut c_void) -> i32 {
                     planes: 1,
                     bits_pixel: b.depth,
                     bits: if b.section {
-                        b.data.as_mut_ptr().cast()
+                        b.pixel_ptr().cast()
                     } else {
                         core::ptr::null_mut()
                     },
-                });
+                };
+                if b.section && count >= size_of::<DibSection>() as i32 {
+                    let mut header = deados_bindings::BitmapInfoHeader::top_down_32(
+                        b.width as i32, b.height as i32,
+                    );
+                    // GetObjectW reports a positive height for both orientations.
+                    header.height = b.height as i32;
+                    header.bit_count = b.depth;
+                    header.size_image = (pitch * b.height) as u32;
+                    let (section, offset) = b.mapping.as_ref()
+                        .map_or((0, 0), |view| (view.section, view.offset));
+                    out.cast::<DibSection>().write_unaligned(DibSection {
+                        bitmap, header, masks: [0; 3], section, offset,
+                    });
+                    return Ok(size_of::<DibSection>() as i32);
+                }
+                out.cast::<Bitmap>().write_unaligned(bitmap);
             }
         }
         Ok(size)

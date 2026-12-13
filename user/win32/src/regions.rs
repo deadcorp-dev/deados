@@ -54,6 +54,7 @@ pub(super) unsafe fn delete(id: Handle) -> bool {
         return false;
     };
     unsafe { *p = None };
+    crate::queue::LOCAL_REGION.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     true
 }
 unsafe fn insert(result: Result<Vec<Rect>, u32>) -> Handle {
@@ -67,6 +68,7 @@ unsafe fn insert(result: Result<Vec<Rect>, u32>) -> Handle {
     unsafe {
         let id = NEXT;
         NEXT = NEXT.checked_add(1).unwrap_or(0x5e000000);
+        crate::queue::LOCAL_REGION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         slot.write(Some(Region { id, rects }));
         id
     }
@@ -125,6 +127,118 @@ pub unsafe extern "system" fn CreateRectRgnIndirect(rect: *const Rect) -> Handle
     };
     unsafe { insert(rectangle(*r)) }
 }
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetRectRgn(
+    region: Handle,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> i32 {
+    let Some(p) = (unsafe { object(region) }) else {
+        return 0;
+    };
+    match rectangle(Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }) {
+        Ok(value) => {
+            unsafe { (*p).rects = value };
+            1
+        }
+        Err(e) => fail(e),
+    }
+}
+
+pub(super) fn bounds(rects: &[Rect]) -> Rect {
+    rects
+        .iter()
+        .copied()
+        .reduce(|a, b| Rect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        })
+        .unwrap_or_default()
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetRgnBox(region: Handle, out: *mut Rect) -> i32 {
+    let Some(p) = (unsafe { object(region) }) else {
+        return 0;
+    };
+    if out.is_null() {
+        return 0;
+    }
+    let rects = unsafe { &(*p).rects };
+    unsafe { out.write_unaligned(bounds(rects)) };
+    kind(rects)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EqualRgn(first: Handle, second: Handle) -> i32 {
+    let (Some(a), Some(b)) = (unsafe { object(first) }, unsafe { object(second) }) else {
+        return 0;
+    };
+    // Region constructors normalize each band and merge adjacent identical bands.
+    let (a, b) = unsafe { (&(*a).rects, &(*b).rects) };
+    i32::from(
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+            }),
+    )
+}
+
+#[repr(C)]
+struct RegionHeader {
+    size: u32,
+    kind: u32,
+    count: u32,
+    bytes: u32,
+    bounds: Rect,
+}
+const _: () = {
+    assert!(size_of::<RegionHeader>() == 32);
+    assert!(core::mem::offset_of!(RegionHeader, bounds) == 16);
+    assert!(size_of::<Rect>() == 16);
+};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetRegionData(region: Handle, count: u32, out: *mut u8) -> u32 {
+    let Some(p) = (unsafe { object(region) }) else {
+        return fail(6) as u32;
+    };
+    let rects = unsafe { (*p).rects.as_slice() };
+    let size = size_of::<RegionHeader>() as u32;
+    let bytes = core::mem::size_of_val(rects) as u32;
+    if out.is_null() {
+        return size + bytes;
+    }
+    if count < size + bytes {
+        return fail(87) as u32;
+    }
+    let header = RegionHeader {
+        size,
+        kind: 1,
+        count: rects.len() as u32,
+        bytes,
+        bounds: bounds(rects),
+    };
+    unsafe {
+        out.cast::<RegionHeader>().write_unaligned(header);
+        core::ptr::copy_nonoverlapping(
+            rects.as_ptr().cast::<u8>(),
+            out.add(size as usize),
+            bytes as usize,
+        );
+    }
+    size + bytes
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn OffsetRgn(region: Handle, x: i32, y: i32) -> i32 {
     let Some(p) = (unsafe { object(region) }) else {
@@ -461,6 +575,18 @@ pub unsafe extern "system" fn SetWindowRgn(window: Handle, region: Handle, redra
     }
     unsafe { SendMessageW(window, 0x47, 0, (&raw mut position) as isize) };
     1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowRgnBox(window: Handle, out: *mut Rect) -> i32 {
+    if out.is_null() {
+        return fail(87);
+    }
+    let mut r = Rect::default();
+    if native(abi::WINDOW_REGION, window as u64, (&raw mut r) as u64, 2) != 1 {
+        return 0;
+    }
+    unsafe { out.write(r) };
+    if r.left >= r.right || r.top >= r.bottom { 1 } else { 2 }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetWindowRgn(window: Handle, region: Handle) -> i32 {

@@ -41,12 +41,45 @@ impl acpi::Physical for Firmware<'_> {
         Ok(())
     }
 }
-pub(crate) fn discover(boot: &BootInfo<'_>) -> Result<SleepState, &'static str> {
+// Only publish checked copies of platform description tables. No physical
+// address or firmware mapping remains available to a user-mode request.
+pub(crate) struct Tables {
+    bytes: [[u8; 4096]; 4],
+    sizes: [usize; 4],
+}
+impl Tables {
+    const IDS: [[u8; 4]; 4] = [*b"FACP", *b"APIC", *b"HPET", *b"MCFG"];
+
+    pub(crate) const fn new() -> Self {
+        Self { bytes: [[0; 4096]; 4], sizes: [0; 4] }
+    }
+
+    fn capture(&mut self, catalog: &Catalog, firmware: &impl acpi::Physical) {
+        for (i, id) in Self::IDS.iter().enumerate() {
+            let Some(t) = catalog.tables().iter().find(|t| t.signature == *id) else { continue };
+            let Some(buf) = self.bytes[i].get_mut(..t.length as usize) else { continue };
+            if firmware.read(t.physical, buf).is_ok()
+                && buf.starts_with(id)
+                && buf.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) == 0
+            {
+                self.sizes[i] = buf.len();
+            }
+        }
+    }
+
+    pub(crate) fn find(&self, id: u32) -> Option<&[u8]> {
+        let i = Self::IDS.iter().position(|v| *v == id.to_le_bytes())?;
+        (self.sizes[i] != 0).then(|| &self.bytes[i][..self.sizes[i]])
+    }
+}
+
+pub(crate) fn discover(boot: &BootInfo<'_>, tables: &mut Tables) -> Result<SleepState, &'static str> {
     let mut catalog = Catalog::empty();
     let physical = Firmware(boot);
     catalog
         .load(&physical, boot.acpi_rsdp().ok_or("missing RSDP")?)
         .map_err(|_| "ACPI catalog admission")?;
+    tables.capture(&catalog, &physical);
     SleepState::discover(&catalog, &physical).map_err(|_| "FADT/DSDT sleep admission")
 }
 fn read(port: u16) -> u16 {

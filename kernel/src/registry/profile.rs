@@ -203,6 +203,11 @@ impl<const N: usize, const V: usize> Profile<N, V> {
             .iter()
             .position(|v| v.key == id && v.name.matches(name)))
     }
+    pub fn value_at(&self, id: u32, index: usize) -> Result<(&[u16], u32, &[u8]), u32> {
+        self.check(id)?;
+        let value = self.values.iter().filter(|v| v.key == id).nth(index).ok_or(259u32)?;
+        Ok((value.name.units(), value.kind, &value.bytes[..value.size]))
+    }
     pub fn query(&self, id: u32, name: &[u16]) -> Result<(u32, &[u8]), u32> {
         let value = &self.values[self.position(id, name)?.ok_or(MISSING)?];
         Ok((value.kind, &value.bytes[..value.size]))
@@ -241,16 +246,22 @@ mod tests {
         assert_eq!(profile.open(ROOT, &[97, 92, 98], false), Ok(b));
         profile.set(b, &[], 3, &[1, 2]).unwrap();
         assert_eq!(profile.query(b, &[]), Ok((3, &[1, 2][..])));
+        assert_eq!(profile.value_at(a, 0), Err(259));
+        assert_eq!(profile.value_at(b, 0), Ok((&[][..], 3, &[1, 2][..])));
+        assert_eq!(profile.value_at(b, 1), Err(259));
         assert_eq!(profile.set(a, &[], 3, &[]), Err(FULL));
         profile.delete(b).unwrap();
         let c = profile.open(a, &[66], true).unwrap();
         assert_ne!(b, c);
+        assert_eq!(profile.value_at(b, 0), Err(DELETED));
         assert_eq!(profile.query(b, &[]), Err(DELETED));
         assert_eq!(profile.query(c, &[]), Err(MISSING));
         profile.set(c, &[88], 4, &[7]).unwrap();
         assert_eq!(profile.set(c, &[120], 4, &[8; MAX_DATA + 1]), Err(234));
         assert_eq!(profile.query(c, &[120]), Ok((4, &[7][..])));
+        assert_eq!(profile.value_at(c, 0), Ok((&[88][..], 4, &[7][..])));
         profile.remove(c, &[120]).unwrap();
+        assert_eq!(profile.value_at(c, 0), Err(259));
         assert_eq!(profile.remove(c, &[88]), Err(MISSING));
     }
     #[test]

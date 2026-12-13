@@ -97,29 +97,62 @@ impl Session<'_> {
         filter: MessageFilter,
         remove: bool,
     ) -> Option<Message> {
+        self.read_thread_message(owner, 0, filter, remove)
+    }
+
+    pub fn read_thread_message(
+        &mut self, owner: u32, thread: u32, filter: MessageFilter, remove: bool,
+    ) -> Option<Message> {
         let index = self.queue[..self.queued]
             .iter()
-            .position(|q| q.is_some_and(|q| q.owner == owner && self.matches_filter(q, filter)))?;
+            .position(|q| q.is_some_and(|q| q.owner == owner && q.thread == thread && self.matches_filter(q, filter)))?;
         let item = self.queue[index].as_mut().unwrap();
         if remove || item.message.padding == ASYNC_SHOW {
             self.remove_message(index)
         } else {
-            item.seen = true;
+            item.seen = item.category;
             Some(item.message)
         }
     }
 
+    pub fn last_input_time(&self) -> u32 {
+        self.last_input
+    }
+
+    pub fn queue_status(&mut self, owner: u32, mask: u32) -> u32 {
+        self.thread_status(owner, 0, mask)
+    }
+
+    pub fn thread_status(&mut self, owner: u32, thread: u32, mask: u32) -> u32 {
+        let mut status = 0;
+        for item in self.queue[..self.queued].iter_mut().flatten() {
+            if item.owner == owner && item.thread == thread {
+                let present = item.category & mask;
+                status |= (present << 16) | (present & !item.seen);
+                item.seen |= present;
+            }
+        }
+        status
+    }
+
     pub fn input_available(&self, owner: u32, mask: u32, include_seen: bool) -> bool {
+        self.thread_input_available(owner, 0, mask, include_seen)
+    }
+
+    pub fn thread_input_available(&self, owner: u32, thread: u32, mask: u32, include_seen: bool) -> bool {
         self.queue[..self.queued]
             .iter()
             .flatten()
-            .any(|q| q.owner == owner && q.category & mask != 0 && (include_seen || !q.seen))
+            .any(|q| q.owner == owner && q.thread == thread && q.category & mask != 0 && (include_seen || q.category & mask & !q.seen != 0))
     }
 
     pub fn observe_input(&mut self, owner: u32, mask: u32) {
+        self.observe_thread_input(owner, 0, mask)
+    }
+    pub fn observe_thread_input(&mut self, owner: u32, thread: u32, mask: u32) {
         for item in self.queue[..self.queued].iter_mut().flatten() {
-            if item.owner == owner && item.category & mask != 0 {
-                item.seen = true;
+            if item.owner == owner && item.thread == thread && item.category & mask != 0 {
+                item.seen |= item.category & mask;
             }
         }
     }

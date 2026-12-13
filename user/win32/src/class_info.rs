@@ -8,7 +8,7 @@ unsafe fn find(instance: Handle, name: *const u16) -> Option<*mut Class> {
         return None;
     }
     unsafe { controls::register_builtin(name) };
-    for i in 0..16 {
+    for i in 0..crate::CLASS_CAPACITY {
         let p = unsafe { (&raw mut CLASSES).cast::<Class>().add(i) };
         let c = unsafe { &*p };
         if c.procedure.is_none() || (instance != 0 && c.instance != instance) {
@@ -129,7 +129,7 @@ pub unsafe extern "system" fn SetClassLongW(window: Handle, index: i32, value: i
     let mut ids = [0u32; WINDOW_CAPACITY];
     let mut count = 0;
     for i in 0..WINDOW_CAPACITY {
-        let member = unsafe { &*(&raw const WINDOWS).cast::<Window>().add(i) };
+        let member = crate::local_window(i);
         if member.id != 0 && member.class_index == w.class_index {
             ids[count] = member.id as u32;
             count += 1;
@@ -146,4 +146,69 @@ pub unsafe extern "system" fn SetClassLongW(window: Handle, index: i32, value: i
         return 0;
     }
     core::mem::replace(&mut c.style, value as u32)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClassLongPtrW(window: Handle, index: i32) -> usize {
+    let Some(w) = (unsafe { window_record(window) }) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    let c = unsafe { &*(&raw const CLASSES).cast::<Class>().add(w.class_index) };
+    match index {
+        -24 => c.procedure.map_or(0, |p| p as usize),
+        -16 => c.instance,
+        -14 => c.icon,
+        -12 => c.cursor,
+        -10 => c.brush,
+        -8 => 0,
+        -34 => c.small_icon,
+        _ => unsafe { GetClassLongW(window, index) as usize },
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn UnregisterClassW(name: *const u16, instance: Handle) -> i32 {
+    // Do not synthesize a control class as a side effect of removal.
+    for index in 0..crate::CLASS_CAPACITY {
+        let p = unsafe { (&raw mut CLASSES).cast::<Class>().add(index) };
+        let c = unsafe { p.read() };
+        if c.procedure.is_none() || c.instance != instance {
+            continue;
+        }
+        if name.addr() != index + 1
+            && (name.addr() <= 65535 || !unsafe { equal(name, c.name.as_ptr()) })
+        {
+            continue;
+        }
+        for i in 0..WINDOW_CAPACITY {
+            if crate::window_owner(i) as u32 == index as u32 + 1 {
+                unsafe { SetLastError(1412) };
+                return 0;
+            }
+        }
+        unsafe {
+            (*p).procedure = None;
+        }
+        return 1;
+    }
+    unsafe { SetLastError(1411) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn UnregisterClassA(name: *const u8, instance: Handle) -> i32 {
+    if name.addr() <= 65535 {
+        return unsafe { UnregisterClassW(name.cast(), instance) };
+    }
+    let mut wide = [0; 256];
+    for i in 0..wide.len() {
+        let c = unsafe { name.add(i).read() };
+        if c == 0 {
+            return unsafe { UnregisterClassW(wide.as_ptr(), instance) };
+        }
+        wide[i] = crate::nls::codepage::decode_byte(c);
+    }
+    unsafe { SetLastError(1411) };
+    0
 }

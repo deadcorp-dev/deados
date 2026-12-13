@@ -10,6 +10,18 @@
 use core::arch::asm;
 use core::mem::offset_of;
 
+/// All guest threads currently run on the BSP. CPUID serializes the
+/// instruction stream on this logical processor for both guest ABIs.
+pub(crate) fn serialize_instructions() {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::__cpuid;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::__cpuid;
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(__cpuid(0));
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Service with up to eleven 64-bit arguments; returns the full 64-bit result.
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -74,6 +86,8 @@ pub(crate) mod offsets {
         pub const TEB_PEB: usize = 0x60;
         pub const TEB_LAST_ERROR: usize = 0x68;
         pub const PEB_IMAGE_BASE: usize = 0x10;
+        pub const PEB_LDR: usize = 0x18;
+        pub const PEB_LOADER_LOCK: usize = 0x110;
         pub const PEB_PARAMETERS: usize = 0x20;
         pub const PEB_PROCESS_HEAP: usize = 0x30;
         pub const PEB_OS_MAJOR_VERSION: usize = 0x118;
@@ -92,6 +106,8 @@ pub(crate) mod offsets {
         pub const TEB_PEB: usize = 0x30;
         pub const TEB_LAST_ERROR: usize = 0x34;
         pub const PEB_IMAGE_BASE: usize = 0x08;
+        pub const PEB_LDR: usize = 0x0c;
+        pub const PEB_LOADER_LOCK: usize = 0xa0;
         pub const PEB_PARAMETERS: usize = 0x10;
         pub const PEB_PROCESS_HEAP: usize = 0x18;
         pub const PEB_OS_MAJOR_VERSION: usize = 0xa4;

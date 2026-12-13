@@ -16,7 +16,7 @@ const NOT_FOUND: u32 = 0xc0000034;
 
 #[derive(Debug)]
 pub(super) struct SyncObject {
-    state: State,
+    pub(super) state: State,
     owner: Sid,
     pub(super) name: [u16; 260],
 }
@@ -58,6 +58,7 @@ enum WaitTarget {
 #[derive(Clone, Copy, Debug)]
 struct QueueWait {
     owner: u32,
+    thread: u32,
     mask: u32,
     include_seen: bool,
 }
@@ -201,7 +202,7 @@ impl World {
         if process.handles().available() == 0 {
             return Err(NO_MEMORY);
         }
-        let token = process.token().clone();
+        let token = self.effective_token(slot).clone();
         let tid = self.scheduler.current().unwrap().raw();
         let initial = if open {
             None
@@ -446,6 +447,7 @@ impl World {
         let mut request = WaitRequest::new(handles.len(), flags, deadline);
         if messages {
             request.queue = Some(QueueWait {
+                thread: self.queue_route(slot, tid),
                 owner: self.pids[slot],
                 mask: (flags >> 16) as u32,
                 include_seen: flags & abi::WAIT_INPUT_AVAILABLE != 0,
@@ -524,11 +526,11 @@ impl World {
         }
         let mut count = request.count;
         if let Some(q) = request.queue {
-            if self.gui.input_available(q.owner, q.mask, q.include_seen) {
+            if self.gui.thread_input_available(q.owner, q.thread, q.mask, q.include_seen) {
                 // With MWMO_INPUTAVAILABLE, Windows 26100 reports existing
                 // input before consuming a simultaneously ready event.
                 if q.include_seen && !request.all {
-                    self.gui.observe_input(q.owner, q.mask);
+                    self.gui.observe_thread_input(q.owner, q.thread, q.mask);
                     return Ok(Some(count as u32));
                 }
                 ready[count] = Some(false);
@@ -540,7 +542,7 @@ impl World {
         };
         if let Some(q) = request.queue {
             if plan.index.is_none_or(|selected| selected == request.count) {
-                self.gui.observe_input(q.owner, q.mask);
+                self.gui.observe_thread_input(q.owner, q.thread, q.mask);
             }
         }
         // No other thread can change the signal states between planning and

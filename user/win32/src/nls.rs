@@ -3,6 +3,9 @@ pub(crate) mod codepage;
 mod collation;
 mod locale_info;
 mod named;
+mod selection;
+mod decimal;
+mod fold;
 pub use named::*;
 mod string_type;
 

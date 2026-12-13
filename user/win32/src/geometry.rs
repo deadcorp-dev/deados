@@ -1,6 +1,5 @@
 //! Rectangles, the session's single display and USER coordinate conversion.
 use crate::*;
-use core::sync::atomic::{AtomicU32, Ordering};
 use deados_bindings::{MonitorInfo, MonitorInfoExA, MonitorInfoExW};
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -70,7 +69,7 @@ pub unsafe extern "system" fn PtInRect(rect: *const Rect, point: Point) -> i32 {
 }
 
 // HMONITOR is opaque. Mode changes preserve the identity of DISPLAY1.
-const PRIMARY: Handle = 0x10001;
+pub(super) const PRIMARY: Handle = 0x10001;
 pub(super) fn screen() -> Option<Rect> {
     let dims = native(abi::SCREEN, 0, 0, 0);
     let (right, bottom) = (dims as i32, (dims >> 32) as i32);
@@ -222,7 +221,15 @@ pub unsafe extern "system" fn GetAncestor(window: Handle, flags: u32) -> Handle 
     loop {
         let Some(g) = geometry(id) else { return 0 };
         if flags == 1 {
-            return g.parent as Handle;
+            // GA_PARENT includes the desktop, unlike GW_OWNER.
+            if g.parent != 0 || id == update::DESKTOP {
+                return g.parent as Handle;
+            }
+            // No separately addressable message-only root yet.
+            if unsafe { window_record(id) }.is_some_and(|w| w.parent == Handle::MAX - 2) {
+                return 0;
+            }
+            return update::DESKTOP;
         }
         if g.parent != 0 {
             id = g.parent as Handle
@@ -301,10 +308,9 @@ pub unsafe extern "system" fn GetCursorPos(point: *mut Point) -> i32 {
     1
 }
 // There is one USER queue per GUI process in the current provider.
-pub(crate) static MESSAGE_POSITION: AtomicU32 = AtomicU32::new(0);
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetMessagePos() -> u32 {
-    MESSAGE_POSITION.load(Ordering::Relaxed)
+    (native(abi::LAST_MESSAGE, 0, 0, 0) >> 32) as u32
 }
 
 fn origin(window: Handle) -> Option<(i32, i32)> {

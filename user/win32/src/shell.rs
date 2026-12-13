@@ -1,4 +1,5 @@
 //! Selected ShellExecute provider over actual registry classes and process APIs.
+mod association;
 use crate::{files, ntdll, *};
 use core::{ffi::c_void, ptr};
 

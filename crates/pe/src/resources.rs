@@ -13,6 +13,11 @@ pub enum Error {
     LanguageNotFound,
 }
 #[derive(Clone, Copy, Debug)]
+pub enum ResourceName<'a> {
+    Id(u16),
+    Utf16Le(&'a [u8]),
+}
+#[derive(Clone, Copy, Debug)]
 pub enum Name<'a> {
     Id(u32),
     Text(&'a [u16]),
@@ -111,6 +116,34 @@ impl<'a, R: Fn(u32, usize) -> Option<&'a [u8]>> Resources<'a, R> {
             return Err(Error::Malformed);
         }
         Ok(value & 0x7fff_ffff)
+    }
+
+    /// Visit each name once, independent of the language leaves. A string
+    /// stays byte-addressed because a PE reader need not return aligned data.
+    pub fn names(
+        &self,
+        kind: Name<'_>,
+        mut visit: impl FnMut(ResourceName<'_>) -> bool,
+    ) -> Result<bool, Error> {
+        let table = self.branch(0, kind, Error::TypeNotFound)?;
+        let (start, count) = self.entries(table)?;
+        for i in 0..count {
+            let item = self.meta(start + i * 8, 8)?;
+            if dword(item, 4) >> 31 == 0 {
+                return Err(Error::Malformed);
+            }
+            let raw = dword(item, 0);
+            let name = if raw >> 31 == 0 {
+                ResourceName::Id(u16::try_from(raw).map_err(|_| Error::Malformed)?)
+            } else {
+                let at = raw & 0x7fff_ffff;
+                if at & 1 != 0 { return Err(Error::Malformed); }
+                let length = usize::from(word(self.meta(at, 2)?, 0));
+                ResourceName::Utf16Le(self.meta(at + 2, length * 2)?)
+            };
+            if !visit(name) { return Ok(false); }
+        }
+        Ok(true)
     }
 
     /// Language preference is a caller policy. `any_language` permits the first

@@ -26,6 +26,22 @@ pub unsafe extern "system" fn QueryPerformanceCounter(output: *mut i64) -> i32 {
 pub unsafe extern "system" fn QueryPerformanceFrequency(output: *mut i64) -> i32 {
     unsafe { query(output, 2) }
 }
+// This machine has no suspend state. Both interrupt clocks advance
+// from the same calibrated boot epoch, independently of wall time.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn QueryInterruptTimePrecise(output: *mut u64) {
+    if output.is_null() {
+        unsafe { SetLastError(87) };
+        return;
+    }
+    let frequency = clock(2);
+    let elapsed = u128::from(clock(1)) * u128::from(deados_time::SECOND) / u128::from(frequency);
+    unsafe { output.write_unaligned(elapsed as u64) };
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn QueryUnbiasedInterruptTimePrecise(output: *mut u64) {
+    unsafe { QueryInterruptTimePrecise(output) };
+}
 unsafe fn query(output: *mut i64, operation: u64) -> i32 {
     if output.is_null() {
         unsafe { SetLastError(87) };

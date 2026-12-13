@@ -127,12 +127,13 @@ impl World {
             .ok_or(NO_MEMORY)?;
         let reference = self.process_refs[slot].as_ref().unwrap();
         let process = self.processes.inspect(reference).unwrap();
-        if process.handles().available() == 0 || self.thread_objects.statistics().objects == 64 {
+        if process.handles().available() == 0 || self.thread_objects.statistics().objects == THREAD_OBJECTS {
             return Err(NO_MEMORY);
         }
         let affinity = process.affinity();
         let level = process.priority_class().base();
         let token = process.token().clone();
+        let dacl=*process.token_default_dacl();
         let pid = process.id().raw();
         let stack = Stack::new(region.base, layout).map_err(|_| INVALID)?;
         let teb = region.base + layout.reserve;
@@ -201,6 +202,8 @@ impl World {
             teb,
             tls_vector: tls,
             primary: false,
+            auxiliary_queue: false,
+            last_message: 0,
             stack,
             slot,
             pending: None,
@@ -237,8 +240,17 @@ impl World {
             id: tid,
             process: retained,
             owner: token.user(),
+            level:token.integrity(),
+            dacl,
             exit: None,
             priority: 0,
+            boost_disabled: false,
+            description: [0; deados_abi::THREAD_DESCRIPTION_UNITS],
+            memory_priority: None,
+            last_status: 0,
+            created: self.clock.file_time().unwrap_or(0) as u64,
+            exited: 0,
+            ticks: [0; 2],
         }) {
             Ok(reference) => reference,
             Err((_, thread)) => {
@@ -253,13 +265,7 @@ impl World {
             .inspect_mut(reference)
             .unwrap()
             .handles_mut()
-            .open(
-                &mut self.thread_objects,
-                &object,
-                &token,
-                0x1fffff,
-                HandleFlags::default(),
-            );
+            .publish_created(self.thread_objects,&object);
         let handle = match result {
             Ok(handle) => handle,
             Err(_) => {
@@ -279,6 +285,7 @@ impl World {
                 .expect("captured output mapping");
         }
         self.live_threads[index] = Some(LiveThread {
+            impersonation:None,
             tid,
             slot,
             reference: object,
@@ -324,6 +331,9 @@ impl World {
 
     pub(super) fn retire_thread(&mut self, index: usize, status: i32) {
         let live = self.live_threads[index].take().unwrap();
+        if let Some(token)=live.impersonation{
+            self.primary_tokens.release(token).expect("live impersonation token");
+        }
         self.scheduler
             .terminate(&mut self.processes, live.tid, status)
             .unwrap();
@@ -345,6 +355,7 @@ impl World {
         let thread = self.thread_objects.inspect_mut(&live.reference).unwrap();
         assert_eq!(thread.id, live.tid);
         thread.exit = Some(status);
+        thread.exited = self.clock.file_time().unwrap_or(0) as u64;
         if let Some(thread) = self.thread_objects.release(live.reference).unwrap() {
             self.release_thread(thread);
         }
@@ -365,10 +376,12 @@ impl World {
             return;
         }
         // A worker can own the GUI queue while the primary thread waits.
-        if self.thread_of_pid(self.pids[slot]) == Some(tid.raw()) {
+        let primary = self.task(slot).gui_thread == Some(tid);
+        let route = if primary { 0 } else { tid.raw() };
+        self.gui.retire_queue(self.pids[slot], route);
+        self.retire_properties();
+        if primary {
             self.task_mut(slot).gui_thread = None;
-            self.gui.remove_owner(self.pids[slot]);
-            self.retire_properties();
             self.present_desktop();
         }
         let index = self
@@ -415,7 +428,17 @@ impl World {
         let result = if suspend {
             self.scheduler.suspend(tid)
         } else {
-            self.scheduler.resume(tid)
+            let previous = self.scheduler.resume(tid);
+            if previous == Ok(1) {
+                if let Some(child) = self.threads.iter().position(|id| *id == Some(tid)) {
+                    let runtime = self.task_mut(child);
+                    runtime.startup_suspended = false;
+                    // The reservation remains owned by the child.
+                    runtime.startup_data = None;
+                    runtime.startup_reservation = None;
+                }
+            }
+            previous
         };
         result.map(u32::from).map_err(|e| {
             if e == deados_kernel::executive::Error::SuspendLimit {

@@ -119,6 +119,7 @@ struct Entry<'a> {
     sections: u32,
     section_writers: u32,
     deleted: bool,
+    delete_on_close: bool,
     linked: bool,
     mount: bool,
     media_read_only: bool,
@@ -237,6 +238,7 @@ impl<'a, const N: usize> Volume<'a, N> {
             sections: 0,
             section_writers: 0,
             deleted: false,
+            delete_on_close: false,
             linked: true,
             mount: false,
             media_read_only: false,
@@ -351,6 +353,7 @@ impl<'a, const N: usize> Volume<'a, N> {
                     sections: 0,
                     section_writers: 0,
                     deleted: false,
+                    delete_on_close: false,
                     linked: true,
                     mount: false,
                     media_read_only: false,
@@ -371,6 +374,7 @@ impl<'a, const N: usize> Volume<'a, N> {
             sections: 0,
             section_writers: 0,
             deleted: false,
+            delete_on_close: false,
             linked: true,
             mount: false,
             media_read_only: false,
@@ -642,6 +646,7 @@ impl<'a, const N: usize> Volume<'a, N> {
             sections: 0,
             section_writers: 0,
             deleted: false,
+            delete_on_close: false,
             linked: true,
             mount: false,
             media_read_only: lazy,
@@ -732,6 +737,7 @@ impl<'a, const N: usize> Volume<'a, N> {
             sections: 0,
             section_writers: 0,
             deleted: false,
+            delete_on_close: false,
             linked: true,
             mount: writable,
             media_read_only: !writable,
@@ -813,7 +819,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         if node.kind() != Kind::File {
             return Err(Error::Directory);
         }
-        if entry.section_writers != 0 {
+        if entry.section_writers != 0 || entry.delete_on_close {
             return Err(Error::Busy);
         }
         entry.images.checked_add(1).ok_or(Error::Capacity)?;
@@ -844,7 +850,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         if node.kind() != Kind::File {
             return Err(Error::Directory);
         }
-        if writable && e.images != 0 {
+        if e.delete_on_close || writable && e.images != 0 {
             return Err(Error::Busy);
         }
         let sections = e.sections.checked_add(1).ok_or(Error::Capacity)?;
@@ -1196,6 +1202,7 @@ impl<'a, const N: usize> Volume<'a, N> {
     pub fn can_set_basic(&self, node: Node<'a>, basic: Basic) -> Result<(), Error> {
         let e = self.entry(node)?;
         if e.media_read_only
+            || e.delete_on_close && basic.attributes & 1 != 0
             || !matches!(e.name, Path::Owned { .. })
             || (basic.attributes & 16 != 0) != (node.kind() == Kind::Directory)
         {
@@ -1211,9 +1218,21 @@ impl<'a, const N: usize> Volume<'a, N> {
         e.revision += 1;
         Ok(())
     }
+    /// Until the requesting description retires, compatible opens can
+    /// still resolve the name. Image and section leases cannot outlive
+    /// cleanup in this profile, so reject new leases from this point.
+    pub fn arm_delete_on_close(&mut self, node: Node<'a>) -> Result<(), Error> {
+        self.can_delete(node)?;
+        let e = self.entry_mut(node)?;
+        if e.descriptions == 0 {
+            return Err(Error::Foreign);
+        }
+        e.delete_on_close = true;
+        Ok(())
+    }
     pub fn restore(&mut self, node: Node<'a>) -> Result<(), Error> {
         let e = self.entry_mut(node)?;
-        if !e.linked {
+        if !e.linked || e.delete_on_close && e.deleted {
             return Err(Error::Deleted);
         }
         e.deleted = false;
@@ -1603,6 +1622,33 @@ mod tests {
         ));
         volume.release_image(node).unwrap();
         volume.delete(node).unwrap();
+    }
+
+    #[test]
+    fn delete_on_close_excludes_pinned_views_before_cleanup() {
+        let root = wide("\\V");
+        let path = wide("\\V\\private.tmp");
+        let mut name = [0; 32];
+        let mut data = [0; 16];
+        let mut volume = Volume::<2>::new(&root).unwrap();
+        volume.donate(Buffers { name: &mut name, data: &mut data }).unwrap();
+        let basic = Basic { times: [0; 4], attributes: 0 };
+        let node = volume.install_owned(&path, Kind::File, basic, &[1], None).unwrap();
+        volume.retain(node).unwrap();
+        let pinned = volume.retain_section(node, false).unwrap();
+        assert_eq!(volume.arm_delete_on_close(node), Err(Error::Image));
+        volume.release_section(pinned).unwrap();
+        volume.arm_delete_on_close(node).unwrap();
+        assert!(volume.lookup(None, &path, false).is_ok());
+        assert_eq!(volume.can_retain_image(node), Err(Error::Busy));
+        assert!(matches!(volume.retain_section(node, true), Err(Error::Busy)));
+        volume.retain(node).unwrap();
+        volume.delete(node).unwrap();
+        volume.release(node).unwrap();
+        assert_eq!(volume.restore(node), Err(Error::Deleted));
+        assert_eq!(volume.data(node).unwrap(), &[1]);
+        volume.release(node).unwrap();
+        assert!(volume.info(node).is_err());
     }
 
     #[test]

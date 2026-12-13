@@ -23,9 +23,6 @@ fn request(operation: u64, handle: Handle, a: u64, b: u64) -> Result<u64, u32> {
         return Ok(result);
     }
 }
-pub(crate) fn pipe(handle: Handle) -> bool {
-    request(abi::PIPE_QUERY, handle, 0, 0).is_ok()
-}
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreatePipe(
@@ -73,6 +70,19 @@ pub unsafe extern "system" fn PeekNamedPipe(
     remaining: *mut u32,
 ) -> i32 {
     let length = if buffer.is_null() { 0 } else { size };
+    if crate::channels::kind(handle) == 1 {
+        let a = [buffer as u64, length.into(), 0, 0, 0, 0, 0, 0];
+        let mut info = [0u32; 3];
+        if let Err(e) = crate::channels::call(7, handle, &a, info.as_mut_ptr()) {
+            return fail(e);
+        }
+        for (p, value) in [read, available, remaining].into_iter().zip(info) {
+            if !p.is_null() {
+                unsafe { p.write(value) };
+            }
+        }
+        return 1;
+    }
     let packed = match request(abi::PIPE_PEEK, handle, buffer as u64, length.into()) {
         Ok(value) => value,
         Err(e) => return fail(e),

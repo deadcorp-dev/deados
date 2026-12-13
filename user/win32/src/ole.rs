@@ -6,7 +6,7 @@ use crate::{
 use core::{
     ffi::c_void,
     ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use deados_bindings::{
     ole32::{ClassFactoryVtable, UnknownVtable},
@@ -84,11 +84,15 @@ struct DropTarget {
 }
 struct Apartment {
     sta: bool,
+    main: bool,
+    filter: *mut c_void,
     count: u32,
     ole: u32,
     classes: [Option<Class>; 16],
     drops: [Option<DropTarget>; 32],
 }
+static MAIN_STA: AtomicBool = AtomicBool::new(false);
+static MTA_THREADS: AtomicU32 = AtomicU32::new(0);
 static TLS: AtomicU32 = AtomicU32::new(u32::MAX);
 static COOKIE: AtomicU32 = AtomicU32::new(1);
 
@@ -123,6 +127,9 @@ fn current() -> *mut Apartment {
             state
         }
     }
+}
+pub(crate) fn initialized() -> bool {
+    !current().is_null()
 }
 unsafe fn unknown(object: *mut c_void) -> *const UnknownVtable {
     unsafe { object.cast::<*const UnknownVtable>().read() }
@@ -161,6 +168,8 @@ fn initialize(flags: u32, ole: bool) -> i32 {
         }
         state.write(Apartment {
             sta,
+            main: false,
+            filter: ptr::null_mut(),
             count: 1,
             ole: u32::from(ole),
             classes: [None; 16],
@@ -169,6 +178,12 @@ fn initialize(flags: u32, ole: bool) -> i32 {
         if TlsSetValue(index, state.cast()) == 0 {
             CoTaskMemFree(state.cast());
             return MEMORY;
+        }
+        // Count only the first successful initialization on this thread.
+        if sta {
+            (*state).main = !MAIN_STA.swap(true, Ordering::AcqRel);
+        } else {
+            MTA_THREADS.fetch_add(1, Ordering::AcqRel);
         }
     }
     0
@@ -180,7 +195,15 @@ pub(crate) fn detach() {
             return;
         }
         let apartment = state.read();
+        if apartment.main {
+            MAIN_STA.store(false, Ordering::Release);
+        } else if !apartment.sta {
+            MTA_THREADS.fetch_sub(1, Ordering::AcqRel);
+        }
         CoTaskMemFree(state.cast());
+        if !apartment.filter.is_null() {
+            release(apartment.filter);
+        }
         for drop in apartment.drops.into_iter().flatten() {
             release(drop.object)
         }
@@ -212,6 +235,55 @@ fn uninitialize(ole: bool) {
             }
         }
     }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoRegisterMessageFilter(
+    filter: *mut c_void,
+    previous: *mut *mut c_void,
+) -> i32 {
+    // Windows 26100 returns CO_E_NOT_SUPPORTED outside an STA and
+    // leaves the optional previous-filter output unchanged.
+    const NOT_SUPPORTED: i32 = 0x80004021u32 as i32;
+    unsafe {
+        if !current().as_ref().is_some_and(|state| state.sta) {
+            return NOT_SUPPORTED;
+        }
+        if !filter.is_null() {
+            add_ref(filter);
+        }
+        // AddRef may call back into COM. Reacquire the thread state.
+        let Some(state) = current().as_mut().filter(|state| state.sta) else {
+            if !filter.is_null() {
+                release(filter);
+            }
+            return NOT_SUPPORTED;
+        };
+        let old = core::mem::replace(&mut state.filter, filter);
+        if !previous.is_null() {
+            previous.write(old);
+        } else if !old.is_null() {
+            release(old);
+        }
+    }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoGetApartmentType(kind: *mut i32, qualifier: *mut i32) -> i32 {
+    if kind.is_null() || qualifier.is_null() {
+        return INVALID;
+    }
+    let (apartment, detail) = match unsafe { current().as_ref() } {
+        Some(state) if state.main => (3, 0),
+        Some(state) if state.sta => (0, 0),
+        Some(_) => (1, 0),
+        None if MTA_THREADS.load(Ordering::Acquire) != 0 => (1, 1),
+        None => (-1, 0),
+    };
+    unsafe {
+        kind.write(apartment);
+        qualifier.write(detail);
+    }
+    if apartment == -1 { NOT_INITIALIZED } else { 0 }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CoInitialize(reserved: *mut c_void) -> i32 {

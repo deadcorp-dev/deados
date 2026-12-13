@@ -53,6 +53,9 @@ struct Window {
     close_enabled: bool,
     full_paint: bool,
     double_clicks: bool,
+    own_dc: bool,
+    message_only: bool,
+    queue_thread: u32,
     child: bool,
     popup: bool,
     transparent: bool,
@@ -90,21 +93,22 @@ struct Hotkey {
 #[derive(Clone, Copy, Default)]
 struct KeySnapshot {
     down: [u64; 4],
-    caps_lock: bool,
+    toggled: [u64; 4],
 }
 impl KeySnapshot {
     fn byte(&self, key: usize) -> u8 {
         let down = self.down[key / 64] & (1u64 << (key % 64)) != 0;
-        (u8::from(down) << 7) | u8::from(key == 0x14 && self.caps_lock)
+        (u8::from(down) << 7) | u8::from(self.toggled[key / 64] & (1u64 << (key % 64)) != 0)
     }
 }
 
 #[derive(Clone, Copy)]
 struct Queued {
     owner: u32,
+    thread: u32,
     message: Message,
     keys: Option<KeySnapshot>,
-    seen: bool,
+    seen: u32,
     category: u32,
 }
 #[derive(Clone, Copy)]
@@ -165,6 +169,7 @@ pub struct Session<'a> {
     size_press: Option<(u32, u32, bool)>,
     popup: Option<(u32, u32)>,
     input_time: u32,
+    last_input: u32,
     last_click: Option<(u32, i32, i32, u32)>,
 }
 #[cfg(test)]
@@ -194,6 +199,58 @@ mod tests {
             &[65],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn input_timestamp_survives_ticks_and_queue_status_observes_only_selected_bits() {
+        session(|gui| {
+            gui.input_at(pointer(1, 0, 0), (1u64 << 32) + 77).unwrap();
+            gui.tick(99);
+            assert_eq!(gui.last_input_time(), 77);
+            gui.post(1, Message { message: 0x8002, ..Default::default() }).unwrap();
+            assert_eq!(gui.queue_status(2, 0x108), 0);
+            assert_eq!(gui.queue_status(1, 8), 0x80008);
+            assert_eq!(gui.queue_status(1, 0x108), 0x1080100);
+            assert_eq!(gui.queue_status(1, 0x108), 0x1080000);
+            assert!(gui.receive(1).is_some());
+            assert_eq!(gui.queue_status(1, 0x108), 0);
+        });
+    }
+    #[test]
+    fn worker_queue_separates_wait_masks_posts_and_teardown() {
+        session(|gui| {
+            let main = window(gui, 1, 0);
+            let mut create = Create { style: 0x80000000, ..Default::default() };
+            let visible = Create { style: 0x90000000, ..create };
+            assert_eq!(gui.create_on_queue(1, 44, visible, &[]), Err(Error::Owner));
+            let hidden = gui.create_on_queue(1, 44, Create { class_style: 0x20, ..create }, &[]).unwrap();
+            assert!(gui.enumerate_windows().contains(&hidden));
+            assert_eq!(gui.show(1, hidden, 1), Err(Error::Owner));
+            let dc = gui.acquire_dc(1, hidden).unwrap();
+            assert_eq!(gui.release_dc(1, dc), Ok(false));
+            assert_eq!(gui.acquire_dc(1, hidden), Ok(dc));
+            create.parent = u64::MAX - 2;
+            let worker = gui.create_on_queue(1, 44, create, &[]).unwrap();
+            assert_eq!(gui.window_queue(1, worker), Some(44));
+            assert_eq!(gui.window_queue(2, worker), None);
+            gui.post(1, Message { window: worker.into(), message: 0x8041, ..Default::default() }).unwrap();
+            assert!(!gui.input_available(1, 8, true));
+            assert!(gui.thread_input_available(1, 44, 8, false));
+            gui.observe_thread_input(1, 44, 8);
+            assert!(!gui.thread_input_available(1, 44, 8, false));
+            assert_eq!(gui.thread_status(1, 44, 8), 0x80000);
+            gui.post_from(1, 44, Message { window: main.into(), message: 0x8042, ..Default::default() }).unwrap();
+            gui.post_from(1, 44, Message { message: 0x12, ..Default::default() }).unwrap();
+            assert_eq!(gui.receive(1).unwrap().message, 0x8042);
+            assert!(gui.receive(1).is_none());
+            assert_eq!(gui.read_thread_message(1, 44, Default::default(), true).unwrap().message, 0x8041);
+            gui.retire_queue(1, 44);
+            assert!(gui.window_queue(1, worker).is_none());
+            assert!(gui.window_queue(1, hidden).is_none());
+            assert_eq!(gui.window_from_dc(1, dc), Err(Error::Handle));
+            assert_eq!(gui.window_queue(1, main), Some(0));
+            assert!(gui.read_thread_message(1, 44, Default::default(), true).is_none());
+        });
     }
 
     #[test]
@@ -420,6 +477,51 @@ mod tests {
     }
 
     #[test]
+    fn screen_dc_has_no_window_surface_and_separate_deletion() {
+        session(|gui| {
+            let created = gui.screen_dc(1, true).unwrap();
+            let borrowed = gui.screen_dc(1, false).unwrap();
+            assert_eq!(gui.window_from_dc(1, borrowed), Ok(Some(0)));
+            assert_eq!(gui.window_from_dc(1, created), Ok(None));
+            assert_eq!(gui.window_from_dc(2, borrowed), Err(Error::Owner));
+            assert!(gui.dc_window(1, borrowed).is_err());
+            assert!(gui.text_extent(1, borrowed, &[65]).is_ok());
+            assert_eq!(gui.delete_display_dc(2, created), Err(Error::Owner));
+            assert_eq!(gui.release_screen_dc(1, created), Err(Error::Handle));
+            assert_eq!(gui.delete_display_dc(1, borrowed), Err(Error::Handle));
+            assert_eq!(gui.resources(1, false), 2);
+            gui.delete_display_dc(1, created).unwrap();
+            gui.release_screen_dc(1, borrowed).unwrap();
+            assert_eq!(gui.window_from_dc(1, borrowed), Err(Error::Handle));
+            assert_eq!(gui.resources(1, false), 0);
+            let leaked = gui.screen_dc(1, true).unwrap();
+            gui.remove_owner(1);
+            assert_eq!(gui.current_object(1, leaked, 6), Err(Error::Handle));
+        });
+    }
+
+    #[test]
+    fn gui_resources_follow_owner_and_destruction() {
+        session(|gui| {
+            let hwnd = window(gui, 1, 20);
+            let other = window(gui, 2, 45);
+            let dc = gui.acquire_dc(1, hwnd).unwrap();
+            let brush = gui.create_gdi(1, 2, 0xabcdef).unwrap();
+            assert_eq!(gui.resources(1, true), 1);
+            assert_eq!(gui.resources(1, false), 2);
+            assert_eq!(gui.resources(2, false), 0);
+            gui.delete_gdi(1, brush).unwrap();
+            assert_eq!(gui.resources(1, false), 1);
+            gui.release_dc(1, dc).unwrap();
+            gui.destroy(1, hwnd).unwrap();
+            assert_eq!(gui.resources(1, false), 0);
+            assert_eq!(gui.resources(1, true), 0);
+            assert_eq!(gui.resources(2, true), 1);
+            gui.destroy(2, other).unwrap();
+        });
+    }
+
+    #[test]
     fn composed_scanout_never_publishes_lower_layers_over_foreground_pixels() {
         session(|gui| {
             let back = window(gui, 1, 20);
@@ -454,6 +556,23 @@ mod tests {
             // latest composed pixel rather than stale scanout.
             cursor.move_relative(&mut display, 10, 0).unwrap();
             assert_eq!(display.read(160, 120), Some(0x3a6ea5));
+        });
+    }
+
+    #[test]
+    fn releasing_a_borrowed_private_dc_preserves_the_active_paint() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            let slot = gui.index(1, w).unwrap();
+            gui.windows[slot].as_mut().unwrap().own_dc = true;
+            let paint = gui.acquire_paint_dc(1, w).unwrap();
+            assert_eq!(gui.acquire_dc(1, w), Ok(paint));
+            assert_eq!(gui.finish_dc(1, paint, false), Ok((false, true)));
+            assert_eq!(gui.acquire_paint_dc(1, w), Err(Error::Capacity));
+            assert!(gui.windows[slot].unwrap().paint_snapshot.is_some());
+            assert_eq!(gui.finish_dc(1, paint, true), Ok((true, true)));
+            assert!(gui.windows[slot].unwrap().paint_snapshot.is_none());
+            assert_eq!(gui.acquire_dc(1, w), Ok(paint));
         });
     }
 
@@ -1625,6 +1744,13 @@ mod tests {
             gui.remove_owner(1);
             assert_eq!(gui.keyboard_state(1), [0; 256]);
             assert_eq!(gui.async_key_state(256), 0);
+            let mut keys = [0; 256];
+            keys[65] = 0xff;
+            gui.set_keyboard_state(1, &keys);
+            assert_eq!(gui.keyboard_state(1)[65], 0x81);
+            assert_eq!(gui.key_state(1, 65), -127);
+            assert_eq!(gui.key_state(2, 65), 0);
+            assert_eq!(gui.async_key_state(65), 0);
         });
     }
 
@@ -1783,6 +1909,12 @@ mod tests {
         assert!(gui.show(1, id, 3).unwrap());
         assert_eq!(gui.window_rect(1, id).unwrap().right, 320);
         assert_eq!(gui.window_information(id).unwrap().maximized, 1);
+        let (normal, minimized, maximized) = gui.normal_placement(id).unwrap();
+        assert!(!minimized && maximized);
+        assert_eq!(
+            (normal.left, normal.top, normal.right, normal.bottom),
+            (original.left, original.top, original.right, original.bottom)
+        );
         assert!(gui.show(1, id, 9).unwrap());
         let restored = gui.window_rect(1, id).unwrap();
         assert_eq!(
@@ -1791,6 +1923,9 @@ mod tests {
         );
         assert!(gui.show(1, id, 6).unwrap());
         assert_eq!(gui.window_information(id).unwrap().minimized, 1);
+        let (normal, minimized, maximized) = gui.normal_placement(id).unwrap();
+        assert!(minimized && !maximized);
+        assert_eq!(normal.right, original.right);
         assert_eq!(gui.window_information(id).unwrap().visible, 1);
         assert!(gui.enumerate_windows().contains(&id));
         assert!(!gui.set_foreground_window(99, id).unwrap());
@@ -2418,6 +2553,7 @@ impl<'a> Session<'a> {
             size_press: None,
             popup: None,
             input_time: 0,
+            last_input: 0,
             pointers: pointer::Pointers::new(),
             shell: shell::Host::default(),
             last_click: None,
@@ -2432,6 +2568,16 @@ impl<'a> Session<'a> {
             .ok_or(Error::Capacity)?;
         Ok(id)
     }
+    pub fn resources(&self, owner: u32, user: bool) -> u32 {
+        if user {
+            self.windows.iter().flatten().filter(|w| w.owner == owner).count() as u32
+        } else {
+            let objects = self.objects.iter().flatten().filter(|o| o.owner == owner);
+            let dcs = self.contexts.iter().flatten().filter(|dc| dc.owner == owner);
+            (objects.count() + dcs.count()) as u32
+        }
+    }
+
     fn index(&self, owner: u32, id: u32) -> Result<usize, Error> {
         let index = self
             .windows
@@ -2454,11 +2600,13 @@ impl<'a> Session<'a> {
         if self.queued == self.queue.len() {
             return Err(Error::Queue);
         }
+        let thread = self.window_queue(owner, message.window as u32).unwrap_or(0);
         self.queue[self.queued] = Some(Queued {
             owner,
+            thread,
             message,
             keys: None,
-            seen: false,
+            seen: 0,
             category: queue::category(message.message),
         });
         self.queued += 1;
@@ -2497,7 +2645,7 @@ impl<'a> Session<'a> {
             }
             self.queue[self.queued - 1].as_mut().unwrap().keys = Some(KeySnapshot {
                 down: keys,
-                caps_lock: self.caps_lock,
+                toggled: [u64::from(self.caps_lock) << 0x14, 0, 0, 0],
             });
         }
         Ok(())
@@ -2506,23 +2654,34 @@ impl<'a> Session<'a> {
     pub fn receive(&mut self, owner: u32) -> Option<Message> {
         self.read_message(owner, deados_abi::MessageFilter::default(), true)
     }
+    pub fn set_keyboard_state(&mut self, owner: u32, bytes: &[u8; 256]) {
+        let mut keys = KeySnapshot::default();
+        for (i, &byte) in bytes.iter().enumerate() {
+            keys.down[i / 64] |= u64::from(byte >> 7) << (i % 64);
+            keys.toggled[i / 64] |= u64::from(byte & 1) << (i % 64);
+        }
+        self.deliver_keys(owner, keys);
+    }
+    fn deliver_keys(&mut self, owner: u32, keys: KeySnapshot) {
+        let index = self
+            .delivered_keys
+            .iter()
+            .position(|(id, _)| *id == owner)
+            .or_else(|| self.delivered_keys.iter().position(|(id, _)| *id == 0))
+            .expect("keyboard owners bounded by process slots");
+        self.delivered_keys[index] = (owner, keys);
+        if let Some(peer) = self.input_peer(owner) {
+            let slot = self.delivered_keys.iter().position(|v| v.0 == peer)
+                .or_else(|| self.delivered_keys.iter().position(|v| v.0 == 0))
+                .expect("keyboard owners bounded by process slots");
+            self.delivered_keys[slot] = (peer, keys);
+        }
+    }
     fn remove_message(&mut self, index: usize) -> Option<Message> {
         let queued = self.queue[index].take().unwrap();
         let owner = queued.owner;
         if let Some(keys) = queued.keys {
-            let index = self
-                .delivered_keys
-                .iter()
-                .position(|(id, _)| *id == owner)
-                .or_else(|| self.delivered_keys.iter().position(|(id, _)| *id == 0))
-                .expect("keyboard owners bounded by process slots");
-            self.delivered_keys[index] = (owner, keys);
-            if let Some(peer) = self.input_peer(owner) {
-                let slot = self.delivered_keys.iter().position(|v| v.0 == peer)
-                    .or_else(|| self.delivered_keys.iter().position(|v| v.0 == 0))
-                    .expect("keyboard owners bounded by process slots");
-                self.delivered_keys[slot] = (peer, keys);
-            }
+            self.deliver_keys(owner, keys);
         }
         let result = queued.message;
         self.queue.copy_within(index + 1..self.queued, index);
@@ -2601,6 +2760,9 @@ impl<'a> Session<'a> {
         Ok(true)
     }
     pub fn post(&mut self, owner: u32, message: Message) -> Result<(), Error> {
+        self.post_from(owner, 0, message)
+    }
+    pub fn post_from(&mut self, owner: u32, thread: u32, message: Message) -> Result<(), Error> {
         if message.window > u64::from(u32::MAX) {
             return Err(Error::Handle);
         }
@@ -2630,7 +2792,11 @@ impl<'a> Session<'a> {
         let before = self.queued;
         self.enqueue(owner, message)?;
         if self.queued > before {
-            self.queue[before].as_mut().unwrap().category = queue::POSTED;
+            let item = self.queue[before].as_mut().unwrap();
+            item.category = queue::POSTED;
+            if message.window == 0 {
+                item.thread = thread;
+            }
         }
         Ok(())
     }
@@ -2662,16 +2828,37 @@ impl<'a> Session<'a> {
             }
         }
     }
+    pub fn window_queue(&self, owner: u32, id: u32) -> Option<u32> {
+        let index = self.index(owner, id).ok()?;
+        Some(self.windows[index]?.queue_thread)
+    }
     pub fn create(&mut self, owner: u32, create: Create, title: &[u16]) -> Result<u32, Error> {
-        if create.class_style & !8 != 0 || create.reserved != 0 {
+        self.create_on_queue(owner, 0, create, title)
+    }
+    /// Route zero owns desktop input. Auxiliary queues can host message
+    /// windows and hidden, unowned top-level windows with their own DCs.
+    pub fn create_on_queue(&mut self, owner: u32, queue_thread: u32, create: Create, title: &[u16]) -> Result<u32, Error> {
+        if create.class_style & !0x28 != 0 || create.reserved != 0 {
             return Err(Error::Geometry);
         }
-        if create.parent != 0 {
-            if create.parent > u32::MAX as u64 {
-                return Err(Error::Handle);
-            }
-            self.index(owner, create.parent as u32)?;
+        // HWND_MESSAGE is a special parent in either caller width. Keep
+        // the hidden tree out of desktop Z order and public enumeration.
+        let root = create.parent == u64::MAX - 2 || create.parent == u64::from(u32::MAX - 2);
+        if queue_thread != 0 && !root
+            && (create.parent != 0 || create.style & 0x50000000 != 0)
+        {
+            return Err(Error::Owner);
         }
+        let message_only = if root || create.parent == 0 {
+            root
+        } else {
+            let parent = u32::try_from(create.parent).map_err(|_| Error::Handle)?;
+            let parent = self.windows[self.index(owner, parent)?].unwrap();
+            if parent.queue_thread != queue_thread {
+                return Err(Error::Owner);
+            }
+            parent.message_only
+        };
         let caption = create.style & 0x00c00000 == 0x00c00000;
         let client_edge = create.exstyle & 0x200 != 0;
         let border = if caption {
@@ -2679,19 +2866,19 @@ impl<'a> Session<'a> {
         } else {
             usize::from(create.style & 0x800000 != 0)
         } + if client_edge { 2 } else { 0 };
-        let child = create.style & 0x40000000 != 0;
+        let child = !root && create.style & 0x40000000 != 0;
         if child && create.parent == 0 {
             return Err(Error::Handle);
         }
-        let borderless_child = child && border == 0;
-        if create.width < if child { 0 } else { 32 }
+        let borderless = border == 0 && (child || create.style & 0x80000000 != 0);
+        if create.width < if child || borderless { 0 } else { 32 }
             || create.height < if caption { 48 } else { 0 }
             || create.width > 8192
             || create.height > 8192
             || create.x.unsigned_abs() > 8192
             || create.y.unsigned_abs() > 8192
             || title.len() > 64
-            || !borderless_child
+            || !borderless
                 && (create.width as usize <= border * 2
                     || create.height as usize
                         <= border * 2
@@ -2739,16 +2926,19 @@ impl<'a> Session<'a> {
             close_enabled: true,
             full_paint: false,
             double_clicks: create.class_style & 8 != 0,
+            own_dc: create.class_style & 0x20 != 0,
+            message_only,
+            queue_thread,
             child,
             popup: create.style & 0x80000000 != 0,
             transparent: create.exstyle & 0x20 != 0,
             region: None,
-            no_activate: create.exstyle & 0x08000000 != 0,
+            no_activate: message_only || create.exstyle & 0x08000000 != 0,
             topmost: !child && create.exstyle & 8 != 0,
             last_focus: 0,
             visible: false,
             enabled: create.style & 0x08000000 == 0,
-            parent: create.parent as u32,
+            parent: if root { 0 } else { create.parent as u32 },
             z: self.z,
             offset,
             bytes,
@@ -2757,7 +2947,7 @@ impl<'a> Session<'a> {
             title_len: title.len(),
             surface_color: color(create.background),
         };
-        // An empty child has geometry and an HWND but needs no pixels
+        // An empty child or popup has geometry and an HWND but needs no pixels
         // until its first nonempty placement.
         if bytes == 0 {
             self.windows[index] = Some(window);
@@ -2829,6 +3019,12 @@ impl<'a> Session<'a> {
             self.cancel_resize()?;
         }
         let mut window = self.windows[index].unwrap();
+        if window.message_only {
+            return Ok(false);
+        }
+        if window.queue_thread != 0 && show != 0 {
+            return Err(Error::Owner);
+        }
         let previous = window.visible;
         let size_changed = match show {
             2 | 6 | 7 if !window.child => {
@@ -3200,6 +3396,24 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+    pub fn retire_queue(&mut self, owner: u32, thread: u32) {
+        while let Some(id) = self.windows.iter().flatten()
+            .find(|w| w.owner == owner && w.queue_thread == thread).map(|w| w.id)
+        {
+            if self.destroy(owner, id).is_err() {
+                break;
+            }
+        }
+        let mut write = 0;
+        for read in 0..self.queued {
+            if self.queue[read].is_some_and(|q| q.owner != owner || q.thread != thread) {
+                self.queue[write] = self.queue[read];
+                write += 1;
+            }
+        }
+        self.queue[write..self.queued].fill(None);
+        self.queued = write;
+    }
     pub fn remove_owner(&mut self, owner: u32) {
         self.clipboard.remove_owner(owner);
         self.pointers.remove_owner(owner);
@@ -3231,6 +3445,11 @@ impl<'a> Session<'a> {
         if self.last_input_owner == owner {
             self.last_input_owner = 0;
         }
+        for dc in &mut self.contexts {
+            if dc.is_some_and(|dc| dc.owner == owner) {
+                *dc = None;
+            }
+        }
         for object in &mut self.objects {
             if object.is_some_and(|o| o.owner == owner) {
                 *object = None;
@@ -3250,7 +3469,7 @@ impl<'a> Session<'a> {
     pub fn enumerate_windows(&self) -> [u32; WINDOWS] {
         let mut ids = [0u32; WINDOWS];
         let mut count = 0;
-        for window in self.windows.iter().flatten().filter(|w| !w.child) {
+        for window in self.windows.iter().flatten().filter(|w| !w.child && !w.message_only) {
             ids[count] = window.id;
             count += 1;
         }
@@ -3625,6 +3844,9 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+    pub fn outline_data(&self, index: u32) -> Option<&'a [u8]> {
+        self.font.outline_data(index)
+    }
     pub fn font_details(&self, owner: u32, font: u32, entry: u32) -> Result<deados_abi::FontDetails, Error> {
         if entry != 0 {
             return self.font.catalog_details(entry - 1).ok_or(Error::Font);
@@ -3849,7 +4071,7 @@ impl<'a> Session<'a> {
         if text.len() > 512 {
             return Err(Error::Geometry);
         }
-        let (dc, _) = self.dc_window(owner, id)?;
+        let dc = self.contexts[self.dc_index(owner, id)?].unwrap();
         let selection = self.object(owner, dc.font, 1)?.value;
         self.font.extent(text, selection).ok_or(Error::Font)
     }
@@ -3858,7 +4080,7 @@ impl<'a> Session<'a> {
         owner: u32,
         id: u32,
     ) -> Result<deados_abi::TextDecoration, Error> {
-        let (dc, _) = self.dc_window(owner, id)?;
+        let dc = self.contexts[self.dc_index(owner, id)?].unwrap();
         let selection = self.object(owner, dc.font, 1)?.value;
         let (underline, thickness) = self.font.underline(selection).ok_or(Error::Font)?;
         Ok(deados_abi::TextDecoration {

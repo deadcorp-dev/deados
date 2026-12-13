@@ -144,8 +144,8 @@ pub unsafe extern "system" fn KiUserExceptionDispatcher() -> ! {
 unsafe extern "system" fn dispatch(record: *mut ExceptionRecord, context: *mut Context) -> ! {
     let low = crate::arch::teb_word(crate::arch::offsets::TEB_STACK_LIMIT);
     let high = crate::arch::teb_word(crate::arch::offsets::TEB_STACK_BASE);
-    let handled = unsafe { search(record, context, low, high) };
     let mut pointers = ExceptionPointers { record, context };
+    let handled = unsafe { super::vectored::dispatch(&mut pointers) || search(record, context, low, high) };
     if handled || unsafe { UnhandledExceptionFilter(&mut pointers) } == -1 {
         if unsafe { (*record).flags } & 1 != 0 {
             terminate(0xc000_0025); // STATUS_NONCONTINUABLE_EXCEPTION

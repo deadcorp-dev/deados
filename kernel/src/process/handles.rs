@@ -33,13 +33,22 @@ fn real_handle(value: u64) -> Result<Handle, u32> {
         .map_err(|_| BAD_HANDLE)
 }
 
+#[derive(Clone, Copy)]
+enum Transfer<'a> {
+    Duplicate(&'a HandleDuplicate),
+    Inherit,
+}
+
 fn duplicate_object<T: Secured, const N: usize>(
     store: &mut ObjectStore<T, N>,
     source: &mut Book,
     target: Option<&mut Book>,
     handle: Handle,
-    request: &HandleDuplicate,
+    transfer: Transfer<'_>,
 ) -> Result<Handle, u32> {
+    let Transfer::Duplicate(request) = transfer else {
+        return source.inherit_into(target.ok_or(INVALID)?, store, handle).map_err(object_error);
+    };
     let granted = source.granted_access(handle).map_err(object_error)?;
     let access = if request.options & SAME_ACCESS != 0 {
         granted
@@ -94,12 +103,33 @@ impl World {
             .ok_or(TERMINATING)
     }
 
+    /// The child owns a private table until spawn publishes the new process.
+    /// On failure unwind normal handle accounting, including named sections.
+    pub(super) fn inherit_handles(
+        &mut self,
+        parent: usize,
+        child: usize,
+        list: &[u32],
+    ) -> Result<(), u32> {
+        for (index, &value) in list.iter().enumerate() {
+            let handle = Handle::from_raw(value);
+            if let Err(status) = self.duplicate_real(parent, child, handle, Transfer::Inherit) {
+                for &previous in list[..index].iter().rev() {
+                    self.close(child, Handle::from_raw(previous), true)
+                        .expect("unpublished inherited handle");
+                }
+                return Err(if status == NO_MEMORY { 8 } else { 6 });
+            }
+        }
+        Ok(())
+    }
+
     fn duplicate_real(
         &mut self,
         source: usize,
         target: usize,
         handle: Handle,
-        request: &HandleDuplicate,
+        transfer: Transfer<'_>,
     ) -> Result<Handle, u32> {
         let source_reference = self.process_refs[source].as_ref().unwrap();
         let target_reference = self.process_refs[target].as_ref().unwrap();
@@ -124,18 +154,40 @@ impl World {
             macro_rules! copy_owned {
                 ($($store:ident),+) => {
                     $(if self.$store.inspect(object).is_ok() {
-                        return duplicate_object(&mut self.$store, &mut from, into.as_mut(), handle, request);
+                        return duplicate_object(&mut self.$store, &mut from, into.as_mut(), handle, transfer);
                     })+
                 };
+            }
+            // The Windows 26100 power request object refuses duplication,
+            // including DUPLICATE_SAME_ACCESS within the creating process.
+            if self.power_requests.inspect(object).is_ok() {
+                return Err(ACCESS_DENIED);
+            }
+            if self.section_objects.inspect(object).is_ok() {
+                let copy = duplicate_object(
+                    self.section_objects, &mut from, into.as_mut(), handle, transfer,
+                )?;
+                // In-place CLOSE_SOURCE only changes the grant. A distinct
+                // handle owns a namespace reference, including until rollback
+                // if publishing the result to the caller fails.
+                if into.is_some() || copy != handle {
+                    let book = into.as_ref().unwrap_or(&from);
+                    let reference = book.reference(copy, 0).expect("new section handle");
+                    self.section_objects.inspect_mut(reference).unwrap().add_handle();
+                }
+                return Ok(copy);
             }
             copy_owned!(
                 processes,
                 thread_objects,
+                primary_tokens,
                 sync_objects,
-                section_objects,
                 stream_objects,
                 file_objects,
                 registry_objects,
+                jobs,
+                endpoints,
+                ports,
                 snapshots
             );
             Err(BAD_HANDLE)
@@ -163,7 +215,7 @@ impl World {
     ) -> Result<Handle, u32> {
         let own = self.process_refs[caller].as_ref().unwrap();
         let target = self.process_refs[target].as_ref().unwrap();
-        let token = self.processes.inspect(own).unwrap().token().clone();
+        let token = self.effective_token(caller).clone();
         let flags = HandleFlags {
             inherit: request.inherit != 0,
             protect_close: false,
@@ -196,7 +248,7 @@ impl World {
                 request.desired_access
             };
             book.open(
-                &mut self.thread_objects,
+                self.thread_objects,
                 &thread.reference,
                 &token,
                 access,
@@ -254,7 +306,7 @@ impl World {
             }
             let target = self.duplicate_process(caller, request.target_process)?;
             let copy = match handle {
-                Some(handle) => self.duplicate_real(source, target, handle, &request),
+                Some(handle) => self.duplicate_real(source, target, handle, Transfer::Duplicate(&request)),
                 None => self.duplicate_pseudo(caller, target, &request),
             }?;
             Ok(Some((target, copy)))
@@ -279,6 +331,76 @@ impl World {
             closed?;
         }
         Ok(())
+    }
+
+    pub(crate) fn query_object(&mut self, slot: usize, raw: u64, output: u64) -> Result<(), u32> {
+        use deados_kernel::executive::dispatcher::Kind;
+
+        let own = self.process_refs[slot].as_ref().unwrap();
+        let book = self.processes.inspect(own).unwrap().handles();
+        let (reference, access, attributes) = if raw == u64::MAX {
+            (own, 0x1fffff, 0)
+        } else if raw == u64::MAX - 1 {
+            let id = self.scheduler.current().ok_or(BAD_HANDLE)?;
+            let t = self.live_threads.iter().flatten().find(|t| t.tid == id).ok_or(BAD_HANDLE)?;
+            (&t.reference, 0x1fffff, 0)
+        } else {
+            let handle = real_handle(raw)?;
+            let flags = book.flags(handle).map_err(object_error)?;
+            (book.reference(handle, 0).map_err(object_error)?,
+             book.granted_access(handle).map_err(object_error)?,
+             u32::from(flags.protect_close) | u32::from(flags.inherit) << 1)
+        };
+        let handles = self.processes.bodies()
+            .map(|p| p.handles().count_references(reference)).sum();
+        let mut info = deados_abi::ObjectQuery {
+            attributes, access, handles, references: 0, kind: [0; 24], units: 0, name: [0; 512],
+        };
+        let (name, count) = if let Ok(file) = self.file_objects.inspect(reference) {
+            let path = self.files.name(file.node()).map_err(|_| BAD_HANDLE)?;
+            if let Some(link) = file.link_name() {
+                let prefix = deados_kernel::io::foreign::MOUNT_PREFIX.len() + 2;
+                if path.len() < prefix || prefix + link.len() > info.name.len() {
+                    return Err(0xc0000106);
+                }
+                info.name[..prefix].copy_from_slice(&path[..prefix]);
+                info.name[prefix..prefix + link.len()].copy_from_slice(link);
+                info.units = (prefix + link.len()) as u32;
+            } else {
+                if path.len() > info.name.len() { return Err(0xc0000106); }
+                info.name[..path.len()].copy_from_slice(path);
+                info.units = path.len() as u32;
+            }
+            ("File", self.file_objects.references(reference))
+        } else if let Ok(sync) = self.sync_objects.inspect(reference) {
+            let n = sync.name.iter().position(|v| *v == 0).unwrap_or(sync.name.len());
+            info.name[..n].copy_from_slice(&sync.name[..n]);
+            info.units = n as u32;
+            let name = match sync.state.kind() {
+                Kind::Event => "Event",
+                Kind::Mutex => "Mutant",
+                Kind::Semaphore => "Semaphore",
+                Kind::Timer => "Timer",
+            };
+            (name, self.sync_objects.references(reference))
+        } else if let Ok(n) = self.processes.references(reference) {
+            ("Process", Ok(n))
+        } else if let Ok(n) = self.thread_objects.references(reference) {
+            ("Thread", Ok(n))
+        } else if let Ok(n) = self.registry_objects.references(reference) {
+            ("Key", Ok(n))
+        } else if let Ok(n) = self.primary_tokens.references(reference) {
+            ("Token", Ok(n))
+        } else if let Ok(n) = self.section_objects.references(reference) {
+            ("Section", Ok(n))
+        } else if let Ok(n) = self.stream_objects.references(reference) {
+            ("File", Ok(n))
+        } else {
+            return Err(0xc00000bb);
+        };
+        info.references = count.map_err(object_error)?;
+        for (c, v) in name.encode_utf16().zip(&mut info.kind) { *v = c; }
+        self.write(slot, output, &info).map_err(|_| BAD_ADDRESS)
     }
 
     pub(crate) fn handle_information(

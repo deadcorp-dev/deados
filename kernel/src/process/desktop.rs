@@ -32,16 +32,32 @@ static mut STREAMS: Streams = Streams::new();
 fn system_affinity() -> u64 {
     (1u64 << arch::smp::online_count()) - 1
 }
-const SLOTS: usize = 7;
+const SLOTS: usize = 8;
 // The stopped BSP constructs a single session. Keep both live and rollback
 // catalogues out of the boot stack, including during World construction.
 type Catalogues = [deados_kernel::process::modules::Catalog<'static, { loader::MODULES }>; SLOTS];
 type Transactions = [Option<loader::Transaction>; SLOTS];
 static mut CATALOGUES: Catalogues = [const { deados_kernel::process::modules::Catalog::new() }; SLOTS];
 static mut TRANSACTIONS: Transactions = [const { None }; SLOTS];
-const THREAD_SLOTS: usize = 25;
+// Multiple processes may run worker pools concurrently. Handles to exited
+// threads retain their objects independently of scheduler slots.
+const THREAD_SLOTS: usize = 112;
+const THREAD_OBJECTS: usize = 128;
+// Each task includes the thread's TLS slots and pending wait. Keep this
+// table out of both the boot stack and the World construction temporary.
+type DesktopScheduler = Scheduler<Task, THREAD_SLOTS, { arch::smp::MAX_CPUS }>;
+static mut DESKTOP_SCHEDULER: DesktopScheduler = Scheduler::new();
 const USER_APC_SLOTS: usize = 16;
-const HANDLES: usize = 128;
+const HANDLES: usize = 384;
+const DISPATCHER_OBJECTS: usize = 256;
+const SECTION_SLOTS: usize = 96;
+// A process can map the same section at several independent addresses.
+const VIEW_SLOTS: usize = 192;
+type SectionViews = [[Option<sections::View>; VIEW_SLOTS]; SLOTS];
+// Image, section and stack reservations compete with private allocations.
+type ProcessRegions = deados_kernel::memory::Regions<512>;
+// The per-page metadata across all section backings exceeds the boot stack.
+static mut SECTION_BACKINGS: ObjectStore<sections::Backing, SECTION_SLOTS> = ObjectStore::empty();
 const TLS_SLOTS: usize = 1088;
 const STACK: u64 = 0x700000000;
 // All desktop mappings use sparse physical metadata groups.
@@ -72,12 +88,24 @@ mod sections;
 mod process_memory;
 #[path = "snapshot.rs"]
 mod snapshot;
+#[path = "requests.rs"]
+mod requests;
+mod tokens;
+mod stations;
+#[path = "jobs.rs"]
+mod jobs;
+#[path = "completion.rs"]
+mod completion;
+mod channels;
+mod consoles;
 #[path = "stack_growth.rs"]
 mod stack_growth;
 #[path = "synchronization.rs"]
 mod synchronization;
 #[path = "threads.rs"]
 mod threads;
+#[path = "thread_information.rs"]
+mod thread_information;
 // Desktop and application surfaces coexist at the largest admitted mode.
 static mut ARENA: [u8; abi::compositor::ARENA_BYTES] = [0; abi::compositor::ARENA_BYTES];
 static mut FONT_SCRATCH: [i32; 8192] = [0; 8192];
@@ -116,6 +144,9 @@ pub(crate) struct Task {
     tls_vector: u64,
     /// The process's initial thread owns the loader-created stack region.
     pub(crate) primary: bool,
+    // Preserve a worker's queue after the desktop thread exits.
+    pub(crate) auxiliary_queue: bool,
+    pub(crate) last_message: u64,
     stack: deados_kernel::process::stack::Stack,
     pub(crate) slot: usize,
     pub(crate) pending: Option<Pending>,
@@ -126,10 +157,18 @@ pub(crate) struct Task {
     user_apcs: [Option<abi::UserApc>; USER_APC_SLOTS],
     tls: [u64; TLS_SLOTS],
 }
+impl Task {
+    pub(crate) fn record_message(&mut self, message: &abi::Message) {
+        if message.padding != abi::ASYNC_SHOW {
+            let position = u32::from(message.point.x as u16) | ((message.point.y as u32) << 16);
+            self.last_message = u64::from(message.time) | (u64::from(position) << 32);
+        }
+    }
+}
 #[derive(Debug)]
 pub(crate) struct ProcessRuntime {
     pub(crate) space: Option<AddressSpace<INLINE_MAPPINGS>>,
-    pub(crate) regions: deados_kernel::memory::Regions<256>,
+    pub(crate) regions: ProcessRegions,
     read_ahead: ReadAhead,
     file_read_ahead: ReadAhead,
     stack_layout: deados_kernel::process::StackLayout,
@@ -144,10 +183,21 @@ pub(crate) struct ProcessRuntime {
     tls_mask: [u64; TLS_SLOTS / 64],
     /// SetDllDirectoryW's caller-owned text (address, units), if set.
     pub(crate) dll_directory: Option<(u64, u32)>,
-    /// One process queue, bound on first window creation or message use.
+    pub(crate) dll_search: u32,
+    pub(crate) shutdown_level: u32,
+    pub(crate) memory_priority: u8,
+    pub(crate) prohibit_dynamic_code: bool,
+    /// Ends permanently when the primary thread first becomes runnable.
+    startup_suspended: bool,
+    /// Optional private data reservation for a child created suspended.
+    pub(crate) startup_data: Option<deados_kernel::memory::Region>,
+    /// Separate startup reservation. Only the child can supply its contents.
+    pub(crate) startup_reservation: Option<deados_kernel::memory::Region>,
+    /// One desktop input queue, plus worker message queues keyed by TID.
     pub(crate) gui_thread: Option<ThreadId>,
 }
 struct LiveThread {
+    impersonation: Option<Reference>,
     tid: ThreadId,
     slot: usize,
     reference: Reference,
@@ -157,14 +207,27 @@ struct ThreadObject {
     id: ThreadId,
     process: Reference,
     owner: Sid,
+    level:u32,
+    dacl:[u8;1024],
     exit: Option<i32>,
     priority: i32,
+    boost_disabled: bool,
+    description: [u16; deados_abi::THREAD_DESCRIPTION_UNITS],
+    memory_priority: Option<u8>,
+    last_status: u32,
+    created: u64,
+    exited: u64,
+    ticks: [u64; 2],
 }
 impl Secured for ThreadObject {
+    fn write_level(&self)->u32{self.level}
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
-            dacl: None,
+            dacl:{
+                let n=u16::from_le_bytes([self.dacl[2],self.dacl[3]]) as usize;
+                (n!=0).then(||&self.dacl[..n])
+            },
         }
     }
     fn mapping(&self) -> GenericMapping {
@@ -183,28 +246,42 @@ pub(crate) struct World {
     memory: PhysicalMemory<'static>,
     shared_data: Option<SharedFrame>,
     image_pool: image_pool::ImagePool,
-    image_sources: image_sources::ImageSources,
-    image_backings: ObjectStore<image_sources::ImageBacking, { image_sources::CAPACITY }>,
+    image_sources: &'static mut image_sources::ImageSources,
+    image_backings: &'static mut ObjectStore<image_sources::ImageBacking, { image_sources::CAPACITY }>,
     staged_images: [Option<loader::StagedImage>; loader::MODULES],
     image_pressure: deados_kernel::memory::ImagePressure,
     image_sweep_start: usize,
     pub(crate) processes: ObjectStore<Process<'static, HANDLES>, SLOTS>,
-    thread_objects: ObjectStore<ThreadObject, 64>,
-    sync_objects: ObjectStore<synchronization::SyncObject, 128>,
+    thread_objects: &'static mut ObjectStore<ThreadObject, THREAD_OBJECTS>,
+    sync_objects: &'static mut ObjectStore<synchronization::SyncObject, DISPATCHER_OBJECTS>,
+    stations: &'static mut stations::Namespace,
     global_atoms: &'static mut atoms::GlobalAtoms,
     user_names: &'static mut atoms::GlobalAtoms,
     properties: &'static mut atoms::Properties,
-    section_objects: ObjectStore<sections::Section, 8>,
-    section_backings: ObjectStore<sections::Backing, 8>,
-    section_views: [[Option<sections::View>; 32]; SLOTS],
-    deferred_sections: [Option<Reference>; 8],
+    section_objects: &'static mut ObjectStore<sections::Section, SECTION_SLOTS>,
+    section_backings: &'static mut ObjectStore<sections::Backing, SECTION_SLOTS>,
+    section_views: &'static mut SectionViews,
+    deferred_sections: [Option<Reference>; SECTION_SLOTS],
     cache_pressure: deados_kernel::memory::CachePressure,
     cache_sweep_start: usize,
     private_pressure: deados_kernel::memory::PrivatePressure,
     private_sweep_start: usize,
     disk_victim_start: usize,
-    snapshots: ObjectStore<snapshot::Snapshot, 16>,
-    pub(crate) scheduler: Scheduler<Task, THREAD_SLOTS, { arch::smp::MAX_CPUS }>,
+    snapshots: &'static mut ObjectStore<snapshot::Snapshot, 16>,
+    primary_tokens: &'static mut ObjectStore<tokens::Primary, 32>,
+    primary_changes:[Option<u64>;SLOTS],
+    power_requests: &'static mut ObjectStore<requests::Request, 32>,
+    firmware: &'static arch::power::Tables,
+    jobs: &'static mut ObjectStore<jobs::Job, 16>,
+    endpoints: &'static mut ObjectStore<channels::End, 64>,
+    channels: &'static mut channels::Channels,
+    consoles: &'static mut consoles::Links,
+    ports: &'static mut ObjectStore<completion::Port, 16>,
+    completions: &'static mut completion::Manager,
+    protection_key: Option<[u8; 32]>,
+    memberships: [Option<Reference>; SLOTS],
+    job_exit: [Option<i32>; SLOTS],
+    pub(crate) scheduler: &'static mut DesktopScheduler,
     pub(crate) registry: Registry<'static, 2>,
     pub(crate) registry_objects: ObjectStore<Opened<'static>, 64>,
     pub(crate) profile: &'static mut Profile,
@@ -244,6 +321,7 @@ pub(crate) struct World {
     cpu_mode: usize,
     cpu_since: u64,
     cpu_slot: Option<usize>,
+    cpu_thread: Option<ThreadId>,
     ap_ticks_at_start: [u64; arch::smp::MAX_CPUS],
     ap_user_at_start: [u64; arch::smp::MAX_CPUS],
     prefer_primary: bool,
@@ -252,6 +330,22 @@ pub(crate) struct World {
     sleep: Option<SleepState>,
 }
 static mut WORLD: MaybeUninit<World> = MaybeUninit::uninit();
+
+// Keep large fixed stores and their construction temporaries out of the
+// long-lived desktop startup frame. Each expansion has its own boot storage.
+macro_rules! boot_store {
+    ($object:ty, $capacity:expr) => {{
+        type Store = ObjectStore<$object, $capacity>;
+        static mut STORAGE: MaybeUninit<Store> = MaybeUninit::uninit();
+        #[inline(never)]
+        unsafe fn initialize() -> &'static mut Store {
+            // SAFETY: the boot CPU enters run exactly once, before dispatch.
+            unsafe { (&mut *(&raw mut STORAGE)).write(Store::new().unwrap()) }
+        }
+        unsafe { initialize() }
+    }};
+}
+
 /// Sole boot handoff of the memory/device owners and permanent app modules.
 pub(crate) unsafe fn run(
     boot: &deados_bootinfo::BootInfo<'static>,
@@ -350,7 +444,10 @@ pub(crate) unsafe fn run(
     bootlog::line(format_args!("deados: boot: initializing graphical session"));
     let gui = Session::new(unsafe { &mut *(&raw mut ARENA) }, font, width, height);
     bootlog::line(format_args!("deados: boot: discovering ACPI power control"));
-    let discovered = arch::power::discover(boot);
+    static mut TABLES: arch::power::Tables = arch::power::Tables::new();
+    // Single boot owner. The session only borrows immutable captured data.
+    let firmware = unsafe { &mut *(&raw mut TABLES) };
+    let discovered = arch::power::discover(boot, firmware);
     let _ = writeln!(Serial::emergency(), "deados: firmware sleep={discovered:?}");
     let sleep = discovered.ok();
     bootlog::line(format_args!("deados: boot: calibrating platform clock"));
@@ -392,28 +489,64 @@ pub(crate) unsafe fn run(
         memory,
         shared_data,
         image_pool: unsafe { image_pool::ImagePool::new() },
-        image_sources: image_sources::ImageSources::new(),
-        image_backings: ObjectStore::new().unwrap(),
+        image_sources: {
+            static mut SOURCES: image_sources::ImageSources = image_sources::ImageSources::new();
+            // The sole boot session retains this table until shutdown.
+            unsafe { &mut *(&raw mut SOURCES) }
+        },
+        image_backings: boot_store!(image_sources::ImageBacking, { image_sources::CAPACITY }),
         staged_images: [const { None }; loader::MODULES],
         image_pressure: deados_kernel::memory::ImagePressure::default(),
         image_sweep_start: 0,
         processes: ObjectStore::new().unwrap(),
-        thread_objects: ObjectStore::new().unwrap(),
-        sync_objects: ObjectStore::new().unwrap(),
+        thread_objects: boot_store!(ThreadObject, THREAD_OBJECTS),
+        sync_objects: boot_store!(synchronization::SyncObject, DISPATCHER_OBJECTS),
+        stations: unsafe { stations::boot() },
         global_atoms: unsafe { atoms::boot_table() },
         user_names: unsafe { atoms::boot_user_names() },
         properties: unsafe { atoms::boot_properties() },
-        section_objects: ObjectStore::new().unwrap(),
-        section_backings: ObjectStore::new().unwrap(),
-        section_views: core::array::from_fn(|_| core::array::from_fn(|_| None)),
+        section_objects: boot_store!(sections::Section, SECTION_SLOTS),
+        // SAFETY: the boot CPU constructs the only World before dispatch.
+        section_backings: unsafe { &mut *(&raw mut SECTION_BACKINGS) },
+        section_views: {
+            static mut VIEWS: SectionViews = [const { [const { None }; VIEW_SLOTS] }; SLOTS];
+            // SAFETY: the boot CPU hands this storage to the sole World.
+            unsafe { &mut *(&raw mut VIEWS) }
+        },
         deferred_sections: core::array::from_fn(|_| None),
         cache_pressure: deados_kernel::memory::CachePressure::default(),
         cache_sweep_start: 0,
         private_pressure: deados_kernel::memory::PrivatePressure::default(),
         private_sweep_start: 0,
         disk_victim_start: 0,
-        snapshots: ObjectStore::new().unwrap(),
-        scheduler: Scheduler::new(),
+        snapshots: boot_store!(snapshot::Snapshot, 16),
+        primary_tokens: boot_store!(tokens::Primary, 32),
+        primary_changes:[None;SLOTS],
+        power_requests: boot_store!(requests::Request, 32),
+        jobs: boot_store!(jobs::Job, 16),
+        endpoints: boot_store!(channels::End, 64),
+        consoles: {
+            static mut LINKS: consoles::Links = consoles::Links::new();
+            // The BSP is the only owner of the stopped session.
+            unsafe { &mut *(&raw mut LINKS) }
+        },
+        channels: {
+            static mut CHANNELS: channels::Channels = channels::Channels::new();
+            // The BSP is the only owner of the stopped session.
+            unsafe { &mut *(&raw mut CHANNELS) }
+        },
+        ports: boot_store!(completion::Port, 16),
+        completions: {
+            static mut IO: completion::Manager = completion::Manager::new();
+            // The BSP is the only owner of the stopped session.
+            unsafe { &mut *(&raw mut IO) }
+        },
+        protection_key: None,
+        memberships: core::array::from_fn(|_| None),
+        job_exit: [None; SLOTS],
+        firmware,
+        // SAFETY: the boot CPU constructs the only World before dispatch.
+        scheduler: unsafe { &mut *(&raw mut DESKTOP_SCHEDULER) },
         boot_environment: crate::init::environment::load(&registry),
         boot_version,
         registry,
@@ -453,6 +586,7 @@ pub(crate) unsafe fn run(
         cpu_mode: 1,
         cpu_since: 0,
         cpu_slot: None,
+        cpu_thread: None,
         ap_ticks_at_start: arch::smp::worker_ticks(),
         ap_user_at_start: arch::smp::user_ticks(),
         prefer_primary: true,
@@ -587,6 +721,15 @@ impl World {
     pub(crate) fn task(&self, slot: usize) -> &ProcessRuntime {
         self.runtimes[slot].as_ref().expect("live process runtime")
     }
+    pub(crate) fn queue_route(&self, slot: usize, tid: ThreadId) -> u32 {
+        if self.task(slot).gui_thread.is_some_and(|primary| primary != tid)
+            || self.scheduler.context(tid).is_ok_and(|task| task.auxiliary_queue)
+        {
+            tid.raw()
+        } else {
+            0
+        }
+    }
     pub(crate) fn thread_of_pid(&self, pid: u32) -> Option<u32> {
         let slot = self.pids.iter().position(|p| *p == pid)?;
         self.runtimes[slot]
@@ -633,12 +776,13 @@ impl World {
                 .edit_dynamic(&mut self.memory, &mut Physical, |editor| {
                     action(editor, paging)
                 });
-        let space = task.space.as_ref().unwrap();
+        let (resident, private) = task.space.as_mut().unwrap().accounting_pages();
         self.processes
             .inspect_mut(self.process_refs[slot].as_ref().unwrap())
             .unwrap()
             .accounting
-            .mapped(space.page_count(), space.private_page_count());
+            .mapped(resident, private);
+        self.update_job_memory(slot);
         result
     }
     /// A stopped loader edit borrows the image index separately from the
@@ -663,12 +807,13 @@ impl World {
                 .edit_dynamic(&mut self.memory, &mut Physical, |editor| {
                     action(editor, pool, &self.files, self.storage.as_ref())
                 });
-        let space = task.space.as_ref().unwrap();
+        let (resident, private) = task.space.as_mut().unwrap().accounting_pages();
         self.processes
             .inspect_mut(self.process_refs[slot].as_ref().unwrap())
             .unwrap()
             .accounting
-            .mapped(space.page_count(), space.private_page_count());
+            .mapped(resident, private);
+        self.update_job_memory(slot);
         result
     }
     /// Source data, table and ownership pages use ordinary RAM, never
@@ -1643,9 +1788,21 @@ impl World {
         bytes: u64,
     ) -> Result<(), ()> {
         use deados_kernel::memory::Access;
+        self.prepare_user_access(slot, address, bytes, Access::Write)
+    }
+
+    /// The residency service also faults in readable private allocations
+    /// without requiring write permission or breaking copy-on-write.
+    pub(crate) fn prepare_user_access(
+        &mut self,
+        slot: usize,
+        address: u64,
+        bytes: u64,
+        access: deados_kernel::memory::Access,
+    ) -> Result<(), ()> {
         let space = self.task(slot).space.as_ref().unwrap();
         if !space
-            .access_needs_materialization(address, bytes, Access::Write)
+            .access_needs_materialization(address, bytes, access)
             .ok_or(())?
         {
             return Ok(());
@@ -1662,7 +1819,7 @@ impl World {
             );
         }
         if needed > self.memory.disk_resident_capacity() {
-            // A kernel write must keep the entire admitted output range
+            // The operation must keep the entire admitted output range
             // resident. Elastic loans may extend the guaranteed pool, but
             // never consume pending ordinary commitments.
             return Err(());
@@ -1679,7 +1836,7 @@ impl World {
                 .is_some()
             {
                 if self
-                    .resolve_image_data(slot, page, Access::Write, start, end)
+                    .resolve_image_data(slot, page, access, start, end)
                     .map_err(|_| ())?
                 {
                     attached = attached.saturating_add(1);
@@ -1700,7 +1857,7 @@ impl World {
                 }
             } else if self.task(slot).space.as_ref().unwrap().disk_pending(page) {
                 let count = self
-                    .page_in_private_range(slot, page, Access::Write, start, end)
+                    .page_in_private_range(slot, page, access, start, end)
                     .map_err(|_| ())?;
                 attached = attached.saturating_add(count as u32);
                 if count != 0 {
@@ -1714,7 +1871,7 @@ impl World {
                 .unwrap()
                 .is_section_pending(page)
             {
-                self.resolve_section_page(slot, page, Access::Write)
+                self.resolve_section_page(slot, page, access)
                     .map_err(|_| ())?;
                 attached = attached.saturating_add(1);
             }
@@ -1725,7 +1882,7 @@ impl World {
                 let mut count = 0u32;
                 let mut at = address & !4095;
                 while at < end {
-                    if editor.materialize(at, Access::Write, &mut Physical)? {
+                    if editor.materialize(at, access, &mut Physical)? {
                         count = count.saturating_add(1);
                     }
                     at += 4096;
@@ -1906,6 +2063,7 @@ impl World {
             },
             parent,
             class,
+            &abi::SpawnOptions::default(),
         )
         .map_err(|_| ())
     }
@@ -1916,9 +2074,23 @@ impl World {
         parameters: deados_parameters::Input<'_>,
         parent: Option<usize>,
         class: Option<PriorityClass>,
+        options: &abi::SpawnOptions,
     ) -> Result<abi::Spawned, u32> {
         assert!(self.staged_images.iter().all(Option::is_none));
-        let result = self.spawn_image_inner(node, native_path, parameters, parent, class);
+        let job=if options.job!=0 {
+            Some(self.prepare_job(parent.ok_or(87u32)?,options.job)?)
+        }else{None};
+        let result = self.spawn_image_inner(node, native_path, parameters, parent, class, options);
+        if let Some(job)=job {
+            if let Ok(child)=&result{
+                // The BSP still owns dispatch. No user instruction can
+                // run before membership and its limits are in place.
+                let slot=self.pids.iter().position(|p|*p==child.pid).expect("new process slot");
+                self.join_job(slot,job);
+            }else{
+                self.jobs.release(job).expect("rollback job membership");
+            }
+        }
         self.finish_loader_images();
         result
     }
@@ -1929,11 +2101,13 @@ impl World {
         parameters: deados_parameters::Input<'_>,
         parent: Option<usize>,
         class: Option<PriorityClass>,
+        options: &abi::SpawnOptions,
     ) -> Result<abi::Spawned, u32> {
         if self.power.action().is_some() {
             return Err(1115);
         }
         if let Some(parent) = parent {
+            self.check_job_capacity(parent)?;
             if self
                 .processes
                 .inspect(self.process_refs[parent].as_ref().ok_or(6u32)?)
@@ -1951,17 +2125,24 @@ impl World {
             .iter()
             .position(Option::is_none)
             .ok_or(8u32)?;
-        let token = if let Some(parent) = parent {
-            self.processes
-                .inspect(self.process_refs[parent].as_ref().unwrap())
-                .map_err(|_| 6u32)?
-                .token()
-                .clone()
+        let (token,default_dacl) = if options.token!=0{
+            self.spawn_subject(parent.ok_or(87u32)?,options.token)?
+        }else if let Some(parent) = parent {
+            let creator=self.processes.inspect(self.process_refs[parent].as_ref().unwrap()).map_err(|_|6u32)?;
+            (creator.token().clone(),*creator.token_default_dacl())
         } else {
             let mut token = Token::new(Sid::LOCAL_SYSTEM, 0, 1);
+            token.add_group(Sid::logon(token.authentication_id),
+                deados_kernel::security::GroupAttributes::ENABLED).map_err(|_|8u32)?;
             token.set_privilege(Privilege::Shutdown, false);
-            token
+            // The desktop session permits directory traversal by default.
+            token.set_privilege(Privilege::ChangeNotify, true);
+            (token,[0;1024])
         };
+        let desktop=parameters.desktop;
+        if desktop.is_empty(){
+            if parent.is_some_and(|p|self.private_desktop(p)) || token.integrity()<0x2000{return Err(5)}
+        }else if desktop.len()>255 || desktop.contains(&0) || !desktop.contains(&92){return Err(87)}
         let source = self.files.immutable_bytes(node);
         let role = crate::init::files::PROGRAMS
             .iter()
@@ -1980,7 +2161,7 @@ impl World {
             static_tls,
         } = loader::prepare(self, &token, node, native_path)?;
         let compat = layout == deados_kernel::memory::UserLayout::Compat32;
-        let mut regions = deados_kernel::memory::Regions::<256>::for_layout(layout);
+        let mut regions = ProcessRegions::for_layout(layout);
         for index in 0..catalog.len() {
             let module = catalog.get(index).ok_or(193u32)?;
             regions
@@ -2056,6 +2237,16 @@ impl World {
                 deados_kernel::process::startup::TEB,
             )
         };
+        let window = if compat {
+            deados_kernel::process::startup::PARAMETER_OFFSET32
+                + deados_parameters::PointerWidth::Bits32.window_flags_offset()
+        } else {
+            use deados_kernel::process::startup;
+            (startup::PARAMETERS - startup::BASE) as usize
+                + deados_parameters::PointerWidth::Bits64.window_flags_offset()
+        };
+        startup[window..window + 4].copy_from_slice(&options.startup_flags.to_le_bytes());
+        startup[window + 4..window + 8].copy_from_slice(&options.show.to_le_bytes());
         let tls_range = static_tls.range(startup_base + startup_bytes as u64);
         if !tls_range.is_empty() {
             use deados_kernel::process::startup::{TEB32_STATIC_TLS, TEB64_STATIC_TLS};
@@ -2136,6 +2327,7 @@ impl World {
                 return Err(8);
             }
         };
+        process.set_token_default(default_dacl).expect("captured token default");
         let creator = parent.map(|parent| {
             self.processes
                 .inspect(self.process_refs[parent].as_ref().unwrap())
@@ -2156,7 +2348,7 @@ impl World {
             process.set_parent(creator.id()).expect("unpublished process parent");
             process.replace_error_mode(creator.error_mode());
         }
-        let reference = match self.processes.create(process) {
+        let mut reference = match self.processes.create(process) {
             Ok(reference) => reference,
             Err((_, process)) => {
                 space
@@ -2180,6 +2372,13 @@ impl World {
             static_tls,
             tls_mask: [0; TLS_SLOTS / 64],
             dll_directory: None,
+            dll_search: 0,
+            shutdown_level: 0x280,
+            memory_priority: 5,
+            prohibit_dynamic_code: false,
+            startup_suspended: options.suspended != 0,
+            startup_data: None,
+            startup_reservation: None,
             gui_thread: None,
         });
         // The 32-bit entry sees a return-address slot; the native entry also
@@ -2194,6 +2393,8 @@ impl World {
             teb,
             tls_vector: tls_range.start,
             primary: true,
+            auxiliary_queue: false,
+            last_message: 0,
             stack: deados_kernel::process::stack::Stack::new(stack_base, stack)
                 .expect("validated stack reservation"),
             slot,
@@ -2235,8 +2436,17 @@ impl World {
             id: tid,
             process: retained,
             owner,
+            level:token.integrity(),
+            dacl:default_dacl,
             exit: None,
             priority: 0,
+            boost_disabled: false,
+            description: [0; deados_abi::THREAD_DESCRIPTION_UNITS],
+            memory_priority: None,
+            last_status: 0,
+            created: self.clock.file_time().unwrap_or(0) as u64,
+            exited: 0,
+            ticks: [0; 2],
         }) {
             Ok(reference) => reference,
             Err((_, thread)) => {
@@ -2245,6 +2455,22 @@ impl World {
                 return Err(8);
             }
         };
+        if let Some(parent) = parent && options.handle_count != 0 {
+            self.process_refs[slot] = Some(reference);
+            let list = &options.handles[..options.handle_count as usize];
+            let inherited = self.inherit_handles(parent, slot, list);
+            reference = self.process_refs[slot].take().unwrap();
+            if let Err(error) = inherited {
+                let thread = self.thread_objects.release(thread_object).unwrap().unwrap();
+                self.processes.release(thread.process).unwrap();
+                self.abort_spawn(slot, tid, reference);
+                return Err(error);
+            }
+        }
+        if !desktop.is_empty(){self.stations.set_startup(slot,desktop);}
+        if options.suspended!=0{
+            self.scheduler.suspend(tid).expect("unpublished initial thread");
+        }
         let mut output = abi::Spawned {
             process: 0,
             thread: 0,
@@ -2259,25 +2485,15 @@ impl World {
                     .unwrap()
                     .handles_mut(),
             );
+            // The token's default descriptor can deny even the creator
+            // a later OpenProcess. Initial creation handles retain full access.
             output.process = book
-                .open(
-                    &mut self.processes,
-                    &reference,
-                    &token,
-                    0x1fffff,
-                    HandleFlags::default(),
-                )
-                .expect("preflighted process handle")
+                .publish_created(&mut self.processes, &reference)
+                .expect("reserved process handle")
                 .raw() as u64;
             output.thread = book
-                .open(
-                    &mut self.thread_objects,
-                    &thread_object,
-                    &token,
-                    0x1fffff,
-                    HandleFlags::default(),
-                )
-                .expect("preflighted thread handle")
+                .publish_created(self.thread_objects, &thread_object)
+                .expect("reserved thread handle")
                 .raw() as u64;
             *self
                 .processes
@@ -2297,6 +2513,7 @@ impl World {
             )
         };
         written.expect("unpublished TEB client ID");
+        self.primary_changes[slot]=None;
         self.used[slot] = true;
         self.pids[slot] = pid;
         self.roles[slot] = role;
@@ -2306,12 +2523,14 @@ impl World {
         self.threads[slot] = Some(tid);
         self.process_refs[slot] = Some(reference);
         self.live_threads[thread_index] = Some(LiveThread {
+            impersonation:None,
             tid,
             slot,
             reference: thread_object,
         });
         if let Some(parent) = parent {
-            self.gui.allow_startup_foreground(self.pids[parent], pid);
+            self.inherit_job(parent, slot);
+            if !self.private_desktop(slot){self.gui.allow_startup_foreground(self.pids[parent], pid);}
         }
         let _ = writeln!(
             Serial::emergency(),
@@ -2382,6 +2601,35 @@ impl World {
                     .close(&mut self.registry_objects, handle)
                     .map_err(|_| 0xc0000008u32)?;
                 Ok(None)
+            } else if self.endpoints.inspect(object).is_ok() {
+                if let Some(end) = book.close(self.endpoints, handle).map_err(|_| 0xc0000008u32)? {
+                    self.close_channel(end);
+                }
+                Ok(None)
+            } else if self.ports.inspect(object).is_ok() {
+                let _ = book.close(self.ports, handle).map_err(|_| 0xc0000008u32)?;
+                Ok(None)
+            } else if self.jobs.inspect(object).is_ok() {
+                let kill = self.job_last_close(object);
+                if let Some(job)=book.close(self.jobs, handle).map_err(|_| 0xc0000008u32)?{
+                    self.global_atoms.retire(job.namespace);
+                }
+                for (target, member) in kill.into_iter().enumerate() {
+                    if member {
+                        self.job_exit[target].get_or_insert(0);
+                    }
+                }
+                Ok(None)
+            } else if self.primary_tokens.inspect(object).is_ok() {
+                let _ = book.close(self.primary_tokens, handle).map_err(|_| 0xc0000008u32)?;
+                Ok(None)
+            } else if self.power_requests.inspect(object).is_ok() {
+                if let Some(request) = book.close(&mut self.power_requests, handle)
+                    .map_err(|_| 0xc0000008u32)?
+                {
+                    self.power.release_execution_state(request.state, self.clock.milliseconds());
+                }
+                Ok(None)
             } else if self.snapshots.inspect(object).is_ok() {
                 let _ = book
                     .close(&mut self.snapshots, handle)
@@ -2403,8 +2651,18 @@ impl World {
                     .close(&mut self.file_objects, handle)
                     .map_err(|_| 0xc0000008u32)?
                 {
+                    self.io_retire(description.description_id());
                     self.streams.retire(description.description_id());
                     let node = description.node();
+                    if description.options() & 0x1000 != 0
+                        && self.files.info(node).is_ok_and(|i| i.linked && !i.deleted)
+                    {
+                        if let Err(error) = self.files.delete(node) {
+                            self.files.release(node).map_err(|_| 0xc0000008u32)?;
+                            return Err(crate::syscall::file::lookup_error(error));
+                        }
+                        self.file_changed(node, 2, 0);
+                    }
                     let info = self.files.info(node).map_err(|_| 0xc0000008u32)?;
                     let removed = if info.deleted && info.linked && info.descriptions == 1 {
                         self.storage
@@ -2423,7 +2681,7 @@ impl World {
                 Ok(None)
             } else {
                 if let Some(thread) = book
-                    .close(&mut self.thread_objects, handle)
+                    .close(self.thread_objects, handle)
                     .map_err(|_| 0xc0000008u32)?
                 {
                     self.release_thread(thread);
@@ -2445,6 +2703,7 @@ impl World {
         self.account_cpu(1);
         if self.cpu_slot == Some(slot) {
             self.cpu_slot = None;
+            self.cpu_thread = None;
         }
         let accounting = &mut self
             .processes
@@ -2455,6 +2714,10 @@ impl World {
         if let Some((_, audio)) = &mut self.devices.audio {
             audio.release_owner(self.pids[slot]);
         }
+        self.stations.exit(slot);
+        self.console_detach(slot);
+        self.cancel_slot_io(slot);
+        self.leave_job(slot);
         self.detach_compositor(slot);
         self.retire_graphics(slot);
         self.gui.remove_owner(self.pids[slot]);
@@ -2556,14 +2819,11 @@ impl World {
         if action == Action::PowerOff && self.sleep.is_none() {
             return 0xc00000bb;
         }
-        let token = self
-            .processes
-            .inspect(self.process_refs[slot].as_ref().unwrap())
-            .unwrap()
-            .token()
+        let token = self.effective_token(slot)
             .clone();
         // Admit shutdown before touching files, but do not commit to power-off
         // until every live or deferred mapped-file write has succeeded.
+        if self.job_ui(slot)&0x80!=0{return 0xc0000022}
         if !token.privilege_enabled(deados_kernel::security::Privilege::Shutdown)
             || self.power.action().is_some()
         {
@@ -2583,12 +2843,22 @@ impl World {
             Serial::emergency(),
             "deados: shutdown authorized action={raw}"
         );
-        // Retire handles and mappings before the final device flush and handoff.
-        for slot in 0..SLOTS {
+        // Higher levels retire first. Preserve slot order for equal levels.
+        let mut order = core::array::from_fn::<_, SLOTS, _>(|slot| slot);
+        order.sort_unstable_by_key(|&slot| {
+            let level = self.runtimes[slot].as_ref().map_or(0, |p| p.shutdown_level);
+            (core::cmp::Reverse(level), slot)
+        });
+        for slot in order {
             if self.threads[slot].is_some() {
                 self.exit(slot, 0);
             }
         }
+        assert_eq!(self.endpoints.statistics().objects, 0);
+        assert_eq!(self.ports.statistics().objects, 0);
+        assert_eq!(self.jobs.statistics().objects, 0);
+        assert_eq!(self.primary_tokens.statistics().objects, 0);
+        assert_eq!(self.power_requests.statistics().objects, 0);
         assert!(
             self.image_pool.empty(),
             "all immutable image frames retired"
@@ -2678,6 +2948,7 @@ impl World {
         arch::power::finish(action, self.sleep)
     }
     pub(crate) fn pump(&mut self) {
+        self.poll_serial();
         self.clock.service_speaker();
         if self.graphics.pending() != 0 {
             self.service_graphics();
@@ -2740,8 +3011,12 @@ impl World {
                     }
                 }
                 Some(Pending::Message(address, filter)) => {
-                    if let Some(message) = self.gui.read_message(self.pids[slot], filter, true) {
+                    let route = self.queue_route(slot, tid);
+                    if let Some(message) = self.gui.read_thread_message(self.pids[slot], route, filter, true) {
                         let delivered = self.write(slot, address, &message).is_ok();
+                        if delivered {
+                            self.scheduler.context_mut(tid).unwrap().record_message(&message);
+                        }
                         let status = if !delivered {
                             u64::MAX
                         } else if message.message == 0x12 {
@@ -2805,6 +3080,8 @@ impl World {
                 continue;
             }
             let result = arch::smp::join_user(cpu);
+            let tid = self.scheduler.current_on(cpu).unwrap().unwrap();
+            self.charge_thread(tid, 1, result.elapsed);
             let task = self.scheduler.current_context_mut_on(cpu).unwrap();
             let slot = task.slot;
             task.registers = result.context;
@@ -2869,6 +3146,7 @@ impl World {
             }
             self.account_cpu(1);
             self.cpu_slot = None;
+            self.cpu_thread = None;
             if self.scheduler.current().is_some() {
                 self.scheduler
                     .yield_current()
@@ -2927,6 +3205,7 @@ impl World {
             self.service_compositor();
             self.pump();
             self.drain_deferred();
+            self.drain_job_exits();
             self.pump();
             // Alternate primary-thread preference with unrestricted eligible FIFO selection.
             // An AP-eligible thread must also get a BSP turn if frequent
@@ -2972,6 +3251,9 @@ impl World {
         let now = self.clock.performance_count();
         let elapsed = now.saturating_sub(self.cpu_since);
         self.cpu_times[self.cpu_mode] = self.cpu_times[self.cpu_mode].saturating_add(elapsed);
+        if let Some(tid) = self.cpu_thread && self.cpu_mode != 0 {
+            self.charge_thread(tid, self.cpu_mode - 1, elapsed);
+        }
         if let Some(slot) = self.cpu_slot {
             if let Some(reference) = &self.process_refs[slot] {
                 let a = &mut self.processes.inspect_mut(reference).unwrap().accounting;
@@ -2985,8 +3267,10 @@ impl World {
         }
         if mode == 0 {
             self.cpu_slot = None;
+            self.cpu_thread = None;
         }
         if mode == 2 {
+            self.cpu_thread = self.scheduler.current();
             self.cpu_slot = self
                 .scheduler
                 .current_context_mut()

@@ -104,6 +104,7 @@ pub(super) unsafe fn insert(pixels: abi::CaptionIcon) -> Handle {
             if (*slot).is_none() {
                 let handle = NEXT;
                 NEXT = NEXT.checked_add(1).unwrap_or(0x51000000);
+                crate::queue::LOCAL_USER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 slot.write(Some(Icon { handle, pixels }));
                 return handle;
             }
@@ -121,7 +122,7 @@ pub unsafe extern "system" fn DestroyIcon(handle: Handle) -> i32 {
     }
     unsafe {
         for i in 0..WINDOW_CAPACITY {
-            let w = (&raw const WINDOWS).cast::<Window>().add(i).read();
+            let w = crate::local_window(i);
             if w.id != 0 && w.small_icon == handle {
                 SetLastError(170);
                 return 0;
@@ -131,6 +132,7 @@ pub unsafe extern "system" fn DestroyIcon(handle: Handle) -> i32 {
             let slot = (&raw mut ICONS).cast::<Option<Icon>>().add(i);
             if (*slot).is_some_and(|icon| icon.handle == handle) {
                 slot.write(None);
+                crate::queue::LOCAL_USER.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
                 return 1;
             }
         }

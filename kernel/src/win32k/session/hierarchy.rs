@@ -280,6 +280,19 @@ impl Session<'_> {
             bottom: bounds.bottom - b as i32,
         }
     }
+    /// Normal bounds and current state from one window snapshot. Child
+    /// coordinates are parent-relative. The work area starts at (0, 0).
+    pub fn normal_placement(&self, id: u32) -> Result<(Rect, bool, bool), Error> {
+        let w = self.windows.iter().flatten().find(|w| w.id == id).ok_or(Error::Handle)?;
+        let normal = w.restore.unwrap_or(Rect {
+            left: w.x,
+            top: w.y,
+            right: w.x + w.width as i32,
+            bottom: w.y + w.height as i32,
+        });
+        Ok((normal, w.minimized, w.maximized))
+    }
+
     pub fn window_geometry(&self, id: u32) -> Result<deados_abi::WindowGeometry, Error> {
         let w = self
             .windows
@@ -649,7 +662,7 @@ impl Session<'_> {
             return 0;
         }
         let state = self.delivered(owner).byte(key as usize);
-        (i16::from(state & 0x80) << 8) | i16::from(state & 1)
+        i16::from(state as i8)
     }
 
     pub fn keyboard_state(&self, owner: u32) -> [u8; 256] {
@@ -824,6 +837,7 @@ impl Session<'_> {
     }
     pub fn input_at(&mut self, event: Event, milliseconds: u64) -> Result<bool, Error> {
         self.input_time = milliseconds as u32;
+        self.last_input = self.input_time;
         let pointer = matches!(event, Event::Pointer(_));
         let result = self.input(event);
         if pointer {
@@ -1150,7 +1164,7 @@ impl Session<'_> {
                                     && window.double_clicks
                                     && previous_click.is_some_and(|(id, x, y, time)| {
                                         id == window.id
-                                            && self.input_time.wrapping_sub(time) <= 500
+                                            && self.input_time.wrapping_sub(time) <= deados_abi::DOUBLE_CLICK_MS
                                             && self.pointer.0 >= x - 2
                                             && self.pointer.0 < x + 2
                                             && self.pointer.1 >= y - 2

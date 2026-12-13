@@ -1,6 +1,9 @@
 //! Win32 drive discovery backed by logical drive assignments from the kernel.
 //! Recognized but unmounted media must return ERROR_UNRECOGNIZED_VOLUME.
 use crate::*;
+mod discovery;
+mod information;
+pub(crate) use information::object;
 fn query(letter: u16) -> Option<abi::VolumeQuery> {
     let mut info = abi::VolumeQuery::default();
     (unsafe {

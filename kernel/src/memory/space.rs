@@ -11,7 +11,7 @@ pub use image_pages::ImagePatchStorage;
 use deados_paging::{Builder, KernelLinks, Root, TableIo, TablePage};
 mod metadata;
 use metadata::MappingStore;
-pub use metadata::{MetadataAllocation, MetadataPage, MetadataSource};
+pub use metadata::{MAX_DYNAMIC_BYTES, MetadataAllocation, MetadataPage, MetadataSource};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpaceError {
@@ -157,6 +157,9 @@ struct Mapping {
     virtual_address: u64,
     frame: Backing,
     protection: Protection,
+    // A private page locked by its owner cannot be selected for paging.
+    locked: bool,
+    priority: u8,
     // Only set during eager zeroed admission for exact rollback.
     staged: bool,
 }
@@ -238,6 +241,13 @@ impl Backing {
             Self::SectionPending(c) => c.as_ref().is_none_or(|charge| memory.owns_commit(charge)),
             Self::ImagePending => true,
         }
+    }
+    fn private_commit(&self) -> bool {
+        !matches!(
+            self,
+            Self::Shared(_) | Self::ImageShared(..) | Self::ImagePrivate(_, true)
+                | Self::ImagePending | Self::SectionPending(None)
+        )
     }
     fn is_view(&self) -> bool {
         matches!(
@@ -334,12 +344,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     ) -> Result<(), SpaceError> {
         let length = bytes.len() as u64;
         let end = checked_range(self.tables.layout(), base, length)?;
-        if self
-            .pages
-            .iter()
-            .flatten()
-            .any(|m| (base..end).contains(&m.virtual_address))
-        {
+        if self.pages.range(base, end).next().is_some() {
             return Err(SpaceError::Initialization);
         }
         for offset in (0..bytes.len()).step_by(4096) {
@@ -408,7 +413,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         let base = image.base();
         let bytes = image.byte_len();
         let end = checked_range(self.tables.layout(), base, bytes)?;
-        if self.pages.iter().flatten().any(|m| (base..end).contains(&m.virtual_address)) {
+        if self.pages.range(base, end).next().is_some() {
             return Err(SpaceError::Initialization);
         }
         let result = image_pages::map_paged_image(
@@ -429,7 +434,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         let end = checked_range(self.tables.layout(), base, bytes)?;
         if offset & 4095 != 0
             || offset.checked_add(bytes).is_none_or(|n| n > u64::from(file.image_bytes))
-            || self.pages.iter().flatten().any(|m| (base..end).contains(&m.virtual_address))
+            || self.pages.range(base, end).next().is_some()
         {
             return Err(SpaceError::Initialization);
         }
@@ -494,12 +499,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         let base = image.base();
         let bytes = image.bytes().len() as u64;
         let end = checked_range(self.tables.layout(), base, bytes)?;
-        if self
-            .pages
-            .iter()
-            .flatten()
-            .any(|m| (base..end).contains(&m.virtual_address))
-        {
+        if self.pages.range(base, end).next().is_some() {
             return Err(SpaceError::Initialization);
         }
         for segment in image.segments() {
@@ -565,6 +565,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             virtual_address: page,
             frame: backing,
             protection,
+            priority: 5,
+            locked: false,
             staged: false,
         });
         Ok(())
@@ -662,11 +664,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         if frames.len() > self.pages.limit() {
             return Err(SpaceError::Capacity);
         }
-        if self
-            .pages
-            .iter()
-            .flatten()
-            .any(|m| (base..end).contains(&m.virtual_address))
+        if self.pages.range(base, end).next().is_some()
             || frames
                 .iter()
                 .any(|f| f.as_ref().is_none_or(|f| !self.memory.owns_shared(f)))
@@ -722,6 +720,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                 virtual_address: address,
                 frame,
                 protection,
+                priority: 5,
+                locked: false,
                 staged: false,
             });
         }
@@ -742,12 +742,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         if count > self.pages.limit() {
             return Err(SpaceError::Capacity);
         }
-        if self
-            .pages
-            .iter()
-            .flatten()
-            .any(|m| (base..end).contains(&m.virtual_address))
-        {
+        if self.pages.range(base, end).next().is_some() {
             return Err(SpaceError::Initialization);
         }
         prepare_tables(self.tables, self.memory, base, end)?;
@@ -774,6 +769,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                 virtual_address: page,
                 protection,
                 frame: Backing::SectionPending(charge),
+                priority: 5,
+                locked: false,
                 staged: false,
             });
         }
@@ -837,6 +834,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             virtual_address,
             protection,
             frame,
+            priority: 5,
+            locked: false,
             staged: false,
         });
         // A first write into a COW view resolves both transitions at once.
@@ -936,6 +935,35 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         Ok(true)
     }
 
+    /// Change private residency atomically after the caller has faulted
+    /// in the range. A page has a single lock bit, not a reference count.
+    pub fn set_private_lock(
+        &mut self,
+        base: u64,
+        bytes: u64,
+        lock: bool,
+    ) -> Result<(), SpaceError> {
+        let end = checked_range(self.tables.layout(), base, bytes)?;
+        let mut added = 0;
+        for page in (base..end).step_by(4096) {
+            let m = self.pages.find(page).ok_or(SpaceError::NotCommitted)?;
+            if !matches!(m.frame, Backing::Pageable(_) | Backing::DiskResident { .. })
+                || (!lock && !m.locked)
+            {
+                return Err(SpaceError::Initialization);
+            }
+            added += usize::from(!m.locked);
+        }
+        if lock && self.pages.iter().flatten().filter(|m| m.locked).count() + added > 256 {
+            return Err(SpaceError::Capacity);
+        }
+        for page in (base..end).step_by(4096) {
+            let i = self.pages.find_index(page).expect("validated private mapping");
+            self.pages[i].as_mut().unwrap().locked = lock;
+        }
+        Ok(())
+    }
+
     /// Page out resident private pages; clean exclusive image pages can be
     /// discarded to their original initializer without writing a slot. Eager
     /// image patches, stacks, TEBs and private file COW copies stay pinned. A failed disk write does not retire the RAM leaf.
@@ -971,6 +999,9 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                 let Some(mapping) = self.pages[index].as_ref() else {
                     continue;
                 };
+                if mapping.locked {
+                    continue;
+                }
                 // Exclusive image fallbacks consume actual private/disk
                 // frames. Include them in the corresponding replacement
                 // pass; pooled aliases themselves do not hold disk frames.
@@ -996,7 +1027,10 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                     continue;
                 }
                 self.validate_mapping(mapping)?;
+                // Low-priority private commitments do not get an
+                // additional pass merely because they were accessed.
                 if second_chance
+                    && mapping.priority > 3
                     && self
                         .tables
                         .sample_private_accessed(
@@ -1278,11 +1312,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     fn validate_view_range(&self, base: u64, bytes: u64) -> Result<u64, SpaceError> {
         let end = checked_range(self.tables.layout(), base, bytes)?;
         self.validate_range(base, bytes)?;
-        let count = self
-            .pages
-            .iter()
-            .flatten()
-            .filter(|m| (base..end).contains(&m.virtual_address) && m.frame.is_view())
+        let count = self.pages.range(base, end).filter(|m| m.frame.is_view())
             .count();
         if count as u64 != bytes / 4096 {
             return Err(SpaceError::Initialization);
@@ -1341,16 +1371,13 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     pub fn unmap_shared_range(&mut self, base: u64, bytes: u64) -> Result<(), SpaceError> {
         let end = checked_range(self.tables.layout(), base, bytes)?;
         self.validate_range(base, bytes)?;
-        let count = self
-            .pages
-            .iter()
-            .flatten()
-            .filter(|m| (base..end).contains(&m.virtual_address) && m.frame.is_view())
+        let count = self.pages.range(base, end).filter(|m| m.frame.is_view())
             .count();
         if count as u64 != bytes / 4096 {
             return Err(SpaceError::Initialization);
         }
-        for mapping in self.pages.iter_mut() {
+        for index in self.pages.candidate_slots(base, end) {
+            let mapping = &mut self.pages[index];
             if mapping
                 .as_ref()
                 .is_some_and(|m| (base..end).contains(&m.virtual_address))
@@ -1465,6 +1492,16 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         bytes: u64,
         protection: Protection,
     ) -> Result<(), SpaceError> {
+        self.commit_private(address, bytes, protection, 5)
+    }
+
+    pub fn commit_private(
+        &mut self,
+        address: u64,
+        bytes: u64,
+        protection: Protection,
+        priority: u8,
+    ) -> Result<(), SpaceError> {
         let end = checked_range(self.tables.layout(), address, bytes)?;
         if protection == Protection::WriteCopy {
             return Err(SpaceError::Initialization);
@@ -1506,6 +1543,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                 virtual_address: page,
                 frame: backing,
                 protection,
+                priority,
+                locked: false,
                 staged: false,
             });
         }
@@ -1592,6 +1631,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                     virtual_address,
                     protection,
                     frame: restore(charge),
+                    priority: 5,
+                    locked: false,
                     staged: false,
                 });
                 return Err(SpaceError::Physical(error));
@@ -1611,6 +1652,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                 virtual_address,
                 protection,
                 frame: restore(charge),
+                priority: 5,
+                locked: false,
                 staged: false,
             });
             return Err(error);
@@ -1619,6 +1662,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             virtual_address,
             frame: if clean { Backing::ImageCopyExclusive(frame) } else { Backing::Pageable(frame) },
             protection: resident_protection,
+            priority: 5,
+            locked: false,
             staged: false,
         });
         Ok(true)
@@ -1653,6 +1698,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                     virtual_address,
                     protection,
                     frame: restore(shared, charge),
+                    priority: 5,
+                    locked: false,
                     staged: false,
                 });
                 return Err(SpaceError::Physical(error));
@@ -1673,6 +1720,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                 virtual_address,
                 protection,
                 frame: restore(shared, charge),
+                priority: 5,
+                locked: false,
                 staged: false,
             });
             return Err(error);
@@ -1684,6 +1733,8 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             virtual_address,
             protection: Protection::ReadWrite,
             frame: if image { Backing::Pageable(frame) } else { Backing::CopyPrivate(frame) },
+            priority: 5,
+            locked: false,
             staged: false,
         });
         Ok(true)
@@ -1728,12 +1779,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         self.validate_range(address, bytes)?;
         let mut first = None;
         let mut count = 0u64;
-        for mapping in self
-            .pages
-            .iter()
-            .flatten()
-            .filter(|m| (address..end).contains(&m.virtual_address))
-        {
+        for mapping in self.pages.range(address, end) {
             if mapping.frame.is_view() || mapping.frame.immutable_image() || mapping.protection == Protection::WriteCopy {
                 return Err(SpaceError::Initialization);
             }
@@ -1745,12 +1791,13 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         if count != bytes / 4096 {
             return Err(SpaceError::NotCommitted);
         }
-        for mapping in self
-            .pages
-            .iter_mut()
-            .flatten()
-            .filter(|m| (address..end).contains(&m.virtual_address))
-        {
+        for index in self.pages.candidate_slots(address, end) {
+            let Some(mapping) = self.pages[index]
+                .as_mut()
+                .filter(|m| (address..end).contains(&m.virtual_address))
+            else {
+                continue;
+            };
             if !matches!(
                 mapping.frame,
                 Backing::DemandZero(_) | Backing::PagedOut(_) | Backing::DiskDemand(_) | Backing::ImageDataPending(_) | Backing::DiskImageDataPending(_)
@@ -1769,12 +1816,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     /// Uncommitted pages are allowed; unrelated mappings are never touched.
     pub fn validate_range(&self, address: u64, bytes: u64) -> Result<(), SpaceError> {
         let end = checked_range(self.tables.layout(), address, bytes)?;
-        for m in self
-            .pages
-            .iter()
-            .flatten()
-            .filter(|m| (address..end).contains(&m.virtual_address))
-        {
+        for m in self.pages.range(address, end) {
             self.validate_mapping(m)?;
         }
         Ok(())
@@ -1808,7 +1850,7 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
     pub fn unmap_range(&mut self, address: u64, bytes: u64) -> Result<(), SpaceError> {
         self.validate_range(address, bytes)?;
         let end = address + bytes;
-        for index in 0..self.pages.len() {
+        for index in self.pages.candidate_slots(address, end) {
             if let Some(page) = self.pages[index]
                 .as_ref()
                 .filter(|m| (address..end).contains(&m.virtual_address))
@@ -1907,7 +1949,7 @@ fn map_private_image_pending<const N: usize>(
         backing.release(memory);
         return Err(SpaceError::Paging(error));
     }
-    pages[index] = Some(Mapping { virtual_address: address, frame: backing, protection: if initialized { Protection::WriteCopy } else { protection }, staged: false });
+    pages[index] = Some(Mapping { virtual_address: address, frame: backing, protection: if initialized { Protection::WriteCopy } else { protection }, priority: 5, locked: false, staged: false });
     Ok(())
 }
 fn map_page<const N: usize>(
@@ -1945,6 +1987,8 @@ fn map_page<const N: usize>(
         virtual_address,
         frame: Backing::Private(frame),
         protection,
+        priority: 5,
+        locked: false,
         staged: false,
     });
     Ok(())
@@ -1972,6 +2016,8 @@ fn map_image_page<const N: usize>(
                 virtual_address: address,
                 frame: Backing::ImagePending,
                 protection,
+                priority: 5,
+                locked: false,
                 staged: false,
             });
             return Ok(());
@@ -1995,6 +2041,8 @@ fn map_image_page<const N: usize>(
                         virtual_address: address,
                         frame: Backing::ImageShared(frame, false),
                         protection,
+                        priority: 5,
+                        locked: false,
                         staged: false,
                     });
                     return Ok(());
@@ -2041,6 +2089,8 @@ impl<'t, 'p, 'b, const N: usize> SpaceBuilder<'t, 'p, 'b, N> {
             virtual_address: deados_paging::SYSTEM_DATA,
             frame: Backing::Shared(reference),
             protection: Protection::Read,
+            priority: 5,
+            locked: false,
             staged: false,
         });
         Ok(())
@@ -2288,8 +2338,14 @@ impl<const N: usize> AddressSpace<N> {
         self.pages
             .iter()
             .flatten()
-            .filter(|m| !matches!(m.frame, Backing::Shared(_) | Backing::ImageShared(..) | Backing::ImagePrivate(_, true) | Backing::ImagePending | Backing::SectionPending(None)))
+            .filter(|m| m.frame.private_commit())
             .count()
+    }
+    /// Resident and private pages after an edit, reusing unchanged group counts.
+    pub fn accounting_pages(&mut self) -> (usize, usize) {
+        let counts = self.pages.accounting();
+        debug_assert_eq!(counts, (self.page_count(), self.private_page_count()));
+        counts
     }
     /// Stop hardware translation before reborrowing the permanent table pool.
     /// The architecture supplies its exact retained physical association.
@@ -2383,6 +2439,16 @@ impl<const N: usize> AddressSpace<N> {
             }
         }
         Ok(())
+    }
+
+    /// Query the current mapping without faulting it into the working set.
+    pub fn residency(&self, address: u64) -> Option<(Protection, bool, bool)> {
+        let mapping = self.pages.find(address & !4095)?;
+        mapping.frame.address()?;
+        let shared = matches!(mapping.frame, Backing::Shared(_) | Backing::CopyShared { .. }
+            | Backing::ImageShared(..) | Backing::ImageCopyShared { .. }
+            | Backing::DiskImageCopyShared { .. });
+        Some((mapping.protection, mapping.locked, shared))
     }
 
     /// Same-state/protection run beginning at a page in a reservation.
@@ -2875,6 +2941,35 @@ mod tests {
     }
 
     #[test]
+    fn large_sparse_directory_rejects_excess_and_releases_metadata() {
+        let mut bytes = information();
+        bytes[32..40].copy_from_slice(&(32u64 * 1024 * 1024).to_le_bytes());
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 1024];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        let mut pages = MappingStore::<0>::growing(
+            memory.identity(),
+            deados_paging::DYNAMIC_TABLE_LIMIT,
+            host_metadata,
+        )
+        .unwrap();
+        let base = 0x1000000000;
+        let end = base + 768 * 1024 * 1024;
+        pages.prepare_range(base, end, 0, &mut memory).unwrap();
+        assert_eq!(pages.metadata_pages(), 3072);
+        assert_eq!(memory.statistics().free_pages, free - 3072);
+        assert_eq!(
+            pages.prepare_slot(end, &mut memory),
+            Err(SpaceError::Capacity)
+        );
+        assert_eq!(pages.prepare_slot(end - 4096, &mut memory), Ok(196607));
+        pages.prune_empty(&mut memory);
+        assert_eq!(pages.metadata_pages(), 0);
+        assert_eq!(memory.statistics().free_pages, free);
+    }
+
+    #[test]
     fn growing_mapping_metadata_is_sparse_and_retires_empty_groups() {
         let mut bytes = information();
         bytes[32..40].copy_from_slice(&(32u64 * 1024 * 1024).to_le_bytes());
@@ -2905,6 +3000,18 @@ mod tests {
         assert_eq!(space.committed_page_count(), pages);
         assert_eq!(space.page_count(), 0);
         assert_eq!(space.metadata_pages(), pages.div_ceil(64));
+        assert_eq!(space.accounting_pages(), (0, pages));
+        assert_eq!(space.accounting_pages(), (0, pages));
+        // Change just the last leaf of one group and the first of the next.
+        space
+            .edit(&mut words, 0x800000, &mut memory, &mut cpu, |e| {
+                e.protect_range(base + 63 * 4096, 8192, Protection::Read)
+            })
+            .unwrap();
+        for index in [62, 63, 64, 65] {
+            let at = base + index * 4096;
+            assert_eq!(space.permits(at, 1, Access::Write), index == 62 || index == 65);
+        }
         assert_eq!(
             memory.statistics().free_pages,
             free - space.metadata_pages()
@@ -2912,6 +3019,10 @@ mod tests {
         assert_eq!(memory.pending_commit_pages(), pages);
         space
             .edit(&mut words, 0x800000, &mut memory, &mut cpu, |e| {
+                assert_eq!(
+                    e.protect_range(base + 63 * 4096, 8192, Protection::ReadWrite)?,
+                    Protection::Read
+                );
                 for index in [0, 63, 64, 4095, 4096, pages - 1] {
                     e.materialize(base + index as u64 * 4096, Access::Write, &mut writer)?;
                 }
@@ -2922,6 +3033,7 @@ mod tests {
         assert_eq!(space.metadata_pages(), pages.div_ceil(64) - 8);
         assert_eq!(space.page_count(), 6);
         assert_eq!(space.committed_page_count(), pages - 512);
+        assert_eq!(space.accounting_pages(), (6, pages - 512));
         assert_eq!(
             space.protection_run(base + 1024 * 4096, base + 1600 * 4096),
             (None, base + 1536 * 4096)
@@ -3056,6 +3168,17 @@ mod tests {
             })
             .unwrap();
         let original = space.translate(base, Access::Read);
+        space.edit(&mut words, 0x800000, &mut memory, &mut cpu, |e| {
+            e.set_private_lock(base, 8192, true)?;
+            e.set_private_lock(base, 4096, true)?;
+            assert_eq!(e.trim_private(&mut disk)?, 0);
+            assert!(e.set_private_lock(base, 12288, false).is_err());
+            Ok(())
+        }).unwrap();
+        assert_eq!(space.residency(base), Some((Protection::ReadWrite, true, false)));
+        space.edit(&mut words, 0x800000, &mut memory, &mut cpu, |e| {
+            e.set_private_lock(base, 8192, false)
+        }).unwrap();
         let commit = memory.committed_pages();
         let ordinary = memory.commit_available();
         assert_eq!(

@@ -43,7 +43,7 @@ unsafe fn state(window: Handle) -> *mut Bar {
 }
 
 pub(crate) unsafe fn register() -> bool {
-    for index in 0..16 {
+    for index in 0..crate::CLASS_CAPACITY {
         let class = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
         if class.procedure.is_some() && unsafe { equal(class.name.as_ptr(), CLASS.as_ptr()) } {
             return true;

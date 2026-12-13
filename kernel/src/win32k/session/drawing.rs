@@ -1,5 +1,5 @@
-//! Owned common device contexts and selected-font references. No application
-//! drawing state is stored in the HWND or retained after its DC is released.
+//! Common and private device contexts. A private DC retains its selections
+//! until its window is destroyed.
 use super::{Error, Font, GdiObject, PaintSnapshot, Session, Window};
 
 // Stock handles occupy a disjoint namespace from allocated session handles
@@ -26,6 +26,8 @@ pub(super) struct DeviceContext {
     pub owner: u32,
     pub window: u32,
     pub menu: bool,
+    created_display: bool,
+    private: bool,
     outer: bool,
     pub painting: bool,
     pub dirty: bool,
@@ -85,7 +87,39 @@ impl Session<'_> {
         }
     }
     pub fn acquire_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
+        let w = self.windows[self.index(owner, window)?].unwrap();
+        if !w.own_dc {
+            return self.allocate_dc(owner, window, false);
+        }
+        if let Some(dc) = self.private_dc(owner, window) {
+            return Ok(dc);
+        }
+        let id = self.allocate_dc(owner, window, false)?;
+        let index = self.dc_index(owner, id)?;
+        self.contexts[index].as_mut().unwrap().private = true;
+        Ok(id)
+    }
+    pub fn private_dc(&self, owner: u32, window: u32) -> Option<u32> {
+        self.contexts.iter().flatten()
+            .find(|dc| dc.owner == owner && dc.window == window && dc.private)
+            .map(|dc| dc.id)
+    }
+    pub fn acquire_cached_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
         self.index(owner, window)?;
+        self.allocate_dc(owner, window, false)
+    }
+    // Screen DCs support font selection and measurement. Raster operations
+    // require dc_window(), which rejects the absence of a backing HWND.
+    pub fn screen_dc(&mut self, owner: u32, created: bool) -> Result<u32, Error> {
+        self.allocate_dc(owner, 0, created)
+    }
+    /// None denotes a DC created independently of any window. A borrowed
+    /// screen DC uses the desktop sentinel (zero) in the session.
+    pub fn window_from_dc(&self, owner: u32, id: u32) -> Result<Option<u32>, Error> {
+        let dc = self.contexts[self.dc_index(owner, id)?].unwrap();
+        Ok((!dc.created_display).then_some(dc.window))
+    }
+    fn allocate_dc(&mut self, owner: u32, window: u32, created_display: bool) -> Result<u32, Error> {
         let index = self
             .contexts
             .iter()
@@ -97,6 +131,8 @@ impl Session<'_> {
             owner,
             window,
             menu: false,
+            created_display,
+            private: false,
             outer: false,
             painting: false,
             dirty: false,
@@ -115,6 +151,12 @@ impl Session<'_> {
         let index = self.index(owner, window)?;
         let w = self.windows[index].unwrap();
         let dc = self.acquire_dc(owner, window)?;
+        // A private DC carries a single update clip. Refuse a nested
+        // transaction before it can retire the outer snapshot.
+        let dc_index = self.dc_index(owner, dc)?;
+        if self.contexts[dc_index].unwrap().painting {
+            return Err(Error::Capacity);
+        }
         if w.paint_snapshot.is_none() {
             let (left, top, right, bottom) = w.insets();
             let width = w.width as usize - left - right;
@@ -140,7 +182,6 @@ impl Session<'_> {
                 height: height as u32,
             });
         }
-        let dc_index = self.dc_index(owner, dc)?;
         self.contexts[dc_index].as_mut().unwrap().painting = true;
         Ok(dc)
     }
@@ -157,7 +198,7 @@ impl Session<'_> {
         Ok(old)
     }
     pub fn acquire_window_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
-        let dc = self.acquire_dc(owner, window)?;
+        let dc = self.acquire_cached_dc(owner, window)?;
         let index = self.dc_index(owner, dc)?;
         self.contexts[index].as_mut().unwrap().outer = true;
         Ok(dc)
@@ -166,7 +207,7 @@ impl Session<'_> {
         if !self.windows[self.index(owner, window)?].unwrap().menu_bar {
             return Err(Error::Geometry);
         }
-        let dc = self.acquire_dc(owner, window)?;
+        let dc = self.acquire_cached_dc(owner, window)?;
         let index = self.dc_index(owner, dc)?;
         self.contexts[index].as_mut().unwrap().menu = true;
         Ok(dc)
@@ -174,8 +215,35 @@ impl Session<'_> {
     /// Whether releasing this context published any visible drawing.
     /// Font measurement and other read-only contexts do not trigger scanout.
     pub fn release_dc(&mut self, owner: u32, dc: u32) -> Result<bool, Error> {
+        self.finish_dc(owner, dc, true).map(|(publish, _)| publish)
+    }
+    /// Return the publication decision and whether GDI selections survive.
+    /// A borrowed GetDC on a private painting context does not own the paint.
+    pub fn finish_dc(
+        &mut self,
+        owner: u32,
+        dc: u32,
+        end_paint: bool,
+    ) -> Result<(bool, bool), Error> {
         let index = self.dc_index(owner, dc)?;
-        let context = self.contexts[index].take().unwrap();
+        let context = self.contexts[index].unwrap();
+        if context.created_display {
+            return Err(Error::Handle);
+        }
+        if context.private {
+            if context.painting && !end_paint {
+                return Ok((false, true));
+            }
+            let retained = self.contexts[index].as_mut().unwrap();
+            retained.painting = false;
+            retained.dirty = false;
+        } else {
+            self.contexts[index] = None;
+        }
+        if context.window == 0 {
+            self.reap_deleted_fonts();
+            return Ok((false, false));
+        }
         let window_index = self.index(owner, context.window)?;
         let w = self.windows[window_index].as_mut().unwrap();
         let publish = if context.painting {
@@ -200,7 +268,23 @@ impl Session<'_> {
             self.damage_window(window);
         }
         self.reap_deleted_fonts();
-        Ok(publish)
+        Ok((publish, context.private))
+    }
+    pub fn release_screen_dc(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
+        let index = self.dc_index(owner, dc)?;
+        if self.contexts[index].unwrap().window != 0 {
+            return Err(Error::Handle);
+        }
+        self.release_dc(owner, dc).map(|_| ())
+    }
+    pub fn delete_display_dc(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
+        let index = self.dc_index(owner, dc)?;
+        if !self.contexts[index].unwrap().created_display {
+            return Err(Error::Handle);
+        }
+        self.contexts[index] = None;
+        self.reap_deleted_fonts();
+        Ok(())
     }
     pub(super) fn mark_dc_dirty(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
         let index = self.dc_index(owner, dc)?;

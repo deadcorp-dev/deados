@@ -240,9 +240,10 @@ pub(super) unsafe fn install() {
                     _ => 0,
                 },
             );
-            if index == SYSTEM_SERVICE_VECTOR {
-                // DPL3 interrupt gate: the NT system-service vector, callable
-                // from 32-bit and 64-bit user code. IF is cleared on entry.
+            if index == SYSTEM_SERVICE_VECTOR || index == 3 {
+                // INT3 checks the gate privilege just like INT n. Permit the
+                // user breakpoint vector so the exception dispatcher receives
+                // #BP and its post-instruction RIP instead of #GP.
                 gate.flags = 0xee;
             }
             gates.add(index).write(gate);

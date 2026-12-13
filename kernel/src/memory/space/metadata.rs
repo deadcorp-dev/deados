@@ -7,10 +7,13 @@ use core::ops::{Index, IndexMut};
 extern crate std;
 
 const GROUP_SLOTS: usize = 64;
+const _: () = assert!(GROUP_SLOTS <= u8::MAX as usize);
 pub(super) const GROUP_BYTES: u64 = GROUP_SLOTS as u64 * 4096;
-// A descriptor covers 256 KiB. The 2048-group ceiling admits up to
-// 512 MiB of logical leaves without preallocating their contents.
-const GROUPS: usize = 2048;
+// A descriptor covers 256 KiB. The 3072-group ceiling admits up to
+// 768 MiB of logical leaves without preallocating their contents.
+const GROUPS: usize = 3072;
+/// Even a fully populated directory cannot commit more process pages.
+pub const MAX_DYNAMIC_BYTES:u64=GROUPS as u64*GROUP_BYTES;
 type Records = [Option<Mapping>; GROUP_SLOTS];
 const _: () = assert!(core::mem::size_of::<Records>() <= 4096);
 const _: () = assert!(core::mem::align_of::<Records>() <= 4096);
@@ -92,8 +95,12 @@ pub type MetadataSource = fn(Frame) -> Result<MetadataAllocation, (SpaceError, F
 
 #[derive(Debug)]
 struct Group {
-    base: u64,
+    // A native user address needs at most 29 bits above the 256 KiB
+    // boundary. Keep counts in the same eight bytes as the group number.
+    number: u32,
     allocation: MetadataAllocation,
+    // Invalidated by the sole mutable path to this group's records.
+    counts: Option<(u8, u8)>,
 }
 impl Group {
     fn new(
@@ -101,6 +108,8 @@ impl Group {
         memory: &mut PhysicalMemory<'_>,
         source: MetadataSource,
     ) -> Result<Self, SpaceError> {
+        debug_assert_eq!(base % GROUP_BYTES, 0);
+        let number = u32::try_from(base / GROUP_BYTES).map_err(|_| SpaceError::Capacity)?;
         let frame = memory.allocate().map_err(SpaceError::Physical)?;
         let allocation = match source(frame) {
             Ok(allocation) => allocation,
@@ -109,13 +118,29 @@ impl Group {
                 return Err(error);
             }
         };
-        Ok(Self { base, allocation })
+        Ok(Self { number, allocation, counts: None })
+    }
+    fn base(&self) -> u64 {
+        u64::from(self.number) * GROUP_BYTES
     }
     fn records(&self) -> &Records {
         self.allocation.records()
     }
     fn records_mut(&mut self) -> &mut Records {
+        self.counts = None;
         self.allocation.records_mut()
+    }
+    fn accounting(&mut self) -> (usize, usize) {
+        let (resident, private) = *self.counts.get_or_insert_with(|| {
+            let mut resident = 0;
+            let mut private = 0;
+            for mapping in self.allocation.records().iter().flatten() {
+                resident += u8::from(mapping.frame.address().is_some());
+                private += u8::from(mapping.frame.private_commit());
+            }
+            (resident, private)
+        });
+        (usize::from(resident), usize::from(private))
     }
     fn release(self, memory: &mut PhysicalMemory<'_>) {
         self.allocation.release(memory)
@@ -131,7 +156,7 @@ struct Dynamic {
 }
 impl Dynamic {
     fn search(&self, base: u64) -> Result<usize, usize> {
-        self.groups[..self.count].binary_search_by_key(&base, |g| g.as_ref().unwrap().base)
+        self.groups[..self.count].binary_search_by_key(&base, |g| g.as_ref().unwrap().base())
     }
     fn locate(&self, address: u64) -> Option<usize> {
         let base = address & !(GROUP_BYTES - 1);
@@ -238,6 +263,25 @@ impl<const N: usize> MappingStore<N> {
                 .flat_map(|g| g.as_mut().unwrap().records_mut().iter_mut()),
         )
     }
+    // Only the dynamic store is sorted. Keep both boundary groups, since
+    // either may also contain mappings just outside the requested interval.
+    pub(super) fn candidate_slots(&self, start: u64, end: u64) -> core::ops::Range<usize> {
+        let Some(d) = &self.dynamic else {
+            return 0..N;
+        };
+        let groups = &d.groups[..d.count];
+        let first = start & !(GROUP_BYTES - 1);
+        let lower = groups.partition_point(|g| g.as_ref().unwrap().base() < first);
+        let upper = groups.partition_point(|g| g.as_ref().unwrap().base() < end);
+        lower * GROUP_SLOTS..upper * GROUP_SLOTS
+    }
+
+    pub(super) fn range(&self, start: u64, end: u64) -> impl Iterator<Item = &Mapping> {
+        self.candidate_slots(start, end)
+            .filter_map(|index| self[index].as_ref())
+            .filter(move |m| (start..end).contains(&m.virtual_address))
+    }
+
     pub(super) fn find_index(&self, address: u64) -> Option<usize> {
         if let Some(d) = &self.dynamic {
             let index = d.locate(address)?;
@@ -306,6 +350,22 @@ impl<const N: usize> MappingStore<N> {
         if let Some(d) = &mut self.dynamic {
             d.prune_empty(memory);
         }
+    }
+    pub(super) fn accounting(&mut self) -> (usize, usize) {
+        let mut resident = 0;
+        let mut private = 0;
+        for mapping in self.inline.iter().flatten() {
+            resident += usize::from(mapping.frame.address().is_some());
+            private += usize::from(mapping.frame.private_commit());
+        }
+        if let Some(d) = &mut self.dynamic {
+            for group in d.groups[..d.count].iter_mut().flatten() {
+                let (r, p) = group.accounting();
+                resident += r;
+                private += p;
+            }
+        }
+        (resident, private)
     }
     pub(super) fn metadata_pages(&self) -> usize {
         self.dynamic.as_ref().map_or(0, |d| d.count)

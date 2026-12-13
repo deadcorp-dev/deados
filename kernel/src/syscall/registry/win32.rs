@@ -90,10 +90,13 @@ pub(in crate::syscall) fn win32(
     op: u64,
     address: u64,
 ) -> Result<(), u32> {
+    if (NATIVE_OPEN..=NATIVE_DELETE).contains(&op) {
+        return super::native::call(world, slot, op, address);
+    }
     let mut request: Request = world.read(slot, address).map_err(|_| 998u32)?;
     let r = &mut request;
     let name = r.name.get(..r.units as usize).ok_or(87u32)?;
-    if matches!(op, OPEN | CREATE | QUERY | ENUM) {
+    if matches!(op, OPEN | CREATE | QUERY | ENUM | ENUM_VALUE) {
         world
             .prepare_user_write(slot, address, core::mem::size_of::<Request>() as u64)
             .map_err(|_| 998u32)?;
@@ -155,12 +158,26 @@ pub(in crate::syscall) fn win32(
             let id = world.profile.open(parent, name, false)?;
             world.profile.delete(id)
         }
-        QUERY => {
+        QUERY | ENUM_VALUE => {
             let capacity = r.size as usize;
+            let index = r.kind as usize;
             let (kind, data) = match resolve(world, slot, r.root, 1)? {
+                Opened::User(id) if op == ENUM_VALUE => {
+                    let (part, kind, data) = world.profile.value_at(id, index)?;
+                    r.name.get_mut(..part.len()).ok_or(234u32)?.copy_from_slice(part);
+                    r.units = part.len() as u32;
+                    (kind, data)
+                }
                 Opened::User(id) => world.profile.query(id, name)?,
                 Opened::Machine(k) => {
-                    let v = k.value(name, true).map_err(lookup)?;
+                    let v = if op == ENUM_VALUE {
+                        let value = k.view().file_values().map_err(|_| 1015u32)?
+                            .nth(index).ok_or(259u32)?.map_err(|_| 1015u32)?;
+                        r.units = value.name().copy_to(&mut r.name).map_err(|_| 234u32)? as u32;
+                        value
+                    } else {
+                        k.value(name, true).map_err(lookup)?
+                    };
                     (v.kind(), v.data().as_slice().ok_or(50u32)?)
                 }
             };

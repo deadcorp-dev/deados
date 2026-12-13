@@ -51,7 +51,22 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
                 if packet.operation == 0 {
                     world.module_handle(slot, Some(text))?
                 } else {
-                    world.load_library(slot, text, packet.flags)?
+                    world.load_library(slot, text, packet.flags).inspect_err(|error| {
+                        if crate::init::trace_loader() && *error != deados_abi::LOADER_BUSY {
+                            use core::fmt::Write;
+                            let mut serial = crate::drivers::serial::Serial::emergency();
+                            let _ = write!(serial, "deados: load pid={} flags={:#x} error={} name=",
+                                world.pids[slot], packet.flags, error);
+                            for &unit in text {
+                                let _ = serial.write_char(if (32..127).contains(&unit) {
+                                    unit as u8 as char
+                                } else {
+                                    '?'
+                                });
+                            }
+                            let _ = writeln!(serial);
+                        }
+                    })?
                 }
             }
         }
@@ -67,7 +82,14 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
                     slot,
                     packet.module,
                     Symbol::Ordinal(packet.ordinal as u16),
-                )?
+                ).inspect_err(|error| {
+                    if crate::init::trace_loader() && *error != deados_abi::LOADER_BUSY {
+                        use core::fmt::Write;
+                        let _ = writeln!(crate::drivers::serial::Serial::emergency(),
+                            "deados: procedure pid={} module={:#x} error={} name=#{}",
+                            world.pids[slot], packet.module, error, packet.ordinal);
+                    }
+                })?
             } else {
                 if packet.ordinal != 0 || packet.units == 0 {
                     return Err(87);
@@ -81,7 +103,14 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
                 if !name.is_ascii() || name.contains('\0') {
                     return Err(127);
                 }
-                world.procedure_address(slot, packet.module, Symbol::Name(name))?
+                world.procedure_address(slot, packet.module, Symbol::Name(name)).inspect_err(|error| {
+                    if crate::init::trace_loader() && *error != deados_abi::LOADER_BUSY {
+                        use core::fmt::Write;
+                        let _ = writeln!(crate::drivers::serial::Serial::emergency(),
+                            "deados: procedure pid={} module={:#x} error={} name={name:?}",
+                            world.pids[slot], packet.module, error);
+                    }
+                })?
             }
         }
         3 => {
@@ -335,6 +364,18 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
                 return Err(87);
             }
             world.set_dll_directory(slot, packet.name, packet.units)?;
+            1
+        }
+        18 => {
+            if packet.flags == 0 || packet.flags & !0x1e00 != 0 || packet.module != 0 ||
+                packet.name != 0 || packet.units != 0 || packet.ordinal != 0 {
+                return Err(87);
+            }
+            world.task_mut(slot).dll_search = if packet.flags & 0x1000 != 0 {
+                0xe00
+            } else {
+                packet.flags
+            };
             1
         }
         _ => return Err(87),

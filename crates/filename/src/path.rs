@@ -52,15 +52,19 @@ fn resolve(input: &[u16], directory: &[u16], output: &mut [u16], trim: bool) -> 
         raw[2..2 + input.len()].copy_from_slice(input);
         count = input.len() + 2;
     } else {
-        // A bare drive and a drive-relative tail select that drive's
-        // working directory. We only have the process's current directory.
+        // No saved per-drive directory is available for other drives.
+        // Match Windows' root fallback in that case.
+        let root = [input[0], 58, 92];
+        let mut directory = directory;
         let input = if qualified {
             if !drive(input[0])
                 || directory.len() < 3
                 || !drive(directory[0])
-                || !(input[0] as u8).eq_ignore_ascii_case(&(directory[0] as u8))
             {
                 return Err(3);
+            }
+            if !(input[0] as u8).eq_ignore_ascii_case(&(directory[0] as u8)) {
+                directory = &root;
             }
             &input[2..]
         } else {
@@ -149,7 +153,10 @@ mod tests {
             let length = absolute(&input, &directory, &mut out).unwrap();
             assert!(out[..length].iter().copied().eq(expected.encode_utf16()));
         }
-        assert_eq!(absolute(&[68, 58, 65], &directory, &mut out), Err(3));
+        assert_eq!(absolute(&[68, 58], &directory, &mut out), Ok(3));
+        assert_eq!(&out[..3], &[68, 58, 92]);
+        assert_eq!(absolute(&[68, 58, 65], &directory, &mut out), Ok(4));
+        assert_eq!(&out[..4], &[68, 58, 92, 65]);
         assert_eq!(absolute(&[65], &directory, &mut []), Err(206));
         assert_eq!(absolute(&[65], &[], &mut out), Err(3));
         assert_eq!(absolute(&[68, 58, 92, 65], &directory, &mut out), Ok(4));

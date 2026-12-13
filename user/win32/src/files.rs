@@ -237,6 +237,7 @@ pub fn status_error(status: i32) -> u32 {
         0x8000000d => 299,
         0xc0000054 | 0xc0000055 => 33,
         0xc000007e => 158,
+        0xc0000604 => 1655,
         0xc0000005 => 998,
         0xc0000008 | 0xc0000024 => 6,
         0xc000000d | 0xc0000045 => 87,
@@ -254,7 +255,16 @@ pub fn status_error(status: i32) -> u32 {
         0xc000001a => 87,
         0xc000000f => 2,
         0x80000006 => 18,
+        0xc00000ab | 0xc00000ac | 0xc00000ae => 231,
+        0xc00000b0 => 233,
+        0xc00000b1 | 0xc00000d9 => 232,
+        0xc00000b2 => 535,
+        0xc00000b3 => 536,
+        0xc000014b => 109,
+        0xc0000010 => 1,
         0xc0000011 => 38,
+        0xc0000120 => 995,
+        0xc0000225 => 1168,
         0xc0000022 => 5,
         0xc0000023 => 122,
         0xc0000033 => 123,
@@ -387,7 +397,15 @@ pub(crate) unsafe fn open(
         }
         security.inherit != 0
     };
-    if template != 0 || flags & !0x0a00ffff != 0 {
+    if template == 0 {
+        if let Some(h) = unsafe { crate::serial::open(name,access,share,creation,flags,inherit) } {
+            return h;
+        }
+        if let Some(h) = unsafe { crate::channels::client(name,access,creation,flags,inherit) } {
+            return h;
+        }
+    }
+    if template != 0 || flags & !0x4e00ffff != 0 {
         failure(0xc00000bbu32 as i32);
         return usize::MAX;
     }
@@ -406,7 +424,9 @@ pub(crate) unsafe fn open(
     }
     let mut output = 0;
     let mut io = IoStatusBlock::default();
+    let cleanup = flags & 0x04000000 != 0;
     let options = 0x20
+        | if cleanup { 0x1000 } else { 0 }
         | if flags & 0x02000000 != 0 {
             0x4000
         } else {
@@ -415,7 +435,7 @@ pub(crate) unsafe fn open(
     let status = unsafe {
         NtCreateFile(
             &mut output,
-            access | 0x100080,
+            access | 0x100080 | if cleanup { 0x10000 } else { 0 },
             &attributes,
             &mut io,
             ptr::null(),
@@ -437,9 +457,20 @@ pub(crate) unsafe fn open(
         )
     };
     if status < 0 {
-        failure(status);
+        if status as u32 == 0xc0000056 {
+            unsafe { crate::SetLastError(5) };
+        } else {
+            failure(status);
+        }
         usize::MAX
     } else {
+        if flags & 0x40000000 != 0 {
+            if let Err(e) = crate::completion::call(4, output, 0, 0) {
+                unsafe { ntdll::NtClose(output) };
+                crate::completion::fail(e);
+                return usize::MAX;
+            }
+        }
         if creation == 5 && unsafe { SetEndOfFile(output) } == 0 {
             unsafe { ntdll::NtClose(output) };
             return usize::MAX;
@@ -722,10 +753,18 @@ pub unsafe extern "system" fn ReadFile(
             returned.write(0);
         }
     }
-    if !overlapped.is_null() {
-        return failure(0xc00000bbu32 as i32);
+    let kind = crate::channels::kind(handle);
+    if matches!(kind, 1 | 3) {
+        return unsafe {
+            crate::channels::transfer(9, handle, output as *mut c_void, length, returned, overlapped, ptr::null_mut(), 0)
+        };
     }
-    if crate::streams::pipe(handle) {
+    if !overlapped.is_null() {
+        return unsafe {
+            crate::completion::transfer(handle, output as *mut c_void, length, returned, overlapped.cast(), false)
+        };
+    }
+    if kind == 2 {
         return unsafe { crate::streams::transfer(handle, output as *mut c_void, length, returned, false) };
     }
     let mut io = IoStatusBlock::default();
@@ -765,10 +804,21 @@ pub unsafe extern "system" fn WriteFile(
             returned.write(0);
         }
     }
-    if !overlapped.is_null() {
-        return failure(0xc00000bbu32 as i32);
+    if overlapped.is_null() && crate::console::owns_handle(handle) {
+        return unsafe { crate::console::WriteConsoleA(handle, input.cast(), length, returned, ptr::null_mut()) };
     }
-    if crate::streams::pipe(handle) {
+    let kind = crate::channels::kind(handle);
+    if matches!(kind, 1 | 3) {
+        return unsafe {
+            crate::channels::transfer(10, handle, input as *mut c_void, length, returned, overlapped, ptr::null_mut(), 0)
+        };
+    }
+    if !overlapped.is_null() {
+        return unsafe {
+            crate::completion::transfer(handle, input as *mut c_void, length, returned, overlapped.cast(), true)
+        };
+    }
+    if kind == 2 {
         return unsafe { crate::streams::transfer(handle, input as *mut c_void, length, returned, true) };
     }
     let mut io = IoStatusBlock::default();

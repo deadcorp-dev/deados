@@ -2,7 +2,7 @@
 use crate::{Handle, SetLastError, abi};
 use deados_bindings::ProcessEntry;
 
-fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u32, u32> {
+pub(crate) fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u32, u32> {
     let value = unsafe { crate::arch::service(abi::PROCESS_SNAPSHOT_SERVICE, &[op, a, b, c]) };
     if value >> 32 != 0 {
         Err((value >> 32) as u32)
@@ -12,8 +12,8 @@ fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u32, u32> {
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn CreateToolhelp32Snapshot(flags: u32, _pid: u32) -> Handle {
-    match call(0, u64::from(flags), 0, 0) {
+pub unsafe extern "system" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle {
+    match call(0, u64::from(flags), u64::from(pid), 0) {
         Ok(handle) => handle as Handle,
         Err(error) => {
             unsafe { SetLastError(error) };

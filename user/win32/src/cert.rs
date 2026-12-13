@@ -1,5 +1,11 @@
-//! Read-only enumeration and duplication over local memory stores.
+//! Enumeration and duplication over local certificate stores.
 //! DER decoding builds CERT_INFO views. No trust or chain validation.
+mod chain;
+mod message;
+mod fields;
+mod stores;
+mod signature;
+mod keys;
 use crate::{AcquireSRWLockExclusive, ReleaseSRWLockExclusive, SetLastError, digest::*};
 use alloc::{boxed::Box, vec::Vec};
 use core::{ffi::c_void, ptr, slice};
@@ -14,19 +20,25 @@ struct Entry {
     _info: Box<CertInfo>,
     bytes: Vec<u8>,
     _serial: Vec<u8>,
+    _extensions: fields::Extensions,
     sha1: [u8; 32],
     sha256: [u8; 32],
     refs: u32,
+    cached: Option<keys::Key>,
 }
 struct State {
     next: usize,
-    stores: Vec<usize>,
+    stores: Vec<stores::Record>,
     entries: Vec<Box<Entry>>,
+    chains: Vec<Box<chain::Owned>>,
+    messages: Vec<(usize, message::Message)>,
 }
 static mut TABLE: State = State {
     next: 1,
     stores: Vec::new(),
     entries: Vec::new(),
+    chains: Vec::new(),
+    messages: Vec::new(),
 };
 static mut LOCK: SrwLock = SrwLock { ptr: 0 };
 fn access<T>(bad: T, f: impl FnOnce(&mut State) -> Result<T, u32>) -> T {
@@ -42,7 +54,11 @@ fn access<T>(bad: T, f: impl FnOnce(&mut State) -> Result<T, u32>) -> T {
 }
 impl State {
     fn check(&self, h: Store) -> Result<(), u32> {
-        if self.stores.contains(&(h as usize)) {
+        if self
+            .stores
+            .iter()
+            .any(|e| e.id == h as usize && e.handles != 0)
+        {
             Ok(())
         } else {
             Err(6)
@@ -61,7 +77,7 @@ impl State {
         let i = self.index(ctx)?;
         let e = &mut self.entries[i];
         e.refs -= 1;
-        if e.refs == 0 && !self.stores.contains(&(e.context.store as usize)) {
+        if e.refs == 0 && !self.stores.iter().any(|v| v.id == e.context.store as usize) {
             self.entries.remove(i);
         }
         Ok(())
@@ -211,7 +227,7 @@ fn decode(store: Store, mut bytes: Vec<u8>) -> Option<Box<Entry>> {
         || !spki.is_empty()
         || bits.len() < 2
         || bits[0] != 0
-        || !body.is_empty()
+        || (!body.is_empty() && version != 2)
     {
         return None;
     }
@@ -225,6 +241,7 @@ fn decode(store: Store, mut bytes: Vec<u8>) -> Option<Box<Entry>> {
         data: ptr::null_mut(),
         unused: 0,
     };
+    let mut extensions = fields::decode(body)?;
     let mut info = Box::new(CertInfo {
         version,
         serial: blob(&serial),
@@ -236,8 +253,12 @@ fn decode(store: Store, mut bytes: Vec<u8>) -> Option<Box<Entry>> {
         public_key: PublicKeyInfo { algorithm, key },
         issuer_id: empty(),
         subject_id: empty(),
-        count: 0,
-        extensions: ptr::null_mut(),
+        count: extensions.records.len() as u32,
+        extensions: if extensions.records.is_empty() {
+            ptr::null_mut()
+        } else {
+            extensions.records.as_mut_ptr().cast()
+        },
     });
     let context = CertContext {
         encoding: 1,
@@ -258,7 +279,9 @@ fn decode(store: Store, mut bytes: Vec<u8>) -> Option<Box<Entry>> {
         _info: info,
         bytes,
         _serial: serial,
+        _extensions: extensions,
         refs: 0,
+        cached: None,
     }))
 }
 
@@ -271,22 +294,27 @@ pub unsafe extern "system" fn CertOpenStore(
     param: *const c_void,
 ) -> Store {
     access(ptr::null_mut(), |s| {
-        let memory = provider as usize == 2
-            || (provider as usize > 65535
-                && unsafe { core::ffi::CStr::from_ptr(provider.cast()) }
-                    .to_bytes()
-                    .eq_ignore_ascii_case(b"Memory"));
-        if !memory || flags & !0x2000 != 0 || crypt != 0 {
+        let matches = |id, label: &[u8]| {
+            provider as usize == id
+                || (provider as usize > 65535
+                    && unsafe { core::ffi::CStr::from_ptr(provider.cast()) }
+                        .to_bytes()
+                        .eq_ignore_ascii_case(label))
+        };
+        if crypt != 0 {
+            return Err(50);
+        }
+        if matches(10, b"System") && flags & !0x2000 == 0x10000 {
+            return unsafe { s.system(param.cast()) };
+        }
+        let collection = matches(11, b"Collection");
+        if (!collection && !matches(2, b"Memory")) || flags & !0x2000 != 0 {
             return Err(50);
         }
         if !param.is_null() {
             return Err(87);
         }
-        s.stores.try_reserve(1).map_err(|_| 8u32)?;
-        let id = s.next;
-        s.next = id.checked_add(1).ok_or(8u32)?;
-        s.stores.push(id);
-        Ok(id as Store)
+        s.open(collection, Vec::new())
     })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -298,13 +326,7 @@ pub unsafe extern "system" fn CertCloseStore(store: Store, flags: u32) -> i32 {
         if flags & !3 != 0 {
             return Err(87);
         }
-        s.check(store)?;
-        s.stores.retain(|&id| id != store as usize);
-        s.entries
-            .retain(|e| e.context.store != store || (flags & 1 == 0 && e.refs != 0));
-        if flags & 2 != 0 && s.entries.iter().any(|e| e.context.store == store) {
-            return Err(0x8009200f);
-        }
+        s.close(store, flags)?;
         Ok(1)
     })
 }
@@ -318,20 +340,27 @@ pub unsafe extern "system" fn CertAddEncodedCertificateToStore(
     out: *mut Context,
 ) -> i32 {
     access(0, |s| {
-        s.check(store)?;
+        let store = s.destination(store)?;
         if encoding & 65535 != 1 || bytes.is_null() || len == 0 || len > 1048576 {
             return Err(87);
         }
-        if !matches!(disposition, 1 | 4) {
+        if !matches!(disposition, 1 | 2 | 4) {
             return Err(50);
         }
         let data = unsafe { slice::from_raw_parts(bytes, len as usize) };
-        if disposition == 1
-            && s.entries
-                .iter()
-                .any(|e| e.context.store == store && e.bytes == data)
+        if disposition != 4
+            && let Some(e) = s
+                .entries
+                .iter_mut()
+                .find(|e| e.context.store == store && e.bytes == data)
         {
-            return Err(0x80092005);
+            if disposition == 1 {
+                return Err(0x80092005);
+            }
+            if !out.is_null() {
+                unsafe { *out = e.take()? }
+            }
+            return Ok(1);
         }
         s.entries.try_reserve(1).map_err(|_| 8u32)?;
         let mut entry = decode(store, data.to_vec()).ok_or(0x8009310bu32)?;
@@ -339,6 +368,7 @@ pub unsafe extern "system" fn CertAddEncodedCertificateToStore(
             unsafe { *out = entry.take()? }
         }
         s.entries.push(entry);
+        s.notify(store);
         Ok(1)
     })
 }
@@ -373,16 +403,14 @@ pub unsafe extern "system" fn CertFindCertificateInStore(
     prev: Context,
 ) -> Context {
     access(ptr::null(), |s| {
-        let start = if prev.is_null() {
-            0
+        let (first, start) = if prev.is_null() {
+            (0, 0)
         } else {
             let i = s.index(prev)?;
-            let valid = s.entries[i].context.store == store;
+            let source = s.entries[i].context.store;
+            let position = s.position(store, source);
             s.release(prev)?;
-            if !valid {
-                return Err(87);
-            }
-            i + 1
+            (position.ok_or(87u32)?, i + 1)
         };
         s.check(store)?;
         if flags != 0 {
@@ -403,11 +431,15 @@ pub unsafe extern "system" fn CertFindCertificateInStore(
             }
             _ => return Err(50),
         };
-        for e in s.entries.iter_mut().skip(start) {
-            if e.context.store == store
-                && search.is_none_or(|(id, hash)| e.property(id) == Ok(hash))
-            {
-                return e.take();
+        for member in first..s.sources(store) {
+            let source = s.source(store, member);
+            let skip = if member == first { start } else { 0 };
+            for e in s.entries.iter_mut().skip(skip) {
+                if e.context.store == source
+                    && search.is_none_or(|(id, hash)| e.property(id) == Ok(hash))
+                {
+                    return e.take();
+                }
             }
         }
         Err(MISSING)
@@ -424,7 +456,11 @@ pub unsafe extern "system" fn CertGetCertificateContextProperty(
         if len.is_null() {
             return Err(87);
         }
-        let bytes = s.entries[s.index(ctx)?].property(id)?;
+        let entry = &s.entries[s.index(ctx)?];
+        if id == 5 {
+            return unsafe { keys::get(entry.cached.ok_or(MISSING)?, data, len) };
+        }
+        let bytes = entry.property(id)?;
         unsafe {
             let short = !data.is_null() && (*len as usize) < bytes.len();
             *len = bytes.len() as u32;

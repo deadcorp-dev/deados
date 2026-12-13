@@ -7,9 +7,15 @@ use deados_kernel::{
     objects::{Error as ObjectError, HandleTable},
 };
 
-const PAGES: usize = foreign::CAPACITY / 4096;
-// This milestone expands file-backed sections only.
-const ANONYMOUS_LIMIT: u64 = 1024 * 1024;
+// Boot files can refault directly from their immutable module. They do
+// not need a writable staging buffer. Each page still owns a commitment.
+const IMMUTABLE_LIMIT: usize = 32 * 1024 * 1024;
+const PAGES: usize = IMMUTABLE_LIMIT / 4096;
+const _: () = assert!(foreign::CAPACITY <= IMMUTABLE_LIMIT);
+// Pagefile-backed sections have no DOSFS staging buffer. Keep the
+// per-object bound inside the same fully charged backing page array.
+const ANONYMOUS_LIMIT: u64 = 8 * 1024 * 1024;
+const _: () = assert!(ANONYMOUS_LIMIT <= PAGES as u64 * 4096);
 const INVALID: u32 = 0xc000000d;
 const FAULT: u32 = 0xc0000005;
 const HANDLE: u32 = 0xc0000008;
@@ -55,6 +61,7 @@ pub(super) struct Section {
     pub(super) name: [u16; 260],
     handles: usize,
     owner: Sid,
+    dacl: Option<SectionAcl>,
     maximum: Protection,
     backing: Option<Reference>,
     image: Option<Reference>,
@@ -64,7 +71,20 @@ pub(super) struct Section {
     maximum_size: u64,
     file: Option<SectionLease<'static>>,
 }
+#[derive(Debug)]
+struct SectionAcl {
+    bytes: [u8; 512],
+    length: usize,
+}
+impl SectionAcl {
+    fn data(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
 impl Section {
+    pub(super) fn add_handle(&mut self) {
+        self.handles += 1;
+    }
     fn backing(&self) -> &Reference {
         self.backing.as_ref().expect("data section backing")
     }
@@ -396,7 +416,7 @@ impl Secured for Section {
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
-            dacl: None,
+            dacl: self.dacl.as_ref().map(SectionAcl::data),
         }
     }
     fn mapping(&self) -> GenericMapping {
@@ -440,22 +460,55 @@ fn intersects(a: u64, b: u64) -> bool {
 }
 
 impl World {
+    // Capture an absolute AMD64 descriptor before allocating any resources.
+    // The owner defaults to the caller. Reject unsupported policy in full.
+    fn section_acl(&self, slot: usize, address: u64) -> Result<Option<SectionAcl>, u32> {
+        if address == 0 {
+            return Ok(None);
+        }
+        let header: u32 = self.read(slot, address).map_err(|_| FAULT)?;
+        if header & 0xff != 1 || (header >> 16) & !0x0c != 0 {
+            return Err(UNSUPPORTED);
+        }
+        let fields: [u64; 4] = self.read(slot, address.checked_add(8).ok_or(FAULT)?)
+            .map_err(|_| FAULT)?;
+        if fields[..3] != [0; 3] {
+            return Err(UNSUPPORTED);
+        }
+        // A defaulted DACL needs inheritance from the parent namespace.
+        if header & 0xc0000 == 0xc0000 {
+            return Err(UNSUPPORTED);
+        }
+        if header & 0x40000 == 0 || fields[3] == 0 {
+            return Ok(None);
+        }
+        let acl = fields[3];
+        let head: [u8; 8] = self.read(slot, acl).map_err(|_| FAULT)?;
+        let length = usize::from(u16::from_le_bytes([head[2], head[3]]));
+        let mut captured = SectionAcl { bytes: [0; 512], length };
+        if length < 8 || length & 3 != 0 || length > captured.bytes.len() {
+            return Err(UNSUPPORTED);
+        }
+        self.capture_user(slot, acl, &mut captured.bytes[..length]).map_err(|_| FAULT)?;
+        Ok(Some(captured))
+    }
+
     /// Counted native UNICODE_STRING under the supported session namespaces.
     /// Names are case-sensitive, like CreateFileMappingW.
-    fn section_name(&self, slot: usize, attributes: u64) -> Result<([u16; 260], bool), u32> {
+    fn section_name(&self, slot: usize, attributes: u64) -> Result<([u16; 260], bool, u64), u32> {
         if attributes == 0 {
-            return Ok(([0; 260], false));
+            return Ok(([0; 260], false, 0));
         }
         let a: [u64; 6] = self.read(slot, attributes).map_err(|_| FAULT)?;
         let flags = a[3] as u32;
         if a[0] as u32 != 48 {
             return Err(INVALID);
         }
-        if a[1] != 0 || a[4] != 0 || a[5] != 0 || flags & !0x80 != 0 {
+        if a[1] != 0 || a[5] != 0 || flags & !0x80 != 0 {
             return Err(UNSUPPORTED);
         }
         if a[2] == 0 {
-            return Ok(([0; 260], flags & 0x80 != 0));
+            return Ok(([0; 260], flags & 0x80 != 0, a[4]));
         }
         let d: [u64; 2] = self.read(slot, a[2]).map_err(|_| FAULT)?;
         let length = (d[0] & 0xffff) as usize;
@@ -485,7 +538,7 @@ impl World {
             return Err(0xc0000033);
         }
         name[prefix..prefix + leaf.len()].copy_from_slice(leaf);
-        Ok((name, flags & 0x80 != 0))
+        Ok((name, flags & 0x80 != 0, a[4]))
     }
 
     fn output(&mut self, slot: usize, pointer: u64) -> Result<(), u32> {
@@ -542,7 +595,7 @@ impl World {
             .retain(book.reference(handle, 0).map_err(object_error)?)
             .map_err(object_error)?;
         let result = book
-            .close(&mut self.section_objects, handle)
+            .close(self.section_objects, handle)
             .map_err(object_error);
         if result.is_ok() {
             assert!(result.unwrap().is_none(), "temporary close reference");
@@ -613,7 +666,7 @@ impl World {
         let backing_bytes = old_len.max(bytes as usize);
         if pages == 0
             || backing_bytes > PAGES * 4096
-            || self.section_objects.statistics().objects == 8
+            || self.section_objects.statistics().objects == SECTION_SLOTS
         {
             return Err(NO_MEMORY);
         }
@@ -704,6 +757,7 @@ impl World {
         let section = Section {
             name,
             owner,
+            dacl: None,
             maximum,
             pages,
             maximum_size: if file.is_some() {
@@ -1090,7 +1144,7 @@ impl World {
         node: Node<'static>,
         length: u64,
     ) -> Result<Reference, u32> {
-        if self.section_objects.statistics().objects == 8 {
+        if self.section_objects.statistics().objects == SECTION_SLOTS {
             return Err(NO_MEMORY);
         }
         if length == 0 {
@@ -1165,6 +1219,7 @@ impl World {
                 let section = Section {
                     name,
                     owner,
+                    dacl: None,
                     handles: 0,
                     maximum: Protection::Read,
                     backing: None,
@@ -1223,7 +1278,11 @@ impl World {
             (r.output, r.attributes, r.desired, Some(r))
         };
         self.output(slot, out)?;
-        let (name, open_if) = self.section_name(slot, attributes)?;
+        let (name, open_if, descriptor) = self.section_name(slot, attributes)?;
+        if open && descriptor != 0 {
+            return Err(UNSUPPORTED);
+        }
+        let dacl = self.section_acl(slot, descriptor)?;
         if open && name[0] == 0 {
             return Err(INVALID);
         }
@@ -1277,7 +1336,16 @@ impl World {
         if subject.handles().available() == 0 {
             return Err(NO_MEMORY);
         }
-        let token = subject.token().clone();
+        let token = self.effective_token(slot).clone();
+        if let Some(acl) = &dacl {
+            deados_kernel::security::check_access(
+                &token,
+                Descriptor { owner: token.user(), dacl: Some(acl.data()) },
+                0,
+                SECTION_MAPPING,
+                ALL_ACCESS,
+            ).map_err(|_| DENIED)?;
+        }
         let found = if name[0] != 0 {
             self.section_objects
                 .retain_where(|s| s.name == name)
@@ -1333,11 +1401,22 @@ impl World {
                     }
                     (Some(node), bytes)
                 };
-                let limit = if node.is_some() {
-                    foreign::CAPACITY as u64
-                } else {
-                    ANONYMOUS_LIMIT
+                let limit = match node {
+                    Some(file) if !maximum.writable() && self.files.immutable_bytes(file).is_some() => {
+                        IMMUTABLE_LIMIT as u64
+                    }
+                    Some(_) => foreign::CAPACITY as u64,
+                    None => ANONYMOUS_LIMIT,
                 };
+                if crate::init::trace_loader() {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: backing pid={} file={file:#x} bytes={bytes} limit={limit} shared={} objects={} backings={}",
+                        self.pids[slot], self.memory.shared_available(),
+                        self.section_objects.statistics().objects,
+                        self.section_backings.statistics().objects
+                    );
+                }
                 if bytes > limit {
                     return Err(NO_MEMORY);
                 }
@@ -1350,7 +1429,7 @@ impl World {
             .unwrap()
             .handles_mut()
             .open(
-                &mut self.section_objects,
+                self.section_objects,
                 &reference,
                 &token,
                 desired,
@@ -1358,10 +1437,13 @@ impl World {
             )
             .map_err(object_error);
         if granted.is_ok() {
-            self.section_objects
-                .inspect_mut(&reference)
-                .unwrap()
-                .handles += 1;
+            let section = self.section_objects.inspect_mut(&reference).unwrap();
+            // The creator receives the initial grant. Install the captured
+            // policy before any other open can observe this new section.
+            if !existing {
+                section.dacl = dacl;
+            }
+            section.add_handle();
         }
         self.release_section(reference);
         let handle = granted?;
@@ -1703,7 +1785,15 @@ impl World {
             }
             result
         };
-        let result = result.map_err(|_| NO_MEMORY);
+        let result = result.map_err(|reason| {
+            if crate::init::trace_loader() {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: view mapping refused {reason:?} bytes={bytes}"
+                );
+            }
+            NO_MEMORY
+        });
         if let Err(error) = result {
             self.release_section(reference);
             return Err(error);
@@ -2327,7 +2417,7 @@ impl World {
         if !self.cache_pressure.due(now) {
             return;
         }
-        let mut nodes = [None; 8];
+        let mut nodes = [None; SECTION_SLOTS];
         let mut cached = 0;
         for (index, backing) in self.section_backings.bodies().enumerate() {
             if let Some(node) = backing.file {
@@ -2633,6 +2723,13 @@ impl World {
             _ => Err(INVALID),
         }
         .unwrap_or_else(|e| e);
+        if crate::init::trace_loader() && op <= 2 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: section pid={} operation={op} status={status:#x} views={}",
+                self.pids[slot], self.section_views[slot].iter().flatten().count()
+            );
+        }
         status
     }
 }

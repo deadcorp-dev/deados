@@ -109,6 +109,7 @@ fn create(popup: bool) -> Result<Handle, u32> {
                 popup,
                 attached: 0,
             });
+            crate::queue::LOCAL_USER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return Ok(encode(index, slot.generation));
         }
     }
@@ -386,6 +387,7 @@ pub unsafe extern "system" fn DestroyMenu(menu: Handle) -> i32 {
         let owned = {
             let slot = unsafe { &mut *(&raw mut MENUS).cast::<Slot>().add(index) };
             let owned = slot.value.take().unwrap();
+            crate::queue::LOCAL_USER.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             slot.generation = slot
                 .generation
                 .checked_add(1)

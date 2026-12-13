@@ -172,6 +172,20 @@ pub(crate) fn current_slot() -> usize {
         .find(|&i| mask & (1 << i) != 0 && CPUS[i].apic_id.load(Relaxed) == id)
         .expect("admitted processor")
 }
+/// Logical processor numbering is the rank among admitted APIC slots.
+pub(crate) fn processor_ids() -> [u8; 16] {
+    const _: () = assert!(MAX_CPUS <= 16);
+    let mut ids = [0; 16];
+    let mask = online_mask();
+    let mut next = 0;
+    for (i, cpu) in CPUS.iter().enumerate() {
+        if mask & (1 << i) != 0 {
+            ids[next] = cpu.apic_id.load(Relaxed);
+            next += 1;
+        }
+    }
+    ids
+}
 pub(crate) fn processor_number() -> u32 {
     let slot = current_slot();
     (online_mask() & ((1u32 << slot) - 1)).count_ones()

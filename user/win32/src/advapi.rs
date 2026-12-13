@@ -213,6 +213,50 @@ pub unsafe extern "system" fn RegEnumKeyW(
     0
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegEnumValueW(
+    key: Handle,
+    index: u32,
+    name: *mut u16,
+    count: *mut u32,
+    reserved: *mut u32,
+    kind: *mut u32,
+    data: *mut u8,
+    size: *mut u32,
+) -> i32 {
+    if name.is_null() || count.is_null() || !reserved.is_null() || (!data.is_null() && size.is_null()) {
+        return 87;
+    }
+    let mut r = request(key);
+    r.kind = index;
+    r.options = u32::from(data.is_null());
+    if !data.is_null() {
+        r.size = unsafe { size.read() };
+    }
+    let status = call(ENUM_VALUE, key, &mut r);
+    if status != 0 && status != 234 {
+        return status;
+    }
+    unsafe {
+        if !kind.is_null() {
+            kind.write(r.kind);
+        }
+        if !size.is_null() {
+            size.write(r.size);
+        }
+        if r.units >= count.read() || r.units as usize > r.name.len() {
+            return 234;
+        }
+        ptr::copy_nonoverlapping(r.name.as_ptr(), name, r.units as usize);
+        name.add(r.units as usize).write(0);
+        count.write(r.units);
+        if status == 0 && !data.is_null() {
+            ptr::copy_nonoverlapping(r.data.as_ptr(), data, r.size as usize);
+        }
+    }
+    status
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RegQueryValueExW(
     key: Handle,
     name: *const u16,

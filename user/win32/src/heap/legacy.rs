@@ -83,7 +83,7 @@ unsafe fn live_block(memory: Handle) -> Result<(usize, usize, Block), u32> {
     if !unsafe { find_link(memory) }.is_null() {
         return Err(INVALID_HANDLE);
     }
-    unsafe { locate_block(memory) }
+    unsafe { locate_block(&super::HEAP, memory) }
         .filter(|found| found.2.busy != 0)
         .ok_or(INVALID_HANDLE)
 }
@@ -98,7 +98,7 @@ unsafe fn movable_handle(value: Handle) -> Result<*mut *mut Movable, u32> {
 }
 
 unsafe fn new_movable(data: *mut c_void) -> Result<Handle, u32> {
-    let memory = unsafe { allocate(size_of::<Movable>(), false) }.cast::<Movable>();
+    let memory = unsafe { allocate(&super::HEAP, size_of::<Movable>(), false) }.cast::<Movable>();
     if memory.is_null() {
         return Err(NOT_ENOUGH_MEMORY);
     }
@@ -130,7 +130,7 @@ fn alloc(family: Family, flags: u32, mut bytes: usize) -> Result<Handle, u32> {
         if family == Family::Global {
             bytes = bytes.max(1);
         }
-        let data = unsafe { allocate(bytes, zero) };
+        let data = unsafe { allocate(&super::HEAP, bytes, zero) };
         return if data.is_null() {
             Err(NOT_ENOUGH_MEMORY)
         } else {
@@ -140,7 +140,7 @@ fn alloc(family: Family, flags: u32, mut bytes: usize) -> Result<Handle, u32> {
     let data = if bytes == 0 {
         ptr::null_mut()
     } else {
-        let data = unsafe { allocate(bytes, zero) };
+        let data = unsafe { allocate(&super::HEAP, bytes, zero) };
         if data.is_null() {
             return Err(NOT_ENOUGH_MEMORY);
         }
@@ -148,7 +148,7 @@ fn alloc(family: Family, flags: u32, mut bytes: usize) -> Result<Handle, u32> {
     };
     let result = unsafe { new_movable(data) };
     if result.is_err() && !data.is_null() {
-        unsafe { release(data.addr()) };
+        unsafe { release(&super::HEAP, data.addr()) };
     }
     result
 }
@@ -164,7 +164,7 @@ fn free(value: Handle) -> Result<Handle, u32> {
                 return Err(INVALID_HANDLE);
             }
             live_block(value)?;
-            return if release(value) {
+            return if release(&super::HEAP, value) {
                 Ok(0)
             } else {
                 Err(INVALID_HANDLE)
@@ -172,11 +172,11 @@ fn free(value: Handle) -> Result<Handle, u32> {
         }
         let link = movable_handle(value)?;
         let node = *link;
-        if !(*node).data.is_null() && !release((*node).data.addr()) {
+        if !(*node).data.is_null() && !release(&super::HEAP, (*node).data.addr()) {
             return Err(INVALID_HANDLE);
         }
         *link = (*node).next;
-        release(node.addr());
+        release(&super::HEAP, node.addr());
     }
     Ok(0)
 }
@@ -296,7 +296,7 @@ fn realloc(family: Family, value: Handle, bytes: usize, flags: u32) -> Result<Ha
                 };
             }
             let heap_flags = heap_zero | if can_move { 0 } else { 0x10 };
-            let data = resize(data, heap_flags, bytes, found);
+            let data = resize(&super::HEAP, data, heap_flags, bytes, found);
             return if data.is_null() {
                 Err(NOT_ENOUGH_MEMORY)
             } else {
@@ -312,14 +312,14 @@ fn realloc(family: Family, value: Handle, bytes: usize, flags: u32) -> Result<Ha
             if !can_move || entry.locks != 0 {
                 return Ok(0);
             }
-            if !entry.data.is_null() && !release(entry.data.addr()) {
+            if !entry.data.is_null() && !release(&super::HEAP, entry.data.addr()) {
                 return Err(INVALID_HANDLE);
             }
             entry.data = ptr::null_mut();
             return Ok(value);
         }
         let data = if entry.data.is_null() {
-            allocate(bytes, zero)
+            allocate(&super::HEAP, bytes, zero)
         } else {
             let found = live_block(entry.data.addr())?;
             let heap_flags = heap_zero
@@ -328,7 +328,7 @@ fn realloc(family: Family, value: Handle, bytes: usize, flags: u32) -> Result<Ha
                 } else {
                     0x10
                 };
-            resize(entry.data, heap_flags, bytes, found)
+            resize(&super::HEAP, entry.data, heap_flags, bytes, found)
         };
         if data.is_null() {
             return Err(NOT_ENOUGH_MEMORY);

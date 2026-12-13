@@ -142,7 +142,16 @@ fn executable(
     }
     Err(2)
 }
-fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
+fn perform(world: &mut World, slot: usize, address: u64, extra: u64) -> Result<(), u32> {
+    let options: deados_abi::SpawnOptions = if extra == 0 {
+        Default::default()
+    } else {
+        world.read(slot, extra).map_err(|_| 998u32)?
+    };
+    if options.desktop_units>255 || (options.desktop==0)!=(options.desktop_units==0){return Err(87)}
+    if options.suspended>1 || options.reserved!=0 || !options.valid_window() || options.handle_count as usize > options.handles.len() {
+        return Err(87);
+    }
     let packet: deados_abi::Spawn = world.read(slot, address).map_err(|_| 998u32)?;
     if packet.flags & !(0x400 | deados_abi::PRIORITY_CLASS_MASK) != 0
         || packet.reserved != 0
@@ -173,6 +182,8 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
     {
         return Err(998);
     }
+    let mut desktop=[0;255];
+    if options.desktop_units!=0{capture(world,slot,options.desktop,options.desktop_units as usize,&mut desktop)?}
     let mut application = [0; 512];
     let mut line = [0; 32767];
     let mut directory = [0; 260];
@@ -309,12 +320,12 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
         image_path: &image[..count],
         command_line: &line[..line_len],
         window_title: &[],
-        desktop: &[],
+        desktop: &desktop[..options.desktop_units as usize],
         shell: &[],
         environment: environment.units(),
     };
     let class = deados_kernel::process::PriorityClass::from_flags(packet.flags);
-    let information = world.spawn_image(resolved.node, native_path, input, Some(slot), class)?;
+    let information = world.spawn_image(resolved.node, native_path, input, Some(slot), class, &options)?;
     match width {
         PointerWidth::Bits32 => world.write(
             slot,
@@ -331,8 +342,8 @@ fn perform(world: &mut World, slot: usize, address: u64) -> Result<(), u32> {
     .map_err(|_| 998u32)?;
     Ok(())
 }
-pub(crate) fn spawn(world: &mut World, slot: usize, address: u64) -> u64 {
-    let result = perform(world, slot, address);
+pub(crate) fn spawn(world: &mut World, slot: usize, address: u64, extra: u64) -> u64 {
+    let result = perform(world, slot, address, extra);
     if let Err(error) = result {
         use core::fmt::Write;
         let _ = writeln!(

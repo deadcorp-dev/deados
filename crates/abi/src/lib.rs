@@ -20,6 +20,7 @@ pub const GUI_SERVICE: u64 = 0x1000;
 pub const FILE_REPLACE_SERVICE: u64 = 0x1001;
 pub const TICK_SERVICE: u64 = 0x1002;
 pub const MODULE_SERVICE: u64 = 0x1003;
+pub const PROCESS_MODULE_CAPACITY: usize = 48;
 /// Module-service status: another thread owns the process loader. The caller
 /// waits with thread service 13 and retries; it never reaches applications.
 pub const LOADER_BUSY: u32 = 0xffff_0001;
@@ -29,12 +30,90 @@ pub const CLOCK_SERVICE: u64 = 0x1004;
 pub const ERROR_MODE_SERVICE: u64 = 0x1005;
 /// Process snapshot transport, exclusively between KERNEL32 and the kernel.
 pub const PROCESS_SNAPSHOT_SERVICE: u64 = 0x1006;
+/// Private station/desktop transport. Operations 25..=32 use no native
+/// pointers inside the request, including for a 32-bit caller.
+pub const INTERACTIVE_STATION: u32 = 0x5c000000;
+pub const DEFAULT_DESKTOP: u32 = INTERACTIVE_STATION + 1;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UserObjectInfo {
+    pub name: [u16; 128],
+    pub dacl: [u8; 512],
+    pub access: u32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<UserObjectInfo>() == 776);
+
+/// Width-independent transfer from the loader catalogue to the Win32 provider.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ModuleSnapshotEntry {
+    pub base: u64,
+    pub entry: u64,
+    pub usage: u64,
+    pub bytes: u32,
+    pub pid: u32,
+    pub path: [u16; 512],
+}
+const _: () = assert!(core::mem::size_of::<ModuleSnapshotEntry>() == 1056);
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PrimaryTokenInfo {
+    pub session: u32,
+    pub sid: [u8; 68],
+}
+const _: () = assert!(core::mem::size_of::<PrimaryTokenInfo>() == 72);
+/// TOKEN_STATISTICS has the same layout on i686 and AMD64.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TokenStatistics {
+    pub id: u64,
+    pub authentication: u64,
+    pub expiration: i64,
+    pub kind: u32,
+    pub level: u32,
+    pub charged: u32,
+    pub available: u32,
+    pub groups: u32,
+    pub privileges: u32,
+    pub modified: u64,
+}
+const _: () = {
+    assert!(core::mem::size_of::<TokenStatistics>() == 56);
+    assert!(core::mem::offset_of!(TokenStatistics, kind) == 24);
+    assert!(core::mem::offset_of!(TokenStatistics, modified) == 48);
+};
+/// Internal, pointer-free transfer of captured SID bytes on both PE machines.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TokenFilter {
+    pub remove_privileges: u64,
+    pub disable: u32,
+    pub restrict: u32,
+    pub disabled: [[u8; 68]; 17],
+    pub restricting: [[u8; 68]; 8],
+    pub reserved: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TokenGroupList {
+    pub count: u32,
+    pub flags: u32,
+    pub attributes: [u32; 16],
+    pub sids: [[u8; 68]; 16],
+}
+const _: () = {
+    assert!(core::mem::size_of::<TokenFilter>() == 1720);
+    assert!(core::mem::size_of::<TokenGroupList>() == 1160);
+};
 pub const SYSTEM_TIMES_SERVICE: u64 = 0x1007;
 /// NtQuerySystemInformation's processor-performance subset.
 pub const PROCESSOR_TIMES_SERVICE: u64 = 0x100d;
 /// Private thread creation, current-thread exit and exit-status query;
 /// operation 13 waits while another thread owns the process loader.
 pub const THREAD_SERVICE: u64 = 0x100e;
+/// Thread operations 29 and 30 exchange a terminated UTF-16 buffer.
+pub const THREAD_DESCRIPTION_UNITS: usize = 512;
 /// CPU-local query; no World or user argument buffers are accessed.
 pub const CURRENT_PROCESSOR_SERVICE: u64 = 0x100f;
 /// Private KERNEL32-to-executive dispatcher object transport.
@@ -85,6 +164,20 @@ pub const HANDLE_SERVICE: u64 = 0x101e;
 pub const HANDLE_DUPLICATE: u64 = 0;
 pub const HANDLE_GET_INFORMATION: u64 = 1;
 pub const HANDLE_SET_INFORMATION: u64 = 2;
+pub const HANDLE_QUERY_OBJECT: u64 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ObjectQuery {
+    pub attributes: u32,
+    pub access: u32,
+    pub handles: u32,
+    pub references: u32,
+    pub kind: [u16; 24],
+    pub units: u32,
+    pub name: [u16; 512],
+}
+const _: () = assert!(core::mem::size_of::<ObjectQuery>() == 1092);
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HandleDuplicate {
@@ -415,6 +508,59 @@ pub const BOOT_SPACE_SERVICE: u64 = 0x1022;
 /// Private synchronous stream transport. Successful transfers return
 /// (bytes available before the read, bytes transferred) in the two halves.
 pub const STREAM_SERVICE: u64 = 0x1023;
+pub const MEMORY_RESIDENCY_SERVICE: u64 = 0x1024;
+pub const PROCESS_POLICY_SERVICE: u64 = 0x1025;
+pub const POWER_REQUEST_SERVICE: u64 = 0x1026;
+pub const JOB_SERVICE: u64 = 0x1027;
+pub const PROTECTION_KEY_SERVICE: u64 = 0x1028;
+pub const COMPLETION_SERVICE: u64 = 0x1029;
+pub const CHANNEL_SERVICE: u64 = 0x102a;
+pub const SELF_PROCESS_SERVICE: u64 = 0x102b;
+pub const CONSOLE_SERVICE: u64 = 0x102c;
+
+/// WinBase DCB, shared with the local serial device. The DWORD bit fields
+/// are transported as a single word in little-endian bit order.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SerialDcb {
+    pub length: u32,
+    pub baud: u32,
+    pub flags: u32,
+    pub reserved: u16,
+    pub xon_limit: u16,
+    pub xoff_limit: u16,
+    pub bits: u8,
+    pub parity: u8,
+    pub stop: u8,
+    pub xon: u8,
+    pub xoff: u8,
+    pub error: u8,
+    pub eof: u8,
+    pub event: u8,
+    pub reserved1: u16,
+}
+const _: () = {
+    assert!(core::mem::size_of::<SerialDcb>() == 28);
+    assert!(core::mem::offset_of!(SerialDcb, bits) == 18);
+    assert!(core::mem::offset_of!(SerialDcb, reserved1) == 26);
+};
+
+/// Private, width-independent job snapshot. Counts precede the PID list.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct JobSnapshot {
+    pub flags: u32,
+    pub limit: u32,
+    pub total: u32,
+    pub active: u32,
+    pub terminated: u32,
+    pub faults: u32,
+    pub time: [u64; 2],
+    pub pids: [u32; 8],
+    pub process_memory: u64,
+    pub peak_process: u64,
+    pub peak_job: u64,
+}
 pub const PIPE_CREATE: u64 = 0;
 pub const PIPE_QUERY: u64 = 1;
 pub const PIPE_READ: u64 = 2;
@@ -596,6 +742,10 @@ pub const TEXT_DECORATION: u64 = 52;
 pub const WINDOW_CAPACITY: usize = 256;
 pub const ENUM_WINDOWS: u64 = 53;
 pub const WINDOW_INFO: u64 = 54;
+/// WINDOW_INFO subquery. Write the normal Rect and return the state bits.
+pub const WINDOW_NORMAL_BOUNDS: u64 = 1;
+pub const WINDOW_STATE_MINIMIZED: u64 = 1;
+pub const WINDOW_STATE_MAXIMIZED: u64 = 2;
 pub const FOREGROUND_WINDOW: u64 = 55;
 pub const SET_FOREGROUND_WINDOW: u64 = 56;
 pub const SET_MENU_BAR: u64 = 57;
@@ -620,6 +770,7 @@ pub const DRAW_ICON: u64 = 72;
 pub const WINDOW_PROPERTY: u64 = 73;
 pub const MOVE_WINDOWS: u64 = 74;
 pub const CLASS_DOUBLE_CLICKS: u64 = 75;
+pub const DOUBLE_CLICK_MS: u32 = 500;
 pub const WINDOW_REGION: u64 = 76;
 pub const SOLID_BRUSH_COLOR: u64 = 77;
 pub const RAISE_CHILD: u64 = 78;
@@ -643,6 +794,13 @@ pub const SHELL_HOST: u64 = 94;
 /// Results pack NTSTATUS in the high word and a value in the low word.
 pub const GRAPHICS: u64 = 96;
 pub const COMPOSITOR: u64 = 97;
+pub const FONT_SOURCE: u64 = 98;
+pub const LAST_INPUT_TIME: u64 = 99;
+pub const QUEUE_STATUS: u64 = 100;
+pub const GUI_RESOURCES: u64 = 101;
+pub const SCREEN_DC: u64 = 102;
+pub const DELETE_DISPLAY_DC: u64 = 103;
+pub const LAST_MESSAGE: u64 = 104;
 pub mod compositor;
 pub mod graphics {
     pub const COUNT: u64 = 1;
@@ -976,6 +1134,32 @@ pub struct Fill {
     pub rect: Rect,
     pub brush: u64,
 }
+/// Optional second argument to SPAWN. Handles use kernel table values on both ABIs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpawnOptions {
+    pub startup_flags: u32,
+    pub show: u32,
+    pub handle_count: u32,
+    pub handles: [u32; 32],
+    pub job:u32,
+    pub suspended:u32,
+    pub token:u32,
+    pub desktop:u64,
+    pub desktop_units:u32,
+    pub reserved:u32,
+}
+impl SpawnOptions {
+    pub fn valid_window(&self) -> bool {
+        self.startup_flags & !0x181 == 0 && self.show == self.startup_flags & 1
+    }
+}
+const _: () = {
+    assert!(core::mem::size_of::<SpawnOptions>() == 168);
+    assert!(core::mem::offset_of!(SpawnOptions, handles) == 12);
+    assert!(core::mem::offset_of!(SpawnOptions, desktop) == 152);
+};
+
 /// Win32 priority-class bits carried unchanged in Spawn.flags.
 pub const PRIORITY_CLASS_MASK: u32 = 0x20 | 0x40 | 0x80 | 0x100 | 0x4000 | 0x8000;
 

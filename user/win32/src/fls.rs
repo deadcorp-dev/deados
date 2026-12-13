@@ -6,7 +6,8 @@ use core::{ffi::c_void, ptr};
 use deados_bindings::SrwLock;
 pub use fiber::*;
 const SLOTS: usize = 128;
-const THREADS: usize = 24;
+// Cover all 56 desktop scheduler slots, with headroom for suspended fibers.
+const ROWS: usize = 64;
 type Callback = unsafe extern "system" fn(*mut c_void);
 #[derive(Clone, Copy)]
 struct Row {
@@ -24,11 +25,11 @@ const EMPTY: Row = Row {
 struct State {
     // Some(None) denotes a live slot without a cleanup callback.
     slots: [Option<Option<Callback>>; SLOTS],
-    rows: [Row; THREADS],
+    rows: [Row; ROWS],
 }
 static mut TABLE: State = State {
     slots: [None; SLOTS],
-    rows: [EMPTY; THREADS],
+    rows: [EMPTY; ROWS],
 };
 static mut LOCK: SrwLock = SrwLock { ptr: 0 };
 fn with_table<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -63,15 +64,25 @@ pub unsafe extern "system" fn FlsAlloc(
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FlsGetValue(index: u32) -> *mut c_void {
-    let index = index as usize;
-    let tid = unsafe { GetCurrentThreadId() };
-    let value = with_table(|s| {
-        s.slots.get(index)?.as_ref()?;
-        Some(s.rows.iter().find(|r| r.tid == tid)?.values[index])
-    });
+    let value = lookup(index);
     // On build 26100 a thread with no FLS data yet reports invalid parameter.
     unsafe { SetLastError(if value.is_some() { 0 } else { 87 }) };
     value.map_or(ptr::null_mut(), |n| n as *mut c_void)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FlsGetValue2(index: u32) -> *mut c_void {
+    // Preserve last error even for an invalid index (26100).
+    lookup(index).map_or(ptr::null_mut(), |n| n as *mut c_void)
+}
+
+fn lookup(index: u32) -> Option<usize> {
+    let index = index as usize;
+    let tid = unsafe { GetCurrentThreadId() };
+    with_table(|s| {
+        s.slots.get(index)?.as_ref()?;
+        Some(s.rows.iter().find(|r| r.tid == tid)?.values[index])
+    })
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -101,7 +112,7 @@ pub unsafe extern "system" fn FlsSetValue(index: u32, value: *mut c_void) -> i32
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FlsFree(index: u32) -> i32 {
     let index = index as usize;
-    let mut values = [0; THREADS];
+    let mut values = [0; ROWS];
     let callback = with_table(|s| {
         let callback = s.slots.get_mut(index)?.take()?;
         for (row, dst) in s.rows.iter_mut().zip(&mut values) {

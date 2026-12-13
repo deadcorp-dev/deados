@@ -77,6 +77,83 @@ pub unsafe extern "system" fn StretchBlt(
     sh: i32,
     op: u32,
 ) -> i32 {
+    stretch(
+        dest,
+        x,
+        y,
+        width,
+        height,
+        Source::Dc(source),
+        sx,
+        sy,
+        sw,
+        sh,
+        op,
+    )
+}
+
+enum Source {
+    Dc(Handle),
+    // A validated BI_RGB input with tightly packed DWORD pixels.
+    Dib {
+        data: *const u32,
+        stride: usize,
+        height: i32,
+    },
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn StretchDIBits(
+    dest: Handle,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    bits: *const c_void,
+    info: *const BitmapInfoHeader,
+    usage: u32,
+    op: u32,
+) -> i32 {
+    if bits.is_null() || info.is_null() {
+        return error(87);
+    }
+    let h = unsafe { info.read_unaligned() };
+    if usage != 0 || h.size != 40 || h.planes != 1 || h.bit_count != 32 || h.compression != 0 {
+        return error(50);
+    }
+    // Complete scans only. Both DIB orientations have the same visible origin.
+    if sx != 0 || sy != 0 || sw != h.width || sh <= 0 || sh as u32 != h.height.unsigned_abs() {
+        return error(50);
+    }
+    let source = Source::Dib {
+        data: bits.cast(),
+        stride: sw as usize,
+        height: h.height,
+    };
+    if stretch(dest, x, y, width, height, source, sx, sy, sw, sh, op) == 0 {
+        0
+    } else {
+        sh
+    }
+}
+
+fn stretch(
+    dest: Handle,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    source: Source,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    op: u32,
+) -> i32 {
     if op != 0xcc0020
         || ![sw, sh, width, height]
             .iter()
@@ -90,7 +167,7 @@ pub unsafe extern "system" fn StretchBlt(
         || sx.checked_add(sw).is_none()
         || sy.checked_add(sh).is_none()
         || !valid(dest)
-        || !valid(source)
+        || matches!(source, Source::Dc(dc) if !valid(dc))
     {
         return error(87);
     }
@@ -106,8 +183,10 @@ pub unsafe extern "system" fn StretchBlt(
         }
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(w * h).map_err(|_| 8u32)?;
-        let input = if local(source) {
-            let b = t.surface(source)?;
+        let input = if let Source::Dc(dc) = source
+            && local(dc)
+        {
+            let b = t.surface(dc)?;
             if sx as usize + sw > b.width || sy as usize + sh > b.height {
                 return Err(87);
             }
@@ -134,8 +213,20 @@ pub unsafe extern "system" fn StretchBlt(
                     for u in left..right {
                         let sample = if let Some(b) = input.as_ref() {
                             b.read(sx as usize + u, sy as usize + v)
+                        } else if let Source::Dib {
+                            data,
+                            stride,
+                            height,
+                        } = source
+                        {
+                            let row = if height < 0 { v } else { sh - 1 - v };
+                            // The caller supplies all scans, bounded by the validated source size.
+                            unsafe { data.add(row * stride + u).read_unaligned() }
                         } else {
-                            let c = unsafe { GetPixel(source, sx + u as i32, sy + v as i32) };
+                            let Source::Dc(dc) = source else {
+                                unreachable!()
+                            };
+                            let c = unsafe { GetPixel(dc, sx + u as i32, sy + v as i32) };
                             if c == u32::MAX {
                                 return Err(87);
                             }

@@ -1,4 +1,7 @@
 //! Automation strings, variants, single-bound vectors and dispatch parameters.
+#[path = "automation_elements.rs"]
+mod elements;
+
 use crate::{GetProcessHeap, HeapAlloc, HeapFree, HeapSize, ole};
 use core::{ffi::c_void, ptr};
 use deados_bindings::oleaut32::{DispParams, SafeArray, SafeArrayBound, Variant, VariantValue};
@@ -268,7 +271,7 @@ unsafe fn copy_string(text: *mut u16) -> Result<*mut u16, i32> {
     if text.is_null() {
         return Ok(text);
     }
-    let result = unsafe { SysAllocStringLen(text, SysStringLen(text)) };
+    let result = unsafe { elements::SysAllocStringByteLen(text.cast(), elements::SysStringByteLen(text)) };
     if result.is_null() {
         Err(MEMORY)
     } else {
@@ -454,6 +457,38 @@ pub unsafe extern "system" fn DispGetParam(
                 }
                 e
             }
+        }
+    }
+}
+
+/// Resolve the library ID through the mounted class hive. The desktop
+/// installs no registered type libraries and has no typelib reader.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadRegTypeLib(
+    id: *const deados_bindings::rpcrt4::Uuid,
+    _major: u16,
+    _minor: u16,
+    _locale: u32,
+    result: *mut *mut c_void,
+) -> i32 {
+    if result.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        result.write(ptr::null_mut());
+        let mut path = [0u16; 47];
+        path[..8].copy_from_slice(&deados_abi::ascii_wide::<8>("TypeLib\\"));
+        if ole::StringFromGUID2(id, path.as_mut_ptr().add(8), 39) != 39 {
+            return INVALID;
+        }
+        let mut key = 0;
+        match crate::advapi::RegOpenKeyExW(0x80000000, path.as_ptr(), 0, 1, &mut key) {
+            0 => {
+                crate::advapi::RegCloseKey(key);
+                0x80029c4au32 as i32 // TYPE_E_CANTLOADLIBRARY
+            }
+            2 | 3 => 0x8002801du32 as i32, // TYPE_E_LIBNOTREGISTERED
+            e => (0x80070000 | (e as u32 & 0xffff)) as i32,
         }
     }
 }

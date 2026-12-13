@@ -1,7 +1,7 @@
 //! Streaming SHA-1 and SHA-256 compression and padding (FIPS 180-4).
-pub(super) const SHA1: u32 = 0x8004;
-pub(super) const SHA256: u32 = 0x800c;
-pub(super) struct Digest {
+pub const SHA1: u32 = 0x8004;
+pub const SHA256: u32 = 0x800c;
+pub struct Digest {
     pub algorithm: u32,
     state: [u32; 8],
     block: [u8; 64],

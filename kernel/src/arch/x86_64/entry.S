@@ -146,6 +146,7 @@ image_pdpt: .skip 4096
 boot_directories:
 directories: .skip 16384
 .balign 4096
-/* Boot constructs the enlarged process/mapping owners before publishing them. */
-stack_bottom: .skip 4194304
+/* Allow space for the desktop owner and the first sparse address space
+   to coexist while the initial process is constructed. */
+stack_bottom: .skip 6291456
 stack_top:

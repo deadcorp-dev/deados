@@ -123,6 +123,14 @@ impl<'a> Font<'a> {
         })
     }
 
+    /// Only expose the checked outlines from the session catalog.
+    pub fn outline_data(&self, index: u32) -> Option<&'a [u8]> {
+        if index >= 7 {
+            return None;
+        }
+        Some(self.catalog.face(index << 16)?.data())
+    }
+
     /// The catalog includes seven outlines followed by the System strike.
     pub fn catalog_details(&self, index: u32) -> Option<deados_abi::FontDetails> {
         let selection = match index {

@@ -102,7 +102,7 @@ unsafe fn state(window: Handle) -> *mut Tree {
     unsafe { GetWindowLongPtrW(window, 0) as *mut Tree }
 }
 pub(crate) unsafe fn register() -> bool {
-    for index in 0..16 {
+    for index in 0..crate::CLASS_CAPACITY {
         let c = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
         if c.procedure.is_some() && unsafe { equal(c.name.as_ptr(), CLASS.as_ptr()) } {
             return true;

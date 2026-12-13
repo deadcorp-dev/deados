@@ -167,17 +167,17 @@ impl Session<'_> {
         let old = self.windows[index].unwrap();
         let (left, top, right, bottom) = old.insets();
         let (width, height) = (placement.width, placement.height);
-        let borderless_child = old.child && old.border == 0;
+        let borderless = (old.child || old.popup) && old.border == 0;
         if placement.repaint & !(MOVE_REPAINT | MOVE_DISCARD | MOVE_CLIENT_ONLY) != 0
             || placement.repaint & MOVE_CLIENT_ONLY != 0
                 && (old.child || old.menu_bar || old.client_edge || old.maximized)
             || placement.x.unsigned_abs() > 8192
             || placement.y.unsigned_abs() > 8192
-            || width < if old.child { 0 } else { 32 }
+            || width < if old.child || borderless { 0 } else { 32 }
             || height < 0
             || width > 8192
             || height > 8192
-            || !borderless_child
+            || !borderless
                 && (width as usize <= left + right || height as usize <= top + bottom)
         {
             return Err(Error::Geometry);

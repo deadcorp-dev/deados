@@ -24,10 +24,23 @@ pub(crate) fn fill(bytes: &mut [u8]) -> bool {
 // Copy only initialized bytes to the caller. A raw output buffer can be
 // uninitialized, so do not construct a Rust slice over it.
 pub(crate) unsafe fn generate(bytes: *mut u8, size: u32) -> bool {
+    unsafe { generate_bytes(bytes, size as usize) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ProcessPrng(bytes: *mut u8, size: usize) -> i32 {
+    // Do not claim success if the guest CPU lacks a random source.
+    if size != 0 && (bytes.is_null() || size > isize::MAX as usize) {
+        return 0;
+    }
+    i32::from(unsafe { generate_bytes(bytes, size) })
+}
+
+unsafe fn generate_bytes(bytes: *mut u8, size: usize) -> bool {
     let mut block = [0u8; 256];
     let mut offset = 0;
-    while offset < size as usize {
-        let count = block.len().min(size as usize - offset);
+    while offset < size {
+        let count = block.len().min(size - offset);
         if !fill(&mut block[..count]) {
             return false;
         }

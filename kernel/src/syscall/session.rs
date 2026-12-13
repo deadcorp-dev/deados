@@ -95,6 +95,7 @@ pub(crate) unsafe fn dispatch(world: &mut World, frame: Context) -> *const Conte
 pub(crate) fn service(world: &mut World, frame: Context) {
     let tid = world.scheduler.current().unwrap();
     service_call(world, frame);
+    world.drain_job_exits();
     // A resumed exception context carries its own EDX.
     if frame.is_compat()
         && frame.rax != abi::EXCEPTION_SERVICE
@@ -302,6 +303,8 @@ fn service_call(world: &mut World, mut frame: Context) {
                         .unwrap()
                         .replace_error_mode(frame.rdx as u32),
                 )
+            } else if frame.r10==2{
+                u64::from(world.job_suppresses_fault_box(slot))
             } else {
                 u64::MAX
             };
@@ -416,8 +419,7 @@ fn service_call(world: &mut World, mut frame: Context) {
                 u64::from(result.unwrap_or_else(|status| status));
         }
         abi::ADMIN_MEMBERSHIP_SERVICE => {
-            let process = world.processes.inspect(world.process_refs[slot].as_ref().unwrap()).unwrap();
-            let member = process.token().is_member(deados_kernel::security::Sid::ADMINISTRATORS);
+            let member = world.effective_token(slot).is_member(deados_kernel::security::Sid::ADMINISTRATORS);
             world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(member);
         }
         abi::REGISTRY_SERVICE => {
@@ -437,6 +439,7 @@ fn service_call(world: &mut World, mut frame: Context) {
         abi::HANDLE_SERVICE => {
             let result = match frame.r10 {
                 abi::HANDLE_DUPLICATE => world.duplicate_handle(slot, frame.rdx),
+                abi::HANDLE_QUERY_OBJECT => world.query_object(slot, frame.rdx, frame.r8),
                 abi::HANDLE_GET_INFORMATION => world.handle_information(slot, frame.rdx, frame.r8),
                 abi::HANDLE_SET_INFORMATION => {
                     world.set_handle_information(slot, frame.rdx, frame.r8, frame.r9)
@@ -456,6 +459,51 @@ fn service_call(world: &mut World, mut frame: Context) {
         abi::ADDRESS_WAKE_SERVICE => {
             world.wake_address(slot, frame.r10, frame.rdx != 0);
             world.scheduler.current_context_mut().unwrap().registers.rax = 0;
+        }
+        abi::CHANNEL_SERVICE => {
+            let status = world.channel_service(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
+                .unwrap_or_else(|s| s);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::COMPLETION_SERVICE => {
+            let status = world.completion_service(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
+                .unwrap_or_else(|s| s);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::PROTECTION_KEY_SERVICE => {
+            let status = world.protection_key(slot, frame.r10, frame.rdx, frame.r8)
+                .err().unwrap_or(0);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::JOB_SERVICE => {
+            let status = world.job_service(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
+                .unwrap_or_else(|s| s);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::POWER_REQUEST_SERVICE => {
+            let status = world.power_request(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
+                .unwrap_or_else(|s| s);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::PROCESS_POLICY_SERVICE => {
+            let status = crate::syscall::memory::policy(world, slot, &frame)
+                .unwrap_or_else(|status| status);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::MEMORY_RESIDENCY_SERVICE => {
+            let status = crate::syscall::memory::residency(world, slot, &frame);
+            world.scheduler.current_context_mut().unwrap().registers.rax =
+                u64::from(status.err().unwrap_or(0));
+        }
+        abi::CONSOLE_SERVICE => {
+            let status = world.console_service(slot, frame.r10, frame.rdx, frame.r8)
+                .unwrap_or_else(|e| e);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::SELF_PROCESS_SERVICE => {
+            let status = world.self_process_service(slot, frame.r10, frame.rdx, frame.r8)
+                .err().unwrap_or(0);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
         }
         abi::READ_PROCESS_MEMORY_SERVICE => {
             let status = world
@@ -545,6 +593,12 @@ fn service_call(world: &mut World, mut frame: Context) {
                 world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
             }
             13 => world.wait_for_loader(slot),
+            17..=30 => {
+                let value = world
+                    .thread_information(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
+                    .unwrap_or_else(|status| status);
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(value);
+            }
             16 => {
                 let state = world.thread_execution_state(frame.rdx as u32);
                 world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(state);

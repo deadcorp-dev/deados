@@ -71,63 +71,116 @@ pub unsafe extern "system" fn InitOnceExecuteOnce(
     let Some(callback) = callback else {
         return invalid();
     };
-    if once.is_null() {
+    let mut pending = 0;
+    if unsafe { InitOnceBeginInitialize(once, 0, &mut pending, context) } == 0 {
+        return 0;
+    }
+    if pending == 0 {
+        return 1;
+    }
+    let mut value = ptr::null_mut();
+    let ok = unsafe { callback(once, parameter, &mut value) } != 0;
+    if !ok || value as usize & 3 != 0 {
+        unsafe { InitOnceComplete(once, 4, ptr::null_mut()) };
+        return if ok { invalid() } else { 0 };
+    }
+    if unsafe { InitOnceComplete(once, 0, value) } == 0 {
+        return 0;
+    }
+    if !context.is_null() {
+        unsafe { context.write(value) };
+    }
+    1
+}
+
+// The two reserved low bits encode uninitialized, synchronous owner,
+// published context, or asynchronous contenders. Only synchronous waiters
+// park, and an abandoned asynchronous attempt leaves other contenders free.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InitOnceBeginInitialize(
+    once: *mut InitOnce,
+    flags: u32,
+    pending: *mut i32,
+    context: *mut *mut c_void,
+) -> i32 {
+    if once.is_null() || pending.is_null() || flags > 2 {
         return invalid();
     }
     let word = unsafe { AtomicUsize::from_ptr(&raw mut (*once).ptr) };
-    let address = once.cast::<c_void>();
     loop {
         let seen = word.load(Ordering::Acquire);
         match seen & 3 {
-            0 => {
-                if word
-                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                    .is_err()
-                {
-                    continue;
-                }
-                let mut value = ptr::null_mut();
-                let ok = unsafe { callback(once, parameter, &mut value) } != 0;
-                let aligned = value as usize & 3 == 0;
-                word.store(
-                    if ok && aligned { value as usize | 2 } else { 0 },
-                    Ordering::Release,
-                );
-                unsafe { WakeByAddressAll(address) }
-                if !ok {
-                    return 0;
-                }
-                if !aligned {
-                    return invalid();
-                }
-                if !context.is_null() {
-                    unsafe { context.write(value) }
-                }
-                return 1;
-            }
-            1 => {
-                if unsafe {
-                    WaitOnAddress(
-                        address,
-                        (&raw const seen).cast(),
-                        size_of::<usize>(),
-                        u32::MAX,
-                    )
-                } == 0
-                {
-                    return 0;
-                }
-            }
             2 => {
                 if !context.is_null() {
-                    unsafe { context.write((seen & !3) as *mut c_void) }
+                    unsafe { context.write((seen & !3) as *mut c_void) };
                 }
+                unsafe { pending.write(0) };
                 return 1;
+            }
+            _ if flags == 1 => {
+                unsafe { SetLastError(31) };
+                return 0;
+            }
+            0 if seen == 0 => {
+                if word.compare_exchange(0, 1 | flags as usize, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                    break;
+                }
+            }
+            3 if flags == 2 => break,
+            1 if flags == 0 => {
+                if unsafe { WaitOnAddress(once.cast(), (&raw const seen).cast(), size_of::<usize>(), u32::MAX) } == 0 {
+                    return 0;
+                }
             }
             _ => return invalid(),
         }
     }
+    unsafe { pending.write(1) };
+    1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InitOnceComplete(
+    once: *mut InitOnce,
+    flags: u32,
+    context: *mut c_void,
+) -> i32 {
+    if once.is_null() || !matches!(flags, 0 | 2 | 4) || context as usize & 3 != 0
+        || flags == 4 && !context.is_null() {
+        return invalid();
+    }
+    let word = unsafe { AtomicUsize::from_ptr(&raw mut (*once).ptr) };
+    let expected = if flags == 2 { 3 } else { 1 };
+    let value = if flags == 4 { 0 } else { context as usize | 2 };
+    if word.compare_exchange(expected, value, Ordering::Release, Ordering::Relaxed).is_err() {
+        unsafe { SetLastError(31) };
+        return 0;
+    }
+    if expected == 1 {
+        unsafe { WakeByAddressAll(once.cast()) };
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateWaitableTimerExW(
+    attributes: *const c_void, name: *const u16, flags: u32, access: u32,
+) -> Handle {
+    if !attributes_allowed(attributes) {
+        return 0;
+    }
+    if flags & !3 != 0 {
+        invalid();
+        return 0;
+    }
+    if flags & 2 != 0 {
+        // The current timer backend cannot guarantee high resolution.
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    unsafe { create(3, flags, 0, 0, name, false, Some(access)) }
+}
+
 // Snapshot the wake generation before unlocking. A concurrent wake is
 // visible to the kernel's compare-and-park even before the waiter queues.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

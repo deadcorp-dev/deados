@@ -1,0 +1,246 @@
+//! Completion port and OVERLAPPED providers. Queue and event lifetime is
+//! owned by the kernel, including when a file is duplicated.
+#![allow(non_snake_case)]
+use crate::{Handle, files, ntdll, process};
+use core::{ffi::c_void, ptr};
+use deados_bindings::kernel32::Overlapped;
+
+pub(super) fn fail(error: u32) -> i32 {
+    unsafe { crate::SetLastError(error) };
+    0
+}
+pub(super) fn call(op: u64, h: Handle, arg: u64, extra: u64) -> Result<u32, u32> {
+    let s = unsafe {
+        ntdll::invoke(
+            deados_abi::COMPLETION_SERVICE,
+            op,
+            h as u64,
+            arg,
+            extra,
+            0,
+            0,
+        )
+    };
+    if s < 0 {
+        Err(files::status_error(s))
+    } else {
+        Ok(s as u32)
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateIoCompletionPort(
+    file: Handle,
+    existing: Handle,
+    key: usize,
+    _concurrency: u32,
+) -> Handle {
+    if file == usize::MAX && existing != 0 {
+        return fail(87) as usize;
+    }
+    let port = if existing == 0 {
+        match call(0, 0, 0, 0) {
+            Ok(v) => v as usize,
+            Err(e) => return fail(e) as usize,
+        }
+    } else {
+        existing
+    };
+    if file != usize::MAX {
+        if let Err(e) = call(1, port, file as u64, key as u64) {
+            if existing == 0 {
+                unsafe { ntdll::NtClose(port) };
+            }
+            return fail(e) as usize;
+        }
+    }
+    port
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PostQueuedCompletionStatus(
+    port: Handle,
+    bytes: u32,
+    key: usize,
+    ov: *mut Overlapped,
+) -> i32 {
+    let packet = [bytes as u64, key as u64, ov as u64, 0];
+    call(2, port, packet.as_ptr() as u64, 0).map_or_else(fail, |_| 1)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetQueuedCompletionStatus(
+    port: Handle,
+    bytes: *mut u32,
+    key: *mut usize,
+    ov: *mut *mut Overlapped,
+    timeout: u32,
+) -> i32 {
+    if bytes.is_null() || key.is_null() || ov.is_null() {
+        return fail(87);
+    }
+    let start = unsafe { crate::GetTickCount64() };
+    let mut packet = [0u64; 4];
+    loop {
+        match call(3, port, packet.as_mut_ptr() as u64, 0) {
+            Ok(258)
+                if timeout == u32::MAX
+                    || unsafe { crate::GetTickCount64() }.wrapping_sub(start) < timeout as u64 =>
+            unsafe { process::Sleep(1) },
+            Ok(258) => {
+                unsafe { ov.write(ptr::null_mut()) };
+                return fail(258);
+            }
+            Err(e) => {
+                unsafe { ov.write(ptr::null_mut()) };
+                return fail(e);
+            }
+            Ok(_) => {
+                unsafe {
+                    bytes.write(packet[0] as u32);
+                    key.write(packet[1] as usize);
+                    ov.write(packet[2] as *mut Overlapped)
+                };
+                return if (packet[3] as i32) < 0 {
+                    fail(files::status_error(packet[3] as i32))
+                } else {
+                    1
+                };
+            }
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetFileCompletionNotificationModes(h: Handle, modes: u8) -> i32 {
+    call(6, h, modes as u64, 0).map_or_else(fail, |_| 1)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetOverlappedResult(
+    h: Handle,
+    ov: *mut Overlapped,
+    bytes: *mut u32,
+    wait: i32,
+) -> i32 {
+    if ov.is_null() || bytes.is_null() {
+        return fail(87);
+    }
+    if let Err(e) = call(5, h, 0, 0) {
+        return fail(e);
+    }
+    loop {
+        let status = unsafe { (&raw const (*ov).internal).read_volatile() } as i32;
+        if status != 0x103 {
+            unsafe { bytes.write((&raw const (*ov).internal_high).read_volatile() as u32) };
+            return if status < 0 {
+                fail(files::status_error(status))
+            } else {
+                1
+            };
+        }
+        if wait == 0 {
+            return fail(996);
+        }
+        let event = unsafe { (*ov).event } as usize & !1;
+        if event == 0 {
+            unsafe { process::Sleep(1) }
+        } else if unsafe { process::WaitForSingleObject(event, u32::MAX) } != 0 {
+            return 0;
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CancelIoEx(h: Handle, ov: *mut Overlapped) -> i32 {
+    call(8, h, ov as u64, 0).map_or_else(fail, |_| 1)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CancelIo(h: Handle) -> i32 {
+    match call(8, h, 0, 1) {
+        Ok(_) | Err(1168) => 1,
+        Err(e) => fail(e),
+    }
+}
+pub(super) unsafe fn transfer(
+    h: Handle,
+    data: *mut c_void,
+    len: u32,
+    returned: *mut u32,
+    ov: *mut Overlapped,
+    write: bool,
+) -> i32 {
+    if let Err(e) = call(7, h, ov as u64, 0) {
+        return fail(e);
+    }
+    let offset = unsafe { (*ov).offset as i64 | ((*ov).offset_high as i64) << 32 };
+    let mut io = files::IoStatusBlock::default();
+    let status = unsafe {
+        if write {
+            files::NtWriteFile(
+                h,
+                0,
+                None,
+                ptr::null_mut(),
+                &mut io,
+                data,
+                len,
+                &offset,
+                ptr::null(),
+            )
+        } else {
+            files::NtReadFile(
+                h,
+                0,
+                None,
+                ptr::null_mut(),
+                &mut io,
+                data,
+                len,
+                &offset,
+                ptr::null(),
+            )
+        }
+    };
+    let done = io.information as u32;
+    if let Err(e) = call(9, h, ov as u64, ((status as u64) << 32) | done as u64) {
+        return fail(e);
+    }
+    if status < 0 {
+        return fail(files::status_error(status));
+    }
+    if !returned.is_null() {
+        unsafe { returned.write(done) }
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReadDirectoryChangesW(
+    h: Handle,
+    buffer: *mut c_void,
+    len: u32,
+    tree: i32,
+    filter: u32,
+    bytes: *mut u32,
+    ov: *mut Overlapped,
+    callback: *const c_void,
+) -> i32 {
+    if !callback.is_null() || filter & 0x100 != 0 {
+        return fail(50);
+    }
+    if ov.is_null() && bytes.is_null() {
+        return fail(87);
+    }
+    let mut local = Overlapped::default();
+    let request = if ov.is_null() { &raw mut local } else { ov };
+    let args = [
+        buffer as u64,
+        len.into(),
+        (tree != 0) as u64,
+        filter.into(),
+        ov.is_null() as u64,
+    ];
+    if let Err(e) = call(10, h, request as u64, args.as_ptr() as u64) {
+        return fail(e);
+    }
+    if ov.is_null() {
+        unsafe { GetOverlappedResult(h, request, bytes, 1) }
+    } else {
+        1
+    }
+}

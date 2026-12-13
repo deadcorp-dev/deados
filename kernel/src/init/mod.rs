@@ -13,6 +13,14 @@ use core::fmt::Write;
 use deados_bootinfo::BootInfo;
 use deados_kernel::memory::{PhysicalMemory, Range};
 
+static TRACE_LOADER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Diagnostic boots can record first-chance faults and dynamic lookup
+/// failures without changing the loader's result or exception disposition.
+pub(crate) fn trace_loader() -> bool {
+    TRACE_LOADER.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 static mut PHYSICAL_BITMAP: [u64; 16384] = [u64::MAX; 16384];
 
 pub(crate) struct Services {
@@ -134,6 +142,8 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     // SAFETY: the single boot invocation transfers the permanent bitmap once;
     // the local memory owner keeps its sole mutable loan for the kernel lifetime.
     let bitmap = unsafe { &mut *(&raw mut PHYSICAL_BITMAP) };
+    TRACE_LOADER.store(boot.command().split_ascii_whitespace().any(|v| v == "trace-loader"),
+        core::sync::atomic::Ordering::Relaxed);
     let mut memory = PhysicalMemory::from_boot(&boot, bitmap, &[kernel, information])
         .expect("physical RAM owner");
     let frame = memory.allocate().expect("usable physical page");

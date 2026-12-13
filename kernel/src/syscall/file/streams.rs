@@ -151,11 +151,11 @@ fn create(world: &mut World, slot: usize, inherit: bool) -> Result<u64, u32> {
         .find(|&i| !world.stream_objects.bodies().any(|e| e.channel == i))
         .ok_or(8u32)?;
     world.streams.buffers[channel].used = 0;
+    let token = world.effective_token(slot).clone();
     let process = world
         .processes
         .inspect_mut(world.process_refs[slot].as_ref().unwrap())
         .unwrap();
-    let token = process.token().clone();
     let book = process.handles_mut();
     let objects = &mut world.stream_objects;
     let mut open = |writer| {

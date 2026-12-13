@@ -54,16 +54,26 @@ pub fn find(table: &[u8], pc: u32) -> Result<Option<(usize, Entry)>, Error> {
         }
         previous_end = entry.end;
     }
+    find_mapped(table, pc)
+}
+
+/// Search a loaded image's sorted .pdata using its half-open ranges.
+/// Only decode unwind metadata for a matching range. Dynamic registration
+/// still uses find() to validate the entire table before admitting it.
+pub fn find_mapped(table: &[u8], pc: u32) -> Result<Option<(usize, Entry)>, Error> {
+    if table.len() % 12 != 0 {
+        return Err(Error::Malformed);
+    }
     let (mut low, mut high) = (0, table.len() / 12);
     while low < high {
         let middle = low + (high - low) / 2;
-        let entry = Entry::parse(&table[middle * 12..middle * 12 + 12])?;
-        if pc < entry.begin {
+        let bytes = &table[middle * 12..middle * 12 + 12];
+        if pc < dword(bytes, 0)? {
             high = middle;
-        } else if pc >= entry.end {
+        } else if pc >= dword(bytes, 4)? {
             low = middle + 1;
         } else {
-            return Ok(Some((middle, entry)));
+            return Ok(Some((middle, Entry::parse(bytes)?)));
         }
     }
     Ok(None)
@@ -255,6 +265,23 @@ mod tests {
         assert_eq!(find(&table, 0x180), Ok(None));
         table[12..16].copy_from_slice(&0x110u32.to_le_bytes());
         assert_eq!(find(&table, 0x100), Err(Error::Malformed));
+    }
+    #[test]
+    fn mapped_lookup_does_not_consume_unrelated_unwind_data() {
+        let mut table = [0u8; 36];
+        for (index, value) in [0x100u32, 0x120, 0x300, 0x140, 0x130, 0x320, 0x180, 0x190, 0x340]
+            .into_iter()
+            .enumerate()
+        {
+            table[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(find_mapped(&table, 0x100).unwrap().unwrap().0, 0);
+        assert_eq!(find_mapped(&table, 0x188).unwrap().unwrap().0, 2);
+        assert_eq!(find_mapped(&table, 0x120), Ok(None));
+        assert_eq!(find_mapped(&table, 0x140), Ok(None));
+        assert_eq!(find_mapped(&table[..35], 0x180), Err(Error::Malformed));
+        table[32] |= 1;
+        assert_eq!(find_mapped(&table, 0x188), Err(Error::Malformed));
     }
     #[test]
     fn decodes_multislot_operations_alignment_and_handlers() {

@@ -39,6 +39,7 @@ pub(super) unsafe fn create(x: u32, y: u32, pixels: &abi::CaptionIcon) -> Handle
             if CURSORS[i].is_none() && NEXT < PRIVATE + 0x1000000 {
                 let h = NEXT;
                 NEXT += 1;
+                crate::queue::LOCAL_USER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 CURSORS[i] = Some((h, glyph));
                 return h;
             }
@@ -56,6 +57,7 @@ pub unsafe extern "system" fn DestroyCursor(cursor: Handle) -> i32 {
         for i in 0..16 {
             if CURSORS[i].is_some_and(|(h, _)| h == cursor) {
                 CURSORS[i] = None;
+                crate::queue::LOCAL_USER.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
                 return 1;
             }
         }

@@ -3,6 +3,60 @@ use crate::*;
 use alloc::vec::Vec;
 use window::Position;
 
+#[repr(C)]
+pub struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show: u32,
+    minimum: [i32; 2],
+    maximum: [i32; 2],
+    normal: Rect,
+}
+const _: () = {
+    assert!(size_of::<WindowPlacement>() == 44);
+    assert!(core::mem::offset_of!(WindowPlacement, normal) == 28);
+};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowPlacement(
+    window: Handle,
+    out: *mut WindowPlacement,
+) -> i32 {
+    if out.is_null() {
+        return error(87);
+    }
+    let mut normal = Rect::default();
+    let state = native(
+        abi::WINDOW_INFO,
+        window as u64,
+        (&raw mut normal) as u64,
+        abi::WINDOW_NORMAL_BOUNDS,
+    );
+    if state == u64::MAX {
+        return error(1400);
+    }
+    let show = if state & abi::WINDOW_STATE_MINIMIZED != 0 {
+        2
+    } else if state & abi::WINDOW_STATE_MAXIMIZED != 0 {
+        3
+    } else {
+        1
+    };
+    // Build 26100 writes the full record even for a zero input length.
+    // The session has no per-window minimized or maximized point override.
+    unsafe {
+        out.write_unaligned(WindowPlacement {
+            length: size_of::<WindowPlacement>() as u32,
+            flags: 0,
+            show,
+            minimum: [-1; 2],
+            maximum: [-1; 2],
+            normal,
+        });
+    }
+    1
+}
+
 struct Batch {
     id: Handle,
     parent: Option<Handle>,
@@ -57,7 +111,12 @@ pub(super) fn supported(w: Window, after: Handle, flags: u32) -> bool {
     // HWND_NOTOPMOST leaves an ordinary non-topmost window in place.
     let unchanged = flags & 4 != 0
         || (after == (-2isize) as Handle && w.style & 0x40000000 == 0 && w.exstyle & 8 == 0);
-    unchanged && flags & 0x10 != 0 && flags & !0x5bf == 0
+    // SWP_NOOWNERZORDER leaves the owner's stacking alone. A hidden
+    // window already meets SWP_HIDEWINDOW. Visibility changes require
+    // a separate show transaction and are not admitted here.
+    let visibility = flags & 0x80 == 0 || w.style & 0x10000000 == 0;
+    let child_top = w.style & 0x40000000 != 0 && after == 0 && flags & 4 == 0;
+    visibility && (child_top || unchanged && flags & 0x10 != 0) && flags & !0x7bf == 0
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeferWindowPos(
@@ -130,6 +189,18 @@ pub unsafe extern "system" fn EndDeferWindowPos(batch: Handle) -> i32 {
     let mut list = unsafe { (*p).take().unwrap() };
     unsafe { apply(&mut list.items) }
 }
+// A pure activation or visibility change needs no geometry transaction.
+// Keep these operations out of deferred batches, which commit atomically.
+fn standalone(w: Window, after: Handle, flags: u32) -> bool {
+    if flags & !0x600 == 0x97 {
+        return true; // HIDEWINDOW, NOACTIVATE, NOZORDER, NOMOVE, NOSIZE
+    }
+    after == 0
+        && flags & !0x400 == 3
+        && w.style & 0x50000000 == 0x10000000
+        && w.exstyle & (0x08000000 | 8) == 0
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetWindowPos(
     window: Handle,
@@ -149,7 +220,34 @@ pub unsafe extern "system" fn SetWindowPos(
         height,
         flags,
     };
-    unsafe { apply(core::slice::from_mut(&mut position)) }
+    unsafe {
+        if window_record(window).is_some_and(|w| standalone(w, after, flags)) {
+            let address = (&raw mut position) as isize;
+            if flags & 0x400 == 0 {
+                SendMessageW(window, 0x46, 0, address);
+            }
+            let Some(w) = window_record(window) else {
+                return error(1400);
+            };
+            if position.window != window || !standalone(w, position.after, position.flags) {
+                return error(50);
+            }
+            if position.flags & 0x80 != 0 {
+                if w.style & 0x10000000 == 0 {
+                    return 1;
+                }
+                if native(abi::SHOW, window as u64, 0, 0) == u64::MAX {
+                    return error(1400);
+                }
+                change_window(window, |w| w.style &= !0x10000000);
+            } else if SetForegroundWindow(window) == 0 {
+                return error(5);
+            }
+            SendMessageW(window, 0x47, 0, address);
+            return 1;
+        }
+        apply(core::slice::from_mut(&mut position))
+    }
 }
 
 pub(super) unsafe fn apply(items: &mut [Position]) -> i32 {
@@ -172,7 +270,7 @@ pub(super) unsafe fn apply(items: &mut [Position]) -> i32 {
                 height: pos.height,
                 repaint: mode
                     | u32::from(pos.flags & 8 == 0)
-                    | if pos.flags & 0x80 != 0 {
+                    | if pos.flags & 0x100 != 0 {
                         abi::MOVE_DISCARD
                     } else {
                         0
@@ -180,7 +278,7 @@ pub(super) unsafe fn apply(items: &mut [Position]) -> i32 {
             },
         };
     }
-    let unchanged = |pos: &Position| pos.flags & 0xa3 == 3;
+    let unchanged = |pos: &Position| pos.flags & 0x123 == 3 && pos.flags & 4 != 0;
     if items.iter().all(unchanged) {
         return 1;
     }
@@ -203,6 +301,11 @@ pub(super) unsafe fn apply(items: &mut [Position]) -> i32 {
         return error(8);
     }
     for (pos, request) in items.iter().zip(&requests) {
+        if pos.flags & 4 == 0 && pos.after == 0
+            && native(abi::RAISE_CHILD, pos.window as u64, 0, 0) != 1
+        {
+            return error(1400);
+        }
         if request.position.repaint & abi::MOVE_CLIENT_ONLY != 0 {
             unsafe { change_window(pos.window, |w| w.full_client = true) };
         }

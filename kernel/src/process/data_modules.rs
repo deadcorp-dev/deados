@@ -67,11 +67,7 @@ impl World {
         } else {
             libraries::search(self, slot, libraries::basename(name)?, false, false)?
         };
-        let token = self
-            .processes
-            .inspect(self.process_refs[slot].as_ref().ok_or(6u32)?)
-            .map_err(|_| 6u32)?
-            .token();
+        let token = self.effective_token(slot);
         // Exclusive resource views deny writes/deletion while mapped, but do
         // not require FILE_EXECUTE rights or retain a DLL initialization record.
         self.files.can_retain_image(node).map_err(|_| 5u32)?;

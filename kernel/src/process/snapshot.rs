@@ -1,11 +1,76 @@
 //! Kernel-owned immutable process snapshot and enumeration cursor. The public
 //! PROCESSENTRY32W layout remains in the Win32 provider, not this object.
 use super::*;
-use deados_abi::ProcessSnapshotEntry;
+use deados_abi::{ModuleSnapshotEntry, ProcessSnapshotEntry};
+
+#[derive(Clone, Copy, Default)]
+struct Image {
+    base: u64,
+    bytes: u32,
+    from: u16,
+    end: u16,
+    usage: u32,
+}
+
+struct Images {
+    pid: u32,
+    entries: [Image; loader::MODULES],
+    paths: [u16; 2048],
+    next: usize,
+}
+impl Images {
+    fn capture(world: &World, slot: usize) -> Result<Self, u32> {
+        let catalog = &world.modules[slot];
+        let mut images = Images {
+            pid: world.pids[slot],
+            entries: [Image::default(); loader::MODULES],
+            paths: [0; 2048],
+            next: 0,
+        };
+        let mut from = 0;
+        for i in 0..catalog.len() {
+            let module = catalog.get(i).ok_or(299u32)?;
+            let mut dos = [0; 512];
+            let length = world.module_file_name(slot, module.base, &mut dos)?;
+            let path = &dos[..length];
+            let end = from + path.len();
+            images
+                .paths
+                .get_mut(from..end)
+                .ok_or(8u32)?
+                .copy_from_slice(path);
+            images.entries[i] = Image {
+                base: module.base,
+                bytes: module.file.image_bytes,
+                from: from as u16,
+                end: end as u16,
+                usage: catalog.load_count(i).ok_or(299u32)?,
+            };
+            from = end;
+        }
+        Ok(images)
+    }
+
+    fn entry(&self, at: usize) -> Result<ModuleSnapshotEntry, u32> {
+        let image = self.entries.get(at).filter(|v| v.bytes != 0).ok_or(18u32)?;
+        let mut entry = ModuleSnapshotEntry {
+            pid: self.pid,
+            base: image.base,
+            bytes: image.bytes,
+            usage: u64::from(image.usage),
+            entry: 0,
+            path: [0; 512],
+        };
+        let path = &self.paths[image.from as usize..image.end as usize];
+        entry.path[..path.len()].copy_from_slice(path);
+        Ok(entry)
+    }
+}
 
 pub(super) struct Snapshot {
     entries: [Option<ProcessSnapshotEntry>; SLOTS],
     next: usize,
+    images: Option<Images>,
     owner: Sid,
 }
 impl Secured for Snapshot {
@@ -29,19 +94,36 @@ impl Secured for Snapshot {
 }
 
 impl World {
-    fn take_snapshot(&mut self, caller: usize, flags: u64) -> Result<u32, u32> {
-        // Process-only snapshots. Inheritance and other content types are not
-        // implemented; an unsupported flag must not create a partial snapshot.
-        if flags != 2 {
+    fn take_snapshot(&mut self, caller: usize, flags: u64, pid: u64) -> Result<u32, u32> {
+        if flags == 0 || flags & !(2 | 8 | 16) != 0 {
             return Err(50);
         }
+        let images = if flags & (8 | 16) != 0 {
+            let slot = if pid == 0 {
+                caller
+            } else {
+                self.pids
+                    .iter()
+                    .position(|v| u64::from(*v) == pid)
+                    .ok_or(87u32)?
+            };
+            if self.threads[slot].is_none() {
+                return Err(87);
+            }
+            self.check_module_width(caller, slot)?;
+            Some(Images::capture(self, slot)?)
+        } else {
+            None
+        };
         let reference = self.process_refs[caller].as_ref().unwrap();
-        let token = self.processes.inspect(reference).unwrap().token().clone();
+        let token = self.effective_token(caller).clone();
         let mut entries = [None; SLOTS];
         let mut count = 0;
         for slot in 0..SLOTS {
-            let (Some(process), Some(_)) = (&self.process_refs[slot], self.threads[slot])
-            else {
+            if flags & 2 == 0 {
+                break;
+            }
+            let (Some(process), Some(_)) = (&self.process_refs[slot], self.threads[slot]) else {
                 continue;
             };
             let process = self.processes.inspect(process).map_err(|_| 31u32)?;
@@ -69,6 +151,7 @@ impl World {
         }
         let snapshot = Snapshot {
             entries,
+            images,
             next: 0,
             owner: token.user(),
         };
@@ -98,6 +181,7 @@ impl World {
         handle: u64,
         address: u64,
         first: bool,
+        modules: bool,
     ) -> Result<u32, u32> {
         if handle > u32::MAX as u64 {
             return Err(6);
@@ -111,10 +195,19 @@ impl World {
             .reference(Handle::from_raw(handle as u32), 1)
             .map_err(|_| 6u32)?;
         let snapshot = self.snapshots.inspect(object).map_err(|_| 6u32)?;
-        let at = if first { 0 } else { snapshot.next };
-        let entry = snapshot.entries.get(at).copied().flatten().ok_or(18u32)?;
-        // Do not move the cursor if the result cannot be copied to caller memory.
-        self.write(caller, address, &entry).map_err(|_| 998u32)?;
+        // Advance only the requested cursor and only after a successful copy.
+        let at = if modules {
+            let images = snapshot.images.as_ref().ok_or(18u32)?;
+            let at = if first { 0 } else { images.next };
+            let entry = images.entry(at)?;
+            self.write(caller, address, &entry).map_err(|_| 998u32)?;
+            at
+        } else {
+            let at = if first { 0 } else { snapshot.next };
+            let entry = snapshot.entries.get(at).copied().flatten().ok_or(18u32)?;
+            self.write(caller, address, &entry).map_err(|_| 998u32)?;
+            at
+        };
         let object = self
             .processes
             .inspect(self.process_refs[caller].as_ref().unwrap())
@@ -122,7 +215,12 @@ impl World {
             .handles()
             .reference(Handle::from_raw(handle as u32), 1)
             .expect("retained snapshot handle");
-        self.snapshots.inspect_mut(object).unwrap().next = at + 1;
+        let snapshot = self.snapshots.inspect_mut(object).unwrap();
+        if modules {
+            snapshot.images.as_mut().unwrap().next = at + 1
+        } else {
+            snapshot.next = at + 1
+        }
         Ok(1)
     }
 
@@ -149,13 +247,14 @@ impl World {
         }
         // The session compositor holds private cross-process snapshots.
         // Foreign handles may query, synchronize or terminate only.
-        if caller != target && self.compositor.channel.owns(self.pids[target])
+        if caller != target
+            && self.compositor.channel.owns(self.pids[target])
             && access & !(0x100000 | 0x1000 | 0x400 | 1) != 0
         {
             return Err(5);
         }
         let subject = self.process_refs[caller].as_ref().unwrap();
-        let token = self.processes.inspect(subject).unwrap().token().clone();
+        let token = self.effective_token(caller).clone();
         let reference = self.process_refs[target].as_ref().ok_or(87u32)?;
         let mut book = core::mem::take(self.processes.inspect_mut(subject).unwrap().handles_mut());
         let result = book
@@ -232,6 +331,128 @@ impl World {
         Ok(1)
     }
 
+    fn wow64(&self, slot: usize) -> Result<bool, u32> {
+        Ok(self.modules[slot].get(0).ok_or(299u32)?.file.machine() == deados_pe::Machine::I386)
+    }
+    fn check_module_width(&self, caller: usize, slot: usize) -> Result<(), u32> {
+        if self.wow64(caller)? && !self.wow64(slot)? {
+            Err(299)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn query_catalog(
+        &mut self,
+        caller: usize,
+        op: u64,
+        handle: u64,
+        out: u64,
+        base: u64,
+    ) -> Result<u32, u32> {
+        if op == 19 { self.account_cpu(1); }
+        let own = self.process_refs[caller].as_ref().unwrap();
+        let process = if handle == u64::MAX {
+            self.processes.inspect(own).unwrap()
+        } else {
+            let book = self.processes.inspect(own).unwrap().handles();
+            let h = Handle::from_raw(u32::try_from(handle).map_err(|_| 6u32)?);
+            let rights = book.granted_access(h).map_err(|_| 6u32)?;
+            let target = self
+                .processes
+                .inspect(book.reference(h, 0).map_err(|_| 6u32)?)
+                .map_err(|_| 6u32)?;
+            if rights & (0x400 | 0x1000) == 0 {
+                return Err(5);
+            }
+            if (matches!(op, 11 | 14 | 15) || op == 12 && base != 0) && rights & 0x410 != 0x410 {
+                return Err(5);
+            }
+            if op == 13 && rights & 0x400 == 0 {
+                return Err(5);
+            }
+            target
+        };
+        let pid = process.id().raw();
+        if op == 19 {
+            let a = &process.accounting;
+            let cycles = a.user_ticks.saturating_add(a.kernel_ticks);
+            self.write(caller, out, &cycles).map_err(|_| 998u32)?;
+            return Ok(1);
+        }
+        if op == 8 {
+            return Ok(pid);
+        }
+        if op == 9 {
+            return Ok(process.handles().len() as u32);
+        }
+        let target = self
+            .pids
+            .iter()
+            .position(|v| *v == pid)
+            .filter(|i| self.runtimes[*i].is_some())
+            .ok_or(299u32)?;
+        if op == 10 {
+            return Ok(u32::from(self.wow64(target)?));
+        }
+        if op == 13 {
+            let debug = self
+                .read::<u8>(target, self.task(target).peb + 2)
+                .map_err(|_| 299u32)?;
+            return Ok(u32::from(debug != 0));
+        }
+        if !matches!(op, 17 | 18) {
+            self.check_module_width(caller, target)?;
+        }
+        let catalog = &self.modules[target];
+        if op == 11 {
+            let mut list = [0u64; loader::MODULES];
+            let count = catalog.len();
+            for (i, p) in list.iter_mut().enumerate().take(count) {
+                *p = catalog.get(i).ok_or(299u32)?.base;
+            }
+            for (i, p) in list.iter().enumerate().take(count.min(base as usize)) {
+                let address = out.checked_add((i * 8) as u64).ok_or(998u32)?;
+                self.write(caller, address, p).map_err(|_| 998u32)?;
+            }
+            return Ok(count as u32);
+        }
+        let i = if op == 14 {
+            (0..catalog.len())
+                .find(|&i| {
+                    catalog
+                        .get(i)
+                        .is_some_and(|m| base.wrapping_sub(m.base) < u64::from(m.file.image_bytes))
+                })
+                .ok_or(1006u32)?
+        } else if base == 0 {
+            0
+        } else {
+            catalog.index(base).map_err(|_| 6u32)?
+        };
+        let m = catalog.get(i).ok_or(6u32)?;
+        let path = catalog.path(i).ok_or(6u32)?;
+        let mut info = ModuleSnapshotEntry {
+            pid,
+            base: m.base,
+            bytes: m.file.image_bytes,
+            usage: u64::from(catalog.load_count(i).ok_or(6u32)?),
+            entry: if m.file.entry_rva == 0 {
+                0
+            } else {
+                m.base + u64::from(m.file.entry_rva)
+            },
+            path: [0; 512],
+        };
+        if op == 14 || op == 18 {
+            info.path[..path.len()].copy_from_slice(path);
+        } else {
+            self.module_file_name(target, m.base, &mut info.path)?;
+        }
+        self.write(caller, out, &info).map_err(|_| 998u32)?;
+        Ok(1)
+    }
+
     pub(crate) fn snapshot_call(
         &mut self,
         caller: usize,
@@ -241,8 +462,58 @@ impl World {
         c: u64,
     ) -> u64 {
         let result = match operation {
-            0 => self.take_snapshot(caller, a),
-            1 | 2 => self.snapshot_entry(caller, a, b, operation == 1),
+            0 => self.take_snapshot(caller, a, b),
+            1 | 2 | 6 | 7 => {
+                self.snapshot_entry(caller, a, b, matches!(operation, 1 | 6), operation >= 6)
+            }
+            16 => self
+                .write(caller, a, &arch::smp::processor_ids())
+                .map(|_| arch::smp::online_count())
+                .map_err(|_| 998u32),
+            20 => self.pids.iter().enumerate()
+                .find(|(i, pid)| **pid != 0 && u64::from(**pid) == a && self.runtimes[*i].is_some())
+                .map(|_| 0).ok_or(87u32),
+            // The caller's loader uses this self-only list to populate the
+            // PEB without imposing kernel trust on mutable user records.
+            21 => {
+                let catalog = &self.modules[caller];
+                let mut bases = [0u64; loader::MODULES];
+                let mut count = 0;
+                for i in catalog.initialization_order().into_iter().flatten() {
+                    if i != 0 {
+                        bases[count] = catalog.get(i).unwrap().base;
+                        count += 1;
+                    }
+                }
+                self.write(caller, a, &bases).map(|_| count as u32).map_err(|_| 998u32)
+            }
+            // Capture the process user's SID for CURRENT_USER trustees.
+            22 => {
+                let sid = self.processes.inspect(self.process_refs[caller].as_ref().unwrap())
+                    .unwrap().token().user();
+                if b < sid.bytes().len() as u64 {
+                    Err(122u32)
+                } else {
+                    self.copy_to_user(caller, a, sid.bytes())
+                        .map(|_| sid.bytes().len() as u32).map_err(|_| 998u32)
+                }
+            }
+            23 => self.open_primary(caller, a, b),
+            24 => self.primary_info(caller, a, b),
+            33 => self.token_membership(caller, a, b),
+            35 => self.filter_primary(caller, a, b),
+            36 => self.primary_groups(caller, a, b, c),
+            37 => self.remove_token_privileges(caller, a, b),
+            38 => self.token_default_dacl(caller,a,b),
+            39 => self.replace_default_dacl(caller,a,b,c),
+            40 => self.lower_integrity(caller,a,b),
+            41 => self.duplicate_token(caller,a,b,c),
+            42 => self.token_kind(caller,a),
+            45 => self.set_thread_token(caller,a,b),
+            46 => self.open_thread_token(caller,a,b,c),
+            47 => self.token_statistics(caller,a,b),
+            25..=32 | 34 | 43 | 44 => self.user_object(caller, operation, a, b),
+            8..=15 | 17..=19 => self.query_catalog(caller, operation, a, b, c),
             3 => self.open_process_by_id(caller, a, b, c),
             4 | 5 => self.query_accounting(caller, a, b, operation == 5),
             _ => Err(50),

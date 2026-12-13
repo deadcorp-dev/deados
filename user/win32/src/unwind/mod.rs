@@ -6,6 +6,7 @@ use deados_bindings::{Context, NonvolatileContextPointers, RuntimeFunction};
 use deados_pe::unwind::{Entry, Info, Operation, Tail};
 const RSP: usize = 4;
 mod dispatch;
+mod dynamic;
 pub use dispatch::{RtlRestoreContext, RtlUnwindEx};
 #[unsafe(naked)]
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -52,6 +53,12 @@ pub unsafe extern "system" fn RtlLookupFunctionEntry(
     })
     .unwrap_or_else(|_| invalid()) as u64;
     if base == 0 {
+        if let Some((origin, function)) = dynamic::find(pc) {
+            if !image_base.is_null() {
+                unsafe { image_base.write(origin) };
+            }
+            return function;
+        }
         return ptr::null_mut();
     }
     if !image_base.is_null() {
@@ -63,7 +70,7 @@ pub unsafe extern "system" fn RtlLookupFunctionEntry(
     let table =
         unsafe { modules::mapped_bytes(base as usize, directory.rva, directory.bytes as usize) }
             .unwrap_or_else(|| invalid());
-    match deados_pe::unwind::find(table, (pc - base) as u32).unwrap_or_else(|_| invalid()) {
+    match deados_pe::unwind::find_mapped(table, (pc - base) as u32).unwrap_or_else(|_| invalid()) {
         Some((index, _)) => {
             add(add(base, u64::from(directory.rva)), index as u64 * 12) as *mut RuntimeFunction
         }

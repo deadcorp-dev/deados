@@ -51,7 +51,7 @@ unsafe fn find(window: Handle) -> Option<usize> {
     })
 }
 unsafe fn register() {
-    for index in 0..16 {
+    for index in 0..crate::CLASS_CAPACITY {
         let c = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
         if c.procedure.is_some() && unsafe { equal(c.name.as_ptr(), CLASS.as_ptr()) } {
             return;
@@ -106,7 +106,7 @@ unsafe fn children(window: Handle, tab_only: bool) -> ([Handle; WINDOW_CAPACITY]
     let mut list = [0; WINDOW_CAPACITY];
     let mut count = 0;
     for index in 0..WINDOW_CAPACITY {
-        let w = unsafe { (&raw const WINDOWS).cast::<Window>().add(index).read() };
+        let w = crate::local_window(index);
         if w.id != 0
             && w.parent == window
             && w.style & 0x40000000 != 0
@@ -928,7 +928,7 @@ pub unsafe extern "system" fn GetNextDlgTabItem(
     let mut count = 0;
     let mut from = None;
     for i in 0..WINDOW_CAPACITY {
-        let w = unsafe { &*(&raw const WINDOWS).cast::<Window>().add(i) };
+        let w = crate::local_window(i);
         if w.id != 0 && w.parent == window && w.style & 0x40000000 != 0 {
             if w.id == start {
                 from = Some(count)

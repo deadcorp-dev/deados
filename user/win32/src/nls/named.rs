@@ -6,7 +6,7 @@ use super::{
 use core::ffi::c_void;
 use deados_bindings::CpInfo;
 
-unsafe fn named(name: *const u16) -> Option<u32> {
+pub(super) unsafe fn named(name: *const u16) -> Option<u32> {
     if name.is_null() {
         return Some(0x409);
     }
@@ -23,6 +23,14 @@ unsafe fn named(name: *const u16) -> Option<u32> {
     };
     (matches(b"en-US") || matches(b"en") || matches(b"!x-sys-default-locale")).then_some(0x409)
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsValidLocaleName(name: *const u16) -> i32 {
+    // Default selectors are meaningful in locale queries but are not names.
+    i32::from(!name.is_null() && unsafe { name.read_unaligned() } != b'!' as u16
+        && unsafe { named(name) }.is_some())
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CompareStringEx(
     name: *const u16,

@@ -35,7 +35,7 @@ pub struct ObjectStore<T, const N: usize> {
     slots: [Slot<T>; N],
 }
 impl<T, const N: usize> ObjectStore<T, N> {
-    pub fn new() -> Result<Self, Error> {
+    fn next_domain() -> Result<u64, Error> {
         let mut value = NEXT_DOMAIN.load(Ordering::Relaxed);
         let domain = loop {
             let next = value.checked_add(1).ok_or(Error::CounterExhausted)?;
@@ -49,16 +49,38 @@ impl<T, const N: usize> ObjectStore<T, N> {
                 Err(actual) => value = actual,
             }
         };
+        Ok(domain)
+    }
+
+    /// Statically allocated stores acquire a unique domain on first
+    /// creation. Zero never appears in an issued reference.
+    pub const fn empty() -> Self {
+        Self {
+            domain: 0,
+            slots: [const {
+                Slot {
+                    value: None,
+                    generation: 0,
+                    references: 0,
+                }
+            }; N],
+        }
+    }
+
+    pub fn new() -> Result<Self, Error> {
         Ok(Self {
-            domain,
-            slots: core::array::from_fn(|_| Slot {
-                value: None,
-                generation: 0,
-                references: 0,
-            }),
+            domain: Self::next_domain()?,
+            ..Self::empty()
         })
     }
+
     pub fn create(&mut self, value: T) -> Result<Reference, (Error, T)> {
+        if self.domain == 0 {
+            self.domain = match Self::next_domain() {
+                Ok(domain) => domain,
+                Err(error) => return Err((error, value)),
+            };
+        }
         let Some((index, slot)) = self
             .slots
             .iter_mut()
@@ -85,6 +107,9 @@ impl<T, const N: usize> ObjectStore<T, N> {
             return Err(Error::Stale);
         }
         Ok(slot)
+    }
+    pub fn references(&self, reference: &Reference) -> Result<u32, Error> {
+        Ok(self.slot(reference)?.references)
     }
     pub fn inspect(&self, reference: &Reference) -> Result<&T, Error> {
         Ok(self.slot(reference)?.value.as_ref().expect("live object"))
@@ -162,6 +187,20 @@ impl<T, const N: usize> ObjectStore<T, N> {
 #[cfg(test)]
 mod lifetime_tests {
     use super::*;
+    #[test]
+    fn static_stores_never_share_a_reference_domain() {
+        const EMPTY: ObjectStore<u32, 1> = ObjectStore::empty();
+        let mut first = EMPTY;
+        let mut second = EMPTY;
+        let a = first.create(1).unwrap();
+        assert_eq!(second.inspect(&a), Err(Error::ForeignOwner));
+        let b = second.create(2).unwrap();
+        assert_eq!(second.inspect(&a), Err(Error::ForeignOwner));
+        assert_eq!(first.inspect(&b), Err(Error::ForeignOwner));
+        assert_eq!(first.release(a).unwrap(), Some(1));
+        assert_eq!(second.release(b).unwrap(), Some(2));
+    }
+
     #[test]
     fn lookup_retains_identity_without_immortal_namespace_reference() {
         let mut store = ObjectStore::<u32, 2>::new().unwrap();

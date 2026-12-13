@@ -2,19 +2,19 @@
 type Frame = [i16; 2];
 
 #[derive(Default, Clone, Copy)]
-pub(super) struct Converter {
+pub(crate) struct Converter {
     // Next output instant, in units of 1/160th of a source frame.
     phase: u32,
     last: Option<Frame>,
 }
 impl Converter {
-    pub(super) fn padding(&self, device: u32) -> u32 {
+    pub(crate) fn padding(&self, device: u32) -> u32 {
         // Undo the rounding at the queued tail, rounding partial source
         // frames up. A stopped stream reports exactly the submitted count.
         (device * 147).saturating_sub(self.phase).div_ceil(160)
     }
 
-    pub(super) fn convert(&mut self, input: &[Frame], output: &mut [Frame], silent: bool) -> usize {
+    pub(crate) fn convert(&mut self, input: &[Frame], output: &mut [Frame], silent: bool) -> usize {
         let mut written = 0;
         for &sample in input {
             let current = if silent { [0; 2] } else { sample };

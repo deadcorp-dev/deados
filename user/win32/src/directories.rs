@@ -66,6 +66,11 @@ pub unsafe extern "system" fn GetSystemDirectoryA(output: *mut u8, capacity: u32
     (bytes as u32).saturating_sub(1)
 }
 
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowsDirectoryW(output: *mut u16, capacity: u32) -> u32 {
+    unsafe { copy_directory([windows_directory(), &[]], output, capacity) }
+}
+
 /// Windows returns `system32` under the Windows directory to 32-bit
 /// processes as well.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

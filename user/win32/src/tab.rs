@@ -21,7 +21,7 @@ pub unsafe extern "system" fn InitCommonControlsEx(controls: *const InitCommonCo
         return 0;
     }
     let classes = unsafe { (*controls).classes };
-    if classes == 0 || classes & !15 != 0 {
+    if classes == 0 || classes & !0xff != 0 {
         unsafe { SetLastError(50) };
         return 0;
     }
@@ -37,10 +37,10 @@ pub unsafe extern "system" fn InitCommonControlsEx(controls: *const InitCommonCo
     if classes & 2 != 0 && !unsafe { crate::treeview::register() } {
         return 0;
     }
-    1
+    i32::from(unsafe { crate::classic::register(classes) })
 }
 unsafe fn register() -> bool {
-    for index in 0..16 {
+    for index in 0..crate::CLASS_CAPACITY {
         let class = unsafe { (&raw const CLASSES).cast::<Class>().add(index).read() };
         if class.procedure.is_some() && unsafe { equal(class.name.as_ptr(), CLASS.as_ptr()) } {
             return true;

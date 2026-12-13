@@ -10,6 +10,7 @@ const NO_MEMORY: u32 = 0xc000009a;
 
 #[derive(Clone, Copy)]
 struct Entry {
+    namespace:u64,
     name: [u16; MAX_NAME],
     length: u8,
     references: u32,
@@ -17,6 +18,7 @@ struct Entry {
 
 impl Entry {
     const EMPTY: Self = Self {
+        namespace:0,
         name: [0; MAX_NAME],
         length: 0,
         references: 0,
@@ -41,13 +43,18 @@ pub(super) unsafe fn boot_user_names() -> &'static mut GlobalAtoms {
 }
 
 impl GlobalAtoms {
-    fn lookup(&mut self, name: &[u16], add: bool) -> Result<u16, u32> {
+    pub(super) fn retire(&mut self,namespace:u64){
+        for entry in &mut self.0{
+            if entry.namespace==namespace{*entry=Entry::EMPTY;}
+        }
+    }
+    fn lookup(&mut self,namespace:u64, name: &[u16], add: bool) -> Result<u16, u32> {
         let mut folded = [0; MAX_NAME];
         for (out, unit) in folded.iter_mut().zip(name.iter().copied()) {
             *out = upper(unit);
         }
         let found = self.0.iter().position(|entry| {
-            entry.references != 0
+            entry.references != 0 && entry.namespace==namespace
                 && entry.length as usize == name.len()
                 && entry.name[..name.len()] == folded[..name.len()]
         });
@@ -66,6 +73,7 @@ impl GlobalAtoms {
                     .position(|entry| entry.references == 0)
                     .ok_or(NO_MEMORY)?;
                 self.0[index] = Entry {
+                    namespace,
                     name: folded,
                     length: name.len() as u8,
                     references: 1,
@@ -77,11 +85,11 @@ impl GlobalAtoms {
         Ok(FIRST_STRING_ATOM + index as u16)
     }
 
-    fn release(&mut self, atom: u16) -> Result<u16, u32> {
+    fn release(&mut self,namespace:u64, atom: u16) -> Result<u16, u32> {
         let entry = atom
             .checked_sub(FIRST_STRING_ATOM)
             .and_then(|index| self.0.get_mut(index as usize))
-            .filter(|entry| entry.references != 0)
+            .filter(|entry| entry.references != 0 && entry.namespace==namespace)
             .ok_or(0xc0000008u32)?;
         entry.references -= 1;
         Ok(0)
@@ -109,6 +117,7 @@ impl World {
         value: u64,
         length: u64,
     ) -> Result<u16, u32> {
+        let namespace=self.atom_namespace(slot);
         match operation {
             0 | 1 | 3 if (1..=MAX_NAME as u64).contains(&length) => {
                 let text = self
@@ -119,16 +128,16 @@ impl World {
                     return Err(INVALID);
                 }
                 if operation == 3 {
-                    if let Ok(id) = self.user_names.lookup(text, false) {
+                    if let Ok(id) = self.user_names.lookup(0,text, false) {
                         return Ok(id);
                     }
-                    return self.user_names.lookup(text, true);
+                    return self.user_names.lookup(0,text, true);
                 }
-                self.global_atoms.lookup(text, operation == 0)
+                self.global_atoms.lookup(namespace,text, operation == 0)
             }
             2 if length == 0 => self
                 .global_atoms
-                .release(u16::try_from(value).map_err(|_| INVALID)?),
+                .release(namespace,u16::try_from(value).map_err(|_| INVALID)?),
             _ => Err(INVALID),
         }
     }
@@ -136,6 +145,7 @@ impl World {
 
 #[derive(Clone, Copy)]
 pub(super) struct Property {
+    namespace:u64,
     window: u32,
     atom: u16,
     value: u64,
@@ -157,7 +167,7 @@ impl World {
                 && self.gui.window_geometry(p.window).is_err()
             {
                 if p.atom >= FIRST_STRING_ATOM {
-                    let _ = self.global_atoms.release(p.atom);
+                    let _ = self.global_atoms.release(p.namespace,p.atom);
                 }
                 *slot = None;
             }
@@ -180,6 +190,7 @@ impl World {
         if operation > PROP_REMOVE || request.name == 0 {
             return Ok(87);
         }
+        let namespace=self.atom_namespace(slot);
         let atom = if request.length == 0 {
             let atom = u16::try_from(request.name).map_err(|_| ())?;
             if operation == PROP_SET && atom >= FIRST_STRING_ATOM {
@@ -187,7 +198,7 @@ impl World {
                     .global_atoms
                     .0
                     .get_mut(usize::from(atom - FIRST_STRING_ATOM))
-                    .filter(|e| e.references > 0)
+                    .filter(|e| e.references > 0 && e.namespace==namespace)
                 else {
                     return Ok(87);
                 };
@@ -206,16 +217,17 @@ impl World {
         let found = self
             .properties
             .iter()
-            .position(|p| p.is_some_and(|p| p.atom == atom && p.window == window));
+            .position(|p| p.is_some_and(|p| p.namespace==namespace && p.atom == atom && p.window == window));
         if operation == PROP_SET {
             let index = found.or_else(|| self.properties.iter().position(Option::is_none));
             // Replacement keeps the old reference. Roll back the temporary
             // reference on capacity failure as well.
             if (found.is_some() || index.is_none()) && atom >= FIRST_STRING_ATOM {
-                let _ = self.global_atoms.release(atom);
+                let _ = self.global_atoms.release(namespace,atom);
             }
             let Some(i) = index else { return Ok(8) };
             self.properties[i] = Some(Property {
+                namespace,
                 window,
                 atom,
                 value: request.value,
@@ -227,7 +239,7 @@ impl World {
             if operation == PROP_REMOVE {
                 self.properties[i] = None;
                 if atom >= FIRST_STRING_ATOM {
-                    let _ = self.global_atoms.release(atom);
+                    let _ = self.global_atoms.release(namespace,atom);
                 }
             } else {
                 debug_assert_eq!(operation, PROP_GET);

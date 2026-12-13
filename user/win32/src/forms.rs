@@ -31,7 +31,7 @@ pub unsafe extern "system" fn CallWindowProcA(
     // Registered classes in this runtime are Unicode. Standalone procedures
     // supplied by the A caller receive their original ANSI arguments.
     let mut unicode = core::ptr::fn_addr_eq(callback, DefWindowProcW as WindowProc);
-    for i in 0..16 {
+    for i in 0..crate::CLASS_CAPACITY {
         let class = unsafe { &*(&raw const CLASSES).cast::<Class>().add(i) };
         if class
             .procedure
@@ -121,6 +121,44 @@ pub unsafe extern "system" fn FindWindowW(class: *const u16, title: *const u16) 
     found
 }
 
+#[repr(C)]
+struct NonClientMetrics {
+    size: u32,
+    border: i32,
+    scroll_width: i32,
+    scroll_height: i32,
+    caption_width: i32,
+    caption_height: i32,
+    caption: abi::LogicalFont,
+    small_width: i32,
+    small_height: i32,
+    small: abi::LogicalFont,
+    menu_width: i32,
+    menu_height: i32,
+    menu: abi::LogicalFont,
+    status: abi::LogicalFont,
+    message: abi::LogicalFont,
+    padded_border: i32,
+}
+const _: () = {
+    assert!(size_of::<NonClientMetrics>() == 504);
+    assert!(core::mem::offset_of!(NonClientMetrics, caption) == 24);
+    assert!(core::mem::offset_of!(NonClientMetrics, message) == 408);
+    assert!(core::mem::offset_of!(NonClientMetrics, padded_border) == 500);
+};
+
+fn desktop_font() -> abi::LogicalFont {
+    let mut face = [0; 32];
+    face[..6].copy_from_slice(&wide::<6>("Tahoma"));
+    abi::LogicalFont {
+        height: -11,
+        weight: 400,
+        charset: 1,
+        face,
+        ..Default::default()
+    }
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SystemParametersInfoW(
     action: u32,
@@ -128,7 +166,63 @@ pub unsafe extern "system" fn SystemParametersInfoW(
     data: *mut c_void,
     flags: u32,
 ) -> i32 {
-    let _ = (param, flags);
+    let _ = flags;
+    // SPI_GETFONTSMOOTHING and SPI_GETFONTSMOOTHINGTYPE. The session
+    // renders outline text with standard grayscale coverage.
+    if matches!(action, 0x4a | 0x200a) {
+        if data.is_null() {
+            unsafe { SetLastError(87) };
+            return 0;
+        }
+        // TRUE and FE_FONTSMOOTHINGSTANDARD are both 1.
+        unsafe { data.cast::<u32>().write_unaligned(1) };
+        return 1;
+    }
+    if matches!(action, 0x1f | 0x29) {
+        if data.is_null() {
+            unsafe { SetLastError(87) };
+            return 0;
+        }
+        let font = desktop_font();
+        if action == 0x1f {
+            if param < size_of::<abi::LogicalFont>() as u32 {
+                unsafe { SetLastError(87) };
+                return 0;
+            }
+            unsafe { data.cast::<abi::LogicalFont>().write_unaligned(font) };
+            return 1;
+        }
+        if !matches!(param, 500 | 504) || unsafe { data.cast::<u32>().read_unaligned() } != param {
+            unsafe { SetLastError(87) };
+            return 0;
+        }
+        let metrics = NonClientMetrics {
+            size: param,
+            border: 1,
+            scroll_width: 16,
+            scroll_height: 16,
+            caption_width: abi::CAPTION_BUTTON_WIDTH,
+            caption_height: abi::CAPTION_HEIGHT,
+            caption: abi::LogicalFont { weight: 700, ..font },
+            small_width: abi::CAPTION_BUTTON_WIDTH,
+            small_height: abi::CAPTION_HEIGHT,
+            small: font,
+            menu_width: abi::MENU_BAR_HEIGHT,
+            menu_height: abi::MENU_BAR_HEIGHT,
+            menu: font,
+            status: font,
+            message: font,
+            padded_border: 0,
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&raw const metrics).cast::<u8>(),
+                data.cast::<u8>(),
+                param as usize,
+            );
+        }
+        return 1;
+    }
     // SPI_GETWORKAREA uses the same primary work area as GetMonitorInfo.
     if action != 0x30 {
         unsafe { SetLastError(50) };

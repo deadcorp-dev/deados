@@ -7,6 +7,47 @@ const DOT: u16 = b'.' as u16;
 const SPACE: u16 = b' ' as u16;
 const QUOTE: u16 = b'"' as u16;
 
+// Match suffixes right to left, with bounded space even for repeated stars.
+// On Windows 26100 an exhausted name accepts one wildcard, optionally
+// followed by a dot and one more wildcard. A star before another token
+// retries at each remaining character, excluding the terminator.
+fn matches_spec(name: &[u16], pattern: &[u16]) -> bool {
+    const STAR: u16 = 42;
+    const ANY: u16 = 63;
+    let mut row = [false; MAX_PATH];
+    row[name.len()] = true;
+    for (i, &unit) in pattern.iter().enumerate().rev() {
+        let tail = &pattern[i..];
+        let mut next = row[name.len()];
+        row[name.len()] = matches!(tail, [STAR | ANY] | [STAR | ANY, DOT, STAR | ANY]);
+        for j in (0..name.len()).rev() {
+            let previous = row[j];
+            row[j] = if unit == STAR {
+                matches!(tail, [STAR] | [STAR, DOT, STAR])
+                    || previous
+                    || j + 1 < name.len() && row[j + 1]
+            } else {
+                next && (unit == ANY || fold(unit) == fold(name[j]))
+            };
+            next = previous;
+        }
+    }
+    row[0]
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PathMatchSpecW(name: *const u16, specs: *const u16) -> i32 {
+    let (Some(name), Some(specs)) = (unsafe { wide_path(name) }, unsafe { wide_path(specs) }) else {
+        return 0;
+    };
+    i32::from(specs.is_empty() || specs.split(|&u| u == 59).any(|mut pat| {
+        while let [SPACE, rest @ ..] = pat {
+            pat = rest;
+        }
+        matches_spec(name, pat)
+    }))
+}
+
 fn drive(path: &[u16]) -> bool {
     matches!(path, [65..=90 | 97..=122, COLON, ..])
 }

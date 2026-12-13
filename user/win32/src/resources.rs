@@ -225,3 +225,41 @@ pub unsafe extern "system" fn LoadStringW(
         }
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumResourceNamesW(
+    instance: Handle,
+    kind: *const u16,
+    callback: Option<unsafe extern "system" fn(Handle, *const u16, *mut u16, isize) -> i32>,
+    parameter: isize,
+) -> i32 {
+    let result = (|| {
+        let callback = callback.ok_or(87u32)?;
+        let instance = unsafe { module(instance) }?;
+        let tree = unsafe { tree(instance) }?;
+        let ty = unsafe { name(kind) }?;
+        let mut storage = alloc::vec::Vec::new();
+        let mut stopped = 15106; // ERROR_RESOURCE_ENUM_USER_STOP
+        let completed = tree.names(ty, |value| {
+            let resource = match value {
+                deados_pe::resources::ResourceName::Id(id) => usize::from(id) as *mut u16,
+                deados_pe::resources::ResourceName::Utf16Le(bytes) => {
+                    storage.clear();
+                    if storage.try_reserve(bytes.len() / 2 + 1).is_err() {
+                        stopped = 8;
+                        return false;
+                    }
+                    storage.extend(bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0],p[1]])));
+                    storage.push(0);
+                    storage.as_mut_ptr()
+                }
+            };
+            unsafe { callback(instance, kind, resource, parameter) != 0 }
+        }).map_err(error)?;
+        completed.then_some(()).ok_or(stopped)
+    })();
+    match result {
+        Ok(()) => 1,
+        Err(e) => { unsafe { SetLastError(e) }; 0 }
+    }
+}

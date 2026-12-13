@@ -141,3 +141,56 @@ pub unsafe extern "system" fn DeadosQueryNetworkDiagnostics(
         _ => 13,
     }
 }
+
+// The native network service provides snapshots only. No pending IO
+// may be reported until a request can actually be completed or cancelled.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NotifyAddrChange(
+    handle: *mut crate::Handle,
+    overlapped: *mut core::ffi::c_void,
+) -> u32 {
+    if handle.is_null() != overlapped.is_null() {
+        return 87;
+    }
+    50
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CancelIPChangeNotify(_request: *mut core::ffi::c_void) -> i32 {
+    0
+}
+
+// Report a disconnected installation without inventing Ethernet data.
+// A live adapter needs a full linked IP_ADAPTER_ADDRESSES record.
+fn no_interfaces() -> u32 {
+    match snapshot() {
+        Ok(None) => 232,
+        Ok(Some(_)) => 50,
+        Err(error) => error,
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetAdaptersAddresses(
+    family: u32,
+    _flags: u32,
+    reserved: *mut core::ffi::c_void,
+    _adapters: *mut core::ffi::c_void,
+    bytes: *mut u32,
+) -> u32 {
+    if !matches!(family, 0 | 2 | 23) || !reserved.is_null() || bytes.is_null() {
+        return 87;
+    }
+    no_interfaces()
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetInterfaceInfo(
+    _table: *mut core::ffi::c_void,
+    bytes: *mut u32,
+) -> u32 {
+    if bytes.is_null() {
+        return 87;
+    }
+    no_interfaces()
+}

@@ -15,9 +15,9 @@ const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 const OWNER_LIMIT: u64 = u64::MAX >> SLOT_BITS;
 const PAGING_WORDS: usize = super::pagefile::MAX_SLOTS.div_ceil(64);
 const _: () = assert!(super::pagefile::MAX_SLOTS <= SLOT_MASK as usize);
-// Shared commitments are independent of resident PFNs. Allow a complete
-// 8 MiB file plus other backings and system data, without reserving RAM.
-const SHARED_CAPACITY: usize = 8192;
+// Shared commitments are independent of resident PFNs. Allow a 32 MiB
+// immutable file alongside other data mappings and system data.
+const SHARED_CAPACITY: usize = 16384;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Range {
@@ -1149,8 +1149,9 @@ mod tests {
     #[test]
     fn large_shared_backing_charges_and_aliases_recycle_records() {
         let mut bytes = boot_map();
-        // Increase the first usable memory extent to 64 MiB.
-        bytes[32..40].copy_from_slice(&(64u64 * 1024 * 1024).to_le_bytes());
+        // Exhaust the shared records before RAM, including boot reservations.
+        let extent = (SHARED_CAPACITY as u64 + 1024) * PAGE_BYTES;
+        bytes[32..40].copy_from_slice(&extent.to_le_bytes());
         let boot = BootInfo::parse(&bytes).unwrap();
         let mut bits = [0; 1024];
         let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
