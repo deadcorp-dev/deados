@@ -70,3 +70,14 @@ pub unsafe extern "system" fn DefRawInputProc(
 ) -> isize {
     if size == HEADER_SIZE { 0 } else { -1 }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetRawInputDeviceInfoA(
+    h: Handle,
+    command: u32,
+    data: *mut c_void,
+    count: *mut u32,
+) -> u32 {
+    // No registered raw devices, so there is no device name to transcode.
+    unsafe { GetRawInputDeviceInfoW(h, command, data, count) }
+}

@@ -171,3 +171,15 @@ pub unsafe extern "system" fn GetClipboardData(format: u32) -> Handle {
         handle
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClipboardSequenceNumber() -> u32 {
+    native(abi::CLIPBOARD_CONTROL, abi::CLIP_SEQUENCE, 0, 0) as u32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsClipboardFormatAvailable(format: u32) -> i32 {
+    i32::from(
+        matches!(format, TEXT | UNICODE)
+            && native(abi::CLIPBOARD_CONTROL, abi::CLIP_HAS_TEXT, 0, 0) == 1,
+    )
+}

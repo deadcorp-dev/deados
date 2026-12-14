@@ -534,7 +534,15 @@
     "GetTimeZoneInformationForYear",
     "ReadFileEx",
     "SetThreadStackGuarantee",
-    "WriteFileEx"
+    "WriteFileEx",
+    "CopyFile2",
+    "CreateFile2",
+    "GetConsoleCursorInfo",
+    "GetConsoleTitleW",
+    "ScrollConsoleScreenBufferW",
+    "SetConsoleCP",
+    "SetConsoleCursorInfo",
+    "SetConsoleOutputCP"
   ],
   "user32.dll": [
     "OpenClipboard",
@@ -840,7 +848,20 @@
     "GetWindowRgnBox",
     "ChangeDisplaySettingsExW",
     "CreateIcon",
-    "SetWindowPlacement"
+    "SetWindowPlacement",
+    "ClipCursor",
+    "CopyImage",
+    "CreateIconFromResource",
+    "CreateWindowExA",
+    "GetClipCursor",
+    "GetClipboardSequenceNumber",
+    "GetRawInputDeviceInfoA",
+    "IsClipboardFormatAvailable",
+    "MsgWaitForMultipleObjects",
+    "RegisterClassExA",
+    "SetLayeredWindowAttributes",
+    "SystemParametersInfoA",
+    "ToUnicode"
   ],
   "gdi32.dll": [
     "D3DKMTEnumAdapters",
@@ -933,7 +954,10 @@
     "DescribePixelFormat",
     "GetPixelFormat",
     "SetPixelFormat",
-    "SwapBuffers"
+    "SwapBuffers",
+    "CreateBitmap",
+    "GetDeviceGammaRamp",
+    "SetDeviceGammaRamp"
   ],
   "ntdll.dll": [
     "KiUserExceptionDispatcher",
@@ -1027,7 +1051,10 @@
     "CommandLineToArgvW",
     "SHGetKnownFolderPath",
     "SHGetPropertyStoreForWindow",
-    "SHCreateAssociationRegistration"
+    "SHCreateAssociationRegistration",
+    "ILCreateFromPathW",
+    "DragAcceptFiles",
+    "SHCreateItemFromParsingName"
   ],
   "comdlg32.dll": [
     "GetOpenFileNameW",
@@ -1207,6 +1234,7 @@
     "GetInterfaceInfo"
   ],
   "advapi32.dll": [
+    "SystemFunction036",
     "CryptAcquireContextA",
     "CryptAcquireContextW",
     "CryptGenRandom",
@@ -1291,7 +1319,9 @@
     "SetThreadToken",
     "OpenThreadToken",
     "RevertToSelf",
-    "RegNotifyChangeKeyValue"
+    "RegNotifyChangeKeyValue",
+    "RegDeleteTreeW",
+    "RegSetValueW"
   ],
   "ole32.dll": [
     "CoCreateGuid",
@@ -1314,7 +1344,8 @@
     "CoRegisterMessageFilter",
     "CoCreateFreeThreadedMarshaler",
     "CoIncrementMTAUsage",
-    "CoDecrementMTAUsage"
+    "CoDecrementMTAUsage",
+    "CLSIDFromString"
   ],
   "oleaut32.dll": [
     "DispGetParam",
@@ -1343,7 +1374,21 @@
     "GetErrorInfo"
   ],
   "bcrypt.dll": [
-    "BCryptGenRandom"
+    "BCryptGenRandom",
+    "BCryptCloseAlgorithmProvider",
+    "BCryptCreateHash",
+    "BCryptDestroyHash",
+    "BCryptDestroyKey",
+    "BCryptExportKey",
+    "BCryptFinalizeKeyPair",
+    "BCryptFinishHash",
+    "BCryptGenerateKeyPair",
+    "BCryptGetProperty",
+    "BCryptHashData",
+    "BCryptImportKeyPair",
+    "BCryptOpenAlgorithmProvider",
+    "BCryptSignHash",
+    "BCryptVerifySignature"
   ],
   "ws2_32.dll": [
     "accept",
@@ -1408,7 +1453,8 @@
     "WSALookupServiceNextW",
     "WSALookupServiceEnd",
     "WSAGetOverlappedResult",
-    "GetAddrInfoExCancel"
+    "GetAddrInfoExCancel",
+    "getnameinfo"
   ],
   "crypt32.dll": [
     "CertCloseStore",
@@ -1439,12 +1485,17 @@
     "CryptProtectData",
     "CryptUnprotectData",
     "CryptProtectMemory",
-    "CryptUnprotectMemory"
+    "CryptUnprotectMemory",
+    "CryptBinaryToStringA",
+    "CryptStringToBinaryA"
   ],
   "version.dll": [
     "GetFileVersionInfoSizeW",
     "GetFileVersionInfoW",
-    "VerQueryValueW"
+    "VerQueryValueW",
+    "GetFileVersionInfoA",
+    "GetFileVersionInfoSizeA",
+    "VerQueryValueA"
   ],
   "winmm.dll": [
     "timeBeginPeriod",
@@ -1477,7 +1528,17 @@
     "midiOutUnprepareHeader",
     "midiOutShortMsg",
     "midiOutLongMsg",
-    "midiOutReset"
+    "midiOutReset",
+    "waveInAddBuffer",
+    "waveInClose",
+    "waveInGetDevCapsW",
+    "waveInOpen",
+    "waveInPrepareHeader",
+    "waveInReset",
+    "waveInStart",
+    "waveInUnprepareHeader",
+    "waveOutGetDevCapsW",
+    "waveOutGetErrorTextW"
   ],
   "dwrite.dll": [
     "DWriteCreateFactory"
@@ -1517,7 +1578,18 @@
     "WTSUnRegisterSessionNotification"
   ],
   "winhttp.dll": [
-    "WinHttpGetIEProxyConfigForCurrentUser"
+    "WinHttpGetIEProxyConfigForCurrentUser",
+    "WinHttpAddRequestHeaders",
+    "WinHttpCloseHandle",
+    "WinHttpConnect",
+    "WinHttpCrackUrl",
+    "WinHttpOpen",
+    "WinHttpOpenRequest",
+    "WinHttpQueryDataAvailable",
+    "WinHttpQueryHeaders",
+    "WinHttpReadData",
+    "WinHttpReceiveResponse",
+    "WinHttpSendRequest"
   ],
   "powrprof.dll": [
     "CallNtPowerInformation",
@@ -1578,7 +1650,17 @@
     "DwmEnableBlurBehindWindow"
   ],
   "imm32.dll": [
-    "ImmGetIMEFileNameW"
+    "ImmGetIMEFileNameW",
+    "ImmAssociateContext",
+    "ImmGetCandidateListW",
+    "ImmGetCompositionStringW",
+    "ImmGetContext",
+    "ImmGetIMEFileNameA",
+    "ImmNotifyIME",
+    "ImmReleaseContext",
+    "ImmSetCandidateWindow",
+    "ImmSetCompositionStringW",
+    "ImmSetCompositionWindow"
   ],
   "pdh.dll": [
     "PdhAddEnglishCounterW",
@@ -1607,7 +1689,12 @@
     "CM_Locate_DevNodeW",
     "SetupDiClassGuidsFromNameW",
     "SetupDiGetDeviceInstanceIdW",
-    "SetupDiGetDeviceRegistryPropertyW"
+    "SetupDiGetDeviceRegistryPropertyW",
+    "CM_Get_Device_IDA",
+    "CM_Locate_DevNodeA",
+    "SetupDiGetClassDevsA",
+    "SetupDiGetDeviceInterfaceDetailA",
+    "SetupDiGetDeviceRegistryPropertyA"
   ],
   "dxgi.dll": [
     "CreateDXGIFactory",
@@ -1624,18 +1711,26 @@
   "hid.dll": [
     "HidD_FreePreparsedData",
     "HidD_GetAttributes",
+    "HidD_GetFeature",
     "HidD_GetHidGuid",
+    "HidD_GetIndexedString",
+    "HidD_GetInputReport",
     "HidD_GetManufacturerString",
+    "HidD_GetPhysicalDescriptor",
     "HidD_GetPreparsedData",
     "HidD_GetProductString",
     "HidD_GetSerialNumberString",
     "HidD_SetFeature",
     "HidD_SetNumInputBuffers",
+    "HidD_SetOutputReport",
+    "HidP_GetButtonCaps",
     "HidP_GetCaps",
+    "HidP_GetData",
     "HidP_GetSpecificValueCaps",
     "HidP_GetUsageValue",
     "HidP_GetUsages",
     "HidP_GetValueCaps",
+    "HidP_MaxDataListLength",
     "HidP_MaxUsageListLength"
   ],
   "opengl32.dll": [
@@ -1644,5 +1739,21 @@
     "wglGetCurrentContext",
     "wglGetProcAddress",
     "wglMakeCurrent"
+  ],
+  "wininet.dll": [
+    "HttpAddRequestHeadersW",
+    "HttpOpenRequestW",
+    "HttpQueryInfoW",
+    "HttpSendRequestW",
+    "InternetCloseHandle",
+    "InternetConnectW",
+    "InternetCrackUrlW",
+    "InternetOpenW",
+    "InternetQueryDataAvailable",
+    "InternetReadFile",
+    "InternetSetOptionW"
+  ],
+  "d3d9.dll": [
+    "Direct3DCreate9"
   ]
 }

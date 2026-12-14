@@ -350,7 +350,7 @@ pub(crate) struct World {
     image_files: [[Option<loader::OwnedImage>; loader::MODULES]; SLOTS],
     pub(crate) data_modules: [[Option<loader::DataModule>; loader::DATA_MODULES]; SLOTS],
     pub(crate) module_transactions: &'static mut Transactions,
-    pub(crate) files: crate::init::files::SystemVolume,
+    pub(crate) files: &'static mut crate::init::files::SystemVolume,
     pub(crate) storage: Option<crate::io::DataVolume>,
     // Capturing input buffers is a logical read of the address space,
     // including nonresident private bytes. The stopped BSP exclusively
@@ -415,7 +415,7 @@ pub(crate) unsafe fn run(
         .split_ascii_whitespace()
         .any(|v| v == "verify-registry" || v == "verify-storage" || v == "verify-providers");
     let crate::init::Services {
-        mut files,
+        files,
         registry,
         mut devices,
         disk,
@@ -424,7 +424,7 @@ pub(crate) unsafe fn run(
     bootlog::line(format_args!("deados: boot: mounting storage volumes"));
     let mut storage = unsafe {
         crate::init::storage::mount(
-            &mut files,
+            files,
             disk,
             [d, e, f, g],
             &mut devices.partitions,
@@ -465,7 +465,7 @@ pub(crate) unsafe fn run(
         .any(|v| v == "verify-storage")
     {
         crate::init::storage::verify(
-            &mut files,
+            files,
             storage.as_mut().expect("verification data disk"),
             &mut memory,
         );
@@ -477,7 +477,7 @@ pub(crate) unsafe fn run(
     } else {
         3
     }] {
-        crate::init::files::lookup(&files, path).expect("owned application file");
+        crate::init::files::lookup(files, path).expect("owned application file");
     }
     let _ = writeln!(
         Serial::emergency(),
@@ -486,7 +486,7 @@ pub(crate) unsafe fn run(
     );
     bootlog::line(format_args!("deados: boot: loading desktop fonts"));
     let font =
-        crate::init::fonts::load(&files, &registry, unsafe { &mut *(&raw mut FONT_SCRATCH) });
+        crate::init::fonts::load(files, &registry, unsafe { &mut *(&raw mut FONT_SCRATCH) });
     let _ = writeln!(
         Serial::emergency(),
         "deados: GDI fonts loaded files=8 substitutions=registry"

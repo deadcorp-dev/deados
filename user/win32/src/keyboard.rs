@@ -214,3 +214,15 @@ pub unsafe extern "system" fn GetKeyboardLayoutNameW(out: *mut u16) -> i32 {
     unsafe { out.cast::<[u16; 9]>().write(crate::wide("00000409\0")) };
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ToUnicode(
+    key: u32,
+    scan: u32,
+    state: *const u8,
+    buffer: *mut u16,
+    count: i32,
+    flags: u32,
+) -> i32 {
+    unsafe { ToUnicodeEx(key, scan, state, buffer, count, flags, 0) }
+}

@@ -15,6 +15,7 @@ unsafe extern "system" {
 }
 #[link(name = "gdi32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn CreateBitmap(width: i32, height: i32, planes: u32, bits: u32, data: *const u8) -> H;
     fn CreateDIBSection(
         dc: H,
         info: *const i32,
@@ -77,6 +78,23 @@ pub unsafe fn test() -> u32 {
             "dib.bitfields.free",
             DeleteDC(surface) != 0 && DeleteObject(image) != 0
         );
+        let mut v5 = [0i32; 31];
+        v5[..13].copy_from_slice(&fields);
+        v5[0] = 124;
+        v5[1] = 32;
+        v5[2] = 32;
+        v5[13] = 0xff000000u32 as i32;
+        let mut bgra = core::ptr::null_mut();
+        let cursor = CreateDIBSection(0, v5.as_ptr(), 0, &mut bgra, 0, 0);
+        let mask = CreateBitmap(32, 32, 1, 1, core::ptr::null());
+        check!("dib.v5", cursor != 0 && !bgra.is_null());
+        check!("dib.mask", mask != 0);
+        if !bgra.is_null() {
+            bgra.add(1023).write(0xffabcdef);
+            check!("dib.alpha", bgra.add(1023).read() == 0xffabcdef);
+        }
+        check!("dib.v5.free", DeleteObject(cursor) != 0);
+        check!("dib.mask.free", DeleteObject(mask) != 0);
         let info = [40, 3, -2, 0x200001, 0, 0, 0, 0, 0, 0];
         let mapping =
             CreateFileMappingW(H::MAX, core::ptr::null(), 4, 0, 131072, core::ptr::null());

@@ -268,3 +268,14 @@ pub extern "system" fn GetQueueStatus(mask: u32) -> u32 {
     }
     status as u32
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MsgWaitForMultipleObjects(
+    count: u32,
+    handles: *const Handle,
+    all: i32,
+    timeout: u32,
+    mask: u32,
+) -> u32 {
+    unsafe { MsgWaitForMultipleObjectsEx(count, handles, timeout, mask, u32::from(all != 0)) }
+}

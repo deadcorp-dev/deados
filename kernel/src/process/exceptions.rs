@@ -85,7 +85,7 @@ pub mod amd64 {
     /// Dispatcher frame: CONTEXT at RSP, record at RSP+0x4F0, then the
     /// machine frame (Rip, Cs, EFlags, Rsp, Ss) for stack walkers.
     pub const RECORD_OFFSET: u64 = deados_abi::NATIVE_EXCEPTION_RECORD_OFFSET;
-    pub const MACHINE_FRAME: u64 = RECORD_OFFSET + 0xa0;
+    pub const MACHINE_FRAME: u64 = deados_abi::NATIVE_EXCEPTION_MACHINE_FRAME_OFFSET;
     pub const FRAME_SIZE: u64 = MACHINE_FRAME + 0x30;
 }
 /// i386 CONTEXT: flags, debug registers, FLOATING_SAVE_AREA, segments,

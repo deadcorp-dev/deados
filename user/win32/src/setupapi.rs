@@ -509,3 +509,81 @@ pub unsafe extern "system" fn SetupDiClassGuidsFromNameW(
     unsafe { required.write(0) };
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetupDiGetClassDevsA(
+    g: *const Guid,
+    enumerator: *const u8,
+    parent: Handle,
+    flags: u32,
+) -> Handle {
+    let name = match unsafe { crate::ansi::wide(enumerator) } {
+        Ok(v) => v,
+        Err(e) => return bad(e),
+    };
+    unsafe { SetupDiGetClassDevsW(g, crate::ansi::optional(&name), parent, flags) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetupDiGetDeviceInterfaceDetailA(
+    h: Handle,
+    iface: *const c_void,
+    detail: *mut c_void,
+    cap: u32,
+    required: *mut u32,
+    info: *mut DeviceInfo,
+) -> i32 {
+    // No device set currently has a valid interface to return.
+    unsafe { SetupDiGetDeviceInterfaceDetailW(h, iface, detail, cap, required, info) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetupDiGetDeviceRegistryPropertyA(
+    h: Handle,
+    info: *const DeviceInfo,
+    property: u32,
+    kind: *mut u32,
+    buf: *mut u8,
+    cap: u32,
+    required: *mut u32,
+) -> i32 {
+    let mut value = [0u16; 1024];
+    let mut ty = 0;
+    let mut n = 0;
+    if unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            h,
+            info,
+            property,
+            &mut ty,
+            value.as_mut_ptr().cast(),
+            core::mem::size_of_val(&value) as u32,
+            &mut n,
+        )
+    } == 0
+    {
+        return 0;
+    }
+    let string = matches!(ty, 1 | 2 | 7);
+    let size = if string { n / 2 } else { n };
+    unsafe {
+        if !kind.is_null() {
+            kind.write(ty)
+        }
+        if !required.is_null() {
+            required.write(size)
+        }
+        if size > cap || buf.is_null() {
+            crate::SetLastError(122);
+            return 0;
+        }
+        if string {
+            for (i, &u) in value[..size as usize].iter().enumerate() {
+                buf.add(i).write(
+                    char::from_u32(u as u32).map_or(b'?', crate::nls::codepage::encode_scalar),
+                )
+            }
+        } else {
+            core::ptr::copy_nonoverlapping(value.as_ptr().cast(), buf, size as usize)
+        }
+    }
+    1
+}

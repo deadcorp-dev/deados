@@ -6,6 +6,7 @@
 extern crate alloc;
 mod allocation;
 mod dxgi;
+mod d3d9;
 mod hid;
 mod avrt;
 mod graphics_api;
@@ -21,6 +22,9 @@ mod keyboard;
 mod tbs;
 mod accounts;
 mod winhttp;
+mod internet;
+mod imm;
+mod cng;
 mod notifications;
 mod raw_input;
 mod monitors;

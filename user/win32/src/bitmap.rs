@@ -326,3 +326,38 @@ pub unsafe extern "system" fn SetStretchBltMode(dc: Handle, mode: i32) -> i32 {
         _ => error(6),
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateBitmap(
+    width: i32,
+    height: i32,
+    planes: u32,
+    bits: u32,
+    init: *const u8,
+) -> Handle {
+    if planes != 1 || !matches!(bits, 1 | 8 | 32) {
+        return error(50);
+    }
+    access(|t| {
+        if width == 0 || height == 0 {
+            return t.add(Image::new(1, 1, 1, false, false, &[])?);
+        }
+        let mut image = Image::new(width, height, bits as u16, false, false, &[])?;
+        if !init.is_null() {
+            // DDB source rows start on WORD boundaries and run top down.
+            let pitch = (image.width * bits as usize).div_ceil(16) * 2;
+            let stride = image.stride();
+            let pixels = image.pixel_ptr().cast::<u8>();
+            for y in 0..image.height {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        init.add(y * pitch),
+                        pixels.add((image.height - 1 - y) * stride),
+                        pitch,
+                    )
+                }
+            }
+        }
+        t.add(image)
+    })
+}

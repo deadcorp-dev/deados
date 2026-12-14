@@ -1,10 +1,11 @@
 //! The boot handoff donates immutable modules to one filesystem namespace.
 //! The loader and registry consume files from this volume rather than each
 //! interpreting physical module ranges and inventing independent file owners.
+use core::mem::MaybeUninit;
 use deados_bootinfo::BootInfo;
 use deados_kernel::io::{Basic, Volume};
 // Boot DLLs, ordinary data files and writable names share one namespace budget.
-pub(crate) const NAMESPACE_NODES: usize = 2048;
+pub(crate) const NAMESPACE_NODES: usize = 8192;
 pub(crate) type SystemVolume = Volume<'static, NAMESPACE_NODES>;
 pub(crate) const ROOT: &str = "\\Device\\BootVolume";
 // Boot mounts once and donates these names for the filesystem's lifetime.
@@ -89,8 +90,14 @@ fn mount_tree(
     Ok(())
 }
 
-pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
-    let mut volume = SystemVolume::new(path!(ROOT)).expect("boot-volume identity");
+/// Called once on the bootstrap processor. Hand off a single exclusive
+/// reference so the volume tables never travel by value through the boot
+/// stack alongside the desktop and initial process.
+#[inline(never)]
+pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> &'static mut SystemVolume {
+    static mut VOLUME: MaybeUninit<SystemVolume> = MaybeUninit::uninit();
+    let storage = unsafe { &mut *(&raw mut VOLUME) };
+    let volume = storage.write(SystemVolume::new(path!(ROOT)).expect("boot-volume identity"));
     for (name, path) in [
         ("registry-SOFTWARE", path!(HIVES[0])),
         ("registry-SYSTEM", path!(HIVES[1])),
@@ -141,7 +148,7 @@ pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> SystemVolume {
                     (module.end - module.start) as usize,
                 )
             };
-            mount_tree(&mut volume, &mut names, bytes).expect("verification file tree");
+            mount_tree(volume, &mut names, bytes).expect("verification file tree");
             continue;
         }
         if let Some(relative) = name.strip_prefix("file:/") {

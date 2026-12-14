@@ -344,6 +344,9 @@ pub unsafe extern "system" fn RtlVirtualUnwind(
                     context.gpr[RSP] = unsafe { (add(address, 24) as *const u64).read_unaligned() };
                     machine_frame = true;
                 }
+                // Version-2 epilogue locations; the epilogue check above
+                // recognizes epilogues from their instructions.
+                Operation::Epilog => {}
             }
         }
         if let Tail::Chain(parent) = current.tail {

@@ -216,15 +216,26 @@ pub unsafe extern "system" fn CreateDIBSection(
         bits.write(core::ptr::null_mut());
     }
     let h = unsafe { &*info };
-    if usage != 0 || h.size != 40 || h.planes != 1 || !matches!(h.bit_count, 1 | 8 | 32) {
+    if usage != 0 || h.planes != 1 || !matches!(h.bit_count, 1 | 8 | 32) {
         return error(50);
     }
-    // A 40-byte BI_BITFIELDS header is followed by three DWORD masks.
-    // These masks already have the session's native BGRX byte order.
+    let extended = matches!(h.size, 108 | 124) && h.bit_count == 32;
+    if h.size != 40 && !extended {
+        return error(50);
+    }
+    // The RGB masks follow BITMAPINFOHEADER or occupy the same offsets
+    // inside BITMAPV4HEADER and BITMAPV5HEADER. Native BGRA pixels can
+    // retain the alpha byte for consumers such as CreateIconIndirect.
     match (h.compression, h.bit_count) {
         (0, _) => {}
         (3, 32) => {
             let masks = unsafe { info.add(1).cast::<[u32; 3]>().read_unaligned() };
+            if extended {
+                let alpha = unsafe { info.add(1).cast::<u32>().add(3).read_unaligned() };
+                if !matches!(alpha, 0 | 0xff000000) {
+                    return error(50);
+                }
+            }
             if masks != [0x00ff0000, 0x0000ff00, 0x000000ff] {
                 return error(50);
             }

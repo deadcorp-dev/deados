@@ -451,3 +451,43 @@ pub unsafe extern "system" fn CM_Get_DevNode_PropertyW(
         Err(_) => CR_NO_SUCH_VALUE,
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Locate_DevNodeA(
+    output: *mut DevInst,
+    instance: *const u8,
+    flags: u32,
+) -> ConfigRet {
+    let Ok(name) = (unsafe { crate::ansi::wide(instance) }) else {
+        return CR_INVALID_DEVNODE;
+    };
+    unsafe { CM_Locate_DevNodeW(output, crate::ansi::optional(&name), flags) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Get_Device_IDA(
+    id: DevInst,
+    out: *mut u8,
+    count: u32,
+    flags: u32,
+) -> ConfigRet {
+    if out.is_null() || count == 0 {
+        return CR_INVALID_POINTER;
+    }
+    let mut text = [0u16; 512];
+    let r = unsafe { CM_Get_Device_IDW(id, text.as_mut_ptr(), text.len() as u32, flags) };
+    if r != CR_SUCCESS {
+        return r;
+    }
+    let size = counted(&text).len() + 1;
+    for (i, &ch) in text[..size.min(count as usize)].iter().enumerate() {
+        unsafe {
+            out.add(i)
+                .write(char::from_u32(ch as u32).map_or(b'?', crate::nls::codepage::encode_scalar))
+        }
+    }
+    if size > count as usize {
+        CR_BUFFER_SMALL
+    } else {
+        CR_SUCCESS
+    }
+}

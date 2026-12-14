@@ -289,3 +289,29 @@ pub unsafe extern "system" fn LoadImageW(
     }
     fail(8)
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClipCursor(out: *mut crate::Rect) -> i32 {
+    if out.is_null() {
+        unsafe { crate::SetLastError(87) };
+        return 0;
+    }
+    unsafe {
+        out.write(crate::Rect {
+            left: 0,
+            top: 0,
+            right: crate::GetSystemMetrics(0),
+            bottom: crate::GetSystemMetrics(1),
+        })
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ClipCursor(bounds: *const crate::Rect) -> i32 {
+    // The pointer is always constrained to the single desktop.
+    if bounds.is_null() {
+        return 1;
+    }
+    unsafe { crate::SetLastError(50) };
+    0
+}

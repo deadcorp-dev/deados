@@ -956,3 +956,57 @@ pub unsafe extern "system" fn FillConsoleOutputAttribute(
 ) -> i32 {
     unsafe { fill_output(handle, value, count, pos, written, true) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetConsoleTitleW(buf: *mut u16, count: u32) -> u32 {
+    let window = unsafe { GetConsoleWindow() };
+    if window == 0 {
+        return fail(6) as u32;
+    }
+    if buf.is_null() || count == 0 || count > i32::MAX as u32 {
+        return fail(87) as u32;
+    }
+    unsafe {
+        SetLastError(0);
+        GetWindowTextW(window, buf, count as i32) as u32
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetConsoleCP(cp: u32) -> i32 {
+    unsafe { SetConsoleOutputCP(cp) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetConsoleOutputCP(cp: u32) -> i32 {
+    if unsafe { GetConsoleWindow() } == 0 {
+        return fail(6);
+    }
+    if cp != 437 {
+        return fail(50);
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetConsoleCursorInfo(handle: Handle, _: *mut u32) -> i32 {
+    unsupported_buffer(handle)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetConsoleCursorInfo(handle: Handle, _: *const u32) -> i32 {
+    unsupported_buffer(handle)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ScrollConsoleScreenBufferW(
+    handle: Handle,
+    _: *const i16,
+    _: *const i16,
+    _: u32,
+    _: *const u32,
+) -> i32 {
+    unsupported_buffer(handle)
+}
+fn unsupported_buffer(handle: Handle) -> i32 {
+    let mut mode = 0;
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return 0;
+    }
+    fail(50)
+}

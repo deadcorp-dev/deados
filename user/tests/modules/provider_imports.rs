@@ -60,6 +60,7 @@ mod provider_ansi_load;
 mod provider_tree;
 mod provider_association;
 mod provider_dib;
+mod provider_hash;
 mod provider_waits;
 mod provider_wave;
 core::arch::global_asm!(include_str!("../../win32/src/stack.S"));
@@ -1019,6 +1020,7 @@ unsafe fn run() -> ! {
         result += provider_tree::test();
         result += provider_association::test(guest);
         result += provider_dib::test();
+        result += provider_hash::test();
         result += provider_waits::test();
         let current = H::MAX;
         let mut machine = [0u32; 2];

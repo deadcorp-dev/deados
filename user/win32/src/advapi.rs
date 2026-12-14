@@ -338,3 +338,58 @@ pub unsafe extern "system" fn RegNotifyChangeKeyValue(
     // The registry has no notification queue. Do not promise delivery.
     50
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegDeleteTreeW(_: Handle, _: *const u16) -> i32 {
+    // The registry backend has no recursive delete operation.
+    50
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegSetValueW(
+    root: Handle,
+    key: *const u16,
+    kind: u32,
+    data: *const u16,
+    _: u32,
+) -> i32 {
+    if kind != 1 || data.is_null() {
+        return 87;
+    }
+    let Some(text) = (unsafe { crate::process::units(data, 32768) }) else {
+        return 87;
+    };
+    let mut target = root;
+    let open = !key.is_null() && unsafe { key.read() } != 0;
+    if open {
+        let rc = unsafe {
+            RegCreateKeyExW(
+                root,
+                key,
+                0,
+                core::ptr::null_mut(),
+                0,
+                2,
+                core::ptr::null(),
+                &mut target,
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return rc;
+        }
+    }
+    let rc = unsafe {
+        RegSetValueExW(
+            target,
+            core::ptr::null(),
+            0,
+            kind,
+            data.cast(),
+            2 * (text.len() as u32 + 1),
+        )
+    };
+    if open {
+        unsafe { RegCloseKey(target) };
+    }
+    rc
+}

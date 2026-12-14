@@ -4,6 +4,7 @@ pub const CAPACITY: usize = 32768;
 pub struct Clipboard {
     text: [u16; CAPACITY],
     length: Option<usize>,
+    sequence: u32,
     open: Option<(u32, u32)>,
     publisher: Option<(u32, u32)>,
 }
@@ -12,6 +13,7 @@ impl Clipboard {
         Self {
             text: [0; CAPACITY],
             length: None,
+            sequence: 1,
             open: None,
             publisher: None,
         }
@@ -32,6 +34,7 @@ impl Clipboard {
             CLIP_CLOSE => self.open = None,
             CLIP_EMPTY => {
                 self.length = None;
+                self.sequence = self.sequence.wrapping_add(1);
                 self.publisher = (pair.1 != 0).then_some(pair);
             }
             CLIP_ACCESS => {}
@@ -52,6 +55,9 @@ impl Clipboard {
         self.open = self.open.filter(|pair| pair.0 != pid);
         self.publisher = self.publisher.filter(|pair| pair.0 != pid);
     }
+    pub fn sequence(&self) -> u32 {
+        self.sequence
+    }
     pub fn text(&self) -> Option<&[u16]> {
         self.length.map(|n| &self.text[..n + 1])
     }
@@ -62,6 +68,7 @@ impl Clipboard {
         self.text[..text.len()].copy_from_slice(text);
         self.text[text.len()] = 0;
         self.length = Some(text.len());
+        self.sequence = self.sequence.wrapping_add(1);
         self.publisher = self.open;
         Ok(())
     }
@@ -82,13 +89,18 @@ mod tests {
         assert_eq!(clip.control(1, CLIP_PUBLISH, 0), 5);
         assert_eq!(clip.control(1, CLIP_EMPTY, 0), 0);
         assert!(clip.permits(1, true, true));
+        let before = clip.sequence();
         clip.replace(&[42]).unwrap();
+        assert_ne!(before, clip.sequence());
+        let published = clip.sequence();
         assert!(clip.replace(&[0]).is_err());
         clip.remove_owner(1);
+        assert_eq!(clip.sequence(), published);
         assert_eq!(clip.control(2, CLIP_OPEN, 0), 0);
         assert_eq!(clip.text(), Some(&[42, 0][..]));
         assert_eq!(clip.control(2, CLIP_EMPTY, 0), 0);
         assert_eq!(clip.text(), None);
+        assert_ne!(clip.sequence(), published);
         assert!(!clip.permits(2, true, true));
         assert_eq!(clip.control(2, CLIP_CLOSE, 0), 0);
     }

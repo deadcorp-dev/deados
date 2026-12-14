@@ -12,6 +12,7 @@ pub mod cfgmgr32;
 pub mod comctl32;
 pub mod comdlg32;
 pub mod display;
+pub mod d3d9;
 pub mod d3dkmt;
 pub mod exception;
 pub mod gdi32;
@@ -26,7 +27,8 @@ pub mod types;
 pub use exception::{Context, ExceptionFilter, ExceptionPointers, ExceptionRecord};
 #[cfg(target_arch = "x86_64")]
 pub use exception::{
-    DispatcherContext, ExceptionRoutine, NonvolatileContextPointers, RuntimeFunction, ScopeRecord,
+    DispatcherContext, ExceptionRoutine, JumpBuffer, NonvolatileContextPointers, RuntimeFunction,
+    ScopeRecord,
 };
 #[cfg(target_arch = "x86")]
 pub use exception::{ExceptionRegistration, FloatingSaveArea};

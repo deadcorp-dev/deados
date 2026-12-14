@@ -75,3 +75,9 @@ pub unsafe extern "system" fn BCryptGenRandom(
         0xc0000001u32 as i32
     }
 }
+
+// RtlGenRandom is exported by ADVAPI32 under its SDK link name.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SystemFunction036(bytes: *mut u8, len: u32) -> u8 {
+    u8::from(unsafe { generate(bytes, len) })
+}

@@ -130,12 +130,47 @@ unsafe extern "system" fn raise(
 pub unsafe extern "system" fn KiUserExceptionDispatcher() -> ! {
     #[cfg(target_arch = "x86")]
     naked_asm!("call {dispatch}", dispatch = sym dispatch);
+    // The unwind codes adapt Wine's KiUserExceptionDispatcher
+    // (dlls/ntdll/signal_x86_64.c, commit 4e9b98f157d13c5a8c86a0eeaf239e1f25553018,
+    // Copyright 1999, 2005 Alexandre Julliard; LGPL-2.1-or-later, GPL-3.0-or-later
+    // election, see licenses/wine/NOTICE.md). DeadOS also restores XMM6-15.
+    // A handler's targeted unwind passes this frame: nonvolatile registers come
+    // from the CONTEXT and Rip/Rsp from the kernel's machine frame, so the walk
+    // resumes at the interrupted frame. The CONTEXT home slots are the callee's
+    // shadow space, and int3 keeps the return address inside this function.
     #[cfg(target_arch = "x86_64")]
     naked_asm!(
+        ".seh_proc {this}",
+        ".seh_pushframe",
+        ".seh_stackalloc {machine}",
+        ".seh_savereg rbx, {gpr} + 3 * 8",
+        ".seh_savereg rbp, {gpr} + 5 * 8",
+        ".seh_savereg rsi, {gpr} + 6 * 8",
+        ".seh_savereg rdi, {gpr} + 7 * 8",
+        ".seh_savereg r12, {gpr} + 12 * 8",
+        ".seh_savereg r13, {gpr} + 13 * 8",
+        ".seh_savereg r14, {gpr} + 14 * 8",
+        ".seh_savereg r15, {gpr} + 15 * 8",
+        ".seh_savexmm xmm6, {xmm}",
+        ".seh_savexmm xmm7, {xmm} + 16",
+        ".seh_savexmm xmm8, {xmm} + 32",
+        ".seh_savexmm xmm9, {xmm} + 48",
+        ".seh_savexmm xmm10, {xmm} + 64",
+        ".seh_savexmm xmm11, {xmm} + 80",
+        ".seh_savexmm xmm12, {xmm} + 96",
+        ".seh_savexmm xmm13, {xmm} + 112",
+        ".seh_savexmm xmm14, {xmm} + 128",
+        ".seh_savexmm xmm15, {xmm} + 144",
+        ".seh_endprologue",
         "lea rcx, [rsp + {record}]",
         "mov rdx, rsp",
-        "sub rsp, 32",
         "call {dispatch}",
+        "int3",
+        ".seh_endproc",
+        this = sym KiUserExceptionDispatcher,
+        machine = const deados_abi::NATIVE_EXCEPTION_MACHINE_FRAME_OFFSET,
+        gpr = const core::mem::offset_of!(Context, gpr),
+        xmm = const core::mem::offset_of!(Context, float) + 160 + 6 * 16,
         record = const deados_abi::NATIVE_EXCEPTION_RECORD_OFFSET,
         dispatch = sym dispatch,
     );

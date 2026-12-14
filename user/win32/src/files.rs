@@ -1101,3 +1101,45 @@ pub unsafe extern "system" fn WriteFileEx(
     unsafe { crate::SetLastError(50) };
     0
 }
+
+#[repr(C)]
+pub struct CreateFileParameters {
+    size: u32,
+    attributes: u32,
+    flags: u32,
+    qos: u32,
+    security: *const c_void,
+    template: Handle,
+}
+const _: () = {
+    assert!(size_of::<CreateFileParameters>() == 16 + 2 * size_of::<Handle>());
+    assert!(core::mem::offset_of!(CreateFileParameters, security) == 16);
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateFile2(
+    name: *const u16,
+    access: u32,
+    share: u32,
+    creation: u32,
+    options: *const CreateFileParameters,
+) -> Handle {
+    if options.is_null() {
+        return unsafe { CreateFileW(name, access, share, ptr::null(), creation, 0, 0) };
+    }
+    if unsafe { options.cast::<u32>().read() } != size_of::<CreateFileParameters>() as u32 {
+        unsafe { crate::SetLastError(87) };
+        return Handle::MAX;
+    }
+    let v = unsafe { &*options };
+    unsafe {
+        CreateFileW(
+            name,
+            access,
+            share,
+            v.security,
+            creation,
+            v.attributes | v.flags | v.qos,
+            v.template,
+        )
+    }
+}

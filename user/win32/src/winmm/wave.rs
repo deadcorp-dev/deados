@@ -397,3 +397,121 @@ unsafe extern "system" fn worker(arg: *mut c_void) -> u32 {
         }
     }
 }
+
+// The only wave endpoint is the existing stereo render stream.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInGetDevCapsW(_: usize, _: *mut c_void, _: u32) -> u32 {
+    BAD_DEVICE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInOpen(
+    _: *mut Handle,
+    id: u32,
+    _: *const WaveFormat,
+    _: usize,
+    _: usize,
+    _: u32,
+) -> u32 {
+    if id == u32::MAX { 6 } else { BAD_DEVICE }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInClose(_: Handle) -> u32 {
+    INVALID_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInPrepareHeader(_: Handle, _: *mut WaveHeader, _: u32) -> u32 {
+    INVALID_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInUnprepareHeader(_: Handle, _: *mut WaveHeader, _: u32) -> u32 {
+    INVALID_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInAddBuffer(_: Handle, _: *mut WaveHeader, _: u32) -> u32 {
+    INVALID_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInReset(_: Handle) -> u32 {
+    INVALID_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInStart(_: Handle) -> u32 {
+    INVALID_HANDLE
+}
+#[repr(C)]
+struct WaveCaps {
+    manufacturer: u16,
+    product: u16,
+    version: u32,
+    name: [u16; 32],
+    formats: u32,
+    channels: u16,
+    reserved: u16,
+    support: u32,
+}
+const _: () = {
+    assert!(size_of::<WaveCaps>() == 84);
+    assert!(offset_of!(WaveCaps, formats) == 72);
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveOutGetDevCapsW(id: usize, out: *mut u8, cap: u32) -> u32 {
+    if id != 0 && id != u32::MAX as usize && id != usize::MAX && !locked(|w| w.valid(id)) {
+        return BAD_DEVICE;
+    }
+    if waveOutGetNumDevs() == 0 {
+        return BAD_DEVICE;
+    }
+    if cap == 0 {
+        return 0;
+    }
+    if out.is_null() {
+        return INVALID;
+    }
+    let mut info = WaveCaps {
+        manufacturer: 0,
+        product: 0,
+        version: 0x100,
+        name: [0; 32],
+        formats: 0x800 | 0x8000,
+        channels: 2,
+        reserved: 0,
+        support: 0,
+    };
+    for (slot, ch) in info.name.iter_mut().zip("DeadOS HD Audio".encode_utf16()) {
+        *slot = ch
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(
+            (&raw const info).cast(),
+            out,
+            (cap as usize).min(size_of::<WaveCaps>()),
+        )
+    }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveOutGetErrorTextW(code: u32, out: *mut u16, cap: u32) -> u32 {
+    if out.is_null() || cap == 0 {
+        return INVALID;
+    }
+    let text = match code {
+        0 => "No error",
+        BAD_DEVICE => "Invalid device ID",
+        ALLOCATED => "Device is in use",
+        INVALID_HANDLE => "Invalid wave handle",
+        6 => "No audio driver",
+        UNSUPPORTED => "Unsupported operation",
+        INVALID => "Invalid parameter",
+        BAD_FORMAT => "Unsupported wave format",
+        PLAYING => "Audio buffers are queued",
+        NOT_PREPARED => "Unprepared wave header",
+        _ => return 9,
+    };
+    let mut n = 0;
+    for b in text.bytes().take(cap as usize - 1) {
+        unsafe { out.add(n).write(b as u16) };
+        n += 1;
+    }
+    unsafe { out.add(n).write(0) }
+    0
+}

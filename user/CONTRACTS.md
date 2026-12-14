@@ -210,8 +210,11 @@ the RNG pseudo-handle without that flag. The
 legacy input-entropy flag is ignored. For nonempty requests, both
 CryptGenRandom and BCryptGenRandom use RDRAND directly and report failure
 if the instruction is unavailable or retries run out. This limited random
-source does not implement the Windows default provider's DRBG. Algorithm
-provider creation and persisted key containers are unavailable.
+source does not implement the Windows default provider's DRBG.
+SystemFunction036 (RtlGenRandom) draws from the same source. The CNG
+provider supports streaming SHA-1 and SHA-256 with private hash state.
+Open hashes survive closing the algorithm handle. HMAC, reusable hashes,
+public-key algorithms and persisted key containers remain unavailable.
 ProcessPrng uses the same source with a pointer-sized byte count. It
 reports failure if the guest CPU cannot supply randomness. Windows
 documents an unconditional success return.
@@ -1870,8 +1873,9 @@ and resumes the catch block with the native sign-extended exception code.
 The CRT calls public NT RtlUnwindEx; the NT provider owns stack walking and
 context restoration. The selected RtlRestoreContext contract restores full
 AMD64 integer/control and x87/SIMD state in the current code/stack selectors.
-Partial/debug/extended contexts, longjmp and C++ unwind consolidation are
-explicitly unsupported. RtlUnwindEx supports a non-null target frame; exit,
+On AMD64 the restore path handles STATUS_LONGJUMP from a jump buffer and
+STATUS_UNWIND_CONSOLIDATE through the callback supplied by the language
+handler. Partial, debug and extended contexts remain unsupported. RtlUnwindEx supports a non-null target frame; exit,
 collided and nested unwind dispatch are not claimed. Malformed metadata and
 unsupported dispositions terminate explicitly. Direct C-scope calls and actual
 catch/finally transfers use the targeted-unwind profile described above.
@@ -2297,7 +2301,7 @@ locale, and return one value per byte. Overlapping buffers classify as a
 forward stream in the Unicode forms; the ANSI forms classify a copy of the
 input. A successful call leaves the last error unchanged.
 
-The mounted system namespace has a shared 2048-node budget. Writable data buffers,
+The mounted system namespace has a shared 8192-node budget. Writable data buffers,
 handles, loaded-image tables and individual object pools retain separate bounds.
 The writable data-volume format has 16 records.
 
@@ -2411,6 +2415,8 @@ session name registrations, separate from the reference-counted global
 atom table. The GUI thread can open the shared clipboard for CF_UNICODETEXT
 and Windows-1252 CF_TEXT. The session captures up to 32767 UTF-16 units.
 The caller relinquishes the movable memory handle on successful publication.
+GetClipboardSequenceNumber tracks clearing and replacing session text.
+IsClipboardFormatAvailable reports both text formats for published text.
 Replacement, emptying and close release local clipboard handles. Custom
 formats, delayed rendering and owner notifications remain unsupported.
 
@@ -2611,8 +2617,9 @@ leaves caller-owned bitmaps intact. BI_RGB sections support
 8192 and up to 16,777,216 pixels. GetDIBits and SetDIBits require matching
 dimensions and depth. CreateDIBSection accepts anonymous pixel storage or
 a writable shared mapping with a DWORD-aligned offset. It also accepts
-32-bit BI_BITFIELDS with a 40-byte header and RGB masks 0x00ff0000,
-0x0000ff00 and 0x000000ff, stored as native BI_RGB. The bitmap owns
+32-bit BI_BITFIELDS with 40-, 108- or 124-byte headers and RGB masks
+0x00ff0000, 0x0000ff00 and 0x000000ff. V4 and V5 accept alpha masks of
+zero or 0xff000000. The high byte survives direct pixel access. The bitmap owns
 a separate view through deletion. The caller retains its section handle
 and must synchronize access to shared pixels. Copy-on-write DIBs are
 unsupported. GetObjectW supports BITMAP and the BI_RGB DIBSECTION view
@@ -2801,7 +2808,15 @@ presentation in [kernel/src/graphics](../kernel/src/graphics). The design
 uses the division of responsibilities in Microsoft's
 [WDDM architecture](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/windows-vista-and-later-display-driver-model-architecture).
 The current implementation is a CPU engine with a small Windows ABI
-subset. It cannot load Windows display drivers or create Direct3D devices.
+subset. It cannot load Windows display drivers.
+
+The separate D3D9 provider exposes Direct3DCreate9 with one CPU-rendered
+adapter and a windowed device. It supports a single 32-bit back buffer,
+fixed-function vertices, one texture stage, scissoring and alpha blending.
+Present copies the rendered image to the client DC through GDI. Frame pacing
+uses a timer and does not synchronize with physical vertical blanking.
+Shaders, depth buffers, full-screen swap chains, multisampling and general
+Direct3D 9 compatibility are outside this profile.
 
 DXGI factory and factory1 objects enumerate this boot's graphics registry.
 Adapter and adapter1 descriptions use the same LUIDs as D3DKMT. PCI IDs and

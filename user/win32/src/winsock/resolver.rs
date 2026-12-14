@@ -411,3 +411,72 @@ pub unsafe extern "system" fn GetAddrInfoExCancel(handle: *const Handle) -> i32 
         }
     })
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn getnameinfo(
+    addr: *const SockAddrIn,
+    size: i32,
+    host: *mut u8,
+    host_len: u32,
+    service: *mut u8,
+    service_len: u32,
+    flags: i32,
+) -> i32 {
+    if !locked(|n| n.users != 0) {
+        return fail(NOT_STARTED, NOT_STARTED as i32);
+    }
+    if addr.is_null() || size < 16 {
+        return fail(FAULT, FAULT as i32);
+    }
+    if flags & !31 != 0 {
+        return fail(10022, 10022);
+    }
+    let address = unsafe { addr.read_unaligned() };
+    if address.family != 2 {
+        return fail(10047, 10047);
+    }
+    let want_host = !host.is_null() && host_len != 0;
+    let want_service = !service.is_null() && service_len != 0;
+    if !want_host && !want_service {
+        return fail(11001, 11001);
+    }
+    let ip = address.ip.to_ne_bytes();
+    let dotted = iphlp::dotted(ip);
+    let name = if flags & 2 == 0 && ip == [127, 0, 0, 1] {
+        &b"localhost"[..]
+    } else {
+        if want_host && flags & 6 == 4 {
+            return fail(11001, 11001);
+        }
+        &dotted[..dotted.iter().position(|&b| b == 0).unwrap()]
+    };
+    let mut digits = [0u8; 5];
+    let mut port = u16::from_be(address.port);
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (port % 10) as u8;
+        port /= 10;
+        if port == 0 {
+            break;
+        }
+    }
+    let protocol = if flags & 16 == 0 { b"tcp\0" } else { b"udp\0" };
+    let number = SERVICES.iter()
+        .find(|&&(_, p, proto)| flags & 8 == 0 && p == u16::from_be(address.port) && proto == protocol)
+        .map_or(&digits[i..], |&(name, _, _)| &name[..name.len()-1]);
+    if want_host && host_len as usize <= name.len()
+        || want_service && service_len as usize <= number.len()
+    {
+        return fail(FAULT, FAULT as i32);
+    }
+    for (needed, dest, s) in [(want_host, host, name), (want_service, service, number)] {
+        if needed {
+            unsafe {
+                ptr::copy_nonoverlapping(s.as_ptr(), dest, s.len());
+                dest.add(s.len()).write(0)
+            }
+        }
+    }
+    0
+}

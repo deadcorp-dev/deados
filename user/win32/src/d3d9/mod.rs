@@ -1,0 +1,517 @@
+//! Direct3D 9 over the CPU. One HAL adapter drives a windowed device with
+//! the fixed-function subset that 2D presenters use: 32-bit RGB surfaces,
+//! FVF vertices, one texture stage, alpha blending, scissoring and GDI
+//! presentation. Interfaces follow the published d3d9.h declarations;
+//! behavior follows Microsoft's Direct3D 9 documentation. Shaders, depth
+//! buffers, lighting, index buffers, state blocks, queries and full-screen
+//! swap chains report failure.
+mod device;
+mod raster;
+mod resource;
+
+use crate::Handle;
+use alloc::alloc::{Layout, alloc, dealloc};
+use core::{
+    ptr,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
+use deados_bindings::d3d9::*;
+pub(crate) use device::Device;
+
+type Guid = [u8; 16];
+pub(super) const OK: i32 = 0;
+pub(super) const NO_INTERFACE: i32 = 0x80004002u32 as i32;
+pub(super) const POINTER: i32 = 0x80004003u32 as i32;
+pub(super) const MEMORY: i32 = 0x8007000eu32 as i32;
+pub(super) const INVALID: i32 = 0x8876086cu32 as i32;
+pub(super) const NOT_AVAILABLE: i32 = 0x8876086au32 as i32;
+pub(super) const NOT_FOUND: i32 = 0x88760866u32 as i32;
+pub(super) const VIDEO_MEMORY: i32 = 0x8876017cu32 as i32;
+pub(super) const COLOR_OPERATION: i32 = 0x88760819u32 as i32;
+pub(super) const COLOR_ARGUMENT: i32 = 0x8876081au32 as i32;
+pub(super) const ALPHA_OPERATION: i32 = 0x8876081bu32 as i32;
+pub(super) const ALPHA_ARGUMENT: i32 = 0x8876081cu32 as i32;
+pub(super) const TEXTURE_FILTER: i32 = 0x88760822u32 as i32;
+
+pub(super) const UNKNOWN: Guid = crate::guid(0x00000000_0000_0000_c000_000000000046);
+const DIRECT3D: Guid = crate::guid(0x81bdcbca_64d4_426d_ae8d_ad0147f4275c);
+pub(super) const DEVICE: Guid = crate::guid(0xd0223b96_bf7a_43fd_92bd_a43b0d82b9eb);
+pub(super) const RESOURCE: Guid = crate::guid(0x05eec05d_8f7d_4362_b999_d1baf357c704);
+pub(super) const BASE_TEXTURE: Guid = crate::guid(0x580ca87e_1d3c_4d54_991d_b7d3e3c298ce);
+pub(super) const TEXTURE: Guid = crate::guid(0x85c31227_3de5_4f00_9b3a_f11ac38c18b5);
+pub(super) const SURFACE: Guid = crate::guid(0x0cfbaf3a_9ff6_429a_99b3_a2796af8b89b);
+pub(super) const VERTEX_BUFFER: Guid = crate::guid(0xb64bb1b5_fd70_4df6_bf91_19d0a12455e3);
+pub(super) const SWAP_CHAIN: Guid = crate::guid(0x794950f2_adfc_458a_905e_10a10b0b503b);
+// Stable identity for the single DeadOS adapter.
+const ADAPTER_ID: Guid = crate::guid(0x6b0e6a0d_3a1f_4c55_9d2e_5f6a1d3b9c41);
+
+pub(super) const FMT_UNKNOWN: u32 = 0;
+pub(super) const FMT_A8R8G8B8: u32 = 21;
+pub(super) const FMT_X8R8G8B8: u32 = 22;
+pub(super) const FMT_VERTEXDATA: u32 = 100;
+pub(super) const HAL: u32 = 1;
+pub(super) const POOL_DEFAULT: u32 = 0;
+pub(super) const POOL_MANAGED: u32 = 1;
+pub(super) const POOL_SYSTEMMEM: u32 = 2;
+pub(super) const POOL_SCRATCH: u32 = 3;
+pub(super) const USAGE_RENDERTARGET: u32 = 0x1;
+pub(super) const USAGE_DYNAMIC: u32 = 0x200;
+pub(super) const RTYPE_SURFACE: u32 = 1;
+pub(super) const RTYPE_TEXTURE: u32 = 3;
+pub(super) const RTYPE_VERTEXBUFFER: u32 = 6;
+
+pub(super) fn color_format(format: u32) -> bool {
+    matches!(format, FMT_A8R8G8B8 | FMT_X8R8G8B8)
+}
+
+#[repr(transparent)]
+pub(super) struct Method(pub(super) *const ());
+// SAFETY: immutable vtables contain only static system-ABI functions.
+unsafe impl Sync for Method {}
+
+// Arity-specific stubs keep x86 stdcall stack cleanup exact. Every
+// parameter of the stubbed methods occupies one native slot.
+pub(super) unsafe extern "system" fn no1(_: usize) -> i32 {
+    INVALID
+}
+pub(super) unsafe extern "system" fn no2(_: usize, _: usize) -> i32 {
+    INVALID
+}
+pub(super) unsafe extern "system" fn no3(_: usize, _: usize, _: usize) -> i32 {
+    INVALID
+}
+pub(super) unsafe extern "system" fn no4(_: usize, _: usize, _: usize, _: usize) -> i32 {
+    INVALID
+}
+pub(super) unsafe extern "system" fn no5(_: usize, _: usize, _: usize, _: usize, _: usize) -> i32 {
+    INVALID
+}
+pub(super) unsafe extern "system" fn no7(
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+) -> i32 {
+    INVALID
+}
+pub(super) unsafe extern "system" fn no8(
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+) -> i32 {
+    INVALID
+}
+pub(super) unsafe extern "system" fn no9(
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+) -> i32 {
+    INVALID
+}
+pub(super) unsafe extern "system" fn no10(
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+) -> i32 {
+    INVALID
+}
+
+/// Serializes one device and its resources. D3D9 permits concurrent use
+/// only with D3DCREATE_MULTITHREADED, but the lock is cheap and also keeps
+/// misbehaving callers from corrupting provider state. Holders never call
+/// application code. The guard keeps a raw pointer so that it never
+/// overlaps a mutable borrow of the device that contains the flag.
+pub(super) struct Guard(*const AtomicBool);
+impl Guard {
+    /// # Safety
+    /// `flag` must stay valid until the guard drops.
+    pub(super) unsafe fn new(flag: *const AtomicBool) -> Self {
+        let mut spins = 0u32;
+        while unsafe { &*flag }
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            spins += 1;
+            if spins < 64 {
+                core::hint::spin_loop();
+            } else {
+                unsafe { crate::Sleep(0) };
+            }
+        }
+        Self(flag)
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe { &*self.0 }.store(false, Ordering::Release);
+    }
+}
+
+pub(super) unsafe fn write<T>(out: *mut T, value: T) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(value) };
+    OK
+}
+
+/// Current desktop mode. DeadOS does not report a refresh rate; zero is
+/// the documented adapter-default value.
+pub(super) fn display_mode() -> DisplayMode {
+    let screen = crate::native(deados_abi::SCREEN, 0, 0, 0);
+    let (width, height) = if screen == u64::MAX {
+        (0, 0)
+    } else {
+        (screen as u32, (screen >> 32) as u32)
+    };
+    DisplayMode {
+        width,
+        height,
+        refresh_rate: 0,
+        format: FMT_X8R8G8B8,
+    }
+}
+
+pub(super) fn caps() -> Caps {
+    let blend = 0x3ff; // ZERO through INVDESTCOLOR
+    Caps {
+        device_type: HAL,
+        adapter_ordinal: 0,
+        caps2: 0x2000_0000,                  // DYNAMICTEXTURES
+        caps3: 0x0000_0300,                  // COPY_TO_VIDMEM | COPY_TO_SYSTEMMEM
+        presentation_intervals: 0x8000_0001, // IMMEDIATE | ONE
+        // EXECUTESYSTEMMEMORY, TLVERTEXSYSTEMMEMORY, TEXTURESYSTEMMEMORY,
+        // DRAWPRIMTLVERTEX, CANRENDERAFTERFLIP, DRAWPRIMITIVES2(EX),
+        // HWTRANSFORMANDLIGHT and HWRASTERIZATION. Both stages run on
+        // the CPU; the bits describe the supported fixed-function model.
+        dev_caps: 0x0009_ad50,
+        // CULLNONE | CULLCW | CULLCCW | COLORWRITEENABLE | BLENDOP |
+        // SEPARATEALPHABLEND
+        primitive_misc_caps: 0x0002_08f0,
+        raster_caps: 0x0100_0000, // SCISSORTEST
+        src_blend_caps: blend,
+        dest_blend_caps: blend,
+        alpha_cmp_caps: 0xff,
+        shade_caps: 0x0000_4008, // COLORGOURAUDRGB | ALPHAGOURAUDBLEND
+        // PERSPECTIVE | ALPHA; no power-of-two or square restriction.
+        texture_caps: 0x5,
+        texture_filter_caps: 0x0301_0300,
+        texture_address_caps: 0x1f,
+        line_caps: 0xd, // TEXTURE | BLEND | ALPHACMP
+        max_texture_width: resource::MAX_EXTENT,
+        max_texture_height: resource::MAX_EXTENT,
+        max_texture_repeat: 8192,
+        max_texture_aspect_ratio: resource::MAX_EXTENT,
+        max_anisotropy: 1,
+        max_vertex_w: 1.0e10,
+        guard_band_left: -32768.0,
+        guard_band_top: -32768.0,
+        guard_band_right: 32767.0,
+        guard_band_bottom: 32767.0,
+        fvf_caps: 8,
+        // DISABLE through BLENDFACTORALPHA except ADDSIGNED2X, plus
+        // BLENDCURRENTALPHA.
+        texture_op_caps: 0x0000_beff,
+        max_texture_blend_stages: 1,
+        max_simultaneous_textures: 1,
+        max_point_size: 1.0,
+        max_primitive_count: 0x00ff_ffff,
+        max_vertex_index: 0x00ff_ffff,
+        max_streams: 1,
+        max_stream_stride: 255,
+        master_adapter_ordinal: 0,
+        adapter_ordinal_in_group: 0,
+        number_of_adapters_in_group: 1,
+        dev_caps2: 1, // STREAMOFFSET
+        num_simultaneous_rts: 1,
+        stretch_rect_filter_caps: 0x0300_0300,
+        ..Caps::default()
+    }
+}
+
+#[repr(C)]
+pub(super) struct Direct3D {
+    table: *const Method,
+    refs: AtomicU32,
+}
+
+unsafe extern "system" fn d3d_add(this: *mut Direct3D) -> u32 {
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+pub(super) unsafe extern "system" fn d3d_release(this: *mut Direct3D) -> u32 {
+    let n = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
+    if n == 0 {
+        unsafe { dealloc(this.cast(), Layout::new::<Direct3D>()) };
+    }
+    n
+}
+unsafe extern "system" fn d3d_query(this: *mut Direct3D, id: *const Guid, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(0);
+        if id.is_null() || !matches!(id.read_unaligned(), UNKNOWN | DIRECT3D) {
+            return NO_INTERFACE;
+        }
+        d3d_add(this);
+        out.write(this as usize);
+    }
+    OK
+}
+unsafe extern "system" fn adapter_count(_: *mut Direct3D) -> u32 {
+    1
+}
+unsafe extern "system" fn adapter_identifier(
+    _: *mut Direct3D,
+    adapter: u32,
+    _flags: u32,
+    out: *mut AdapterIdentifier,
+) -> i32 {
+    if adapter != 0 || out.is_null() {
+        return INVALID;
+    }
+    let mut id = AdapterIdentifier {
+        driver: [0; 512],
+        description: [0; 512],
+        device_name: [0; 32],
+        driver_version: 0,
+        vendor_id: 0,
+        device_id: 0,
+        sub_sys_id: 0,
+        revision: 0,
+        device_identifier: ADAPTER_ID,
+        whql_level: 0,
+    };
+    let copy = |dest: &mut [u8], text: &[u8]| dest[..text.len()].copy_from_slice(text);
+    copy(&mut id.driver, b"deados_runtime.dll");
+    copy(&mut id.description, b"DeadOS Basic Render");
+    // Matches the GDI device name of the only monitor.
+    copy(&mut id.device_name, b"\\\\.\\DISPLAY1");
+    unsafe { write(out, id) }
+}
+unsafe extern "system" fn mode_count(_: *mut Direct3D, adapter: u32, format: u32) -> u32 {
+    u32::from(adapter == 0 && format == FMT_X8R8G8B8)
+}
+unsafe extern "system" fn enum_modes(
+    _: *mut Direct3D,
+    adapter: u32,
+    format: u32,
+    index: u32,
+    out: *mut DisplayMode,
+) -> i32 {
+    if adapter != 0 || index != 0 {
+        return INVALID;
+    }
+    if format != FMT_X8R8G8B8 {
+        return NOT_AVAILABLE;
+    }
+    unsafe { write(out, display_mode()) }
+}
+unsafe extern "system" fn adapter_mode(
+    _: *mut Direct3D,
+    adapter: u32,
+    out: *mut DisplayMode,
+) -> i32 {
+    if adapter != 0 {
+        return INVALID;
+    }
+    unsafe { write(out, display_mode()) }
+}
+unsafe extern "system" fn check_type(
+    _: *mut Direct3D,
+    adapter: u32,
+    kind: u32,
+    display: u32,
+    back: u32,
+    windowed: i32,
+) -> i32 {
+    if adapter != 0 {
+        return INVALID;
+    }
+    let back_ok = color_format(back) || (back == FMT_UNKNOWN && windowed != 0);
+    if kind == HAL && display == FMT_X8R8G8B8 && back_ok && windowed != 0 {
+        OK
+    } else {
+        NOT_AVAILABLE
+    }
+}
+unsafe extern "system" fn check_format(
+    _: *mut Direct3D,
+    adapter: u32,
+    kind: u32,
+    display: u32,
+    usage: u32,
+    rtype: u32,
+    format: u32,
+) -> i32 {
+    if adapter != 0 {
+        return INVALID;
+    }
+    // RENDERTARGET, DYNAMIC, QUERY_FILTER,
+    // QUERY_POSTPIXELSHADER_BLENDING and QUERY_WRAPANDMIP.
+    let allowed = USAGE_RENDERTARGET | USAGE_DYNAMIC | 0x0002_0000 | 0x0008_0000 | 0x0020_0000;
+    if kind == HAL
+        && display == FMT_X8R8G8B8
+        && matches!(rtype, RTYPE_SURFACE | RTYPE_TEXTURE)
+        && color_format(format)
+        && usage & !allowed == 0
+    {
+        OK
+    } else {
+        NOT_AVAILABLE
+    }
+}
+unsafe extern "system" fn check_multisample(
+    _: *mut Direct3D,
+    adapter: u32,
+    kind: u32,
+    format: u32,
+    _windowed: i32,
+    samples: u32,
+    quality: *mut u32,
+) -> i32 {
+    if adapter != 0 {
+        return INVALID;
+    }
+    if kind != HAL || !color_format(format) || samples != 0 {
+        return NOT_AVAILABLE;
+    }
+    if !quality.is_null() {
+        unsafe { quality.write_unaligned(1) };
+    }
+    OK
+}
+unsafe extern "system" fn check_conversion(
+    _: *mut Direct3D,
+    adapter: u32,
+    kind: u32,
+    source: u32,
+    target: u32,
+) -> i32 {
+    if adapter != 0 {
+        return INVALID;
+    }
+    if kind == HAL && color_format(source) && color_format(target) {
+        OK
+    } else {
+        NOT_AVAILABLE
+    }
+}
+unsafe extern "system" fn device_caps(
+    _: *mut Direct3D,
+    adapter: u32,
+    kind: u32,
+    out: *mut Caps,
+) -> i32 {
+    if adapter != 0 || out.is_null() {
+        return INVALID;
+    }
+    if kind != HAL {
+        return NOT_AVAILABLE;
+    }
+    unsafe { write(out, caps()) }
+}
+unsafe extern "system" fn adapter_monitor(_: *mut Direct3D, adapter: u32) -> Handle {
+    if adapter != 0 {
+        return 0;
+    }
+    // MONITOR_DEFAULTTOPRIMARY
+    unsafe { crate::MonitorFromPoint(crate::Point { x: 0, y: 0 }, 1) }
+}
+unsafe extern "system" fn create_device(
+    this: *mut Direct3D,
+    adapter: u32,
+    kind: u32,
+    focus: Handle,
+    behavior: u32,
+    params: *mut PresentParameters,
+    out: *mut *mut Device,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        out.write(ptr::null_mut());
+        if adapter != 0 || params.is_null() {
+            return INVALID;
+        }
+        if kind != HAL {
+            return NOT_AVAILABLE;
+        }
+        device::create(this, focus, behavior, params, out)
+    }
+}
+
+static DIRECT3D_METHODS: [Method; 17] = [
+    Method(d3d_query as _),
+    Method(d3d_add as _),
+    Method(d3d_release as _),
+    Method(no2 as _), // RegisterSoftwareDevice
+    Method(adapter_count as _),
+    Method(adapter_identifier as _),
+    Method(mode_count as _),
+    Method(enum_modes as _),
+    Method(adapter_mode as _),
+    Method(check_type as _),
+    Method(check_format as _),
+    Method(check_multisample as _),
+    Method(check_depth as _),
+    Method(check_conversion as _),
+    Method(device_caps as _),
+    Method(adapter_monitor as _),
+    Method(create_device as _),
+];
+unsafe extern "system" fn check_depth(
+    _: *mut Direct3D,
+    adapter: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+) -> i32 {
+    if adapter != 0 { INVALID } else { NOT_AVAILABLE }
+}
+
+pub(super) unsafe fn add_d3d(this: *mut Direct3D) {
+    unsafe { d3d_add(this) };
+}
+
+/// SDK versions 31 (9.0b) and 32 (9.0c), optionally with the debug bit.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Direct3DCreate9(version: u32) -> *mut Direct3D {
+    if !matches!(version & 0x7fff_ffff, 31 | 32) {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let this = alloc(Layout::new::<Direct3D>()).cast::<Direct3D>();
+        if !this.is_null() {
+            this.write(Direct3D {
+                table: DIRECT3D_METHODS.as_ptr(),
+                refs: AtomicU32::new(1),
+            });
+        }
+        this
+    }
+}

@@ -603,3 +603,23 @@ pub unsafe extern "system" fn GetErrorInfo(reserved: u32, out: *mut Handle) -> i
     unsafe { out.write(0) };
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CLSIDFromString(text: *const u16, out: *mut Uuid) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write(core::mem::zeroed()) }
+    if text.is_null() {
+        return 0;
+    }
+    if let Some(s) = unsafe { crate::process::units(text, 39) } {
+        if s.len() == 38 && s[0] == 123 && s[37] == 125 {
+            if let Some(id) = rpc::parse(&s[1..37]) {
+                unsafe { out.write(id) };
+                return 0;
+            }
+        }
+    }
+    0x800401f3u32 as i32
+}

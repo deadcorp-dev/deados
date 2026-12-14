@@ -474,3 +474,28 @@ pub unsafe extern "system" fn CertGetCertificateContextProperty(
         Ok(1)
     })
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptBinaryToStringA(
+    _: *const u8,
+    _: u32,
+    _: u32,
+    _: *mut u8,
+    _: *mut u32,
+) -> i32 {
+    unsafe { crate::SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptStringToBinaryA(
+    _: *const u8,
+    _: u32,
+    _: u32,
+    _: *mut u8,
+    _: *mut u32,
+    _: *mut u32,
+    _: *mut u32,
+) -> i32 {
+    unsafe { crate::SetLastError(50) };
+    0
+}

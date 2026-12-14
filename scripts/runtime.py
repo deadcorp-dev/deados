@@ -58,6 +58,8 @@ PROVIDER_ORDINALS = {
     ("ws2_32.dll", "WSACleanup"): 116,
     ("ws2_32.dll", "__WSAFDIsSet"): 151,
     ("shell32.dll", "RunFileDlg"): 61,
+    ("shell32.dll", "ILFree"): 155,
+    ("shell32.dll", "ILCreateFromPathW"): 190,
     ("shell32.dll", "IsUserAnAdmin"): 680,
     ("shlwapi.dll", "IsCharSpaceW"): 29,
     ("shlwapi.dll", "QISearch"): 219,

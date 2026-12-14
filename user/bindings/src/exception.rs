@@ -121,6 +121,27 @@ pub struct DispatcherContext {
     pub scope_index: u32,
     pub padding: u32,
 }
+/// AMD64 setjmp.h _JUMP_BUFFER, named by a STATUS_LONGJUMP unwind record.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct JumpBuffer {
+    pub frame: u64,
+    pub rbx: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub mxcsr: u32,
+    pub fpcsr: u16,
+    pub spare: u16,
+    pub xmm: [[u8; 16]; 10], // XMM6..XMM15
+}
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -155,4 +176,10 @@ const _: () = {
     assert!(core::mem::size_of::<ExceptionRecord>() == 152);
     assert!(core::mem::size_of::<DispatcherContext>() == 80);
     assert!(core::mem::size_of::<ScopeRecord>() == 16);
+    assert!(core::mem::size_of::<JumpBuffer>() == 256);
+    assert!(core::mem::align_of::<JumpBuffer>() == 16);
+    assert!(core::mem::offset_of!(JumpBuffer, rip) == 80);
+    assert!(core::mem::offset_of!(JumpBuffer, mxcsr) == 88);
+    assert!(core::mem::offset_of!(JumpBuffer, fpcsr) == 92);
+    assert!(core::mem::offset_of!(JumpBuffer, xmm) == 96);
 };

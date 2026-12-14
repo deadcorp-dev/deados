@@ -7,7 +7,7 @@ use crate::{
 use alloc::vec::Vec;
 use core::{ffi::c_void, ptr};
 
-unsafe fn wide(input: *const u8) -> Result<Vec<u16>, u32> {
+pub(crate) unsafe fn wide(input: *const u8) -> Result<Vec<u16>, u32> {
     let mut result = Vec::new();
     if !input.is_null() {
         for i in 0..32767 {
@@ -23,7 +23,7 @@ unsafe fn wide(input: *const u8) -> Result<Vec<u16>, u32> {
     Ok(result)
 }
 
-fn optional(s: &[u16]) -> *const u16 {
+pub(crate) fn optional(s: &[u16]) -> *const u16 {
     if s.is_empty() {
         ptr::null()
     } else {
@@ -418,4 +418,112 @@ pub unsafe extern "system" fn RegQueryValueExA(
         }
         0
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegisterClassExA(class: *const crate::WindowClass) -> u16 {
+    if class.is_null()
+        || unsafe { class.cast::<u32>().read() } as usize != size_of::<crate::WindowClass>()
+    {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut value = unsafe { class.read() };
+    if value.class_name as usize <= 65535 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let name = convert!(value.class_name.cast(), 0);
+    value.class_name = name.as_ptr();
+    unsafe { crate::RegisterClassExW(&value) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateWindowExA(
+    ex: u32,
+    class: *const u8,
+    title: *const u8,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: Handle,
+    menu: Handle,
+    instance: Handle,
+    param: *const c_void,
+) -> Handle {
+    let name;
+    let class = if class as usize <= 65535 {
+        class.cast()
+    } else {
+        name = convert!(class, 0);
+        name.as_ptr()
+    };
+    let caption = convert!(title, 0);
+    unsafe {
+        crate::CreateWindowExW(
+            ex,
+            class,
+            optional(&caption),
+            style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            menu,
+            instance,
+            param,
+        )
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SystemParametersInfoA(
+    action: u32,
+    param: u32,
+    data: *mut c_void,
+    flags: u32,
+) -> i32 {
+    // The font and nonclient metric records require ANSI-specific layouts.
+    if !matches!(action, 0x4a | 0x200a | 0x30) {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    unsafe { crate::forms::SystemParametersInfoW(action, param, data, flags) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetFileVersionInfoSizeA(path: *const u8, handle: *mut u32) -> u32 {
+    let path = convert!(path, 0);
+    unsafe { crate::file_version::GetFileVersionInfoSizeW(optional(&path), handle) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetFileVersionInfoA(
+    path: *const u8,
+    handle: u32,
+    cap: u32,
+    out: *mut c_void,
+) -> i32 {
+    let path = convert!(path, 0);
+    unsafe { crate::file_version::GetFileVersionInfoW(optional(&path), handle, cap, out) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VerQueryValueA(
+    block: *const c_void,
+    key: *const u8,
+    value: *mut *mut c_void,
+    len: *mut u32,
+) -> i32 {
+    let key = convert!(key, 0);
+    // Fixed information and translation tables are binary in both encodings.
+    if key != [92, 0]
+        && !key
+            .iter()
+            .map(|&u| u as u8)
+            .map(|u| u.to_ascii_lowercase())
+            .eq(b"\\varfileinfo\\translation\0".iter().copied())
+    {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    unsafe { crate::file_version::VerQueryValueW(block, optional(&key), value, len) }
 }

@@ -288,3 +288,40 @@ pub unsafe extern "system" fn CopyFileExW(
     }
     unsafe { CopyFileW(from, to, (flags & 1) as i32) }
 }
+
+#[repr(C)]
+pub struct CopyParameters {
+    size: u32,
+    flags: u32,
+    cancel: *const i32,
+    progress: usize,
+    context: usize,
+}
+const _: () = {
+    assert!(size_of::<CopyParameters>() == 8 + 3 * size_of::<usize>());
+    assert!(core::mem::offset_of!(CopyParameters, cancel) == 8);
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CopyFile2(
+    src: *const u16,
+    dst: *const u16,
+    parameters: *const CopyParameters,
+) -> i32 {
+    let (flags, cancel) = if parameters.is_null() {
+        (0, core::ptr::null())
+    } else {
+        if unsafe { parameters.cast::<u32>().read() } != size_of::<CopyParameters>() as u32 {
+            return 0x80070057u32 as i32;
+        }
+        let p = unsafe { &*parameters };
+        if p.progress != 0 {
+            return 0x80070032u32 as i32;
+        }
+        (p.flags, p.cancel)
+    };
+    if unsafe { CopyFileExW(src, dst, 0, 0, cancel, flags) } != 0 {
+        0
+    } else {
+        (0x80070000 | (unsafe { crate::GetLastError() } & 0xffff)) as i32
+    }
+}

@@ -1,4 +1,7 @@
-//! Validated AMD64 version-1 unwind metadata from the public PE/x64 ABI.
+//! Validated AMD64 version-1 and version-2 unwind metadata from the public
+//! PE/x64 ABI. Version 2 adds UWOP_EPILOG slots that locate epilogues and
+//! carry no stack operation; like Wine (dlls/ntdll/unwind.c), the unwinder
+//! ignores them and still recognizes epilogues from their instructions.
 //! This decoder owns no mappings, stack memory, registers or exception policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -87,6 +90,8 @@ pub enum Operation {
     SaveFar { register: u8, offset: u32 },
     SaveXmm { register: u8, offset: u32 },
     MachineFrame { error_code: bool },
+    /// A version-2 epilogue descriptor slot; no stack operation.
+    Epilog,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Code {
@@ -100,6 +105,7 @@ pub enum Tail {
     Chain(Entry),
 }
 pub struct Info<'a> {
+    pub version: u8,
     pub flags: u8,
     pub prolog: u8,
     pub frame_register: u8,
@@ -113,7 +119,7 @@ impl<'a> Info<'a> {
         if header.len() < 4 {
             return Err(Error::Malformed);
         }
-        if header[0] & 7 != 1 {
+        if !matches!(header[0] & 7, 1 | 2) {
             return Err(Error::Unsupported);
         }
         let flags = header[0] >> 3;
@@ -144,6 +150,7 @@ impl<'a> Info<'a> {
             Tail::None
         };
         let value = Self {
+            version: bytes[0] & 7,
             flags,
             prolog: bytes[1],
             frame_register: bytes[3] & 15,
@@ -158,6 +165,10 @@ impl<'a> Info<'a> {
         let mut previous = 255;
         for code in value.codes() {
             let code = code?;
+            // An epilogue slot's low byte is a size or offset, not a prolog offset.
+            if code.operation == Operation::Epilog {
+                continue;
+            }
             if code.offset > value.prolog || code.offset > previous {
                 return Err(Error::Malformed);
             }
@@ -172,12 +183,14 @@ impl<'a> Info<'a> {
         Codes {
             bytes: self.codes,
             at: 0,
+            version: self.version,
         }
     }
 }
 pub struct Codes<'a> {
     bytes: &'a [u8],
     at: usize,
+    version: u8,
 }
 impl Iterator for Codes<'_> {
     type Item = Result<Code, Error>;
@@ -198,7 +211,9 @@ impl Iterator for Codes<'_> {
                 ),
                 1 if register == 1 => (Operation::Allocate(dword(self.bytes, at + 2)?), 3),
                 2 => (Operation::Allocate(u32::from(register) * 8 + 8), 1),
-                3 if register == 0 => (Operation::SetFrame, 1),
+                // OpInfo is reserved for UWOP_SET_FPREG. MSVC stores the frame
+                // offset there, so decoders must ignore it rather than reject it.
+                3 => (Operation::SetFrame, 1),
                 4 => (
                     Operation::Save {
                         register,
@@ -213,6 +228,8 @@ impl Iterator for Codes<'_> {
                     },
                     3,
                 ),
+                // Every epilogue header and offset slot carries this opcode.
+                6 if self.version == 2 => (Operation::Epilog, 1),
                 8 => (
                     Operation::SaveXmm {
                         register,
@@ -322,8 +339,54 @@ mod tests {
         assert!(Info::parse(&[1, 2, 1, 0, 3, 0x02, 0, 0]).is_err()); // code outside prolog
         assert!(Info::parse(&[0x29, 0, 0, 0]).is_err()); // chain and handler flags
         assert!(matches!(
-            Info::parse(&[2, 0, 0, 0]),
+            Info::parse(&[3, 0, 0, 0]),
             Err(Error::Unsupported)
         ));
+    }
+    #[test]
+    fn set_frame_ignores_its_reserved_operation_info() {
+        // MSVC 14.44: push rbp; sub rsp, 0xf0; lea rbp, [rsp + 0x20]; mov
+        // [rbp + 0xe8], rbx. SET_FPREG carries the frame offset (2) in OpInfo.
+        let data = [
+            0x19, 0x26, 6, 0x25, 0x15, 0x34, 0x21, 0, 0x0e, 0x23, 9, 1, 0x1e, 0, 2, 0x50, 0xbc,
+            0x31, 0, 0,
+        ];
+        let info = Info::parse(&data).unwrap();
+        assert_eq!((info.frame_register, info.frame_offset), (5, 2));
+        assert_eq!(info.tail, Tail::Handler(0x31bc));
+        let mut codes = info.codes().map(|code| code.unwrap());
+        assert_eq!(
+            codes.next().map(|code| code.operation),
+            Some(Operation::Save { register: 3, offset: 0x108 })
+        );
+        let frame = codes.next().unwrap();
+        assert_eq!((frame.offset, frame.operation), (0x0e, Operation::SetFrame));
+        assert_eq!(codes.next().map(|code| code.operation), Some(Operation::Allocate(0xf0)));
+        assert_eq!(codes.next().map(|code| code.operation), Some(Operation::Push(5)));
+        assert!(codes.next().is_none());
+    }
+    #[test]
+    fn version_two_epilog_slots_are_skipped() {
+        // Records emitted by MSVC 14.44 into a /MT AMD64 image: an epilogue
+        // header, an offset slot, then ordinary prolog codes.
+        let pushes = [2, 2, 4, 0, 3, 0x16, 0, 6, 2, 0x60, 1, 0x70];
+        let info = Info::parse(&pushes).unwrap();
+        assert_eq!((info.version, info.prolog, info.tail), (2, 2, Tail::None));
+        let mut codes = info.codes().map(|code| code.unwrap().operation);
+        assert_eq!(codes.next(), Some(Operation::Epilog));
+        assert_eq!(codes.next(), Some(Operation::Epilog));
+        assert_eq!(codes.next(), Some(Operation::Push(6)));
+        assert_eq!(codes.next(), Some(Operation::Push(7)));
+        assert_eq!(codes.next(), None);
+        // Epilogue header (size 1) and offset (2) slots before a validated
+        // ALLOC_SMALL, padded to an even slot count.
+        let alloc = [2, 4, 3, 0, 1, 6, 2, 6, 4, 0x42, 0, 0];
+        let info = Info::parse(&alloc).unwrap();
+        let last = info.codes().last().unwrap().unwrap();
+        assert_eq!((last.offset, last.operation), (4, Operation::Allocate(40)));
+        // Opcode 6 remains reserved in version 1, and a version-2 prolog code
+        // outside the prolog is still rejected.
+        assert!(Info::parse(&[1, 2, 1, 0, 2, 0x06, 0, 0]).is_err());
+        assert!(Info::parse(&[2, 2, 2, 0, 3, 0x16, 3, 0x60]).is_err());
     }
 }

@@ -24,7 +24,7 @@ pub(crate) fn trace_loader() -> bool {
 static mut PHYSICAL_BITMAP: [u64; 16384] = [u64::MAX; 16384];
 
 pub(crate) struct Services {
-    pub(crate) files: crate::init::files::SystemVolume,
+    pub(crate) files: &'static mut crate::init::files::SystemVolume,
     pub(crate) registry: deados_kernel::registry::Registry<'static, 2>,
     pub(crate) devices: crate::io::Devices,
     pub(crate) disk: Option<crate::drivers::storage::Ata>,
@@ -156,7 +156,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     bootlog::line(format_args!("deados: boot: mounting immutable boot files"));
     let files = unsafe { files::mount(&boot) };
     bootlog::line(format_args!("deados: boot: mounting registry"));
-    let registry = registry::mount(&files);
+    let registry = registry::mount(files);
     bootlog::line(format_args!(
         "deados: registry mounted authored SYSTEM/SOFTWARE"
     ));

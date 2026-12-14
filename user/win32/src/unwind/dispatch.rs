@@ -5,10 +5,53 @@
 // GPL-3.0-or-later election under section 3. See licenses/wine/NOTICE.md.
 // DeadOS changes: bounded walk over the existing public PE unwind provider,
 // direct language callbacks, checked stack bounds, explicit unsupported cases.
+// RtlRestoreContext's STATUS_LONGJUMP and STATUS_UNWIND_CONSOLIDATE handling
+// and consolidate.S adapt RtlRestoreContext and call_consolidate_callback from
+// the same file; consolidate.S uses SEH unwind codes only, without Wine's CFI.
 // RtlRestoreContext's validation and restore.S are existing DeadOS code.
 use super::{RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind};
 use core::{ffi::c_void, ptr};
-use deados_bindings::{Context, DispatcherContext, ExceptionRecord, ExceptionRoutine};
+use deados_bindings::{Context, DispatcherContext, ExceptionRecord, ExceptionRoutine, JumpBuffer};
+const STATUS_LONGJUMP: u32 = 0x8000_0026;
+const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+core::arch::global_asm!(
+    include_str!("consolidate.S"),
+    rip = const core::mem::offset_of!(Context, rip),
+    gpr = const core::mem::offset_of!(Context, gpr),
+    xmm = const core::mem::offset_of!(Context, float) + 160 + 6 * 16,
+);
+unsafe extern "system" {
+    fn deados_consolidate(
+        context: *mut Context,
+        callback: unsafe extern "system" fn(*mut ExceptionRecord) -> u64,
+        record: *mut ExceptionRecord,
+    ) -> u64;
+}
+/// Load the nonvolatile state that setjmp saved, as the target of longjmp.
+unsafe fn jump(context: &mut Context, buffer: *const JumpBuffer) {
+    let buffer = unsafe { buffer.read_unaligned() };
+    for (register, value) in [
+        (3, buffer.rbx),
+        (4, buffer.rsp),
+        (5, buffer.rbp),
+        (6, buffer.rsi),
+        (7, buffer.rdi),
+        (12, buffer.r12),
+        (13, buffer.r13),
+        (14, buffer.r14),
+        (15, buffer.r15),
+    ] {
+        context.gpr[register] = value;
+    }
+    context.rip = buffer.rip;
+    context.mxcsr = buffer.mxcsr;
+    context.float[24..28].copy_from_slice(&buffer.mxcsr.to_le_bytes());
+    context.float[0..2].copy_from_slice(&buffer.fpcsr.to_le_bytes());
+    for (index, value) in buffer.xmm.iter().enumerate() {
+        let at = 160 + (6 + index) * 16;
+        context.float[at..at + 16].copy_from_slice(value);
+    }
+}
 fn fail(status: u32) -> ! {
     unsafe {
         crate::ntdll::NtTerminateProcess(usize::MAX, status as i32);
@@ -30,8 +73,8 @@ pub unsafe extern "system" fn RtlRestoreContext(
         if context.is_null() || context as usize & 15 != 0 {
             fail(0xc000000d);
         }
-        // Partial contexts, longjmp and C++ unwind consolidation are separate
-        // contracts; do not silently restore an incomplete or special record.
+        // Partial contexts are a separate contract; do not silently restore an
+        // incomplete record.
         if (*context).flags != 0x10000b {
             fail(0xc00000bb);
         }
@@ -42,8 +85,21 @@ pub unsafe extern "system" fn RtlRestoreContext(
         if (*context).segments[0] != cs || (*context).segments[5] != ss {
             fail(0xc00000bb);
         }
-        if !record.is_null() && matches!((*record).code, 0x80000026 | 0x80000029) {
-            fail(0xc00000bb);
+        if !record.is_null() && (*record).count >= 1 {
+            match (*record).code {
+                // longjmp: ExceptionInformation[0] is the setjmp jump buffer.
+                STATUS_LONGJUMP => jump(&mut *context, (*record).information[0] as *const JumpBuffer),
+                // C++ catch blocks: ExceptionInformation[0] is a callback that
+                // runs on the current stack and returns the continuation address.
+                STATUS_UNWIND_CONSOLIDATE => {
+                    let callback = core::mem::transmute::<
+                        usize,
+                        unsafe extern "system" fn(*mut ExceptionRecord) -> u64,
+                    >((*record).information[0]);
+                    (*context).rip = deados_consolidate(context, callback, record);
+                }
+                _ => {}
+            }
         }
         restore(context)
     }
@@ -140,7 +196,10 @@ pub unsafe extern "system" fn RtlUnwindEx(
             if frame == target {
                 (*record).flags = original_flags & !0x22;
                 (*context).gpr[0] = return_value as u64;
-                (*context).rip = target_ip as u64;
+                // A consolidation callback supplies the continuation instead.
+                if (*record).code != STATUS_UNWIND_CONSOLIDATE {
+                    (*context).rip = target_ip as u64;
+                }
                 RtlRestoreContext(context, record);
             }
             if next.gpr[4] <= stack {

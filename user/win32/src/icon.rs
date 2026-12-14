@@ -243,3 +243,31 @@ pub unsafe extern "system" fn CreateIcon(
     }
     unsafe { insert(pixels) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateIconFromResource(
+    bits: *mut u8,
+    size: u32,
+    icon: i32,
+    version: u32,
+) -> Handle {
+    unsafe { CreateIconFromResourceEx(bits, size, icon, version, 0, 0, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CopyImage(
+    source: Handle,
+    kind: u32,
+    w: i32,
+    h: i32,
+    flags: u32,
+) -> Handle {
+    if kind != 1 || !matches!(w, 0 | 16) || !matches!(h, 0 | 16) || flags != 0 {
+        unsafe { crate::SetLastError(50) };
+        return 0;
+    }
+    let Some(image) = (unsafe { pixels(source) }) else {
+        unsafe { crate::SetLastError(6) };
+        return 0;
+    };
+    unsafe { insert(image) }
+}

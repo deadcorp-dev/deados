@@ -203,6 +203,9 @@ pub struct UserApc {
 }
 /// Byte offset of the exception record from RSP at the native dispatcher entry.
 pub const NATIVE_EXCEPTION_RECORD_OFFSET: u64 = 0x4f0;
+/// Byte offset of the machine frame (Rip, Cs, EFlags, Rsp, Ss) that follows
+/// the record, from RSP at the native dispatcher entry.
+pub const NATIVE_EXCEPTION_MACHINE_FRAME_OFFSET: u64 = NATIVE_EXCEPTION_RECORD_OFFSET + 0xa0;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SectionCreate {
@@ -894,6 +897,8 @@ pub const CLIP_CLOSE: u64 = 2;
 pub const CLIP_EMPTY: u64 = 3;
 pub const CLIP_ACCESS: u64 = 4;
 pub const CLIP_PUBLISH: u64 = 5;
+pub const CLIP_SEQUENCE: u64 = 6;
+pub const CLIP_HAS_TEXT: u64 = 7;
 pub const ASYNC_SHOW: u32 = 1;
 
 #[repr(C)]

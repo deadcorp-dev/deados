@@ -769,6 +769,11 @@ The selected QEMU profile admits four whole-disk data-volume slots (D: through G
 for transitional PCI VirtIO or native AHCI disks. VirtIO assignments are
 retained in PCI enumeration order; SATA disks fill unused slots. The original
 primary-master owned data disk and C: boot namespace retain their format.
+The kernel shares 8,192 in-memory namespace entries among boot files,
+directories, writable names and mounted files. A directory created for an
+implicit parent path also consumes an entry. The on-disk DOSFS record
+limit is independent of this table.
+
 A fresh DOSFS volume uses five of its sixteen records for the Default user
 directory tree, including Local and Roaming under AppData. A full older
 volume without a roaming directory stays mounted without that directory.

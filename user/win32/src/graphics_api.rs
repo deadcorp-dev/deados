@@ -87,3 +87,19 @@ pub unsafe extern "system" fn D3D11CreateDevice(
     }
     0x887a0004u32 as i32 // DXGI_ERROR_UNSUPPORTED
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDeviceGammaRamp(_: Handle, _: *mut u16) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetDeviceGammaRamp(_: Handle, _: *const u16) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetLayeredWindowAttributes(_: Handle, _: u32, _: u8, _: u32) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}

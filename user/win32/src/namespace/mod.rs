@@ -256,3 +256,46 @@ pub unsafe extern "system" fn SHFileOperationW(operation: *mut FileOperation) ->
         Err(e) => e.max(1) as i32,
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ILCreateFromPathW(name: *const u16) -> *mut IdList {
+    unsafe { canonical(name) }
+        .and_then(|path| {
+            attributes(&path)?;
+            allocate(&path)
+        })
+        .unwrap_or_else(|e| fail(e) as _)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHCreateItemFromParsingName(
+    name: *const u16,
+    _: Handle,
+    iid: *const u8,
+    out: *mut Handle,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write(0) }
+    if name.is_null() || iid.is_null() {
+        return INVALID;
+    }
+    NOT_IMPL
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DragAcceptFiles(window: Handle, accept: i32) {
+    const ACCEPT_FILES: usize = 0x10;
+    unsafe {
+        let style = GetWindowLongW(window, -20) as u32;
+        let flag = ACCEPT_FILES as u32;
+        SetWindowLongW(
+            window,
+            -20,
+            if accept != 0 {
+                style | flag
+            } else {
+                style & !flag
+            } as i32,
+        );
+    }
+}

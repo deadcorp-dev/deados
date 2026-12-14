@@ -394,6 +394,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             1
         }
         abi::CLIPBOARD_CONTROL => {
+            if matches!(a, abi::CLIP_SEQUENCE | abi::CLIP_HAS_TEXT) {
+                let clip = &world.gui.clipboard;
+                return Ok(Some(if ui & 2 != 0 {
+                    0
+                } else if a == abi::CLIP_SEQUENCE {
+                    u64::from(clip.sequence())
+                } else {
+                    u64::from(clip.text().is_some())
+                }));
+            }
             if ui&2!=0 && a==abi::CLIP_ACCESS ||
                 ui&4!=0 && matches!(a,abi::CLIP_EMPTY|abi::CLIP_PUBLISH) ||
                 a==abi::CLIP_OPEN && !world.job_window_allowed(slot,b as u32) {return Ok(Some(5))}
