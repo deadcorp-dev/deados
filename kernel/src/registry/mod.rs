@@ -95,12 +95,16 @@ fn fold(value: u16) -> u16 {
         value
     }
 }
+// Compressed hive names can contain uncased Latin-1 symbols. Compare
+// them literally. Cased letters outside ASCII still require NLS tables.
+fn supported_unit(unit: u16) -> bool {
+    matches!(unit, 0..=0xa9 | 0xab..=0xb4 | 0xb6..=0xb9 | 0xbb..=0xbf | 0xd7 | 0xf7)
+}
 fn admit(name: &[u16], insensitive: bool) -> Result<(), Error> {
     if name.len() > 512 || name.contains(&0) {
         return Err(Error::Name);
     }
-    // Non-ASCII case relationships require an explicitly loaded NLS table.
-    if insensitive && name.iter().any(|u| *u > 127) {
+    if insensitive && name.iter().any(|&u| !supported_unit(u)) {
         return Err(Error::Unsupported);
     }
     Ok(())

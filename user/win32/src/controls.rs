@@ -98,6 +98,9 @@ pub unsafe extern "system" fn SendMessageW(
         unsafe { SetLastError(6) };
         return 0;
     };
+    if matches!(message, 0x0c | 0x0d) && unsafe { ansi_window(window) } {
+        return unsafe { dialog_items::wide_caption(proc, window, message, wparam, lparam) };
+    }
     unsafe { proc(window, message, wparam, lparam) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

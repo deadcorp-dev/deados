@@ -34,7 +34,7 @@ class Image:
         security=bytearray(20)+descriptor();security[:2]=b'sk';u32(security,16,len(security)-20)
         security_cell=self.cell(security);self.field(security_cell,4,security_cell);self.field(security_cell,8,security_cell)
         def key(name,node,parent,root=False):
-            self.keys+=1;raw=name.encode('ascii');nk=bytearray(76)+raw;nk[:2]=b'nk';u16(nk,2,0x20|(0xc if root else 0))
+            self.keys+=1;raw=name.encode('latin-1');nk=bytearray(76)+raw;nk[:2]=b'nk';u16(nk,2,0x20|(0xc if root else 0))
             u32(nk,16,parent)
             for at in [28,32,40,48]:u32(nk,at,NIL)
             u32(nk,44,security_cell);u16(nk,72,len(raw));cell=self.cell(nk)
@@ -46,7 +46,7 @@ class Image:
             values=[];lengths=[]
             for name,value in sorted(node['values'].items(),key=lambda item:item[0].upper()):
                 if '\0' in name:raise ValueError('Invalid value name')
-                raw=name.encode('ascii');kind={'sz':1,'expand_sz':2,'dword':4}[value['type']]
+                raw=name.encode('latin-1');kind={'sz':1,'expand_sz':2,'dword':4}[value['type']]
                 data=struct.pack('<I',value['data']) if kind==4 else (value['data']+'\0').encode('utf-16le')
                 vk=bytearray(20)+raw;vk[:2]=b'vk';u16(vk,2,len(raw));u32(vk,12,kind);u16(vk,16,1)
                 if len(data)<=4:u32(vk,4,len(data)|0x80000000);vk[8:8+len(data)]=data

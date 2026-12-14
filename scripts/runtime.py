@@ -91,6 +91,13 @@ PROVIDER_ORDINALS = {
 }
 
 
+# WSOCK32 and WS2_32 differ at ordinals 10 through 12.
+PROVIDER_ORDINALS.update({
+    ("wsock32.dll", name): {"inet_addr": 10, "inet_ntoa": 11, "ioctlsocket": 12}.get(name, ordinal)
+    for (library, name), ordinal in PROVIDER_ORDINALS.items() if library == "ws2_32.dll"
+})
+
+
 def provider_exports(root, machine):
     exports = json.loads((root / "user/runtime/exports.json").read_text(encoding="utf-8"))
     if machine == "x86":
@@ -125,9 +132,20 @@ def exported_names(path):
     return result
 
 
-def build():
-    providers = build_machine("x64")
-    build_machine("x86")
+def release_id():
+    # Capture real build provenance. SOURCE_DATE_EPOCH permits reproducible release builds.
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    date = (datetime.fromtimestamp(int(epoch), timezone.utc) if epoch else datetime.now(timezone.utc)).strftime("%Y%m%d")
+    revision = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], cwd=ROOT, text=True).strip()
+    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()
+    version = next(line.split('"')[1] for line in (ROOT / "user/runtime/Cargo.toml").read_text().splitlines() if line.startswith('version ='))
+    return f"{date}-{version}-release-g{revision}" + ("-dirty" if dirty else "")
+
+
+def build(release=None):
+    release = release or release_id()
+    providers = build_machine("x64", release)
+    build_machine("x86", release)
     return providers
 
 
@@ -170,7 +188,7 @@ END
     return build_resources(source, directory / (library + "-version.obj"), machine)
 
 
-def build_machine(machine):
+def build_machine(machine, release=None):
     profile = MACHINES[machine]
     TARGET = profile["target"]
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
@@ -179,13 +197,7 @@ def build_machine(machine):
     target = ROOT / profile["build"]
     environment = dict(os.environ)
     environment.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    # Capture real build provenance. SOURCE_DATE_EPOCH permits reproducible release builds.
-    epoch = environment.get("SOURCE_DATE_EPOCH")
-    date = (datetime.fromtimestamp(int(epoch), timezone.utc) if epoch else datetime.now(timezone.utc)).strftime("%Y%m%d")
-    revision = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], cwd=ROOT, text=True).strip()
-    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()
-    version = next(line.split('"')[1] for line in (ROOT / "user/runtime/Cargo.toml").read_text().splitlines() if line.startswith('version ='))
-    environment["DEADOS_RELEASE_ID"] = f"{date}-{version}-release-g{revision}" + ("-dirty" if dirty else "")
+    environment["DEADOS_RELEASE_ID"] = release or release_id()
     environment["RUSTFLAGS"] = " ".join([
         "-Clinker=" + str(linker), "-Clink-arg=/noentry", "-Clink-arg=/nodefaultlib",
         "-Clink-arg=/subsystem:windows", "-Clink-arg=/base:" + hex(profile["runtime"]), "-Clink-arg=/Brepro",

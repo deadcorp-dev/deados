@@ -560,6 +560,38 @@ mod tests {
     }
 
     #[test]
+    fn retained_dc_publishes_each_upload_but_respects_paint_snapshots() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            gui.show(1, w, 5).unwrap();
+            let dc = gui.acquire_dc(1, w).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(gui.publish_blit(1, dc), Ok(false));
+            for color in [0x112233, 0xabcdef] {
+                gui.blit_row(1, dc, 7, 8, &[color]).unwrap();
+                assert!(gui.publish_blit(2, dc).is_err());
+                assert_eq!(gui.publish_blit(1, dc), Ok(true));
+                gui.present(&mut display, &mut cursor);
+                assert_eq!(display.read(30, 50), Some(color));
+                assert_eq!(gui.publish_blit(1, dc), Ok(false));
+            }
+            let paint = gui.acquire_paint_dc(1, w).unwrap();
+            gui.blit_row(1, dc, 7, 8, &[0x123456]).unwrap();
+            assert_eq!(gui.publish_blit(1, dc), Ok(false));
+            assert_eq!(gui.release_dc(1, dc), Ok(false));
+            gui.blit_row(1, paint, 7, 8, &[0x778899]).unwrap();
+            assert_eq!(gui.publish_blit(1, paint), Ok(false));
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(30, 50), Some(0xabcdef));
+            assert_eq!(gui.release_dc(1, paint), Ok(true));
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(30, 50), Some(0x778899));
+        });
+    }
+
+    #[test]
     fn releasing_a_borrowed_private_dc_preserves_the_active_paint() {
         session(|gui| {
             let w = window(gui, 1, 20);

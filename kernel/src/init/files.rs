@@ -42,19 +42,24 @@ macro_rules! path {
 }
 // Verification trees use a single Multiboot module to avoid a loader
 // command per texture. Each record holds a relative ASCII path and a
-// page-aligned payload. Only the name is copied into kernel storage.
+// page-aligned payload. Version 2 marks private RAM files in the high bit of the path length.
 fn mount_tree(
     volume: &mut SystemVolume,
     names: &mut core::slice::IterMut<'static, [u16; 128]>,
     mut bytes: &'static [u8],
+    memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
 ) -> Result<(), &'static str> {
-    bytes = bytes
-        .strip_prefix(b"DOSTREE1")
-        .ok_or("bad fixture signature")?;
+    let version_two = bytes.starts_with(b"DOSTREE2");
+    if !version_two && !bytes.starts_with(b"DOSTREE1") {
+        return Err("bad fixture signature");
+    }
+    bytes = &bytes[8..];
     let mut offset = 8usize;
     while !bytes.is_empty() {
         let header = bytes.get(..8).ok_or("short fixture header")?;
-        let name_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let record = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let writable = version_two && record >> 31 != 0;
+        let name_len = if writable { record & 0x7fff_ffff } else { record } as usize;
         let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
         let path = names.next().ok_or("fixture file capacity")?;
         let prefix = ROOT.len() + 1;
@@ -74,16 +79,28 @@ fn mount_tree(
         let start = (offset + 8 + name_len).next_multiple_of(4096) - offset;
         let end = start.checked_add(size).ok_or("fixture size overflow")?;
         let data = bytes.get(start..end).ok_or("short fixture payload")?;
-        volume
-            .add_file(
-                &path[..prefix + name_len],
-                data,
-                Basic {
-                    times: [0; 4],
-                    attributes: 0x21,
-                },
-            )
-            .map_err(|_| "invalid fixture file")?;
+        let path = &path[..prefix + name_len];
+        let basic = Basic {
+            times: [0; 4],
+            attributes: if writable { 0x20 } else { 0x21 },
+        };
+        if writable {
+            let name = names.next().ok_or("fixture name capacity")?;
+            let run = memory.allocate_run(size.div_ceil(4096).max(1))
+                .map_err(|_| "insufficient fixture RAM")?;
+            // SAFETY: fresh, exclusively owned pages donated for the
+            // entire boot. No writable alias of a boot module is created.
+            let data_copy = unsafe {
+                let at = crate::arch::physical::window::<u8>(run.address());
+                core::ptr::write_bytes(at, 0, run.pages() * 4096);
+                core::slice::from_raw_parts_mut(at, run.pages() * 4096)
+            };
+            let buffers = deados_kernel::io::Buffers { name, data: data_copy };
+            volume.add_resident_file(path, data, basic, buffers)
+                .map_err(|_| "invalid resident fixture file")?;
+        } else {
+            volume.add_file(path, data, basic).map_err(|_| "invalid fixture file")?;
+        }
         offset += end;
         bytes = &bytes[end..];
     }
@@ -94,7 +111,7 @@ fn mount_tree(
 /// reference so the volume tables never travel by value through the boot
 /// stack alongside the desktop and initial process.
 #[inline(never)]
-pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> &'static mut SystemVolume {
+pub(crate) unsafe fn mount(boot: &BootInfo<'static>, memory: &mut deados_kernel::memory::PhysicalMemory<'_>) -> &'static mut SystemVolume {
     static mut VOLUME: MaybeUninit<SystemVolume> = MaybeUninit::uninit();
     let storage = unsafe { &mut *(&raw mut VOLUME) };
     let volume = storage.write(SystemVolume::new(path!(ROOT)).expect("boot-volume identity"));
@@ -148,7 +165,7 @@ pub(crate) unsafe fn mount(boot: &BootInfo<'static>) -> &'static mut SystemVolum
                     (module.end - module.start) as usize,
                 )
             };
-            mount_tree(volume, &mut names, bytes).expect("verification file tree");
+            mount_tree(volume, &mut names, bytes, memory).expect("verification file tree");
             continue;
         }
         if let Some(relative) = name.strip_prefix("file:/") {

@@ -154,7 +154,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     ));
     memory.release(frame).expect("release to physical owner");
     bootlog::line(format_args!("deados: boot: mounting immutable boot files"));
-    let files = unsafe { files::mount(&boot) };
+    let files = unsafe { files::mount(&boot, &mut memory) };
     bootlog::line(format_args!("deados: boot: mounting registry"));
     let registry = registry::mount(files);
     bootlog::line(format_args!(

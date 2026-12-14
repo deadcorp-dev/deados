@@ -28,8 +28,7 @@ pub unsafe extern "system" fn CallWindowProcA(
         unsafe { SetLastError(87) };
         return 0;
     };
-    // Registered classes in this runtime are Unicode. Standalone procedures
-    // supplied by the A caller receive their original ANSI arguments.
+    // Convert ANSI arguments only when calling a known wide procedure.
     let mut unicode = core::ptr::fn_addr_eq(callback, DefWindowProcW as WindowProc);
     for i in 0..crate::CLASS_CAPACITY {
         let class = unsafe { &*(&raw const CLASSES).cast::<Class>().add(i) };
@@ -37,7 +36,7 @@ pub unsafe extern "system" fn CallWindowProcA(
             .procedure
             .is_some_and(|p| core::ptr::fn_addr_eq(p, callback))
         {
-            unicode = true;
+            unicode = !class.ansi;
             break;
         }
     }

@@ -846,7 +846,8 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let description = file(world, slot, frame.r10, 0)?;
     let node = description.node();
     let info = world.files.info(node).map_err(lookup_error)?;
-    let durable = info.linked;
+    let persistent = world.files.persistent(node).map_err(lookup_error)?;
+    let durable = info.linked && persistent;
     let plan = description
         .prepare_write(
             &world.files,
@@ -875,6 +876,9 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         let time = world.clock.file_time().ok_or(0xc0000185u32)?;
         let basic = file(world, slot, frame.r10, 0)?.written_basic(info.basic, time);
         if length > deados_kernel::io::fs::CAPACITY {
+            if !persistent {
+                return Err(UNSUPPORTED);
+            }
             world.write_large_file(slot, node, size, basic, at, length, args[1])?;
         } else {
             let mut input = [0; 512];
@@ -884,11 +888,14 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
                 world
                     .capture_user(slot, args[1] + captured as u64, &mut input[..take])
                     .map_err(|_| FAULT)?;
-                world.storage.as_mut().unwrap().scratch[captured..captured + take]
+                world.storage.as_mut().ok_or(UNSUPPORTED)?.scratch[captured..captured + take]
                     .copy_from_slice(&input[..take]);
                 captured += take;
             }
-            if !world.commit_cached_file_write(node, size, basic, at, length)? {
+            if !persistent {
+                let input = &world.storage.as_ref().ok_or(UNSUPPORTED)?.scratch[..length];
+                world.files.write_at(node, plan.offset(), input, time).map_err(lookup_error)?;
+            } else if !world.commit_cached_file_write(node, size, basic, at, length)? {
                 world.commit_persistent_file(node, size, basic, at, length)?;
             }
         }
@@ -907,7 +914,7 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         .complete_write(&world.files, plan)
         .map_err(|e| e.status())?;
     io.publish(world, slot, completed.status, completed.bytes)?;
-    if completed.bytes != 0 && durable {
+    if completed.bytes != 0 && info.linked {
         let resized = world.files.info(node).is_ok_and(|after| after.length != info.length);
         world.file_changed(node, 3, if resized { 0x18 } else { 0x10 });
     }
@@ -925,15 +932,18 @@ fn flush(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         return Err(0xc0000022);
     }
     let io = IoStatus::capture(world, slot, frame.rdx)?;
-    world.flush_cached_file(node)?;
-    world
-        .storage
-        .as_mut()
-        .ok_or(UNSUPPORTED)?
-        .store
-        .get_mut()
-        .flush_id(node.identifier())
-        .map_err(storage_error)?;
+    // RAM files have no device cache. Their writes complete synchronously.
+    if world.files.persistent(node).map_err(lookup_error)? {
+        world.flush_cached_file(node)?;
+        world
+            .storage
+            .as_mut()
+            .ok_or(UNSUPPORTED)?
+            .store
+            .get_mut()
+            .flush_id(node.identifier())
+            .map_err(storage_error)?;
+    }
     io.publish(world, slot, 0, 0)?;
     Ok(0)
 }
@@ -966,7 +976,11 @@ fn end_of_file(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
     info.revision.checked_add(1).ok_or(0xc000009au32)?;
     let time = world.clock.file_time().ok_or(0xc0000185u32)?;
     let basic = description.written_basic(info.basic, time);
-    world.commit_persistent_file(node, length, basic, 0, 0)?;
+    if world.files.persistent(node).map_err(lookup_error)? {
+        world.commit_persistent_file(node, length, basic, 0, 0)?;
+    } else {
+        world.files.set_len(node, length as u64, time).map_err(lookup_error)?;
+    }
     world.file_changed(node, 3, 0x18);
     io.publish(world, slot, 0, 0)?;
     Ok(0)

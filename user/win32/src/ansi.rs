@@ -43,6 +43,8 @@ macro_rules! convert {
     };
 }
 
+mod legacy;
+
 fn encoded(s: &[u16]) -> impl Iterator<Item = u8> + '_ {
     char::decode_utf16(s.iter().copied()).map(|r| r.map_or(b'?', encode_scalar))
 }
@@ -435,7 +437,7 @@ pub unsafe extern "system" fn RegisterClassExA(class: *const crate::WindowClass)
     }
     let name = convert!(value.class_name.cast(), 0);
     value.class_name = name.as_ptr();
-    unsafe { crate::RegisterClassExW(&value) }
+    unsafe { crate::register_class_ex(&value, true) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateWindowExA(

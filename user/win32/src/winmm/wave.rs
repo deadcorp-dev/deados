@@ -515,3 +515,44 @@ pub unsafe extern "system" fn waveOutGetErrorTextW(code: u32, out: *mut u16, cap
     unsafe { out.add(n).write(0) }
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveOutGetID(handle: Handle, id: *mut u32) -> u32 {
+    if !locked(|w| w.valid(handle)) {
+        return INVALID_HANDLE;
+    }
+    if id.is_null() {
+        return INVALID;
+    }
+    unsafe { id.write(0) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveOutSetVolume(handle: Handle, _: u32) -> u32 {
+    if locked(|w| w.valid(handle)) {
+        UNSUPPORTED
+    } else {
+        INVALID_HANDLE
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveOutGetDevCapsA(id: usize, out: *mut u8, cap: u32) -> u32 {
+    let mut buffer = [0u8; 84];
+    let status = unsafe { waveOutGetDevCapsW(id, buffer.as_mut_ptr(), 84) };
+    if status != 0 || cap == 0 {
+        return status;
+    }
+    if out.is_null() {
+        return INVALID;
+    }
+    // WAVEOUTCAPSA has a 32-byte name rather than 32 WCHARs.
+    let mut narrow = [0u8; 52];
+    narrow[..8].copy_from_slice(&buffer[..8]);
+    for (dst, src) in narrow[8..40].iter_mut().zip(buffer[8..72].chunks_exact(2)) {
+        *dst = char::from_u32(u16::from_le_bytes([src[0], src[1]]) as u32)
+            .map_or(b'?', crate::nls::codepage::encode_scalar);
+    }
+    narrow[40..].copy_from_slice(&buffer[72..]);
+    unsafe { ptr::copy_nonoverlapping(narrow.as_ptr(), out, (cap as usize).min(narrow.len())) }
+    0
+}

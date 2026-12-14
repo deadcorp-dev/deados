@@ -93,6 +93,10 @@ pub unsafe extern "system" fn CharUpperW(text: *mut u16) -> *mut u16 {
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RegisterClassW(class: *const deados_bindings::WndClassW) -> u16 {
+    unsafe { register_class(class, false) }
+}
+
+pub(super) unsafe fn register_class(class: *const deados_bindings::WndClassW, ansi: bool) -> u16 {
     let Some(c) = (unsafe { class.as_ref() }) else {
         unsafe { SetLastError(87) };
         return 0;
@@ -103,7 +107,7 @@ pub unsafe extern "system" fn RegisterClassW(class: *const deados_bindings::WndC
         core::mem::transmute::<Option<deados_bindings::WindowProc>, Option<WindowProc>>(c.procedure)
     };
     unsafe {
-        RegisterClassExW(&WindowClass {
+        register_class_ex(&WindowClass {
             size: size_of::<WindowClass>() as u32,
             style: c.style,
             procedure,
@@ -116,7 +120,7 @@ pub unsafe extern "system" fn RegisterClassW(class: *const deados_bindings::WndC
             menu_name: c.menu_name,
             class_name: c.class_name,
             small_icon: 0,
-        })
+        }, ansi)
     }
 }
 unsafe fn class_name(window: Handle) -> Option<Class> {

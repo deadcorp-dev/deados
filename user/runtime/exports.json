@@ -542,7 +542,32 @@
     "ScrollConsoleScreenBufferW",
     "SetConsoleCP",
     "SetConsoleCursorInfo",
-    "SetConsoleOutputCP"
+    "SetConsoleOutputCP",
+    "CreateDirectoryA",
+    "EnumSystemLocalesA",
+    "FindFirstFileA",
+    "FindResourceA",
+    "FreeEnvironmentStringsA",
+    "GetCurrentDirectoryA",
+    "GetDiskFreeSpaceA",
+    "GetDriveTypeA",
+    "GetEnvironmentStrings",
+    "GetProfileIntA",
+    "GetProfileStringA",
+    "GetStartupInfoA",
+    "InterlockedDecrement",
+    "InterlockedExchange",
+    "InterlockedIncrement",
+    "IsBadCodePtr",
+    "IsBadReadPtr",
+    "IsBadWritePtr",
+    "LCMapStringA",
+    "LoadModule",
+    "OpenFile",
+    "SetHandleCount",
+    "_lclose",
+    "_llseek",
+    "_lread"
   ],
   "user32.dll": [
     "OpenClipboard",
@@ -861,7 +886,21 @@
     "RegisterClassExA",
     "SetLayeredWindowAttributes",
     "SystemParametersInfoA",
-    "ToUnicode"
+    "ToUnicode",
+    "AdjustWindowRect",
+    "DispatchMessageA",
+    "GetClassInfoA",
+    "GetClassLongA",
+    "GetMessageA",
+    "GetTopWindow",
+    "GetWindowLongA",
+    "LoadCursorA",
+    "LoadIconA",
+    "PeekMessageA",
+    "PostMessageA",
+    "RegisterClassA",
+    "UnionRect",
+    "WinHelpA"
   ],
   "gdi32.dll": [
     "D3DKMTEnumAdapters",
@@ -957,7 +996,13 @@
     "SwapBuffers",
     "CreateBitmap",
     "GetDeviceGammaRamp",
-    "SetDeviceGammaRamp"
+    "SetDeviceGammaRamp",
+    "CreateDCA",
+    "GdiSetBatchLimit",
+    "GetSystemPaletteEntries",
+    "GetSystemPaletteUse",
+    "PatBlt",
+    "SetROP2"
   ],
   "ntdll.dll": [
     "KiUserExceptionDispatcher",
@@ -1054,7 +1099,8 @@
     "SHCreateAssociationRegistration",
     "ILCreateFromPathW",
     "DragAcceptFiles",
-    "SHCreateItemFromParsingName"
+    "SHCreateItemFromParsingName",
+    "ShellExecuteA"
   ],
   "comdlg32.dll": [
     "GetOpenFileNameW",
@@ -1189,6 +1235,7 @@
   ],
   "api-ms-win-core-rtlsupport-l1-1-0.dll": [
     "RtlCaptureContext",
+    "RtlPcToFileHeader",
     "RtlLookupFunctionEntry",
     "RtlVirtualUnwind",
     "RtlRestoreContext",
@@ -1321,7 +1368,9 @@
     "RevertToSelf",
     "RegNotifyChangeKeyValue",
     "RegDeleteTreeW",
-    "RegSetValueW"
+    "RegSetValueW",
+    "RegCreateKeyA",
+    "RegSetValueExA"
   ],
   "ole32.dll": [
     "CoCreateGuid",
@@ -1538,7 +1587,25 @@
     "waveInStart",
     "waveInUnprepareHeader",
     "waveOutGetDevCapsW",
-    "waveOutGetErrorTextW"
+    "waveOutGetErrorTextW",
+    "auxGetDevCapsA",
+    "auxGetNumDevs",
+    "auxGetVolume",
+    "auxSetVolume",
+    "mciSendCommandA",
+    "mciSendStringA",
+    "mixerClose",
+    "mixerGetControlDetailsA",
+    "mixerGetLineControlsA",
+    "mixerGetLineInfoA",
+    "mixerGetNumDevs",
+    "mixerOpen",
+    "mixerSetControlDetails",
+    "timeKillEvent",
+    "timeSetEvent",
+    "waveOutGetDevCapsA",
+    "waveOutGetID",
+    "waveOutSetVolume"
   ],
   "dwrite.dll": [
     "DWriteCreateFactory"
@@ -1755,5 +1822,43 @@
   ],
   "d3d9.dll": [
     "Direct3DCreate9"
+  ],
+  "wsock32.dll": [
+    "accept",
+    "bind",
+    "closesocket",
+    "connect",
+    "getpeername",
+    "getsockname",
+    "getsockopt",
+    "htonl",
+    "htons",
+    "ioctlsocket",
+    "inet_addr",
+    "inet_ntoa",
+    "listen",
+    "ntohl",
+    "ntohs",
+    "recv",
+    "recvfrom",
+    "select",
+    "send",
+    "sendto",
+    "setsockopt",
+    "shutdown",
+    "socket",
+    "gethostbyaddr",
+    "gethostbyname",
+    "getservbyname",
+    "getservbyport",
+    "gethostname",
+    "WSAGetLastError",
+    "WSASetLastError",
+    "WSAStartup",
+    "WSACleanup",
+    "__WSAFDIsSet"
+  ],
+  "ddraw.dll": [
+    "DirectDrawCreate"
   ]
 }

@@ -63,7 +63,54 @@ pub unsafe extern "system" fn SendMessageA(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    if matches!(message, 0x0c | 0x0d) && unsafe { ansi_window(window) } {
+        if let Some(proc) = unsafe { procedure(window) } {
+            return unsafe { proc(window, message, wparam, lparam) };
+        }
+    }
     unsafe { dispatch_ansi(SendMessageW, window, message, wparam, lparam) }
+}
+
+// SendMessageW supplies UTF-16. An ANSI class procedure (including one
+// forwarding to DefWindowProcA) expects bytes for both caption messages.
+pub(super) unsafe fn wide_caption(
+    callback: WindowProc,
+    window: Handle,
+    message: u32,
+    count: usize,
+    text: isize,
+) -> isize {
+    if text == 0 || (message == 0x0d && count == 0) {
+        return unsafe { callback(window, message, count, text) };
+    }
+    let mut buffer = Vec::<u8>::new();
+    if message == 0x0c {
+        let Some(units) = (unsafe { process::units(text as *const u16, 32767) }) else {
+            unsafe { SetLastError(87) };
+            return 0;
+        };
+        let capacity = units.len() + 1;
+        if buffer.try_reserve_exact(capacity).is_err() {
+            unsafe { SetLastError(8) };
+            return 0;
+        }
+        buffer.resize(capacity, 0);
+        unsafe { ansi_output(units, buffer.as_mut_ptr(), capacity) };
+        return unsafe { callback(window, message, count, buffer.as_ptr() as isize) };
+    }
+    if count > i32::MAX as usize || buffer.try_reserve_exact(count).is_err() {
+        unsafe { SetLastError(8) };
+        return 0;
+    }
+    buffer.resize(count, 0);
+    let result = unsafe { callback(window, message, count, buffer.as_mut_ptr() as isize) };
+    let copied = result.clamp(0, count as isize - 1) as usize;
+    let out = text as *mut u16;
+    for (i, &ch) in buffer[..copied].iter().enumerate() {
+        unsafe { out.add(i).write(nls::codepage::decode_byte(ch)) };
+    }
+    unsafe { out.add(copied).write(0) };
+    copied as isize
 }
 pub(super) unsafe fn dispatch_ansi(
     dispatch: WindowProc,

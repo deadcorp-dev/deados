@@ -55,7 +55,7 @@ impl Name {
         if s.len() > 255 || s.contains(&0) {
             return Err(123);
         }
-        if s.iter().any(|&u| u > 127) {
+        if s.iter().any(|&u| !super::supported_unit(u)) {
             return Err(50);
         }
         let mut name = Self::EMPTY;

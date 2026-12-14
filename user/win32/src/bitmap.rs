@@ -9,6 +9,7 @@ use core::{
 use deados_bindings::{Bitmap, RgbQuad};
 mod bits;
 mod display_dc;
+pub use display_dc::CreateDCW;
 mod lettering;
 mod shapes;
 pub use lettering::*;

@@ -7,6 +7,7 @@ extern crate alloc;
 mod allocation;
 mod dxgi;
 mod d3d9;
+mod ddraw;
 mod hid;
 mod avrt;
 mod graphics_api;
@@ -57,6 +58,7 @@ mod process_images;
 mod system_profile;
 mod file_version;
 mod ansi;
+mod legacy;
 mod builder;
 mod combo;
 mod comdlg;
@@ -444,6 +446,7 @@ impl BitmapInfoHeader {
 }
 #[derive(Clone, Copy)]
 struct Class {
+    ansi: bool,
     instance: Handle,
     icon: Handle,
     small_icon: Handle,
@@ -497,6 +500,7 @@ struct Window {
 const WINDOW_CAPACITY: usize = 128;
 const CLASS_CAPACITY: usize = 64;
 static mut CLASSES: [Class; CLASS_CAPACITY] = [Class {
+    ansi: false,
     instance: 0,
     icon: 0,
     small_icon: 0,
@@ -743,6 +747,10 @@ pub unsafe extern "system" fn GetSysColorBrush(index: i32) -> Handle {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RegisterClassExW(class: *const WindowClass) -> u16 {
+    unsafe { register_class_ex(class, false) }
+}
+
+unsafe fn register_class_ex(class: *const WindowClass, ansi: bool) -> u16 {
     if class.is_null() {
         unsafe { SetLastError(87) };
         return 0;
@@ -783,6 +791,7 @@ pub unsafe extern "system" fn RegisterClassExW(class: *const WindowClass) -> u16
         if unsafe { (*slot).procedure.is_none() } {
             unsafe {
                 slot.write(Class {
+                    ansi,
                     instance: class.instance,
                     icon: class.icon,
                     small_icon: class.small_icon,
@@ -1036,6 +1045,13 @@ pub unsafe extern "system" fn CreateWindowExW(
         unsafe { HeapFree(GetProcessHeap(), 0, extra as *mut core::ffi::c_void) };
     }
     0
+}
+unsafe fn ansi_window(window: Handle) -> bool {
+    let Some(w) = (unsafe { window_record(window) }) else {
+        return false;
+    };
+    // Class slots remain registered while any local window uses the class.
+    unsafe { (*(&raw const CLASSES).cast::<Class>().add(w.class_index)).ansi }
 }
 unsafe fn procedure(window: Handle) -> Option<WindowProc> {
     for i in 0..WINDOW_CAPACITY {

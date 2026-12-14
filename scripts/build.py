@@ -27,7 +27,11 @@ shutil.copyfile(sysroot/'share/doc/rust/COPYRIGHT-library.html',notices/'COPYRIG
 shutil.copytree(sysroot/'share/doc/rust/licenses',notices/'licenses')
 (notices/'TOOLCHAIN.txt').write_text(subprocess.check_output(['rustc','-Vv'],text=True),encoding='utf-8')
 (ROOT/'target/rust-notices.json').write_text(json.dumps({'directory':notices.name})+'\n',encoding='utf-8')
+from runtime import build as build_runtime, release_id
+# Explorer and both ShellAbout providers must describe the same build.
+release = release_id()
 user_env=dict(os.environ)
+user_env['DEADOS_RELEASE_ID']=release
 user_env['RUSTFLAGS']='-Clinker='+str(linker)+' -Clink-arg=/entry:start -Clink-arg=/nodefaultlib -Clink-arg=/subsystem:windows -Clink-arg=/base:0x140000000 -Clink-arg=/stack:262144,262144'
 # The restored imported application keeps the original PE reserve/commit policy.
 imported_env=dict(user_env)
@@ -55,8 +59,7 @@ subprocess.run(['cargo','rustc','-p','deados-devmgr','--release','--locked','--o
 (ROOT/'target/user').mkdir(exist_ok=True)
 for program in ['explorer','run','winver','taskmgr','devmgmt','cmd','winmine','notepad','calc','dwm']:
     shutil.copyfile(ROOT/'target/user-build/x86_64-pc-windows-msvc/release'/(program+'.exe'),ROOT/'target/user'/(program+'.exe'))
-from runtime import build as build_runtime
-build_runtime()
+build_runtime(release)
 from pe_contract import verify as verify_pe_contracts
 verify_pe_contracts(ROOT)
 subprocess.run(['cargo','build','--release','--locked','--offline','-p','deados-kernel',

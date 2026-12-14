@@ -101,7 +101,8 @@ thread callbacks are unsupported. Each stream has 64 header slots. WinMM
 also provides one virtual process-local MIDI loopback cable. Short messages
 and system-exclusive data go to the opened input port. There is no physical
 MIDI transport or synthesizer. Timer period requests are process-local and
-the kernel already counts wait deadlines in milliseconds.
+the kernel already counts wait deadlines in milliseconds. There are no
+auxiliary devices, mixer lines, MCI drivers or multimedia timer callbacks.
 
 The ETW provider registry retains up to 64 per-process registrations,
 with up to 16 event GUIDs per classic provider. There is no session
@@ -198,8 +199,10 @@ user has a session-wide volatile profile, initially containing Software.
 New keys require REG_OPTION_VOLATILE. Persistent creation and writes to
 machine hives return errors. There is one shared view for both machines.
 The profile holds 64 keys and 96 values with up to 2 KiB per value.
-Case-insensitive lookup covers ASCII names, with 255 units per profile
-component or value name. Key handles use process access grants. Deleting a
+Case-insensitive lookup folds ASCII letters and compares uncased Latin-1
+symbols such as ® literally. It rejects non-ASCII letters with case.
+Profile components and value names are limited to 255 UTF-16 code units.
+Key handles use process access grants. Deleting a
 leaf invalidates its identity even when another handle survives deletion.
 The native query path remains limited to mounted machine hives.
 
@@ -2395,6 +2398,9 @@ geometry without allocating pixels. Searching the message-only tree by
 class or title and a separate message-only parent HWND are unsupported.
 
 RegisterClassW shares Unicode registration with RegisterClassExW.
+RegisterClassA and RegisterClassExA retain the ANSI class identity for
+local IsWindowUnicode queries and WM_SETTEXT and WM_GETTEXT callbacks.
+The window text store remains UTF-16.
 UnregisterClassW/A rejects removal while a class owns live windows.
 Class procedure and module queries through GetClassLongPtrW preserve
 the full pointer width. Class
@@ -2635,6 +2641,9 @@ area. It does not account for occlusion by other windows.
 BitBlt and StretchBlt support positive-size SRCCOPY with overlap, clipping at the
 destination and stretch modes 1 through 3. StretchDIBits uses the same
 path for complete 32-bit BI_RGB images with either row orientation.
+A completed DIB upload to a client DC requests presentation even when
+the application keeps that DC open across frames. During a paint
+transaction the compositor retains the previous image until EndPaint.
 Memory DCs support pixel
 operations and bitmap transfer. GetDeviceCaps covers display technology,
 resolution, color depth, planes, color count and logical DPI.
@@ -2809,6 +2818,17 @@ uses the division of responsibilities in Microsoft's
 [WDDM architecture](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/windows-vista-and-later-display-driver-model-architecture).
 The current implementation is a CPU engine with a small Windows ABI
 subset. It cannot load Windows display drivers.
+
+The DirectDraw provider exposes the original `IDirectDraw` and
+`IDirectDrawSurface` interfaces. A software display can use 640x480,
+800x600 or 1024x768 RGB565 in the application's existing window. Exclusive
+mode applies to that virtual display. It leaves the desktop mode and
+other applications unchanged. A primary surface can have one attached
+back buffer. Off-screen surfaces use system memory. Locking, flipping
+and equal-size copies between distinct surfaces support software drawing,
+including a single source color key. GDI presents converted pixels to the
+client area. There is no physical display takeover, vertical blank
+synchronization, stretching, palette support or normal-mode primary surface.
 
 The separate D3D9 provider exposes Direct3DCreate9 with one CPU-rendered
 adapter and a windowed device. It supports a single 32-bit back buffer,

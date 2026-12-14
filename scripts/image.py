@@ -12,9 +12,14 @@ parser.add_argument('--provider-fixture', type=Path,
     help='Add the provider comparison executable to a new verification ISO')
 parser.add_argument('--fixture-tree', type=Path,
     help='Add a verification-only tree of boot files to a new, private ISO')
+parser.add_argument('--fixture-writable', action='append', default=[], metavar='PATH',
+    help='Copy a relative verification tree file into private RAM at boot')
 parser.add_argument('--verify-hda', action='store_true',
     help='Run the HDA tone fixture on a separate verification ISO')
 args=parser.parse_args()
+writable = set(args.fixture_writable)
+if writable and not args.fixture_tree:
+    parser.error('--fixture-writable requires --fixture-tree')
 if args.fixture_tree and (args.compat32_fixture or args.verify_hda or args.provider_fixture
         or not args.output or args.output.exists() or not args.fixture_tree.is_dir()
         or args.output.resolve() == (args.root/'target/deados.iso').resolve()):
@@ -101,10 +106,10 @@ if args.fixture_tree:
         '    start_deados verbose-boot\n', '    start_deados verbose-boot trace-loader\n')
     # Avoid scrolling the emulated framebuffer for each staged file.
     config = config.replace('set deados_verbose="$1"', 'set deados_verbose=""')
-    # Keep the executable, configuration and media in the same immutable
+    # Keep the executable, configuration and media in the same boot
     # volume. A single module also preserves spaces in asset names.
     with (image/'boot/fixture-tree').open('xb') as archive:
-        archive.write(b'DOSTREE1')
+        archive.write(b'DOSTREE2' if writable else b'DOSTREE1')
         for source in sorted(args.fixture_tree.rglob('*')):
             if source.is_symlink():
                 parser.error('Verification files cannot be symlinks')
@@ -115,7 +120,11 @@ if args.fixture_tree:
             if (len(name) > 109 or not name.isascii() or not name.isprintable()
                     or any(c in name for c in '\\:*?"<>|') or size >= 1 << 32):
                 parser.error(f'Unsupported boot file {name}')
-            archive.write(struct.pack('<II', len(name), size))
+            flags = 0
+            if name in writable:
+                writable.remove(name)
+                flags = 1 << 31
+            archive.write(struct.pack('<II', len(name) | flags, size))
             archive.write(name.encode('ascii'))
             archive.write(bytes(-archive.tell() % 4096))
             start = archive.tell()
@@ -123,6 +132,8 @@ if args.fixture_tree:
                 shutil.copyfileobj(data, archive)
             if archive.tell() - start != size:
                 parser.error(f'File changed during verification build: {name}')
+    if writable:
+        parser.error(f'Unknown writable fixture files: {sorted(writable)}')
     modules.append('    module2 /boot/fixture-tree fixture-tree')
 if args.provider_fixture:
     shutil.copyfile(args.provider_fixture, image/'boot/ct.exe')

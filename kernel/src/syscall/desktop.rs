@@ -961,6 +961,9 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                         .map_err(|_| ())?;
                 }
             }
+            if world.gui.publish_blit(owner, a as u32).map_err(|_| ())? {
+                world.present_desktop();
+            }
             u64::from(packet.height)
         }
         abi::CREATE_FONT => {

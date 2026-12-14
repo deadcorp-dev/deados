@@ -315,6 +315,45 @@ impl<'a, const N: usize> Volume<'a, N> {
         bytes: &'a [u8],
         basic: Basic,
     ) -> Result<(), Error> {
+        self.prepare_file(path, basic)?;
+        let index = self.available()?;
+        self.entries[index] = Some(Entry {
+            name: Path::Borrowed(path),
+            data: Data::Immutable(Source::new(bytes)),
+            basic,
+            revision: 0,
+            descriptions: 0,
+            images: 0,
+            sections: 0,
+            section_writers: 0,
+            deleted: false,
+            delete_on_close: false,
+            linked: true,
+            mount: false,
+            media_read_only: false,
+            lazy: false,
+            links: 1,
+            id: self.fresh_id(index)?,
+        });
+        Ok(())
+    }
+    /// Install a private, fixed-capacity RAM copy with the same parent
+    /// directory rules as an immutable boot file.
+    pub fn add_resident_file(
+        &mut self,
+        path: &'a [u16],
+        bytes: &[u8],
+        basic: Basic,
+        buffers: Buffers<'a>,
+    ) -> Result<Node<'a>, Error> {
+        if buffers.name.len() < path.len() || buffers.data.len() < bytes.len() {
+            return Err(Error::Capacity);
+        }
+        self.prepare_file(path, basic)?;
+        self.donate(buffers).map_err(|_| Error::Capacity)?;
+        self.install_owned(path, Kind::File, basic, bytes, None)
+    }
+    fn prepare_file(&mut self, path: &'a [u16], basic: Basic) -> Result<(), Error> {
         self.admit_name(path)?;
         if basic.attributes & 16 != 0 {
             return Err(Error::Name);
@@ -363,25 +402,6 @@ impl<'a, const N: usize> Volume<'a, N> {
                 });
             }
         }
-        let index = self.available()?;
-        self.entries[index] = Some(Entry {
-            name: Path::Borrowed(path),
-            data: Data::Immutable(Source::new(bytes)),
-            basic,
-            revision: 0,
-            descriptions: 0,
-            images: 0,
-            sections: 0,
-            section_writers: 0,
-            deleted: false,
-            delete_on_close: false,
-            linked: true,
-            mount: false,
-            media_read_only: false,
-            lazy: false,
-            links: 1,
-            id: self.fresh_id(index)?,
-        });
         Ok(())
     }
     /// Allocation units occupied by immutable boot files. External mounts
@@ -1418,6 +1438,32 @@ mod tests {
     use std::vec::Vec;
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
+    }
+    #[test]
+    fn resident_boot_file_has_private_bounded_data() {
+        let root = wide("\\Device\\BootVolume");
+        let path = wide("\\Device\\BootVolume\\Game\\Data\\assets.bin");
+        let other = wide("\\Device\\BootVolume\\Game\\Data\\index.bin");
+        let mut name = [0; 128];
+        let mut data = [0; 8];
+        let mut volume = Volume::<6>::new(&root).unwrap();
+        let basic = Basic { times: [0; 4], attributes: 0x20 };
+        let original = *b"data";
+        let node = volume.add_resident_file(
+            &path, &original, basic, Buffers { name: &mut name, data: &mut data },
+        ).unwrap();
+        assert!(!volume.persistent(node).unwrap());
+        assert!(volume.info(node).unwrap().writable);
+        assert!(volume.immutable_bytes(node).is_none());
+        volume.write_at(node, 0, b"D", 1).unwrap();
+        assert_eq!(volume.write_at(node, 8, b"x", 2), Err(Error::Capacity));
+        assert_eq!(volume.data(node).unwrap(), b"Data");
+        assert_eq!(&original, b"data");
+        volume.add_file(&other, &original, basic).unwrap();
+        let index = volume.lookup(None, &other, false).unwrap();
+        assert_eq!(volume.write_at(index, 0, b"x", 3), Err(Error::ReadOnly));
+        volume.delete(node).unwrap();
+        assert!(volume.lookup(None, &path, false).is_err());
     }
     #[test]
     fn persistent_root_can_admit_files_but_mount_points_are_not_removable() {

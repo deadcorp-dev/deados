@@ -212,6 +212,21 @@ impl Session<'_> {
         self.contexts[index].as_mut().unwrap().menu = true;
         Ok(dc)
     }
+    /// A caller may keep a GetDC handle across many complete DIB uploads.
+    /// Publish once per upload without ending the DC or its paint transaction.
+    pub fn publish_blit(&mut self, owner: u32, dc: u32) -> Result<bool, Error> {
+        let index = self.dc_index(owner, dc)?;
+        let context = self.contexts[index].unwrap();
+        if !context.dirty || context.painting || context.window == 0 {
+            return Ok(false);
+        }
+        let window = self.windows[self.index(owner, context.window)?].unwrap();
+        if !context.menu && window.paint_snapshot.is_some() {
+            return Ok(false);
+        }
+        self.contexts[index].as_mut().unwrap().dirty = false;
+        Ok(true)
+    }
     /// Whether releasing this context published any visible drawing.
     /// Font measurement and other read-only contexts do not trigger scanout.
     pub fn release_dc(&mut self, owner: u32, dc: u32) -> Result<bool, Error> {

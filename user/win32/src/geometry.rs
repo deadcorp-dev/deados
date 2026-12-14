@@ -195,8 +195,7 @@ pub unsafe extern "system" fn IsWindow(window: Handle) -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn IsWindowUnicode(window: Handle) -> i32 {
-    // USER currently registers only Unicode classes.
-    unsafe { IsWindow(window) }
+    unsafe { i32::from(IsWindow(window) != 0 && !ansi_window(window)) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn IsWindowEnabled(window: Handle) -> i32 {

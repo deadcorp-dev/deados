@@ -13,6 +13,7 @@ pub mod comctl32;
 pub mod comdlg32;
 pub mod display;
 pub mod d3d9;
+pub mod ddraw;
 pub mod d3dkmt;
 pub mod exception;
 pub mod gdi32;

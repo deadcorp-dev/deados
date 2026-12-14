@@ -271,6 +271,30 @@ fn parse_checks_clean_header_and_complete_late_bin_cell_inventory() {
 }
 
 #[test]
+fn compressed_symbols_survive_insensitive_lookup_without_folding_latin_letters() {
+    use crate::registry::{Error, Registry};
+
+    let mut file = File::new();
+    let root = file.cell(&nk(b"ROOT", true, NIL));
+    let child = file.cell(&nk(b"Product\xae", true, root));
+    let list = file.cell(&index(b"li", &[child]));
+    file.field(root, 20, 1);
+    file.field(root, 28, list);
+    let bytes = file.finish(root);
+    let mount = utf16("\\Registry\\Machine\\Software");
+    let mut registry = Registry::<1>::new().unwrap();
+    registry.mount(&mount, &bytes).unwrap();
+    let key = registry.open(None, &mount, true).unwrap();
+    let found = registry.open(Some(key), &utf16("PRODUCT\u{ae}"), true).unwrap();
+    assert_eq!(found.view().cell(), child);
+    assert!(registry.open(Some(key), &utf16("PRODUCT\u{ae}"), false).is_err());
+    assert!(matches!(
+        registry.open(Some(key), &utf16("caf\u{e9}"), true),
+        Err(Error::Unsupported)
+    ));
+}
+
+#[test]
 fn registry_mount_identity_relative_lookup_and_key_grants_preserve_the_same_hive() {
     use crate::{
         objects::{HandleFlags, HandleTable, ObjectStore},

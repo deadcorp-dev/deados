@@ -1,6 +1,7 @@
 //! Multimedia timer requests are scoped to this process. DeadOS deadlines
 //! are already expressed in whole milliseconds, including for a 1 ms request.
 mod common;
+mod legacy;
 mod midi;
 mod wave;
 use core::sync::atomic::{AtomicU32, Ordering};

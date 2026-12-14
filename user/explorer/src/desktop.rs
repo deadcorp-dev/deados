@@ -64,6 +64,39 @@ fn item_at(x: i32, y: i32) -> Option<usize> {
         .then_some(item)
 }
 
+// Use the desktop's transparent icon font. The taskbar occupies the last
+// HEIGHT pixels of this full-screen window, including after a mode change.
+unsafe fn paint_version(dc: Handle, client: &Rect) {
+    const INSET: i32 = 8;
+    const LINE: i32 = 15;
+    const PRODUCT: &str = concat!("DeadOS ", env!("CARGO_PKG_VERSION"), "-x86_64");
+    let mut build = win32::text::Text::<128>::new();
+    build
+        .push("Build ")
+        .push(option_env!("DEADOS_RELEASE_ID").unwrap_or("unversioned-development-build"));
+    let product = win32::text::wide::<{ PRODUCT.len() }>(PRODUCT);
+    let bottom = client.bottom - crate::HEIGHT - INSET;
+    let flags = DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    for (row, text) in [product.as_slice(), build.as_units()]
+        .into_iter()
+        .enumerate()
+    {
+        let top = bottom - (2 - row as i32) * LINE;
+        for (offset, color) in [(1, 0), (0, 0xffffff)] {
+            let mut rect = Rect {
+                left: client.left + INSET + offset,
+                top: top + offset,
+                right: client.right - INSET + offset,
+                bottom: top + LINE + offset,
+            };
+            unsafe {
+                SetTextColor(dc, color);
+                DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut rect, flags);
+            }
+        }
+    }
+}
+
 unsafe fn paint(window: Handle) {
     unsafe {
         let mut ps = PaintStruct::new();
@@ -167,6 +200,7 @@ unsafe fn paint(window: Handle) {
                 );
             }
         }
+        paint_version(dc, &client);
         SetBkMode(dc, mode);
         if !old.is_null() {
             SelectObject(dc, old);

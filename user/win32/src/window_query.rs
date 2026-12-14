@@ -164,3 +164,50 @@ pub unsafe extern "system" fn SetWindowDisplayAffinity(hwnd: Handle, affinity: u
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetTopWindow(parent: Handle) -> Handle {
+    unsafe extern "system" fn first(hwnd: Handle, p: isize) -> i32 {
+        unsafe { (p as *mut Handle).write(hwnd) };
+        0
+    }
+    let mut result: Handle = 0;
+    unsafe { EnumChildWindows(parent, Some(first), (&raw mut result) as isize) };
+    result
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32 {
+    unsafe { AdjustWindowRectEx(r, style, menu, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn UnionRect(dst: *mut Rect, a: *const Rect, b: *const Rect) -> i32 {
+    if dst.is_null() || a.is_null() || b.is_null() {
+        return 0;
+    }
+    let (a, b) = unsafe { (a.read(), b.read()) };
+    let empty = |r: &Rect| r.left >= r.right || r.top >= r.bottom;
+    let r = match (empty(&a), empty(&b)) {
+        (true, true) => Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        (true, false) => b,
+        (false, true) => a,
+        _ => Rect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        },
+    };
+    let valid = !empty(&r);
+    unsafe { dst.write(r) };
+    valid as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WinHelpA(_: Handle, _: *const u8, _: u32, _: usize) -> i32 {
+    unsafe { SetLastError(2) };
+    0
+}
