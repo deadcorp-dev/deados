@@ -10,6 +10,7 @@ use core::{
     slice,
 };
 use deados_bootinfo::{Framebuffer, Region};
+use deados_deadboot::video::{self, Modes};
 use deados_deadboot::{BASE, Handoff, INFO, LARGE, Launch, PAGE, Package, Result, package_size};
 use efi::*;
 
@@ -125,9 +126,13 @@ impl<'a> Firmware<'a> {
         }
         match (key.scan, key.ch) {
             (_, 13) => Some(menu::Key::Enter),
+            (_, 68 | 100) => Some(menu::Key::Details),
+            (_, 76 | 108) => Some(menu::Key::Laptop),
             (_, 87 | 119) => Some(menu::Key::Write),
             (1, _) => Some(menu::Key::Up),
             (2, _) => Some(menu::Key::Down),
+            (3, _) => Some(menu::Key::Right),
+            (4, _) => Some(menu::Key::Left),
             _ => None,
         }
     }
@@ -164,7 +169,36 @@ impl<'a> Firmware<'a> {
             Ok(allocation)
         }
     }
-    fn display(&self) -> Result<Framebuffer> {
+    fn panel(&self) -> Option<video::Size> {
+        // EDID Active describes the connected display, including overrides.
+        // On console splitters only use an unambiguous single output.
+        unsafe {
+            let mut active = null_mut();
+            if (self.bs.handle)(self.st.out_handle, &EDID_ACTIVE, &mut active) != 0 {
+                let mut handles: [Handle; 1] = [null_mut()];
+                let mut bytes = size_of_val(&handles);
+                if (self.bs.locate_handle)(
+                    2,
+                    &EDID_ACTIVE,
+                    null_mut(),
+                    &mut bytes,
+                    handles.as_mut_ptr(),
+                ) != 0
+                    || bytes != size_of_val(&handles)
+                    || (self.bs.handle)(handles[0], &EDID_ACTIVE, &mut active) != 0
+                {
+                    return None;
+                }
+            }
+            let edid = active.cast::<Edid>().as_ref()?;
+            if edid.size < 128 || edid.data.is_null() {
+                return None;
+            }
+            video::preferred(slice::from_raw_parts(edid.data, 128))
+        }
+    }
+
+    fn display<'b>(&self, package: &Package<'b>) -> Result<(&'b str, Framebuffer, video::Size)> {
         unsafe {
             let mut gop = null_mut();
             if (self.bs.handle)(self.st.out_handle, &GOP, &mut gop) != 0 {
@@ -177,7 +211,9 @@ impl<'a> Firmware<'a> {
             if g.is_null() || (*g).mode.is_null() {
                 return Err("missing graphics mode");
             }
-            let mut best = None;
+            let mut modes = Modes::new();
+            let mut current = None;
+            let panel = self.panel();
             for index in 0..(*(*g).mode).count.min(1024) {
                 let mut n = 0;
                 let mut info = null_mut();
@@ -187,40 +223,49 @@ impl<'a> Firmware<'a> {
                 let mode = (n >= size_of::<ModeInfo>()).then(|| *info);
                 (self.bs.free_pool)(info.cast());
                 if let Some(m) = mode.filter(compatible) {
-                    let score = m.width.abs_diff(1024) + m.height.abs_diff(768);
-                    if best.is_none_or(|(s, _)| score < s) {
-                        best = Some((score, index))
+                    let size = (m.width, m.height);
+                    modes.add(index, size);
+                    if (*(*g).mode).index == index {
+                        current = Some(size)
                     }
                 }
             }
-            let (_, index) = best.ok_or("no compatible BGRX mode")?;
-            if (*(*g).mode).index != index && ((*g).set)(g, index) != 0 {
-                return Err("graphics mode switch failed");
-            }
-            let mode = &*(*g).mode;
-            if mode.info.is_null() || mode.size < size_of::<ModeInfo>() || !compatible(&*mode.info)
-            {
-                return Err("unsupported current mode");
-            }
-            let info = &*mode.info;
-            let frame = Framebuffer {
-                address: mode.base,
-                pitch: info.stride * 4,
-                width: info.width,
-                height: info.height,
-            };
-            if frame.bytes() > mode.bytes as u64
-                || frame.address == 0
-                || frame.address % 4 != 0
-                || frame.pitch % 4 != 0
-                || frame
-                    .address
-                    .checked_add(frame.bytes())
-                    .is_none_or(|end| end > 1 << 32)
-            {
-                return Err("framebuffer outside boot window");
-            }
-            Ok(frame)
+            menu::choose(
+                &modes,
+                panel,
+                current,
+                |choice| {
+                    if (*g).mode.is_null() {
+                        return None;
+                    }
+                    if (*(*g).mode).index != choice.id && ((*g).set)(g, choice.id) != 0 {
+                        return None;
+                    }
+                    // SetMode may replace both mode information and aperture.
+                    let mode = (*g).mode.as_ref()?;
+                    if mode.index != choice.id || mode.size < size_of::<ModeInfo>() {
+                        return None;
+                    }
+                    let info = mode.info.as_ref()?;
+                    if !compatible(info) || (info.width, info.height) != choice.size {
+                        return None;
+                    }
+                    let frame = Framebuffer {
+                        address: mode.base,
+                        pitch: info.stride * 4,
+                        width: info.width,
+                        height: info.height,
+                        rgb: info.format == 0 || (info.format == 2 && info.masks[0] == 0xff),
+                    };
+                    (frame.valid_extent() && frame.bytes() <= mode.bytes as u64).then_some(frame)
+                },
+                "x64 UEFI",
+                package,
+                || self.key(),
+                || {
+                    (self.bs.stall)(50_000);
+                },
+            )
         }
     }
     fn rsdp(&self) -> Option<&'a [u8]> {
@@ -251,7 +296,7 @@ impl<'a> Firmware<'a> {
         unsafe {
             (self.bs.watchdog)(0, 0, 0, null());
         }
-        self.print("DeadBoot: reading DEADOS.BIN\r\n");
+        self.print("DeadOS: loading system files\r\n");
         let archive = self.package()?;
         let base = archive.address;
         let package = Package::parse(archive.data())?;
@@ -261,18 +306,7 @@ impl<'a> Firmware<'a> {
         let launch = package.kernel.load(&mut image.bytes()[offset..], address)?;
         let mut info = Pages::new(self.bs, INFO, LOADER_DATA)?;
         let info_address = info.address;
-        let frame = self.display()?;
-        let command = unsafe {
-            menu::choose(
-                frame,
-                "x64 UEFI",
-                &package,
-                || self.key(),
-                || {
-                    (self.bs.stall)(50_000);
-                },
-            )
-        };
+        let (command, frame, desktop) = self.display(&package)?;
         let mut handoff = Handoff::new(
             info.bytes(),
             command,
@@ -280,6 +314,7 @@ impl<'a> Firmware<'a> {
             deados_bootinfo::Firmware::Uefi,
             self.rsdp(),
         )?;
+        handoff.desktop(desktop)?;
         package.modules(&mut handoff, base)?;
         let mut storage = Pages::new(self.bs, 256 * 1024, LOADER_DATA)?;
         let map = storage.bytes();
@@ -321,7 +356,12 @@ impl<'a> Firmware<'a> {
     }
 }
 fn compatible(m: &ModeInfo) -> bool {
-    (m.format == 1 || m.format == 2 && m.masks[..3] == [0xff0000, 0xff00, 0xff])
+    (m.format <= 1
+        || m.format == 2
+            && matches!(
+                m.masks,
+                [0xff0000, 0xff00, 0xff, 0xff000000] | [0xff, 0xff00, 0xff0000, 0xff000000]
+            ))
         && (640..=8192).contains(&m.width)
         && (480..=8192).contains(&m.height)
         && (m.width..=u32::MAX / 4).contains(&m.stride)

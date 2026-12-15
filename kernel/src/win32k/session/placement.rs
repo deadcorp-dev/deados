@@ -247,28 +247,17 @@ impl Session<'_> {
             }
             return Ok(());
         }
-        // Pack the retained rows in the old allocation before relocating.
-        // The packed rectangle fits both allocations; memmove handles overlap.
-        // The old trailing edges are nonclient pixels. When the client
-        // grows, fill the newly exposed area instead of copying the frame.
+        // Exclude the trailing frame when exposing more client pixels.
         let (_, _, right, bottom) = old.insets();
         let columns = width.min(old.width as usize - right);
         let rows = height.min(old.height as usize - bottom);
-        let packed_pitch = columns * 4;
-        for row in 0..rows {
-            let source = old.offset + row * old.width as usize * 4;
-            self.arena.copy_within(
-                source..source + packed_pitch,
-                old.offset + row * packed_pitch,
-            );
-        }
-        self.arena
-            .copy_within(old.offset..old.offset + rows * packed_pitch, offset);
-        for row in (0..rows).rev() {
-            let source = offset + row * packed_pitch;
-            self.arena
-                .copy_within(source..source + packed_pitch, offset + row * width * 4);
-        }
+        retain_rows(
+            self.arena,
+            (old.offset, old.width as usize * 4),
+            (offset, width * 4),
+            columns * 4,
+            rows,
+        );
         let mut window = old;
         window.x = placement.x;
         window.y = placement.y;
@@ -312,5 +301,67 @@ impl Session<'_> {
             self.repaint_frame(window)?;
         }
         Ok(())
+    }
+}
+
+/// Relocate a rectangle between two admitted surfaces in the same arena.
+/// The relative order of a row's old and new addresses can change with
+/// pitch. Copy rows moving to lower addresses from the top, then the
+/// others from the bottom. Each destination is disjoint from unread rows:
+/// skipped rows above it end no later than their own destination ends.
+/// A row can overlap itself, which copy_within handles.
+fn retain_rows(
+    arena: &mut [u8],
+    (src, src_pitch): (usize, usize),
+    (dst, dst_pitch): (usize, usize),
+    bytes: usize,
+    rows: usize,
+) {
+    if bytes == 0 || rows == 0 || (src, src_pitch) == (dst, dst_pitch) {
+        return;
+    }
+    debug_assert!(bytes <= src_pitch && bytes <= dst_pitch);
+    if bytes == src_pitch && bytes == dst_pitch {
+        arena.copy_within(src..src + bytes * rows, dst);
+        return;
+    }
+    for y in 0..rows {
+        let from = src + y * src_pitch;
+        let to = dst + y * dst_pitch;
+        if to < from {
+            arena.copy_within(from..from + bytes, to);
+        }
+    }
+    for y in (0..rows).rev() {
+        let from = src + y * src_pitch;
+        let to = dst + y * dst_pitch;
+        if to > from {
+            arena.copy_within(from..from + bytes, to);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_rows_match_a_snapshot_even_when_strides_cross() {
+    let original = core::array::from_fn::<_, 96, _>(|i| i as u8);
+    for src in 0..=12 {
+        for dst in 0..=12 {
+            for old_pitch in 1..=12 {
+                for new_pitch in 1..=12 {
+                    for bytes in 1..=old_pitch.min(new_pitch) {
+                        let mut expected = original;
+                        let mut actual = original;
+                        for row in 0..7 {
+                            let from = src + row * old_pitch;
+                            let to = dst + row * new_pitch;
+                            expected[to..to + bytes].copy_from_slice(&original[from..from + bytes]);
+                        }
+                        retain_rows(&mut actual, (src, old_pitch), (dst, new_pitch), bytes, 7);
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
     }
 }

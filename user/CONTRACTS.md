@@ -2785,7 +2785,11 @@ The shared nonclient owner paints and hit-tests caption gradients and system
 buttons, including minimize/maximize/restore for windows requesting those styles.
 Restored captioned WS_THICKFRAME windows support the four classic sizing
 cursors, edge/corner tracking, application minimum/maximum limits and
-WM_SIZE-driven live layout. Escape cancels the sizing gesture.
+WM_SIZE-driven live layout. Consecutive unread physical WM_NCMOUSEMOVE
+messages for the same sizing edge and window can collapse to the most
+recent screen position. A peek, application post or intervening input
+edge prevents replacement. Button release applies its final coordinates.
+Escape cancels the sizing gesture.
 The current desktop work area reserves the one-row (28-pixel) shell taskbar.
 Explorer enumerates actual visible, titled, unowned top-level windows and
 switches to/restores or minimizes the active one on a captured button click.
@@ -2826,6 +2830,11 @@ report unsupported display configuration for valid requests.
 
 USER32 exposes a 32-bpp subset of EnumDisplaySettingsW, EnumDisplaySettingsExW and
 ChangeDisplaySettingsW for the [active display miniport](../docs/HARDWARE.md#desktop-display).
+On a fixed firmware display these modes describe desktop source sizes.
+The first entry is the physical size. Smaller sources and larger sources
+up to 1366 by 768 scale with preserved aspect ratio. EnumDisplayDevicesW
+describes the fixed target separately. Standard VGA can also offer a
+1366 by 768 desktop on an aligned physical output.
 CDS_TEST checks the requested mode without changing scanout. Registry
 reset/update, multiple monitors, rotation and other pixel formats are
 unsupported. The chooser confirms live changes within fifteen seconds

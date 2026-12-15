@@ -37,6 +37,7 @@ fn sample() -> Vec<u8> {
     data
 }
 const FB: Framebuffer = Framebuffer {
+    rgb: false,
     address: 0xe0000000,
     pitch: 4096,
     width: 1024,
@@ -85,6 +86,7 @@ fn native_handoff_replaces_stale_map_and_preserves_modules() {
         let mut out =
             Handoff::new(&mut info, package.default, FB, firmware, Some(&[42; 36])).unwrap();
         package.modules(&mut out, LARGE).unwrap();
+        out.desktop((1366, 768)).unwrap();
         let long = out.finish([RAM, RAM].into_iter()).unwrap();
         let n = out.finish([RAM].into_iter()).unwrap();
         assert_eq!(long, n + 24);
@@ -92,6 +94,7 @@ fn native_handoff_replaces_stale_map_and_preserves_modules() {
         let boot = BootInfo::native(&info[..n]).unwrap();
         assert_eq!(boot.command(), "abc");
         assert_eq!(boot.firmware(), firmware);
+        assert_eq!(boot.desktop(), Some((1366, 768)));
         assert_eq!(boot.framebuffer(), Some(FB));
         assert_eq!(boot.acpi_rsdp(), Some(&[42u8; 36][..]));
         assert!(boot.regions().eq([RAM]));
@@ -101,6 +104,29 @@ fn native_handoff_replaces_stale_map_and_preserves_modules() {
         assert_eq!(m.end, m.start + 123);
         info[4] = 0;
         assert!(BootInfo::native(&info[..n]).is_err());
+    }
+}
+
+#[test]
+fn desktop_tag_is_optional_bounded_and_unique() {
+    for sizes in [
+        &[][..],
+        &[(0, 768)],
+        &[(1366, 8193)],
+        &[(1366, 768), (1366, 768)],
+    ] {
+        let mut info = [0; 1024];
+        let mut out = Handoff::new(&mut info, "", FB, Firmware::Bios, None).unwrap();
+        for &size in sizes {
+            out.desktop(size).unwrap();
+        }
+        let result = out.finish([RAM].into_iter());
+        if sizes.is_empty() {
+            let boot = BootInfo::native(&info[..result.unwrap()]).unwrap();
+            assert_eq!(boot.desktop(), None);
+        } else {
+            assert_eq!(result, Err("invalid boot handoff"));
+        }
     }
 }
 

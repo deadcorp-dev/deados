@@ -492,13 +492,14 @@ pub unsafe extern "system" fn ExtSelectClipRgn(dc: Handle, region: Handle, mode:
 
 enum Ink<'a> {
     Color(u32),
+    WindowBrush(Handle, u32),
     Pattern(usize, &'a [u32], Point),
     None,
 }
 impl Ink<'_> {
     fn sample(&self, x: i32, y: i32) -> u32 {
         match self {
-            Ink::Color(c) => *c,
+            Ink::Color(c) | Ink::WindowBrush(_, c) => *c,
             Ink::Pattern(w, p, org) => {
                 let u = x.wrapping_sub(org.x).rem_euclid(*w as i32) as usize;
                 let v = y.wrapping_sub(org.y).rem_euclid((p.len() / w) as i32) as usize;
@@ -515,7 +516,12 @@ fn brush(tools: &[(Handle, Tool)], id: Handle, origin: Point) -> Result<Ink<'_>,
     if let Some((_, Tool::Pattern(w, data))) = tools.iter().find(|t| t.0 == id) {
         return Ok(Ink::Pattern(*w, data, origin));
     }
-    solid(id).map(|c| Ink::Color(rgb(c))).ok_or(6)
+    let color = rgb(solid(id).ok_or(6u32)?);
+    if (STOCK..=STOCK + 4).contains(&id) || id > u32::MAX as usize {
+        Ok(Ink::Color(color))
+    } else {
+        Ok(Ink::WindowBrush(id, color))
+    }
 }
 fn stroke(tools: &[(Handle, Tool)], id: Handle) -> Result<Ink<'_>, u32> {
     let value = match id.checked_sub(STOCK) {
@@ -549,7 +555,7 @@ impl Target<'_> {
             return Err(87);
         }
         let mut row = Vec::new();
-        if self.image.is_none() {
+        if self.image.is_none() && !matches!(ink, Ink::WindowBrush(..)) {
             row.try_reserve_exact(w as usize).map_err(|_| 8u32)?;
         }
         for r in self.clip.unwrap_or(core::slice::from_ref(&rect)) {
@@ -564,6 +570,26 @@ impl Target<'_> {
                 bottom = bottom.min(b.height as i32);
             }
             if left >= right || top >= bottom {
+                continue;
+            }
+            // The window DC owner already supports solid rectangles. Keep
+            // the effective paint/region clip here and submit each band
+            // once instead of assembling and uploading every scanline.
+            if self.image.is_none()
+                && let Ink::WindowBrush(brush, _) = ink
+            {
+                if !fill_window(
+                    self.dc,
+                    Rect {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                    *brush,
+                ) {
+                    return Err(87);
+                }
                 continue;
             }
             for y in top..bottom {

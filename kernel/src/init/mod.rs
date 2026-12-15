@@ -13,6 +13,13 @@ use core::fmt::Write;
 use deados_bootinfo::BootInfo;
 use deados_kernel::memory::{PhysicalMemory, Range};
 
+static TRACE_GUI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+// Per-move and per-paint COM1 output can block the desktop on every input report.
+pub(crate) fn trace_gui() -> bool {
+    TRACE_GUI.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 static TRACE_LOADER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Diagnostic boots can record first-chance faults and dynamic lookup
@@ -93,7 +100,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         start: u64::from(address),
         end: u64::from(address) + bytes.len() as u64,
     };
-    let mode = boot.framebuffer().expect("BGRX boot framebuffer");
+    let mode = boot.framebuffer().expect("32-bit boot framebuffer");
     let verbose = boot
         .command()
         .split_ascii_whitespace()
@@ -101,6 +108,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     // One read-only PCI inventory, used by every built-in and PnP.
     let mut mmio = crate::drivers::hal::BootMmio::new([kernel, information]);
     let pci = crate::drivers::pci::Inventory::scan(&boot, &mut mmio);
+    let mode = crate::drivers::bochs::Bochs::scanout(mode, &pci);
     let verify_mmio = if boot
         .command()
         .split_ascii_whitespace()
@@ -117,7 +125,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     // The same fixed firmware path also allows testing BasicDisplay on QEMU.
     let firmware_only = boot.command().split_ascii_whitespace().any(|v| v == "basic-display");
     let runtime_modes = (!firmware_only)
-        .then(|| crate::drivers::bochs::Bochs::probe(mode, &pci))
+        .then(|| crate::drivers::bochs::Bochs::probe(mode, &pci, boot.desktop()))
         .flatten()
         .and_then(|video| {
             let bar = video.pci().bars[0]?;
@@ -154,6 +162,10 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     // SAFETY: the single boot invocation transfers the permanent bitmap once;
     // the local memory owner keeps its sole mutable loan for the kernel lifetime.
     let bitmap = unsafe { &mut *(&raw mut PHYSICAL_BITMAP) };
+    TRACE_GUI.store(
+        boot.command().split_ascii_whitespace().any(|v| v == "trace-gui"),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     TRACE_LOADER.store(boot.command().split_ascii_whitespace().any(|v| v == "trace-loader"),
         core::sync::atomic::Ordering::Relaxed);
     let mut memory = PhysicalMemory::from_boot(&boot, bitmap, &[kernel, information])
@@ -259,6 +271,13 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         }
         assert!(count != 0, "no AHCI verification disk");
     }
+    if let Some(size) = boot.desktop() {
+        if size != display.dimensions() && !display.boot_desktop(size) {
+            bootlog::line(format_args!(
+                "deados: boot: desktop {}x{} unavailable, keeping scanout", size.0, size.1
+            ));
+        }
+    }
     let (width, height) = display.dimensions();
     let (keyboard, mouse) = input
         .as_ref()
@@ -339,6 +358,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         !verify_interrupts || devices.interrupts.is_some(),
         "APIC verification unavailable"
     );
+    bootlog::line(format_args!("deados: boot: scanning disk partitions"));
     devices.partitions.scan(
         &mut disk,
         &mut devices.external,
@@ -372,9 +392,40 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         .split_ascii_whitespace()
         .any(|v| v == "verify-boot" || v == "verify-device-disabled")
     {
+        bootlog::checkpoint();
         bootlog::line(format_args!(
-            "deados: boot: checkpoint complete; stopped before desktop"
+            "DeadOS {}   /   {:?}   /   {} processors online",
+            env!("CARGO_PKG_VERSION"), boot.firmware(), arch::smp::online_count()
         ));
+        let firmware = boot.framebuffer().unwrap();
+        bootlog::line(format_args!(
+            "Firmware mode   {}x{}   pitch {} bytes", firmware.width, firmware.height, firmware.pitch
+        ));
+        bootlog::line(format_args!(
+            "Display output  {}x{}   pitch {} bytes   {}",
+            mode.width, mode.height, mode.pitch, if mode.rgb { "RGBX" } else { "BGRX" }
+        ));
+        bootlog::line(format_args!(
+            "Desktop         {width}x{height}   {}",
+            if (width, height) == (mode.width, mode.height) { "1:1" } else { "scaled" }
+        ));
+        bootlog::line(format_args!(
+            "Boot modules    {}   Free RAM {} MiB   ACPI RSDP {}",
+            boot.modules().count(), memory.statistics().free_pages / 256, boot.acpi_rsdp().is_some()
+        ));
+        bootlog::line(format_args!(
+            "PCI functions   {}   omitted {}   xHCI {}   AHCI controllers {}",
+            pci.records().count(), pci.dropped, devices.usb.is_some(),
+            devices.ahci.iter().flatten().count()
+        ));
+        bootlog::line(format_args!(
+            "Input           PS/2 keyboard={keyboard} mouse={mouse}"
+        ));
+        bootlog::line(format_args!(
+            "                USB  keyboard={usb_keyboard} mouse={usb_mouse}"
+        ));
+        bootlog::line(format_args!("\ndeados: boot: checkpoint complete; stopped before desktop"));
+        bootlog::line(format_args!("Restart the computer to boot normally."));
         arch::stop(0x10);
     }
     let verify_input = boot

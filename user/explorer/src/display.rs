@@ -471,15 +471,13 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
             ] {
                 SendMessageW(GetDlgItem(w, id), CB_SETCURSEL, index, 0);
             }
-            text(
-                w,
-                121,
-                if s.modes.len() > 1 {
-                    "Bochs Graphics Adapter (QEMU Standard VGA)"
-                } else {
-                    "Firmware framebuffer (fixed mode)"
-                },
-            );
+            let mut device: DisplayDeviceW = core::mem::zeroed();
+            device.size = size_of::<DisplayDeviceW>() as u32;
+            if EnumDisplayDevicesW(null(), 0, &mut device, 0) != 0 {
+                SetWindowTextW(GetDlgItem(w, 121), device.description.as_ptr());
+            } else {
+                text(w, 121, "Primary display");
+            }
             EnableWindow(GetDlgItem(w, MODE), i32::from(s.modes.len() > 1));
             EnableWindow(GetDlgItem(w, 127), 0);
             show_page(w, 0);

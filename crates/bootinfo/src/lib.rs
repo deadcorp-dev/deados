@@ -9,6 +9,8 @@ pub mod fdt;
 /// The entry magic and header version distinguish it from Multiboot2.
 pub const DEADBOOT: u32 = u32::from_le_bytes(*b"DEAD");
 pub const VERSION: u32 = 1;
+/// Optional native desktop source. This never describes mapped memory.
+pub const DESKTOP_TAG: u32 = u32::from_le_bytes(*b"DBDS");
 pub const FIRMWARE_TAG: u32 = u32::from_le_bytes(*b"DBFW");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,12 +59,31 @@ pub struct Module<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Framebuffer {
+    /// RGBX wire order. Software composition always uses BGRX.
+    pub rgb: bool,
     pub address: u64,
     pub pitch: u32,
     pub width: u32,
     pub height: u32,
 }
 impl Framebuffer {
+    /// Swap red and blue at scanout boundaries. The inverse is identical.
+    pub fn convert(self, color: u32) -> u32 {
+        if self.rgb {
+            color.swap_bytes().rotate_right(8)
+        } else {
+            color
+        }
+    }
+    pub fn valid_extent(self) -> bool {
+        self.address != 0
+            && self.address & 3 == 0
+            && self
+                .address
+                .checked_add(self.bytes())
+                .is_some_and(|end| end <= 1 << 32 || (self.address >= 1 << 32 && end <= 1 << 47))
+    }
+
     pub fn bytes(self) -> u64 {
         u64::from(self.pitch) * u64::from(self.height)
     }
@@ -78,6 +99,7 @@ pub struct BootInfo<'a> {
     stride: usize,
     command: &'a str,
     framebuffer: Option<Framebuffer>,
+    desktop: Option<(u32, u32)>,
     firmware: Firmware,
 }
 
@@ -101,6 +123,7 @@ impl<'a> BootInfo<'a> {
         let mut command = None;
         let mut framebuffer = None;
         let mut firmware = None;
+        let mut desktop = None;
         let mut offset = 8;
         let mut ended = false;
         while offset < bytes.len() {
@@ -116,6 +139,16 @@ impl<'a> BootInfo<'a> {
                 return Err(Error::Tag);
             }
             match kind {
+                DESKTOP_TAG if version == VERSION => {
+                    if desktop.is_some() || size != 16 {
+                        return Err(Error::Tag);
+                    }
+                    let (w, h) = (u32_at(tag, 8)?, u32_at(tag, 12)?);
+                    if !(640..=8192).contains(&w) || !(480..=8192).contains(&h) {
+                        return Err(Error::Tag);
+                    }
+                    desktop = Some((w, h));
+                }
                 FIRMWARE_TAG if version == VERSION => {
                     if firmware.is_some() || size != 12 {
                         return Err(Error::Tag);
@@ -178,6 +211,7 @@ impl<'a> BootInfo<'a> {
             stride,
             command: command.unwrap_or(""),
             framebuffer,
+            desktop,
             firmware: if version == VERSION {
                 firmware.ok_or(Error::Tag)?
             } else {
@@ -185,6 +219,9 @@ impl<'a> BootInfo<'a> {
                 Firmware::Bios
             },
         })
+    }
+    pub fn desktop(&self) -> Option<(u32, u32)> {
+        self.desktop
     }
     pub fn firmware(&self) -> Firmware {
         self.firmware
@@ -281,27 +318,28 @@ fn string(bytes: &[u8]) -> Result<&str, Error> {
     core::str::from_utf8(&bytes[..end]).map_err(|_| Error::String)
 }
 fn parse_framebuffer(tag: &[u8]) -> Result<Framebuffer, Error> {
-    if tag.len() < 38 || tag[28] != 32 || tag[29] != 1 || tag[32..38] != [16, 8, 8, 8, 0, 8] {
+    if tag.len() < 38 || tag[28] != 32 || tag[29] != 1 {
         return Err(Error::Framebuffer);
     }
+    let rgb = match tag[32..38] {
+        [16, 8, 8, 8, 0, 8] => false,
+        [0, 8, 8, 8, 16, 8] => true,
+        _ => return Err(Error::Framebuffer),
+    };
     let value = Framebuffer {
+        rgb,
         address: u64_at(tag, 8)?,
         pitch: u32_at(tag, 16)?,
         width: u32_at(tag, 20)?,
         height: u32_at(tag, 24)?,
     };
-    if value.address == 0
-        || value.address & 3 != 0
+    if !value.valid_extent()
         || value.width == 0
         || value.height == 0
         || value.width > 8192
         || value.height > 8192
         || value.pitch & 3 != 0
         || value.pitch < value.width.checked_mul(4).ok_or(Error::Framebuffer)?
-        || value
-            .address
-            .checked_add(value.bytes())
-            .is_none_or(|end| end > 1 << 32)
     {
         return Err(Error::Framebuffer);
     }
@@ -373,6 +411,22 @@ mod tests {
             bad[index] = value;
             assert_eq!(parse_framebuffer(&bad), Err(Error::Framebuffer));
         }
+    }
+
+    #[test]
+    fn rgbx_and_high_framebuffer_keep_pitch_and_color_order() {
+        let mut tag = [0; 38];
+        tag[8..16].copy_from_slice(&(1u64 << 33).to_le_bytes());
+        tag[16..20].copy_from_slice(&5632u32.to_le_bytes());
+        tag[20..24].copy_from_slice(&1366u32.to_le_bytes());
+        tag[24..28].copy_from_slice(&768u32.to_le_bytes());
+        tag[28..].copy_from_slice(&[32, 1, 0, 0, 0, 8, 8, 8, 16, 8]);
+        let frame = parse_framebuffer(&tag).unwrap();
+        assert_eq!(frame.bytes(), 5632 * 768);
+        assert_eq!(frame.convert(0x00123456), 0x00563412);
+        assert_eq!(frame.convert(frame.convert(0x7fabcdef)), 0x7fabcdef);
+        tag[8..16].copy_from_slice(&(1u64 << 47).to_le_bytes());
+        assert_eq!(parse_framebuffer(&tag), Err(Error::Framebuffer));
     }
 
     #[test]

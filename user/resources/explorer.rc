@@ -62,7 +62,7 @@ BEGIN
     CONTROL "Display:", 120, "Static", 0x40000080, 13, 112, 230, 10
     CONTROL "", 121, "Static", 0x40000080, 13, 124, 230, 10
     GROUPBOX "Screen resolution", 122, 13, 145, 133, 55
-    CONTROL "", 123, "ComboBox", 0x40210003, 22, 160, 114, 84
+    CONTROL "", 123, "ComboBox", 0x40210003, 22, 160, 114, 164
     CONTROL "", 124, "Static", 0x40000081, 22, 181, 114, 10
     GROUPBOX "Colors", 125, 153, 145, 90, 55
     CONTROL "True Color (32 Bit)", 126, "Static", 0x40000080, 160, 162, 79, 10

@@ -2318,6 +2318,65 @@ mod tests {
         });
     }
     #[test]
+    fn sizing_collapses_unread_motion_but_keeps_peeks_posts_and_release() {
+        session(|gui| {
+            let id = gui
+                .create(
+                    1,
+                    Create {
+                        x: 80,
+                        y: 40,
+                        width: 120,
+                        height: 100,
+                        style: 0x00c40000,
+                        ..Create::default()
+                    },
+                    &[65],
+                )
+                .unwrap();
+            gui.show(1, id, 5).unwrap();
+            gui.warp(81, 41, 0).unwrap();
+            while gui.receive(1).is_some() {}
+            gui.input_at(pointer(0, 0, 1), 1).unwrap();
+            assert_eq!(gui.receive(1).unwrap().message, 0xa1);
+            for t in 2..=41 {
+                gui.input_at(pointer(1, 0, 1), t).unwrap();
+            }
+            let seen = gui.read_message(1, Default::default(), false).unwrap();
+            assert_eq!((seen.message, seen.point.x, seen.time), (0xa0, 121, 41));
+            gui.input_at(pointer(1, 0, 1), 42).unwrap();
+            gui.post(
+                1,
+                Message {
+                    window: u64::from(id),
+                    message: 0xa0,
+                    wparam: 13,
+                    lparam: 123,
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+            for t in 43..=82 {
+                gui.input_at(pointer(1, 0, 1), t).unwrap();
+            }
+            gui.input_at(pointer(1, 0, 0), 83).unwrap();
+            let events = core::iter::from_fn(|| gui.receive(1))
+                .map(|m| (m.message, m.lparam, m.time))
+                .collect::<std::vec::Vec<_>>();
+            assert_eq!(
+                events,
+                [
+                    (0xa0, 41 << 16 | 121, 41),
+                    (0xa0, 41 << 16 | 122, 42),
+                    (0xa0, 123, 0),
+                    (0xa0, 41 << 16 | 162, 82),
+                    (0xa2, 41 << 16 | 163, 83),
+                ]
+            );
+        });
+    }
+
+    #[test]
     fn sizing_border_routes_nonclient_drag_and_clears_tracking_on_cancel() {
         use crate::win32k::user::Shape;
         session(|gui| {
@@ -2731,7 +2790,9 @@ impl<'a> Session<'a> {
     ) -> Result<(), Error> {
         // Replace only consecutive, unread physical moves. A button or
         // wheel edge, a different target, or an application post is a barrier.
-        if message == 0x200
+        // Nonclient sizing uses absolute screen coordinates, so replaying
+        // intermediate positions would just delay the latest live layout.
+        if matches!(message, 0x200 | 0xa0)
             && let Some(Some(last)) = self.queue[..self.queued].last()
             && last.owner == window.owner
             && last.message.window == u64::from(window.id)
@@ -2759,7 +2820,7 @@ impl<'a> Session<'a> {
                 ..Message::default()
             },
         )?;
-        if matches!(message,0x100..=0x106|0x200..=0x20a) {
+        if matches!(message, 0xa0..=0xa2 | 0x100..=0x106 | 0x200..=0x20a) {
             let mut keys = [0; 4];
             for (index, down) in self.keys.iter().enumerate() {
                 if *down {

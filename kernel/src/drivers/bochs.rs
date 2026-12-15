@@ -24,6 +24,7 @@ const MODES: [(u32, u32); 9] = [
 #[derive(Clone, Copy)]
 pub(crate) struct Bochs {
     bytes: u64,
+    scaled_output: (u32, u32),
     pci: super::pci::Record,
 }
 fn read(index: u16) -> u16 {
@@ -39,11 +40,14 @@ fn write(index: u16, value: u16) {
     }
 }
 impl Bochs {
-    // Firmware boot has already selected a 32-bpp, linear framebuffer.
-    // Accept only its matching standard VGA function on the owned PC bus.
-    pub(crate) fn probe(mode: Framebuffer, inventory: &super::pci::Inventory) -> Option<Self> {
+    // Match the exact device and aperture before accessing DISPI registers.
+    fn active(
+        mode: Framebuffer,
+        inventory: &super::pci::Inventory,
+    ) -> Option<(super::pci::Record, u16)> {
         let pci = inventory.find(0x1234, 0x1111, 0x0300)?;
-        if !matches!(pci.bars[0], Some(super::pci::Bar::Memory { base, wide: false, .. }) if base == mode.address)
+        if mode.rgb
+            || !matches!(pci.bars[0], Some(super::pci::Bar::Memory { base, wide: false, .. }) if base == mode.address)
             || inventory.function(pci).command() & 2 == 0
         {
             return None;
@@ -51,11 +55,40 @@ impl Bochs {
         let revision = read(0);
         if !matches!(revision, 0xb0c4 | 0xb0c5)
             || read(4) & 0x41 != 0x41
-            || u32::from(read(1)) != mode.width
             || u32::from(read(2)) != mode.height
             || read(3) != 32
             || read(8) != 0
             || read(9) != 0
+        {
+            return None;
+        }
+        Some((pci, revision))
+    }
+
+    /// Some GOP modes describe the requested width even when DISPI rounded
+    /// both visible and virtual width down to an eight-pixel boundary. Use
+    /// the smaller verified extent even for fixed, firmware-only scanout.
+    pub(crate) fn scanout(mut mode: Framebuffer, inventory: &super::pci::Inventory) -> Framebuffer {
+        if mode.width % 8 != 0
+            && mode.pitch == mode.width * 4
+            && Self::active(mode, inventory).is_some()
+        {
+            let width = u32::from(read(1));
+            if width >= 640 && width == mode.width & !7 && u32::from(read(6)) == width {
+                mode.width = width;
+                mode.pitch = width * 4;
+            }
+        }
+        mode
+    }
+
+    pub(crate) fn probe(
+        mode: Framebuffer,
+        inventory: &super::pci::Inventory,
+        desktop: Option<(u32, u32)>,
+    ) -> Option<Self> {
+        let (pci, revision) = Self::active(mode, inventory)?;
+        if u32::from(read(1)) != mode.width
             || u32::from(read(6)) * 4 != mode.pitch
             || mode.pitch != mode.width * 4
             || !MODES.contains(&(mode.width, mode.height))
@@ -81,7 +114,18 @@ impl Bochs {
         if mode.address.checked_add(bytes)? > 1 << 32 {
             return None;
         }
-        Some(Self { bytes, pci })
+        // A scaled boot must retain the active timing while the boot
+        // console owns scanout. Otherwise use the nearest DISPI mode.
+        let scaled_output = if desktop == Some((1366, 768)) || bytes < 1360 * 768 * 4 {
+            (mode.width, mode.height)
+        } else {
+            (1360, 768)
+        };
+        Some(Self {
+            bytes,
+            pci,
+            scaled_output,
+        })
     }
 
     pub(crate) fn pci(self) -> super::pci::Record {
@@ -108,8 +152,17 @@ impl Miniport for Bochs {
             .iter()
             .copied()
             .filter(|&(w, h)| u64::from(w) * u64::from(h) * 4 <= self.bytes)
+            .chain(core::iter::once((1366, 768)))
             .nth(index)?;
         Layout::new(width, height, width as usize * 4, Format::Bgrx).ok()
+    }
+    fn target(&self, source: Layout) -> Layout {
+        if source.dimensions() == (1366, 768) {
+            let (w, h) = self.scaled_output;
+            Layout::new(w, h, w as usize * 4, Format::Bgrx).unwrap()
+        } else {
+            source
+        }
     }
     fn program(&mut self, mode: Layout) -> bool {
         let (width, height) = mode.dimensions();

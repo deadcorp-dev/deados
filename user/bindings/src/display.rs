@@ -64,9 +64,33 @@ pub const DISP_CHANGE_BADMODE: i32 = -2;
 pub const DISP_CHANGE_NOTUPDATED: i32 = -3;
 pub const DISP_CHANGE_BADFLAGS: i32 = -4;
 pub const DISP_CHANGE_BADPARAM: i32 = -5;
-#[cfg_attr(target_arch = "x86", link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[repr(C)]
+pub struct DisplayDeviceW {
+    pub size: u32,
+    pub name: [u16; 32],
+    pub description: [u16; 128],
+    pub state: u32,
+    pub id: [u16; 128],
+    pub key: [u16; 128],
+}
+const _: () = {
+    assert!(size_of::<DisplayDeviceW>() == 840);
+    assert!(core::mem::offset_of!(DisplayDeviceW, state) == 324);
+    assert!(core::mem::offset_of!(DisplayDeviceW, key) == 584);
+};
+
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated")
+)]
 #[cfg_attr(not(target_arch = "x86"), link(name = "user32", kind = "raw-dylib"))]
 unsafe extern "system" {
+    pub fn EnumDisplayDevicesW(
+        parent: *const u16,
+        index: u32,
+        out: *mut DisplayDeviceW,
+        flags: u32,
+    ) -> i32;
     pub fn EnumDisplaySettingsW(device: *const u16, mode: u32, output: *mut DevModeW) -> i32;
     pub fn ChangeDisplaySettingsW(mode: *const DevModeW, flags: u32) -> i32;
 }

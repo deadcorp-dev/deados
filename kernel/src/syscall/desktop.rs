@@ -382,15 +382,17 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .move_window(owner, a as u32, packet)
                 .map_err(|_| ())?;
             world.present_desktop();
-            let rect = world.gui.window_rect(owner, a as u32).map_err(|_| ())?;
-            let _ = writeln!(
-                Serial::emergency(),
-                "deados: window geometry hwnd={a} rect={},{},{},{} moved=true",
-                rect.left,
-                rect.top,
-                rect.right,
-                rect.bottom
-            );
+            if crate::init::trace_gui() {
+                let rect = world.gui.window_rect(owner, a as u32).map_err(|_| ())?;
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: window geometry hwnd={a} rect={},{},{},{} moved=true",
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom
+                );
+            }
             1
         }
         abi::CLIPBOARD_CONTROL => {
@@ -628,6 +630,12 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .map_err(|_| ())?,
         ),
         abi::POINTER_CAPS => world.pointer_caps(),
+        // USER32 can identify a fixed scanout separately from its active
+        // desktop dimensions. A programmable adapter has no fixed target.
+        abi::SCREEN if a == 1 => {
+            let (w,h) = world.display.fixed_target().unwrap_or_default();
+            u64::from(w) | (u64::from(h) << 32)
+        }
         abi::SCREEN => {
             let (w, h) = world.display.dimensions();
             u64::from(w) | (u64::from(h) << 32)
@@ -819,7 +827,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             if publish {
                 world.present_desktop();
             }
-            if painting {
+            if painting && crate::init::trace_gui() {
                 let _ = writeln!(
                     Serial::emergency(),
                     "deados: paint role={} hwnd={a}",

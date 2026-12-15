@@ -22,14 +22,21 @@ and does not authenticate the kernel or modules.
   ARM64 has a separate boot path.
 
 The standard image starts in verbose mode after five seconds. **Up** and
-**Down** wrap through the menu and cancel automatic startup. Press **Enter**
-to boot the highlighted entry. **W boots immediately** with experimental
+**Down** wrap through the menu. **Left** and **Right** select a desktop
+resolution for this boot. **L** selects 1366 by 768 directly. **D** opens
+display details with the panel preference, requested output and desktop
+size. Use **D** or **Enter** to return. These keys and the arrows cancel
+automatic startup. Press **Enter** on the menu to start the highlighted row.
+On the menu, **W boots immediately** with experimental
 [USB FAT32 writes](#experimental-usb-fat32-writes) enabled for every eligible
-drive in the session. Use only disposable test disks with that option.
+drive in the session. The details page ignores W. Use only disposable test
+disks with the write option.
 
 The other choices are normal startup, a checkpoint that stops before the
 desktop, and [basic display](#desktop-display), which keeps the firmware
-mode. Verbose startup reports CPU, memory and device checkpoints after
+mode. The checkpoint leaves an on-screen summary of firmware and display
+geometry, memory, processors, PCI, storage controllers and input channels.
+Restart to leave the checkpoint. Verbose startup reports progress after
 framebuffer validation. Check the loader screen for early failures and
 COM1 (115200 baud) for kernel messages. See the [DeadBoot guide](audits/deadboot.md)
 for the image layout, troubleshooting and verification steps.
@@ -290,17 +297,39 @@ sections 3.13, 3.18, 3.24, 3.40, 3.55, 3.57, 3.64 and 5.3.3.
 
 ## Desktop display
 
-DeadBoot selects a linear BGRX framebuffer, preferring 1024 by 768.
-It accepts 640 by 480 through 8192 by 8192 with 32-bit pixels, 8-bit
-components at offsets 16, 8 and 0, and a nonzero, four-byte-aligned base.
-Pitch must be four-byte aligned and cover the visible row. The entire
-pitch times height must fit below 4 GiB. Boot MMIO checks the rounded
-mapping against retained memory, RAM and other claims. Early serial and
-framebuffer diagnostics remain separate from WIN32K. Boot retires the
-diagnostic display writer before desktop scanout starts.
+DeadBoot draws its menu in a conservative mode near 1024 by 768. The
+resolution shown in the menu is the requested desktop mode. When available,
+the first progressive preferred timing in a validated EDID base block guides
+selection. DeadBoot tries an exact match and then a smaller mode within
+one percent of the same aspect ratio. Fallbacks include the current GOP
+mode, 1366 by 768 when offered and the menu mode. The menu includes a
+**Scaled** 1366 by 768 desktop if the firmware does not offer that size.
+It uses a supported output, preferring the panel timing when available.
+An unsuccessful physical mode switch returns to the menu if the previous
+mode can be restored. A scaled request can also use that restored output.
+Zero-timeout fixture images keep the menu mode for reproducible coordinates.
 
-**BasicDisplay** keeps the firmware mode, including any row padding.
-The kernel command line option `basic-display` skips the runtime VGA probe.
+The loader accepts linear 32-bit BGRX or RGBX framebuffers from 640 by 480
+through 8192 by 8192. The base and pitch must be four-byte aligned and
+the pitch must cover the visible row. BIOS needs the entire surface below
+4 GiB. UEFI can also hand off a surface entirely above that boundary
+within the low canonical address range. The kernel checks the CPU address
+limit, aperture capacity and rounded MMIO overlap with RAM and other claims.
+Software drawing remains BGRX. The display owner converts RGBX at the
+framebuffer boundary.
+
+**BasicDisplay** keeps the physical firmware mode and its row padding.
+Open Display Properties from Start > Settings, then select Settings and
+choose a screen resolution. The software scaler can shrink desktops up to
+1366 by 768 with bilinear filtering. It enlarges smaller desktops with
+nearest-neighbor sampling. Both preserve aspect ratio and center the image.
+For example, 1366 by 768 on a 1024 by 768 output occupies 1024 by 576 with
+black bars above and below. Physical output still depends on the modes that
+the firmware exposes. Matching sizes use one-to-one pixels. Apply starts a
+15-second confirmation. Saving a choice requires a writable user profile.
+To request a larger physical mode, restart and select it in DeadBoot.
+
+The kernel option `basic-display` disables runtime hardware mode changes.
 The fixed path also handles an unmatched adapter, inconsistent mode
 registers or a refused larger mapping. If PnP rejects the Bochs service
 configuration before startup, the firmware service can still bind. A
@@ -311,8 +340,15 @@ a matching 32-bit memory BAR0 and an active linear DISPI ID4 or ID5
 mode with 32-bit tightly packed rows and zero offsets. The miniport
 owns the index and data ports at 0x1ce and 0x1cf. ID5 reports video
 memory in 64 KiB units. ID4 uses the number of complete virtual rows at
-the boot pitch. The mapping stops at the largest admitted plane. Device
+the boot pitch. When GOP reports an unaligned width but the matching DISPI
+adapter reports both widths rounded down to eight pixels, the verified
+stride takes precedence even for fixed scanout. A 1366 by 768 desktop
+can scale to the verified boot output or an aligned 1360 by 768 mode.
+The mapping stops at the largest admitted plane. Device
 Manager reports the PCI adapter when the miniport starts.
+
+The table lists physical modes that the Standard VGA driver can program.
+It also advertises 1366x768 as a scaled desktop source.
 
 | Mode group | 32-bit modes, subject to available video memory |
 | --- | --- |

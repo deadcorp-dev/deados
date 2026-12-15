@@ -5,7 +5,7 @@ use super::{bochs::Bochs, clock::ticks};
 use deados_bootinfo::Framebuffer;
 use deados_kernel::{
     graphics::{
-        adapter::{Adapter, BasicDisplay, Head, Miniport, Registry},
+        adapter::{Adapter, BasicDisplay, Head, Miniport, Registry, Viewport},
         surface::{Format, Layout},
     },
     win32k::gdi::Pixels,
@@ -29,6 +29,12 @@ impl Miniport for Port {
             Self::Vga(port) => port.mode(index),
         }
     }
+    fn target(&self, source: Layout) -> Layout {
+        match self {
+            Self::Firmware(port) => port.target(source),
+            Self::Vga(port) => port.target(source),
+        }
+    }
     fn program(&mut self, mode: Layout) -> bool {
         match self {
             Self::Firmware(port) => port.program(mode),
@@ -39,6 +45,8 @@ impl Miniport for Port {
 
 const CAPACITY: usize = deados_abi::compositor::OUTPUT_WORDS;
 static mut BACK: [u32; CAPACITY] = [0; CAPACITY];
+// All downscaled sources must have retained RAM for filter neighbors.
+const _: () = assert!(CAPACITY >= 1366 * 768 && ROWS >= 768);
 const EMPTY: (u16, u16) = (u16::MAX, 0);
 const ROWS: usize = 2048;
 
@@ -53,6 +61,8 @@ struct Statistics {
 pub(crate) struct Display {
     head: Head<Port>,
     screen: u64,
+    target: Framebuffer,
+    viewport: Option<Viewport>,
     back: &'static mut [u32],
     valid: bool,
     rows: [(u16, u16); ROWS],
@@ -65,7 +75,7 @@ impl Display {
     /// and back buffer once. Retire boot diagnostics before the first write.
     pub(crate) unsafe fn claim(mode: Framebuffer, screen: u64, bochs: Option<Bochs>) -> Self {
         let boot = Layout::new(mode.width, mode.height, mode.pitch as usize, Format::Bgrx)
-            .expect("validated boot BGRX mode");
+            .expect("validated boot geometry");
         let head = bochs
             .and_then(|vga| Head::start(Port::Vga(vga), boot))
             .or_else(|| Head::start(Port::Firmware(BasicDisplay(boot)), boot))
@@ -73,6 +83,8 @@ impl Display {
         Self {
             head,
             screen,
+            target: mode,
+            viewport: None,
             back: unsafe { &mut *(&raw mut BACK) },
             valid: false,
             rows: [EMPTY; ROWS],
@@ -97,8 +109,56 @@ impl Display {
     }
     pub(crate) fn change_mode(&mut self, width: u32, height: u32) -> bool {
         // Both programming and rollback may clear VRAM.
-        self.valid = false;
-        self.head.switch((width, height))
+        self.abort_frame();
+        if !self.head.switch((width, height)) {
+            return false;
+        }
+        self.update_viewport();
+        self.clear_borders();
+        true
+    }
+
+    /// Keep the boot console's scanout intact until start_scanout retires it.
+    /// Only switch the source here, never program a different hardware mode.
+    pub(crate) fn boot_desktop(&mut self, size: (u32, u32)) -> bool {
+        if !self.head.switch_source(size) {
+            return false;
+        }
+        self.update_viewport();
+        true
+    }
+
+    fn update_viewport(&mut self) {
+        let source = self.head.current();
+        let target = self.head.target();
+        self.viewport =
+            (source != target).then(|| Viewport::new(source, target).expect("admitted source"));
+    }
+
+    fn clear_borders(&self) {
+        let Some(viewport) = self.viewport else {
+            return;
+        };
+        let (w, h) = self.dimensions();
+        let (tw, th) = self.head.target().dimensions();
+        for y in 0..th {
+            let row = self.address(0, y);
+            let (left, right) = if y < viewport.y(0) || y >= viewport.y(h) {
+                (tw, tw)
+            } else {
+                (viewport.x(0), viewport.x(w))
+            };
+            for x in (0..left).chain(right..tw) {
+                // SAFETY: only the visible portion of the physical row.
+                unsafe { row.add(x as usize).write_volatile(0) }
+            }
+        }
+    }
+
+    pub(crate) fn fixed_target(&self) -> Option<(u32, u32)> {
+        let adapter = self.adapters().enumerate().next()?;
+        (adapter.kind == deados_kernel::graphics::adapter::Kind::BasicDisplay)
+            .then_some((self.target.width, self.target.height))
     }
 
     pub(crate) fn abort_frame(&mut self) {
@@ -112,8 +172,50 @@ impl Display {
         h as usize <= ROWS && w as usize * h as usize <= self.back.len()
     }
     fn address(&self, x: u32, y: u32) -> *mut u32 {
-        (self.screen + u64::from(y) * self.head.current().pitch() as u64 + u64::from(x) * 4)
-            as *mut u32
+        let pitch = self.head.target().pitch() as u64;
+        (self.screen + u64::from(y) * pitch + u64::from(x) * 4) as *mut u32
+    }
+
+    /// The caller bounds this span in the active desktop. On fixed hardware
+    /// scale only the changed pixels, never the framebuffer row padding.
+    fn scanout(&self, x: u32, y: u32, pixels: &[u32]) -> u64 {
+        if let Some(v) = self.viewport {
+            if v.downscales() {
+                return v.filter_span(self.back, x, y, pixels.len() as u32, |col, row, color| {
+                    // SAFETY: outward-rounded damage is clipped to the viewport.
+                    unsafe {
+                        self.address(col, row)
+                            .write_volatile(self.target.convert(color))
+                    }
+                });
+            }
+            let end = v.x(x + pixels.len() as u32);
+            let top = v.y(y);
+            let bottom = v.y(y + 1);
+            let mut left = v.x(x);
+            for (i, &pixel) in pixels.iter().enumerate() {
+                let right = v.x(x + i as u32 + 1);
+                let color = self.target.convert(pixel & 0x00ff_ffff);
+                for row in top..bottom {
+                    let start = self.address(left, row);
+                    for i in 0..right - left {
+                        // SAFETY: both edges are within the physical target.
+                        unsafe { start.add(i as usize).write_volatile(color) }
+                    }
+                }
+                left = right;
+            }
+            return u64::from((end - v.x(x)) * (bottom - top));
+        }
+        let dst = self.address(x, y);
+        for (i, &pixel) in pixels.iter().enumerate() {
+            // SAFETY: 1:1 scanout uses the validated active pitch.
+            unsafe {
+                dst.add(i)
+                    .write_volatile(self.target.convert(pixel & 0x00ff_ffff))
+            }
+        }
+        pixels.len() as u64
     }
     fn write_pixels(&mut self, x: u32, y: u32, pixels: &[u32]) {
         let (w, h) = self.dimensions();
@@ -121,12 +223,13 @@ impl Display {
             return;
         }
         let count = pixels.len().min((w - x) as usize);
-        let address = self.address(x, y);
         let row = (y * w + x) as usize;
         let buffered = self.buffered();
         if buffered && self.start.is_some() {
             if let Some(changed) = deados_kernel::graphics::present::update_row(
-                &mut self.back[row..row + count], &pixels[..count], self.valid,
+                &mut self.back[row..row + count],
+                &pixels[..count],
+                self.valid,
             ) {
                 let span = &mut self.rows[y as usize];
                 span.0 = span.0.min((x as usize + changed.start) as u16);
@@ -134,22 +237,40 @@ impl Display {
             }
             return;
         }
+        if !buffered {
+            self.stats.pixels += self.scanout(x, y, &pixels[..count]);
+            return;
+        }
         for (i, &pixel) in pixels[..count].iter().enumerate() {
             let new = pixel & 0x00ff_ffff;
-            if buffered {
-                if self.valid && self.back[row + i] == new {
-                    continue;
-                }
-                self.back[row + i] = new;
+            if self.valid && self.back[row + i] == new {
+                continue;
             }
-            // SAFETY: bounded by the validated mode and the mapped aperture.
-            unsafe { address.add(i).write_volatile(new) }
-            self.stats.pixels += 1;
+            self.back[row + i] = new;
+            self.stats.pixels += self.scanout(x + i as u32, y, core::slice::from_ref(&new));
         }
     }
     pub(crate) fn clear(&mut self, bgrx: u32) {
-        let row = [bgrx; 8192];
+        if !self.online() {
+            return;
+        }
+        self.clear_borders();
         let (w, h) = self.dimensions();
+        if self.viewport.is_some_and(Viewport::downscales) {
+            // A solid fill has no interpolation or neighbor dependencies.
+            self.back[..(w * h) as usize].fill(bgrx & 0x00ff_ffff);
+            let v = self.viewport.unwrap();
+            let color = self.target.convert(bgrx & 0x00ff_ffff);
+            for y in v.y(0)..v.y(h) {
+                for x in v.x(0)..v.x(w) {
+                    // SAFETY: inside the owned visible mode.
+                    unsafe { self.address(x, y).write_volatile(color) }
+                }
+            }
+            self.valid = true;
+            return;
+        }
+        let row = [bgrx; 8192];
         for y in 0..h {
             self.write_pixels(0, y, &row[..w as usize]);
         }
@@ -189,8 +310,13 @@ impl Pixels for Display {
         if self.valid {
             return Some(self.back[(y * w + x) as usize]);
         }
+        let (x, y) = self.viewport.map_or((x, y), |v| (v.x(x), v.y(y)));
         // SAFETY: inside the owned visible mode.
-        Some(unsafe { self.address(x, y).read_volatile() } & 0x00ff_ffff)
+        Some(
+            self.target
+                .convert(unsafe { self.address(x, y).read_volatile() })
+                & 0x00ff_ffff,
+        )
     }
     fn write(&mut self, x: u32, y: u32, bgrx: u32) {
         self.write_pixels(x, y, core::slice::from_ref(&bgrx));
@@ -214,15 +340,8 @@ impl Pixels for Display {
                     continue;
                 }
                 let offset = (y * w) as usize;
-                let dst = self.address(u32::from(left), y);
-                for (i, &pixel) in self.back[offset + left as usize..offset + right as usize]
-                    .iter()
-                    .enumerate()
-                {
-                    // SAFETY: spans are constructed only by checked writes.
-                    unsafe { dst.add(i).write_volatile(pixel) }
-                }
-                self.stats.pixels += u64::from(right - left);
+                let pixels = &self.back[offset + left as usize..offset + right as usize];
+                self.stats.pixels += self.scanout(u32::from(left), y, pixels);
             }
         }
         let elapsed = ticks().saturating_sub(start);

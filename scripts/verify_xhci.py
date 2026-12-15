@@ -16,7 +16,7 @@ def guest(iso, log, kvm, desktop=False):
     accel = ["-accel", "kvm", "-cpu", "host"] if kvm else ["-cpu", "max"]
     return [
         "qemu-system-x86_64", "-machine", "pc,i8042=off" if desktop else "pc", *accel, "-m", "1G", "-smp", "1",
-        "-vga", "std", "-display", "none", "-monitor", "stdio" if desktop else "none", "-no-reboot",
+        "-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768", "-display", "none", "-monitor", "stdio" if desktop else "none", "-no-reboot",
         "-nic", "none", "-serial", f"file:{log}", "-boot", "order=d",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         "-device", "virtio-scsi-pci,id=scsi0",

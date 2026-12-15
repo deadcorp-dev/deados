@@ -268,7 +268,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
             WM_DISPLAYCHANGE => {
                 let width = GetSystemMetrics(SM_CXSCREEN);
                 let height = GetSystemMetrics(SM_CYSCREEN);
-                MoveWindow(window, 0, 0, width, height, 1);
+                crate::resize_shell(window, 0, width, height);
                 0
             }
             WM_RBUTTONUP => {

@@ -1,4 +1,4 @@
-"""Measure a 1024x768 desktop ISO on Linux or WSL with QEMU TCG, without a disk."""
+"""Measure a diskless 1024x768 desktop ISO with QEMU on Linux or WSL."""
 import argparse
 import json
 import os
@@ -31,6 +31,100 @@ def measure_cpu(pid, name, action):
     after, end = sample()
     seconds = (after - before) / os.sysconf("SC_CLK_TCK")
     print(f"{name} {100 * seconds / (end - start):.1f}% of one core", flush=True)
+
+
+def resize(vm, stream, directory):
+    """Measure visible catch-up after a USB corner drag, independent of tracing."""
+    serial = directory / "serial.log"
+    screen = directory / "resize.ppm"
+
+    def send(command, delay=0):
+        result = request(stream, "human-monitor-command", **{"command-line": command})
+        if result:
+            raise RuntimeError(result)
+        if delay:
+            time.sleep(delay)
+
+    def edge():
+        request(stream, "screendump", filename=str(screen))
+        # Read the right and bottom borders away from the mouse cursor.
+        header, size, maximum, data = screen.read_bytes().split(b"\n", 3)
+        if (header, size, maximum) != (b"P6", b"1024 768", b"255"):
+            raise RuntimeError(f"Unexpected display {size}")
+        if len(data) != 1024 * 768 * 3:
+            raise RuntimeError(f"Unexpected resize screenshot length {len(data)}")
+        border = bytes.fromhex("808080 404040 3a6ea5")
+        row = data[300*3072:301*3072]
+        column = b"".join(data[y*3072+1200:y*3072+1203] for y in range(768))
+        right, bottom = row.rfind(border), column.rfind(border)
+        # A partial redraw can hide a border. Only accept whole RGB pixels.
+        if right < 0 or bottom < 0 or right % 3 or bottom % 3:
+            return None
+        return (right // 3 + 2, bottom // 3 + 2)
+
+    def settle(target):
+        start = time.monotonic()
+        while True:
+            position = edge()
+            if position == target:
+                return (time.monotonic() - start) * 1000
+            if time.monotonic() - start > 20:
+                raise RuntimeError(f"Expected border {target}, got {position}")
+            time.sleep(0.01)
+
+    deadline = time.monotonic() + 90
+    while "compositor present pid=" not in serial.read_text(errors="replace"):
+        if vm.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError("Desktop did not start")
+        time.sleep(0.1)
+    time.sleep(1)
+    # From center to My Computer. Large USB deltas use 2x pointer gain.
+    for dx, dy in [(-75, -75), (-75, -75), (-75, -25), (-8, 0)]:
+        send(f"mouse_move {dx} {dy}", 0.1)
+    for _ in range(2):
+        send("mouse_button 1", 0.055)
+        send("mouse_button 0", 0.075)
+    settle((735, 520))
+    time.sleep(0.5)
+    for dx, dy in [(75, 75)] * 3 + [(75, 17), (43, 0)]:
+        send(f"mouse_move {dx} {dy}", 0.1)
+
+    for sign, target in [(1, (825, 610)), (-1, (735, 520))]:
+        send("mouse_button 1", 0.15)
+        start = time.monotonic()
+        for step in range(90):
+            send(f"mouse_move {sign} {sign}", 0.008)
+            if step == 44:
+                middle = edge()
+                if middle is None:
+                    raise RuntimeError("Missing window border in mid-drag screenshot")
+        send("mouse_button 0")
+        duration = time.monotonic() - start
+        lag = settle(target)
+        print(f"Resize to {target}, mid-drag {middle}, input {duration:.3f}s, "
+              f"release to visible border {lag:.1f} ms", flush=True)
+        time.sleep(0.4)
+
+    # Measure sustained live sizing with one outstanding input at a time.
+    # This includes the cost of checking both visible edges via QMP.
+    send("mouse_button 1", 0.15)
+    started = time.monotonic()
+    delta = 0
+    for step in [1] * 16 + [-1] * 16:
+        send(f"mouse_move {step} {step}")
+        delta += step
+        settle((735 + delta, 520 + delta))
+    print(f"32 live border updates in {time.monotonic() - started:.3f}s", flush=True)
+    send("mouse_move 25 25")
+    settle((785, 570))
+    send("sendkey esc 75", 0.12)
+    send("mouse_button 0")
+    settle((735, 520))
+    time.sleep(0.3)
+    log = serial.read_text(errors="replace")
+    if edge() != (735, 520) or any(t in log for t in ("input refused", "compositor detached", "panic")):
+        raise RuntimeError("Resize did not finish cleanly")
+    print("Escape restored the original window", flush=True)
 
 
 def exercise(vm, stream, directory):
@@ -120,19 +214,25 @@ def exercise(vm, stream, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
+    parser.add_argument("--resize", action="store_true", help="Exercise Explorer corner sizing with USB input")
+    parser.add_argument("--kvm", action="store_true", help="Use KVM instead of TCG")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         directory = Path(work)
         qmp = directory / "qmp"
         command = [
-            "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-cpu", "max",
-            "-smp", "2", "-m", "512M", "-vga", "std", "-boot", "order=d",
+            "qemu-system-x86_64", "-machine", "q35,i8042=off" if args.resize else "pc",
+            "-accel", "kvm" if args.kvm else "tcg", "-cpu", "host" if args.kvm else "max",
+            "-smp", "2", "-m", "512M", "-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768", "-boot", "order=d",
             "-cdrom", str(args.iso.resolve(strict=True)), "-nic", "none", "-display", "none",
             "-serial", f"file:{directory / 'serial.log'}", "-qmp", f"unix:{qmp},server=on,wait=off",
             "-monitor", "none", "-no-reboot", "-audiodev",
             f"wav,id=sink,path={directory / 'audio.wav'},out.frequency=48000",
             "-device", "intel-hda,id=sound", "-device", "hda-output,bus=sound.0,audiodev=sink",
         ]
+        if args.resize:
+            command += ["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,bus=hc.0,port=1",
+                        "-device", "usb-mouse,bus=hc.0,port=2"]
         with subprocess.Popen(command) as vm, socket.socket(socket.AF_UNIX) as client:
             try:
                 client.settimeout(20)
@@ -149,7 +249,7 @@ def main():
                 with client.makefile("rwb", buffering=0) as stream:
                     stream.readline()
                     request(stream, "qmp_capabilities")
-                    exercise(vm, stream, directory)
+                    (resize if args.resize else exercise)(vm, stream, directory)
                     request(stream, "quit")
             finally:
                 if vm.poll() is None:

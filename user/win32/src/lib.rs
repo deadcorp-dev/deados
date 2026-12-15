@@ -1571,11 +1571,15 @@ pub unsafe extern "system" fn FillRect(dc: Handle, rect: *const Rect, brush: Han
     if let Some(result) = bitmap::fill(dc, unsafe { *rect }, brush) {
         return result;
     }
+    i32::from(fill_window(dc, unsafe { *rect }, brush))
+}
+
+fn fill_window(dc: Handle, rect: Rect, brush: Handle) -> bool {
     let fill = abi::Fill {
-        rect: unsafe { *rect },
+        rect,
         brush: brush as u64,
     };
-    i32::from(native(abi::FILL, dc as u64, (&raw const fill) as u64, 0) != u64::MAX)
+    native(abi::FILL, dc as u64, (&raw const fill) as u64, 0) != u64::MAX
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateSolidBrush(value: u32) -> Handle {

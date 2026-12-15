@@ -6,6 +6,7 @@ mod menu;
 
 use core::{arch::asm, ptr, slice};
 use deados_bootinfo::{Framebuffer, Region};
+use deados_deadboot::video::{self, Modes};
 use deados_deadboot::{BASE, Handoff, INFO, LARGE, PAGE, Package, Result, bios_range};
 
 const BUFFER: usize = 0x5200;
@@ -148,7 +149,13 @@ fn mode_info(id: u16, linear: bool) -> Option<Framebuffer> {
     let data = unsafe { (BUFFER as *const [u8; 256]).read() };
     let word = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]) as u32;
     let masks = if linear { 54 } else { 31 };
+    let rgb = match data[masks..masks + 6] {
+        [8, 16, 8, 8, 8, 0] => false,
+        [8, 0, 8, 8, 8, 16] => true,
+        _ => return None,
+    };
     let frame = Framebuffer {
+        rgb,
         width: word(18),
         height: word(20),
         address: u32::from_le_bytes(data[40..44].try_into().unwrap()) as u64,
@@ -157,7 +164,6 @@ fn mode_info(id: u16, linear: bool) -> Option<Framebuffer> {
     (word(0) & 0x91 == 0x91
         && data[25] == 32
         && data[27] == 6
-        && data[masks..masks + 6] == [8, 16, 8, 8, 8, 0]
         && (640..=8192).contains(&frame.width)
         && (480..=8192).contains(&frame.height)
         && frame.pitch >= 4 * frame.width
@@ -168,7 +174,10 @@ fn mode_info(id: u16, linear: bool) -> Option<Framebuffer> {
         .then_some(frame)
 }
 
-fn display(map: &[Region]) -> Result<Framebuffer> {
+fn display<'a>(
+    map: &[Region],
+    package: &Package<'a>,
+) -> Result<(&'a str, Framebuffer, video::Size)> {
     unsafe {
         (BUFFER as *mut u8).write_bytes(0, 512);
         (BUFFER as *mut [u8; 4]).write(*b"VBE2");
@@ -191,31 +200,50 @@ fn display(map: &[Region]) -> Result<Framebuffer> {
             break;
         }
     }
-    let mut best = None;
-    for id in modes.into_iter().take_while(|&id| id != 0xffff) {
-        if let Some(frame) = mode_info(id, linear) {
-            if map
-                .iter()
+    // VBE/DDC 4F15h, read the base EDID of controller zero. Read
+    // before reusing the BIOS buffer for mode information.
+    let panel = if call(0x10, 0x4f15, 1, 0, 0)[0] as u16 == 0x4f {
+        video::preferred(&unsafe { (BUFFER as *const [u8; 128]).read() })
+    } else {
+        None
+    };
+    let checked = |id| {
+        mode_info(id, linear).filter(|frame| {
+            !map.iter()
                 .any(|r| r.usable() && r.overlaps(frame.address, frame.end()))
-            {
-                continue;
-            }
-            let score = frame.width.abs_diff(1024) + frame.height.abs_diff(768);
-            if best.is_none_or(|(s, _, _)| score < s) {
-                best = Some((score, id, frame))
-            }
-            if score == 0 {
-                break;
-            }
+        })
+    };
+    let mut choices = Modes::new();
+    for id in modes.into_iter().take_while(|&id| id != 0xffff) {
+        if let Some(frame) = checked(id) {
+            choices.add(id as u32, (frame.width, frame.height));
         }
     }
-    let (_, id, frame) = best.ok_or("no compatible VBE graphics mode")?;
-    if call(0x10, 0x4f02, id as u32 | 0x4000, 0, 0)[0] as u16 != 0x4f {
-        return Err("VBE switch failed");
+    // A successful set must be followed by a matching current VBE mode.
+    unsafe {
+        menu::choose(
+            &choices,
+            panel,
+            None,
+            |mode| {
+                if call(0x10, 0x4f02, mode.id | 0x4000, 0, 0)[0] as u16 != 0x4f {
+                    return None;
+                }
+                let [status, active, ..] = call(0x10, 0x4f03, 0, 0, 0);
+                if status as u16 != 0x4f || active & 0x3fff != mode.id {
+                    return None;
+                }
+                checked(mode.id as u16).filter(|f| (f.width, f.height) == mode.size)
+            },
+            "x64 BIOS",
+            package,
+            key,
+            || {
+                call(0x15, 0x8600, 0, 0, 50000);
+            },
+        )
     }
-    Ok(frame)
 }
-
 fn key() -> Option<menu::Key> {
     if call(0x16, 0x100, 0, 0, 0)[4] & ZERO != 0 {
         return None;
@@ -223,15 +251,19 @@ fn key() -> Option<menu::Key> {
     let code = call(0x16, 0, 0, 0, 0)[0] as u16;
     match (code >> 8, code as u8) {
         (_, 13) => Some(menu::Key::Enter),
+        (_, 68 | 100) => Some(menu::Key::Details),
+        (_, 76 | 108) => Some(menu::Key::Laptop),
         (_, 87 | 119) => Some(menu::Key::Write),
         (72, _) => Some(menu::Key::Up),
         (80, _) => Some(menu::Key::Down),
+        (75, _) => Some(menu::Key::Left),
+        (77, _) => Some(menu::Key::Right),
         _ => None,
     }
 }
 
 fn boot() -> Result<()> {
-    print("DeadBoot: reading DEADOS.BIN\r\n");
+    print("DeadOS: loading system files\r\n");
     let mut regions = [Region {
         base: 0,
         length: 0,
@@ -247,12 +279,7 @@ fn boot() -> Result<()> {
     // Distinct E820-checked ranges above the low loader workspace.
     let image = unsafe { slice::from_raw_parts_mut(address as *mut u8, package.kernel.size) };
     let launch = package.kernel.load(image, address)?;
-    let frame = display(map)?;
-    let command = unsafe {
-        menu::choose(frame, "x64 BIOS", &package, key, || {
-            call(0x15, 0x8600, 0, 0, 50000);
-        })
-    };
+    let (command, frame, desktop) = display(map, &package)?;
     let info = unsafe { slice::from_raw_parts_mut(info_address as *mut u8, INFO) };
     let mut handoff = Handoff::new(
         info,
@@ -261,6 +288,7 @@ fn boot() -> Result<()> {
         deados_bootinfo::Firmware::Bios,
         rsdp(),
     )?;
+    handoff.desktop(desktop)?;
     package.modules(&mut handoff, archive)?;
     handoff.finish(map.iter().copied())?;
     // The active 4 GiB identity map covers the low entry and root.

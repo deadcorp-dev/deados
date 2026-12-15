@@ -107,3 +107,47 @@ disjoint retries, layer retirement, padding bytes and invalidated rows.
 The compatibility checks could overlap on the host. No physical adapter
 or external display driver was tested. The work changes the private
 software compositor and adds no public Windows graphics interfaces.
+
+## Live window resizing on 2026-12-15
+
+Run the diskless [guest check](../../scripts/verify_compositor.py) with
+`python3 scripts/verify_compositor.py <iso> --resize --kvm`. The timing
+runs used QEMU/KVM, Q35, two vCPUs, 512 MiB, Standard VGA at 1024 by 768,
+xHCI USB keyboard and mouse, and no i8042. Guests ran one at a time.
+The baseline was the uncommitted laptop test image on top of 546dc77.
+The final release test ISO used cached unchanged resource objects and the
+same Windows SDK Explorer resource as the baseline.
+
+The test opens My Computer and injects 90 small diagonal moves each way
+with 8 ms between requests. Each burst took about 1.1 seconds including
+monitor round trips. It checks both window edges in a screenshot halfway
+through each burst, then polls for the final edges after button release.
+The separate 32-step drag waits for both borders after every input. These
+are observed guest screen timings including capture and polling overhead.
+
+| Build | Grow after release | Shrink after release | 32 live updates |
+| --- | ---: | ---: | ---: |
+| Laptop baseline | 6823.5 ms | 6929.7 ms | 3.031 s |
+| Queue, surface copies and serial logging | 14.7 ms | 38.8 ms | 1.622 s |
+| Also submit clipped solid fills by rectangle, run 1 | 17.5 ms | 16.6 ms | 1.325 s |
+| Same final image, run 2 | 14.4 ms | 15.3 ms | 1.181 s |
+
+The baseline had advanced 7 of 45 pixels at the first midpoint. Both
+final runs had advanced 45. Escape restored the original window in each
+run. The two optimized builds produced matching Explorer screenshots
+before resizing, after growing and after closing except for the clock.
+A separate OVMF guest resized Explorer on a 1366 by 768 desktop scaled to
+1360 by 768. A Notepad upper-left drag retained the edited text and focus,
+and the next keystroke appeared in the document.
+
+The host regression observed the oldest pending nonclient move before the
+fix. Afterward the latest unread position was observed while preserving
+peeked messages, application posts and release. A second test compares
+overlapping row moves against an immutable copy across pitches and base
+offsets. The host workspace passed 519 library tests with 15 ignored.
+Use the kernel option `trace-gui` to restore synchronous per-move and
+per-paint serial traces for diagnostics. These measurements do not cover
+a physical laptop.
+
+Final ISO SHA-256
+`b6b444c7adb427f3ca138bc58828e6885021cc4a1c9ea99d881d61c2bf0df742`.

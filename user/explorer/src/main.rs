@@ -26,6 +26,26 @@ use win32::*;
 
 /// Classic single-row taskbar at 96 DPI.
 pub const HEIGHT: i32 = 28;
+
+// Both shell surfaces redraw in full. Retaining their old overlap during
+// a resize can leave a second build label or clock at the former edge.
+unsafe fn resize_shell(window: Handle, y: i32, width: i32, height: i32) {
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_NOCOPYBITS: u32 = 0x0100;
+    unsafe {
+        SetWindowPos(
+            window,
+            core::ptr::null_mut(),
+            0,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        );
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Press {
     None,
@@ -149,7 +169,7 @@ unsafe extern "system" fn taskbar(
                 let width = GetSystemMetrics(SM_CXSCREEN);
                 let height = GetSystemMetrics(SM_CYSCREEN);
                 menu::set_top(height - HEIGHT);
-                MoveWindow(window, 0, height - HEIGHT, width, HEIGHT, 1);
+                resize_shell(window, height - HEIGHT, width, HEIGHT);
                 0
             }
             WM_CREATE => {

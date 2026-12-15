@@ -1,6 +1,6 @@
 //! Single framebuffer display. No device-context projection or CCD path database.
 use crate::{Handle, Rect, SetLastError, display, equal, geometry, wide};
-use deados_bindings::display::DevModeW;
+use deados_bindings::display::{DevModeW, DisplayDeviceW};
 
 fn nonempty(r: Rect) -> bool {
     r.left < r.right && r.top < r.bottom
@@ -52,20 +52,6 @@ pub unsafe extern "system" fn EnumDisplayMonitors(
     i32::from(unsafe { callback(geometry::PRIMARY, 0, &mut area, data) } != 0)
 }
 
-#[repr(C)]
-pub struct DisplayDeviceW {
-    size: u32,
-    name: [u16; 32],
-    description: [u16; 128],
-    state: u32,
-    id: [u16; 128],
-    key: [u16; 128],
-}
-const _: () = {
-    assert!(size_of::<DisplayDeviceW>() == 840);
-    assert!(core::mem::offset_of!(DisplayDeviceW, state) == 324);
-    assert!(core::mem::offset_of!(DisplayDeviceW, key) == 584);
-};
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn EnumDisplayDevicesW(
     parent: *const u16,
@@ -87,8 +73,23 @@ pub unsafe extern "system" fn EnumDisplayDevicesW(
     let adapter = wide::<13>("\\\\.\\DISPLAY1\0");
     let mut device: DisplayDeviceW = unsafe { core::mem::zeroed() };
     device.size = size_of::<DisplayDeviceW>() as u32;
+    let fixed = crate::native(deados_abi::SCREEN, 1, 0, 0);
+    let description;
     let (name, label, state) = if parent.is_null() {
-        ("\\\\.\\DISPLAY1", "DeadOS framebuffer", 5)
+        (
+            "\\\\.\\DISPLAY1",
+            if fixed == 0 {
+                "Bochs Graphics Adapter (QEMU Standard VGA)"
+            } else {
+                description = alloc::format!(
+                    "Firmware {} x {} (other sizes scaled)",
+                    fixed as u32,
+                    fixed >> 32
+                );
+                description.as_str()
+            },
+            5,
+        )
     } else if unsafe { equal(parent, adapter.as_ptr()) } {
         ("\\\\.\\DISPLAY1\\Monitor0", "Generic Monitor", 1)
     } else {

@@ -32,6 +32,18 @@ pub const GOP: Guid = Guid(
     0x4a38,
     [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
 );
+pub const EDID_ACTIVE: Guid = Guid(
+    0xbd8c1056,
+    0x9f36,
+    0x44ec,
+    [0x92, 0xa8, 0xa6, 0x33, 0x7f, 0x81, 0x79, 0x86],
+);
+#[repr(C)]
+pub struct Edid {
+    pub size: u32,
+    pub data: *const u8,
+}
+const _: () = assert!(size_of::<Edid>() == 16 && offset_of!(Edid, data) == 8);
 pub const ACPI2: Guid = Guid(
     0x8868e871,
     0xe4f1,
@@ -102,7 +114,11 @@ pub struct Services {
     pub free_pool: unsafe extern "efiapi" fn(Handle) -> Status,
     events: [usize; 9],
     pub handle: unsafe extern "efiapi" fn(Handle, *const Guid, *mut Handle) -> Status,
-    protocols: [usize; 9],
+    reserved: usize,
+    register_notify: usize,
+    pub locate_handle:
+        unsafe extern "efiapi" fn(u32, *const Guid, Handle, *mut usize, *mut Handle) -> Status,
+    protocols: [usize; 6],
     pub exit: unsafe extern "efiapi" fn(Handle, usize) -> Status,
     next: usize,
     pub stall: unsafe extern "efiapi" fn(usize) -> Status,
@@ -162,6 +178,7 @@ const _: () = assert!(
         && offset_of!(System, services) == 96
         && offset_of!(Services, allocate) == 40
         && offset_of!(Services, handle) == 152
+        && offset_of!(Services, locate_handle) == 176
         && offset_of!(Services, exit) == 232
         && offset_of!(Services, stall) == 248
         && offset_of!(Services, locate) == 320

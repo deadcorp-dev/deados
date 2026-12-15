@@ -75,11 +75,140 @@ impl Registry {
 pub trait Miniport {
     fn adapter(&self) -> Adapter;
     fn mode(&self, index: usize) -> Option<Layout>;
+    /// The desktop can live in RAM at a different size from scanout.
+    fn target(&self, source: Layout) -> Layout {
+        source
+    }
     /// Success requires readback of geometry, stride and format.
     fn program(&mut self, mode: Layout) -> bool;
 }
 
+/// A fixed firmware target with a software-scaled desktop source. The
+/// boot size always comes first, including its original pitch.
 pub struct BasicDisplay(pub Layout);
+
+const DESKTOPS: &[(u32, u32)] = &[
+    (800, 600),
+    (960, 540),
+    (1024, 576),
+    (1024, 768),
+    (1152, 648),
+    (1280, 720),
+    (1280, 800),
+    (1280, 960),
+    (1280, 1024),
+    (1360, 768),
+    (1366, 768),
+    (1440, 900),
+    (1600, 900),
+    (1680, 1050),
+    (1920, 1080),
+];
+
+/// Allow bounded downscaling even on firmware limited to 1024 x 768.
+/// Larger desktops still require a sufficiently large physical target.
+fn fits_desktop((w, h): (u32, u32), (tw, th): (u32, u32)) -> bool {
+    (w <= tw && h <= th) || (w <= 1366 && h <= 768)
+}
+
+/// Center a scaled source in the firmware target. Map both edges of
+/// each damaged interval with the same rounding to avoid gaps and seams.
+#[derive(Clone, Copy, Debug)]
+pub struct Viewport {
+    source: (u32, u32),
+    origin: (u32, u32),
+    size: (u32, u32),
+}
+
+impl Viewport {
+    pub fn new(source: Layout, target: Layout) -> Option<Self> {
+        let (w, h) = source.dimensions();
+        let (tw, th) = target.dimensions();
+        if !fits_desktop((w, h), (tw, th)) {
+            return None;
+        }
+        let width = tw.min((th * w + h / 2) / h);
+        let height = th.min((tw * h + w / 2) / w);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some(Self {
+            source: (w, h),
+            origin: ((tw - width) / 2, (th - height) / 2),
+            size: (width, height),
+        })
+    }
+
+    pub fn downscales(self) -> bool {
+        self.size.0 < self.source.0 || self.size.1 < self.source.1
+    }
+
+    /// Bilinear sampling at target pixel centers keeps thin glyphs visible
+    /// when a source column or row would otherwise disappear. Round damage
+    /// outwards so either neighbor updates each shared sample.
+    pub fn filter_span(
+        self,
+        pixels: &[u32],
+        x: u32,
+        y: u32,
+        count: u32,
+        mut put: impl FnMut(u32, u32, u32),
+    ) -> u64 {
+        fn sample(i: u32, source: u32, size: u32) -> (usize, usize, u32) {
+            // Downscaled sources are bounded by 1366 x 768. Preserve eight
+            // fractional bits until the filter is applied.
+            let fixed = ((2 * i + 1) * source - size) * 128 / size;
+            let a = fixed >> 8;
+            (a as usize, (a + 1).min(source - 1) as usize, fixed & 255)
+        }
+        fn blend(a: u32, b: u32, fraction: u32) -> u32 {
+            let channel =
+                |mask| (((a & mask) * (256 - fraction) + (b & mask) * fraction) >> 8) & mask;
+            channel(0xff00ff) | channel(0x00ff00)
+        }
+        let (w, h) = self.source;
+        let (tw, th) = self.size;
+        let left = x * tw / w;
+        let right = ((x + count) * tw).div_ceil(w);
+        let top = y * th / h;
+        let bottom = ((y + 1) * th).div_ceil(h);
+        for row in top..bottom {
+            let (a, b, fy) = sample(row, h, th);
+            let above = &pixels[a * w as usize..][..w as usize];
+            let below = &pixels[b * w as usize..][..w as usize];
+            for col in left..right {
+                let (i, j, fx) = sample(col, w, tw);
+                let color = blend(
+                    blend(above[i], above[j], fx),
+                    blend(below[i], below[j], fx),
+                    fy,
+                );
+                put(self.origin.0 + col, self.origin.1 + row, color);
+            }
+        }
+        u64::from((right - left) * (bottom - top))
+    }
+
+    // When shrinking, the last source edge before the limit must still
+    // address a visible pixel. Some intervals collapse to zero width.
+    #[inline]
+    fn edge(edge: u32, size: u32, source: u32) -> u32 {
+        if size < source {
+            edge * size / source
+        } else {
+            (edge * size).div_ceil(source)
+        }
+    }
+
+    #[inline]
+    pub fn x(self, edge: u32) -> u32 {
+        self.origin.0 + Self::edge(edge, self.size.0, self.source.0)
+    }
+    #[inline]
+    pub fn y(self, edge: u32) -> u32 {
+        self.origin.1 + Self::edge(edge, self.size.1, self.source.1)
+    }
+}
 
 impl Miniport for BasicDisplay {
     fn adapter(&self) -> Adapter {
@@ -89,7 +218,19 @@ impl Miniport for BasicDisplay {
         }
     }
     fn mode(&self, index: usize) -> Option<Layout> {
-        (index == 0).then_some(self.0)
+        if index == 0 {
+            return Some(self.0);
+        }
+        let (tw, th) = self.0.dimensions();
+        let (w, h) = DESKTOPS
+            .iter()
+            .copied()
+            .filter(|&(w, h)| fits_desktop((w, h), (tw, th)) && (w, h) != (tw, th))
+            .nth(index - 1)?;
+        Layout::new(w, h, w as usize * 4, Format::Bgrx).ok()
+    }
+    fn target(&self, _: Layout) -> Layout {
+        self.0
     }
     fn program(&mut self, mode: Layout) -> bool {
         mode == self.0
@@ -143,13 +284,20 @@ impl<M: Miniport> Head<M> {
         self.current
     }
 
+    pub fn target(&self) -> Layout {
+        self.port.target(self.current)
+    }
+
     pub fn mode(&self, index: usize) -> Option<Layout> {
         // A stopped miniport must be started again before programming.
         self.registry.enumerate().next()?;
         let layout = self.port.mode(index)?;
+        let target = self.port.target(layout);
         (layout.format() == Format::Bgrx
-            && layout.bytes() as u64 <= self.port.adapter().framebuffer_bytes)
-            .then_some(layout)
+            && target.format() == Format::Bgrx
+            && target.bytes() as u64 <= self.port.adapter().framebuffer_bytes
+            && (layout == target || Viewport::new(layout, target).is_some()))
+        .then_some(layout)
     }
 
     pub fn layout(&self, size: (u32, u32)) -> Option<Layout> {
@@ -158,19 +306,34 @@ impl<M: Miniport> Head<M> {
             .find(|m| m.dimensions() == size)
     }
 
+    /// A borrowed boot framebuffer cannot be reprogrammed during handoff.
+    pub fn switch_source(&mut self, size: (u32, u32)) -> bool {
+        let Some(mode) = self.layout(size) else {
+            return false;
+        };
+        if self.registry.path.is_none() || self.port.target(mode) != self.target() {
+            return false;
+        }
+        self.publish(mode);
+        true
+    }
+
     pub fn switch(&mut self, size: (u32, u32)) -> bool {
         let Some(mode) = self.layout(size) else {
             return false;
         };
-        if self.registry.path.is_some() && self.current == mode {
-            return true;
-        }
-        self.registry.path = None;
-        if self.port.program(mode) {
+        let target = self.port.target(mode);
+        let previous = self.target();
+        if self.registry.path.is_some() && target == previous {
             self.publish(mode);
             return true;
         }
-        if self.port.program(self.current) {
+        self.registry.path = None;
+        if self.port.program(target) {
+            self.publish(mode);
+            return true;
+        }
+        if self.port.program(previous) {
             self.publish(self.current);
         }
         // On double failure block MMIO. A later switch may reestablish it.
@@ -228,9 +391,89 @@ mod tests {
     }
 
     #[test]
+    fn laptop_firmware_preserves_target_and_maps_every_source_pixel() {
+        let panel = Layout::new(1366, 768, 5632, Format::Bgrx).unwrap();
+        let mut head = Head::start(BasicDisplay(panel), panel).unwrap();
+        assert_eq!(head.mode(0), Some(panel));
+        assert!(head.switch((1280, 720)));
+        let v = Viewport::new(head.current(), panel).unwrap();
+        assert_eq!((v.x(0), v.y(0), v.x(1280), v.y(720)), (0, 0, 1365, 768));
+        assert!((0..1280).all(|x| v.x(x + 1) > v.x(x)));
+        assert!((0..720).all(|y| v.y(y + 1) > v.y(y)));
+        assert!(!head.switch((1600, 900)));
+        assert_eq!(head.current().dimensions(), (1280, 720));
+        assert!(head.switch((1024, 768)));
+        let v = Viewport::new(head.current(), panel).unwrap();
+        assert_eq!((v.x(0), v.x(1024), v.y(768)), (171, 1195, 768));
+        assert!(head.switch((1366, 768)));
+        assert_eq!(head.current(), panel);
+        assert!(head.stop());
+    }
+
+    #[test]
+    fn widescreen_desktop_can_exceed_fixed_aperture() {
+        for (width, height) in [(1024, 768), (1280, 720), (1360, 768), (1366, 768)] {
+            let target = Layout::new(width, height, width as usize * 4, Format::Bgrx).unwrap();
+            let mut head = Head::start(BasicDisplay(target), target).unwrap();
+            assert!(head.switch_source((1366, 768)));
+            assert_eq!(head.target(), target);
+            let v = Viewport::new(head.current(), target).unwrap();
+            let modes = (0..).map_while(|i| head.mode(i));
+            assert_eq!(modes.filter(|m| m.dimensions() == (1366, 768)).count(), 1);
+            assert!(v.x(1366) <= width && v.y(768) <= height);
+            for x in 0..1366 {
+                assert!(v.x(x) <= v.x(x + 1));
+                assert!(v.x(x) < width);
+            }
+            for y in 0..768 {
+                assert!(v.y(y) <= v.y(y + 1));
+                assert!(v.y(y) < height);
+            }
+            if width == 1024 {
+                assert_eq!((v.x(0), v.y(0), v.x(1366), v.y(768)), (0, 96, 1024, 672));
+            }
+            assert!(head.stop());
+            assert_eq!(head.current(), target);
+        }
+    }
+
+    #[test]
+    fn filtered_damage_matches_full_redraw_including_edges() {
+        let src = Layout::new(8, 6, 32, Format::Bgrx).unwrap();
+        let dst = Layout::new(6, 6, 32, Format::Bgrx).unwrap();
+        let v = Viewport::new(src, dst).unwrap();
+        assert!(v.downscales());
+        let mut pixels = [0; 48];
+        let mut updated = [0x123456; 48];
+        for y in 0..6 {
+            v.filter_span(&pixels, 0, y, 8, |x, y, c| {
+                updated[(y * 8 + x) as usize] = c
+            });
+        }
+        for i in 0..48 {
+            pixels[i] = if i % 2 == 0 { 0xffffff } else { 0xff00 };
+            v.filter_span(&pixels, i as u32 % 8, i as u32 / 8, 1, |x, y, c| {
+                updated[(y * 8 + x) as usize] = c;
+            });
+            let mut reference = [0x123456; 48];
+            for y in 0..6 {
+                v.filter_span(&pixels, 0, y, 8, |x, y, c| {
+                    reference[(y * 8 + x) as usize] = c
+                });
+            }
+            assert_eq!(updated, reference);
+        }
+        assert!(updated[0] != 0xffffff && updated[0] != 0xff00);
+        for row in updated.chunks_exact(8) {
+            assert_eq!(&row[6..], &[0x123456; 2]);
+        }
+    }
+
+    #[test]
     fn rollback_and_recovery_only_publish_confirmed_paths() {
         let mut h = Head::start(Port(1), mode(800)).unwrap();
         assert!(h.mode(2).is_none());
+        assert!(!h.switch_source((1024, 600)));
         assert!(!h.switch((1280, 600)));
         assert!(!h.switch((1024, 600)));
         assert_eq!(h.registry.path().unwrap().primary, mode(800));

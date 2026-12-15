@@ -8,6 +8,7 @@ extern crate std;
 mod tests;
 
 use deados_bootinfo::{BootInfo, Framebuffer, Region};
+pub mod video;
 pub type Result<T> = core::result::Result<T, &'static str>;
 pub const PAGE: usize = 4096;
 pub const LARGE: usize = 2 << 20;
@@ -304,6 +305,9 @@ impl<'a> Handoff<'a> {
         fb[12..16].copy_from_slice(&frame.width.to_le_bytes());
         fb[16..20].copy_from_slice(&frame.height.to_le_bytes());
         fb[20..].copy_from_slice(&[32, 1, 0, 0, 16, 8, 8, 8, 0, 8]);
+        if frame.rgb {
+            fb.swap(24, 28);
+        }
         if let Some(data) = rsdp {
             if !matches!(data.len(), 20 | 36) {
                 return Err("invalid RSDP length");
@@ -312,6 +316,12 @@ impl<'a> Handoff<'a> {
                 .copy_from_slice(data);
         }
         Ok(out)
+    }
+    pub fn desktop(&mut self, (width, height): video::Size) -> Result<()> {
+        let data = self.tag(deados_bootinfo::DESKTOP_TAG, 8)?;
+        data[..4].copy_from_slice(&width.to_le_bytes());
+        data[4..].copy_from_slice(&height.to_le_bytes());
+        Ok(())
     }
     fn tag(&mut self, kind: u32, len: usize) -> Result<&mut [u8]> {
         let size = len.checked_add(8).ok_or("tag overflow")?;

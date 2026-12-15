@@ -44,12 +44,11 @@ impl Drop for Guard {
 
 impl Console {
     fn pixel(&self, x: u32, y: u32, color: u32) {
-        let address =
-            self.screen + u64::from(y) * u64::from(self.mode.pitch) + u64::from(x) * 4;
+        let address = self.screen + u64::from(y) * u64::from(self.mode.pitch) + u64::from(x) * 4;
         // SAFETY: begin admits the exact mapped framebuffer. Callers bound
         // coordinates to its dimensions, and the guard excludes other writers.
         unsafe {
-            (address as *mut u32).write_volatile(color);
+            (address as *mut u32).write_volatile(self.mode.convert(color));
         }
     }
 
@@ -110,7 +109,7 @@ impl Write for Console {
     }
 }
 
-/// The boot CPU lends the already mapped, admitted BGRX framebuffer once.
+/// The boot CPU lends the already mapped, admitted framebuffer once.
 /// No normal display access is permitted until finish retires this loan.
 pub(crate) unsafe fn begin(mode: Framebuffer, screen: u64) {
     if mode.width < 8 || mode.height < 32 {
@@ -128,6 +127,16 @@ pub(crate) unsafe fn begin(mode: Framebuffer, screen: u64) {
     let _ = writeln!(console, "DeadOS - verbose boot diagnostics\n");
     unsafe {
         (&raw mut CONSOLE).write(Some(console));
+    }
+}
+
+/// Start the terminal report on a fresh page so it survives a long device log.
+pub(crate) fn checkpoint() {
+    if let Some(_guard) = Guard::acquire() {
+        // SAFETY: the guard exclusively borrows the active console, if any.
+        if let Some(console) = unsafe { (&mut *(&raw mut CONSOLE)).as_mut() } {
+            console.clear();
+        }
     }
 }
 
