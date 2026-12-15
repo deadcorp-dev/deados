@@ -1,10 +1,11 @@
 ENTRY(_start)
-/* The image runs in the top 2 GiB (-Ccode-model=kernel). Only the Multiboot
- * header and the 32-bit pre-paging entry are linked at their load address. */
+/* The image runs in the top 2 GiB (-Ccode-model=kernel). The DeadBoot
+ * entry and legacy Multiboot bootstrap run under identity mappings. */
 KERNEL_VMA = 0xFFFFFFFF80000000;
 SECTIONS {
     . = 1M;
     __kernel_physical_start = .;
+    .deadboot : { KEEP(*(.deadboot)) }
     .multiboot ALIGN(8) : { KEEP(*(.multiboot)) }
     .boot ALIGN(16) : { *(.text.boot) *(.rodata.boot) }
     . = ALIGN(4K) + KERNEL_VMA;

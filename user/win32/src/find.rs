@@ -153,7 +153,7 @@ fn open_directory(native: &[u16]) -> Result<Handle, u32> {
 }
 
 pub(crate) fn exact_entry(parent: &[u16], name: &[u16]) -> Result<FindDataW, u32> {
-    if name.len() > 128 {
+    if name.len() > deados_filename::MAX_EXPRESSION {
         return Err(206);
     }
     if name.is_empty()
@@ -200,7 +200,7 @@ pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut Fin
             Some(at) => (&input[..=at], &input[at + 1..]),
             None => (&[][..], input),
         };
-        if mask.is_empty() || mask.len() > 128 {
+        if mask.is_empty() || mask.len() > deados_filename::MAX_EXPRESSION {
             failure(123);
             return usize::MAX;
         }
@@ -245,7 +245,7 @@ pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut Fin
                 return usize::MAX;
             }
         };
-        let mut expression = [0u16; 128];
+        let mut expression = [0u16; deados_filename::MAX_EXPRESSION];
         let count = match deados_filename::from_win32(mask, &mut expression) {
             Ok(n) => n,
             Err(_) => {

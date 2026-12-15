@@ -5,6 +5,19 @@
 
 pub mod fdt;
 
+/// Native DeadBoot v1 keeps the existing bounded, little-endian tag layout.
+/// The entry magic and header version distinguish it from Multiboot2.
+pub const DEADBOOT: u32 = u32::from_le_bytes(*b"DEAD");
+pub const VERSION: u32 = 1;
+pub const FIRMWARE_TAG: u32 = u32::from_le_bytes(*b"DBFW");
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Firmware {
+    Bios = 1,
+    Uefi = 2,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Header,
@@ -65,21 +78,29 @@ pub struct BootInfo<'a> {
     stride: usize,
     command: &'a str,
     framebuffer: Option<Framebuffer>,
+    firmware: Firmware,
 }
 
 impl<'a> BootInfo<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::decode(bytes, 0)
+    }
+    pub fn native(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::decode(bytes, VERSION)
+    }
+    fn decode(bytes: &'a [u8], version: u32) -> Result<Self, Error> {
         if bytes.len() < 16
             || bytes.len() > 1 << 20
             || bytes.len() & 7 != 0
             || u32_at(bytes, 0)? as usize != bytes.len()
-            || u32_at(bytes, 4)? != 0
+            || u32_at(bytes, 4)? != version
         {
             return Err(Error::Header);
         }
         let mut memory = None;
         let mut command = None;
         let mut framebuffer = None;
+        let mut firmware = None;
         let mut offset = 8;
         let mut ended = false;
         while offset < bytes.len() {
@@ -95,6 +116,16 @@ impl<'a> BootInfo<'a> {
                 return Err(Error::Tag);
             }
             match kind {
+                FIRMWARE_TAG if version == VERSION => {
+                    if firmware.is_some() || size != 12 {
+                        return Err(Error::Tag);
+                    }
+                    firmware = Some(match u32_at(tag, 8)? {
+                        1 => Firmware::Bios,
+                        2 => Firmware::Uefi,
+                        _ => return Err(Error::Tag),
+                    });
+                }
                 0 => {
                     if size != 8 || offset != bytes.len() {
                         return Err(Error::End);
@@ -147,7 +178,16 @@ impl<'a> BootInfo<'a> {
             stride,
             command: command.unwrap_or(""),
             framebuffer,
+            firmware: if version == VERSION {
+                firmware.ok_or(Error::Tag)?
+            } else {
+                // The optional Multiboot comparison image is BIOS-only.
+                Firmware::Bios
+            },
         })
+    }
+    pub fn firmware(&self) -> Firmware {
+        self.firmware
     }
     pub fn command(&self) -> &'a str {
         self.command

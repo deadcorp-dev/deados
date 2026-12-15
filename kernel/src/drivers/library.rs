@@ -8,3 +8,5 @@ pub mod interrupt;
 pub mod ahci_protocol;
 pub mod hda_protocol;
 pub mod intel_gigabit_protocol;
+pub mod xhci_protocol;
+pub mod usb_storage;

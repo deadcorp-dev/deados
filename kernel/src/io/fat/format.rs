@@ -5,10 +5,12 @@ use super::super::{
     storage::{Block, Error, SECTOR},
 };
 
-pub(super) const MAX_CLUSTERS: u32 = 262_144;
-pub(super) const BITMAP_BYTES: usize = (MAX_CLUSTERS as usize + 2).div_ceil(8);
-pub(super) const ROOT_SECTORS: usize = 64;
-pub(super) const MAX_CHAIN: usize = super::super::foreign::CAPACITY / SECTOR;
+pub(super) const INLINE_CLUSTERS: u32 = 262_144;
+pub(super) const BITMAP_BYTES: usize = (INLINE_CLUSTERS as usize + 2).div_ceil(8);
+const MAX_CLUSTER_SECTORS: usize = 64;
+const FIXED_ROOT_SECTORS: usize = 64;
+pub(super) const DIRECTORY_SECTORS: usize = 256;
+pub(super) const MAX_CHAIN: usize = foreign::MAX_FILE_BYTES / SECTOR;
 pub(super) type Bitmap = [u8; BITMAP_BYTES];
 pub(super) fn bit(map: &[u8], cluster: u32) -> bool {
     map[cluster as usize / 8] & (1 << (cluster % 8)) != 0
@@ -61,6 +63,14 @@ pub(super) struct Geometry {
     media: u8,
 }
 impl Geometry {
+    pub fn directory_sectors(self) -> usize {
+        if self.format == Format::Fat32 {
+            DIRECTORY_SECTORS
+        } else {
+            FIXED_ROOT_SECTORS
+        }
+    }
+
     pub fn read(device: &mut impl Block, layout: Layout) -> Result<Self, Error> {
         Self::read_profile(device, layout, false)
     }
@@ -77,6 +87,12 @@ impl Geometry {
         }
         let mut boot = [0; SECTOR];
         device.read(0, &mut boot)?;
+        if !read_only
+            && device.media_offset() != 0
+            && u64::from(d(&boot, 28)) != device.media_offset()
+        {
+            return Err(Error::Unsupported);
+        }
         let reserved = u64::from(w(&boot, 14));
         let copies = u64::from(boot[16]);
         let spc = usize::from(boot[13]);
@@ -106,10 +122,9 @@ impl Geometry {
             fsinfo: [None; 2],
             media: boot[21],
         };
-        if !read_only && count > MAX_CLUSTERS
-            || count + 1 >= g.reserved_value()
-            || spc > ROOT_SECTORS
-            || root_sectors > ROOT_SECTORS
+        if count + 1 >= g.reserved_value()
+            || spc > MAX_CLUSTER_SECTORS
+            || root_sectors > FIXED_ROOT_SECTORS
             || (g.media != 0xf0 && g.media < 0xf8)
             || (!fat32 && (root_entries == 0 || w(&boot, 22) == 0))
         {
@@ -330,7 +345,7 @@ impl Geometry {
         }
         Ok(())
     }
-    pub fn update_fsinfo(self, device: &mut impl Block, occupied: &Bitmap) -> Result<(), Error> {
+    pub fn update_fsinfo(self, device: &mut impl Block, occupied: &[u8]) -> Result<(), Error> {
         if self.fsinfo[0].is_none() {
             return Ok(());
         }
@@ -415,25 +430,6 @@ impl<'a, D: Block> Reader<'a, D> {
             return Err(Error::Corrupt);
         }
         Ok(())
-    }
-    pub fn scan(&mut self) -> Result<Bitmap, Error> {
-        let g = self.geometry;
-        if g.claim_bytes() > BITMAP_BYTES {
-            return Err(Error::Unsupported);
-        }
-        self.validate_header()?;
-        let mut map = [0; BITMAP_BYTES];
-        for n in 2..=g.count + 1 {
-            let value = self.entry(n)?;
-            if value == 0 {
-                continue;
-            }
-            if !g.cluster(value) && !g.end(value) {
-                return Err(Error::Unsupported);
-            }
-            set(&mut map, n, true);
-        }
-        Ok(map)
     }
     pub fn chain(
         &mut self,

@@ -520,6 +520,10 @@ pub const COMPLETION_SERVICE: u64 = 0x1029;
 pub const CHANNEL_SERVICE: u64 = 0x102a;
 pub const SELF_PROCESS_SERVICE: u64 = 0x102b;
 pub const CONSOLE_SERVICE: u64 = 0x102c;
+pub const VOLUME_EJECT_SERVICE: u64 = 0x102d;
+/// Private external volume query. Letter and output [total clusters,
+/// free clusters, sectors per cluster] as three u64s. Returns a Win32 error.
+pub const VOLUME_SPACE_SERVICE: u64 = 0x102e;
 
 /// WinBase DCB, shared with the local serial device. The DWORD bit fields
 /// are transported as a single word in little-endian bit order.
@@ -804,6 +808,12 @@ pub const GUI_RESOURCES: u64 = 101;
 pub const SCREEN_DC: u64 = 102;
 pub const DELETE_DISPLAY_DC: u64 = 103;
 pub const LAST_MESSAGE: u64 = 104;
+/// Live pointer capabilities: bit 0 mouse present, bit 1 vertical wheel.
+pub const POINTER_CAPS: u64 = 105;
+/// Fixed session defaults shared by physical input and USER32 queries.
+pub const MOUSE_PARAMETERS: [i32; 3] = [6, 10, 1];
+pub const MOUSE_SPEED: i32 = 10;
+pub const WHEEL_LINES: i32 = 3;
 pub mod compositor;
 pub mod graphics {
     pub const COUNT: u64 = 1;

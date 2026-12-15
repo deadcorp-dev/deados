@@ -7,16 +7,16 @@ use deados_kernel::io::pnp::{DeviceId, Manager};
 use deados_kernel::io::{
     Basic, Buffers, Kind, Node,
     exfat::{ExfatReadStorage, ExfatVolume, ReadOnlyExfat},
-    fat::{FatStorage, FatVolume, ReadOnlyFat},
+    fat::{CatalogBlock, EXTRA_BLOCKS, FatStorage, FatVolume, ReadOnlyFat, Workspace},
     foreign::{
         self, Entry, Format, ID_BASE, Layout, LookupError, MOUNT_PREFIX, Name,
-        VOLUME_SLOTS as DISKS,
+        VOLUME_SLOTS as DISKS, volume_path,
     },
     fs::{self, Store},
     ntfs::{NtfsReadStorage, NtfsVolume, ReadOnlyNtfs},
     storage::{Block, Error, PatchBytes, ReplacementSource},
 };
-use deados_kernel::memory::PhysicalMemory;
+use deados_kernel::memory::{FrameRun, PhysicalMemory};
 #[path = "cache.rs"]
 mod cache;
 pub(crate) use cache::Cache;
@@ -135,7 +135,7 @@ impl DataVolume {
                 if length != Some(bytes as u64) {
                     return Err(Error::Corrupt);
                 }
-                self.cache.register_from(node, bytes, read)
+                self.cache.register_from(memory, node, bytes, read)
             })
             .map_err(crate::syscall::file::storage_error)
     }
@@ -464,7 +464,7 @@ impl Filesystem {
     }
     fn count(&self) -> usize {
         match self {
-            Self::Fat(v) => v.entries().count(),
+            Self::Fat(v) => v.count(),
             Self::FatReadOnly(_) => 0,
             Self::Exfat(v) => v.entries().count(),
             Self::ExfatReadOnly(_) => 0,
@@ -474,7 +474,7 @@ impl Filesystem {
     }
     fn record(&self, index: usize, letter: u16, path: &mut [u16; 512]) -> Option<(Entry, usize)> {
         let entry = match self {
-            Self::Fat(v) => v.entries().nth(index),
+            Self::Fat(v) => return v.record(index, path),
             Self::FatReadOnly(_) => return None,
             Self::Exfat(v) => v.entries().nth(index),
             Self::ExfatReadOnly(_) => return None,
@@ -497,8 +497,17 @@ impl Filesystem {
     fn read_at(&mut self, id: u64, offset: usize, output: &mut [u8]) -> Result<usize, Error> {
         backend!(self, v => v.read_at(id, offset, output))
     }
-    fn create(&mut self, name: Name, basic: Basic) -> Result<u64, Error> {
-        mutable_backend!(self, v => v.create(name, basic))
+    fn create(&mut self, path: &[u16], kind: Kind, basic: Basic) -> Result<u64, Error> {
+        if (kind == Kind::Directory) != (basic.attributes & 16 != 0) {
+            return Err(Error::Unsupported);
+        }
+        if let Self::Fat(v) = self {
+            return v.create_path(path, basic);
+        }
+        if kind != Kind::File {
+            return Err(Error::Unsupported);
+        }
+        mutable_backend!(self, v => v.create(Name::new(path)?, basic))
     }
     fn replace_from(
         &mut self,
@@ -512,11 +521,17 @@ impl Filesystem {
     fn remove(&mut self, id: u64) -> Result<(), Error> {
         mutable_backend!(self, v => v.remove(id))
     }
-    fn rename(&mut self, id: u64, name: Name) -> Result<(), Error> {
-        mutable_backend!(self, v => v.rename(id, name))
+    fn rename(&mut self, id: u64, path: &[u16]) -> Result<(), Error> {
+        if let Self::Fat(v) = self {
+            return v.rename_path(id, path);
+        }
+        mutable_backend!(self, v => v.rename(id, Name::new(path)?))
     }
-    fn replace_file(&mut self, src: u64, dst: u64, backup: Name) -> Result<Basic, Error> {
-        mutable_backend!(self, v => v.replace_file(src, dst, backup))
+    fn replace_file(&mut self, src: u64, dst: u64, backup: &[u16]) -> Result<Basic, Error> {
+        if let Self::Fat(v) = self {
+            return v.replace_path(src, dst, backup);
+        }
+        mutable_backend!(self, v => v.replace_file(src, dst, Name::new(backup)?))
     }
     fn flush(&mut self) -> Result<(), Error> {
         backend!(self, v => v.flush())
@@ -536,9 +551,75 @@ impl External {
         self.mounted() && matches!(self, Self::Mounted { writable: true, .. })
     }
 }
+#[derive(Default)]
+struct FatLoans {
+    map: Option<FrameRun>,
+    blocks: [Option<FrameRun>; EXTRA_BLOCKS],
+}
+
+impl FatLoans {
+    fn empty(&self) -> bool {
+        self.map.is_none() && self.blocks.iter().all(Option::is_none)
+    }
+}
+
+// Only the mount and create paths construct this donor. The per-drive
+// slot retains all runs until the corresponding filesystem has been
+// consumed, including when a mount is rejected before publication.
+struct FatWorkspace<'m, 'p> {
+    loans: &'m mut FatLoans,
+    memory: &'m mut PhysicalMemory<'p>,
+    letter: u16,
+}
+
+impl Workspace<'static> for FatWorkspace<'_, '_> {
+    fn bitmap(&mut self, bytes: usize) -> Result<&'static mut [u8], Error> {
+        assert!(self.loans.map.is_none());
+        let pages = bytes.div_ceil(4096);
+        let run = self.memory.allocate_run(pages).map_err(|_| Error::Full)?;
+        let ptr = crate::arch::physical::window::<u8>(run.address());
+        self.loans.map = Some(run);
+        // SAFETY: the exclusively allocated RAM covers the whole slice.
+        // Initialize it before borrowing. The slot retains the run above.
+        let map = unsafe {
+            core::ptr::write_bytes(ptr, 0, bytes);
+            core::slice::from_raw_parts_mut(ptr, bytes)
+        };
+        let _ = writeln!(
+            crate::drivers::serial::Serial::emergency(),
+            "deados: FAT map {} bytes={bytes} pages={pages}",
+            self.letter as u8 as char,
+        );
+        Ok(map)
+    }
+
+    fn block(&mut self) -> Result<&'static mut CatalogBlock, Error> {
+        const _: () = assert!(core::mem::align_of::<CatalogBlock>() <= 4096);
+        let slot = self
+            .loans
+            .blocks
+            .iter_mut()
+            .find(|r| r.is_none())
+            .ok_or(Error::Full)?;
+        let pages = core::mem::size_of::<CatalogBlock>().div_ceil(4096);
+        let run = self.memory.allocate_run(pages).map_err(|_| Error::Full)?;
+        let ptr = crate::arch::physical::window::<CatalogBlock>(run.address());
+        *slot = Some(run);
+        // SAFETY: this new page-aligned run covers a complete block.
+        // Initialize the Option values before forming the only reference.
+        Ok(unsafe {
+            ptr.write(CatalogBlock::new());
+            &mut *ptr
+        })
+    }
+}
+
 pub(crate) struct Stores {
     boot: Option<Store<'static, Ata>>,
     external: [Option<External>; DISKS],
+    fat_loans: [FatLoans; DISKS],
+    mount_namespace: bool,
+    offline: u8,
 }
 const ROOTS: [[u16; 28]; DISKS] = {
     let mut roots = [deados_abi::ascii_wide::<28>("\\Device\\BootVolume\\Volumes\\D"); DISKS];
@@ -564,35 +645,6 @@ fn letter_from_id(id: u64) -> Option<usize> {
     let i = ((id >> 48) & 0xff) as usize;
     i.checked_sub(b'D' as usize).filter(|i| *i < DISKS)
 }
-fn volume_path(path: &[u16]) -> Result<Option<(usize, &[u16])>, Error> {
-    let prefix = &MOUNT_PREFIX;
-    let eq = |a: u16, b: u16| a <= 127 && (a as u8).eq_ignore_ascii_case(&(b as u8));
-    if path.len() < prefix.len() || !path.iter().zip(prefix).all(|(&a, &b)| eq(a, b)) {
-        return Ok(None);
-    }
-    if path.len() > prefix.len() && path[prefix.len()] != 92 {
-        return Ok(None);
-    }
-    let rest = &path[prefix.len()..];
-    if rest.len() <= 3 || rest[0] != 92 || rest[2] != 92 {
-        return Err(Error::Unsupported);
-    }
-    if rest[1] > 127 {
-        return Err(Error::Unsupported);
-    }
-    let index = (rest[1] as u8)
-        .to_ascii_uppercase()
-        .checked_sub(b'D')
-        .filter(|i| usize::from(*i) < DISKS)
-        .ok_or(Error::Unsupported)?;
-    Ok(Some((index as usize, &rest[3..])))
-}
-fn path_index(path: &[u16]) -> Result<Option<(usize, Name)>, Error> {
-    volume_path(path)?
-        .map(|(index, name)| Ok((index, Name::new(name)?)))
-        .transpose()
-}
-
 /// A validated read-only owner keeps no bitmap loan after mount. Reuse
 /// the boot I/O arena or borrow a physical run and return it on either outcome.
 fn mount_with_claims(
@@ -663,13 +715,6 @@ impl Stores {
         memory: &mut PhysicalMemory<'_>,
         scratch: &mut [u8],
     ) -> Self {
-        let mut stores = Self {
-            boot,
-            external: core::array::from_fn(|_| None),
-        };
-        if disks.iter().all(Option::is_none) {
-            return stores;
-        }
         let names = unsafe { &mut *(&raw mut NAMES) };
         for name in names.iter_mut() {
             volume
@@ -686,19 +731,102 @@ impl Stores {
                 "deados: foreign mount namespace unavailable"
             );
         }
-        // Each FAT volume exclusively borrows a disjoint static cache for
-        // its lifetime; this is the same one-time owner as the node cache.
-        let fat_buffers = unsafe { &mut *(&raw mut FAT_STORAGE) };
-        let exfat_buffers = unsafe { &mut *(&raw mut EXFAT_READ_STORAGE) };
-        let ntfs_buffers = unsafe { &mut *(&raw mut NTFS_READ_STORAGE) };
-        for (index, (((disk, fat_buffer), exfat_buffer), ntfs_buffer)) in disks
-            .into_iter()
-            .zip(fat_buffers.iter_mut())
-            .zip(exfat_buffers.iter_mut())
-            .zip(ntfs_buffers.iter_mut())
+        let mut stores = Self {
+            boot,
+            external: core::array::from_fn(|_| None),
+            fat_loans: core::array::from_fn(|_| FatLoans::default()),
+            mount_namespace,
+            offline: 0,
+        };
+        stores.attach(disks, partitions, manager, volume, cache, memory, scratch);
+        stores
+    }
+
+    fn release_fat_loan(&mut self, index: usize, memory: &mut PhysicalMemory<'_>) {
+        assert!(self.external[index].is_none());
+        let loans = &mut self.fat_loans[index];
+        let mut blocks = 0;
+        for run in loans.blocks.iter_mut().filter_map(Option::take) {
+            memory.release_run(run).expect("retire FAT catalog block");
+            blocks += 1;
+        }
+        if blocks != 0 {
+            let _ = writeln!(
+                crate::drivers::serial::Serial::emergency(),
+                "deados: FAT catalog {} released blocks={blocks}",
+                (b'D' + index as u8) as char,
+            );
+        }
+        if let Some(run) = loans.map.take() {
+            let pages = run.pages();
+            memory.release_run(run).expect("retire FAT ownership map");
+            let _ = writeln!(
+                crate::drivers::serial::Serial::emergency(),
+                "deados: FAT map {} released pages={pages}",
+                (b'D' + index as u8) as char,
+            );
+        }
+    }
+
+    /// The terminal device shutdown has already stopped whole disks
+    /// and dropped partition views. End any remaining filesystem loans.
+    pub(crate) fn release_fat_loans(&mut self, memory: &mut PhysicalMemory<'_>) {
+        for index in 0..DISKS {
+            if !self.fat_loans[index].empty() {
+                drop(self.external[index].take());
+                self.release_fat_loan(index, memory);
+            }
+        }
+    }
+
+    fn fat32_limit(&self, index: usize) -> usize {
+        foreign::fat32_limit(
+            self.external
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| match slot {
+                    Some(External::Mounted {
+                        fs: Filesystem::Fat(v),
+                        ..
+                    }) if i != index => Some(v.count()),
+                    _ => None,
+                }),
+        )
+    }
+
+    pub(super) fn occupied(&self) -> u8 {
+        self.external
+            .iter()
             .enumerate()
-        {
+            .fold(0, |mask, (i, slot)| mask | (u8::from(slot.is_some()) << i))
+    }
+
+    /// The one Stores owner can mount into an empty slot at boot or
+    /// after all views of the previous occupant have been retired.
+    pub(super) fn attach(
+        &mut self,
+        disks: [Option<MountDisk>; DISKS],
+        partitions: &mut PartitionDisks,
+        manager: &mut Manager<DEVICE_CAPACITY>,
+        volume: &mut SystemVolume,
+        cache: &mut Cache,
+        memory: &mut PhysicalMemory<'_>,
+        scratch: &mut [u8],
+    ) -> u8 {
+        let mut attached = 0;
+        for (index, disk) in disks.into_iter().enumerate() {
             let Some(mut disk) = disk else { continue };
+            assert!(self.external[index].is_none() && self.fat_loans[index].empty());
+            // SAFETY: index is bounded by DISKS. An empty slot has no
+            // live filesystem borrowing its buffers. Form references to
+            // this slot only, since other volumes may still be mounted.
+            let (fat_buffer, exfat_buffer, ntfs_buffer) = unsafe {
+                (
+                    &mut *(&raw mut FAT_STORAGE[index]),
+                    &mut *(&raw mut EXFAT_READ_STORAGE[index]),
+                    &mut *(&raw mut NTFS_READ_STORAGE[index]),
+                )
+            };
             let layout = foreign::probe(&mut disk).unwrap_or(Layout {
                 format: Format::Unknown,
                 sectors: disk.sectors(),
@@ -707,15 +835,27 @@ impl Stores {
             });
             let letter = b'D' as u16 + index as u16;
             let partition = disk.partition();
-            let writable = disk.writable();
-            let item = if mount_namespace
+            let usb = matches!(
+                &disk,
+                MountDisk::Whole(crate::drivers::storage::Disk::Usb(_))
+                    | MountDisk::UsbPartition { .. }
+            );
+            if matches!(disk, MountDisk::UsbPartition { .. }) && layout.format != Format::Fat32 {
+                continue;
+            }
+            if self.mount_namespace
+                && layout.format == Format::Fat32
+                && let MountDisk::Whole(crate::drivers::storage::Disk::Usb(d)) = &mut disk
+            {
+                d.enable_writes();
+            }
+            let mut writable = disk.writable();
+            let item = if self.mount_namespace
                 && (layout.fat() || matches!(layout.format, Format::Exfat | Format::Ntfs))
-                && (writable || partition.is_some())
+                && (writable || partition.is_some() || usb)
             {
                 let mounted = if layout.fat() {
-                    if writable {
-                        FatVolume::mount(disk, layout, letter, fat_buffer).map(Filesystem::Fat)
-                    } else {
+                    let mut read_only = |disk, buffer, memory: &mut PhysicalMemory<'_>| {
                         mount_with_claims(
                             disk,
                             layout,
@@ -724,11 +864,43 @@ impl Stores {
                             scratch,
                             ReadOnlyFat::claim_bytes,
                             |disk, claims| {
-                                ReadOnlyFat::mount(disk, layout, letter, fat_buffer, claims)
+                                ReadOnlyFat::mount(disk, layout, letter, buffer, claims)
                                     .map(Filesystem::FatReadOnly)
                             },
                             "FAT",
                         )
+                    };
+                    if writable {
+                        match FatVolume::try_mount_with_workspace(
+                            disk,
+                            layout,
+                            letter,
+                            fat_buffer,
+                            self.fat32_limit(index),
+                            &mut FatWorkspace {
+                                loans: &mut self.fat_loans[index],
+                                memory,
+                                letter,
+                            },
+                        ) {
+                            Ok(fs) => Ok(Filesystem::Fat(fs)),
+                            Err((mut disk, Error::Unsupported | Error::Full, buffer)) if usb => {
+                                if let MountDisk::Whole(crate::drivers::storage::Disk::Usb(d))
+                                | MountDisk::UsbPartition { view: d, .. } = &mut disk
+                                {
+                                    d.restrict();
+                                }
+                                self.release_fat_loan(index, memory);
+                                writable = false;
+                                read_only(disk, buffer, memory)
+                            }
+                            Err((disk, error, _)) => {
+                                self.release_fat_loan(index, memory);
+                                Err((disk, error))
+                            }
+                        }
+                    } else {
+                        read_only(disk, fat_buffer, memory)
                     }
                 } else if layout.format == Format::Exfat {
                     if writable {
@@ -794,7 +966,7 @@ impl Stores {
                             );
                         }
                         let count = fs.count();
-                        let mut installed = [None; foreign::FILES];
+                        let mut installed = [None; foreign::FAT32_FILES];
                         let result = (|| {
                             if count > installed.len() {
                                 return Err(Error::Full);
@@ -803,25 +975,32 @@ impl Stores {
                                 let mut path = [0; 512];
                                 let (record, len) =
                                     fs.record(i, letter, &mut path).ok_or(Error::Corrupt)?;
-                                if !writable || record.basic.attributes & 16 != 0 {
+                                if !writable {
+                                    return Err(Error::Unsupported);
+                                }
+                                let directory = record.basic.attributes & 16 != 0;
+                                if directory && !matches!(fs, Filesystem::Fat(_)) {
                                     return Err(Error::Unsupported);
                                 }
                                 let installed_node = volume
                                     .install_persistent(
                                         &path[..len],
-                                        Kind::File,
+                                        if directory { Kind::Directory } else { Kind::File },
                                         record.basic,
                                         record.length,
-                                        foreign::CAPACITY,
+                                        layout.format.file_limit(),
                                         record.id,
                                     )
                                     .map_err(|_| Error::Full)?;
                                 *node = Some(installed_node);
+                                if directory {
+                                    continue;
+                                }
                                 fs.with_reader(record.id, |length, read| {
                                     if length != record.length {
                                         return Err(Error::Corrupt);
                                     }
-                                    cache.register_from(installed_node, length, read)
+                                    cache.register_from(memory, installed_node, length, read)
                                 })?;
                             }
                             volume
@@ -834,7 +1013,7 @@ impl Stores {
                                 volume
                                     .discard_import(node)
                                     .expect("unpublished foreign node");
-                                cache.discard_import(node);
+                                cache.discard_import(memory, node);
                             }
                             let _ = writeln!(
                                 crate::drivers::serial::Serial::emergency(),
@@ -843,10 +1022,12 @@ impl Stores {
                             );
                             // Retain the disk for orderly device shutdown, but
                             // never publish a writable root for partial import.
+                            let disk = fs.into_device();
+                            self.release_fat_loan(index, memory);
                             if partition.is_some() {
                                 continue;
                             }
-                            External::Detected(fs.into_device(), layout)
+                            External::Detected(disk, layout)
                         } else {
                             if let Some(id) = partition {
                                 partitions.mounted(id, letter, manager);
@@ -886,10 +1067,142 @@ impl Stores {
                 item.writable(),
                 partition.is_some()
             );
-            stores.external[index] = Some(item);
+            self.external[index] = Some(item);
+            attached |= 1 << index;
         }
-        stores
+        attached
     }
+
+    /// Do not change any name or permission until all sibling volumes
+    /// are idle. The desktop BSP serializes this with opens and removal.
+    pub(super) fn prepare_eject(&mut self, letters: u8, files: &SystemVolume) -> Result<(), u32> {
+        if self.offline & letters != 0 {
+            return Err(21);
+        }
+        for (i, root) in ROOTS.iter().enumerate() {
+            if letters & (1 << i) == 0 {
+                continue;
+            }
+            match &self.external[i] {
+                Some(External::Mounted { fs, .. }) => {
+                    if !fs.healthy() {
+                        return Err(1117);
+                    }
+                    if files.mount_busy(root).map_err(|_| 32u32)? {
+                        return Err(32);
+                    }
+                }
+                Some(External::Detected(..)) => (),
+                None => return Err(21),
+            }
+        }
+        for (i, slot) in self.external.iter_mut().enumerate() {
+            if letters & (1 << i) != 0
+                && let Some(External::Mounted {
+                    writable: true, fs, ..
+                }) = slot
+            {
+                fs.flush().map_err(|_| 1117u32)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hide all letters together. Keep the corresponding slots reserved
+    /// while old handles and mapped files are still pinned.
+    pub(super) fn withdraw(
+        &mut self,
+        letters: u8,
+        files: &mut SystemVolume,
+        cache: &mut Cache,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> bool {
+        self.offline |= letters;
+        let mut ready = true;
+        for (i, root) in ROOTS.iter().enumerate() {
+            if letters & (1 << i) == 0 {
+                continue;
+            }
+            if matches!(self.external[i], Some(External::Mounted { .. })) {
+                match files.withdraw_mount(root) {
+                    // Another partition on this disk may have taken longer to drain.
+                    Ok(true) | Err(deados_kernel::io::Error::MissingPath) => (),
+                    _ => ready = false,
+                }
+            }
+        }
+        cache.forget_stale(files, memory);
+        if ready {
+            for i in 0..DISKS {
+                if letters & (1 << i) != 0 {
+                    // Surprise removal cannot flush the vanished device.
+                    // All submitted transfers are synchronous. Drop this
+                    // loan without issuing I/O to a replacement on the port.
+                    let disk = match self.external[i].take() {
+                        Some(External::Mounted {
+                            fs,
+                            partition: None,
+                            ..
+                        }) => fs.into_device(),
+                        Some(External::Detected(disk, _)) => disk,
+                        other => {
+                            drop(other);
+                            self.release_fat_loan(i, memory);
+                            continue;
+                        }
+                    };
+                    self.release_fat_loan(i, memory);
+                    let MountDisk::Whole(crate::drivers::storage::Disk::Usb(mut usb)) = disk else {
+                        unreachable!("only USB disk loans can be withdrawn");
+                    };
+                    usb.stop().expect("retire USB loan");
+                }
+            }
+            self.offline &= !letters;
+        }
+        ready
+    }
+    fn resident_fat(&self, index: usize) -> Option<&FatVolume<'static, MountDisk>> {
+        if self.offline & (1 << index) != 0 {
+            return None;
+        }
+        match self.external[index].as_ref()? {
+            External::Mounted {
+                fs: Filesystem::Fat(v),
+                ..
+            } => Some(v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn expand_fat_aliases(
+        &self,
+        path: &[u16],
+        insensitive: bool,
+        output: &mut [u16; 512],
+    ) -> Result<Option<usize>, Error> {
+        let Ok(Some((i, relative))) = volume_path(path) else {
+            return Ok(None);
+        };
+        let Some(fat) = self.resident_fat(i) else {
+            return Ok(None);
+        };
+        let prefix = path.len() - relative.len();
+        let Some(len) = fat.expand_aliases(relative, insensitive, &mut output[prefix..])? else {
+            return Ok(None);
+        };
+        output[..prefix].copy_from_slice(&path[..prefix]);
+        Ok(Some(prefix + len))
+    }
+
+    pub(crate) fn short_name(&self, id: u64) -> Result<[u16; 12], deados_kernel::io::FileError> {
+        let Some(fat) = letter_from_id(id).and_then(|i| self.resident_fat(i)) else {
+            return Ok([0; 12]);
+        };
+        fat.short_name(id)
+            .map_err(|_| deados_kernel::io::FileError::Io)
+    }
+
     /// Recognize on-demand read-only partition roots, even with uncached parents.
     pub(crate) fn lazy_path<'a>(&self, path: &'a [u16]) -> Option<(usize, &'a [u16])> {
         if path.len() < 28
@@ -903,6 +1216,7 @@ impl Stores {
             return None;
         }
         let i = (path[27] as u8).to_ascii_uppercase().checked_sub(b'D')? as usize;
+        if i >= DISKS || self.offline & (1 << i) != 0 { return None; }
         if !matches!(
             self.external.get(i)?.as_ref()?,
             External::Mounted {
@@ -968,9 +1282,7 @@ impl Stores {
         };
         let directory = (!relative.is_empty()).then_some(id);
         let result = match fs {
-            Filesystem::FatReadOnly(v) => v.directory_next(directory, cursor).map(|item| {
-                item.map(|(entry, next, allocation)| (entry, next, allocation, [0; 12]))
-            }),
+            Filesystem::FatReadOnly(v) => v.directory_next_with_short(directory, cursor),
             Filesystem::ExfatReadOnly(v) => v.directory_next(directory, cursor).map(|item| {
                 item.map(|(entry, next, allocation)| (entry, next, allocation, [0; 12]))
             }),
@@ -999,6 +1311,25 @@ impl Stores {
         })
         .map(Some)
     }
+    pub(crate) fn external_space(&self, letter: u16) -> Result<[u64; 3], u32> {
+        let index = usize::from(letter.checked_sub(u16::from(b'D')).ok_or(3u32)?);
+        let slot = self
+            .external
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(3u32)?;
+        if self.offline & (1 << index) != 0 {
+            return Err(3);
+        }
+        let External::Mounted { fs, .. } = slot else {
+            return Err(1005);
+        };
+        if !fs.healthy() {
+            return Err(1117);
+        }
+        let (total, free, spc) = backend!(fs, v => v.space());
+        Ok([u64::from(total), u64::from(free), u64::from(spc)])
+    }
     pub(crate) fn boot_space(&self) -> Result<(u64, u64), Error> {
         let Some(store) = &self.boot else { return Ok((0, 0)) };
         let sectors = (fs::CAPACITY / 512) as u64;
@@ -1011,39 +1342,56 @@ impl Stores {
         self.boot.as_mut().ok_or(Error::Unsupported)
     }
     fn fat(&mut self, index: usize) -> Result<&mut Filesystem, Error> {
+        if index >= DISKS || self.offline & (1 << index) != 0 { return Err(Error::Absent); }
         match self.external.get_mut(index).and_then(Option::as_mut) {
             Some(External::Mounted { fs, .. }) => Ok(fs),
             _ => Err(Error::Unsupported),
         }
     }
     fn writable_fs(&mut self, index: usize) -> Result<&mut Filesystem, Error> {
+        self.writable_slot(index).map(|(fs, _)| fs)
+    }
+    fn writable_slot(&mut self, index: usize) -> Result<(&mut Filesystem, &mut FatLoans), Error> {
+        if index >= DISKS || self.offline & (1 << index) != 0 {
+            return Err(Error::Absent);
+        }
         match self.external.get_mut(index).and_then(Option::as_mut) {
             Some(External::Mounted {
                 fs, writable: true, ..
-            }) => Ok(fs),
+            }) => Ok((fs, &mut self.fat_loans[index])),
             _ => Err(Error::Unsupported),
         }
     }
     pub(crate) fn mounted(&self, letter: u16) -> bool {
-        letter
-            .checked_sub(b'D' as u16)
-            .and_then(|i| self.external.get(i as usize))
-            .and_then(Option::as_ref)
-            .is_some_and(External::mounted)
+        self.info(letter).is_some_and(|(_, mounted, _)| mounted)
     }
     pub(crate) fn info(&self, letter: u16) -> Option<(Layout, bool, bool)> {
-        let ext = self
-            .external
-            .get(letter.checked_sub(b'D' as u16)? as usize)?
-            .as_ref()?;
+        let index = usize::from(letter.checked_sub(b'D' as u16)?);
+        let ext = self.external.get(index)?.as_ref()?;
+        if self.offline & (1 << index) != 0 { return None; }
         Some((ext.layout(), ext.mounted(), ext.writable()))
     }
-    pub(crate) fn create(&mut self, path: &[u16], kind: Kind, basic: Basic) -> Result<u64, Error> {
-        if let Some((i, name)) = path_index(path)? {
-            if kind != Kind::File {
-                return Err(Error::Unsupported);
+    pub(crate) fn create(
+        &mut self,
+        path: &[u16],
+        kind: Kind,
+        basic: Basic,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> Result<u64, Error> {
+        if let Some((i, relative)) = volume_path(path)? {
+            let limit = self.fat32_limit(i);
+            let (fs, loans) = self.writable_slot(i)?;
+            if let Filesystem::Fat(v) = fs {
+                if v.count() >= limit {
+                    return Err(Error::Full);
+                }
+                v.reserve_create(&mut FatWorkspace {
+                    loans,
+                    memory,
+                    letter: b'D' as u16 + i as u16,
+                })?;
             }
-            self.writable_fs(i)?.create(name, basic)
+            fs.create(relative, kind, basic)
         } else {
             self.boot()?.create(path, kind, basic)
         }
@@ -1081,9 +1429,14 @@ impl Stores {
             self.boot()?.with_reader(id, action)
         }
     }
-    pub(crate) fn file_limit(path: &[u16]) -> Result<usize, Error> {
-        Ok(if volume_path(path)?.is_some() {
-            foreign::CAPACITY
+    pub(crate) fn file_limit(&self, path: &[u16]) -> Result<usize, Error> {
+        Ok(if let Some((index, _)) = volume_path(path)? {
+            self.external[index]
+                .as_ref()
+                .ok_or(Error::Absent)?
+                .layout()
+                .format
+                .file_limit()
         } else {
             fs::CAPACITY
         })
@@ -1116,9 +1469,15 @@ impl Stores {
         target: Option<u64>,
         basic: Basic,
     ) -> Result<(), Error> {
-        match (letter_from_id(id), path_index(path)?) {
-            (Some(i), Some((j, name))) if i == j && target.is_none() => {
-                self.writable_fs(i)?.rename(id, name)
+        match (letter_from_id(id), volume_path(path)?) {
+            (Some(i), Some((j, name))) if i == j => {
+                match (self.writable_fs(i)?, target) {
+                    (fs, None) => fs.rename(id, name),
+                    (Filesystem::Fat(v), Some(dst)) if letter_from_id(dst) == Some(i) => {
+                        v.rename_over_path(id, name, dst)
+                    }
+                    _ => Err(Error::Unsupported),
+                }
             }
             (None, None) if target.and_then(letter_from_id).is_none() => {
                 self.boot()?.rename_over(id, path, target, basic)
@@ -1134,11 +1493,19 @@ impl Stores {
     pub(crate) fn external(id: u64) -> bool {
         letter_from_id(id).is_some()
     }
-    /// Times and attributes of a boot-store file or directory. External
-    /// volumes store only the archive attribute, which changes with data.
+    pub(crate) fn fat32_file(&self, id: u64) -> bool {
+        letter_from_id(id).is_some_and(|i| {
+            matches!(&self.external[i], Some(External::Mounted { fs: Filesystem::Fat(v), .. })
+                if v.layout.format == Format::Fat32)
+        })
+    }
+    /// Update the directory entry independently of the file data.
     pub(crate) fn set_basic(&mut self, id: u64, basic: Basic) -> Result<(), Error> {
-        if letter_from_id(id).is_some() {
-            return Err(Error::Unsupported);
+        if let Some(i) = letter_from_id(id) {
+            return match self.writable_fs(i)? {
+                Filesystem::Fat(v) => v.set_basic(id, basic),
+                _ => Err(Error::Unsupported),
+            };
         }
         self.boot()?.set_basic(id, basic)
     }
@@ -1150,7 +1517,7 @@ impl Stores {
         old: Option<u64>,
     ) -> Result<Basic, Error> {
         let (src, dst) = (letter_from_id(source), letter_from_id(destination));
-        let backup_path = backup.map(path_index).transpose()?.flatten();
+        let backup_path = backup.map(volume_path).transpose()?.flatten();
         match (src, dst, backup_path) {
             (Some(i), Some(j), Some((k, name))) if i == j && j == k && old.is_none() => {
                 self.writable_fs(i)?.replace_file(source, destination, name)
@@ -1183,6 +1550,16 @@ impl Stores {
                     ..
                 })
             ) {
+                if let Some(External::Mounted {
+                    writable: true, fs, ..
+                }) = slot
+                    && let Err(error) = fs.flush()
+                {
+                    let _ = writeln!(
+                        crate::drivers::serial::Serial::emergency(),
+                        "deados: USB partition shutdown flush failed {error:?}"
+                    );
+                }
                 drop(slot.take());
                 count += 1;
             }
@@ -1190,10 +1567,23 @@ impl Stores {
         count
     }
     pub(crate) fn stop_external(&mut self, index: usize) -> Result<(), Error> {
-        let Some(ext) = self.external.get_mut(index).and_then(Option::as_mut) else {
-            return Err(Error::Missing);
-        };
-        let disk = match ext {
+        let slot = self.external.get_mut(index).ok_or(Error::Missing)?;
+        // A whole-device read-only USB filesystem has no dirty state.
+        // Retire its disk loan before the host controller is stopped.
+        if matches!(
+            slot,
+            Some(External::Mounted {
+                partition: None,
+                writable: false,
+                ..
+            })
+        ) {
+            let Some(External::Mounted { fs, .. }) = slot.take() else {
+                unreachable!()
+            };
+            return fs.into_device().stop();
+        }
+        let disk = match slot.as_mut().ok_or(Error::Missing)? {
             External::Mounted {
                 fs,
                 partition: None,

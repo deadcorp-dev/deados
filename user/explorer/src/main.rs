@@ -334,7 +334,7 @@ pub extern "system" fn start() -> ! {
         let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         // Create shell icons before other normal windows, without activation
         // or a taskbar entry. The desktop work area stays below applications.
-        if !desktop::create(instance, width, height) {
+        if !paint::init() || !desktop::create(instance, width, height) {
             ExitProcess(3);
         }
         // The taskbar occupies the topmost band without stealing foreground
@@ -356,7 +356,7 @@ pub extern "system" fn start() -> ! {
         if window.is_null() {
             ExitProcess(2)
         }
-        if !paint::init() || !menu::create(instance, height - HEIGHT) {
+        if !menu::create(instance, height - HEIGHT) {
             ExitProcess(3)
         }
         if shell32::SHDesktopService(
@@ -379,6 +379,9 @@ pub extern "system" fn start() -> ! {
                 0 => ExitProcess(message.wparam as u32),
                 -1 => ExitProcess(4),
                 _ => {
+                    if computer::pretranslate(&message) {
+                        continue;
+                    }
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }

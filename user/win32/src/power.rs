@@ -1,6 +1,6 @@
 //! Simple-string requests and boot-captured ACPI system tables.
 use crate::{Handle, SetLastError, arch, ntdll, process};
-fn call(op: u64, arg: u64, value: u64, bytes: u64) -> Option<u32> {
+pub(crate) fn call(op: u64, arg: u64, value: u64, bytes: u64) -> Option<u32> {
     let status = unsafe {
         ntdll::invoke(
             deados_abi::POWER_REQUEST_SERVICE,

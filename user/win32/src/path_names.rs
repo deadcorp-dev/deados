@@ -299,37 +299,53 @@ pub unsafe extern "system" fn GetLongPathNameW(
     finish(unsafe { wide_path(path, output, capacity, Form::Long) })
 }
 
+unsafe fn ansi_path(
+    path: *const u8,
+    output: *mut u8,
+    capacity: u32,
+    form: Form,
+) -> Result<u32, u32> {
+    if path.is_null() {
+        return Err(INVALID_PARAMETER);
+    }
+    let mut input = [0; MAX_INPUT];
+    let mut length = 0;
+    loop {
+        let byte = unsafe { path.add(length).read() };
+        if byte == 0 {
+            break;
+        }
+        *input.get_mut(length).ok_or(NAME_TOO_LONG)? = codepage::decode_byte(byte);
+        length += 1;
+    }
+    let mut result = [0; PATH_LIMIT];
+    let converted = convert(&input[..length], &mut result, form)?;
+    let bytes = char::decode_utf16(result[..converted.length].iter().copied())
+        .map(|value| value.map_or(b'?', codepage::encode_scalar));
+    let length = bytes.clone().count();
+    if output.is_null() || capacity as usize <= length {
+        return Ok(length as u32 + 1);
+    }
+    for (index, byte) in bytes.chain(core::iter::once(0)).enumerate() {
+        unsafe { output.add(index).write(byte) };
+    }
+    Ok(length as u32)
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetShortPathNameA(
     path: *const u8,
     output: *mut u8,
     capacity: u32,
 ) -> u32 {
-    finish((|| {
-        if path.is_null() {
-            return Err(INVALID_PARAMETER);
-        }
-        let mut input = [0; MAX_INPUT];
-        let mut length = 0;
-        loop {
-            let byte = unsafe { path.add(length).read() };
-            if byte == 0 {
-                break;
-            }
-            *input.get_mut(length).ok_or(NAME_TOO_LONG)? = codepage::decode_byte(byte);
-            length += 1;
-        }
-        let mut result = [0; PATH_LIMIT];
-        let converted = convert(&input[..length], &mut result, Form::Short)?;
-        let bytes = char::decode_utf16(result[..converted.length].iter().copied())
-            .map(|value| value.map_or(b'?', codepage::encode_scalar));
-        let length = bytes.clone().count();
-        if output.is_null() || capacity as usize <= length {
-            return Ok(length as u32 + 1);
-        }
-        for (index, byte) in bytes.chain(core::iter::once(0)).enumerate() {
-            unsafe { output.add(index).write(byte) };
-        }
-        Ok(length as u32)
-    })())
+    finish(unsafe { ansi_path(path, output, capacity, Form::Short) })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetLongPathNameA(
+    path: *const u8,
+    output: *mut u8,
+    capacity: u32,
+) -> u32 {
+    finish(unsafe { ansi_path(path, output, capacity, Form::Long) })
 }

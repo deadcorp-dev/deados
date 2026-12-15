@@ -1231,6 +1231,7 @@ impl NtfsReadStorage {
     }
 }
 pub struct ReadOnlyNtfs<'a, D> {
+    free: u32,
     device: D,
     pub layout: Layout,
     meta: ReadMeta<'a>,
@@ -1291,6 +1292,7 @@ impl<'a, D: Block> ReadOnlyNtfs<'a, D> {
         Ok(Self {
             device,
             layout: Layout { label, ..layout },
+            free: metadata.cluster_count - foreign::used_clusters(claims, metadata.cluster_count),
             meta,
             index: &mut storage.index,
             count,
@@ -1388,6 +1390,13 @@ impl<'a, D: Block> ReadOnlyNtfs<'a, D> {
     }
     pub fn count(&self) -> usize {
         self.count
+    }
+    pub fn space(&self) -> (u32, u32, u32) {
+        (
+            self.meta.cluster_count,
+            self.free,
+            (CLUSTER / super::SECTOR) as u32,
+        )
     }
     pub fn healthy(&self) -> bool {
         true

@@ -134,12 +134,82 @@ pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flag
     }
 }
 
+const REQUEST_ABORTED: u32 = 1235;
+
+// The caller owns the cancellation flag and callback context throughout
+// the synchronous call. The default stream is the only supported stream.
+struct Progress {
+    routine: Option<deados_bindings::CopyProgressRoutine>,
+    context: *mut c_void,
+    cancel: *const i32,
+    stopped: bool,
+    cancelled: bool,
+}
+
+impl Progress {
+    fn requested(&self) -> bool {
+        !self.cancel.is_null() && unsafe { self.cancel.read_volatile() } != 0
+    }
+
+    fn report(
+        &mut self,
+        input: Handle,
+        output: Handle,
+        size: u64,
+        done: u64,
+        reason: u32,
+    ) -> Result<(), u32> {
+        use deados_bindings::{PROGRESS_CANCEL, PROGRESS_CONTINUE, PROGRESS_QUIET, PROGRESS_STOP};
+        if !self.requested() {
+            if let Some(callback) = self.routine {
+                let action = unsafe {
+                    callback(
+                        size as i64,
+                        done as i64,
+                        size as i64,
+                        done as i64,
+                        1,
+                        reason,
+                        input as deados_bindings::Handle,
+                        output as deados_bindings::Handle,
+                        self.context,
+                    )
+                };
+                match action {
+                    PROGRESS_CONTINUE => {}
+                    PROGRESS_QUIET => self.routine = None,
+                    PROGRESS_STOP => {
+                        self.stopped = true;
+                        return Err(REQUEST_ABORTED);
+                    }
+                    PROGRESS_CANCEL => self.cancelled = true,
+                    _ => return Err(87),
+                }
+            }
+            if !self.cancelled && !self.requested() {
+                return Ok(());
+            }
+        }
+        self.cancelled = true;
+        Err(REQUEST_ABORTED)
+    }
+}
+
 fn transfer(
     input: Handle,
     output: Handle,
     buffer: &mut [u8],
-    mut remaining: u64,
+    size: u64,
+    progress: &mut Progress,
 ) -> Result<(), u32> {
+    let mut remaining = size;
+    progress.report(
+        input,
+        output,
+        size,
+        0,
+        deados_bindings::CALLBACK_STREAM_SWITCH,
+    )?;
     while remaining != 0 {
         let request = remaining.min(buffer.len() as u64) as u32;
         let mut read = 0;
@@ -179,11 +249,23 @@ fn transfer(
             written += count;
         }
         remaining -= u64::from(read);
+        progress.report(
+            input,
+            output,
+            size,
+            size - remaining,
+            deados_bindings::CALLBACK_CHUNK_FINISHED,
+        )?;
     }
     Ok(())
 }
 
-unsafe fn copy_to(input: Handle, destination: *const u16, exclusive: bool) -> Result<(), u32> {
+unsafe fn copy_to(
+    input: Handle,
+    destination: *const u16,
+    exclusive: bool,
+    progress: &mut Progress,
+) -> Result<(), u32> {
     let source = query_basic(input).map_err(status_error)?;
     let mut size = 0;
     if unsafe { GetFileSizeEx(input, &mut size) } == 0 {
@@ -194,8 +276,8 @@ unsafe fn copy_to(input: Handle, destination: *const u16, exclusive: bool) -> Re
     buffer.try_reserve_exact(length).map_err(|_| 8u32)?;
     buffer.resize(length, 0);
 
-    // Request DELETE only on a newly created file so a failed copy can
-    // remove that exact object without a second path lookup.
+    // Delete through the destination handle, never by reopening a name
+    // which another process could have replaced during the callback.
     let mut output = unsafe { open(destination, 0x40010000, 3, ptr::null(), 1, 0, 0) };
     let created = output != usize::MAX;
     if !created {
@@ -203,7 +285,12 @@ unsafe fn copy_to(input: Handle, destination: *const u16, exclusive: bool) -> Re
         if error != 80 || exclusive {
             return Err(error);
         }
-        output = unsafe { open(destination, 0x40000000, 3, ptr::null(), 3, 0, 0) };
+        let access = if progress.routine.is_some() || !progress.cancel.is_null() {
+            0x40010000
+        } else {
+            0x40000000
+        };
+        output = unsafe { open(destination, access, 3, ptr::null(), 3, 0, 0) };
         if output == usize::MAX {
             return Err(unsafe { crate::GetLastError() });
         }
@@ -227,7 +314,7 @@ unsafe fn copy_to(input: Handle, destination: *const u16, exclusive: bool) -> Re
                 return Err(status_error(status));
             }
         }
-        transfer(input, output, &mut buffer, size as u64)?;
+        transfer(input, output, &mut buffer, size as u64, progress)?;
         // The Windows NTFS copy preserves last write time, adds ARCHIVE
         // and omits the source's OFFLINE and NOT_CONTENT_INDEXED bits.
         let attributes = (source.attributes & 0x1a0127) | 32;
@@ -238,10 +325,15 @@ unsafe fn copy_to(input: Handle, destination: *const u16, exclusive: bool) -> Re
             Ok(())
         }
     })();
-    if created && result.is_err() {
+    let mut result = result;
+    if progress.cancelled || (created && result.is_err() && !progress.stopped) {
         let mut io = IoStatusBlock::default();
         let delete = 1u8;
-        unsafe { NtSetInformationFile(output, &mut io, (&raw const delete).cast(), 1, 13) };
+        let status =
+            unsafe { NtSetInformationFile(output, &mut io, (&raw const delete).cast(), 1, 13) };
+        if status < 0 && progress.cancelled {
+            result = Err(status_error(status));
+        }
     }
     let closed = unsafe { ntdll::NtClose(output) };
     result?;
@@ -258,35 +350,51 @@ pub unsafe extern "system" fn CopyFileW(
     to: *const u16,
     fail_if_exists: i32,
 ) -> i32 {
-    let input = unsafe { open(from, 0x80000000, 7, ptr::null(), 3, 0, 0) };
-    if input == usize::MAX {
-        return 0;
+    unsafe {
+        CopyFileExW(
+            from,
+            to,
+            None,
+            ptr::null_mut(),
+            ptr::null(),
+            u32::from(fail_if_exists != 0),
+        )
     }
-    let result = unsafe { copy_to(input, to, fail_if_exists != 0) };
-    let closed = unsafe { ntdll::NtClose(input) };
-    let error = result.err().unwrap_or_else(|| status_error(closed));
-    unsafe { crate::SetLastError(error) };
-    i32::from(error == 0)
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CopyFileExW(
     from: *const u16,
     to: *const u16,
-    progress: usize,
-    _: usize,
+    routine: Option<deados_bindings::CopyProgressRoutine>,
+    context: *mut c_void,
     cancel: *const i32,
     flags: u32,
 ) -> i32 {
-    if progress != 0 || flags & !1 != 0 {
+    if flags & !deados_bindings::COPY_FILE_FAIL_IF_EXISTS != 0 {
         unsafe { crate::SetLastError(50) };
         return 0;
     }
-    if !cancel.is_null() && unsafe { cancel.read_volatile() } != 0 {
-        unsafe { crate::SetLastError(1235) };
+    let mut progress = Progress {
+        routine,
+        context,
+        cancel,
+        stopped: false,
+        cancelled: false,
+    };
+    if progress.requested() {
+        unsafe { crate::SetLastError(REQUEST_ABORTED) };
         return 0;
     }
-    unsafe { CopyFileW(from, to, (flags & 1) as i32) }
+    let input = unsafe { open(from, 0x80000000, 7, ptr::null(), 3, 0, 0) };
+    if input == usize::MAX {
+        return 0;
+    }
+    let result = unsafe { copy_to(input, to, flags & 1 != 0, &mut progress) };
+    let closed = unsafe { ntdll::NtClose(input) };
+    let error = result.err().unwrap_or_else(|| status_error(closed));
+    unsafe { crate::SetLastError(error) };
+    i32::from(error == 0)
 }
 
 #[repr(C)]
@@ -319,7 +427,7 @@ pub unsafe extern "system" fn CopyFile2(
         }
         (p.flags, p.cancel)
     };
-    if unsafe { CopyFileExW(src, dst, 0, 0, cancel, flags) } != 0 {
+    if unsafe { CopyFileExW(src, dst, None, ptr::null_mut(), cancel, flags) } != 0 {
         0
     } else {
         (0x80070000 | (unsafe { crate::GetLastError() } & 0xffff)) as i32

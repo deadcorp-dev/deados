@@ -535,10 +535,10 @@ fn verify_allocation(
     device: &mut impl Block,
     count: u32,
     bitmap: Attr<'_>,
-    claimed: &[u8],
+    claimed: &mut [u8],
 ) -> Result<(), Error> {
     let mut buffer = [0; CLUSTER];
-    for (i, chunk) in claimed.chunks(CLUSTER).enumerate() {
+    for (i, chunk) in claimed.chunks_mut(CLUSTER).enumerate() {
         bitmap.read(
             device,
             count,
@@ -552,6 +552,9 @@ fn verify_allocation(
         {
             return Err(Error::Corrupt);
         }
+        // The temporary claims are no longer needed after comparison.
+        // Return the actual bitmap, including allocated but unclaimed bits.
+        chunk.copy_from_slice(&buffer[..chunk.len()]);
     }
     Ok(())
 }
@@ -930,6 +933,11 @@ impl<D: Block> NtfsVolume<D> {
     }
     pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
         self.state.files.iter().flatten().map(|f| f.entry)
+    }
+    pub fn space(&self) -> (u32, u32, u32) {
+        let count = self.state.cluster_count;
+        let used = super::foreign::used_clusters(&self.state.bitmap, count);
+        (count, count - used, (CLUSTER / SECTOR) as u32)
     }
     pub fn healthy(&self) -> bool {
         !self.poisoned

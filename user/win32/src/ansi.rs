@@ -487,7 +487,7 @@ pub unsafe extern "system" fn SystemParametersInfoA(
     flags: u32,
 ) -> i32 {
     // The font and nonclient metric records require ANSI-specific layouts.
-    if !matches!(action, 0x4a | 0x200a | 0x30) {
+    if !matches!(action, 3 | 0x68 | 0x70 | 0x4a | 0x200a | 0x30) {
         unsafe { SetLastError(50) };
         return 0;
     }

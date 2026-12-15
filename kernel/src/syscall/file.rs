@@ -283,8 +283,39 @@ fn resolve_name(
         captured.path[..path.len()].copy_from_slice(path);
         captured.units = path.len();
     }
+    let mut expanded = [0; 512];
+    if let Some(len) = expand_aliases(
+        world,
+        &captured.path[..captured.units],
+        flags & 0x40 != 0,
+        &mut expanded,
+    )? {
+        captured.path[..len].copy_from_slice(&expanded[..len]);
+        captured.units = len;
+    }
     Ok(captured)
 }
+
+fn expand_aliases(
+    world: &World,
+    path: &[u16],
+    insensitive: bool,
+    expanded: &mut [u16; 512],
+) -> Result<Option<usize>, u32> {
+    let Some(storage) = world.storage.as_ref() else {
+        return Ok(None);
+    };
+    storage
+        .store
+        .try_borrow()
+        .map_err(|_| 0xc0000185u32)?
+        .expand_fat_aliases(path, insensitive, expanded)
+        .map_err(|error| match error {
+            deados_kernel::io::storage::Error::Range => 0xc0000106,
+            _ => storage_error(error),
+        })
+}
+
 /// The same mounted-drive admission is used by file opens and the loader.
 pub(crate) fn dos_native(world: &World, path: &[u16], output: &mut [u16]) -> Result<usize, u32> {
     let length = deados_kernel::io::paths::dos_to_native(path, output)
@@ -304,6 +335,21 @@ pub(crate) fn dos_native(world: &World, path: &[u16], output: &mut [u16]) -> Res
 }
 
 pub(crate) fn lookup_native(
+    world: &mut World,
+    path: &[u16],
+    insensitive: bool,
+    canonical: &mut [u16; 512],
+) -> Result<(Node<'static>, usize), u32> {
+    // Loader paths do not go through OBJECT_ATTRIBUTES capture.
+    let mut expanded = [0; 512];
+    let path = match expand_aliases(world, path, insensitive, &mut expanded)? {
+        Some(len) => &expanded[..len],
+        None => path,
+    };
+    lookup_expanded(world, path, insensitive, canonical)
+}
+
+fn lookup_expanded(
     world: &mut World,
     path: &[u16],
     insensitive: bool,
@@ -346,7 +392,7 @@ fn name(
     canonical: &mut [u16; 512],
 ) -> Result<(Node<'static>, u32, usize), u32> {
     let name = capture_name(world, slot, address)?;
-    let (node, len) = lookup_native(
+    let (node, len) = lookup_expanded(
         world,
         &name.path[..name.units],
         name.flags & 0x40 != 0,
@@ -519,7 +565,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let name = capture_name(world, slot, frame.r8)?;
     let mut canonical = [0; 512];
     let mut canonical_len = 0;
-    let existing = match lookup_native(
+    let existing = match lookup_expanded(
         world,
         &name.path[..name.units],
         name.flags & 0x40 != 0,
@@ -547,8 +593,15 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         return Err(0xc0000022);
     }
 
-    let capacity = if changing && existing.is_none_or(|node| node.kind() == Kind::File) {
-        crate::io::Stores::file_limit(&name.path[..name.units]).map_err(storage_error)?
+    let capacity = if changing
+        && existing.is_none_or(|node| node.kind() == Kind::File)
+        && let Some(storage) = world.storage.as_ref()
+    {
+        storage
+            .store
+            .borrow()
+            .file_limit(&name.path[..name.units])
+            .map_err(storage_error)?
     } else {
         deados_kernel::io::fs::CAPACITY
     };
@@ -694,12 +747,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             },
         };
         let id = world
-            .storage
-            .as_mut()
-            .ok_or(UNSUPPORTED)?
-            .store
-            .get_mut()
-            .create(&name.path[..name.units], kind, basic)
+            .create_persistent_file(&name.path[..name.units], kind, basic)
             .map_err(storage_error)?;
         (
             world
@@ -1258,11 +1306,15 @@ fn basic_information(world: &mut World, slot: usize, frame: &Context) -> Result<
         };
     }
     if basic != info.basic {
-        if node.kind() == Kind::File
-            && (!info.linked || crate::io::Stores::external(node.identifier()))
-        {
-            // External volumes store times with the data and refuse
-            // attributes other than ARCHIVE.
+        // Linked FAT32 files can publish their directory entry without
+        // allocating or rewriting the payload. Keep the existing data path
+        // for unlinked files and the other external formats.
+        let external_data = crate::io::Stores::external(node.identifier())
+            && !world
+                .storage
+                .as_ref()
+                .is_some_and(|s| s.store.borrow().fat32_file(node.identifier()));
+        if node.kind() == Kind::File && (!info.linked || external_data) {
             let length = info.length.unwrap_or(0) as usize;
             world.commit_persistent_file(node, length, basic, 0, 0)?;
         } else {
@@ -1535,7 +1587,7 @@ fn enumerate(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
     let io = IoStatus::capture(world, slot, args[0])?;
     writable(world, slot, args[1], length)?;
     disjoint(world, slot, args[0], io.bytes(), args[1], length)?;
-    let mut expression = [0u16; 128];
+    let mut expression = [0u16; deados_filename::MAX_EXPRESSION];
     let count = if args[5] == 0 {
         None
     } else {
@@ -1543,7 +1595,7 @@ fn enumerate(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
         if bytes & 1 != 0 {
             return Err(INVALID);
         }
-        if bytes > 256 {
+        if bytes > core::mem::size_of_val(&expression) {
             return Err(0xc0000106);
         }
         if bytes != 0 && address & 1 != 0 {
@@ -1569,7 +1621,14 @@ fn enumerate(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
                     store.lazy_directory_item(path, desc.node().identifier(), cursor)
                 })
             } else {
-                desc.prepare_directory(&world.files, class, args[4] as u32, pattern, output)
+                desc.prepare_directory_with(class, args[4] as u32, pattern, output, |cursor| {
+                    deados_kernel::io::directory::Item::namespace_with_short(
+                        &world.files,
+                        desc.node(),
+                        cursor,
+                        |id| store.short_name(id),
+                    )
+                })
             }
         } else {
             desc.prepare_directory(&world.files, class, args[4] as u32, pattern, output)

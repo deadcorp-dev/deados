@@ -2,16 +2,18 @@
 //! validates all metadata/cluster ownership, but retains only geometry
 //! and one directory/chain working set; the mount claim bitmap is temporary.
 use super::super::{
-    foreign::{Entry, ID_BASE, Layout, LookupError, MOUNT_PREFIX, Name, lookup_path},
+    foreign::{Entry, ID_BASE, Layout, LookupError, MOUNT_PREFIX, Name, resolve_path},
     storage::{Block, Error, SECTOR},
 };
 use super::{
-    FatStorage, FatVolume, File,
+    FatBuffers, FatStorage, FatVolume, File,
     directory::{self, Root},
     format::*,
 };
 
-const DIRECTORY_SLOTS: usize = ROOT_SECTORS * SECTOR / 32;
+const DIRECTORY_SLOTS: usize = DIRECTORY_SECTORS * SECTOR / 32;
+// The low 16 bits of the immutable file ID hold the one-based slot.
+const _: () = assert!(DIRECTORY_SLOTS <= u16::MAX as usize);
 const DEPTH: usize = 64;
 
 fn identifier(letter: u16, parent: u32, slot: usize) -> u64 {
@@ -23,9 +25,11 @@ fn is_directory(file: File) -> bool {
     file.entry.basic.attributes & 16 != 0
 }
 fn fingerprint(name: Name) -> u64 {
-    name.as_str().bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(b.to_ascii_uppercase())).wrapping_mul(0x100000001b3)
-    })
+    name.units()
+        .map(deados_filename::upper)
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
 }
 #[derive(Clone, Copy)]
 struct Seen {
@@ -52,7 +56,7 @@ fn validate_directory(
     }; DIRECTORY_SLOTS];
     let mut count = 0;
     root.walk(g, letter, true, child, |file| {
-        if path_len + 1 + file.entry.name.as_str().len() > 512 {
+        if path_len + 1 + file.entry.name.unit_len() > 512 {
             return Err(Error::Unsupported);
         }
         let alias = directory::decode_short(&file.alias, 0)?;
@@ -125,7 +129,9 @@ fn validate_tree(
     while depth != 0 {
         let frame = &mut stack[depth - 1];
         if !frame.entered {
-            storage.root = Root::read_directory(device, g, frame.first, claimed)?;
+            storage
+                .root
+                .read_directory(device, g, frame.first, claimed)?;
             count = count
                 .checked_add(validate_directory(
                     device,
@@ -135,7 +141,7 @@ fn validate_tree(
                     frame.child,
                     frame.path_len,
                     claimed,
-                    &mut storage.read_chain,
+                    &mut storage.buffers.read_chain,
                 )?)
                 .ok_or(Error::Full)?;
             frame.entered = true;
@@ -143,7 +149,9 @@ fn validate_tree(
         } else if cached != Some(frame.first) {
             // Revisiting an ancestor must not claim its already-owned
             // directory clusters twice. The stopped block owner is immutable.
-            storage.root = Root::read_directory_with(device, g, frame.first, |_| Ok(()))?;
+            storage
+                .root
+                .read_directory_with(device, g, frame.first, |_| Ok(()))?;
             cached = Some(frame.first);
         }
         let Some(file) = storage
@@ -164,7 +172,7 @@ fn validate_tree(
             } else {
                 frame.first
             };
-            let path_len = frame.path_len + 1 + file.entry.name.as_str().len();
+            let path_len = frame.path_len + 1 + file.entry.name.unit_len();
             stack[depth] = Frame {
                 first,
                 child: Some((first, dotdot)),
@@ -179,10 +187,12 @@ fn validate_tree(
 }
 
 pub struct ReadOnlyFat<'a, D> {
+    free: u32,
     device: D,
     pub layout: Layout,
     geometry: Geometry,
-    storage: &'a mut FatStorage,
+    storage: &'a mut FatBuffers,
+    root: &'a mut Root,
     count: usize,
     letter: u16,
     cached: Option<u32>,
@@ -202,7 +212,7 @@ impl<'a, D: Block> ReadOnlyFat<'a, D> {
         storage: &'a mut FatStorage,
         claimed: &mut [u8],
     ) -> Result<Self, (D, Error)> {
-        storage.read_key = None;
+        storage.buffers.read_key = None;
         let result = (|| {
             let g = Geometry::read_only(&mut device, layout)?;
             let count = validate_tree(&mut device, g, letter, storage, claimed)?;
@@ -210,10 +220,12 @@ impl<'a, D: Block> ReadOnlyFat<'a, D> {
         })();
         match result {
             Ok((geometry, count)) => Ok(Self {
+                free: geometry.count - super::foreign::used_clusters(claimed, geometry.count + 2),
                 device,
                 layout,
                 geometry,
-                storage,
+                storage: &mut storage.buffers,
+                root: &mut storage.root,
                 count,
                 letter,
                 cached: None,
@@ -230,16 +242,15 @@ impl<'a, D: Block> ReadOnlyFat<'a, D> {
             return Err(Error::Corrupt);
         }
         self.cached = None;
-        self.storage.root =
-            Root::read_directory_with(&mut self.device, self.geometry, first, |_| Ok(()))?;
+        self.root
+            .read_directory_with(&mut self.device, self.geometry, first, |_| Ok(()))?;
         self.cached = Some(first);
         Ok(())
     }
     fn next_in(&mut self, first: u32, cursor: usize) -> Result<Option<File>, Error> {
         self.load_directory(first)?;
-        let child = self.storage.root.child(self.geometry, first)?;
+        let child = self.root.child(self.geometry, first)?;
         let entry = self
-            .storage
             .root
             .next_record(self.geometry, self.letter, child, cursor)?;
         Ok(entry.map(|mut file| {
@@ -270,22 +281,30 @@ impl<'a, D: Block> ReadOnlyFat<'a, D> {
         insensitive: bool,
         canonical: &mut [u16; 512],
     ) -> Result<(Entry, usize), LookupError> {
-        lookup_path(
+        let format = self.geometry.format;
+        let (entry, length, ()) = resolve_path(
             self.letter,
             self.geometry.root_cluster,
             path,
             insensitive,
             canonical,
-            |first, cursor| {
-                Ok(self.next_in(first, cursor)?.map(|file| {
-                    (
-                        file.entry,
-                        file.start + file.slots,
-                        is_directory(file).then_some(file.first),
-                    )
-                }))
+            |units| super::component(format, units),
+            |first, name, insensitive| {
+                let mut cursor = 0;
+                while let Some(file) = self.next_in(first, cursor)? {
+                    if file.match_name(format, &name, insensitive)?.is_some() {
+                        return Ok(Some((
+                            file.entry,
+                            is_directory(file).then_some(file.first),
+                            (),
+                        )));
+                    }
+                    cursor = file.start + file.slots;
+                }
+                Ok(None)
             },
-        )
+        )?;
+        Ok((entry, length))
     }
     pub fn allocation(&self, entry: Entry) -> usize {
         if entry.basic.attributes & 16 != 0 {
@@ -301,6 +320,15 @@ impl<'a, D: Block> ReadOnlyFat<'a, D> {
         directory: Option<u64>,
         cursor: usize,
     ) -> Result<Option<(Entry, usize, u64)>, Error> {
+        Ok(self
+            .directory_next_with_short(directory, cursor)?
+            .map(|(entry, next, allocation, _)| (entry, next, allocation)))
+    }
+    pub fn directory_next_with_short(
+        &mut self,
+        directory: Option<u64>,
+        cursor: usize,
+    ) -> Result<Option<(Entry, usize, u64, [u16; 12])>, Error> {
         let first = match self.enumeration {
             Some((key, first)) if key == directory && self.cached == Some(first) => first,
             _ => match directory {
@@ -316,10 +344,22 @@ impl<'a, D: Block> ReadOnlyFat<'a, D> {
         };
         let result = self.next_in(first, cursor)?;
         self.enumeration = Some((directory, first));
-        Ok(result.map(|f| (f.entry, f.start + f.slots, self.allocation(f.entry) as u64)))
+        result
+            .map(|f| {
+                Ok((
+                    f.entry,
+                    f.start + f.slots,
+                    self.allocation(f.entry) as u64,
+                    f.short_name(self.layout.format)?,
+                ))
+            })
+            .transpose()
     }
     pub fn count(&self) -> usize {
         self.count
+    }
+    pub fn space(&self) -> (u32, u32, u32) {
+        (self.geometry.count, self.free, self.geometry.spc as u32)
     }
     pub fn healthy(&self) -> bool {
         true

@@ -323,6 +323,7 @@ pub(crate) struct World {
     primary_changes:[Option<u64>;SLOTS],
     power_requests: &'static mut ObjectStore<requests::Request, 32>,
     firmware: &'static arch::power::Tables,
+    firmware_type: deados_bootinfo::Firmware,
     jobs: &'static mut ObjectStore<jobs::Job, 16>,
     endpoints: &'static mut ObjectStore<channels::End, 64>,
     channels: &'static mut channels::Channels,
@@ -427,12 +428,17 @@ pub(crate) unsafe fn run(
             files,
             disk,
             [d, e, f, g],
+            devices.usb.is_some(),
             &mut devices.partitions,
             &mut devices.manager,
             &mut memory,
         )
     }
     .expect("owned data volume mount");
+    if let Some(storage) = storage.as_mut() {
+        devices.sync_storage(storage, files, &mut memory, &registry, 0);
+        devices.removable.notify = false; // no windows have been created yet
+    }
     let paging = paging_disk.map(crate::io::PagingDevice::mount);
     if let Some(device) = &paging {
         if device.slots() != 0 {
@@ -597,6 +603,7 @@ pub(crate) unsafe fn run(
         memberships: core::array::from_fn(|_| None),
         job_exit: [None; SLOTS],
         firmware,
+        firmware_type: boot.firmware(),
         // SAFETY: the boot CPU constructs the only World before dispatch.
         scheduler: unsafe { &mut *(&raw mut DESKTOP_SCHEDULER) },
         boot_environment: crate::init::environment::load(&registry),
@@ -908,8 +915,8 @@ impl World {
             return Err(8);
         }
         let mut bitmap = [0u8; 256];
-        // Disk images up to the mounted file owner's 8 MiB transfer bound
-        // retain only discovered metadata. The normal 1 MiB arena is reused;
+        // Disk executable metadata discovery retains an 8 MiB input limit.
+        // The normal 1 MiB arena is reused;
         // larger inputs borrow and return a temporary physical run.
         if info.linked && self.files.data(node).is_err() {
             if self.storage.is_some() {
@@ -2990,16 +2997,47 @@ impl World {
             self.clock.frequency(),
             self.graphics.usage(),
         );
+        if let Some(storage) = self.storage.as_mut() {
+            storage.cache.shutdown(&mut self.memory);
+        }
         self.devices.quiesce(
             &mut self.display,
             &mut self.input,
             self.storage.as_mut(),
             self.paging.as_mut().map(RefCell::get_mut),
         );
+        if let Some(storage) = self.storage.as_mut() {
+            storage.store.get_mut().release_fat_loans(&mut self.memory);
+        }
         arch::smp::quiesce();
         let _ = writeln!(Serial::emergency(), "deados: shutdown processes retired");
         arch::power::finish(action, self.sleep)
     }
+    pub(crate) fn eject_volume(&mut self, letter: u64) -> u64 {
+        let Some(storage) = self.storage.as_mut() else {
+            return 50;
+        };
+        let status = self
+            .devices
+            .eject_storage(storage, self.files, letter)
+            .err()
+            .unwrap_or(0);
+        // Retire the entire attachment before returning to the caller.
+        // This also handles a transport lost during the flush.
+        self.devices.sync_storage(
+            storage,
+            self.files,
+            &mut self.memory,
+            &self.registry,
+            self.clock.milliseconds(),
+        );
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: USB eject letter={letter} status={status}"
+        );
+        u64::from(status)
+    }
+
     pub(crate) fn pump(&mut self) {
         self.poll_serial();
         self.clock.service_speaker();
@@ -3019,7 +3057,15 @@ impl World {
             self.clock.milliseconds(),
             self.clock.file_time().unwrap_or(0) as u64,
         );
-        while let Some(event) = self.input.as_mut().and_then(Controller::next) {
+        // Poll USB even when firmware exposes no i8042 channels. Bound work
+        // per scheduler turn so continuous motion cannot starve the desktop.
+        for _ in 0..64 {
+            let now = self.clock.milliseconds();
+            let Some(event) = self.input.as_mut().and_then(Controller::next)
+                .or_else(|| self.devices.usb.as_mut().and_then(|(_, usb)| usb.controller().next(now)))
+            else {
+                break;
+            };
             self.power.user_activity(self.clock.milliseconds());
             if let deados_kernel::drivers::input::Event::Pointer(pointer) = event {
                 let _ = self.cursor.move_relative(
@@ -3038,6 +3084,18 @@ impl World {
                 Err(error) => {
                     let _ = writeln!(Serial::emergency(), "deados: input refused error={error:?}");
                 }
+            }
+        }
+        if let Some(storage) = self.storage.as_mut() {
+            self.devices.sync_storage(
+                storage,
+                self.files,
+                &mut self.memory,
+                &self.registry,
+                self.clock.milliseconds(),
+            );
+            if self.devices.removable.notify && self.gui.device_nodes_changed() {
+                self.devices.removable.notify = false;
             }
         }
         if self.gui.tick(self.clock.milliseconds()) {
@@ -3252,6 +3310,13 @@ impl World {
         }
     }
 
+    pub(crate) fn pointer_caps(&self) -> u64 {
+        let ps2 = self.input.as_ref().is_some_and(|c| c.channels().1);
+        let usb = self.devices.usb.as_ref().map(|(_, c)| c.controller());
+        let mouse = ps2 || usb.as_ref().is_some_and(|c| c.channels().1);
+        u64::from(mouse) | (u64::from(usb.is_some_and(|c| c.has_wheel())) << 1)
+    }
+
     pub(crate) fn next(&mut self) -> (u64, *const Context, u64) {
         loop {
             // Recovery may retire a process. Only run it at a dispatch
@@ -3334,8 +3399,19 @@ impl World {
         self.cpu_since = now;
         self.cpu_mode = mode;
     }
-    /// Private VirtualAlloc and deferred writable image pages may use disk capacity.
-    /// Report the actual allocator and mapping-table bounds.
+    pub(crate) fn create_persistent_file(
+        &mut self,
+        path: &[u16],
+        kind: deados_kernel::io::Kind,
+        basic: deados_kernel::io::Basic,
+    ) -> Result<u64, deados_kernel::io::storage::Error> {
+        self.storage
+            .as_mut()
+            .ok_or(deados_kernel::io::storage::Error::Unsupported)?
+            .store
+            .get_mut()
+            .create(path, kind, basic, &mut self.memory)
+    }
     /// Materialize immutable on-disk metadata using the stopped BSP's
     /// namespace and cache owners.
     pub(crate) fn lookup_lazy_file(
@@ -3365,6 +3441,8 @@ impl World {
         }
         Ok(())
     }
+    /// Private VirtualAlloc and deferred writable image pages may use disk capacity.
+    /// Report the actual allocator and mapping-table bounds.
     pub(crate) fn memory_status(&self, slot: usize) -> [u64; 6] {
         let stats = self.memory.statistics();
         let total = self.memory.ram_pages() as u64 * 4096;

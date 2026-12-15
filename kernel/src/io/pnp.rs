@@ -54,6 +54,7 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceId {
     domain: u64,
+    generation: u64,
     index: usize,
 }
 /// Owned ASCII instance/hardware identifiers, including dynamically
@@ -100,6 +101,7 @@ impl fmt::Debug for Identity {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Device {
+    generation: u64,
     pub instance: Identity,
     pub hardware: Identity,
     pub pci: Option<pci_bus::Function>,
@@ -113,6 +115,7 @@ pub struct Device {
 pub struct Manager<const N: usize> {
     domain: u64,
     devices: [Option<Device>; N],
+    generation: u64,
 }
 impl<const N: usize> Manager<N> {
     pub fn new() -> Result<Self, Error> {
@@ -132,6 +135,7 @@ impl<const N: usize> Manager<N> {
         Ok(Self {
             domain,
             devices: [None; N],
+            generation: 0,
         })
     }
     pub fn discover(
@@ -172,7 +176,9 @@ impl<const N: usize> Manager<N> {
         for (out, resource) in stored.iter_mut().zip(resources) {
             *out = Some(*resource);
         }
+        let generation = self.generation.checked_add(1).ok_or(Error::Capacity)?;
         self.devices[index] = Some(Device {
+            generation,
             instance: Identity::new(instance)?,
             hardware: Identity::new(hardware)?,
             pci: None,
@@ -183,8 +189,10 @@ impl<const N: usize> Manager<N> {
             resources: stored,
             reserved: false,
         });
+        self.generation = generation;
         Ok(DeviceId {
             domain: self.domain,
+            generation,
             index,
         })
     }
@@ -245,7 +253,28 @@ impl<const N: usize> Manager<N> {
         self.devices
             .get(id.index)
             .and_then(Option::as_ref)
+            .filter(|device| device.generation == id.generation)
             .ok_or(Error::Identity)
+    }
+    /// Retire a logical child with no hardware reservations. A reused
+    /// table entry receives a distinct generation on discovery.
+    pub fn remove_child(&mut self, id: DeviceId) -> Result<(), Error> {
+        let device = self.device(id)?;
+        if device.pci.is_some()
+            || device.resources.iter().any(Option::is_some)
+            || !matches!(
+                device.state,
+                State::Stopped
+                    | State::Failed
+                    | State::Absent
+                    | State::Disabled
+                    | State::Unsupported
+            )
+        {
+            return Err(Error::State);
+        }
+        self.devices[id.index] = None;
+        Ok(())
     }
     /// A discovered child or started driver may publish a detected description.
     pub fn describe(&mut self, id: DeviceId, description: &str) -> Result<(), Error> {
@@ -440,6 +469,19 @@ mod tests {
         start: 0x60,
         count: 1,
     }];
+    #[test]
+    fn removed_child_id_cannot_control_a_replacement() {
+        let mut m = Manager::<1>::new().unwrap();
+        let old = m.discover("USB", "disk", &[]).unwrap();
+        assert_eq!(m.remove_child(old), Err(Error::State));
+        m.unsupported(old).unwrap();
+        m.remove_child(old).unwrap();
+        let new = m.discover("USB", "disk", &[]).unwrap();
+        assert_ne!(old, new);
+        assert!(matches!(m.device(old), Err(Error::Identity)));
+        assert_eq!(m.unsupported(old), Err(Error::Identity));
+        assert_eq!(m.device(new).unwrap().state, State::Discovered);
+    }
     #[test]
     fn pci_discovery_owns_unique_bus_identities_without_a_driver() {
         use crate::drivers::pci_bus::{Address, Function};

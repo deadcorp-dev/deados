@@ -1,6 +1,6 @@
 //! Boot partition discovery and physical-disk lifetime. Partition-bearing
 //! or ambiguous media never enter the writable whole-device mount or paging
-//! paths. Eligible data extents may loan a read-only logical volume.
+//! paths. Eligible data extents may loan a bounded logical volume.
 use super::DEVICE_CAPACITY;
 use crate::drivers::{
     serial::Serial,
@@ -84,6 +84,10 @@ impl Block for PhysicalDisk {
 /// A partition cannot expose a writable physical transport to filesystem code.
 pub(crate) enum MountDisk {
     Whole(Disk),
+    UsbPartition {
+        id: DeviceId,
+        view: crate::drivers::xhci::UsbDisk,
+    },
     Partition {
         id: DeviceId,
         view: SharedReadOnly<'static, PhysicalDisk>,
@@ -94,26 +98,28 @@ macro_rules! block {
         match $this {
             MountDisk::Whole($d) => $call,
             MountDisk::Partition { view: $d, .. } => $call,
+            MountDisk::UsbPartition { view: $d, .. } => $call,
         }
     };
 }
 impl MountDisk {
     pub(crate) fn partition(&self) -> Option<DeviceId> {
         match self {
-            Self::Partition { id, .. } => Some(*id),
+            Self::Partition { id, .. } | Self::UsbPartition { id, .. } => Some(*id),
             _ => None,
         }
     }
     pub(crate) fn writable(&self) -> bool {
         match self {
             Self::Whole(d) => d.writable(),
+            Self::UsbPartition { view, .. } => view.writable(),
             Self::Partition { .. } => false,
         }
     }
     pub(crate) fn stop(&mut self) -> Result<(), Error> {
         match self {
             Self::Whole(d) => d.stop(),
-            Self::Partition { .. } => Err(Error::Unsupported),
+            Self::Partition { .. } | Self::UsbPartition { .. } => Err(Error::Unsupported),
         }
     }
 }
@@ -135,6 +141,9 @@ impl Block for MountDisk {
     }
     fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
         block!(self,d=>d.write_sectors(lba,data))
+    }
+    fn replacement_pages(&self) -> usize {
+        block!(self,d=>d.replacement_pages())
     }
     fn stage_write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
         block!(self,d=>d.stage_write_sectors(lba,data))
@@ -367,7 +376,71 @@ impl PartitionDisks {
         manager: &Manager<DEVICE_CAPACITY>,
         slots: &mut [Option<MountDisk>],
     ) {
+        self.select(manager, slots, 0, None);
+    }
+    pub(super) fn available(&self, slot: usize) -> bool {
+        self.parents[slot + 1].is_none()
+    }
+    pub(super) fn attach_usb(
+        &mut self,
+        slot: usize,
+        mut disk: Disk,
+        id: DeviceId,
+        manager: &mut Manager<DEVICE_CAPACITY>,
+        registry: &Registry<'static, 2>,
+        occupied: u8,
+        slots: &mut [Option<MountDisk>],
+    ) -> bool {
+        let index = slot + 1;
+        assert!(self.available(slot) && self.inventory[index].is_none());
+        let Some(discovery) = Self::discover(&mut disk, id, manager, registry) else {
+            slots[slot] = Some(MountDisk::Whole(disk));
+            return false;
+        };
+        self.inventory[index] = Some(discovery);
+        self.parents[index] = Some(id);
+        *self.bank[index].borrow_mut() = Some(PhysicalDisk::External(disk));
+        self.select(manager, slots, occupied, Some(index));
+        true
+    }
+
+    /// The caller has already dropped all filesystem loans on this disk.
+    pub(super) fn detach_usb(&mut self, slot: usize, manager: &mut Manager<DEVICE_CAPACITY>) {
+        let index = slot + 1;
+        let mut remove = |id| {
+            if manager.device(id).unwrap().state == State::Started {
+                manager.stop(id, || Ok(())).expect("stop USB partition");
+            }
+            manager.remove_child(id).expect("remove USB partition");
+        };
+        match self.inventory[index].take().expect("USB partition owner") {
+            Discovery::Rejected { node, .. } => remove(node),
+            Discovery::Valid { children, .. } => {
+                for child in children.into_iter().flatten() {
+                    remove(child.id);
+                }
+            }
+        }
+        let Some(PhysicalDisk::External(mut disk)) = self.bank[index].borrow_mut().take() else {
+            unreachable!("missing removable disk")
+        };
+        let parent = self.parents[index].take().expect("USB disk owner");
+        manager
+            .stop(parent, || disk.stop().map_err(|_| 0xc0000185))
+            .expect("stop USB disk");
+    }
+
+    fn select(
+        &self,
+        manager: &Manager<DEVICE_CAPACITY>,
+        slots: &mut [Option<MountDisk>],
+        occupied: u8,
+        only: Option<usize>,
+    ) {
         for (disk, discovery) in self.inventory.iter().enumerate() {
+            if only.is_some_and(|target| target != disk) {
+                continue;
+            }
             let Some(Discovery::Valid { table, children }) = discovery else {
                 continue;
             };
@@ -382,6 +455,7 @@ impl PartitionDisks {
             ) {
                 continue;
             }
+            let mut probed = false;
             for (part, child) in table.entries().zip(children.iter().flatten()) {
                 let Some(layout) = child.layout else { continue };
                 if !part.kind.data_volume(layout.format)
@@ -389,13 +463,32 @@ impl PartitionDisks {
                 {
                     continue;
                 }
-                let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else {
+                let Some((_, slot)) = slots
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(i, s)| occupied & (1 << i) == 0 && s.is_none())
+                else {
                     let _ = writeln!(
                         Serial::emergency(),
                         "deados: partition volume slots exhausted; remaining partitions stay unmounted"
                     );
                     return;
                 };
+                if only.is_some()
+                    && layout.format == Format::Fat32
+                    && let Some(PhysicalDisk::External(Disk::Usb(usb))) =
+                        self.bank[disk].borrow_mut().as_mut()
+                    && partition::WriteExtent::fat32(part, usb.sectors()).is_some()
+                {
+                    if !probed {
+                        usb.enable_writes();
+                        probed = true;
+                    }
+                    if let Some(view) = usb.partition(part) {
+                        *slot = Some(MountDisk::UsbPartition { id: child.id, view });
+                        continue;
+                    }
+                }
                 match SharedReadOnly::new(&self.bank[disk], part) {
                     Ok(view) => *slot = Some(MountDisk::Partition { id: child.id, view }),
                     Err(error) => {

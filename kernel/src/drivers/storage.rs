@@ -137,12 +137,14 @@ pub(crate) const DISKS: usize = DATA_DISKS + 1;
 pub(crate) enum Disk {
     Virtio(super::virtblk::Disk),
     Ahci(super::ahci::Disk),
+    Usb(super::xhci::UsbDisk),
 }
 macro_rules! transport {
     ($this:expr, $d:ident => $call:expr) => {
         match $this {
             Disk::Virtio($d) => $call,
             Disk::Ahci($d) => $call,
+            Disk::Usb($d) => $call,
         }
     };
 }
@@ -169,6 +171,9 @@ impl Block for Disk {
     }
     fn write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
         transport!(self,d=>d.write_sectors(sector,input))
+    }
+    fn replacement_pages(&self) -> usize {
+        transport!(self,d=>d.replacement_pages())
     }
     fn stage_write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
         transport!(self,d=>d.stage_write_sectors(sector,input))

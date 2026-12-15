@@ -1,4 +1,5 @@
-//! Shared i8042 byte-stream decoding. Window focus and cursor position are USER state.
+//! Shared input events, USB boot HID and i8042 byte-stream decoding. Window focus and cursor position are USER state.
+pub mod hid;
 mod keyboard;
 mod mouse;
 pub mod ps2;

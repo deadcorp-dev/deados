@@ -4,7 +4,7 @@ use super::super::{
     foreign::{Entry, Name},
     storage::{Block, Error, SECTOR},
 };
-use super::{File, format::*};
+use super::{Catalog, File, Workspace, format::*};
 
 const SLOT: usize = 32;
 const MAX_LFN: usize = 20;
@@ -19,6 +19,11 @@ fn short_allowed(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'()-@^_`{}~".contains(&b)
 }
 pub(super) fn decode_short(short: &[u8], case: u8) -> Result<Name, Error> {
+    let (units, len) = short_units(short, case)?;
+    Name::new(&units[..len])
+}
+
+pub(super) fn short_units(short: &[u8], case: u8) -> Result<([u16; 12], usize), Error> {
     if short.len() != 11 || case & !0x18 != 0 {
         return Err(Error::Unsupported);
     }
@@ -45,7 +50,7 @@ pub(super) fn decode_short(short: &[u8], case: u8) -> Result<Name, Error> {
             len += 1;
         }
     }
-    Name::new(&out[..len])
+    Ok((out, len))
 }
 fn raw_alias(s: &str) -> Option<[u8; 11]> {
     let (base, ext) = s.rsplit_once('.').unwrap_or((s, ""));
@@ -65,6 +70,19 @@ fn raw_alias(s: &str) -> Option<[u8; 11]> {
     }
     Some(alias)
 }
+#[cfg(test)]
+#[test]
+fn alias_suffix_preserves_all_four_digits() {
+    let name = Name::new(&(*b"collision.txt").map(u16::from)).unwrap();
+    let mut attempt = 0;
+    let alias = make_alias(name, |_| {
+        attempt += 1;
+        attempt == 1000
+    })
+    .unwrap();
+    assert_eq!(&alias, b"COL~1000TXT");
+}
+
 fn make_alias(name: Name, mut available: impl FnMut([u8; 11]) -> bool) -> Result<[u8; 11], Error> {
     let s = name.as_str();
     if let Some(alias) = raw_alias(s) {
@@ -77,9 +95,9 @@ fn make_alias(name: Name, mut available: impl FnMut([u8; 11]) -> bool) -> Result
     // Windows short-name generation heuristic. Long names carry the identity.
     let mut alias = [b' '; 11];
     let mut len = 0;
-    for b in base.bytes().filter(|&b| b != b' ' && b != b'.').take(6) {
-        alias[len] = if short_allowed(b) {
-            b.to_ascii_uppercase()
+    for b in base.chars().filter(|&b| b != ' ' && b != '.').take(6) {
+        alias[len] = if b.is_ascii() && short_allowed(b as u8) {
+            b.to_ascii_uppercase() as u8
         } else {
             b'_'
         };
@@ -89,28 +107,25 @@ fn make_alias(name: Name, mut available: impl FnMut([u8; 11]) -> bool) -> Result
         alias[0] = b'_';
         len = 1;
     }
-    alias[len] = b'~';
-    for (out, b) in alias[8..]
-        .iter_mut()
-        .zip(ext.bytes().filter(|&b| b != b' '))
-    {
-        *out = if short_allowed(b) {
-            b.to_ascii_uppercase()
+    for (out, b) in alias[8..].iter_mut().zip(ext.chars().filter(|&b| b != ' ')) {
+        *out = if b.is_ascii() && short_allowed(b as u8) {
+            b.to_ascii_uppercase() as u8
         } else {
             b'_'
         };
     }
-    // At most eight regular files and one label are admitted. Allow a
-    // second digit for deterministic collisions with labels/long names.
-    for n in 1..=99u8 {
+    // Two names per catalog entry plus the volume label can block
+    // candidates. Shorten the prefix as the numeric suffix grows.
+    const CANDIDATES: usize = 2 * super::FILES + 2;
+    for n in 1..=CANDIDATES {
         let mut a = alias;
-        if n < 10 {
-            a[len + 1] = b'0' + n;
-        } else {
-            let pos = len.min(5);
-            a[pos] = b'~';
-            a[pos + 1] = b'0' + n / 10;
-            a[pos + 2] = b'0' + n % 10;
+        let digits = n.ilog10() as usize + 1;
+        let pos = len.min(7 - digits);
+        a[pos] = b'~';
+        let mut value = n;
+        for digit in a[pos + 1..=pos + digits].iter_mut().rev() {
+            *digit = b'0' + (value % 10) as u8;
+            value /= 10;
         }
         if available(a) {
             return Ok(a);
@@ -168,16 +183,23 @@ fn first_cluster(raw: &[u8], g: Geometry) -> Result<u32, Error> {
     Ok((u32::from(hi) << 16) | u32::from(w(raw, 26)))
 }
 pub(super) fn conflicts(file: &File, other: &File) -> Result<bool, Error> {
+    // walk_from already validated both uppercase 8.3 records. Without
+    // long names, case flags only affect display. Compare the raw keys
+    // instead of decoding two new names for every pair in the directory.
+    if file.slots == 1 && other.slots == 1 {
+        return Ok(file.alias == other.alias);
+    }
     let alias = decode_short(&file.alias, 0)?;
     let previous = decode_short(&other.alias, 0)?;
-    Ok([file.entry.name, alias].iter().any(|n| {
-        [other.entry.name, previous]
+    Ok([&file.entry.name, &alias].iter().any(|n| {
+        [&other.entry.name, &previous]
             .iter()
-            .any(|x| n.as_str().eq_ignore_ascii_case(x.as_str()))
+            .any(|x| n.eq_insensitive(x))
     }))
 }
 fn set_basics(raw: &mut [u8], basic: Basic) {
-    raw[11] = basic.attributes as u8;
+    // FILE_ATTRIBUTE_NORMAL denotes an empty attribute byte on FAT.
+    raw[11] = (basic.attributes & !0x80) as u8;
     let (date, clock, inc) = pack(basic.times[0]);
     raw[13] = inc;
     pw(raw, 14, clock);
@@ -201,73 +223,146 @@ fn set_data(raw: &mut [u8], g: Geometry, first: u32, len: usize) {
     pd(raw, 28, len as u32);
 }
 
-#[derive(Clone, Copy)]
+fn validate_dots(bytes: &[u8], g: Geometry, current: u32, parent: u32) -> Result<(), Error> {
+    for (i, (name, cluster)) in [(b".          ", current), (b"..         ", parent)]
+        .into_iter()
+        .enumerate()
+    {
+        let entry = &bytes[i * SLOT..(i + 1) * SLOT];
+        if &entry[..11] != name
+            || entry[11] & !0x37 != 0
+            || entry[11] & 16 == 0
+            || d(entry, 28) != 0
+            || first_cluster(entry, g)? != cluster
+        {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+// The first sector of a moved folder contains both dot entries and
+// potentially live children. Only the cluster fields of ".." change.
+pub(super) struct ParentUpdate {
+    sector: u64,
+    bytes: [u8; SECTOR],
+}
+
+impl ParentUpdate {
+    pub fn prepare(
+        device: &mut impl Block,
+        g: Geometry,
+        folder: &File,
+        parent: u32,
+    ) -> Result<Self, Error> {
+        let sector = g.sector(folder.first)?;
+        let mut bytes = [0; SECTOR];
+        device.read(sector, &mut bytes)?;
+        validate_dots(&bytes, g, folder.first, folder.parent)?;
+        // FAT32 encodes a parent at the volume root as cluster zero.
+        set_data(&mut bytes[SLOT..2 * SLOT], g, parent, 0);
+        Ok(Self { sector, bytes })
+    }
+
+    pub fn commit(self, device: &mut impl Block) -> Result<(), Error> {
+        device.write(self.sector, &self.bytes)?;
+        device.flush()
+    }
+}
+
+// One complete VFAT name can begin at the last slot of a sector.
+// Keep just the affected source sectors while staging the destination.
+// A fragmented directory can place each sector at an unrelated LBA.
+const NAME_SECTORS: usize = 1 + (MAX_LFN * SLOT).div_ceil(SECTOR);
+pub(super) struct Removal {
+    sectors: [(u64, [u8; SECTOR]); NAME_SECTORS],
+    len: usize,
+}
+
+impl Removal {
+    pub fn commit(self, device: &mut impl Block) -> Result<(), Error> {
+        for (lba, bytes) in &self.sectors[..self.len] {
+            device.write(*lba, bytes)?;
+        }
+        device.flush()
+    }
+}
+
 pub(super) struct Root {
-    bytes: [u8; ROOT_SECTORS * SECTOR],
+    bytes: [u8; DIRECTORY_SECTORS * SECTOR],
     pub sectors: usize,
-    pub clusters: [u32; ROOT_SECTORS],
+    pub clusters: [u32; DIRECTORY_SECTORS],
     pub cluster_len: usize,
     slots: usize,
 }
 impl Root {
     pub const fn empty() -> Self {
         Self {
-            bytes: [0; ROOT_SECTORS * SECTOR],
+            bytes: [0; DIRECTORY_SECTORS * SECTOR],
             sectors: 0,
-            clusters: [0; ROOT_SECTORS],
+            clusters: [0; DIRECTORY_SECTORS],
             cluster_len: 0,
             slots: 0,
         }
     }
-    pub fn read(device: &mut impl Block, g: Geometry, claimed: &mut Bitmap) -> Result<Self, Error> {
-        Self::read_directory(device, g, g.root_cluster, claimed)
+    pub fn copy_from(&mut self, source: &Root) {
+        self.sectors = source.sectors;
+        self.slots = source.slots;
+        self.cluster_len = source.cluster_len;
+        self.clusters[..self.cluster_len].copy_from_slice(&source.clusters[..self.cluster_len]);
+        let bytes = self.sectors * SECTOR;
+        self.bytes[..bytes].copy_from_slice(&source.bytes[..bytes]);
     }
+
     pub fn read_directory(
+        &mut self,
         device: &mut impl Block,
         g: Geometry,
         first: u32,
         claimed: &mut [u8],
-    ) -> Result<Self, Error> {
-        Self::read_directory_with(device, g, first, |cluster| claim(claimed, cluster))
+    ) -> Result<(), Error> {
+        self.read_directory_with(device, g, first, |cluster| claim(claimed, cluster))
     }
+
+    // Fill an unpublished buffer in place. A failed transfer can leave
+    // partial data, so only the caller may mark this directory current.
     pub fn read_directory_with(
+        &mut self,
         device: &mut impl Block,
         g: Geometry,
         first: u32,
         visit: impl FnMut(u32) -> Result<(), Error>,
-    ) -> Result<Self, Error> {
-        let mut root = Self {
-            bytes: [0; ROOT_SECTORS * SECTOR],
-            sectors: 0,
-            clusters: [0; ROOT_SECTORS],
-            cluster_len: 0,
-            slots: 0,
-        };
+    ) -> Result<(), Error> {
         if first == 0 {
-            root.slots = g.root_entries;
-            root.sectors = (root.slots * SLOT).div_ceil(SECTOR);
+            self.slots = g.root_entries;
+            self.sectors = (self.slots * SLOT).div_ceil(SECTOR);
+            self.cluster_len = 0;
+            self.clusters[0] = 0;
         } else {
-            root.cluster_len = Reader::new(device, g).chain_with(
+            self.cluster_len = Reader::new(device, g).chain_with(
                 first,
-                &mut root.clusters[..ROOT_SECTORS / g.spc],
+                &mut self.clusters[..g.directory_sectors() / g.spc],
                 visit,
             )?;
-            root.sectors = root.cluster_len * g.spc;
-            root.slots = root.sectors * SECTOR / SLOT;
+            self.sectors = self.cluster_len * g.spc;
+            self.slots = self.sectors * SECTOR / SLOT;
         }
-        if root.sectors == 0 || root.sectors > ROOT_SECTORS {
+        if self.sectors == 0 || self.sectors > g.directory_sectors() {
             return Err(Error::Corrupt);
         }
-        for i in 0..root.sectors {
-            let sector = root.sector(g, i)?;
-            device.read(
-                sector,
-                (&mut root.bytes[i * SECTOR..(i + 1) * SECTOR])
-                    .try_into()
-                    .unwrap(),
-            )?;
+        let length = self.sectors * SECTOR;
+        let bytes = &mut self.bytes[..length];
+        if first == 0 {
+            return device.read_sectors(g.root_start, bytes);
         }
-        Ok(root)
+        super::FatVolume::read_chain(
+            device,
+            g,
+            &self.clusters[..self.cluster_len],
+            length,
+            0,
+            bytes,
+        )
     }
     fn sector(&self, g: Geometry, i: usize) -> Result<u64, Error> {
         if i >= self.sectors {
@@ -290,23 +385,58 @@ impl Root {
             .find(|&i| self.raw(i)[0] == 0)
             .unwrap_or(self.slots)
     }
-    pub fn records(&self, g: Geometry, letter: u16) -> Result<[Option<File>; super::FILES], Error> {
-        let mut result = [None; super::FILES];
-        let mut count = 0;
-        self.walk(g, letter, false, None, |file| {
-            if count == result.len() {
+    pub fn append_records<'a>(
+        &self,
+        g: Geometry,
+        letter: u16,
+        directory: Option<File>,
+        files: &mut Catalog<'_, 'a>,
+        count: &mut usize,
+        limit: usize,
+        workspace: &mut impl Workspace<'a>,
+    ) -> Result<(), Error> {
+        let child = directory.map(|f| (f.first, f.parent));
+        self.walk(g, letter, false, child, |mut file| {
+            if *count == limit {
                 return Err(Error::Full);
             }
-            for other in result.iter().flatten() {
+            files.reserve(*count, workspace)?;
+            for other in files
+                .iter()
+                .take(*count)
+                .flatten()
+                .filter(|f| f.parent == file.parent)
+            {
                 if conflicts(&file, other)? {
                     return Err(Error::Corrupt);
                 }
             }
-            result[count] = Some(file);
-            count += 1;
+            file.entry.id = super::ID_BASE | (u64::from(letter) << 48) | (*count as u64 + 1);
+            files[*count] = Some(file);
+            *count += 1;
             Ok(())
-        })?;
-        Ok(result)
+        })
+    }
+
+    /// Initialize an unpublished FAT32 directory. A child of the root
+    /// encodes its parent as zero even when the root cluster is nonzero.
+    pub fn initialize(device: &mut impl Block, g: Geometry, file: File) -> Result<(), Error> {
+        let sector = g.sector(file.first)?;
+        let mut bytes = [0; SECTOR];
+        for (i, (name, first)) in [(b".          ", file.first), (b"..         ", file.parent)]
+            .into_iter()
+            .enumerate()
+        {
+            let raw = &mut bytes[i * SLOT..(i + 1) * SLOT];
+            raw[..11].copy_from_slice(name);
+            set_basics(raw, file.entry.basic);
+            set_data(raw, g, first, 0);
+        }
+        device.write(sector, &bytes)?;
+        for i in 1..g.spc {
+            device.write(sector + i as u64, &[0; SECTOR])?;
+        }
+        device.flush()
     }
 
     /// Child directories use the same record parser as the writable root,
@@ -339,20 +469,7 @@ impl Root {
             if self.slots < 2 {
                 return Err(Error::Corrupt);
             }
-            for (i, (name, cluster)) in [(b".          ", current), (b"..         ", parent)]
-                .into_iter()
-                .enumerate()
-            {
-                let entry = self.raw(i);
-                if &entry[..11] != name
-                    || entry[11] & !0x37 != 0
-                    || entry[11] & 16 == 0
-                    || d(entry, 28) != 0
-                    || first_cluster(entry, g)? != cluster
-                {
-                    return Err(Error::Corrupt);
-                }
-            }
+            validate_dots(&self.bytes, g, current, parent)?;
             2
         } else {
             0
@@ -417,7 +534,13 @@ impl Root {
                 label = true;
                 continue;
             }
-            let allowed = if read_only { 0x37 } else { 32 };
+            let allowed = if read_only {
+                0x37
+            } else if g.root_cluster != 0 {
+                if raw[11] & 16 != 0 { 0x30 } else { 0x23 }
+            } else {
+                32
+            };
             if raw[11] & !allowed != 0 || raw[13] > 199 {
                 return Err(Error::Unsupported);
             }
@@ -436,7 +559,7 @@ impl Root {
                 {
                     return Err(Error::Corrupt);
                 }
-                Name::new(&chars[..len])?
+                super::component(g.format, &chars[..len])?
             } else {
                 start = i;
                 alias
@@ -444,7 +567,7 @@ impl Root {
             let first = first_cluster(raw, g)?;
             let length = d(raw, 28) as usize;
             let directory = raw[11] & 16 != 0;
-            if length > super::super::foreign::CAPACITY
+            if length > g.format.file_limit()
                 || (if directory {
                     length != 0 || first == 0
                 } else {
@@ -455,7 +578,7 @@ impl Root {
                 return Err(Error::Unsupported);
             }
             let mut basic = basics(raw);
-            if read_only {
+            if read_only || directory || g.root_cluster != 0 {
                 basic.attributes = if raw[11] == 0 {
                     0x80
                 } else {
@@ -463,6 +586,7 @@ impl Root {
                 };
             }
             if !emit(File {
+                parent: child.map_or(0, |(first, _)| first),
                 entry: Entry {
                     links: 1,
                     name: long,
@@ -513,12 +637,16 @@ impl Root {
         })?;
         Ok(found)
     }
-    fn expand(&mut self, g: Geometry, occupied: &Bitmap) -> Result<(), Error> {
-        if g.root_cluster == 0 || self.sectors + g.spc > ROOT_SECTORS {
+    fn expand(&mut self, g: Geometry, occupied: &[u8], reserved: u32) -> Result<(), Error> {
+        if g.root_cluster == 0 || self.sectors + g.spc > g.directory_sectors() {
             return Err(Error::Full);
         }
         let cluster = (2..=g.count + 1)
-            .find(|&n| !bit(occupied, n) && !self.clusters[..self.cluster_len].contains(&n))
+            .find(|&n| {
+                n != reserved
+                    && !bit(occupied, n)
+                    && !self.clusters[..self.cluster_len].contains(&n)
+            })
             .ok_or(Error::Full)?;
         // If the old root's logical tail was already unused, keep the
         // old end marker; all newly acquired directory storage is zero.
@@ -534,37 +662,64 @@ impl Root {
             self.raw_mut(i)[0] = 0xe5;
         }
     }
+    pub fn plan_removal(&mut self, g: Geometry, file: File) -> Result<Removal, Error> {
+        let start = file.start * SLOT / SECTOR;
+        let end = ((file.start + file.slots) * SLOT).div_ceil(SECTOR);
+        let mut removal = Removal {
+            sectors: [(0, [0; SECTOR]); NAME_SECTORS],
+            len: end - start,
+        };
+        if removal.len > NAME_SECTORS || end > self.sectors {
+            return Err(Error::Corrupt);
+        }
+        self.erase(file);
+        for (i, sector) in (start..end).enumerate() {
+            removal.sectors[i].0 = self.sector(g, sector)?;
+            removal.sectors[i]
+                .1
+                .copy_from_slice(&self.bytes[sector * SECTOR..(sector + 1) * SECTOR]);
+        }
+        Ok(removal)
+    }
+
     pub fn update(&mut self, g: Geometry, file: File) {
         let raw = self.raw_mut(file.start + file.slots - 1);
         set_basics(raw, file.entry.basic);
         set_data(raw, g, file.first, file.entry.length);
     }
-    pub fn insert(
+    pub fn insert<'a>(
         &mut self,
         g: Geometry,
-        occupied: &Bitmap,
+        occupied: &[u8],
         mut file: File,
-        aliases: &[Option<File>; super::FILES],
+        aliases: impl Iterator<Item = &'a File> + Clone,
     ) -> Result<File, Error> {
         let name = file.entry.name;
+        let end = self.end();
         let alias = make_alias(name, |a| {
-            let unique = !(0..self.end()).any(|i| {
+            let unique = !(0..end).any(|i| {
                 let e = self.raw(i);
                 e[0] != 0xe5 && e[11] != 0x0f && e[..11] == a
             });
             unique
                 && decode_short(&a, 0).is_ok_and(|n| {
                     !aliases
-                        .iter()
-                        .flatten()
-                        .any(|e| n.as_str().eq_ignore_ascii_case(e.entry.name.as_str()))
+                        .clone()
+                        .any(|e| e.parent == file.parent && n.eq_insensitive(&e.entry.name))
                 })
         })?;
-        let long = name.as_str().as_bytes();
+        // Record boundaries count UTF-16 units and may split a pair.
+        let mut long = [0xffff; MAX_LFN * 13];
+        let mut len = 0;
+        for unit in name.units() {
+            long[len] = unit;
+            len += 1;
+        }
+        long[len] = 0;
         let count = if decode_short(&alias, 0)?.as_str() == name.as_str() {
             0
         } else {
-            long.len().div_ceil(13)
+            len.div_ceil(13)
         };
         let needed = count + 1;
         let (start, end) = loop {
@@ -581,7 +736,9 @@ impl Root {
             if let Some(start) = found {
                 break (start, end);
             }
-            self.expand(g, occupied)?;
+            // A newly created directory owns its first cluster before the
+            // parent growth plan is published to the allocation bitmap.
+            self.expand(g, occupied, file.first)?;
         };
         let check = checksum(&alias);
         for j in 0..count {
@@ -593,14 +750,7 @@ impl Root {
             raw[13] = check;
             for (k, &at) in LFN_OFFSETS.iter().enumerate() {
                 let i = (ordinal - 1) * 13 + k;
-                let unit = if i < long.len() {
-                    u16::from(long[i])
-                } else if i == long.len() {
-                    0
-                } else {
-                    0xffff
-                };
-                pw(raw, at, unit);
+                pw(raw, at, long[i]);
             }
         }
         let raw = self.raw_mut(start + count);
@@ -621,7 +771,7 @@ impl Root {
         device: &mut impl Block,
         g: Geometry,
         old: &Root,
-        occupied: &mut Bitmap,
+        occupied: &mut [u8],
     ) -> Result<(), Error> {
         if self.cluster_len > old.cluster_len {
             for &cluster in &self.clusters[old.cluster_len..self.cluster_len] {

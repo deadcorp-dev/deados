@@ -14,12 +14,13 @@ use deados_kernel::{
             Error, PatchBytes, READ_GROUP_PAGES, RangeEdit, ReplacementSource, read_checked_pages,
         },
     },
-    memory::{Frame, PageInitializer, PhysicalMemory},
+    memory::{Frame, FrameRun, PageInitializer, PhysicalMemory},
 };
 
 const PAGE: usize = 4096;
 const GROUP: usize = PAGE * READ_GROUP_PAGES;
-const PAGES: usize = foreign::CAPACITY / PAGE;
+const SMALL: usize = fs::CAPACITY / PAGE;
+const PAGES: usize = foreign::MAX_FILE_BYTES / PAGE;
 // A file's logical page budget is independent of the system's resident
 // cache budget. Compact indexes avoid a full Frame capability for every
 // possible page of every mounted file.
@@ -27,12 +28,14 @@ const RESIDENT_SLOTS: usize = 4096;
 struct FramePool {
     frames: [Option<Frame>; RESIDENT_SLOTS],
     hint: usize,
+    available: usize,
 }
 impl FramePool {
     const fn new() -> Self {
         Self {
             frames: [const { None }; RESIDENT_SLOTS],
             hint: 0,
+            available: RESIDENT_SLOTS,
         }
     }
     fn frame(&self, slot: u16) -> Option<&Frame> {
@@ -47,6 +50,11 @@ impl FramePool {
         }
     }
     fn install(&mut self, prefix: &[u8], memory: &mut PhysicalMemory<'_>) -> Option<u16> {
+        // Linked reads can stream beyond the entire pool. Avoid scanning
+        // a full table again for every remaining page of a large file.
+        if self.available == 0 {
+            return None;
+        }
         let index = (0..RESIDENT_SLOTS)
             .map(|n| (self.hint + n) % RESIDENT_SLOTS)
             .find(|&i| self.frames[i].is_none())?;
@@ -56,6 +64,7 @@ impl FramePool {
             return None;
         }
         self.frames[index] = Some(frame);
+        self.available -= 1;
         self.hint = (index + 1) % RESIDENT_SLOTS;
         Some((index + 1) as u16)
     }
@@ -63,18 +72,30 @@ impl FramePool {
         let index = slot as usize - 1;
         let frame = self.frames[index].take().expect("live cache slot");
         memory.release(frame).expect("retired published cache PFN");
+        self.available += 1;
         self.hint = index;
     }
 }
 
 const FILES: usize = fs::FILES + foreign::NAMESPACE_SLOTS;
 const NO_MEMORY: u32 = 0xc000009a;
+// Keep one DOSFS bank's worth of page metadata inline per identity.
+// Larger foreign files borrow an additional physical allocation. Indices contain
+// frame-pool slot numbers, never independent owners of resident frames.
+struct Index<const N: usize> {
+    stamps: [u32; N],
+    frames: [u16; N],
+    touched: [bool; N],
+}
+struct Extended {
+    index: &'static mut Index<PAGES>,
+    run: FrameRun,
+}
 struct Record {
     node: Option<Node<'static>>,
     length: usize,
-    stamps: [u32; PAGES],
-    frames: [u16; PAGES],
-    touched: [bool; PAGES],
+    small: Index<SMALL>,
+    large: Option<Extended>,
     resident: usize,
 }
 impl Record {
@@ -82,18 +103,101 @@ impl Record {
         Self {
             node: None,
             length: 0,
-            stamps: [0; PAGES],
-            frames: [0; PAGES],
-            touched: [false; PAGES],
+            small: Index {
+                stamps: [0; SMALL],
+                frames: [0; SMALL],
+                touched: [false; SMALL],
+            },
+            large: None,
             resident: 0,
         }
     }
+
+    fn reserve(&mut self, length: usize, memory: &mut PhysicalMemory<'_>) -> Result<(), Error> {
+        if length > foreign::MAX_FILE_BYTES {
+            return Err(Error::Range);
+        }
+        if length <= fs::CAPACITY || self.large.is_some() {
+            return Ok(());
+        }
+        let pages = core::mem::size_of::<Index<PAGES>>().div_ceil(PAGE);
+        let run = memory.allocate_run(pages).map_err(|_| Error::Full)?;
+        // SAFETY: this exclusive page-aligned RAM run covers one Index.
+        // Zero initializes all integer and bool elements. The reference
+        // is private to the record and ends before returning the run.
+        let index = unsafe {
+            let ptr = physical::window::<Index<PAGES>>(run.address());
+            core::ptr::write_bytes(ptr, 0, 1);
+            &mut *ptr
+        };
+        index.stamps[..SMALL].copy_from_slice(&self.small.stamps);
+        index.frames[..SMALL].copy_from_slice(&self.small.frames);
+        index.touched[..SMALL].copy_from_slice(&self.small.touched);
+        self.large = Some(Extended { index, run });
+        Ok(())
+    }
+
+    // After shrinking or rolling back, the caller has already released
+    // all resident pages outside the retained range.
+    fn trim(&mut self, memory: &mut PhysicalMemory<'_>) {
+        if self.length <= fs::CAPACITY
+            && let Some(Extended { index, run }) = self.large.take()
+        {
+            assert!(index.frames[SMALL..].iter().all(|&slot| slot == 0));
+            self.small.stamps.copy_from_slice(&index.stamps[..SMALL]);
+            self.small.frames.copy_from_slice(&index.frames[..SMALL]);
+            self.small.touched.copy_from_slice(&index.touched[..SMALL]);
+            memory.release_run(run).expect("retire file cache index");
+        }
+    }
+
+    fn retire(&mut self, memory: &mut PhysicalMemory<'_>) {
+        assert_eq!(self.resident, 0);
+        self.node = None;
+        self.length = 0;
+        self.trim(memory);
+    }
+
+    fn frames(&self) -> &[u16] {
+        match &self.large {
+            Some(large) => &large.index.frames,
+            None => &self.small.frames,
+        }
+    }
+
+    fn frames_mut(&mut self) -> &mut [u16] {
+        match &mut self.large {
+            Some(large) => &mut large.index.frames,
+            None => &mut self.small.frames,
+        }
+    }
+
+    fn touched_mut(&mut self) -> &mut [bool] {
+        match &mut self.large {
+            Some(large) => &mut large.index.touched,
+            None => &mut self.small.touched,
+        }
+    }
+
+    fn stamps(&self) -> &[u32] {
+        match &self.large {
+            Some(large) => &large.index.stamps,
+            None => &self.small.stamps,
+        }
+    }
+
+    fn stamps_mut(&mut self) -> &mut [u32] {
+        match &mut self.large {
+            Some(large) => &mut large.index.stamps,
+            None => &mut self.small.stamps,
+        }
+    }
     fn stamp(&mut self, node: Node<'static>, data: &[u8]) {
-        assert!(data.len() <= foreign::CAPACITY);
+        assert!(data.len() <= fs::CAPACITY);
         self.node = Some(node);
         self.length = data.len();
         for (index, chunk) in data.chunks(PAGE).enumerate() {
-            self.stamps[index] = fs::checksum(chunk);
+            self.stamps_mut()[index] = fs::checksum(chunk);
         }
     }
     fn matches(&self, node: Node<'static>) -> bool {
@@ -103,7 +207,7 @@ impl Record {
         self.length.saturating_sub(page * PAGE).min(PAGE)
     }
     fn frame<'a>(&self, pool: &'a FramePool, page: usize) -> Option<&'a Frame> {
-        pool.frame(*self.frames.get(page)?)
+        pool.frame(*self.frames().get(page)?)
     }
     fn remove(
         &mut self,
@@ -111,11 +215,11 @@ impl Record {
         page: usize,
         memory: &mut PhysicalMemory<'_>,
     ) -> bool {
-        let slot = core::mem::replace(&mut self.frames[page], 0);
+        let slot = core::mem::replace(&mut self.frames_mut()[page], 0);
         if slot != 0 {
             pool.release(slot, memory);
             self.resident -= 1;
-            self.touched[page] = false;
+            self.touched_mut()[page] = false;
             true
         } else {
             false
@@ -124,7 +228,7 @@ impl Record {
     fn release_all(&mut self, pool: &mut FramePool, memory: &mut PhysicalMemory<'_>) -> usize {
         let pages = self.resident;
         if pages != 0 {
-            for i in 0..PAGES {
+            for i in 0..self.frames().len() {
                 self.remove(pool, i, memory);
             }
         }
@@ -137,12 +241,12 @@ impl Record {
         prefix: &[u8],
         memory: &mut PhysicalMemory<'_>,
     ) -> bool {
-        assert_eq!(self.frames[page], 0);
+        assert_eq!(self.frames()[page], 0);
         let Some(slot) = pool.install(prefix, memory) else {
             return false;
         };
-        self.frames[page] = slot;
-        self.touched[page] = true;
+        self.frames_mut()[page] = slot;
+        self.touched_mut()[page] = true;
         self.resident += 1;
         true
     }
@@ -157,7 +261,7 @@ impl Record {
             return Err(Error::Range);
         }
         deados_kernel::io::storage::read_checked_page(
-            self.stamps[page],
+            self.stamps()[page],
             &mut output[..count],
             |out| {
                 read(page * PAGE, out)?;
@@ -167,7 +271,7 @@ impl Record {
         Ok(count)
     }
     fn cold_run(&self, first: usize, end: usize) -> usize {
-        self.frames[first..end.min(first + READ_GROUP_PAGES)]
+        self.frames()[first..end.min(first + READ_GROUP_PAGES)]
             .iter()
             .take_while(|&&slot| slot == 0)
             .count()
@@ -189,7 +293,7 @@ impl Record {
         let offset = first * PAGE;
         let count = (self.length - offset).min(pages * PAGE);
         let out = output.get_mut(..count).ok_or(Error::Range)?;
-        read_checked_pages(&self.stamps[first..first + pages], out, |out| {
+        read_checked_pages(&self.stamps()[first..first + pages], out, |out| {
             read(offset, out)?;
             Ok(out.len())
         })?;
@@ -207,7 +311,7 @@ impl Record {
         }
         let node = self.node.ok_or(Error::Missing)?;
         deados_kernel::io::storage::read_checked_page(
-            self.stamps[page],
+            self.stamps()[page],
             &mut output[..count],
             |out| store.read_file_at(node.identifier(), page * PAGE, out),
         )?;
@@ -274,7 +378,7 @@ impl<P: PatchBytes + ?Sized> ReplacementSource for EditSource<'_, '_, P> {
                 } else {
                     *disk_bytes += bytes.len();
                     deados_kernel::io::storage::read_checked_page(
-                        record.stamps[index],
+                        record.stamps()[index],
                         bytes,
                         |out| {
                             old(at, out)?;
@@ -289,7 +393,7 @@ impl<P: PatchBytes + ?Sized> ReplacementSource for EditSource<'_, '_, P> {
         self.stamps[index] = if changed {
             fs::checksum(output)
         } else {
-            record.stamps[index]
+            record.stamps()[index]
         };
         Ok(())
     }
@@ -325,11 +429,12 @@ impl Cache {
     /// Stamp mounted data in one-page windows without a file-sized loan.
     pub(crate) fn register_from(
         &mut self,
+        memory: &mut PhysicalMemory<'_>,
         node: Node<'static>,
         length: usize,
         read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        if length > foreign::CAPACITY {
+        if length > foreign::MAX_FILE_BYTES {
             return Err(Error::Full);
         }
         let record = self
@@ -337,12 +442,16 @@ impl Cache {
             .iter_mut()
             .find(|r| r.node.is_none())
             .ok_or(Error::Full)?;
+        record.reserve(length, memory)?;
         let mut group = [0; GROUP];
         for at in (0..length).step_by(GROUP) {
             let count = (length - at).min(GROUP);
-            read(at, &mut group[..count])?;
+            if let Err(error) = read(at, &mut group[..count]) {
+                record.retire(memory);
+                return Err(error);
+            }
             for (i, page) in group[..count].chunks(PAGE).enumerate() {
-                record.stamps[at / PAGE + i] = fs::checksum(page);
+                record.stamps_mut()[at / PAGE + i] = fs::checksum(page);
             }
         }
         record.length = length;
@@ -356,16 +465,16 @@ impl Cache {
         if let Some(index) = self.record_index(node) {
             let record = &mut self.records[index];
             record.release_all(self.pool, memory);
-            record.node = None;
+            record.retire(memory);
         }
     }
     fn record_index(&self, node: Node<'static>) -> Option<usize> {
         self.records.iter().position(|r| r.matches(node))
     }
-    pub(crate) fn discard_import(&mut self, node: Node<'static>) {
+    pub(crate) fn discard_import(&mut self, memory: &mut PhysicalMemory<'_>, node: Node<'static>) {
         if let Some(r) = self.record_mut(node) {
             assert_eq!(r.resident, 0);
-            r.node = None;
+            r.retire(memory);
         }
     }
     fn record(&self, node: Node<'static>) -> Option<&Record> {
@@ -374,11 +483,19 @@ impl Cache {
     fn record_mut(&mut self, node: Node<'static>) -> Option<&mut Record> {
         self.records.iter_mut().find(|r| r.matches(node))
     }
+    pub(crate) fn shutdown(&mut self, memory: &mut PhysicalMemory<'_>) {
+        for record in self.records.iter_mut() {
+            record.release_all(self.pool, memory);
+            record.retire(memory);
+        }
+        assert_eq!(self.pool.available, RESIDENT_SLOTS);
+    }
+
     pub(crate) fn forget_stale(&mut self, files: &SystemVolume, memory: &mut PhysicalMemory<'_>) {
         for r in self.records.iter_mut() {
             if r.node.is_some_and(|n| files.info(n).is_err()) {
                 r.release_all(self.pool, memory);
-                r.node = None;
+                r.retire(memory);
             }
         }
     }
@@ -425,7 +542,7 @@ impl Cache {
             .checked_add(output.len())
             .filter(|end| *end <= record.length)
             .ok_or(Error::Range)?;
-        let cold = record.frames[offset / PAGE..end.div_ceil(PAGE)].contains(&0);
+        let cold = record.frames()[offset / PAGE..end.div_ceil(PAGE)].contains(&0);
         if cold && !linked {
             return Err(Error::Corrupt);
         }
@@ -445,7 +562,7 @@ impl Cache {
                     let count = (PAGE - within).min(output.len() - done);
                     if let Some(frame) = record.frame(pool, index) {
                         physical::read_cache(frame, within, &mut output[done..done + count]);
-                        record.touched[index] = true;
+                        record.touched_mut()[index] = true;
                         done += count;
                     } else {
                         let pages = record.cold_run(index, end.div_ceil(PAGE));
@@ -505,7 +622,7 @@ impl Cache {
             .checked_add(output.len())
             .filter(|end| *end <= record.length)
             .ok_or(Error::Range)?;
-        let cold = record.frames[offset / PAGE..end.div_ceil(PAGE)].contains(&0);
+        let cold = record.frames()[offset / PAGE..end.div_ceil(PAGE)].contains(&0);
         if cold && !linked {
             return Err(Error::Corrupt);
         }
@@ -609,10 +726,10 @@ impl Cache {
         };
         let r = &mut self.records[at];
         assert_eq!(prefix.len(), r.count(index));
-        if r.frames[index] == 0 {
+        if r.frames()[index] == 0 {
             let _ = r.install(self.pool, index, prefix, memory);
         } else {
-            r.touched[index] = true;
+            r.touched_mut()[index] = true;
         }
     }
     /// Exact comparison only. If a baseline is absent, an automatic sweep
@@ -632,11 +749,16 @@ impl Cache {
     pub(crate) fn pin_need(&self, node: Node<'static>, size: usize) -> Result<usize, u32> {
         let record = self.record(node);
         let pages = size.max(record.map_or(0, |r| r.length)).div_ceil(PAGE);
-        if pages > PAGES {
+        if pages > PAGES || pages > RESIDENT_SLOTS {
             return Err(NO_MEMORY);
         }
         Ok(record.map_or(pages, |r| {
-            r.frames[..pages].iter().filter(|&&slot| slot == 0).count()
+            pages
+                - r.frames()
+                    .iter()
+                    .take(pages)
+                    .filter(|&&slot| slot != 0)
+                    .count()
         }))
     }
     /// A removed file has no reload source. Retain all old bytes before
@@ -659,16 +781,17 @@ impl Cache {
         let rec = &mut self.records[index];
         let pool = &mut *self.pool;
         let pages = size.max(rec.length).div_ceil(PAGE);
-        if pages > PAGES {
+        if pages > PAGES || pages > RESIDENT_SLOTS {
             return Err(NO_MEMORY);
         }
         let mut added = [false; PAGES];
         let mut page = [0; PAGE];
         let old_pages = rec.length.div_ceil(PAGE);
-        let cold = rec.frames[..old_pages].contains(&0);
+        let cold = rec.frames()[..old_pages].contains(&0);
         if cold && !linked {
             return Err(0xc0000185);
         }
+        rec.reserve(size, memory).map_err(|_| NO_MEMORY)?;
         let length = rec.length;
         let mut fill =
             |actual: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>| {
@@ -676,7 +799,7 @@ impl Cache {
                     return Err(Error::Corrupt);
                 }
                 for i in 0..pages {
-                    if rec.frames[i] != 0 {
+                    if rec.frames()[i] != 0 {
                         continue;
                     }
                     let count = rec.count(i);
@@ -708,6 +831,7 @@ impl Cache {
                     rec.remove(pool, i, memory);
                 }
             }
+            rec.trim(memory);
         }
         result
     }
@@ -728,7 +852,7 @@ impl Cache {
         use crate::syscall::file::{lookup_error, storage_error};
         let info = files.info(node).map_err(lookup_error)?;
         let old = info.length.ok_or(0xc000000du32)? as usize;
-        if size > files.capacity(node).map_err(lookup_error)? || size > foreign::CAPACITY {
+        if size > files.capacity(node).map_err(lookup_error)? || size > foreign::MAX_FILE_BYTES {
             return Err(0xc000007fu32);
         }
         let edit = RangeEdit::new(old, size, offset, patch).map_err(storage_error)?;
@@ -739,6 +863,7 @@ impl Cache {
         let index = self.record_index(node).expect("prepared cache record");
         let record = &mut self.records[index];
         let pool = &mut *self.pool;
+        record.reserve(size, memory).map_err(|_| NO_MEMORY)?;
         let (stamps, changed, disk_bytes) = {
             let mut source = EditSource {
                 record,
@@ -758,6 +883,7 @@ impl Cache {
                         node.identifier(),
                         source.disk_bytes
                     );
+                    record.trim(memory);
                     return Err(storage_error(error));
                 }
             } else {
@@ -802,14 +928,14 @@ impl Cache {
             );
             if result.is_err() {
                 assert!(
-                    info.linked && record.frames[index] == 0,
+                    info.linked && record.frames()[index] == 0,
                     "resident publication source"
                 );
                 continue;
             }
             if let Some(frame) = record.frame(pool, index) {
                 physical::write_cache(frame, 0, &page[..count]);
-                record.touched[index] = true;
+                record.touched_mut()[index] = true;
                 refreshed += 1;
             } else {
                 assert!(info.linked, "unlinked publication reserved PFNs");
@@ -820,11 +946,13 @@ impl Cache {
                 }
             }
         }
-        for i in size.div_ceil(PAGE)..PAGES {
+        for i in size.div_ceil(PAGE)..record.frames().len() {
             record.remove(pool, i, memory);
         }
         record.length = size;
-        record.stamps = stamps;
+        let pages = size.div_ceil(PAGE);
+        record.stamps_mut()[..pages].copy_from_slice(&stamps[..pages]);
+        record.trim(memory);
         let _ = writeln!(
             crate::drivers::serial::Serial::emergency(),
             "deados: range publication id={:#x} old={old} size={size} patch={} disk_read={disk_bytes} refreshed={refreshed} loaded={loaded} linked={}",
@@ -857,7 +985,7 @@ impl Cache {
             };
             let Ok(info) = files.info(node) else {
                 idle += r.release_all(self.pool, memory);
-                r.node = None;
+                r.retire(memory);
                 continue;
             };
             if r.resident == 0 || !info.linked {
@@ -866,14 +994,14 @@ impl Cache {
             if info.descriptions == 0 && info.images == 0 && info.sections == 0 {
                 idle += r.release_all(self.pool, memory);
             } else if age || pressure {
-                for i in 0..PAGES {
+                for i in 0..r.frames().len() {
                     if active >= 128 {
                         break;
                     }
-                    if r.frames[i] == 0 || protected(node, i) {
+                    if r.frames()[i] == 0 || protected(node, i) {
                         continue;
                     }
-                    if !core::mem::replace(&mut r.touched[i], false) || pressure {
+                    if !core::mem::replace(&mut r.touched_mut()[i], false) || pressure {
                         active += usize::from(r.remove(self.pool, i, memory));
                     }
                 }
@@ -901,11 +1029,7 @@ impl Cache {
         excluded: Option<Node<'static>>,
         protected: impl Fn(Node<'static>, usize) -> bool,
     ) -> usize {
-        let slot_deficit = if slots == 0 {
-            0
-        } else {
-            slots.saturating_sub(self.pool.frames.iter().filter(|f| f.is_none()).count())
-        };
+        let slot_deficit = slots.saturating_sub(self.pool.available);
         let need = ordinary
             .saturating_sub(memory.commit_available())
             .max(slot_deficit);
@@ -932,12 +1056,12 @@ impl Cache {
                 if (pass == 0) != idle {
                     continue;
                 }
-                for index in 0..PAGES {
+                for index in 0..r.frames().len() {
                     if remaining == 0 {
                         break;
                     }
-                    if r.frames[index] == 0
-                        || (pass == 1 && r.touched[index])
+                    if r.frames()[index] == 0
+                        || (pass == 1 && r.touched_mut()[index])
                         || protected(node, index)
                     {
                         continue;
@@ -947,7 +1071,7 @@ impl Cache {
                     remaining -= 1;
                 }
                 if info.is_none() && r.resident == 0 {
-                    r.node = None;
+                    r.retire(memory);
                 }
                 if remaining == 0 {
                     break;

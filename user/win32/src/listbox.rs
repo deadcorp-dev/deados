@@ -651,14 +651,9 @@ pub(crate) unsafe extern "system" fn procedure(
                 0
             }
             0x20a => {
-                let delta = (wp >> 16) as i16;
                 let (_, rows, _) = area(window, &*raw);
                 let maximum = (*raw).count().saturating_sub(rows);
-                (*raw).top = if delta > 0 {
-                    (*raw).top.saturating_sub(3)
-                } else {
-                    min(maximum, (*raw).top + 3)
-                };
+                (*raw).top = (*raw).top.saturating_add_signed(crate::wheel_rows(wp)).min(maximum);
                 paint(window);
                 0
             }

@@ -575,6 +575,46 @@ pub fn scan(device: &mut impl Block) -> Result<Option<Table>, Error> {
     }
 }
 
+/// A FAT32 write loan uses only a scanned data extent. The caller must
+/// also require both GPT copies and a successful FAT32 and device probe.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteExtent {
+    start: u64,
+    sectors: u64,
+}
+impl WriteExtent {
+    pub fn fat32(p: Partition, capacity: u64) -> Option<Self> {
+        let eligible = match p.kind {
+            Kind::Mbr {
+                type_id: 0x0b | 0x0c,
+                bootable: false,
+            } => (1..=4).contains(&p.number),
+            Kind::Gpt {
+                type_id: BASIC,
+                attributes: 0,
+                ..
+            } => true,
+            _ => false,
+        };
+        (eligible && p.start != 0 && p.sectors != 0 && p.end()? <= capacity).then_some(Self {
+            start: p.start,
+            sectors: p.sectors,
+        })
+    }
+
+    pub fn sectors(self) -> u64 {
+        self.sectors
+    }
+    pub fn start(self) -> u64 {
+        self.start
+    }
+
+    pub fn translate(self, sector: u64, bytes: usize) -> Result<u64, Error> {
+        check_sectors(self.sectors, sector, bytes)?;
+        self.start.checked_add(sector).ok_or(Error::Range)
+    }
+}
+
 /// One temporary exclusive, range-checked read-only loan of a physical disk.
 /// It cannot publish writes, even through the Block staging interface.
 pub struct ReadOnly<'a, D: Block> {
@@ -681,6 +721,55 @@ impl<D: Block> Block for SharedReadOnly<'_, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_write_extent_guards_siblings_and_metadata() {
+        let mut p = Partition {
+            number: 1,
+            start: 2048,
+            sectors: 256,
+            kind: Kind::Mbr {
+                type_id: 12,
+                bootable: false,
+            },
+        };
+        let extent = WriteExtent::fat32(p, 2304).unwrap();
+        assert_eq!(extent.translate(0, SECTOR), Ok(2048));
+        assert_eq!(extent.translate(254, 2 * SECTOR), Ok(2302));
+        for (start, bytes) in [
+            (255, 2 * SECTOR),
+            (256, SECTOR),
+            (0, 511),
+            (u64::MAX, SECTOR),
+        ] {
+            assert_eq!(extent.translate(start, bytes), Err(Error::Range));
+        }
+        assert!(WriteExtent::fat32(p, 2303).is_none());
+        for start in [0, u64::MAX] {
+            assert!(WriteExtent::fat32(Partition { start, ..p }, u64::MAX).is_none());
+        }
+        assert!(WriteExtent::fat32(Partition { number: 5, ..p }, 2304).is_none());
+        p.kind = Kind::Mbr {
+            type_id: 11,
+            bootable: true,
+        };
+        assert!(WriteExtent::fat32(p, 2304).is_none());
+        for (type_id, attributes, allowed) in [
+            (BASIC, 0, true),
+            (EFI, 0, false),
+            (BASIC, 1 << 60, false),
+            (BASIC, 1, false),
+        ] {
+            p.kind = Kind::Gpt {
+                type_id,
+                unique: Guid([1; 16]),
+                attributes,
+                name: [0; 36],
+            };
+            assert_eq!(WriteExtent::fat32(p, 2304).is_some(), allowed);
+        }
+    }
+
     const N: usize = 256;
     struct Image {
         data: [[u8; SECTOR]; N],

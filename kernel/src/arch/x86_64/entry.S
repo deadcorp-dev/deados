@@ -1,5 +1,34 @@
-/* Copyright (c) 2026 Patrik Nilsson. Multiboot2 CPU entry and bootstrap
+/* Copyright (c) 2026 Patrik Nilsson. AMD64 CPU entry and bootstrap
  * translation belong here; device and startup policy are Rust subsystem code. */
+/* First loadable bytes describe the native 64-bit entry and permanent
+ * bootstrap tables. Addresses are link-time physical offsets. */
+.section .deadboot,"ax"
+.code64
+.ascii "DEADK001"
+.quad native_entry
+.quad boot_root - 0xffffffff80000000
+.quad deados_mmio_tables - 0xffffffff80000000
+native_entry:
+    /* DeadBoot enters on an identity mapping with RDI=info, RSI=root,
+     * R8=physical slide. Do not touch the previous stack after CR3. */
+    cli
+    cld
+    mov rax, cr4
+    and rax, ~((1<<7)|(1<<16)|(1<<17))
+    or rax, (1<<5)|(1<<9)|(1<<10)
+    mov cr4, rax
+    mov ecx, 0xc0000080
+    rdmsr
+    or eax, 1<<11
+    wrmsr
+    mov rax, cr0
+    and rax, ~((1<<2)|(1<<3))
+    or rax, (1<<16)|(1<<1)
+    mov cr0, rax
+    mov cr3, rsi
+    movabs rax, offset native_high
+    jmp rax
+
 .section .multiboot,"a"
 .balign 8
 header:
@@ -110,6 +139,7 @@ failed:
 .code64
 start64:
     movabs rax, offset start_high
+    xor r8d, r8d
     jmp rax
 .section .rodata.boot,"a"
 .balign 8
@@ -120,6 +150,19 @@ gdt_pointer:
 .short gdt_end-gdt-1
 .long gdt
 .section .text,"ax"
+native_high:
+    lea rsp, [rip + stack_top]
+    lgdt [rip + native_gdt_pointer]
+    push 8
+    lea rax, [rip + native_cs]
+    push rax
+    retfq
+native_gdt_pointer:
+    .short gdt_end-gdt-1
+    .quad gdt + KERNEL_VMA
+native_cs:
+    mov esi, edi
+    mov ebp, 0x44414544
 start_high:
     mov ax, 16
     mov ds, ax
@@ -132,6 +175,7 @@ start_high:
     mov edi, ebp
     mov esi, esi
     xor ebp, ebp
+    mov rdx, r8
     fninit
     call kernel_main
     ud2
@@ -145,6 +189,7 @@ image_pdpt: .skip 4096
 .global boot_directories
 boot_directories:
 directories: .skip 16384
+image_directory: .skip 4096
 .balign 4096
 /* Allow space for the desktop owner and the first sparse address space
    to coexist while the initial process is constructed. */

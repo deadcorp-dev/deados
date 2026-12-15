@@ -37,6 +37,11 @@ The processor-affinity dialog design also references
 and processor-mask handling are implemented in Rust; see the included
 LGPL-2.1 text in `../wine/COPYING.LIB`.
 
+The two-line DeadOS version in `user/explorer/src/desktop.rs` uses the
+font roles, contrast rule and work-area inset of ReactOS
+[`IntPaintDesktop`](https://github.com/reactos/reactos/blob/9425bc517909906e8299c99653e2558c618a48bd/win32ss/user/ntuser/desktop.c#L2072-L2174)
+as visual references. Explorer implements its own layout and build text.
+
 The classic status bar part widths follow `base/applications/taskmgr/taskmgr.h`,
 and pane borders and spacing follow `dll/win32/comctl32/status.c` (Wine/ReactOS,
 LGPL-2.1-or-later). DeadOS uses its own Rust status bar control.
@@ -47,6 +52,13 @@ The monochrome edge/corner sizing cursors are trimmed from
 `ocr_sizenwse.cur` and `ocr_sizenesw.cur` at the same revision (ReactOS
 GPL-2.0-or-later; see upstream COPYING). Their hotspots are preserved; the
 Rust cursor surface owner is DeadOS's implementation.
+
+For the My Computer view, the visual references were ReactOS
+`9425bc517909906e8299c99653e2558c618a48bd` (the toolbar in
+`dll/win32/browseui/lang/en-US.rc` and `dll/win32/shell32/res/icons`).
+The other visual reference is recorded in DESIGN-REFERENCES.txt.
+DeadOS draws its own toolbar, drive and file artwork and reuses its
+desktop computer icon.
 
 The classic Start menu labels/layout reference
 `base/shell/explorer/lang/en-US.rc` (LGPL-2.1-or-later; English resource

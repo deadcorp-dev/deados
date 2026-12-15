@@ -40,7 +40,7 @@ macro_rules! path {
         &PATH[..]
     }};
 }
-// Verification trees use a single Multiboot module to avoid a loader
+// Verification trees use a single boot module to avoid a loader
 // command per texture. Each record holds a relative ASCII path and a
 // page-aligned payload. Version 2 marks private RAM files in the high bit of the path length.
 fn mount_tree(

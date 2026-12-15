@@ -42,6 +42,9 @@ impl World {
         value: u64,
         bytes: u64,
     ) -> Result<u32, u32> {
+        if op == 6 {
+            return Ok(self.firmware_type as u32);
+        }
         if op == 4 {
             return Ok(self.power.execution_requirements());
         }

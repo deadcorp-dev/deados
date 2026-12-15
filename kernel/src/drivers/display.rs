@@ -65,7 +65,7 @@ impl Display {
     /// and back buffer once. Retire boot diagnostics before the first write.
     pub(crate) unsafe fn claim(mode: Framebuffer, screen: u64, bochs: Option<Bochs>) -> Self {
         let boot = Layout::new(mode.width, mode.height, mode.pitch as usize, Format::Bgrx)
-            .expect("validated Multiboot2 BGRX mode");
+            .expect("validated boot BGRX mode");
         let head = bochs
             .and_then(|vga| Head::start(Port::Vga(vga), boot))
             .or_else(|| Head::start(Port::Firmware(BasicDisplay(boot)), boot))

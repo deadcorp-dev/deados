@@ -138,11 +138,11 @@ pub(crate) unsafe fn boot_bytes(address: u32) -> Result<&'static [u8], &'static 
     if start < 0x1000 || start & 7 != 0 || start >= (1 << 32) - 8 {
         return Err("boot pointer");
     }
-    // SAFETY: the trusted assembly/GRUB handoff grants initialized header bytes.
+    // SAFETY: the trusted loader handoff grants initialized header bytes.
     let size = unsafe { physical::window::<u32>(start).read() } as u64;
     if !(16..=1 << 20).contains(&size) || start.checked_add(size).is_none_or(|end| end > 1 << 32) {
         return Err("boot extent");
     }
-    // SAFETY: GRUB retains the complete declared block; only this boot owner borrows it.
+    // SAFETY: the loader retains the complete declared block; only this boot owner borrows it.
     Ok(unsafe { core::slice::from_raw_parts(physical::window::<u8>(start), size as usize) })
 }

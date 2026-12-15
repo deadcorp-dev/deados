@@ -8,7 +8,7 @@ use crate::drivers::{
     rtl8139::{Adapter, Rtl8139},
     serial::Serial,
     storage::{Ata, DISKS, Disk},
-    virtblk,
+    virtblk, xhci,
 };
 use crate::io::{Devices, Network};
 use core::fmt::Write;
@@ -154,6 +154,7 @@ impl Devices {
                 None
             }
         };
+        let mut usb = None;
         let mut audio = None;
         let mut network_id = None;
         let mut network = None;
@@ -287,6 +288,40 @@ impl Devices {
                 let id = manager.discover_pci(record, &[]).unwrap();
                 manager.resource_failure(id).unwrap();
                 report(&manager, id);
+                continue;
+            }
+            if usb.is_none() && let Some(bytes) = xhci::bar_bytes(record) {
+                let Some(pci::Bar::Memory { base, wide: true, prefetch: false }) =
+                    record.bars[0].filter(|b| matches!(b, pci::Bar::Memory { base, .. }
+                        if *base != 0 && *base % bytes == 0))
+                else {
+                    let id = manager.discover_pci(record, &[]).unwrap();
+                    manager.resource_failure(id).unwrap();
+                    report(&manager, id);
+                    continue;
+                };
+                let resource = Resource::Memory { start: base, bytes };
+                let id = manager.discover_pci(record, &[resource]).unwrap();
+                let result = manager.start_pci_class(id, registry, "usbxhci", || {
+                    // SAFETY: this matched controller owns the reserved BAR.
+                    let regs = unsafe { mapper.map(boot, base, bytes) };
+                    regs.and_then(|m| {
+                        xhci::Controller::start(record, inventory.function(record), m, &mut dma, memory)
+                    })
+                    .map(Some)
+                    .map_err(|error| {
+                        let _ = writeln!(Serial::emergency(), "deados: xHCI start failed {error}");
+                        0xc0000185
+                    })
+                });
+                if manager.device(id).unwrap().state == State::Discovered {
+                    manager.resource_failure(id).unwrap();
+                }
+                report(&manager, id);
+                if let Ok(Some(owner)) = result {
+                    // SAFETY: this is the one successful xHCI start on the BSP.
+                    usb = Some((id, unsafe { xhci::Host::install(owner) }));
+                }
                 continue;
             }
             if audio.is_none() && record.class == 4 && record.subclass == 3 {
@@ -467,6 +502,8 @@ impl Devices {
                 manager,
                 display,
                 _dma: dma,
+                usb,
+                removable: Default::default(),
                 audio,
                 verify_mmio: None,
                 interrupts: None,
@@ -486,7 +523,7 @@ impl Devices {
     }
 }
 
-fn report(manager: &Manager<{ crate::io::DEVICE_CAPACITY }>, id: DeviceId) {
+pub(crate) fn report(manager: &Manager<{ crate::io::DEVICE_CAPACITY }>, id: DeviceId) {
     let device = manager.device(id).unwrap();
     bootlog::line(format_args!(
         "deados: device instance={} service={} state={:?} failure={:?}",

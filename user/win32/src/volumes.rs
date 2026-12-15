@@ -150,18 +150,17 @@ fn space_error(code: u32) -> i32 {
     unsafe { SetLastError(code) };
     0
 }
-fn space(letter: Option<u16>) -> Result<[u64; 2], u32> {
+fn space(letter: Option<u16>) -> Result<[u64; 3], u32> {
     let letter = letter.ok_or(3u32)?;
-    if letter != 67 {
-        return Err(match query(letter) {
-            None => 3,
-            Some(v) if v.mounted == 0 => 1005,
-            _ => 50,
-        });
-    }
-    let mut units = [0u64; 2];
-    let status =
-        unsafe { arch::service(abi::BOOT_SPACE_SERVICE, &[(&raw mut units) as u64]) } as u32;
+    let mut units = [0u64, 0, 1];
+    let out = (&raw mut units) as u64;
+    let status = unsafe {
+        if letter == 67 {
+            arch::service(abi::BOOT_SPACE_SERVICE, &[out])
+        } else {
+            arch::service(abi::VOLUME_SPACE_SERVICE, &[u64::from(letter), out])
+        }
+    } as u32;
     if status == 0 { Ok(units) } else { Err(status) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -172,7 +171,7 @@ pub unsafe extern "system" fn GetDiskFreeSpaceW(
     free: *mut u32,
     total: *mut u32,
 ) -> i32 {
-    let [all, unused] = match space(unsafe { self::root(root) }) {
+    let [all, unused, spc] = match space(unsafe { self::root(root) }) {
         Ok(units) => units,
         Err(code) => return space_error(code),
     };
@@ -181,7 +180,7 @@ pub unsafe extern "system" fn GetDiskFreeSpaceW(
     }
     unsafe {
         for (dst, value) in [
-            (sectors, 1),
+            (sectors, spc as u32),
             (bytes, 512),
             (free, unused as u32),
             (total, all as u32),
@@ -221,14 +220,14 @@ pub unsafe extern "system" fn GetDiskFreeSpaceExW(
         path[3] = 0;
         unsafe { root(path.as_ptr()) }
     };
-    let [all, unused] = match space(drive) {
+    let [all, unused, spc] = match space(drive) {
         Ok(units) => units,
         Err(code) => return space_error(code),
     };
     unsafe {
         for (dst, value) in [(available, unused), (total, all), (free, unused)] {
             if !dst.is_null() {
-                dst.write_unaligned(value * 512)
+                dst.write_unaligned(value * spc * 512)
             }
         }
     }

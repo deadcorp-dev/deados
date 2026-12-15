@@ -2,6 +2,7 @@
 //! workers retire their user roots before the BSP edits mappings or borrows
 //! physical aliases of user pages.
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 use deados_kernel::memory::{
     Access, AddressSpace, Frame, MetadataAllocation, MetadataPage, PageInitializer, RootRetirement,
     SharedFrame, SpaceError,
@@ -12,8 +13,8 @@ pub(crate) struct Physical;
 pub(crate) const WINDOW: u64 = 0xffff_8000_0000_0000;
 /// Physical span the window covers (the boot directories' 4 GiB).
 pub(crate) const WINDOW_BYTES: u64 = 1 << 32;
-/// Kernel image link offset (linker.ld KERNEL_VMA): virtual = IMAGE +
-/// physical. PML4 slot 511, PDPT slot 510 maps the first physical GiB here.
+/// PML4 slot 511, PDPT slot 510 maps the linked kernel image. Physical
+/// placement may differ from the link-time offset by a 2 MiB multiple.
 pub(crate) const IMAGE: u64 = 0xffff_ffff_8000_0000;
 /// The image mapping is one boot directory (1 GiB of 2 MiB pages).
 const IMAGE_BYTES: u64 = 1 << 30;
@@ -26,13 +27,22 @@ pub(crate) fn window<T>(physical: u64) -> *mut T {
     assert!(physical < WINDOW_BYTES, "physical address outside the window");
     (WINDOW + physical) as *mut T
 }
+// Set once by the BSP before any descriptor, table or AP initialization.
+// The link-time virtual base stays fixed across physical placements.
+static IMAGE_SLIDE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_image_slide(slide: u64) {
+    assert!(slide < WINDOW_BYTES && slide & 0x1fffff == 0);
+    IMAGE_SLIDE.store(slide, Ordering::Relaxed);
+}
+
 /// Physical address of an object in the kernel image (code, data or bss).
 pub(crate) fn image_physical<T: ?Sized>(object: *const T) -> u64 {
     let address = object.cast::<u8>() as u64;
     address
         .checked_sub(IMAGE)
         .filter(|&physical| physical < IMAGE_BYTES)
-        .expect("kernel image address")
+        .expect("kernel image address") + IMAGE_SLIDE.load(Ordering::Relaxed)
 }
 /// Physical address of the permanent kernel root (the boot PML4).
 pub(crate) fn boot_root() -> u64 {

@@ -1,0 +1,22 @@
+[package]
+name = "deados-deadboot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+deados-bootinfo = { path = "../../crates/bootinfo" }
+
+[[bin]]
+name = "deadboot"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "deadboot-bios"
+path = "src/bios.rs"
+test = false
+bench = false

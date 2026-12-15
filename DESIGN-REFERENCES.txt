@@ -421,3 +421,22 @@ description retains the selected link. The independently authored
 mkntfs/ntfs-3g fixture and Windows 24H2 public-API reference corroborate
 the on-disk and exposed behavior, respectively. These bounds are
 DeadOS implementation limits. No third-party implementation imported.
+
+My Computer view, additional visual reference only
+LiberNT `b9fdcbaa06fbc9a22c0463eefbab24ebdf3e7a08`
+(`dll/win32/shell32/lang/en-US.rc` and the classic icons under
+`dll/win32/shell32/res/icons/classic`). The toolbar, drive and file
+artwork is drawn by DeadOS. See licenses/reactos/NOTICE.md.
+
+DeadBoot AMD64 firmware interfaces
+----------------------------------
+UEFI 2.11, sections 3-5, 7, 9, 12 and 13
+https://uefi.org/specs/UEFI/2.11/
+https://doc.rust-lang.org/rustc/platform-support/unknown-uefi.html
+https://uefi.org/specs/ACPI/6.6/15_System_Address_Map_Interfaces.html
+VESA VBE 3.0, functions 00h, 01h and 02h
+https://www.cs.utexas.edu/~dahlin/Classes/UGOS/reading/vbe3.pdf
+El Torito Bootable CD-ROM Format Specification 1.0, no-emulation entries
+T13 Enhanced Disk Drive specification, INT 13h extended read
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfirmwaretype
+https://learn.microsoft.com/en-us/windows/win32/api/winnt/ne-winnt-firmware_type

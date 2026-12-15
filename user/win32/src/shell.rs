@@ -144,6 +144,22 @@ unsafe fn execute(info: &mut ExecuteInfo) -> Result<Handle, u32> {
         return Err(50);
     }
     let verb = unsafe { text(info.verb) }?;
+    // DeadOS drive verb. Only explicit roots may retire a USB device.
+    if equal_ascii(verb, "eject") {
+        let root = unsafe { text(info.file) }?;
+        if !matches!(root, [65..=90 | 97..=122, 58, 92])
+            || !unsafe { text(info.parameters) }?.is_empty()
+        {
+            return Err(87);
+        }
+        let drive = (root[0] as u8).to_ascii_uppercase();
+        let status = unsafe { arch::service(abi::VOLUME_EJECT_SERVICE, &[u64::from(drive)]) };
+        return if status == 0 {
+            Ok(0)
+        } else {
+            Err(status as u32)
+        };
+    }
     if !verb.is_empty() && !equal_ascii(verb, "open") {
         return Err(1155);
     }
@@ -333,7 +349,7 @@ pub unsafe extern "system" fn ShellExecuteExW(info: *mut ExecuteInfo) -> i32 {
             info.instance = 33;
             if info.mask & 0x40 != 0 {
                 info.process = process;
-            } else {
+            } else if process != 0 {
                 unsafe {
                     CloseHandle(process);
                 }

@@ -11,7 +11,7 @@ use deados_kernel::{
 // not need a writable staging buffer. Each page still owns a commitment.
 const IMMUTABLE_LIMIT: usize = 32 * 1024 * 1024;
 const PAGES: usize = IMMUTABLE_LIMIT / 4096;
-const _: () = assert!(foreign::CAPACITY <= IMMUTABLE_LIMIT);
+const _: () = assert!(foreign::MAX_FILE_BYTES <= IMMUTABLE_LIMIT);
 // Pagefile-backed sections have no DOSFS staging buffer. Keep the
 // per-object bound inside the same fully charged backing page array.
 const ANONYMOUS_LIMIT: u64 = 8 * 1024 * 1024;
@@ -1405,7 +1405,11 @@ impl World {
                     Some(file) if !maximum.writable() && self.files.immutable_bytes(file).is_some() => {
                         IMMUTABLE_LIMIT as u64
                     }
-                    Some(_) => foreign::CAPACITY as u64,
+                    Some(file) => self
+                        .files
+                        .capacity(file)
+                        .unwrap_or(foreign::CAPACITY)
+                        .clamp(foreign::CAPACITY, foreign::MAX_FILE_BYTES) as u64,
                     None => ANONYMOUS_LIMIT,
                 };
                 if crate::init::trace_loader() {

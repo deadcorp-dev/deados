@@ -845,7 +845,31 @@ impl Session<'_> {
         }
         result
     }
+    pub(super) fn mouse_keys(&self, buttons: u8) -> u64 {
+        u64::from(buttons & 3)
+            | (u64::from(buttons & 4) << 2)
+            | (u64::from(self.keys[16]) << 2)
+            | (u64::from(self.keys[17]) << 3)
+    }
+
     pub fn input(&mut self, event: Event) -> Result<bool, Error> {
+        let changed = self.dispatch_input(event)?;
+        // WM_MOUSEWHEEL targets focus, independently of the hit-test or
+        // capture target. Use the final screen position and key snapshot.
+        if let Event::Pointer(p) = event
+            && p.wheel != 0
+            && let Some(window) = self.windows.iter().flatten()
+                .find(|w| w.id == self.focus && self.visible(**w) && self.input_enabled(**w))
+                .copied()
+        {
+            let delta = i16::from(p.wheel) * 120;
+            let keys = self.mouse_keys(p.buttons) | (u64::from(delta as u16) << 16);
+            self.send(window, 0x20a, keys, self.screen_pointer(), 0)?;
+        }
+        Ok(changed)
+    }
+
+    fn dispatch_input(&mut self, event: Event) -> Result<bool, Error> {
         let mut changed = false;
         match event {
             Event::Pointer(p) => {
@@ -1151,10 +1175,7 @@ impl Session<'_> {
                         let x = self.pointer.0 - origin.0 - left as i32;
                         let y = self.pointer.1 - origin.1 - top as i32;
                         let packed = ((u64::from(y as u16) << 16) | u64::from(x as u16)) as i64;
-                        let buttons = u64::from(p.buttons & 3)
-                            | (u64::from(p.buttons & 4) << 2)
-                            | if self.keys[16] { 4 } else { 0 }
-                            | if self.keys[17] { 8 } else { 0 };
+                        let buttons = self.mouse_keys(p.buttons);
                         if captured.is_some() || x >= 0 && y >= 0 {
                             if self.pointer != previous {
                                 self.send(window, 0x200, buttons, packed, 0)?;

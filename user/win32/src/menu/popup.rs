@@ -7,7 +7,7 @@ use core::{cell::UnsafeCell, ptr};
 
 const PADDING: i32 = 3;
 const ROW: i32 = 18;
-const SUBMENU_TIMER: usize = 0x4d454e55;
+const SWITCH_TIMER: usize = 0x4d454e57;
 const SCROLL_TIMER: usize = 0x4d454e56;
 static mut CLASS: u16 = 0;
 static mut FONT: Handle = 0;
@@ -38,6 +38,8 @@ struct Track {
     mouse: bool,
     suspended: bool,
     scroll_direction: i32,
+    last_point: Option<(i32, i32)>,
+    switch_at: Option<(i32, i32)>,
     parent: *mut Track,
 }
 #[derive(Clone, Copy)]
@@ -316,7 +318,6 @@ unsafe fn select(pointer: *mut Track, index: Option<usize>, mouse: bool) {
     }
     unsafe {
         InvalidateRect(current.window, ptr::null(), 0);
-        KillTimer(current.window, SUBMENU_TIMER);
     }
     if mouse
         && index
@@ -324,7 +325,7 @@ unsafe fn select(pointer: *mut Track, index: Option<usize>, mouse: bool) {
             .is_some_and(|i| i.submenu != 0 && selectable(i))
     {
         unsafe {
-            SetTimer(current.window, SUBMENU_TIMER, 400, None);
+            update(pointer, |t| t.open = true);
         }
     }
 }
@@ -696,6 +697,98 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
     }
     Ok(())
 }
+// Keep a diagonal path into an open submenu usable. Ordinary row changes
+// never wait for a timer. Project the last motion onto the child's near
+// edge, including menus that opened to the left of their parent.
+fn toward_child(previous: Option<(i32, i32)>, x: i32, y: i32, child: Rect) -> bool {
+    let Some((px, py)) = previous else {
+        return false;
+    };
+    let dx = i64::from(x) - i64::from(px);
+    let dy = i64::from(y) - i64::from(py);
+    if dx == 0 || dy.abs() > 2 * dx.abs() {
+        return false;
+    }
+    let edge = if dx > 0 { child.left } else { child.right };
+    let remaining = i64::from(edge) - i64::from(x);
+    if remaining.signum() != dx.signum() {
+        return false;
+    }
+    let projected = i64::from(y) + dy * remaining / dx;
+    (i64::from(child.top)..i64::from(child.bottom)).contains(&projected)
+}
+
+unsafe fn cancel_switch(pointer: *mut Track) {
+    let t = unsafe { read(pointer) };
+    if t.switch_at.is_some() {
+        unsafe {
+            KillTimer(t.window, SWITCH_TIMER);
+            update(pointer, |t| t.switch_at = None);
+        }
+    }
+}
+
+// Capture belongs to the deepest popup. If the pointer returns to an
+// ancestor, hit-test that popup in its own coordinates before treating
+// the event as an outside click. Leave a child open over its spawning row.
+unsafe fn ancestor_input(pointer: *mut Track, x: i32, y: i32, message: u32) -> bool {
+    let mut child = pointer;
+    let mut ancestor = unsafe { read(child) }.parent;
+    while !ancestor.is_null() {
+        let parent = unsafe { read(ancestor) };
+        let mut bounds = Rect::default();
+        if unsafe { GetWindowRect(parent.window, &mut bounds) } != 0
+            && (bounds.left..bounds.right).contains(&x)
+            && (bounds.top..bounds.bottom).contains(&y)
+        {
+            let Ok(menu) = snapshot(parent.menu) else {
+                return false;
+            };
+            let row = hit(parent, &menu, x - bounds.left, y - bounds.top);
+            let same = row.is_some() && row == parent.selected;
+            let current = unsafe { read(pointer) };
+            if message == 0x200 {
+                unsafe { update(pointer, |t| t.last_point = Some((x, y))) };
+                let mut target = Rect::default();
+                if !same
+                    && unsafe { GetWindowRect(read(child).window, &mut target) } != 0
+                    && toward_child(current.last_point, x, y, target)
+                    && (current.switch_at.is_some()
+                        || unsafe { SetTimer(current.window, SWITCH_TIMER, 120, None) } != 0)
+                {
+                    // Update the destination without extending the deadline.
+                    unsafe { update(pointer, |t| t.switch_at = Some((x, y))) };
+                    return true;
+                }
+            }
+            unsafe { cancel_switch(pointer) };
+            // Each nested loop restores the previous focus and capture on
+            // return. Unwind to the row's owner, or its already open child.
+            let keep = if same { child } else { ancestor };
+            let mut at = pointer;
+            while at != keep {
+                at = unsafe {
+                    update(at, |t| {
+                        t.done = true;
+                        t.back = true;
+                        t.parent
+                    })
+                };
+            }
+            if !same {
+                unsafe { select(ancestor, row, true) };
+                if matches!(message, 0x202 | 0x205) {
+                    unsafe { activate(ancestor) };
+                }
+            }
+            return true;
+        }
+        child = ancestor;
+        ancestor = parent.parent;
+    }
+    false
+}
+
 unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
     if message == 0x81 {
         return 1;
@@ -705,6 +798,24 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
         return unsafe { DefWindowProcW(window, message, wp, lp) };
     }
     let current = unsafe { read(pointer) };
+    if current.switch_at.is_some() && matches!(message, 0x100 | 0x201..=0x205) {
+        unsafe { cancel_switch(pointer) };
+    }
+    if !current.parent.is_null()
+        && (matches!(message, 0x200..=0x202 | 0x204)
+            || (message == 0x205 && current.flags & 2 != 0))
+    {
+        let x = i32::from(lp as i16);
+        let y = i32::from((lp >> 16) as i16);
+        if x < 0 || y < 0 || x >= current.width || y >= current.height {
+            let mut bounds = Rect::default();
+            if unsafe { GetWindowRect(window, &mut bounds) } != 0
+                && unsafe { ancestor_input(pointer, bounds.left + x, bounds.top + y, message) }
+            {
+                return 0;
+            }
+        }
+    }
     match message {
         0x14 => 1,
         WM_PAINT => {
@@ -729,6 +840,10 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
             let mut bounds = Rect::default();
             unsafe {
                 GetWindowRect(window, &mut bounds);
+                cancel_switch(pointer);
+                update(pointer, |t| {
+                    t.last_point = Some((bounds.left + x, bounds.top + y))
+                });
             }
             if super::bar::switch_at(bounds.left + x, bounds.top + y) {
                 return 0;
@@ -777,30 +892,7 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
             let x = i32::from(lp as i16);
             let y = i32::from((lp >> 16) as i16);
             if x < 0 || y < 0 || x >= current.width || y >= current.height {
-                let mut ancestor = current.parent;
-                let mut back = false;
-                while !ancestor.is_null() {
-                    let parent = unsafe { read(ancestor) };
-                    let mut rect = Rect::default();
-                    let mut own = Rect::default();
-                    unsafe {
-                        GetWindowRect(window, &mut own);
-                        GetWindowRect(parent.window, &mut rect);
-                    }
-                    let sx = own.left + x;
-                    let sy = own.top + y;
-                    if sx >= rect.left && sx < rect.right && sy >= rect.top && sy < rect.bottom {
-                        back = true;
-                        break;
-                    }
-                    ancestor = parent.parent;
-                }
-                unsafe {
-                    update(pointer, |t| {
-                        t.done = true;
-                        t.back = back;
-                    })
-                };
+                unsafe { update(pointer, |t| t.done = true) };
             } else if let Ok(menu) = snapshot(current.menu) {
                 let selected = hit(current, &menu, x, y);
                 unsafe {
@@ -866,11 +958,13 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
             }
             0
         }
-        0x113 if wp == SUBMENU_TIMER => {
+        0x113 if wp == SWITCH_TIMER => {
             unsafe {
-                KillTimer(window, SUBMENU_TIMER);
-                update(pointer, |t| t.open = true)
-            };
+                KillTimer(window, SWITCH_TIMER);
+                if let Some((x, y)) = update(pointer, |t| t.switch_at.take()) {
+                    ancestor_input(pointer, x, y, message);
+                }
+            }
             0
         }
         0x113 if wp == SCROLL_TIMER => {
@@ -982,6 +1076,12 @@ unsafe fn track(
         mouse: false,
         suspended: false,
         scroll_direction: 0,
+        last_point: if parent.is_null() {
+            None
+        } else {
+            unsafe { read(parent) }.last_point
+        },
+        switch_at: None,
         parent,
     });
     let pointer = context.get();
@@ -1150,7 +1250,6 @@ unsafe fn track(
             if current.open {
                 unsafe {
                     update(pointer, |t| t.open = false);
-                    KillTimer(window, SUBMENU_TIMER);
                 }
                 if let Some((at, item)) = current
                     .selected
@@ -1224,8 +1323,8 @@ unsafe fn track(
     if current.window != 0 && unsafe { window_record(current.window) }.is_some() {
         unsafe {
             update(pointer, |t| t.done = true);
-            KillTimer(current.window, SUBMENU_TIMER);
             KillTimer(current.window, SCROLL_TIMER);
+            KillTimer(current.window, SWITCH_TIMER);
             if GetCapture() == current.window {
                 ReleaseCapture();
             }

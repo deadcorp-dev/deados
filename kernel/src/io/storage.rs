@@ -40,6 +40,11 @@ pub trait Block {
         }
         Ok(())
     }
+    /// Preferred number of logical pages to group before submitting
+    /// adjacent candidate sectors. Queued transports keep page granularity.
+    fn replacement_pages(&self) -> usize {
+        1
+    }
     /// Admit a write into a bounded transport-owned staging area. The
     /// transport must copy the input before returning; completion and
     /// durability are guaranteed only by a subsequent successful flush.
@@ -196,8 +201,9 @@ pub enum StreamError {
     Device(Error),
 }
 
-/// Stream a candidate extent using one page of output staging and the
-/// transport's bounded, privately owned write queue.
+/// Compose one logical page at a time. For transports that benefit from
+/// larger requests, stage contiguous runs across page boundaries. No
+/// partial group escapes on a source error.
 /// The destination mapping must address disjoint, unallocated sectors.
 /// All allocation/namespace publication remains the caller's transaction.
 /// Zero-pad the final sector and any unused tail of the allocated clusters.
@@ -216,43 +222,47 @@ pub fn stream_replacement<D: Block>(
     {
         return Err(StreamError::Source(Error::Range));
     }
-    let per_page = STREAM_PAGE / SECTOR;
-    let mut page = [0; STREAM_PAGE];
-    for first in (0..sectors).step_by(per_page) {
-        let at = first * SECTOR;
-        let logical = length.saturating_sub(at).min(STREAM_PAGE);
-        page.fill(0);
-        if logical != 0 {
-            let mut write_error = None;
-            let result = source.fill(at, &mut page[..logical], &mut |offset, output| {
-                // The transport may otherwise complete pending writes as
-                // part of a read. Attribute that failure to the candidate,
-                // not to the independently published old extent.
-                if let Err(error) = device.complete_staged_writes() {
-                    write_error = Some(error);
-                    return Err(error);
-                }
-                read_old(device, offset, output)
-            });
-            if let Some(error) = write_error {
-                device.abort_staged_writes();
-                return Err(StreamError::Device(error));
-            }
-            if let Err(error) = result {
-                // Retire any already staged candidate writes before the
-                // owner can cleanly abort and continue using the old file.
-                if first != 0 {
-                    if let Err(error) = device.flush() {
-                        device.abort_staged_writes();
-                        return Err(StreamError::Device(error));
+    const MAX_PAGES: usize = 8;
+    let per_group = device.replacement_pages().clamp(1, MAX_PAGES) * (STREAM_PAGE / SECTOR);
+    let mut group = [0; MAX_PAGES * STREAM_PAGE];
+    for first in (0..sectors).step_by(per_group) {
+        let count = (sectors - first).min(per_group);
+        let window = &mut group[..count * SECTOR];
+        for (i, page) in window.chunks_mut(STREAM_PAGE).enumerate() {
+            let at = first * SECTOR + i * STREAM_PAGE;
+            let logical = length.saturating_sub(at).min(page.len());
+            page[logical..].fill(0);
+            if logical != 0 {
+                let mut write_error = None;
+                let result = source.fill(at, &mut page[..logical], &mut |offset, output| {
+                    // The transport may otherwise complete pending writes as
+                    // part of a read. Attribute that failure to the candidate,
+                    // not to the independently published old extent.
+                    if let Err(error) = device.complete_staged_writes() {
+                        write_error = Some(error);
+                        return Err(error);
                     }
+                    read_old(device, offset, output)
+                });
+                if let Some(error) = write_error {
+                    device.abort_staged_writes();
+                    return Err(StreamError::Device(error));
                 }
-                return Err(StreamError::Source(error));
+                if let Err(error) = result {
+                    // Retire any already staged candidate writes before the
+                    // owner can cleanly abort and continue using the old file.
+                    if first != 0 {
+                        if let Err(error) = device.flush() {
+                            device.abort_staged_writes();
+                            return Err(StreamError::Device(error));
+                        }
+                    }
+                    return Err(StreamError::Source(error));
+                }
+                observe(&page[..logical]);
             }
-            observe(&page[..logical]);
         }
-        let count = (sectors - first).min(per_page);
-        let mut lbas = [0; STREAM_PAGE / SECTOR];
+        let mut lbas = [0; MAX_PAGES * STREAM_PAGE / SECTOR];
         let result = (|| {
             for (index, lba) in lbas[..count].iter_mut().enumerate() {
                 *lba = destination(first + index)?;
@@ -263,7 +273,7 @@ pub fn stream_replacement<D: Block>(
                 while end < count && lbas[end - 1].checked_add(1) == Some(lbas[end]) {
                     end += 1;
                 }
-                device.stage_write_sectors(lbas[start], &page[start * SECTOR..end * SECTOR])?;
+                device.stage_write_sectors(lbas[start], &window[start * SECTOR..end * SECTOR])?;
                 start = end;
             }
             Ok(())
@@ -452,6 +462,7 @@ mod tests {
         flushes: usize,
         aborted: bool,
         fail_completion: bool,
+        group_pages: usize,
     }
     impl StagedDisk {
         fn new() -> Self {
@@ -464,10 +475,14 @@ mod tests {
                 flushes: 0,
                 aborted: false,
                 fail_completion: false,
+                group_pages: 1,
             }
         }
     }
     impl Block for StagedDisk {
+        fn replacement_pages(&self) -> usize {
+            self.group_pages
+        }
         fn sectors(&self) -> u64 {
             32
         }
@@ -549,6 +564,79 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn grouped_replacement_combines_pages_and_splits_at_fragment_and_tail() {
+        let mut disk = StagedDisk::new();
+        disk.group_pages = 2;
+        let mut data = [0x62; 2 * STREAM_PAGE + 17];
+        data[STREAM_PAGE..].fill(0x71);
+        let mut observed = 0;
+        stream_replacement(
+            &mut disk,
+            data.len(),
+            18,
+            |_, _, _| unreachable!(),
+            |i| Ok(if i < 13 { 2 + i as u64 } else { 6 + i as u64 }),
+            &mut &data[..],
+            |bytes| {
+                assert_eq!(bytes.len(), (data.len() - observed).min(STREAM_PAGE));
+                observed += bytes.len();
+            },
+        )
+        .unwrap();
+        assert_eq!(observed, data.len());
+        assert_eq!(disk.count, 3);
+        assert_eq!(
+            &disk.calls[..3],
+            &[(2, 13 * SECTOR), (19, 3 * SECTOR), (22, 2 * SECTOR)]
+        );
+        assert_eq!(&disk.data[2 * SECTOR..15 * SECTOR], &data[..13 * SECTOR]);
+        assert!(
+            disk.data[15 * SECTOR..19 * SECTOR]
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
+        assert_eq!(
+            &disk.data[19 * SECTOR..22 * SECTOR + 17],
+            &data[13 * SECTOR..]
+        );
+        assert!(
+            disk.data[22 * SECTOR + 17..24 * SECTOR]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert_eq!(disk.flushes, 1);
+    }
+
+    #[test]
+    fn grouped_replacement_discards_incomplete_group_on_source_failure() {
+        for (fail_at, submitted) in [(STREAM_PAGE, 0), (2 * STREAM_PAGE, 1)] {
+            let mut disk = StagedDisk::new();
+            disk.group_pages = 2;
+            let bytes = [0x77; 3 * STREAM_PAGE];
+            let mut source = test_source::Patch::new(0, bytes.len(), 0, &bytes);
+            source.fail_at = Some(fail_at);
+            let result = stream_replacement(
+                &mut disk,
+                bytes.len(),
+                24,
+                |_, _, _| unreachable!(),
+                |i| Ok(i as u64),
+                &mut source,
+                |_| {},
+            );
+            assert_eq!(result, Err(StreamError::Source(Error::Device)));
+            assert_eq!(disk.count, submitted);
+            assert_eq!(disk.flushes, submitted);
+            assert_eq!(disk.mask, 0);
+            assert!(
+                disk.data[submitted * 2 * STREAM_PAGE..]
+                    .iter()
+                    .all(|&b| b == 0xa5)
+            );
+        }
+    }
+
     #[test]
     fn replacement_distinguishes_failed_queued_writes_from_source_refusal() {
         let patch = [0x62; STREAM_PAGE];

@@ -266,7 +266,7 @@ pub unsafe extern "system" fn NtQueryVolumeInformationFile(
             (24, 18 + n * 2)
         }
         3 | 7 => {
-            let Ok([all, free]) = space(Some(drive)) else {
+            let Ok([all, free, spc]) = space(Some(drive)) else {
                 return UNSUPPORTED;
             };
             qword(&mut bytes, 0, all);
@@ -277,7 +277,7 @@ pub unsafe extern "system" fn NtQueryVolumeInformationFile(
             } else {
                 16
             };
-            dword(&mut bytes, at, 1);
+            dword(&mut bytes, at, spc as u32);
             dword(&mut bytes, at + 4, 512);
             (at + 8, at + 8)
         }

@@ -5,19 +5,294 @@ describes implementation limits, not a hardware compatibility certification.
 
 ## Boot and input
 
-The BIOS image offers verbose, normal and diagnostic checkpoint boot options.
-Verbose boot reports CPU, memory and device checkpoints once the BGRX
-framebuffer is validated; earlier failures may only be visible in GRUB or
-on COM1 (115200 baud). PS/2 keyboard and mouse are admitted independently;
-the desktop can start without either. USB HID, advanced touchpad modes,
-general PCI INTx routing and modern USB are outside this profile.
-Analog playback is limited to the HD Audio profiles below.
+The standard AMD64 ISO uses DeadBoot. The same bytes can be presented as
+a CD-ROM or a disk with 512-byte logical sectors. Use raw image mode for USB.
+Extracting the ISO or moving files within its embedded FAT32 volume can break
+the BIOS sector addresses. Boot trusted images only. The loader is unsigned
+and does not authenticate the kernel or modules.
+
+- UEFI needs x64 firmware, four-level paging, Simple File System on the
+  boot device and a compatible GOP framebuffer. The removable-media entry
+  is `\EFI\BOOT\BOOTX64.EFI`. Boot services end before the kernel starts.
+- Legacy BIOS needs El Torito no-emulation or a USB hard disk with INT 13h
+  extended reads, at least 448 KiB conventional memory, E820 and linear VBE.
+  BIOS USB keyboard support is firmware-dependent until the kernel takes over.
+- Both paths need NX and contiguous RAM below 4 GiB for each of the kernel,
+  boot package and handoff. Large verification trees increase memory use.
+  ARM64 has a separate boot path.
+
+The standard image starts in verbose mode after five seconds. **Up** and
+**Down** wrap through the menu and cancel automatic startup. Press **Enter**
+to boot the highlighted entry. **W boots immediately** with experimental
+[USB FAT32 writes](#experimental-usb-fat32-writes) enabled for every eligible
+drive in the session. Use only disposable test disks with that option.
+
+The other choices are normal startup, a checkpoint that stops before the
+desktop, and [basic display](#desktop-display), which keeps the firmware
+mode. Verbose startup reports CPU, memory and device checkpoints after
+framebuffer validation. Check the loader screen for early failures and
+COM1 (115200 baud) for kernel messages. See the [DeadBoot guide](audits/deadboot.md)
+for the image layout, troubleshooting and verification steps.
+
+PS/2 keyboard and mouse are admitted independently. The desktop can start
+without either. The USB profile below supports a boot keyboard and mouse
+independently of PS/2. Advanced touchpad modes
+and general PCI INTx routing are outside this profile. Analog playback is
+limited to the HD Audio profiles below.
+
+## USB enumeration, hubs and boot input
+
+The `usbxhci` PnP service owns one PCI xHCI function (class `0c0330`)
+with a 64-bit, non-prefetchable BAR0. Other PCI USB controllers remain
+unbound. The driver requires memory decode, disabled message interrupts,
+4 KiB pages, default speed IDs and at most 16 scratchpad pages.
+
+| Controller | PCI ID | BAR0 | Coverage |
+| --- | --- | --- | --- |
+| QEMU `qemu-xhci` | `1b36:000d` | 16 KiB | Guest enumeration and desktop input |
+| Intel C610/X99 PCH | `8086:8d31` | 64 KiB | Experimental, modeled register and handoff tests only |
+
+With the legacy USB capability present, the driver requests OS ownership
+and waits up to one second for BIOS release before changing legacy interrupt
+enables or resetting the controller. A timeout cancels the request. The
+driver leaves firmware port routing intact. On Intel systems, use a direct
+port routed to xHCI by firmware. Ports routed to EHCI remain unavailable.
+
+The driver polls the event ring on the boot processor, allows connections
+to stabilize, resets USB 2 ports and waits for USB 3 links. It addresses
+up to eight devices total, including the hub. Direct connections on up
+to 32 root ports get priority over devices behind a hub. The driver reads
+the device descriptor and configuration index zero (up to 1,024 bytes and
+eight default interfaces).
+The serial log reports port, slot, USB address, speed ID, VID/PID,
+interface class, subclass, protocol and first interrupt IN endpoint.
+The downstream port is zero for devices connected directly to the controller.
+
+One directly attached full- or high-speed hub can supply up to eight
+downstream ports. The hub must expose its descriptor while addressed so
+the first Configure Endpoint command can set the hub parameters. Only
+the default single-transaction-translator interface is used at high speed.
+The driver powers ports, waits for stable connections and resets one port
+at a time. A downstream port change retires input from that port. Removing
+the hub or losing its status endpoint retires all its input. Nested and
+SuperSpeed hubs are not configured. Guest coverage uses full-speed hubs.
+
+The driver uses one boot keyboard and one relative boot mouse at a time.
+They can share a composite receiver. All active interfaces on a selected
+device must be HID, each with one interrupt IN endpoint and an
+optional interrupt OUT endpoint. Low, full and high speeds are admitted
+with packet sizes up to 64 bytes (8 at low speed). The controller reserves
+all endpoints together. Only selected boot interfaces receive SET_PROTOCOL
+and input transfers. Other HID interfaces and OUT endpoints stay idle.
+Mixed-class devices remain addressed but unconfigured. Standalone
+[USB storage](#usb-mass-storage) has a separate driver.
+
+For interactive QEMU use, add `-device qemu-xhci,id=hc -device usb-kbd,bus=hc.0`
+and `-device usb-mouse,bus=hc.0`. The desktop polls USB alongside PS/2.
+The driver keeps one interrupt transfer pending for the keyboard and
+up to 12 for the mouse, each with a separate report buffer. This lets
+the controller collect mouse reports between desktop polls. Keyboard
+input uses the shared set-1 key mapping with software repeat and separate
+modifier state. A disconnect or failed interrupt transfer stops that
+stream and signals input loss.
+
+USB mouse input covers signed relative motion and three buttons. Each
+report moves the pointer one pixel per count through six counts on both
+axes. If either absolute delta exceeds six, both deltas double. This
+fixed threshold leaves wheel, button, PS/2 and programmatic pointer
+input unchanged. It does not model the Windows Enhance Pointer Precision
+curve.
+
+For a boot mouse, the driver probes one HID report descriptor of up to
+256 bytes. It selects report protocol for a single Mouse/Pointer report
+with an optional nonzero report ID, a button byte, signed relative X and
+Y of equal width (8, packed 12 or 16 bits each) and a signed 8-bit
+relative vertical wheel, in that order. Motion saturates at the signed
+16-bit event limits after acceleration. The report must fit one endpoint
+packet. A wrong ID or length during input stops that mouse stream.
+
+Other layouts, multiple report IDs, short descriptor replies and an
+explicit stall on the optional probe use boot protocol and ignore
+trailing bytes. An ambiguous transfer failure or failed recovery remains
+a transport error. There is no horizontal or high-resolution wheel,
+keyboard LED control or general report descriptor support.
+
+The desktop handles removal and insertion on root ports and on the
+supported hub. It retires affected input immediately, stops endpoints
+and disables child slots before their parent. A slot's contexts and
+transfer rings are reused only after Disable Slot completes. New
+connections wait 100 ms before reset and enumeration. Other endpoints
+retain their pending reports. Resets and enumeration are synchronous
+and may briefly stall the desktop.
+
+When an input stream stops, an already connected spare can take over
+without a reconnect. The driver tries direct devices first, then devices
+on the hub, in slot order within each group. A new arrival leaves working
+channels alone. A fully idle spare stays addressed until needed. A receiver
+already providing one channel can supply the other without repeating
+SET_CONFIGURATION. Each slot has its own report buffers. Failed streams
+stay retired until the device is reconnected.
+
+An enumeration or transport error fails the optional controller start.
+After takeover, rollback and shutdown attempt a controller reset and
+disable PCI bus mastering. The driver releases acquired firmware ownership
+only after a successful reset and confirmed bus master disable.
+The HAL retains the DMA pages through terminal handoff, including on reset
+failure. Command and control rings wrap between submissions. If a
+runtime command times out or returns an unexpected completion, the
+driver stops hotplug and hub polling until reboot and retains the
+affected memory. Independent direct input can continue.
+
+After a release build, run `python3 scripts/verify_xhci.py` on a Linux
+host with the ISO tools and QEMU. Add `--kvm` for hardware acceleration.
+The script creates disposable images, checks absent and empty controllers,
+then checks a keyboard, mouse and read-only USB storage fixture together.
+It verifies controller shutdown in the enumeration boots. Desktop boots
+with the i8042 disabled use both direct connections and an eight-port
+hub. Both launch Winver, one from USB and one from the system directory,
+remove the keyboard and use the mouse to click OK. Both devices are
+reconnected and used to open Run,
+switch between Start submenus and launch About DeadOS. The tests also
+remove an idle spare, transfer input to a newly attached hub and transfer
+it back to direct devices after hub removal. A Notepad fixture checks
+that the mouse wheel scrolls the text three rows down and back up.
+A separate desktop boot inserts two disks in succession on the same
+port and checks the drive list, removal with a running program and the
+contents of a file on the replacement disk.
+With QEMU `usb-redir` available, add `--receiver` to exercise a synthetic keyboard and mouse
+sharing one slot, an idle HID interface and a keyboard OUT endpoint.
+The fixture exercises bursts of mouse reports during keyboard takeover
+and checks boot fallback for a padded report, a stall and a short reply.
+A numbered 16-bit mouse moves and clicks in Run and scrolls Notepad.
+The keyboard must still close Notepad after an invalid mouse report ID.
+The same option tests a synthetic high-speed storage device with command,
+data and status faults. Both fixtures use local Unix sockets and require
+no host USB devices.
+Serial logs and desktop screenshots are written under the printed target
+directory.
+
+References include [Intel xHCI 1.2b](https://cdrdv2-public.intel.com/625472/625472_xHCI_Rev1_2b.pdf)
+sections 4 through 7, the [Intel C610/X99 PCH datasheet](https://www.intel.com/content/dam/www/public/us/en/documents/datasheets/x99-chipset-pch-datasheet.pdf)
+chapter 17 and the [USB 2.0 specification](https://www.usb.org/documents?search=usb+2.0+specification)
+figure 7-29 and chapters 9 and 11.
+Input reports follow [HID 1.11](https://www.usb.org/sites/default/files/hid1_11.pdf)
+sections 6.2 and 7, Appendix B and the [HID Usage Tables](https://www.usb.org/sites/default/files/hut1_5.pdf)
+Generic Desktop (0x01) and keyboard (0x07) pages.
+
+## USB mass storage
+
+Connect the drive directly to a supported xHCI root port at boot or
+while the desktop is running.
+The `usbstor` service accepts one default SCSI transparent Bulk-Only
+Transport interface (08/06/50) with one bulk endpoint per direction.
+It supports full, high and SuperSpeed devices with 512-byte logical
+sectors and a capacity representable by READ CAPACITY(10). Only LUN 0
+is used. Alternate layouts, streams, UAS and storage behind a hub are
+outside this profile.
+
+The controller serializes requests on the BSP. Each storage slot has
+separate IN and OUT rings and dedicated command and status buffers.
+The controller uses one shared 32 KiB data buffer for synchronous
+transfers. An extra 15 pinned pages cover this buffer and its alignment
+padding. Each data phase fits one transfer TRB without crossing a 64 KiB
+physical boundary, as required by [xHCI 1.2b, section 6.4.1](https://cdrdv2-public.intel.com/625472/625472_xHCI_Rev1_2b.pdf).
+READ(10) transfers up to 64 sectors at once. The driver validates the
+completion and status wrapper before copying data to the caller. USB
+storage cannot supply paging space. Normal and verbose boots mount
+USB volumes read-only.
+
+For a Bulk-IN stall the driver clears the halt and continues to the
+command status, retrying a stalled status transfer once. A stalled
+command, repeated status stall, invalid status, phase error or incomplete
+successful response triggers Bulk-Only Reset Recovery. The driver sends
+the class reset, clears Bulk-IN then Bulk-OUT and restores the endpoint
+contexts. It retries the read-only command once with a new tag. A valid
+SCSI failure does not trigger a replay.
+
+An unrecovered read failure retires that connection. A matched stall on
+a recovery control request aborts recovery for the drive. A controller
+timeout or ambiguous completion can still stop USB on that controller
+because the outstanding DMA cannot safely be reused.
+
+USB disks can use free external data slots after PCI storage. The existing
+MBR/GPT and filesystem checks determine which volumes receive letters.
+Supported whole-device FAT, exFAT and NTFS volumes can also mount
+read-only. USB guest verification covers FAT16 and FAT32.
+
+On disconnect, the desktop hides the affected letters and blocks new
+opens. Open files, mapped images and sections can delay reuse of the
+letters. After the last reference closes, the system discards the old
+file nodes and cached pages, then releases the partitions and disk.
+Each attachment has a distinct identity. A read through an old disk
+handle cannot reach replacement media, even on the same controller slot.
+An open My Computer window refreshes on insertion and removal.
+
+### Ejecting USB storage
+
+In My Computer select a USB drive or open a folder on it, then choose
+**Eject**. This affects every drive letter on the same USB device. If a
+file, running program or mapped section is still in use, close it and try
+again. A busy request leaves all the drive letters accessible.
+
+DeadOS checks all mounted volumes, flushes writable filesystems and
+retires the attachment before reporting that it is safe to unplug.
+The device stays offline until disconnected and reattached. This is
+logical removal. The port remains powered. A failed flush can remove
+the drive letters without making the data safe. Check the disk before
+using it again.
+
+### Experimental USB FAT32 writes
+
+Use disposable test disks only. Select the experimental USB FAT32 entry
+in the boot menu (shortcut W, kernel argument `usb-fat32-write`).
+This setting applies to **all eligible drives** connected at boot or
+inserted during that session. The next normal boot returns to read-only
+USB access. The driver never formats a disk.
+
+FAT32 can occupy the whole device or a validated data partition.
+Eligible partitions are inactive primary MBR types 0x0B and 0x0C or
+Microsoft Basic Data partitions with zero attributes and two consistent
+GPT copies. The FAT hidden sector count must equal the partition start.
+Each transfer is checked against that partition before translation to a
+physical sector. Partition tables are never modified.
+
+MODE SENSE(6) must return a valid unprotected header and SYNCHRONIZE
+CACHE(10) must succeed. The [writable FAT limits](#writable-foreign-volumes-and-paging)
+allow up to 2,048 entries per FAT32 volume, counting files and folders
+across the entire tree. Mounted FAT32 volumes share the extra capacity.
+Unicode long names and nested folders are supported. Each FAT32 file
+can contain up to 32 MiB. Saving a replacement requires enough free
+space for its entire new contents.
+
+Writable FAT32 accepts Read-only, Hidden and Archive on regular files.
+An attribute-only change updates the short directory entry in the parent
+without allocating a replacement chain or rewriting the file. Clearing
+the last flag writes zero to the FAT attribute byte. System files remain
+outside the writable profile.
+
+A disk outside that profile can still mount if it passes read-only
+validation. FAT12/16, exFAT and NTFS remain read-only on USB.
+
+WRITE(10) transfers up to 64 sectors at once. Replacement writes group
+up to eight 4 KiB pages and split at gaps in the destination allocation.
+The FAT owner flushes
+the dirty marker before changes and flushes data and metadata before
+marking the volume clean. The driver never reissues a write or flush
+after an ambiguous result. A failed write or flush retires the disk.
+Use Eject or shut down DeadOS with the disk attached before removal.
+Unplugging during a save can leave the filesystem dirty or incomplete.
+
+See [USB storage verification](audits/usb-storage.md),
+[USB Bulk-Only Transport 1.0](https://www.usb.org/sites/default/files/usbmassbulk_10.pdf)
+sections 3 and 5–6 and the
+[SCSI Commands Reference Manual](https://www.seagate.com/content/dam/seagate/migrated-assets/staticfiles/support/docs/manual/Interface%20manuals/100293068m.pdf)
+sections 3.13, 3.18, 3.24, 3.40, 3.55, 3.57, 3.64 and 5.3.3.
 
 ## Desktop display
 
-The AMD64 BIOS profile requires a Multiboot2 linear RGB framebuffer with
-32-bit pixels, 8-bit components at offsets 16, 8 and 0, and a nonzero,
-four-byte-aligned base. Width and height must each be 1 through 8192.
+DeadBoot selects a linear BGRX framebuffer, preferring 1024 by 768.
+It accepts 640 by 480 through 8192 by 8192 with 32-bit pixels, 8-bit
+components at offsets 16, 8 and 0, and a nonzero, four-byte-aligned base.
 Pitch must be four-byte aligned and cover the visible row. The entire
 pitch times height must fit below 4 GiB. Boot MMIO checks the rounded
 mapping against retained memory, RAM and other claims. Early serial and
@@ -413,7 +688,7 @@ no identity is rewritten. No public raw-disk IOCTL ABI is implied.
 Partitioned or ambiguous physical disks, including ones in the reserved
 paging slot, are retained under a separate owner and never enter the
 whole-device mount or paging paths. Eligible partition views can be mounted
-read-only as described below. Existing whole-device mounts keep their
+read-only by default. Existing whole-device mounts keep their
 original slot letters.
 Unpartitioned legacy ATA must have authored DOSFS geometry and a root
 signature before it can become the writable C: data store; other media
@@ -421,13 +696,14 @@ remain unmounted so the desktop can boot from its immutable files.
 Shutdown retires partition nodes before their transport and does not
 flush or write discovered-only disks. Ambiguous MBR-looking boot code is
 conservatively withheld even if a VBR might otherwise be recognized.
-No automatic table repair, partition creation, format, partition write
-access, hotplug, or 4Kn support is implemented.
+There is no automatic table repair, partition creation, formatting or
+4Kn support. Only [experimental USB FAT32 writes](#experimental-usb-fat32-writes)
+allow changes inside a partition.
 
 ## Read-only partition volumes
 
-The boot volume manager now retains each partitioned disk under one
-physical owner. A logical filesystem holds a bounded read-only view of the
+The volume manager retains each partitioned disk under one physical
+owner. A read-only filesystem holds a bounded view of the
 validated extent; each I/O obtains exclusive access to the owner for the
 duration of the operation. Multiple partitions can share the same physical
 disk, without independent controller owners or a writable block handle.
@@ -451,15 +727,23 @@ Eligible partition candidates reserve vacant slots in physical-disk and
 partition order; an unsuccessful filesystem admission can leave a gap.
 Only a successfully imported filesystem is published in logical-drive
 queries and My Computer, and its partition device description names the
-assigned letter. Roots and imported file entries retain a private read-only
+assigned letter. On read-only mounts, roots and files retain a private
 media restriction, separate from individual file attributes. Public volume
 queries report FILE_READ_ONLY_VOLUME. Reads, enumeration and read-only
 file-backed mappings use the existing persistent I/O path; create,
 overwrite, write, truncate, rename, delete, directory creation, metadata
 mutation and writable mappings are refused. The block view independently
 refuses writes. Whole-disk writable filesystems and the authored paging
-store remain unchanged. There is no dynamic mount assignment, general
-Windows mount-manager IOCTL interface or partition write support yet.
+store remain unchanged. There is no general Windows mount-manager IOCTL
+interface.
+
+Drive space is measured in the data clusters of each mounted filesystem.
+FAT excludes the reserved sectors, allocation tables and fixed root area.
+For exFAT the count covers the cluster heap. NTFS uses its volume bitmap,
+including occupied clusters outside the admitted user streams. Read-only
+mounts retain the free count from validation after returning their scratch
+bitmap. Writable mounts count the live map on demand. A failed mutation
+that poisons a mount prevents further space reports for that mount.
 
 ## Read-only FAT directory hierarchies
 
@@ -476,9 +760,10 @@ duplicate sibling name/alias collisions, orphan allocations and invalid
 parent links reject the entire mount. The root does not contain dot
 entries; subdirectory dot entries are interpreted as structural links,
 not independent user-visible nodes. Repeated leaf names in different
-directories have distinct identities. ASCII VFAT long names are admitted,
-and read-only, hidden, system, directory and archive attributes are
-retained (no attributes maps to FILE_ATTRIBUTE_NORMAL).
+directories have distinct identities. FAT32 accepts Unicode long names.
+FAT12/16 accept ASCII long names. Read-only, hidden, system, directory
+and archive attributes are retained. Files with no attributes map to
+FILE_ATTRIBUTE_NORMAL.
 
 Only the mounted root is published at boot. A complete integrity pass
 verifies metadata and allocation ownership before admission, but does not
@@ -504,13 +789,14 @@ All three read-only partition owners now use this on-demand namespace and
 cache rather than preloading a catalog.
 
 There is no longer a 32-record total limit for read-only FAT volumes.
-Native paths are bounded to 512 UTF-16 units (ASCII subset for FAT/exFAT), directory
-depth to 64 levels and each directory to 32 KiB of records; regular files
-to 8 MiB. Read-only FAT32 no longer uses the writable profile's limit of
-262144 allocation clusters. The BPB, actual partition length, reserved
-cluster values and FAT capacity constrain larger geometry; sector size
-remains 512 bytes and clusters are at most 32 KiB. At admission a
-temporary ownership bitmap covers the actual cluster count, reused from
+Native paths are bounded to 512 UTF-16 units (ASCII subset for FAT12/16 and exFAT)
+and directory depth to 64 levels. Each directory can occupy up to 128 KiB
+on FAT32 and 32 KiB on FAT12/16. Regular files can contain up to 32 MiB
+on FAT32 and 8 MiB on FAT12/16.
+The BPB, actual partition length, reserved cluster values and FAT capacity
+constrain the volume size. Sectors are 512 bytes and clusters are at most
+32 KiB. At read-only admission a temporary ownership bitmap covers the
+actual cluster count, reused from
 the boot I/O arena where it fits and loaned from the exclusive physical
 memory owner otherwise. If the required contiguous RAM is unavailable,
 the mount fails without publishing a root. The complete tree claims
@@ -521,10 +807,10 @@ retain their packed-entry handling. The temporary bitmap is released on
 both success and failure; the already validated immutable owner uses
 only bounded directory and file-chain working sets at runtime. The entire volume is withheld
 if a geometry or integrity check fails. Long names are canonical; short
-aliases are validated for collisions but alternate short-name lookup
-and general Unicode case mapping are not implemented. Directory creation
-and mutation on partitioned disks and general laptop filesystem support
-remain future work.
+aliases are validated for collisions. Read-only FAT32 resolves stored
+8.3 aliases for files and directories and uses the same name comparison
+and encoding limits as writable FAT32. FAT12/16 still use primary names
+only for lookup.
 
 ## Read-only exFAT directory hierarchies
 
@@ -638,7 +924,7 @@ slots. The former 80 extra eager-tree namespace and file-cache records
 are no longer reserved; the writable whole-device limits are unchanged.
 Well-formed Unicode NTFS components up to 255 UTF-16 units are supported;
 512-unit native paths, 64 directory levels and 8 MiB regular-file bounds
-remain. FAT, exFAT and writable NTFS names retain their ASCII profiles.
+remain. FAT12/16, exFAT and writable NTFS names retain their ASCII profiles.
 There are up to 256 external 4 KiB index blocks (1 MiB of index allocation)
 per directory and at most four levels below the resident index root.
 Active and visited bitmaps cover all 256 VCNs; every active node must be
@@ -713,8 +999,8 @@ Case-sensitive lookup verifies the original code units. Well-formed
 components have at most 255 UTF-16 units; canonical paths and directory
 records preserve those units, including supplementary characters.
 Read-only lazy namespace nodes use the provider's canonical spelling
-and retain the same file ID across alternate casing. Other volume
-owners and writable names keep their previous ASCII admission policy.
+and retain the same file ID across alternate casing. Writable NTFS
+still requires ASCII names.
 
 ### NTFS DOS aliases
 
@@ -730,7 +1016,7 @@ in a path resolves to the identical file ID and canonical long path,
 including alias directory components. Non-ASCII DOS aliases remain
 outside this profile; bounded separate file hard links were added later.
 
-The shared NT directory provider matches ASCII expressions against
+The shared NT directory provider matches filename expressions against
 both spellings and returns each child once. FileBothDirectoryInformation
 sets the byte length and the 12-WCHAR alternate-name field, and
 FindFirstFileW/FindNextFileW propagate it into WIN32_FIND_DATAW
@@ -781,13 +1067,91 @@ volume without a roaming directory stays mounted without that directory.
 FAT12/16/32, exFAT and NTFS are first-party Rust implementations based on
 published on-disk format documentation and independently formatted test
 disks. No third-party Cargo dependencies, native libraries or FFI are used.
-The current writable foreign-volume profile accepts whole-device filesystems,
-ordinary ASCII root filenames, at most eight regular files per disk (including
-temporary replacement/backup files), and regular files up to 8 MiB
-(subject to free space for the complete replacement allocation). FAT supports
-512-byte sectors, mirrored tables, at most 262144 data clusters, 32 KiB root
-directories, VFAT long names and non-contiguous file chains. FAT32 root
-directories can grow within that limit. The exFAT profile
+Writable FAT12/16, exFAT and NTFS accept ASCII names. Each volume has
+eight dedicated slots for files and folders, including temporary and
+backup files. Writable FAT32 volumes also share 2,048 additional slots,
+with a maximum of 2,048 entries per volume. A volume with 2,048 entries
+uses 2,040 shared slots, leaving eight extra for other volumes.
+The root, volume label and dot records do not consume these slots.
+
+The first 256 catalog entries use per-drive storage. Further entries
+require contiguous RAM in blocks of 256 on import or creation. Deleting
+a file frees its slot for reuse. The volume retains the allocated blocks
+until removal or shutdown. An unsuccessful mount returns them immediately.
+A volume that exceeds the available capacity at USB mount can fall back
+to read-only. Freeing a slot on a writable drive or retiring that drive
+returns capacity for future creates and mounts. A read-only drive must be
+reconnected to try a writable mount again.
+
+Regular files can grow to 32 MiB on FAT32 and 8 MiB on FAT12/16, exFAT
+and NTFS. Writes require free space for a complete replacement allocation.
+FAT supports 512-byte sectors, clusters up to 32 KiB, mirrored tables,
+VFAT long names and non-contiguous file and directory chains. FAT12/16
+retain their 32 KiB fixed-root limit.
+
+Writable FAT volumes retain one ownership bit per cluster plus the two
+reserved entries. A small map fits in the existing per-drive buffer.
+Larger FAT32 volumes borrow contiguous physical memory sized to the
+cluster count, rounded up to whole pages. For example, a 32 GiB volume
+with 32 KiB clusters needs about 128 KiB for the map. The driver checks
+the entire directory tree against the allocation tables before using
+the map to choose free space. Ejection, final withdrawal, mount failure
+and shutdown release the loan. If a USB disk cannot obtain the memory,
+DeadOS tries read-only validation before publishing a drive letter.
+
+FAT32 supports nested directories and Unicode long names. Each component
+can contain up to 255 well-formed UTF-16 units. The driver preserves
+spelling without normalization and rejects U+FFFF, the VFAT padding
+value. Short names still require the supported ASCII 8.3 subset, including
+the aliases paired with long names on imported disks. Generated aliases
+substitute an underscore for each unsupported character in the retained
+prefix and extension and use numeric suffixes to resolve collisions.
+Alias lookup uses the actual short record paired with a long name.
+A file stored solely in an 8.3 record has no additional spelling.
+Directory searches match either name and return one entry. The 512-unit
+path limit applies after expanding directory and file aliases.
+
+Case-insensitive comparisons use a single-unit Unicode uppercase mapping.
+Surrogates and characters whose uppercase mapping expands stay unchanged.
+This does not reproduce every Windows case table or OEM code page.
+
+The complete native path including the mount prefix must fit in 512
+UTF-16 units. Each directory chain, including
+the root, can grow to 128 KiB (4,096 records of 32 bytes). Long names
+use additional records. This limit includes unused space in allocated
+clusters. A larger directory prevents both writable and read-only mounts.
+The per-drive workspace holds one committed directory and one staged
+edit. Their roles switch only after the directory flush succeeds.
+
+Mount checks the dot and parent entries, validates
+long and short names within each folder and checks allocation ownership
+across all directories and files. New directories are initialized and
+flushed before the parent entry is published. Only empty directories
+can be removed. The writable FAT12, FAT16, exFAT and NTFS profiles still
+require all files to be in the root.
+
+FAT32 files and directories can move between parents on the same volume
+when the destination name is free. Moving a directory preserves its
+cluster chain and those of its descendants. Before writing, the driver
+checks for cycles and verifies that the new paths fit, including every
+descendant. It also checks the moved directory's dot entries.
+
+The driver flushes the destination entry, then the moved directory's
+`..` link, before removing the old name. The link encodes the volume
+root as cluster zero. An interrupted move can leave two entries pointing
+to one chain or a parent link inconsistent with the tree. The driver
+stops mutations on I/O failure and rejects dirty volumes on remount.
+There is no recovery journal.
+
+A FAT32 rename can replace a closed, writable regular file on the same
+volume. The driver checks the target identity and both allocation chains
+before writing. An exact spelling match reuses the destination records,
+even in a full directory. Changing the case can require more long-name
+records. The source keeps its identity and data chain. The driver frees
+the displaced chain only after flushing the new destination and removing
+the old source name. Replacement with backup stays within one directory.
+
+The exFAT profile
 requires 512-byte sectors, a single-cluster root and bitmap, clusters at most
 4 KiB, and contiguous regular files. The NTFS profile admits clean volumes
 with 512-byte sectors, 4 KiB clusters, 1 KiB MFT records, a single root index
@@ -804,11 +1168,11 @@ the volume dirty until the mutation and flush succeed. Stream-source
 refusals before metadata changes restore the clean state and retain the
 old allocation. These initial write profiles are for
 disposable test disks, not general-purpose or crash-recovery-ready storage.
-The same filesystem profiles admit eligible validated partitions read-only,
-using the logical volume slots described above. Read-only FAT, exFAT and
-NTFS also support the bounded directory hierarchies described above. Writable foreign
-subdirectories, advanced attributes and Unicode
-names outside the admitted profile are not yet implemented.
+Eligible validated partitions mount read-only by default using the logical
+volume slots described above. The [USB FAT32 option](#experimental-usb-fat32-writes)
+can enable writes on selected partitions. Read-only FAT, exFAT and NTFS
+also support the bounded directory hierarchies described above. Advanced
+attributes remain outside the writable profile.
 
 Use `scripts/filesystem_images.py` on a Linux host with dosfstools,
 ntfs-3g and exfatprogs to author new, independent test volumes. The script

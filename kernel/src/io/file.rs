@@ -295,7 +295,7 @@ impl<'a> FileDescription<'a> {
         output: &mut [u8],
     ) -> Result<DirectoryPlan, FileError> {
         self.prepare_directory_with(class, flags, pattern, output, |cursor| {
-            super::directory::Item::namespace(volume, self.node, cursor)
+            super::directory::Item::namespace_with_short(volume, self.node, cursor, |_| Ok([0; 12]))
         })
     }
     pub fn prepare_directory_with(

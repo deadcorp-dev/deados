@@ -18,7 +18,8 @@ mod syscall;
 
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn kernel_main(magic: u32, address: u32) -> ! {
+unsafe extern "C" fn kernel_main(magic: u32, address: u32, slide: u64) -> ! {
+    arch::physical::set_image_slide(slide);
     // SAFETY: entry.S establishes the processor, stack and immutable boot loan.
     unsafe { init::start(magic, address) }
 }

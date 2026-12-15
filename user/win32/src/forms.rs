@@ -166,6 +166,25 @@ pub unsafe extern "system" fn SystemParametersInfoW(
     flags: u32,
 ) -> i32 {
     let _ = flags;
+    // SPI_GETMOUSE returns three integers. SPI_GETMOUSESPEED and
+    // SPI_GETWHEELSCROLLLINES return one each.
+    let values: &[i32] = match action {
+        3 => &abi::MOUSE_PARAMETERS,
+        0x70 => &[abi::MOUSE_SPEED],
+        0x68 => &[abi::WHEEL_LINES],
+        _ => &[],
+    };
+    if !values.is_empty() {
+        if data.is_null() {
+            unsafe { SetLastError(87) };
+            return 0;
+        }
+        // SAFETY: the caller supplies the action-specific output buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), data.cast(), core::mem::size_of_val(values));
+        }
+        return 1;
+    }
     // SPI_GETFONTSMOOTHING and SPI_GETFONTSMOOTHINGTYPE. The session
     // renders outline text with standard grayscale coverage.
     if matches!(action, 0x4a | 0x200a) {

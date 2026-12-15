@@ -3,6 +3,8 @@ pub struct PointerEvent {
     pub dx: i16,
     pub dy: i16,
     pub buttons: u8,
+    /// Signed vertical detents, positive away from the user.
+    pub wheel: i8,
     pub x_overflow: bool,
     pub y_overflow: bool,
 }
@@ -38,6 +40,7 @@ impl Decoder {
                     dx: if x_overflow { 0 } else { signed(self.x, 0x10) },
                     dy: if y_overflow { 0 } else { signed(byte, 0x20) },
                     buttons: self.header & 7,
+                    wheel: 0,
                     x_overflow,
                     y_overflow,
                 })

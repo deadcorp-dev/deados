@@ -4,6 +4,17 @@ use super::{
     storage::{Block, Error, SECTOR},
 };
 
+// Allocation bitmaps can be sector-aligned and have padding bits set.
+// Only count the logical bits admitted by the filesystem geometry.
+pub(super) fn used_clusters(map: &[u8], bits: u32) -> u32 {
+    let n = (bits / 8) as usize;
+    let mut used = map[..n].iter().map(|byte| byte.count_ones()).sum::<u32>();
+    if bits % 8 != 0 {
+        used += (map[n] & ((1 << (bits % 8)) - 1)).count_ones();
+    }
+    used
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Format {
@@ -21,6 +32,15 @@ pub struct Layout {
     pub sectors: u64,
     pub serial: u32,
     pub label: [u16; 32],
+}
+impl Format {
+    pub fn file_limit(self) -> usize {
+        if self == Format::Fat32 {
+            MAX_FILE_BYTES
+        } else {
+            CAPACITY
+        }
+    }
 }
 impl Layout {
     pub fn fat(self) -> bool {
@@ -174,17 +194,55 @@ pub const FILES: usize = 8;
 // A read-only mount may borrow this much RAM to prove cluster ownership.
 // No volume-sized bitmap is retained after publishing the mount.
 pub const MAX_VALIDATION_BITMAP: usize = 64 * 1024 * 1024;
-// Reserve mutable file quota for each drive independently, plus a shared
-// set for live on-demand read-only nodes, not a whole-volume catalog.
+// Every drive retains its original writable quota. FAT32 volumes share
+// extra namespace and cache records without consuming read-only nodes.
+pub const FAT32_FILES: usize = 2048;
+const EXTRA_FILES: usize = FAT32_FILES;
 pub const LAZY_NODES: usize = 16;
-pub const NAMESPACE_SLOTS: usize = VOLUME_SLOTS * FILES + LAZY_NODES;
+pub const NAMESPACE_SLOTS: usize = VOLUME_SLOTS * FILES + EXTRA_FILES + LAZY_NODES;
+
+/// Called before mount and creation. Count pinned and offline siblings
+/// until their namespace and cache records have actually been released.
+pub fn fat32_limit(siblings: impl Iterator<Item = usize>) -> usize {
+    let extra = siblings.fold(EXTRA_FILES, |free, count| {
+        free.saturating_sub(count.saturating_sub(FILES))
+    });
+    FAT32_FILES.min(FILES + extra)
+}
 // The mounted foreign-volume profile can use larger native extents without
 // changing the DOSFS v1 bank geometry. Allocation can still fail earlier
 // when a disk has insufficient free space for the replacement extent.
 pub const CAPACITY: usize = 8 * 1024 * 1024;
+/// Upper bound for transfer snapshots and cache metadata. Only FAT32
+/// currently admits a file larger than the other foreign formats.
+pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const ID_BASE: u64 = 0xf000_0000_0000_0000;
 pub const MOUNT_PREFIX: [u16; 26] = deados_abi::ascii_wide("\\Device\\BootVolume\\Volumes");
 
+/// Split a native path below an external volume root.
+pub fn volume_path(path: &[u16]) -> Result<Option<(usize, &[u16])>, Error> {
+    let prefix = &MOUNT_PREFIX;
+    let eq = |a: u16, b: u16| a <= 127 && (a as u8).eq_ignore_ascii_case(&(b as u8));
+    if path.len() < prefix.len() || !path.iter().zip(prefix).all(|(&a, &b)| eq(a, b)) {
+        return Ok(None);
+    }
+    if path.len() > prefix.len() && path[prefix.len()] != 92 {
+        return Ok(None);
+    }
+    let rest = &path[prefix.len()..];
+    if rest.len() <= 3 || rest[0] != 92 || rest[2] != 92 {
+        return Err(Error::Unsupported);
+    }
+    if rest[1] > 127 {
+        return Err(Error::Unsupported);
+    }
+    let index = (rest[1] as u8)
+        .to_ascii_uppercase()
+        .checked_sub(b'D')
+        .filter(|i| usize::from(*i) < VOLUME_SLOTS)
+        .ok_or(Error::Unsupported)?;
+    Ok(Some((index as usize, &rest[3..])))
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Name {
     bytes: [u8; 255 * 3],
@@ -210,7 +268,7 @@ impl Name {
             len: units.len(),
         })
     }
-    /// Read-only Unicode components retain their exact Unicode scalar
+    /// Unicode components retain their exact Unicode scalar
     /// sequence; no normalization or locale-dependent case conversion.
     pub(super) fn unicode(units: &[u16]) -> Result<Self, Error> {
         if units.is_empty()
@@ -232,6 +290,16 @@ impl Name {
             len += text.len();
         }
         Ok(Self { bytes, len })
+    }
+    pub(super) fn eq_insensitive(&self, other: &Self) -> bool {
+        let a = self.as_str();
+        let b = other.as_str();
+        if a.is_ascii() && b.is_ascii() {
+            return a.eq_ignore_ascii_case(b);
+        }
+        self.units()
+            .map(deados_filename::upper)
+            .eq(other.units().map(deados_filename::upper))
     }
     pub fn units(&self) -> impl Iterator<Item = u16> + '_ {
         self.as_str().encode_utf16()
@@ -332,6 +400,7 @@ pub(crate) fn lookup_path<D: Copy>(
     path: &[u16],
     insensitive: bool,
     canonical: &mut [u16; 512],
+    parse: impl Fn(&[u16]) -> Result<Name, Error>,
     mut next: impl FnMut(D, usize) -> Result<Option<(Entry, usize, Option<D>)>, Error>,
 ) -> Result<(Entry, usize), LookupError> {
     let (entry, length, ()) = resolve_path(
@@ -340,13 +409,13 @@ pub(crate) fn lookup_path<D: Copy>(
         path,
         insensitive,
         canonical,
-        Name::new,
+        parse,
         |directory, name, insensitive| {
             let mut cursor = 0;
             while let Some((entry, continuation, child)) = next(directory, cursor)? {
                 let actual = entry.name.as_str();
                 if if insensitive {
-                    actual.eq_ignore_ascii_case(name.as_str())
+                    entry.name.eq_insensitive(&name)
                 } else {
                     actual == name.as_str()
                 } {

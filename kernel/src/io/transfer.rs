@@ -9,7 +9,7 @@ use deados_kernel::{
     memory::{Frame, PageInitializer, PhysicalMemory},
 };
 const PAGE: usize = 4096;
-const PAGES: usize = foreign::CAPACITY / PAGE;
+const PAGES: usize = foreign::MAX_FILE_BYTES / PAGE;
 const NO_MEMORY: u32 = 0xc000009a;
 
 #[must_use]
@@ -20,7 +20,7 @@ pub(crate) struct Transfer {
 }
 impl Transfer {
     pub(crate) fn new(length: usize) -> Result<Self, u32> {
-        if length > foreign::CAPACITY {
+        if length > foreign::MAX_FILE_BYTES {
             return Err(NO_MEMORY);
         }
         Ok(Self {

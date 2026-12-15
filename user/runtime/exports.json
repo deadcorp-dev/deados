@@ -139,6 +139,7 @@
     "VerSetConditionMask",
     "GetShortPathNameA",
     "GetShortPathNameW",
+    "GetLongPathNameA",
     "GetLongPathNameW",
     "GetLogicalDrives",
     "GetLogicalDriveStringsW",

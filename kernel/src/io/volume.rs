@@ -172,12 +172,12 @@ pub struct Volume<'a, const N: usize> {
     generations: [u64; N],
     free: [Option<Buffers<'a>>; N],
 }
-fn fold(unit: u16) -> u16 {
-    if (97..=122).contains(&unit) {
-        unit - 32
-    } else {
-        unit
-    }
+// DOSFS and the boot namespace retain their ASCII contract. External
+// providers validate each component against their own disk format.
+fn supported_name(path: &[u16]) -> bool {
+    path.iter().all(|&u| u <= 127)
+        || (matches!(super::foreign::volume_path(path), Ok(Some(_)))
+            && core::char::decode_utf16(path.iter().copied()).all(|c| c.is_ok()))
 }
 /// `path` names an entry inside the directory `parent`.
 fn below(path: &[u16], parent: &[u16]) -> bool {
@@ -187,9 +187,9 @@ fn below(path: &[u16], parent: &[u16]) -> bool {
 }
 fn equal(a: &[u16], b: &[u16], insensitive: bool) -> bool {
     a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| a == b || (insensitive && fold(*a) == fold(*b)))
+        && a.iter().zip(b).all(|(a, b)| {
+            a == b || (insensitive && deados_filename::upper(*a) == deados_filename::upper(*b))
+        })
 }
 fn valid(path: &[u16]) -> bool {
     path.first() == Some(&92)
@@ -278,8 +278,21 @@ impl<'a, const N: usize> Volume<'a, N> {
     }
     fn find(&self, path: &[u16], insensitive: bool) -> Option<usize> {
         self.entries.iter().position(|e| {
-            e.as_ref()
-                .is_some_and(|e| e.linked && equal(e.name.units(), path, insensitive))
+            e.as_ref().is_some_and(|e| {
+                // Lazy providers resolve Unicode using their own collation
+                // before installing the canonical spelling in this cache.
+                let stored = e.name.units();
+                if !e.linked || stored.len() != path.len() {
+                    return false;
+                }
+                if e.lazy && insensitive {
+                    return stored.iter().zip(path).all(|(&a, &b)| {
+                        a == b
+                            || (a <= 127 && b <= 127 && (a as u8).eq_ignore_ascii_case(&(b as u8)))
+                    });
+                }
+                equal(stored, path, insensitive)
+            })
         })
     }
     fn in_volume(&self, path: &[u16], insensitive: bool) -> bool {
@@ -288,7 +301,7 @@ impl<'a, const N: usize> Volume<'a, N> {
             && (path.len() == self.root.len() || path[self.root.len()] == 92)
     }
     fn admit_name(&self, path: &[u16]) -> Result<(), Error> {
-        if path.len() > 1024 || !valid(path) || path.iter().any(|u| *u > 127) {
+        if path.len() > 1024 || !valid(path) || !supported_name(path) {
             return Err(Error::Name);
         }
         if !self.in_volume(path, true) || path.len() == self.root.len() {
@@ -727,19 +740,96 @@ impl<'a, const N: usize> Volume<'a, N> {
     pub fn discard_import(&mut self, node: Node<'a>) -> Result<(), Error> {
         let entry = self.entry(node)?;
         if !self.persistent(node)?
-            && !(entry.media_read_only
-                && matches!(entry.data, Data::Directory(Some(_)))
+            && !(matches!(&entry.data, Data::Directory(Some(data)) if data.is_empty())
                 && matches!(entry.name, Path::Owned { .. }))
         {
             return Err(Error::ReadOnly);
         }
         self.remove(node)
     }
-    /// Publish a permanent volume mount point without giving it an ordinary
+    pub fn mount_busy(&self, path: &[u16]) -> Result<bool, Error> {
+        self.mount_state(path).map(|(_, busy)| busy)
+    }
+    fn mount_state(&self, path: &[u16]) -> Result<(usize, bool), Error> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|e| e.name.units() == path))
+            .ok_or(Error::MissingPath)?;
+        let root = self.entries[index].as_ref().unwrap();
+        if index == 0
+            || !(root.media_read_only || root.mount)
+            || root.lazy
+            || !matches!(root.name, Path::Borrowed(_))
+            || !matches!(root.data, Data::Directory(None))
+        {
+            return Err(Error::ReadOnly);
+        }
+        let mut busy = root.descriptions != 0 || root.images != 0 || root.sections != 0;
+        for child in self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|e| below(e.name.units(), path))
+        {
+            busy |= child.descriptions != 0 || child.images != 0 || child.sections != 0;
+            let owned = matches!(child.name, Path::Owned { .. });
+            let expected = if root.mount {
+                matches!(
+                    child.data,
+                    Data::Writable {
+                        persistent: true,
+                        ..
+                    } | Data::Directory(Some(_))
+                ) && !child.lazy
+            } else {
+                child.lazy && child.media_read_only
+            };
+            if !owned || !expected {
+                return Err(Error::Busy);
+            }
+        }
+        Ok((index, busy))
+    }
+    /// Hide a removable root and all its file names immediately.
+    /// Keep their identities reserved until the last open file, image and
+    /// section is gone. The caller retains the filesystem during that wait.
+    pub fn withdraw_mount(&mut self, path: &[u16]) -> Result<bool, Error> {
+        let (index, busy) = self.mount_state(path)?;
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            let Some(e) = entry else { continue };
+            if i == index || below(e.name.units(), path) {
+                e.linked = false;
+                e.media_read_only = true;
+            }
+        }
+        if busy {
+            return Ok(false);
+        }
+        for i in 0..N {
+            if self.entries[i]
+                .as_ref()
+                .is_some_and(|e| below(e.name.units(), path))
+            {
+                self.remove(self.node(i))?;
+            }
+        }
+        self.generations[index] = self.generations[index]
+            .checked_add(1)
+            .ok_or(Error::Capacity)?;
+        self.entries[index] = None;
+        Ok(true)
+    }
+    /// Publish a volume mount point without giving it an ordinary
     /// writable name buffer or a removable on-disk file identity.
     pub fn mount_directory(&mut self, path: &'a [u16], writable: bool) -> Result<Node<'a>, Error> {
         self.admit_name(path)?;
-        if self.find(path, true).is_some() {
+        if self
+            .entries
+            .iter()
+            .flatten()
+            .any(|e| equal(e.name.units(), path, true))
+        {
             return Err(Error::Duplicate);
         }
         self.parent(path)?;
@@ -1336,7 +1426,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         path: &[u16],
         insensitive: bool,
     ) -> Result<Node<'a>, Error> {
-        if path.contains(&0) || path.len() > 1024 || insensitive && path.iter().any(|u| *u > 127) {
+        if path.contains(&0) || path.len() > 1024 {
             return Err(Error::Name);
         }
         let mut joined = [0; 1024];
@@ -1365,7 +1455,7 @@ impl<'a, const N: usize> Volume<'a, N> {
         } else {
             path
         };
-        if !valid(path) {
+        if !valid(path) || (insensitive && !supported_name(path)) {
             return Err(Error::Name);
         }
         if !self.in_volume(path, insensitive) {
@@ -2027,6 +2117,161 @@ mod tests {
         volume.retire_lazy(first).unwrap();
         assert!(volume.lazy_node_by_id(17).is_none());
         assert!(volume.info(other).is_err());
+    }
+
+    #[test]
+    fn writable_mount_directories_rollback_and_retire_with_children() {
+        let root = wide("\\V");
+        let drive = wide("\\V\\D");
+        let dir = wide("\\V\\D\\Long Folder");
+        let path = wide("\\V\\D\\Long Folder\\A.TXT");
+        let mut names = [[0; 32]; 2];
+        let mut v = Volume::<4>::new(&root).unwrap();
+        for name in &mut names {
+            v.donate(Buffers { name, data: &mut [] }).unwrap();
+        }
+        let basic = Basic { times: [0; 4], attributes: 16 };
+        let node = v.install_persistent(&dir, Kind::Directory, basic, 0, 0, 76).unwrap();
+        v.discard_import(node).unwrap();
+        for _ in 0..2 {
+            let node = v.install_persistent(&dir, Kind::Directory, basic, 0, 0, 76).unwrap();
+            let file = v.install_persistent(&path, Kind::File, basic, 0, 80, 77).unwrap();
+            v.mount_directory(&drive, true).unwrap();
+            v.retain(node).unwrap();
+            assert_eq!(v.mount_busy(&drive), Ok(true));
+            assert!(v.info(file).unwrap().writable);
+            assert_eq!(v.withdraw_mount(&drive), Ok(false));
+            assert!(!v.info(file).unwrap().writable);
+            v.release(node).unwrap();
+            assert_eq!(v.withdraw_mount(&drive), Ok(true));
+        }
+    }
+
+    #[test]
+    fn unplugged_writable_mount_blocks_new_writes_and_recycles_names() {
+        let root = wide("\\V");
+        let drive = wide("\\V\\D");
+        let path = wide("\\V\\D\\A.TXT");
+        let mut name = [0; 32];
+        let mut v = Volume::<3>::new(&root).unwrap();
+        v.donate(Buffers {
+            name: &mut name,
+            data: &mut [],
+        })
+        .unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        for _ in 0..3 {
+            let mount = v.mount_directory(&drive, true).unwrap();
+            let file = v
+                .install_persistent(&path, Kind::File, basic, 2, 8, 77)
+                .unwrap();
+            assert_eq!(v.mount_busy(&drive), Ok(false));
+            let lease = v.retain_section(file, true).unwrap();
+            assert_eq!(v.mount_busy(&drive), Ok(true));
+            assert!(v.info(file).unwrap().writable);
+            assert!(v.lookup(None, &path, true).is_ok());
+            v.retain(file).unwrap();
+            assert_eq!(v.withdraw_mount(&drive), Ok(false));
+            assert!(!v.info(mount).unwrap().writable);
+            assert!(!v.info(file).unwrap().writable);
+            assert!(v.can_publish_section(&lease, 2).is_err());
+            assert!(v.lookup(None, &path, true).is_err());
+            assert!(v.mount_directory(&drive, true).is_err());
+            v.release_section(lease).unwrap();
+            assert_eq!(v.withdraw_mount(&drive), Ok(false));
+            v.release(file).unwrap();
+            assert_eq!(v.withdraw_mount(&drive), Ok(true));
+            assert!(v.info(file).is_err());
+        }
+    }
+
+    #[test]
+    fn removed_mount_hides_names_and_defers_reuse_until_leases_end() {
+        let root = [92, 82];
+        let drive = [92, 82, 92, 68];
+        let path = [92, 82, 92, 68, 92, 65];
+        let mut name = [0; 32];
+        let mut volume = Volume::<4>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut [],
+            })
+            .unwrap();
+        let first = volume.mount_directory(&drive, false).unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        let file = volume
+            .install_lazy_read_only(&path, Kind::File, basic, 4, 8, 17, 1)
+            .unwrap();
+        volume.retain(first).unwrap();
+        assert_eq!(volume.mount_busy(&drive), Ok(true));
+        volume.release(first).unwrap();
+        volume.retain_image(file).unwrap();
+        assert_eq!(volume.mount_busy(&drive), Ok(true));
+        volume.retain(first).unwrap();
+        let section = volume.retain_section(file, false).unwrap();
+        assert_eq!(volume.withdraw_mount(&drive), Ok(false));
+        assert!(volume.lookup(None, &path, false).is_err());
+        assert!(volume.lookup(None, &drive, false).is_err());
+        assert!(matches!(
+            volume.mount_directory(&drive, false),
+            Err(Error::Duplicate)
+        ));
+        volume.release(first).unwrap();
+        assert_eq!(volume.withdraw_mount(&drive), Ok(false));
+        volume.release_image(file).unwrap();
+        assert_eq!(volume.withdraw_mount(&drive), Ok(false));
+        assert!(matches!(
+            volume.retain_section(file, false),
+            Err(Error::Deleted)
+        ));
+        volume.release_section(section).unwrap();
+        assert_eq!(volume.withdraw_mount(&drive), Ok(true));
+        assert!(volume.info(first).is_err());
+        assert!(volume.info(file).is_err());
+        let next = volume.mount_directory(&drive, false).unwrap();
+        assert!(!first.same_file(next));
+        let other = volume
+            .install_lazy_read_only(&path, Kind::File, basic, 4, 8, 17, 1)
+            .unwrap();
+        assert!(!file.same_file(other));
+    }
+
+    #[test]
+    fn lazy_unicode_case_resolution_stays_with_the_provider() {
+        let root = wide(r"\Device\BootVolume");
+        let mut name = [0; 64];
+        let mut volume = Volume::<4>::new(&root).unwrap();
+        volume
+            .donate(Buffers {
+                name: &mut name,
+                data: &mut [],
+            })
+            .unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        // Long s maps to ASCII S in the default uppercase table. A
+        // provider with its own upcase table must resolve that lookup.
+        let stored = wide("\\Device\\BootVolume\\Volumes\\D\\\u{017f}");
+        let query = wide(r"\Device\BootVolume\Volumes\D\S");
+        let node = volume
+            .install_lazy_read_only(&stored, Kind::File, basic, 1, 8, 17, 1)
+            .unwrap();
+        assert!(volume.lookup(None, &query, true).is_err());
+        assert_eq!(volume.lookup(None, &stored, false).unwrap().identifier(), 17);
+        volume.retire_lazy(node).unwrap();
+        volume
+            .install_persistent(&stored, Kind::File, basic, 1, 8, 18)
+            .unwrap();
+        assert_eq!(volume.lookup(None, &query, true).unwrap().identifier(), 18);
     }
 
     #[test]

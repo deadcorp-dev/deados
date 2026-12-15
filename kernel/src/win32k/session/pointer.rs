@@ -135,6 +135,7 @@ impl Session<'_> {
                 dx: dx as i16,
                 dy: dy as i16,
                 buttons: self.buttons,
+                wheel: 0,
                 x_overflow: false,
                 y_overflow: false,
             }),
@@ -223,12 +224,9 @@ impl Session<'_> {
                 } else if now >= t.due {
                     let pos = (self.pointer.0 - client.left) as u16 as u32
                         | (((self.pointer.1 - client.top) as u32) << 16);
-                    let keys = (self.buttons & 3)
-                        | ((self.buttons & 4) << 2)
-                        | (u8::from(self.keys[16]) << 2)
-                        | (u8::from(self.keys[17]) << 3);
+                    let keys = self.mouse_keys(self.buttons);
                     if self
-                        .send(w, 0x2a1, u64::from(keys), i64::from(pos), 0)
+                        .send(w, 0x2a1, keys, i64::from(pos), 0)
                         .is_ok()
                     {
                         t.flags &= !1;

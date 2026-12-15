@@ -94,7 +94,7 @@ pub unsafe extern "system" fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i3
     let scale = |units| crate::MulDiv(units, dpi as i32, 96).max(0);
     match index {
         // Screen coordinates and the classic non-scaling frame strokes.
-        0 | 1 | 5..=8 | 32 | 33 | 45 | 46 => base,
+        0 | 1 | 5..=8 | 19 | 32 | 33 | 45 | 46 | 75 => base,
         4 | 15 => scale(base - 1) + 1,
         2 | 3 | 9..=12 | 20 | 21 | 28 | 29 | 34 | 35 | 49 | 50 => scale(base),
         92 => 0, // No padded border in the classic theme.

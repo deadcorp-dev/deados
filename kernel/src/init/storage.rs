@@ -18,6 +18,7 @@ pub(crate) unsafe fn mount(
     volume: &mut crate::init::files::SystemVolume,
     device: Option<Ata>,
     external: [Option<Disk>; DISKS],
+    removable: bool,
     partitions: &mut PartitionDisks,
     manager: &mut deados_kernel::io::pnp::Manager<DEVICE_CAPACITY>,
     memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
@@ -27,7 +28,7 @@ pub(crate) unsafe fn mount(
         *dst = disk.map(MountDisk::Whole);
     }
     partitions.candidates(manager, &mut slots);
-    if device.is_none() && slots.iter().all(Option::is_none) {
+    if !removable && device.is_none() && slots.iter().all(Option::is_none) {
         return Ok(None);
     }
     let scratch = unsafe { &mut *(&raw mut STAGING) };
@@ -161,7 +162,7 @@ pub(crate) fn verify(
             let id = mounted
                 .store
                 .get_mut()
-                .create(&PATH, Kind::File, basic)
+                .create(&PATH, Kind::File, basic, memory)
                 .expect("persistent file creation");
             let node = volume
                 .install_persistent(&PATH, Kind::File, basic, 0, fs::CAPACITY, id)

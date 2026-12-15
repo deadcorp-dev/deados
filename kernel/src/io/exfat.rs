@@ -498,6 +498,11 @@ impl<D: Block> ExfatVolume<D> {
     pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
         self.entries.iter().flatten().map(|f| f.entry)
     }
+    pub fn space(&self) -> (u32, u32, u32) {
+        let count = self.geo.count;
+        let used = super::foreign::used_clusters(&self.bitmap, count);
+        (count, count - used, self.geo.spc as u32)
+    }
     pub fn healthy(&self) -> bool {
         !self.poisoned
     }
@@ -1145,6 +1150,7 @@ mod tests {
             }
             let mut volume = result.map_err(|(_, e)| e).unwrap();
             drop(scratch);
+            assert_eq!(volume.space(), (count, count - 7, 8));
             let (entry, _) = volume
                 .lookup(
                     &r"DOCS\NOTE.TXT"
@@ -1490,6 +1496,7 @@ mod tests {
         assert_eq!(fs.load(entries[0].id, &mut out), Ok(7));
         assert_eq!(&out[..7], b"hello\r\n");
         assert_eq!(fs.bitmap.iter().map(|b| b.count_ones()).sum::<u32>(), 4);
+        assert_eq!(fs.space(), (fs.geo.count, fs.geo.count - 4, 8));
     }
     #[test]
     fn streamed_ranges_abort_and_retry_on_exfat() {

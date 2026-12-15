@@ -9,8 +9,10 @@ use core::{
 use deados_bindings::comctl32::*;
 
 static CLASS: [u16; 14] = wide("SysListView32\0");
+const STATES: u32 = LVIS_FOCUSED | LVIS_SELECTED | LVIS_DROPHILITED;
 const MAX_COLUMNS: usize = 32;
 const MAX_ITEMS: usize = 4096;
+const LVS_SINGLESEL: u32 = 4;
 const HEADER: i32 = 19;
 const SCROLL: i32 = 16;
 #[derive(Clone)]
@@ -21,13 +23,15 @@ struct Column {
     subitem: usize,
 }
 struct Row {
+    selected: bool,
+    drop_highlight: bool,
     texts: Vec<Vec<u16>>,
     data: isize,
 }
 struct View {
     columns: Vec<Column>,
     rows: Vec<Row>,
-    selected: Option<usize>,
+    anchor: Option<usize>,
     focused: Option<usize>,
     top: usize,
     left: i32,
@@ -99,7 +103,8 @@ impl View {
     }
     fn flags(&self, row: usize) -> u32 {
         u32::from(self.focused == Some(row))
-            | if self.selected == Some(row) {
+            | (u32::from(self.rows[row].drop_highlight) * LVIS_DROPHILITED)
+            | if self.rows[row].selected {
                 LVIS_SELECTED
             } else {
                 0
@@ -225,65 +230,146 @@ unsafe fn notify(
         }
     }
 }
-unsafe fn selection(window: Handle, row: Option<usize>, focus: Option<usize>, send: bool) {
+// Commit the state before notifying the parent. Its handler can query
+// the whole selection, change it again or destroy the control.
+unsafe fn selection(
+    window: Handle,
+    focus: Option<usize>,
+    anchor: Option<usize>,
+    drop_change: Option<(usize, bool)>,
+    selected: impl Fn(usize, bool) -> bool,
+) -> isize {
     let p = unsafe { state(window) };
     if p.is_null() {
-        return;
+        return 0;
     }
     let changes = {
         let v = unsafe { &mut *p };
-        let old = v.selected;
-        let old_focus = v.focused;
-        let mut changes = [None; 4];
-        let mut count = 0;
-        for i in [old, old_focus, row, focus].into_iter().flatten() {
-            if i >= v.rows.len()
-                || changes[..count]
-                    .iter()
-                    .flatten()
-                    .any(|(at, _, _, _)| *at == i)
-            {
-                continue;
-            }
+        let mut changes = Vec::new();
+        for (i, row) in v.rows.iter().enumerate() {
             let before = v.flags(i);
-            let after =
-                u32::from(focus == Some(i)) | if row == Some(i) { LVIS_SELECTED } else { 0 };
+            let highlighted = match drop_change {
+                Some((target, true)) => i == target,
+                Some((target, false)) if target == usize::MAX || target == i => false,
+                _ => row.drop_highlight,
+            };
+            let after = u32::from(focus == Some(i))
+                | (u32::from(highlighted) * LVIS_DROPHILITED)
+                | if selected(i, row.selected) {
+                    LVIS_SELECTED
+                } else {
+                    0
+                };
             if before != after {
-                changes[count] = Some((i, before, after, v.rows[i].data));
-                count += 1;
+                if changes.try_reserve(1).is_err() {
+                    return fail(8, 0);
+                }
+                changes.push((i, before, after, row.data));
             }
         }
-        v.selected = row.filter(|i| *i < v.rows.len());
-        v.focused = focus.filter(|i| *i < v.rows.len());
-        if let Some(i) = v.focused {
+        for &(i, _, after, _) in &changes {
+            v.rows[i].drop_highlight = after & LVIS_DROPHILITED != 0;
+            v.rows[i].selected = after & LVIS_SELECTED != 0;
+        }
+        v.anchor = anchor;
+        let focus_changed = v.focused != focus;
+        v.focused = focus;
+        if let Some(i) = focus.filter(|_| drop_change.is_none() || focus_changed) {
             let l = v.layout(window, unsafe { window_record(window) }.unwrap().style);
             v.ensure(i, &l);
         }
         changes
     };
-    unsafe {
-        repaint(window);
+    unsafe { repaint(window) };
+    for (i, old, new, data) in changes {
+        if unsafe { state(window) } != p {
+            break;
+        }
+        unsafe {
+            notify(
+                window,
+                LVN_ITEMCHANGED,
+                i as i32,
+                0,
+                old,
+                new,
+                Point { x: 0, y: 0 },
+                data,
+            );
+        }
     }
-    if send {
-        for (i, old, new, data) in changes.into_iter().flatten() {
-            if unsafe { window_record(window) }.is_none() {
-                break;
+    1
+}
+
+unsafe fn set_state(window: Handle, index: usize, mask: u32, value: u32) -> isize {
+    unsafe {
+        let v = &*state(window);
+        let all = index == usize::MAX;
+        let single = window_record(window).unwrap().style & LVS_SINGLESEL != 0;
+        let set = mask & value;
+        if all
+            && (set & (LVIS_FOCUSED | LVIS_DROPHILITED) != 0 || single && set & LVIS_SELECTED != 0)
+        {
+            return fail(50, 0);
+        }
+        let focus = if set & LVIS_FOCUSED != 0 {
+            Some(index)
+        } else if mask & LVIS_FOCUSED != 0 && (all || v.focused == Some(index)) {
+            None
+        } else {
+            v.focused
+        };
+        let anchor = if set & LVIS_FOCUSED != 0 {
+            focus
+        } else if all && mask & LVIS_SELECTED != 0 {
+            None
+        } else {
+            v.anchor
+        };
+        let drop_change =
+            (mask & LVIS_DROPHILITED != 0).then_some((index, set & LVIS_DROPHILITED != 0));
+        selection(window, focus, anchor, drop_change, |i, was| {
+            if mask & LVIS_SELECTED == 0 {
+                was
+            } else if all || i == index {
+                set & LVIS_SELECTED != 0
+            } else {
+                was && !(single && set & LVIS_SELECTED != 0)
             }
-            unsafe {
-                notify(
-                    window,
-                    LVN_ITEMCHANGED,
-                    i as i32,
-                    0,
-                    old,
-                    new,
-                    Point { x: 0, y: 0 },
-                    data,
-                );
+        })
+    }
+}
+
+unsafe fn choose(window: Handle, row: Option<usize>, keyboard: bool, context: bool) {
+    unsafe {
+        let p = state(window);
+        if p.is_null() {
+            return;
+        }
+        let v = &*p;
+        let multi = window_record(window).unwrap().style & LVS_SINGLESEL == 0;
+        let ctrl = multi && !context && GetKeyState(17) < 0;
+        let shift = multi && !context && GetKeyState(16) < 0;
+        if let Some(i) = row {
+            if i >= v.rows.len() {
+                return;
             }
+            if context && v.rows[i].selected || keyboard && ctrl && !shift {
+                selection(window, row, v.anchor, None, |_, was| was);
+            } else if shift {
+                let anchor = v.anchor.or(v.focused).unwrap_or(i);
+                selection(window, row, Some(anchor), None, |j, was| {
+                    (ctrl && was) || (min(anchor, i)..=max(anchor, i)).contains(&j)
+                });
+            } else {
+                selection(window, row, row, None, |j, was| (i == j) ^ (ctrl && was));
+            }
+        } else if !ctrl {
+            selection(window, None, None, None, |_, _| false);
         }
     }
 }
+
 unsafe fn fill(dc: Handle, r: Rect, color: i32) {
     unsafe {
         FillRect(dc, &r, GetSysColorBrush(color));
@@ -483,10 +569,12 @@ unsafe fn paint(window: Handle) {
                 right: l.body.right,
                 bottom: (y + v.row_height).min(l.body.bottom),
             };
-            let selected = v.selected == Some(i) && (focus || record.style & 8 != 0);
+            let selected = v.rows[i].drop_highlight
+                || (v.rows[i].selected && (focus || record.style & 8 != 0));
+            let active = focus || v.rows[i].drop_highlight;
             let full = v.extended & LVS_EX_FULLROWSELECT != 0;
             if selected && full {
-                fill(dc, row, if focus { 13 } else { 15 });
+                fill(dc, row, if active { 13 } else { 15 });
             }
             let mut x = -v.left;
             for (column, col) in v.columns.iter().enumerate() {
@@ -501,7 +589,7 @@ unsafe fn paint(window: Handle) {
                 }
                 let highlighted = selected && (full || column == 0);
                 if highlighted && !full {
-                    fill(dc, cell, if focus { 13 } else { 15 });
+                    fill(dc, cell, if active { 13 } else { 15 });
                 }
                 let text = v.rows[i]
                     .texts
@@ -512,9 +600,9 @@ unsafe fn paint(window: Handle) {
                     text,
                     cell,
                     col.format,
-                    if highlighted && focus { 14 } else { 8 },
+                    if highlighted && active { 14 } else { 8 },
                     if highlighted {
-                        if focus { 13 } else { 15 }
+                        if active { 13 } else { 15 }
                     } else {
                         5
                     },
@@ -626,10 +714,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
             let Some(record) = window_record(window) else {
                 return 0;
             };
-            if record.style & 3 != 1
-                || record.style & 4 == 0
-                || record.style & (0x10 | 0x20 | 0x1000 | 0x400) != 0
-            {
+            if record.style & 3 != 1 || record.style & (0x10 | 0x20 | 0x1000 | 0x400) != 0 {
                 SetLastError(50);
                 return 0;
             }
@@ -640,7 +725,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
             data.write(View {
                 columns: Vec::new(),
                 rows: Vec::new(),
-                selected: None,
+                anchor: None,
                 focused: None,
                 top: 0,
                 left: 0,
@@ -811,7 +896,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 let item = &*(lp as *const ListItem);
                 if item.mask & !(LVIF_TEXT | LVIF_PARAM | LVIF_STATE) != 0
                     || item.subitem != 0
-                    || (item.mask & LVIF_STATE != 0 && item.state_mask & !3 != 0)
+                    || (item.mask & LVIF_STATE != 0 && item.state_mask & !STATES != 0)
                 {
                     return fail(50, -1);
                 }
@@ -837,6 +922,8 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 (*p).rows.insert(
                     index,
                     Row {
+                        selected: false,
+                        drop_highlight: false,
                         texts,
                         data: if item.mask & LVIF_PARAM != 0 {
                             item.parameter
@@ -845,28 +932,15 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                         },
                     },
                 );
-                for slot in [&raw mut (*p).selected, &raw mut (*p).focused] {
+                for slot in [&raw mut (*p).anchor, &raw mut (*p).focused] {
                     if let Some(i) = *slot {
                         if i >= index {
                             *slot = Some(i + 1);
                         }
                     }
                 }
-                if item.mask & LVIF_STATE != 0 && item.state_mask & 3 != 0 {
-                    let sel = if item.state_mask & LVIS_SELECTED != 0
-                        && item.state & LVIS_SELECTED != 0
-                    {
-                        Some(index)
-                    } else {
-                        (*p).selected
-                    };
-                    let focus =
-                        if item.state_mask & LVIS_FOCUSED != 0 && item.state & LVIS_FOCUSED != 0 {
-                            Some(index)
-                        } else {
-                            (*p).focused
-                        };
-                    selection(window, sel, focus, true);
+                if item.mask & LVIF_STATE != 0 && item.state_mask & STATES != 0 {
+                    set_state(window, index, item.state_mask, item.state);
                 } else {
                     repaint(window);
                 }
@@ -891,7 +965,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     item.mask
                 };
                 if mask & !(LVIF_TEXT | LVIF_PARAM | LVIF_STATE) != 0
-                    || (mask & LVIF_STATE != 0 && item.state_mask & !3 != 0)
+                    || (mask & LVIF_STATE != 0 && item.state_mask & !STATES != 0)
                 {
                     return fail(50, 0);
                 }
@@ -908,27 +982,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     (&mut (*p).rows)[index].data = item.parameter;
                 }
                 if mask & LVIF_STATE != 0 {
-                    let value = item.state;
-                    let mask = item.state_mask;
-                    let sel = if mask & LVIS_SELECTED != 0 {
-                        if value & LVIS_SELECTED != 0 {
-                            Some(index)
-                        } else {
-                            (*p).selected.filter(|i| *i != index)
-                        }
-                    } else {
-                        (*p).selected
-                    };
-                    let focus = if mask & LVIS_FOCUSED != 0 {
-                        if value & LVIS_FOCUSED != 0 {
-                            Some(index)
-                        } else {
-                            (*p).focused.filter(|i| *i != index)
-                        }
-                    } else {
-                        (*p).focused
-                    };
-                    selection(window, sel, focus, true);
+                    return set_state(window, index, item.state_mask, item.state);
                 } else {
                     repaint(window);
                 }
@@ -953,7 +1007,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     item.mask
                 };
                 if mask & !(LVIF_TEXT | LVIF_PARAM | LVIF_STATE) != 0
-                    || (mask & LVIF_STATE != 0 && item.state_mask & !3 != 0)
+                    || (mask & LVIF_STATE != 0 && item.state_mask & !STATES != 0)
                 {
                     return fail(50, 0);
                 }
@@ -980,8 +1034,52 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     1
                 }
             }
+            LVM_SUBITEMHITTEST => {
+                if wp != 0 || lp == 0 {
+                    return fail(if wp != 0 { 50 } else { 87 }, -1);
+                }
+                // wParam == 0 only guarantees the prefix through iSubItem.
+                let hit = lp as *mut ListHitTest;
+                let x = (*hit).point.x;
+                let y = (*hit).point.y;
+                let v = &*p;
+                let l = v.layout(window, style);
+                let mut flags = if x < 0 {
+                    LVHT_TOLEFT
+                } else if x >= l.client.right {
+                    LVHT_TORIGHT
+                } else {
+                    0
+                };
+                flags |= if y < 0 {
+                    LVHT_ABOVE
+                } else if y >= l.client.bottom {
+                    LVHT_BELOW
+                } else {
+                    0
+                };
+                (*hit).item = -1;
+                (*hit).subitem = -1;
+                if flags == 0 {
+                    flags = LVHT_NOWHERE;
+                    if y >= l.header
+                        && y < l.body.bottom
+                        && x < l.body.right
+                        && x < l.content - v.left
+                    {
+                        let index = v.top + ((y - l.header) / v.row_height) as usize;
+                        if index < v.rows.len() {
+                            flags = LVHT_ONITEMLABEL;
+                            (*hit).item = index as i32;
+                            (*hit).subitem = body_subitem(v, x);
+                        }
+                    }
+                }
+                (*hit).flags = flags;
+                (*hit).item as isize
+            }
             LVM_GETITEMCOUNT => (*p).rows.len() as isize,
-            LVM_GETSELECTEDCOUNT => isize::from((*p).selected.is_some()),
+            LVM_GETSELECTEDCOUNT => (*p).rows.iter().filter(|row| row.selected).count() as isize,
             LVM_GETNEXTITEM => {
                 if lp & !3 != 0 {
                     return fail(50, -1);
@@ -1007,49 +1105,20 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     return 0;
                 }
                 let item = &*(lp as *const ListItem);
-                if item.state_mask & !3 != 0 {
+                if item.state_mask & !STATES != 0 {
                     return fail(50, 0);
                 }
-                if wp == usize::MAX {
-                    if item.state & item.state_mask != 0 {
-                        return fail(50, 0);
-                    }
-                    let sel = if item.state_mask & 2 != 0 {
-                        None
-                    } else {
-                        (*p).selected
-                    };
-                    let focus = if item.state_mask & 1 != 0 {
-                        None
-                    } else {
-                        (*p).focused
-                    };
-                    selection(window, sel, focus, true);
-                } else {
-                    if wp >= (*p).rows.len() {
-                        return 0;
-                    }
-                    let select = |flag, old: Option<usize>| {
-                        if item.state_mask & flag == 0 {
-                            old
-                        } else if item.state & flag != 0 {
-                            Some(wp)
-                        } else {
-                            old.filter(|i| *i != wp)
-                        }
-                    };
-                    let sel = select(2, (*p).selected);
-                    let focus = select(1, (*p).focused);
-                    selection(window, sel, focus, true);
+                if wp != usize::MAX && wp >= (*p).rows.len() {
+                    return 0;
                 }
-                1
+                set_state(window, wp, item.state_mask, item.state)
             }
             LVM_DELETEITEM => {
                 if wp >= (*p).rows.len() {
                     return 0;
                 }
                 (*p).rows.remove(wp);
-                for slot in [&raw mut (*p).selected, &raw mut (*p).focused] {
+                for slot in [&raw mut (*p).anchor, &raw mut (*p).focused] {
                     *slot = (*slot).and_then(|i| {
                         if i == wp {
                             None
@@ -1065,7 +1134,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
             }
             LVM_DELETEALLITEMS => {
                 (*p).rows.clear();
-                (*p).selected = None;
+                (*p).anchor = None;
                 (*p).focused = None;
                 (*p).top = 0;
                 repaint(window);
@@ -1098,7 +1167,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     let index = (*p).top + ((y - l.header) / (*p).row_height) as usize;
                     if index < (*p).rows.len() {
                         SetFocus(window);
-                        selection(window, Some(index), Some(index), true);
+                        choose(window, Some(index), false, true);
                         let p = state(window);
                         if !p.is_null() && index < (*p).rows.len() {
                             notify(
@@ -1187,7 +1256,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     let index = (*p).top + ((y - l.header) / (*p).row_height) as usize;
                     let row = (index < (*p).rows.len()).then_some(index);
                     SetFocus(window);
-                    selection(window, row, row, true);
+                    choose(window, row, false, false);
                     if msg == 0x203 {
                         let p = state(window);
                         if !p.is_null() && index < (*p).rows.len() {
@@ -1287,12 +1356,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
             }
             0x20a => {
                 let l = (*p).layout(window, style);
-                let delta = (wp >> 16) as i16;
-                if delta > 0 {
-                    (*p).top = (*p).top.saturating_sub(3)
-                } else {
-                    (*p).top += 3;
-                }
+                (*p).top = (*p).top.saturating_add_signed(crate::wheel_rows(wp));
                 (*p).clamp(&l);
                 repaint(window);
                 0
@@ -1302,7 +1366,23 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 if count == 0 {
                     return 0;
                 }
-                let index = (*p).focused.or((*p).selected).unwrap_or(0);
+                let index = (*p)
+                    .focused
+                    .or_else(|| (*p).rows.iter().position(|row| row.selected))
+                    .unwrap_or(0);
+                if style & LVS_SINGLESEL == 0 && GetKeyState(17) < 0 {
+                    match wp {
+                        65 => {
+                            set_state(window, usize::MAX, LVIS_SELECTED, LVIS_SELECTED);
+                            return 0;
+                        }
+                        32 => {
+                            choose(window, Some(index), false, false);
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                }
                 let l = (*p).layout(window, style);
                 let next = match wp {
                     38 => index.saturating_sub(1),
@@ -1319,7 +1399,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     35 => count - 1,
                     _ => return 0,
                 };
-                selection(window, Some(next), Some(next), true);
+                choose(window, Some(next), true, false);
                 0
             }
             _ => DefWindowProcW(window, msg, wp, lp),

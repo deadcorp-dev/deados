@@ -26,6 +26,10 @@ const TRAY_INSET: i32 = 2;
 // layout use the same most recently painted width on the sole GUI thread.
 static mut CLOCK_WIDTH: i32 = 54;
 static mut BOLD: Handle = core::ptr::null_mut();
+pub fn caption_font() -> Handle {
+    // Shared by the taskbar and desktop on the shell GUI thread.
+    unsafe { BOLD }
+}
 pub fn init() -> bool {
     unsafe {
         BOLD = CreateFontIndirectW(&LogFont::new(-11, 700, "Tahoma"));

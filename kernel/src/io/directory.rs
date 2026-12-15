@@ -1,6 +1,6 @@
 //! Directory expressions and native records over genuine filesystem children.
 use super::{Basic, Completion, FileError, Node, Volume};
-use deados_filename::matches;
+use deados_filename::{MAX_EXPRESSION, matches};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Class {
     Directory,
@@ -54,10 +54,11 @@ impl Item {
         self.short_units = short.len();
         Ok(self)
     }
-    pub(super) fn namespace<const N: usize>(
+    pub fn namespace_with_short<const N: usize>(
         volume: &Volume<'_, N>,
         directory: Node<'_>,
         ordinal: usize,
+        short_name: impl FnOnce(u64) -> Result<[u16; 12], FileError>,
     ) -> Result<Option<Self>, FileError> {
         let Some((node, name)) = volume
             .child(directory, ordinal)
@@ -68,13 +69,21 @@ impl Item {
         let info = volume.info(node).map_err(|_| FileError::Stale)?;
         let length = info.length.unwrap_or(0);
         let allocation = volume.capacity(node).map(|n| n as u64).unwrap_or(length);
-        Ok(Some(Self::new(
-            name,
-            info.basic,
-            length,
-            allocation,
-            ordinal.checked_add(1).ok_or(FileError::Capacity)?,
-        )?))
+        let short = short_name(node.identifier())?;
+        let len = short
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(short.len());
+        Ok(Some(
+            Self::new(
+                name,
+                info.basic,
+                length,
+                allocation,
+                ordinal.checked_add(1).ok_or(FileError::Capacity)?,
+            )?
+            .with_short_name(&short[..len])?,
+        ))
     }
 }
 impl Class {
@@ -98,7 +107,7 @@ impl Class {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Scan {
-    pattern: [u16; 128],
+    pattern: [u16; MAX_EXPRESSION],
     length: usize,
     next: usize,
     queried: bool,
@@ -106,17 +115,16 @@ pub(super) struct Scan {
 impl Scan {
     pub fn new(pattern: Option<&[u16]>) -> Result<Self, FileError> {
         let pattern = pattern.unwrap_or(&[42]);
-        if pattern.len() > 128 {
+        if pattern.len() > MAX_EXPRESSION {
             return Err(FileError::Capacity);
         }
-        if pattern
-            .iter()
-            .any(|u| *u == 0 || *u > 127 || matches!(*u, 92 | 47))
+        if pattern.iter().any(|u| matches!(*u, 0 | 92 | 47))
+            || core::char::decode_utf16(pattern.iter().copied()).any(|c| c.is_err())
         {
             return Err(FileError::Unsupported);
         }
         let mut scan = Self {
-            pattern: [0; 128],
+            pattern: [0; MAX_EXPRESSION],
             length: pattern.len(),
             next: 0,
             queried: false,
@@ -230,6 +238,41 @@ mod tests {
         io::{Basic, FileDescription, Kind},
         security::{Sid, Token},
     };
+    #[test]
+    fn full_length_query_preserves_last_units_and_rejects_invalid_masks() {
+        let mut name = [97; 255];
+        name[253..].copy_from_slice(&[0xd83d, 0xde00]);
+        assert_eq!(Scan::new(Some(&[97; 256])), Err(FileError::Capacity));
+        assert_eq!(Scan::new(Some(&name[..254])), Err(FileError::Unsupported));
+        let mut scan = Scan::new(Some(&name)).unwrap();
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        let mut output = [0xaa; 608];
+        let result = scan
+            .query(Class::Both, 2, &mut output, |cursor| {
+                assert_eq!(cursor, 0);
+                Ok(Some(Item::new(&name, basic, 0, 0, 1)?))
+            })
+            .unwrap();
+        assert_eq!(result.status, 0);
+        assert_eq!(result.bytes, 604);
+        assert_eq!(
+            &output[600..],
+            &[0x3d, 0xd8, 0, 0xde, 0xaa, 0xaa, 0xaa, 0xaa]
+        );
+        assert_eq!(
+            scan.query(Class::Both, 2, &mut output, |cursor| {
+                assert_eq!(cursor, 1);
+                Ok(None)
+            })
+            .unwrap()
+            .status,
+            0x80000006
+        );
+    }
+
     #[test]
     fn short_name_matches_once_and_serializes_both_directory_fields() {
         let long = deados_abi::ascii_wide::<20>("Quarterly report.txt");

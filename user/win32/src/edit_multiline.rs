@@ -595,8 +595,7 @@ pub(super) unsafe fn message(
                 }
             }
             0x20a => {
-                let steps = ((wp >> 16) as i16 as i32 / 120) * 3;
-                edit.first_row = edit.first_row.saturating_add_signed(-steps as isize);
+                edit.first_row = edit.first_row.saturating_add_signed(crate::wheel_rows(wp));
                 edit.follow = false;
                 paint(window);
             }

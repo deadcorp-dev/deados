@@ -259,6 +259,29 @@ pub const LVIF_PARAM: u32 = 4;
 pub const LVIF_STATE: u32 = 8;
 pub const LVIS_FOCUSED: u32 = 1;
 pub const LVIS_SELECTED: u32 = 2;
+pub const LVIS_DROPHILITED: u32 = 8;
+pub const LVHT_NOWHERE: u32 = 1;
+pub const LVHT_ONITEMLABEL: u32 = 4;
+pub const LVHT_ABOVE: u32 = 8;
+pub const LVHT_BELOW: u32 = 16;
+pub const LVHT_TORIGHT: u32 = 32;
+pub const LVHT_TOLEFT: u32 = 64;
+
+/// LVHITTESTINFO. The group index is outside the legacy prefix.
+#[repr(C)]
+pub struct ListHitTest {
+    pub point: crate::Point,
+    pub flags: u32,
+    pub item: i32,
+    pub subitem: i32,
+    pub group: i32,
+}
+const _: () = assert!(
+    size_of::<ListHitTest>() == 24
+        && core::mem::offset_of!(ListHitTest, flags) == 8
+        && core::mem::offset_of!(ListHitTest, subitem) == 16
+        && core::mem::offset_of!(ListHitTest, group) == 20
+);
 pub const LVNI_SELECTED: isize = 2;
 pub const LVS_EX_FULLROWSELECT: u32 = 0x20;
 pub const LVM_GETITEMCOUNT: u32 = 0x1004;
@@ -274,6 +297,7 @@ pub const LVM_GETITEMSTATE: u32 = 0x102c;
 pub const LVM_GETSELECTEDCOUNT: u32 = 0x1032;
 pub const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1036;
 pub const LVM_GETEXTENDEDLISTVIEWSTYLE: u32 = 0x1037;
+pub const LVM_SUBITEMHITTEST: u32 = 0x1039;
 pub const LVM_GETITEMW: u32 = 0x104b;
 pub const LVM_SETITEMW: u32 = 0x104c;
 pub const LVM_INSERTITEMW: u32 = 0x104d;

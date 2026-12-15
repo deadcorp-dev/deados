@@ -38,7 +38,7 @@ static mut RUNTIME: MaybeUninit<Runtime> = MaybeUninit::uninit();
 const STACK_BASE: u64 = 0x700000000;
 const STACK_BYTES: u64 = 32768;
 
-/// Initial boot grants permanent immutable GRUB modules and exclusive IMAGE,
+/// Initial boot grants permanent immutable boot modules and exclusive IMAGE,
 /// TABLES and runtime slots, once, before native dispatch or user execution.
 pub(crate) unsafe fn verify(boot: &BootInfo<'static>, mut memory: PhysicalMemory<'static>) -> ! {
     let module = boot

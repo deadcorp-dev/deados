@@ -756,6 +756,21 @@ mod tests {
         });
     }
     #[test]
+    fn device_change_reaches_each_top_level_window() {
+        session(|gui| {
+            let first = window(gui, 1, 10);
+            let second = window(gui, 2, 100);
+            assert!(gui.device_nodes_changed());
+            for (owner, id) in [(1, first), (2, second)] {
+                let mut messages = core::iter::from_fn(|| gui.receive(owner))
+                    .filter(|m| m.message == 0x219);
+                let m = messages.next().unwrap();
+                assert_eq!((m.window, m.wparam, m.lparam), (u64::from(id), 7, 0));
+                assert!(messages.next().is_none());
+            }
+        });
+    }
+    #[test]
     fn display_change_clamps_geometry_and_broadcasts_actual_dimensions() {
         session(|gui| {
             let w = window(gui, 1, 230);
@@ -825,6 +840,7 @@ mod tests {
             dx: x,
             dy: y,
             buttons,
+            wheel: 0,
             x_overflow: false,
             y_overflow: false,
         })
@@ -2091,6 +2107,67 @@ mod tests {
         });
     }
     #[test]
+    fn pending_physical_moves_collapse_without_crossing_input_edges() {
+        session(|gui| {
+            let id = window(gui, 1, 10);
+            gui.show(1, id, 5).unwrap();
+            gui.warp(30, 55, 10).unwrap();
+            while gui.receive(1).is_some() {}
+            for n in 1..=16 {
+                gui.input_at(pointer(1, 0, 0), n).unwrap();
+            }
+            let m = gui.read_message(1, Default::default(), false).unwrap();
+            assert_eq!((m.message, m.point.x, m.time), (0x200, 46, 16));
+            gui.input_at(pointer(1, 0, 0), 17).unwrap();
+            gui.input_at(pointer(0, 0, 1), 18).unwrap();
+            gui.input_at(pointer(1, 0, 1), 19).unwrap();
+            gui.input_at(pointer(1, 0, 1), 20).unwrap();
+            gui.input_at(pointer(0, 0, 0), 21).unwrap();
+            let events = core::iter::from_fn(|| gui.receive(1))
+                .filter(|m| matches!(m.message, 0x200..=0x202))
+                .map(|m| (m.message, m.time, m.point.x))
+                .collect::<std::vec::Vec<_>>();
+            assert_eq!(
+                events,
+                [
+                    (0x200, 16, 46),
+                    (0x200, 17, 47),
+                    (0x201, 18, 47),
+                    (0x200, 20, 49),
+                    (0x202, 21, 49),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn wheel_uses_focus_screen_coordinates_and_signed_detents() {
+        session(|gui| {
+            let first = window(gui, 1, 10);
+            let second = window(gui, 1, 110);
+            gui.show(1, first, 5).unwrap();
+            gui.show(1, second, 5).unwrap();
+            gui.set_focus(1, first).unwrap();
+            gui.warp(140, 55, 10).unwrap();
+            gui.keys[16] = true;
+            gui.keys[17] = true;
+            while gui.receive(1).is_some() {}
+            for (wheel, delta) in [(1, 120i16), (-2, -240), (-128, -15360)] {
+                let Event::Pointer(mut p) = pointer(0, 0, 0) else { unreachable!() };
+                p.wheel = wheel;
+                gui.input_at(Event::Pointer(p), 44).unwrap();
+                let m = gui.receive(1).unwrap();
+                assert_eq!((m.window, m.message, m.time), (u64::from(first), 0x20a, 44));
+                assert_eq!(m.wparam, (u64::from(delta as u16) << 16) | 12);
+                assert_eq!(m.lparam, (55 << 16) | 140);
+                assert!(gui.receive(1).is_none());
+            }
+            gui.input(pointer(0, 0, 0)).unwrap();
+            assert!(gui.receive(1).is_none());
+        });
+    }
+
+    #[test]
     fn double_clicks_require_class_style_time_rectangle_and_real_capture_target() {
         session(|gui| {
             let first = gui
@@ -2652,6 +2729,20 @@ impl<'a> Session<'a> {
         lparam: i64,
         private: u32,
     ) -> Result<(), Error> {
+        // Replace only consecutive, unread physical moves. A button or
+        // wheel edge, a different target, or an application post is a barrier.
+        if message == 0x200
+            && let Some(Some(last)) = self.queue[..self.queued].last()
+            && last.owner == window.owner
+            && last.message.window == u64::from(window.id)
+            && last.message.message == message
+            && last.message.wparam == wparam
+            && last.keys.is_some()
+            && last.seen == 0
+        {
+            // enqueue below overwrites this entry and refreshes the key snapshot.
+            self.queued -= 1;
+        }
         self.enqueue(
             window.owner,
             Message {
@@ -2668,7 +2759,7 @@ impl<'a> Session<'a> {
                 ..Message::default()
             },
         )?;
-        if matches!(message,0x100..=0x106|0x200..=0x209) {
+        if matches!(message,0x100..=0x106|0x200..=0x20a) {
             let mut keys = [0; 4];
             for (index, down) in self.keys.iter().enumerate() {
                 if *down {
@@ -2790,6 +2881,21 @@ impl<'a> Session<'a> {
             0,
         )?;
         Ok(true)
+    }
+    /// WM_DEVICECHANGE / DBT_DEVNODES_CHANGED carries no borrowed data.
+    /// Retry the whole broadcast later if the queue cannot fit every root.
+    pub fn device_nodes_changed(&mut self) -> bool {
+        let roots = self.windows.iter().flatten().filter(|w| !w.child).count();
+        if self.queued + roots > self.queue.len() {
+            return false;
+        }
+        for i in 0..WINDOWS {
+            if let Some(window) = self.windows[i].filter(|w| !w.child) {
+                self.send(window, 0x219, 7, 0, 0)
+                    .expect("reserved notification");
+            }
+        }
+        true
     }
     pub fn post(&mut self, owner: u32, message: Message) -> Result<(), Error> {
         self.post_from(owner, 0, message)

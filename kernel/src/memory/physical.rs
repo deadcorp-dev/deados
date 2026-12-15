@@ -149,7 +149,7 @@ pub struct PhysicalMemory<'a> {
     shared_limit: usize,
 }
 impl<'a> PhysicalMemory<'a> {
-    /// PC handoff adapter. Multiboot modules, display memory and low firmware
+    /// PC handoff adapter. Boot modules, display memory and low firmware
     /// RAM stay reserved in addition to the caller's retained ranges.
     pub fn from_boot(
         boot: &BootInfo<'_>,

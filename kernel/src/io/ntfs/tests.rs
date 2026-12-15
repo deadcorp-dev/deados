@@ -174,6 +174,11 @@ fn allocation_extent_claims_cross_byte_and_old_geometry_boundaries() {
     };
     claim_extent(&mut claims, range).unwrap();
     assert_eq!(claims[4095..4098], [0xe0, 0xff, 0x07]);
+    // The last physical bitmap byte can mark tail padding as allocated.
+    let mut padded = claims;
+    padded[4097..].fill(0xff);
+    assert_eq!(crate::io::foreign::used_clusters(&padded, 32779), 14);
+    assert_eq!(crate::io::foreign::used_clusters(&padded, 32776), 11);
     assert_eq!(
         claim_extent(
             &mut claims,

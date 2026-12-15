@@ -6,6 +6,18 @@ use crate::{
     ProcessEntry, ProcessInformation, ProcessMemory, StartupInfo, SystemTime,
 };
 
+/// LPPROGRESS_ROUTINE. LARGE_INTEGER values are passed by value.
+pub type CopyProgressRoutine = unsafe extern "system" fn(
+    i64, i64, i64, i64, u32, u32, Handle, Handle, *mut c_void,
+) -> u32;
+pub const COPY_FILE_FAIL_IF_EXISTS: u32 = 1;
+pub const CALLBACK_CHUNK_FINISHED: u32 = 0;
+pub const CALLBACK_STREAM_SWITCH: u32 = 1;
+pub const PROGRESS_CONTINUE: u32 = 0;
+pub const PROGRESS_CANCEL: u32 = 1;
+pub const PROGRESS_STOP: u32 = 2;
+pub const PROGRESS_QUIET: u32 = 3;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SecurityAttributes {
@@ -729,6 +741,7 @@ unsafe extern "system" {
     pub fn MulDiv(number: i32, numerator: i32, denominator: i32) -> i32;
     pub fn GetShortPathNameA(path: *const u8, buffer: *mut u8, capacity: u32) -> u32;
     pub fn GetShortPathNameW(path: *const u16, buffer: *mut u16, capacity: u32) -> u32;
+    pub fn GetLongPathNameA(path: *const u8, buffer: *mut u8, capacity: u32) -> u32;
     pub fn GetLongPathNameW(path: *const u16, buffer: *mut u16, capacity: u32) -> u32;
     pub fn GetLogicalDrives() -> u32;
     pub fn GetLogicalDriveStringsW(count: u32, buffer: *mut u16) -> u32;
@@ -869,6 +882,14 @@ unsafe extern "system" {
     pub fn FindNextFileW(search: Handle, data: *mut FindData) -> i32;
     pub fn FindClose(search: Handle) -> i32;
     pub fn RemoveDirectoryW(path: *const u16) -> i32;
+    pub fn CopyFileExW(
+        source: *const u16,
+        destination: *const u16,
+        progress: Option<CopyProgressRoutine>,
+        context: *mut c_void,
+        cancel: *const i32,
+        flags: u32,
+    ) -> i32;
     pub fn CopyFileW(source: *const u16, destination: *const u16, fail_if_exists: i32) -> i32;
     pub fn SetFilePointerEx(file: Handle, offset: i64, position: *mut i64, origin: u32) -> i32;
     pub fn SetFilePointer(file: Handle, low: i32, high: *mut i32, origin: u32) -> u32;

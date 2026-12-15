@@ -12,23 +12,25 @@ An [experimental ARM64 build](docs/HARDWARE.md#experimental-arm64-boot) boots on
 
 ## Build
 
-Use Windows x64 with Python 3, Rust 1.93+ (MSVC), and Debian 13 under WSL.
+Use Windows x64 with Python 3, NASM, Rust 1.93+ (MSVC), and Debian 13 under WSL.
 Install the build tools and QEMU in Debian.
 
 ```sh
-sudo apt install python3 grub-common grub-pc-bin xorriso qemu-system-x86 \
+sudo apt install python3 dosfstools mtools xorriso qemu-system-x86 \
   binutils-mingw-w64-x86-64 cpp
 ```
 
 Run these commands in PowerShell from the repository root.
 
 ```powershell
-rustup target add x86_64-unknown-none i686-pc-windows-msvc
+rustup target add x86_64-unknown-none x86_64-unknown-uefi i686-pc-windows-msvc
 python scripts/build.py --iso
 ```
 
-The build produces `target/deados.iso` and creates
-`target/deados-data.raw` only if absent.
+The build produces `target/deados.iso` with [DeadBoot](docs/HARDWARE.md#boot-and-input)
+for AMD64 UEFI and legacy BIOS. It creates `target/deados-data.raw` only if
+absent. The ISO also boots as a raw USB disk image. Secure Boot signing is
+unsupported.
 
 ## Run
 
@@ -46,5 +48,5 @@ Use a disposable disk image for filesystem experiments.
 
 Read the [clean-room requirements](CONTRIBUTING.md) and [coding style](CODING_STYLE.md).
 DeadOS uses [GPL-3.0-or-later](LICENSE). [Third-party notices](NOTICE.md) cover
-other code and assets. When distributing an ISO, include matching DeadOS and
-Debian GRUB sources. The ISO lists the GRUB source package in `licenses/grub/SOURCE.txt`.
+other code and assets. Distribute matching DeadOS sources with the ISO. For legacy
+GRUB images, also include the Debian sources listed in `licenses/grub/SOURCE.txt`.

@@ -35,7 +35,10 @@ pub fn install(preferences: Preferences) {
     }
 }
 
-fn blit(dc: Handle, x: i32, y: i32, width: u32, height: u32, pixels: &[u32]) {
+pub(super) fn blit(dc: Handle, x: i32, y: i32, width: u32, height: u32, pixels: &[u32]) {
+    if width as u64 * height as u64 > pixels.len() as u64 {
+        return;
+    }
     let info = BitmapInfoHeader::top_down_32(width as i32, height as i32);
     unsafe {
         SetDIBitsToDevice(
@@ -64,37 +67,56 @@ fn item_at(x: i32, y: i32) -> Option<usize> {
         .then_some(item)
 }
 
-// Use the desktop's transparent icon font. The taskbar occupies the last
-// HEIGHT pixels of this full-screen window, including after a mode change.
-unsafe fn paint_version(dc: Handle, client: &Rect) {
-    const INSET: i32 = 8;
-    const LINE: i32 = 15;
+// Classic caption and menu fonts, aligned to the work area. See
+// licenses/reactos/NOTICE.md for the desktop version layout reference.
+unsafe fn paint_version(dc: Handle, client: &Rect, prefs: &Preferences) {
+    const INSET: i32 = 5;
     const PRODUCT: &str = concat!("DeadOS ", env!("CARGO_PKG_VERSION"), "-x86_64");
     let mut build = win32::text::Text::<128>::new();
     build
         .push("Build ")
         .push(option_env!("DEADOS_RELEASE_ID").unwrap_or("unversioned-development-build"));
     let product = win32::text::wide::<{ PRODUCT.len() }>(PRODUCT);
-    let bottom = client.bottom - crate::HEIGHT - INSET;
-    let flags = DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-    for (row, text) in [product.as_slice(), build.as_units()]
-        .into_iter()
-        .enumerate()
-    {
-        let top = bottom - (2 - row as i32) * LINE;
-        for (offset, color) in [(1, 0), (0, 0xffffff)] {
-            let mut rect = Rect {
-                left: client.left + INSET + offset,
-                top: top + offset,
-                right: client.right - INSET + offset,
-                bottom: top + LINE + offset,
-            };
-            unsafe {
-                SetTextColor(dc, color);
-                DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut rect, flags);
+    let rgb = branding::wallpaper::COLORS[prefs.color];
+    let light = (rgb >> 16 & 255) + (rgb >> 8 & 255) + (rgb & 255) > 3 * 128;
+    let ink = if prefs.background == 0 && light {
+        0
+    } else {
+        0xffffff
+    };
+    let old_color = unsafe { SetTextColor(dc, ink) };
+    let mut bottom = client.bottom - crate::HEIGHT - INSET;
+    // Lay out from the bottom so neither line relies on a fixed font height.
+    for (text, font) in [
+        (build.as_units(), unsafe { GetStockObject(17) }),
+        (product.as_slice(), crate::paint::caption_font()),
+    ] {
+        let old_font = unsafe { SelectObject(dc, font) };
+        let mut size = Size::default();
+        let count = text.len() as i32;
+        unsafe {
+            if GetTextExtentPoint32W(dc, text.as_ptr(), count, &mut size) != 0 {
+                let mut rect = Rect {
+                    left: client.left + INSET,
+                    top: bottom - size.height,
+                    right: client.right - INSET,
+                    bottom,
+                };
+                DrawTextW(
+                    dc,
+                    text.as_ptr(),
+                    count,
+                    &mut rect,
+                    DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                bottom = rect.top;
+            }
+            if !old_font.is_null() {
+                SelectObject(dc, old_font);
             }
         }
     }
+    unsafe { SetTextColor(dc, old_color) };
 }
 
 unsafe fn paint(window: Handle) {
@@ -200,7 +222,7 @@ unsafe fn paint(window: Handle) {
                 );
             }
         }
-        paint_version(dc, &client);
+        paint_version(dc, &client, &p);
         SetBkMode(dc, mode);
         if !old.is_null() {
             SelectObject(dc, old);
@@ -217,7 +239,10 @@ unsafe fn open(window: Handle, item: usize) {
                 return;
             }
             Icon::Network => "Network browsing is not implemented yet.",
-            Icon::RecycleBin => "Recycle Bin storage and recovery are not implemented yet.",
+            Icon::RecycleBin => {
+                crate::computer::open_bin();
+                return;
+            }
             Icon::CommandPrompt => {
                 crate::launch("cmd.exe");
                 return;

@@ -155,7 +155,7 @@ pub use version::{
 mod temp_files;
 pub use temp_files::{GetTempFileNameW, GetTempPath2W, GetTempPathW};
 mod path_names;
-pub use path_names::{GetLongPathNameW, GetShortPathNameA, GetShortPathNameW};
+pub use path_names::{GetLongPathNameA, GetLongPathNameW, GetShortPathNameA, GetShortPathNameW};
 mod volumes;
 pub use volumes::{
     GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
@@ -677,6 +677,11 @@ pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
+    if matches!(index, 19 | 75) {
+        let caps = native(abi::POINTER_CAPS, 0, 0, 0);
+        let mask = if index == 19 { 1 } else { 2 };
+        return i32::from(caps != u64::MAX && caps & mask != 0);
+    }
     let value = native(abi::SCREEN, 0, 0, 0);
     match index {
         0 => value as u32 as i32,
@@ -1062,6 +1067,12 @@ unsafe fn procedure(window: Handle) -> Option<WindowProc> {
     }
     None
 }
+// Shared controls scroll three rows per full vertical wheel detent.
+// Positive wheel motion moves the first visible row toward the top.
+fn wheel_rows(wparam: usize) -> isize {
+    -((wparam >> 16) as i16 as isize / 120) * abi::WHEEL_LINES as isize
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DefWindowProcW(
     window: Handle,
@@ -1084,6 +1095,16 @@ pub unsafe extern "system" fn DefWindowProcW(
             0
         }
         0x7f | 0x80 => unsafe { icon::window_icon(window, message, wparam, lparam) },
+        0x20a => {
+            // WM_MOUSEWHEEL keeps screen coordinates up the parent chain.
+            if let Some(record) = unsafe { window_record(window) }
+                && record.style & 0x40000000 != 0
+                && record.parent != 0
+            {
+                return unsafe { SendMessageW(record.parent, message, wparam, lparam) };
+            }
+            0
+        }
         0x104 if wparam == 115 && lparam & (1 << 29) != 0 => {
             let mut root = window;
             while let Some(record) = unsafe { window_record(root) } {

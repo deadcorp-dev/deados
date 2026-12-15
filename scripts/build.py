@@ -1,4 +1,4 @@
-"""Build the implemented DeadOS kernel and assemble its own GRUB image."""
+"""Build DeadOS and DeadBoot, optionally assembling a hybrid BIOS/UEFI image."""
 from pathlib import Path
 import argparse,json,os,subprocess,sys,tempfile
 
@@ -64,6 +64,8 @@ from pe_contract import verify as verify_pe_contracts
 verify_pe_contracts(ROOT)
 subprocess.run(['cargo','build','--release','--locked','--offline','-p','deados-kernel',
                 '--target','x86_64-unknown-none'],cwd=ROOT,check=True)
+from build_deadboot import build as build_deadboot
+build_deadboot(ROOT)
 if a.iso:
     if sys.platform=='win32':
         root='/mnt/'+ROOT.drive[0].lower()+ROOT.as_posix()[2:]

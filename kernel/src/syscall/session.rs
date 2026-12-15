@@ -197,6 +197,25 @@ fn service_call(world: &mut World, mut frame: Context) {
             };
             world.scheduler.current_context_mut().unwrap().registers.rax = result;
         }
+        abi::VOLUME_SPACE_SERVICE => {
+            let space = world
+                .storage
+                .as_ref()
+                .zip(u16::try_from(frame.r10).ok())
+                .ok_or(3u32)
+                .and_then(|(storage, letter)| storage.store.borrow().external_space(letter));
+            let status = match space {
+                Ok(units) => {
+                    if world.write(slot, frame.rdx, &units).is_ok() {
+                        0
+                    } else {
+                        998
+                    }
+                }
+                Err(error) => error,
+            };
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
         abi::BOOT_SPACE_SERVICE => {
             let store = world.storage.as_ref()
                 .map_or(Ok((0, 0)), |s| s.store.borrow().boot_space());
@@ -207,6 +226,10 @@ fn service_call(world: &mut World, mut frame: Context) {
                 }
                 Err(_) => 1117,
             };
+            world.scheduler.current_context_mut().unwrap().registers.rax = status;
+        }
+        abi::VOLUME_EJECT_SERVICE => {
+            let status = world.eject_volume(frame.r10);
             world.scheduler.current_context_mut().unwrap().registers.rax = status;
         }
         abi::VOLUME_QUERY_SERVICE => {

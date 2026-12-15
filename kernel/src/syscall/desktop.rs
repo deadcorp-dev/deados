@@ -14,7 +14,7 @@ use deados_kernel::{memory::Access, objects::Handle};
 pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
     if matches!(
         op,
-        abi::GUI_THREAD | abi::WINDOW_INFO | abi::ENUM_WINDOWS | abi::CLOCK | abi::LAST_INPUT_TIME | abi::GUI_RESOURCES | abi::SPAWN | abi::SCREEN | abi::AUDIO_RENDER | abi::GRAPHICS | abi::COMPOSITOR
+        abi::GUI_THREAD | abi::WINDOW_INFO | abi::ENUM_WINDOWS | abi::CLOCK | abi::LAST_INPUT_TIME | abi::POINTER_CAPS | abi::GUI_RESOURCES | abi::SPAWN | abi::SCREEN | abi::AUDIO_RENDER | abi::GRAPHICS | abi::COMPOSITOR
             | abi::CREATE | abi::DESTROY | abi::RECEIVE | abi::PEEK_MESSAGE
             | abi::POST | abi::QUEUE_STATUS | abi::LAST_MESSAGE | abi::TIMER | abi::KILL_TIMER
             | abi::WINDOW_RECT | abi::CLIENT_RECT | abi::IS_VISIBLE | abi::WINDOW_GEOMETRY
@@ -627,6 +627,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .background_mode(owner, a as u32, b as u32)
                 .map_err(|_| ())?,
         ),
+        abi::POINTER_CAPS => world.pointer_caps(),
         abi::SCREEN => {
             let (w, h) = world.display.dimensions();
             u64::from(w) | (u64::from(h) << 32)

@@ -17,9 +17,9 @@ python -B scripts/verify_provider_imports.py --distribution Debian
 python -B scripts/check_imports.py docs/audits/chrome-imports.txt --probe target/provider-probe/ct.exe --verbose
 ~~~
 
-The comparison uses rust-lld and the Debian WSL MinGW resource compiler
-with cpp, the normal GRUB image tools and QEMU. The executable contains its
-own version resource. Windows runs it as the current user. The runner caches
+The comparison uses rust-lld, the Debian WSL MinGW resource compiler with
+cpp, the [standard DeadBoot image tools](../../README.md#build) and QEMU.
+The executable contains its own version resource. Windows runs it as the current user. The runner caches
 its output under target/provider-probe while the executable and fixture
 sources are unchanged. The runner launches the same executable from Run
 on a separate verification ISO with a disposable DOSFS disk, no NIC, two

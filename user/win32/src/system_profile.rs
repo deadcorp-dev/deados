@@ -1,4 +1,4 @@
-//! Queries for the desktop's single processor group, BIOS and UTC clock.
+//! Queries for the desktop's single processor group, firmware and UTC clock.
 use crate::{FileTime, SetLastError, arch};
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -25,8 +25,11 @@ pub unsafe extern "system" fn GetFirmwareType(out: *mut u32) -> i32 {
         unsafe { SetLastError(87) };
         return 0;
     }
-    // The x86 desktop boot path uses BIOS Multiboot2.
-    unsafe { out.write(1) };
+    // FIRMWARE_TYPE (winnt.h) describes the active boot path.
+    let Some(kind) = crate::power::call(6, 0, 0, 0) else {
+        return 0;
+    };
+    unsafe { out.write(kind) };
     1
 }
 

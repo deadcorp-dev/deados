@@ -14,6 +14,8 @@ pub(crate) use transfer::Transfer;
 #[path = "paging.rs"]
 mod paging;
 pub(crate) use paging::{PagingDevice, PagingDisk};
+#[path = "removable.rs"]
+mod removable;
 #[path = "partitions.rs"]
 mod partitions;
 pub(crate) use partitions::{MountDisk, PartitionDisks};
@@ -26,6 +28,8 @@ const _: () = assert!(DEVICE_CAPACITY == deados_abi::DEVICE_NODE_LIMIT);
 pub(crate) struct Devices {
     pub(crate) manager: Manager<DEVICE_CAPACITY>,
     pub(crate) display: DeviceId,
+    pub(crate) usb: Option<(DeviceId, crate::drivers::xhci::Host)>,
+    pub(crate) removable: removable::Removable,
     pub(crate) audio: Option<(DeviceId, crate::drivers::hda::Controller)>,
     pub(crate) _dma: crate::drivers::hal::DmaPool,
     pub(crate) verify_mmio: Option<crate::drivers::hal::MmioMapping>,
@@ -164,6 +168,11 @@ impl Devices {
         }
         self.partitions
             .retire(mounted_partitions, &mut self.manager);
+        if let Some((id, usb)) = self.usb.take() {
+            self.manager
+                .stop(id, || usb.stop().map_err(|_| 0xc0000185))
+                .expect("USB DMA quiescence");
+        }
         for owner in self.ahci.iter_mut().filter_map(Option::take) {
             if let Err(error) = self
                 .manager

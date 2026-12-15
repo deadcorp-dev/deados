@@ -42,13 +42,25 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     unsafe {
         arch::initialize();
     }
-    if magic != 0x36d76289 {
+    let native = magic == deados_bootinfo::DEADBOOT;
+    if !native && magic != 0x36d76289 {
         bootlog::fatal(format_args!("deados: invalid Multiboot2 magic {magic:#x}"));
         arch::stop(0x11);
     }
-    bootlog::line(format_args!("deados: boot: parsing Multiboot2 information"));
+    bootlog::line(format_args!("deados: boot: parsing boot information"));
     let bytes = unsafe { arch::boot_bytes(address) }.expect("trusted boot information");
-    let boot = BootInfo::parse(bytes).expect("valid Multiboot2 information");
+    let boot = if native {
+        BootInfo::native(bytes).expect("valid DeadBoot information")
+    } else {
+        BootInfo::parse(bytes).expect("valid Multiboot2 information")
+    };
+    let _ = writeln!(
+        serial,
+        "deados: boot handoff={} slide={:#x} firmware={:?}",
+        if native { "DeadBoot" } else { "Multiboot2" },
+        arch::physical::image_physical(&raw const __kernel_start) - 0x100000,
+        boot.firmware()
+    );
     if boot
         .command()
         .split_ascii_whitespace()
@@ -126,7 +138,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         unsafe { bootlog::begin(mode, screen) };
     }
     bootlog::line(format_args!(
-        "deados: boot: AMD64 entry and Multiboot2 handoff OK"
+        "deados: boot: AMD64 entry and loader handoff OK"
     ));
     bootlog::line(format_args!(
         "deados: boot: framebuffer {}x{} pitch={} address={:#x}",
@@ -181,6 +193,24 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         )
     };
     devices.verify_mmio = verify_mmio;
+    devices.removable.fat32_writes = boot
+        .command()
+        .split_ascii_whitespace()
+        .any(|option| option == "usb-fat32-write");
+    if boot.command().split_ascii_whitespace().any(|v| v == "verify-xhci") {
+        let Some((id, usb)) = devices.usb.take() else {
+            bootlog::line(format_args!("deados: xHCI verification unavailable"));
+            arch::stop(0x11);
+        };
+        let count = usb.controller().count();
+        let verification = usb.controller().verify_storage();
+        devices.manager
+            .stop(id, || usb.stop().map_err(|_| 0xc0000185))
+            .expect("xHCI verification shutdown");
+        verification.expect("USB read-only storage verification");
+        bootlog::line(format_args!("deados: xHCI devices={count} DMA stopped"));
+        arch::stop(0x10);
+    }
     if boot
         .command()
         .split_ascii_whitespace()
@@ -233,11 +263,25 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     let (keyboard, mouse) = input
         .as_ref()
         .map_or((false, false), |owner| owner.channels());
+    let (usb_keyboard, usb_mouse) = devices
+        .usb
+        .as_ref()
+        .map_or((false, false), |(_, usb)| usb.controller().channels());
     bootlog::line(format_args!(
         "deados: input ready keyboard={} mouse={} polling={}",
-        if keyboard { "set1" } else { "unavailable" },
-        if mouse { "ps2" } else { "unavailable" },
-        input.is_some()
+        match (keyboard, usb_keyboard) {
+            (true, true) => "set1+usb",
+            (true, false) => "set1",
+            (false, true) => "usb",
+            _ => "unavailable",
+        },
+        match (mouse, usb_mouse) {
+            (true, true) => "ps2+usb",
+            (true, false) => "ps2",
+            (false, true) => "usb",
+            _ => "unavailable",
+        },
+        input.is_some() || usb_keyboard || usb_mouse
     ));
     let mut cursor =
         deados_kernel::win32k::user::Cursor::new(width, height).expect("cursor geometry");

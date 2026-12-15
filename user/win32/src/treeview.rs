@@ -738,9 +738,8 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 0
             }
             0x20a => {
-                let max = (*p).visible().len().saturating_sub(rows(client(window))) as i32;
-                (*p).top = ((*p).top as i32 + if (wp >> 16) as i16 > 0 { -3 } else { 3 })
-                    .clamp(0, max) as usize;
+                let max = (*p).visible().len().saturating_sub(rows(client(window)));
+                (*p).top = (*p).top.saturating_add_signed(crate::wheel_rows(wp)).min(max);
                 InvalidateRect(window, ptr::null(), 0);
                 0
             }

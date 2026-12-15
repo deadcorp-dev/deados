@@ -132,7 +132,8 @@ for priorities 1 through 3. The lower of process and thread priority applies.
 Dynamic code prohibition is one way and rejects executable private allocations
 and transitions. Shutdown levels order process retirement. There is no retry
 dialog. DeadOS reports an unknown Windows edition and unknown battery and AC
-telemetry. Firmware reads expose captured ACPI FACP, APIC, HPET and MCFG tables
+telemetry. `GetFirmwareType` reports the active BIOS or UEFI boot path.
+Firmware reads expose captured ACPI FACP, APIC, HPET and MCFG tables
 up to 4096 bytes each. Simple power requests retain at most 127 UTF-16 units.
 System and execution requests inhibit system idle, display requests inhibit
 display idle. Away mode and localized resource reasons are unsupported.
@@ -439,19 +440,22 @@ RPC bindings and transport remain outside this profile.
 
 ## DOS path names
 
-`GetShortPathNameA/W` and `GetLongPathNameW` validate local paths through the
-shared file provider. They use the alternate names exposed by mounted NTFS
-directories and preserve components for which the provider supplies no
-alternate spelling. Relative paths, current-drive rooted paths, and local drive
-paths preserve the caller's separators and dot components in the result.
+`GetShortPathNameA/W` and `GetLongPathNameA/W` validate local paths through
+the shared file provider. They use stored alternate names exposed by
+FAT32 and read-only NTFS directories. Components without an alternate
+spelling retain the caller's spelling. Relative paths, current-drive rooted
+paths and local drive paths preserve the caller's separators and dot
+components in the result.
 Size queries include the terminator. Successful writes report the name length
 and support in-place conversion. A separate undersized wide buffer can receive
 complete components before the size is returned.
 
-The current profile uses bounded DOS paths and ASCII directory lookups.
-The ANSI entry point uses Windows-1252. UNC paths, per-drive working-directory
-history, and aliases beyond those exposed by the filesystem provider remain
-outside this profile.
+Each directory search or exact component lookup accepts up to 255 UTF-16
+units. The native path must still fit in 512 UTF-16 units including the
+mount prefix. The ANSI entry points use Windows-1252 and substitute `?`
+for unrepresentable characters. Use the wide APIs for lossless Unicode
+conversion. UNC paths, per-drive working-directory history and aliases
+beyond those exposed by the filesystem provider remain outside this profile.
 
 `GetFullPathNameW` expands local DOS paths, conventional UNC paths, and
 device spellings lexically. It preserves the trailing directory separator
@@ -571,6 +575,14 @@ fails, it requests deletion of a newly created destination. Overwrites are
 not transactional. ACLs, encryption and alternate data streams are outside
 this profile.
 
+`CopyFileExW` supports flags zero and `COPY_FILE_FAIL_IF_EXISTS`. It
+reports a stream switch followed by each completed chunk for stream 1.
+Continue keeps callbacks active. Quiet suppresses further callbacks while
+the cancellation flag remains effective. Cancel requests deletion through
+the destination handle. Stop retains the partial destination. Both abort
+with `ERROR_REQUEST_ABORTED` when cleanup succeeds. Restartable copies
+and `CopyFile2` progress callbacks remain unsupported.
+
 `MoveFileW` and `MoveFileExW` support same-volume renames. A destination
 collision without replacement gives `ERROR_ALREADY_EXISTS`. DOSFS renames
 a directory and its descendants in one root update. An open descendant
@@ -656,7 +668,10 @@ the shared service.
 USER32 loads standard MENU and MENUEX resources into owned menu objects.
 Explorer loads its own Start menu and calls TrackPopupMenu, then handles the
 returned command. Shared menu code owns rendering, keyboard/mouse handling,
-submenus, selection notifications, focus and lifetime. Keep app-specific
+submenus, selection notifications, focus and lifetime. Hover selects a new
+row and opens its submenu immediately. Motion aimed into an open submenu
+can defer a switch for up to 120 ms. Further movement along that path
+updates the target without restarting the timer. Keep app-specific
 actions out of that implementation.
 
 ## DLL initialization belongs to the loader
@@ -1146,10 +1161,10 @@ contains the authoritative bytes, including unflushed changes.
 Buffered updates to pending pages are published to the volume cache without allocating mapping frames;
 flushes inspect only resident backing pages. Section/file growth reserves
 additional capabilities transactionally, and teardown releases both unused
-charges and residents. Foreign file-backed sections admit entire backings
-and views up to 8 MiB. Read-only mappings of immutable boot files can
-span up to 32 MiB. Anonymous sections support up to 8 MiB within the shared
-commitment budget. DOSFS sections remain at 1 MiB.
+charges and residents. File-backed sections and views can span up to
+32 MiB on FAT32 and 8 MiB on FAT12/16, exFAT and NTFS. Read-only mappings
+of immutable boot files can span up to 32 MiB. Anonymous sections support
+up to 8 MiB within the shared commitment budget. DOSFS sections remain at 1 MiB.
 There are up to 96 live section objects, 96 backing objects, 192
 views per process, and 16384 global shared-record slots including system
 data. Reservations consume a shared-record slot and RAM commitment but
@@ -1442,7 +1457,7 @@ clears pending leaves as well as resident loans; no private paging slot
 or duplicate full-file copy is needed for a refault.
 Executable image source backing is no longer a permanently reserved
 2 MiB buffer per process. Immutable boot files are borrowed directly
-from their retained GRUB modules; mutable memory-backed sources retain
+from their retained boot modules; mutable memory-backed sources retain
 an immutable copy. Linked persistent images instead discover only the
 checked header, import, export and relocation raw pages in the existing
 bounded I/O staging area. The parser requests absent in-bounds ranges;
@@ -1597,7 +1612,7 @@ this does not imply that every transfer fits an arbitrarily small RAM
 budget.
 
 The exclusive FAT volume owner retains one fully validated logical
-chain in its donated storage (at most 64 KiB per volume slot). A hit
+chain in its donated storage (at most 256 KiB per volume slot). A hit
 for the same file identity, first cluster and length reuses only the
 allocation geometry; it still reads and checks actual file data.
 On a miss, the full chain, mirrored FAT entries, expected length and
@@ -1606,14 +1621,18 @@ mutation attempt that can change allocation, raw-device borrow, failed
 reader callback or remount invalidates the geometry. Destructive
 allocation admission checks the actual FAT even on a previous hit.
 The cache assumes exclusive device ownership and does not support
-external edits to a live mounted image.
+external edits to a live mounted image. A separate writable allocation
+bitmap scales with the actual cluster count. Larger volumes retain a
+physical memory loan until their last filesystem reference is retired.
 
-Writes and EOF changes stream a candidate allocation with a 4 KiB
-output window. Unchanged data comes from the old resident cache or the
+Writes and EOF changes compose candidate data one 4 KiB page at a time.
+USB storage groups up to eight pages into a 32 KiB output window. Other
+transports keep a single-page window. A source failure discards any
+incomplete window. Unchanged data comes from the old resident cache or the
 admitted old disk extent, with cold pages checked against published CRCs.
 Fully overwritten pages and new zero-filled gaps require no old reads.
 Within each output window, consecutive physical sectors are staged as
-one run; a fragmented FAT chain splits at the actual discontinuity.
+one run. A fragmented FAT chain splits at the actual discontinuity.
 VirtIO copies these runs into its bounded request queue and retires them
 in batches. An old-data read first completes staged candidate writes,
 so a failed completion is a device mutation failure rather than a
@@ -1668,18 +1687,22 @@ asynchronous file page-ins/lazy writing and a general NT cache manager
 are not implemented. Published baseline pages for resident shared PFNs
 and unlinked data remain pinned. The complete replacement allocation is
 still written to disk for copy-on-write durability; only the caller's
-patch and bounded page windows are staged in RAM. Foreign FAT12/16/32,
-exFAT and NTFS regular files can grow to 8 MiB; the DOSFS v1 fixed 1 MiB
-bank geometry is unchanged, with no disk format migration. The resident
-volume cache has a global 4096-page (16 MiB) slot budget, independent of
-per-file logical page stamps. Mount/import and cold reads resolve the
+patch and bounded page windows are staged in RAM. FAT32 regular files can
+grow to 32 MiB. FAT12/16, exFAT and NTFS retain an 8 MiB limit and DOSFS
+v1 retains its fixed 1 MiB banks. The resident volume cache has a global
+4096-page (16 MiB) slot budget. Files above 1 MiB use an additional
+56 KiB contiguous index while cached. Shrinking back to 1 MiB or less
+releases this index. Linked files can read cold pages directly. Unlinking
+a file that must remain accessible requires enough cache slots to pin all
+its pages, so such an unlink can fail even with free space on the volume.
+Mount/import and cold reads resolve the
 file allocation once per reader scope; imported data is checked page by
 page without warming the cache. Synchronous transfers above 1 MiB use
 temporary, independently owned physical-frame snapshots, released on
 success or failure. Source capture completes before publication; reads
 stage every byte and admit the destination before copying. These are
-bounded by available physical memory and process address space, not a
-promise of a single 8 MiB user buffer. Large ordinary transfers also
+bounded by available physical memory and process address space. A
+single transfer can be at most 32 MiB. Large ordinary transfers also
 work against live mapped files: resident shared data takes precedence over
 published bytes, cold runs use scoped readers, and post-commit alias refresh
 uses the retained patch snapshot rather than allocating new shared PFNs.
@@ -1727,7 +1750,13 @@ FindFirstFileExW supports standard and basic name searches. Basic searches
 suppress alternate names. The handle metadata service reads basic, standard
 and file ID information and sets basic, disposition and end-of-file data.
 Boot drive space queries count 512-byte allocation units and available
-DOSFS slots. Other mounted volumes do not supply these space queries.
+DOSFS slots. On mounted FAT, exFAT and NTFS volumes, GetDiskFreeSpaceW
+reports data clusters and sectors per cluster. GetDiskFreeSpaceExW
+returns the corresponding bytes. NtQueryVolumeInformationFile uses the
+same geometry for FileFsSizeInformation and FileFsFullSizeInformation.
+The current profile has no per-user quota. Free clusters describe the
+filesystem even on read-only media. Catalog limits and replacement
+space requirements can still prevent writes.
 Writable volumes cannot create hard links or reparse points. The desktop
 token lacks the symbolic link creation privilege.
 
@@ -2589,6 +2618,24 @@ session's recent-press bit for that key. The input profile tracks left
 and right modifiers, three mouse buttons and the Caps Lock toggle.
 Other lock toggles and independent keyboard input queues are unsupported.
 
+Consecutive unread physical WM_MOUSEMOVE messages for the same target
+and input state can collapse to the latest position. Peeked messages and
+intervening input or posted messages end the sequence.
+
+SystemParametersInfoA/W exposes fixed read-only mouse settings. SPI_GETMOUSE
+returns thresholds 6 and 10 and acceleration level 1, SPI_GETMOUSESPEED
+returns 10 and SPI_GETWHEELSCROLLLINES returns 3. See the
+[USB input profile](../docs/HARDWARE.md) for the motion rules.
+GetSystemMetrics and GetSystemMetricsForDpi report live mouse and vertical
+wheel availability through SM_MOUSEPRESENT and SM_MOUSEWHEELPRESENT.
+
+For a supported USB wheel, WM_MOUSEWHEEL goes to the focused window with
+screen coordinates, button and modifier flags, and a signed delta of 120
+per detent. DefWindowProc forwards unhandled wheel messages to a child
+window's parent. Multiline edit, list box, list view and tree view controls
+use three rows per full detent. Inactive-window scrolling, fractional
+detents and configurable wheel settings are outside this profile.
+
 Window timers work while hidden
 or disabled, have independent IDs and reset when replaced; timer callbacks and
 thread timers remain unsupported. PostMessageW currently supports the current
@@ -2758,8 +2805,8 @@ windows, with My Computer, Network, Recycle Bin and Command Prompt icons.
 Single-click selection and double-click activation are retained. The desktop
 context menu offers Refresh and Display Properties; Settings in the Start
 menu also opens Display Properties. Unsupported shell actions are disabled.
-My Computer checks the local C: volume; file browsing, network namespace
-and recycle storage are not implemented yet.
+My Computer browses local volumes. The Recycle Bin opens in the same
+browser. Network browsing is not implemented yet.
 
 Display Properties uses the shared tab, list, combo and modal controls.
 Its Background page previews original DeadOS wallpapers or uncompressed
@@ -2798,7 +2845,7 @@ and restore use the same permission for foreign top-level windows. A minimized
 window remains enumerable and
 visible in the style sense, while its surface is omitted from composition.
 COMCTL32 exports InitCommonControlsEx for single-row tabs, text-only
-single-selection report list views, classic Unicode status bars and
+report list views, classic Unicode status bars and
 single-selection Unicode tree views. Tree views retain hierarchical items,
 expansion, keyboard/mouse selection, notification callbacks and vertical
 scrolling; image lists load 16x16 uncompressed bitmap resource strips.
@@ -3073,10 +3120,18 @@ The current profile has no separately managed NT pools or
 general pageable Cache Manager. Data-section backing is counted as shared
 physical frames; the NT pool/cache counters remain zero. Unavailable
 queries are labeled N/A.
-Report views currently support single-selection text columns, column widths,
-and vertical/horizontal scrolling; icon modes, multiple selection,
-owner-data/owner-draw and header images remain unsupported. Task Manager
-shows active titled windows. Its UI does not yet support changing priority
+Report views support text columns, column widths, vertical and horizontal
+scrolling, and per-row selection with one focused row. LVS_SINGLESEL
+keeps selection exclusive. Other report lists support Ctrl-click, Shift
+ranges and Ctrl+A. LVM_SETITEMSTATE can adjust individual items or set
+and clear selection across all rows in a multiple-selection list.
+LVIS_DROPHILITED marks a drop target independently of that selection.
+LVM_SUBITEMHITTEST with zero wParam identifies report cells within the
+visible body. The text-only control reports label hits for the cell.
+Group queries and image hit regions are unsupported.
+COMCTL32 icon modes, owner-data/owner-draw and header images remain
+unsupported. Task Manager shows active titled windows. Its UI does not
+yet support changing priority
 classes, diagnosing hung windows, task tiling or session/logon/tray actions.
 The Processes report supports Set Affinity through its context menu and View menu.
 
@@ -3185,7 +3240,152 @@ The application owns its board and actions; the shell only launches it.
 
 Explorer's My Computer opens a modeless browser with live logical drives,
 filesystem names, mount status, directory listing, address navigation and
-double-click to open subdirectories or text files. The shared Open and Save
-As dialogs use the same drive assignments and support editing the directory
-path. Unsupported volumes return ERROR_UNRECOGNIZED_VOLUME (1005), rather
-than pretending their files can be accessed.
+double-click to open subdirectories, text files or executables. Explorer
+passes a selected executable's quoted path to CreateProcessW. This also
+works on mounted [USB volumes](../docs/HARDWARE.md#usb-mass-storage).
+
+Large Icons is the default view. The information pane shows the selected
+item, including drive capacity when the volume provider reports it.
+Both views share the same selection and order. Click a Details heading
+to sort, click again to reverse, or use the View menu in either view.
+Drives, folders and the Recycle Bin keep separate orders and column
+widths until the window closes. Drives default to drive letter order.
+Folders precede files in either direction. Sizes and modification times
+sort by their underlying values. Name comparisons fold ASCII case only.
+Details shows up to 4,096 rows. Use Alt+Left/Right for history, Backspace
+for the parent, Ctrl+L for the address and F5 to refresh.
+
+View > Show Hidden Files (Ctrl+H) toggles hidden files and folders for
+this browser window. They start hidden and are omitted from Select All.
+Copying or measuring a folder still includes its hidden descendants.
+The Recycle Bin lists recoverable items regardless of the filter.
+The Attributes column uses R for read-only, H for hidden, S for system
+and A for archive.
+
+Alt+Enter, File > Properties and the selection context menu open a
+selection summary. A file or folder shows its location, logical size,
+attributes and available creation, modification and access times. FAT
+access times show only the date. A recycled item shows its original
+location. A drive shows filesystem and status, with a capacity breakdown
+when the volume provider supplies it.
+
+For a single regular file on writable FAT32 or DeadOSFS, Properties
+offers Read-only, Hidden and Archive when no other attribute is set.
+Apply commits the change and keeps the dialog open. OK saves and closes.
+Cancel discards changes since the last save. A changed drive assignment,
+creation time or attribute set blocks a stale update. Read-only volumes,
+folders, recycled items and multiple selections have no attribute editor.
+Closing Properties refreshes the listing when saved flags have changed.
+
+Folder totals exclude the selected folder itself. For multiple items in
+a directory, totals include the selected items and all descendants.
+Top-level file sizes in a multiple selection come from the current view.
+The dialog scans folders in batches and stops on dismissal, an enumeration
+failure or a device change. It does not follow directory reparse points.
+These summaries are snapshots and do not load shell property sheet
+extensions.
+
+Ctrl-click toggles individual items, Shift extends a range and Ctrl+A
+selects all. Ctrl+C and Ctrl+X keep the selected paths in this browser.
+Ctrl+V copies files and folder trees or moves items on the same drive.
+
+In a writable directory, drag selected items to a visible folder or
+the Up button to move them within that drive. Hold Ctrl at release to
+copy. The status bar shows the action and destination. Escape cancels
+before release. Dropping on empty space, a selected folder or a file
+does nothing. The gesture is local to My Computer. It does not provide
+OLE drag and drop, cross-window transfers or automatic scrolling.
+Up and Backspace select the previous directory in its parent.
+
+Explorer enumerates a copy before creating entries. It refuses to merge
+folders, overwrite an existing destination or paste a folder into itself
+or its descendants. Planning, rename and deletion run on the Explorer
+thread. A worker runs paste and drop operations. A transfer that takes more than
+120 ms opens a modal progress dialog showing the current item and
+destination. Copy progress uses the total file bytes. Moves and batches
+without file data use the item count.
+
+Cancel, Escape and the dialog close button stop a copy at a chunk
+boundary or a move between items. Explorer keeps completed entries,
+including created folders, and requests removal of an incomplete copy.
+A failed batch reports how many operations finished. A cut retry applies
+only to remaining paths. Closing My Computer or receiving a drive change
+requests cancellation and clears the transfer. There is no system-wide
+file clipboard.
+
+Ctrl+Shift+N creates a folder. F2 requires a single selected item. Delete
+moves files and whole folders to the Recycle Bin on their original volume.
+If the drive cannot store the record or move the item, Explorer reports
+the failure without falling back to permanent deletion. Shift+Delete
+bypasses the bin for files and empty folders. A non-empty folder blocks
+the entire Shift+Delete request. Confirmation defaults to No.
+
+Open the Recycle Bin on the desktop or from Go. Restore returns selected
+items to their original folders on the currently assigned drive letter.
+A missing parent or occupied destination blocks the move. Delete inside
+the bin permanently removes the selection, including nested contents.
+Empty Recycle Bin applies to all listed items across mounted volumes.
+Read-only items can be viewed but block actions that would modify them.
+Batches stop on error and retain completed changes. A failed tree removal
+can leave a partially emptied folder.
+
+Explorer uses its own per-volume `DEADOS.BIN` directory. A `FORMAT` marker
+identifies the store. A versioned UTF-8 record stores the type and relative
+path for each same-volume payload. Explorer flushes the record before the
+move and removes it after restore or permanent deletion. Unpaired or
+malformed records are skipped. This is an Explorer feature only, with no
+Windows bin format interchange, per-user separation or automatic expiry.
+
+USB volumes are read-only by default. The experimental FAT32 boot option
+allows saves on eligible whole-device and partitioned USB volumes.
+My Computer and the file dialogs use the resulting mount permissions.
+The writable FAT32 profile supports nested files, folder creation and
+empty folder removal. Individual files can grow to 32 MiB. A writable
+FAT32 volume can hold up to 2,048 files and folders across its tree,
+subject to available memory and shared capacity across drives. Each
+directory can hold up to 128 KiB of records. Long names consume extra
+slots within that 4,096-slot limit. At capacity, creation fails. Existing
+files can still be edited if there is sufficient disk space for the
+replacement allocation. On writable FAT32, files and folders can move
+to unused names on the same volume. Open file handles remain valid if
+sharing permits the move. A folder move fails if a descendant is open,
+the destination is inside the folder, or any resulting native path
+exceeds 512 UTF-16 units.
+
+On writable FAT32, `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` can
+replace a closed, writable regular file in the same folder or another
+folder on that volume. The source must also be a regular file. The
+source data and identity move to the destination name. Without the
+flag, a name collision fails. Replacement with backup must stay in
+one directory.
+FAT32 long names are canonical. The wide file APIs preserve Unicode
+spelling, including surrogate pairs, up to 255 UTF-16 units per component.
+Case-insensitive FAT32 lookup and wildcard searches compare single-unit
+uppercase mappings without normalization or expansion. Search expressions
+accept up to 255 UTF-16 units. Generated ASCII short aliases
+are checked for collisions within the parent folder. Both writable
+and read-only FAT32 accept these stored 8.3 aliases in file and folder
+paths. Long and short names identify the same object for sharing and
+deletion. A new file can be created through an existing folder alias.
+Standard FindFirstFileW/FindNextFileW searches match either spelling
+and return the long name and its stored alias together. A standalone
+8.3 name has an empty alternate field.
+See the [writable volume limits](../docs/HARDWARE.md#writable-foreign-volumes-and-paging).
+
+My Computer offers Eject for the selected drive or the drive being
+browsed. SHELL32 implements the DeadOS verb `eject` through ShellExecuteExW
+for explicit drive roots with no arguments. A successful request starts
+no process. It removes all letters on the same USB device after checking
+open references and flushing writable volumes. Errors include
+ERROR_SHARING_VIOLATION for busy volumes, ERROR_NOT_SUPPORTED for fixed
+drives, ERROR_NOT_READY for a lost attachment and ERROR_IO_DEVICE on a
+failed flush. The command does not power down the port.
+The shared Open and Save As dialogs use the same drive assignments and
+support editing the directory path. Unsupported volumes return
+ERROR_UNRECOGNIZED_VOLUME (1005).
+
+USB storage changes queue WM_DEVICECHANGE with DBT_DEVNODES_CHANGED
+and a zero lParam for top-level windows. My Computer refreshes the
+current directory and returns to the drive list if the directory has
+disappeared. This path does not send per-volume or device-interface
+arrival and removal records.

@@ -114,6 +114,7 @@ impl ExfatReadStorage {
 }
 
 pub struct ReadOnlyExfat<'a, D> {
+    free: u32,
     device: D,
     pub layout: Layout,
     geometry: Geometry,
@@ -583,6 +584,7 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
         })();
         match result {
             Ok((geometry, count, label)) => Ok(Self {
+                free: geometry.count - foreign::used_clusters(claims, geometry.count),
                 device,
                 layout: Layout { label, ..layout },
                 geometry,
@@ -623,6 +625,7 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
             path,
             insensitive,
             canonical,
+            foreign::Name::new,
             |directory, cursor| {
                 Ok(self.next_in(directory, cursor)?.map(|p| {
                     (
@@ -670,6 +673,9 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
     }
     pub fn count(&self) -> usize {
         self.count
+    }
+    pub fn space(&self) -> (u32, u32, u32) {
+        (self.geometry.count, self.free, self.geometry.spc as u32)
     }
     pub fn healthy(&self) -> bool {
         true
