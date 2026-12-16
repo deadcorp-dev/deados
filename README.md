@@ -8,7 +8,11 @@ DeadOS is an experimental operating system written in Rust. It targets NT 10
 and Windows application compatibility on x86-64. The desktop runs on AMD64.
 An [experimental ARM64 build](docs/HARDWARE.md#experimental-arm64-boot) boots on QEMU virt.
 
-[Hardware and storage](docs/HARDWARE.md) | [User mode](user/README.md) | [Desktop compositor](user/CONTRACTS.md#desktop-compositor)
+[Hardware and storage](docs/HARDWARE.md) | [User mode](user/README.md) | [Desktop compositor](user/CONTRACTS.md#desktop-compositor) | [Rust development image](docs/RUST-LAB.md)
+
+<p align="center">
+  <img src="docs/screenshots/deados-v0.1.53.webp" alt="DeadOS 0.1.53 desktop with the Start menu, Task Manager, About DeadOS, Device Manager and Minefield open" width="768">
+</p>
 
 ## Build
 
