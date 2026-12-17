@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub use deados_bindings::*;
+pub use deados_branding::program;
 pub mod command;
 pub mod comdlg32;
 pub mod dialog;

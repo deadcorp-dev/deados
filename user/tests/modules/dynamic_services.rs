@@ -42,7 +42,9 @@ pub extern "C" fn start() -> ! {
         }
         require(FreeLibrary(sync) != 0, 3);
         InitializeConditionVariable(&raw mut CONDITION);
+        // Observed on Windows build 26100. Never dereference the marker.
         InitializeCriticalSection(&raw mut LOCK);
+        require(LOCK.debug_info == usize::MAX, 21);
         EnterCriticalSection(&raw mut LOCK);
         require(
             SleepConditionVariableCS(&raw mut CONDITION, &raw mut LOCK, 10) == 0
@@ -59,6 +61,13 @@ pub extern "C" fn start() -> ! {
         }
         LeaveCriticalSection(&raw mut LOCK);
         require(WaitForSingleObject(t, 5000) == 0 && CloseHandle(t) != 0, 7);
+        DeleteCriticalSection(&raw mut LOCK);
+        require(LOCK.debug_info == 0, 22);
+        require(InitializeCriticalSectionAndSpinCount(&raw mut LOCK, 4000) != 0, 23);
+        require(LOCK.debug_info == usize::MAX, 24);
+        DeleteCriticalSection(&raw mut LOCK);
+        require(InitializeCriticalSectionEx(&raw mut LOCK, 4000, 0x01000000) != 0, 25);
+        require(LOCK.debug_info == usize::MAX, 26);
         DeleteCriticalSection(&raw mut LOCK);
         let mut a = [0u16; 300];
         let mut b = [0u16; 300];

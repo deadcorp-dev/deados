@@ -50,7 +50,10 @@ pub enum RegionError {
 }
 #[derive(Clone, Debug)]
 pub struct Regions<const N: usize> {
+    // Sorted, disjoint prefix. Hole searches must not rescan the entire
+    // table for every collision in a dense address space.
     entries: [Option<Region>; N],
+    len: usize,
     layout: UserLayout,
 }
 impl<const N: usize> Default for Regions<N> {
@@ -65,6 +68,7 @@ impl<const N: usize> Regions<N> {
     pub const fn for_layout(layout: UserLayout) -> Self {
         Self {
             entries: [None; N],
+            len: 0,
             layout,
         }
     }
@@ -79,21 +83,21 @@ impl<const N: usize> Regions<N> {
         {
             return Err(RegionError::Invalid);
         }
-        if self
-            .entries
-            .iter()
-            .flatten()
-            .any(|r| r.base < region.end() && region.base < r.end())
-        {
+        let index = self.lower_bound(region.base);
+        if index < self.len && self.entries[index].unwrap().base < region.end() {
             return Err(RegionError::Conflict);
         }
-        let index = self
-            .entries
-            .iter()
-            .position(|r| r.is_none())
-            .ok_or(RegionError::Capacity)?;
+        if self.len == N {
+            return Err(RegionError::Capacity);
+        }
+        self.entries.copy_within(index..self.len, index + 1);
         self.entries[index] = Some(region);
+        self.len += 1;
         Ok(())
+    }
+    // First reservation ending after the given address.
+    fn lower_bound(&self, address: u64) -> usize {
+        self.entries[..self.len].partition_point(|entry| entry.unwrap().end() <= address)
     }
     pub fn choose(
         &self,
@@ -101,7 +105,7 @@ impl<const N: usize> Regions<N> {
         bytes: u64,
         protection: Protection,
     ) -> Result<Region, RegionError> {
-        if self.entries.iter().all(Option::is_some) {
+        if self.len == N {
             return Err(RegionError::Capacity);
         }
         let initial = if requested == 0 {
@@ -148,18 +152,55 @@ impl<const N: usize> Regions<N> {
             }
         }
     }
+    /// Search unhinted MEM_TOP_DOWN reservations from the user ceiling.
+    /// Each collision rules out all placements down to its lowest base.
+    pub fn choose_top_down(
+        &self,
+        bytes: u64,
+        protection: Protection,
+    ) -> Result<Region, RegionError> {
+        if self.len == N {
+            return Err(RegionError::Capacity);
+        }
+        let bytes = bytes.checked_add(4095).ok_or(RegionError::Invalid)? & !4095;
+        if bytes == 0 || bytes > self.layout.end() - self.layout.start() {
+            return Err(RegionError::Invalid);
+        }
+        let (system, system_end) = self.layout.system_reserved();
+        let mut ceiling = self.layout.end();
+        loop {
+            let base = ceiling.checked_sub(bytes).ok_or(RegionError::Capacity)? & !65535;
+            if base < self.layout.start() {
+                return Err(RegionError::Capacity);
+            }
+            let end = base + bytes;
+            let collision = self.entries.iter().flatten()
+                .filter(|r| r.base < end && base < r.end())
+                .map(|r| r.base)
+                .chain((system < end && base < system_end).then_some(system))
+                .min();
+            match collision {
+                Some(low) => ceiling = low,
+                None => return Ok(Region {
+                    base,
+                    bytes,
+                    kind: RegionKind::Private,
+                    allocation_protection: protection,
+                }),
+            }
+        }
+    }
+
     /// End of the furthest occupied interval overlapping `base..end`: an
     /// existing reservation or the system-owned shared-data unit, which NT
     /// refuses to every user reservation.
     fn occupied(&self, base: u64, end: u64) -> Option<u64> {
         let (system, system_end) = self.layout.system_reserved();
-        self.entries
-            .iter()
-            .flatten()
-            .filter(|r| r.base < end && base < r.end())
+        let index = self.entries[..self.len].partition_point(|entry| entry.unwrap().base < end);
+        let last = index.checked_sub(1).and_then(|i| self.entries[i]);
+        last.filter(|r| base < r.end())
             .map(|r| r.end())
-            .chain((system < end && base < system_end).then_some(system_end))
-            .max()
+            .max((system < end && base < system_end).then_some(system_end))
     }
     pub fn next_base(&self, after: u64) -> Option<u64> {
         self.entries
@@ -178,15 +219,15 @@ impl<const N: usize> Regions<N> {
     }
     pub fn containing(&self, base: u64, bytes: u64) -> Option<Region> {
         self.entries
-            .iter()
-            .flatten()
-            .find(|r| r.contains(base, bytes))
+            .get(self.lower_bound(base))
             .copied()
+            .flatten()
+            .filter(|r| r.contains(base, bytes))
     }
     /// Find a complete image reservation without colliding with private memory
     /// or an uncommitted stack. Loader images are released by their own owner.
     pub fn choose_image(&self, preferred: u64, bytes: u64) -> Result<Region, RegionError> {
-        if self.entries.iter().all(Option::is_some) {
+        if self.len == N {
             return Err(RegionError::Capacity);
         }
         if bytes == 0 || bytes & 4095 != 0 {
@@ -229,25 +270,77 @@ impl<const N: usize> Regions<N> {
         }
     }
     pub fn release_image(&mut self, base: u64) -> Result<Region, RegionError> {
-        let index = self
-            .entries
-            .iter()
-            .position(|r| r.is_some_and(|r| r.base == base && !r.private()))
-            .ok_or(RegionError::Missing)?;
-        Ok(self.entries[index].take().unwrap())
+        self.remove(base, false)
     }
     pub fn release(&mut self, base: u64) -> Result<Region, RegionError> {
-        let index = self
-            .entries
-            .iter()
-            .position(|r| r.is_some_and(|r| r.base == base && r.private()))
+        self.remove(base, true)
+    }
+    fn remove(&mut self, base: u64, private: bool) -> Result<Region, RegionError> {
+        let index = self.lower_bound(base);
+        let region = self.entries
+            .get(index)
+            .copied()
+            .flatten()
+            .filter(|r| r.base == base && r.private() == private)
             .ok_or(RegionError::Missing)?;
-        Ok(self.entries[index].take().unwrap())
+        self.entries.copy_within(index + 1..self.len, index);
+        self.len -= 1;
+        self.entries[self.len] = None;
+        Ok(region)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_reservations_preserve_gaps_and_ownership() {
+        let mut table = Regions::<1024>::for_layout(UserLayout::Compat32);
+        let start = 0x20000000;
+        for i in (0..1024).rev() {
+            let r = table.choose(start + i * 65536, 65536, Protection::Read).unwrap();
+            table.insert(r).unwrap();
+        }
+        assert_eq!(table.choose(0, 4096, Protection::Read), Err(RegionError::Capacity));
+        let base = start + 551 * 65536;
+        assert_eq!(table.release_image(base), Err(RegionError::Missing));
+        let old = table.release(base).unwrap();
+        assert_eq!(table.containing(base, 1), None);
+        assert!(table.containing(base - 1, 1).is_some());
+        assert_eq!(table.containing(base - 1, 2), None);
+        assert_eq!(table.next_base(base), Some(old.end()));
+        assert_eq!(table.choose_image(start, 65536).unwrap().base, base);
+        assert_eq!(table.choose(base, 65537, Protection::Read), Err(RegionError::Conflict));
+        table.insert(old).unwrap();
+        assert_eq!(table.containing(old.end() - 1, 1), Some(old));
+    }
+    #[test]
+    fn top_down_skips_system_data_and_uncommitted_reservations() {
+        for layout in [UserLayout::Compat32, UserLayout::Native64] {
+            let mut regions = Regions::<3>::for_layout(layout);
+            let ceiling = if layout == UserLayout::Compat32 {
+                layout.system_reserved().0
+            } else {
+                layout.end()
+            };
+            let first = regions.choose_top_down(4097, Protection::NoAccess).unwrap();
+            assert_eq!((first.base, first.bytes), (ceiling - 65536, 8192));
+            regions.insert(first).unwrap();
+            let big = regions.choose_top_down(512 << 20, Protection::ReadWrite).unwrap();
+            assert_eq!(big.end(), first.base);
+            regions.insert(big).unwrap();
+            assert_eq!(regions.release(first.base), Ok(first));
+            assert_eq!(regions.choose_top_down(4097, Protection::NoAccess), Ok(first));
+            for invalid in [0, u64::MAX, layout.end()] {
+                assert_eq!(regions.choose_top_down(invalid, Protection::Read), Err(RegionError::Invalid));
+            }
+            assert_eq!(
+                regions.choose_top_down(layout.end() - layout.start(), Protection::Read),
+                Err(RegionError::Capacity)
+            );
+        }
+    }
+
     #[test]
     fn compat_reservations_use_low_layout_without_crossing_the_shared_page() {
         let mut regions = Regions::<8>::for_layout(UserLayout::Compat32);

@@ -853,6 +853,31 @@ pub extern "system" fn start() -> ! {
             113,
         );
         require(DeleteFileW(path.as_ptr()) != 0, 114);
+        // An ordinary file has the same identity with OPEN_REPARSE_POINT.
+        let open_entry = |disposition, flags: u32| {
+            CreateFileW(
+                path.as_ptr(),
+                0xc0000000,
+                7,
+                core::ptr::null(),
+                disposition,
+                0x0020_0000 | flags,
+                0,
+            )
+        };
+        let fresh = open_entry(1, 0);
+        require(fresh != usize::MAX && CloseHandle(fresh) != 0, 364);
+        require(
+            open_entry(1, 0) == usize::MAX && win32::GetLastError() == 80,
+            365,
+        );
+        let reopened = open_entry(3, 0x0200_0000);
+        require(reopened != usize::MAX && CloseHandle(reopened) != 0, 366);
+        require(DeleteFileW(path.as_ptr()) != 0, 367);
+        require(
+            open_entry(3, 0) == usize::MAX && win32::GetLastError() == 2,
+            368,
+        );
         if !reference_winver {
             let p = HEAP_LIVE as *mut u8;
             for n in 0..65536 {

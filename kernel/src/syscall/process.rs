@@ -143,22 +143,35 @@ fn executable(
     Err(2)
 }
 fn perform(world: &mut World, slot: usize, address: u64, extra: u64) -> Result<(), u32> {
-    let options: deados_abi::SpawnOptions = if extra == 0 {
+    let mut options: deados_abi::SpawnOptions = if extra == 0 {
         Default::default()
     } else {
         world.read(slot, extra).map_err(|_| 998u32)?
     };
     if options.desktop_units>255 || (options.desktop==0)!=(options.desktop_units==0){return Err(87)}
-    if options.suspended>1 || options.reserved!=0 || !options.valid_window() || options.handle_count as usize > options.handles.len() {
+    if options.suspended>1 || !options.valid_window() || options.handle_count as usize > options.handles.len() {
         return Err(87);
     }
     let packet: deados_abi::Spawn = world.read(slot, address).map_err(|_| 998u32)?;
     if packet.flags & !(0x400 | deados_abi::PRIORITY_CLASS_MASK) != 0
-        || packet.reserved != 0
+        || packet.inherit_all > 1
         || packet.reserved2 != 0
         || packet.reserved3 != 0
     {
         return Err(87);
+    }
+    if packet.inherit_all != 0 {
+        // Preserve the indices of requested standard streams. The common
+        // transfer path verifies their grants and inherit flags and rolls
+        // back all child handles on the first failure.
+        let parent = world.processes.inspect(world.process_refs[slot].as_ref().unwrap()).unwrap();
+        for handle in parent.handles().inheritable() {
+            let count = options.handle_count as usize;
+            if !options.handles[..count].contains(&handle.raw()) {
+                *options.handles.get_mut(count).ok_or(8u32)? = handle.raw();
+                options.handle_count += 1;
+            }
+        }
     }
     let task = world.task(slot);
     let (width, parameters_offset, output_size) = if task.layout == UserLayout::Compat32 {

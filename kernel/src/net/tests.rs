@@ -183,3 +183,202 @@ fn diagnostics_distinguish_link_discovery_and_matching_replies() {
     client.set_link(5000, false);
     assert_eq!(client.diagnostics(), (0, 1, 1));
 }
+
+fn configured() -> Client {
+    let mut client = Client::new(MAC, 3);
+    client.set_link(0, true);
+    client.bind(
+        0,
+        Config {
+            address: ADDRESS,
+            mask: MASK,
+            router: ROUTER,
+            dns: ROUTER,
+            server: ROUTER,
+            lease_seconds: 60,
+        },
+        0,
+    );
+    client.gateway = Gateway::Reachable;
+    client
+}
+
+#[test]
+fn dns_route_checksum_ownership_and_link_loss() {
+    let mut c = configured();
+    let mut frame = [0; FRAME_BYTES];
+    let mut out = [0; FRAME_BYTES];
+    c.lookup(0, 7, 42, b"dev.example").unwrap();
+    assert_eq!(c.poll(0, &mut out), Some(42));
+    assert_eq!(out[38..42], ROUTER);
+    let n = arp(&mut frame, SERVER_MAC, MAC, ROUTER, MAC, ADDRESS, 2);
+    c.receive(1, &frame[..n], &mut out);
+    let n = c.poll(2, &mut out).unwrap();
+    let p = Ipv4::parse(&out[14..n]).unwrap();
+    assert_eq!(transport_checksum(ADDRESS, ROUTER, 17, p.payload), 0);
+    let mut data = [0; 128];
+    let n = p.payload.len();
+    data[..2].copy_from_slice(&53u16.to_be_bytes());
+    data[2..4].copy_from_slice(&p.payload[..2]);
+    data[4..6].copy_from_slice(&((n + 16) as u16).to_be_bytes());
+    data[8..n].copy_from_slice(&p.payload[8..]);
+    data[10] = 0x81;
+    data[15] = 1;
+    data[n..n + 16].copy_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x04\0\x04\x0a\0\x02\x02");
+    let sum = transport_checksum(ROUTER, ADDRESS, 17, &data[..n + 16]);
+    data[6..8].copy_from_slice(&sum.to_be_bytes());
+    let size = ipv4(
+        &mut frame,
+        SERVER_MAC,
+        MAC,
+        ROUTER,
+        ADDRESS,
+        17,
+        &data[..n + 16],
+    );
+    // A DNS proxy can relay the answer with its gateway MAC while
+    // retaining the original resolver source IP.
+    frame[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 3]);
+    frame[size - 1] ^= 1;
+    c.receive(3, &frame[..size], &mut out);
+    assert_eq!(c.lookup_result(4, 7, 42), Ok(None));
+    frame[size - 1] ^= 1;
+    c.receive(5, &frame[..size], &mut out);
+    assert_eq!(c.lookup_result(6, 8, 42), Err(11002));
+    assert_eq!(c.lookup_result(6, 7, 42), Ok(Some([10, 0, 2, 2])));
+    c.lookup(7, 7, 42, b"dev.example").unwrap();
+    c.set_link(8, false);
+    assert_eq!(c.lookup_result(9, 7, 42), Err(11002));
+}
+
+#[test]
+fn active_stream_retransmit_wraparound_peek_and_fin() {
+    let mut c = configured();
+    let mut out = [0; FRAME_BYTES];
+    let mut frame = [0; FRAME_BYTES];
+    let (_, local) = c.connect(0, 5, 9, ROUTER, 443, u32::MAX).unwrap();
+    assert_eq!(c.poll(0, &mut out), Some(42));
+    let n = arp(&mut frame, SERVER_MAC, MAC, ROUTER, MAC, ADDRESS, 2);
+    c.receive(1, &frame[..n], &mut out);
+    assert_eq!(c.poll(2, &mut out), Some(58));
+    assert_eq!(out[47], 2);
+    assert_eq!(&out[54..58], &[2, 4, 5, 180]); // Ethernet MSS of 1460.
+    assert_eq!(c.poll(1001, &mut out), None);
+    assert_eq!(c.poll(1002, &mut out), Some(58));
+    let reply = |client: &mut Client, flags: u8, seq: u32, ack: u32, bytes: &[u8]| {
+        let mut data = [0u8; 1480];
+        data[..2].copy_from_slice(&443u16.to_be_bytes());
+        data[2..4].copy_from_slice(&local.to_be_bytes());
+        data[4..8].copy_from_slice(&seq.to_be_bytes());
+        data[8..12].copy_from_slice(&ack.to_be_bytes());
+        data[12..16].copy_from_slice(&[80, flags, 4, 0]);
+        data[20..20 + bytes.len()].copy_from_slice(bytes);
+        let sum = transport_checksum(ROUTER, ADDRESS, 6, &data[..20 + bytes.len()]);
+        data[16..18].copy_from_slice(&sum.to_be_bytes());
+        let mut packet = [0; FRAME_BYTES];
+        let n = ipv4(
+            &mut packet,
+            SERVER_MAC,
+            MAC,
+            ROUTER,
+            ADDRESS,
+            6,
+            &data[..20 + bytes.len()],
+        );
+        // Simulate an asymmetric return path. The sender of the ARP
+        // response and the router forwarding the TCP packets differ.
+        packet[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 3]);
+        client.receive(1003, &packet[..n], &mut [0; FRAME_BYTES]);
+    };
+    reply(&mut c, 18, 3, 1, b"");
+    assert_eq!(c.stream_status(5, 9), Err(10035));
+    reply(&mut c, 18, 3, 0, b"");
+    assert_eq!(c.stream_status(6, 9), Err(10057));
+    assert_eq!(c.send(1004, 5, 9, b"abc"), Ok(3));
+    assert_eq!(c.poll(1004, &mut out), Some(57));
+    assert_eq!(&out[54..57], b"abc");
+    assert_eq!(transport_checksum(ADDRESS, ROUTER, 6, &out[34..57]), 0);
+    reply(&mut c, 16, 4, 3, b"reply");
+    reply(&mut c, 16, 4, 3, b"reply");
+    assert_eq!(c.stream_status(5, 9), Ok((5, false, true)));
+    let mut buffer = [0; 8];
+    assert_eq!(c.recv(5, 9, &mut buffer, true), Ok(5));
+    assert_eq!(&buffer[..5], b"reply");
+    assert_eq!(c.recv(5, 9, &mut buffer, false), Ok(5));
+    assert_eq!(c.recv(5, 9, &mut buffer, false), Err(10035));
+    // A large record spans several frames. Check the full receive
+    // window, peek without consuming, and the window update after drain.
+    reply(&mut c, 16, 9, 3, &[1; 1460]);
+    reply(&mut c, 16, 1469, 3, &[2; 1460]);
+    reply(&mut c, 16, 2929, 3, &[3; 1176]);
+    assert_eq!(c.poll(1005, &mut out), Some(54));
+    assert_eq!(&out[48..50], &0u16.to_be_bytes());
+    let mut record = [0; 4096];
+    assert_eq!(c.recv(5, 9, &mut record, true), Ok(4096));
+    assert_eq!(c.stream_status(5, 9), Ok((4096, false, true)));
+    assert_eq!(c.recv(5, 9, &mut record, false), Ok(4096));
+    assert_eq!(&record[..1460], &[1; 1460]);
+    assert_eq!(&record[1460..2920], &[2; 1460]);
+    assert_eq!(&record[2920..], &[3; 1176]);
+    assert_eq!(c.poll(1006, &mut out), Some(54));
+    assert_eq!(&out[48..50], &4096u16.to_be_bytes());
+    reply(&mut c, 17, 4105, 3, b"");
+    assert_eq!(c.recv(5, 9, &mut buffer, false), Ok(0));
+    c.close_stream(1010, 5, 9).unwrap();
+    c.release(5);
+    assert_eq!(c.poll(1010, &mut out), Some(54));
+    assert_eq!(out[47], 17);
+    reply(&mut c, 16, 4106, 4, b"");
+    assert_eq!(c.poll(1011, &mut out), None);
+    assert!(c.connect(1012, 5, 10, ROUTER, 443, 77).is_ok());
+    c.set_link(1013, false);
+    assert_eq!(c.stream_status(5, 10), Err(10057));
+}
+
+#[test]
+fn parallel_streams_have_distinct_ports_and_independent_lifetimes() {
+    let mut c = configured();
+    let mut out = [0; FRAME_BYTES];
+    let mut frame = [0; FRAME_BYTES];
+    let first = c.connect(0, 5, 9, ROUTER, 80, 31).unwrap().1;
+    let second = c.connect(0, 6, 9, ROUTER, 80, 32).unwrap().1;
+    assert_ne!(first, second);
+    assert_eq!(c.connect(0, 5, 9, ROUTER, 443, 33), Err(10055));
+    // Each route learns only after emitting its own ARP request.
+    assert_eq!(c.poll(0, &mut out), Some(42));
+    assert_eq!(c.poll(0, &mut out), Some(42));
+    let n = arp(&mut frame, SERVER_MAC, MAC, ROUTER, MAC, ADDRESS, 2);
+    c.receive(1, &frame[..n], &mut out);
+    let mut ports = [0; 2];
+    for port in &mut ports {
+        assert_eq!(c.poll(2, &mut out), Some(58));
+        *port = u16::from_be_bytes([out[34], out[35]]);
+    }
+    assert!(ports.contains(&first) && ports.contains(&second));
+    c.release(5);
+    assert_eq!(c.stream_status(5, 9), Err(10057));
+    assert_eq!(c.stream_status(6, 9), Err(10035));
+    c.close_stream(3, 6, 9).unwrap();
+    assert_eq!(c.stream_status(6, 9), Err(10057));
+    assert!(c.connect(4, 6, 9, ROUTER, 443, 77).is_ok());
+    c.set_link(5, false);
+    assert_eq!(c.stream_status(6, 9), Err(10057));
+}
+
+#[test]
+fn stream_capacity_and_reuse() {
+    let mut c = configured();
+    // Allow six resource connections alongside the document and a spare.
+    for token in 1..=8 {
+        assert!(c.connect(0, 5, token, ROUTER, 443, 31).is_ok());
+    }
+    assert_eq!(c.connect(0, 5, 9, ROUTER, 443, 31), Err(10055));
+    c.close_stream(1, 5, 4).unwrap();
+    assert!(c.connect(2, 5, 9, ROUTER, 443, 31).is_ok());
+    assert_eq!(c.stream_status(5, 4), Err(10057));
+    assert_eq!(c.stream_status(5, 8), Err(10035));
+    c.release(5);
+    for token in 1..=8 {
+        assert!(c.connect(3, 6, token, ROUTER, 443, 31).is_ok());
+    }
+}

@@ -1,0 +1,552 @@
+//! Single-sample triangle lists, clockwise fronts and linear perspective
+//! interpolation. Positions are clipped before viewport projection.
+use super::super::program::{Registers, Vector, ZERO};
+use super::*;
+
+fn vector(data: &[u8], offset: usize) -> Option<Vector> {
+    let bytes = data.get(offset..offset + 16)?;
+    let mut result = [0.; 4];
+    for (out, word) in result.iter_mut().zip(bytes.chunks_exact(4)) {
+        *out = f32::from_le_bytes(word.try_into().ok()?);
+    }
+    Some(result)
+}
+
+unsafe fn constants(slot: &Slot<Resource>, program: &Program) -> Option<Registers> {
+    let mut result = ZERO;
+    if program.constants > 0 && !slot.0.is_null() {
+        let bytes = unsafe { (*slot.0).buffer_bytes()? };
+        for (i, dst) in result.iter_mut().enumerate().take(program.constants) {
+            *dst = vector(bytes, i * 16)?;
+        }
+    }
+    Some(result)
+}
+
+fn index(data: &[u8], s: &Pipeline, index: usize) -> Option<u32> {
+    let stride = if s.index_format == 57 { 2 } else { 4 };
+    let start = s.index_offset as usize + index * stride;
+    let bytes = data.get(start..start + stride)?;
+    let value = if stride == 2 {
+        u16::from_le_bytes(bytes.try_into().ok()?) as u32
+    } else {
+        u32::from_le_bytes(bytes.try_into().ok()?)
+    };
+    Some(value)
+}
+
+// All slot pointers are pinned. The single-threaded context cannot change
+// them during a draw. The output texture cannot also be a source buffer.
+pub(super) unsafe fn draw(
+    s: &Pipeline,
+    coverage: &mut deados_softgl::CoverageSource,
+    counters: &mut Counters,
+    count: u32,
+    start: u32,
+    base: Option<i32>,
+    instances: u32,
+    first: u32,
+) -> Option<()> {
+    if s.skip_command() || instances == 0 || count < 3 {
+        return Some(());
+    }
+    if s.topology != 4 || count.checked_mul(instances)? > 1 << 20 {
+        return None;
+    }
+    unsafe {
+        let Payload::Code(vs) = &s.shaders[1].0.as_ref()?.payload else {
+            return None;
+        };
+        let attributes = match s.layout.0.as_ref().map(|layout| &layout.payload) {
+            Some(Payload::Layout(inputs, attributes)) if *inputs == vs.inputs => attributes,
+            None if vs.inputs.iter().flatten().all(|s| s.system != 0) => &[None; 4],
+            _ => return None,
+        };
+        let links = |a: &Program, b: &Program| {
+            b.inputs
+                .iter()
+                .zip(a.outputs)
+                .all(|(i, o)| i.is_none() || *i == o)
+        };
+        let (gs, stream) = match s.shaders[2].0.as_ref().map(|shader| &shader.payload) {
+            None => (None, None),
+            Some(Payload::Code(g)) if links(vs, g) => (Some(g), None),
+            Some(Payload::Stream(g, decl)) if decl.passthrough && g.outputs == vs.outputs => {
+                (None, Some(decl))
+            }
+            Some(Payload::Stream(g, decl)) if !decl.passthrough && links(vs, g) => {
+                (Some(g), Some(decl))
+            }
+            _ => return None,
+        };
+        let last = gs.unwrap_or(vs);
+        let gs = match gs {
+            Some(g) => Some((g, constants(&s.constants[2], g)?)),
+            None => None,
+        };
+        // Several shader inputs can share one immutable buffer, even
+        // through different slots or alongside an index stream.
+        let mut sources = [None; 4];
+        for (src, attr) in sources.iter_mut().zip(attributes) {
+            if let Some(attr) = attr {
+                let stream = s.streams.get(attr.slot)?;
+                let bytes = stream.buffer.0.as_ref()?.buffer_bytes()?;
+                *src = Some((attr, stream, bytes));
+            }
+        }
+        let indices = if base.is_some() {
+            s.index.0.as_ref()?.buffer_bytes()?
+        } else {
+            &[]
+        };
+        // The views pin unmapped, read-only buffer ranges for this draw.
+        // No texture output aliases a buffer. Exclude compute writes too.
+        let mut buffers: [&[Vector]; program::GRAPHICS_SLOTS] = [&[]; program::GRAPHICS_SLOTS];
+        let mut declared = vs.buffers;
+        while declared != 0 {
+            let slot = declared.trailing_zeros() as usize;
+            declared &= declared - 1;
+            if let Some(view) = s.vs_srv.slots[slot].0.as_ref() {
+                if s.compute_writes(view.resource) {
+                    return None;
+                }
+                buffers[slot] = view.vectors()?;
+            }
+        }
+        // Reject mapped or incompatible views and any overlap before taking
+        // mutable slices for the output merger. Other mips or array slices
+        // of the same resource remain readable during the draw.
+        let mut declared = vs.textures;
+        while declared != 0 {
+            let slot = declared.trailing_zeros() as usize;
+            declared &= declared - 1;
+            let source = s.vs_srv.slots[slot].0;
+            if let Some(view) = source.as_ref() {
+                if s.output_overlaps(source) {
+                    return None;
+                }
+                if view.is_array() != vs.is_array(slot) {
+                    return None;
+                }
+                view.texture()?;
+            }
+        }
+        let texel = |slot: usize, read: program::TextureRead| {
+            let Some(view) = s.vs_srv.slots[slot].0.as_ref() else {
+                return [0.; 4];
+            };
+            let texture = view
+                .source()
+                .expect("validated texture stays bound during draw");
+            fragment::read_texture(texture, &s.samplers[1], read)
+        };
+        let vc = constants(&s.constants[1], vs)?;
+        let mut textures = [None; program::GRAPHICS_SLOTS];
+        // SO runs before clipping and independently of the output
+        // merger, viewport, sample mask and pixel shader.
+        // A null pixel shader still rasterizes when depth or stencil
+        // is enabled. Keep color and texture processing out of this pass.
+        let depth_only = s.shaders[0].0.is_null();
+        let depth_active = !s.depth.0.is_null()
+            && s.output
+                .depth
+                .depth()
+                .is_none_or(|ds| ds.enable != 0 || ds.stencil != 0);
+        let mut raster = if s.output.mask & 1 == 0
+            || depth_only && !depth_active
+            || s.targets.iter().all(|t| t.0.is_null()) && s.depth.0.is_null()
+            || stream.is_some() && s.viewport.is_none()
+        {
+            if stream.is_none() {
+                return Some(());
+            }
+            None
+        } else {
+            let (ps, pc) = match s.shaders[0].0.as_ref().map(|shader| &shader.payload) {
+                None => (None, ZERO),
+                Some(Payload::Code(ps)) if links(last, ps) => {
+                    (Some(ps), constants(&s.constants[0], ps)?)
+                }
+                _ => return None,
+            };
+            let viewport = s.viewport?;
+            // Recheck the disjoint subresource ranges before obtaining slices.
+            for (i, t) in s.targets.iter().enumerate() {
+                if overlaps(t.0, s.depth.0)
+                    || s.targets[..i].iter().any(|other| overlaps(t.0, other.0))
+                {
+                    return None;
+                }
+            }
+            // Views stay pinned for this draw. Validate each declared range
+            // before borrowing output pixels, including repeated input views.
+            let mut declared = ps.map_or(0, |p| p.textures);
+            while declared != 0 {
+                let slot = declared.trailing_zeros() as usize;
+                declared &= declared - 1;
+                let source = s.ps_srv.slots[slot].0;
+                if let Some(view) = source.as_ref() {
+                    if s.output_overlaps(source) {
+                        return None;
+                    }
+                    if view.is_array() != ps?.is_array(slot) {
+                        return None;
+                    }
+                    textures[slot] = Some(view.source()?);
+                }
+            }
+            let mut targets: [Option<(TextureDesc, &mut [u32])>; 4] = Default::default();
+            let mut shape = None;
+            for (slot, bound) in targets.iter_mut().zip(&s.targets) {
+                if let Some(view) = bound.0.as_mut() {
+                    let (t, pixels) = view.target()?;
+                    shape = Some(t);
+                    *slot = Some((t, pixels));
+                }
+            }
+            let depth = if let Some(view) = s.depth.0.as_mut() {
+                let (t, data) = view.target()?;
+                shape = Some(t);
+                Some((t.format, data))
+            } else {
+                None
+            };
+            let desc = shape?;
+            Some(Raster {
+                coverage,
+                samples: &mut counters.samples,
+                ps,
+                pc,
+                desc,
+                targets,
+                viewport,
+                position: last.position,
+                textures: &textures,
+                samplers: &s.samplers[0],
+                depth,
+                output: &s.output,
+            })
+        };
+        let mut writer = match stream {
+            Some(decl) => Some(stream::Writer::new(s, decl)?),
+            None => None,
+        };
+        let mut emit = |triangle| {
+            if let Some(writer) = &mut writer {
+                counters.stream.emitted(writer.triangle(&triangle));
+            }
+            if let Some(raster) = &mut raster {
+                raster.clip(triangle)?;
+            }
+            Some(())
+        };
+        for instance in 0..instances {
+            for triangle in 0..count / 3 {
+                let mut corners = [ZERO; 3];
+                for (j, corner) in corners.iter_mut().enumerate() {
+                    // Starting offsets affect buffer fetches. System IDs
+                    // use the draw-local ordinal or the unadjusted index.
+                    let ordinal = triangle * 3 + j as u32;
+                    let n = start.checked_add(ordinal)?;
+                    let (vertex, record) = match base {
+                        Some(b) => {
+                            let raw = index(indices, s, n as usize)?;
+                            (raw, raw.checked_add_signed(b)?)
+                        }
+                        None => (ordinal, n),
+                    };
+                    let mut input = vs.vertex_inputs(vertex, instance);
+                    for (lane, src) in input.iter_mut().zip(&sources) {
+                        if let Some((attr, stream, bytes)) = src {
+                            let address = attr.address(
+                                stream.offset,
+                                stream.stride,
+                                record as usize,
+                                first,
+                                instance,
+                            )?;
+                            *lane = vector(bytes, address)?;
+                        }
+                    }
+                    *corner = vs.run_vertex(&input, &vc, &buffers, texel);
+                }
+                if let Some((g, cb)) = &gs {
+                    g.triangles(&corners, cb, &mut emit)?;
+                } else {
+                    emit(corners)?;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+struct Raster<'a> {
+    coverage: &'a mut deados_softgl::CoverageSource,
+    samples: &'a mut u64,
+    ps: Option<&'a Program>,
+    pc: Registers,
+    desc: TextureDesc,
+    targets: [Option<(TextureDesc, &'a mut [u32])>; 4],
+    viewport: Viewport,
+    position: usize,
+    textures: &'a [Option<TextureSource<'a>>; program::GRAPHICS_SLOTS],
+    samplers: &'a [Slot<State>; program::SAMPLERS],
+    depth: Option<(u32, &'a mut [u32])>,
+    output: &'a Output,
+}
+
+fn distance([x, y, z, w]: Vector, plane: usize) -> f32 {
+    [w + x, w - x, w + y, w - y, z, w - z][plane]
+}
+
+type Point = [i64; 2];
+fn edge(a: Point, b: Point, p: Point) -> i64 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+fn inclusive(a: Point, b: Point) -> bool {
+    a[1] > b[1] || a[1] == b[1] && a[0] < b[0]
+}
+
+impl Raster<'_> {
+    fn clip(&mut self, corners: [Registers; 3]) -> Option<()> {
+        if corners
+            .iter()
+            .any(|v| v[self.position].iter().any(|x| !x.is_finite()))
+        {
+            return Some(());
+        }
+        let mut polygon = [ZERO; 12];
+        polygon[..3].copy_from_slice(&corners);
+        let mut n = 3;
+        for plane in 0..6 {
+            let mut next = [ZERO; 12];
+            let mut used = 0;
+            let mut a = polygon[n - 1];
+            let mut da = distance(a[self.position], plane);
+            for &b in &polygon[..n] {
+                let db = distance(b[self.position], plane);
+                if (da < 0.) != (db < 0.) {
+                    let t = da / (da - db);
+                    *next.get_mut(used)? = core::array::from_fn(|i| {
+                        core::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j]))
+                    });
+                    used += 1;
+                }
+                if db >= 0. {
+                    *next.get_mut(used)? = b;
+                    used += 1;
+                }
+                a = b;
+                da = db;
+            }
+            if used < 3 {
+                return Some(());
+            }
+            polygon = next;
+            n = used;
+        }
+        for i in 1..n - 1 {
+            self.fill([polygon[0], polygon[i], polygon[i + 1]]);
+        }
+        Some(())
+    }
+
+    fn fill(&mut self, v: [Registers; 3]) {
+        let vp = self.viewport;
+        let mut p = [[0; 2]; 3];
+        let mut inverse = [0.; 3];
+        for i in 0..3 {
+            let [x, y, _, w] = v[i][self.position];
+            if !(w > 0. && w.is_finite()) {
+                return;
+            }
+            inverse[i] = 1. / w;
+            // Keep projected coordinates bounded even at a clip-plane
+            // intersection with very small w. Use eight fractional bits.
+            let px = vp.x + (1. + (x / w).clamp(-1., 1.)) * vp.width * 0.5;
+            let py = vp.y + (1. - (y / w).clamp(-1., 1.)) * vp.height * 0.5;
+            p[i] = [(px * 256. + 0.5) as i64, (py * 256. + 0.5) as i64];
+        }
+        let area = edge(p[0], p[1], p[2]);
+        if area <= 0 {
+            return;
+        }
+        let screen = p.map(|xy| xy.map(|v| v as f32 / 256.));
+        // Both blending and sRGB encoding need the unquantized fragment.
+        let precise = self.output.blend.blend(0).is_some_and(|b| b.enable != 0)
+            || self.targets[0]
+                .as_ref()
+                .is_some_and(|(t, _)| srgb(t.format));
+        let direct = self.ps.and_then(|ps| ps.texture_input(&v, &self.pc));
+        let shaded = if inverse[0] == inverse[1]
+            && inverse[0] == inverse[2]
+            && !precise
+            && let Some(colors) = self.ps.and_then(|ps| ps.affine(&v, &self.pc))
+        {
+            self.coverage.shade(screen, colors)
+        } else if let Some((slot, sampler, uv)) = direct
+                && let Some(texture) = self.textures[slot]
+                && let Some(state) = self.samplers[sampler].sampler()
+                // Nearest UNORM8 reads are already quantized. Blending
+                // a filtered sample needs the original intermediate.
+                && (!precise || matches!(state.filter,0|1))
+        {
+            fragment::texture_tile(self.coverage, screen, uv, inverse, texture, state, [0, 0])
+        } else {
+            None
+        };
+        // Preserve full precision between instructions. A point sample
+        // transports the original bytes, while a linear readback rounds.
+        let samples = if shaded.is_none()
+            && direct.is_none()
+            && let Some(ps) = self.ps
+        {
+            let inputs = ps
+                .sample_inputs(&v)
+                .filter_map(|(pc, (slot, sampler, uv, offset))| {
+                    let texture = self.textures[slot]?;
+                    let state = self.samplers[sampler].sampler()?;
+                    matches!(state.filter, 0 | 1).then_some((pc, (texture, state, uv, offset)))
+                });
+            self.coverage
+                .sample_inputs(inputs, |coverage, (texture, state, uv, offset)| {
+                    fragment::texture_tile(coverage, screen, uv, inverse, texture, state, offset)
+                })
+        } else {
+            None
+        };
+        let colors = self
+            .coverage
+            .pixel_colors(samples.as_ref(), || self.ps?.pixel_expression(&self.pc));
+        let mask = if shaded.is_none() && samples.is_none() {
+            self.coverage.tile(screen)
+        } else {
+            None
+        };
+        let z = [0, 1, 2].map(|i| v[i][self.position][2] * inverse[i]);
+        let range = |axis: usize, limit: u32| {
+            let [a, b, c] = p.map(|point| point[axis]);
+            (a.min(b).min(c) / 256 & !1)..((a.max(b).max(c) + 255) / 256).min(i64::from(limit))
+        };
+        let pairs = [(p[1], p[2]), (p[2], p[0]), (p[0], p[1])];
+        let min = pairs.map(|(a, b)| i64::from(!inclusive(a, b)));
+        let width = i64::from(self.desc.width);
+        let height = i64::from(self.desc.height);
+        for y in range(1, self.desc.height).step_by(2) {
+            for x in range(0, self.desc.width).step_by(2) {
+                // Coverage and depth/stencil writes belong only to real
+                // fragments. Helper pixels can extend past a target edge.
+                let mut covered = [None; 4];
+                let mut shaded_colors = [[0.; 4]; 4];
+                let edges = [0, 1, 2, 3].map(|lane| {
+                    let px = x + (lane & 1) as i64;
+                    let py = y + (lane >> 1) as i64;
+                    let point = [px * 256 + 128, py * 256 + 128];
+                    let e = pairs.map(|(a, b)| edge(a, b, point));
+                    let inside = if shaded.is_some() || colors.is_some() {
+                        let (x, y) = (px as usize, py as usize);
+                        shaded
+                            .as_ref()
+                            .and_then(|tile| tile.color(x, y))
+                            .or_else(|| colors.as_ref()?.color(x, y))
+                            .is_some_and(|color| {
+                                shaded_colors[lane] = color;
+                                true
+                            })
+                    } else if let Some(tiles) = &samples {
+                        tiles.contains(px as usize, py as usize)
+                    } else if let Some(tile) = &mask {
+                        tile.contains(px as usize, py as usize)
+                    } else {
+                        (0..3).all(|i| e[i] >= min[i])
+                    };
+                    if px < width && py < height && inside {
+                        let at = (py * width + px) as usize;
+                        // z/w is already in screen space, independent of w correction.
+                        let passes = self.depth.as_mut().is_none_or(|(format, depth)| {
+                            let ndc = z[0]
+                                + ((z[1] - z[0]) * e[1] as f32 + (z[2] - z[0]) * e[2] as f32)
+                                    / area as f32;
+                            let value = vp.min + (vp.max - vp.min) * ndc;
+                            fragment::depth_test(self.output, *format, &mut depth[at], value)
+                        });
+                        if passes {
+                            *self.samples = self.samples.wrapping_add(1);
+                            covered[lane] = Some(at);
+                        }
+                    }
+                    e
+                });
+                let Some(ps) = self.ps else { continue };
+                if covered.iter().all(Option::is_none) {
+                    continue;
+                }
+                if shaded.is_some() || colors.is_some() {
+                    if let Some((target, pixels)) = &mut self.targets[0] {
+                        for (at, color) in covered.into_iter().zip(shaded_colors) {
+                            if let Some(at) = at {
+                                pixels[at] = fragment::blend(
+                                    self.output,
+                                    0,
+                                    pixels[at],
+                                    color,
+                                    target.format,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Extrapolate the same primitive at all four centers. Even
+                // lanes that failed depth can supply a subsequent UV delta.
+                let input = edges.map(|e| {
+                    let [a, b, c] = [0, 1, 2].map(|i| e[i] as f32 * inverse[i]);
+                    let denom = a + b + c;
+                    let mut input = ZERO;
+                    for (i, reg) in input.iter_mut().enumerate() {
+                        if ps.inputs[i].is_some() {
+                            *reg = core::array::from_fn(|j| {
+                                (v[0][i][j] * a + v[1][i][j] * b + v[2][i][j] * c) / denom
+                            });
+                        }
+                    }
+                    input
+                });
+                let results = ps.run_sampled_quad(
+                    &input,
+                    &self.pc,
+                    |slot, read| {
+                        let Some(texture) = self.textures[slot] else {
+                            return [0.; 4];
+                        };
+                        fragment::read_texture(texture, self.samplers, read)
+                    },
+                    |pc, lane| {
+                        samples.as_ref()?.color(
+                            pc,
+                            x as usize + (lane & 1),
+                            y as usize + (lane >> 1),
+                        )
+                    },
+                );
+                for (at, colors) in covered.into_iter().zip(results) {
+                    let Some(at) = at else { continue };
+                    for (i, slot) in self.targets.iter_mut().enumerate() {
+                        if let Some((target, pixels)) = slot
+                            && ps.outputs[i].is_some()
+                        {
+                            pixels[at] = fragment::blend(
+                                self.output,
+                                i,
+                                pixels[at],
+                                colors[i],
+                                target.format,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

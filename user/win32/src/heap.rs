@@ -477,15 +477,29 @@ pub unsafe extern "system" fn GetProcessHeap() -> Handle {
     }
     heap
 }
+const GENERATE_EXCEPTIONS: u32 = 4;
+fn allocation_result(guard: Guard, flags: u32, result: *mut c_void) -> *mut c_void {
+    if result.is_null()
+        && (flags & GENERATE_EXCEPTIONS != 0
+            || guard.0.generate_exceptions.load(Ordering::Relaxed))
+    {
+        // Exception dispatch can re-enter the heap or unwind past this frame.
+        drop(guard);
+        unsafe { crate::RaiseException(0xc000_0017, 0, 0, ptr::null()) };
+    }
+    result
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void {
-    if !valid(heap) || flags & !9 != 0 {
+    if !valid(heap) || flags & !(9 | GENERATE_EXCEPTIONS) != 0 {
         return ptr::null_mut();
     }
     let Some(guard) = Guard::lock(heap) else {
         return ptr::null_mut();
     };
-    unsafe { allocate(guard.0, bytes, flags & 8 != 0) }
+    let result = unsafe { allocate(guard.0, bytes, flags & 8 != 0) };
+    allocation_result(guard, flags, result)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn HeapFree(heap: Handle, flags: u32, memory: *mut c_void) -> i32 {
@@ -523,7 +537,7 @@ pub unsafe extern "system" fn HeapReAlloc(
     memory: *mut c_void,
     bytes: usize,
 ) -> *mut c_void {
-    if !valid(heap) || flags & !0x19 != 0 {
+    if !valid(heap) || flags & !(0x19 | GENERATE_EXCEPTIONS) != 0 {
         return ptr::null_mut();
     }
     let Some(guard) = Guard::lock(heap) else {
@@ -532,7 +546,8 @@ pub unsafe extern "system" fn HeapReAlloc(
     let Some(found) = (unsafe { locate(guard.0, memory as usize) }) else {
         return ptr::null_mut();
     };
-    unsafe { resize(guard.0, memory, flags, bytes, found) }
+    let result = unsafe { resize(guard.0, memory, flags, bytes, found) };
+    allocation_result(guard, flags, result)
 }
 
 unsafe fn resize(
@@ -601,4 +616,71 @@ unsafe fn resize(
         }
     }
     replacement
+}
+
+// Ordinary extended allocations have the same reservation ownership and
+// page rounding as NtAllocateVirtualMemory. Do not silently drop placement
+// constraints or accept placeholder operations.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtAllocateVirtualMemoryEx(
+    process: Handle,
+    base: *mut *mut c_void,
+    size: *mut usize,
+    kind: u32,
+    protection: u32,
+    parameters: *mut c_void,
+    count: u32,
+) -> i32 {
+    if count != 0 {
+        return if parameters.is_null() {
+            0xc000000du32 as i32
+        } else {
+            0xc00000bbu32 as i32
+        };
+    }
+    unsafe { NtAllocateVirtualMemory(process, base, 0, size, kind, protection) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VirtualAlloc2(
+    process: Handle,
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+    protection: u32,
+    parameters: *mut c_void,
+    count: u32,
+) -> *mut c_void {
+    let process = if process == 0 { usize::MAX } else { process };
+    let mut base = address;
+    let mut bytes = size;
+    let status = unsafe {
+        NtAllocateVirtualMemoryEx(
+            process, &mut base, &mut bytes, kind, protection, parameters, count,
+        )
+    };
+    if status < 0 {
+        unsafe {
+            SetLastError(crate::files::status_error(status));
+        }
+        return ptr::null_mut();
+    }
+    base
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VirtualAlloc2FromApp(
+    process: Handle,
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+    protection: u32,
+    parameters: *mut c_void,
+    count: u32,
+) -> *mut c_void {
+    if protection & 0xf0 != 0 {
+        unsafe {
+            SetLastError(87);
+        }
+        return ptr::null_mut();
+    }
+    unsafe { VirtualAlloc2(process, address, size, kind, protection, parameters, count) }
 }

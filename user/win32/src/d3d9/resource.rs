@@ -1,11 +1,13 @@
-//! Textures, surfaces and vertex buffers. Pixels are native BGRA words.
-//! A texture has one level. Its surface, like the back buffer, is an
-//! embedded object whose references belong to the container.
+//! Textures, surfaces, vertex and index buffers. Color images hold BGRA words.
+//! Every texture level has a stable surface identity. Its references,
+//! like those of the back buffer, belong to the container.
 //!
 //! COM references and device bindings are separate. A resource whose last
 //! COM reference is gone survives while the device still binds it, but no
 //! longer holds a reference on the device. Binding changes and the final
 //! COM release run under the device lock, so exactly one path frees it.
+mod blocks;
+mod packed;
 use super::device::{self, Device, lock};
 use super::*;
 use crate::{Point, Rect};
@@ -21,7 +23,11 @@ pub(super) struct Image {
     pub(super) height: u32,
     pub(super) format: u32,
     pub(super) pixels: Vec<u32>,
+    // Original lock bytes for block-compressed and packed textures.
+    blocks: Vec<u8>,
+    written: Option<[u32; 4]>,
     pub(super) locked: bool,
+    pub(super) changed: bool,
 }
 
 impl Image {
@@ -31,14 +37,20 @@ impl Image {
             height: 0,
             format: FMT_UNKNOWN,
             pixels: Vec::new(),
+            blocks: Vec::new(),
+            written: None,
             locked: false,
+            changed: false,
         }
     }
     pub(super) fn new(width: u32, height: u32, format: u32) -> Result<Self, i32> {
-        if !(1..=MAX_EXTENT).contains(&width)
-            || !(1..=MAX_EXTENT).contains(&height)
-            || !color_format(format)
-        {
+        if !color_format(format) {
+            return Err(INVALID);
+        }
+        Self::storage(width, height, format)
+    }
+    fn storage(width: u32, height: u32, format: u32) -> Result<Self, i32> {
+        if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
             return Err(INVALID);
         }
         let count = width as usize * height as usize;
@@ -50,7 +62,10 @@ impl Image {
             height,
             format,
             pixels,
+            blocks: Vec::new(),
+            written: None,
             locked: false,
+            changed: false,
         })
     }
     /// Bits forced on every store. X8 surfaces keep an opaque alpha byte so
@@ -63,7 +78,7 @@ impl Image {
         }
     }
     pub(super) fn bytes(&self) -> usize {
-        self.pixels.len() * 4
+        self.pixels.len() * 4 + self.blocks.len()
     }
     fn whole(&self) -> [u32; 4] {
         [0, 0, self.width, self.height]
@@ -94,6 +109,7 @@ pub(super) enum Owner {
 pub(super) struct Level {
     table: *const Method,
     pub(super) owner: Owner,
+    index: u32,
 }
 
 impl Level {
@@ -101,6 +117,7 @@ impl Level {
         Self {
             table: SURFACE_METHODS.as_ptr(),
             owner,
+            index: 0,
         }
     }
     pub(super) unsafe fn device(this: *const Level) -> *mut Device {
@@ -118,7 +135,14 @@ impl Level {
     pub(super) unsafe fn image(this: *const Level) -> *mut Image {
         match unsafe { (*this).owner } {
             Owner::Device(d) => unsafe { &raw mut (*d).image },
-            Owner::Resource(r) => unsafe { &raw mut (*r).image },
+            Owner::Resource(r) => unsafe {
+                // Only surface_at exposes these levels. Both vectors are
+                // fixed at creation and share the container lifetime.
+                match (*this).index {
+                    0 => &raw mut (*r).image,
+                    i => (*r).mips.as_mut_ptr().add(i as usize - 1),
+                }
+            },
         }
     }
     pub(super) unsafe fn usage(this: *const Level) -> u32 {
@@ -151,18 +175,100 @@ pub(crate) struct Resource {
     pub(super) kind: u32,
     pub(super) usage: u32,
     pub(super) pool: u32,
-    fvf: u32,
+    /// FVF on vertex buffers, D3DFORMAT on index buffers.
+    pub(super) buffer_format: u32,
     pub(super) image: Image,
     pub(super) bytes: Vec<u8>,
-    locks: u32,
+    pub(super) locks: u32,
     dirty: Option<[u32; 4]>,
     lockable: bool,
     pub(super) level: Level,
+    mips: Vec<Image>,
+    surfaces: Vec<Level>,
+    auto_filter: u32,
+    pub(super) lod: u32,
     priority: u32,
+}
+
+impl Resource {
+    // Generated storage is sampled and charged, but has no COM surfaces.
+    fn visible_last(&self) -> u32 {
+        self.surfaces.len() as u32
+    }
+
+    pub(super) fn generate(&mut self, device: &mut deados_softgl::CoverageSource) -> bool {
+        use deados_softgl::MipFilter;
+        if self.usage & USAGE_AUTOGEN == 0 || !self.image.changed {
+            return true;
+        }
+        if self.image.locked {
+            return false;
+        }
+        let filter = if self.auto_filter == 1 {
+            MipFilter::Point
+        } else {
+            MipFilter::Linear
+        };
+        let mut src = &self.image;
+        for dst in &mut self.mips {
+            if device
+                .reduce(
+                    [src.width as usize, src.height as usize],
+                    &src.pixels,
+                    &mut dst.pixels,
+                    filter,
+                )
+                .is_none()
+            {
+                return false;
+            }
+            src = dst;
+        }
+        self.image.changed = false;
+        true
+    }
+
+    pub(super) fn last(&self) -> u32 {
+        self.mips.len() as u32
+    }
+
+    pub(super) fn image_at(&self, index: u32) -> &Image {
+        if index == 0 {
+            &self.image
+        } else {
+            &self.mips[index as usize - 1]
+        }
+    }
+
+    pub(super) fn locked(&self) -> bool {
+        self.image.locked || self.mips.iter().any(|m| m.locked)
+    }
+
+    // The returned COM pointer is valid while a binding or reference
+    // retains the resource. All storage is immutable in size.
+    unsafe fn surface_at(this: *mut Self, index: u32) -> Option<*mut Level> {
+        unsafe {
+            if index == 0 {
+                Some(&raw mut (*this).level)
+            } else if index as usize <= (*this).surfaces.len() {
+                Some((*this).surfaces.as_ptr().add(index as usize - 1).cast_mut())
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn charged(pool: u32) -> bool {
     matches!(pool, POOL_DEFAULT | POOL_MANAGED)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Initial {
+    Caller,
+    // An automatic depth buffer starts bound without an external COM
+    // reference, just like a resource released while still selected.
+    Bound,
 }
 
 /// Creates a resource. The caller holds the device lock.
@@ -171,55 +277,103 @@ unsafe fn make(
     kind: u32,
     usage: u32,
     pool: u32,
-    fvf: u32,
+    buffer_format: u32,
     image: Image,
     bytes: Vec<u8>,
     lockable: bool,
+    levels: u32,
+    initial: Initial,
 ) -> Result<*mut Resource, i32> {
     let d = unsafe { &mut *device };
-    let cost = image.bytes() + bytes.len();
-    if charged(pool) {
-        if d.memory + cost > device::BUDGET {
-            return Err(VIDEO_MEMORY);
-        }
+    // Even with original blocks and decoded pixels the largest chain fits 32 bits.
+    let mut cost = image.bytes() + bytes.len();
+    let size = |i: u32| ((image.width >> i).max(1), (image.height >> i).max(1));
+    for i in 1..levels {
+        let (w, h) = size(i);
+        cost += Image::texture_bytes(w, h, image.format, pool, lockable);
+    }
+    // A replacement automatic depth surface is created only after
+    // checking there are no external default-pool references. Reset
+    // retires all old default resources before the next device call.
+    let retained = if initial == Initial::Bound {
+        d.managed_memory
+    } else {
+        d.memory
+    };
+    if charged(pool) && retained + cost > device::BUDGET {
+        return Err(VIDEO_MEMORY);
+    }
+    // Do all fallible work before publishing a handle, charging the
+    // device, or acquiring the device reference.
+    let mut mips = Vec::new();
+    let mut surfaces = Vec::new();
+    mips.try_reserve_exact(levels as usize - 1)
+        .map_err(|_| MEMORY)?;
+    let exposed = if usage & USAGE_AUTOGEN == 0 {
+        levels
+    } else {
+        1
+    };
+    surfaces
+        .try_reserve_exact(exposed as usize - 1)
+        .map_err(|_| MEMORY)?;
+    for i in 1..levels {
+        let (w, h) = size(i);
+        mips.push(Image::texture(w, h, image.format, pool, lockable)?);
     }
     let table = match kind {
         RTYPE_TEXTURE => TEXTURE_METHODS.as_ptr(),
         RTYPE_VERTEXBUFFER => VERTEX_METHODS.as_ptr(),
+        RTYPE_INDEXBUFFER => INDEX_METHODS.as_ptr(),
         _ => SURFACE_METHODS.as_ptr(),
     };
     let this = unsafe { alloc(Layout::new::<Resource>()) }.cast::<Resource>();
     if this.is_null() {
         return Err(MEMORY);
     }
+    for index in 1..exposed {
+        surfaces.push(Level {
+            index,
+            ..Level::new(Owner::Resource(this))
+        });
+    }
     // New textures are entirely dirty for UpdateTexture.
     let dirty = (kind == RTYPE_TEXTURE).then(|| image.whole());
     unsafe {
         this.write(Resource {
             table,
-            refs: AtomicU32::new(1),
-            binds: 0,
+            refs: AtomicU32::new(u32::from(initial == Initial::Caller)),
+            binds: u32::from(initial == Initial::Bound),
             device,
             kind,
             usage,
             pool,
-            fvf,
+            buffer_format,
             image,
             bytes,
             locks: 0,
             dirty,
             lockable,
             level: Level::new(Owner::Resource(this)),
+            mips,
+            surfaces,
+            auto_filter: 2,
+            lod: 0,
             priority: 0,
         });
     }
     if charged(pool) {
         d.memory += cost;
+        if pool == POOL_MANAGED {
+            d.managed_memory += cost;
+        }
     }
-    if pool == POOL_DEFAULT {
-        d.defaults += 1;
+    if initial == Initial::Caller {
+        if pool == POOL_DEFAULT {
+            d.defaults += 1;
+        }
+        unsafe { device::add(device) };
     }
-    unsafe { device::add(device) };
     Ok(this)
 }
 
@@ -229,10 +383,13 @@ unsafe fn destroy(this: *mut Resource) {
     unsafe {
         let d = &mut *(*this).device;
         if charged((*this).pool) {
-            d.memory -= (*this).image.bytes() + (*this).bytes.len();
-        }
-        if (*this).pool == POOL_DEFAULT {
-            d.defaults -= 1;
+            let cost = (*this).image.bytes()
+                + (*this).bytes.len()
+                + (*this).mips.iter().map(Image::bytes).sum::<usize>();
+            d.memory -= cost;
+            if (*this).pool == POOL_MANAGED {
+                d.managed_memory -= cost;
+            }
         }
         core::ptr::drop_in_place(this);
         dealloc(this.cast(), Layout::new::<Resource>());
@@ -263,6 +420,10 @@ pub(super) unsafe extern "system" fn add(this: *mut Resource) -> u32 {
         let previous = (*this).refs.fetch_add(1, Ordering::Relaxed);
         // A bound resource can regain a reference through a Get method.
         if previous == 0 {
+            // Only a getter under the device lock can revive a binding.
+            if (*this).pool == POOL_DEFAULT {
+                (*(*this).device).defaults += 1;
+            }
             device::add((*this).device);
         }
         previous + 1
@@ -274,8 +435,13 @@ pub(super) unsafe extern "system" fn release(this: *mut Resource) -> u32 {
         let remaining = {
             let _guard = lock(device);
             let n = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
-            if n == 0 && (*this).binds == 0 {
-                destroy(this);
+            if n == 0 {
+                if (*this).pool == POOL_DEFAULT {
+                    (*device).defaults -= 1;
+                }
+                if (*this).binds == 0 {
+                    destroy(this);
+                }
             }
             n
         };
@@ -322,7 +488,7 @@ unsafe extern "system" fn texture_query(
         )
     }
 }
-unsafe extern "system" fn vertex_query(
+unsafe extern "system" fn buffer_query(
     this: *mut Resource,
     id: *const Guid,
     out: *mut usize,
@@ -330,7 +496,15 @@ unsafe extern "system" fn vertex_query(
     unsafe {
         interface(
             this.cast(),
-            &[UNKNOWN, RESOURCE, VERTEX_BUFFER],
+            &[
+                UNKNOWN,
+                RESOURCE,
+                if (*this).kind == RTYPE_INDEXBUFFER {
+                    INDEX_BUFFER
+                } else {
+                    VERTEX_BUFFER
+                },
+            ],
             id,
             out,
             || {
@@ -369,20 +543,55 @@ unsafe extern "system" fn preload(_: usize) {}
 unsafe extern "system" fn get_type(this: *mut Resource) -> u32 {
     unsafe { (*this).kind }
 }
-// One level: there is no detail to drop.
-unsafe extern "system" fn set_lod(_: *mut Resource, _: u32) -> u32 {
-    0
+unsafe extern "system" fn set_lod(this: *mut Resource, value: u32) -> u32 {
+    unsafe {
+        let _guard = lock((*this).device);
+        if (*this).pool != POOL_MANAGED {
+            return 0;
+        }
+        let lod = value.min((*this).visible_last());
+        core::mem::replace(&mut (*this).lod, lod)
+    }
 }
-unsafe extern "system" fn get_lod(_: *mut Resource) -> u32 {
-    0
+unsafe extern "system" fn get_lod(this: *mut Resource) -> u32 {
+    unsafe {
+        let _guard = lock((*this).device);
+        (*this).lod
+    }
 }
-unsafe extern "system" fn level_count(_: *mut Resource) -> u32 {
-    1
+unsafe extern "system" fn level_count(this: *mut Resource) -> u32 {
+    unsafe {
+        let _guard = lock((*this).device);
+        (*this).visible_last() + 1
+    }
 }
-unsafe extern "system" fn autogen_filter(_: *mut Resource) -> u32 {
-    2 // D3DTEXF_LINEAR, the documented default
+unsafe extern "system" fn set_autogen_filter(this: *mut Resource, filter: u32) -> i32 {
+    unsafe {
+        let _guard = lock((*this).device);
+        if (*this).usage & USAGE_AUTOGEN == 0 {
+            return OK;
+        }
+        if !matches!(filter, 1 | 2) {
+            return INVALID;
+        }
+        (*this).image.changed |= (*this).auto_filter != filter;
+        (*this).auto_filter = filter;
+    }
+    OK
 }
-unsafe extern "system" fn generate_mips(_: *mut Resource) {}
+unsafe extern "system" fn autogen_filter(this: *mut Resource) -> u32 {
+    unsafe {
+        let _guard = lock((*this).device);
+        (*this).auto_filter
+    }
+}
+unsafe extern "system" fn generate_mips(this: *mut Resource) {
+    unsafe {
+        let device = (*this).device;
+        let _guard = lock(device);
+        (*this).generate(&mut (*device).coverage);
+    }
+}
 
 fn describe(image: &Image, kind: u32, usage: u32, pool: u32) -> SurfaceDesc {
     SurfaceDesc {
@@ -401,12 +610,16 @@ unsafe extern "system" fn level_desc(
     level: u32,
     out: *mut SurfaceDesc,
 ) -> i32 {
-    if level != 0 {
-        return INVALID;
-    }
     unsafe {
+        let _guard = lock((*this).device);
         let r = &*this;
-        write(out, describe(&r.image, RTYPE_SURFACE, r.usage, r.pool))
+        if level > r.visible_last() {
+            return INVALID;
+        }
+        write(
+            out,
+            describe(r.image_at(level), RTYPE_SURFACE, r.usage, r.pool),
+        )
     }
 }
 unsafe extern "system" fn surface_level(
@@ -419,16 +632,19 @@ unsafe extern "system" fn surface_level(
     }
     unsafe {
         out.write(core::ptr::null_mut());
-        if level != 0 {
+        let _guard = lock((*this).device);
+        let Some(surface) = Resource::surface_at(this, level) else {
             return INVALID;
-        }
+        };
         add(this);
-        out.write(&raw mut (*this).level);
+        out.write(surface);
     }
     OK
 }
 
-/// Locks pixels. Default-pool textures are lockable only when dynamic;
+/// Both texture and surface lock/unlock entry points hold the device
+/// lock through level selection and the lock state transition.
+/// Default-pool textures are lockable only when dynamic;
 /// render targets and the back buffer only when created lockable.
 unsafe fn lock_pixels(
     level: *mut Level,
@@ -437,7 +653,6 @@ unsafe fn lock_pixels(
     flags: u32,
 ) -> i32 {
     unsafe {
-        let _guard = lock(Level::device(level));
         if out.is_null() {
             return INVALID;
         }
@@ -449,32 +664,58 @@ unsafe fn lock_pixels(
             return INVALID;
         }
         let resource = Level::resource(level);
-        if !resource.is_null() && flags & (LOCK_READONLY | LOCK_NO_DIRTY_UPDATE) == 0 {
+        if !resource.is_null()
+            && (*level).index == 0
+            && flags & (LOCK_READONLY | LOCK_NO_DIRTY_UPDATE) == 0
+        {
             dirty(resource, area);
         }
+        image.changed |= flags & LOCK_READONLY == 0;
         image.locked = true;
-        let offset = area[1] as usize * image.width as usize + area[0] as usize;
+        let (pitch, bits) = if let Some(fmt) = compression(image.format) {
+            let pitch = blocks::pitch(image.width, fmt);
+            let offset = area[1] as usize / 4 * pitch + area[0] as usize / 4 * fmt.bytes();
+            if flags & LOCK_READONLY == 0 {
+                image.written = Some(area);
+            }
+            (pitch, image.blocks.as_mut_ptr().add(offset).cast())
+        } else if packed_color(image.format) {
+            let pitch = image.width as usize * 2;
+            let offset = area[1] as usize * pitch + area[0] as usize * 2;
+            if flags & LOCK_READONLY == 0 {
+                image.written = Some(area);
+            }
+            (pitch, image.blocks.as_mut_ptr().add(offset).cast())
+        } else {
+            let offset = area[1] as usize * image.width as usize + area[0] as usize;
+            (
+                image.width as usize * 4,
+                image.pixels.as_mut_ptr().add(offset).cast(),
+            )
+        };
         out.write_unaligned(LockedRect {
-            pitch: (image.width * 4) as i32,
-            bits: image.pixels.as_mut_ptr().add(offset).cast(),
+            pitch: pitch as i32,
+            bits,
         });
     }
     OK
 }
 unsafe fn unlock_pixels(level: *mut Level) -> i32 {
     unsafe {
-        let _guard = lock(Level::device(level));
         let image = &mut *Level::image(level);
         if !image.locked {
             return INVALID;
+        }
+        if let Some(area) = image.written.take() {
+            image.decode_written(area);
         }
         image.locked = false;
     }
     OK
 }
-fn dirty(this: *mut Resource, area: [u32; 4]) {
-    let r = unsafe { &mut *this };
-    r.dirty = Some(match r.dirty {
+unsafe fn dirty(this: *mut Resource, area: [u32; 4]) {
+    let region = unsafe { &mut (*this).dirty };
+    *region = Some(match *region {
         None => area,
         Some(d) => [
             d[0].min(area[0]),
@@ -491,16 +732,22 @@ unsafe extern "system" fn texture_lock(
     rect: *const Rect,
     flags: u32,
 ) -> i32 {
-    if level != 0 {
-        return INVALID;
+    unsafe {
+        let _guard = lock((*this).device);
+        let Some(surface) = Resource::surface_at(this, level) else {
+            return INVALID;
+        };
+        lock_pixels(surface, out, rect, flags)
     }
-    unsafe { lock_pixels(&raw mut (*this).level, out, rect, flags) }
 }
 unsafe extern "system" fn texture_unlock(this: *mut Resource, level: u32) -> i32 {
-    if level != 0 {
-        return INVALID;
+    unsafe {
+        let _guard = lock((*this).device);
+        let Some(surface) = Resource::surface_at(this, level) else {
+            return INVALID;
+        };
+        unlock_pixels(surface)
     }
-    unsafe { unlock_pixels(&raw mut (*this).level) }
 }
 unsafe extern "system" fn add_dirty(this: *mut Resource, rect: *const Rect) -> i32 {
     unsafe {
@@ -564,6 +811,7 @@ unsafe extern "system" fn container(this: *mut Level, id: *const Guid, out: *mut
 }
 unsafe extern "system" fn surface_desc(this: *mut Level, out: *mut SurfaceDesc) -> i32 {
     unsafe {
+        let _guard = lock(Level::device(this));
         let image = &*Level::image(this);
         write(
             out,
@@ -577,13 +825,19 @@ unsafe extern "system" fn surface_lock(
     rect: *const Rect,
     flags: u32,
 ) -> i32 {
-    unsafe { lock_pixels(this, out, rect, flags) }
+    unsafe {
+        let _guard = lock(Level::device(this));
+        lock_pixels(this, out, rect, flags)
+    }
 }
 unsafe extern "system" fn surface_unlock(this: *mut Level) -> i32 {
-    unsafe { unlock_pixels(this) }
+    unsafe {
+        let _guard = lock(Level::device(this));
+        unlock_pixels(this)
+    }
 }
 
-unsafe extern "system" fn vertex_lock(
+unsafe extern "system" fn buffer_lock(
     this: *mut Resource,
     offset: u32,
     size: u32,
@@ -610,7 +864,7 @@ unsafe extern "system" fn vertex_lock(
     }
     OK
 }
-unsafe extern "system" fn vertex_unlock(this: *mut Resource) -> i32 {
+unsafe extern "system" fn buffer_unlock(this: *mut Resource) -> i32 {
     unsafe {
         let _guard = lock((*this).device);
         if (*this).locks == 0 {
@@ -631,7 +885,7 @@ unsafe extern "system" fn vertex_desc(this: *mut Resource, out: *mut VertexBuffe
                 usage: r.usage,
                 pool: r.pool,
                 size: r.bytes.len() as u32,
-                fvf: r.fvf,
+                fvf: r.buffer_format,
             },
         )
     }
@@ -652,7 +906,7 @@ static TEXTURE_METHODS: [Method; 22] = [
     Method(set_lod as _),
     Method(get_lod as _),
     Method(level_count as _),
-    Method(no2 as _), // SetAutoGenFilterType
+    Method(set_autogen_filter as _),
     Method(autogen_filter as _),
     Method(generate_mips as _),
     Method(level_desc as _),
@@ -680,22 +934,42 @@ static SURFACE_METHODS: [Method; 17] = [
     Method(no2 as _), // GetDC
     Method(no2 as _), // ReleaseDC
 ];
-static VERTEX_METHODS: [Method; 14] = [
-    Method(vertex_query as _),
-    Method(add as _),
-    Method(release as _),
-    Method(get_device as _),
-    Method(no5 as _), // SetPrivateData
-    Method(missing_data as _),
-    Method(missing_free as _),
-    Method(set_priority as _),
-    Method(get_priority as _),
-    Method(preload as _),
-    Method(get_type as _),
-    Method(vertex_lock as _),
-    Method(vertex_unlock as _),
-    Method(vertex_desc as _),
-];
+unsafe extern "system" fn index_desc(this: *mut Resource, out: *mut IndexBufferDesc) -> i32 {
+    unsafe {
+        let r = &*this;
+        write(
+            out,
+            IndexBufferDesc {
+                format: r.buffer_format,
+                kind: RTYPE_INDEXBUFFER,
+                usage: r.usage,
+                pool: r.pool,
+                size: r.bytes.len() as u32,
+            },
+        )
+    }
+}
+
+static INDEX_METHODS: [Method; 14] = buffer_methods(Method(index_desc as _));
+static VERTEX_METHODS: [Method; 14] = buffer_methods(Method(vertex_desc as _));
+const fn buffer_methods(desc: Method) -> [Method; 14] {
+    [
+        Method(buffer_query as _),
+        Method(add as _),
+        Method(release as _),
+        Method(get_device as _),
+        Method(no5 as _), // SetPrivateData
+        Method(missing_data as _),
+        Method(missing_free as _),
+        Method(set_priority as _),
+        Method(get_priority as _),
+        Method(preload as _),
+        Method(get_type as _),
+        Method(buffer_lock as _),
+        Method(buffer_unlock as _),
+        desc,
+    ]
+}
 
 // Device entry points that create or copy resources.
 
@@ -716,11 +990,12 @@ pub(super) unsafe extern "system" fn create_texture(
     unsafe {
         out.write(core::ptr::null_mut());
         let _guard = lock(device);
-        // A full chain (levels 0) is accepted only when it has one level.
-        let single = levels == 1 || (levels == 0 && width == 1 && height == 1);
+        let full = width.max(height).max(1).ilog2() + 1;
+        let auto = usage & USAGE_AUTOGEN != 0;
         let invalid = !shared.is_null()
-            || !single
-            || usage & !(USAGE_RENDERTARGET | USAGE_DYNAMIC) != 0
+            || levels > full
+            || (auto && (levels > 1 || pool == POOL_SYSTEMMEM))
+            || usage & !(USAGE_RENDERTARGET | USAGE_DYNAMIC | USAGE_AUTOGEN) != 0
             || (usage & USAGE_RENDERTARGET != 0 && pool != POOL_DEFAULT)
             || (usage & USAGE_DYNAMIC != 0 && pool == POOL_MANAGED)
             || (pool == POOL_SCRATCH && usage != 0)
@@ -728,11 +1003,25 @@ pub(super) unsafe extern "system" fn create_texture(
         if invalid {
             return INVALID;
         }
-        let image = match Image::new(width, height, format) {
+        let compressed = compression(format).is_some();
+        let sampled_only = compressed || packed_color(format);
+        if (compressed && (width | height) & 3 != 0)
+            || (sampled_only && usage & USAGE_RENDERTARGET != 0)
+        {
+            return INVALID;
+        }
+        let lockable = pool != POOL_DEFAULT || usage & USAGE_DYNAMIC != 0;
+        let image = match Image::texture(width, height, format, pool, lockable) {
             Ok(image) => image,
             Err(e) => return e,
         };
-        let lockable = pool != POOL_DEFAULT || usage & USAGE_DYNAMIC != 0;
+        let levels = if auto && sampled_only {
+            1
+        } else if auto || levels == 0 {
+            full
+        } else {
+            levels
+        };
         match make(
             device,
             RTYPE_TEXTURE,
@@ -742,6 +1031,8 @@ pub(super) unsafe extern "system" fn create_texture(
             image,
             Vec::new(),
             lockable,
+            levels,
+            Initial::Caller,
         ) {
             Ok(r) => {
                 out.write(r);
@@ -752,11 +1043,11 @@ pub(super) unsafe extern "system" fn create_texture(
     }
 }
 
-pub(super) unsafe extern "system" fn create_vertex_buffer(
+pub(super) unsafe extern "system" fn create_buffer<const INDEX: bool>(
     device: *mut Device,
     length: u32,
     usage: u32,
-    fvf: u32,
+    buffer_format: u32,
     pool: u32,
     out: *mut *mut Resource,
     shared: *mut usize,
@@ -767,8 +1058,11 @@ pub(super) unsafe extern "system" fn create_vertex_buffer(
     unsafe {
         out.write(core::ptr::null_mut());
         let _guard = lock(device);
-        // WRITEONLY, SOFTWAREPROCESSING, DONOTCLIP, POINTS and DYNAMIC.
-        let allowed = 0x8 | 0x10 | 0x20 | 0x40 | USAGE_DYNAMIC;
+        // The SDK signatures differ only in the fourth parameter.
+        if INDEX && !matches!(buffer_format, FMT_INDEX16 | FMT_INDEX32) {
+            return INVALID;
+        }
+        let allowed = 0x8 | 0x10 | USAGE_DYNAMIC | if INDEX { 0 } else { 0x20 | 0x40 };
         if !shared.is_null()
             || length == 0
             || usage & !allowed != 0
@@ -785,13 +1079,19 @@ pub(super) unsafe extern "system" fn create_vertex_buffer(
         bytes.resize(length as usize, 0);
         match make(
             device,
-            RTYPE_VERTEXBUFFER,
+            if INDEX {
+                RTYPE_INDEXBUFFER
+            } else {
+                RTYPE_VERTEXBUFFER
+            },
             usage,
             pool,
-            fvf,
+            buffer_format,
             Image::empty(),
             bytes,
             true,
+            1,
+            Initial::Caller,
         ) {
             Ok(r) => {
                 out.write(r);
@@ -826,6 +1126,8 @@ unsafe fn surface(
             image,
             Vec::new(),
             lockable,
+            1,
+            Initial::Caller,
         ) {
             Ok(r) => {
                 out.write(&raw mut (*r).level);
@@ -835,6 +1137,84 @@ unsafe fn surface(
         }
     }
 }
+unsafe fn depth_surface(
+    device: *mut Device,
+    width: u32,
+    height: u32,
+    format: u32,
+    initial: Initial,
+) -> Result<*mut Level, i32> {
+    if !depth_format(format) {
+        return Err(INVALID);
+    }
+    // A non-lockable depth surface stores one private word per sample,
+    // even for D16. No CPU pitch or packed layout is exposed.
+    let image = Image::storage(width, height, format)?;
+    unsafe {
+        let r = make(
+            device,
+            RTYPE_SURFACE,
+            USAGE_DEPTHSTENCIL,
+            POOL_DEFAULT,
+            0,
+            image,
+            Vec::new(),
+            false,
+            1,
+            initial,
+        )?;
+        Ok(&raw mut (*r).level)
+    }
+}
+
+pub(super) unsafe fn auto_depth(
+    device: *mut Device,
+    p: &PresentParameters,
+) -> Result<*mut Level, i32> {
+    if p.enable_auto_depth_stencil == 0 {
+        return Ok(ptr::null_mut());
+    }
+    unsafe {
+        depth_surface(
+            device,
+            p.back_buffer_width,
+            p.back_buffer_height,
+            p.auto_depth_stencil_format,
+            Initial::Bound,
+        )
+    }
+}
+
+pub(super) unsafe extern "system" fn create_depth(
+    device: *mut Device,
+    width: u32,
+    height: u32,
+    format: u32,
+    samples: u32,
+    quality: u32,
+    _discard: i32,
+    out: *mut *mut Level,
+    shared: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        out.write(ptr::null_mut());
+        if !shared.is_null() || samples != 0 || quality != 0 {
+            return INVALID;
+        }
+        let _guard = lock(device);
+        match depth_surface(device, width, height, format, Initial::Caller) {
+            Ok(level) => {
+                out.write(level);
+                OK
+            }
+            Err(e) => e,
+        }
+    }
+}
+
 pub(super) unsafe extern "system" fn create_render_target(
     device: *mut Device,
     width: u32,
@@ -892,6 +1272,11 @@ pub(super) unsafe extern "system" fn create_offscreen(
 /// Copies `area` of `source` to `target` at `x, y`. Both images are
 /// unlocked; areas are already validated.
 fn copy(source: &Image, area: [u32; 4], target: &mut Image, x: u32, y: u32) {
+    target.changed = true;
+    if let Some(fmt) = compression(source.format) {
+        blocks::copy(fmt, source, area, target, x, y);
+        return;
+    }
     let width = (area[2] - area[0]) as usize;
     let fill = Image::fill(target.format);
     for row in 0..(area[3] - area[1]) {
@@ -901,6 +1286,10 @@ fn copy(source: &Image, area: [u32; 4], target: &mut Image, x: u32, y: u32) {
             &source.pixels[s..s + width],
             &mut target.pixels[t..t + width],
         );
+        if packed_color(source.format) && !target.blocks.is_empty() {
+            target.blocks[t * 2..(t + width) * 2]
+                .copy_from_slice(&source.blocks[s * 2..(s + width) * 2]);
+        }
         if fill == 0 {
             to.copy_from_slice(from);
         } else {
@@ -910,35 +1299,69 @@ fn copy(source: &Image, area: [u32; 4], target: &mut Image, x: u32, y: u32) {
         }
     }
 }
-fn texture(this: *mut Resource) -> Option<&'static mut Resource> {
-    let r = unsafe { this.as_mut()? };
-    (r.kind == RTYPE_TEXTURE).then_some(r)
-}
-
 pub(super) unsafe extern "system" fn update_texture(
     device: *mut Device,
     source: *mut Resource,
     target: *mut Resource,
 ) -> i32 {
     let _guard = unsafe { lock(device) };
-    if source == target {
+    if source == target || source.is_null() || target.is_null() {
         return INVALID;
     }
-    let (Some(s), Some(t)) = (texture(source), texture(target)) else {
-        return INVALID;
-    };
-    if s.pool != POOL_SYSTEMMEM
+    // SAFETY: caller supplies live texture interfaces. Check the owning
+    // device before accessing any state protected by the device lock.
+    unsafe {
+        if (*source).device != device || (*target).device != device {
+            return INVALID;
+        }
+    }
+    let (s, t) = unsafe { (&mut *source, &mut *target) };
+    if s.kind != RTYPE_TEXTURE
+        || t.kind != RTYPE_TEXTURE
+        || s.pool != POOL_SYSTEMMEM
         || t.pool != POOL_DEFAULT
-        || s.image.width != t.image.width
-        || s.image.height != t.image.height
         || s.image.format != t.image.format
-        || s.image.locked
-        || t.image.locked
+        || s.locked()
+        || t.locked()
     {
         return INVALID;
     }
-    if let Some(area) = s.dirty.take() {
-        copy(&s.image, area, &mut t.image, area[0], area[1]);
+    let first = if t.usage & USAGE_AUTOGEN != 0 {
+        // Only copy the matching base. Disregard every lower source level.
+        (0..=s.last()).find(|&i| {
+            let src = s.image_at(i);
+            src.width == t.image.width && src.height == t.image.height
+        })
+    } else {
+        s.last().checked_sub(t.last())
+    };
+    let Some(first) = first else {
+        return INVALID;
+    };
+    let top = s.image_at(first);
+    // Each dimension halves independently, so matching the first
+    // destination level also validates all subsequent extents.
+    if top.width != t.image.width || top.height != t.image.height {
+        return INVALID;
+    }
+    let Some([l, top, r, b]) = s.dirty.take() else {
+        return OK;
+    };
+    let visible = t.visible_last() as usize;
+    for (i, dst) in core::iter::once(&mut t.image)
+        .chain(t.mips.iter_mut().take(visible))
+        .enumerate()
+    {
+        let src = s.image_at(first + i as u32);
+        // Dirty bounds refer to source level zero. Round outwards,
+        // including the last row/column for odd and 1D extents.
+        let area = [
+            l * src.width / s.image.width,
+            top * src.height / s.image.height,
+            (r * src.width).div_ceil(s.image.width),
+            (b * src.height).div_ceil(s.image.height),
+        ];
+        copy(src, area, dst, area[0], area[1]);
     }
     OK
 }
@@ -975,6 +1398,9 @@ pub(super) unsafe extern "system" fn update_surface(
             || y < 0
             || x as u32 + w > t.width
             || y as u32 + h > t.height
+            || (compression(s.format).is_some()
+                && (!s.block_aligned(area)
+                    || !t.block_aligned([x as u32, y as u32, x as u32 + w, y as u32 + h])))
         {
             return INVALID;
         }
@@ -1017,14 +1443,17 @@ pub(super) unsafe extern "system" fn color_fill(
 ) -> i32 {
     unsafe {
         let _guard = lock(device);
-        if target.is_null() || Level::pool(target) != POOL_DEFAULT {
+        if target.is_null()
+            || Level::pool(target) != POOL_DEFAULT
+            || Level::usage(target) == USAGE_DEPTHSTENCIL
+        {
             return INVALID;
         }
         let image = &mut *Level::image(target);
         let Some(area) = image.area(rect) else {
             return INVALID;
         };
-        if image.locked {
+        if image.locked || compression(image.format).is_some() || packed_color(image.format) {
             return INVALID;
         }
         raster::fill(image, area, color);
@@ -1053,6 +1482,8 @@ pub(super) unsafe extern "system" fn stretch_rect(
         };
         if Level::pool(source) != POOL_DEFAULT
             || Level::pool(target) != POOL_DEFAULT
+            || !color_format(s.format)
+            || !color_format(t.format)
             || filter > 2
             || s.locked
             || t.locked

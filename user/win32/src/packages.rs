@@ -96,3 +96,28 @@ pub unsafe extern "system" fn GetPackagesByPackageFamily(
     }
     0
 }
+
+// Processes on this desktop do not have a package identity.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCurrentPackageId(length: *mut u32, _buffer: *mut u8) -> i32 {
+    if length.is_null() { 87 } else { 15700 }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCurrentPackageFullName(length: *mut u32, _name: *mut u16) -> i32 {
+    if length.is_null() { 87 } else { 15700 }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCurrentPackageFamilyName(
+    length: *mut u32,
+    _name: *mut u16,
+) -> i32 {
+    if length.is_null() { 87 } else { 15700 }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCurrentApplicationUserModelId(
+    length: *mut u32,
+    _id: *mut u16,
+) -> i32 {
+    if length.is_null() { 87 } else { 15703 }
+}

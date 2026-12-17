@@ -48,7 +48,7 @@ pub(crate) struct Rtl8139 {
 }
 impl Rtl8139 {
     // Caller owns the PCI function, matching I/O ports and permanent DMA
-    // storage. There is only one instance per boot; NIC IRQs stay masked.
+    // storage for this instance. NIC IRQs stay masked.
     pub(crate) unsafe fn start(adapter: Adapter, pool: &mut DmaPool, memory: &mut PhysicalMemory<'_>) -> Result<Self, u32> {
         let dma = pool.allocate(memory, 32).map_err(|_| 0xc000009au32)?;
         let original_command = adapter.pci.command();

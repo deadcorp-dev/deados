@@ -150,6 +150,16 @@ pub const HOST_COUNT: u32 = 1;
 pub const HOST_DRAW: u32 = 2;
 pub const HOST_CLICK: u32 = 3;
 pub const HOST_SELECTION: u32 = 4;
+/// Query (0), toggle mute (1), or set output percent (2, data).
+/// Zero means unavailable. Otherwise the low byte is percent + 1 and
+/// bit 8 indicates mute.
+pub const HOST_AUDIO: u32 = 9;
+pub const HOST_TASK_ICON: u32 = 10;
+/// Register the shell desktop HWND after registering the taskbar.
+pub const HOST_DESKTOP: u32 = 11;
+/// Private installation service. Parameter 0 probes live media, 1 queries
+/// a target and 2/3 begin/advance a confirmed installation (InstallTarget pointer).
+pub const HOST_INSTALL: u32 = 12;
 
 /// DROPFILES, followed by a double-NUL-terminated file list.
 #[repr(C)]

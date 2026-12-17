@@ -7,6 +7,7 @@ pub enum Icon {
     Network,
     RecycleBin,
     CommandPrompt,
+    Install,
 }
 const DARK: u32 = colorref(58, 57, 55);
 const SHADOW: u32 = colorref(116, 117, 119);
@@ -92,6 +93,30 @@ pub fn render(icon: Icon, background: u32, out: &mut [u32; 32 * 32]) {
             c.rect(13, 20, 4, 2, GREEN);
             c.rect(13, 17, 2, 3, GREEN);
             c.rect(12, 16, 4, 2, GREEN);
+        }
+        Icon::Install => {
+            for y in 0..9 {
+                let x = 6 - y / 2;
+                c.rect(x, 12 + y, 32 - 2 * x, 1, DARK);
+                c.rect(x + 1, 13 + y, 30 - 2 * x, 1, SILVER);
+            }
+            c.bevel(2, 21, 28, 9);
+            c.rect(6, 24, 13, 2, DARK);
+            c.rect(23, 24, 4, 3, SHADOW);
+            c.rect(23, 24, 3, 2, GREEN);
+            c.rect(11, 1, 10, 11, DARK);
+            c.rect(12, 2, 8, 10, GREEN);
+            c.rect(12, 2, 2, 10, colorref(142, 236, 119));
+            for i in 0..10 {
+                c.rect(6+i, 10+i, 20-2*i, 1, DARK);
+                if i < 8 {
+                    c.rect(8+i, 11+i, 16-2*i, 1, GREEN);
+                }
+            }
+            c.rect(12, 10, 8, 2, GREEN);
+            for i in 0..7 {
+                c.rect(9+i, 11+i, 2, 1, colorref(142, 236, 119));
+            }
         }
         Icon::CommandPrompt => {
             c.bevel(1, 3, 30, 25);

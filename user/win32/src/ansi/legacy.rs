@@ -431,3 +431,621 @@ pub unsafe extern "system" fn LCMapStringA(
     }
     r
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindWindowA(class: *const u8, title: *const u8) -> Handle {
+    let Ok(name) = (unsafe { identifier(class) }) else {
+        return 0;
+    };
+    let Ok(caption) = (unsafe { wide(title) }) else {
+        return 0;
+    };
+    unsafe { crate::FindWindowW(id(class, &name), optional(&caption)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClassInfoExA(
+    module: Handle,
+    name: *const u8,
+    out: *mut deados_bindings::WindowClass,
+) -> i32 {
+    unsafe {
+        let Ok(n) = identifier(name) else {
+            SetLastError(87);
+            return 0;
+        };
+        if crate::GetClassInfoExW(module, id(name, &n), out) == 0 {
+            return 0;
+        }
+        (*out).class_name = name.cast();
+        1
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LookupPrivilegeValueA(
+    system: *const u8,
+    name: *const u8,
+    luid: *mut [u32; 2],
+) -> i32 {
+    let system = convert!(system, 0);
+    let name = convert!(name, 0);
+    unsafe { crate::token::LookupPrivilegeValueW(optional(&system), optional(&name), luid) }
+}
+
+// Date/time pictures and the installed locale use the single-byte ACP.
+// Capture "now" once so both passes format the same instant.
+unsafe fn format_ansi(
+    locale: u32,
+    flags: u32,
+    time: *const crate::SystemTime,
+    picture: *const u8,
+    output: *mut u8,
+    capacity: i32,
+    date: bool,
+) -> i32 {
+    if capacity < 0 || (capacity != 0 && output.is_null()) {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let picture = convert!(picture, 0);
+    let mut now = crate::SystemTime::default();
+    let time = if time.is_null() {
+        unsafe { crate::GetLocalTime(&mut now) };
+        &now as *const _
+    } else {
+        time
+    };
+    let render = |out, cap| unsafe {
+        if date {
+            crate::nls::GetDateFormatW(locale, flags, time, optional(&picture), out, cap)
+        } else {
+            crate::nls::GetTimeFormatW(locale, flags, time, optional(&picture), out, cap)
+        }
+    };
+    let n = render(ptr::null_mut(), 0);
+    if n == 0 || capacity == 0 {
+        return n;
+    }
+    if n > capacity {
+        unsafe { SetLastError(122) };
+        return 0;
+    }
+    let mut tmp = Vec::new();
+    if tmp.try_reserve_exact(n as usize).is_err() {
+        unsafe { SetLastError(8) };
+        return 0;
+    }
+    tmp.resize(n as usize, 0);
+    if render(tmp.as_mut_ptr(), n) == 0 {
+        return 0;
+    }
+    for (i, b) in encoded(&tmp).enumerate() {
+        unsafe { output.add(i).write(b) }
+    }
+    n
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDateFormatA(
+    locale: u32,
+    flags: u32,
+    time: *const crate::SystemTime,
+    picture: *const u8,
+    output: *mut u8,
+    capacity: i32,
+) -> i32 {
+    unsafe { format_ansi(locale, flags, time, picture, output, capacity, true) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetTimeFormatA(
+    locale: u32,
+    flags: u32,
+    time: *const crate::SystemTime,
+    picture: *const u8,
+    output: *mut u8,
+    capacity: i32,
+) -> i32 {
+    unsafe { format_ansi(locale, flags, time, picture, output, capacity, false) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetLogicalDriveStringsA(count: u32, output: *mut u8) -> u32 {
+    let mut names = [0u16; 26 * 4 + 1];
+    let n = unsafe { crate::GetLogicalDriveStringsW(names.len() as u32, names.as_mut_ptr()) };
+    if n == 0 {
+        return 0;
+    }
+    if count <= n {
+        return n + 1;
+    }
+    if output.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    for (i, &u) in names[..=n as usize].iter().enumerate() {
+        unsafe { output.add(i).write(u as u8) }
+    }
+    n
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetVolumeInformationA(
+    root: *const u8,
+    label: *mut u8,
+    n: u32,
+    serial: *mut u32,
+    max: *mut u32,
+    flags: *mut u32,
+    fs: *mut u8,
+    m: u32,
+) -> i32 {
+    let root = convert!(root, 0);
+    let mut volume = [0u16; 33];
+    let mut system = [0u16; 32];
+    let out = if label.is_null() {
+        ptr::null_mut()
+    } else {
+        volume.as_mut_ptr()
+    };
+    let kind = if fs.is_null() {
+        ptr::null_mut()
+    } else {
+        system.as_mut_ptr()
+    };
+    unsafe {
+        if crate::GetVolumeInformationW(
+            optional(&root),
+            out,
+            n.min(33),
+            serial,
+            max,
+            flags,
+            kind,
+            m.min(32),
+        ) == 0
+        {
+            return 0;
+        }
+        if !label.is_null() {
+            copy(
+                &volume[..volume.iter().position(|&x| x == 0).unwrap()],
+                label,
+                n,
+            );
+        }
+        if !fs.is_null() {
+            copy(
+                &system[..system.iter().position(|&x| x == 0).unwrap()],
+                fs,
+                m,
+            );
+        }
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetComputerNameA(output: *mut u8, length: *mut u32) -> i32 {
+    if length.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut tmp = [0u16; 16];
+    let mut n = unsafe { length.read() }.min(16);
+    let dst = if output.is_null() {
+        ptr::null_mut()
+    } else {
+        tmp.as_mut_ptr()
+    };
+    unsafe {
+        if crate::system_profile::GetComputerNameW(dst, &mut n) == 0 {
+            if crate::GetLastError() == 111 {
+                length.write(n);
+            }
+            return 0;
+        }
+        copy(&tmp[..n as usize], output, n + 1);
+        length.write(n);
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsDBCSLeadByte(byte: u8) -> i32 {
+    unsafe { crate::nls::IsDBCSLeadByteEx(0, byte) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetFileAttributesA(path: *const u8, flags: u32) -> i32 {
+    let p = convert!(path, 0);
+    unsafe { crate::SetFileAttributesW(optional(&p), flags) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetPropA(hwnd: Handle, name: *const u8) -> Handle {
+    let Ok(n) = (unsafe { identifier(name) }) else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    unsafe { crate::GetPropW(hwnd, id(name, &n)) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindWindowExA(
+    parent: Handle,
+    after: Handle,
+    class: *const u8,
+    title: *const u8,
+) -> Handle {
+    let Ok(n) = (unsafe { identifier(class) }) else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    let caption = convert!(title, 0);
+    unsafe { crate::FindWindowExW(parent, after, id(class, &n), optional(&caption)) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadImageA(
+    module: Handle,
+    name: *const u8,
+    kind: u32,
+    w: i32,
+    h: i32,
+    flags: u32,
+) -> Handle {
+    let Ok(n) = (unsafe { identifier(name) }) else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    unsafe { crate::pointer::LoadImageW(module, id(name, &n), kind, w, h, flags) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsDialogMessageA(hwnd: Handle, msg: *mut Message) -> i32 {
+    unsafe { crate::IsDialogMessageW(hwnd, msg) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TranslateAcceleratorA(
+    hwnd: Handle,
+    table: Handle,
+    msg: *mut Message,
+) -> i32 {
+    unsafe { crate::TranslateAcceleratorW(hwnd, table, msg) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetClassLongA(hwnd: Handle, index: i32, value: i32) -> u32 {
+    unsafe { crate::SetClassLongW(hwnd, index, value) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowTextLengthA(hwnd: Handle) -> i32 {
+    unsafe { crate::GetWindowTextLengthW(hwnd) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegCreateKeyExA(
+    root: Handle,
+    name: *const u8,
+    reserved: u32,
+    class: *mut u8,
+    options: u32,
+    access: u32,
+    security: *const c_void,
+    result: *mut Handle,
+    disposition: *mut u32,
+) -> i32 {
+    let key = match unsafe { wide(name) } {
+        Ok(v) => v,
+        Err(e) => return e as i32,
+    };
+    let mut class = match unsafe { wide(class) } {
+        Ok(v) => v,
+        Err(e) => return e as i32,
+    };
+    let class = if class.is_empty() {
+        ptr::null_mut()
+    } else {
+        class.as_mut_ptr()
+    };
+    unsafe {
+        crate::advapi::RegCreateKeyExW(
+            root,
+            optional(&key),
+            reserved,
+            class,
+            options,
+            access,
+            security,
+            result,
+            disposition,
+        )
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegDeleteValueA(key: Handle, name: *const u8) -> i32 {
+    match unsafe { wide(name) } {
+        Ok(v) => unsafe { crate::advapi::RegDeleteValueW(key, optional(&v)) },
+        Err(e) => e as i32,
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegQueryInfoKeyA(
+    key: Handle,
+    class: *mut u8,
+    class_size: *mut u32,
+    reserved: *mut u32,
+    subkeys: *mut u32,
+    max_subkey: *mut u32,
+    max_class: *mut u32,
+    values: *mut u32,
+    max_name: *mut u32,
+    max_data: *mut u32,
+    security: *mut u32,
+    last_write: *mut u64,
+) -> i32 {
+    if !class.is_null() {
+        return if class_size.is_null() || !reserved.is_null() {
+            87
+        } else {
+            50
+        };
+    }
+    unsafe {
+        crate::advapi::RegQueryInfoKeyW(
+            key,
+            ptr::null_mut(),
+            class_size,
+            reserved,
+            subkeys,
+            max_subkey,
+            max_class,
+            values,
+            max_name,
+            max_data,
+            security,
+            last_write,
+        )
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindExecutableA(
+    file: *const u8,
+    directory: *const u8,
+    out: *mut u8,
+) -> Handle {
+    if file.is_null() || out.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let file = convert!(file, 0);
+    let directory = convert!(directory, 0);
+    let mut path = [0u16; 260];
+    let length = unsafe {
+        crate::full_path::SearchPathW(
+            optional(&directory),
+            file.as_ptr(),
+            ptr::null(),
+            260,
+            path.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    } as usize;
+    if length == 0 {
+        return 2;
+    }
+    if length >= 260 {
+        unsafe { SetLastError(206) };
+        return 0;
+    }
+    if length < 4
+        || !encoded(&path[length - 4..length])
+            .map(|b| b.to_ascii_lowercase())
+            .eq(b".exe".iter().copied())
+    {
+        unsafe { SetLastError(1155) };
+        return 31;
+    }
+    unsafe {
+        copy(&path[..length], out, 260);
+    }
+    33
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetEnvironmentStringsA() -> *mut u8 {
+    unsafe { GetEnvironmentStrings() }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowLongPtrA(hwnd: Handle, index: i32) -> isize {
+    unsafe { crate::GetWindowLongPtrW(hwnd, index) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowLongPtrA(hwnd: Handle, index: i32, value: isize) -> isize {
+    unsafe { crate::SetWindowLongPtrW(hwnd, index, value) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenMutexA(access: u32, inherit: i32, name: *const u8) -> Handle {
+    let n = convert!(name, 0);
+    unsafe { crate::synchronization::OpenMutexW(access, inherit, optional(&n)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MoveFileA(from: *const u8, to: *const u8) -> i32 {
+    let from = convert!(from, 0);
+    let to = convert!(to, 0);
+    unsafe { crate::files::MoveFileW(optional(&from), optional(&to)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadBitmapA(instance: Handle, name: *const u8) -> Handle {
+    match unsafe { identifier(name) } {
+        Ok(n) => unsafe { crate::pointer::LoadBitmapW(instance, id(name, &n)) },
+        Err(e) => {
+            unsafe { SetLastError(e) };
+            0
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AppendMenuA(
+    menu: Handle, flags: u32, item: usize, text: *const u8,
+) -> i32 {
+    // Bitmap, owner-draw and separator entries do not carry a string.
+    if flags & (4 | 0x100 | 0x800) != 0 {
+        return unsafe { crate::menu::AppendMenuW(menu, flags, item, text.cast()) };
+    }
+    let label = convert!(text, 0);
+    unsafe { crate::menu::AppendMenuW(menu, flags, item, optional(&label)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDiskFreeSpaceExA(
+    directory: *const u8, available: *mut u64, total: *mut u64, free: *mut u64,
+) -> i32 {
+    let path = convert!(directory, 0);
+    unsafe { crate::GetDiskFreeSpaceExW(optional(&path), available, total, free) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindResourceExA(
+    module: Handle, kind: *const u8, name: *const u8, language: u16,
+) -> Handle {
+    unsafe {
+        let (Ok(n), Ok(k)) = (identifier(name), identifier(kind)) else {
+            SetLastError(87);
+            return 0;
+        };
+        crate::resources::FindResourceExW(module, id(kind, &k), id(name, &n), language)
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ModifyMenuA(
+    menu: Handle,
+    item: u32,
+    flags: u32,
+    id: usize,
+    text: *const u8,
+) -> i32 {
+    if flags & (4 | 0x100 | 0x800) != 0 {
+        return unsafe { crate::menu::ModifyMenuW(menu, item, flags, id, text.cast()) };
+    }
+    let s = convert!(text, 0);
+    unsafe { crate::menu::ModifyMenuW(menu, item, flags, id, optional(&s)) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegDeleteKeyA(key: Handle, name: *const u8) -> i32 {
+    let name = match unsafe { wide(name) } {
+        Ok(v) => v,
+        Err(e) => return e as i32,
+    };
+    unsafe { crate::advapi::RegDeleteKeyW(key, optional(&name)) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegEnumKeyA(
+    key: Handle,
+    index: u32,
+    name: *mut u8,
+    mut count: u32,
+) -> i32 {
+    unsafe {
+        RegEnumKeyExA(
+            key,
+            index,
+            name,
+            &mut count,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegSetValueA(
+    key: Handle,
+    name: *const u8,
+    kind: u32,
+    data: *const u8,
+    size: u32,
+) -> i32 {
+    let name = match unsafe { wide(name) } {
+        Ok(v) => v,
+        Err(e) => return e as i32,
+    };
+    let value = match unsafe { wide(data) } {
+        Ok(v) => v,
+        Err(e) => return e as i32,
+    };
+    unsafe { crate::advapi::RegSetValueW(key, optional(&name), kind, optional(&value), size) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegQueryValueA(
+    key: Handle,
+    name: *const u8,
+    data: *mut u8,
+    size: *mut i32,
+) -> i32 {
+    let name = match unsafe { wide(name) } {
+        Ok(v) => v,
+        Err(e) => return e as i32,
+    };
+    unsafe { query_default(key, optional(&name), data, size, true) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegQueryValueW(
+    key: Handle,
+    name: *const u16,
+    data: *mut u16,
+    size: *mut i32,
+) -> i32 {
+    unsafe { query_default(key, name, data.cast(), size, false) }
+}
+unsafe fn query_default(
+    key: Handle,
+    name: *const u16,
+    data: *mut u8,
+    size: *mut i32,
+    ansi: bool,
+) -> i32 {
+    let mut target = key;
+    let open = !name.is_null() && unsafe { *name } != 0;
+    unsafe {
+        if open {
+            let status = crate::RegOpenKeyExW(key, name, 0, 1, &mut target);
+            if status != 0 {
+                return status;
+            }
+        }
+        let status = if ansi {
+            RegQueryValueExA(
+                target,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                data,
+                size.cast(),
+            )
+        } else {
+            crate::RegQueryValueExW(
+                target,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                data,
+                size.cast(),
+            )
+        };
+        if open {
+            crate::RegCloseKey(target);
+        }
+        if status == 2 && !size.is_null() {
+            let unit = if ansi { 1 } else { 2 };
+            let cap = size.read();
+            size.write(unit);
+            if !data.is_null() {
+                if cap < unit {
+                    return 234;
+                }
+                data.write_bytes(0, unit as usize)
+            }
+            return 0;
+        }
+        status
+    }
+}

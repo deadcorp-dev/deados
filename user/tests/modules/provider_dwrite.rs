@@ -1,4 +1,4 @@
-//! Exercise the public base DirectWrite vtables. No drawing or font
+//! Exercise the public DirectWrite vtables. No drawing or font
 //! installation is needed. Family names are read from each local catalog.
 use super::{H, record, w};
 use core::ptr::null;
@@ -20,6 +20,10 @@ macro_rules! com{
         }
     }
 }
+#[path = "dwrite_custom.rs"]
+mod custom;
+#[path = "dwrite_fallback.rs"]
+mod fallback;
 unsafe fn release(h: H) {
     if h != 0 {
         unsafe { com!(h, 2, u32) };
@@ -157,6 +161,7 @@ unsafe fn installed(factory: H, catalog: H) -> u32 {
                 && name[n as usize] == 0
         );
         release(names);
+        failures += fallback::test(name.as_ptr());
         check!(
             "dw-lookup",
             com!(catalog,5,i32,*const u16=>name.as_ptr(),*mut u32=>&mut index,*mut i32=>&mut yes)
@@ -356,6 +361,29 @@ unsafe fn installed(factory: H, catalog: H) -> u32 {
             }
             release(analysis);
         }
+        let slant = [1.0f32, 0.0, -0.25, 1.0, 6.0, 0.0];
+        let mut tilted = 0;
+        check!(
+            "dw-run-shear",
+            com!(factory,23,i32,*const Run=>&run,f32=>1.0,*const f32=>slant.as_ptr(),u32=>4,u32=>0,f32=>4.0,f32=>24.0,*mut H=>&mut tilted)
+                == 0
+                && tilted != 0
+        );
+        if tilted != 0 {
+            let mut area = [0i32; 4];
+            let mut pixels = [0u8; 8192];
+            check!(
+                "dw-run-shear-ink",
+                com!(tilted,3,i32,u32=>1,*mut i32=>area.as_mut_ptr()) == 0
+                    && area[0] < area[2]
+                    && area[1] < area[3]
+                    && area[1] < 24
+                    && com!(tilted,4,i32,u32=>1,*const i32=>area.as_ptr(),*mut u8=>pixels.as_mut_ptr(),u32=>8192)
+                        == 0
+                    && pixels.iter().any(|&v| v != 0)
+            );
+            release(tilted);
+        }
         let mut table: *const u8 = null();
         let mut context = 0;
         let tag = u32::from_le_bytes(*b"head");
@@ -456,6 +484,9 @@ unsafe fn installed(factory: H, catalog: H) -> u32 {
             com!(stream,3,i32,*mut *const u8=>&mut start,u64=>bytes,u64=>1,*mut H=>&mut context)
                 < 0
         );
+        if file_type == 2 && faces == 1 {
+            failures += custom::test(stream);
+        }
         release(stream);
     }
     failures

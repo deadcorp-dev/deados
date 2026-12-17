@@ -163,7 +163,7 @@ pub unsafe extern "system" fn LoadIconW(instance: Handle, name: *const u16) -> H
 pub(super) unsafe fn shared_icon(handle: Handle) -> bool {
     (0..16).any(|i| unsafe { SHARED[i].1 == handle })
 }
-fn application() -> abi::CaptionIcon {
+pub(crate) fn application() -> abi::CaptionIcon {
     let mut p = [0x80000000; 256];
     for y in 1..15 {
         for x in 0..16 {
@@ -314,4 +314,97 @@ pub unsafe extern "system" fn ClipCursor(bounds: *const crate::Rect) -> i32 {
     }
     unsafe { crate::SetLastError(50) };
     0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateCursor(
+    _: Handle,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    and: *const u8,
+    xor: *const u8,
+) -> Handle {
+    if and.is_null() || xor.is_null() {
+        return fail(87);
+    }
+    if width != 16 || height != 16 {
+        return fail(50);
+    }
+    let mut pixels = [0; 256];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let bit = 128 >> (i % 8);
+        let mask = unsafe { and.add(i / 8).read() } & bit;
+        let color = unsafe { xor.add(i / 8).read() } & bit;
+        *pixel = match (mask != 0, color != 0) {
+            (true, true) => return fail(50),
+            (true, false) => 0x80000000,
+            (false, true) => 0xffffff,
+            _ => 0,
+        };
+    }
+    unsafe { create(x as u32, y as u32, &pixels) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FlashWindow(window: Handle, invert: i32) -> i32 {
+    let info = deados_bindings::FlashWindowInfo {
+        size: size_of::<deados_bindings::FlashWindowInfo>() as u32,
+        window: window as _,
+        flags: u32::from(invert != 0),
+        count: 1,
+        timeout: 0,
+    };
+    unsafe { FlashWindowEx(&info) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadBitmapW(instance: Handle, name: *const u16) -> Handle {
+    unsafe { LoadImageW(instance, name, 0, 0, 0, 0) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn _TrackMouseEvent(event: *mut deados_bindings::MouseTracking) -> i32 {
+    unsafe { TrackMouseEvent(event) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCursor() -> Handle {
+    unsafe { ACTIVE }
+}
+
+#[repr(C)]
+pub struct CursorInfo {
+    size: u32,
+    flags: u32,
+    cursor: Handle,
+    position: Point,
+}
+const _: () = {
+    assert!(size_of::<CursorInfo>() == 16 + size_of::<Handle>());
+    assert!(core::mem::offset_of!(CursorInfo, position) == 8 + size_of::<Handle>());
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCursorInfo(info: *mut CursorInfo) -> i32 {
+    if info.is_null() || unsafe { (*info).size } as usize != size_of::<CursorInfo>() {
+        return fail(87);
+    }
+    let mut point = Point { x: 0, y: 0 };
+    let shape = native(abi::CURSOR_POSITION, (&raw mut point) as u64, 1, 0) as usize;
+    let cursor = match shape {
+        0 => 0,
+        1 => return fail(50),
+        id if system_cursor(id) => SYSTEM + id,
+        _ => return fail(998),
+    };
+    unsafe {
+        info.write(CursorInfo {
+            size: size_of::<CursorInfo>() as u32,
+            flags: u32::from(cursor != 0),
+            cursor,
+            position: point,
+        })
+    }
+    1
 }

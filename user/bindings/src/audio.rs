@@ -41,6 +41,12 @@ pub const IID_CLOCK: Uuid = Uuid {
     data3: 0x4a1b,
     data4: [0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7],
 };
+pub const IID_STREAM_VOLUME: Uuid = Uuid {
+    data1: 0x93014887,
+    data2: 0x242d,
+    data3: 0x4068,
+    data4: [0x8a, 0x15, 0xcf, 0x5e, 0x93, 0xb9, 0x0f, 0xe3],
+};
 pub const IID_RENDER: Uuid = Uuid {
     data1: 0xf294acfc,
     data2: 0x3146,
@@ -143,8 +149,18 @@ pub struct RenderVtable {
     pub get: unsafe extern "system" fn(Object, u32, *mut *mut u8) -> i32,
     pub release: unsafe extern "system" fn(Object, u32, u32) -> i32,
 }
+#[repr(C)]
+pub struct StreamVolumeVtable {
+    pub unknown: UnknownVtable,
+    pub count: unsafe extern "system" fn(Object, *mut u32) -> i32,
+    pub set: unsafe extern "system" fn(Object, u32, f32) -> i32,
+    pub get: unsafe extern "system" fn(Object, u32, *mut f32) -> i32,
+    pub set_all: unsafe extern "system" fn(Object, u32, *const f32) -> i32,
+    pub get_all: unsafe extern "system" fn(Object, u32, *mut f32) -> i32,
+}
 const _: () = {
     const P: usize = size_of::<usize>();
+    assert!(size_of::<StreamVolumeVtable>() == 8 * P && offset_of!(StreamVolumeVtable, set_all) == 6 * P);
     assert!(size_of::<WaveFormat>() == 18 && offset_of!(WaveFormat, extra) == 16);
     assert!(size_of::<WaveExtensible>() == 40 && offset_of!(WaveExtensible, subtype) == 24);
     assert!(

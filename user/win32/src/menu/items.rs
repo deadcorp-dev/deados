@@ -20,7 +20,7 @@ const STRING: u32 = 0x40;
 const BITMAP: u32 = 0x80;
 const FTYPE: u32 = 0x100;
 const STATE_BITS: u32 = DISABLED | 8 | 0x1000;
-const TYPE_BITS: u32 = SEPARATOR | OWNERDRAW;
+const TYPE_BITS: u32 = SEPARATOR | OWNERDRAW | super::RADIO | super::RIGHT_JUSTIFY;
 
 fn result(status: Result<(), u32>) -> i32 {
     match status {
@@ -69,6 +69,7 @@ unsafe fn legacy(
         text: Vec::new(),
         submenu: 0,
         data: 0,
+        checks: [0; 2],
     };
     if entry.flags & !(TYPE_BITS | STATE_BITS) != 0 {
         return Err(50);
@@ -78,6 +79,7 @@ unsafe fn legacy(
         let old = &root.items[index.unwrap()];
         entry.submenu = old.submenu;
         entry.data = old.data;
+        entry.checks = old.checks;
     }
     if flags & POPUP != 0 {
         entry.submenu = id;
@@ -167,6 +169,7 @@ unsafe fn change(
     position: bool,
     info: *const Info,
     replace: bool,
+    ansi: bool,
 ) -> Result<(), u32> {
     let (mask, full) = unsafe { header(info) }?;
     let (menu, index) = target(menu, item, position, replace)?;
@@ -179,11 +182,18 @@ unsafe fn change(
             submenu: 0,
             text: Vec::new(),
             data: 0,
+            checks: [0; 2],
         }
     };
     unsafe {
-        if mask & CHECKMARKS != 0 && (!(*info).checked.is_null() || !(*info).unchecked.is_null())
-            || mask & BITMAP != 0 && full && !(*info).bitmap.is_null()
+        if mask & CHECKMARKS != 0 {
+            let checks = [(*info).unchecked as Handle, (*info).checked as Handle];
+            if checks.iter().any(|&h| h != 0 && crate::bitmap::GetObjectType(h) != 7) {
+                return Err(6);
+            }
+            entry.checks = checks;
+        }
+        if mask & BITMAP != 0 && full && !(*info).bitmap.is_null()
         {
             return Err(50);
         }
@@ -209,9 +219,14 @@ unsafe fn change(
         if mask & DATA != 0 {
             entry.data = (*info).data;
         }
-        let string = mask & STRING != 0 || mask & TYPE != 0 && entry.flags & TYPE_BITS == 0;
+        let string = mask & STRING != 0 || mask & TYPE != 0 && entry.flags & (SEPARATOR | OWNERDRAW) == 0;
         if string && !(*info).text.is_null() {
-            entry.text = label((*info).text)?;
+            entry.text = if ansi {
+                let wide = WideName::from_ansi((*info).text.cast())?;
+                label(wide.as_ptr())?
+            } else {
+                label((*info).text)?
+            };
         } else if string || !replace {
             entry.text.clear();
             if entry.flags & OWNERDRAW == 0 {
@@ -229,7 +244,7 @@ pub unsafe extern "system" fn InsertMenuItemW(
     position: i32,
     info: *const Info,
 ) -> i32 {
-    result(unsafe { change(menu, item, position != 0, info, false) })
+    result(unsafe { change(menu, item, position != 0, info, false, false) })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetMenuItemInfoW(
@@ -238,7 +253,26 @@ pub unsafe extern "system" fn SetMenuItemInfoW(
     position: i32,
     info: *const Info,
 ) -> i32 {
-    result(unsafe { change(menu, item, position != 0, info, true) })
+    result(unsafe { change(menu, item, position != 0, info, true, false) })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InsertMenuItemA(
+    menu: Handle,
+    item: u32,
+    position: i32,
+    info: *const Info,
+) -> i32 {
+    result(unsafe { change(menu, item, position != 0, info, false, true) })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetMenuItemInfoA(
+    menu: Handle,
+    item: u32,
+    position: i32,
+    info: *const Info,
+) -> i32 {
+    result(unsafe { change(menu, item, position != 0, info, true, true) })
 }
 
 fn lookup(menu: Handle, item: u32, position: bool) -> Result<Item, u32> {
@@ -278,11 +312,48 @@ pub unsafe extern "system" fn GetMenuStringW(
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetMenuStringA(
+    menu: Handle,
+    item: u32,
+    output: *mut u8,
+    count: i32,
+    flags: u32,
+) -> i32 {
+    if count != 0 && !output.is_null() {
+        unsafe { output.write(0) };
+    }
+    match lookup(menu, item, flags & POSITION != 0) {
+        Ok(entry) => unsafe { copy_label_a(&entry.text, output, count.max(0) as u32) as i32 },
+        Err(e) => fail(e),
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetMenuItemInfoW(
     menu: Handle,
     item: u32,
     position: i32,
     info: *mut Info,
+) -> i32 {
+    unsafe { get_menu_item(menu, item, position, info, false) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetMenuItemInfoA(
+    menu: Handle,
+    item: u32,
+    position: i32,
+    info: *mut Info,
+) -> i32 {
+    unsafe { get_menu_item(menu, item, position, info, true) }
+}
+
+unsafe fn get_menu_item(
+    menu: Handle,
+    item: u32,
+    position: i32,
+    info: *mut Info,
+    ansi: bool,
 ) -> i32 {
     let (mask, full) = match unsafe { header(info) } {
         Ok(fields) => fields,
@@ -311,19 +382,23 @@ pub unsafe extern "system" fn GetMenuItemInfoW(
             (*info).data = entry.data;
         }
         if mask & CHECKMARKS != 0 {
-            (*info).checked = ptr::null_mut();
-            (*info).unchecked = ptr::null_mut();
+            (*info).checked = entry.checks[1] as _;
+            (*info).unchecked = entry.checks[0] as _;
         }
         if full && mask & (TYPE | BITMAP) != 0 {
             (*info).bitmap = ptr::null_mut();
         }
-        if mask & TYPE != 0 && entry.flags & TYPE_BITS != 0 {
+        if mask & TYPE != 0 && entry.flags & (SEPARATOR | OWNERDRAW) != 0 {
             (*info).text = ptr::null_mut();
             (*info).count = 0;
         } else if mask & (STRING | TYPE) != 0 {
             let output = (*info).text;
             let count = if output.is_null() { 0 } else { (*info).count };
-            (*info).count = copy_label(&entry.text, output, count);
+            (*info).count = if ansi {
+                copy_label_a(&entry.text, output.cast(), count)
+            } else {
+                copy_label(&entry.text, output, count)
+            };
         }
     }
     1
@@ -354,4 +429,38 @@ pub unsafe extern "system" fn GetMenuItemRect(
         output.write(rect.unwrap_or_default());
     }
     i32::from(rect.is_some())
+}
+
+unsafe fn copy_label_a(text: &[u16], output: *mut u8, count: u32) -> u32 {
+    let chars = char::decode_utf16(text.iter().copied());
+    if output.is_null() || count == 0 {
+        return chars.count() as u32;
+    }
+    let mut n = 0;
+    for ch in chars.take(count as usize - 1) {
+        let byte = crate::nls::codepage::encode_scalar(ch.unwrap_or('?'));
+        unsafe { output.add(n).write(byte) };
+        n += 1;
+    }
+    unsafe { output.add(n).write(0) };
+    n as u32
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetMenuItemBitmaps(
+    menu: Handle,
+    item: u32,
+    flags: u32,
+    unchecked: Handle,
+    checked: Handle,
+) -> i32 {
+    if flags & !POSITION != 0 {
+        return fail(87);
+    }
+    let mut info: Info = unsafe { core::mem::zeroed() };
+    info.size = size_of::<Info>() as u32;
+    info.mask = CHECKMARKS;
+    info.checked = checked as _;
+    info.unchecked = unchecked as _;
+    unsafe { SetMenuItemInfoW(menu, item, i32::from(flags & POSITION != 0), &info) }
 }

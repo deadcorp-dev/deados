@@ -1,5 +1,6 @@
 """Measure a diskless 1024x768 desktop ISO with QEMU on Linux or WSL."""
 import argparse
+import difflib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,25 @@ import statistics
 import subprocess
 import tempfile
 import time
+
+
+def desktop_header(image):
+    """Validate the QEMU P6 header and leave the file at the first pixel."""
+    header = b"P6\n1024 768\n255\n"
+    size = 1024 * 768 * 3
+    if (image.read(len(header)) != header or
+            os.fstat(image.fileno()).st_size != len(header) + size):
+        raise RuntimeError("Expected a complete 1024x768 RGB scanout")
+    return size
+
+
+def desktop_rgb(screen):
+    with screen.open("rb") as image:
+        size = desktop_header(image)
+        data = image.read()
+    if len(data) != size:
+        raise RuntimeError("Unexpected RGB screenshot length")
+    return data
 
 
 def request(stream, command, **arguments):
@@ -48,11 +68,7 @@ def resize(vm, stream, directory):
     def edge():
         request(stream, "screendump", filename=str(screen))
         # Read the right and bottom borders away from the mouse cursor.
-        header, size, maximum, data = screen.read_bytes().split(b"\n", 3)
-        if (header, size, maximum) != (b"P6", b"1024 768", b"255"):
-            raise RuntimeError(f"Unexpected display {size}")
-        if len(data) != 1024 * 768 * 3:
-            raise RuntimeError(f"Unexpected resize screenshot length {len(data)}")
+        data = desktop_rgb(screen)
         border = bytes.fromhex("808080 404040 3a6ea5")
         row = data[300*3072:301*3072]
         column = b"".join(data[y*3072+1200:y*3072+1203] for y in range(768))
@@ -149,8 +165,8 @@ def exercise(vm, stream, directory):
     def edge(x):
         request(stream, "screendump", filename=str(screen))
         with screen.open("rb") as image:
-            if image.readline() + image.readline() + image.readline() != b"P6\n1024 768\n255\n":
-                raise RuntimeError("expected 1024x768 RGB scanout")
+            # Keep full-frame reads out of the repaint timing loop.
+            desktop_header(image)
             image.seek((558 * 1024 + x) * 3, 1)
             return image.read(12)
 
@@ -211,19 +227,545 @@ def exercise(vm, stream, directory):
           f"nearest-rank p95 {sorted(samples)[37]:.2f} ms")
 
 
+def filtered_tile(col, line):
+    # Wrapped half-LOD draw. Each fine tap contributes its parent texel
+    # at the coarse level, including repeated taps at coarse centers.
+    red = green = blue = 0
+    for x in (col-2, col-1):
+        for y in (line, line+1):
+            u, v = x % 8, y % 4
+            red += 32+24*u + 224-48*(u//2)
+            green += 32+48*v + 224-64*(v//2)
+            blue += 32+24*(u^v) + 224-48*((u//2) ^ (v//2))
+    return bytes((red//16, green//8, blue//8))
+
+
+def draw_capture(path, name):
+    return path.with_name(f"{path.stem}-{name}.png")
+
+
+def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", capture_path=None, frames=None, coverage=None):
+    """Launch a graphics probe on the desktop with standard VGA."""
+    serial = directory / "serial.log"
+    screen = directory / "triangle.ppm"
+    scene = "mesh" if mesh else "triangle"
+    scale = 4 if mesh else 11
+    serial_start = 0
+
+    def wait(pattern, timeout=20, interval=.2):
+        deadline = time.monotonic() + timeout
+        while vm.poll() is None and time.monotonic() < deadline:
+            match = re.search(pattern, serial.read_bytes()[serial_start:].decode(errors="replace"))
+            if match:
+                return match
+            time.sleep(interval)
+        raise RuntimeError(f"Missing guest event {pattern}")
+
+    def input_command(command, delay=.25):
+        result = request(stream, "human-monitor-command", **{"command-line": command})
+        if result:
+            raise RuntimeError(result)
+        time.sleep(delay)
+
+    def key(name):
+        input_command(f"sendkey {name} 75")
+
+    def launch(arguments, program="triangle"):
+        key("meta_l-r")
+        time.sleep(1.7)
+        path = "spc ctrl-a c shift-semicolon backslash " + " ".join(program) + " dot e x e"
+        for name in (path + " " + arguments + " ret").split():
+            key(name)
+
+    wait("compositor present pid=", 300)
+    time.sleep(2)
+    if program in ("apis", "textures", "compute", "standard", "paired"):
+        from lab_gpu import api_report, compute_report, texture_report
+        if program in ("standard", "paired"):
+            log = serial.read_bytes()
+            flags = re.search(rb"deados: boot regions=\d+ modules=\d+ command=([^\r\n]+)", log)
+            required = {b"dev-lab"} if program == "paired" else set()
+            options = {b"dev-lab", b"intel-blt", b"intel-rcs", b"intel-graphics"}
+            if not flags or options.intersection(flags[1].split()) != required:
+                raise RuntimeError(f"Unexpected standard image flags: {flags}")
+            for engine in (b"BLT", b"RCS"):
+                if b"Gen6 " + engine + b" skipped (no Intel panel owner)" not in log:
+                    raise RuntimeError("Missing automatic graphics fallback on VGA")
+            print("Verified boot options", flags[1].decode())
+        serial_start = serial.stat().st_size
+        mode = "standard" if program == "paired" else program
+        launch("spc slash " + " ".join(mode), "api")
+        tag = {"standard": "gen6-api", "textures": "gen6-texture", "apis": "gen6-api", "compute": "gen6-compute"}[mode]
+        pid = wait(rf'debug A pid=(\d+) "{tag} ', 60)[1]
+        status = wait(rf"desktop process exited pid={pid} status=(\d+) mappings_retired=true", 120)[1]
+        events = serial.read_bytes()[serial_start:]
+        for line in events.splitlines():
+            if tag.encode() in line or b"coverage " in line:
+                print(line.decode(errors="replace"))
+        if status != "0":
+            raise RuntimeError(f"API comparison exited with status {status}")
+        if mode == "standard":
+            api_report(events, standard=True)
+            lab = "lab dimensions" if program == "paired" else "lab refusal"
+            print(f"Verified nine standard software profiles, {lab} and process cleanup")
+        elif program == "compute":
+            compute_report(events, reference=True)
+            print("Verified DirectCompute dispatches and process cleanup")
+        elif program == "textures":
+            texture_report(events, reference=True)
+            print("Verified both texture filters and process cleanup")
+        else:
+            api_report(events, reference=True)
+            print("Verified both views for all nine profiles and process cleanup")
+        return
+    if program == "gpu":
+        serial_start = serial.stat().st_size
+        launch("", program)
+        pid = wait(r'debug A pid=(\d+) "GPU suite started"', 60)[1]
+        event = wait(rf'debug A pid={pid} "(?!GPU suite started")([^"]+)"|desktop process exited pid={pid} ', 300)
+        if not event[1] or "passed using software fallback" not in event[1]:
+            # The guest groups missing and mixed paths in one dialog.
+            # Preserve the individual child markers before QEMU teardown.
+            data = serial.read_bytes()[serial_start:].decode(errors="replace")
+            markers = re.findall(r'debug A pid=(\d+) "coverage ([^"]+)"', data)
+            paths = "\n".join(f"pid={child} {path}" for child, path in markers)
+            raise RuntimeError(f"GPU suite failed: {event[0]}\n{paths}")
+        print(event[1])
+        # The debug marker precedes MessageBoxA. Wait for a painted report
+        # and the default button before capturing or sending Enter.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            request(stream, "screendump", filename=str(screen))
+            data = desktop_rgb(screen)
+            def center(y):
+                return data[(y*1024+388)*3:(y*1024+636)*3]
+            ink = bytes(3)
+            body = sum(center(y).count(ink) > 10 for y in range(90, 650, 2))
+            # The button can appear before the text renderer reaches the
+            # final line. Require text in the footer as well.
+            footer = sum(center(y).count(ink) > 10 for y in range(665, 680))
+            if body > 90 and footer >= 5 and any(ink*70 in center(y) for y in range(674, 729)):
+                break
+            time.sleep(.15)
+        else:
+            raise RuntimeError("Graphics report or default button did not appear")
+        if capture_path:
+            request(stream, "screendump", filename=str(capture_path.resolve()), format="png")
+        key("ret")
+        wait(rf"desktop process exited pid={pid} status=2 mappings_retired=true", 30)
+        print("Verified suite dialog dismissal and process cleanup")
+        return
+    if reference is not None:
+        expected = reference.read_text(encoding="ascii").splitlines()
+        if not expected or any(not re.fullmatch(r"\w+=1", line) for line in expected):
+            raise RuntimeError("Check failing or malformed Windows graphics reference results")
+        if program == "d3d" and "dxgi_occluded=1" in expected:
+            hidden = expected.count("dxgi_occluded=1")
+            print(f"Windows reported DXGI_STATUS_OCCLUDED on {hidden} frames. Requiring S_OK in guest.")
+            expected = [line for line in expected if line != "dxgi_occluded=1"]
+        serial_start = serial.stat().st_size
+        launch("", program)
+        pid = wait(r'debug A pid=(\d+) "\w+=[01]\\n"', 60)[1]
+        displayed = False
+        if program == "d3d":
+            input_command("mouse_move -320 -200")
+            # The SDK probe briefly holds its window open after Present.
+            # Check the final screen independently of the staging readback.
+            patch = ((0xcc4411, 0x2277cc), (0x990044, 0x660033))
+            rows = []
+            for y in range(48):
+                row = [0x115500 | y] * 64
+                if y in (5, 6):
+                    row[3:5] = patch[y - 5]
+                rows.append(b"".join(pixel.to_bytes(3, "big") for pixel in row))
+
+            def presented(anchor):
+                stride = 1024 * 3
+                try:
+                    data = desktop_rgb(screen)
+                except RuntimeError:
+                    return False
+                # Anchor on a nonuniform row. A solid strip elsewhere on
+                # the desktop must not hide a second, complete match.
+                hit = data.find(rows[anchor])
+                while hit >= 0:
+                    start = hit - anchor * stride
+                    if (start >= 0 and start % 3 == 0 and start % stride <= stride - len(rows[0])
+                            and all(data.startswith(row, start + y * stride)
+                                    for y, row in enumerate(rows))):
+                        return True
+                    hit = data.find(rows[anchor], hit + 1)
+                return False
+
+            def check_frame(label):
+                event = wait(rf'debug A pid={pid} "{label}=1\\n"|desktop process exited pid={pid} ', 60)
+                if f"{label}=1" in event[0]:
+                    for _ in range(12):
+                        request(stream, "screendump", filename=str(screen))
+                        if presented({"present": 5, "address_present": 18}.get(label, 10)):
+                            return True
+                        time.sleep(.075)
+                return False
+
+            displayed = check_frame("present")
+            if displayed and "triangle_present=1" in expected:
+                # The second Present uses the updated pixel-shader constant.
+                rows = []
+                for y in range(48):
+                    row = [0xff8000] * 64
+                    for x in range(8, 47-y if y >= 8 else 8):
+                        a, b = 2*x-15, 2*y-15
+                        row[x] = (((255*b+64)//128) << 16 | ((255*a+32)//64) << 8 |
+                                  ((64-a-b)*255+32)//64)
+                    rows.append(b"".join(pixel.to_bytes(3, "big") for pixel in row))
+                displayed = check_frame("triangle_present")
+                for name in ("bars", "instances"):
+                    label = name + "_present"
+                    if not displayed or label + "=1" not in expected:
+                        continue
+                    # The second dispatch uses phase 5. Each instance draws
+                    # just the top three rows of its original bar.
+                    rows = [bytearray(64 * 3) for _ in range(48)]
+                    for bar in range(8):
+                        height = (bar ^ 5) + 1
+                        top, x = 40 - 4 * height, 4 + 7 * bar
+                        bottom = 40 if name == "bars" else top + 3
+                        color = bytes((255 * v + 4) // 8 for v in (bar, height, 8 - bar))
+                        for row in rows[top:bottom]:
+                            row[x*3:(x+5)*3] = color * 5
+                    displayed = check_frame(label)
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, name)
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                if displayed and "quad_present=1" in expected:
+                    rows = [b"".join(b"\x00\x80\x7f" if ((x//16) ^ (y//12)) & 1 else b"\x80\x00\x7f"
+                                     for x in range(64)) for y in range(48)]
+                    displayed = check_frame("quad_present")
+                if displayed and "combined_present=1" in expected:
+                    # Add the scaled checker to the transposed detail map.
+                    def combined_color(x, y):
+                        i, j = y // 12, x // 16
+                        odd = (i ^ j) & 1
+                        return bytes((16+32*i+102*(1-odd), 16+32*j+102*odd, 32+48*(i ^ j)))
+
+                    rows = [b"".join(combined_color(x, y) for x in range(64)) for y in range(48)]
+                    displayed = check_frame("combined_present")
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, "combined")
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                if displayed and "uv_present=1" in expected:
+                    # The coordinate texture alternates flat and varying 8x8 blocks.
+                    def lookup_color(x, y):
+                        if not ((x // 8) ^ (y // 8)) & 1:
+                            return bytes((25, 50, 75))
+                        i, j = x // 16, y // 12
+                        return bytes((16+32*i, 16+32*j, 32+48*(i ^ j)))
+
+                    rows = [b"".join(lookup_color(x, y) for x in range(64)) for y in range(48)]
+                    displayed = check_frame("uv_present")
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, "uv")
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                if displayed and "offset_present=1" in expected:
+                    # Per-pixel bias crosses the mip threshold between columns 38 and 39.
+                    def offset_color(x, y):
+                        if x < 39:
+                            u, v = (x//4-8) % 16, (y//6+7) % 8
+                            return bytes((16+8*u, 16+16*v, 32+8*(u ^ v)))
+                        u, v = (x//8-8) % 8, (y//12+7) % 4
+                        return bytes((224-16*u, 224-32*v, 208-16*(u ^ v)))
+
+                    rows = [b"".join(offset_color(x, y) for x in range(64)) for y in range(48)]
+                    displayed = check_frame("offset_present")
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, "offset")
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                if displayed and "address_present=1" in expected:
+                    # Four alternating copies in U, one in-range strip in V.
+                    rows = [bytes((200, 40, 152)) * 64] * 48
+                    for v in range(8):
+                        strip = [bytes((16+8*u, 16+16*v, 32+8*(u ^ v))) for u in range(16)]
+                        row = b"".join(strip[::-1] + strip) * 2
+                        rows[16+2*v:18+2*v] = [row, row]
+                    displayed = check_frame("address_present")
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, "address")
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                if displayed and "mm_present=1" in expected:
+                    # Each output pixel averages four texels of the wrapped 16x8 view.
+                    rows = [b"".join(bytes((20+16*x, 24+32*y, 36+16*(x ^ y)))
+                                     for x in range(8)) * 8 for y in range(4)] * 12
+                    displayed = check_frame("mm_present")
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, "mm")
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                if displayed and "array_present=1" in expected:
+                    # Each vertical strip selects a new array layer while U keeps advancing.
+                    rows = [b"".join(bytes((32+40*(x//16)+4*(x//4), 16+6*(y//6), 32+24*(x//16)))
+                                     for x in range(64)) for y in range(48)]
+                    displayed = check_frame("array_present")
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, "array")
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                if displayed and "rt_present=1" in expected:
+                    # An 8x4 draw samples alternate texels on mip 0. Output 1
+                    # swaps red and blue and is copied into the middle slice.
+                    def target_pixel(x, y):
+                        u, v = x//8, y//12
+                        rgb = bytes((36+40*(u//2)+8*u, 22+12*v, 32+24*(u//2)))
+                        return rgb if x < 16 else rgb[::-1]
+
+                    rows = [b"".join(target_pixel(x, y) for x in range(64)) for y in range(48)]
+                    displayed = check_frame("rt_present")
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, "rt")
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                for name in ("ids", "texels", "filtered", "dimensions", "fetch", "create", "ten", "ten1"):
+                    label = name + "_present"
+                    if not displayed or label + "=1" not in expected:
+                        continue
+                    # Reconstruct the grids independently from cell coordinates.
+                    rows = [bytearray(64 * 3) for _ in range(48)]
+                    for line in range(4):
+                        for col in range(8):
+                            if name == "texels":
+                                # Mip 1 with the pixel shader's half-red tint.
+                                rgb = bytes((20+12*col, 25+48*line, 213-24*(col ^ line)))
+                            elif name == "filtered":
+                                rgb = filtered_tile(col, line)
+                            elif name == "dimensions":
+                                # Rows beyond the view still report the two visible levels.
+                                w, h = (8 >> line, 4 >> line) if line < 2 else (0, 0)
+                                rgb = bytes((12*w, 48*h, 64*2))
+                            else:
+                                channels = ((col, 8-2*line, 8-col) if name in ("ids", "create", "ten", "ten1")
+                                            else (col ^ 7, 2*line, col ^ line))
+                                rgb = bytes((255*v+4)//8 for v in channels)
+                            x, y = 8*col+1, 8*line+9
+                            for row in rows[y:y+6]:
+                                row[x*3:(x+6)*3] = rgb * 6
+                    displayed = check_frame(label)
+                    if displayed and capture_path:
+                        path = draw_capture(capture_path, name)
+                        request(stream, "screendump", filename=str(path.resolve()), format="png")
+                if displayed and "cube_present=1" in expected:
+                    def cube_frame(label):
+                        event = wait(rf'debug A pid={pid} "{label}=1\\n"|desktop process exited pid={pid} ', 100)
+                        if f"{label}=1" not in event[0]:
+                            return None
+                        for _ in range(10):
+                            request(stream, "screendump", filename=str(screen))
+                            data = desktop_rgb(screen)
+                            def pixel(x, y):
+                                at = ((244+y)*1024+344+x)*3
+                                return data[at:at+3]
+                            navy = b"\x0c\x12\x22"
+                            samples = tuple(pixel(x, y) for y in range(4, 240, 8)
+                                            for x in range(4, 320, 8))
+                            if (pixel(0, 0) == pixel(319, 239) == navy and
+                                    300 < samples.count(navy) < 1100 and len(set(samples)) > 20):
+                                return samples
+                            time.sleep(.045)
+                        return None
+
+                    first = cube_frame("cube_first")
+                    if frames and first is not None:
+                        # Capture each presented pose from the emulated display.
+                        # The guest pauses briefly after emitting each marker.
+                        frames.mkdir()
+                        for i, marker in enumerate(line for line in expected if line.startswith("pose_")):
+                            event = wait(rf'debug A pid={pid} "{marker}\\n"|desktop process exited pid={pid} ',
+                                         timeout=30, interval=.01)
+                            if marker not in event[0]:
+                                raise RuntimeError(f"Missed cube pose {i}")
+                            time.sleep(.025)
+                            path = frames.resolve() / f"{i:02d}.png"
+                            request(stream, "screendump", filename=str(path), format="png")
+                    last = cube_frame("cube_present")
+                    displayed = first is not None and last is not None and first != last
+                    if not displayed:
+                        print("Cube frame visibility", first is not None, last is not None)
+                if displayed and capture_path:
+                    request(stream, "screendump", filename=str(capture_path.resolve()), format="png")
+        exit_event = wait(rf"desktop process exited pid={pid} status=(\d+) mappings_retired=true", 60)
+        data = serial.read_bytes()[serial_start:].decode(errors="replace")
+        actual = re.findall(rf'debug A pid={pid} "([^"\\]+)\\n"', data)
+        # WARP advertises the complete optional compute profile. DeadOS only
+        # executes a subset, so require a negative answer on the guest.
+        limited = program == "d3d" and "compute_advertised=1" in expected
+        if limited:
+            expected[expected.index("compute_advertised=1")] = "compute_advertised=0"
+        if actual != expected or exit_event[1] != "0":
+            diff = difflib.unified_diff(expected, actual, "Windows", "DeadOS", lineterm="")
+            raise RuntimeError(f"{program} probe exit {exit_event[1]}\n" + "\n".join(diff))
+        if program == "d3d" and not displayed:
+            raise RuntimeError("DXGI back buffer did not reach the 1024x768 screen")
+        if coverage:
+            # Standard VGA has no Intel render engine. A hardware-mode test
+            # here must prove fallback and must never claim a GPU readback.
+            expected_path = "reference tile" if coverage == "reference" else "software fallback"
+            for api in (("D3D9", "D3D") if program == "d3d" else ("GL",)):
+                paths = re.findall(rf'debug A pid={pid} "coverage {api} ([^"]+)"', data)
+                expected = [expected_path, "canvas " + expected_path, "raster " + expected_path]
+                if "gradient_all_pixels=1" in actual or api in ("D3D9", "D3D"):
+                    expected.append("affine " + expected_path)
+                    print("Checking affine RGB", api, expected_path)
+                expected.append("texture " + expected_path)
+                expected.append("linear " + expected_path)
+                # A failed sampler retires on the first attempt, which
+                # can precede the varying-alpha draw. A successful sampler
+                # must reach that draw for each filter.
+                for label in ("texture alpha ", "linear alpha "):
+                    if coverage == "reference" or label + expected_path in paths:
+                        expected.append(label + expected_path)
+                expected.append("project " + expected_path)
+                expected.append("project linear " + expected_path)
+                expected.append("mip " + expected_path)
+                expected.append("reduce " + expected_path)
+                if api in ("D3D9", "D3D") or (api == "GL" and "s3tc_quad=1" in actual):
+                    expected.append("blocks " + expected_path)
+                    print("Checking DXT sampling", api, expected_path)
+                if api in ("D3D9", "D3D") or (api == "GL" and
+                        ("srgb_point=1" in actual or "srgb_second_pass=1" in actual)):
+                    expected.append("srgb " + expected_path)
+                    print("Checking sRGB sampling", api, expected_path)
+                if api == "GL" and "z_shadow_direct=1" in actual:
+                    expected.extend(["depth fetch " + expected_path, "shadow fetch " + expected_path])
+                if api in ("D3D9", "D3D") or (api == "GL" and "pair_swap=1" in actual):
+                    expected.append("multi " + expected_path)
+                    expected.append("pixel " + expected_path)
+                    print("Checking two texture reads and fragment arithmetic", api, expected_path)
+                if api == "D3D":
+                    expected.append("fetch " + expected_path)
+                    expected.append("block fetch " + expected_path)
+                    expected.append("words " + expected_path)
+                    expected.append("pair " + expected_path)
+                    expected.append("float " + expected_path)
+                    if coverage == "reference" or "raw " + expected_path in paths:
+                        expected.append("raw " + expected_path)
+                    print("Checking integer and floating-point compute", expected_path)
+                print("Checking affine, mipmapped and perspective RGBA sampling", api, expected_path)
+                if sorted(paths) != sorted(expected):
+                    raise RuntimeError(f"Expected {api} {expected}, got {paths}")
+                print(f"Verified {api} 32x32, 64x64 and signed raster {expected_path}")
+        print(f"Matched {len(actual) - int(limited)} Windows {program} results and verified process cleanup")
+        if limited:
+            print("Verified optional compute support is advertised by WARP and not advertised by DeadOS")
+        return
+
+    def capture():
+        request(stream, "screendump", filename=str(screen))
+        data = desktop_rgb(screen)
+        # Check each enlarged sample in the centered client.
+        rows = [data[(y*1024+336)*3:(y*1024+688)*3] for y in range(190, 542)]
+        colors = {b"\x11\x22\x33", b"\xff\0\0", b"\0\xff\0"}
+        pixels = []
+        for y in range(0, 352, scale):
+            if any(row != rows[y] for row in rows[y:y+scale]):
+                raise RuntimeError(f"Incomplete triangle row {y}")
+            for x in range(0, 352*3, scale*3):
+                pixel = rows[y][x:x+3]
+                if rows[y][x:x+scale*3] != pixel * scale:
+                    raise RuntimeError(f"Unexpected triangle tile at {x//3}, {y}")
+                pixels.append(pixel)
+        if mesh:
+            if pixels[0] != bytes([10, 20, 37]) or not 4 <= len(set(pixels)) <= 21:
+                raise RuntimeError("Unexpected mesh shading or background")
+        elif set(pixels) != colors:
+            raise RuntimeError("Missing foreground or background")
+        return pixels
+
+    for _ in range(3):
+        input_command("mouse_move -110 0")
+    prefix = "spc slash m e s h minus " if mesh else "spc slash "
+    launch(prefix + "r e f e r e n c e")
+    pid = wait(rf'debug A pid=(\d+) "{scene} reference frames=1 ')[1]
+    wait(rf'debug A pid={pid} "{scene} reference frames=128 sequence=0 step=127 unique=128', 60)
+    first = capture()
+    time.sleep(.7)
+    if first == capture():
+        raise RuntimeError("Triangle did not rotate")
+    key("spc")
+    time.sleep(.5)
+    paused = capture()
+    time.sleep(.7)
+    if paused != capture():
+        raise RuntimeError("Pause failed")
+    key("r")
+    reset = capture()
+    key("right")
+    if reset == capture():
+        raise RuntimeError("Step failed")
+    key("left")
+    if reset != capture():
+        raise RuntimeError("Reverse step failed")
+    key("spc")
+    time.sleep(.7)
+    if reset == capture():
+        raise RuntimeError("Resume failed")
+    key("esc")
+    wait(rf"desktop process exited pid={pid} status=0 mappings_retired=true")
+    for mode in (["mesh", "batch", "culled", "visible", "canvas"] if mesh else [""]):
+        serial_start = serial.stat().st_size
+        launch("spc slash " + " ".join(mode) if mode else "")
+        pid = wait(r'debug A pid=(\d+) "triangle render unavailable')[1]
+        if mode in ("visible", "canvas"):
+            wait(rf'debug A pid={pid} "{mode} rejected step=0 tile=0 result=')
+        time.sleep(1)
+        key("ret")
+        wait(rf"desktop process exited pid={pid} status=3 mappings_retired=true")
+    print(scene, "rotation, controls, GPU unavailability and cleanup passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
-    parser.add_argument("--resize", action="store_true", help="Exercise Explorer corner sizing with USB input")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--resize", action="store_true", help="Exercise Explorer corner sizing with USB input")
+    workload.add_argument("--triangle", action="store_true", help="Exercise triangle.exe on a Gen6 development ISO")
+    workload.add_argument("--paired-compare", action="store_true", help="Check standard runtime on a DevLink image")
+    workload.add_argument("--standard-compare", action="store_true", help="Check standard runtime fallback")
+    workload.add_argument("--compute-compare", action="store_true", help="Run the DirectCompute reference profile")
+    workload.add_argument("--texture-compare", action="store_true", help="Check OpenGL texture filters on reference tiles")
+    workload.add_argument("--api-compare", action="store_true", help="Run the unattended graphics profiles on reference tiles")
+    workload.add_argument("--gpu-suite", action="store_true", help="Run the combined private graphics checks")
+    workload.add_argument("--mesh", action="store_true", help="Exercise the 20-face triangle.exe mesh")
+    workload.add_argument("--d9-reference", type=Path, help="Compare standalone D3D9 probe results")
+    workload.add_argument("--d3d-reference", type=Path, help="Compare C:/d3d.exe debug lines to Windows stdout")
+    parser.add_argument("--coverage", choices=("reference", "gen6"), help="Require a coverage marker from a private runtime")
+    workload.add_argument("--gl-reference", type=Path, help="Compare C:/gl.exe debug lines to Windows stdout")
+    parser.add_argument("--suite-capture", type=Path, help="Save the combined test dialog")
+    parser.add_argument("--d3d-frames", type=Path, help="Record each cube pose to a new directory")
+    parser.add_argument("--d3d-capture", type=Path, help="Save the verified Direct3D desktop, bars, instances and grids as new PNGs")
     parser.add_argument("--kvm", action="store_true", help="Use KVM instead of TCG")
     args = parser.parse_args()
+    if args.suite_capture and (not args.gpu_suite or args.suite_capture.exists()):
+        parser.error("--suite-capture requires --gpu-suite and a new path")
+    if args.d3d_frames and (not args.d3d_reference or args.d3d_frames.exists()):
+        parser.error("--d3d-frames requires --d3d-reference and a new directory")
+    if args.d3d_capture and (not args.d3d_reference or args.d3d_capture.exists()
+                             or any(draw_capture(args.d3d_capture, name).exists()
+                                    for name in ("bars", "instances", "combined", "uv", "offset", "address", "mm", "array", "rt", "ids", "texels", "filtered", "dimensions", "fetch", "create", "ten", "ten1"))):
+        parser.error("--d3d-capture requires --d3d-reference and a new path")
+    reference = args.d9_reference or args.gl_reference or args.d3d_reference
+    run_graphics = args.paired_compare or args.standard_compare or args.compute_compare or args.texture_compare or args.api_compare or args.gpu_suite or args.triangle or args.mesh or reference is not None
+    program = "apis" if args.api_compare else "gpu" if args.gpu_suite else "d3d" if args.d3d_reference else "d9" if args.d9_reference else "gl"
+    if args.paired_compare:
+        program = "paired"
+    elif args.standard_compare:
+        program = "standard"
+    elif args.compute_compare:
+        program = "compute"
+    elif args.texture_compare:
+        program = "textures"
     with tempfile.TemporaryDirectory() as work:
         directory = Path(work)
         qmp = directory / "qmp"
         command = [
             "qemu-system-x86_64", "-machine", "q35,i8042=off" if args.resize else "pc",
             "-accel", "kvm" if args.kvm else "tcg", "-cpu", "host" if args.kvm else "max",
-            "-smp", "2", "-m", "512M", "-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768", "-boot", "order=d",
+            "-smp", "2", "-m", "2048M" if run_graphics else "512M", "-vga", "std",
+            "-global", "VGA.xres=1024", "-global", "VGA.yres=768", "-boot", "order=d",
             "-cdrom", str(args.iso.resolve(strict=True)), "-nic", "none", "-display", "none",
             "-serial", f"file:{directory / 'serial.log'}", "-qmp", f"unix:{qmp},server=on,wait=off",
             "-monitor", "none", "-no-reboot", "-audiodev",
@@ -249,7 +791,11 @@ def main():
                 with client.makefile("rwb", buffering=0) as stream:
                     stream.readline()
                     request(stream, "qmp_capabilities")
-                    (resize if args.resize else exercise)(vm, stream, directory)
+                    if run_graphics:
+                        graphics(vm, stream, directory, args.mesh, reference, program,
+                                 args.d3d_capture or args.suite_capture, args.d3d_frames, args.coverage)
+                    else:
+                        (resize if args.resize else exercise)(vm, stream, directory)
                     request(stream, "quit")
             finally:
                 if vm.poll() is None:

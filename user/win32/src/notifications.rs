@@ -41,3 +41,13 @@ pub unsafe extern "system" fn UnregisterPowerSettingNotification(_registration: 
     unsafe { SetLastError(87) };
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegisterDeviceNotificationA(
+    recipient: Handle,
+    filter: *const c_void,
+    flags: u32,
+) -> Handle {
+    // The current provider validates the header only.
+    unsafe { RegisterDeviceNotificationW(recipient, filter, flags) }
+}

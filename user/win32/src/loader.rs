@@ -198,6 +198,7 @@ fn terminate(status: u32) -> ! {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeadosProcessStart() -> ! {
     crate::loader_lists::initialize_lock();
+    crate::console::inherit();
     if initialize_tls(true).is_err() || finish_loading().is_err() {
         terminate(0xc0000142);
     }
@@ -220,4 +221,22 @@ pub unsafe extern "system" fn DeadosProcessStart() -> ! {
     let start: unsafe extern "system" fn() -> u32 = unsafe { core::mem::transmute(entry) };
     let status = unsafe { start() };
     unsafe { crate::ExitProcess(status) }
+}
+
+// No side-by-side manifest resolver or activation stack yet. Never
+// fabricate a context handle or cookie for an unresolved assembly.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateActCtxW(source: *const core::ffi::c_void) -> usize {
+    unsafe { crate::SetLastError(if source.is_null() { 87 } else { 50 }) };
+    usize::MAX
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ActivateActCtx(_ctx: usize, cookie: *mut usize) -> i32 {
+    unsafe { crate::SetLastError(if cookie.is_null() { 87 } else { 50 }) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DeactivateActCtx(flags: u32, _cookie: usize) -> i32 {
+    unsafe { crate::SetLastError(if flags & !1 != 0 { 87 } else { 50 }) };
+    0
 }

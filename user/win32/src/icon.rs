@@ -49,11 +49,8 @@ pub(super) fn parse(bytes: &[u8]) -> Option<abi::CaptionIcon> {
             let i = 40 + (flip * 16 + x) * 4;
             let color = u32_at(i) & 0xffffff;
             let and = if alpha {
-                match bytes[i + 3] {
-                    0 => true,
-                    255 => false,
-                    _ => return None,
-                }
+                // Use the same binary-mask rendition as CreateIcon.
+                bytes[i + 3] < 128
             } else {
                 bytes[40 + 1024 + flip * 4 + x / 8] & (0x80 >> (x % 8)) != 0
             };
@@ -123,7 +120,7 @@ pub unsafe extern "system" fn DestroyIcon(handle: Handle) -> i32 {
     unsafe {
         for i in 0..WINDOW_CAPACITY {
             let w = crate::local_window(i);
-            if w.id != 0 && w.small_icon == handle {
+            if w.id != 0 && (w.small_icon == handle || w.large_icon == handle) {
                 SetLastError(170);
                 return 0;
             }
@@ -141,6 +138,38 @@ pub unsafe extern "system" fn DestroyIcon(handle: Handle) -> i32 {
     }
 }
 
+// A provider-created caption icon belongs to the window until teardown.
+// Application-supplied WM_SETICON and class handles remain borrowed.
+pub(super) unsafe fn builtin(window: Handle, art: &deados_branding::program::Art) {
+    unsafe {
+        if !window_record(window).is_some_and(|w| w.owned_icon == 0 && w.small_icon == 0) {
+            return;
+        }
+        let h = insert(art.pixels(0x80000000));
+        if h != 0 {
+            window_icon(window, 0x80, 0, h as isize);
+            if window_record(window).is_some_and(|w| w.small_icon == h) {
+                change_window(window, |w| w.owned_icon = h);
+            } else {
+                DestroyIcon(h);
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn publish(window: Handle, small: Handle, large: Handle, class: &Class) -> bool {
+    let image = [small, large, class.small_icon, class.icon]
+        .into_iter()
+        .filter(|&h| h != 0)
+        .find_map(|h| unsafe { get(h) });
+    native(
+        abi::CAPTION_ICON,
+        window as u64,
+        image.as_ref().map_or(0, |i| i.pixels.as_ptr() as u64),
+        0,
+    ) == 1
+}
+
 pub(crate) unsafe fn window_icon(window: Handle, message: u32, wp: usize, lp: isize) -> isize {
     unsafe {
         let Some(w) = window_record(window) else {
@@ -148,32 +177,33 @@ pub(crate) unsafe fn window_icon(window: Handle, message: u32, wp: usize, lp: is
             return 0;
         };
         if message == 0x7f {
-            return if matches!(wp, 0 | 2) {
-                w.small_icon as isize
-            } else {
-                0
+            return match wp {
+                0 | 2 => w.small_icon as isize,
+                1 => w.large_icon as isize,
+                _ => 0,
             };
         }
-        if wp != 0 {
+        if wp > 1 {
             SetLastError(50);
             return 0;
         }
-        let icon = if lp == 0 {
-            None
-        } else {
-            let Some(value) = get(lp as Handle) else {
-                SetLastError(1402);
+        let next = lp as Handle;
+        if next != 0 && get(next).is_none() {
+            SetLastError(1402);
+            return 0;
+        }
+        let class = &*(&raw const CLASSES).cast::<Class>().add(w.class_index);
+        if wp == 1 {
+            if w.small_icon == 0 && w.style & (WS_CAPTION | 0x40000000) == WS_CAPTION
+                && !publish(window, 0, next, class)
+            {
+                SetLastError(50);
                 return 0;
-            };
-            Some(value)
-        };
-        if native(
-            abi::CAPTION_ICON,
-            window as u64,
-            icon.as_ref().map_or(0, |i| i.pixels.as_ptr() as u64),
-            0,
-        ) != 1
-        {
+            }
+            change_window(window, |w| w.large_icon = next);
+            return w.large_icon as isize;
+        }
+        if !publish(window, next, w.large_icon, class) {
             SetLastError(50);
             return 0;
         }
@@ -231,15 +261,31 @@ pub unsafe extern "system" fn CreateIcon(
         unsafe { SetLastError(87) };
         return 0;
     }
-    if (width, height, planes, depth) != (16, 16, 1, 32) {
+    if !(16..=256).contains(&width) || !(16..=256).contains(&height) || (planes, depth) != (1, 32) {
         unsafe { SetLastError(50) };
         return 0;
     }
+    // The classic desktop stores one 16x16, binary-mask rendition. Sample
+    // texel centers in the top-down DDB, respecting the WORD mask stride.
+    let (width, height) = (width as usize, height as usize);
+    let stride = width.div_ceil(16) * 2;
+    let color_at = |i| unsafe { xor.cast::<u32>().add(i).read_unaligned() };
+    let alpha = (0..width * height).any(|i| color_at(i) >> 24 != 0);
     let mut pixels = [0u32; 256];
     for (i, pixel) in pixels.iter_mut().enumerate() {
-        let color = unsafe { xor.cast::<u32>().add(i).read_unaligned() };
-        let mask = unsafe { *and.add(i / 8) } & (0x80 >> (i % 8)) != 0;
-        *pixel = color & 0xffffff | if mask { 0x80000000 } else { 0 };
+        let x = (2 * (i % 16) + 1) * width / 32;
+        let y = (2 * (i / 16) + 1) * height / 32;
+        let color = color_at(y * width + x);
+        *pixel = if alpha {
+            if color >> 24 < 128 {
+                0x80000000
+            } else {
+                color & 0xffffff
+            }
+        } else {
+            let mask = unsafe { *and.add(y * stride + x / 8) } & (0x80 >> (x % 8)) != 0;
+            color & 0xffffff | if mask { 0x80000000 } else { 0 }
+        };
     }
     unsafe { insert(pixels) }
 }
@@ -270,4 +316,57 @@ pub unsafe extern "system" fn CopyImage(
         return 0;
     };
     unsafe { insert(image) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DrawIcon(dc: Handle, x: i32, y: i32, icon: Handle) -> i32 {
+    unsafe { DrawIconEx(dc, x, y, icon, 0, 0, 0, 0, 0x43) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LookupIconIdFromDirectoryEx(
+    data: *const u8,
+    icon: i32,
+    width: i32,
+    height: i32,
+    flags: u32,
+) -> i32 {
+    if data.is_null() || width < 0 || height < 0 || flags & !0x43 != 0 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    // GRPICONDIR and GRPCURSORDIR both use packed 14-byte entries.
+    let word = |i: usize| unsafe { data.add(i).cast::<u16>().read_unaligned() };
+    if word(0) != 0 || word(2) != if icon != 0 { 1 } else { 2 } {
+        unsafe { SetLastError(13) };
+        return 0;
+    }
+    let dimension = |v: i32| if v == 0 && flags & 64 != 0 { 16 } else { v };
+    let (w, h) = (dimension(width), dimension(height));
+    let mut best = None;
+    for i in 0..usize::from(word(4)) {
+        let p = 6 + i * 14;
+        let (cx, cy) = if icon != 0 {
+            let dim = |offset: usize| match unsafe { data.add(offset).read() } {
+                0 => 256,
+                n => i32::from(n),
+            };
+            (dim(p), dim(p + 1))
+        } else {
+            (i32::from(word(p)), i32::from(word(p + 2) / 2))
+        };
+        let depth = word(p + 6);
+        let score = (
+            if w == 0 && h == 0 {
+                i as u64
+            } else {
+                u64::from(cx.abs_diff(w)) + u64::from(cy.abs_diff(h))
+            },
+            depth.abs_diff(if flags & 1 != 0 { 1 } else { 32 }),
+        );
+        if best.is_none_or(|(prev, _)| score < prev) {
+            best = Some((score, word(p + 12)))
+        }
+    }
+    best.map_or(0, |(_, id)| i32::from(id))
 }

@@ -6,6 +6,19 @@ const INVALID: i32 = 0x80070057u32 as i32;
 const UNSUPPORTED: i32 = 0x80070032u32 as i32;
 
 fn folder_path(id: i32, path: &mut [u16; MAX]) -> Result<usize, i32> {
+    if id == 0x23 {
+        // The shared profile is rooted on the system drive, independently
+        // of the current user's LOCALAPPDATA.
+        let root = directories::windows_directory();
+        if root.len() < 3 || root[1..3] != [58, 92] {
+            return Err(UNSUPPORTED);
+        }
+        let suffix = wide::<12>("\\ProgramData");
+        path[..2].copy_from_slice(&root[..2]);
+        path[2..14].copy_from_slice(&suffix);
+        path[14] = 0;
+        return Ok(14);
+    }
     if id == 0x24 {
         let dir = directories::windows_directory();
         path[..dir.len()].copy_from_slice(dir);
@@ -155,7 +168,8 @@ pub unsafe extern "system" fn SHGetSpecialFolderPathW(
 
 // Windows SDK KnownFolders.h. Keep the profile mapping shared with the
 // legacy entry points, but use the task allocator for the returned path.
-const KNOWN: [([u8; 16], i32); 8] = [
+const KNOWN: [([u8; 16], i32); 9] = [
+    (guid(0x62ab5d82_fdc1_4dc3_a9dd_070d1d495d97), 0x23),
     (guid(0xb4bfcc3a_db2c_424c_b029_7fe99a87c641), 0x10),
     (guid(0xfdd39ad0_238f_46af_adb4_6c85480369c7), 5),
     (guid(0x3eb685db_65f9_4cf6_a03a_e3ef65729f3d), 0x1a),
@@ -202,4 +216,150 @@ pub unsafe extern "system" fn SHGetKnownFolderPath(
         output.write(copy);
     }
     0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetUserProfileDirectoryW(
+    token: Handle,
+    output: *mut u16,
+    size: *mut u32,
+) -> i32 {
+    if size.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    // Only the local profile exists. Query TokenUser to enforce TOKEN_QUERY
+    // on the supplied token, including restricted derivatives.
+    let mut user = [0usize; 24];
+    let mut bytes = 0;
+    if unsafe {
+        crate::token::GetTokenInformation(
+            token, 1, user.as_mut_ptr().cast(), core::mem::size_of_val(&user) as u32, &mut bytes,
+        )
+    } == 0 {
+        return 0;
+    }
+    let mut path = [0; MAX];
+    let length = match folder_path(0x28, &mut path) {
+        Ok(n) => n,
+        Err(e) => {
+            unsafe { SetLastError(e as u32 & 0xffff) };
+            return 0;
+        }
+    };
+    unsafe {
+        let capacity = size.read();
+        size.write(length as u32 + 1);
+        if output.is_null() || capacity <= length as u32 {
+            SetLastError(122);
+            return 0;
+        }
+        core::ptr::copy_nonoverlapping(path.as_ptr(), output, length + 1);
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetSpecialFolderLocation(
+    _window: crate::Handle,
+    _folder: i32,
+    out: *mut *mut core::ffi::c_void,
+) -> i32 {
+    if out.is_null() {
+        return 0x80070057u32 as i32;
+    }
+    unsafe { out.write(core::ptr::null_mut()) }
+    // Path-based folder lookup does not provide an ITEMIDLIST allocator.
+    0x80004001u32 as i32
+}
+
+// The local profile has no registry environment expansion. Fresh
+// environments come from the system and profile directories. Never
+// copy the caller's private variables into a non-inherited block.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateEnvironmentBlock(
+    out: *mut *mut core::ffi::c_void,
+    token: Handle,
+    inherit: i32,
+) -> i32 {
+    if out.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    unsafe { out.write(core::ptr::null_mut()) }
+    let mut profile = [0u16; MAX];
+    let mut n = MAX as u32;
+    if token != 0 && unsafe { GetUserProfileDirectoryW(token, profile.as_mut_ptr(), &mut n) } == 0 {
+        return 0;
+    }
+    if inherit != 0 {
+        let p = unsafe { process::GetEnvironmentStringsW() };
+        if p.is_null() {
+            return 0;
+        }
+        unsafe { out.write(p.cast()) };
+        return 1;
+    }
+    let root = directories::windows_directory();
+    let mut block = alloc::vec::Vec::new();
+    if block.try_reserve_exact(root.len() * 3 + MAX + 80).is_err() {
+        unsafe { SetLastError(8) };
+        return 0;
+    }
+    let mut append = |key: &str, value: &[u16], suffix: &str| {
+        block.extend(key.encode_utf16());
+        block.extend_from_slice(value);
+        block.extend(suffix.encode_utf16());
+        block.push(0);
+    };
+    append("Path=", root, r"\System32");
+    append("SystemRoot=", root, "");
+    if token != 0 {
+        append("USERPROFILE=", &profile[..n as usize - 1], "")
+    }
+    append("windir=", root, "");
+    block.push(0);
+    unsafe {
+        let p = HeapAlloc(GetProcessHeap(), 0, block.len() * 2);
+        if p.is_null() {
+            SetLastError(8);
+            return 0;
+        }
+        core::ptr::copy_nonoverlapping(block.as_ptr(), p.cast(), block.len());
+        out.write(p);
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DestroyEnvironmentBlock(block: *mut core::ffi::c_void) -> i32 {
+    unsafe { process::FreeEnvironmentStringsW(block.cast()) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetKnownFolderIDList(
+    folder: *const [u8; 16],
+    flags: u32,
+    token: Handle,
+    out: *mut *mut core::ffi::c_void,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        out.write(core::ptr::null_mut());
+        let mut path = core::ptr::null_mut();
+        let status = SHGetKnownFolderPath(folder, flags, token, &mut path);
+        if status != 0 {
+            return status;
+        }
+        let status = crate::namespace::SHParseDisplayName(
+            path,
+            core::ptr::null_mut(),
+            out.cast(),
+            0,
+            core::ptr::null_mut(),
+        );
+        CoTaskMemFree(path.cast());
+        status
+    }
 }

@@ -393,6 +393,9 @@ impl World {
             ("Token", Ok(n))
         } else if let Ok(n) = self.section_objects.references(reference) {
             ("Section", Ok(n))
+        } else if let Ok(end) = self.endpoints.inspect(reference) {
+            info.units = self.channels.pipe_name(end, &mut info.name)?;
+            ("File", self.endpoints.references(reference))
         } else if let Ok(n) = self.stream_objects.references(reference) {
             ("File", Ok(n))
         } else {

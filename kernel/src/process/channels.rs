@@ -13,12 +13,13 @@ const BROKEN: u32 = 0xc000014b;
 const MORE: u32 = 0x80000005;
 const WAIT: u32 = 0x103;
 const CAP: usize = 65536;
-const COUNT: usize = 17;
-const SERIAL: usize = COUNT - 1;
-#[path = "serial.rs"]
-mod serial;
+// Leave the serial pair outside the pool of named pipe instances.
+const SERIAL: usize = 48;
+const COUNT: usize = SERIAL + 1;
 #[path = "pipe_security.rs"]
 mod pipe_security;
+#[path = "serial.rs"]
+mod serial;
 use pipe_security::PipeAcl;
 const READ: u32 = 1;
 const WRITE: u32 = 2;
@@ -32,6 +33,7 @@ pub(super) struct End {
     pub(super) id: u64,
     owner: Sid,
     rights: u32,
+    directory: bool,
 }
 impl Secured for End {
     fn descriptor(&self) -> Descriptor<'_> {
@@ -154,6 +156,29 @@ impl Channels {
         self.sequence += 1;
         self.sequence
     }
+    pub(super) fn pipe_name(&self, end: &End, out: &mut [u16; 512]) -> Result<u32, u32> {
+        if end.directory {
+            return Err(0xc00000bb);
+        }
+        // An old client can outlive DisconnectNamedPipe and reuse of the
+        // instance. Its handle counts remain valid independently of the name.
+        let Ok((i, _)) = self.locate(end.id) else {
+            return Ok(0);
+        };
+        if i == SERIAL {
+            return Err(0xc00000bb);
+        }
+        let name = &self.pipes[i].name;
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        if len == 0 {
+            return Ok(0);
+        }
+        let prefix = deados_abi::ascii_wide::<18>(r"\Device\NamedPipe\");
+        out[..prefix.len()].copy_from_slice(&prefix);
+        out[prefix.len()..prefix.len() + len].copy_from_slice(&name[..len]);
+        Ok((prefix.len() + len) as u32)
+    }
+
     fn locate(&self, id: u64) -> Result<(usize, usize), u32> {
         self.pipes
             .iter()
@@ -181,6 +206,16 @@ impl World {
         inherit: bool,
         overlapped: bool,
     ) -> Result<(u32, u64), u32> {
+        self.open_endpoint(slot, rights, inherit, overlapped, false)
+    }
+    fn open_endpoint(
+        &mut self,
+        slot: usize,
+        rights: u32,
+        inherit: bool,
+        overlapped: bool,
+        directory: bool,
+    ) -> Result<(u32, u64), u32> {
         let id = self.channels.next();
         if overlapped {
             self.io_attach(id)?
@@ -195,6 +230,7 @@ impl World {
                 id,
                 owner: token.user(),
                 rights,
+                directory,
             };
             let r = self.endpoints.create(end).map_err(|_| FULL)?;
             let h = process.handles_mut().open(
@@ -218,20 +254,26 @@ impl World {
         }
         result
     }
-    fn named_open(&mut self, slot: usize, op: u64, descriptor: u64, a: [u64; 8], out: u64) -> Result<u32, u32> {
+    fn named_open(
+        &mut self,
+        slot: usize,
+        op: u64,
+        descriptor: u64,
+        a: [u64; 8],
+        out: u64,
+    ) -> Result<u32, u32> {
         let len = usize::try_from(a[1]).map_err(|_| INVALID)?;
         if !(1..=247).contains(&len) {
             return Err(INVALID);
         }
         let mut name = [0u16; 256];
         name[..len].copy_from_slice(&self.text(slot, a[0], len).map_err(|_| FAULT)?[..len]);
-        for c in &mut name[..len] {
-            if *c == 0 {
-                return Err(INVALID);
-            }
-            if (97..=122).contains(c) {
-                *c -= 32
-            }
+        if name[..len].contains(&0) {
+            return Err(INVALID);
+        }
+        // Preserve the server's spelling for ObjectNameInformation.
+        fn fold(&c: &u16) -> u16 {
+            if (97..=122).contains(&c) { c - 32 } else { c }
         }
         let owner = self
             .processes
@@ -252,7 +294,10 @@ impl World {
         let mode = a[3] as u32;
         let max = a[4] as u32;
         for (i, p) in self.channels.pipes.iter().enumerate() {
-            if p.state == State::Free || p.id[0] == 0 || p.name != name {
+            if p.state == State::Free
+                || p.id[0] == 0
+                || !p.name.iter().map(fold).eq(name.iter().map(fold))
+            {
                 continue;
             }
             if p.owner != Some(owner) {
@@ -263,7 +308,8 @@ impl World {
             if op == 1 {
                 policy = p.policy;
                 if let Some(acl) = &policy {
-                    let desired = 4 | if rights & READ != 0 { 0x80000000 } else { 0 }
+                    let desired = 4
+                        | if rights & READ != 0 { 0x80000000 } else { 0 }
                         | if rights & WRITE != 0 { 0x40000000 } else { 0 };
                     acl.check(self, slot, owner, desired)?;
                 }
@@ -294,32 +340,7 @@ impl World {
             if found >= max {
                 return Err(0xc00000ab);
             }
-            let i = self
-                .channels
-                .pipes
-                .iter()
-                .take(SERIAL)
-                .position(|p| p.state == State::Free)
-                .ok_or(FULL)?;
-            let (h, id) = self.channel_handle(slot, rights, a[7] != 0, flags & 0x40000000 != 0)?;
-            let p = &mut self.channels.pipes[i];
-            p.reset();
-            p.name = name;
-            p.state = State::Listening;
-            p.owner = Some(owner);
-            p.policy = policy;
-            p.access = rights;
-            p.id = [id, 0];
-            p.pid = [self.pids[slot], 0];
-            p.mode = [mode & 3, 0];
-            p.message = mode & 4 != 0;
-            p.max = max;
-            p.quota = [
-                (a[5] as u32).clamp(4096, CAP as u32),
-                ((a[5] >> 32) as u32).clamp(4096, CAP as u32),
-            ];
-            p.timeout = a[6] as u32;
-            return Ok(h);
+            return self.new_server(slot, name, owner, policy, a);
         }
         if found == 0 {
             return Err(0xc0000034);
@@ -334,11 +355,21 @@ impl World {
             // of the caller's additional requested file access.
             acl.check(self, slot, owner, a[3] as u32 | rights)?;
         }
+        self.connect_pipe(slot, i, rights, a[7] != 0, flags & 0x40000000 != 0)
+    }
+    fn connect_pipe(
+        &mut self,
+        slot: usize,
+        i: usize,
+        rights: u32,
+        inherit: bool,
+        overlapped: bool,
+    ) -> Result<u32, u32> {
         let server = self.channels.pipes[i].access;
         if rights & READ != 0 && server & WRITE == 0 || rights & WRITE != 0 && server & READ == 0 {
             return Err(DENIED);
         }
-        let (h, id) = self.channel_handle(slot, rights, a[7] != 0, flags & 0x40000000 != 0)?;
+        let (h, id) = self.channel_handle(slot, rights, inherit, overlapped)?;
         let p = &mut self.channels.pipes[i];
         p.id[1] = id;
         p.pid[1] = self.pids[slot];
@@ -347,6 +378,106 @@ impl World {
         self.pump_channels();
         Ok(h)
     }
+    fn new_server(
+        &mut self,
+        slot: usize,
+        name: [u16; 256],
+        owner: Sid,
+        policy: Option<PipeAcl>,
+        a: [u64; 8],
+    ) -> Result<u32, u32> {
+        let flags = a[2] as u32;
+        let rights = flags & 3;
+        let mode = a[3] as u32;
+        let max = a[4] as u32;
+        let i = self
+            .channels
+            .pipes
+            .iter()
+            .take(SERIAL)
+            .position(|p| p.state == State::Free)
+            .ok_or(FULL)?;
+        let (h, id) = self.channel_handle(slot, rights, a[7] != 0, flags & 0x40000000 != 0)?;
+        let p = &mut self.channels.pipes[i];
+        p.reset();
+        p.name = name;
+        p.state = State::Listening;
+        p.owner = Some(owner);
+        p.policy = policy;
+        p.access = rights;
+        p.id = [id, 0];
+        p.pid = [self.pids[slot], 0];
+        p.mode = [mode & 3, 0];
+        p.message = mode & 4 != 0;
+        p.max = max;
+        p.quota = [
+            (a[5] as u32).clamp(4096, CAP as u32),
+            ((a[5] >> 32) as u32).clamp(4096, CAP as u32),
+        ];
+        p.timeout = a[6] as u32;
+        Ok(h)
+    }
+
+    pub(crate) fn is_pipe_endpoint(&self, slot: usize, handle: u64) -> bool {
+        self.io_reference(slot, handle, 0)
+            .is_ok_and(|r| self.endpoints.inspect(r).is_ok())
+    }
+
+    pub(crate) fn open_pipe_directory(&mut self, slot: usize, inherit: bool) -> Result<u32, u32> {
+        self.open_endpoint(slot, READ, inherit, false, true)
+            .map(|(h, _)| h)
+    }
+
+    // An empty relative name creates an instance accessible only by
+    // handle. It can't collide with a nonempty Win32 pipe name.
+    pub(crate) fn create_unnamed_pipe(
+        &mut self,
+        slot: usize,
+        directory: u64,
+        rights: u32,
+        inherit: bool,
+        quotas: u64,
+        ms: u32,
+    ) -> Result<u32, u32> {
+        let r = self.io_reference(slot, directory, READ)?;
+        let end = self.endpoints.inspect(r).map_err(|_| BAD)?;
+        if !end.directory {
+            return Err(INVALID);
+        }
+        let owner = self.effective_token(slot).user();
+        let args = [
+            0,
+            0,
+            u64::from(rights) | 0x40000000,
+            0,
+            1,
+            quotas,
+            ms.into(),
+            inherit.into(),
+        ];
+        self.new_server(slot, [0; 256], owner, None, args)
+    }
+
+    pub(crate) fn connect_unnamed_pipe(
+        &mut self,
+        slot: usize,
+        server: u64,
+        rights: u32,
+        inherit: bool,
+    ) -> Result<u32, u32> {
+        let r = self.io_reference(slot, server, 0)?;
+        let end = self.endpoints.inspect(r).map_err(|_| BAD)?;
+        let (i, side) = self.channels.locate(end.id)?;
+        let pipe = &self.channels.pipes[i];
+        if i == SERIAL || side != 0 || pipe.name[0] != 0 || pipe.state != State::Listening {
+            return Err(INVALID);
+        }
+        if pipe.owner != Some(self.effective_token(slot).user()) {
+            return Err(DENIED);
+        }
+        self.connect_pipe(slot, i, rights, inherit, false)
+    }
+
     pub(super) fn close_channel(&mut self, end: End) {
         self.io_retire(end.id);
         if let Ok((i, side)) = self.channels.locate(end.id) {
@@ -544,8 +675,10 @@ impl World {
             _ => 0,
         };
         let r = self.io_reference(slot, h, access)?;
-        if op == 0 && self.stream_objects.inspect(r).is_ok() {
-            return Ok(2);
+        if op == 0
+            && let Ok(stream) = self.stream_objects.inspect(r)
+        {
+            return Ok(if stream.is_null_device() { 4 } else { 2 });
         }
         let id = self.endpoints.inspect(r).map_err(|_| BAD)?.id;
         if op == 0 {
@@ -638,7 +771,12 @@ impl World {
                     },
                 };
                 let index = if ov != 0 {
-                    Some(self.io_begin(slot, id, ov, false)?)
+                    let callback = if matches!(op, RECEIVE | SEND) {
+                        a[7]
+                    } else {
+                        0
+                    };
+                    Some(self.io_begin(slot, id, ov, false, callback)?)
                 } else {
                     None
                 };

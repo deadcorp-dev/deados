@@ -17,6 +17,7 @@ pub struct Glyph<'f, 'a> {
     index: u16,
     ppem: u32,
     subpixel: i32,
+    shear: i16,
 }
 
 impl<'f, 'a> Glyph<'f, 'a> {
@@ -38,7 +39,17 @@ impl<'f, 'a> Glyph<'f, 'a> {
             index,
             ppem,
             subpixel,
+            shear: 0,
         })
+    }
+
+    /// Apply a horizontal shear in F2Dot14 font coordinates. Positive
+    /// values move points above the baseline to the right. Transform
+    /// the outline before measuring, including all composite components.
+    #[must_use]
+    pub const fn with_horizontal_shear(mut self, shear: i16) -> Self {
+        self.shear = shear;
+        self
     }
 
     /// The pixel box that holds every pixel the glyph can touch, relative to
@@ -84,7 +95,11 @@ impl<'f, 'a> Glyph<'f, 'a> {
     }
 
     fn walk(&self, mapping: Mapping, sink: &mut impl Sink) -> Result<(), Error> {
-        walk(self.face, self.index, Affine::IDENTITY, mapping, 0, sink)
+        let transform = Affine {
+            yx: i64::from(self.shear),
+            ..Affine::IDENTITY
+        };
+        walk(self.face, self.index, transform, mapping, 0, sink)
     }
 }
 
@@ -399,5 +414,34 @@ impl Contour {
             sink.close();
         }
         *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horizontal_shear_moves_the_top_of_a_stem_about_its_baseline() {
+        let face = Face::parse(include_bytes!("../../../fonts/selawik/selawk.ttf")).unwrap();
+        let stem = Glyph::new(&face, face.glyph_index('I' as u32), 48, 0).unwrap();
+        let upright = stem.placement().unwrap().unwrap();
+        for direction in [-1, 1] {
+            let slanted = stem.with_horizontal_shear(direction * 4096);
+            let area = slanted.placement().unwrap().unwrap();
+            assert_eq!((area.top, area.height), (upright.top, upright.height));
+            assert!(area.width > upright.width);
+            let mut rows = [(0i64, 0i64); 2];
+            slanted
+                .render(&area, &mut [0; 512], |x, y, alpha| {
+                    let row = &mut rows[usize::from(y < area.top / 2)];
+                    row.0 += i64::from(x) * i64::from(alpha);
+                    row.1 += i64::from(alpha);
+                })
+                .unwrap();
+            let [(low, a), (high, b)] = rows;
+            assert!(a > 0 && b > 0);
+            assert!((high * a - low * b) * i64::from(direction) > 0);
+        }
     }
 }

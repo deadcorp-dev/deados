@@ -1,6 +1,7 @@
 //! Shell lightweight utility providers. These APIs interpret DOS paths as
 //! text. Filesystem queries go through the shared Win32 file provider.
 mod path;
+pub(crate) mod stream;
 mod strings;
 mod url;
 
@@ -72,4 +73,20 @@ pub unsafe extern "system" fn QISearch(
         }
     }
     0x80004002u32 as i32
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHDeleteKeyW(root: crate::Handle, key: *const u16) -> i32 {
+    if key.is_null() {
+        return 87;
+    }
+    unsafe { crate::advapi::RegDeleteTreeW(root, key) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHAutoComplete(window: crate::Handle, _flags: u32) -> i32 {
+    if unsafe { crate::IsWindow(window) } == 0 {
+        return 0x80070057u32 as i32;
+    }
+    // No autocomplete source or edit subclass is installed.
+    0x80004001u32 as i32
 }

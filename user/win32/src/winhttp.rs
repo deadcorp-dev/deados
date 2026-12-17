@@ -23,3 +23,21 @@ pub unsafe extern "system" fn WinHttpGetIEProxyConfigForCurrentUser(
     unsafe { SetLastError(if config.is_null() { 87 } else { 2 }) };
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WinHttpGetProxyForUrl(
+    session: usize,
+    url: *const u16,
+    options: *const core::ffi::c_void,
+    proxy: *mut core::ffi::c_void,
+) -> i32 {
+    let error = if session == 0 {
+        6
+    } else if url.is_null() || options.is_null() || proxy.is_null() {
+        87
+    } else {
+        50
+    };
+    unsafe { SetLastError(error) };
+    0
+}

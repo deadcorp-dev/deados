@@ -100,6 +100,17 @@ pub unsafe extern "system" fn PurgeComm(h: Handle, flags: u32) -> i32 {
     control(20, h, flags.into(), ptr::null_mut()).map_or_else(fail, |_| 1)
 }
 
+fn ioctl_status(result: Result<u32, u32>) -> u32 {
+    match result {
+        Ok(_) => 0,
+        Err(1) => 0xc0000010,
+        Err(122) => 0xc0000023,
+        Err(6) => 0xc0000008,
+        Err(50) => 0xc00000bb,
+        _ => 0xc000000d,
+    }
+}
+
 unsafe fn ioctl(
     h: Handle,
     code: u32,
@@ -174,14 +185,7 @@ pub unsafe extern "system" fn DeviceIoControl(
     }
     let result = unsafe { ioctl(h, code, input, len, out, cap) };
     if !ov.is_null() {
-        let status: u32 = match result {
-            Ok(_) => 0,
-            Err(1) => 0xc0000010,
-            Err(122) => 0xc0000023,
-            Err(6) => 0xc0000008,
-            Err(50) => 0xc00000bb,
-            _ => 0xc000000d,
-        };
+        let status = ioctl_status(result);
         if let Err(e) = completion::call(
             9,
             h,
@@ -200,4 +204,35 @@ pub unsafe extern "system" fn DeviceIoControl(
         }
         Err(e) => fail(e),
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtDeviceIoControlFile(
+    h: Handle,
+    event: Handle,
+    apc: Option<files::IoApcRoutine>,
+    context: *mut c_void,
+    io: *mut files::IoStatusBlock,
+    code: u32,
+    input: *const c_void,
+    len: u32,
+    out: *mut c_void,
+    cap: u32,
+) -> i32 {
+    if io.is_null() {
+        return 0xc0000005u32 as i32;
+    }
+    if event != 0 || apc.is_some() || !context.is_null() {
+        return 0xc00000bbu32 as i32;
+    }
+    let result = unsafe { ioctl(h, code, input, len, out, cap) };
+    let status = ioctl_status(result);
+    unsafe {
+        io.write(files::IoStatusBlock {
+            status,
+            information: result.unwrap_or(0) as usize,
+            ..Default::default()
+        })
+    };
+    status as i32
 }

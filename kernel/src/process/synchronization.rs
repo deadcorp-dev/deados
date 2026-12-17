@@ -161,6 +161,7 @@ impl World {
             abi::SYNC_SET_EVENT
             | abi::SYNC_RESET_EVENT
             | abi::SYNC_RELEASE_MUTEX
+            | abi::SYNC_SIGNAL
             | abi::SYNC_RELEASE_SEMAPHORE => self.sync_modify(slot, operation, a, b, c).map(|_| 0),
             abi::SYNC_SET_TIMER | abi::SYNC_CANCEL_TIMER => {
                 self.timer_control(slot, operation, a, b, c).map(|()| 0)
@@ -298,6 +299,9 @@ impl World {
         previous: u64,
     ) -> Result<(), u32> {
         let handle = u32::try_from(handle).map_err(|_| INVALID_HANDLE)?;
+        if op == abi::SYNC_SIGNAL && (amount != 1 || previous != 0) {
+            return Err(INVALID);
+        }
         if op == abi::SYNC_RELEASE_SEMAPHORE
             && previous != 0
             && !self
@@ -313,24 +317,28 @@ impl World {
             .processes
             .inspect(self.process_refs[slot].as_ref().unwrap())
             .unwrap();
+        let reference = process
+            .handles()
+            .reference(Handle::from_raw(handle), 0)
+            .map_err(handle_error)?;
+        let kind = self.sync_objects.inspect(reference).map_err(|_| TYPE_MISMATCH)?.state.kind();
+        let op = if op == abi::SYNC_SIGNAL {
+            match kind {
+                Kind::Event => abi::SYNC_SET_EVENT,
+                Kind::Mutex => abi::SYNC_RELEASE_MUTEX,
+                Kind::Semaphore => abi::SYNC_RELEASE_SEMAPHORE,
+                _ => return Err(TYPE_MISMATCH),
+            }
+        } else {
+            op
+        };
         let expected = match op {
             abi::SYNC_SET_EVENT | abi::SYNC_RESET_EVENT => Kind::Event,
             abi::SYNC_RELEASE_MUTEX => Kind::Mutex,
             abi::SYNC_RELEASE_SEMAPHORE => Kind::Semaphore,
             _ => return Err(INVALID),
         };
-        let reference = process
-            .handles()
-            .reference(Handle::from_raw(handle), 0)
-            .map_err(handle_error)?;
-        if self
-            .sync_objects
-            .inspect(reference)
-            .map_err(|_| TYPE_MISMATCH)?
-            .state
-            .kind()
-            != expected
-        {
+        if kind != expected {
             return Err(TYPE_MISMATCH);
         }
         let access = if expected == Kind::Mutex { 1 } else { 2 };
@@ -474,7 +482,7 @@ impl World {
                 }
             }
         }
-        match self.try_wait(tid, &request) {
+        match self.try_wait(tid, Some(&request)) {
             Ok(None) if !deadline.is_some_and(|end| self.clock.milliseconds() >= end) => {
                 self.scheduler.current_context_mut().unwrap().pending =
                     Some(Pending::Wait(request));
@@ -493,9 +501,19 @@ impl World {
     pub(super) fn try_wait(
         &mut self,
         tid: ThreadId,
-        request: &WaitRequest,
+        new_request: Option<&WaitRequest>,
     ) -> Result<Option<u32>, u32> {
-        if request.alertable && self.scheduler.context(tid).unwrap().user_apcs[0].is_some() {
+        let task = self.scheduler.context(tid).unwrap();
+        let request = match new_request {
+            Some(request) => request,
+            None => {
+                let Some(Pending::Wait(request)) = &task.pending else {
+                    unreachable!("polling without a pending wait");
+                };
+                request
+            }
+        };
+        if request.alertable && task.user_apcs[0].is_some() {
             return Ok(Some(abi::WAIT_IO_COMPLETION));
         }
         let mut timer_now = None;
@@ -530,7 +548,6 @@ impl World {
                 // With MWMO_INPUTAVAILABLE, Windows 26100 reports existing
                 // input before consuming a simultaneously ready event.
                 if q.include_seen && !request.all {
-                    self.gui.observe_thread_input(q.owner, q.thread, q.mask);
                     return Ok(Some(count as u32));
                 }
                 ready[count] = Some(false);
@@ -540,11 +557,9 @@ impl World {
         let Some(plan) = dispatcher::plan(&ready[..count], request.all) else {
             return Ok(None);
         };
-        if let Some(q) = request.queue {
-            if plan.index.is_none_or(|selected| selected == request.count) {
-                self.gui.observe_thread_input(q.owner, q.thread, q.mask);
-            }
-        }
+        // Waiting does not inspect the messages. On Windows 26100 a
+        // second zero-timeout wait still sees new input until PeekMessage
+        // or a queue status query marks it as seen.
         // No other thread can change the signal states between planning and
         // acquisition. Every reference in a wait-all is distinct.
         for (index, target) in request.targets[..request.count].iter().enumerate() {

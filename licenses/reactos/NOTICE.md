@@ -22,6 +22,16 @@ public [REGF specification](https://github.com/msuhanov/regf/blob/88e878de51bae3
 
 # Classic desktop defaults
 
+The Programs folder layout and volume popup reference the ReactOS
+`media/inf/shortcuts.inf` and `base/applications/sndvol32/lang/en-US.rc`
+resources at revision `9425bc517909906e8299c99653e2558c618a48bd`.
+Additional behavior references at that revision include
+`dll/win32/shell32/shellmenu/CMenuToolbars.cpp` (Copyright 2014 David
+Quintana), `base/shell/explorer/taskswnd.cpp` (Copyright 2006-2007 Thomas
+Weidenmueller and 2026 Vitaly Orekhov, both files LGPL-2.1-or-later),
+and `win32ss/user/ntuser/nonclient.c`. DeadOS uses independent Rust
+implementations and its own program and folder artwork.
+
 Source revision: `9425bc517909906e8299c99653e2558c618a48bd`. The default color table
 (`crates/abi/src/lib.rs`) follows `win32ss/gdi/ntgdi/stockobj.c`, credited to
 Colin Finck and Katayama Hirofumi MZ, GPL (see upstream COPYING). The classic

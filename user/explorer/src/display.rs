@@ -19,11 +19,12 @@ const LIST: i32 = 102;
 const PLACEMENT: i32 = 105;
 const COLOR: i32 = 107;
 const MODE: i32 = 123;
+const ADVANCED: i32 = 127;
 const APPLY: i32 = 130;
 const BACKGROUND: [i32; 7] = [101, 102, 103, 104, 105, 106, 107];
 const SCREENSAVER: [i32; 1] = [110];
 const APPEARANCE: [i32; 2] = [111, 112];
-const SETTINGS: [i32; 8] = [120, 121, 122, 123, 124, 125, 126, 127];
+const SETTINGS: [i32; 8] = [120, 121, 122, 123, 124, 125, 126, ADVANCED];
 const LB_ADDSTRING: u32 = 0x180;
 const LB_RESETCONTENT: u32 = 0x184;
 const LB_SETCURSEL: u32 = 0x186;
@@ -292,6 +293,74 @@ unsafe fn paint(w: Handle, s: &State) {
         EndPaint(w, &ps);
     }
 }
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn DeadosQueryDisplayDiagnostics(out: *mut deados_abi::DisplayDiagnostics, bytes: u32) -> u32;
+}
+
+fn advanced(w: Handle) {
+    use core::{fmt::Write, mem::MaybeUninit};
+    use deados_abi::DisplayDiagnostics;
+
+    let mut buffer = MaybeUninit::<DisplayDiagnostics>::uninit();
+    let result = unsafe {
+        DeadosQueryDisplayDiagnostics(buffer.as_mut_ptr(), size_of::<DisplayDiagnostics>() as u32)
+    };
+    if result != 0 {
+        message(w, "Unable to read display information.");
+        return;
+    }
+    // The provider returns success only after writing the complete snapshot.
+    let info = unsafe { buffer.assume_init() };
+    let [fw, fh, fp] = info.firmware;
+    let [ow, oh, op] = info.output;
+    let [dw, dh] = info.desktop;
+    let [vw, vh] = info.viewport;
+    let mut text = format!("Firmware    {fw} x {fh}    ({fp} bytes per row)\n");
+    if ow == 0 {
+        text.push_str("Display output unavailable.\n");
+    } else {
+        let _ = writeln!(text, "Output    {ow} x {oh}    ({op} bytes per row)");
+        let _ = writeln!(text, "Desktop    {dw} x {dh}");
+        if (dw, dh) == (ow, oh) {
+            text.push_str("One desktop pixel per output pixel\n");
+        } else {
+            let _ = writeln!(text, "Scaled to {vw} x {vh} inside the output");
+        }
+    }
+    if info.last_change_failed != 0 {
+        text.push_str("The last mode change failed.\n");
+    }
+    if info.required_pages != 0 {
+        text.push_str("\nIntel graphics at startup\n");
+        if info.pipe != 0 {
+            let pipe = if info.pipe == 1 { 'A' } else { 'B' };
+            let [pw, ph] = info.panel;
+            let _ = writeln!(text, "LVDS pipe {pipe}    {pw} x {ph}");
+        }
+        let _ = writeln!(
+            text,
+            "Linear graphics pages    {} of {}",
+            info.linear_pages, info.required_pages
+        );
+    }
+    let status = info.probe.split(|&v| v == 0).next().unwrap_or_default();
+    if let Ok(reason) = core::str::from_utf8(status)
+        && !reason.is_empty()
+    {
+        text.push('\n');
+        text.push_str(reason);
+    }
+    unsafe {
+        MessageBoxW(
+            w,
+            wide(&text).as_ptr(),
+            wide("Display Information").as_ptr(),
+            0,
+        );
+    }
+}
+
 fn message(w: Handle, description: &str) {
     unsafe {
         MessageBoxW(
@@ -415,6 +484,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(w, 16, lp);
+            gui::program_icon(w, &program::DISPLAY);
             let raw = lp as *mut State;
             let tabs = GetDlgItem(w, TABS);
             for (i, title) in ["Background", "Screensaver", "Appearance", "Settings"]
@@ -479,7 +549,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 text(w, 121, "Primary display");
             }
             EnableWindow(GetDlgItem(w, MODE), i32::from(s.modes.len() > 1));
-            EnableWindow(GetDlgItem(w, 127), 0);
+            EnableWindow(GetDlgItem(w, ADVANCED), 1);
             show_page(w, 0);
             update(w, s);
             return 1;
@@ -508,6 +578,12 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 let id = wp as u16 as i32;
                 let code = (wp >> 16) as u16;
                 match id {
+                    ADVANCED if code == 0 && (*raw).page == 3 => {
+                        (*raw).busy = true;
+                        advanced(w);
+                        (*raw).busy = false;
+                        return 1;
+                    }
                     1 => {
                         if apply(w, raw) {
                             EndDialog(w, 1);
@@ -588,6 +664,10 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 (*raw).dirty = true;
                 update(w, &*raw);
                 1
+            }
+            WM_DESTROY => {
+                gui::release_caption_icon(w);
+                0
             }
             WM_CLOSE if !(*raw).busy => {
                 EndDialog(w, 0);

@@ -229,3 +229,29 @@ static METHODS: ShellFolderVtable = ShellFolderVtable {
     display_name,
     set_name,
 };
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHParseDisplayName(
+    name: *const u16,
+    context: Void,
+    out: *mut *mut IdList,
+    requested: u32,
+    attributes: *mut u32,
+) -> i32 {
+    let mut mask = requested;
+    let status = unsafe {
+        parse(
+            ptr::null_mut(),
+            0 as Hwnd,
+            context,
+            name.cast_mut(),
+            ptr::null_mut(),
+            out,
+            &mut mask,
+        )
+    };
+    if status == 0 && !attributes.is_null() {
+        unsafe { attributes.write(mask) }
+    }
+    status
+}

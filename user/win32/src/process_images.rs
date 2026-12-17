@@ -339,3 +339,84 @@ pub extern "system" fn WTSGetActiveConsoleSessionId() -> u32 {
     // Single console session published in KUSER_SHARED_DATA.
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32EnumProcessModulesEx(
+    h: Handle,
+    out: *mut Handle,
+    bytes: u32,
+    required: *mut u32,
+    filter: u32,
+) -> i32 {
+    if cfg!(target_pointer_width = "64") && filter > 3 {
+        return fail(87);
+    }
+    // WoW64 callers use EnumProcessModules semantics. Each catalogue
+    // currently contains a single machine type.
+    if cfg!(target_pointer_width = "64") && matches!(filter & 3, 1 | 2) {
+        let mut wow = 0;
+        if unsafe { IsWow64Process(h, &mut wow) } == 0 {
+            return 0;
+        }
+        if (filter & 3 == 1) != (wow != 0) {
+            let mut ignored = 0;
+            if unsafe { K32EnumProcessModules(h, ptr::null_mut(), 0, &mut ignored) } == 0 {
+                return 0;
+            }
+            if required.is_null() {
+                return fail(998);
+            }
+            unsafe { required.write(0) };
+            return 1;
+        }
+    }
+    unsafe { K32EnumProcessModules(h, out, bytes, required) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetModuleFileNameExW(
+    process: Handle,
+    base: Handle,
+    out: *mut u16,
+    count: u32,
+) -> u32 {
+    unsafe { K32GetModuleFileNameExW(process, base, out, count) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetModuleInformation(
+    h: Handle,
+    base: Handle,
+    out: *mut ModuleInfo,
+    bytes: u32,
+) -> i32 {
+    unsafe { K32GetModuleInformation(h, base, out, bytes) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetModuleFileNameExA(
+    h: Handle,
+    base: Handle,
+    out: *mut u8,
+    count: u32,
+) -> u32 {
+    if count == 0 || out.is_null() {
+        return fail(87) as u32;
+    }
+    let m = match image(12, arch::signed(h), base) {
+        Ok(v) => v,
+        Err(e) => return fail(e) as u32,
+    };
+    let text = path(&m);
+    let mut len = 0u32;
+    for ch in char::decode_utf16(text.iter().copied()) {
+        if len == count - 1 {
+            unsafe { out.add(len as usize).write(0) };
+            return count;
+        }
+        let byte = ch.map_or(b'?', crate::nls::codepage::encode_scalar);
+        unsafe { out.add(len as usize).write(byte) };
+        len += 1;
+    }
+    unsafe { out.add(len as usize).write(0) };
+    len
+}

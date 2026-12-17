@@ -9,6 +9,7 @@ use core::{
 };
 use deados_bindings::{ConditionVariable, PoolCallback, PoolWaitCallback, SrwLock};
 mod registered;
+mod timers;
 type Opaque = *mut c_void;
 const INFINITE: u32 = u32::MAX;
 const TIMEOUT: u32 = 258;
@@ -17,10 +18,13 @@ const TIMEOUT: u32 = 258;
 enum Callback {
     Work(PoolCallback),
     Timer(PoolCallback),
+    LegacyTimer(timers::Function),
     Wait(PoolWaitCallback),
     Registered(registered::Registration),
 }
 struct Instance {
+    object: *mut Object,
+    long: bool,
     module: Handle,
 }
 #[derive(Clone, Copy)]
@@ -69,6 +73,7 @@ struct State {
     closed: bool,
     pending: u32,
     active: u32,
+    workers: u32,
     arm: Option<Arm>,
     revision: u64,
 }
@@ -112,13 +117,14 @@ unsafe fn release(object: *mut Object) {
     }
 }
 unsafe fn invoke_callback(object: *mut Object, status: u32) {
-    let mut instance = Instance { module: 0 };
+    let mut instance = Instance { object, long: false, module: 0 };
     let token = (&raw mut instance).cast();
     unsafe {
         let context = (*object).context;
         match (*object).callback {
             Callback::Work(f) | Callback::Timer(f) => f(token, context, object.cast()),
             Callback::Wait(f) => f(token, context, object.cast(), status),
+            Callback::LegacyTimer(f) => f(context, 1),
             Callback::Registered(r) => (r.callback)(context, u8::from(status == TIMEOUT)),
         }
         if instance.module != 0 {
@@ -198,6 +204,8 @@ unsafe extern "system" fn worker(context: Opaque) -> u32 {
         }
         if let Callback::Registered(r) = (*object).callback {
             CloseHandle(r.handle);
+        }
+        if matches!((*object).callback, Callback::Registered(_) | Callback::LegacyTimer(_)) {
             let completion = Guard::take(object).state().completion;
             if completion != 0 {
                 SetEvent(completion);
@@ -244,6 +252,7 @@ unsafe fn create(
                 closed: false,
                 pending: 0,
                 active: 0,
+                workers: 0,
                 arm: None,
                 revision: 0,
             },
@@ -274,6 +283,7 @@ unsafe fn create(
                 SetLastError(error);
                 return ptr::null_mut();
             }
+            Guard::take(object).state().workers += 1;
             CloseHandle(thread);
         }
         object.cast()
@@ -436,4 +446,42 @@ pub unsafe extern "system" fn FreeLibraryWhenCallbackReturns(
         return;
     }
     instance.module = module;
+}
+
+// Work objects own dedicated workers. A callback can occupy one
+// indefinitely only if another worker remains available on this object.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CallbackMayRunLong(token: Opaque) -> i32 {
+    let Some(instance) = (unsafe { token.cast::<Instance>().as_mut() }) else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    if instance.long {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    instance.long = true;
+    let mut guard = unsafe { Guard::take(instance.object) };
+    let state = guard.state();
+    i32::from(!state.closed && state.active < state.workers)
+}
+// The default environment is the only supported scheduler. Never
+// publish a pool handle when callbacks cannot be assigned to that pool.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateThreadpool(reserved: Opaque) -> Opaque {
+    unsafe { SetLastError(if reserved.is_null() { 50 } else { 87 }) };
+    ptr::null_mut()
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CloseThreadpool(_pool: Opaque) {
+    unsafe { SetLastError(6) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadpoolThreadMinimum(_pool: Opaque, _count: u32) -> i32 {
+    unsafe { SetLastError(6) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadpoolThreadMaximum(_pool: Opaque, _count: u32) {
+    unsafe { SetLastError(6) }
 }

@@ -68,6 +68,25 @@ pub(crate) unsafe fn in16(port: u16) -> u16 {
     }
     value
 }
+/// Caller owns the word-wide device port and has established transfer readiness.
+pub(crate) unsafe fn read_words(port: u16, data: &mut [u8]) {
+    assert!(data.len().is_multiple_of(2));
+    // SAFETY: the kernel ABI enters with DF clear. The count covers exactly
+    // this exclusively borrowed slice. x86 string I/O permits unaligned words.
+    unsafe {
+        asm!("rep insw", in("dx") port, inout("rdi") data.as_mut_ptr() => _,
+            inout("rcx") data.len() / 2 => _, options(nostack, preserves_flags));
+    }
+}
+/// Caller owns the word-wide device port and has established transfer readiness.
+pub(crate) unsafe fn write_words(port: u16, data: &[u8]) {
+    assert!(data.len().is_multiple_of(2));
+    // SAFETY: DF is clear and all source bytes are initialized and in bounds.
+    unsafe {
+        asm!("rep outsw", in("dx") port, inout("rsi") data.as_ptr() => _,
+            inout("rcx") data.len() / 2 => _, options(nostack, preserves_flags));
+    }
+}
 pub(crate) unsafe fn out16(port: u16, value: u16) {
     unsafe {
         asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
@@ -102,6 +121,8 @@ pub(crate) fn stop(code: u32) -> ! {
         }
     }
 }
+pub(crate) use interrupts::timer_period;
+
 pub(crate) fn idle() {
     interrupts::idle();
 }

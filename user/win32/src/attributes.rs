@@ -6,6 +6,7 @@ use core::{ffi::c_void, ptr};
 const MARK: usize = 0x41545452;
 const PARENT: usize = 0x20000;
 const HANDLES: usize = 0x20002;
+const GROUP_AFFINITY: usize = 0x30003;
 const MITIGATION: usize = 0x20007;
 const CHILD: usize = 0x2000e;
 const JOBS: usize = 0x2000d;
@@ -100,6 +101,7 @@ pub unsafe extern "system" fn UpdateProcThreadAttribute(
     }
     let length = match key {
         PARENT => bytes == size_of::<Handle>(),
+        GROUP_AFFINITY => bytes == size_of::<crate::thread_information::GroupAffinity>(),
         HANDLES | JOBS => bytes != 0 && bytes % size_of::<Handle>() == 0,
         MITIGATION => matches!(bytes, 4 | 8 | 16),
         CHILD => bytes == 4,
@@ -132,6 +134,29 @@ pub unsafe extern "system" fn DeleteProcThreadAttributeList(list: *mut List) {
         }
     }
 }
+/// Capture the borrowed GROUP_AFFINITY before a new thread can run.
+pub(crate) unsafe fn thread_mask(list: *const List) -> Result<usize, u32> {
+    use crate::thread_information::GroupAffinity;
+    if list.is_null() {
+        return Ok(0);
+    }
+    let items = unsafe { contents(list) }?;
+    let [item] = items else {
+        return if items.is_empty() { Ok(0) } else { Err(50) };
+    };
+    if item.key != GROUP_AFFINITY {
+        return Err(50);
+    }
+    if item.value.is_null() || item.bytes != size_of::<GroupAffinity>() {
+        return Err(87);
+    }
+    let group = unsafe { item.value.cast::<GroupAffinity>().read_unaligned() };
+    if group.group != 0 || group.reserved != [0; 3] || group.mask == 0 {
+        return Err(87);
+    }
+    Ok(group.mask)
+}
+
 pub(crate) unsafe fn validate(
     list: *const List,
     options: &mut deados_abi::SpawnOptions,

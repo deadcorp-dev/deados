@@ -5,6 +5,34 @@ use core::ptr;
 fn clock(operation: u64) -> u64 {
     unsafe { crate::arch::service(deados_abi::CLOCK_SERVICE, &[operation]) }
 }
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtSetTimerResolution(
+    desired: u32,
+    enable: u8,
+    actual: *mut u32,
+) -> i32 {
+    unsafe {
+        crate::arch::service(
+            deados_abi::CLOCK_SERVICE,
+            &[deados_abi::CLOCK_SET_RESOLUTION, desired.into(), enable.into(), actual as u64],
+        ) as i32
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtQueryTimerResolution(
+    minimum: *mut u32,
+    maximum: *mut u32,
+    actual: *mut u32,
+) -> i32 {
+    unsafe {
+        crate::arch::service(
+            deados_abi::CLOCK_SERVICE,
+            &[deados_abi::CLOCK_QUERY_RESOLUTION, minimum as u64, maximum as u64, actual as u64],
+        ) as i32
+    }
+}
+
 fn split(value: u64) -> FileTime {
     FileTime {
         low: value as u32,
@@ -211,5 +239,59 @@ pub unsafe extern "system" fn GetTimeZoneInformationForYear(
         }
     }
     unsafe { GetTimeZoneInformation(out) };
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DosDateTimeToFileTime(
+    date: u16,
+    time: u16,
+    out: *mut FileTime,
+) -> i32 {
+    let value = SystemTime {
+        year: 1980 + (date >> 9),
+        month: (date >> 5) & 15,
+        day: date & 31,
+        hour: time >> 11,
+        minute: (time >> 5) & 63,
+        second: (time & 31) * 2,
+        ..SystemTime::default()
+    };
+    unsafe { SystemTimeToFileTime(&value, out) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FileTimeToDosDateTime(
+    file: *const FileTime,
+    date: *mut u16,
+    time: *mut u16,
+) -> i32 {
+    if file.is_null() || date.is_null() || time.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let ticks = join(unsafe { file.read_unaligned() });
+    let Some(t) = ticks
+        .checked_add(19_999_999)
+        .and_then(|v| deados_time::decode(v / 20_000_000 * 20_000_000))
+        .filter(|t| (1980..=2107).contains(&t.year))
+    else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    unsafe {
+        date.write_unaligned(((t.year - 1980) << 9) | (t.month << 5) | t.day);
+        time.write_unaligned((t.hour << 11) | (t.minute << 5) | (t.second >> 1))
+    };
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn QueryUnbiasedInterruptTime(out: *mut u64) -> i32 {
+    if out.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    unsafe { QueryUnbiasedInterruptTimePrecise(out) }
     1
 }

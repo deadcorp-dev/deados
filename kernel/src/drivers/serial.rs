@@ -35,6 +35,14 @@ impl Serial {
 }
 impl fmt::Write for Serial {
     fn write_str(&mut self, text: &str) -> fmt::Result {
+        if ENABLED.load(Ordering::Relaxed) {
+            let _ = with_log(|log| {
+                for &byte in text.as_bytes() {
+                    log.data[log.end as usize % CAPACITY] = byte;
+                    log.end += 1;
+                }
+            });
+        }
         for byte in text.bytes() {
             if byte == b'\n' {
                 self.byte(b'\r')?;
@@ -43,4 +51,44 @@ impl fmt::Write for Serial {
         }
         Ok(())
     }
+}
+
+use core::sync::atomic::{AtomicBool, Ordering};
+const CAPACITY: usize = 65536;
+struct Log {
+    data: [u8; CAPACITY],
+    end: u64,
+}
+static mut LOG: Log = Log {
+    data: [0; CAPACITY],
+    end: 0,
+};
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn enable_log() {
+    ENABLED.store(true, Ordering::Relaxed);
+}
+
+// Never spin in a panic or an interrupt that interrupted another writer.
+fn with_log<T>(f: impl FnOnce(&mut Log) -> T) -> Option<T> {
+    BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .ok()?;
+    // SAFETY: the atomic guard excludes concurrent and reentrant access.
+    let result = f(unsafe { &mut *(&raw mut LOG) });
+    BUSY.store(false, Ordering::Release);
+    Some(result)
+}
+
+pub(crate) fn read_log(cursor: u64, bytes: &mut [u8]) -> Option<(u64, usize)> {
+    with_log(|log| {
+        let start = cursor
+            .max(log.end.saturating_sub(CAPACITY as u64))
+            .min(log.end);
+        let n = bytes.len().min((log.end - start) as usize);
+        for (i, b) in bytes[..n].iter_mut().enumerate() {
+            *b = log.data[(start as usize + i) % CAPACITY];
+        }
+        (start, n)
+    })
 }

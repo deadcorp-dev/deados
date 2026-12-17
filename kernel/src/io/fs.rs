@@ -7,11 +7,20 @@ use super::{
         Block, Error, ReplacementSource, SECTOR, StreamError, read_old_extent, stream_replacement,
     },
 };
-pub const FILES: usize = 16;
+const FILES: usize = 16;
 pub const CAPACITY: usize = 1 << 20;
 pub const ROOT_BYTES: usize = 65536;
 pub const RECORD_BYTES: usize = 2112;
-pub const SECTORS: u64 = (2 * ROOT_BYTES / SECTOR + FILES * 2 * CAPACITY / SECTOR) as u64;
+// Preserve the original geometry. A larger image can use the unused
+// record space in the same 64 KiB root without moving either root bank.
+pub const MAX_FILES: usize = (ROOT_BYTES - 64 - 4) / RECORD_BYTES;
+const _: () = assert!(MAX_FILES == 30);
+const fn sectors_for(files: usize) -> u64 {
+    (2 * ROOT_BYTES / SECTOR + files * 2 * CAPACITY / SECTOR) as u64
+}
+pub fn geometry(sectors: u64) -> Option<usize> {
+    [FILES, MAX_FILES].into_iter().find(|&n| sectors_for(n) == sectors)
+}
 pub const MAGIC: &[u8; 8] = b"DOSFS01\0";
 const FIRST_ID: u64 = 1 << 40;
 #[derive(Debug)]
@@ -28,6 +37,7 @@ pub struct Record {
 pub struct Store<'a, D> {
     device: D,
     roots: &'a mut [[u8; ROOT_BYTES]; 2],
+    slots: usize,
     active: usize,
     poisoned: bool,
 }
@@ -74,7 +84,7 @@ fn valid_name(name: &[u16]) -> bool {
         && !name.split(|u| *u == 92).any(|p| p == [46] || p == [46, 46])
 }
 fn record(root: &[u8; ROOT_BYTES], slot: usize) -> Result<Option<Record>, Error> {
-    if slot >= FILES {
+    if slot >= MAX_FILES {
         return Err(Error::Range);
     }
     let at = 64 + slot * RECORD_BYTES;
@@ -161,9 +171,7 @@ fn data_sector(slot: usize, bank: usize) -> u64 {
 }
 impl<'a, D: Block> Store<'a, D> {
     pub fn mount(mut device: D, roots: &'a mut [[u8; ROOT_BYTES]; 2]) -> Result<Self, Error> {
-        if device.sectors() != SECTORS {
-            return Err(Error::Unsupported);
-        }
+        let slots = geometry(device.sectors()).ok_or(Error::Unsupported)?;
         for (bank, root) in roots.iter_mut().enumerate() {
             for (i, chunk) in root.chunks_exact_mut(SECTOR).enumerate() {
                 device.read(
@@ -175,6 +183,7 @@ impl<'a, D: Block> Store<'a, D> {
         let mut mounted = Self {
             device,
             roots,
+            slots,
             active: 0,
             poisoned: false,
         };
@@ -198,21 +207,21 @@ impl<'a, D: Block> Store<'a, D> {
         let root = &self.roots[bank];
         if &root[..8] != MAGIC
             || u32_at(root, 8) != 1
-            || u32_at(root, 12) != FILES as u32
-            || u64_at(root, 32) != SECTORS
+            || u32_at(root, 12) != self.slots as u32
+            || u64_at(root, 32) != sectors_for(self.slots)
             || u64_at(root, 40) != CAPACITY as u64
             || u32_at(root, 48) != RECORD_BYTES as u32
             || u64_at(root, 16) == 0
             || u64_at(root, 24) < FIRST_ID
             || root[52..64].iter().any(|b| *b != 0)
-            || root[64 + FILES * RECORD_BYTES..ROOT_BYTES - 4]
+            || root[64 + self.slots * RECORD_BYTES..ROOT_BYTES - 4]
                 .iter()
                 .any(|b| *b != 0)
             || checksum(&root[..ROOT_BYTES - 4]) != u32_at(root, ROOT_BYTES - 4)
         {
             return Ok(None);
         }
-        for i in 0..FILES {
+        for i in 0..self.slots {
             let rec = match record(&self.roots[bank], i) {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
@@ -255,16 +264,22 @@ impl<'a, D: Block> Store<'a, D> {
             return Err(Error::Poisoned);
         }
         let mut free = 0;
-        for slot in 0..FILES {
+        for slot in 0..self.slots {
             free += usize::from(self.entry(slot)?.is_none());
         }
         Ok(free)
     }
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
     pub fn entry(&self, slot: usize) -> Result<Option<Record>, Error> {
+        if slot >= self.slots {
+            return Err(Error::Range);
+        }
         record(&self.roots[self.active], slot)
     }
     fn slot(&self, id: u64) -> Result<usize, Error> {
-        for i in 0..FILES {
+        for i in 0..self.slots {
             if self.entry(i)?.is_some_and(|r| r.id == id) {
                 return Ok(i);
             }
@@ -364,7 +379,7 @@ impl<'a, D: Block> Store<'a, D> {
             return Err(Error::Range);
         }
         let mut free = None;
-        for i in 0..FILES {
+        for i in 0..self.slots {
             match self.entry(i)? {
                 Some(r) if equal(name, &r.name[..r.units]) => return Err(Error::Duplicate),
                 None => {
@@ -503,7 +518,7 @@ impl<'a, D: Block> Store<'a, D> {
                 return Err(Error::Range);
             }
         }
-        for i in 0..FILES {
+        for i in 0..self.slots {
             if self.entry(i)?.is_some_and(|r| {
                 r.id != id && Some(r.id) != target && equal(name, &r.name[..r.units])
             }) {
@@ -516,7 +531,7 @@ impl<'a, D: Block> Store<'a, D> {
         }
         if rec.kind == Kind::Directory {
             let old = &rec.name[..rec.units];
-            for i in 0..FILES {
+            for i in 0..self.slots {
                 let Some(mut child) = record(&self.roots[next], i)? else {
                     continue;
                 };
@@ -572,7 +587,7 @@ impl<'a, D: Block> Store<'a, D> {
             {
                 return Err(Error::Range);
             }
-            for i in 0..FILES {
+            for i in 0..self.slots {
                 if let Some(other) = self.entry(i)? {
                     if equal(name, &other.name[..other.units]) && Some(other.id) != old_backup {
                         return Err(Error::Duplicate);
@@ -632,6 +647,7 @@ mod tests {
     use std::{boxed::Box, collections::BTreeMap};
     #[derive(Default)]
     struct Disk {
+        sectors: u64,
         stable: BTreeMap<u64, [u8; SECTOR]>,
         pending: BTreeMap<u64, [u8; SECTOR]>,
         writes: usize,
@@ -641,14 +657,17 @@ mod tests {
     }
     impl Disk {
         fn empty() -> Self {
-            let mut disk = Self::default();
+            Self::with_slots(FILES)
+        }
+        fn with_slots(slots: usize) -> Self {
+            let mut disk = Self { sectors: sectors_for(slots), ..Self::default() };
             let mut root = Box::new([0; ROOT_BYTES]);
             root[..8].copy_from_slice(MAGIC);
             root[8..12].copy_from_slice(&1u32.to_le_bytes());
-            root[12..16].copy_from_slice(&(FILES as u32).to_le_bytes());
+            root[12..16].copy_from_slice(&(slots as u32).to_le_bytes());
             root[16..24].copy_from_slice(&1u64.to_le_bytes());
             root[24..32].copy_from_slice(&FIRST_ID.to_le_bytes());
-            root[32..40].copy_from_slice(&SECTORS.to_le_bytes());
+            root[32..40].copy_from_slice(&disk.sectors.to_le_bytes());
             root[40..48].copy_from_slice(&(CAPACITY as u64).to_le_bytes());
             root[48..52].copy_from_slice(&(RECORD_BYTES as u32).to_le_bytes());
             let crc = checksum(&root[..ROOT_BYTES - 4]);
@@ -671,7 +690,7 @@ mod tests {
     }
     impl Block for Disk {
         fn sectors(&self) -> u64 {
-            SECTORS
+            self.sectors
         }
         fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
             *out = self
@@ -709,6 +728,29 @@ mod tests {
             times: [1, 2, 3, 4],
             attributes: 32,
         }
+    }
+    #[test]
+    fn enlarged_volume_checks_geometry_and_recovers_the_last_slot() {
+        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut wrong = Disk::with_slots(MAX_FILES);
+        wrong.sectors = sectors_for(FILES);
+        assert!(matches!(Store::mount(wrong, &mut roots), Err(Error::Corrupt)));
+        assert_eq!(geometry(sectors_for(MAX_FILES) - 1), None);
+
+        let mut store = Store::mount(Disk::with_slots(MAX_FILES), &mut roots).unwrap();
+        let mut path = PATH;
+        for i in 0..MAX_FILES {
+            *path.last_mut().unwrap() = u16::from(b"0123456789bcdefghijklmnopqrstu"[i]);
+            store.create(&path, Kind::File, basic()).unwrap();
+        }
+        assert_eq!(store.free_slots(), Ok(0));
+        assert_eq!(store.create(&PATH, Kind::File, basic()), Err(Error::Full));
+        let disk = store.device.power_loss(false);
+        let mut store = Store::mount(disk, &mut roots).unwrap();
+        let last = store.entry(MAX_FILES - 1).unwrap().unwrap();
+        assert_eq!(&last.name[..last.units], &path);
+        store.remove(last.id).unwrap();
+        assert_eq!(store.free_slots(), Ok(1));
     }
     #[test]
     fn available_slots_follow_creation_and_deletion() {

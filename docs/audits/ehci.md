@@ -1,0 +1,116 @@
+# EHCI input and read-only storage verification
+
+See [hardware limits](../HARDWARE.md#experimental-ehci-usb) and the
+[DeadBoot test prerequisites](deadboot.md#verification).
+
+## Guest checks
+
+Run the following command with the same OVMF code and variable template
+as the standard boot checks. Omit `--kvm` for software emulation.
+
+```sh
+python3 scripts/verify_deadboot.py path/to/boot.iso --ehci --kvm \
+  --code path/to/OVMF_CODE_4M.fd --vars path/to/OVMF_VARS_4M.fd
+```
+
+The 0.1.471 development build passed the following tests on Q35 with KVM,
+1 GiB RAM, two virtual CPUs, standard VGA and no i8042. Each case booted the
+same optical image. No host USB devices or writable data disks were attached.
+
+| Case | Observation | BIOS | UEFI |
+| --- | --- | --- | --- |
+| One controller | Automatic startup reported both USB channels. Windows+R opened Run and clicking Cancel retired the process and its mappings. | Pass | Pass |
+| Two controllers | E selected `verbose-boot ehci-usb`. The first controller reported only a keyboard and the second only a mouse. Both operated Run. | Pass | Pass |
+| Checkpoint | Both channels present. The driver halted the controller and verified PCI bus mastering was disabled before debug exit 33. | Pass | Pass |
+
+A screenshot check also showed Run opening and closing at 1024 by 768.
+The earlier input build passed the ten standard xHCI BIOS and UEFI boot
+cases. QEMU intermittently warned about a periodic list base write with
+the schedule enabled on UEFI. Two of three additional boots reproduced
+the warning before kernel entry with QEMU diagnostics and COM1 captured
+in order. All three reached the compositor.
+
+## Storage checks
+
+After building the kernel and user programs, run
+`python3 scripts/verify_ehci.py --kvm` on the ISO build host.
+The runner creates private images under a temporary directory, attaches
+an 8 MiB disk read-only and compares its SHA-256 before and after the tests.
+
+The BIOS verification guest returned the expected digest `6a22decc` for
+40 single-sector reads and a final 65-sector read ending at the last LBA.
+Out-of-range and partial-sector reads failed. Writes were unsupported and
+a stale disk handle returned absent after eject. The controller halted and
+reported bus mastering disabled before debug exit.
+
+The desktop guest mounted the 14,336-sector FAT16 partition read-only as D.
+Windows+R launched `D:\USBTEST.EXE`, a copy of Winver. The process exited
+and released its mappings. Removing the virtual disk withdrew its letter.
+The same controller still accepted Windows+R and a mouse click on Cancel.
+The test then unplugged the keyboard and mouse and reattached both alongside
+a new disk on the old port. A whole FAT16 volume replaced the partition.
+The new keyboard launched `D:\NEWTEST.EXE`, present only on the replacement.
+The new mouse closed Run. Both disk images were unchanged.
+A separate Q35 boot showed the About DeadOS dialog and the desktop after
+removal. Neither test writes to a host USB device.
+
+A mixed Q35 guest mounted one xHCI disk as D, an EHCI partition as E and
+a whole EHCI FAT16 volume as F. It launched the test application from F.
+Unplugging the disks in reverse order withdrew only the matching letter
+each time. The existing `verify_xhci.py --kvm` regression also passed its
+storage digest, root, hub and replacement-disk checks.
+
+## Host checks and coverage gaps
+
+The workspace library run on x86-64 Windows passed 534 tests with 15
+ignored. EHCI tests cover profile gating, malformed capability pointers,
+firmware timeout and release, nested translator addressing, interrupt
+timing masks and invalid transfer completions.
+
+An earlier input-only simulation exercised the driver enumeration code using
+synthetic USB replies. The first hub's port 2 led to a second high-speed
+hub. Its port 1 exposed a low-speed composite keyboard. The driver selected
+boot protocol on interface 0 and used the second hub's address and port 1
+for split transactions. That simulation left the storage sibling
+unconfigured. A stuck port reset ended discovery before another address
+was issued. The simulation did not execute DMA or measure bus timing.
+
+A second local simulation exercised the current port polling and enumeration
+code using synthetic GET_STATUS replies. Removing and replacing the low-speed
+keyboard, high-speed storage sibling and then their parent hub reused the
+USB addresses with new generations. The unaffected sibling stayed registered.
+A further case removed the second hub just before a request to it.
+The failed request originally stopped polling. After the fix the driver
+confirmed removal on the upstream port, retired the remaining disk and
+accepted both devices when the hub returned. These checks cover the
+bookkeeping and control sequence only.
+
+The SanDisk drive on the running laptop advertised a single high-speed
+08/06/50 interface with endpoints 0x81 and 0x02, both 512 bytes. The
+protocol test parses that configuration and checks the bulk queue heads.
+Reading the descriptors from Linux does not validate physical disk I/O.
+
+QEMU's keyboard and mouse operated at high speed on root ports. The guest
+runs cannot establish split transaction timing, physical BIOS handoff or
+the operation of the EliteBook's hubs.
+
+## Physical check still pending
+
+On the HP EliteBook 8460p, connect input devices before startup. Press
+**E** in the main menu. If COM1 is available, check for both Intel
+controllers and the expected device path on the controller carrying the
+external hub. USB addresses can vary.
+
+| Depth | VID and PID | Expected speed ID |
+| --- | --- | --- |
+| 0 | `8087:0024` integrated hub | 3 |
+| 1 | `05e3:0608` external hub | 3 |
+| 2 | `046d:c30e` Logitech keyboard | 2 |
+| 2 | `0781:5591` SanDisk drive | 3 |
+
+Use the external keyboard to open Run, type and release keys, then close
+the dialog with the mouse. Check the reported storage capacity and open
+a known file on a supported volume. Eject before disconnecting. Reconnect
+the keyboard and check that it accepts input again. Ordinary startup skips
+EHCI takeover on this laptop. The internal keyboard alone cannot establish
+USB input support.

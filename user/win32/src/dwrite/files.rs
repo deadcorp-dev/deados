@@ -2,7 +2,7 @@
 //! catalog indices, never addresses or handles supplied by a caller.
 use super::*;
 
-const FILE: Guid = guid(0x739d886a_cef5_47dc_8769_1a8b41bebbb0);
+pub(super) const FILE: Guid = guid(0x739d886a_cef5_47dc_8769_1a8b41bebbb0);
 const LOADER: Guid = guid(0x727cad4e_d6af_4c9e_8a08_d695b11caa49);
 const STREAM: Guid = guid(0x6d4865fe_0ab8_4d91_8f62_5dd6be34a3e0);
 static SYSTEM: AtomicPtr<Header> = AtomicPtr::new(ptr::null_mut());
@@ -23,11 +23,11 @@ unsafe extern "system" fn key(this: This, data: *mut *const c_void, size: *mut u
 }
 
 unsafe extern "system" fn loader(_: This, out: Out) -> i32 {
-    unsafe { shared(&SYSTEM, out, &LOADER_TABLE, LOADER) }
+    unsafe { shared::<()>(&SYSTEM, out, &LOADER_TABLE, LOADER) }
 }
 
 // Each entry has already been parsed as a single TrueType face.
-unsafe extern "system" fn analyze(
+pub(super) unsafe extern "system" fn analyze(
     _: This,
     supported: *mut i32,
     file: *mut u32,

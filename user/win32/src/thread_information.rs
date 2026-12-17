@@ -34,9 +34,9 @@ pub unsafe extern "system" fn GetThreadId(thread: Handle) -> u32 {
 }
 #[repr(C)]
 pub struct GroupAffinity {
-    mask: usize,
-    group: u16,
-    reserved: [u16; 3],
+    pub(crate) mask: usize,
+    pub(crate) group: u16,
+    pub(crate) reserved: [u16; 3],
 }
 const _: () = assert!(size_of::<GroupAffinity>() == size_of::<usize>() + 8);
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -229,4 +229,32 @@ pub unsafe extern "system" fn GetThreadDescription(h: Handle, out: *mut *mut u16
         out.write(p);
     }
     status
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadGroupAffinity(
+    thread: Handle,
+    requested: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    let Some(value) = (unsafe { requested.as_ref() }) else {
+        return fail(87);
+    };
+    if value.group != 0 || value.reserved != [0; 3] {
+        return fail(87);
+    }
+    let old = crate::processors::set_thread_mask(thread, value.mask, true);
+    if old == 0 {
+        return 0;
+    }
+    if !previous.is_null() {
+        unsafe {
+            previous.write(GroupAffinity {
+                mask: old,
+                group: 0,
+                reserved: [0; 3],
+            })
+        }
+    }
+    1
 }

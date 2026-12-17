@@ -305,3 +305,44 @@ pub unsafe extern "system" fn GetTimeFormatW(
         }
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumCalendarInfoA(
+    callback: Option<unsafe extern "system" fn(*mut u8) -> i32>,
+    locale: u32,
+    calendar: u32,
+    kind: u32,
+) -> i32 {
+    let Some(call) = callback else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    if !matches!(calendar, 1 | u32::MAX) || !matches!(locale, 0x409 | 0x400 | 0x800 | 0x7f) {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut buf = [0; 128];
+    let item = match kind & !0x80000000 {
+        1 => {
+            buf[0] = b'1';
+            0
+        }
+        2 => {
+            buf[..18].copy_from_slice(b"Gregorian Calendar");
+            0
+        }
+        5 => 0x1f,
+        6 => 0x20,
+        k @ 7..=32 => k + 0x23,
+        k @ 34..=45 => k + 0x22,
+        _ => {
+            unsafe { SetLastError(1004) };
+            return 0;
+        }
+    };
+    if item != 0 && unsafe { GetLocaleInfoA(locale, item, buf.as_mut_ptr(), 128) } == 0 {
+        return 0;
+    }
+    unsafe { call(buf.as_mut_ptr()) };
+    1
+}

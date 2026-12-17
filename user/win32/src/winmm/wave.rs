@@ -556,3 +556,32 @@ pub unsafe extern "system" fn waveOutGetDevCapsA(id: usize, out: *mut u8, cap: u
     unsafe { ptr::copy_nonoverlapping(narrow.as_ptr(), out, (cap as usize).min(narrow.len())) }
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInGetDevCapsA(id: usize, out: *mut c_void, cap: u32) -> u32 {
+    unsafe { waveInGetDevCapsW(id, out, cap) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveInMessage(
+    _input: Handle,
+    _message: u32,
+    _a: usize,
+    _b: usize,
+) -> u32 {
+    BAD_DEVICE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn waveOutMessage(
+    id: Handle,
+    _message: u32,
+    _a: usize,
+    _b: usize,
+) -> u32 {
+    if waveOutGetNumDevs() == 0
+        || (id != 0 && id != u32::MAX as usize && id != usize::MAX && !locked(|w| w.valid(id)))
+    {
+        BAD_DEVICE
+    } else {
+        UNSUPPORTED
+    }
+}

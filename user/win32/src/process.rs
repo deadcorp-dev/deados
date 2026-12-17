@@ -228,6 +228,18 @@ pub unsafe extern "system" fn CreateThread(
     flags: u32,
     tid: *mut u32,
 ) -> crate::Handle {
+    unsafe { create_local_thread(attributes, stack_bytes, entry, parameter, flags, tid, 0) }
+}
+
+unsafe fn create_local_thread(
+    attributes: *const core::ffi::c_void,
+    stack_bytes: usize,
+    entry: Option<unsafe extern "system" fn(*mut core::ffi::c_void) -> u32>,
+    parameter: *mut core::ffi::c_void,
+    flags: u32,
+    tid: *mut u32,
+    mask: usize,
+) -> crate::Handle {
     unsafe {
         if !attributes.is_null() {
             SetLastError(50);
@@ -249,7 +261,7 @@ pub unsafe extern "system" fn CreateThread(
             deados_abi::THREAD_SERVICE,
             0,
             (&raw const request) as u64,
-            0,
+            mask as u64,
             0,
             0,
             0,
@@ -266,6 +278,7 @@ pub unsafe extern "system" fn CreateThread(
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ExitThread(status: u32) -> ! {
     unsafe { crate::window::detach_thread() };
+    crate::graphics_api::detach_thread();
     crate::loader::detach_thread();
     terminate_thread(status)
 }
@@ -800,6 +813,7 @@ unsafe fn create_process(
     unsafe {
         let extended = flags & 0x80000 != 0;
         let suspended = u32::from(flags & 4 != 0);
+        let detached = u8::from(flags & 8 != 0);
         let flags = flags & !0x8000c;
         if !process_attributes.is_null()
             || !thread_attributes.is_null()
@@ -818,6 +832,7 @@ unsafe fn create_process(
         }
         let mut options = deados_abi::SpawnOptions {
             suspended,
+            detached,
             ..Default::default()
         };
         options.token = match u32::try_from(token) {
@@ -837,13 +852,36 @@ unsafe fn create_process(
                 return 0;
             }
         }
-        if (inherit != 0) != (options.handle_count != 0) {
-            SetLastError(if inherit != 0 { 50 } else { 87 });
+        let inherit_all = inherit != 0 && options.handle_count == 0;
+        if inherit == 0 && options.handle_count != 0 {
+            SetLastError(87);
             return 0;
         }
         let startup = &*startup;
         options.startup_flags = startup.flags;
         options.show = u32::from(startup.show);
+        if startup.flags & 0x100 != 0 {
+            for (slot, handle) in options.standard.iter_mut()
+                .zip([startup.input, startup.output, startup.error])
+            {
+                if handle != 0 {
+                    let count = options.handle_count as usize;
+                    let index = match options.handles[..count].iter().position(|&value| value as usize == handle) {
+                        Some(index) => index,
+                        None if inherit_all && handle <= u32::MAX as usize => {
+                            options.handles[count] = handle as u32;
+                            options.handle_count += 1;
+                            count
+                        }
+                        None => {
+                            SetLastError(6);
+                            return 0;
+                        }
+                    };
+                    *slot = (index + 1) as u8;
+                }
+            }
+        }
         if !startup.desktop.is_null() {
             let Some(name) = units(startup.desktop, 255) else {
                 SetLastError(87);
@@ -866,9 +904,8 @@ unsafe fn create_process(
             || startup.fill != 0
             || startup.reserved_bytes != 0
             || !startup.reserved_data.is_null()
-            || startup.input != 0
-            || startup.output != 0
-            || startup.error != 0
+            || startup.flags & 0x100 == 0
+                && (startup.input != 0 || startup.output != 0 || startup.error != 0)
         {
             SetLastError(50);
             return 0;
@@ -920,6 +957,7 @@ unsafe fn create_process(
             application_units: application_units as u32,
             command: command as u64,
             command_units: command_units as u32,
+            inherit_all: u32::from(inherit_all),
             directory: directory as u64,
             directory_units: directory_units as u32,
             environment: environment as u64,
@@ -1120,34 +1158,6 @@ pub unsafe extern "system" fn CreateRemoteThreadEx(
     list: *const c_void,
     tid: *mut u32,
 ) -> crate::Handle {
-    if !list.is_null() {
-        unsafe { SetLastError(50) };
-        return 0;
-    }
-    // Reuse the same kernel-enforced caller-only process check.
-    unsafe {
-        CreateRemoteThread(
-            process,
-            attributes,
-            stack_bytes,
-            entry,
-            parameter,
-            flags,
-            tid,
-        )
-    }
-}
-
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn CreateRemoteThread(
-    process: crate::Handle,
-    attributes: *const c_void,
-    stack_bytes: usize,
-    entry: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
-    parameter: *mut c_void,
-    flags: u32,
-    tid: *mut u32,
-) -> crate::Handle {
     let status = unsafe {
         crate::ntdll::invoke(
             deados_abi::SELF_PROCESS_SERVICE,
@@ -1163,5 +1173,113 @@ pub unsafe extern "system" fn CreateRemoteThread(
         unsafe { SetLastError(crate::files::status_error(status)) };
         return 0;
     }
-    unsafe { CreateThread(attributes, stack_bytes, entry, parameter, flags, tid) }
+    let mask = match unsafe { crate::attributes::thread_mask(list.cast()) } {
+        Ok(mask) => mask,
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            return 0;
+        }
+    };
+    unsafe { create_local_thread(attributes, stack_bytes, entry, parameter, flags, tid, mask) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateRemoteThread(
+    process: crate::Handle,
+    attributes: *const c_void,
+    stack_bytes: usize,
+    entry: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+    parameter: *mut c_void,
+    flags: u32,
+    tid: *mut u32,
+) -> crate::Handle {
+    unsafe {
+        CreateRemoteThreadEx(
+            process,
+            attributes,
+            stack_bytes,
+            entry,
+            parameter,
+            flags,
+            core::ptr::null(),
+            tid,
+        )
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TerminateThread(thread: crate::Handle, code: u32) -> i32 {
+    if thread == usize::MAX - 1 {
+        terminate_thread(code);
+    }
+    let status = unsafe {
+        crate::ntdll::invoke(
+            deados_abi::THREAD_SERVICE,
+            deados_abi::THREAD_TERMINATE,
+            thread as u64,
+            u64::from(code),
+            0,
+            0,
+            0,
+        )
+    };
+    if status < 0 {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+        return 0;
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WinExec(command: *const u8, show: u32) -> u32 {
+    if command.is_null() {
+        return 0;
+    }
+    let mut startup: crate::StartupInfo = unsafe { core::mem::zeroed() };
+    startup.size = size_of::<crate::StartupInfo>() as u32;
+    startup.flags = 1;
+    startup.show = show as u16;
+    let mut info: crate::ProcessInformation = unsafe { core::mem::zeroed() };
+    unsafe {
+        if CreateProcessA(
+            core::ptr::null(),
+            command.cast_mut(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+            (&raw const startup).cast(),
+            &mut info,
+        ) == 0
+        {
+            return match crate::GetLastError() {
+                e @ (2 | 3 | 5 | 8 | 11) => e,
+                193 => 11,
+                _ => 0,
+            };
+        }
+        crate::CloseHandle(info.thread);
+        crate::CloseHandle(info.process);
+    }
+    33
+}
+
+// No alternate logon session or profile loader. Do not silently run under
+// the caller's token if a token-directed launch cannot be honored.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateProcessWithTokenW(
+    _token: crate::Handle,
+    _logon: u32,
+    _application: *const u16,
+    _command: *mut u16,
+    _flags: u32,
+    _environment: *const c_void,
+    _directory: *const u16,
+    _startup: *const StartupInfo,
+    _info: *mut ProcessInformation,
+) -> i32 {
+    unsafe { SetLastError(50) }
+    0
 }

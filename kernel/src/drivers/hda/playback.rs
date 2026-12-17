@@ -180,6 +180,17 @@ impl Controller {
                 )
             };
             capture(dst)?;
+            // Attenuate private interleaved S16 samples before DMA publication.
+            // Never modify an active descriptor or the caller's reservation.
+            if self.muted || self.level == 0 {
+                dst.fill(0);
+            } else if self.level < 100 {
+                for sample in dst.chunks_exact_mut(2) {
+                    let input = i16::from_le_bytes([sample[0], sample[1]]);
+                    let output = i32::from(input) * i32::from(self.level) / 100;
+                    sample.copy_from_slice(&(output as i16).to_le_bytes());
+                }
+            }
         }
         if op == abi::AUDIO_STOP && s.started {
             let result = self.pause(s);

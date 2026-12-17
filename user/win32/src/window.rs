@@ -294,6 +294,40 @@ pub(crate) unsafe fn calculate_client(window: Handle, wp: usize, lp: isize) -> i
     let _ = wp;
     0
 }
+/// Top-level popups receive their client dimensions on creation. An
+/// overlapped window defers the initial pair until its first show.
+pub(super) unsafe fn initial_geometry(window: Handle) {
+    unsafe {
+        let mut pending = false;
+        change_window(window, |w| {
+            pending = core::mem::take(&mut w.initial_geometry);
+        });
+        if !pending {
+            return;
+        }
+        let mut client = Rect::default();
+        if GetClientRect(window, &mut client) == 0 {
+            return;
+        }
+        let packed = |x: i32, y: i32| {
+            ((x as u32 & 0xffff) | ((y as u32 & 0xffff) << 16)) as isize
+        };
+        let state = if IsIconic(window) != 0 {
+            1
+        } else if IsZoomed(window) != 0 {
+            2
+        } else {
+            0
+        };
+        SendMessageW(window, 5, state, packed(client.right, client.bottom));
+        // WM_SIZE can move or destroy the window.
+        let mut origin = Point { x: 0, y: 0 };
+        if procedure(window).is_some() && ClientToScreen(window, &mut origin) != 0 {
+            SendMessageW(window, 3, 0, packed(origin.x, origin.y));
+        }
+    }
+}
+
 pub(crate) unsafe fn position_changed(window: Handle, lp: isize) -> isize {
     if lp == 0 {
         return 0;
@@ -301,6 +335,7 @@ pub(crate) unsafe fn position_changed(window: Handle, lp: isize) -> isize {
     unsafe {
         let position = &*(lp as *const Position);
         if position.flags & 1 == 0 {
+            change_window(window, |w| w.initial_geometry = false);
             let mut client = Rect::default();
             GetClientRect(window, &mut client);
             SendMessageW(
@@ -645,6 +680,9 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
     }
     unsafe {
         change_window(window, |record| *record = Window::EMPTY);
+        if record.owned_icon != 0 {
+            icon::DestroyIcon(record.owned_icon);
+        }
         if record.extra != 0 {
             HeapFree(GetProcessHeap(), 0, record.extra as *mut core::ffi::c_void);
         }
@@ -652,6 +690,7 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
     if unsafe { GetCurrentThreadId() } == queue::thread() {
         crate::window_properties::remove(window);
     }
+    crate::graphics_api::remove_window(window);
     crate::ole::remove_drop(window);
     i32::from(result != u64::MAX)
 }
@@ -698,4 +737,70 @@ pub unsafe extern "system" fn SetWindowLongA(window: Handle, index: i32, value: 
         return 0;
     }
     unsafe { window_long(window, index, Some(value)) }
+}
+
+#[repr(C)]
+pub struct WindowInformation {
+    size: u32,
+    outer: Rect,
+    client: Rect,
+    style: u32,
+    exstyle: u32,
+    status: u32,
+    border_x: u32,
+    border_y: u32,
+    atom: u16,
+    version: u16,
+}
+const _: () = {
+    assert!(size_of::<WindowInformation>() == 60);
+    assert!(core::mem::offset_of!(WindowInformation, client) == 20);
+    assert!(core::mem::offset_of!(WindowInformation, atom) == 56);
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowInfo(window: Handle, out: *mut WindowInformation) -> i32 {
+    if out.is_null() || unsafe { (*out).size } != size_of::<WindowInformation>() as u32 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let Some(w) = (unsafe { window_record(window) }) else {
+        unsafe {
+            SetLastError(if crate::window_query::query(window).is_some() {
+                50
+            } else {
+                1400
+            })
+        };
+        return 0;
+    };
+    let mut outer = Rect::default();
+    let mut client = Rect::default();
+    let mut origin = Point::default();
+    unsafe {
+        if GetWindowRect(window, &mut outer) == 0
+            || GetClientRect(window, &mut client) == 0
+            || crate::geometry::ClientToScreen(window, &mut origin) == 0
+        {
+            return 0;
+        }
+        client.left += origin.x;
+        client.right += origin.x;
+        client.top += origin.y;
+        client.bottom += origin.y;
+        let side = insets(w).0 as u32;
+        out.write(WindowInformation {
+            size: 60,
+            outer,
+            client,
+            style: w.style,
+            exstyle: w.exstyle,
+            status: u32::from(crate::geometry::GetActiveWindow() == window),
+            border_x: side,
+            border_y: side,
+            atom: (w.class_index + 1) as u16,
+            // Build 26100 reports 0x0500 for ordinary Win32 windows.
+            version: 0x0500,
+        });
+    }
+    1
 }

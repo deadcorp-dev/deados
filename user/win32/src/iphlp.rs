@@ -1,21 +1,23 @@
 //! IP Helper's read-only IPv4 adapter snapshot over the native network owner.
-use core::{
-    mem::{MaybeUninit, size_of},
-};
+mod interfaces;
+use core::mem::size_of;
 use deados_abi as abi;
 use deados_bindings::iphlpapi::{IpAdapterInfo, IpAddressString};
 
-fn snapshot() -> Result<Option<abi::NetworkInfo>, u32> {
-    let mut data = MaybeUninit::<abi::NetworkInfo>::uninit();
-    unsafe {
-        let result = crate::arch::service(abi::NETWORK_INFO_SERVICE, &[data.as_mut_ptr() as u64]);
-        match result {
-            0 => Ok(None),
-            1 => Ok(Some(data.assume_init())),
-            _ => Err(13), // ERROR_INVALID_DATA
-        }
+fn snapshot() -> Result<Option<abi::NetworkList>, u32> {
+    let mut list = abi::NetworkList::default();
+    let result = unsafe {
+        crate::arch::service(
+            abi::NETWORK_LIST_SERVICE,
+            &[(&raw mut list) as u64, size_of::<abi::NetworkList>() as u64],
+        )
+    };
+    if result != 1 || list.active >> abi::NETWORK_LIMIT != 0 {
+        return Err(13);
     }
+    Ok((list.active != 0).then_some(list))
 }
+
 pub(crate) fn dotted(ip: [u8; 4]) -> [u8; 16] {
     let mut text = [0; 16];
     let mut at = 0;
@@ -52,7 +54,7 @@ fn string<const N: usize>(input: &[u8]) -> [u8; N] {
     out
 }
 
-/// One legacy Ethernet interface, or ERROR_NO_DATA when none is started.
+/// Return a linked list in the caller buffer, or ERROR_NO_DATA if empty.
 /// Required size is reported on the documented two-call buffer path.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IpAdapterInfo, bytes: *mut u32) -> u32 {
@@ -64,7 +66,16 @@ pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IpAdapterInfo, bytes: *
         Ok(None) => return 232,
         Err(error) => return error,
     };
-    let required = size_of::<IpAdapterInfo>() as u32;
+    unsafe { write_adapters(info, bytes, &data) }
+}
+
+unsafe fn write_adapters(
+    info: *mut IpAdapterInfo,
+    bytes: *mut u32,
+    list: &abi::NetworkList,
+) -> u32 {
+    let count = list.active.count_ones();
+    let required = size_of::<IpAdapterInfo>() as u32 * count;
     if info.is_null() || unsafe { bytes.read() } < required {
         unsafe {
             bytes.write(required);
@@ -74,6 +85,25 @@ pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IpAdapterInfo, bytes: *
     if !info.is_aligned() {
         return 87;
     }
+    let mut written = 0;
+    for (i, data) in list.slots.iter().enumerate() {
+        if list.active & (1 << i) == 0 {
+            continue;
+        }
+        let mut entry = adapter(data, (i + 1) as u32);
+        // Only link records in the final caller buffer, never a stack copy.
+        let dest = unsafe { info.add(written) };
+        written += 1;
+        if written < count as usize {
+            entry.next = unsafe { dest.add(1) };
+        }
+        unsafe { dest.write(entry) };
+    }
+    unsafe { bytes.write(required) };
+    0
+}
+
+fn adapter(data: &abi::NetworkInfo, index: u32) -> IpAdapterInfo {
     let mut mac = [0; 8];
     mac[..6].copy_from_slice(&data.mac);
     let any = [0; 4];
@@ -83,14 +113,20 @@ pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IpAdapterInfo, bytes: *
         (0x10ec, 0x8139) | (0, 0) => (b"RTL8139", b"Realtek RTL8139 PCI Ethernet Adapter"),
         _ => (b"Ethernet", b"Ethernet Adapter"),
     };
-    let result = IpAdapterInfo {
+    let mut identifier = string::<260>(name);
+    // Keep the original first adapter name. Slots never move on link loss.
+    if index > 1 {
+        identifier[name.len()] = b'-';
+        identifier[name.len() + 1] = b'0' + index as u8;
+    }
+    IpAdapterInfo {
         next: core::ptr::null_mut(),
         combo_index: 0,
-        name: string(name),
+        name: identifier,
         description: string(description),
         address_length: 6,
         address: mac,
-        index: 1,
+        index,
         kind: 6,
         dhcp_enabled: 1,
         current_ip_address: core::ptr::null_mut(),
@@ -109,18 +145,116 @@ pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IpAdapterInfo, bytes: *
         secondary_wins_server: address(any, any),
         lease_obtained: data.lease_obtained,
         lease_expires: data.lease_expires,
-    };
-    unsafe {
-        info.write(result);
-        bytes.write(required);
     }
-    0
+}
+
+/// Private lab image only. The kernel checks the exact output range.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn DeadosLabRead(op: u32, cursor: u64, output: *mut u8, size: u32) -> u64 {
+    if !matches!(u64::from(op), abi::LAB_LOG | abi::LAB_SCREEN | abi::LAB_DISPLAY_COPY | abi::LAB_RENDER_SCENE) {
+        return u64::MAX;
+    }
+    unsafe {
+        crate::arch::service(abi::LAB_SERVICE, &[u64::from(op), cursor, output as u64, u64::from(size)])
+    }
+}
+
+/// Lab reports, exact-name lookups and one WPA2 exchange accept buffers. No register values,
+/// executable data or firmware addresses are accepted from userspace.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn DeadosWlanLab(action: u32, report: *mut abi::WlanLabReport, bytes: u32) -> u32 {
+    if action == abi::WLAN_LAB_REPORT {
+        let valid = bytes == size_of::<abi::WlanLabReport>() as u32
+            || bytes == size_of::<abi::WlanLabReportV2>() as u32
+            || bytes == size_of::<abi::WlanLabReportV3>() as u32
+            || bytes == size_of::<abi::WlanLabReportV4>() as u32;
+        if report.is_null() || !report.is_aligned() || !valid {
+            return 87;
+        }
+    } else if action == abi::WLAN_LAB_DHCP {
+        if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WlanDhcp>() as u32 {
+            return 87;
+        }
+    } else if action == abi::WLAN_LAB_LINK_STATUS {
+        if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WlanLink>() as u32 {
+            return 87;
+        }
+    } else if action == abi::WLAN_LAB_DISCONNECT {
+        if !report.is_null() || bytes != 0 { return 87; }
+    } else if matches!(action, abi::WLAN_LAB_WPA2_2G | abi::WLAN_LAB_CONNECT_2G) {
+        if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WlanHandshake>() as u32 {
+            return 87;
+        }
+    } else if (abi::WLAN_LAB_FIND_2G..=abi::WLAN_LAB_EAPOL_2G).contains(&action) {
+        if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WlanLookup>() as u32 {
+            return 87;
+        }
+    } else if action > abi::WLAN_LAB_LISTEN_5G || !report.is_null() || bytes != 0 {
+        return 87;
+    }
+    unsafe {
+        crate::arch::service(abi::WLAN_LAB_SERVICE, &[u64::from(action), report as u64, u64::from(bytes)]) as u32
+    }
+}
+
+/// One-based inventory slot. Only the diagnostic already authorized by
+/// the boot entry may be resumed. Inventory reads never invoke this path.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn DeadosResumeWlan(slot: u32) -> u32 {
+    if slot == 0 || slot as usize > abi::WLAN_LIMIT {
+        return 87;
+    }
+    unsafe { crate::arch::service(abi::WLAN_RESUME_SERVICE, &[u64::from(slot)]) as u32 }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DeadosQueryWlanInventory(
+    data: *mut abi::WlanInventory,
+    bytes: u32,
+) -> u32 {
+    if data.is_null() || !data.is_aligned() || (bytes != size_of::<abi::WlanInventory>() as u32
+        && bytes != size_of::<abi::WlanInventoryV2>() as u32
+        && bytes != size_of::<abi::WlanInventoryV3>() as u32
+        && bytes != size_of::<abi::WlanInventoryV4>() as u32
+        && bytes != size_of::<abi::WlanInventoryV5>() as u32
+        && bytes != size_of::<abi::WlanInventoryV6>() as u32)
+    {
+        return 87;
+    }
+    let result = unsafe {
+        crate::arch::service(
+            abi::WLAN_INVENTORY_SERVICE,
+            &[data as u64, u64::from(bytes)],
+        )
+    };
+    if result == 1 { 0 } else { 13 }
 }
 
 /// Native DeadOS diagnostics, intentionally not a Windows IP Helper API.
 /// Sized separately from NetworkInfo so existing snapshots remain ABI-compatible.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeadosQueryNetworkDiagnostics(
+    data: *mut abi::NetworkDiagnostics,
+    bytes: u32,
+) -> u32 {
+    unsafe { query_diagnostics(abi::NETWORK_DIAGNOSTICS_SERVICE, 0, data, bytes) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DeadosQueryAdapterDiagnostics(
+    index: u32,
+    data: *mut abi::NetworkDiagnostics,
+    bytes: u32,
+) -> u32 {
+    if !(1..=abi::NETWORK_LIMIT as u32).contains(&index) {
+        return 87;
+    }
+    unsafe { query_diagnostics(abi::ADAPTER_DIAGNOSTICS_SERVICE, index, data, bytes) }
+}
+
+unsafe fn query_diagnostics(
+    service: u64,
+    index: u32,
     data: *mut abi::NetworkDiagnostics,
     bytes: u32,
 ) -> u32 {
@@ -133,7 +267,7 @@ pub unsafe extern "system" fn DeadosQueryNetworkDiagnostics(
         return 87;
     }
     let result = unsafe {
-        crate::arch::service(abi::NETWORK_DIAGNOSTICS_SERVICE, &[data as u64, u64::from(bytes)])
+        crate::arch::service(service, &[data as u64, u64::from(bytes), u64::from(index)])
     };
     match result {
         0 => 232,
@@ -193,4 +327,99 @@ pub unsafe extern "system" fn GetInterfaceInfo(
         return 87;
     }
     no_interfaces()
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn if_nametoindex(name: *const u8) -> u32 {
+    if name.is_null() {
+        return 0;
+    }
+    let Ok(Some(list)) = snapshot() else {
+        return 0;
+    };
+    for (i, data) in list.slots.iter().enumerate() {
+        if list.active & (1 << i) != 0 {
+            let entry = adapter(data, (i + 1) as u32);
+            for (j, &expected) in entry.name.iter().enumerate() {
+                if unsafe { name.add(j).read() } != expected {
+                    break;
+                }
+                if expected == 0 {
+                    return entry.index;
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsNetworkAlive(flags: *mut u32) -> i32 {
+    if flags.is_null() {
+        unsafe { crate::SetLastError(87) };
+        return 0;
+    }
+    let list = match snapshot() {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            unsafe { crate::SetLastError(e) };
+            return 0;
+        }
+    };
+    let connected = list
+        .slots
+        .iter()
+        .enumerate()
+        .any(|(i, a)| list.active & (1 << i) != 0 && a.link_up != 0);
+    unsafe {
+        flags.write(u32::from(connected));
+        crate::SetLastError(0)
+    }
+    i32::from(connected)
+}
+
+#[repr(C)]
+pub struct DhcpParams {
+    count: u32,
+    params: *mut core::ffi::c_void,
+}
+const _: () = {
+    assert!(size_of::<DhcpParams>() == 2 * size_of::<usize>());
+    assert!(core::mem::offset_of!(DhcpParams, params) == size_of::<usize>());
+};
+// Kernel leases do not expose DHCP option requests to user mode.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DhcpCApiInitialize(version: *mut u32) -> u32 {
+    if version.is_null() { 87 } else { 50 }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DhcpRequestParams(
+    _flags: u32,
+    _reserved: usize,
+    _adapter: *mut u16,
+    _class: usize,
+    _send: DhcpParams,
+    _receive: DhcpParams,
+    _buffer: *mut u8,
+    _size: *mut u32,
+    _request: *mut u16,
+) -> u32 {
+    50
+}
+
+// No system-wide connection snapshot is exported by the network service.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetExtendedTcpTable(
+    _table: *mut core::ffi::c_void,
+    size: *mut u32,
+    _order: i32,
+    family: u32,
+    class: u32,
+    reserved: u32,
+) -> u32 {
+    if size.is_null() || !matches!(family, 2 | 23) || class > 8 || reserved != 0 {
+        87
+    } else {
+        50
+    }
 }

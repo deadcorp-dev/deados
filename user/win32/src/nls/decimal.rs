@@ -257,3 +257,39 @@ pub unsafe extern "system" fn GetCurrencyFormatEx(
         )
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetNumberFormatW(
+    locale: u32,
+    flags: u32,
+    value: *const u16,
+    format: *const Number,
+    out: *mut u16,
+    count: i32,
+) -> i32 {
+    let invariant = [0u16];
+    let name = match super::Locale::resolve(locale) {
+        Ok(super::Locale::EnglishUs) => ptr::null(),
+        Ok(super::Locale::Invariant) => invariant.as_ptr(),
+        Err(e) => return fail(e),
+    };
+    unsafe { GetNumberFormatEx(name, flags, value, format, out, count) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCurrencyFormatW(
+    locale: u32,
+    flags: u32,
+    value: *const u16,
+    format: *const Currency,
+    out: *mut u16,
+    count: i32,
+) -> i32 {
+    let invariant = [0u16];
+    let name = match super::Locale::resolve(locale) {
+        Ok(super::Locale::EnglishUs) => ptr::null(),
+        Ok(super::Locale::Invariant) => invariant.as_ptr(),
+        Err(e) => return fail(e),
+    };
+    unsafe { GetCurrencyFormatEx(name, flags, value, format, out, count) }
+}

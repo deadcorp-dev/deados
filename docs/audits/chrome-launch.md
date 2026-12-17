@@ -1,8 +1,8 @@
 # AMD64 browser launch investigation
 
 The [static import inventory](chrome-providers.md) covers normal imports.
-This investigation uses installed Chrome 159.0.8154.58, an offline QEMU
-guest, a disposable DOSFS disk and an empty guest profile. No browser
+This investigation uses installed Chrome 159.0.8154.58, a disposable QEMU
+guest (offline except for the restricted web checks), a fresh DOSFS disk and an empty guest profile. No browser
 binaries, profile data or debug symbols are shipped.
 
 After a build, run these from the repository root with Debian WSL.
@@ -59,18 +59,20 @@ startup dialog.
 The initial launch verified browser UI startup with software compositing.
 Chrome's own text was missing at that point. With the DirectWrite changes
 below, the address bar, typed string, tabs, profile dialog and buttons are
-legible. The desktop still draws a second title bar. The offline guest
-shows a sad tab icon and the content area stays white. Normal GPU startup,
-usable page rendering, persistent profiles and browsing remain unverified.
+legible. The desktop still draws a second title bar. The initial offline
+run showed a sad tab icon and a white content area. A [later local
+check](#local-page-rendering-and-window-visibility) rendered text and graphics
+and exercised JavaScript. Normal GPU startup, persistent profiles and
+browsing remain unverified.
 
 Use --page-check in place of --tab-check to stage the local
 [rendering fixture](../../scripts/fixtures/chrome.html). The harness
 replaces a trailing about:blank with the file path, dismisses the
-startup dialog and checks the raw RGB capture for the page background
-and teal accents. Only then does it send Space to the focused control.
-A missing page or missing background change fails the check. Inspect
-page and activated for the heading, JavaScript status, button and title
-change. The color check alone cannot establish text correctness.
+startup dialog and checks the raw RGB capture for the page background,
+teal accents, SVG mountain color and text pixels above and below the
+illustration. It then sends Space to the focused control and checks for
+the sunset palette and text. Inspect page and activated for legibility,
+including the heading, italic sample, JavaScript status and button label.
 
 ## Observations
 
@@ -853,6 +855,385 @@ change. The color check alone cannot establish text correctness.
   The public symbols for the instruction and stack candidates included
   DiscardableMemoryAllocator::AllocateLockedDiscardableMemoryWithRetryOrDie
   and SkResourceCache::NewCachedData. This run did not verify rendering.
+
+### Local file test with Chrome 159.0.8154.58
+
+The x86_64 build of [event_capacity.rs](../../user/tests/modules/event_capacity.rs)
+ran without elevation on Windows 10.0.26100.8457 and in the DeadOS guest.
+The original event-only probe stopped at index 256 on DeadOS (exit 1256).
+The expanded probe exited with zero on both systems. It created 640
+manual-reset events, set alternate events, checked every wait and closed
+each handle once per round for two rounds. It then mapped 140 distinct
+page-backed sections twice, checking private values after the last handle
+closed and before unmapping each view.
+
+A non-executable read-only data page in the same probe retained both end
+bytes across [VirtualProtect](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect).
+The previous access was PAGE_READONLY when asking for PAGE_READWRITE.
+After writing one byte, restoring PAGE_READONLY returned PAGE_READWRITE
+and the byte was preserved. A separate Windows run without the intervening
+write returned PAGE_WRITECOPY on restoration. DeadOS currently detaches
+the page eagerly. The kernel test checks retained shared references, failed
+copy rollback, isolation between two mappings and rejection of code pages.
+
+The renderers reached the NTDLL growable function table lookups after
+the data protection change. The original runtime logged error 127 for
+registration and deletion. An isolated x86_64 probe exercised the new
+[provider checks](../../user/tests/modules/provider_exceptions.rs)
+for [registration](https://learn.microsoft.com/windows/win32/api/winnt/nf-winnt-rtladdgrowablefunctiontable),
+[growth](https://learn.microsoft.com/windows/win32/api/winnt/nf-winnt-rtlgrowfunctiontable)
+and [removal](https://learn.microsoft.com/windows/win32/api/winnt/nf-winnt-rtldeletegrowablefunctiontable)
+with ordinary data memory. Both systems passed empty lookup, first entry,
+hidden second entry, second entry after growth, exclusive end and lookup
+after deletion.
+
+On the one-CPU guest a separate process probe started eight children
+while the desktop, compositor, Run dialog and parent occupied four
+slots. All eight joined a job. Adding the parent as a ninth member
+returned ERROR_NOT_ENOUGH_MEMORY. The job still reported exactly eight
+IDs. The parent waited for all eight children, closed their handles and
+the job, and exited with status zero. This exercises the DeadOS capacity
+limit independently of the size of the desktop process table.
+
+The local page test uses a newly staged application directory, an
+offline VM and disposable storage. An earlier run reported a FAT write
+timeout, followed by a failed page read and a panic during process exit.
+The FAT profile test now uses a separate VirtIO I/O thread and saves
+screenshots locally before copying them out of the VM's temporary
+directory. A regular tab on the fresh FAT profile had no modal prompt
+to dismiss. Escape in that state could cancel the navigation.
+
+With the sandbox enabled, the local navigation reached Chrome's failed
+tab. The follow-up diagnostics used a VM with no network adapter, the
+installed program files and an empty disposable profile. Those runs used
+Chrome's unsupported `--no-sandbox` option only in this isolated VM.
+Neither sandbox support nor interactive browsing is established by them.
+
+On the updated build the ordinary browser window showed C:/check.html
+but did not display the fixture palette in 700 seconds. Chrome's app
+window in a separate run reached a page titled check.html, then displayed
+WAIT_TIMEOUT. The serial log showed the child exiting with status zero.
+F5 started a new child in that same browser. The reload also ended in
+WAIT_TIMEOUT after the child exited with status zero. Neither attempt
+reached the button test. Some launches also reported
+Win32 error 8 while creating helpers. The logs do not establish which
+operation caused the timeout. Two-CPU runs were unreliable, including a
+lost QMP connection. The one-CPU job and page checks used 4 GiB guests.
+
+### Local file startup and renderer lifetime
+
+The follow-up used a one-vCPU KVM guest with 4 GiB of RAM, a SCSI
+boot CD, an empty FAT32 profile and no network device. Chrome ran in
+app mode with software compositing. These diagnostics used the same
+isolated sandbox exception described above. The test image omitted
+successful allocation and release lines on COM1 with `--brief-vm`.
+VM refusal messages remained enabled. Normal images retain both traces.
+
+The interval between the Run screenshot and the first show capture
+fell from about 26 seconds to about 6 seconds in two launches with the
+same page. This interval includes Run dialog submission and the first
+show request can precede a visible browser. It does not measure page
+load time. A later run reached a breakpoint during window painting.
+Public symbol candidates included GetNumGdiHandles,
+CollectGDIUsageAndDie and HWNDMessageHandler::OnPaint. Single-process
+mode still encountered a null read.
+
+Temporary termination diagnostics distinguished a renderer requesting
+its own exit from the browser terminating a child. Both paths returned
+status zero. Public symbol candidates on the former included
+RenderThreadImpl::Shutdown and RendererMain. The latter included
+ChildProcessLauncherHelper::ForceNormalProcessTerminationSync.
+These observations do not identify which child owned the navigation.
+
+A separate diagnostic followed the C:\check.html handle in PID 20.
+The attribute query, open and size query succeeded. Read operations on
+that handle returned 1,024 and 77 bytes, covering the 1,101-byte
+fixture, and the handle closed. The earlier search for a single
+1,101-byte read missed those split transfers. This confirms file access
+only. A blank window and the WAIT_TIMEOUT page both fail the palette
+test.
+
+The 16-port build recorded over 5,000 completion queue calls with
+handle zero returning STATUS_INVALID_HANDLE in a single launch. A
+standalone probe failed creating port 17 (exit 116). With 128 ports
+the same binary passed three rounds of 64 simultaneous ports, individual
+packet checks in reverse order, empty polls and handle closure. The
+instrumented Chrome launch no longer showed those invalid port calls.
+A separate launch reached a fatal check with public symbol candidates
+including mojo::PlatformChannel::PlatformChannel and
+ipcz::Node::IntroduceRemoteNodes. This alone does not establish which
+platform API caused the failure.
+
+The combined [capacity probe](../../user/tests/modules/completion_capacity.rs)
+failed at named pipe 17 on the original build (exit 716). On the
+48-instance, 128-port build and on non-elevated x86_64 Windows
+10.0.26100.8457, the same executable exited with zero. Each of three
+rounds created 40 local client/server pairs, wrote one distinct byte
+per client and read the servers in reverse order. After closing both
+ends it exercised the 64-port checks. The fixed pool reserves two
+64 KiB buffers per pipe, adding 4 MiB of buffer capacity for 32 more
+instances. The individual write limit remains 64 KiB.
+
+A separate wait probe on the same host and a one-CPU guest passed
+eight rounds of delayed event signals from another thread, wait-any,
+wait-all, finite timeouts, auto-reset consumption, thread termination
+and handle closure. Polling a blocked task now borrows its wait targets
+until a status is ready. The host library suites for the kernel, PE
+and paging passed 619 tests with 15 ignored.
+
+On the revised kernel, the app window read both chunks and showed
+WAIT_TIMEOUT. Pressing F5 started another child, repeated both reads
+and returned to the same error. A regular tab in a fresh guest profile
+also showed C:\check.html and WAIT_TIMEOUT. Neither run reached the
+fixture palette, so the harness did not send Space. The remaining
+failure is after the browser reads the file. The results do not prove
+that a renderer received the bytes or executed the script.
+
+## Local page rendering and window visibility
+
+A diagnostic run logged a rejected Blink widget message. A trace showed
+STATUS_NOT_SUPPORTED from [NtQueryObject](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntqueryobject)
+on a pipe endpoint before transport closure. Chromium's
+[Mojo transport](https://github.com/chromium/chromium/blob/main/mojo/core/ipcz_driver/transport.cc)
+checks the handle count. The extended capacity probe exited 1200 before
+the change and zero afterward. Both Windows and DeadOS reported one handle
+per endpoint, two on the duplicated client and one again after close.
+The test also checks type, mixed-case name and invalidation of the closed
+handle. DeadOS reports its own object reference counts. Windows used
+larger, variable pointer counts. After the change a regular tab displayed
+the title from the local file.
+
+A diagnostic copy of the page logged script execution, a hidden document
+and focus. Chromium handles visibility in
+[OnWindowPosChanged](https://github.com/chromium/chromium/blob/main/ui/views/win/hwnd_message_handler.cc).
+The [placement probe](../../user/tests/modules/repeat_services.rs)
+exited 13 on the old provider and zero after adding the synchronous
+[WM_WINDOWPOSCHANGED](https://learn.microsoft.com/windows/win32/winmsg/wm-windowposchanged)
+notification. It checks bounds, visibility during the callback, show and
+hide flags, repeated calls and destruction. A later guest run with
+renderer and occluded-window backgrounding disabled logged visible
+document state and two consecutive animation frame callbacks.
+
+The [bitmap probe](../../user/tests/modules/bitmap_services.rs) exercises
+BeginPaint and EndPaint on the window thread while a worker copies a
+separate 800 by 600 DIB. The old build exited 40 on BeginPaint.
+Bounded waiting for the bitmap table brought the exit code to zero.
+Both extended GUI probes also exited zero on the non-elevated x86_64
+Windows 10.0.26100.8457 reference.
+
+A browser capture with --headless showed the fixture background, border
+and button shape without page text. Embedding Selawik as a web font
+produced a font instantiation error. In the desktop path, a trace saw
+the page color in a 998 by 617 blit, while the display showed gray.
+Chromium's [legacy child window](https://github.com/chromium/chromium/blob/main/content/browser/renderer_host/legacy_render_widget_host_win.cc)
+uses WS_EX_TRANSPARENT and validates paint without drawing. The new
+composition regression failed on the parent pixel before the fix and
+passed afterward, including the snapshot during the first child paint.
+The kernel, paging and PE library suites passed 620 tests with 15 ignored.
+
+With these fixes the browser painted the local document in both app
+mode and a regular tab. The tab used a second copy with Tahoma and
+Selawik listed ahead of sans-serif. Both runs showed the blue background
+and teal border. Space changed the background to yellow and the title
+to "Button activated". The body and button labels were missing in both.
+An additional single-process experiment stopped on a read fault.
+
+The first regular-tab run with the illustration loaded C:\check.html with the inline SVG
+illustration. Space changed the CSS background and mountain colors,
+moved the sun and changed the tab title to "Button activated". The
+updated checker accepted each QEMU capture only for its intended state.
+The heading, paragraphs and button label were still blank.
+
+The renderer subsequently reported error 50 for both DWriteCore.dll and
+dwrite.dll with [LOAD_LIBRARY_SEARCH_DEFAULT_DIRS](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw).
+A standalone x86_64 version of the [loader checks](../../user/tests/modules/provider_bootstrap.rs)
+resolved DWriteCreateFactory, retained and released the module twice and
+checked error 126 for a missing library. The identical probe exited zero
+on non-elevated Windows 10.0.26100.8457, 29 on the prior guest and zero on
+the updated guest. Chrome then reported error 126 for the optional
+DWriteCore.dll only. The page still had no lettering.
+
+Tracing the shared provider then showed the renderer creating the base
+DirectWrite factory and reaching unsupported loader registration. The
+[Skia stream path](https://github.com/google/skia/blob/main/src/ports/SkTypeface_win_dw.cpp)
+uses a custom collection with the base factory. After adding file and
+collection loader callbacks the original sans-serif page showed the
+heading, normal and bold text, digits, JavaScript status and button label.
+The italic sample still occupied space without drawing.
+
+The [DirectWrite probe](../../user/tests/modules/provider_dwrite.rs) and
+[custom loader callbacks](../../user/tests/modules/dwrite_custom.rs)
+exercise the SDK dwrite.h interfaces. An isolated factory registers each
+loader, rejects duplicates, copies a key, enumerates one system stream
+through the custom loader, keeps the face usable after releasing the
+collection and releases references on teardown. The x86_64 probe exited
+zero on both non-elevated Windows 10.0.26100.8457 and DeadOS. Adding a
+[transformed run](https://learn.microsoft.com/windows/win32/api/dwrite/nf-dwrite-idwritefactory-createglyphrunanalysis)
+check produced exit 28941 at dw-run-shear on DeadOS. The identical updated
+binary exited zero on Windows and zero in the guest after horizontal
+shear was applied to the pen and the glyph outline.
+
+The unchanged C:\check.html in a regular Chrome tab then showed the
+heading, normal, bold and italic samples, digits, status and button label.
+Pressing Space changed "JavaScript loaded" to "Button activated" and
+updated the tab title, background, sun position and landscape colors.
+The text-aware checker rejected both earlier textless captures and
+accepted each new capture only in its matching state. The kernel, paging,
+PE and TrueType library suites passed 623 tests with 15 ignored. Both
+runtime architectures built. The Chrome run exercised x86_64 only.
+
+The successful tests used Chrome 159.0.8154.58 in disposable, offline
+QEMU guests with one KVM vCPU, 4096 MiB, a SCSI CD and a fresh FAT32
+profile. The test harness used a staged ISO and captured the desktop via
+QMP. The following equivalent options stage a new copy. Add --app-window
+for the app variant. The diagnostic --no-sandbox flag disables Chrome
+process isolation. Keep this experiment offline with trusted test files
+and a throwaway profile. Sandboxed browsing remains unverified.
+
+~~~sh
+python3 -B scripts/verify_chrome.py \
+  --kvm --scsi-cd --cpus 1 --memory-mib 4096 --fat-profile \
+  --page-check --interact-delay 20 --seconds 360 --until-exit \
+  --arguments ' --no-first-run --use-gl=angle --use-angle=swiftshader --in-process-gpu --disable-gpu-compositing --ipc-connection-timeout=900 --user-data-dir=c:\p --no-sandbox --js-flags=--jitless --disable-extensions --renderer-process-limit=1 --disable-background-networking --disable-gpu-shader-disk-cache --enable-logging --log-file=d:\p\test.log --disable-renderer-backgrounding --disable-backgrounding-occluded-windows'
+~~~
+
+## Live HTTP in an isolated guest
+
+Chrome 159.0.8154.58 displayed the [CERN homepage](http://info.cern.ch/)
+and followed its first link to
+[The World Wide Web project](http://info.cern.ch/hypertext/WWW/TheProject.html).
+The test used the x86_64 Windows installation, an empty FAT32 profile,
+one KVM vCPU, 4 GiB, a SCSI CD and an emulated RTL8139. Chrome displayed
+its HTTP confirmation dialog. Shift+Tab and Space chose Continue to site
+for this test. Tab and Enter activated the first link. The gateway saw two
+GETs and fresh 200 responses of 646 and 2217 bytes. Both captures showed
+the expected headings, body text and links. The automated app-window
+check repeated both requests on a fresh profile. A regular tab displayed
+the homepage after Ctrl+R. The Incognito attempt stayed blank until the
+observation ended. Startup and navigation can take several minutes.
+The workspace library run passed 693 tests with 15 ignored.
+
+The diagnostic profile above still lacks Chrome process isolation. Use
+only the dedicated test network. QEMU user networking runs in restricted
+mode with a single guest forward to a host helper. The helper fetches
+only those two pages from CERN and checks each body against its reviewed
+SHA-256 before sending it to the browser. Guest headers and URL parameters
+are never sent upstream. An edited page or an outage fails the check.
+The browser's HTTP connection terminates at the proxy. The guest has
+no general Internet or LAN route. This exercise covers neither ordinary
+sandboxed startup nor end-to-end TLS, certificate trust or arbitrary sites.
+
+Use the local rendering command above with `--web-check` in place of
+`--page-check`, `--seconds 485` and the additional Chrome arguments
+`--disable-component-update --disable-sync` inside the argument string.
+The check opens a Chrome app window, waits for the confirmation dialog
+or the live response and verifies the two link layouts. Inspect `web.log`,
+`cern.png` and `project.png` in the printed directory. The HTTPS mode below uses a separate restricted network.
+All other modes keep networking disabled.
+
+A standalone x86_64 Winsock probe resolved info.cern.ch directly, selected
+FD_CONNECT, connected nonblocking, waited on the event, enumerated it
+and selected FD_READ and FD_CLOSE. It required a 200 response and the
+homepage heading before teardown. The same binary returned zero on
+non-elevated Windows 10.0.26100.8457 and, after the fix, on DeadOS using
+ordinary QEMU user networking. DeadOS initially returned 10045. A second
+probe timed out with 10060 against the isolated gateway until TCP accepted
+valid replies arriving via a different Ethernet peer. The parallel-stream
+test originally failed with 10055 on the second connection.
+
+Relevant interfaces include [connect](https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-connect)
+and [WSAEventSelect](https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-wsaeventselect).
+During tracing, the Chrome network service exited with 0xc000001d in
+NetLogHostResolverSystemTaskFailedParams. Chromium's
+[system resolver](https://github.com/chromium/chromium/blob/main/net/dns/host_resolver_system_task.cc)
+formats Winsock errors through FormatMessageW. The installed English
+profile lacked the resolver messages. With the messages measured on the
+same Windows build, the service continued logging through navigation
+to the HTTP prompt.
+
+## Live HTTPS in a regular tab
+
+The HTTPS mode opens the [English US homepage](https://www.microsoft.com/en-us/)
+in a regular Chrome tab. Use the local rendering command above with
+`--https-check --interact --interact-delay 150 --seconds 795` in place of
+`--page-check --interact-delay 20 --seconds 360`. Append
+`--disable-component-update --disable-sync` to the Chrome argument string.
+Use this diagnostic configuration only in the isolated disposable guest.
+The default command without the diagnostic arguments keeps the sandbox.
+In the sandboxed attempt, child processes exited with status 1 after
+unsupported startup allocations and the tab failed.
+
+Restricted QEMU networking forwards port 443 on two guest addresses to
+`www.microsoft.com` and `cdn-dynmedia-1.microsoft.com`. Chrome maps only
+those two names to the forwards. The host resolves the upstream addresses
+and relays bytes. Chrome negotiates TLS, checks the server certificate
+and handles the HTTP response. The relay has no TLS key, HTTP cache or
+response fixtures. No certificate exceptions were used. A separate WSL
+client validated both hostnames through the relay using TLS 1.3.
+This setup does not exercise guest DNS or provide a general Internet route.
+
+The optional interaction reloads once after a cold start. Inspect
+`desktop.png`, `address.png` and `connection.png` for the page, full URL
+and Chrome's site information. A premature exit can prevent the final
+captures. The harness records TCP counts for completed connections in
+`https.log`. Those counts and the harness exit status alone establish
+neither certificate acceptance nor a successful paint.
+
+The first live attempt reached the English title and Chrome's secure
+connection indicator. The browser then stopped at checks for
+IDWriteFactory2 and subsequently IDWriteFactory3 in the
+[Chromium font proxy](https://github.com/chromium/chromium/blob/main/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc).
+The updated DirectWrite probe exercised both interfaces, shared COM
+identity, local family enumeration, number substitution with method NONE
+and mapping a three-character range after releasing the factory. The same
+x86_64 executable returned zero on non-elevated Windows 10.0.26100.8457
+and in a separate offline DeadOS guest.
+
+Chrome logged 10055 during parallel resource requests. The connection
+capacity test failed with four slots and passed with eight, including
+slot reuse after close and process exit. The receive test initially
+observed the old 536-byte advertised MSS. It now checks 1460 bytes,
+a full receive window, peek, drain and window reopening. All nine network
+tests passed. The workspace library run passed 694 tests with 15 ignored.
+
+In a 1,350-second run with 32,768 shared slots and scripts enabled, Chrome
+survived both factory checks and logged no 10055 errors. It obtained the
+English Microsoft title, executed reimaginesharedhead.js and displayed
+"Connection is secure" in the site information and security panels.
+Ctrl+L exposed the complete HTTPS URL. These checks used the actual
+address bar and the toolbar site information button. The browser also
+logged TLS resets on additional requests. A scrollbar appeared but the
+body stayed white and the page eventually became unresponsive. Disabling
+JavaScript in a separate disposable profile did not resolve the stall.
+
+The kernel recorded 19 section creation failures in that run. One
+2 MiB request found only 63 available shared slots. A separate run
+restricted to www.microsoft.com reached the same title before a
+256 KiB section allocation failed with 31 slots left and the initial
+process exited. Both failures returned STATUS_INSUFFICIENT_RESOURCES.
+The allocator test for a 96 MiB immutable mapping plus six 8 MiB data
+sections and system pages failed at 32,768 slots. A 65,536-slot trial
+exhausted a host test stack. At 49,152 slots, the metadata occupies
+384 KiB and the capacity, exhaustion, aliasing and recycling checks pass.
+This ceiling does not override the physical commitment check.
+
+With 49,152 slots, a fresh one-vCPU guest reached 9,279 available
+shared slots in the allocation log, below the headroom added by the change.
+No section failure was logged. Chrome ran the Microsoft script again,
+reported one 10055 connect failure and still showed Page Unresponsive
+after more than 20 minutes. Choosing Wait and focusing the address bar
+reproduced the dialog. A separate two-vCPU run reported an unhandled
+0xe0000008 exception in a child before reaching the title, without a
+corresponding section error. Its cause is unresolved.
+
+The 795-second scripted launch recorded the title. Its first address
+snapshot preceded the focus change and the site information popup had not
+finished painting. The capture waits were subsequently lengthened. Inspect
+the files individually. This experiment establishes a verified HTTPS
+connection in a diagnostic tab. A rendered homepage and sandboxed
+browsing remain unverified.
+
+## Windows reference
 
 The reference is Windows AMD64 10.0.26100.8457, non-elevated. The provider
 probe compares identical binaries. An explicit empty DACL allowed the

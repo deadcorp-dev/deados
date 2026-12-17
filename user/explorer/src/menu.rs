@@ -1,5 +1,6 @@
 //! Explorer supplies the classic Start menu's content and owner-drawn artwork.
 //! USER owns geometry, tracking, capture, nested popup and callback delivery.
+mod programs;
 use branding::{RED, WORDMARK, blend, classic::Icon, dib_pixel};
 use core::ptr;
 use win32::*;
@@ -137,15 +138,7 @@ unsafe fn submenu(index: usize) -> Handle {
             return menu;
         }
         let ok = match index {
-            2 => {
-                append(menu, 3, "&Task Manager", 0)
-                    && append(menu, 5, "&Device Manager", 0)
-                    && append(menu, 6, "&Command Prompt", 0)
-                    && append(menu, 60, "&Notepad", 0)
-                    && append(menu, 61, "Ca&lculator", 0)
-                    && append(menu, 62, "&Minefield", 0)
-                    && append(menu, 4, "&About DeadOS", 0)
-            }
+            2 => programs::create(menu),
             3 => append(menu, 30, "(Empty)", GRAYED),
             4 => {
                 append(menu, 31, "&Control Panel", GRAYED)
@@ -220,9 +213,9 @@ pub fn set_top(top: i32) {
         TOP = top;
     }
 }
-pub fn desktop_context(owner: Handle, x: i32, y: i32) {
+pub fn desktop_context(owner: Handle, x: i32, y: i32, computer: bool) {
     unsafe {
-        let popup = GetSubMenu(RESOURCE, 3);
+        let popup = GetSubMenu(RESOURCE, if computer { 4 } else { 3 });
         if popup.is_null() {
             return;
         }
@@ -231,6 +224,8 @@ pub fn desktop_context(owner: Handle, x: i32, y: i32) {
                 InvalidateRect(owner, ptr::null(), 0);
             }
             41 => crate::display::ask(),
+            46 => crate::computer::open(),
+            47 => crate::computer::system::show(),
             _ => {}
         }
     }
@@ -247,6 +242,7 @@ pub fn invoke(command: i32) {
         60 => crate::launch("notepad.exe"),
         61 => crate::launch("calc.exe"),
         62 => crate::launch("winmine.exe"),
+        63 => crate::launch("glxgears.exe"),
         _ => {}
     }
 }
@@ -338,17 +334,18 @@ pub fn measure(pointer: isize) -> isize {
         return 0;
     }
     let Some(entry) = data(m.data) else {
-        return 0;
+        return programs::measure(m);
     };
     m.width = WIDTH;
     m.height = entry.height;
     1
 }
 pub fn mnemonic(wp: usize, lp: isize) -> isize {
-    if lp as Handle != unsafe { ROOT } {
-        return 0;
-    }
     let key = (wp as u16 as u8).to_ascii_uppercase() as u16;
+    let root = unsafe { ROOT };
+    if lp as Handle != root {
+        return programs::mnemonic(root, lp as Handle, key);
+    }
     ENTRIES
         .iter()
         .position(|e| e.enabled && e.mnemonic == key)
@@ -404,8 +401,11 @@ pub fn draw(pointer: isize) -> isize {
         return 0;
     }
     let d = unsafe { &*(pointer as *const DrawItem) };
-    if d.control_type != 1 || d.window != unsafe { ROOT } {
+    if d.control_type != 1 {
         return 0;
+    }
+    if d.window != unsafe { ROOT } {
+        return programs::draw(d);
     }
     let Some(entry) = data(d.data) else {
         return 0;

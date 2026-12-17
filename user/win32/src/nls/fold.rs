@@ -130,3 +130,79 @@ pub unsafe extern "system" fn FoldStringW(
     }
     need
 }
+
+// Restricted to ASCII and the installed Latin canonical pairs. Other
+// scripts and arbitrary combining sequences require normalization tables.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NormalizeString(
+    form: i32,
+    source: *const u16,
+    n: i32,
+    out: *mut u16,
+    count: i32,
+) -> i32 {
+    if source.is_null()
+        || n < -1
+        || count < 0
+        || (count != 0 && out.is_null())
+        || source == out.cast_const()
+        || !matches!(form, 1 | 2 | 5 | 6)
+    {
+        return fail(87);
+    }
+    let length = if n == -1 {
+        let Some(s) = (unsafe { crate::process::units(source, 32767) }) else {
+            return fail(87);
+        };
+        s.len() + 1
+    } else {
+        n as usize
+    };
+    if length > isize::MAX as usize / 2 {
+        return fail(87);
+    }
+    let units = unsafe { core::slice::from_raw_parts(source, length) };
+    let mut buffer = Vec::new();
+    if buffer.try_reserve(length.saturating_mul(2)).is_err() {
+        return fail(8);
+    }
+    for (i, &c) in units.iter().enumerate() {
+        if c < 128 {
+            buffer.push(c);
+            continue;
+        }
+        if form > 2 {
+            return fail(50);
+        }
+        if (0xc0..=0xff).contains(&c) {
+            if form == 2 {
+                split(c, &mut buffer)
+            } else {
+                buffer.push(c)
+            }
+        } else if matches!(c, 0x300..=0x303 | 0x308 | 0x30a | 0x327) && i > 0 && units[i - 1] < 128
+        {
+            if form == 1 {
+                let Some(joined) = compose(units[i - 1], c) else {
+                    return fail(50);
+                };
+                *buffer.last_mut().unwrap() = joined
+            } else {
+                buffer.push(c)
+            }
+        } else {
+            return fail(50);
+        }
+    }
+    let Ok(need) = i32::try_from(buffer.len()) else {
+        return fail(122);
+    };
+    if count != 0 {
+        if count < need {
+            unsafe { crate::SetLastError(122) };
+            return -need;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr(), out, buffer.len()) }
+    }
+    need
+}

@@ -1,0 +1,101 @@
+// The last slot contains a deliberately sparse constant buffer. Only
+// its sixth vector contributes to the clamped fourth output component.
+static_assert(D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT == 14);
+static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
+    static const float points[][4] = {
+        {2.5f,-1.25f,1.25f,-0.25f}, {-2.5f,1.25f,-1.25f,0.5f},
+        {3.5f,-2.5f,2.5f,-1.75f}, {-3.5f,2.5f,-2.5f,1.25f},
+        {0.5f,0.75f,-0.75f,0.75f}, {-0.5f,-0.75f,0.75f,-0.75f},
+        {1.25f,-2.0f,-1.75f,2.25f}, {-1.25f,2.0f,1.75f,-2.25f},
+    };
+    static const float integral[][4] = {
+        {2,-2,2,-0.0f}, {-2,1,-1,0}, {4,-3,3,-1}, {-4,2,-2,1},
+        {0,0,-0.0f,0}, {-0.0f,-1,1,-0.0f}, {1,-2,-1,2}, {-1,2,2,-2},
+    };
+    static const float axes[][8] = {
+        {2,-1,0,0, -.5f,1,2,0},
+        {1,2,-.5f,.25f, 1,-2,.5f,0},
+    };
+    static const float exposure[6][4] = {{8},{},{},{},{},{1.5f}};
+    ID3D11ComputeShader *project = nullptr, *rounding = nullptr;
+    check("project_validate", d->CreateComputeShader(project_code, sizeof(project_code), nullptr, nullptr) == S_FALSE);
+    check("project_create", d->CreateComputeShader(project_code, sizeof(project_code), nullptr, &project) == S_OK && project);
+    check("round_create", d->CreateComputeShader(rounding_code, sizeof(rounding_code), nullptr, &rounding) == S_OK && rounding);
+    ID3D11Buffer *src = nullptr, *dst = nullptr, *read = nullptr;
+    ID3D11ShaderResourceView *srv = nullptr;
+    ID3D11UnorderedAccessView *uav = nullptr;
+    D3D11_BUFFER_DESC b = {sizeof(points), D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0,
+                           D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, sizeof(Record)};
+    D3D11_SUBRESOURCE_DATA init = {points};
+    if (d->CreateBuffer(&b, &init, &src) == S_OK && src)
+        d->CreateShaderResourceView(src, nullptr, &srv);
+    b.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    if (d->CreateBuffer(&b, nullptr, &dst) == S_OK && dst)
+        d->CreateUnorderedAccessView(dst, nullptr, &uav);
+    b = {sizeof(points), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+    d->CreateBuffer(&b, nullptr, &read);
+    ID3D11Buffer *cb[] = {
+        make_buffer(d, axes[0], sizeof(axes[0]), D3D11_BIND_CONSTANT_BUFFER),
+        make_buffer(d, axes[1], sizeof(axes[1]), D3D11_BIND_CONSTANT_BUFFER),
+        make_buffer(d, exposure, sizeof(exposure), D3D11_BIND_CONSTANT_BUFFER),
+    };
+    if (check("math_resources", cb[0] && cb[1] && cb[2] && read && srv && uav && project && rounding)) {
+        c->CSSetShader(project, nullptr, 0);
+        c->CSSetShaderResources(0, 1, &srv);
+        c->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        c->CSSetConstantBuffers(0, 2, cb);
+        c->CSSetConstantBuffers(13, 1, cb+2);
+        // Keep only context references during the swap.
+        for (auto v : cb) v->Release();
+        ID3D11Buffer *held[14] = {};
+        Record expected[8];
+        for (UINT pass = 0; pass < 4; ++pass) {
+            ID3D11Buffer *pair[] = {cb[pass != 0], cb[pass == 0]};
+            if (pass == 1) c->CSSetConstantBuffers(0, 2, pair);
+            ID3D11Buffer *last = pass < 2 ? cb[2] : pass == 2 ? pair[0] : nullptr;
+            if (pass >= 2) c->CSSetConstantBuffers(13, 1, &last);
+            c->CSGetConstantBuffers(0, 14, held);
+            bool slots = held[0] == pair[0] && held[1] == pair[1] && held[13] == last;
+            for (UINT i = 2; i < 13; ++i) if (held[i]) slots = false;
+            check(pass == 0 ? "math_bind" : pass == 1 ? "math_swap" : pass == 2 ? "math_short" : "math_unbind", slots);
+            for (auto v : held) if (v) v->Release();
+            c->Dispatch(1,1,1);
+            const float *a = axes[pass != 0], *w = axes[pass == 0];
+            for (UINT i = 0; i < 8; ++i) {
+                const auto &v = points[i];
+                auto mag = [](float x) { return x < 0 ? -x : x; };
+                float fourth = (pass < 2 ? exposure[5][0] : 0.f) - mag(v[3]);
+                float values[] = {
+                    -a[0]*v[0] - a[1]*v[1],
+                    a[4]*mag(v[0]) + a[5]*mag(v[1]) + a[6]*mag(v[2]),
+                    w[0]*v[0] + w[1]*v[1] + w[2]*v[2] + w[3]*v[3],
+                    fourth < 0 ? 0.f : fourth > 1 ? 1.f : fourth,
+                };
+                for (UINT k = 0; k < 4; ++k)
+                    expected[i].v[k] = __builtin_bit_cast(UINT, values[k]);
+            }
+            check(pass == 0 ? "project_dots" : pass == 1 ? "project_swapped" :
+                  pass == 2 ? "project_short" : "project_unbound", float_readback(c, read, dst, expected, 8));
+        }
+        for (auto &v : cb) v = nullptr;
+        c->CSSetShader(rounding, nullptr, 0);
+        c->Dispatch(1,1,1);
+        for (UINT i = 0; i < 8; ++i)
+            for (UINT k = 0; k < 4; ++k)
+                expected[i].v[k] = __builtin_bit_cast(UINT, integral[i][k]);
+        check("round_modes", float_readback(c, read, dst, expected, 8));
+        c->ClearState();
+        c->CSGetConstantBuffers(0, 14, held);
+        bool empty = true;
+        for (auto v : held) if (v) { empty = false; v->Release(); }
+        check("math_clear", empty);
+    }
+    for (auto v : cb) if (v) v->Release();
+    if (src) src->Release();
+    if (dst) dst->Release();
+    if (read) read->Release();
+    if (srv) srv->Release();
+    if (uav) uav->Release();
+    if (project) project->Release();
+    if (rounding) rounding->Release();
+}

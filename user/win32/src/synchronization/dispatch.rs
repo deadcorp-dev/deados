@@ -277,16 +277,30 @@ pub unsafe extern "system" fn WakeAllConditionVariable(condition: *mut Condition
     unsafe { wake(condition, true) }
 }
 
-// Both supported operations update the complete header. Entry ownership
-// transfers to the list on push and back to the caller on flush.
+// Removing a node transfers its lifetime to the caller. Serialize removals
+// so a concurrent flush or pop cannot free the node whose next link is
+// being read. Concurrent pushes still compare and swap the complete header.
+static REMOVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+unsafe fn remove_entries(head: *mut SListHeader, pop: bool) -> *mut SListEntry {
+    while REMOVING.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let old = unsafe { change(head, ptr::null_mut(), pop) };
+    REMOVING.store(false, Ordering::Release);
+    old
+}
+
 #[cfg(target_arch = "x86")]
-unsafe fn change(head: *mut SListHeader, entry: *mut SListEntry) -> *mut SListEntry {
+unsafe fn change(head: *mut SListHeader, entry: *mut SListEntry, pop: bool) -> *mut SListEntry {
     use core::sync::atomic::AtomicU64;
     let word = unsafe { AtomicU64::from_ptr(head.cast()) };
     let mut before = word.load(Ordering::Acquire);
     loop {
         let old = before as u32 as *mut SListEntry;
-        let next = if entry.is_null() {
+        let next = if pop && !old.is_null() {
+            let depth = ((before >> 32) as u16).wrapping_sub(1);
+            (before & 0xffff000000000000) | (u64::from(depth) << 32) | unsafe { (*old).next as u64 }
+        } else if entry.is_null() {
             before & 0xffff000000000000
         } else {
             unsafe { (*entry).next = old }
@@ -301,12 +315,11 @@ unsafe fn change(head: *mut SListHeader, entry: *mut SListEntry) -> *mut SListEn
     }
 }
 #[cfg(target_arch = "x86_64")]
-unsafe fn change(head: *mut SListHeader, entry: *mut SListEntry) -> *mut SListEntry {
-    // The two public operations share a process-local lock on machines
+unsafe fn change(head: *mut SListHeader, entry: *mut SListEntry, pop: bool) -> *mut SListEntry {
+    // The public operations share a process-local lock on machines
     // without CMPXCHG16B. No callbacks or kernel operations hold the lock.
     use core::arch::x86_64::{__cpuid, cmpxchg16b};
-    use core::sync::atomic::AtomicBool;
-    static SERIAL: AtomicBool = AtomicBool::new(false);
+
     let native = __cpuid(1).ecx & (1 << 13) != 0;
     let mut before = 0u128;
     if !native {
@@ -317,7 +330,11 @@ unsafe fn change(head: *mut SListHeader, entry: *mut SListEntry) -> *mut SListEn
     }
     loop {
         let old = (before >> 64) as *mut SListEntry;
-        let next = if entry.is_null() {
+        let next = if pop && !old.is_null() {
+            let depth = (before as u16).wrapping_sub(1);
+            let link = unsafe { (*old).next as u128 };
+            (link << 64) | (before & 0xffffffffffff0000) | u128::from(depth)
+        } else if entry.is_null() {
             before & 0xffffffffffff0000
         } else {
             unsafe { (*entry).next = old }
@@ -350,9 +367,40 @@ pub unsafe extern "system" fn InterlockedPushEntrySList(
     head: *mut SListHeader,
     entry: *mut SListEntry,
 ) -> *mut SListEntry {
-    unsafe { change(head, entry) }
+    unsafe { change(head, entry, false) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn InterlockedFlushSList(head: *mut SListHeader) -> *mut SListEntry {
-    unsafe { change(head, ptr::null_mut()) }
+    unsafe { remove_entries(head, false) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InterlockedPopEntrySList(head: *mut SListHeader) -> *mut SListEntry {
+    unsafe { remove_entries(head, true) }
+}
+
+#[cfg(target_arch = "x86_64")]
+static SERIAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn QueryDepthSList(head: *mut SListHeader) -> u16 {
+    #[cfg(target_arch = "x86")]
+    {
+        let word = unsafe { core::sync::atomic::AtomicU64::from_ptr(head.cast()) };
+        (word.load(Ordering::Acquire) >> 32) as u16
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{__cpuid, cmpxchg16b};
+        if __cpuid(1).ecx & (1 << 13) != 0 {
+            return unsafe { cmpxchg16b(head.cast(), 0, 0, Ordering::Acquire, Ordering::Acquire) }
+                as u16;
+        }
+        while SERIAL.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop()
+        }
+        let depth = unsafe { head.cast::<u16>().read() };
+        SERIAL.store(false, Ordering::Release);
+        depth
+    }
 }

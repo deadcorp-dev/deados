@@ -44,18 +44,29 @@ def package(boot, modules, output, command, timeout):
         stream.write(command + b"\0")
 
 
-def populate(fat, archive, loader):
-    """Align the first file after the FAT32 root to a CD sector for BIOS."""
-    subprocess.run(["mkfs.fat", "-F", "32", "-s", "1", "-S", "512", "-n", "DEADOS", str(fat)], check=True)
+def populate(fat, archive, loader, bits=32, hidden=0):
+    """Align the first file after the root to a CD sector for BIOS."""
+    cluster = 1 if bits == 32 else 4
+    subprocess.run(["mkfs.fat", "-F", str(bits), "-s", str(cluster), "-S", "512",
+                    "-h", str(hidden), "-n", "DEADOS", str(fat)], check=True)
     with fat.open("rb") as f:
         bpb = f.read(512)
     reserved, = struct.unpack_from("<H", bpb, 14)
-    fat_size, = struct.unpack_from("<I", bpb, 36)
-    root, = struct.unpack_from("<I", bpb, 44)
-    if root != 2 or bpb[13] != 1:
-        raise ValueError("Unexpected FAT32 geometry")
-    sector = reserved + bpb[16] * fat_size + 1
+    if bits == 32:
+        fat_size, = struct.unpack_from("<I", bpb, 36)
+        if struct.unpack_from("<I", bpb, 44)[0] != 2:
+            raise ValueError("Unexpected FAT32 root")
+    else:
+        fat_size, = struct.unpack_from("<H", bpb, 22)
+        entries, = struct.unpack_from("<H", bpb, 17)
+        root_sectors = (entries * 32 + 511) // 512
+    data = reserved + bpb[16] * fat_size
+    if bits == 16:
+        data += root_sectors
+    sector = data + (1 if bits == 32 else 0)
     pad = -sector % 4
+    if bpb[13] != cluster or pad % cluster:
+        raise ValueError("Unexpected FAT geometry")
     copy = ["mcopy", "-i", str(fat)]
     if pad:
         filler = fat.with_name("align.bin")
@@ -70,7 +81,7 @@ def populate(fat, archive, loader):
         while chunk := package_file.read(1 << 20):
             if image.read(len(chunk)) != chunk:
                 raise ValueError("BIOS needs contiguous DEADOS.BIN")
-    return offset // 2048
+    return offset // 2048, (data, reserved, fat_size, cluster)
 
 
 def hybrid(iso, mbr, fat_size, offset, size):
@@ -102,7 +113,54 @@ def hybrid(iso, mbr, fat_size, offset, size):
         f.write(mbr)
 
 
-def build(root, image, modules, output, command, timeout):
+def installer(work, image, modules, loader, bios, mbr):
+    """Two quick-format layouts sharing one standalone DeadBoot package."""
+    archive = work / "installed.bin"
+    package(image / "boot", modules, archive, "verbose-boot", 0)
+    size = archive.stat().st_size
+    start = 2048
+    sectors = 64 * 2048
+    prefix = bytearray(start * 512)
+    stage = bios.read_bytes()
+    if stage[64:72] != b"DBBIOS01" or len(stage) > len(prefix) - 2048 or len(mbr) != 512:
+        raise ValueError("Unexpected DeadBoot stages")
+    prefix[:512] = mbr
+    prefix[2048:2048 + len(stage)] = stage
+    struct.pack_into("<Q", prefix, 424, 4)
+    parts = []
+    for bits, kind in [(32, 0xef), (16, 0x0e)]:
+        fat = work / f"system{bits}.img"
+        with fat.open("xb") as f:
+            f.truncate(sectors * 512)
+        offset, geometry = populate(fat, archive, loader, bits, start)
+        subprocess.run(["mcopy", "-s", "-i", str(fat), str(image / "licenses"), "::"], check=True)
+        struct.pack_into("<III", prefix, 2048 + 72, 1, start // 4 + offset, size)
+        struct.pack_into("<B3sB3sII", prefix, 446, 0x80, b"\xfe\xff\xff", kind,
+                         b"\xfe\xff\xff", start, sectors)
+        with fat.open("rb") as f:
+            parts.append(prefix + f.read(offset * 2048))
+            f.seek(size, 1)
+            # Keep even all-zero file tails through the last allocated cluster.
+            pos = f.tell()
+            data, reserved, length, cluster = geometry
+            f.seek(reserved * 512)
+            table = f.read(length * 512)
+            width = bits // 8
+            clusters = (len(table.rstrip(b"\0")) + width - 1) // width - 2
+            end = (data + clusters * cluster) * 512
+            if not pos < end <= sectors * 512:
+                raise ValueError("Unexpected final FAT extent")
+            f.seek(pos)
+            parts.append(f.read(end - pos))
+    with (image / "boot/install.bin").open("xb") as out:
+        out.write(struct.pack("<8s5I484x", b"DBINST01", size, *map(len, parts)))
+        with archive.open("rb") as src:
+            shutil.copyfileobj(src, out)
+        for part in parts:
+            out.write(part)
+
+
+def build(root, image, modules, output, command, timeout, *, install=False):
     target = root / "target"
     loader = target / "x86_64-unknown-uefi/release/deadboot.efi"
     bios = target / "deadboot-bios.bin"
@@ -110,12 +168,15 @@ def build(root, image, modules, output, command, timeout):
     with tempfile.TemporaryDirectory(prefix="deadboot-", dir=output.parent) as work:
         work = Path(work)
         archive = work / "DEADOS.BIN"
+        if install:
+            installer(work, image, modules, loader, bios, mbr)
+            modules = [*modules, ("install.bin", "install-media")]
         package(image / "boot", modules, archive, command, timeout)
         fat = work / "efi.img"
         mib = (archive.stat().st_size + loader.stat().st_size) // (1 << 20)
         with fat.open("xb") as f:
             f.truncate(max(64, mib + mib // 32 + 4) << 20)
-        offset = populate(fat, archive, loader)
+        offset, _ = populate(fat, archive, loader)
         iso = work / "image.iso"
         subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-J", "-V", "DEADOS",
                         "-o", str(iso), "-b", "boot/bios.bin", "-no-emul-boot",

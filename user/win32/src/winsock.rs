@@ -1,11 +1,15 @@
-//! Process-local IPv4 sockets. Socket handles never alias kernel handles.
+//! Local and adapter-backed IPv4 sockets. Socket handles never alias kernel handles.
 //! Blocking calls release the lock and recheck handles after every wakeup.
 use crate::*;
+mod address;
 mod catalog;
+mod compat;
+mod dns;
 mod events;
 mod extended;
 mod resolver;
 mod services;
+mod transport;
 use alloc::{collections::VecDeque, vec::Vec};
 use core::{ffi::c_void, ptr, slice};
 use deados_bindings::{ConditionVariable, SrwLock, ws2_32::*};
@@ -27,6 +31,7 @@ static mut LOCK: SrwLock = SrwLock { ptr: 0 };
 static mut READY: ConditionVariable = ConditionVariable { ptr: 0 };
 static mut NET: Net = Net {
     users: 0,
+    monitoring: false,
     next: 0x51000000,
     port: 49152,
     sockets: Vec::new(),
@@ -38,6 +43,7 @@ static mut NET: Net = Net {
 };
 struct Net {
     users: u32,
+    monitoring: bool,
     next: usize,
     port: u16,
     sockets: Vec<Endpoint>,
@@ -57,9 +63,10 @@ struct Endpoint {
     kind: i32,
     local: SockAddrIn,
     remote: Option<SockAddrIn>,
-    peer: usize,
+    stream: Option<transport::Stream>,
+    connecting: bool,
+    socket_error: u32,
     backlog: usize,
-    pending: VecDeque<usize>,
     queue: VecDeque<Packet>,
     bytes: usize,
     nonblock: bool,
@@ -74,12 +81,14 @@ struct Endpoint {
     selection: events::Selection,
 }
 impl Endpoint {
-    fn writable(&self, net: &Net) -> bool {
-        self.stopped & 2 == 0
-            && (self.kind == UDP
-                || net
-                    .get(self.peer)
-                    .is_ok_and(|p| p.bytes < p.recv_size as usize))
+    fn writable(&self) -> bool {
+        if let Some(stream) = self.stream {
+            return self.stopped & 2 == 0
+                && stream
+                    .status()
+                    .is_ok_and(|v| v & deados_abi::TCP_WRITABLE != 0);
+        }
+        self.stopped & 2 == 0 && self.kind == UDP
     }
 }
 impl Net {
@@ -109,9 +118,10 @@ impl Net {
             kind,
             local: SockAddrIn::default(),
             remote: None,
-            peer: 0,
+            stream: None,
+            connecting: false,
+            socket_error: 0,
             backlog: 0,
-            pending: VecDeque::new(),
             queue: VecDeque::new(),
             bytes: 0,
             nonblock: false,
@@ -143,21 +153,12 @@ impl Net {
                     *origin = new;
                 }
             }
-            for endpoint in &mut self.sockets {
-                if endpoint.peer == id {
-                    endpoint.peer = new;
-                }
-            }
             return Ok(0);
         }
         self.tickets.retain(|pair| pair.1 != id);
         let s = self.sockets.swap_remove(i);
-        if let Ok(peer) = self.get_mut(s.peer) {
-            peer.eof = true;
-            peer.notify_read();
-        }
-        for child in s.pending {
-            self.close(child)?;
+        if let Some(stream) = s.stream {
+            stream.close();
         }
         Ok(0)
     }
@@ -168,6 +169,13 @@ impl Net {
         }
         if addr.ip != 0 && addr.ip as u8 != 127 {
             return Err(10049);
+        }
+        if s.kind == TCP {
+            let (stream, local) = transport::Stream::bind(addr, s.recv_size)?;
+            let s = self.get_mut(id)?;
+            s.local = local;
+            s.stream = Some(stream);
+            return Ok(0);
         }
         let kind = s.kind;
         let reuse = s.reuse != 0;
@@ -252,7 +260,17 @@ fn wait<T: Copy>(
                 }
                 break Err(if timeout == Some(0) { AGAIN } else { 10060 });
             }
-            if SleepConditionVariableSRW(&raw mut READY, &raw mut LOCK, left, 0) == 0
+            // A remote process or the NIC can make progress without a local wake.
+            let delay = if (&*(&raw const NET))
+                .sockets
+                .iter()
+                .any(|e| e.stream.is_some())
+            {
+                left.min(10)
+            } else {
+                left
+            };
+            if SleepConditionVariableSRW(&raw mut READY, &raw mut LOCK, delay, 0) == 0
                 && GetLastError() != 1460
             {
                 break Err(10004);
@@ -318,6 +336,11 @@ pub unsafe extern "system" fn WSACleanup() -> i32 {
     call(-1, |n| {
         n.users -= 1;
         if n.users == 0 {
+            for s in &n.sockets {
+                if let Some(stream) = s.stream {
+                    stream.close();
+                }
+            }
             n.sockets.clear();
             n.aliases.clear();
             n.tickets.clear();
@@ -410,58 +433,95 @@ pub unsafe extern "system" fn listen(id: usize, backlog: i32) -> i32 {
         if s.local.port == 0 {
             return Err(INVALID);
         }
-        s.backlog = backlog.clamp(1, 256) as usize;
+        let backlog = backlog.clamp(1, 256) as usize;
+        let stream = s.stream.ok_or(INVALID)?;
+        if s.selection.selected() {
+            transport::monitor(n)?;
+        }
+        stream.call(deados_abi::TCP_LISTEN, backlog as u64, 0)?;
+        n.get_mut(id)?.backlog = backlog;
         Ok(0)
     })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn connect(id: usize, addr: *const SockAddrIn, len: i32) -> i32 {
-    call(-1, |n| {
+    let mut connecting = false;
+    let limit = if timeout(id, true) == Some(0) {
+        0
+    } else {
+        18000
+    };
+    wait(-1, Some(limit), false, |n| {
         let a = unsafe { address(addr, len)? };
         let s = n.get(id)?;
+        if connecting {
+            let stream = s.stream.ok_or(NOT_CONNECTED)?;
+            return match stream.status() {
+                Ok(_) => Ok(0),
+                Err(AGAIN) => Err(AGAIN),
+                Err(error) => {
+                    stream.close();
+                    let s = n.get_mut(id)?;
+                    s.stream = None;
+                    s.remote = None;
+                    s.local = SockAddrIn::default();
+                    Err(error)
+                }
+            };
+        }
         if s.backlog != 0 {
             return Err(INVALID);
         }
         if s.kind == TCP && s.remote.is_some() {
-            return Err(10056);
+            return Err(if s.connecting { 10037 } else { 10056 });
         }
         if a.ip as u8 != 127 {
-            return Err(10051);
+            if s.kind != TCP || a.ip == 0 {
+                return Err(10051);
+            }
+            if s.local.port != 0 {
+                return Err(UNSUPPORTED);
+            }
+            let asynchronous = s.nonblock;
+            let (stream, local) = transport::Stream::open(a)?;
+            if asynchronous && let Err(e) = transport::monitor(n) {
+                stream.close();
+                return Err(e);
+            }
+            let s = n.get_mut(id)?;
+            s.socket_error = 0;
+            s.connecting = asynchronous;
+            s.selection.rearm(events::CONNECT | events::WRITE);
+            s.local = local;
+            s.remote = Some(a);
+            s.stream = Some(stream);
+            connecting = true;
+            return Err(AGAIN);
         }
         let source = n.source(id)?;
         if n.get(id)?.kind == UDP {
             n.get_mut(id)?.remote = Some(a);
             return Ok(0);
         }
-        let l = n
-            .sockets
-            .iter()
-            .find(|e| {
-                e.backlog > e.pending.len()
-                    && e.local.port == a.port
-                    && (e.local.ip == 0 || e.local.ip == a.ip)
-            })
-            .ok_or(10061u32)?;
-        let listener = l.id;
-        let nonblock = l.nonblock;
-        n.get_mut(listener)?
-            .pending
-            .try_reserve(1)
-            .map_err(|_| 10055u32)?;
-        let origin = n.get(id)?.id;
-        let child = n.open(TCP)?;
-        let c = n.get_mut(child)?;
-        c.local = a;
-        c.remote = Some(source);
-        c.peer = origin;
-        c.nonblock = nonblock;
-        let listener = n.get_mut(listener)?;
-        listener.pending.push_back(child);
-        listener.selection.notify(events::ACCEPT);
+        let s = n.get(id)?;
+        let stream = s.stream.ok_or(INVALID)?;
+        if s.selection.selected() {
+            transport::monitor(n)?;
+        }
+        let result = stream.connect(a);
         let s = n.get_mut(id)?;
+        if let Err(e) = result {
+            if s.nonblock && e == 10061 {
+                s.socket_error = e;
+                s.selection.failure(events::CONNECT, e);
+                signal();
+                return Err(AGAIN);
+            }
+            return Err(e);
+        }
+        s.socket_error = 0;
         s.local = source;
         s.remote = Some(a);
-        s.peer = child;
         s.selection.notify(events::CONNECT | events::WRITE);
         signal();
         Ok(0)
@@ -474,23 +534,28 @@ pub unsafe extern "system" fn accept(id: usize, addr: *mut SockAddrIn, len: *mut
         if l.backlog == 0 {
             return Err(INVALID);
         }
-        let child = *l.pending.front().ok_or(AGAIN)?;
-        let selection = l.selection.inherited()?;
+        if !addr.is_null() && (len.is_null() || unsafe { len.read_unaligned() } < 16) {
+            return Err(FAULT);
+        }
+        if !l.readable() {
+            return Err(AGAIN);
+        }
+        let selection = l.selection.inherited(n.next)?;
+        let child = n.open(TCP)?;
+        n.get_mut(child)?.selection = selection;
+        let remote = match n.accept_stream(id, child, false) {
+            Ok((_, remote)) => remote,
+            Err(e) => {
+                n.close(child)?;
+                return Err(e);
+            }
+        };
         if !addr.is_null() {
             unsafe {
-                output(addr, len, n.get(child)?.remote.ok_or(NOT_CONNECTED)?)?;
+                addr.write_unaligned(remote);
+                len.write_unaligned(16)
             }
         }
-        let listener = n.get_mut(id)?;
-        listener.pending.pop_front();
-        listener.selection.rearm(events::ACCEPT);
-        if !listener.pending.is_empty() {
-            listener.selection.notify(events::ACCEPT);
-        }
-        let accepted = n.get_mut(child)?;
-        accepted.selection = selection;
-        accepted.selection.notify(events::WRITE);
-        accepted.notify_read();
         Ok(child)
     })
 }
@@ -504,14 +569,12 @@ pub unsafe extern "system" fn shutdown(id: usize, how: i32) -> i32 {
         if s.remote.is_none() {
             return Err(NOT_CONNECTED);
         }
-        s.stopped |= how as u8 + 1;
-        let peer = s.peer;
         if how != 0
-            && let Ok(p) = n.get_mut(peer)
+            && let Some(stream) = s.stream
         {
-            p.eof = true;
-            p.notify_read();
+            stream.call(deados_abi::TCP_SHUTDOWN, 0, 0)?;
         }
+        s.stopped |= how as u8 + 1;
         signal();
         Ok(0)
     })
@@ -530,8 +593,8 @@ pub unsafe extern "system" fn sendto(
     addr: *const SockAddrIn,
     size: i32,
 ) -> i32 {
-    wait(-1, timeout(id, true), false, |n| {
-        unsafe { sendto_once(n, id, data, len, flags, addr, size) }
+    wait(-1, timeout(id, true), false, |n| unsafe {
+        sendto_once(n, id, data, len, flags, addr, size)
     })
 }
 unsafe fn sendto_once(
@@ -559,45 +622,39 @@ unsafe fn sendto_once(
     } else {
         s.remote.ok_or(NOT_CONNECTED)?
     };
+    if let Some(stream) = s.stream {
+        let sent = stream.call(
+            deados_abi::TCP_SEND,
+            data as u64,
+            len.min(s.send_size) as u64,
+        );
+        if sent == Err(AGAIN) {
+            n.get_mut(id)?.selection.rearm(events::WRITE);
+        }
+        return sent.map(|n| n as i32);
+    }
     if dest.ip as u8 != 127 {
         return Err(10051);
     }
     if udp && len > 65507 {
         return Err(10040);
     }
-    if !udp && len == 0 {
-        return Ok(0);
+    if !udp {
+        return Err(NOT_CONNECTED);
     }
-    let peer = s.peer;
-    let send_size = s.send_size as usize;
     let source = n.source(id)?;
-    let dst = if udp {
-        let Some(d) = n.sockets.iter_mut().find(|e| {
-            e.kind == UDP
-                && e.local.port == dest.port
-                && (e.local.ip == 0 || e.local.ip == dest.ip)
-                && e.remote
-                    .is_none_or(|a| a.ip == source.ip && a.port == source.port)
-        }) else {
-            // UDP provides no delivery acknowledgement.
-            return Ok(len);
-        };
-        d
-    } else {
-        n.get_mut(peer).map_err(|_| 10054u32)?
-    };
-    let space = (dst.recv_size as usize).saturating_sub(dst.bytes);
-    let count = if udp {
-        (len as usize).min(space)
-    } else {
-        (len as usize).min(space).min(send_size)
-    };
-    if udp && (count < len as usize || dst.queue.len() >= 1024) {
+    let Some(dst) = n.sockets.iter_mut().find(|e| {
+        e.kind == UDP
+            && e.local.port == dest.port
+            && (e.local.ip == 0 || e.local.ip == dest.ip)
+            && e.remote
+                .is_none_or(|a| a.ip == source.ip && a.port == source.port)
+    }) else {
         return Ok(len);
-    }
-    if !udp && count == 0 {
-        n.get_mut(id)?.selection.rearm(events::WRITE);
-        return Err(AGAIN);
+    };
+    let count = len as usize;
+    if count > (dst.recv_size as usize).saturating_sub(dst.bytes) || dst.queue.len() >= 1024 {
+        return Ok(len);
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(count).map_err(|_| 10055u32)?;
@@ -628,8 +685,8 @@ pub unsafe extern "system" fn recvfrom(
     addr: *mut SockAddrIn,
     size: *mut i32,
 ) -> i32 {
-    wait(-1, timeout(id, false), false, |n| {
-        unsafe { recvfrom_once(n, id, data, len, flags, addr, size) }
+    wait(-1, timeout(id, false), false, |n| unsafe {
+        recvfrom_once(n, id, data, len, flags, addr, size)
     })
 }
 unsafe fn recvfrom_once(
@@ -658,6 +715,16 @@ unsafe fn recvfrom_once(
     if udp && s.local.port == 0 {
         return Err(INVALID);
     }
+    if let Some(stream) = s.stream {
+        let op = if flags & 2 != 0 {
+            deados_abi::TCP_PEEK
+        } else {
+            deados_abi::TCP_RECV
+        };
+        let result = stream.call(op, data as u64, len as u64);
+        s.selection.rearm(events::READ);
+        return result.map(|n| n as i32);
+    }
     let Some(p) = s.queue.front_mut() else {
         return if s.eof { Ok(0) } else { Err(AGAIN) };
     };
@@ -681,10 +748,6 @@ unsafe fn recvfrom_once(
     }
     s.selection.rearm(events::READ);
     s.notify_read();
-    let peer = s.peer;
-    if !udp && count > 0 && flags == 0 && let Ok(sender) = n.get_mut(peer) {
-        sender.selection.notify(events::WRITE);
-    }
     if udp && count < available {
         return Err(10040);
     }
@@ -699,9 +762,14 @@ pub unsafe extern "system" fn ioctlsocket(id: usize, cmd: i32, arg: *mut u32) ->
         }
         unsafe {
             match cmd as u32 {
-                0x8004667e if s.selection.selected() && arg.read_unaligned() == 0 => return Err(INVALID),
+                0x8004667e if s.selection.selected() && arg.read_unaligned() == 0 => {
+                    return Err(INVALID);
+                }
                 0x8004667e => s.nonblock = arg.read_unaligned() != 0,
-                0x4004667f => arg.write_unaligned(s.bytes as u32),
+                0x4004667f => arg.write_unaligned(match s.stream {
+                    Some(stream) => stream.status()? as u32,
+                    None => s.bytes as u32,
+                }),
                 _ => return Err(INVALID),
             }
         }
@@ -717,13 +785,13 @@ pub unsafe extern "system" fn getsockopt(
     size: *mut i32,
 ) -> i32 {
     call(-1, |n| {
-        let s = n.get(id)?;
+        let s = n.get_mut(id)?;
         if data.is_null() || size.is_null() || unsafe { *size } < 4 {
             return Err(FAULT);
         }
         let v = match (level, name) {
             (65535, 0x1008) => s.kind,
-            (65535, 0x1007) => 0,
+            (65535, 0x1007) => core::mem::take(&mut s.socket_error) as i32,
             (65535, 2) => i32::from(s.backlog != 0),
             (65535, 4) => s.reuse,
             (65535, 0x1001) => s.send_size,
@@ -757,7 +825,12 @@ pub unsafe extern "system" fn setsockopt(
         match (level, name) {
             (65535, 4) => s.reuse = i32::from(v != 0),
             (65535, 0x1001) if v > 0 => s.send_size = v,
-            (65535, 0x1002) if v > 0 => s.recv_size = v,
+            (65535, 0x1002) if v > 0 => {
+                if let Some(stream) = s.stream {
+                    stream.set_limit(v)?
+                }
+                s.recv_size = v;
+            }
             (65535, 0x1005) => s.send_timeout = v as u32,
             (65535, 0x1006) => s.recv_timeout = v as u32,
             (6, 1) if s.kind == TCP => s.nodelay = i32::from(v != 0),
@@ -817,9 +890,9 @@ pub unsafe extern "system" fn select(
                 any = true;
                 let s = n.get(unsafe { (*p).sockets[i] })?;
                 let ready = match k {
-                    0 => s.eof || !s.queue.is_empty() || !s.pending.is_empty(),
-                    1 => s.writable(n),
-                    _ => false,
+                    0 => s.readable(),
+                    1 => s.writable(),
+                    _ => s.socket_error != 0,
                 };
                 if ready {
                     total += 1;
@@ -1029,20 +1102,31 @@ fn host(name: &[u8], ip: u32) -> Result<*mut HostEnt> {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn gethostbyname(name: *const u8) -> *mut HostEnt {
-    call(ptr::null_mut(), |_| {
+    if !locked(|n| n.users != 0) {
+        return fail(NOT_STARTED, ptr::null_mut());
+    }
+    // Never hold the process-wide socket lock during a network lookup.
+    let result = (|| {
         let name = if name.is_null() {
             COMPUTER
         } else {
             unsafe { text(name)? }
         };
-        if name.is_empty() || name.eq_ignore_ascii_case(COMPUTER) {
-            return host(COMPUTER, LOCAL);
-        }
-        if name.eq_ignore_ascii_case(b"localhost") {
-            return host(b"localhost", LOCAL);
-        }
-        host(name, parse(name).ok_or(11001u32)?)
-    })
+        let (canonical, address) = if name.is_empty() || name.eq_ignore_ascii_case(COMPUTER) {
+            (COMPUTER, LOCAL)
+        } else if name.eq_ignore_ascii_case(b"localhost") {
+            (b"localhost".as_slice(), LOCAL)
+        } else {
+            (name, resolver::ipv4(name, false)?)
+        };
+        locked(|net| {
+            if net.users == 0 {
+                return Err(NOT_STARTED);
+            }
+            host(canonical, address)
+        })
+    })();
+    result.unwrap_or_else(|e| fail(e, ptr::null_mut()))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn gethostbyaddr(
@@ -1121,5 +1205,82 @@ pub unsafe extern "system" fn getservbyport(port: i32, protocol: *const u8) -> *
                 Some(text(protocol)?)
             },
         )
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetHostNameW(dst: *mut u16, len: i32) -> i32 {
+    call(-1, |_| {
+        if dst.is_null() || len <= COMPUTER.len() as i32 {
+            return Err(FAULT);
+        }
+        for (i, b) in COMPUTER.iter().copied().chain([0]).enumerate() {
+            unsafe { dst.add(i).write(u16::from(b)) };
+        }
+        Ok(0)
+    })
+}
+
+#[repr(C)]
+pub struct PollFd {
+    socket: usize,
+    events: i16,
+    returned: i16,
+}
+
+const _: () = {
+    assert!(size_of::<PollFd>() == 2 * size_of::<usize>());
+    assert!(core::mem::offset_of!(PollFd, returned) == size_of::<usize>() + 2);
+};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32) -> i32 {
+    if count == 0 || count as usize > isize::MAX as usize / size_of::<PollFd>() {
+        return fail(INVALID, -1);
+    }
+    if fds.is_null() {
+        return fail(FAULT, -1);
+    }
+    let ms = u32::try_from(timeout).ok();
+    let start = unsafe { GetTickCount64() };
+    wait(-1, ms, true, |net| {
+        let mut valid = false;
+        let mut ready = 0;
+        for i in 0..count as usize {
+            let item = unsafe { &mut *fds.add(i) };
+            item.returned = 0;
+            // MS Winsock supports RDNORM, RDBAND and WRNORM. There is
+            // currently no out-of-band data source.
+            if item.events & !0x310 != 0 {
+                return Err(INVALID);
+            }
+            if let Ok(endpoint) = net.get(item.socket) {
+                valid = true;
+                if endpoint.readable() {
+                    item.returned |= item.events & 0x100;
+                }
+                if endpoint.writable() {
+                    item.returned |= item.events & 0x10;
+                }
+                if endpoint.socket_error != 0 {
+                    item.returned |= 0x13;
+                }
+                if endpoint.eof {
+                    item.returned |= 2;
+                }
+            } else {
+                item.returned = 4;
+            }
+            ready += i32::from(item.returned != 0);
+        }
+        if !valid {
+            return Err(BAD_SOCKET);
+        }
+        if ready == 0
+            && ms.is_none_or(|t| unsafe { GetTickCount64() }.wrapping_sub(start) < u64::from(t))
+        {
+            return Err(AGAIN);
+        }
+        Ok(ready)
     })
 }

@@ -55,6 +55,8 @@ unsafe extern "system" {
         ov: H,
     ) -> i32;
     fn GetOverlappedResult(file: H, ov: H, n: *mut u32, wait: i32) -> i32;
+    fn ReadFileEx(h: H, data: *mut u8, len: u32, ov: H, callback: Completion) -> i32;
+    fn WriteFileEx(h: H, data: *const u8, len: u32, ov: H, callback: Completion) -> i32;
     fn CancelIo(file: H) -> i32;
     fn CancelIoEx(file: H, ov: H) -> i32;
     fn CreateEventW(sa: H, manual: i32, initial: i32, name: H) -> H;
@@ -63,6 +65,20 @@ unsafe extern "system" {
     fn GetQueuedCompletionStatus(port: H, bytes: *mut u32, key: *mut H, ov: *mut H, ms: u32)
     -> i32;
 }
+type Completion = unsafe extern "system" fn(u32, u32, H);
+
+unsafe extern "system" fn completed(error: u32, bytes: u32, ov: H) {
+    // All OVERLAPPEDs submitted below have three extra caller-owned slots.
+    let results = unsafe { (ov as *mut H).add(4) };
+    unsafe {
+        results.write_volatile(error as H);
+        results.add(1).write_volatile(bytes as H);
+        results
+            .add(2)
+            .write_volatile(results.add(2).read_volatile() + 1);
+    }
+}
+
 pub unsafe fn test() -> u32 {
     let mut failures = 0;
     macro_rules! check {
@@ -163,6 +179,37 @@ pub unsafe fn test() -> u32 {
                 && n == 2
                 && answer[0] == 79
                 && answer[1] == 75
+        );
+        let mut read = [0usize, 0, 0, 0x5555, 0, 0, 0];
+        let mut write = [0usize, 0, 0, 0x5556, 0, 0, 0];
+        let r = read.as_mut_ptr() as H;
+        let t = write.as_mut_ptr() as H;
+        check!(
+            "pipe-apc-submit",
+            ReadFileEx(server, buf, 8, r, completed) != 0
+                && WriteFileEx(client, b"apc".as_ptr(), 3, t, completed) != 0
+                && super::SleepEx(0, 0) == 0
+                && read[6] == 0
+                && write[6] == 0
+        );
+        let first = super::SleepEx(1500, 1);
+        if read[6] == 0 || write[6] == 0 {
+            super::SleepEx(1500, 1);
+        }
+        check!(
+            "pipe-apc-result",
+            first == 192
+                && read[3..] == [0x5555, 0, 3, 1]
+                && write[3..] == [0x5556, 0, 3, 1]
+                && &msg[..3] == b"apc"
+        );
+        check!(
+            "pipe-apc-cancel",
+            ReadFileEx(server, buf, 8, r, completed) != 0
+                && CancelIoEx(server, r) != 0
+                && super::SleepEx(1500, 1) == 192
+                && read[3..] == [0x5555, 995, 0, 2]
+                && super::SleepEx(0, 1) == 0
         );
         let port = CreateIoCompletionPort(server, 0, 4321, 1);
         let (mut key, mut address) = (0, 0);

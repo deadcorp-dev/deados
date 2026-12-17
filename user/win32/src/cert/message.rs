@@ -1,6 +1,8 @@
 //! Binary X.509 and CMS SignedData queries (RFC 5652 section 5).
 //! Message parsing neither establishes trust nor verifies a signer.
 use super::*;
+mod embedded;
+mod signer;
 const NO_MATCH: u32 = 0x80092009;
 const LIMIT: usize = 16 * 1024 * 1024;
 const SIGNED: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 7, 2];
@@ -12,6 +14,7 @@ pub(super) struct Message {
     version: u32,
     certs: Vec<Vec<u8>>,
     signers: u32,
+    signer_data: Vec<u8>,
     crls: u32,
 }
 fn items(mut input: &[u8]) -> Option<u32> {
@@ -22,7 +25,7 @@ fn items(mut input: &[u8]) -> Option<u32> {
     }
     Some(count)
 }
-fn parse(encoded: &[u8]) -> Option<Message> {
+fn parse(encoded: &[u8], embedded: bool) -> Option<Message> {
     let mut outer = encoded;
     let mut input = item(&mut outer, 0x30)?;
     if item(&mut input, 6)? != SIGNED || !outer.is_empty() {
@@ -44,7 +47,13 @@ fn parse(encoded: &[u8]) -> Option<Message> {
         Vec::new()
     } else {
         let mut data = item(&mut inner, 0xa0)?;
-        let value = item(&mut data, 4)?;
+        let value = if embedded {
+            let full = data;
+            item(&mut data, 0x30)?;
+            full
+        } else {
+            item(&mut data, 4)?
+        };
         if !data.is_empty() || !inner.is_empty() {
             return None;
         }
@@ -71,7 +80,8 @@ fn parse(encoded: &[u8]) -> Option<Message> {
     } else {
         0
     };
-    let signers = items(item(&mut seq, 0x31)?)?;
+    let signer_data = item(&mut seq, 0x31)?;
+    let signers = items(signer_data)?;
     if !seq.is_empty() {
         return None;
     }
@@ -83,10 +93,11 @@ fn parse(encoded: &[u8]) -> Option<Message> {
         version: u32::from(*version),
         certs,
         signers,
+        signer_data: signer_data.to_vec(),
         crls,
     })
 }
-unsafe fn read(kind: u32, object: *const c_void) -> Result<Vec<u8>, u32> {
+unsafe fn read(kind: u32, object: *const c_void, embedded: bool) -> Result<Vec<u8>, u32> {
     if object.is_null() {
         return Err(87);
     }
@@ -108,6 +119,9 @@ unsafe fn read(kind: u32, object: *const c_void) -> Result<Vec<u8>, u32> {
         let mut len = 0;
         if crate::GetFileSizeEx(h, &mut len) == 0 {
             return Err(crate::GetLastError());
+        }
+        if embedded && len > 0 {
+            return embedded::read(h, len as u64);
         }
         if len <= 0 || len > LIMIT as i64 {
             return Err(NO_MATCH);
@@ -167,20 +181,31 @@ pub unsafe extern "system" fn CryptQueryObject(
         unsafe { SetLastError(87) };
         return 0;
     }
-    let input = match unsafe { read(kind, object) } {
+    let candidate = kind == 1 && content & 1024 != 0;
+    let (result, embedded) = if candidate {
+        match unsafe { read(kind, object, true) } {
+            Err(NO_MATCH) if content & (256 | 2) != 0 => {
+                (unsafe { read(kind, object, false) }, false)
+            }
+            result => (result, true),
+        }
+    } else {
+        (unsafe { read(kind, object, false) }, false)
+    };
+    let input = match result {
         Ok(v) => v,
         Err(e) => {
             unsafe { SetLastError(e) };
             return 0;
         }
     };
-    let message = if content & 256 != 0 {
-        parse(&input)
+    let message = if embedded || content & 256 != 0 {
+        parse(&input, embedded)
     } else {
         None
     };
     let tag = if message.is_some() {
-        8
+        if embedded { 10 } else { 8 }
     } else if content & 2 != 0 {
         1
     } else {
@@ -245,6 +270,9 @@ pub unsafe extern "system" fn CryptMsgGetParam(
         let (_, m) = s.messages.iter().find(|(id, _)| *id == h).ok_or(6u32)?;
         if len.is_null() {
             return Err(87);
+        }
+        if kind == 6 {
+            return signer::get(m, index, out, len);
         }
         let scalar;
         let data: &[u8] = match kind {

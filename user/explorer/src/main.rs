@@ -16,10 +16,13 @@ mod clock;
 mod computer;
 mod desktop;
 mod display;
+mod install;
 mod menu;
+mod network;
 mod paint;
 mod preferences;
 mod shutdown;
+mod speaker;
 
 use win32::text::wide;
 use win32::*;
@@ -52,6 +55,8 @@ enum Press {
     Start,
     Task(Handle),
     Desktop,
+    Network,
+    Speaker,
 }
 static mut PRESSED: Press = Press::None;
 static mut INSIDE: bool = false;
@@ -127,6 +132,10 @@ pub fn open_start(owner: Handle) {
 fn hit(window: Handle, x: i32, y: i32) -> Press {
     if paint::contains(paint::START, x, y) {
         Press::Start
+    } else if paint::contains(paint::network(window), x, y) {
+        Press::Network
+    } else if paint::contains(paint::speaker(window), x, y) {
+        Press::Speaker
     } else if paint::contains(paint::desktop(window), x, y) {
         Press::Desktop
     } else if let Some(task) = paint::task_at(window, x, y) {
@@ -166,6 +175,8 @@ unsafe extern "system" fn taskbar(
                 0
             }
             WM_DISPLAYCHANGE => {
+                network::close();
+                speaker::panel::close();
                 let width = GetSystemMetrics(SM_CXSCREEN);
                 let height = GetSystemMetrics(SM_CYSCREEN);
                 menu::set_top(height - HEIGHT);
@@ -173,20 +184,27 @@ unsafe extern "system" fn taskbar(
                 0
             }
             WM_CREATE => {
+                network::refresh();
                 SetTimer(window, CLOCK_TIMER, 1000, None);
                 0
             }
             WM_TIMER if wparam == CLOCK_TIMER => {
-                if paint::changed() {
+                let changed = network::refresh();
+                if paint::changed() || changed {
                     InvalidateRect(window, core::ptr::null(), 0);
                 }
                 0
             }
             0x312 => {
+                speaker::panel::close();
+                if matches!(wparam, 1..=3) {
+                    network::close();
+                }
                 match wparam as i32 {
                     1 => open_start(window),
                     2 => launch("run.exe"),
                     3 => toggle_desktop(window),
+                    4 => network::toggle(window, true),
                     _ => {}
                 }
                 0
@@ -207,6 +225,8 @@ unsafe extern "system" fn taskbar(
                             core::ptr::null_mut()
                         },
                         pressed == Press::Desktop,
+                        pressed == Press::Network || network::visible(),
+                        pressed == Press::Speaker || speaker::panel::visible(),
                     );
                 }
                 EndPaint(window, &ps);
@@ -254,6 +274,8 @@ unsafe extern "system" fn taskbar(
                             }
                         }
                         Press::Desktop => toggle_desktop(window),
+                        Press::Network => network::toggle(window, false),
+                        Press::Speaker => speaker::panel::open(window),
                         Press::None => {}
                     }
                 }
@@ -268,7 +290,12 @@ unsafe extern "system" fn taskbar(
             }
             WM_RBUTTONUP => {
                 let (x, y) = win32::gui::coordinates(lparam);
-                menu::show_context(window, x, y);
+                if paint::contains(paint::speaker(window), x, y) {
+                    speaker::menu(window);
+                    InvalidateRect(window, core::ptr::null(), 0);
+                } else {
+                    menu::show_context(window, x, y);
+                }
                 0
             }
             0x2c => menu::measure(lparam),
@@ -276,7 +303,9 @@ unsafe extern "system" fn taskbar(
             0x120 => menu::mnemonic(wparam, lparam),
             WM_DESTROY => {
                 KillTimer(window, CLOCK_TIMER);
-                for id in 1..=3 {
+                network::close();
+                speaker::panel::close();
+                for id in 1..=4 {
                     UnregisterHotKey(window, id);
                 }
                 menu::destroy();
@@ -345,7 +374,10 @@ pub extern "system" fn start() -> ! {
             class_name: CLASS.as_ptr(),
             small_icon: null,
         };
-        if RegisterClassExW(&class) == 0 {
+        if RegisterClassExW(&class) == 0
+            || !speaker::panel::register(WindowClass { ..class })
+            || !network::register(class)
+        {
             ExitProcess(1)
         }
         let preferences = preferences::Preferences::load();
@@ -387,11 +419,16 @@ pub extern "system" fn start() -> ! {
         {
             ExitProcess(3)
         }
+        if shell32::SHDesktopService(shell32::HOST_DESKTOP, desktop::window() as usize, 0) == 0 {
+            ExitProcess(3)
+        }
+        desktop::show_installer();
         // Hardware shortcuts use ordinary window-bound WM_HOTKEY dispatch.
         // No executable-name or taskbar-specific condition lives in USER.
         RegisterHotKey(window, 1, 0x4002, 27); // Ctrl+Esc
         RegisterHotKey(window, 2, 0x4008, 82); // Win+R
         RegisterHotKey(window, 3, 0x4008, 68); // Win+D
+        RegisterHotKey(window, 4, 0x4008, 66); // Win+B
         ShowWindow(window, SW_SHOWNOACTIVATE);
         let mut message = Message::new();
         loop {

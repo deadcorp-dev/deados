@@ -1,4 +1,5 @@
 //! Selected ShellExecute provider over actual registry classes and process APIs.
+mod extract;
 mod association;
 use crate::{files, ntdll, *};
 use core::{ffi::c_void, ptr};
@@ -415,4 +416,277 @@ pub unsafe extern "system" fn ShellExecuteW(
         1155 => 31,
         _ => 0,
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindExecutableW(
+    file: *const u16,
+    dir: *const u16,
+    out: *mut u16,
+) -> Handle {
+    if file.is_null() || out.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut path = [0u16; 260];
+    let n = unsafe {
+        crate::full_path::SearchPathW(
+            dir,
+            file,
+            ptr::null(),
+            260,
+            path.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    } as usize;
+    if n == 0 {
+        return 2;
+    }
+    if n >= 260 {
+        unsafe { SetLastError(206) };
+        return 0;
+    }
+    if n < 4
+        || !path[n - 4..n]
+            .iter()
+            .zip(b".exe")
+            .all(|(&c, b)| c < 128 && (c as u8).eq_ignore_ascii_case(b))
+    {
+        unsafe { SetLastError(1155) };
+        return 31;
+    }
+    unsafe { ptr::copy_nonoverlapping(path.as_ptr(), out, n + 1) };
+    33
+}
+// SHELLEXECUTEINFOA shares the W layout. Only capture active string fields.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ShellExecuteExA(info: *mut ExecuteInfo) -> i32 {
+    if info.is_null() || unsafe { (*info).size } as usize != size_of::<ExecuteInfo>() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    unsafe {
+        let i = &*info;
+        let (Ok(verb), Ok(file), Ok(parameters), Ok(directory)) = (
+            ansi::wide(i.verb.cast()),
+            ansi::wide(i.file.cast()),
+            ansi::wide(i.parameters.cast()),
+            ansi::wide(i.directory.cast()),
+        ) else {
+            SetLastError(206);
+            return 0;
+        };
+        if i.mask & 1 != 0 {
+            SetLastError(50);
+            return 0;
+        }
+        let mut w: ExecuteInfo = core::mem::zeroed();
+        w.size = i.size;
+        w.mask = i.mask;
+        w.window = i.window;
+        w.verb = ansi::optional(&verb);
+        w.file = ansi::optional(&file);
+        w.parameters = ansi::optional(&parameters);
+        w.directory = ansi::optional(&directory);
+        w.show = i.show;
+        let ok = ShellExecuteExW(&mut w);
+        (*info).process = w.process;
+        (*info).instance = w.instance;
+        ok
+    }
+}
+
+#[repr(C)]
+#[cfg_attr(target_pointer_width = "32", repr(packed))]
+pub struct FileInfoA {
+    icon: Handle,
+    index: i32,
+    attributes: u32,
+    display: [u8; 260],
+    kind: [u8; 80],
+}
+const _: () = {
+    assert!(core::mem::offset_of!(FileInfoA, display) == size_of::<Handle>() + 8);
+    assert!(
+        size_of::<FileInfoA>()
+            == if cfg!(target_pointer_width = "64") {
+                360
+            } else {
+                352
+            }
+    );
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetFileInfoA(
+    path: *const u8,
+    attrs: u32,
+    info: *mut FileInfoA,
+    size: u32,
+    flags: u32,
+) -> usize {
+    if path.is_null() || info.is_null() || (size as usize) < size_of::<FileInfoA>() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let system_index = flags & 0x4000 != 0;
+    if flags & !0x4711 != 0 || system_index && flags & 1 == 0 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let Ok(wide) = (unsafe { ansi::wide(path) }) else {
+        unsafe { SetLastError(206) };
+        return 0;
+    };
+    let mut result = FileInfoW {
+        icon: 0,
+        index: 0,
+        attributes: 0,
+        display: [0; 260],
+        kind: [0; 80],
+    };
+    unsafe {
+        let status = SHGetFileInfoW(wide.as_ptr(), attrs, &mut result, size_of::<FileInfoW>() as u32, flags);
+        if status == 0 {
+            return 0;
+        }
+        if flags & 0x100 != 0 {
+            (*info).icon = result.icon;
+        }
+        if flags & 0x4100 != 0 {
+            (*info).index = result.index;
+        }
+        if flags & 0x200 != 0 {
+            let display = result.display;
+            let n = display.iter().position(|&x| x == 0).unwrap();
+            ansi::copy(&display[..n], (&raw mut (*info).display).cast(), 260);
+        }
+        if flags & 0x400 != 0 {
+            let kind = result.kind;
+            let n = kind.iter().position(|&x| x == 0).unwrap();
+            ansi::copy(&kind[..n], (&raw mut (*info).kind).cast(), 80);
+        }
+        status
+    }
+}
+
+#[repr(C)]
+#[cfg_attr(target_pointer_width = "32", repr(packed))]
+pub struct FileInfoW {
+    icon: Handle,
+    index: i32,
+    attributes: u32,
+    display: [u16; 260],
+    kind: [u16; 80],
+}
+const _: () = {
+    assert!(core::mem::offset_of!(FileInfoW, display) == size_of::<Handle>() + 8);
+    assert!(size_of::<FileInfoW>() == if size_of::<Handle>() == 8 { 696 } else { 692 });
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetFileInfoW(
+    path: *const u16,
+    attrs: u32,
+    info: *mut FileInfoW,
+    size: u32,
+    flags: u32,
+) -> usize {
+    if path.is_null() || info.is_null() || (size as usize) < size_of::<FileInfoW>() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let system_index = flags & 0x4000 != 0;
+    if flags & !0x4711 != 0 || system_index && flags & 1 == 0 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let Some(name) = (unsafe { process::units(path, 32767) }) else {
+        unsafe { SetLastError(206) };
+        return 0;
+    };
+    let attrs = if flags & 16 != 0 {
+        attrs
+    } else {
+        unsafe { files::GetFileAttributesW(path) }
+    };
+    if attrs == u32::MAX {
+        return 0;
+    }
+    let leaf = name.rsplit(|c| matches!(c, 47 | 92)).next().unwrap_or(name);
+    unsafe {
+        if flags & 0x200 != 0 {
+            if leaf.len() >= 260 {
+                SetLastError(206);
+                return 0;
+            }
+            let display = (&raw mut (*info).display).cast::<u16>();
+            ptr::copy_nonoverlapping(leaf.as_ptr(), display, leaf.len());
+            display.add(leaf.len()).write(0);
+        }
+        if flags & 0x400 != 0 {
+            let kind: &[u8] = if attrs & 16 != 0 {
+                b"File folder\0".as_slice()
+            } else if leaf.len() >= 4
+                && leaf[leaf.len() - 4..]
+                    .iter()
+                    .zip(b".exe")
+                    .all(|(&c, b)| c < 128 && (c as u8).eq_ignore_ascii_case(b))
+            {
+                b"Application\0"
+            } else {
+                b"File\0"
+            };
+            let dest = (&raw mut (*info).kind).cast::<u16>();
+            for (i, &c) in kind.iter().enumerate() {
+                dest.add(i).write(u16::from(c));
+            }
+        }
+        if system_index {
+            let list = imagelist::system::handle();
+            let index = if attrs & 16 != 0 {
+                1
+            } else if leaf.len() >= 4 && leaf[leaf.len() - 4..].iter().zip(b".exe")
+                .all(|(&c,b)| c < 128 && (c as u8).eq_ignore_ascii_case(b)) {
+                2
+            } else {
+                0
+            };
+            (*info).index = index;
+            if flags & 0x100 != 0 {
+                let icon = imagelist::ImageList_GetIcon(list, index, 1);
+                if icon == 0 { return 0; }
+                (*info).icon = icon;
+            }
+            return list;
+        }
+        if flags & 0x100 != 0 {
+            let mut h = if flags & 16 == 0 && attrs & 16 == 0 {
+                extract::ExtractIconW(0, path, 0)
+            } else {
+                0
+            };
+            if h == 0 {
+                let shared = LoadIconW(0, 32512usize as _);
+                let Some(pixels) = icon::pixels(shared) else {
+                    return 0;
+                };
+                h = icon::insert(pixels);
+                if h == 0 {
+                    return 0;
+                }
+            }
+            (*info).icon = h;
+            (*info).index = 0
+        }
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetFileInfo(
+    path: *const u8,
+    attrs: u32,
+    info: *mut FileInfoA,
+    size: u32,
+    flags: u32,
+) -> usize {
+    unsafe { SHGetFileInfoA(path, attrs, info, size, flags) }
 }

@@ -102,3 +102,37 @@ pub unsafe fn abort_signal() {
         unsafe { callback(22) };
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn raise(number: i32) -> i32 {
+    let action = signal(number, 0);
+    match action {
+        usize::MAX => {
+            crate::stdlib::errno(22);
+            -1
+        }
+        0 => unsafe { crate::_exit(3) },
+        1 => {
+            signal(number, 1);
+            0
+        }
+        _ => unsafe {
+            let saved = EXCEPTION_POINTERS;
+            if matches!(number, 4 | 8 | 11) {
+                EXCEPTION_POINTERS = ptr::null_mut()
+            }
+            if number == 8 {
+                let old = FPE_CODE;
+                FPE_CODE = 0x8c;
+                let callback: unsafe extern "C" fn(i32, i32) = core::mem::transmute(action);
+                callback(8, FPE_CODE);
+                FPE_CODE = old;
+            } else {
+                let callback: unsafe extern "C" fn(i32) = core::mem::transmute(action);
+                callback(number);
+            }
+            EXCEPTION_POINTERS = saved;
+            0
+        },
+    }
+}

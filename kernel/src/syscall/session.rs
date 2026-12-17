@@ -8,6 +8,76 @@ use core::fmt::Write;
 use deados_abi as abi;
 use deados_kernel::memory::{Access, RootRetirement};
 
+fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u32> {
+    let owner = world.pids[slot];
+    let now = world.clock.milliseconds();
+    let token = frame.rdx as u32;
+    // A receive can drain the entire advertised window in one syscall.
+    // Preserve the send capture bound independently of the receive size.
+    let mut buffer = [0; 4096];
+    let operation = frame.r10 & !abi::TCP_LOOPBACK;
+    let limit = if frame.r10 == abi::TCP_SEND { 1024 } else { buffer.len() };
+    let n = (frame.r9 as usize).min(limit);
+    if operation == abi::TCP_SEND && n != 0 {
+        world.capture_user(slot, frame.r8, &mut buffer[..n]).map_err(|_| 10014u32)?;
+    }
+    if frame.r10 & abi::TCP_LOOPBACK != 0 {
+        let local = &mut world.loopback;
+        return match operation {
+            abi::TCP_OPEN => local.bind(owner, frame.r8, frame.r9 as usize).map(u64::from),
+            abi::TCP_STATUS => local.status(owner, token),
+            abi::TCP_LISTEN => local.listen(owner, token, frame.r8 as usize).map(|_| 0),
+            abi::TCP_CONNECT => local.connect(owner, token, frame.r8).map(|_| 0),
+            abi::TCP_ACCEPT => local.accept(owner, token, frame.r8!=0).map(u64::from),
+            abi::TCP_NAME | abi::TCP_PEER => local.name(owner, token, operation == abi::TCP_PEER),
+            abi::TCP_RECV_LIMIT => local.set_limit(owner, token, frame.r8 as usize).map(|_| 0),
+            abi::TCP_SEND => local.send(owner, token, &buffer[..n]).map(|n| n as u64),
+            abi::TCP_RECV | abi::TCP_PEEK => {
+                let bytes = local.recv(owner, token, &mut buffer[..n], true)?;
+                if bytes != 0 {
+                    world.copy_to_user(slot, frame.r8, &buffer[..bytes]).map_err(|_| 10014u32)?;
+                    if operation == abi::TCP_RECV {
+                        world.loopback.recv(owner, token, &mut buffer[..bytes], false)?;
+                    }
+                }
+                Ok(bytes as u64)
+            }
+            abi::TCP_SHUTDOWN => local.shutdown(owner, token).map(|_| 0),
+            abi::TCP_CLOSE => local.close(owner, token).map(|_| 0),
+            _ => Err(10022),
+        };
+    }
+    let (_, port) = world.devices.networks.iter_mut().flatten().next().ok_or(10051u32)?;
+    let stack = &mut port.stack;
+    match frame.r10 {
+        abi::TCP_OPEN => {
+            let (ip, local) = stack.connect(now, owner, token, (frame.r8 as u32).to_ne_bytes(),
+                (frame.r8 >> 32) as u16, frame.r9 as u32)?;
+            Ok(u64::from(u32::from_ne_bytes(ip)) | (u64::from(local) << 32))
+        }
+        abi::TCP_STATUS => {
+            let (count, eof, ready) = stack.stream_status(owner, token)?;
+            Ok(count as u64 | (u64::from(eof) * abi::TCP_EOF) | (u64::from(ready) * abi::TCP_WRITABLE))
+        }
+        abi::TCP_SEND => stack.send(now, owner, token, &buffer[..n]).map(|n| n as u64),
+        abi::TCP_RECV | abi::TCP_PEEK => {
+            // Copy first. A fault must leave the receive queue untouched.
+            let bytes = stack.recv(owner, token, &mut buffer[..n], true)?;
+            if bytes != 0 {
+                world.copy_to_user(slot, frame.r8, &buffer[..bytes]).map_err(|_| 10014u32)?;
+                if frame.r10 == abi::TCP_RECV {
+                    let (_, port) = world.devices.networks.iter_mut().flatten().next().unwrap();
+                    port.stack.recv(owner, token, &mut buffer[..bytes], false)?;
+                }
+            }
+            Ok(bytes as u64)
+        }
+        abi::TCP_SHUTDOWN => stack.shutdown(now, owner, token).map(|_| 0),
+        abi::TCP_CLOSE => stack.close_stream(now, owner, token).map(|_| 0),
+        _ => Err(10022),
+    }
+}
+
 fn query_processor_times(
     world: &mut World,
     slot: usize,
@@ -148,12 +218,160 @@ fn service_call(world: &mut World, mut frame: Context) {
     }
     world.scheduler.current_context_mut().unwrap().registers = frame;
     match frame.rax {
-        abi::NETWORK_DIAGNOSTICS_SERVICE => {
+        abi::WLAN_LAB_SERVICE => {
+            let code: u32 = if frame.r10 == u64::from(abi::WLAN_LAB_REPORT) {
+                let report = world.devices.wlan_lab;
+                let legacy = frame.r8 == core::mem::size_of::<abi::WlanLabReport>() as u64;
+                let second = frame.r8 == core::mem::size_of::<abi::WlanLabReportV2>() as u64;
+                let third = frame.r8 == core::mem::size_of::<abi::WlanLabReportV3>() as u64;
+                let full = frame.r8 == core::mem::size_of::<abi::WlanLabReportV4>() as u64;
+                if !(legacy || second || third || full) || frame.rdx & 3 != 0 || frame.rdx == 0 {
+                    87
+                } else if report.v3.v2.v1.slot == 0 {
+                    50
+                } else {
+                    let result = if legacy {
+                        world.write(slot, frame.rdx, &report.v3.v2.v1)
+                    } else if second {
+                        world.write(slot, frame.rdx, &report.v3.v2)
+                    } else if third {
+                        world.write(slot, frame.rdx, &report.v3)
+                    } else {
+                        world.write(slot, frame.rdx, &report)
+                    };
+                    if result.is_err() { 13 } else { 0 }
+                }
+            } else if frame.r10 <= u64::from(abi::WLAN_LAB_LISTEN_5G) && frame.rdx == 0 && frame.r8 == 0 {
+                world.devices.wlan_lab_action(frame.r10 as u32, None, None)
+            } else if frame.r10 == u64::from(abi::WLAN_LAB_DHCP)
+                && frame.r8 == core::mem::size_of::<abi::WlanDhcp>() as u64
+                && frame.rdx != 0 && frame.rdx & 3 == 0
+            {
+                world.lab_dhcp(slot, frame.rdx)
+            } else if frame.r10 == u64::from(abi::WLAN_LAB_LINK_STATUS)
+                && frame.r8 == core::mem::size_of::<abi::WlanLink>() as u64
+                && frame.rdx != 0 && frame.rdx & 3 == 0
+            {
+                world.lab_link(slot, frame.rdx)
+            } else if frame.r10 == u64::from(abi::WLAN_LAB_DISCONNECT) && frame.rdx == 0 && frame.r8 == 0 {
+                world.lab_link(slot, 0)
+            } else if (frame.r10 == u64::from(abi::WLAN_LAB_WPA2_2G) || frame.r10 == u64::from(abi::WLAN_LAB_CONNECT_2G))
+                && frame.r8 == core::mem::size_of::<abi::WlanHandshake>() as u64
+                && frame.rdx != 0 && frame.rdx & 3 == 0
+            {
+                world.lab_handshake(slot, frame.rdx, frame.r10 as u32)
+            } else if (u64::from(abi::WLAN_LAB_FIND_2G)..=u64::from(abi::WLAN_LAB_EAPOL_2G)).contains(&frame.r10)
+                && frame.r8 == core::mem::size_of::<abi::WlanLookup>() as u64
+                && frame.rdx != 0 && frame.rdx & 3 == 0
+            {
+                match world.read::<abi::WlanLookup>(slot, frame.rdx) {
+                    Err(_) => 13,
+                    Ok(input) if !(1..=32).contains(&input.len) => 87,
+                    Ok(input) => {
+                        let mut out = abi::WlanLookup { len: input.len, ..Default::default() };
+                        let n = input.len as usize;
+                        out.name[..n].copy_from_slice(&input.name[..n]);
+                        // Validate write access and clear old results before touching the card.
+                        if world.write(slot, frame.rdx, &out).is_err() {
+                            13
+                        } else {
+                            let code = world.devices.wlan_lab_action(frame.r10 as u32, Some(&mut out), None);
+                            if code == 0 && world.write(slot, frame.rdx, &out).is_err() { 13 } else { code }
+                        }
+                    }
+                }
+            } else { 87 };
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(code);
+        }
+        abi::WLAN_RESUME_SERVICE => {
+            let code = match frame.r10.checked_sub(1) {
+                Some(index) if index < abi::WLAN_LIMIT as u64 => world.resume_wlan(index as usize),
+                _ => 87,
+            };
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(code);
+        }
+        abi::WLAN_INVENTORY_SERVICE => {
+            let mut wlan = world.devices.wlan;
+            let written = if frame.rdx == core::mem::size_of::<abi::WlanInventory>() as u64 {
+                world.write(slot, frame.r10, &wlan.inventory).is_ok()
+            } else if frame.rdx == core::mem::size_of::<abi::WlanInventoryV2>() as u64
+                || frame.rdx == core::mem::size_of::<abi::WlanInventoryV3>() as u64
+                || frame.rdx == core::mem::size_of::<abi::WlanInventoryV4>() as u64
+                || frame.rdx == core::mem::size_of::<abi::WlanInventoryV5>() as u64
+                || frame.rdx == core::mem::size_of::<abi::WlanInventoryV6>() as u64 {
+                let fault = frame.rdx == core::mem::size_of::<abi::WlanInventoryV6>() as u64;
+                let detail = fault || frame.rdx == core::mem::size_of::<abi::WlanInventoryV5>() as u64;
+                let trace = detail || frame.rdx == core::mem::size_of::<abi::WlanInventoryV4>() as u64;
+                let extended = trace || frame.rdx == core::mem::size_of::<abi::WlanInventoryV3>() as u64;
+                let mut scan = abi::WlanScan::default();
+                for (i, port) in world.devices.radios.iter_mut().enumerate() {
+                    if let Some((_, radio)) = port {
+                        wlan.radios[i].rf_switch = radio.switch();
+                        if extended && scan.slot == 0 && let Some(found) = &radio.scan {
+                            scan.slot = (i + 1) as u8;
+                            scan.channels = found.channels;
+                            scan.count = found.count;
+                            scan.truncated = u8::from(found.truncated);
+                            for (dst, src) in scan.entries.iter_mut().zip(&found.entries) {
+                                *dst = abi::WlanName { ssid: src.ssid, len: src.len, bands: src.bands };
+                            }
+                        }
+                    }
+                }
+                if trace {
+                    let startup = world.devices.wlan_startup.map(|s| s.startup);
+                    let v3 = abi::WlanInventoryV3 { v2: wlan, scan };
+                    let v4 = abi::WlanInventoryV4 { v3, startup };
+                    if detail {
+                        let progress = world.devices.wlan_startup.map(|s| s.progress);
+                        let v5 = abi::WlanInventoryV5 { v4, progress };
+                        if fault {
+                            let faults = world.devices.wlan_startup.map(|s| s.fault);
+                            world.write(slot, frame.r10, &abi::WlanInventoryV6 { v5, faults }).is_ok()
+                        } else {
+                            world.write(slot, frame.r10, &v5).is_ok()
+                        }
+                    } else {
+                        world.write(slot, frame.r10, &v4).is_ok()
+                    }
+                } else if extended {
+                    world.write(slot, frame.r10, &abi::WlanInventoryV3 { v2: wlan, scan }).is_ok()
+                } else {
+                    world.write(slot, frame.r10, &wlan).is_ok()
+                }
+            } else {
+                false
+            };
+            let result = if written { 1 } else { u64::MAX };
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
+        abi::NETWORK_LIST_SERVICE => {
+            let mut list = abi::NetworkList::default();
+            let now = world.clock.milliseconds();
+            let wall = world.clock.file_time().unwrap_or(0) as u64;
+            for (i, port) in world.devices.networks.iter().enumerate() {
+                if let Some((_, network)) = port {
+                    list.active |= 1 << i;
+                    list.slots[i] = network.info(now, wall);
+                }
+            }
+            let result = if frame.rdx == core::mem::size_of::<abi::NetworkList>() as u64
+                && world.write(slot, frame.r10, &list).is_ok()
+            { 1 } else { u64::MAX };
+            world.scheduler.current_context_mut().unwrap().registers.rax = result;
+        }
+        abi::NETWORK_DIAGNOSTICS_SERVICE | abi::ADAPTER_DIAGNOSTICS_SERVICE => {
             let v1 = core::mem::size_of::<abi::NetworkDiagnostics>() as u64;
             let v2 = core::mem::size_of::<abi::NetworkDiagnosticsV2>() as u64;
             let v3 = core::mem::size_of::<abi::NetworkDiagnosticsV3>() as u64;
-            let result = match world.devices.network.as_mut() {
-                Some(network) if [v1, v2, v3].contains(&frame.rdx) => {
+            let ports = &mut world.devices.networks;
+            let port = if frame.rax == abi::NETWORK_DIAGNOSTICS_SERVICE {
+                ports.iter_mut().flatten().next()
+            } else {
+                frame.r8.checked_sub(1).and_then(|i| ports.get_mut(i as usize)).and_then(Option::as_mut)
+            };
+            let result = match port {
+                Some((_, network)) if [v1, v2, v3].contains(&frame.rdx) => {
                     let info = network.diagnostics();
                     let written = if frame.rdx == v1 {
                         world.write(slot, frame.r10, &info.v2.base)
@@ -169,9 +387,38 @@ fn service_call(world: &mut World, mut frame: Context) {
             };
             world.scheduler.current_context_mut().unwrap().registers.rax = result;
         }
+        abi::LAB_SERVICE => {
+            let value = world.lab_read(slot, frame.r10, frame.rdx, frame.r8, frame.r9);
+            world.scheduler.current_context_mut().unwrap().registers.rax = value.unwrap_or(u64::MAX);
+        }
+        abi::TCP_SERVICE => {
+            let result = tcp_service(world, slot, &frame);
+            world.scheduler.current_context_mut().unwrap().registers.rax =
+                result.unwrap_or_else(|error| abi::TCP_ERROR | u64::from(error));
+        }
+        abi::DNS_SERVICE => {
+            let result = (|| -> Result<u64, u32> {
+                let owner = world.pids[slot];
+                let now = world.clock.milliseconds();
+                let token = frame.rdx as u32;
+                let mut name = [0; 254];
+                if frame.r10 == 0 {
+                    let bytes = name.get_mut(..frame.r9 as usize).ok_or(11001u32)?;
+                    world.capture_user(slot, frame.r8, bytes).map_err(|_| 10014u32)?;
+                }
+                let (_, network) = world.devices.networks.iter_mut().flatten().next().ok_or(11001u32)?;
+                match frame.r10 {
+                    0 => network.stack.lookup(now, owner, token, &name[..frame.r9 as usize]).map(|_| 0),
+                    1 => network.stack.lookup_result(now, owner, token)
+                        .map(|r| r.map_or(0, |ip| abi::DNS_ADDRESS | u64::from(u32::from_ne_bytes(ip)))),
+                    _ => Err(10022),
+                }
+            })();
+            world.scheduler.current_context_mut().unwrap().registers.rax = result.unwrap_or_else(u64::from);
+        }
         abi::NETWORK_INFO_SERVICE => {
-            let result = match world.devices.network.as_ref() {
-                Some(network) => {
+            let result = match world.devices.networks.iter().flatten().next() {
+                Some((_, network)) => {
                     let info = network.info(
                         world.clock.milliseconds(),
                         world.clock.file_time().unwrap_or(0) as u64,
@@ -342,6 +589,9 @@ fn service_call(world: &mut World, mut frame: Context) {
                     .unwrap_or(u64::MAX),
                 1 => world.clock.performance_count(),
                 2 => world.clock.frequency(),
+                abi::CLOCK_SET_RESOLUTION | abi::CLOCK_QUERY_RESOLUTION => {
+                    world.timer_resolution(slot, &frame)
+                }
                 _ => u64::MAX,
             };
             world.scheduler.current_context_mut().unwrap().registers.rax = result;
@@ -435,7 +685,7 @@ fn service_call(world: &mut World, mut frame: Context) {
         abi::APC_SERVICE => {
             let result = match frame.r10 {
                 0 => world.queue_user_apc(slot, frame.rdx, frame.r8, frame.r9).map(|()| 0),
-                1 => world.receive_user_apc(slot, frame.rdx),
+                1 | 2 => world.receive_user_apc(slot, frame.rdx, frame.r10 == 2),
                 _ => Err(0xc000000d),
             };
             world.scheduler.current_context_mut().unwrap().registers.rax =
@@ -484,8 +734,11 @@ fn service_call(world: &mut World, mut frame: Context) {
             world.scheduler.current_context_mut().unwrap().registers.rax = 0;
         }
         abi::CHANNEL_SERVICE => {
-            let status = world.channel_service(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
-                .unwrap_or_else(|s| s);
+            let status = if frame.r10 == abi::CHANNEL_CREATE_UNNAMED {
+                super::file::create_unnamed_pipe(world, slot, frame.rdx)
+            } else {
+                world.channel_service(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
+            }.unwrap_or_else(|s| s);
             world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
         }
         abi::COMPLETION_SERVICE => {
@@ -549,11 +802,19 @@ fn service_call(world: &mut World, mut frame: Context) {
         abi::THREAD_SERVICE => match frame.r10 {
             0 => {
                 let result = world
-                    .create_thread(slot, frame.rdx)
+                    .create_thread(slot, frame.rdx, frame.r8)
                     .unwrap_or_else(|error| error);
                 world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(result);
             }
             1 => world.exit_thread(slot, frame.rdx as u32 as i32),
+            abi::THREAD_TERMINATE => {
+                let caller = world.scheduler.current();
+                let result = world.terminate_thread_handle(slot, frame.rdx, frame.r8 as u32 as i32);
+                if world.scheduler.current() == caller {
+                    world.scheduler.current_context_mut().unwrap().registers.rax =
+                        u64::from(result.err().unwrap_or(0));
+                }
+            }
             2 => {
                 let status = world
                     .thread_status(slot, frame.rdx)

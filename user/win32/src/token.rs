@@ -512,3 +512,186 @@ pub unsafe extern "system" fn AdjustTokenPrivileges(
         Err(e) => fail(e),
     }
 }
+
+// Local privilege identifiers observed on AMD64 Windows 26100. Resolving
+// a name is independent of whether the current token holds the privilege.
+const PRIVILEGE_NAMES: &[&str] = &[
+    "SeCreateTokenPrivilege",
+    "SeAssignPrimaryTokenPrivilege",
+    "SeLockMemoryPrivilege",
+    "SeIncreaseQuotaPrivilege",
+    "SeMachineAccountPrivilege",
+    "SeTcbPrivilege",
+    "SeSecurityPrivilege",
+    "SeTakeOwnershipPrivilege",
+    "SeLoadDriverPrivilege",
+    "SeSystemProfilePrivilege",
+    "SeSystemtimePrivilege",
+    "SeProfileSingleProcessPrivilege",
+    "SeIncreaseBasePriorityPrivilege",
+    "SeCreatePagefilePrivilege",
+    "SeCreatePermanentPrivilege",
+    "SeBackupPrivilege",
+    "SeRestorePrivilege",
+    "SeShutdownPrivilege",
+    "SeDebugPrivilege",
+    "SeAuditPrivilege",
+    "SeSystemEnvironmentPrivilege",
+    "SeChangeNotifyPrivilege",
+    "SeRemoteShutdownPrivilege",
+    "SeUndockPrivilege",
+    "SeSyncAgentPrivilege",
+    "SeEnableDelegationPrivilege",
+    "SeManageVolumePrivilege",
+    "SeImpersonatePrivilege",
+    "SeCreateGlobalPrivilege",
+    "SeTrustedCredManAccessPrivilege",
+    "SeRelabelPrivilege",
+    "SeIncreaseWorkingSetPrivilege",
+    "SeTimeZonePrivilege",
+    "SeCreateSymbolicLinkPrivilege",
+    "SeDelegateSessionUserImpersonatePrivilege",
+];
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LookupPrivilegeValueW(
+    system: *const u16,
+    name: *const u16,
+    luid: *mut [u32; 2],
+) -> i32 {
+    if !system.is_null() && unsafe { system.read() } != 0 {
+        return fail(50);
+    }
+    if name.is_null() || luid.is_null() {
+        return fail(87);
+    }
+    let Some(text) = (unsafe { crate::process::units(name, 255) }) else {
+        return fail(1313);
+    };
+    let Some(index) = PRIVILEGE_NAMES.iter().position(|candidate| {
+        candidate.len() == text.len() && candidate.bytes().zip(text).all(|(byte, &unit)| {
+            u8::try_from(unit).is_ok_and(|c| byte.eq_ignore_ascii_case(&c))
+        })
+    }) else {
+        return fail(1313);
+    };
+    unsafe { luid.write([index as u32 + 2, 0]) };
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImpersonateAnonymousToken(_thread: Handle) -> i32 {
+    // No thread impersonation token can be installed on this runtime.
+    fail(50)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImpersonateSelf(level: u32) -> i32 {
+    if level > 3 {
+        return fail(87);
+    }
+    let (mut primary, mut copy) = (0, 0);
+    unsafe {
+        if OpenProcessToken(Handle::MAX, 2, &mut primary) == 0 {
+            return 0;
+        }
+        let mut ok = DuplicateTokenEx(primary, 12, ptr::null(), level, 2, &mut copy);
+        if ok != 0 {
+            ok = SetThreadToken(ptr::null(), copy)
+        }
+        let error = crate::GetLastError();
+        if copy != 0 {
+            crate::CloseHandle(copy);
+        }
+        crate::CloseHandle(primary);
+        if ok == 0 {
+            SetLastError(error)
+        }
+        ok
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AccessCheck(
+    sd: *const u8,
+    token: Handle,
+    desired: u32,
+    mapping: *const u32,
+    privileges: *mut u32,
+    bytes: *mut u32,
+    granted: *mut u32,
+    status: *mut i32,
+) -> i32 {
+    use crate::access::{GetSecurityDescriptorDacl, query::*};
+    if sd.is_null() || mapping.is_null() || bytes.is_null() || granted.is_null() || status.is_null()
+    {
+        return fail(87);
+    }
+    if desired & 0xf0000000 != 0 {
+        return fail(1360);
+    }
+    let (mut kind, mut returned) = (0u32, 0);
+    unsafe {
+        if GetTokenInformation(token, 8, (&raw mut kind).cast(), 4, &mut returned) == 0 {
+            return 0;
+        }
+        if kind != 2 {
+            return fail(1309);
+        }
+        let (mut principal, mut present, mut defaulted, mut acl) = (0, 0, 0, 0);
+        if IsValidSecurityDescriptor(sd) == 0
+            || GetSecurityDescriptorOwner(sd, &mut principal, &mut defaulted) == 0
+            || principal == 0
+            || GetSecurityDescriptorGroup(sd, &mut principal, &mut defaulted) == 0
+            || principal == 0
+            || GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) == 0
+        {
+            return fail(1338);
+        }
+        // Only explicit object rights with a null or absent DACL. Do not
+        // approximate ACE evaluation, maximum access or privilege checks.
+        if (present != 0 && acl != 0) || desired == 0 || desired & !0x001fffff != 0 {
+            return fail(50);
+        }
+        if bytes.read() < 8 || privileges.is_null() {
+            bytes.write(8);
+            return fail(122);
+        }
+        privileges.write(0);
+        privileges.add(1).write(0);
+        bytes.write(8);
+        granted.write(desired);
+        status.write(1);
+        1
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DuplicateToken(
+    source: Handle,
+    level: u32,
+    result: *mut Handle,
+) -> i32 {
+    // TOKEN_IMPERSONATE | TOKEN_QUERY, TokenImpersonation.
+    unsafe { DuplicateTokenEx(source, 12, ptr::null(), level, 2, result) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AppPolicyGetProcessTerminationMethod(
+    token: Handle,
+    method: *mut i32,
+) -> i32 {
+    if token == 0 || method.is_null() {
+        return 87;
+    }
+    // GetCurrentProcessToken() returns the pseudo-handle -4. Other
+    // handles must refer to a token with query access.
+    if token != Handle::MAX - 3
+        && let Err(error) = call(42, token as u64, 0, 0)
+    {
+        return error as i32;
+    }
+    // Only unpackaged desktop processes are available.
+    unsafe { method.write(0) } // AppPolicyProcessTerminationMethod_ExitProcess
+    0
+}

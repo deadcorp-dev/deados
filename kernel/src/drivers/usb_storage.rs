@@ -197,6 +197,26 @@ pub fn sectors(capacity: [u8; 8]) -> Result<u64> {
     Ok(u64::from(last) + 1)
 }
 
+/// Probe LUN zero through the transport's validated command/status path.
+pub fn probe_capacity(mut execute: impl FnMut(Command, &mut [u8]) -> Result<bool>) -> Result<u64> {
+    if !execute(Command::Ready, &mut [])? {
+        // Clear initial unit attention once. Do not retry absent media.
+        let mut sense = [0; 18];
+        if !execute(Command::Sense, &mut sense)?
+            || sense[0] & 0x7f != 0x70
+            || sense[2] & 15 != 6
+            || !execute(Command::Ready, &mut [])?
+        {
+            return Err("medium not ready");
+        }
+    }
+    let mut capacity = [0; 8];
+    if !execute(Command::Capacity, &mut capacity)? {
+        return Err("capacity failed");
+    }
+    sectors(capacity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +226,38 @@ mod tests {
         9, 2, 44, 0, 1, 1, 0, 128, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0, 7, 5, 0x81, 2, 0, 4, 0, 6,
         0x30, 15, 0, 0, 0, 7, 5, 2, 2, 0, 4, 0, 6, 0x30, 0, 0, 0, 0,
     ];
+
+    #[test]
+    fn probe_retries_unit_attention_only() {
+        let mut step = 0;
+        let sectors = probe_capacity(|cmd, bytes| {
+            step += 1;
+            match (step, cmd) {
+                (1, Command::Ready) => return Ok(false),
+                (2, Command::Sense) => {
+                    bytes[0] = 0x70;
+                    bytes[2] = 6;
+                }
+                (3, Command::Ready) => (),
+                (4, Command::Capacity) => bytes.copy_from_slice(&[0, 0, 0, 7, 0, 0, 2, 0]),
+                _ => panic!("unexpected command"),
+            }
+            Ok(true)
+        });
+        assert_eq!(sectors, Ok(8));
+        assert_eq!(
+            probe_capacity(|cmd, bytes| match cmd {
+                Command::Ready => Ok(false),
+                Command::Sense => {
+                    bytes[0] = 0x70;
+                    bytes[2] = 2;
+                    Ok(true)
+                }
+                _ => panic!("absent media retried"),
+            }),
+            Err("medium not ready")
+        );
+    }
 
     #[test]
     fn bulk_requires_both_directions_and_valid_companions() {

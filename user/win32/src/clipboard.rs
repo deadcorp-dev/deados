@@ -183,3 +183,34 @@ pub unsafe extern "system" fn IsClipboardFormatAvailable(format: u32) -> i32 {
             && native(abi::CLIPBOARD_CONTROL, abi::CLIP_HAS_TEXT, 0, 0) == 1,
     )
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CountClipboardFormats() -> i32 {
+    unsafe { IsClipboardFormatAvailable(UNICODE) * 2 }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumClipboardFormats(format: u32) -> u32 {
+    if !control(abi::CLIP_ACCESS, 0) {
+        return 0;
+    }
+    unsafe { SetLastError(0) };
+    if unsafe { IsClipboardFormatAvailable(UNICODE) } == 0 {
+        return 0;
+    }
+    match format {
+        0 => UNICODE,
+        UNICODE => TEXT,
+        _ => 0,
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetClipboardViewer(window: Handle) -> Handle {
+    unsafe { SetLastError(if IsWindow(window) == 0 { 1400 } else { 50 }) }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ChangeClipboardChain(window: Handle, _next: Handle) -> i32 {
+    unsafe { SetLastError(if IsWindow(window) == 0 { 1400 } else { 50 }) }
+    0
+}

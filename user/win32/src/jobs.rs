@@ -243,3 +243,30 @@ pub unsafe extern "system" fn QueryInformationJobObject(
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsProcessInJob(
+    process: Handle,
+    job: Handle,
+    member: *mut i32,
+) -> i32 {
+    if member.is_null() {
+        return fail(87);
+    }
+    let Some(value) = service(8, job, arch::signed(process), 0) else {
+        return 0;
+    };
+    unsafe { member.write(value as i32) }
+    1
+}
+
+// The job service only has a create-or-open operation. It cannot safely
+// implement a lookup without creating an object on a miss.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenJobObjectW(
+    _access: u32,
+    _inherit: i32,
+    name: *const u16,
+) -> Handle {
+    fail(if name.is_null() { 87 } else { 50 }) as Handle
+}

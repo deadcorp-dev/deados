@@ -1,5 +1,5 @@
 //! Primary-master ATA PIO for the selected legacy IDE guest controller.
-use crate::arch::{in8, in16, out8, out16};
+use crate::arch::{in8, in16, out8, read_words, write_words};
 use deados_kernel::io::storage::{Block, Error, SECTOR};
 pub(crate) struct Ata {
     sectors: u64,
@@ -104,19 +104,15 @@ impl Block for Ata {
     }
     fn read(&mut self, sector: u64, output: &mut [u8; SECTOR]) -> Result<(), Error> {
         self.command(sector, 0x20)?;
-        for pair in output.chunks_exact_mut(2) {
-            pair.copy_from_slice(&unsafe { in16(0x1f0) }.to_le_bytes());
-        }
+        // SAFETY: the exclusive ATA data port signaled DRQ for one sector.
+        unsafe { read_words(0x1f0, output) };
         Self::delay();
         Self::wait(false)
     }
     fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
         self.command(sector, 0x30)?;
-        for pair in input.chunks_exact(2) {
-            unsafe {
-                out16(0x1f0, u16::from_le_bytes(pair.try_into().unwrap()));
-            }
-        }
+        // SAFETY: the exclusive ATA data port signaled DRQ for one sector.
+        unsafe { write_words(0x1f0, input) };
         Self::delay();
         Self::wait(false)
     }
@@ -130,6 +126,37 @@ impl Block for Ata {
     }
 }
 
+/// Disposable verification images only. Compare the digest against the
+/// host fixture and require identical bounds on both USB transports.
+pub(super) fn verify_usb_reads(disk: &mut impl Block) -> Result<u32, &'static str> {
+    let sectors = disk.sectors();
+    if sectors < 105 {
+        return Err("USB verification capacity");
+    }
+    let mut data = [0; deados_kernel::drivers::usb_storage::MAX_TRANSFER + SECTOR];
+    let mut digest = 2166136261u32;
+    // Exercise repeated submissions and a final read across transfer boundaries.
+    for n in 0..=40 {
+        let (lba, len) = if n == 40 {
+            (sectors - 65, data.len())
+        } else {
+            (n, SECTOR)
+        };
+        disk.read_sectors(lba, &mut data[..len])
+            .map_err(|_| "USB verification read")?;
+        for &byte in &data[..len] {
+            digest = (digest ^ u32::from(byte)).wrapping_mul(16777619);
+        }
+    }
+    if disk.read_sectors(sectors - 64, &mut data) != Err(Error::Range)
+        || disk.read_sectors(0, &mut data[..511]) != Err(Error::Range)
+        || disk.write_sectors(0, &data) != Err(Error::Unsupported)
+    {
+        return Err("USB verification bounds");
+    }
+    Ok(digest)
+}
+
 // Common runtime block owner. Filesystems and paging do not select a PCI
 // transport themselves; the PnP/boot lane donates an already admitted disk.
 pub(crate) const DATA_DISKS: usize = 4;
@@ -138,6 +165,7 @@ pub(crate) enum Disk {
     Virtio(super::virtblk::Disk),
     Ahci(super::ahci::Disk),
     Usb(super::xhci::UsbDisk),
+    Ehci(super::ehci::UsbDisk),
 }
 macro_rules! transport {
     ($this:expr, $d:ident => $call:expr) => {
@@ -145,10 +173,35 @@ macro_rules! transport {
             Disk::Virtio($d) => $call,
             Disk::Ahci($d) => $call,
             Disk::Usb($d) => $call,
+            Disk::Ehci($d) => $call,
         }
     };
 }
 impl Disk {
+    pub(crate) fn enable_usb_writes(&mut self) {
+        match self {
+            Self::Usb(d) => d.enable_writes(),
+            Self::Ehci(d) => d.enable_writes(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn restrict_usb(&mut self) {
+        match self {
+            Self::Usb(d) => d.restrict(),
+            Self::Ehci(d) => d.restrict(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn usb_partition(&self, part: deados_kernel::io::partition::Partition) -> Option<Self> {
+        match self {
+            Self::Usb(d) => d.partition(part).map(Self::Usb),
+            Self::Ehci(d) => d.partition(part).map(Self::Ehci),
+            _ => None,
+        }
+    }
+
     pub(crate) fn writable(&self) -> bool {
         transport!(self,d=>d.writable())
     }
@@ -157,6 +210,9 @@ impl Disk {
     }
 }
 impl Block for Disk {
+    fn media_offset(&self) -> u64 {
+        transport!(self,d=>d.media_offset())
+    }
     fn sectors(&self) -> u64 {
         transport!(self,d=>d.sectors())
     }

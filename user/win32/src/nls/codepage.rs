@@ -172,3 +172,127 @@ pub unsafe extern "system" fn WideCharToMultiByte(
         Err(error) => fail(error.code()),
     }
 }
+
+// Both installed legacy code pages map one byte per character. Stage a
+// bounded run of UTF-16 units so ANSI callers may convert in place.
+unsafe fn transcode(source: *const u8, target: *mut u8, count: u32, from: u32, to: u32) -> i32 {
+    if count == 0 {
+        return 1;
+    }
+    if source.is_null() || target.is_null() || count as usize > isize::MAX as usize {
+        return fail(87);
+    }
+    let mut buf = [0u16; 128];
+    let mut at = 0usize;
+    while at < count as usize {
+        let n = (count as usize - at).min(buf.len()) as i32;
+        unsafe {
+            if MultiByteToWideChar(from, 0, source.add(at), n, buf.as_mut_ptr(), n) != n
+                || WideCharToMultiByte(
+                    to,
+                    0,
+                    buf.as_ptr(),
+                    n,
+                    target.add(at),
+                    n,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                ) != n
+            {
+                return 0;
+            }
+        }
+        at += n as usize;
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OemToCharBuffA(
+    source: *const u8,
+    target: *mut u8,
+    count: u32,
+) -> i32 {
+    unsafe { transcode(source, target, count, OEMCP, ACP) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OemToCharA(source: *const u8, target: *mut u8) -> i32 {
+    unsafe { OemToCharBuffA(source, target, crate::lstrlenA(source) as u32 + 1) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharToOemA(source: *const u8, target: *mut u8) -> i32 {
+    unsafe {
+        transcode(
+            source,
+            target,
+            crate::lstrlenA(source) as u32 + 1,
+            ACP,
+            OEMCP,
+        )
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharToOemBuffW(
+    source: *const u16,
+    target: *mut u8,
+    count: u32,
+) -> i32 {
+    if source.cast::<u8>() == target.cast_const() {
+        return fail(487);
+    }
+    if count == 0 {
+        return 1;
+    }
+    let Ok(n) = i32::try_from(count) else {
+        return fail(87);
+    };
+    i32::from(
+        unsafe {
+            WideCharToMultiByte(
+                OEMCP,
+                0,
+                source,
+                n,
+                target,
+                n,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            )
+        } > 0,
+    )
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharToOemBuffA(src: *const u8, dst: *mut u8, n: u32) -> i32 {
+    if n != 0 && (src.is_null() || dst.is_null()) {
+        return fail(87);
+    }
+    for i in 0..n as usize {
+        let c = decode_byte(unsafe { src.add(i).read() });
+        if unsafe { CharToOemBuffW(&c, dst.add(i), 1) } == 0 {
+            return 0;
+        }
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumSystemCodePagesW(
+    callback: Option<unsafe extern "system" fn(*mut u16) -> i32>,
+    flags: u32,
+) -> i32 {
+    let Some(call) = callback else {
+        return fail(87);
+    };
+    if !matches!(flags, 1 | 2) {
+        return fail(1004);
+    }
+    for page in [b"437".as_slice(), b"1252", b"65001"] {
+        let mut value = [0u16; 6];
+        for (dst, b) in value.iter_mut().zip(page) {
+            *dst = u16::from(*b)
+        }
+        if unsafe { call(value.as_mut_ptr()) } == 0 {
+            break;
+        }
+    }
+    1
+}

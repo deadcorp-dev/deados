@@ -18,6 +18,8 @@ struct Substitution {
 }
 pub(super) struct Catalog<'a> {
     faces: [Option<Face<'a>>; 7],
+    // Only immutable file loans can outlive the caller's file handle.
+    added: [Option<(u32, u32, Face<'a>)>; 8],
     system: Option<BitmapFace<'a>>,
     classic: [[Option<BitmapFace<'a>>; 9]; 2],
     substitutes: [Option<Substitution>; 16],
@@ -43,6 +45,7 @@ impl<'a> Catalog<'a> {
         faces[0] = Some(Face::parse(bytes)?);
         Ok(Self {
             faces,
+            added: [None; 8],
             system: None,
             classic: [[None; 9]; 2],
             substitutes: [None; 16],
@@ -122,7 +125,36 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
     /// A selection packs the private face index and admitted pixels per em.
+    pub(super) fn add(&mut self, owner: u32, flags: u32, bytes: &'a [u8]) -> Result<(), Error> {
+        if flags & !0x30 != 0 { return Err(Error::Format); }
+        let face = Face::parse(bytes)?;
+        if !face.family_name().is_some_and(|s| (1..=31).contains(&s.units().count())) {
+            return Err(Error::Format);
+        }
+        let slot = self.added.iter_mut().find(|f| f.is_none()).ok_or(Error::Capacity)?;
+        *slot = Some((owner, flags, face));
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self, owner: u32) {
+        for slot in &mut self.added {
+            if slot.is_some_and(|(pid, flags, _)| pid == owner && flags & 0x10 != 0) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(super) fn enumerated(&self, owner: u32, n: usize) -> Option<u32> {
+        let (index, _) = self.added.iter().enumerate().filter(|(_, s)| {
+            s.is_some_and(|(pid, flags, _)| flags & 0x20 == 0 && (flags & 0x10 == 0 || pid == owner))
+        }).nth(n)?;
+        Some(((index as u32 + 8) << 16) | 16)
+    }
+
     pub fn resolve(&self, logical: &LogicalFont) -> Result<u32, Error> {
+        self.resolve_for(0, logical)
+    }
+    pub(super) fn resolve_for(&self, owner: u32, logical: &LogicalFont) -> Result<u32, Error> {
         if logical.width != 0
             || logical.escapement != 0
             || logical.orientation != 0
@@ -130,10 +162,13 @@ impl<'a> Catalog<'a> {
             || logical.underline != 0
             || logical.strikeout != 0
             || !matches!(logical.charset, 0 | 1)
-            || logical.output_precision != 0
-            || logical.clip_precision != 0
-            || logical.quality != 0
-            || logical.pitch_family != 0
+            // OUT_STROKE_PRECIS and CLIP_STROKE_PRECIS are enumeration
+            // values, ignored by the mapper. DRAFT_QUALITY permits the
+            // existing bitmap fallback. The UI families are proportional.
+            || !matches!(logical.output_precision, 0 | 3)
+            || !matches!(logical.clip_precision, 0 | 2)
+            || !matches!(logical.quality, 0 | 1)
+            || !matches!(logical.pitch_family, 0 | 2 | 0x20 | 0x22)
             || !(0..=1000).contains(&logical.weight)
         {
             return Err(Error::Format);
@@ -156,6 +191,16 @@ impl<'a> Catalog<'a> {
             requested = row.to;
         }
         let name = counted(&requested);
+        let weight = if logical.weight == 0 { 400 } else { logical.weight as u32 };
+        let matching = self.added.iter().enumerate().filter_map(|(i, slot)| {
+            let (pid, flags, face) = (*slot)?;
+            let private = flags & 0x10 != 0;
+            if private && owner != pid || !face.family_name()?.matches(name) { return None; }
+            Some((!private, u32::from(face.metrics().weight).abs_diff(weight), i))
+        }).min();
+        if let Some((_, _, i)) = matching {
+            return self.sized(i + 8, logical.height);
+        }
         // Retain the original unscaled System fallback for unnamed or absent
         // families; known outline families keep their own actual files.
         if !FACES.iter().any(|row| named(name, row.0)) {
@@ -164,11 +209,6 @@ impl<'a> Catalog<'a> {
             }
             return Ok(SYSTEM);
         }
-        let weight = if logical.weight == 0 {
-            400
-        } else {
-            logical.weight as u32
-        };
         let family = u8::from(named(name, "Tahoma"));
         let style = FACES
             .iter()
@@ -183,14 +223,17 @@ impl<'a> Catalog<'a> {
                 .min_by_key(|index| u32::from(FACES[*index].1).abs_diff(weight))
                 .ok_or(Error::Format)?
         };
-        let face = self.faces[file].ok_or(Error::Format)?;
+        self.sized(file, logical.height)
+    }
+    fn sized(&self, file: usize, height: i32) -> Result<u32, Error> {
+        let face = self.face((file as u32) << 16).ok_or(Error::Format)?;
         let metrics = face.metrics();
         let units = i64::from(metrics.units_per_em);
         let cell = i64::from(metrics.win_ascent) + i64::from(metrics.win_descent);
         if cell == 0 {
             return Err(Error::Format);
         }
-        let height = i64::from(logical.height);
+        let height = i64::from(height);
         let pixels = if height == 0 {
             16
         } else if height < 0 {
@@ -204,6 +247,9 @@ impl<'a> Catalog<'a> {
         Ok(((file as u32) << 16) | pixels as u32)
     }
     pub fn face(&self, selection: u32) -> Option<Face<'a>> {
+        if let Some(index) = (selection >> 16).checked_sub(8) {
+            return self.added.get(index as usize)?.map(|(_, _, f)| f);
+        }
         self.faces
             .get((selection >> 16) as usize)
             .copied()
@@ -288,6 +334,15 @@ mod tests {
             catalog.resolve(&logical("Absent face", -12, 400)).unwrap(),
             SYSTEM
         );
+        for name in ["", "Selawik", "Tahoma"] {
+            let mut request = logical(name, 0, 0);
+            let expected = catalog.resolve(&request).unwrap();
+            request.output_precision = 3;
+            request.clip_precision = 2;
+            request.quality = 1;
+            request.pitch_family = 0x22;
+            assert_eq!(catalog.resolve(&request).unwrap(), expected);
+        }
         let mut bad = logical("Selawik", -16, 400);
         bad.italic = 1;
         assert!(catalog.resolve(&bad).is_err());

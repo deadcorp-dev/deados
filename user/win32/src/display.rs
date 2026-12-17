@@ -1,5 +1,6 @@
 //! Public USER display-mode functions over the admitted physical driver modes.
 use crate::*;
+mod narrow;
 use deados_bindings::display::*;
 const FIELDS: u32 =
     DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY;

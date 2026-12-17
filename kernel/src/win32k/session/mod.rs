@@ -19,11 +19,13 @@ mod pointer;
 mod shell;
 use drawing::DeviceContext;
 const WINDOWS: usize = deados_abi::WINDOW_CAPACITY;
+const GDI_OBJECTS: usize = 512;
 
 /// The packed, last published client pixels retained during BeginPaint.
 /// Stored in the same checked surface arena as the writable window surface.
 #[derive(Clone, Copy)]
 struct PaintSnapshot {
+    unpainted: bool,
     offset: usize,
     bytes: usize,
     width: u32,
@@ -56,9 +58,11 @@ struct Window {
     own_dc: bool,
     message_only: bool,
     queue_thread: u32,
+    creator_thread: u32,
     child: bool,
     popup: bool,
     transparent: bool,
+    unpainted: bool,
     region: Option<Rect>,
     no_activate: bool,
     topmost: bool,
@@ -137,7 +141,7 @@ pub struct Session<'a> {
     caption_icons: [Option<deados_abi::CaptionIcon>; 16],
     timers: [Option<Timer>; 128],
     hotkeys: [Option<Hotkey>; 32],
-    objects: [Option<GdiObject>; 64],
+    objects: [Option<GdiObject>; GDI_OBJECTS],
     contexts: [Option<DeviceContext>; 64],
     queue: [Option<Queued>; 128],
     queued: usize,
@@ -1304,6 +1308,27 @@ mod tests {
     }
 
     #[test]
+    fn application_activation_reports_peer_threads_only_on_owner_changes() {
+        session(|gui| {
+            let first = window(gui, 1, 10);
+            let second = window(gui, 2, 110);
+            for w in gui.windows.iter_mut().flatten() {
+                w.creator_thread = w.owner + 40;
+            }
+            gui.show(1, first, 5).unwrap();
+            while gui.receive(1).is_some() {}
+            gui.show(2, second, 5).unwrap();
+            gui.show(2, second, 1).unwrap();
+            for (owner, id, active, peer) in [(1, first, 0, 42), (2, second, 1, 41)] {
+                let mut messages = core::iter::from_fn(|| gui.receive(owner))
+                    .filter(|m| m.message == 0x1c);
+                let m = messages.next().unwrap();
+                assert_eq!((m.window, m.wparam, m.lparam), (u64::from(id), active, peer));
+                assert!(messages.next().is_none());
+            }
+        });
+    }
+    #[test]
     fn startup_foreground_handoff_is_one_shot_and_revoked_by_new_input() {
         session(|gui| {
             let parent = window(gui, 1, 10);
@@ -1403,8 +1428,9 @@ mod tests {
             assert!(gui.input(key()).unwrap());
             assert_eq!(gui.foreground_owner, 1);
             let messages = dispatch_caption_defaults(gui, 1);
-            assert_eq!((messages[0].message, messages[0].wparam), (0x86, 1));
-            assert_eq!(messages[1].message, 0x100);
+            assert_eq!((messages[0].message, messages[0].wparam), (0x1c, 1));
+            assert_eq!((messages[1].message, messages[1].wparam), (0x86, 1));
+            assert_eq!(messages[2].message, 0x100);
             assert_eq!(gui.focus, id);
             assert_eq!(caption_pixel(gui, 1, id), deados_abi::SYSTEM_COLORS_RGB[2]);
         });
@@ -1799,6 +1825,53 @@ mod tests {
             assert_eq!(gui.key_state(1, 65), -127);
             assert_eq!(gui.key_state(2, 65), 0);
             assert_eq!(gui.async_key_state(65), 0);
+        });
+    }
+
+    #[test]
+    fn empty_bordered_child_recovers_its_insets_after_layout() {
+        session(|gui| {
+            let parent = gui
+                .create(
+                    1,
+                    Create {
+                        width: 100,
+                        height: 100,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            let child = gui
+                .create(
+                    1,
+                    Create {
+                        parent: parent as u64,
+                        style: 0x50800000,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            for (width, height) in [(0, 0), (90, 20), (0, 10), (40, 0), (60, 12)] {
+                gui.move_window(
+                    1,
+                    child,
+                    deados_abi::MoveWindow {
+                        x: 1,
+                        y: 1,
+                        width,
+                        height,
+                        repaint: 1,
+                    },
+                )
+                .unwrap();
+                let rect = gui.client_rect(1, child).unwrap();
+                assert_eq!(rect.right, (width - 2).max(0));
+                assert_eq!(rect.bottom, (height - 2).max(0));
+            }
+            gui.destroy(1, child).unwrap();
+            gui.destroy(1, parent).unwrap();
         });
     }
 
@@ -2562,6 +2635,42 @@ mod tests {
         });
     }
     #[test]
+    fn transparent_child_without_drawing_preserves_the_parent() {
+        session(|gui| {
+            let parent = window(gui, 1, 10);
+            let child = gui.create(1, Create {
+                x: 2,
+                y: 3,
+                width: 40,
+                height: 24,
+                style: 0x46000000,
+                exstyle: 0x20,
+                parent: u64::from(parent),
+                ..Create::default()
+            }, &[]).unwrap();
+            gui.show(1, parent, 5).unwrap();
+            gui.show(1, child, 5).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            let paint = gui.acquire_paint_dc(1, child).unwrap();
+            gui.release_dc(1, paint).unwrap();
+            let dc = gui.acquire_dc(1, parent).unwrap();
+            gui.blit_row(1, dc, 7, 8, &[0x112233]).unwrap();
+            gui.release_dc(1, dc).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(20, 50), Some(0x112233));
+
+            let paint = gui.acquire_paint_dc(1, child).unwrap();
+            gui.blit_row(1, paint, 5, 5, &[0xabcdef]).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(20, 50), Some(0x112233));
+            gui.release_dc(1, paint).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(20, 50), Some(0xabcdef));
+        });
+    }
+
+    #[test]
     fn children_clip_to_the_parent_client_and_stack_with_their_window_group() {
         session(|gui| {
             let parent = window(gui, 1, 10);
@@ -2693,7 +2802,7 @@ impl<'a> Session<'a> {
             caption_icons: [None; 16],
             timers: [None; 128],
             hotkeys: [None; 32],
-            objects: [None; 64],
+            objects: [None; GDI_OBJECTS],
             contexts: [None; 64],
             queue: [None; 128],
             queued: 0,
@@ -3037,6 +3146,16 @@ impl<'a> Session<'a> {
     /// Route zero owns desktop input. Auxiliary queues can host message
     /// windows and hidden, unowned top-level windows with their own DCs.
     pub fn create_on_queue(&mut self, owner: u32, queue_thread: u32, create: Create, title: &[u16]) -> Result<u32, Error> {
+        self.create_for_thread(owner, queue_thread, queue_thread, create, title)
+    }
+    pub fn create_for_thread(
+        &mut self,
+        owner: u32,
+        queue_thread: u32,
+        creator_thread: u32,
+        create: Create,
+        title: &[u16],
+    ) -> Result<u32, Error> {
         if create.class_style & !0x28 != 0 || create.reserved != 0 {
             return Err(Error::Geometry);
         }
@@ -3078,6 +3197,7 @@ impl<'a> Session<'a> {
             || create.y.unsigned_abs() > 8192
             || title.len() > 64
             || !borderless
+                && !(child && !caption && (create.width == 0 || create.height == 0))
                 && (create.width as usize <= border * 2
                     || create.height as usize
                         <= border * 2
@@ -3128,9 +3248,11 @@ impl<'a> Session<'a> {
             own_dc: create.class_style & 0x20 != 0,
             message_only,
             queue_thread,
+            creator_thread,
             child,
             popup: create.style & 0x80000000 != 0,
             transparent: create.exstyle & 0x20 != 0,
+            unpainted: child && create.exstyle & 0x20 != 0 && border == 0 && !client_edge && !caption,
             region: None,
             no_activate: message_only || create.exstyle & 0x08000000 != 0,
             topmost: !child && create.exstyle & 8 != 0,
@@ -3413,6 +3535,27 @@ impl<'a> Session<'a> {
         if root.no_activate || self.foreground_owner == root.owner {
             return Ok(false);
         }
+        // The primary queue uses route zero, but WM_ACTIVATEAPP carries
+        // the actual thread ID of the other application's window.
+        let previous = self.foreground_owner;
+        let recipient = |w: &Window| {
+            !w.child && !w.message_only && w.queue_thread == 0
+                && (w.owner == root.owner || (previous != 0 && w.owner == previous))
+        };
+        let old_thread = self.windows.iter().flatten()
+            .find(|w| w.owner == previous && recipient(w))
+            .map_or(0, |w| w.creator_thread);
+        let count = self.windows.iter().flatten().filter(|w| recipient(w)).count();
+        if self.queued + count + usize::from(self.active == root.id) > self.queue.len() {
+            return Err(Error::Queue);
+        }
+        for index in 0..WINDOWS {
+            if let Some(target) = self.windows[index].filter(recipient) {
+                let entering = target.owner == root.owner;
+                let other = if entering { old_thread } else { root.creator_thread };
+                self.send(target, 0x1c, u64::from(entering), i64::from(other), 0)?;
+            }
+        }
         // When focus already established the active root, input still has to
         // deliver the nonclient transition. It must not move control focus.
         if self.active == root.id {
@@ -3614,6 +3757,7 @@ impl<'a> Session<'a> {
         self.queued = write;
     }
     pub fn remove_owner(&mut self, owner: u32) {
+        self.font.release_files(owner);
         self.clipboard.remove_owner(owner);
         self.pointers.remove_owner(owner);
         if let Some(peer) = self.input_peer(owner) {
@@ -3882,12 +4026,15 @@ impl<'a> Session<'a> {
         }
         self.add_gdi(owner, kind, color(value))
     }
+    pub fn add_font_file(&mut self, owner: u32, flags: u32, data: &'a [u8]) -> bool {
+        self.font.add_file(owner, flags, data)
+    }
     pub fn create_font(
         &mut self,
         owner: u32,
         logical: &deados_abi::LogicalFont,
     ) -> Result<u32, Error> {
-        let selection = self.font.resolve(logical).map_err(|_| Error::Font)?;
+        let selection = self.font.resolve_for(owner, logical).map_err(|_| Error::Font)?;
         self.add_gdi(owner, 1, selection)
     }
     fn add_gdi(&mut self, owner: u32, kind: u8, value: u32) -> Result<u32, Error> {
@@ -4043,10 +4190,48 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+    pub fn font_mask(
+        &mut self,
+        owner: u32,
+        font: u32,
+        text: &[u16],
+        origin: (i32, i32),
+        tile: &mut deados_abi::FontMask,
+    ) -> Result<(), Error> {
+        use deados_abi::{MASK_HEIGHT, MASK_WIDTH};
+        struct Mask<'a>(&'a mut deados_abi::FontMask);
+        impl Pixels for Mask<'_> {
+            fn dimensions(&self) -> (u32, u32) {
+                (MASK_WIDTH as u32, MASK_HEIGHT as u32)
+            }
+            fn read(&self, x: u32, y: u32) -> Option<u32> {
+                if x as usize >= MASK_WIDTH || y as usize >= MASK_HEIGHT {
+                    return None;
+                }
+                Some(u32::from(self.0[y as usize * MASK_WIDTH + x as usize]) * 0x010101)
+            }
+            fn write(&mut self, x: u32, y: u32, color: u32) {
+                if (x as usize) < MASK_WIDTH && (y as usize) < MASK_HEIGHT {
+                    self.0[y as usize * MASK_WIDTH + x as usize] = color as u8;
+                }
+            }
+        }
+        let (x, y) = origin;
+        if x.unsigned_abs() > 65536 || y.unsigned_abs() > 65536 || text.len() > 512 {
+            return Err(Error::Geometry);
+        }
+        let selection = self.object(owner, font, 1)?.value;
+        self.font.draw_selected(&mut Mask(tile), text, x, y, selection, 0xffffff);
+        Ok(())
+    }
+
     pub fn outline_data(&self, index: u32) -> Option<&'a [u8]> {
         self.font.outline_data(index)
     }
     pub fn font_details(&self, owner: u32, font: u32, entry: u32) -> Result<deados_abi::FontDetails, Error> {
+        if entry > 8 {
+            return self.font.enumerate_added(owner, entry - 9).ok_or(Error::Font);
+        }
         if entry != 0 {
             return self.font.catalog_details(entry - 1).ok_or(Error::Font);
         }
@@ -4070,7 +4255,7 @@ impl<'a> Session<'a> {
         self.font.extent(text, selection).ok_or(Error::Font)
     }
     fn repaint_frame(&mut self, window: Window) -> Result<(), Error> {
-        if !window.caption && window.border == 0 {
+        if window.bytes == 0 || (!window.caption && window.border == 0) {
             return Ok(());
         }
         self.damage_window(window);
@@ -4150,6 +4335,7 @@ impl<'a> Session<'a> {
         }
         self.windows[index] = Some(window);
         self.repaint_frame(window)?;
+        self.task_icon_changed();
         Ok(())
     }
     pub fn set_title(&mut self, owner: u32, id: u32, title: &[u16]) -> Result<(), Error> {

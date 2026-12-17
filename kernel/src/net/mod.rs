@@ -1,8 +1,12 @@
-//! Bounded Ethernet/ARP/IPv4/UDP/DHCP and ICMP for one interface.
-//! Packet parsing is safe and independent of the hardware. RFC 826, 791,
-//! 792, 768, 2131/2132 and 5227. No forwarding, sockets or IP reassembly.
+//! Bounded Ethernet, ARP, IPv4, DHCP, ICMP, DNS and active TCP opens.
+//! Packet parsing is independent of the hardware. RFC 826, 791, 792,
+//! 768, 2131/2132, 5227, 1035 and 9293. No forwarding or IP reassembly.
+mod dns;
+pub mod loopback;
+mod tcp;
 #[cfg(test)]
 mod tests;
+mod transport;
 mod wire;
 use wire::*;
 
@@ -51,6 +55,7 @@ pub struct Client {
     echo_after: u64,
     dhcp_offers: u64,
     dhcp_acks: u64,
+    transport: transport::Transport,
 }
 impl Client {
     pub const fn new(mac: Mac, seed: u32) -> Self {
@@ -67,6 +72,7 @@ impl Client {
             echo_after: 0,
             dhcp_offers: 0,
             dhcp_acks: 0,
+            transport: transport::Transport::new(),
         }
     }
     pub fn config(&self) -> Option<(Config, u64)> {
@@ -95,6 +101,7 @@ impl Client {
     }
     fn restart(&mut self, now: u64, delay: u64) {
         self.xid = self.xid.wrapping_mul(1664525).wrapping_add(1013904223);
+        self.transport = transport::Transport::new();
         self.state = State::Discover;
         self.next = now.saturating_add(delay);
         self.retry = 4000;
@@ -112,6 +119,14 @@ impl Client {
         self.retry = (self.retry * 2).min(64000);
     }
     fn bind(&mut self, now: u64, c: Config, start: u64) {
+        if self.config().is_some_and(|(old, _)| {
+            old.address != c.address
+                || old.mask != c.mask
+                || old.router != c.router
+                || old.dns != c.dns
+        }) {
+            self.transport = transport::Transport::new();
+        }
         self.state = State::Bound(
             c,
             start,
@@ -187,7 +202,7 @@ impl Client {
                 if self.gateway == Gateway::Echo && now >= self.gateway_next {
                     self.gateway = Gateway::Timeout;
                 }
-                None
+                self.transport.poll(now, self.mac, c, out)
             }
             State::Hold if now >= self.next => {
                 self.restart(now, 0);
@@ -228,6 +243,7 @@ impl Client {
                 let target: Ip = p[24..28].try_into().ok()?;
                 if let State::Probe(c, _, _) = self.state {
                     if sender == c.address || sender == ZERO && target == c.address {
+                        self.transport = transport::Transport::new();
                         self.state = State::Hold;
                         self.next = now.saturating_add(10000);
                         return Some(dhcp(out, self.mac, self.xid, 4, ZERO, Some(c)));
@@ -237,6 +253,7 @@ impl Client {
                 if sender == c.address {
                     // A different station claims our leased address. Withdraw
                     // rather than continue with a conflicting configuration.
+                    self.transport = transport::Transport::new();
                     self.state = State::Hold;
                     self.next = now.saturating_add(10000);
                     self.gateway = Gateway::None;
@@ -244,6 +261,9 @@ impl Client {
                 }
                 if op == 1 && target == c.address {
                     return Some(arp(out, self.mac, src, c.address, src, sender, 2));
+                }
+                if op == 2 && target == c.address && p[18..24] == self.mac {
+                    self.transport.learn(sender, src);
                 }
                 if op == 2
                     && self.gateway == Gateway::Echo
@@ -265,6 +285,11 @@ impl Client {
             }
             0x0800 => {
                 let ip = Ipv4::parse(&frame[14..])?;
+                if dst == self.mac
+                    && let Some((c, _)) = self.config()
+                {
+                    self.transport.receive(now, c, &ip);
+                }
                 if ip.protocol == 17 {
                     let payload = ip.dhcp_payload()?;
                     let (kind, lease) = parse_dhcp(payload, self.mac, self.xid)?;

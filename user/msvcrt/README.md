@@ -4,10 +4,16 @@ The C scope handler and constructor-table loops adapt licensed Wine code.
 See [the Wine notices](../../licenses/wine/NOTICE.md) for exact sources and
 permissions. The remaining CRT state and loader integration are project code.
 
-`msvcrt.dll` owns its writable CRT data, constructors, arguments, first-call
-environment snapshot and termination queue. Its real DLL entry initializes
-command-line state; detach runs the applicable cleanup and releases owned
-buffers. Final dynamic unload and reload have ordinary DLL lifetime.
+`msvcrt.dll` owns its writable CRT data, constructors, arguments, environment
+snapshots, streams and termination queue. Its DLL entry initializes the
+command line, ANSI environment and standard streams. Detach runs cleanup
+and releases owned buffers and files. Final dynamic unload and reload have
+ordinary DLL lifetime.
+
+The AMD64 provider also implements selected heap, file, formatted I/O,
+single-byte C locale, numeric, calendar and nonlocal jump functions.
+See the [runtime contracts](../CONTRACTS.md#stack-growth-and-selected-c-runtime-contracts)
+for limits and the [startup audit](../../docs/audits/ioquake3.md) for test coverage.
 
 The crate imports Kernel32 APIs and the public NT RtlUnwindEx contract through
 `deados-bindings` and explicitly opts
@@ -30,8 +36,8 @@ signal owns the legacy per-exception actions used by _XcptFilter. The filter
 maps supported status codes, honors ignore/default/callback actions, resets
 the appropriate entries and restores nested exception-pointer and floating
 subcode state. abort invokes a registered SIGABRT handler before its fallback
-diagnostic and exit. Asynchronous signals, console events and raise are not
-implemented. State follows the currently admitted single-user-thread process.
+diagnostic and exit. `raise` dispatches synchronously. Asynchronous signals
+and console events remain unsupported. CRT state is process-wide.
 
 __C_specific_handler evaluates actual C scope tables and filter callbacks,
 runs finally callbacks during unwind and transfers a positive filter result

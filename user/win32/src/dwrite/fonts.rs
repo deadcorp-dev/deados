@@ -2,9 +2,12 @@
 //! Families preserve catalog order. Matching ranks the available regular
 //! and bold outlines by weight and does not synthesize missing faces.
 use super::*;
+pub(super) mod fallback;
 use deados_abi as abi;
 use deados_truetype::Face;
-const COLLECTION: Guid = guid(0xa84cee02_3eea_4eee_a827_87c1a02a0fcc);
+pub(super) const COLLECTION1: Guid = guid(0x53585141_d9f8_4095_8321_d73cf6bd116c);
+pub(super) const FAMILY1: Guid = guid(0xda20d8ef_812a_4c43_9802_62ec4abd7adf);
+pub(super) const COLLECTION: Guid = guid(0xa84cee02_3eea_4eee_a827_87c1a02a0fcc);
 pub(super) const FAMILY: Guid = guid(0xda20d8ef_812a_4c43_9802_62ec4abd7add);
 pub(super) const LIST: Guid = guid(0x1a0d8438_1d97_4ec1_aef9_a2fb86ed6acb);
 const STRINGS: Guid = guid(0x08256209_099a_4b34_b86d_c22b110e7771);
@@ -113,8 +116,55 @@ struct Family {
 }
 #[derive(Default)]
 struct Catalog {
+    sources: Vec<custom::Source>,
     families: [Family; 7],
     len: usize,
+}
+// A family retains its originating collection. Custom files can therefore
+// outlive the caller's collection, enumerator and loader registrations.
+struct Group {
+    owner: custom::Ref,
+    family: Family,
+}
+impl Catalog {
+    fn insert(&mut self, name: [u16; 32], entry: Entry) {
+        let at = self.families[..self.len]
+            .iter()
+            .position(|f| f.name == name)
+            .unwrap_or(self.len);
+        if at == self.len {
+            self.len += 1;
+        }
+        let f = &mut self.families[at];
+        f.name = name;
+        f.entries[f.len] = entry;
+        f.len += 1;
+    }
+}
+pub(super) unsafe fn custom_collection(sources: Vec<custom::Source>, out: Out) -> i32 {
+    let mut catalog = Catalog::default();
+    for (index, source) in sources.iter().enumerate() {
+        let face = Face::parse(&source.bytes).expect("validated custom outline");
+        let Some(family) = face.family_name() else {
+            return UNSUPPORTED;
+        };
+        let mut name = [0u16; 32];
+        for (i, c) in family.units().enumerate() {
+            let Some(unit) = name.get_mut(i) else {
+                return UNSUPPORTED;
+            };
+            *unit = c;
+        }
+        catalog.insert(
+            name,
+            Entry {
+                index: index as u32,
+                weight: face.metrics().weight as u32,
+            },
+        );
+    }
+    catalog.sources = sources;
+    unsafe { create(out, &COLLECTION_TABLE, COLLECTION, catalog) }
 }
 pub(super) unsafe extern "system" fn collection(_: This, out: Out, _: i32) -> i32 {
     if out.is_null() {
@@ -129,20 +179,13 @@ pub(super) unsafe extern "system" fn collection(_: This, out: Out, _: i32) -> i3
         {
             continue;
         }
-        let at = catalog.families[..catalog.len]
-            .iter()
-            .position(|f| f.name == info.name)
-            .unwrap_or(catalog.len);
-        if at == catalog.len {
-            catalog.len += 1
-        }
-        let f = &mut catalog.families[at];
-        f.name = info.name;
-        f.entries[f.len] = Entry {
-            index: index as u32,
-            weight: info.weight as u32,
-        };
-        f.len += 1;
+        catalog.insert(
+            info.name,
+            Entry {
+                index: index as u32,
+                weight: info.weight as u32,
+            },
+        );
     }
     if catalog.len == 0 {
         return FAIL;
@@ -161,7 +204,17 @@ unsafe extern "system" fn family(this: This, index: u32, out: Out) -> i32 {
     if index as usize >= cat.len {
         return INVALID;
     }
-    unsafe { create(out, &FAMILY_TABLE, FAMILY, cat.families[index as usize]) }
+    unsafe {
+        create(
+            out,
+            &FAMILY_TABLE,
+            FAMILY,
+            Group {
+                owner: custom::Ref::retain(this),
+                family: cat.families[index as usize],
+            },
+        )
+    }
 }
 unsafe extern "system" fn find(
     this: This,
@@ -178,7 +231,7 @@ unsafe extern "system" fn find(
         .position(|f| equal(s, name(&f.name)));
     unsafe { found(index, exists, item) }
 }
-unsafe extern "system" fn from_face(_: This, face: This, out: Out) -> i32 {
+unsafe extern "system" fn from_face(this: This, face: This, out: Out) -> i32 {
     if out.is_null() {
         return POINTER;
     }
@@ -188,28 +241,53 @@ unsafe extern "system" fn from_face(_: This, face: This, out: Out) -> i32 {
             return INVALID;
         }
         let font = value::<FontFace>(face).0;
+        let owner = value::<Group>(value::<Font>(font).family.ptr()).owner.ptr();
+        if owner != this
+            && (!value::<Catalog>(owner).sources.is_empty()
+                || !value::<Catalog>(this).sources.is_empty())
+        {
+            return INVALID;
+        }
         add(font);
         out.write(font)
     }
     0
 }
-table!(COLLECTION_TABLE, 7, count, family, find, from_face);
+pub(super) unsafe extern "system" fn collection1(this: This, _: i32, out: Out, check: i32) -> i32 {
+    // All installed faces are local. There is no downloadable font catalog.
+    unsafe { collection(this, out, check) }
+}
+pub(super) unsafe extern "system" fn font_set(_: This, out: Out) -> i32 {
+    if !out.is_null() {
+        unsafe { out.write(ptr::null_mut()) };
+    }
+    UNSUPPORTED
+}
+table!(
+    COLLECTION_TABLE,
+    9,
+    count,
+    family,
+    find,
+    from_face,
+    font_set,
+    family
+);
 pub(super) fn is_collection(methods: *const Method) -> bool {
     methods == COLLECTION_TABLE.as_ptr()
 }
 
 unsafe extern "system" fn parent(this: This, out: Out) -> i32 {
-    unsafe { collection(this, out, 0) }
+    unsafe { value::<Group>(this).owner.copy_to(out) }
 }
 unsafe extern "system" fn fonts(this: This) -> u32 {
-    unsafe { value::<Family>(this).len as u32 }
+    unsafe { value::<Group>(this).family.len as u32 }
 }
 unsafe extern "system" fn font(this: This, index: u32, out: Out) -> i32 {
-    let f = unsafe { value::<Family>(this) };
-    unsafe { load(f, index as usize, out) }
+    unsafe { load(this, index as usize, out) }
 }
 unsafe extern "system" fn names(this: This, out: Out) -> i32 {
-    unsafe { localized(out, name(&value::<Family>(this).name).iter().copied()) }
+    unsafe { localized(out, name(&value::<Group>(this).family.name).iter().copied()) }
 }
 unsafe extern "system" fn matching<const FIRST: bool>(
     this: This,
@@ -225,36 +303,65 @@ unsafe extern "system" fn matching<const FIRST: bool>(
     if weight > 999 || stretch > 9 || style > 2 {
         return INVALID;
     }
-    let mut f = unsafe { *value::<Family>(this) };
+    let group = unsafe { value::<Group>(this) };
+    let mut f = group.family;
     f.entries[..f.len].sort_unstable_by_key(|e| e.weight.abs_diff(weight));
     if FIRST {
-        unsafe { load(&f, 0, out) }
+        let index = group.family.entries[..f.len]
+            .iter()
+            .position(|e| e.index == f.entries[0].index)
+            .unwrap();
+        unsafe { load(this, index, out) }
     } else {
-        unsafe { create(out, &FAMILY_TABLE, FAMILY, f) }
+        unsafe {
+            create(
+                out,
+                &FAMILY_TABLE,
+                FAMILY,
+                Group {
+                    owner: custom::Ref::retain(group.owner.ptr()),
+                    family: f,
+                },
+            )
+        }
     }
 }
+unsafe extern "system" fn locality(this: This, index: u32) -> u32 {
+    if index < unsafe { fonts(this) } { 2 } else { 0 }
+}
+unavailable!(font3, u32);
+unavailable!(face_reference, u32);
 table!(
     FAMILY_TABLE,
-    9,
+    12,
     parent,
     fonts,
     font,
     names,
     matching::<true>,
-    matching::<false>
+    matching::<false>,
+    locality,
+    font3,
+    face_reference,
 );
 
 struct Font {
-    family: Family,
+    family: custom::Ref,
     entry: Entry,
     bytes: Vec<u8>,
 }
 impl Font {
+    fn custom(&self) -> Option<&custom::Source> {
+        let group = unsafe { value::<Group>(self.family.ptr()) };
+        let catalog = unsafe { value::<Catalog>(group.owner.ptr()) };
+        catalog.sources.get(self.entry.index as usize)
+    }
     fn face(&self) -> Face<'_> {
-        Face::parse(&self.bytes).expect("validated immutable outline")
+        let bytes = self.custom().map_or(&self.bytes, |src| &src.bytes);
+        Face::parse(bytes).expect("validated immutable outline")
     }
 }
-pub(super) fn outline_bytes(index: u32) -> Result<Vec<u8>, i32> {
+pub(crate) fn outline_bytes(index: u32) -> Result<Vec<u8>, i32> {
     if index >= 7 {
         return Err(INVALID);
     }
@@ -279,7 +386,9 @@ pub(super) fn outline_bytes(index: u32) -> Result<Vec<u8>, i32> {
     }
     Ok(bytes)
 }
-unsafe fn load(f: &Family, index: usize, out: Out) -> i32 {
+unsafe fn load(this: This, index: usize, out: Out) -> i32 {
+    let group = unsafe { value::<Group>(this) };
+    let f = &group.family;
     if out.is_null() {
         return POINTER;
     }
@@ -288,9 +397,16 @@ unsafe fn load(f: &Family, index: usize, out: Out) -> i32 {
         return INVALID;
     }
     let entry = f.entries[index];
-    let bytes = match outline_bytes(entry.index) {
-        Ok(bytes) => bytes,
-        Err(hr) => return hr,
+    let bytes = if unsafe { value::<Catalog>(group.owner.ptr()) }
+        .sources
+        .is_empty()
+    {
+        match outline_bytes(entry.index) {
+            Ok(bytes) => bytes,
+            Err(hr) => return hr,
+        }
+    } else {
+        Vec::new()
     };
     unsafe {
         create(
@@ -298,7 +414,7 @@ unsafe fn load(f: &Family, index: usize, out: Out) -> i32 {
             &FONT_TABLE,
             FONT,
             Font {
-                family: *f,
+                family: custom::Ref::retain(this),
                 entry,
                 bytes,
             },
@@ -306,10 +422,18 @@ unsafe fn load(f: &Family, index: usize, out: Out) -> i32 {
     }
 }
 unsafe extern "system" fn font_family(this: This, out: Out) -> i32 {
-    unsafe { create(out, &FAMILY_TABLE, FAMILY, value::<Font>(this).family) }
+    unsafe { value::<Font>(this).family.copy_to(out) }
 }
 unsafe extern "system" fn weight(this: This) -> u32 {
     unsafe { value::<Font>(this).entry.weight }
+}
+unsafe extern "system" fn style(this: This) -> u32 {
+    let face = unsafe { value::<Font>(this) }.face();
+    if face.metrics().selection & 1 != 0 {
+        2
+    } else {
+        0
+    }
 }
 unsafe extern "system" fn stretch(_: This) -> u32 {
     5
@@ -371,7 +495,7 @@ table!(
     font_family,
     weight,
     stretch,
-    zero,
+    style,
     zero,
     face_names,
     info,
@@ -446,7 +570,11 @@ unsafe extern "system" fn files(this: This, n: *mut u32, items: Out) -> i32 {
     let font = unsafe { value::<Font>(value::<FontFace>(this).0) };
     unsafe {
         n.write(1);
-        files::reference(items, font.entry.index)
+        if let Some(source) = font.custom() {
+            source.file.copy_to(items)
+        } else {
+            files::reference(items, font.entry.index)
+        }
     }
 }
 unsafe extern "system" fn glyph_count(this: This) -> u16 {
@@ -603,7 +731,7 @@ unsafe fn scale(em: f32, dpi: f32, transform: *const [f32; 6], units: u16) -> Re
         if ![xx, xy, yx, yy, dx, dy].into_iter().all(f32::is_finite) {
             return Err(INVALID);
         }
-        if xy != 0.0 || yx != 0.0 || xx != yy || xx <= 0.0 {
+        if xy != 0.0 || xx != yy || xx <= 0.0 || yx.abs() > xx {
             return Err(UNSUPPORTED);
         }
         px *= xx;

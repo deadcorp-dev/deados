@@ -7,32 +7,36 @@ const BAD_ACL: u32 = 1336;
 const BAD_SID: u32 = 1337;
 type Result<T> = core::result::Result<T, u32>;
 
+pub(super) const ALIASES: &[(&str, &str)] = &[
+    ("WD", "S-1-1-0"),
+    ("CO", "S-1-3-0"),
+    ("CG", "S-1-3-1"),
+    ("OW", "S-1-3-4"),
+    ("NU", "S-1-5-2"),
+    ("IU", "S-1-5-4"),
+    ("SU", "S-1-5-6"),
+    ("AN", "S-1-5-7"),
+    ("AU", "S-1-5-11"),
+    ("RC", "S-1-5-12"),
+    ("SY", "S-1-5-18"),
+    ("LS", "S-1-5-19"),
+    ("NS", "S-1-5-20"),
+    ("BA", "S-1-5-32-544"),
+    ("BU", "S-1-5-32-545"),
+    ("BG", "S-1-5-32-546"),
+    ("AC", "S-1-15-2-1"),
+    ("LW", "S-1-16-4096"),
+    ("ME", "S-1-16-8192"),
+    ("MP", "S-1-16-8448"),
+    ("HI", "S-1-16-12288"),
+    ("SI", "S-1-16-16384"),
+];
+
 pub(super) fn sid(value: &str, buf: &mut [u8]) -> Result<usize> {
-    let text = match value {
-        "WD" => "S-1-1-0",
-        "CO" => "S-1-3-0",
-        "CG" => "S-1-3-1",
-        "OW" => "S-1-3-4",
-        "NU" => "S-1-5-2",
-        "IU" => "S-1-5-4",
-        "SU" => "S-1-5-6",
-        "AN" => "S-1-5-7",
-        "AU" => "S-1-5-11",
-        "RC" => "S-1-5-12",
-        "SY" => "S-1-5-18",
-        "LS" => "S-1-5-19",
-        "NS" => "S-1-5-20",
-        "BA" => "S-1-5-32-544",
-        "BU" => "S-1-5-32-545",
-        "BG" => "S-1-5-32-546",
-        "AC" => "S-1-15-2-1",
-        "LW" => "S-1-16-4096",
-        "ME" => "S-1-16-8192",
-        "MP" => "S-1-16-8448",
-        "HI" => "S-1-16-12288",
-        "SI" => "S-1-16-16384",
-        v => v,
-    };
+    let text = ALIASES
+        .iter()
+        .find(|(k, _)| *k == value)
+        .map_or(value, |(_, v)| *v);
     let mut parts = text.strip_prefix("S-1-").ok_or(BAD_SID)?.split('-');
     let a = parts.next().ok_or(BAD_SID)?;
     let auth = if let Some(hex) = a.strip_prefix("0X") {

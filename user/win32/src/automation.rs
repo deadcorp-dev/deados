@@ -142,12 +142,21 @@ unsafe fn inspect(array: *mut SafeArray) -> Result<u16, i32> {
         let kind = array.cast::<u32>().sub(1).read() as u16;
         let size = element_size(kind).ok_or(BAD_TYPE)?;
         let a = &*array;
-        if a.dimensions != 1
-            || a.data != array.add(1).cast()
-            || size != a.element_size as usize
-            || a.features != features(kind)
-            || allocation(size, a.bounds[0].count) != Some(bytes)
-        {
+        if a.dimensions != 1 || size != a.element_size as usize {
+            return Err(INVALID);
+        }
+        // A vector stores data inline. A resizable array owns a second
+        // allocation whose address is kept outside the public descriptor.
+        let storage = base.cast::<*mut c_void>().read();
+        if storage.is_null() {
+            if a.data != array.add(1).cast() || a.features != features(kind)
+                || allocation(size, a.bounds[0].count) != Some(bytes) {
+                return Err(INVALID);
+            }
+        } else if a.data != storage || a.features != features(kind) & !0x10
+            || bytes != PREFIX + size_of::<SafeArray>()
+            || size.checked_mul(a.bounds[0].count as usize).map(|n| n.max(1))
+                != Some(HeapSize(GetProcessHeap(), 0, storage)) {
             return Err(INVALID);
         }
         Ok(kind)
@@ -258,6 +267,9 @@ unsafe fn destroy(array: *mut SafeArray, depth: u8) -> i32 {
                 }
             }
         }
+        if (*array).features & 0x10 == 0 {
+            HeapFree(GetProcessHeap(), 0, data);
+        }
         HeapFree(GetProcessHeap(), 0, array.cast::<u8>().sub(PREFIX).cast());
     }
     0
@@ -313,7 +325,11 @@ unsafe fn copy_array(source: *mut SafeArray, depth: u8) -> Result<*mut SafeArray
     unsafe {
         let kind = inspect(source)?;
         let count = (*source).bounds[0].count;
-        let copy = SafeArrayCreateVector(kind, (*source).bounds[0].lower, count);
+        let copy = if (*source).features & 0x10 == 0 {
+            SafeArrayCreate(kind, 1, &raw const (*source).bounds[0])
+        } else {
+            SafeArrayCreateVector(kind, (*source).bounds[0].lower, count)
+        };
         if copy.is_null() {
             return Err(MEMORY);
         }
@@ -491,4 +507,352 @@ pub unsafe extern "system" fn LoadRegTypeLib(
             e => (0x80070000 | (e as u32 & 0xffff)) as i32,
         }
     }
+}
+
+// Automation decimal conversion uses round-to-nearest with ties to even.
+// Keep the digits as decimal so the UI4 boundary does not lose precision.
+fn unsigned_number(input: &[u16]) -> Result<u32, i32> {
+    let mut bytes = alloc::vec::Vec::new();
+    bytes.try_reserve_exact(input.len()).map_err(|_| MEMORY)?;
+    for &u in input {
+        bytes.push(u8::try_from(u).map_err(|_| MISMATCH)?);
+    }
+    let mut s = bytes.trim_ascii();
+    if let Some(hex) = s
+        .strip_prefix(b"&H")
+        .or_else(|| s.strip_prefix(b"&h"))
+        .or_else(|| s.strip_prefix(b"&O"))
+        .or_else(|| s.strip_prefix(b"&o"))
+    {
+        let radix = if s[1].eq_ignore_ascii_case(&b'H') {
+            16
+        } else {
+            8
+        };
+        let text = core::str::from_utf8(hex).map_err(|_| MISMATCH)?;
+        return u32::from_str_radix(text, radix).map_err(|e| {
+            if matches!(e.kind(), core::num::IntErrorKind::PosOverflow) {
+                OVERFLOW
+            } else {
+                MISMATCH
+            }
+        });
+    }
+    let negative = s.starts_with(b"-") || s.ends_with(b"-") || s.starts_with(b"(");
+    if s.starts_with(b"(") {
+        s = s[1..].strip_suffix(b")").ok_or(MISMATCH)?;
+    } else if matches!(s.first(), Some(b'+' | b'-')) {
+        s = &s[1..];
+    } else if matches!(s.last(), Some(b'+' | b'-')) {
+        s = &s[..s.len() - 1];
+    }
+    s = s.strip_prefix(b"$").unwrap_or(s).trim_ascii();
+    let mut digits = alloc::vec::Vec::new();
+    digits.try_reserve_exact(s.len()).map_err(|_| MEMORY)?;
+    let mut point = None;
+    let mut exp = 0i32;
+    for (i, &c) in s.iter().enumerate() {
+        match c {
+            b'0'..=b'9' => digits.push(c - b'0'),
+            b',' if point.is_none() && !digits.is_empty() => {}
+            b'.' if point.is_none() => point = Some(digits.len()),
+            b'e' | b'E' => {
+                exp = core::str::from_utf8(&s[i + 1..])
+                    .map_err(|_| MISMATCH)?
+                    .parse::<i32>()
+                    .map_err(|_| MISMATCH)?;
+                break;
+            }
+            _ => return Err(MISMATCH),
+        }
+    }
+    if digits.is_empty() {
+        return Err(MISMATCH);
+    }
+    let Some(first) = digits.iter().position(|&n| n != 0) else {
+        return Ok(0);
+    };
+    let whole = point.unwrap_or(digits.len()) as i64 + i64::from(exp) - first as i64;
+    if whole < 0 {
+        return Ok(0);
+    }
+    if whole > 10 {
+        return Err(OVERFLOW);
+    }
+    let tail = &digits[first..];
+    let mut n = 0u64;
+    for i in 0..whole as usize {
+        n = n * 10 + u64::from(*tail.get(i).unwrap_or(&0));
+    }
+    if let Some((&v, rest)) = tail.get(whole as usize..).and_then(|d| d.split_first()) {
+        if v > 5 || v == 5 && (n & 1 != 0 || rest.iter().any(|&v| v != 0)) {
+            n += 1;
+        }
+    }
+    if negative && n != 0 {
+        return Err(OVERFLOW);
+    }
+    u32::try_from(n).map_err(|_| OVERFLOW)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VarUI4FromStr(
+    input: *const u16,
+    locale: u32,
+    flags: u32,
+    out: *mut u32,
+) -> i32 {
+    if out.is_null()
+        || !matches!(
+            locale,
+            0 | 9 | 0x409 | 0x7f | 0x400 | 0x800 | 0xc00 | 0x1000
+        )
+        || flags & !0x80000000 != 0
+    {
+        return INVALID;
+    }
+    let Some(text) = (unsafe { crate::process::units(input, 32767) }) else {
+        return MISMATCH;
+    };
+    match unsigned_number(text) {
+        Ok(value) => {
+            unsafe { out.write(value) };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SysReAllocStringLen(
+    slot: *mut *mut u16,
+    text: *const u16,
+    length: u32,
+) -> i32 {
+    // The source may refer to the current BSTR. Publish only after copying.
+    unsafe {
+        let old = slot.read_unaligned();
+        let new = SysAllocStringLen(text, length);
+        if new.is_null() {
+            return 0;
+        }
+        if text.is_null() && !old.is_null() {
+            let keep = SysStringLen(old).min(length);
+            ptr::copy_nonoverlapping(old, new, keep as usize);
+        }
+        slot.write_unaligned(new);
+        SysFreeString(old);
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SafeArrayCreate(
+    kind: u16,
+    dims: u32,
+    bounds: *const SafeArrayBound,
+) -> *mut SafeArray {
+    if dims != 1 || bounds.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let array = SafeArrayCreateVector(kind, (*bounds).lower, 0);
+        if array.is_null() {
+            return array;
+        }
+        let Some(bytes) = ((*array).element_size as usize)
+            .checked_mul((*bounds).count as usize)
+            .filter(|&n| n <= isize::MAX as usize)
+        else {
+            SafeArrayDestroy(array);
+            return ptr::null_mut();
+        };
+        let data = HeapAlloc(GetProcessHeap(), 8, bytes.max(1));
+        if data.is_null() {
+            SafeArrayDestroy(array);
+            return ptr::null_mut();
+        }
+        array
+            .cast::<u8>()
+            .sub(PREFIX)
+            .cast::<*mut c_void>()
+            .write(data);
+        (*array).features &= !0x10;
+        (*array).bounds[0].count = (*bounds).count;
+        (*array).data = data;
+        array
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SafeArrayPtrOfIndex(
+    array: *mut SafeArray,
+    index: *const i32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if index.is_null() || out.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        if let Err(e) = inspect(array) {
+            return e;
+        }
+        let bound = &(*array).bounds[0];
+        let n = i64::from(*index) - i64::from(bound.lower);
+        if n < 0 || n >= i64::from(bound.count) {
+            return 0x8002000bu32 as i32;
+        }
+        out.write(
+            (*array)
+                .data
+                .byte_add(n as usize * (*array).element_size as usize),
+        );
+    }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SafeArrayRedim(
+    array: *mut SafeArray,
+    bound: *const SafeArrayBound,
+) -> i32 {
+    if bound.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        let kind = match inspect(array) {
+            Ok(k) => k,
+            Err(e) => return e,
+        };
+        if (*array).features & 0x10 != 0 {
+            return INVALID;
+        }
+        if (*array).locks != 0 {
+            return LOCKED;
+        }
+        let old = (*array).bounds[0].count as usize;
+        let new = (*bound).count as usize;
+        let lower = (*bound).lower;
+        if old == new {
+            (*array).bounds[0].lower = lower;
+            return 0;
+        }
+        // Releasing nested variants can fail or reenter. Do not partially
+        // destroy a tail if it cannot be resized atomically.
+        if kind == VARIANT && new < old {
+            return 0x80004001u32 as i32;
+        }
+        let stride = (*array).element_size as usize;
+        let Some(bytes) = stride
+            .checked_mul(new)
+            .filter(|&n| n <= isize::MAX as usize)
+        else {
+            return MEMORY;
+        };
+        let data = HeapAlloc(GetProcessHeap(), 8, bytes.max(1));
+        if data.is_null() {
+            return MEMORY;
+        }
+        let prev = (*array).data;
+        ptr::copy_nonoverlapping(prev.cast::<u8>(), data.cast::<u8>(), stride * old.min(new));
+        if kind == BSTR {
+            for i in new..old {
+                SysFreeString(prev.cast::<*mut u16>().add(i).read())
+            }
+        }
+        array
+            .cast::<u8>()
+            .sub(PREFIX)
+            .cast::<*mut c_void>()
+            .write(data);
+        (*array).data = data;
+        (*array).bounds[0] = SafeArrayBound {
+            count: new as u32,
+            lower,
+        };
+        HeapFree(GetProcessHeap(), 0, prev);
+    }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VariantChangeTypeEx(
+    dst: *mut Variant,
+    src: *const Variant,
+    locale: u32,
+    flags: u16,
+    kind: u16,
+) -> i32 {
+    if dst.is_null()
+        || src.is_null()
+        || flags != 0
+        || !matches!(locale, 0 | 0x400 | 0x800 | 0x409 | 0x7f)
+    {
+        return INVALID;
+    }
+    unsafe {
+        let mut value = match convert(src, kind) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let status = VariantClear(dst);
+        if status != 0 {
+            VariantClear(&mut value);
+            return status;
+        }
+        dst.write(value);
+    }
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadTypeLib(path: *const u16, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write(ptr::null_mut()) }
+    if path.is_null() {
+        return INVALID;
+    }
+    0x80029c4au32 as i32 // TYPE_E_CANTLOADLIBRARY
+}
+// DATE stores the magnitude of the fractional day even for negative dates.
+// A Gregorian cycle preserves both the month layout and the weekday.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VariantTimeToSystemTime(
+    value: f64,
+    out: *mut deados_abi::SystemTime,
+) -> i32 {
+    if out.is_null() || !value.is_finite() || value <= -657435.0 || value >= 2958466.0 {
+        return 0;
+    }
+    let days = value as i32;
+    let seconds = ((value - days as f64).abs() * 86400.0 + 0.5) as u64;
+    let epoch = deados_abi::SystemTime {
+        year: 1899,
+        month: 12,
+        day: 30,
+        ..Default::default()
+    };
+    let Some(base) = deados_time::encode(&epoch) else {
+        return 0;
+    };
+    let shifted = (days + 4 * 146097) as u64;
+    let ticks = base + (shifted * 86400 + seconds) * deados_time::SECOND;
+    let Some(mut time) = deados_time::decode(ticks) else {
+        return 0;
+    };
+    time.year -= 1600;
+    if time.year > 9999 {
+        return 0;
+    }
+    unsafe { out.write_unaligned(time) }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VariantChangeType(
+    dst: *mut Variant,
+    src: *const Variant,
+    flags: u16,
+    kind: u16,
+) -> i32 {
+    unsafe { VariantChangeTypeEx(dst, src, 0x400, flags, kind) }
 }

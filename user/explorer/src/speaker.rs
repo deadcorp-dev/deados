@@ -1,0 +1,129 @@
+//! Taskbar audio status and master output controls.
+use win32::*;
+
+pub mod panel;
+
+fn state() -> usize {
+    unsafe { shell32::SHDesktopService(shell32::HOST_AUDIO, 0, 0) }
+}
+
+pub fn toggle() {
+    unsafe {
+        shell32::SHDesktopService(shell32::HOST_AUDIO, 1, 0);
+    }
+}
+
+pub fn menu(window: Handle) {
+    let value = state();
+    let at = crate::paint::speaker(window);
+    unsafe {
+        let popup = CreatePopupMenu();
+        if popup.is_null() {
+            return;
+        }
+        let items = ["Mute", "25%", "50%", "75%", "100%"];
+        for (i, label) in items.iter().enumerate() {
+            let text = if value == 0 { "No audio device" } else { label };
+            let mut title = [0u16; 20];
+            for (dst, c) in title.iter_mut().zip(text.encode_utf16()) {
+                *dst = c;
+            }
+            let flags = if value == 0 {
+                3
+            } else if (i == 0 && value & 256 != 0) || (i > 0 && (value & 255) == i * 25 + 1) {
+                8
+            } else {
+                0
+            };
+            if AppendMenuW(popup, flags, i + 1, title.as_ptr()) == 0 {
+                DestroyMenu(popup);
+                return;
+            }
+            if value == 0 {
+                break;
+            }
+        }
+        let mut point = Point { x: at.left, y: 0 };
+        if ClientToScreen(window, &mut point) != 0 {
+            let selected =
+                TrackPopupMenu(popup, 0x120, point.x, point.y, 0, window, core::ptr::null());
+            if selected == 1 && value != 0 {
+                toggle();
+            }
+            if (2..=5).contains(&selected) && value != 0 {
+                shell32::SHDesktopService(shell32::HOST_AUDIO, 2, ((selected - 1) * 25) as isize);
+            }
+        }
+        DestroyMenu(popup);
+    }
+}
+
+// Rows use the taskbar's 16-pixel small-icon grid. Color is in DIB order.
+const GLYPH: [&[u8; 16]; 16] = [
+    b"................",
+    b".......k........",
+    b"......kwk...3...",
+    b".....kwyk....3..",
+    b"....kwyyk.2...3.",
+    b".kkkkwyyk..2..3.",
+    b".kwwkwyyk...2..3",
+    b".kyykyyyk.1.2..3",
+    b".kyykyyyk.1.2..3",
+    b".kookyyok...2..3",
+    b".kkkkyook..2..3.",
+    b"....kyook.2...3.",
+    b".....kokk....3..",
+    b"......kok...3...",
+    b".......k........",
+    b"................",
+];
+
+pub fn draw(dc: Handle, x: i32, y: i32, background: u32) {
+    let value = state();
+    let muted = value & 256 != 0;
+    let level = (value & 255).saturating_sub(1);
+    let mut pixels = [branding::dib_pixel(background); 256];
+    for (row, line) in GLYPH.iter().enumerate() {
+        for (col, &pixel) in line.iter().enumerate() {
+            let color = match pixel {
+                b'k' => 0x475468,
+                b'w' => 0xffffff,
+                b'y' => 0xc9d8e6,
+                b'o' => 0x8296ae,
+                b'1'..=b'3' if !muted && level > usize::from(pixel - b'1') * 33 => 0x39485d,
+                _ => continue,
+            };
+            pixels[row * 16 + col] = if value == 0 {
+                if pixel == b'k' { 0x777777 } else { 0xb3b3b3 }
+            } else {
+                color
+            };
+        }
+    }
+    if muted || value == 0 || level == 0 {
+        for i in 0..6 {
+            for j in [i, 5 - i] {
+                let p = (i + 5) * 16 + 9 + j;
+                pixels[p] = if value == 0 { 0x666666 } else { 0xc41515 };
+                pixels[p + 1] = pixels[p];
+            }
+        }
+    }
+    let info = BitmapInfoHeader::top_down_32(16, 16);
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            x,
+            y,
+            16,
+            16,
+            0,
+            0,
+            0,
+            16,
+            pixels.as_ptr().cast(),
+            (&raw const info).cast(),
+            0,
+        );
+    }
+}

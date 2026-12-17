@@ -176,6 +176,7 @@ impl Session<'_> {
                     .copy_within(source..source + pitch, offset + y * pitch);
             }
             self.windows[index].as_mut().unwrap().paint_snapshot = Some(PaintSnapshot {
+                unpainted: w.unpainted,
                 offset,
                 bytes,
                 width: width as u32,
@@ -304,7 +305,9 @@ impl Session<'_> {
     pub(super) fn mark_dc_dirty(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
         let index = self.dc_index(owner, dc)?;
         let window = self.contexts[index].unwrap().window;
-        self.damage_window(self.windows[self.index(owner, window)?].unwrap());
+        let slot = self.index(owner, window)?;
+        self.windows[slot].as_mut().unwrap().unpainted = false;
+        self.damage_window(self.windows[slot].unwrap());
         self.contexts[index].as_mut().unwrap().dirty = true;
         Ok(())
     }

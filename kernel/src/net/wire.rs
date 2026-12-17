@@ -27,6 +27,10 @@ pub(super) fn checksum(bytes: &[u8]) -> u16 {
     finish(sum(bytes))
 }
 
+pub(super) fn transport_checksum(src: Ip, dst: Ip, protocol: u8, data: &[u8]) -> u16 {
+    finish(sum(&src) + sum(&dst) + u32::from(protocol) + data.len() as u32 + sum(data))
+}
+
 fn ethernet(out: &mut [u8; FRAME_BYTES], mac: Mac, dst: Mac, protocol: u16) {
     out[..6].copy_from_slice(&dst);
     out[6..12].copy_from_slice(&mac);

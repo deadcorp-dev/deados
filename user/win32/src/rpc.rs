@@ -138,3 +138,31 @@ pub unsafe extern "system" fn UuidCreate(uuid: *mut Uuid) -> i32 {
     unsafe { uuid.write(from_network(bytes)) };
     OK
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn UuidToStringA(uuid: *const Uuid, output: *mut *mut u8) -> i32 {
+    if uuid.is_null() || output.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    let mut result = [0u16; TEXT_LENGTH + 1];
+    format_uuid(
+        unsafe { uuid.read() },
+        &mut result[..TEXT_LENGTH],
+        b"0123456789abcdef",
+    );
+    let allocation =
+        unsafe { crate::HeapAlloc(crate::GetProcessHeap(), 0, result.len()) }.cast::<u8>();
+    if allocation.is_null() {
+        return OUT_OF_MEMORY;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(result.map(|v| v as u8).as_ptr(), allocation, result.len());
+        output.write(allocation);
+    }
+    OK
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RpcStringFreeA(text: *mut *mut u8) -> i32 {
+    // The RPC allocation is freed without inspecting its characters.
+    unsafe { RpcStringFreeW(text.cast()) }
+}

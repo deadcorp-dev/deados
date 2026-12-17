@@ -1,5 +1,7 @@
 //! Public GDI text records are derived from the session's loaded faces.
 use super::*;
+mod glyphs;
+mod shaping;
 use deados_bindings::{LogFont, TextMetricW};
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -163,6 +165,9 @@ pub unsafe extern "system" fn SetTextAlign(dc: Handle, flags: u32) -> u32 {
 }
 
 fn put(dc: Handle, packet: abi::Text, clip: Option<&[Rect]>) -> bool {
+    if local(dc) {
+        return memory_text(dc, packet, clip);
+    }
     if let Some(clip) = clip {
         clip.iter().all(|rect| {
             let item = abi::ClippedText {
@@ -193,9 +198,6 @@ pub unsafe extern "system" fn ExtTextOutW(
     {
         return error(87);
     }
-    if local(dc) {
-        return error(50);
-    }
     let explicit = if options != 0 {
         Some(unsafe { rect.read() })
     } else {
@@ -219,7 +221,11 @@ pub unsafe extern "system" fn ExtTextOutW(
     }
     if let Some(area) = explicit {
         if options & 2 != 0 {
-            let color = native(abi::DC_BACKGROUND, dc as u64, 0, 0);
+            let color = if local(dc) {
+                memory_color(dc, true, None) as u64
+            } else {
+                native(abi::DC_BACKGROUND, dc as u64, 0, 0)
+            };
             if color == u64::MAX {
                 return error(6);
             }
@@ -260,6 +266,19 @@ pub unsafe extern "system" fn ExtTextOutW(
         (position.x, position.y)
     } else {
         (x, y)
+    };
+    let mut advances = [0; 512];
+    let spacing = if spacing.is_null() && extra_spacing(dc) != 0 {
+        for (i, dx) in advances[..count as usize].iter_mut().enumerate() {
+            let mut size = Size::default();
+            if unsafe { GetTextExtentPoint32W(dc, text.add(i), 1, &mut size) } == 0 {
+                return 0;
+            }
+            *dx = size.width;
+        }
+        advances.as_ptr()
+    } else {
+        spacing
     };
     let mut advance = 0i32;
     if align != 0 {
@@ -330,4 +349,520 @@ pub unsafe extern "system" fn ExtTextOutW(
         });
     }
     1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetFontData(
+    dc: Handle,
+    table: u32,
+    offset: u32,
+    buffer: *mut c_void,
+    count: u32,
+) -> u32 {
+    let Some(font) = details(dc, 0) else {
+        return u32::MAX;
+    };
+    let Ok(bytes) = glyphs::face_bytes(dc, &font) else {
+        return u32::MAX;
+    };
+    let data = if table == 0 {
+        bytes.as_slice()
+    } else {
+        let Ok(face) = deados_truetype::Face::parse(&bytes) else {
+            return u32::MAX;
+        };
+        let Ok(Some(data)) = face.table(&table.to_le_bytes()) else {
+            return u32::MAX;
+        };
+        data
+    };
+    let Some(src) = data.get(offset as usize..) else {
+        return u32::MAX;
+    };
+    if buffer.is_null() || count == 0 {
+        return src.len() as u32;
+    }
+    let size = src.len().min(count as usize);
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), buffer.cast(), size);
+    }
+    size as u32
+}
+
+// The FONTENUMPROC parameters point to the leading members of
+// ENUMLOGFONTEXW and NEWTEXTMETRICEXW when invoked by EnumFontFamiliesExW.
+#[repr(C)]
+struct Family {
+    font: LogFont,
+    full: [u16; 64],
+    style: [u16; 32],
+    script: [u16; 32],
+}
+#[repr(C)]
+struct ExtendedMetrics {
+    metric: TextMetricW,
+    flags: u32,
+    em: u32,
+    cell: u32,
+    average: u32,
+    signature: [u32; 6],
+}
+const _: () = {
+    assert!(size_of::<Family>() == 348 && core::mem::offset_of!(Family, full) == 92);
+    assert!(
+        size_of::<ExtendedMetrics>() == 100
+            && core::mem::offset_of!(ExtendedMetrics, signature) == 76
+    );
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumFontFamiliesExW(
+    dc: Handle,
+    filter: *const LogFont,
+    callback: Option<deados_bindings::FontEnumProcW>,
+    param: isize,
+    flags: u32,
+) -> i32 {
+    let Some(callback) = callback else {
+        return error(87);
+    };
+    if filter.is_null() || flags != 0 {
+        return error(87);
+    }
+    let mut face = unsafe { (*filter).face };
+    face[31] = 0;
+    let charset = unsafe { (*filter).charset };
+    if !valid(dc) {
+        return error(6);
+    }
+    let mut result = 1;
+    // The current GDI catalog exposes the Latin charset.
+    if !matches!(charset, 0 | 1) {
+        return result;
+    }
+    for index in 1..=16 {
+        let Some(f) = details(dc, index) else {
+            if index > 8 { break; }
+            return error(6);
+        };
+        if face[0] != 0 && unsafe { lstrcmpiW(face.as_ptr(), f.name.as_ptr()) } != 0 {
+            continue;
+        }
+        let mut entry = Family {
+            font: LogFont::new(f.height, f.weight, ""),
+            full: [0; 64],
+            style: [0; 32],
+            script: [0; 32],
+        };
+        entry.font.face = f.name;
+        entry.font.width = f.average;
+        entry.font.charset = 0;
+        entry.font.pitch_and_family = if f.pitch & 1 != 0 { 2 } else { 1 };
+        entry.full[..32].copy_from_slice(&f.name);
+        let bold = f.weight >= 700;
+        let style = if bold { "Bold" } else { "Regular" };
+        for (unit, c) in entry.style.iter_mut().zip(style.encode_utf16()) {
+            *unit = c;
+        }
+        for (unit, c) in entry.script.iter_mut().zip("Western".encode_utf16()) {
+            *unit = c;
+        }
+        if bold {
+            let n = f.name.iter().position(|&x| x == 0).unwrap_or(32);
+            for (unit, c) in entry.full[n..].iter_mut().zip(" Bold".encode_utf16()) {
+                *unit = c;
+            }
+        }
+        let metric = ExtendedMetrics {
+            metric: metrics_for(&f),
+            flags: if bold { 32 } else { 64 },
+            em: f.pixels as u32,
+            cell: f.height as u32,
+            average: f.average as u32,
+            signature: [1, 0, 0, 0, 1, 0],
+        };
+        result = unsafe {
+            callback(
+                &entry.font,
+                &metric.metric,
+                if f.bitmap != 0 { 1 } else { 4 },
+                param,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+    }
+    result
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FontA {
+    fields: [i32; 5],
+    attributes: [u8; 8],
+    face: [u8; 32],
+}
+impl FontA {
+    pub(crate) fn from_logical(input: &abi::LogicalFont) -> Self {
+        let mut font = Self { fields: [0; 5], attributes: [0; 8], face: [0; 32] };
+        // LOGFONTA and LOGFONTW share the prefix ending at lfFaceName.
+        unsafe { core::ptr::copy_nonoverlapping(core::ptr::from_ref(input).cast::<u8>(), (&raw mut font).cast(), 28) };
+        for (byte, ch) in font.face.iter_mut().zip(input.face) {
+            if ch == 0 { break; }
+            *byte = crate::nls::codepage::encode_scalar(char::from_u32(ch as u32).unwrap_or('?'));
+        }
+        font
+    }
+}
+#[repr(C)]
+pub struct MetricsA {
+    fields: [i32; 11],
+    chars: [u8; 4],
+    attributes: [u8; 5],
+}
+const _: () = {
+    assert!(size_of::<FontA>() == 60 && core::mem::offset_of!(FontA, face) == 28);
+    assert!(core::mem::offset_of!(abi::LogicalFont, face) == 28);
+    assert!(size_of::<MetricsA>() == 56 && core::mem::offset_of!(MetricsA, chars) == 44);
+    assert!(core::mem::offset_of!(TextMetricW, first_char) == 44);
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateFontIndirectA(input: *const FontA) -> Handle {
+    let Some(font) = (unsafe { input.as_ref() }) else {
+        return error(87);
+    };
+    let mut wide = abi::LogicalFont::default();
+    unsafe { core::ptr::copy_nonoverlapping(input.cast::<u8>(), (&raw mut wide).cast::<u8>(), 28) }
+    for (out, &b) in wide.face.iter_mut().zip(font.face.iter()) {
+        if b == 0 {
+            break;
+        }
+        *out = crate::nls::codepage::decode_byte(b)
+    }
+    unsafe { CreateFontIndirectW(&wide) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetTextMetricsA(dc: Handle, out: *mut MetricsA) -> i32 {
+    if out.is_null() {
+        return error(87);
+    }
+    let mut metrics = core::mem::MaybeUninit::uninit();
+    if unsafe { GetTextMetricsW(dc, metrics.as_mut_ptr()) } == 0 {
+        return 0;
+    }
+    let m = unsafe { metrics.assume_init() };
+    unsafe { out.write(ansi_metrics(&m)) };
+    1
+}
+
+fn ansi_metrics(m: &TextMetricW) -> MetricsA {
+    let chars = [m.first_char, m.last_char, m.default_char, m.break_char].map(|u| u.min(255) as u8);
+    MetricsA {
+            fields: [
+                m.height,
+                m.ascent,
+                m.descent,
+                m.internal_leading,
+                m.external_leading,
+                m.average_width,
+                m.max_width,
+                m.weight,
+                m.overhang,
+                m.aspect_x,
+                m.aspect_y,
+            ],
+            chars,
+            attributes: [
+                m.italic,
+                m.underlined,
+                m.struck_out,
+                m.pitch_and_family,
+                m.charset,
+            ],
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCharABCWidthsA(
+    _dc: Handle,
+    _first: u32,
+    _last: u32,
+    _abc: *mut i32,
+) -> i32 {
+    // The font provider does not expose glyph bearings.
+    error(50)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AddFontResourceExW(
+    path: *const u16,
+    flags: u32,
+    reserved: *mut c_void,
+) -> i32 {
+    if path.is_null() || !reserved.is_null() || flags & !0x30 != 0 {
+        return error(87);
+    }
+    unsafe {
+        let file = CreateFileW(path, 0x80000000, 7, core::ptr::null(), 3, 0, 0);
+        if file == usize::MAX {
+            return 0;
+        }
+        let result = native(abi::ADD_FONT_FILE, file as u64, flags.into(), 0);
+        CloseHandle(file);
+        if result == 1 { 1 } else { error(50) }
+    }
+}
+
+// Render the selected session font into coverage tiles. Only the process
+// accesses the bitmap, including caller-writable DIB section storage.
+fn memory_text(dc: Handle, packet: abi::Text, clip: Option<&[Rect]>) -> bool {
+    use abi::{MASK_HEIGHT, MASK_WIDTH};
+    access(|t| {
+        let d = *t.dc(dc)?;
+        let style = t.style(dc)?;
+        let ink = bits::rgb(style.text);
+        let background = bits::rgb(style.background);
+        let image = t.surface(dc)?;
+        let mut size = Size::default();
+        if native(abi::FONT_EXTENT, d.font as u64, (&raw const packet) as u64, (&raw mut size) as u64) != 1 {
+            return Err(87);
+        }
+        let left = packet.x.max(0);
+        let top = packet.y.max(0);
+        let right = packet.x.saturating_add(size.width).min(image.width as i32);
+        let bottom = packet.y.saturating_add(size.height).min(image.height as i32);
+        for y in (top..bottom).step_by(MASK_HEIGHT) {
+            for x in (left..right).step_by(MASK_WIDTH) {
+                let mut tile: abi::FontMask = [0; MASK_WIDTH * MASK_HEIGHT];
+                let run = abi::Text { x: packet.x - x, y: packet.y - y, ..packet };
+                if native(abi::FONT_MASK, d.font as u64, (&raw const run) as u64, tile.as_mut_ptr() as u64) != 1 {
+                    return Err(50);
+                }
+                for row in 0..MASK_HEIGHT.min((bottom - y) as usize) {
+                    for col in 0..MASK_WIDTH.min((right - x) as usize) {
+                        let px = x + col as i32;
+                        let py = y + row as i32;
+                        if clip.is_some_and(|bands| !bands.iter().any(|r| {
+                            px >= r.left && px < r.right && py >= r.top && py < r.bottom
+                        })) {
+                            continue;
+                        }
+                        let alpha = u32::from(tile[row * MASK_WIDTH + col]);
+                        let px = px as usize;
+                        let py = py as usize;
+                        let base = if d.background_mode == 2 {
+                            background
+                        } else if alpha == 0 {
+                            continue;
+                        } else {
+                            image.read(px, py)
+                        };
+                        let mut pixel = 0;
+                        for shift in [0, 8, 16] {
+                            let a = (ink >> shift) & 255;
+                            let b = (base >> shift) & 255;
+                            pixel |= ((a * alpha + b * (255 - alpha) + 127) / 255) << shift;
+                        }
+                        image.write(px, py, pixel);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    })
+}
+
+pub type FontEnumProcA = unsafe extern "system" fn(*const FontA, *const MetricsA, u32, isize) -> i32;
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumFontsA(
+    dc: Handle,
+    face: *const u8,
+    callback: Option<FontEnumProcA>,
+    param: isize,
+) -> i32 {
+    let Some(callback) = callback else {
+        return error(87);
+    };
+    let mut args = (callback, param);
+    unsafe extern "system" fn visit(
+        logical: *const LogFont, metric: *const TextMetricW, kind: u32, data: isize,
+    ) -> i32 {
+        let (callback, param) = unsafe { *(data as *const (FontEnumProcA, isize)) };
+        let mut font = FontA { fields: [0; 5], attributes: [0; 8], face: [0; 32] };
+        unsafe { core::ptr::copy_nonoverlapping(logical.cast::<u8>(), (&raw mut font).cast(), 28) };
+        for (byte, ch) in font.face.iter_mut().zip(unsafe { (*logical).face }) {
+            *byte = crate::nls::codepage::encode_scalar(char::from_u32(ch as u32).unwrap_or('?'));
+        }
+        let m = ansi_metrics(unsafe { &*metric });
+        unsafe { callback(&font, &m, kind, param) }
+    }
+    let name = if face.is_null() {
+        None
+    } else {
+        match unsafe { files::WideName::from_ansi(face) } {
+            Ok(name) => Some(name),
+            Err(e) => return error(e),
+        }
+    };
+    let face = name.as_ref().map_or(core::ptr::null(), |name| name.as_ptr());
+    unsafe { EnumFontsW(dc, face, Some(visit), (&raw mut args) as isize) }
+}
+
+pub(crate) fn extra_spacing(dc: Handle) -> i32 {
+    access(|t| Ok(t.styles.iter().find(|s| s.dc == dc).map_or(0, |s| s.extra)))
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetTextCharacterExtra(dc: Handle, extra: i32) -> i32 {
+    access(|t| Ok(Some(core::mem::replace(&mut t.style(dc)?.extra, extra)))).unwrap_or(i32::MIN)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TranslateCharsetInfo(
+    source: *const u32,
+    out: *mut [u32; 8],
+    flags: u32,
+) -> i32 {
+    // CHARSETINFO consists of the charset, ANSI code page, four Unicode
+    // subrange masks and two code page masks.
+    const CHARSETS: &[(u32, u32, u32)] = &[
+        (0, 1252, 0),
+        (238, 1250, 1),
+        (204, 1251, 2),
+        (161, 1253, 3),
+        (162, 1254, 4),
+        (177, 1255, 5),
+        (178, 1256, 6),
+        (186, 1257, 7),
+        (163, 1258, 8),
+        (222, 874, 16),
+        (128, 932, 17),
+        (134, 936, 18),
+        (129, 949, 19),
+        (136, 950, 20),
+        (130, 1361, 21),
+        (2, 42, 31),
+    ];
+    if out.is_null() || !matches!(flags, 1..=3) || flags == 3 && source.is_null() {
+        return error(87);
+    }
+    let value = if flags == 3 {
+        unsafe { source.read_unaligned() }
+    } else {
+        source as usize as u32
+    };
+    for &(charset, page, bit) in CHARSETS {
+        let flag = 1u32 << bit;
+        if match flags {
+            1 => charset == value,
+            2 => page == value,
+            _ => value & flag != 0,
+        } {
+            unsafe { out.write([charset, page, 0, 0, 0, 0, flag, 0]) };
+            return 1;
+        }
+    }
+    0
+}
+#[repr(C)]
+struct FamilyA {
+    font: FontA,
+    full: [u8; 64],
+    style: [u8; 32],
+    script: [u8; 32],
+}
+#[repr(C)]
+struct ExtendedMetricsA {
+    metric: MetricsA,
+    flags: u32,
+    em: u32,
+    cell: u32,
+    average: u32,
+    signature: [u32; 6],
+}
+const _: () = {
+    assert!(size_of::<FamilyA>() == 188 && core::mem::offset_of!(FamilyA, full) == 60);
+    assert!(
+        size_of::<ExtendedMetricsA>() == 96
+            && core::mem::offset_of!(ExtendedMetricsA, signature) == 72
+    );
+};
+unsafe fn enumerate_ansi(
+    dc: Handle,
+    filter: &LogFont,
+    callback: Option<FontEnumProcA>,
+    param: isize,
+) -> i32 {
+    let Some(callback) = callback else {
+        return error(87);
+    };
+    let mut args = (callback, param);
+    unsafe extern "system" fn visit(
+        logical: *const LogFont,
+        metric: *const TextMetricW,
+        kind: u32,
+        data: isize,
+    ) -> i32 {
+        let (callback, param) = unsafe { *(data as *const (FontEnumProcA, isize)) };
+        let f = unsafe { &*logical.cast::<Family>() };
+        let m = unsafe { &*metric.cast::<ExtendedMetrics>() };
+        fn encoded<const N: usize>(text: [u16; N]) -> [u8; N] {
+            text.map(|u| {
+                crate::nls::codepage::encode_scalar(char::from_u32(u as u32).unwrap_or('?'))
+            })
+        }
+        let font = FamilyA {
+            font: FontA::from_logical(unsafe { &*logical.cast() }),
+            full: encoded(f.full),
+            style: encoded(f.style),
+            script: encoded(f.script),
+        };
+        let metrics = ExtendedMetricsA {
+            metric: ansi_metrics(&m.metric),
+            flags: m.flags,
+            em: m.em,
+            cell: m.cell,
+            average: m.average,
+            signature: m.signature,
+        };
+        unsafe { callback(&font.font, &metrics.metric, kind, param) }
+    }
+    unsafe { EnumFontFamiliesExW(dc, filter, Some(visit), (&raw mut args) as isize, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumFontFamiliesExA(
+    dc: Handle,
+    filter: *const FontA,
+    callback: Option<FontEnumProcA>,
+    param: isize,
+    flags: u32,
+) -> i32 {
+    let Some(f) = (unsafe { filter.as_ref() }) else {
+        return error(87);
+    };
+    if flags != 0 {
+        return error(87);
+    }
+    let mut logical = LogFont::new(0, 0, "");
+    logical.charset = f.attributes[3];
+    logical.face = f.face.map(crate::nls::codepage::decode_byte);
+    unsafe { enumerate_ansi(dc, &logical, callback, param) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumFontFamiliesA(
+    dc: Handle,
+    face: *const u8,
+    callback: Option<FontEnumProcA>,
+    param: isize,
+) -> i32 {
+    let mut logical = LogFont::new(0, 0, "");
+    logical.charset = 1;
+    if !face.is_null() {
+        for i in 0..31 {
+            let b = unsafe { face.add(i).read() };
+            if b == 0 {
+                break;
+            }
+            logical.face[i] = crate::nls::codepage::decode_byte(b)
+        }
+    }
+    unsafe { enumerate_ansi(dc, &logical, callback, param) }
 }

@@ -142,6 +142,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_1920_by_1200_fits_but_an_extra_row_exceeds_the_budget() {
+        let mut frame = [1, 0, 1, 0, 0, 1920, 1200, 0];
+        assert_eq!(scratch_words(&frame), Some(2_304_000));
+        frame[6] += 1;
+        assert_eq!(scratch_words(&frame), None);
+    }
+
+    #[test]
     fn reuses_exact_opaque_base_with_clipped_overlay() {
         let data = [
             7, 0, 1, 11, 12, 3, 2, 2, 11, 12, 3, 2, 4, 1, 2, 3, 4, 5, 6, 12, 12, 1, 2, 9, 8, 7,

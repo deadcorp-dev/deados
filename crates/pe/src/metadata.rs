@@ -229,6 +229,7 @@ impl<'a> File<'a> {
             directories: self.directories,
             directory_count: self.directory_count,
             machine: self.machine,
+            sorted_exports: false,
             preferred_base: self.preferred_base,
             image_bytes: self.image_bytes,
             header_bytes: self.header_bytes,

@@ -1,4 +1,5 @@
 //! Toolhelp process snapshots are retained kernel objects, closed by CloseHandle.
+mod legacy;
 use crate::{Handle, SetLastError, abi};
 use deados_bindings::ProcessEntry;
 
@@ -110,6 +111,34 @@ pub unsafe extern "system" fn GetSystemTimes(
         }
     }
     1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GlobalMemoryStatus(output: *mut deados_bindings::LegacyMemoryStatus) {
+    use deados_bindings::{LegacyMemoryStatus, MemoryStatus};
+    if output.is_null() {
+        unsafe { SetLastError(87) };
+        return;
+    }
+    // Unlike MEMORYSTATUSEX, the caller need not initialize dwLength.
+    let mut status: MemoryStatus = unsafe { core::mem::zeroed() };
+    status.size = core::mem::size_of::<MemoryStatus>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return;
+    }
+    let count = |bytes| usize::try_from(bytes).unwrap_or(usize::MAX);
+    unsafe {
+        output.write(LegacyMemoryStatus {
+            size: core::mem::size_of::<LegacyMemoryStatus>() as u32,
+            load: status.load,
+            total_physical: count(status.total_physical),
+            available_physical: count(status.available_physical),
+            total_pagefile: count(status.total_pagefile),
+            available_pagefile: count(status.available_pagefile),
+            total_virtual: count(status.total_virtual),
+            available_virtual: count(status.available_virtual),
+        });
+    }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -299,4 +328,93 @@ pub unsafe extern "system" fn K32GetPerformanceInfo(
         });
     }
     1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetProcessMemoryInfo(
+    process: Handle,
+    output: *mut deados_bindings::ProcessMemory,
+    size: u32,
+) -> i32 {
+    unsafe { K32GetProcessMemoryInfo(process, output, size) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetProcessIoCounters(process: Handle, output: *mut [u64; 6]) -> i32 {
+    if output.is_null() {
+        unsafe { crate::SetLastError(87) };
+        return 0;
+    }
+    // ProcessIoCounters. Leave the caller's counters intact when accounting
+    // isn't provided by the kernel.
+    let status = unsafe {
+        crate::ntdll::NtQueryInformationProcess(
+            process,
+            2,
+            output.cast(),
+            48,
+            core::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        unsafe { crate::SetLastError(crate::files::status_error(status)) };
+        return 0;
+    }
+    1
+}
+
+#[repr(C)]
+pub struct ThreadEntry {
+    size: u32,
+    usage: u32,
+    tid: u32,
+    pid: u32,
+    priority: i32,
+    delta: i32,
+    flags: u32,
+}
+const _: () = {
+    assert!(size_of::<ThreadEntry>() == 28);
+    assert!(core::mem::offset_of!(ThreadEntry, priority) == 16);
+};
+unsafe fn enumerate_thread(snapshot: Handle, out: *mut ThreadEntry, op: u64) -> i32 {
+    let mut entry = abi::ThreadSnapshotEntry {
+        tid: 0,
+        pid: 0,
+        priority: 0,
+    };
+    let size = size_of::<ThreadEntry>() as u32;
+    let error = if out.is_null() {
+        87
+    } else if unsafe { (*out).size } < size {
+        24
+    } else {
+        match call(op, snapshot as u64, (&raw mut entry) as u64, 0) {
+            Ok(_) => {
+                unsafe {
+                    out.write(ThreadEntry {
+                        size,
+                        usage: 0,
+                        tid: entry.tid,
+                        pid: entry.pid,
+                        priority: entry.priority,
+                        delta: 0,
+                        flags: 0,
+                    })
+                };
+                return 1;
+            }
+            Err(e) => e,
+        }
+    };
+    unsafe { SetLastError(error) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Thread32First(snapshot: Handle, out: *mut ThreadEntry) -> i32 {
+    unsafe { enumerate_thread(snapshot, out, 48) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Thread32Next(snapshot: Handle, out: *mut ThreadEntry) -> i32 {
+    unsafe { enumerate_thread(snapshot, out, 49) }
 }

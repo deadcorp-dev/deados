@@ -6,6 +6,11 @@ use crate::{Handle, LogFont, Point};
 #[cfg_attr(target_arch = "x86", link(name = "gdi32", kind = "raw-dylib", import_name_type = "undecorated"))]
 #[cfg_attr(not(target_arch = "x86"), link(name = "gdi32", kind = "raw-dylib"))]
 unsafe extern "system" {
+    pub fn ChoosePixelFormat(dc: Handle, format: *const PixelFormatDescriptor) -> i32;
+    pub fn DescribePixelFormat(dc: Handle, index: i32, size: u32, format: *mut PixelFormatDescriptor) -> i32;
+    pub fn SetPixelFormat(dc: Handle, index: i32, format: *const PixelFormatDescriptor) -> i32;
+    pub fn GetPixelFormat(dc: Handle) -> i32;
+    pub fn SwapBuffers(dc: Handle) -> i32;
     pub fn SetTextAlign(dc: Handle, flags: u32) -> u32;
     pub fn GetTextMetricsW(dc: Handle, metrics: *mut crate::TextMetricW) -> i32;
     pub fn ExtTextOutW(
@@ -182,3 +187,41 @@ unsafe extern "system" {
 
 pub const BI_RGB: u32 = 0;
 pub const DIB_RGB_COLORS: u32 = 0;
+
+/// PIXELFORMATDESCRIPTOR (wingdi.h).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PixelFormatDescriptor {
+    pub size: u16,
+    pub version: u16,
+    pub flags: u32,
+    pub pixel_type: u8,
+    pub color_bits: u8,
+    pub red_bits: u8,
+    pub red_shift: u8,
+    pub green_bits: u8,
+    pub green_shift: u8,
+    pub blue_bits: u8,
+    pub blue_shift: u8,
+    pub alpha_bits: u8,
+    pub alpha_shift: u8,
+    pub accum_bits: u8,
+    pub accum_red: u8,
+    pub accum_green: u8,
+    pub accum_blue: u8,
+    pub accum_alpha: u8,
+    pub depth_bits: u8,
+    pub stencil_bits: u8,
+    pub aux_buffers: u8,
+    pub layer_type: u8,
+    pub reserved: u8,
+    pub layer_mask: u32,
+    pub visible_mask: u32,
+    pub damage_mask: u32,
+}
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<PixelFormatDescriptor>() == 40);
+    assert!(offset_of!(PixelFormatDescriptor, depth_bits) == 23);
+    assert!(offset_of!(PixelFormatDescriptor, layer_mask) == 28);
+};

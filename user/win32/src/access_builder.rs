@@ -304,3 +304,58 @@ pub unsafe extern "system" fn MapGenericMask(mask: *mut u32, mapping: *const u32
         mask.write(value & 0x0fffffff);
     }
 }
+
+// Standalone ACLs can be evaluated for the trustee and Everyone. A
+// different SID needs group expansion. Do not guess its membership.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetEffectiveRightsFromAclW(
+    acl: *const u8,
+    trustee: *const Trustee,
+    rights: *mut u32,
+) -> u32 {
+    if trustee.is_null() || rights.is_null() {
+        return 87;
+    }
+    if unsafe { super::query::IsValidAcl(acl) } == 0 {
+        return 1336;
+    }
+    let mut sid = [0; 68];
+    let n = match unsafe { resolve(&*trustee, &mut sid) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let mut world = [0; 68];
+    let Ok(w) = crate::sddl::sid("WD", &mut world) else {
+        return 1337;
+    };
+    let size = unsafe { acl.add(2).cast::<u16>().read_unaligned() } as usize;
+    let mut entries = &unsafe { slice::from_raw_parts(acl, size) }[8..];
+    let mut allow = 0;
+    let mut deny = 0;
+    for _ in 0..unsafe { acl.add(4).cast::<u16>().read_unaligned() } {
+        let len = u16::from_le_bytes([entries[2], entries[3]]) as usize;
+        let (ace, rest) = entries.split_at(len);
+        entries = rest;
+        if ace[0] > 1 {
+            return 50;
+        }
+        if ace[0] == 1 && ace[1] & 16 != 0 {
+            return 1336;
+        }
+        if ace[1] & 8 != 0 {
+            continue;
+        }
+        let member = &ace[8..16 + 4 * ace[9] as usize];
+        if member != &sid[..n] && member != &world[..w] {
+            return 50;
+        }
+        let mask = u32::from_le_bytes(ace[4..8].try_into().unwrap());
+        if ace[0] == 1 {
+            deny |= mask
+        } else {
+            allow |= mask
+        }
+    }
+    unsafe { rights.write(allow & !deny) };
+    0
+}

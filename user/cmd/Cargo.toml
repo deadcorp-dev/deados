@@ -8,6 +8,7 @@ publish.workspace = true
 status-probe = []
 [dependencies]
 deados-abi = {path="../../crates/abi"}
+deados-branding = {path="../branding"}
 win32 = {package="deados-helpers",path="../helpers"}
 deados-startup = {path="../startup"}
 [[bin]]

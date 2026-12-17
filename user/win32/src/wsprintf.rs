@@ -253,3 +253,8 @@ unsafe extern "C" fn format<T: Unit>(out: *mut T, mut fmt: *const T, args: *cons
     }
     output.len as i32
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn wvsprintfA(out: *mut u8, fmt: *const u8, args: *const usize) -> i32 {
+    unsafe { format(out, fmt, args) }
+}

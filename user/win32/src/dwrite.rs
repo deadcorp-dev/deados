@@ -1,4 +1,4 @@
-//! DirectWrite base interfaces from the published dwrite.h declarations.
+//! DirectWrite interfaces from the published dwrite.h, dwrite_1.h, dwrite_2.h and dwrite_3.h declarations.
 //! A COM reference owns the object and every interface it retains. Private
 //! fields follow the vtable pointer, never a caller's interface record.
 use alloc::{
@@ -23,6 +23,9 @@ const FAIL: i32 = 0x80004005u32 as i32;
 const SHORT: i32 = 0x8007007au32 as i32;
 use crate::guid;
 const UNKNOWN: Guid = guid(0x00000000_0000_0000_c000_000000000046);
+const FACTORY1: Guid = guid(0x30572f99_dac6_41db_a16e_0486307e606a);
+const FACTORY3: Guid = guid(0x9a1b41c3_d3bb_466a_87fc_fe67556a3b65);
+const FACTORY2: Guid = guid(0x0439fc60_ca44_4994_8dee_3a9af7b732ec);
 const FACTORY: Guid = guid(0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48);
 
 // Each immutable slot contains an extern "system" method with the SDK
@@ -91,7 +94,9 @@ unsafe extern "system" fn query(this: This, iid: *const Guid, out: Out) -> i32 {
         let supported = (*this).iid;
         if *iid != UNKNOWN
             && *iid != supported
-            && !(supported == fonts::FAMILY && *iid == fonts::LIST)
+            && !(supported == FACTORY && matches!(*iid, FACTORY1 | FACTORY2 | FACTORY3))
+            && !(supported == fonts::COLLECTION && *iid == fonts::COLLECTION1)
+            && !(supported == fonts::FAMILY && matches!(*iid, fonts::LIST | fonts::FAMILY1))
         {
             return NO_INTERFACE;
         }
@@ -129,36 +134,48 @@ macro_rules! unavailable{
 }
 mod files;
 mod fonts;
+pub(crate) use fonts::outline_bytes;
+mod custom;
 mod format;
-unsafe extern "system" fn loader(_: This, _: Ptr) -> i32 {
-    UNSUPPORTED
-}
-unavailable!(custom_collection, Ptr, Ptr, u32);
 unavailable!(file_reference, Ptr, Ptr);
-unavailable!(custom_reference, Ptr, u32, Ptr);
 unavailable!(file_face, u32, u32, Ptr, u32, u32);
 unavailable!(interop);
 unavailable!(layout, Ptr, u32, Ptr, f32, f32);
 unavailable!(gdi_layout, Ptr, u32, Ptr, f32, f32, f32, Ptr, i32);
 unavailable!(ellipsis, Ptr);
 unavailable!(analyzer);
-unavailable!(number_substitution, u32, Ptr, i32);
+// Appended IDWriteFactory1 and IDWriteFactory2 slots, in SDK order.
+unsafe extern "system" fn eudc(_: This, out: Out, _: i32) -> i32 {
+    if !out.is_null() {
+        unsafe { out.write(ptr::null_mut()) };
+    }
+    UNSUPPORTED
+}
+unavailable!(custom1, f32, f32, f32, f32, u32, u32);
+unavailable!(builder);
+unavailable!(color_run, f32, f32, Ptr, Ptr, u32, Ptr, u32);
+unavailable!(custom2, f32, f32, f32, f32, u32, u32, u32);
+unavailable!(analysis2, Ptr, Ptr, u32, u32, u32, u32, f32, f32);
+unavailable!(face_ref_file, Ptr, u32, u32);
+unavailable!(face_ref_path, Ptr, Ptr, u32, u32);
+unavailable!(from_set, Ptr);
+unavailable!(download_queue);
 mod raster;
 table!(
     METHODS,
-    24,
+    40,
     fonts::collection,
-    custom_collection,
-    loader,
-    loader,
+    custom::collection,
+    custom::register::<true>,
+    custom::unregister::<true>,
     file_reference,
-    custom_reference,
+    custom::reference,
     file_face,
     format::rendering,
     format::monitor,
     format::custom,
-    loader,
-    loader,
+    custom::register::<false>,
+    custom::unregister::<false>,
     format::text,
     format::typography,
     interop,
@@ -166,8 +183,26 @@ table!(
     gdi_layout,
     ellipsis,
     analyzer,
-    number_substitution,
+    fonts::fallback::substitution,
     raster::analysis,
+    eudc,
+    custom1,
+    fonts::fallback::system,
+    builder,
+    color_run,
+    custom2,
+    analysis2,
+    // IDWriteFactory3. The file overload precedes the path overload
+    // in the Windows ABI even though dwrite_3.h declares the path first.
+    analysis2,
+    custom2,
+    face_ref_file,
+    face_ref_path,
+    fonts::font_set,
+    builder,
+    from_set,
+    fonts::collection1,
+    download_queue,
 );
 
 static SHARED: AtomicPtr<Header> = AtomicPtr::new(ptr::null_mut());
@@ -181,25 +216,33 @@ pub unsafe extern "system" fn DWriteCreateFactory(kind: u32, iid: *const Guid, o
         return INVALID;
     }
     let requested = unsafe { *iid };
-    if requested != FACTORY && requested != UNKNOWN {
+    if !matches!(
+        requested,
+        FACTORY | FACTORY1 | FACTORY2 | FACTORY3 | UNKNOWN
+    ) {
         return NO_INTERFACE;
     }
     if kind == 1 {
-        return unsafe { create(out, &METHODS, FACTORY, ()) };
+        return unsafe { create(out, &METHODS, FACTORY, custom::Factory::default()) };
     }
-    unsafe { shared(&SHARED, out, &METHODS, FACTORY) }
+    unsafe { shared::<custom::Factory>(&SHARED, out, &METHODS, FACTORY) }
 }
 
 // Each process holds the initial reference to its shared factory and
 // system font loader. The caller receives a separate COM reference.
-unsafe fn shared(slot: &AtomicPtr<Header>, out: Out, methods: &'static [Method], iid: Guid) -> i32 {
+unsafe fn shared<T: Default>(
+    slot: &AtomicPtr<Header>,
+    out: Out,
+    methods: &'static [Method],
+    iid: Guid,
+) -> i32 {
     if out.is_null() {
         return POINTER;
     }
     unsafe { out.write(ptr::null_mut()) }
     let mut factory = slot.load(Ordering::Acquire);
     if factory.is_null() {
-        let status = unsafe { create(&mut factory, methods, iid, ()) };
+        let status = unsafe { create(&mut factory, methods, iid, T::default()) };
         if status < 0 {
             return status;
         }

@@ -84,6 +84,7 @@ unsafe extern "system" {
     pub fn LoadAcceleratorsW(instance: Handle, name: *const u16) -> Handle;
     pub fn LoadAcceleratorsA(instance: Handle, name: *const u8) -> Handle;
     pub fn TranslateAcceleratorW(window: Handle, table: Handle, message: *mut Message) -> i32;
+    pub fn SystemParametersInfoA(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
     pub fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
     pub fn MessageBoxIndirectW(params: *const crate::MsgBoxParamsW) -> i32;
     pub fn CreateDialogParamW(
@@ -357,6 +358,7 @@ unsafe extern "system" {
     pub fn MessageBoxW(owner: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
     pub fn IsDialogMessageW(window: Handle, message: *mut Message) -> i32;
     pub fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    pub fn FrameRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
     pub fn GetKeyState(key: i32) -> i16;
     pub fn GetKeyboardState(state: *mut u8) -> i32;
     pub fn GetAsyncKeyState(key: i32) -> i16;
@@ -369,10 +371,14 @@ unsafe extern "system" {
     pub fn InsertMenuW(menu: Handle, item: u32, flags: u32, id: usize, text: *const u16) -> i32;
     pub fn InsertMenuA(menu: Handle, item: u32, flags: u32, id: usize, text: *const u8) -> i32;
     pub fn ModifyMenuW(menu: Handle, item: u32, flags: u32, id: usize, text: *const u16) -> i32;
+    pub fn GetMenuStringA(menu: Handle, item: u32, text: *mut u8, count: i32, flags: u32) -> i32;
     pub fn GetMenuStringW(menu: Handle, item: u32, text: *mut u16, count: i32, flags: u32) -> i32;
     pub fn GetMenuItemRect(window: Handle, menu: Handle, index: u32, rect: *mut Rect) -> i32;
+    pub fn GetMenuItemInfoA(menu: Handle, item: u32, by_position: i32, info: *mut crate::MenuItemInfo) -> i32;
     pub fn GetMenuItemInfoW(menu: Handle, item: u32, by_position: i32, info: *mut crate::MenuItemInfo) -> i32;
+    pub fn InsertMenuItemA(menu: Handle, item: u32, by_position: i32, info: *const crate::MenuItemInfo) -> i32;
     pub fn InsertMenuItemW(menu: Handle, item: u32, by_position: i32, info: *const crate::MenuItemInfo) -> i32;
+    pub fn SetMenuItemInfoA(menu: Handle, item: u32, by_position: i32, info: *const crate::MenuItemInfo) -> i32;
     pub fn SetMenuItemInfoW(menu: Handle, item: u32, by_position: i32, info: *const crate::MenuItemInfo) -> i32;
     pub fn LoadMenuW(instance: Handle, name: *const u16) -> Handle;
     pub fn LoadMenuIndirectW(template: *const c_void) -> Handle;

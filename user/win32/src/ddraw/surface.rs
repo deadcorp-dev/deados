@@ -1,8 +1,9 @@
-//! IDirectDrawSurface for a software RGB565 front buffer and off-screen pages.
+//! IDirectDrawSurface for a software indexed or RGB565 front buffer and off-screen pages.
 use super::*;
 use crate::Rect;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use palette::Palette;
 
 const IID: [u8; 16] = guid(0x6c14db81_a733_11ce_a521_0020af0be560);
 const PRIMARY: u32 = 0x200;
@@ -26,17 +27,22 @@ pub(super) struct Surface {
     device: *mut Device,
     desc: SurfaceDesc,
     back: *mut Surface,
+    palette: UnsafeCell<*mut Palette>,
     key: AtomicU32,
     // A caller lock owns the pixels until Unlock. Internal copies and presentation
     // reserve both endpoints, so a client cannot lock a page during a flip.
     state: AtomicUsize,
-    pixels: UnsafeCell<Vec<u16>>,
+    pixels: UnsafeCell<Vec<u8>>,
     // The primary reuses its DIB conversion space under the same reservation.
     staging: UnsafeCell<Vec<u32>>,
 }
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
+            let palette = *self.palette.get_mut();
+            if !palette.is_null() {
+                palette::drop_palette(palette);
+            }
             if !self.back.is_null() {
                 drop_ref(self.back);
             }
@@ -69,31 +75,39 @@ unsafe extern "system" fn retain(p: *mut Surface) -> u32 {
     unsafe { (*p).refs.fetch_add(1, Ordering::Relaxed) + 1 }
 }
 unsafe extern "system" fn drop_ref(p: *mut Surface) -> u32 {
+    // Final release and promotion of a palette's weak primary link are serialized.
+    let guard = palette::guard();
     let n = unsafe { (*p).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
+    if n == 0 {
+        unsafe {
+            detach(&*p);
+        }
+    }
+    drop(guard);
     if n == 0 {
         unsafe { destroy(p) }
     }
     n
 }
-fn pixels(w: u32, h: u32) -> Result<Vec<u16>, i32> {
+fn pixels(w: u32, h: u32, bits: u32) -> Result<Vec<u8>, i32> {
     if w == 0 || h == 0 || w > 4096 || h > 4096 {
         return Err(INVALID);
     }
-    let words = w.next_multiple_of(2) as usize * h as usize;
+    let bytes = (w * (bits / 8)).next_multiple_of(4) as usize * h as usize;
     let mut v = Vec::new();
-    v.try_reserve_exact(words).map_err(|_| MEMORY)?;
-    v.resize(words, 0);
+    v.try_reserve_exact(bytes).map_err(|_| MEMORY)?;
+    v.resize(bytes, 0);
     Ok(v)
 }
 unsafe fn page(
     device: *mut Device,
     mut d: SurfaceDesc,
-    data: Vec<u16>,
+    data: Vec<u8>,
     back: *mut Surface,
     out: *mut *mut Surface,
 ) -> i32 {
     d.flags = 0x100f;
-    d.pitch = (d.width.next_multiple_of(2) * 2) as i32;
+    d.pitch = (d.width * (d.format.bits / 8)).next_multiple_of(4) as i32;
     d.refresh = 0;
     d.caps |= SYSTEM;
     if !back.is_null() {
@@ -109,6 +123,7 @@ unsafe fn page(
                 device,
                 desc: d,
                 back,
+                palette: UnsafeCell::new(ptr::null_mut()),
                 key: AtomicU32::new(u32::MAX),
                 state: AtomicUsize::new(FREE),
                 pixels: UnsafeCell::new(data),
@@ -170,24 +185,26 @@ pub(super) unsafe extern "system" fn create(
         if input.flags & 0x1000 != 0 {
             let f = input.format;
             if f.size != 32
-                || f.flags != 0x40
-                || (f.bits, f.red, f.green, f.blue) != (16, 0xf800, 0x7e0, 0x1f)
+                || !matches!(
+                    (f.flags, f.bits, f.red, f.green, f.blue),
+                    (0x40, 16, 0xf800, 0x7e0, 0x1f) | (0x60, 8, 0, 0, 0)
+                )
             {
                 return dd(145);
             }
             d.format = f;
         }
     }
-    if d.format.bits != 16 {
+    if !matches!(d.format.bits, 8 | 16) {
         return dd(145);
     }
-    let data = match pixels(d.width, d.height) {
+    let data = match pixels(d.width, d.height, d.format.bits) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let mut back = ptr::null_mut();
     if chain {
-        let other = match pixels(d.width, d.height) {
+        let other = match pixels(d.width, d.height, d.format.bits) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -269,7 +286,10 @@ impl Surface {
         Ok(Access(self))
     }
     fn stride(&self) -> usize {
-        self.desc.pitch as usize / 2
+        self.desc.pitch as usize
+    }
+    fn bpp(&self) -> usize {
+        self.desc.format.bits as usize / 8
     }
     fn region(&self, r: Option<&Rect>) -> Result<(usize, usize, usize, usize), i32> {
         let w = self.desc.width as i32;
@@ -313,19 +333,31 @@ impl Access<'_> {
             return MEMORY;
         }
         let data = unsafe { &*s.pixels.get() };
-        for row in data.chunks_exact(s.stride()).skip(y).take(h) {
-            rgb.extend(row[x..x + w].iter().map(|&v| {
-                let r = (v >> 11) as u32;
-                let g = ((v >> 5) & 63) as u32;
-                let b = (v & 31) as u32;
-                0xff000000
-                    | (r << 19)
-                    | (r >> 2) << 16
-                    | (g << 10)
-                    | (g >> 4) << 8
-                    | (b << 3)
-                    | (b >> 2)
-            }));
+        let rows = data.chunks_exact(s.stride()).skip(y).take(h);
+        if s.bpp() == 1 {
+            let Some(pal) = (unsafe { (*s.palette.get()).as_ref() }) else {
+                return 0;
+            };
+            let colors = pal.colors();
+            for row in rows {
+                rgb.extend(row[x..x + w].iter().map(|&index| colors[index as usize]));
+            }
+        } else {
+            for row in rows {
+                rgb.extend(row[2 * x..2 * (x + w)].chunks_exact(2).map(|pair| {
+                    let v = u16::from_le_bytes([pair[0], pair[1]]);
+                    let r = (v >> 11) as u32;
+                    let g = ((v >> 5) & 63) as u32;
+                    let b = (v & 31) as u32;
+                    0xff000000
+                        | (r << 19)
+                        | (r >> 2) << 16
+                        | (g << 10)
+                        | (g >> 4) << 8
+                        | (b << 3)
+                        | (b >> 2)
+                }));
+            }
         }
         unsafe {
             let dc = crate::GetDC(window);
@@ -362,7 +394,7 @@ unsafe extern "system" fn lock(
     result.surface = unsafe {
         (*s.pixels.get())
             .as_mut_ptr()
-            .add(y * s.stride() + x)
+            .add(y * s.stride() + x * s.bpp())
             .cast()
     };
     unsafe { d.write(result) }
@@ -407,7 +439,7 @@ unsafe extern "system" fn lost(p: *mut Surface) -> i32 {
     let s = unsafe { &*p };
     if s.desc.caps & (PRIMARY | BACK) != 0
         && unsafe { (*s.device).mode.load(Ordering::Acquire) }
-            != (s.desc.width << 16 | s.desc.height)
+            != mode_id(s.desc.width, s.desc.height, s.desc.format.bits)
     {
         LOST
     } else {
@@ -438,7 +470,7 @@ static TABLE: [Method; 36] = table!(
     no2,
     no2,
     no3,
-    no2,
+    get_palette,
     format,
     description,
     no3,
@@ -449,7 +481,7 @@ static TABLE: [Method; 36] = table!(
     no2,
     set_key,
     no3,
-    no2,
+    set_palette,
     unlock,
     no6,
     no2,
@@ -544,7 +576,7 @@ type Area = (usize, usize, usize, usize);
 fn copy(dst: &Surface, area: Area, src: &Surface, source: Area, keyed: bool) -> i32 {
     let (x, y, w, h) = area;
     let (sx, sy, sw, sh) = source;
-    if w != sw || h != sh || ptr::eq(dst, src) {
+    if w != sw || h != sh || dst.bpp() != src.bpp() || ptr::eq(dst, src) {
         return UNSUPPORTED;
     }
     let key = src.key.load(Ordering::Acquire);
@@ -557,19 +589,20 @@ fn copy(dst: &Surface, area: Area, src: &Surface, source: Area, keyed: bool) -> 
     let Ok(_input) = src.reserve() else {
         return BUSY;
     };
-    // Both distinct RGB565 buffers are reserved. Each region has been checked
+    let bytes = src.bpp();
+    // Both distinct buffers are reserved. Each region has been checked
     // against its surface, including its row pitch and any padding.
     let source = unsafe { &*src.pixels.get() };
     let target = unsafe { &mut *dst.pixels.get() };
     for row in 0..h {
-        let a = (sy + row) * src.stride() + sx;
-        let b = (y + row) * dst.stride() + x;
-        let read = &source[a..a + w];
-        let write = &mut target[b..b + w];
+        let a = (sy + row) * src.stride() + sx * bytes;
+        let b = (y + row) * dst.stride() + x * bytes;
+        let read = &source[a..a + w * bytes];
+        let write = &mut target[b..b + w * bytes];
         if keyed {
-            for (pixel, &value) in write.iter_mut().zip(read) {
-                if value as u32 != key {
-                    *pixel = value
+            for (pixel, value) in write.chunks_exact_mut(bytes).zip(read.chunks_exact(bytes)) {
+                if value != &key.to_le_bytes()[..bytes] {
+                    pixel.copy_from_slice(value)
                 }
             }
         } else {
@@ -577,4 +610,79 @@ fn copy(dst: &Surface, area: Area, src: &Surface, source: Area, keyed: bool) -> 
         }
     }
     output.present(Some(area))
+}
+
+// The surface owns its palette. The reverse link is weak, and only
+// published while the primary is alive and has this palette selected.
+unsafe fn detach(s: &Surface) {
+    if s.desc.caps & PRIMARY != 0 {
+        if let Some(old) = unsafe { (*s.palette.get()).as_ref() } {
+            old.primary.store(ptr::null_mut(), Ordering::Release);
+        }
+    }
+}
+pub(super) unsafe fn refresh(pal: &Palette) -> i32 {
+    let p = {
+        let _guard = palette::guard();
+        let p = pal.primary.load(Ordering::Acquire);
+        if p.is_null() {
+            return 0;
+        }
+        unsafe {
+            retain(p);
+        }
+        p
+    };
+    // Locked primaries present the new colors on Unlock.
+    let result = unsafe { &*p }
+        .reserve()
+        .map_or(0, |access| access.present(None));
+    unsafe {
+        drop_ref(p);
+    }
+    result
+}
+unsafe extern "system" fn get_palette(p: *mut Surface, out: *mut *mut Palette) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let _guard = palette::guard();
+    unsafe {
+        let pal = *(*p).palette.get();
+        out.write(pal);
+        if pal.is_null() {
+            return dd(572);
+        }
+        palette::retain(pal);
+    }
+    0
+}
+unsafe extern "system" fn set_palette(p: *mut Surface, pal: *mut Palette) -> i32 {
+    let s = unsafe { &*p };
+    if s.bpp() != 1 {
+        return dd(589);
+    }
+    if !pal.is_null() && unsafe { (*pal).device } != s.device {
+        return INVALID;
+    }
+    let Ok(access) = s.reserve() else { return BUSY };
+    let old = {
+        let _guard = palette::guard();
+        unsafe {
+            detach(s);
+            if !pal.is_null() {
+                palette::retain(pal);
+                if s.desc.caps & PRIMARY != 0 {
+                    (*pal).primary.store(p, Ordering::Release)
+                }
+            }
+            s.palette.get().replace(pal)
+        }
+    };
+    if !old.is_null() {
+        unsafe {
+            palette::drop_palette(old);
+        }
+    }
+    access.present(None)
 }

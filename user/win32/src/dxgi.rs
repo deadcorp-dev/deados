@@ -1,5 +1,7 @@
 //! DXGI 1.1 adapter discovery. The boot graphics registry has stable LUIDs
-//! and no hotplug. Neither display-only nor software devices provide D3D.
+//! and no hotplug. Device creation remains separate from adapter enumeration.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod d3d11;
 use crate::{d3dkmt::call, guid};
 use alloc::alloc::{Layout, alloc, dealloc};
 use core::{
@@ -196,8 +198,20 @@ unsafe fn reject(out: Out) -> i32 {
     unsafe { out.write(ptr::null_mut()) }
     UNSUPPORTED
 }
-unsafe extern "system" fn swap(_: This, _: This, _: *const c_void, out: Out) -> i32 {
-    unsafe { reject(out) }
+unsafe extern "system" fn swap(
+    _factory: This,
+    _device: This,
+    _desc: *const c_void,
+    out: Out,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        d3d11::create_swap(_factory, _device.cast(), _desc.cast(), out.cast())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        reject(out)
+    }
 }
 unsafe extern "system" fn software(_: This, _: usize, out: Out) -> i32 {
     unsafe { reject(out) }

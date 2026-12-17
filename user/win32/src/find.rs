@@ -206,7 +206,11 @@ pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut Fin
         }
         let mut path = [0u16; 512];
         let mut count;
-        if directory.len() >= 3 && directory[1] == 58 {
+        // Keep the extended local drive prefix intact for files::path. Its
+        // question mark belongs to the namespace, never to the search mask.
+        let extended_drive = matches!(directory, [92, 92, 63, 92, letter, 58, 92, ..]
+            if matches!(*letter, 65..=90 | 97..=122));
+        if extended_drive || (directory.len() >= 3 && directory[1] == 58) {
             path[..directory.len()].copy_from_slice(directory);
             count = directory.len();
         } else {

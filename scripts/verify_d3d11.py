@@ -1,0 +1,236 @@
+"""Run the x64 SDK resource probe on Windows and a private QEMU fixture."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import runtime
+
+ROOT = runtime.ROOT
+OUT = ROOT / "target/d3d11-lab"
+
+
+def sdk_tools():
+    files = Path(os.environ["ProgramFiles(x86)"])
+    vswhere = files / "Microsoft Visual Studio/Installer/vswhere.exe"
+    studio = Path(subprocess.check_output([
+        vswhere, "-latest", "-products", "*", "-requires",
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath",
+    ], text=True).strip())
+    vc = max((studio / "VC/Tools/MSVC").glob("*/bin/Hostx64/x64/cl.exe")).parents[3]
+    kit = files / "Windows Kits/10"
+    sdk = max((kit / "Include").glob("*/um/d3d11.h")).parents[1]
+    return vc, kit, sdk
+
+
+def d3d9_shaders(work, fxc):
+    with (work / "d3d9_shaders.h").open("w", encoding="ascii") as header:
+        for entry in ("tinted", "projected", "dual", "weighted", "reorder", "position", "instanced", "paired"):
+            vertex = entry in ("position", "instanced", "paired")
+            profile = "vs_2_0" if vertex else "ps_2_0"
+            source = "d3d9_vertex.hlsl" if vertex else "d3d9.hlsl"
+            blob = work / (entry + ".bin")
+            subprocess.run([fxc, "/nologo", "/T", profile, "/E", entry, "/Fo", blob,
+                            ROOT / "user/tests/modules" / source], cwd=ROOT, check=True)
+            data = blob.read_bytes()
+            words = ", ".join(hex(int.from_bytes(data[i:i+4], "little")) for i in range(0, len(data), 4))
+            header.write(f"static const DWORD {entry}_code[] = {{{words}}};\n")
+    softgl = work / "libdeados_softgl.rlib"
+    subprocess.run(["rustc", "--edition", "2024", "--crate-name", "deados_softgl",
+                    "--crate-type=rlib", "-O", "user/softgl/src/lib.rs", "-o", softgl],
+                   cwd=ROOT, check=True)
+    checks = work / "d3d9-program-tests.exe"
+    env = dict(os.environ, DEADOS_DUAL=str(work / "dual.bin"), DEADOS_PAIRED=str(work / "paired.bin"),
+               DEADOS_TINTED=str(work / "tinted.bin"), DEADOS_PROJECTED=str(work / "projected.bin"),
+               DEADOS_POSITION=str(work / "position.bin"), DEADOS_INSTANCED=str(work / "instanced.bin"))
+    subprocess.run(["rustc", "--edition", "2024", "--test", "user/tests/modules/d3d9_program.rs",
+                    "--extern", f"deados_softgl={softgl}",
+                    "-o", checks], env=env, cwd=ROOT, check=True)
+    subprocess.run([checks], cwd=ROOT, check=True)
+    return softgl
+
+
+def compile_probe(tree):
+    vc, kit, sdk = sdk_tools()
+    fxc = kit / "bin" / sdk.name / "x64/fxc.exe"
+    softgl = d3d9_shaders(tree.parent, fxc)
+    with (tree.parent / "shaders.h").open("w", encoding="ascii") as header:
+        for entry, profile in (("vertex", "vs_4_1"), ("pixel", "ps_4_1"), ("textured", "ps_4_1"), ("layered", "ps_4_1"),
+                               ("tiles40", "vs_4_0"), ("pixel40", "ps_4_0"), ("textured40", "ps_4_0"),
+                               ("weighted40", "ps_4_0"), ("reorder40", "ps_4_0"), ("combined40", "ps_4_0"), ("compute40", "cs_4_0"),
+                               ("arrayLoad", "ps_4_1"), ("arrayLevel", "ps_4_1"), ("arrayInfo", "ps_4_1"),
+                               ("arrayUV", "ps_4_1"), ("arrayPair", "ps_4_1"), ("arrayGrid", "vs_4_1"),
+                               ("dimensions", "ps_4_1"), ("firstSize", "ps_4_1"),
+                               ("texelSize", "ps_4_1"), ("neighbor", "ps_4_1"), ("dimensionGrid", "vs_4_1"),
+                               ("biased", "ps_4_1"), ("varyingBias", "ps_4_1"),
+                               ("offsetSample", "ps_4_1"), ("offsetLevel", "ps_4_1"),
+                               ("offsetGrad", "ps_4_1"), ("offsetLoad", "ps_4_1"),
+                               ("shiftedLoad", "vs_4_1"), ("shiftedLevel", "vs_4_1"),
+                               ("weighted", "ps_4_1"), ("splitChannels", "ps_4_1"), ("reorder", "ps_4_1"), ("combined", "ps_4_1"), ("scaledUV", "ps_4_1"),
+                               ("directedUV", "ps_4_1"), ("perPixelUV", "ps_4_1"),
+                               ("curvedUV", "ps_4_1"), ("lookupUV", "ps_4_1"),
+                               ("filtered", "vs_4_1"), ("texels", "vs_4_1"), ("fetch", "vs_4_1"), ("palette", "cs_4_1"),
+                               ("tiles", "vs_4_1"), ("shifted", "vs_4_1"),
+                               ("instanced", "vs_4_1"), ("geometry", "gs_4_1"), ("compute", "cs_4_1"), ("bits", "cs_4_1"), ("pair", "cs_4_1"), ("fields", "cs_4_1"), ("exchange", "cs_4_1"),
+                               ("rawmap", "cs_4_1"), ("images", "cs_4_1"), ("images40", "cs_4_0"),
+                               ("floats", "cs_4_1"), ("floats40", "cs_4_0"),
+                               ("weightedSum40", "cs_4_0"), ("weightedSum", "cs_4_1"),
+                               ("mixbits", "cs_4_1"), ("rawmix", "cs_4_1"),
+                               ("matrixTile40", "cs_4_0"), ("matrixTile", "cs_4_1"),
+                               ("rawTile", "cs_4_1"), ("rowId", "cs_4_1"),
+                               ("clipRows", "cs_4_1"), ("insideRows40", "cs_4_0"),
+                               ("packTiles40", "cs_4_0"), ("packTiles", "cs_4_1"),
+                               ("unpackTiles", "cs_4_1"), ("groupColor", "cs_4_1"), ("groupRow", "cs_4_1"),
+                               ("sharedTile", "cs_4_1"), ("broadcast", "cs_4_1"), ("sharedRow40", "cs_4_0"),
+                               ("scale", "cs_4_1"), ("magnitude", "cs_4_1"),
+                               ("integer", "cs_4_1"), ("vectors", "cs_4_1"), ("transform", "cs_4_1"), ("convert", "cs_4_1"),
+                               ("project", "cs_4_1"), ("rounding", "cs_4_1"), ("bars", "cs_4_1")):
+            function = entry.removesuffix("40") if profile.endswith("_4_0") else entry
+            source = f"d3d11_{function}.hlsl" if profile.startswith("cs_") else "d3d11.hlsl"
+            blob = tree.parent / (entry + ".dxbc")
+            subprocess.run([fxc, "/nologo", "/T", profile, "/E", function, "/Qstrip_reflect",
+                            "/Fo", blob, ROOT / "user/tests/modules" / source], cwd=ROOT, check=True)
+            data = ", ".join(map(str, blob.read_bytes()))
+            header.write(f"alignas(4) static const BYTE {entry}_code[] = {{{data}}};\n")
+    checks = tree.parent / "program-tests.exe"
+    env = dict(os.environ, DEADOS_VS=str(tree.parent / "vertex.dxbc"),
+               DEADOS_TILES40=str(tree.parent / "tiles40.dxbc"),
+               DEADOS_PIXEL40=str(tree.parent / "pixel40.dxbc"),
+               DEADOS_COMPUTE40=str(tree.parent / "compute40.dxbc"),
+               DEADOS_INSTANCED=str(tree.parent / "instanced.dxbc"),
+               DEADOS_TILES=str(tree.parent / "tiles.dxbc"), DEADOS_SHIFTED=str(tree.parent / "shifted.dxbc"),
+               DEADOS_FETCH=str(tree.parent / "fetch.dxbc"), DEADOS_PALETTE=str(tree.parent / "palette.dxbc"),
+               DEADOS_DIRECTED_UV=str(tree.parent / "directedUV.dxbc"),
+               DEADOS_PER_PIXEL_UV=str(tree.parent / "perPixelUV.dxbc"),
+               DEADOS_ARRAY_LOAD=str(tree.parent / "arrayLoad.dxbc"),
+               DEADOS_ARRAY_LEVEL=str(tree.parent / "arrayLevel.dxbc"),
+               DEADOS_ARRAY_INFO=str(tree.parent / "arrayInfo.dxbc"),
+               DEADOS_ARRAY_UV=str(tree.parent / "arrayUV.dxbc"),
+               DEADOS_ARRAY_PAIR=str(tree.parent / "arrayPair.dxbc"),
+               DEADOS_ARRAY_GRID=str(tree.parent / "arrayGrid.dxbc"),
+               DEADOS_DIMENSIONS=str(tree.parent / "dimensions.dxbc"),
+               DEADOS_FIRST_SIZE=str(tree.parent / "firstSize.dxbc"),
+               DEADOS_NEIGHBOR=str(tree.parent / "neighbor.dxbc"),
+               DEADOS_TEXEL_SIZE=str(tree.parent / "texelSize.dxbc"),
+               DEADOS_DIMENSION_GRID=str(tree.parent / "dimensionGrid.dxbc"),
+               DEADOS_BIASED=str(tree.parent / "biased.dxbc"),
+               DEADOS_VARYINGBIAS=str(tree.parent / "varyingBias.dxbc"),
+               DEADOS_OFFSETSAMPLE=str(tree.parent / "offsetSample.dxbc"),
+               DEADOS_OFFSETLEVEL=str(tree.parent / "offsetLevel.dxbc"),
+               DEADOS_OFFSETGRAD=str(tree.parent / "offsetGrad.dxbc"),
+               DEADOS_OFFSETLOAD=str(tree.parent / "offsetLoad.dxbc"),
+               DEADOS_SHIFTEDLOAD=str(tree.parent / "shiftedLoad.dxbc"),
+               DEADOS_SHIFTEDLEVEL=str(tree.parent / "shiftedLevel.dxbc"),
+               DEADOS_SCALED_UV=str(tree.parent / "scaledUV.dxbc"),
+               DEADOS_CURVED_UV=str(tree.parent / "curvedUV.dxbc"),
+               DEADOS_LOOKUP_UV=str(tree.parent / "lookupUV.dxbc"),
+               DEADOS_SPLIT_CHANNELS=str(tree.parent / "splitChannels.dxbc"),
+               DEADOS_COMBINED=str(tree.parent / "combined.dxbc"),
+               DEADOS_FILTERED=str(tree.parent / "filtered.dxbc"), DEADOS_TEXELS=str(tree.parent / "texels.dxbc"),
+               DEADOS_PS=str(tree.parent / "pixel.dxbc"), DEADOS_TEXTURE=str(tree.parent / "textured.dxbc"),
+               DEADOS_LAYERED=str(tree.parent / "layered.dxbc"), DEADOS_GS=str(tree.parent / "geometry.dxbc"),
+               DEADOS_CS=str(tree.parent / "compute.dxbc"), DEADOS_BITS=str(tree.parent / "bits.dxbc"),
+               DEADOS_IMAGES=str(tree.parent / "images.dxbc"), DEADOS_IMAGES40=str(tree.parent / "images40.dxbc"),
+               DEADOS_RAWMAP=str(tree.parent / "rawmap.dxbc"),
+               DEADOS_CLIP_ROWS=str(tree.parent / "clipRows.dxbc"),
+               DEADOS_FLOATS=str(tree.parent / "floats.dxbc"), DEADOS_FLOATS40=str(tree.parent / "floats40.dxbc"),
+               DEADOS_PAIR=str(tree.parent / "pair.dxbc"), DEADOS_EXCHANGE=str(tree.parent / "exchange.dxbc"),
+               DEADOS_INTEGER=str(tree.parent / "integer.dxbc"),
+               DEADOS_VECTORS=str(tree.parent / "vectors.dxbc"), DEADOS_TRANSFORM=str(tree.parent / "transform.dxbc"),
+               DEADOS_CONVERT=str(tree.parent / "convert.dxbc"), DEADOS_PROJECT=str(tree.parent / "project.dxbc"),
+               DEADOS_ROUNDING=str(tree.parent / "rounding.dxbc"), DEADOS_BARS=str(tree.parent / "bars.dxbc"))
+    subprocess.run(["rustc", "--edition", "2024", "--test", "user/tests/modules/d3d11_program.rs",
+                    "--extern", f"deados_softgl={softgl}", "-o", checks], env=env, cwd=ROOT, check=True)
+    subprocess.run([checks], cwd=ROOT, check=True)
+    exe = tree / "d3d.exe"
+    subprocess.run([
+        vc / "bin/Hostx64/x64/cl.exe", "/nologo", "/O2", "/GS-", "/GR-", "/Zl", "/Oi", "/std:c++17",
+        *("/I" + str(p) for p in (tree.parent, vc / "include", sdk / "shared", sdk / "um", sdk / "ucrt")),
+        "/DDEADOS_GRAPHICS_SUITE", "/Fo" + str(tree.parent) + "/", "/Fe" + str(exe),
+        "user/tests/modules/d3d9.cpp", "user/tests/modules/d3d11.cpp",
+        "/link", "/nodefaultlib", "/entry:start", "/subsystem:console",
+        "/libpath:" + str(kit / "Lib" / sdk.name / "um/x64"),
+        "d3d9.lib", "d3d11.lib", "d3d10.lib", "d3d10_1.lib", "dxgi.lib", "user32.lib", "kernel32.lib", "gdi32.lib", "/Brepro",
+    ], cwd=ROOT, check=True)
+    return exe
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--distro", default="Debian", help="WSL distribution with the image tools and QEMU")
+    parser.add_argument("--reuse-build", action="store_true", help="Reuse an up-to-date scripts/build.py build")
+    parser.add_argument("--coverage", choices=("reference", "gen6"), help="Exercise reference tiles or Gen6 fallback on QEMU")
+    parser.add_argument("--record", action="store_true", help="Encode the QEMU cube frames with host FFmpeg")
+    parser.add_argument("--capture", action="store_true", help="Save the bars, instances, grids and final Direct3D desktop under target/d3d11-lab")
+    args = parser.parse_args()
+    if not args.reuse_build:
+        subprocess.run([sys.executable, "-B", "scripts/build.py"], cwd=ROOT, check=True)
+    wsl = ["wsl", "-d", args.distro, "--", "python3", "-B"]
+    OUT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        work = Path(directory)
+        tree = work / "tree"
+        tree.mkdir()
+        exe = compile_probe(tree)
+        digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+        version = subprocess.check_output(["cmd.exe", "/d", "/c", "ver"], text=True).strip()
+        key = hashlib.sha256((digest + version).encode()).hexdigest()[:20]
+        reference = OUT / f"windows-{key}.txt"
+        print(version, "x64", digest, flush=True)
+        if not reference.exists():
+            result = subprocess.run([exe], cwd=work, capture_output=True, timeout=60)
+            if result.returncode:
+                raise RuntimeError(result.stdout.decode(errors="replace"))
+            reference.write_bytes(result.stdout)
+        instrumentation = []
+        if args.coverage:
+            feature = args.coverage + "-coverage"
+            dll, _ = runtime.compile_runtime("x64", OUT / feature / "runtime", features=(feature,))
+            instrumentation = ["--dev-lab", "--d3d11-lab-runtime", dll.relative_to(ROOT).as_posix()]
+        iso = work / "probe.iso"
+
+        def relative(path):
+            return path.relative_to(ROOT).as_posix()
+
+        subprocess.run([*wsl, "scripts/image.py", ".", "--fixture-tree", relative(tree),
+                        *instrumentation, "--output", relative(iso)], cwd=ROOT, check=True)
+        frames = work / "frames"
+        capture = OUT / (work.name + "-d3d.png")
+        subprocess.run([*wsl, "scripts/verify_compositor.py", relative(iso),
+                        "--d3d-reference", relative(reference),
+                        *(["--coverage", args.coverage] if args.coverage else []),
+                        *(["--d3d-frames", relative(frames)] if args.record else []),
+                        *(["--d3d-capture", relative(capture)] if args.capture else [])], cwd=ROOT, check=True)
+        if args.capture:
+            print("Compute capture", capture.with_name(capture.stem + "-bars.png"))
+            print("Instances capture", capture.with_name(capture.stem + "-instances.png"))
+            print("Combined textures capture", capture.with_name(capture.stem + "-combined.png"))
+            print("Dependent texture capture", capture.with_name(capture.stem + "-uv.png"))
+            print("Biased offset capture", capture.with_name(capture.stem + "-offset.png"))
+            print("Mirror and border capture", capture.with_name(capture.stem + "-address.png"))
+            print("Mixed filter capture", capture.with_name(capture.stem + "-mm.png"))
+            print("Texture array capture", capture.with_name(capture.stem + "-array.png"))
+            print("Array render target capture", capture.with_name(capture.stem + "-rt.png"))
+            print("ID grid capture", capture.with_name(capture.stem + "-ids.png"))
+            print("Vertex texture capture", capture.with_name(capture.stem + "-texels.png"))
+            print("Filtered grid capture", capture.with_name(capture.stem + "-filtered.png"))
+            print("Texture dimensions capture", capture.with_name(capture.stem + "-dimensions.png"))
+            print("Vertex fetch capture", capture.with_name(capture.stem + "-fetch.png"))
+            print("Combined creation capture", capture.with_name(capture.stem + "-create.png"))
+            print("Direct3D 10 capture", capture.with_name(capture.stem + "-ten.png"))
+            print("Direct3D 10.1 capture", capture.with_name(capture.stem + "-ten1.png"))
+            print("Desktop capture", capture)
+        if args.record:
+            movie = OUT / (work.name + "-cube.gif")
+            subprocess.run(["ffmpeg", "-v", "error", "-n", "-framerate", "16",
+                            "-i", frames / "%02d.png", "-filter_complex",
+                            "crop=320:240:344:244,split[a][b];[a]palettegen[p];[b][p]paletteuse",
+                            "-loop", "0", movie], check=True)
+            print("Cube recording", movie)
+
+
+if __name__ == "__main__":
+    main()

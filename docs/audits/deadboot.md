@@ -16,11 +16,11 @@ authenticate the kernel or modules. Secure Boot signing is unsupported.
 
 On the standard ISO, the first row starts after five seconds. **Up** or
 **Down** cancels the timer and wraps at either end. **Enter** starts the
-highlighted row. **Left** and **Right** cycle desktop resolutions and pause
-the timer. **L** selects 1366 by 768. **D** pauses startup and shows the
-EDID preference, menu geometry, firmware mode count and requested sizes.
-Return with **D** or **Enter**. **W** starts the last entry immediately
-from any menu row and is ignored on the details page.
+highlighted row. The loader chooses the firmware mode automatically.
+Change the desktop resolution in [Display Properties](../HARDWARE.md#desktop-display).
+**W** starts the last entry immediately from any menu row. **E**
+boots with `verbose-boot ehci-usb` for [experimental EHCI USB](../HARDWARE.md#experimental-ehci-usb).
+This shortcut leaves experimental USB writes disabled.
 
 | Selection | Standard kernel command line | Expected behavior |
 | --- | --- | --- |
@@ -35,8 +35,11 @@ eligible devices plugged in later. A normal reboot restores read-only USB
 access. See [eligibility and limits](../HARDWARE.md#experimental-usb-fat32-writes).
 
 The [image builder](../../scripts/image.py) can supply a different default
-command for verification. A `--fixture-tree` image sets the timeout to zero
-and skips the menu. Use the standard image for the interactive checks below.
+command for verification. With `--fixture-tree` alone, DeadBoot skips the
+menu and starts immediately in the first working graphics mode. Adding
+`--dev-lab` keeps the five-second menu. On that image, **W** also enables
+development mode, loader tracing and EHCI. Use the standard image for the
+interactive checks below.
 
 ## Verification
 
@@ -91,6 +94,9 @@ that the process exits and its mappings are retired. Success means ten
 `Passed` lines and a zero exit status from the runner. The write case tests
 selection only. It performs no USB write test.
 
+Use [the EHCI checks](ehci.md) to exercise USB 2.0 input with a single
+controller, two controllers and the boot checkpoint on both firmware paths.
+
 ### Widescreen checks
 
 Run the command again with `--wide`. This selects a separate four-case
@@ -99,16 +105,21 @@ All four guests boot from CD-ROM into Basic display.
 
 | Case | Requested panel | Initial desktop | Temporary desktop |
 | --- | --- | --- | --- |
-| `wide` | 1366 × 768 | 1366 × 768 via L | 1024 × 576 |
+| `wide` | 1366 × 768 | Automatic firmware mode | 1024 × 576 |
 | `scaled` | 1024 × 768 | 1024 × 768 | 1366 × 768 |
 
-The `wide` case cycles Left and Right, selects L, then checks that the
-details page ignores W and preserves the selection on return. Both cases
-compare the screenshot dimensions with the reported physical output.
-They change the desktop size in Display Properties, check that the output
-dimensions stay fixed and wait for the desktop to revert after the
-15-second confirmation timeout. Expect four `Passed` lines and exit status
-zero. See [desktop scaling](../HARDWARE.md#desktop-display) for the
+The `wide` case checks that Up and Down wrap and that Left, Right, L
+and D leave the paused menu unchanged. Both cases check the screenshot
+against the physical output. The initial desktop must match that output
+except when OVMF advertises 1366 by 768 and DISPI rounds the output
+to 1360 by 768 at 5440 bytes per row.
+
+Both cases open Advanced in Display Properties, compare the center of the
+screen before and after the report appears and press Enter to dismiss it.
+The settings view must return unchanged. They then change the desktop
+size, check that output dimensions stay fixed and wait for the desktop
+to revert after the 15-second confirmation timeout. Expect four
+`Passed` lines and exit status zero. See [desktop scaling](../HARDWARE.md#desktop-display) for the
 difference between the requested desktop and physical output.
 
 ### Optional BIOS comparison
@@ -179,6 +190,28 @@ length and label length in bytes. A UTF-8 label of 1–4088 bytes follows,
 without embedded NULs. The nonempty payload begins on the next page.
 Its length excludes zero padding to the next page boundary. The last
 padded payload must end exactly at the package length.
+
+### Desktop installation media
+
+The standard live image has an extra immutable module named `install-media`.
+Fixture images and installed systems omit it. The module starts with a
+512-byte header containing `DBINST01` and five little-endian u32 byte
+lengths. The corresponding sector-aligned payloads follow in order.
+
+1. Standalone `DBPK0001` package with a zero-second menu timeout.
+2. FAT32 disk prefix, ending immediately before the package.
+3. FAT32 suffix through the last allocated cluster.
+4. FAT16 disk prefix.
+5. FAT16 suffix.
+
+Both prefixes include the MBR, BIOS stage at LBA 4 and volume starting
+at LBA 2048. The volume includes the EFI loader and license notices.
+The [installer](../../kernel/src/io/install.rs) copies the chosen prefix
+from sector one, the shared package and the corresponding suffix. It
+flushes and compares the written sectors before writing, flushing and
+checking the MBR. A failure during this last step can leave an uncertain
+boot record. There is no rollback or secure erase. See the
+[eligible disks and installation limits](../HARDWARE.md#desktop-installer).
 
 ### Kernel entry and handoff
 
@@ -300,3 +333,87 @@ cached objects for unchanged resources and Linux mastering. Its SHA-256
 is `8ba72ec0049f370fa8d9e10fe58f77462e2799bbd6d69e6968577e90a9699d99`.
 These runs do not establish native panel timing or Ventoy behavior on
 a physical laptop.
+
+## Automatic firmware mode selection on 2026-12-15
+
+The previous Intel GGTT image failed the updated BIOS interaction check
+when Left changed the paused menu. On the automatic display image the
+BIOS and UEFI screenshots showed the five boot entries, navigation,
+countdown and EHCI shortcut. Both paths wrapped through the entries
+and ignored Left, Right, L and D with the timer paused. Two extra runs
+sent those keys during the countdown and reached the default desktop.
+
+The Windows x64 workspace suite passed 545 tests with 15 ignored.
+The loader test includes failure of the preferred mode and failure to
+restore the working mode. All ten standard boot cases and six EHCI cases
+passed under QEMU/KVM. The widescreen guests switched to 1024 by 576
+and reverted to 1280 by 720 under SeaBIOS and 1366 by 768 under OVMF.
+The OVMF output remained at 1360 by 768 with a 5440-byte stride.
+Both fixed 1024 by 768 guests also switched to a 1366 by 768 desktop
+and reverted after the timeout. These tests used standard VGA.
+
+SHA-256 of `DeadOS-0.1.471-Auto-display-test.iso`
+
+```text
+a3981e830ba39591780d7a36b845c3ea6f1aae57127be64138bde1da968b42d9
+```
+
+## Desktop installer verification on 2026-12-17
+
+The standard ISO built from the working tree identified itself as
+0.1.471. Its SHA-256 was
+`56fd5c7d9484ea90351e1cf84292cefc05bc17874dd7e0918a7213b10a7086cc`.
+
+A QEMU PC guest with standard VGA, a USB keyboard and mouse and three
+new raw disks booted the ISO. Double-clicking **Install** opened the disk
+and file system selectors. Install was disabled before selection.
+Escape cancelled the SATA confirmation with all three SHA-256 disk hashes
+unchanged. Each confirmed installation completed the copy and readback
+check. Closing setup and reopening it excluded each completed target.
+
+| Target | File system | Standalone boot |
+| --- | --- | --- |
+| 96 MiB primary ATA | FAT16 | SeaBIOS |
+| 128 MiB VirtIO | FAT32 | OVMF, Secure Boot disabled |
+| 160 MiB AHCI | FAT32 | SeaBIOS |
+
+After shutting down the live guest, each extracted system partition
+passed `fsck.fat -n`. The loader, package and DeadOS notice were readable
+through mtools. Each disk then booted by itself to the desktop under
+QEMU/KVM without the ISO. The three resulting desktop captures matched.
+The installations used QEMU software emulation. Legacy ATA transfers were
+slow under nested KVM. No physical hardware was tested.
+
+The Windows x86_64 workspace library suite passed 717 tests with 15 ignored.
+Installer tests cover stale disk metadata, minimum capacity, malformed
+payloads, failed writes, readback mismatch and boot record ordering.
+
+## AMD64 high RAM
+
+On 2026-12-17, QEMU TCG with Q35, two processors, 32 GiB of RAM and
+`max-ram-below-4g=2G` reproduced a low-only memory total on OVMF.
+Opening DxDiag from Run gave these results in MiB on the same VM.
+
+| Build | Usable | Available |
+| --- | ---: | ---: |
+| Before the high window | 2,041 | 1,869 |
+| With the high window | 32,761 | 32,587 |
+
+Adding `--high-ram --wuxga` to the DeadBoot verifier checked the same
+layout at 1920 by 1200. Both SeaBIOS and OVMF allocated the first page
+at `0x100000000` and the desktop page-table root at `0x100001000`.
+SeaBIOS reported 32,767 MiB managed and OVMF reported 32,761 MiB.
+Both passed full compositor publication, Gears motion, pause, controls
+and teardown. The ordinary `--gears` profile also passed on both firmware
+paths with 1 GiB. No data disks were attached.
+
+The kernel library suite passed 604 tests with 15 ignored. Coverage
+includes low and high shared frames with matching low address bits,
+32-bit DMA exhaustion, high contiguous runs, reservations, failed
+mapping and release. This does not test the physical XPS or write every
+page in the guest. The address limit applies to physical addresses,
+including any holes in the firmware map.
+
+The live and installation packages both contained the tested kernel.
+ISO SHA-256
+`4416fd5e8d4607ff86b4a791e2b4fd4d9a1adaccaffc23ffcab1ffe81ecb7c1b`.

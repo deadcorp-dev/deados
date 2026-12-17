@@ -1,13 +1,17 @@
-//! Direct3D 9 over the CPU. One HAL adapter drives a windowed device with
-//! the fixed-function subset that 2D presenters use: 32-bit RGB surfaces,
-//! FVF vertices, one texture stage, alpha blending, scissoring and GDI
-//! presentation. Interfaces follow the published d3d9.h declarations;
-//! behavior follows Microsoft's Direct3D 9 documentation. Shaders, depth
-//! buffers, lighting, index buffers, state blocks, queries and full-screen
-//! swap chains report failure.
+//! Windowed Direct3D 9. One HAL adapter supports indexed fixed-function
+//! draws, depth and stencil, one texture stage, limited Shader Model 2 shading and
+//! GDI presentation. Interfaces follow d3d9.h. Spotlights,
+//! state blocks and full-screen swap chains report failure.
+mod child;
+mod declaration;
+mod depth;
 mod device;
+mod frequency;
+mod lighting;
+mod queries;
 mod raster;
 mod resource;
+mod shader;
 
 use crate::Handle;
 use alloc::alloc::{Layout, alloc, dealloc};
@@ -18,6 +22,7 @@ use core::{
 use deados_bindings::d3d9::*;
 pub(crate) use device::Device;
 
+const STREAMS: usize = 16;
 type Guid = [u8; 16];
 pub(super) const OK: i32 = 0;
 pub(super) const NO_INTERFACE: i32 = 0x80004002u32 as i32;
@@ -40,6 +45,7 @@ pub(super) const RESOURCE: Guid = crate::guid(0x05eec05d_8f7d_4362_b999_d1baf357
 pub(super) const BASE_TEXTURE: Guid = crate::guid(0x580ca87e_1d3c_4d54_991d_b7d3e3c298ce);
 pub(super) const TEXTURE: Guid = crate::guid(0x85c31227_3de5_4f00_9b3a_f11ac38c18b5);
 pub(super) const SURFACE: Guid = crate::guid(0x0cfbaf3a_9ff6_429a_99b3_a2796af8b89b);
+pub(super) const INDEX_BUFFER: Guid = crate::guid(0x7c9dd65e_d3f7_4529_acee_785830acde35);
 pub(super) const VERTEX_BUFFER: Guid = crate::guid(0xb64bb1b5_fd70_4df6_bf91_19d0a12455e3);
 pub(super) const SWAP_CHAIN: Guid = crate::guid(0x794950f2_adfc_458a_905e_10a10b0b503b);
 // Stable identity for the single DeadOS adapter.
@@ -48,17 +54,52 @@ const ADAPTER_ID: Guid = crate::guid(0x6b0e6a0d_3a1f_4c55_9d2e_5f6a1d3b9c41);
 pub(super) const FMT_UNKNOWN: u32 = 0;
 pub(super) const FMT_A8R8G8B8: u32 = 21;
 pub(super) const FMT_X8R8G8B8: u32 = 22;
+const FMT_R5G6B5: u32 = 23;
+const FMT_X1R5G5B5: u32 = 24;
+const FMT_A1R5G5B5: u32 = 25;
+const FMT_A4R4G4B4: u32 = 26;
+
+fn packed_color(format: u32) -> bool {
+    matches!(
+        format,
+        FMT_R5G6B5 | FMT_X1R5G5B5 | FMT_A1R5G5B5 | FMT_A4R4G4B4
+    )
+}
+pub(super) const FMT_D24S8: u32 = 75;
+pub(super) const FMT_D24X8: u32 = 77;
+pub(super) const FMT_D16: u32 = 80;
 pub(super) const FMT_VERTEXDATA: u32 = 100;
+pub(super) const FMT_INDEX16: u32 = 101;
+pub(super) const FMT_INDEX32: u32 = 102;
 pub(super) const HAL: u32 = 1;
 pub(super) const POOL_DEFAULT: u32 = 0;
 pub(super) const POOL_MANAGED: u32 = 1;
 pub(super) const POOL_SYSTEMMEM: u32 = 2;
 pub(super) const POOL_SCRATCH: u32 = 3;
 pub(super) const USAGE_RENDERTARGET: u32 = 0x1;
+pub(super) const USAGE_DEPTHSTENCIL: u32 = 2;
 pub(super) const USAGE_DYNAMIC: u32 = 0x200;
+pub(super) const USAGE_AUTOGEN: u32 = 0x400;
+const QUERY_SRGB_READ: u32 = 0x0001_0000;
+const QUERY_SRGB_WRITE: u32 = 0x0004_0000;
 pub(super) const RTYPE_SURFACE: u32 = 1;
 pub(super) const RTYPE_TEXTURE: u32 = 3;
 pub(super) const RTYPE_VERTEXBUFFER: u32 = 6;
+pub(super) const RTYPE_INDEXBUFFER: u32 = 7;
+
+pub(super) fn depth_format(format: u32) -> bool {
+    matches!(format, FMT_D16 | FMT_D24X8 | FMT_D24S8)
+}
+
+fn compression(format: u32) -> Option<deados_softgl::BlockFormat> {
+    use deados_softgl::BlockFormat::*;
+    match &format.to_le_bytes() {
+        b"DXT1" => Some(Bc1),
+        b"DXT2" | b"DXT3" => Some(Bc2),
+        b"DXT4" | b"DXT5" => Some(Bc3),
+        _ => None,
+    }
+}
 
 pub(super) fn color_format(format: u32) -> bool {
     matches!(format, FMT_A8R8G8B8 | FMT_X8R8G8B8)
@@ -98,19 +139,6 @@ pub(super) unsafe extern "system" fn no7(
     INVALID
 }
 pub(super) unsafe extern "system" fn no8(
-    _: usize,
-    _: usize,
-    _: usize,
-    _: usize,
-    _: usize,
-    _: usize,
-    _: usize,
-    _: usize,
-) -> i32 {
-    INVALID
-}
-pub(super) unsafe extern "system" fn no9(
-    _: usize,
     _: usize,
     _: usize,
     _: usize,
@@ -198,7 +226,7 @@ pub(super) fn caps() -> Caps {
     Caps {
         device_type: HAL,
         adapter_ordinal: 0,
-        caps2: 0x2000_0000,                  // DYNAMICTEXTURES
+        caps2: 0x6000_0000,                  // DYNAMICTEXTURES | CANAUTOGENMIPMAP
         caps3: 0x0000_0300,                  // COPY_TO_VIDMEM | COPY_TO_SYSTEMMEM
         presentation_intervals: 0x8000_0001, // IMMEDIATE | ONE
         // EXECUTESYSTEMMEMORY, TLVERTEXSYSTEMMEMORY, TEXTURESYSTEMMEMORY,
@@ -207,18 +235,20 @@ pub(super) fn caps() -> Caps {
         // the CPU; the bits describe the supported fixed-function model.
         dev_caps: 0x0009_ad50,
         // CULLNONE | CULLCW | CULLCCW | COLORWRITEENABLE | BLENDOP |
-        // SEPARATEALPHABLEND
-        primitive_misc_caps: 0x0002_08f0,
-        raster_caps: 0x0100_0000, // SCISSORTEST
+        // SEPARATEALPHABLEND | POSTBLENDSRGBCONVERT
+        primitive_misc_caps: 0x0022_08f0,
+        raster_caps: 0x0100_2010, // SCISSORTEST | MIPMAPLODBIAS | ZTEST
+        z_cmp_caps: 0xff,
+        stencil_caps: 0x1ff, // All eight operations and TWOSIDED
         src_blend_caps: blend,
         dest_blend_caps: blend,
         alpha_cmp_caps: 0xff,
         shade_caps: 0x0000_4008, // COLORGOURAUDRGB | ALPHAGOURAUDBLEND
-        // PERSPECTIVE | ALPHA; no power-of-two or square restriction.
-        texture_caps: 0x5,
-        texture_filter_caps: 0x0301_0300,
+        // PERSPECTIVE | ALPHA | MIPMAP; no power-of-two or square restriction.
+        texture_caps: 0x4005,
+        texture_filter_caps: 0x0303_0300,
         texture_address_caps: 0x1f,
-        line_caps: 0xd, // TEXTURE | BLEND | ALPHACMP
+        line_caps: 0xf, // TEXTURE | ZTEST | BLEND | ALPHACMP
         max_texture_width: resource::MAX_EXTENT,
         max_texture_height: resource::MAX_EXTENT,
         max_texture_repeat: 8192,
@@ -235,10 +265,12 @@ pub(super) fn caps() -> Caps {
         texture_op_caps: 0x0000_beff,
         max_texture_blend_stages: 1,
         max_simultaneous_textures: 1,
+        max_active_lights: lighting::COUNT as u32,
+        vertex_processing_caps: 0x8, // D3DVTXPCAPS_DIRECTIONALLIGHTS
         max_point_size: 1.0,
         max_primitive_count: 0x00ff_ffff,
         max_vertex_index: 0x00ff_ffff,
-        max_streams: 1,
+        max_streams: STREAMS as u32,
         max_stream_stride: 255,
         master_adapter_ordinal: 0,
         adapter_ordinal_in_group: 0,
@@ -369,9 +401,43 @@ unsafe extern "system" fn check_format(
     if adapter != 0 {
         return INVALID;
     }
+    if kind == HAL
+        && display == FMT_X8R8G8B8
+        && rtype == RTYPE_SURFACE
+        && usage == USAGE_DEPTHSTENCIL
+        && depth_format(format)
+    {
+        return OK;
+    }
+    if kind == HAL
+        && display == FMT_X8R8G8B8
+        && rtype == RTYPE_TEXTURE
+        && (compression(format).is_some() || packed_color(format))
+        && usage & !(USAGE_DYNAMIC | USAGE_AUTOGEN | QUERY_SRGB_READ | 0x0002_0000 | 0x0020_0000)
+            == 0
+    {
+        // D3DOK_NOAUTOGEN permits creation with just one level.
+        return if usage & USAGE_AUTOGEN != 0 {
+            0x0876_086f
+        } else {
+            OK
+        };
+    }
     // RENDERTARGET, DYNAMIC, QUERY_FILTER,
     // QUERY_POSTPIXELSHADER_BLENDING and QUERY_WRAPANDMIP.
-    let allowed = USAGE_RENDERTARGET | USAGE_DYNAMIC | 0x0002_0000 | 0x0008_0000 | 0x0020_0000;
+    let autogen = if rtype == RTYPE_TEXTURE {
+        USAGE_AUTOGEN
+    } else {
+        0
+    };
+    let allowed = autogen
+        | USAGE_RENDERTARGET
+        | USAGE_DYNAMIC
+        | QUERY_SRGB_WRITE
+        | QUERY_SRGB_READ
+        | 0x0002_0000
+        | 0x0008_0000
+        | 0x0020_0000;
     if kind == HAL
         && display == FMT_X8R8G8B8
         && matches!(rtype, RTYPE_SURFACE | RTYPE_TEXTURE)
@@ -395,7 +461,7 @@ unsafe extern "system" fn check_multisample(
     if adapter != 0 {
         return INVALID;
     }
-    if kind != HAL || !color_format(format) || samples != 0 {
+    if kind != HAL || !(color_format(format) || depth_format(format)) || samples != 0 {
         return NOT_AVAILABLE;
     }
     if !quality.is_null() {
@@ -486,12 +552,19 @@ static DIRECT3D_METHODS: [Method; 17] = [
 unsafe extern "system" fn check_depth(
     _: *mut Direct3D,
     adapter: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
+    kind: u32,
+    display: u32,
+    target: u32,
+    depth: u32,
 ) -> i32 {
-    if adapter != 0 { INVALID } else { NOT_AVAILABLE }
+    if adapter != 0 {
+        INVALID
+    } else if kind == HAL && display == FMT_X8R8G8B8 && color_format(target) && depth_format(depth)
+    {
+        OK
+    } else {
+        NOT_AVAILABLE
+    }
 }
 
 pub(super) unsafe fn add_d3d(this: *mut Direct3D) {
@@ -514,4 +587,37 @@ pub unsafe extern "system" fn Direct3DCreate9(version: u32) -> *mut Direct3D {
         }
         this
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DXVA2CreateDirect3DDeviceManager9(
+    _reset: *mut u32,
+    out: *mut usize,
+) -> u32 {
+    if out.is_null() || _reset.is_null() {
+        return 0x80070057;
+    }
+    unsafe { out.write(0) }
+    0x80041003
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DXVA2CreateVideoService(
+    _device: usize,
+    _iid: *const u32,
+    out: *mut usize,
+) -> u32 {
+    if out.is_null() {
+        return 0x80070057;
+    }
+    unsafe { out.write(0) }
+    0x80041003
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Direct3DCreate9Ex(_version: u32, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return 0x8876086cu32 as i32;
+    }
+    unsafe { out.write(0) }
+    NOT_AVAILABLE
 }

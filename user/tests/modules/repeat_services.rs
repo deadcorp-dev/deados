@@ -24,8 +24,36 @@ const fn wide<const N: usize>(s: &[u8; N]) -> [u16; N] {
     a
 }
 
+#[repr(C)]
+struct Position {
+    window: Handle,
+    after: Handle,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: u32,
+}
+
 static mut NOTICES: u32 = 0;
+static mut VISIBILITY: u32 = 0;
 unsafe extern "system" fn client(w: Handle, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == 0x47 && lp != 0 {
+        unsafe {
+            let p = &*(lp as *const Position);
+            if p.flags & 0xc0 != 0 {
+                let mut r = Rect::default();
+                require(p.window == w && GetWindowRect(w, &mut r) != 0, 10);
+                require(
+                    (p.x, p.y, p.width, p.height) == (r.left, r.top, r.right - r.left, r.bottom - r.top),
+                    11,
+                );
+                let flag = if IsWindowVisible(w) != 0 { 0x40 } else { 0x80 };
+                require(p.flags & 0xc3 == flag | 3, 12);
+                VISIBILITY = VISIBILITY * 256 + flag;
+            }
+        }
+    }
     if matches!(msg, 0x47 | 3 | 5) {
         unsafe {
             NOTICES |= match msg {
@@ -99,6 +127,15 @@ pub extern "C" fn start() -> ! {
         NOTICES = 0;
         require(SetWindowPos(w, null_mut(), 40, 48, 252, 131, 0x14) != 0, 9);
         require(NOTICES == 0, 7);
+        // Visibility changes are synchronous even with unchanged geometry.
+        // A repeated call must not announce a second transition.
+        for mode in [4, 1, 5] {
+            VISIBILITY = 0;
+            require(ShowWindow(w, mode) == 0 && VISIBILITY == 0x40, 13);
+            require(ShowWindow(w, mode) != 0 && VISIBILITY == 0x40, 14);
+            require(ShowWindow(w, 0) != 0 && VISIBILITY == 0x4080, 15);
+            require(ShowWindow(w, 0) == 0 && VISIBILITY == 0x4080, 16);
+        }
         let line = GetCommandLineW();
         if *line.add(lstrlenW(line) as usize - 1) == b'+' as u16 {
             ShowWindow(w, 5);

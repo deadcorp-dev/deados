@@ -114,3 +114,31 @@ pub unsafe extern "system" fn NetUserGetInfo(
     unsafe { out.write(ptr::null_mut()) };
     50
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NetShareEnum(
+    server: *const u16,
+    level: u32,
+    buffer: *mut *mut u8,
+    _preferred: u32,
+    read: *mut u32,
+    total: *mut u32,
+    _resume: *mut u32,
+) -> u32 {
+    if buffer.is_null() || read.is_null() || total.is_null() {
+        return 87;
+    }
+    unsafe {
+        buffer.write(ptr::null_mut());
+        read.write(0);
+        total.write(0)
+    }
+    if !matches!(level, 0 | 1 | 2 | 502 | 503) {
+        return 124;
+    }
+    if !server.is_null() && unsafe { server.read() } != 0 {
+        return 50;
+    }
+    // No Server service is installed on the standalone workstation.
+    2114
+}

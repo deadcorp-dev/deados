@@ -280,3 +280,88 @@ pub unsafe extern "system" fn BCryptVerifySignature(
 ) -> u32 {
     HANDLE
 }
+
+// No cipher or key-agreement object can be created by this hash-only
+// provider. Do not copy data, publish lengths or produce derived material.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn BCryptSetProperty(
+    h: usize,
+    _: *const u16,
+    _: *const u8,
+    _: u32,
+    _: u32,
+) -> u32 {
+    access(|table| {
+        table.find(h)?;
+        Err(UNSUPPORTED)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn BCryptImportKey(
+    _: usize,
+    _: usize,
+    _: *const u16,
+    _: *mut usize,
+    _: *mut u8,
+    _: u32,
+    _: *const u8,
+    _: u32,
+    _: u32,
+) -> u32 {
+    UNSUPPORTED
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn BCryptEncrypt(
+    _: usize,
+    _: *const u8,
+    _: u32,
+    _: *const c_void,
+    _: *mut u8,
+    _: u32,
+    _: *mut u8,
+    _: u32,
+    _: *mut u32,
+    _: u32,
+) -> u32 {
+    HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn BCryptDecrypt(
+    _: usize,
+    _: *const u8,
+    _: u32,
+    _: *const c_void,
+    _: *mut u8,
+    _: u32,
+    _: *mut u8,
+    _: u32,
+    _: *mut u32,
+    _: u32,
+) -> u32 {
+    HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn BCryptSecretAgreement(
+    _: usize,
+    _: usize,
+    _: *mut usize,
+    _: u32,
+) -> u32 {
+    HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn BCryptDeriveKey(
+    _: usize,
+    _: *const u16,
+    _: *const c_void,
+    _: *mut u8,
+    _: u32,
+    _: *mut u32,
+    _: u32,
+) -> u32 {
+    HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn BCryptDestroySecret(_: usize) -> u32 {
+    HANDLE
+}

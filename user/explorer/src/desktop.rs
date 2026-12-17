@@ -8,15 +8,31 @@ use win32::{runtime::wide, *};
 
 const WIDTH: i32 = 96;
 const ROW: i32 = 76;
-const ITEMS: [(Icon, &str); 4] = [
+const ITEMS: [(Icon, &str); 5] = [
     (Icon::Computer, "My Computer"),
     (Icon::Network, "My Network Places"),
     (Icon::RecycleBin, "Recycle Bin"),
     (Icon::CommandPrompt, "Command Prompt"),
+    (Icon::Install, "Install"),
 ];
+static mut COUNT: usize = ITEMS.len() - 1;
+
+pub unsafe fn show_installer() {
+    unsafe {
+        if shell32::SHDesktopService(shell32::HOST_INSTALL, 0, 0) == 1 {
+            COUNT = ITEMS.len();
+            InvalidateRect(WINDOW, null(), 0);
+        }
+    }
+}
+
 static mut SELECTED: Option<usize> = None;
 static mut WINDOW: Handle = null_mut();
 static mut CURRENT: Option<Preferences> = None;
+
+pub fn window() -> Handle {
+    unsafe { WINDOW }
+}
 
 pub fn current() -> Preferences {
     unsafe {
@@ -63,7 +79,7 @@ fn item_at(x: i32, y: i32) -> Option<usize> {
         return None;
     }
     let item = (y / ROW) as usize;
-    (item < ITEMS.len() && (6..62).contains(&(y % ROW)) && (7..WIDTH - 7).contains(&x))
+    (item < unsafe { COUNT } && (6..62).contains(&(y % ROW)) && (7..WIDTH - 7).contains(&x))
         .then_some(item)
 }
 
@@ -71,12 +87,12 @@ fn item_at(x: i32, y: i32) -> Option<usize> {
 // licenses/reactos/NOTICE.md for the desktop version layout reference.
 unsafe fn paint_version(dc: Handle, client: &Rect, prefs: &Preferences) {
     const INSET: i32 = 5;
-    const PRODUCT: &str = concat!("DeadOS ", env!("CARGO_PKG_VERSION"), "-x86_64");
+    let mut product = win32::text::Text::<{ "DeadOS ".len() + branding::RELEASE.len() }>::new();
+    product.push("DeadOS ").push(branding::RELEASE);
     let mut build = win32::text::Text::<128>::new();
     build
         .push("Build ")
         .push(option_env!("DEADOS_RELEASE_ID").unwrap_or("unversioned-development-build"));
-    let product = win32::text::wide::<{ PRODUCT.len() }>(PRODUCT);
     let rgb = branding::wallpaper::COLORS[prefs.color];
     let light = (rgb >> 16 & 255) + (rgb >> 8 & 255) + (rgb & 255) > 3 * 128;
     let ink = if prefs.background == 0 && light {
@@ -89,7 +105,7 @@ unsafe fn paint_version(dc: Handle, client: &Rect, prefs: &Preferences) {
     // Lay out from the bottom so neither line relies on a fixed font height.
     for (text, font) in [
         (build.as_units(), unsafe { GetStockObject(17) }),
-        (product.as_slice(), crate::paint::caption_font()),
+        (product.as_units(), crate::paint::caption_font()),
     ] {
         let old_font = unsafe { SelectObject(dc, font) };
         let mut size = Size::default();
@@ -161,7 +177,7 @@ unsafe fn paint(window: Handle) {
         }
         let old = SelectObject(dc, GetStockObject(17));
         let mode = SetBkMode(dc, 1);
-        for (index, (icon, label)) in ITEMS.into_iter().enumerate() {
+        for (index, (icon, label)) in ITEMS.into_iter().take(COUNT).enumerate() {
             let y = index as i32 * ROW;
             let mut pixels = [0u32; 32 * 32];
             desktop::render(icon, 0xff00ff, &mut pixels);
@@ -243,6 +259,10 @@ unsafe fn open(window: Handle, item: usize) {
                 crate::computer::open_bin();
                 return;
             }
+            Icon::Install => {
+                crate::install::open();
+                return;
+            }
             Icon::CommandPrompt => {
                 crate::launch("cmd.exe");
                 return;
@@ -273,9 +293,11 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
             }
             WM_RBUTTONUP => {
                 let (x, y) = win32::gui::coordinates(lp);
-                SELECTED = item_at(x, y);
+                let item = item_at(x, y);
+                SELECTED = item;
                 InvalidateRect(window, null(), 0);
-                crate::menu::desktop_context(window, x, y);
+                let computer = item.is_some_and(|i| matches!(ITEMS[i].0, Icon::Computer));
+                crate::menu::desktop_context(window, x, y, computer);
                 0
             }
             0x201 | 0x203 => {

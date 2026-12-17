@@ -226,3 +226,169 @@ pub unsafe extern "system" fn ToUnicode(
 ) -> i32 {
     unsafe { ToUnicodeEx(key, scan, state, buffer, count, flags, 0) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SendInput(
+    count: u32,
+    inputs: *const core::ffi::c_void,
+    size: i32,
+) -> u32 {
+    // Hardware events are routed by the session. Posting a window message
+    // would not update the global input state required by SendInput.
+    let expected = if cfg!(target_pointer_width = "64") {
+        40
+    } else {
+        28
+    };
+    let error = if count == 0 || inputs.is_null() || size != expected {
+        87
+    } else {
+        50
+    };
+    unsafe { SetLastError(error) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn keybd_event(_key: u8, _scan: u8, _flags: u32, _extra: usize) {
+    // This session has no injected input path, as for SendInput.
+    unsafe { SetLastError(50) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetKeyNameTextW(param: i32, out: *mut u16, count: i32) -> i32 {
+    if out.is_null() || count <= 0 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let code = ((param >> 16) & 255) as usize;
+    let key = if param & (1 << 24) != 0 {
+        EXTENDED.get(code)
+    } else {
+        PLAIN.get(code)
+    }
+    .copied()
+    .unwrap_or(0);
+    let generic = param & (1 << 25) != 0;
+    let single = [key];
+    let name: &[u8] = match key {
+        b'A'..=b'Z' | b'0'..=b'9' => &single,
+        8 => b"Backspace",
+        9 => b"Tab",
+        13 => b"Enter",
+        20 => b"Caps Lock",
+        27 => b"Esc",
+        32 => b"Space",
+        33 => b"Page Up",
+        34 => b"Page Down",
+        35 => b"End",
+        36 => b"Home",
+        37 => b"Left",
+        38 => b"Up",
+        39 => b"Right",
+        40 => b"Down",
+        45 => b"Insert",
+        46 => b"Delete",
+        0xa1 if !generic => b"Right Shift",
+        0xa0 | 0xa1 => b"Shift",
+        0xa3 if !generic => b"Right Ctrl",
+        0xa2 | 0xa3 => b"Ctrl",
+        0xa5 if !generic => b"Right Alt",
+        0xa4 | 0xa5 => b"Alt",
+        0x70..=0x7b => [
+            &b"F1"[..],
+            b"F2",
+            b"F3",
+            b"F4",
+            b"F5",
+            b"F6",
+            b"F7",
+            b"F8",
+            b"F9",
+            b"F10",
+            b"F11",
+            b"F12",
+        ][(key - 0x70) as usize],
+        _ => b"",
+    };
+    let n = name.len().min(count as usize - 1);
+    unsafe {
+        for (i, &c) in name[..n].iter().enumerate() {
+            out.add(i).write(c as u16)
+        }
+        out.add(n).write(0)
+    }
+    n as i32
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn MapVirtualKeyA(code: u32, kind: u32) -> u32 {
+    MapVirtualKeyW(code, kind)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ToAsciiEx(
+    key: u32,
+    scan: u32,
+    state: *const u8,
+    out: *mut u16,
+    flags: u32,
+    layout: Handle,
+) -> i32 {
+    if out.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut ch = 0;
+    let count = unsafe { ToUnicodeEx(key, scan, state, &mut ch, 1, flags, layout) };
+    if count == 1 {
+        let b = char::from_u32(u32::from(ch)).map_or(b'?', crate::nls::codepage::encode_scalar);
+        unsafe { out.write(u16::from(b)) }
+    }
+    count
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ToAscii(
+    key: u32,
+    scan: u32,
+    state: *const u8,
+    out: *mut u16,
+    flags: u32,
+) -> i32 {
+    unsafe { ToAsciiEx(key, scan, state, out, flags, 0) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ActivateKeyboardLayout(layout: Handle, flags: u32) -> Handle {
+    if flags & !0x40000100 != 0 || !matches!(layout, 0 | 1 | US) {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    US
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LoadKeyboardLayoutA(name: *const u8, flags: u32) -> Handle {
+    if name.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    for (i, b) in b"00000409\0".iter().enumerate() {
+        if unsafe { name.add(i).read() } != *b {
+            unsafe { SetLastError(1811) };
+            return 0;
+        }
+    }
+    if flags & !0x4000019b != 0 {
+        unsafe { SetLastError(1004) };
+        return 0;
+    }
+    US
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn mouse_event(
+    _flags: u32,
+    _dx: u32,
+    _dy: u32,
+    _data: u32,
+    _extra: usize,
+) {
+    unsafe { SetLastError(50) }
+}

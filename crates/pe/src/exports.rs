@@ -83,6 +83,33 @@ impl<'a> File<'a> {
         }
         Ok(())
     }
+    /// Check the PE name pointer ordering once for repeated import resolution.
+    /// Keep linear lookup for malformed or nonstandard tables so an unused
+    /// bad entry cannot prevent a successful earlier lookup or ordinal lookup.
+    pub fn prepare_exports(mut self) -> Self {
+        self.sorted_exports = self.names_are_sorted().unwrap_or(false);
+        self
+    }
+
+    fn names_are_sorted(&self) -> Result<bool, Error> {
+        let directory = self.directory(0).ok_or(Error::Unresolved)?;
+        let metadata = self.at_rva(directory.rva, 40)?;
+        let count = u32_at(metadata, 24)? as usize;
+        if count > 65536 || self.trace.is_some() {
+            return Ok(false);
+        }
+        let names = self.at_rva(u32_at(metadata, 32)?, count * 4)?;
+        let mut previous = None;
+        for i in 0..count {
+            let name = self.string_at(u32_at(names, i * 4)?)?;
+            if previous.is_some_and(|p| p >= name) {
+                return Ok(false);
+            }
+            previous = Some(name);
+        }
+        Ok(true)
+    }
+
     pub fn export(&self, symbol: Symbol<'_>) -> Result<Export<'a>, Error> {
         let directory = self.directory(0).ok_or(Error::Unresolved)?;
         let metadata = self.at_rva(directory.rva, 40)?;
@@ -100,14 +127,23 @@ impl<'a> File<'a> {
             Symbol::Name(name) => {
                 let names = self.at_rva(u32_at(metadata, 32)?, name_count as usize * 4)?;
                 let ordinals = self.at_rva(u32_at(metadata, 36)?, name_count as usize * 2)?;
-                let mut found = None;
-                for index in 0..name_count as usize {
-                    if self.string_at(u32_at(names, index * 4)?)? == name {
-                        found = Some(u32::from(u16_at(ordinals, index * 2)?));
-                        break;
+                let mut low = 0;
+                let mut high = name_count as usize;
+                loop {
+                    if low == high {
+                        return Err(Error::Unresolved);
+                    }
+                    let i = if self.sorted_exports { (low + high) / 2 } else { low };
+                    let candidate = self.string_at(u32_at(names, i * 4)?)?;
+                    if candidate == name {
+                        break u32::from(u16_at(ordinals, i * 2)?);
+                    }
+                    if self.sorted_exports && candidate > name {
+                        high = i;
+                    } else {
+                        low = i + 1;
                     }
                 }
-                found.ok_or(Error::Unresolved)?
             }
         };
         if index >= function_count {

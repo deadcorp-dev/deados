@@ -1,4 +1,4 @@
-//! Hardware random source shared by RPC, CryptoAPI and CNG.
+//! Shared hardware random source with an opt-in private lab fallback.
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{__cpuid, _rdrand32_step};
 #[cfg(target_arch = "x86_64")]
@@ -7,9 +7,21 @@ use core::arch::x86_64::{__cpuid, _rdrand32_step};
 pub(crate) fn fill(bytes: &mut [u8]) -> bool {
     // Both PE machines execute on the AMD64 profile. An advertised RDRAND
     // supplies private random bits on hardware or through the VM CPU model.
-    // A missing feature or exhausted retries reports failure.
+    // Exhausted hardware retries report failure.
     if __cpuid(1).ecx & (1 << 30) == 0 {
-        return false;
+        // A private development guest can have a provisioned, boot-only
+        // generator. The kernel refuses this service on normal images.
+        return bytes.chunks_mut(32).all(|part| unsafe {
+            crate::arch::service(
+                deados_abi::LAB_SERVICE,
+                &[
+                    deados_abi::LAB_RANDOM,
+                    0,
+                    part.as_mut_ptr() as u64,
+                    part.len() as u64,
+                ],
+            ) == part.len() as u64
+        });
     }
     for word in bytes.chunks_mut(4) {
         let mut value = 0u32;

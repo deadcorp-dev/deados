@@ -1,11 +1,16 @@
 //! Shared hashing and data protection primitives.
 #![no_std]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub mod aes;
+pub mod digest;
+pub mod drbg;
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
     not(target_os = "none")
 ))]
-pub mod aes;
-pub mod digest;
+pub mod tls;
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub mod wpa2;
 
 use digest::{Digest, SHA256};
 

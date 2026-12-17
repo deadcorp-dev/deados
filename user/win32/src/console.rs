@@ -8,8 +8,12 @@ use deados_bindings::{ConsoleScreenBufferInfo, Coord, SmallRect};
 use deados_nls::codepage::OEM_437;
 #[path = "console_codepage.rs"]
 mod codepage;
+mod legacy;
 mod input;
 mod attachment;
+pub(crate) fn inherit() {
+    attachment::inherit();
+}
 pub use input::*;
 const GLYPHS: &[u8; 4096] = include_bytes!("console_font.bin");
 const COLS: usize = 80;
@@ -540,6 +544,7 @@ pub unsafe extern "system" fn AllocConsole() -> i32 {
             return fail(e);
         }
         console().unwrap().window = window;
+        icon::builtin(window, &deados_branding::program::CONSOLE);
         input::reset();
         SetStdHandle(-10i32 as u32, INPUT);
         SetStdHandle(-11i32 as u32, OUTPUT);

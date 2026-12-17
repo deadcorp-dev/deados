@@ -1,0 +1,19 @@
+[package]
+name = "deados-triangle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compute_compare)', 'cfg(api_compare)', 'cfg(paired_compare)', 'cfg(texture_compare)'] }
+[features]
+gen6-coverage = []
+[dependencies]
+win32 = {package="deados-helpers",path="../helpers"}
+deados-startup = {path="../startup"}
+deados-abi = {path="../../crates/abi"}
+deados-softgl = {path="../softgl"}
+[[bin]]
+name = "triangle"
+path = "src/main.rs"
+test = false

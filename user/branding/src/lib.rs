@@ -1,5 +1,4 @@
-//! The DeadOS mark for DeadOS's own programs: its color and pre-rendered
-//! artwork.
+//! Shared release label, colors and artwork for DeadOS programs.
 //!
 //! The artwork comes as coverage masks rendered by scripts/render_branding.py
 //! from branding/ and the packaged OFL Selawik face; see branding/README.md. A program
@@ -9,9 +8,13 @@
 
 pub mod classic;
 pub mod desktop;
+pub mod program;
 pub mod wallpaper;
 mod start;
 mod wordmark;
+
+/// Installed OS release, including when displayed by a 32-bit process.
+pub const RELEASE: &str = concat!(env!("CARGO_PKG_VERSION"), "-x86_64");
 
 /// The DeadOS red, #A4262C, as a COLORREF (0x00BBGGRR).
 pub const RED: u32 = colorref(0xa4, 0x26, 0x2c);

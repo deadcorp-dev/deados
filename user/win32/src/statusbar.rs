@@ -490,3 +490,35 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
         }
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateStatusWindowW(
+    style: i32,
+    text: *const u16,
+    parent: Handle,
+    id: u32,
+) -> Handle {
+    if style as u32 & 0x40000000 == 0 || parent == 0 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if !unsafe { register() } {
+        return 0;
+    }
+    unsafe {
+        CreateWindowExW(
+            0,
+            CLASS.as_ptr(),
+            text,
+            style as u32,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            id as Handle,
+            0,
+            ptr::null(),
+        )
+    }
+}

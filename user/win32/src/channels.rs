@@ -107,6 +107,13 @@ pub unsafe extern "system" fn CreateNamedPipeW(
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WaitNamedPipeA(name: *const u8, timeout: u32) -> i32 {
+    match unsafe { crate::files::WideName::from_ansi(name) } {
+        Ok(name) => unsafe { WaitNamedPipeW(name.as_ptr(), timeout) },
+        Err(error) => fail(error),
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32 {
     let Some(a) = (unsafe { name_args(name) }) else {
         return fail(123);
@@ -268,20 +275,86 @@ pub unsafe extern "system" fn TransactNamedPipe(
 // the Win32 name packet used by CreateNamedPipeW.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtCreateNamedPipeFile(
-    _: *mut Handle,
-    _: u32,
-    _: *const c_void,
-    _: *mut c_void,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: *const i64,
+    output: *mut Handle,
+    access: u32,
+    attributes: *const c_void,
+    io: *mut c_void,
+    share: u32,
+    disposition: u32,
+    options: u32,
+    kind: u32,
+    read_mode: u32,
+    completion: u32,
+    instances: u32,
+    inbound: u32,
+    outbound: u32,
+    timeout: *const i64,
 ) -> u32 {
-    0xc00000bb
+    if disposition != 2
+        || options != 0
+        || kind != 0
+        || read_mode != 0
+        || completion != 0
+        || instances != 1
+        || timeout.is_null()
+    {
+        return 0xc00000bb;
+    }
+    let packet = [
+        output as u64,
+        attributes as u64,
+        io as u64,
+        u64::from(access),
+        u64::from(share),
+        u64::from(outbound) | (u64::from(inbound) << 32),
+        timeout as u64,
+    ];
+    unsafe {
+        ntdll::invoke(
+            deados_abi::CHANNEL_SERVICE,
+            deados_abi::CHANNEL_CREATE_UNNAMED,
+            packet.as_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+        ) as u32
+    }
+}
+
+pub(super) unsafe fn synchronous_io(
+    h: Handle,
+    data: *mut c_void,
+    len: u32,
+    write: bool,
+) -> (u32, u32) {
+    let mut args = [
+        data as u64,
+        u64::from(len),
+        0,
+        0,
+        0,
+        0,
+        unsafe { GetTickCount64() },
+        0,
+    ];
+    let mut done = 0u32;
+    loop {
+        let status = unsafe {
+            ntdll::invoke(
+                deados_abi::CHANNEL_SERVICE,
+                if write { 10 } else { 9 },
+                h as u64,
+                args.as_ptr() as u64,
+                &mut done as *mut u32 as u64,
+                0,
+                0,
+            )
+        } as u32;
+        if status != 0x103 {
+            return (status, done);
+        }
+        args[5] = 1;
+        unsafe { Sleep(1) };
+    }
 }

@@ -3,6 +3,47 @@ use super::{Descriptor, RELATIVE, builder::sid_size, fail};
 use core::{mem::offset_of, ptr, slice};
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AllocateAndInitializeSid(
+    authority: *const [u8; 6],
+    count: u8,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    h: u32,
+    output: *mut *mut u8,
+) -> i32 {
+    if authority.is_null() || output.is_null() {
+        return fail(87);
+    }
+    if count > 8 {
+        return fail(1337);
+    }
+    let values = [a, b, c, d, e, f, g, h];
+    let bytes = usize::from(count) * 4;
+    let sid = unsafe { crate::LocalAlloc(0, 8 + bytes) as *mut u8 };
+    if sid.is_null() {
+        return fail(8);
+    }
+    unsafe {
+        sid.write(1);
+        sid.add(1).write(count);
+        sid.add(2).cast::<[u8; 6]>().write(authority.read());
+        ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), sid.add(8), bytes);
+        output.write(sid);
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FreeSid(sid: *mut u8) -> *mut u8 {
+    unsafe { crate::LocalFree(sid as usize) as *mut u8 }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn IsValidSid(sid: *const u8) -> i32 {
     unsafe { sid_size(sid).is_ok() as i32 }
 }
@@ -67,6 +108,52 @@ unsafe fn walk(acl: *const u8, index: Option<usize>) -> Option<(*const u8, usize
         Some((found, at))
     }
 }
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AddAccessAllowedAce(
+    acl: *mut u8,
+    revision: u32,
+    mask: u32,
+    sid: *const u8,
+) -> i32 {
+    unsafe { append_access(acl, revision, mask, sid, 0) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AddAccessDeniedAce(
+    acl: *mut u8,
+    revision: u32,
+    mask: u32,
+    sid: *const u8,
+) -> i32 {
+    unsafe { append_access(acl, revision, mask, sid, 1) }
+}
+
+unsafe fn append_access(acl: *mut u8, revision: u32, mask: u32, sid: *const u8, kind: u8) -> i32 {
+    unsafe {
+        let Ok(len) = sid_size(sid) else {
+            return fail(1337);
+        };
+        if revision > 4 {
+            return fail(1306);
+        }
+        let Some((_, end)) = walk(acl, None) else {
+            return fail(1336);
+        };
+        if end + 8 + len > word(acl, 2) as usize {
+            return fail(1344);
+        }
+        // The ACL owns its copy, even when the caller immediately frees the SID.
+        let count = word(acl, 4);
+        let ace = acl.add(end);
+        ptr::copy(sid, ace.add(8), len);
+        ace.cast::<[u8; 4]>().write([kind, 0, (len + 8) as u8, 0]);
+        ace.add(4).cast::<u32>().write_unaligned(mask);
+        acl.write(acl.read().max(revision as u8));
+        acl.add(4).cast::<u16>().write_unaligned(count + 1);
+    }
+    1
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn AddMandatoryAce(
     acl: *mut u8,
@@ -341,4 +428,75 @@ pub unsafe extern "system" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ConvertSidToStringSidA(sid: *const u8, out: *mut *mut u8) -> i32 {
     unsafe { to_string(sid, out) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CopySid(capacity: u32, dest: *mut u8, src: *const u8) -> i32 {
+    let len = match unsafe { sid_size(src) } {
+        Ok(len) => len,
+        Err(error) => return fail(error),
+    };
+    if (capacity as usize) < len {
+        return fail(122);
+    }
+    if dest.is_null() {
+        return fail(87);
+    }
+    unsafe { ptr::copy(src, dest, len) };
+    1
+}
+
+#[path = "access_output.rs"]
+mod output;
+
+// Preserve ACE order and copy SID bytes into the same LocalFree allocation
+// as the explicit entries. The caller may immediately release the input ACL.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetExplicitEntriesFromAclW(
+    acl: *const u8,
+    count: *mut u32,
+    out: *mut *mut super::ExplicitAccess,
+) -> u32 {
+    if acl.is_null() || count.is_null() || out.is_null() {
+        return 87;
+    }
+    unsafe {
+        count.write(0);
+        out.write(ptr::null_mut());
+        let Some((_, used)) = walk(acl, None) else {
+            return 1336;
+        };
+        let n = word(acl, 4) as usize;
+        if n == 0 {
+            return 0;
+        }
+        let bytes = n * size_of::<super::ExplicitAccess>();
+        let list = crate::LocalAlloc(0, bytes + used) as *mut super::ExplicitAccess;
+        if list.is_null() {
+            return 8;
+        }
+        let copy = list.cast::<u8>().add(bytes);
+        ptr::copy_nonoverlapping(acl, copy, used);
+        let mut at = 8;
+        for i in 0..n {
+            let ace = copy.add(at);
+            let mode = match ace.read() {
+                0 => 1,
+                1 => 3,
+                _ => {
+                    crate::LocalFree(list as usize);
+                    return 50;
+                }
+            };
+            let entry = list.add(i);
+            (*entry).permissions = ace.add(4).cast::<u32>().read_unaligned();
+            (*entry).mode = mode;
+            (*entry).inheritance = u32::from(ace.add(1).read());
+            super::trustee(&raw mut (*entry).trustee, ace.add(8) as usize, 0);
+            at += word(ace, 2) as usize;
+        }
+        count.write(n as u32);
+        out.write(list);
+    }
+    0
 }

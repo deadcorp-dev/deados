@@ -81,25 +81,96 @@ pub unsafe extern "system" fn MoveFileW(from: *const u16, to: *const u16) -> i32
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32 {
+    let names =
+        unsafe { WideName::from_ansi(from).and_then(|a| WideName::from_ansi(to).map(|b| (a, b))) };
+    match names {
+        Ok((from, to)) => unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) },
+        Err(error) => {
+            unsafe { crate::SetLastError(error) };
+            0
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
     if flags & !11 != 0 {
         return failure(0xc00000bbu32 as i32);
     }
-    let mut packet = RenameInformation {
-        replace: flags & 1,
-        root: 0,
-        bytes: 0,
-        name: [0; 512],
-    };
-    let units = match unsafe { path(to, &mut packet.name) } {
-        Ok(n) => n,
+    let packet = match unsafe { rename_packet(to, flags & 1) } {
+        Ok(packet) => packet,
         Err(status) => return failure(status),
     };
-    packet.bytes = (units * 2) as u32;
     let handle = unsafe { open(from, 0x110000, 7, ptr::null(), 3, 0x02000000, 0) };
     if handle == usize::MAX {
         return 0;
     }
+    let result = rename(handle, &packet);
+    let closed = unsafe { ntdll::NtClose(handle) };
+    if result != 0 && closed < 0 {
+        failure(closed)
+    } else {
+        result
+    }
+}
+
+unsafe fn rename_packet(to: *const u16, replace: u32) -> Result<RenameInformation, i32> {
+    let mut packet = RenameInformation {
+        replace,
+        root: 0,
+        bytes: 0,
+        name: [0; 512],
+    };
+    let units = unsafe { path(to, &mut packet.name)? };
+    packet.bytes = (units * 2) as u32;
+    Ok(packet)
+}
+
+// FILE_RENAME_INFO uses a variable-length Win32 path. Never scan outside
+// the supplied buffer or pass a DOS path directly to NtSetInformationFile.
+pub(super) unsafe fn rename_by_handle(handle: Handle, data: *const c_void, bytes: u32) -> i32 {
+    const NAME: usize = core::mem::offset_of!(RenameInformation, name);
+    if data.is_null() {
+        unsafe { crate::SetLastError(87) };
+        return 0;
+    }
+    if (bytes as usize) < (NAME + 2).next_multiple_of(size_of::<Handle>()) {
+        unsafe { crate::SetLastError(24) };
+        return 0;
+    }
+    let raw = data.cast::<u8>();
+    let replace = unsafe { raw.read() } != 0;
+    let root = unsafe {
+        raw.add(size_of::<Handle>())
+            .cast::<Handle>()
+            .read_unaligned()
+    };
+    if root != 0 {
+        return failure(0xc00000bbu32 as i32);
+    }
+    let mut name = [0u16; 513];
+    let capacity = ((bytes as usize - NAME) / 2).min(name.len());
+    for (index, unit) in name[..capacity].iter_mut().enumerate() {
+        *unit = unsafe { raw.add(NAME + index * 2).cast::<u16>().read_unaligned() };
+        if *unit == 0 {
+            break;
+        }
+    }
+    if name[capacity - 1] != 0 {
+        unsafe { crate::SetLastError(if capacity == name.len() { 206 } else { 24 }) };
+        return 0;
+    }
+    if name.starts_with(&[92, 92, 63, 92]) {
+        name[1] = 63;
+    }
+    match unsafe { rename_packet(name.as_ptr(), u32::from(replace)) } {
+        Ok(packet) => rename(handle, &packet),
+        Err(status) => failure(status),
+    }
+}
+
+fn rename(handle: Handle, packet: &RenameInformation) -> i32 {
     // Holding the current directory also blocks a rename of its ancestors.
     let current = current_directory_handle();
     let mut io = IoStatusBlock::default();
@@ -112,7 +183,7 @@ pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flag
             NtSetInformationFile(
                 handle,
                 &mut io,
-                (&raw const packet).cast(),
+                ptr::from_ref(packet).cast(),
                 (core::mem::offset_of!(RenameInformation, name) as u32) + packet.bytes,
                 10,
             )
@@ -121,14 +192,11 @@ pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flag
     if let Some(h) = current {
         unsafe { ntdll::NtClose(h) };
     }
-    let closed = unsafe { ntdll::NtClose(handle) };
     if status as u32 == 0xc0000035 {
         unsafe { crate::SetLastError(183) };
         0
     } else if status < 0 {
         failure(status)
-    } else if closed < 0 {
-        failure(closed)
     } else {
         1
     }

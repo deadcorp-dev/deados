@@ -121,13 +121,51 @@ pub unsafe extern "system" fn StretchDIBits(
     if bits.is_null() || info.is_null() {
         return error(87);
     }
-    let h = unsafe { info.read_unaligned() };
-    if usage != 0 || h.size != 40 || h.planes != 1 || h.bit_count != 32 || h.compression != 0 {
+    let mut h = unsafe { info.read_unaligned() };
+    // Windows 26100 also accepts sizeof(BITMAPINFO) for direct RGB.
+    // The trailing RGBQUAD is not a palette for these 32-bit scans.
+    if usage != 0
+        || !matches!(h.size, 40 | 44)
+        || h.planes != 1
+        || h.bit_count != 32
+        || h.compression != 0
+    {
         return error(50);
     }
     // Complete scans only. Both DIB orientations have the same visible origin.
     if sx != 0 || sy != 0 || sw != h.width || sh <= 0 || sh as u32 != h.height.unsigned_abs() {
         return error(50);
+    }
+    // A window DC cannot alias the caller's pixel buffer. When no scaling,
+    // clipping or batching is needed, let the upload service walk the
+    // original rows directly, including bottom-up scans.
+    if !local(dest)
+        && op == 0xcc0020
+        && width == sw
+        && height == sh
+        && (1..=8192).contains(&width)
+        && height <= 8192
+        && width * height <= 1024 * 1024
+        && valid(dest)
+        && access(|t| Ok(!t.styles.iter().any(|s| s.dc == dest && s.clip.is_some())))
+    {
+        h.size = 40;
+        return unsafe {
+            SetDIBitsToDevice(
+                dest,
+                x,
+                y,
+                width as u32,
+                height as u32,
+                0,
+                0,
+                0,
+                height as u32,
+                bits,
+                &h,
+                0,
+            )
+        };
     }
     let source = Source::Dib {
         data: bits.cast(),
@@ -171,7 +209,8 @@ fn stretch(
     {
         return error(87);
     }
-    let (w, h, sw, sh) = (width as usize, height as usize, sw as usize, sh as usize);
+    let (mut w, mut h, mut sw, mut sh) =
+        (width as usize, height as usize, sw as usize, sh as usize);
     access(|t| {
         let mode = if local(dest) {
             t.dc(dest)?.stretch
@@ -181,19 +220,28 @@ fn stretch(
         if !matches!(mode, 1..=3) {
             return Err(50);
         }
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(w * h).map_err(|_| 8u32)?;
         let input = if let Source::Dc(dc) = source
             && local(dc)
         {
             let b = t.surface(dc)?;
-            if sx as usize + sw > b.width || sy as usize + sh > b.height {
+            // Windows 26100 clips an unscaled SRCCOPY to the source bitmap.
+            // Leave the destination outside the intersection untouched.
+            if (w, h) == (sw, sh) {
+                w = w.min(b.width.saturating_sub(sx as usize));
+                h = h.min(b.height.saturating_sub(sy as usize));
+                if w == 0 || h == 0 {
+                    return Err(87);
+                }
+                (sw, sh) = (w, h);
+            } else if sx as usize + sw > b.width || sy as usize + sh > b.height {
                 return Err(87);
             }
             Some(b)
         } else {
             None
         };
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(w * h).map_err(|_| 8u32)?;
         for j in 0..h {
             for i in 0..w {
                 let left = i * sw / w;
@@ -245,8 +293,8 @@ fn stretch(
         let bounds = Rect {
             left: x,
             top: y,
-            right: x.checked_add(width).ok_or(87u32)?,
-            bottom: y.checked_add(height).ok_or(87u32)?,
+            right: x.checked_add(w as i32).ok_or(87u32)?,
+            bottom: y.checked_add(h as i32).ok_or(87u32)?,
         };
         let clip = t
             .styles
@@ -340,4 +388,68 @@ pub unsafe extern "system" fn CreateIconIndirect(info: *const deados_bindings::I
         return unsafe { pointer::create(info.x_hotspot, info.y_hotspot, &pixels) };
     }
     unsafe { icon::insert(pixels) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MaskBlt(
+    dc: Handle,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    src: Handle,
+    sx: i32,
+    sy: i32,
+    mask: Handle,
+    mx: i32,
+    my: i32,
+    rop: u32,
+) -> i32 {
+    let (fg, bg) = ((rop >> 16) & 255, rop >> 24);
+    if fg == bg {
+        return unsafe { BitBlt(dc, x, y, w, h, src, sx, sy, rop & 0xffffff) };
+    }
+    if !matches!((fg, bg), (0xcc, 0xaa) | (0xaa, 0xcc)) || !local(src) || !local(dc) {
+        return error(50);
+    }
+    if w <= 0 || h <= 0 || [mx, my, sx, sy].iter().any(|&v| v < 0) {
+        return error(87);
+    }
+    access(|t| {
+        let mut pixels = Vec::new();
+        let (w, h) = (w as usize, h as usize);
+        let source = t.surface(src)?;
+        if sx as usize + w > source.width || sy as usize + h > source.height {
+            return Err(87);
+        }
+        pixels.try_reserve_exact(w * h).map_err(|_| 8u32)?;
+        for j in 0..h {
+            for i in 0..w {
+                pixels.push(Some(source.read(sx as usize + i, sy as usize + j)))
+            }
+        }
+        let m = t.image(mask)?;
+        if m.depth != 1 || mx as usize + w > m.width || my as usize + h > m.height {
+            return Err(87);
+        }
+        for (i, p) in pixels.iter_mut().enumerate() {
+            if (m.read(mx as usize + i % w, my as usize + i / w) != 0) != (fg == 0xcc) {
+                *p = None
+            }
+        }
+        t.style(dc)?;
+        for (i, p) in pixels.into_iter().enumerate() {
+            let Some(pixel) = p else { continue };
+            let a = x.saturating_add((i % w) as i32);
+            let b = y.saturating_add((i / w) as i32);
+            if !t.allowed(dc, a, b) {
+                continue;
+            }
+            let out = t.surface(dc)?;
+            if (a as usize) < out.width && (b as usize) < out.height {
+                out.write(a as usize, b as usize, pixel)
+            }
+        }
+        Ok(1)
+    })
 }

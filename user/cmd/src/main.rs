@@ -11,10 +11,11 @@ use win32::{
     runtime::{OwnedHandle, string, wide},
     *,
 };
-const RELEASE: &str = env!("CARGO_PKG_VERSION");
+use deados_branding::RELEASE;
 #[cfg(feature = "status-probe")]
 mod regression;
 mod netdiag;
+mod wlan_lab;
 struct Shell {
     out: Handle,
     code: u32,
@@ -43,33 +44,47 @@ impl Shell {
             self.code = 1;
             return;
         }
-        let mut info = core::mem::MaybeUninit::<IpAdapterInfo>::uninit();
-        let mut bytes = core::mem::size_of::<IpAdapterInfo>() as u32;
-        let result = unsafe { GetAdaptersInfo(info.as_mut_ptr(), &mut bytes) };
+        let mut bytes = 0;
+        let result = unsafe { GetAdaptersInfo(null_mut(), &mut bytes) };
         self.line("DeadOS IP Configuration");
         self.line("");
         if result == 232 {
             self.line("No started IPv4 network adapters.");
             return;
         }
+        if result != 111 || bytes == 0 {
+            self.error("Unable to size network adapters", result);
+            return;
+        }
+        let count = (bytes as usize).div_ceil(core::mem::size_of::<IpAdapterInfo>());
+        let mut buffer = Vec::<IpAdapterInfo>::with_capacity(count);
+        let mut cursor = buffer.as_mut_ptr();
+        let result = unsafe { GetAdaptersInfo(cursor, &mut bytes) };
         if result != 0 {
             self.error("Unable to query network adapters", result);
             return;
         }
-        let info = unsafe { info.assume_init() };
+        // The provider links records within this buffer for the duration of the call.
+        while !cursor.is_null() {
+            let info = unsafe { &*cursor };
+            self.ip_adapter(info, all);
+            cursor = info.next;
+        }
+    }
+    fn ip_adapter(&self, info: &win32::iphlpapi::IpAdapterInfo, all: bool) {
         fn ascii(bytes: &[u8]) -> &str {
             core::str::from_utf8(
                 &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())],
             )
             .unwrap_or("")
         }
-        self.line("Ethernet adapter:");
+        self.line(&format!("Ethernet adapter {}:", info.index));
         self.line(&format!(
             "   Description . . . . . . : {}",
             ascii(&info.description)
         ));
         if all {
-            if let Ok(diag) = netdiag::snapshot() {
+            if let Ok(diag) = netdiag::snapshot(Some(info.index)) {
                 self.line(&format!(
                     "   Media State . . . . . . : {}",
                     if diag.v2.base.flags & deados_abi::NET_DIAG_LINK_UP != 0 { "Connected" } else { "Disconnected" }
@@ -108,6 +123,18 @@ impl Shell {
         }
     }
     fn write(&self, text: &str) {
+        // Console output uses UTF-16. Redirected diagnostics are byte streams.
+        if unsafe { matches!(GetFileType(self.out), 1 | 3) } {
+            let mut rest = text.as_bytes();
+            while !rest.is_empty() {
+                let mut n = 0;
+                if unsafe { WriteFile(self.out, rest.as_ptr().cast(), rest.len() as u32, &mut n, null_mut()) } == 0 || n == 0 {
+                    break;
+                }
+                rest = &rest[n as usize..];
+            }
+            return;
+        }
         let units: Vec<_> = text.encode_utf16().collect();
         if !units.is_empty() {
             unsafe {
@@ -131,7 +158,7 @@ impl Shell {
         self.line(&format!("{context} (Windows error {error})"));
     }
     fn version(&self) {
-        self.line(&format!("DeadOS [Version {RELEASE}-x64]"));
+        self.line(&format!("DeadOS [Version {RELEASE}]"));
     }
     fn clear(&mut self) {
         unsafe {
@@ -360,13 +387,50 @@ impl Shell {
             }
         }
     }
-    fn launch(&mut self, text: &str) {
+    fn launch(&mut self, text: &str, background: bool) {
         let units: Vec<u16> = text.encode_utf16().collect();
-        // Separate GUI processes use their own window or console; standard
-        // handle inheritance, redirection and shared console attachment are
-        // not implemented yet.
-        if let Err(error) = command::spawn(None, &units, 0, None) {
-            self.error("Command or program could not be started", error);
+        let (child, pid) = match command::spawn_with_id(None, &units, 0, None) {
+            Ok(child) => child,
+            Err(error) => {
+                self.error("Command or program could not be started", error);
+                return;
+            }
+        };
+        if background {
+            return;
+        }
+        // GUI applications run independently. Keep servicing the console
+        // window while a foreground command writes into its output queue.
+        unsafe {
+            let mut ids = [0; 64];
+            let count = GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) as usize;
+            if !ids.get(..count).is_some_and(|list| list.contains(&pid))
+                && WaitForSingleObject(child.raw(), 0) != 0
+            {
+                return;
+            }
+            loop {
+                match WaitForSingleObject(child.raw(), 16) {
+                    0 => break,
+                    258 => {
+                        let mut message = Message::new();
+                        for _ in 0..32 {
+                            if PeekMessageW(&mut message, null_mut(), 0, 0, 1) == 0 {
+                                break;
+                            }
+                            TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
+                    }
+                    _ => {
+                        self.error("Unable to wait for command", GetLastError());
+                        return;
+                    }
+                }
+            }
+            if GetExitCodeProcess(child.raw(), &mut self.code) == 0 {
+                self.error("Unable to read command status", GetLastError());
+            }
         }
     }
     fn execute(&mut self, input: &str) -> Option<u32> {
@@ -409,7 +473,8 @@ impl Shell {
                     "EXIT   Close Command Prompt.",
                     "HELP   Display this list.",
                     "IPCONFIG Display IPv4 adapter configuration (also /ALL).",
-                    "NETDIAG Show native Ethernet and DHCP diagnostics.",
+                    "NETDIAG [index] Ethernet diagnostics, /WLAN [/RETRY] wireless startup.",
+                    "        /WLAN /ALL, /TEST 1-6, /LISTEN 2.4|5, /REPORT or /RESET on a lab boot.",
                     "MD     Create a directory (also MKDIR).",
                     "SET    Display or set environment variables.",
                     "START  Launch a separate program.",
@@ -474,8 +539,8 @@ impl Shell {
             "title" => unsafe {
                 SetConsoleTitleW(wide(&arg).as_ptr());
             },
-            "start" => self.launch(&arg),
-            _ => self.launch(&string(&expanded)),
+            "start" => self.launch(&arg, true),
+            _ => self.launch(&string(&expanded), false),
         }
         None
     }
@@ -484,10 +549,16 @@ impl Shell {
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> ! {
     unsafe {
-        if AllocConsole() == 0 {
-            ExitProcess(1)
+        let tail = command::command_tail(command::command_line());
+        let (switch, at) = command::argument(tail);
+        let switch = string(&switch).to_ascii_lowercase();
+        let redirected = switch == "/c" && matches!(GetFileType(GetStdHandle(-11i32 as u32)), 1 | 3);
+        if !redirected {
+            if GetConsoleWindow().is_null() && AllocConsole() == 0 {
+                ExitProcess(1)
+            }
+            SetConsoleTitleW(wide("Command Prompt").as_ptr());
         }
-        SetConsoleTitleW(wide("Command Prompt").as_ptr());
         let input = GetStdHandle(-10i32 as u32);
         let out = GetStdHandle(-11i32 as u32);
         let mut shell = Shell {
@@ -495,9 +566,6 @@ pub extern "system" fn start() -> ! {
             code: 0,
             echo: true,
         };
-        let tail = command::command_tail(command::command_line());
-        let (switch, at) = command::argument(tail);
-        let switch = string(&switch).to_ascii_lowercase();
         if switch == "/c" || switch == "/k" {
             let code = shell.execute(&string(&tail[at..]));
             if switch == "/c" || code.is_some() {

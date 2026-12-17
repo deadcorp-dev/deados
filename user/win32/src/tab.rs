@@ -21,7 +21,7 @@ pub unsafe extern "system" fn InitCommonControlsEx(controls: *const InitCommonCo
         return 0;
     }
     let classes = unsafe { (*controls).classes };
-    if classes == 0 || classes & !0xff != 0 {
+    if classes == 0 || classes & !0x84ff != 0 {
         unsafe { SetLastError(50) };
         return 0;
     }
@@ -332,5 +332,15 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
             }
             _ => DefWindowProcW(window, message, wp, lp),
         }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InitCommonControls() {
+    unsafe {
+        InitCommonControlsEx(&InitCommonControls {
+            size: 8,
+            classes: 0xff,
+        });
     }
 }

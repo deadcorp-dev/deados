@@ -165,8 +165,13 @@ impl Session<'_> {
     ) -> Result<(usize, usize, usize), Error> {
         let index = self.index(owner, id)?;
         let old = self.windows[index].unwrap();
-        let (left, top, right, bottom) = old.insets();
         let (width, height) = (placement.width, placement.height);
+        let (left, top, right, bottom) = Window {
+            width: width.max(0) as u32,
+            height: height.max(0) as u32,
+            ..old
+        }
+        .insets();
         let borderless = (old.child || old.popup) && old.border == 0;
         if placement.repaint & !(MOVE_REPAINT | MOVE_DISCARD | MOVE_CLIENT_ONLY) != 0
             || placement.repaint & MOVE_CLIENT_ONLY != 0
@@ -178,6 +183,7 @@ impl Session<'_> {
             || width > 8192
             || height > 8192
             || !borderless
+                && !(old.child && !old.caption && (width == 0 || height == 0))
                 && (width as usize <= left + right || height as usize <= top + bottom)
         {
             return Err(Error::Geometry);

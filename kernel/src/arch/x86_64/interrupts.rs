@@ -30,9 +30,17 @@ pub(super) unsafe fn initialize() {
         }
         out8(0x21, 0xff);
         out8(0xa1, 0xff);
+        timer_period(10);
+    }
+}
+
+/// Only the stopped BSP programs PIT channel 0. Channel 2 remains independent.
+pub(crate) fn timer_period(ms: u32) {
+    let divisor = ((1_193_182 * ms.clamp(1, 10) + 500) / 1000) as u16;
+    unsafe {
         out8(0x43, 0x34);
-        out8(0x40, (11932 & 255) as u8);
-        out8(0x40, (11932 >> 8) as u8);
+        out8(0x40, divisor as u8);
+        out8(0x40, (divisor >> 8) as u8);
     }
 }
 unsafe fn mask(line: u8, masked: bool) {

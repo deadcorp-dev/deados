@@ -39,6 +39,16 @@ impl<'a> Font<'a> {
     ) -> Result<u32, deados_truetype::Error> {
         self.catalog.resolve(logical)
     }
+    pub(crate) fn add_file(&mut self, owner: u32, flags: u32, data: &'a [u8]) -> bool {
+        self.catalog.add(owner, flags, data).is_ok()
+    }
+    pub(crate) fn release_files(&mut self, owner: u32) { self.catalog.release(owner); }
+    pub(crate) fn resolve_for(&self, owner: u32, logical: &deados_abi::LogicalFont) -> Result<u32, deados_truetype::Error> {
+        self.catalog.resolve_for(owner, logical)
+    }
+    pub(crate) fn enumerate_added(&self, owner: u32, index: u32) -> Option<deados_abi::FontDetails> {
+        self.details(self.catalog.enumerated(owner, index as usize)?)
+    }
     pub fn extent(&self, text: &[u16], selection: u32) -> Option<deados_abi::Size> {
         if let Some(bitmap) = self.catalog.bitmap(selection) {
             let mut width = 0i32;
@@ -89,12 +99,17 @@ impl<'a> Font<'a> {
         let (face, family) = if let Some(bitmap) = strike {
             (bitmap.face(), "System")
         } else {
-            let item = super::font::FACES.get((selection >> 16) as usize)?;
-            (self.catalog.face(selection)?, item.0)
+            let item = super::font::FACES.get((selection >> 16) as usize);
+            (self.catalog.face(selection)?, item.map_or("", |row| row.0))
         };
         let mut name = [0; 32];
         for (out, unit) in name.iter_mut().zip(family.encode_utf16()) {
             *out = unit;
+        }
+        if family.is_empty() {
+            for (out, unit) in name.iter_mut().zip(face.family_name()?.units()) {
+                *out = unit;
+            }
         }
         let m = face.metrics();
         let pixels = (selection & 65535) as i32;

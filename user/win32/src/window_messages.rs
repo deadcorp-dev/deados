@@ -3,6 +3,10 @@ use crate::*;
 use files::WideName;
 
 unsafe fn property(window: Handle, name: *const u16, value: Handle, op: u64) -> Handle {
+    if window == 0 {
+        unsafe { SetLastError(1400) };
+        return 0;
+    }
     let length = if name.addr() <= 65535 {
         0
     } else {
@@ -157,16 +161,46 @@ pub unsafe extern "system" fn SendMessageTimeoutW(
     timeout: u32,
     result: *mut usize,
 ) -> isize {
+    unsafe { send_timeout(window, message, wp, lp, flags, timeout, result, false) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SendMessageTimeoutA(
+    window: Handle,
+    message: u32,
+    wp: usize,
+    lp: isize,
+    flags: u32,
+    timeout: u32,
+    result: *mut usize,
+) -> isize {
+    unsafe { send_timeout(window, message, wp, lp, flags, timeout, result, true) }
+}
+
+unsafe fn send_timeout(
+    window: Handle,
+    message: u32,
+    wp: usize,
+    lp: isize,
+    flags: u32,
+    timeout: u32,
+    result: *mut usize,
+    ansi: bool,
+) -> isize {
     // The timeout is ignored for a direct dispatch to the caller's own queue.
     let _ = timeout;
     if flags & !0x2b != 0 {
         unsafe { SetLastError(87) };
         return 0;
     }
-    let Some(proc) = (unsafe { same_thread(window, message, false) }) else {
+    if unsafe { same_thread(window, message, false) }.is_none() {
         return 0;
+    }
+    let value = if ansi {
+        unsafe { dialog_items::SendMessageA(window, message, wp, lp) }
+    } else {
+        unsafe { SendMessageW(window, message, wp, lp) }
     };
-    let value = unsafe { proc(window, message, wp, lp) };
     if flags & 0x20 != 0 && unsafe { IsWindow(window) } == 0 {
         return 0;
     }
@@ -174,4 +208,56 @@ pub unsafe extern "system" fn SendMessageTimeoutW(
         unsafe { result.write(value as usize) }
     }
     1
+}
+
+pub type PropEnumA = unsafe extern "system" fn(Handle, *mut u8, Handle) -> i32;
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumPropsA(window: Handle, callback: Option<PropEnumA>) -> i32 {
+    let Some(call) = callback else {
+        unsafe { SetLastError(87) };
+        return -1;
+    };
+    let mut req = abi::PropertyRequest {
+        name: 0,
+        length: 0,
+        value: 0,
+    };
+    let mut result = -1;
+    loop {
+        let status = native(
+            abi::WINDOW_PROPERTY,
+            window as u64,
+            (&raw mut req) as u64,
+            abi::PROP_NEXT,
+        );
+        if status == 259 {
+            return result;
+        }
+        if status != 0 {
+            unsafe { SetLastError(u32::try_from(status).unwrap_or(1400)) };
+            return -1;
+        }
+        let mut text = [0u8; 256];
+        let name = if req.name < 0xc000 {
+            req.name as *mut u8
+        } else {
+            let mut wide = [0; 255];
+            let len = atoms::read_name(abi::READ_GLOBAL_ATOM, req.name as u32, &mut wide);
+            if len == 0 {
+                continue;
+            }
+            for (b, c) in text
+                .iter_mut()
+                .zip(char::decode_utf16(wide[..len].iter().copied()))
+            {
+                *b = c.map_or(b'?', nls::codepage::encode_scalar)
+            }
+            text.as_mut_ptr()
+        };
+        // Never hold a kernel lookup or atom reference over the user callback.
+        result = unsafe { call(window, name, req.value as Handle) };
+        if result == 0 {
+            return 0;
+        }
+    }
 }

@@ -22,15 +22,13 @@ and does not authenticate the kernel or modules.
   ARM64 has a separate boot path.
 
 The standard image starts in verbose mode after five seconds. **Up** and
-**Down** wrap through the menu. **Left** and **Right** select a desktop
-resolution for this boot. **L** selects 1366 by 768 directly. **D** opens
-display details with the panel preference, requested output and desktop
-size. Use **D** or **Enter** to return. These keys and the arrows cancel
-automatic startup. Press **Enter** on the menu to start the highlighted row.
-On the menu, **W boots immediately** with experimental
+**Down** pause automatic startup and wrap through the menu. Press
+**Enter** to start the highlighted row. The firmware mode is selected
+automatically. Change resolution in [Display Properties](#desktop-display).
+On the menu, **E** starts verbose boot with [experimental EHCI USB](#experimental-ehci-usb).
+**W boots immediately** with experimental
 [USB FAT32 writes](#experimental-usb-fat32-writes) enabled for every eligible
-drive in the session. The details page ignores W. Use only disposable test
-disks with the write option.
+drive in the session. Use only disposable test disks with the write option.
 
 The other choices are normal startup, a checkpoint that stops before the
 desktop, and [basic display](#desktop-display), which keeps the firmware
@@ -47,11 +45,69 @@ independently of PS/2. Advanced touchpad modes
 and general PCI INTx routing are outside this profile. Analog playback is
 limited to the HD Audio profiles below.
 
+## Desktop installer
+
+Boot the standard DeadBoot ISO and double-click **Install**. Choose a disk
+by slot, transport and capacity, select FAT32 or FAT16 and click **Install**.
+Check the disk again in the confirmation window. **Cancel** is the default.
+**Erase and install** replaces the disk layout. Treat all existing data on
+the target as lost. Quick formatting leaves unused sectors untouched and
+provides no secure erasure.
+
+Use a separate, blank fixed disk of at least 65 MiB with 512-byte logical
+sectors. Setup can use the primary ATA master and writable VirtIO or AHCI
+data slots. It excludes partitioned and ambiguous disks, mounted volumes,
+USB devices and the paging slot. It requires zeroed first, second and final
+sectors and rechecks them before starting. This check cannot establish that
+a disk contains no valuable data. Attach disks before booting the ISO.
+
+Setup writes and verifies a 64 MiB system volume at the 1 MiB boundary,
+then publishes the MBR. Remaining space is unallocated. Use FAT32 for UEFI
+or legacy BIOS and FAT16 for legacy BIOS. Keep the boot files in place
+because the BIOS loader addresses them by sector. After success, remove
+the ISO and boot the selected disk. The installed system starts directly
+from its own DeadBoot package and omits the live installer.
+
+The system files remain immutable. Persistent user storage still requires
+the separate DOSFS data disk. Installation does not migrate files, create
+a user data partition, configure dual boot or register UEFI boot variables.
+
 ## USB enumeration, hubs and boot input
 
+### Experimental EHCI USB
+
+The `usbehci` service can own two EHCI functions (class `0c0320`) with
+32-bit non-prefetchable BAR0. The QEMU `usb-ehci` profile (`8086:24cd`,
+subsystem `1af4:1100`) starts automatically. On the HP EliteBook 8460p
+(`8086:1c26` and `8086:1c2d`, subsystem `103c:161c`), press **E** at
+the boot menu to try `verbose-boot ehci-usb`. Ordinary startup leaves
+those controllers alone. Firmware still handles input in the boot menu.
+
+Each controller polls one boot keyboard and one relative boot mouse.
+The driver accepts high-speed root devices and follows up to two
+high-speed hub levels, each with up to eight ports.
+Full- and low-speed devices need a high-speed parent hub. The driver uses
+its default transaction translator. It addresses up to 32 devices per
+controller. An unsuccessful handoff or a failed control transfer stops
+startup on that controller. The serial log identifies each addressed device
+and reports the resulting keyboard and mouse channels.
+
+Keyboard, mouse and [read-only storage](#ehci-storage) can connect at boot
+or on the desktop. The driver checks root changes and polls one downstream
+port per 20 ms interval. It debounces connections for 100 ms and resets
+one port at a time. Unplugging a hub retires its children. The driver
+stops the periodic schedule before relinking queues and preserves the
+data toggle of each remaining HID endpoint.
+
+There is no companion controller, standby device promotion or wheel support
+on this path. An ambiguous reset or address failure stops further hot-plug
+enumeration on the affected controller. Physical controller takeover and
+hub transfers still need [hardware verification](audits/ehci.md).
+
+### xHCI input
+
 The `usbxhci` PnP service owns one PCI xHCI function (class `0c0330`)
-with a 64-bit, non-prefetchable BAR0. Other PCI USB controllers remain
-unbound. The driver requires memory decode, disabled message interrupts,
+with a 64-bit, non-prefetchable BAR0. The driver requires memory decode, disabled message interrupts,
 4 KiB pages, default speed IDs and at most 16 scratchpad pages.
 
 | Controller | PCI ID | BAR0 | Coverage |
@@ -63,7 +119,7 @@ With the legacy USB capability present, the driver requests OS ownership
 and waits up to one second for BIOS release before changing legacy interrupt
 enables or resetting the controller. A timeout cancels the request. The
 driver leaves firmware port routing intact. On Intel systems, use a direct
-port routed to xHCI by firmware. Ports routed to EHCI remain unavailable.
+port routed to xHCI by firmware. Ports routed to EHCI require the separate EHCI profile.
 
 The driver polls the event ring on the boot processor, allows connections
 to stabilize, resets USB 2 ports and waits for USB 3 links. It addresses
@@ -188,6 +244,37 @@ Generic Desktop (0x01) and keyboard (0x07) pages.
 
 ## USB mass storage
 
+### EHCI storage
+
+Connect a high-speed drive directly or below up to two
+supported high-speed hubs. Each EHCI controller can address two storage
+devices. The driver accepts one default SCSI transparent Bulk-Only Transport
+interface (08/06/50), with one 512-byte bulk endpoint in each direction.
+Only LUN 0, 512-byte logical sectors and READ CAPACITY(10) are supported.
+Ordinary images keep EHCI storage read-only. Private dev-lab images
+also enable the EliteBook EHCI controllers when the operator chooses
+the experimental W boot entry. This entry permits FAT32 writes on
+eligible test disks. It applies the same write protection, sync probe
+and partition limits as xHCI. EHCI transfers at most 32 sectors in a
+single WRITE(10), checks command status and never retries a failed write.
+A transport failure retires the disk and all of its partition views.
+
+The controller transfers up to 32 sectors per READ(10) into a pinned 16 KiB
+buffer. Keyboard and mouse polling remains scheduled during bulk transfers.
+The driver checks the data length, command tag, residue and completion
+status before copying the response. A failed read retires that disk.
+An asynchronous schedule timeout blocks further control and bulk operations
+on that controller until reboot.
+
+EHCI uses the same partition scanning, drive letters and ejection path
+as xHCI. Eject before unplugging. Each new connection gets a fresh identity,
+even when it reuses a USB address. Old open files or mappings can delay
+the release of the original drive letter.
+Booting through firmware does not guarantee that the boot medium or its
+filesystem can be mounted on the desktop.
+
+### xHCI storage
+
 Connect the drive directly to a supported xHCI root port at boot or
 while the desktop is running.
 The `usbstor` service accepts one default SCSI transparent Bulk-Only
@@ -297,16 +384,14 @@ sections 3.13, 3.18, 3.24, 3.40, 3.55, 3.57, 3.64 and 5.3.3.
 
 ## Desktop display
 
-DeadBoot draws its menu in a conservative mode near 1024 by 768. The
-resolution shown in the menu is the requested desktop mode. When available,
-the first progressive preferred timing in a validated EDID base block guides
-selection. DeadBoot tries an exact match and then a smaller mode within
-one percent of the same aspect ratio. Fallbacks include the current GOP
-mode, 1366 by 768 when offered and the menu mode. The menu includes a
-**Scaled** 1366 by 768 desktop if the firmware does not offer that size.
-It uses a supported output, preferring the panel timing when available.
-An unsuccessful physical mode switch returns to the menu if the previous
-mode can be restored. A scaled request can also use that restored output.
+DeadBoot draws its menu in a conservative mode near 1024 by 768.
+At startup it automatically selects a firmware mode using the first
+progressive preferred timing in a validated EDID base block when available.
+It tries an exact match and then a smaller mode within one percent of
+the same aspect ratio. Fallbacks include the current GOP mode, 1366 by
+768 when offered and the menu mode. If the switch fails, the loader
+restores the working menu mode and continues booting. If it cannot
+reacquire a valid framebuffer, it stops with an error.
 Zero-timeout fixture images keep the menu mode for reproducible coordinates.
 
 The loader accepts linear 32-bit BGRX or RGBX framebuffers from 640 by 480
@@ -319,6 +404,9 @@ Software drawing remains BGRX. The display owner converts RGBX at the
 framebuffer boundary.
 
 **BasicDisplay** keeps the physical firmware mode and its row padding.
+A native 1920 by 1200 desktop fits the [software compositor](../user/CONTRACTS.md#desktop-compositor)
+and uses a RAM copy to avoid rewriting unchanged pixels. Larger desktops
+use direct kernel composition and update damaged areas in place.
 Open Display Properties from Start > Settings, then select Settings and
 choose a screen resolution. The software scaler can shrink desktops up to
 1366 by 768 with bilinear filtering. It enlarges smaller desktops with
@@ -327,13 +415,65 @@ For example, 1366 by 768 on a 1024 by 768 output occupies 1024 by 576 with
 black bars above and below. Physical output still depends on the modes that
 the firmware exposes. Matching sizes use one-to-one pixels. Apply starts a
 15-second confirmation. Saving a choice requires a writable user profile.
-To request a larger physical mode, restart and select it in DeadBoot.
 
 The kernel option `basic-display` disables runtime hardware mode changes.
 The fixed path also handles an unmatched adapter, inconsistent mode
-registers or a refused larger mapping. If PnP rejects the Bochs service
-configuration before startup, the firmware service can still bind. A
+registers or a refused larger mapping. If PnP rejects the Bochs or Intel
+service configuration before startup, the firmware service can still bind. A
 missing or unsafe boot framebuffer cannot provide a graphical desktop.
+
+**Intel Sandy Bridge LVDS** is experimental on the HP EliteBook 8460p
+(8086:0126, subsystem 103c:161c, host bridge 8086:0104). The
+`intelpanel` service can replace a smaller firmware source with a
+1366 by 768 BGRX plane at a 5504-byte pitch. It requires one progressive
+pipe already driving the internal panel at 1366 by 768 with its panel
+fitter enabled. It keeps panel power, brightness, pixel clock and link
+training intact. It cannot bring up an unlit panel or change the timing.
+The driver automatically tests [Gen6 desktop copies](#experimental-gen6-desktop-copies)
+and [application rendering](#experimental-gen6-application-rendering).
+
+Select either Start entry and choose 1366 by 768 in Display Properties.
+**Basic display** skips the Intel probe.
+
+Open **Display Properties > Settings > Advanced** to compare the boot
+framebuffer, current output and desktop without restarting. On this Intel
+profile, look for a 1366 by 768 output with 5504 bytes per row and a
+desktop of the same size. A smaller output with a 1366 by 768 desktop
+indicates software scaling. The Intel startup details show the active
+pipe, panel dimensions and number of consecutive graphics pages when
+available. They describe the initial probe even after a mode change.
+If the desktop is inaccessible, **Stop at boot checkpoint** also shows
+the probe result and geometry.
+
+On the HP profile, **GGTT test space found** means two reads found
+six empty graphics page table slots and an empty slot on each side.
+The read-only search skips the first 32 MiB of graphics addresses and
+stops at the first candidate or 512 MiB. **GGTT changed on reread** and
+**GGTT reads unavailable** stop the search. If there is no suitable gap,
+the report distinguishes scattered zeros, nonzero entries with the valid
+bit clear, and a fully mapped range. **GGTT repeated mappings** means
+the range is fully mapped and at least two neighboring entries refer to
+the same page. This does not establish that the driver can reuse it.
+
+The search never reserves memory or enables acceleration. At the boot
+checkpoint the [CPU copy check](audits/gears.md#gen6-copy-check) uses a
+private table in RAM. If the driver finds no all-zero range, **GGTT
+invalid span (CPU only)** means eight non-present entries survived a
+second read. The check copies those values to RAM and verifies their
+exact restoration, including both guards. No live mapping is claimed.
+Without either kind of range the Intel check skips the copy. Regular
+desktop boots skip the allocation and copy.
+
+The driver requires a linear primary plane at the aperture base, 32 MiB
+of locked graphics memory, a 2 MiB translation table and 1032 consecutive
+valid graphics pages starting at the preallocated base. It reads the
+existing page table without modifying it during panel setup. Compression, low power
+watermarks, sprites, active secondary pipes and unsupported layouts
+prevent takeover. A read-only probe failure retains BasicDisplay.
+The driver changes the stride, panel fitter window and pipe source
+during active scan and checks readback after the next vertical blank.
+Other sizes use the original firmware plane. See the
+[verification notes](audits/intel-display.md) for test coverage.
 
 **QEMU Standard VGA** requires PCI 1234:1111, class 0300, memory decode,
 a matching 32-bit memory BAR0 and an active linear DISPI ID4 or ID5
@@ -371,6 +511,347 @@ publication. Physical monitor latency is unknown.
 
 See [graphics resource and presentation contracts](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks)
 for software rendering, memory limits and ownership.
+
+### Rendering and the Gears demo
+
+Start **Programs > Gears** or run `glxgears.exe`. Use the arrow keys
+to rotate the view, Space to pause or resume, R to reset and Escape to
+close. This AMD64 port of the Mesa demo uses WGL and the shared
+[software OpenGL subset](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks).
+The title reports successful swaps over five seconds. Display Properties
+identifies the display adapter independently of the OpenGL renderer.
+
+### Experimental Gen6 application rendering
+
+Build `target/deados.iso` with `python scripts/build.py --iso`. The live
+and installed systems use the same kernel and x64 graphics providers.
+Both Start entries try the copy and render engines automatically on
+the supported EliteBook 8460p. No graphics flags or DevLink are required.
+**A GPU hang during startup can require a power cycle.** Choose **Basic
+display** to skip the Intel panel and both engines.
+
+After both engines pass their startup checks, the x64 runtime can
+offload selected OpenGL, Direct3D 9, 10, 10.1, 11 and DirectCompute
+operations. Supported work runs in software when the driver is absent,
+a check fails or an operation cannot use the GPU. The [API limits](../user/CONTRACTS.md#direct3d-10-and-11-devices)
+apply on either path. This does not provide complete feature levels.
+
+Use `python -B scripts/verify_gpu_suite.py --standard` to check the
+[software fallback](audits/d3d11.md#automatic-graphics-selection) on
+virtual VGA. For automated physical checks with the same runtime and a
+private agent, use the [paired comparison](DEADCTL.md#standard-runtime-comparison).
+
+Each eligible tile requires synchronous GPU readback. The CPU still
+prepares inputs, merges pixels and handles ineligible work. Enabling
+the driver can make small draws slower. No application speedup has
+been established.
+
+### Experimental Gen6 desktop copies
+
+The EliteBook 8460p can use the Intel blitter to
+copy large, unscaled BGRX updates to the existing primary plane. The
+laptop passed the offscreen pixel check and completed a full 1366 by 768
+desktop copy using multiple guarded regions. This path accelerates
+the final copy to the display. The blitter alone leaves application
+rendering and composition on the CPU. Use the paired [copy comparison](DEADCTL.md#intel-desktop-copy-comparison)
+to measure the cost of each path on the same boot.
+
+The driver requires the validated single LVDS plane, GPU revision 09,
+PCI memory and bus mastering already enabled, direct DMA, an unused
+blitter and disabled render and video rings. It requests GT wake and
+checks the acknowledgment, thread state and register FIFO. The driver
+assumes exclusive ownership of the upper global GTT after firmware
+handoff. Between 256 and 512 MiB, beyond this board's graphics aperture,
+it looks for up to 1033 consecutive non-present entries. Six setup pages
+normally share a region between two untouched guards. If there is no
+eight-slot run, three separate four-slot runs can each hold two pages
+with their own guards. The pairs hold the ring and batch, the status
+and completion pages, and the two pixel surfaces. Each pair starts at
+an 8 KiB boundary. The log reports the number scanned, non-present count
+and longest aligned span seen, including guards. The search stops early
+if a full frame fits. Invalid entries may contain metadata. The driver
+checks each selected span twice before writing. The read-only display
+survey alone never authorizes writes. A partial mapping before status-page
+publication is rolled back only where entries still match the driver's
+writes.
+
+The driver pins 1031 pages for the boot. Six pages hold commands,
+status, completion and two offscreen test surfaces. It maps up to 1025
+additional pages for uploads as space permits. After status-page
+publication the mappings stay reserved even if the test fails. The probe
+requires the expected ring head, a matching 64-bit completion value, an
+idle and disabled engine, and a byte comparison of the source and
+destination pages.
+
+When there is no room in the setup region for two more pages, the
+driver reuses the two test surfaces after verification and explicitly
+flushes the CPU writes. It can also use up to 64 separate gaps, each
+providing two or six upload pages between untouched guards. Split
+setup uses pairs throughout. With contiguous setup, the driver selects
+the group size that offers more full-width native rows per submission. Each strip packs whole rows
+of the damaged rectangle into one region. A submission can contain one
+copy per region followed by a single completion store. The driver waits
+for completion before reusing the regions and makes at most 16 submissions
+per update. The CPU copies remaining rows, or all the original damage
+on failure.
+
+Display Properties > Settings > Advanced shows **BCS offscreen copy passed**
+after that probe and **BCS desktop copy active** after the first completed
+desktop transfer. The latter records successful use, not a speed measurement.
+A failure replaces the message with the reason. Search the kernel log for
+`Gen6 BLT` for the same events. The log also reports the primary mapping
+size, additional region count and the first fully fenced desktop repaint
+at a new size. Cursor updates, scaling and sparse frames
+stay on the CPU. The first failed submission disables further attempts
+for the boot. There is no GPU reset or recovery from a hardware hang.
+See [verification notes](audits/gears.md).
+
+### Gen6 3D boot diagnostic
+
+**Stop at boot checkpoint** runs the [offscreen render test](audits/gears.md#render-ring-checkpoint-2026-12-16)
+with a private register model and ordinary RAM. It checks three draws
+of an overlapping triangle pair, including completion and shutdown.
+It then injects a wrong far color into one batch, checks rejection and
+verifies a new draw with the same simulated registers and memory.
+The [64×64 checkpoint](audits/gears.md#single-submission-mesh-replay-2026-12-16)
+then reuses the allocation for two full frames with one submission each.
+Its 16-page model uses four pages each for linear color and Y-tiled depth,
+with a separate guard page after each target.
+This entry can run on standard VGA. It does not activate the Intel
+render engine or change the desktop OpenGL provider.
+
+The **experimental physical test** [passed on the EliteBook 8460p](audits/gears.md#physical-render-result-2026-12-16)
+with the Intel HD Graphics 3000 on a BIOS boot. Both Start entries now
+attempt the test automatically on eligible hardware. **Basic display**
+bypasses both engines. A separate Linux test uses the
+[i915 offscreen test](audits/gears.md#sandy-bridge-offscreen-3d-checkpoint-2026-12-16).
+
+On the supported EliteBook profile the offscreen copy must pass first.
+The render ring must be disabled and idle with zero head, tail and base.
+On this exclusive boot path the initial status page register may be zero
+or a stable, page-aligned address outside the documented 512 MiB global
+range. The driver never translates that old address. An in-range nonzero
+address, reserved bits or a changing value blocks takeover. After programming
+the private status page, ownership checks require its exact address.
+Both the original ten-page layout and the
+[sixteen-page layout](audits/gears.md#physical-single-submission-mesh-2026-12-16)
+passed on the EliteBook. The driver searches
+for two five-page ranges and three pairs in the upper GGTT. Each range
+also requires a non-present page on each side. The two large ranges
+hold color and depth with one mapped guard page each. The driver checks
+the unused three pages of each surface for stray writes on smaller draws.
+If space is insufficient before any mappings are written, it looks for
+five guarded pairs and maps only the first ten pages. That boot can
+still run the 32×32 tests. It never switches layouts after installation.
+It draws only to private targets. Search
+the kernel log for `Gen6 RCS` to see the last scene staged or verified.
+The `initial` lines record the ring, parser and fault registers before
+the first render mapping. On failure, `install` or `run` shows their
+state after the attempt. A verified scene reports red, green and
+background pixel counts. A readback mismatch gives the first failed
+check in hexadecimal after the engine has stopped and flushed.
+After all three pass, the copy driver can present the desktop. A render
+failure disables accelerated presentation for the boot. The DMA pool
+retains published pages even if the driver cannot confirm shutdown.
+There is no GPU reset.
+
+The [runtime diagnostic](DEADCTL.md#intel-offscreen-rendering)
+[passed between desktop copies on the EliteBook](audits/gears.md#physical-runtime-rendering-2026-12-16).
+The current driver pins sixteen device pages and a separate sixteen-page
+CPU staging area, including on a tile-only boot.
+It serializes individual render submissions with the existing desktop
+copy owner. Each request requires the idle, disabled ring, the same
+mappings and the previous scene's final completion marker. On a later
+wake the 8460p can report both ring offsets at zero. The driver accepts
+that pair or the previously retired end position. The pair must remain
+stable through staging. It then uses a new generation in both halves of
+all four completion markers. It leaves the hardware status page untouched and
+never republishes the ring base. An uncertain transaction retires both
+engines. The desktop then continues using software copies.
+
+One specific runtime batch failure can leave both engines available.
+Every wrong pixel must show the first covering far face where a near
+face should have won. The depth histogram must contain only known
+values, with unchanged background coverage and at most one lost near
+sample per bad pixel. The driver also checks input bytes, completion
+markers, padding, guards, ring shutdown, mappings, ownership and
+forcewake release. It discards the frame and consumes its sequence.
+It never retries the draw or returns its pixels. The next request must
+pass the ordinary ownership and previous-fence checks. Physical testing
+of this exception is pending.
+
+The [local triangle window](DEADCTL.md#intel-offscreen-rendering)
+[passed on the EliteBook](audits/gears.md#physical-windowed-rendering-2026-12-16).
+It changes the near triangle's three XY positions between draws. The kernel
+keeps the depth values, colors, far triangle, shader programs and 32 by 32
+targets fixed. It checks every returned pixel before copying RGB to
+the application. Window scaling and painting use the CPU and GDI.
+
+The [mesh diagnostic](DEADCTL.md#intel-offscreen-rendering) uses
+the near triangle's red samples to determine which pixels each face
+covers. It submits one tile per face and combines the results in an
+88 by 88 drawable. The CPU computes lighting, tests depth across
+faces and enlarges the image fourfold. The GPU still uses 32 by 32
+targets. See the [physical mesh check](audits/gears.md#physical-mesh-rendering-2026-12-16).
+
+The experimental [batch mode](DEADCTL.md#intel-offscreen-rendering)
+reuses the same color and depth pages for four quadrants of a 64 by 64
+canvas. Each submission contains up to 20 flat triangles, with a
+kernel-generated constant color program per face. The application
+computes lighting and assigns front and back faces of the convex solid
+to two depth layers. The GPU clips against the tile, tests depth and
+writes colors. General per-vertex depth and hardware WGL contexts
+remain unsupported. Batch submission requires a development boot.
+The paired host can send one tile at a time through the foreground
+agent with local screen opt-in.
+
+The [visible-face test](DEADCTL.md#full-rotation) selects faces on the
+CPU before submitting each quadrant. The [EliteBook readback](audits/gears.md#elitebook-visible-tile-readback-2026-12-16)
+and the [live window](audits/gears.md#elitebook-visible-mesh-window-2026-12-16)
+matched SoftGL for the full rotation of the closed mesh. The selected
+triangles in this test cover disjoint pixel centers. Unfiltered batches
+with overlapping layers remain experimental.
+
+The [x64 graphics runtime](audits/d3d11.md#signed-raster-tiles)
+can also submit one clipped triangle per 64 by 64 tile. The kernel
+snapshots three signed 24.8 XY pairs from the canvas record, rejects
+coordinates beyond 4096 pixels in either direction and requires
+positive area. It supplies the depth, color, shader, drawing rectangle
+and all addresses. The driver checks the output against integer edge
+equations at half-integer sample centers before returning any pixels.
+This path requires the full sixteen-page layout. Hardware validation
+of off-tile coordinates and exact edge ties remains pending.
+
+A [fixed SIMD16 pixel program](audits/d3d11.md#affine-rgb-shading)
+uses the same tile geometry and one render target. It expands the WM
+subspan coordinates and computes RGB from nine validated coefficients.
+The fourth byte distinguishes covered samples from the diagnostic clear
+color. The private service checks every BGRA value before copying the
+result. This program still awaits physical Gen6 testing.
+
+The [nearest texture program](audits/d3d11.md#nearest-texture-sampling)
+uses one sampler and one extra binding table entry. The state page
+holds a private linear 16 by 16 BGRA8 copy with a 64-byte row pitch.
+The command stream invalidates the texture cache on each such draw.
+Both graphics and integer programs use normalized 2D coordinates.
+The driver divides the U and V planes by 16 before interpolation.
+The upload and sampler state reuse space reserved for additional
+faces in flat batches, so textured submissions have one face.
+The [bilinear mode](audits/d3d11.md#bilinear-texture-filtering)
+uses the same program and bindings with linear minification,
+magnification and rounded U and V addresses. The driver validates
+each sample against the four surrounding texels using integer
+weights and a single final rounding step. Physical sampler precision
+and cache behavior remain unverified.
+
+The [RGBA variant](audits/d3d11.md#texture-alpha-and-coverage)
+also writes the sampler response in registers 18 and 19 to the fourth
+render target channel. The driver checks all four channels and the
+depth histogram before copying the snapshot. It publishes a separate
+coverage bitmap. Samples matching the clear value use the original
+triangle's top-left rule to resolve whether they are covered.
+
+The [perspective program](audits/d3d11.md#perspective-correct-sampling)
+interpolates U/W, V/W and 1/W in registers 20 through 25. Two
+eight-lane reciprocal instructions produce W in registers 26 and
+27. Two sixteen-lane multiplies supply normalized coordinates for
+nearest or [bilinear sampling](audits/d3d11.md#perspective-correct-bilinear-filtering).
+The linear sampler sets both spatial filters and selects U and V
+rounding in sampler state. The driver checks each result using
+integer division of the original planes and, for linear reads,
+four weighted texels per channel. Physical reciprocal and sampler
+precision remain unverified.
+
+[Mip generation](audits/d3d11.md#automatic-mip-generation) reuses the
+affine bilinear program. A 16 by 16 texture supplies up to 64 averages
+at even pixel coordinates inside a single triangle. No new GPU command
+or additional kernel allocation is required. The CPU adjusts halfway
+values for the Direct3D 10/11 rounding convention.
+
+[S3TC and DXT textures](audits/d3d11.md#compressed-texture-inputs)
+use the RGBA sampler after CPU decoding. The diagnostic tracks
+point sampling at the base of each view separately for OpenGL, D3D9
+and the [D3D10/11 provider](audits/d3d11.md#dxgi-block-compression).
+The compute results distinguish BC loads from ordinary RGBA loads.
+These paths upload decoded texel windows to Gen6.
+
+For [sRGB textures](audits/d3d11.md#srgb-texture-views), OpenGL,
+[Direct3D 9](audits/d3d11.md#direct3d-9-srgb), Direct3D 10/11
+point sampling and compute loads retain encoded bytes
+through readback. The CPU converts each result to linear light before
+mip interpolation or blending. Spatial filtering and mip generation
+for typed sRGB levels run on the CPU so each tap is decoded before
+averaging. D3D9 uses an independent sampler state and keeps mip
+generation separate from sampling. The diagnostic counts sRGB point
+sampling separately for GL windows, [GL framebuffers](audits/d3d11.md#opengl-srgb-framebuffers),
+D3D9 and D3D10/11. OpenGL sRGB targets can consume point samples
+without an intermediate linear byte conversion. Affine color and
+bilinear readbacks lack the precision required for those targets,
+so their color calculations stay on the CPU.
+
+[Compute image loads](audits/d3d11.md#directcompute-image-inputs)
+reuse the affine nearest sampler with unit gradients and a half-texel
+offset. The top-left 16 by 16 region of a 64 by 64 result holds
+all source lanes. The provider verifies coverage even for texels
+whose value equals the clear color.
+
+The [integer compute path](audits/d3d11.md#integer-compute-tiles)
+uses the same private render ring. A single input uses R32_UINT.
+[Paired inputs](audits/d3d11.md#paired-vector-compute) use a 16 by 16
+R32G32_UINT surface with a 128-byte row pitch. Its interleaved words
+occupy the last 2 KiB of the state page. The sampler returns the two
+components in registers 12 through 15. The target stays R32_UINT.
+A fixed triangle covers a 16 by 16 block. The pixel shader
+reconstructs the global thread index from the pixel coordinates and a
+validated base. It uses two partial products to retain all 32 low bits
+of integer multiplication. The kernel checks all 4096 words, including
+the extra covered pixels and untouched clear region.
+
+[Binary32 compute](audits/d3d11.md#binary32-compute-tiles) reuses both
+integer surface layouts as bit-preserving transport. SIMD16 ADD and
+MUL interpret registers 12 through 15 as floats. A fixed move copies
+the accumulator bits to the integer render target. The kernel checks
+each chain before submission and verifies the returned words with
+integer arithmetic, including round-to-nearest-even at each step.
+The same requests implement [fragment arithmetic](audits/d3d11.md#fragment-arithmetic)
+on covered texture samples. The renderer gathers the values and returns
+them to the engine in separate submissions for red, green, blue and
+alpha. Sampling and arithmetic share a completion sequence.
+The diagnostic reports paired texture reads and arithmetic separately
+for GL framebuffers, [D3D9](audits/d3d11.md#direct3d-9-two-sampler-shaders)
+and the shared D3D10/11 pipeline.
+The [EliteBook comparison](audits/d3d11.md#elitebook-two-sampler-shader-readback)
+verified two affine nearest RGBA reads and paired floating-point
+multiply and add on Gen6. The [DirectCompute test](audits/d3d11.md#elitebook-directcompute-dispatch)
+also verified integer, raw, scalar and paired binary32 requests through
+the installed D3D11 diagnostic runtime. The CPU gathers inputs and
+scatters results. The GPU executes eligible arithmetic. The input
+modifier test used the updated compiler linked into the benchmark.
+[Two-stage compute](audits/d3d11.md#independent-compute-inputs) uses
+the same kernels. The CPU passes the active words from a scalar result
+to the second column of the paired request without converting them.
+[Two-dimensional dispatches](audits/d3d11.md#two-dimensional-compute-dispatches)
+use the same 256-lane packets. The CPU converts thread coordinates to
+buffer offsets and stages output until all components have completed.
+For [shared memory](audits/d3d11.md#thread-groups-and-shared-memory)
+the CPU resolves which thread wrote each value before the barrier
+and gathers its inputs. The GPU executes the resulting arithmetic
+without a hardware barrier or a change to the kernel interface.
+The [DxDiag scene](audits/d3d11.md#elitebook-graphics-profiles) also
+completed raster requests through the installed D3D9, D3D10, D3D10.1,
+D3D11 and OpenGL providers on the EliteBook. The
+[texture check](audits/d3d11.md#elitebook-texture-filters-and-channel-selection)
+exercises nearest and bilinear sampling in the installed OpenGL
+runtime, then runs the newer shader compilers in the benchmark.
+The [packed depth-stencil draw](audits/ioquake3.md#depth-and-stencil-renderbuffers)
+uses two Intel sampler requests. The CPU handles shader discard,
+stencil operations, depth comparison and output storage.
+The [depth readback test](audits/ioquake3.md#gen6-depth-texture-reads)
+uses the same point sampler to transport binary32 depth. The CPU
+performs shadow comparisons after the GPU fetch.
+[Independent texture weights](audits/d3d11.md#independent-texture-weights-on-gen6)
+use a scalar request followed by a paired request for each channel.
+These results apply to the experimental runtime and the tested draws only.
 
 ## Intel HD Audio playback
 
@@ -463,9 +944,22 @@ The kernel image, physical-memory window and high MMIO aperture share
 supervisor slots in the upper half of the address space. The boot CPU
 retires its low identity map after loading its permanent GDT. Secondary
 CPUs use a startup root that identity-maps only the selected SIPI pages
-and switch to the kernel root after installing their descriptors. The
-physical-memory window and RAM allocator currently cover addresses below
-4 GiB.
+and switch to the kernel root after installing their descriptors.
+
+The bootstrap mapping covers the low 4 GiB. Before starting secondary
+processors the kernel extends the supervisor window to usable RAM at
+physical addresses below the smaller of 64 GiB and the CPU address limit.
+Only complete, aligned 2 MiB spans of free high RAM are mapped. Firmware
+holes, reserved pages, retained objects and partial high spans stay out
+of the allocator. Device apertures above 4 GiB remain separate. The
+[high RAM check](audits/deadboot.md#amd64-high-ram) exercises the same
+mapping in the desktop and compositor.
+
+Usable memory is the managed RAM total. Available memory counts free
+pages and excludes the kernel, boot files and other allocated pages.
+These figures can be lower than the installed DIMM capacity. Boot objects,
+the secondary CPU startup root and device DMA buffers still use low
+addresses. Per-process mapping limits are independent of total RAM.
 
 The explicit `verify-compat32` boot profile uses a separate inactive
 four-level page-table root with the ordinary I386 user layout. The
@@ -1096,9 +1590,14 @@ directories, writable names and mounted files. A directory created for an
 implicit parent path also consumes an entry. The on-disk DOSFS record
 limit is independent of this table.
 
-A fresh DOSFS volume uses five of its sixteen records for the Default user
-directory tree, including Local and Roaming under AppData. A full older
-volume without a roaming directory stays mounted without that directory.
+A fresh DOSFS volume uses five records for the Default user directory tree,
+including Local and Roaming under AppData. The default geometry has 16
+records. For a new 30-record disk, use `python scripts/storage_image.py
+--files 30 new-data.raw`. Each directory or file uses one record. Both
+profiles use 64 KiB alternating roots and two 1 MiB banks per record.
+The sector count and root geometry must match. Older kernels only recognize
+the 16-record profile. A full older volume without a roaming directory
+stays mounted without that directory.
 
 FAT12/16/32, exFAT and NTFS are first-party Rust implementations based on
 published on-disk format documentation and independently formatted test
@@ -1240,15 +1739,45 @@ retain the firmware-initialized PHY. No new third-party dependencies or
 general NDIS support.
 
 The separately testable protocol owner implements Ethernet, ARP, IPv4,
-UDP for DHCP, DHCP address acquisition/conflict probing/expiry/broadcast
+UDP for DHCP and DNS, DHCP address acquisition/conflict probing/expiry/broadcast
 rebinding at the default T2, and local ICMP echo. Link loss withdraws an
-address; link recovery acquires a fresh lease. Only one adapter and one
-IPv4 lease are supported. A one-time local gateway echo diagnostic records
-its actual result in the serial log, and the adapter responds to rate-limited
-unicast local-subnet echo requests. No routing, packet forwarding, IP
-fragment reassembly, IPv6, DNS resolution, TCP, general UDP sockets, NDIS
-binary compatibility, or Winsock are implemented. DHCP unicast renewal and
-server-specified renewal/rebinding timers are not supported yet.
+address and link recovery acquires a fresh lease. Up to four started
+Ethernet adapters each have a separate protocol client and IPv4 lease.
+The scheduler polls up to 16 frames per adapter per pass. A link loss or
+driver fault on one port preserves the others and their interface indices.
+A one-time local gateway echo diagnostic records its actual result in
+the serial log, and the adapter responds to rate-limited
+unicast local-subnet echo requests.
+
+A private development boot can use [deadctl](DEADCTL.md) over the
+first wired adapter. On CPUs lacking RDRAND the development image
+requires a trusted writable FAT32 volume D: through K: with a fresh LAB.SEED.
+The kernel rotates and flushes this file before releasing random
+output. Failed validation or storage errors leave the generator
+unavailable. The TLS GCM path supports software AES as well as AES-NI.
+The public boot profile has no seed import or diagnostic read service.
+
+The first adapter can also resolve the next hop for up to eight concurrent
+outbound IPv4 streams and one DNS query. Streams have separate source ports,
+receive windows, retransmission state and process-local tokens. The transmit
+path polls them in rotation. A detached stream occupies its slot while draining
+the final data and FIN. ARP resolves the outbound hop. TCP replies addressed
+to this interface can return through a different router. Off-subnet requests
+use the DHCP gateway. The DNS stub checks the source, ports, question,
+transaction ID and compressed names
+and accepts one IPv4 answer in a datagram of at most 512 DNS bytes.
+Active TCP opens advertise a 1460-byte receive MSS on Ethernet. One read
+can drain the 4 KiB receive window. Sends remain limited to 536 payload
+bytes per segment and a single outstanding segment with bounded retries.
+Connection state belongs to the opening process. Link or lease loss
+invalidates both transports. A closing stream can finish sending accepted
+data and FIN after the caller releases it. This limited development
+transport has no passive open, out-of-order buffer, window scaling, SACK,
+zero-window persistence or full TIME-WAIT handling. Packet forwarding,
+IP fragment reassembly, IPv6, general UDP sockets and NDIS binary
+compatibility are unavailable.
+DHCP unicast renewal and server-specified renewal/rebinding timers are
+not supported yet.
 
 `IPHLPAPI.GetAdaptersInfo` provides the legacy IPv4 adapter record and
 two-call size negotiation over a read-only, checked native snapshot;
@@ -1257,7 +1786,9 @@ view includes the adapter, actual MAC, DHCP server, address, mask and gateway;
 network namespace browsing and management remain unimplemented. DHCP is
 attempted automatically; IPCONFIG /RENEW is not yet supported.
 
-The native `NETDIAG` command snapshots the shared network owner through
+Use `NETDIAG 2` for the second interface listed by index in `IPCONFIG`.
+Without an index, `NETDIAG` reports the first started interface.
+The native command snapshots the shared network owner through
 a separate sized, private DeadOS NTDLL export (not a Windows API). It
 shows carrier, DHCP phase and matching offers/ACKs, gateway status and
 driver counters. Intel adapters additionally expose negotiated speed,
@@ -1271,3 +1802,448 @@ Earlier sized native snapshots are still accepted. PCH PHY status/control
 is read under the firmware semaphore when available. Hardware counts
 are clear-on-read and accumulated by the owner, not reset when queried.
 No DMA addresses or arbitrary register access are exposed.
+
+### Wireless discovery and Intel 6300 diagnostics
+
+Click the network icon beside the clock or press Win+B. Explorer shows
+the started Ethernet adapters and one wireless adapter. It prefers a
+completed startup scan, then board data, then a recognized device ID.
+A wired connection means an assigned IPv4 address. Internet access is
+not tested. With no wired address, a recognized
+radio gets a disconnected wireless icon. The panel updates every second.
+Use the refresh button or F5 to read status again. Tab or the arrow keys
+select an action, Enter or Space invokes it and Escape or an outside
+click dismisses the panel. **View connection details** shows gateways and
+the radio's diagnostic state. Opening the panel and timed updates are
+read-only. When the hardware RF switch delayed startup, F5 or the
+refresh button can resume that diagnostic once after wireless is on.
+A completed scan cannot be repeated from the panel.
+
+Run `NETDIAG /WLAN` for PCI location, hardware IDs, revision and firmware
+staging status. Up to eight PCI class 0280 endpoints are listed. Other
+network controllers in this class may have no radio. Unknown IDs remain
+unidentified. The [ID table](../kernel/src/drivers/wlan.rs) recognizes
+Intel 6205, Intel 6300 and Broadcom BCM43224 and BCM4313 families.
+Unsupported variants remain unbound with Code 28. USB WLAN, interactive
+scanning, sustained association and wireless data transfer are unavailable.
+
+The `iwl6300` diagnostic driver targets the EliteBook 8460p board with
+PCI 8086:4238 revision 3E, subsystem 8086:1111 and NVM version 043A.
+It uses the non-prefetchable 8 KiB BAR0, reads the relative OTP shadow
+under the hardware semaphore and reports the permanent address, calibration
+version, antenna configuration and counts of valid 20 MHz channel entries.
+The driver decodes individual band and channel numbers, passive-only
+flags and radar restrictions. The board table grants no transmit
+permission. Each `NETDIAG /WLAN` query samples the hardware RF switch
+again while the driver owns the controller. The diagnostic service never
+creates an IP adapter. Existing callers can still request the original
+136-byte inventory. The 264-byte extension adds one radio record per
+slot. The 676-byte form also carries the first completed startup scan.
+The 932-byte form adds firmware startup traces. The 1092-byte form
+also reports the last scan band, control replies, pre-shutdown failure
+and individual shutdown checks for each controller. The 1220-byte form
+adds firmware error metadata. For a software error after a valid ALIVE,
+the driver checks the data SRAM bounds and reads the error ID, source
+line and last command header before reset if the table is valid. An
+unavailable table leaves the interrupt flags visible.
+The staged byte count describes the boot module only. If the 6300
+fails to start, the report identifies the failed step and retains any
+validated board data and the last startup trace after the driver
+releases the controller. A failed start has no
+live RF switch reading. The driver polls for idle ownership for up to
+10 ms before touching the shadow or loading each firmware stage.
+It skips command-based calibration if either factory trim word is
+outside the shadow.
+
+When RF is blocked before launch, the driver checks again late in boot
+for up to 500 ms. A deferred launch needs three allowed samples over
+20 ms. If still blocked, enable wireless and use the panel or run
+`NETDIAG /WLAN /RETRY` for the first deferred controller. A request
+while blocked keeps the pending startup. If RF interrupted an active
+test, a manual retry is available only after clean teardown. A manual
+launch consumes the retry, even if RF drops again. The original boot
+option determines the test. A synchronous retry may pause the desktop
+for several seconds. There is no software override for the switch.
+
+The standard ISO includes no wireless firmware. For a private test image,
+`scripts/image.py` accepts `--wlan-firmware VVVV:DDDD FILE` alongside
+`--output` and the repository root. Supply only a file you may package.
+A single immutable boot module contains the PCI IDs, byte count, SHA-256
+of the header and payload, and 1 byte to 4 MiB of payload. A matching
+digest checks for corruption. It establishes neither authenticity nor
+chipset compatibility. Duplicate, malformed or mismatched modules are not
+offered to a device.
+
+For this board use `--wlan-firmware 8086:4238 /path/to/iwlwifi-6000-4.ucode`.
+Only the unmodified Intel 9.221.4.1 build 25532 matching the driver's
+pinned SHA-256 is accepted. With RF allowed at boot and the device
+processor held in reset, the driver writes and reads back the selected
+image in volatile SRAM. INIT and runtime share target addresses. All
+tests start with INIT. For each stage the driver clears any stale
+ALIVE indication, verifies it cleared, releases reset
+and polls the interrupt status with interrupt delivery masked. The
+ordinary firmware image keeps PCI bus mastering disabled. A fresh
+ALIVE indication confirms the processor signaled initialization.
+
+Add `--iwl6300-rx` to the image command to exercise the receive path
+on the default verbose entry. The second entry still tests the interrupt
+alone. The DMA tests program the MAC revision and factory radio identity
+before releasing the processor for each stage, verify those fields and
+restore their previous values on shutdown. The receive test posts sixteen 4 KiB buffers on a 32-entry ring.
+Both INIT and runtime require single-frame mode so each closed buffer
+holds one firmware message. The driver checks that the receiver accepted
+this mode before advancing the ring tail or enabling PCI bus mastering.
+Startup requires both the interrupt and a valid unsolicited INIT ALIVE
+reply.
+
+For the next diagnostic, use `--iwl6300-calibrate` in place of
+`--iwl6300-rx`. This includes the receive test and requires board
+calibration version 6. Only after ALIVE does it configure host command
+queue 4 on FIFO 7. It checks the scheduler address against data SRAM
+and verifies the queue context. For this non-WiMAX board, the driver
+disables coexistence arbitration (5A), then sends PHY crystal trim (B0)
+from the low bytes of the board's two calibration words at relative
+offsets 0x128 and 0x129. It requires separate replies before requesting
+INIT calibration (65). A matching command reply, at least one valid
+result (66) and the completion event (67) are all required. The original
+result buffers remain pinned.
+
+Use `--iwl6300-runtime` instead to continue after INIT calibration.
+The driver stops INIT, revalidates the saved records, loads runtime
+firmware and requires a fresh interrupt and runtime ALIVE message.
+It reads the new scheduler address, repeats coexistence and crystal
+setup after the reset, then submits the records in receive order,
+waiting for a matching acknowledgement after each command.
+The test stops there. It does not scan, associate or send network frames.
+
+For experimental passive discovery use `--iwl6300-scan` instead. This
+adds antenna selection (98), unassociated receiver configuration
+(RXON, 10) and a power limit (95) after runtime replay. The driver
+selects the first valid non-radar 20 MHz channel. Passive reception
+does not require a positive legacy transmit limit. For this receive-only
+profile, command 95 uses a 16 dBm global ceiling, reduced by available
+positive legacy and enhanced limits for the service channel. The 6300
+enhanced table supplies signed half-dBm values. Only complete records
+within the regulatory area can contribute. These settings cannot be
+used to authorize transmission.
+
+Each command needs its own matching reply. A local configuration
+failure stops before antenna setup. A queued message that prevents
+posting the next command is reported separately with its RX ID.
+Discovery starts with the first allowed 2.4 GHz channel. A successful
+completion allows the remaining 2.4 GHz channels and then the 5 GHz
+channels in separate requests. Empty groups are skipped. The single
+channel request uses 780 bytes including the command header. One
+descriptor points to two adjacent ranges on the pinned page, the first
+20 bytes and the remainder. Setup commands keep one transfer buffer.
+The channel table requests passive listening for 120 TU per channel
+(about 4.5 seconds of dwell time on this board). No transmit frame or
+directed names are supplied. Only this test reuses completed runtime
+receive pages. It advances the 32-entry ring eight slots at a time,
+keeping at most 16 pages device-owned. INIT pages stay separate.
+
+The driver requires a matching command reply, start, ordered channel
+reports and a complete successful finish for each request. Any error or
+failed shutdown discards the whole list. Physical scan operation remains
+unverified. A successful scan shows up to 12 distinct non-hidden SSIDs
+in Explorer and `NETDIAG /WLAN`. Repeated names share one row with the
+observed bands. These are startup observations. They provide no
+signal strength, security classification or connection action.
+
+After each stage the driver stops the queues, drains outstanding requests,
+revokes PCI bus mastering and resets the processor. At runtime it first
+requests processor halt before disabling the command scheduler so
+firmware cannot keep scheduling work during teardown. The driver
+still attempts all remaining checks if a stop step fails. The boot DMA pool
+pins 18 pages per receive ring and nine command pages for calibration.
+Runtime uses a fresh receive ring and reuses the command pages only
+after INIT shutdown. Outside lab mode each attempt pins up to 45 pages
+through shutdown, including on failure. A retry uses fresh buffers,
+so at most 90 pages per radio can be pinned across both attempts.
+If the device cannot be stopped safely, driver startup fails. No path writes flash or OTP.
+
+#### Intel 6300 local tests
+
+Use `--iwl6300-lab` with the same firmware argument in place of the other
+Intel test options. The default boot entry reserves the buffers and waits
+for a command. Turn wireless on and run `NETDIAG /WLAN /TEST 6` directly
+for passive discovery on the first eligible 6300. This test includes
+receiver setup. The desktop can pause during the test. Use
+`NETDIAG /WLAN` for the latest detailed trace and any completed results.
+
+| Test | Setup and stopping point |
+| --- | --- |
+| 1 | Original setup without radio identity through the power command (95 hex). |
+| 2 | Test 1 with the MAC and factory radio identity fields applied. |
+| 3 | Test 2 with main power selected and early power-off reset disabled. |
+| 4 | Test 3 with all bits set in the three one-shot calibration masks. |
+| 5 | Stop after runtime calibration replay, before receiver setup. |
+| 6 | Continue through receiver setup to passive discovery. |
+
+For direct passive tuning run `NETDIAG /WLAN /LISTEN 2.4` or
+`NETDIAG /WLAN /LISTEN 5`. These separate actions use profile 2 without
+the firmware SCAN command. Each selects NVM-valid non-radar channels
+from 1 through 13 or 36, 40, 44, 48, 149, 153, 157, 161 and 165. RXON
+keeps the association bit clear. Each tune requires a fresh RXON and
+power acknowledgment before listening for 160 ms. There is no probe
+request, station table or traffic path. Expect a desktop pause while
+the serialized test owns the controller.
+
+Direct tuning replaces row 6 and marks its progress with
+`WLAN_SCAN_LISTEN`. The current channel and completed listen intervals
+are distinct from the count of adjacent matching PHY and MPDU messages.
+The latter includes frames other than beacons. Only validated broadcast
+beacons can supply names. Results become visible after successful teardown.
+Read the inventory before another test replaces it. The original test 6
+still exercises firmware SCAN and can retire the lab on a shutdown fault.
+
+NETDIAG /WLAN /FIND 54657374 looks for the four bytes of "Test". It
+uses the same passive tuning and shutdown checks. An infrastructure
+beacon must have a nonzero interval and a unicast BSSID matching the
+transmitter. DS and HT primary channels must agree with the tuned channel
+when present. The receiver checks the full name before the inventory
+limit and returns the first matching profile on the first successful
+band. It flags different profiles and rejected candidates. RSN parsing
+requires explicit version 1 cipher and authentication lists. The fields
+describe what a beacon advertises. They do not authenticate the AP.
+
+NETDIAG /WLAN /STATION 54657374 adds a receive-only station table test
+for the same example name. The whole band is checked before any setup.
+The test requires one consistent profile on that band, no rejected
+matches, PSK, group and pairwise CCMP, and optional or absent management
+frame protection. This is the current test policy. The name comes from
+the caller and the BSSID comes only from validated beacons. The controller
+retunes with the association filter clear, refreshes the power limit and
+issues ADD_STA twice on Q4. The broadcast entry uses slot 15 and the AP
+uses slot 0. No keys or traffic queues are configured. Each command must
+complete before another is posted. The test stops the radio and discards
+the table. An acknowledgment establishes only that firmware accepted the
+entries for this run. Check row 6 for the last command and reply on error.
+
+NETDIAG /WLAN /LINK 54657374 adds a test of both firmware retry tables
+and the empty management queue. The client chooses the lowest compatible
+basic rate from Supported Rates and Extended Supported Rates. Missing
+basic rates, unknown mandatory selectors and mandatory CCK rates on
+5 GHz prevent setup. This policy supports only the legacy initial rate.
+It does not enable HT or aggregation.
+
+After both station acknowledgments the driver requires two successful
+LINK_QUALITY replies on Q4. It then maps a separate zeroed Q0 ring to
+FIFO 3, keeping the write pointer at zero. No frame descriptor is posted.
+The stop path disables both DMA channels and checks both queue states,
+including after a partial enable. A successful test leaves the radio
+stopped. It does not test transmission, association or authentication.
+
+NETDIAG /WLAN /AUTH 54657374 explicitly requests one 2.4 GHz Open
+System authentication transaction for the example network "Test".
+Only use this on your own network where transmission is permitted.
+The driver checks the same profile and rate constraints as /LINK,
+requires a non-radar NVM active channel 1 through 11 and a positive
+legacy power limit, and caps the requested power at 1 dBm. Applicable
+20 MHz chain A records can lower or prohibit this limit. Malformed
+enhanced table links block this operation. This policy does not infer a
+regulatory domain or measure actual RF output.
+
+The client checks for a matching beacon after retuning, drains earlier
+receive completions, and checks RF state before publishing Q0 slot zero.
+The kernel constructs the 30-byte request from the board MAC and the
+selected AP. Callers cannot supply frame bytes, a MAC address or a key.
+The host posts one descriptor. The firmware controls MAC retries.
+The test requires both a matching single-frame TX result and an addressed
+Open System response with transaction number two and status zero. The
+order may vary. A refusal, missing completion or timeout has a distinct
+result. Shutdown failure overrides all results. This does not associate,
+verify a password, install keys or carry data.
+
+NETDIAG /WLAN /ASSOC 54657374 adds one association request after
+successful Open System authentication in the same runtime. It inherits
+the /AUTH restrictions. The client drains pending RX again, checks the
+Q0 read pointer, and uses slot one with separate command and scratch
+storage. A final RF check precedes the second doorbell. The 56 to 100
+byte request selects PSK and CCMP-128, the requested SSID, legacy rates
+from the selected AP, and a one-beacon listen interval. It does not
+advertise HT, QoS or protected management frames.
+
+The client checks the response subtype, addresses, PHY, integrity,
+capabilities, element lengths, supported and mandatory rates, and the
+encoded association ID (1 through 2007). It requires a separate successful
+slot-one TX completion. It reports refusals separately from a missing
+valid reply. Success describes the AP response only. The driver stops
+the radio without entering associated RXON, exchanging keys or creating
+a network interface. The AP may retain transient state until timeout.
+
+NETDIAG /WLAN /EAPOL 54657374 also requires timing from the fresh
+beacon before sending either management request. The beacon interval
+must fit the 250 ms listening window. One TIM with a nonzero DTIM
+period and a smaller count is required. After AP acceptance and the
+slot-one TX completion, the driver programs the next beacon boundary,
+then a same-channel associated RXON with the assigned AID, legacy ACK
+rates and hardware decryption disabled. It restores the bounded TX
+power setting. All three commands require separate firmware replies.
+
+The first EAPOL-Key message can arrive after the AP accepts association,
+even before the TX completion or during firmware setup. The driver
+waits up to 500 ms more if needed. A matching 2.4 GHz PHY must immediately
+precede a good legacy From DS frame with matching station, AP and source
+addresses, an EAPOL LLC/SNAP header and a supported message-one descriptor.
+Only a presence result and the AID are reported. This message is
+unauthenticated. The test sends no EAPOL response and closes the radio.
+A timeout cannot establish whether the AP sent anything. Associated
+RXON and firmware filtering remain unverified on hardware.
+
+The separate [offline WPA2 check](DEADCTL.md#offline-wpa2-client-check)
+exercises the user-mode four-way exchange with fixed synthetic packets.
+The initial profile accepts a single PSK AKM and CCMP-128 pairwise and
+group ciphers, EAPOL versions 1 or 2 and RSN descriptor version 2. A
+22-byte AP RSN element with capabilities is required. The protected key
+data must contain the same RSN element followed by one GTK and optional
+padding. Mixed AKM lists, required PMF, SAE and group rekeying are outside
+this profile. Duplicate third messages can obtain a repeat reply, but
+only one key bundle can be released after confirmation of the current
+fourth message. The offline check accepts no passphrase, key or captured
+traffic as input.
+
+The explicit [paired WPA2 test](DEADCTL.md#one-wpa2-exchange) uses
+the same client in the kernel with portable AES. It requires the
+development boot and Intel lab. A fresh matching beacon must confirm
+the supported RSN element before any management TX. The diagnostic
+keeps the radio until the exchange succeeds, fails or reaches its
+two-second handshake deadline after associated receiver setup.
+
+Q0 slots 2 through 5 each hold one non-QoS message two or four,
+including responses to peer retries. Every retry table entry uses
+chain A for this operation. Only one ticket is outstanding. A completion
+already queued before submission cannot confirm a transmission. The
+client can hold one early third message until firmware acknowledges
+the second. It checks the MIC, replay counter, wrapped key data and
+the AP's exact RSN element before sending the fourth message.
+A successful diagnostic requires the matching fourth-message TX
+completion and clean radio shutdown. This does not confirm that
+the AP authorized its data port.
+
+The software client takes one outstanding EAPOL reply at a time.
+Only a matching successful completion of the fourth message enables
+the data path. Repeated messages do not reset packet numbers. The
+software CCMP-128 path accepts three-address unfragmented non-QoS
+frames with RFC 1042 encapsulation for IPv4, IPv6 and ARP. It supports
+an Ethernet payload of 1 to 1500 bytes. The AP receives even broadcast
+uplink traffic under the pairwise key. Downlink unicast and group keys
+have separate replay counters, with the group counter initialized from
+the key exchange. The receive path checks integrity before publishing
+plaintext or advancing a counter. A transmit packet number stays spent
+after an aborted submission. A new key is required at the 48-bit limit.
+The data path is exercised with synthetic DVM notifications. The
+diagnostic discards the station and keys at the end of the exchange.
+The separate [connect operation](DEADCTL.md#keep-the-wireless-receiver-active)
+keeps the associated receiver, DMA rings and installed keys in the
+kernel under the calling process. Each network service turn handles
+up to 16 notifications. Matching beacons and authenticated data refresh
+a three-second timer. Statistics notifications do not refresh it.
+Five consecutive missed beacons reported by firmware, a matching
+disassociation or deauthentication, timeout, RF block or device fault
+stop the receiver. Explicit disconnect and process exit also release
+the link. A failed shutdown retires the device.
+
+The receiver counts accepted and rejected CCMP frames and clears the
+temporary Ethernet buffer. Only the explicit [wireless DHCP test](DEADCTL.md#test-wireless-dhcp)
+delivers authenticated Ethernet packets to a private IPv4 client. It
+uses the shared DHCP, conflict detection and gateway checks. Disconnect
+or loss of the link discards the client. The desktop interface table and
+application routes remain unchanged. Group rekeying, roaming and
+application traffic over wireless remain unsupported.
+
+The first protected Q0 data descriptor follows the last EAPOL reply.
+The descriptor index wraps modulo 256. One 2048-byte command buffer
+occupies the upper half of the existing command page. A 1500-byte
+Ethernet payload produces a 1548-byte encrypted MPDU. Firmware must
+return a matching non-aggregate TX completion before buffer reuse.
+A negative acknowledgement counts as failed and consumes the packet
+number. A stale completion or one second without completion stops the
+link. Only the kernel client supplies packets. The lab accepts no
+user-provided frame bytes.
+
+Tests 5 and 6 use profile 2 even when run first. The optional
+`NETDIAG /WLAN /ALL` clears the table and runs 2, 6, 5, 1, 3 and 4
+in that order, skipping 6 if 2 failed. This puts discovery ahead of the
+experimental power profiles. A pass refers only to the listed stopping
+point. These tests cannot connect to a network.
+
+For test 6 and the scan boot entry the driver sets the adapter's
+L0s timing workarounds, maximum flow-handler wait threshold, HAP wake
+and L0s disable controls before requesting the runtime clock. The PCIe
+root port is untouched. After the DMA clock request, it disables
+L1-Active before publishing the runtime receive ring. It enables the
+flow handler's scheduler retry accounting and turns off chain extension
+while the command scheduler is idle. Only the command TX queue is enabled.
+
+Shutdown verifies the queue and scheduler before restoring their
+settings. L1-Active restoration requires a confirmed engine stop.
+PCI DMA revocation and processor reset are attempted even on failure.
+The driver restores the saved link control fields in reverse order.
+
+The test 6 table shows the current request's phase, channel count,
+command size and number of channels completed in earlier requests.
+`Q4` shows the command queue read pointer and `RX` the closed receive
+index around that scan. Both can advance without a valid scan reply.
+While waiting for scan replies the driver checks the interrupt and RF
+state and services the receive ring. It leaves the queue pointer and
+flow-handler status registers alone. After completion or the reply
+deadline a final sample checks GP, the firmware mailbox, transmit
+status and errors, and Q4. A stop failure also shows the queue and
+scheduler readbacks. An unavailable peripheral sample is shown as `FFFFFFFF`. No frame bytes or SSIDs enter this table.
+
+On a DMA hardware interrupt during a posted scan, the driver snapshots
+the flow-handler interrupt register before processor halt. If the MAC
+is accessible it also reads TX error, TX status, FIFO 7 credit and
+buffer status in order, stopping at the first unreadable register.
+These values describe the time of fault handling. An interrupt may end
+the wait before a final queue sample. No DMA register read can establish
+a firmware ACK.
+
+The driver rejects both `A5A5A5A1` and the observed `A5A5A5A2` before
+testing register bits. On a final read failure the table shows the time
+of the failed observation and the Q4 pointer before posting. The time
+does not establish when the peripheral became inaccessible.
+The driver retries failed access checks up to three times with a
+50 microsecond delay. It never resubmits the scan during recovery.
+If access returns only after processor hold, the scan still fails.
+Further lab runs require confirmed shutdown and register restoration.
+
+Use `NETDIAG /WLAN /REPORT` to redisplay the table until reboot.
+`P` identifies the setup profile. `Cal` shows the accepted record count
+and operation mask. `NETDIAG /WLAN /TEST 3` repeats just test 3 and
+replaces its row. `NETDIAG /WLAN /RESET` checks and resets the stopped
+radio processor, clears the current trace and keeps the table. The
+ordinary `/RETRY` path is separate from these commands.
+
+Lab mode pins 45 pages per prepared controller plus nine pages for the
+optional management ring and command, up to 54 pages per controller for the boot.
+The receiver tests remain available if the optional allocation fails.
+Each run checks PCI ownership, disabled bus mastering, idle state,
+interrupt masking and processor reset before clearing the allocations. The driver restores the changed register fields at teardown.
+An RF block stops the batch. Turn wireless on before retrying. An
+unconfirmed stop, reset or restoration retires the controller for the
+boot. The retained report remains readable even then.
+
+`NETDIAG /WLAN` reports the last startup test outcome, including INIT
+timeouts, invalid replies, missing command acknowledgement, no results,
+incomplete results, exhausted receive slots and runtime replay errors.
+The INIT record count remains visible if a later runtime command fails.
+The INIT or Runtime RX line lists hexadecimal message IDs in arrival
+order. A following line identifies the most recent startup command and
+matching reply header. The INIT operation mask can include partial
+results. Runtime retains the mask of the validated INIT records
+provided for replay. It does not imply successful replay. These lines
+exclude scan traffic.
+An unsolicited temperature notification (62) may arrive between commands.
+It does not satisfy a command wait. The separate scan lines show the last
+band attempted, queue index, validated progress, and the last control
+event (80 request reply, 82 start, 83 channel result, 84 completion).
+A status word is meaningful only for a well-sized event. The driver
+reports shutdown failures separately from earlier command errors.
+Partial results and failed teardown never publish network names.
+The displayed factory calibration version is independent of test success.
+No result indicates a wireless connection. Board and switch diagnostics
+remain available with missing, rejected or RF-blocked firmware.
+
+See the [wireless and multi-adapter checks](audits/wlan.md).

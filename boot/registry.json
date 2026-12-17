@@ -19,7 +19,7 @@
       },
       "ReleaseVersion": {
         "type": "sz",
-        "data": "0.1.471"
+        "data": "0.1.597"
       },
       "SystemRoot": {
         "type": "sz",
@@ -71,6 +71,11 @@
       "Start": {"type": "dword", "data": 0},
       "HardwareID": {"type": "sz", "data": "DEADOS\\BOOTDISPLAY"}
     },
+    "CurrentControlSet\\Services\\intelpanel": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\VEN_8086&DEV_0126"}
+    },
     "CurrentControlSet\\Services\\bochsvga": {
       "Type": {"type": "dword", "data": 1},
       "Start": {"type": "dword", "data": 0},
@@ -85,6 +90,11 @@
       "Type": {"type": "dword", "data": 1},
       "Start": {"type": "dword", "data": 0},
       "HardwareID": {"type": "sz", "data": "DEADOS\\ATA_PIO"}
+    },
+    "CurrentControlSet\\Services\\iwl6300": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\VEN_8086&DEV_4238"}
     },
     "CurrentControlSet\\Services\\e1000pch": {
       "Type": {"type": "dword", "data": 1},
@@ -105,6 +115,11 @@
       "Type": {"type": "dword", "data": 1},
       "Start": {"type": "dword", "data": 0},
       "HardwareID": {"type": "sz", "data": "PCI\\VEN_1AF4&DEV_1001"}
+    },
+    "CurrentControlSet\\Services\\usbehci": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\CC_0C0320"}
     },
     "CurrentControlSet\\Services\\usbxhci": {
       "Type": {"type": "dword", "data": 1},

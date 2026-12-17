@@ -4,7 +4,6 @@ use core::ptr;
 
 const HEADER: u8 = 1;
 const TIPS: u8 = 2;
-const TOOLBAR: u8 = 3;
 const TRACK: u8 = 4;
 const SPIN: u8 = 5;
 const PROGRESS: u8 = 6;
@@ -13,9 +12,11 @@ const ANIMATE: u8 = 8;
 
 pub(crate) unsafe fn register(mask: u32) -> bool {
     for (flags, name, proc) in [
+        (0x8000, "SysLink", crate::syslink::procedure as WindowProc),
         (1, "SysHeader32", control::<HEADER> as WindowProc),
         (14, "tooltips_class32", control::<TIPS> as WindowProc),
-        (4, "ToolbarWindow32", control::<TOOLBAR> as WindowProc),
+        (4, "ToolbarWindow32", crate::toolbar::procedure as WindowProc),
+        (0x400, "ReBarWindow32", crate::rebar::procedure as WindowProc),
         (4, "msctls_trackbar32", control::<TRACK> as WindowProc),
         (16, "msctls_updown32", control::<SPIN> as WindowProc),
         (32, "msctls_progress32", control::<PROGRESS> as WindowProc),
@@ -301,17 +302,7 @@ unsafe extern "system" fn control<const K: u8>(h: Handle, msg: u32, w: usize, l:
                 0
             }
             (TIPS, 0x415) if (1..=3).contains(&w) => s.delays[w] as isize,
-            (TOOLBAR, 0x41e) => {
-                s.mode = w;
-                0
-            }
-            (TOOLBAR, 0x41f) => {
-                s.low = lo;
-                s.high = hi;
-                1
-            }
-            (TOOLBAR, 0x43a) => pair(s.low, s.high),
-            (HEADER, 0x1200) | (TOOLBAR, 0x418) | (TIPS, 0x40d) => 0,
+            (HEADER, 0x1200) | (TIPS, 0x40d) => 0,
             (HEADER, 0x1201 | 0x120a) => {
                 SetLastError(50);
                 -1
@@ -328,4 +319,139 @@ unsafe extern "system" fn control<const K: u8>(h: Handle, msg: u32, w: usize, l:
         }
         result
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowTheme(
+    window: crate::Handle,
+    _app: *const u16,
+    _classes: *const u16,
+) -> i32 {
+    if unsafe { crate::geometry::IsWindow(window) } == 0 {
+        return 0x80070578u32 as i32;
+    }
+    0x80004001u32 as i32 // no visual styles service
+}
+
+// Classic controls do not have a visual styles service. No theme
+// handles can be issued, so no drawing or metric calls may consume one.
+const NO_THEME_HANDLE: i32 = 0x80070006u32 as i32;
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenThemeData(_: Handle, _: *const u16) -> Handle {
+    unsafe { SetLastError(50) }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CloseThemeData(_: Handle) -> i32 {
+    NO_THEME_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsThemePartDefined(_: Handle, _: i32, _: i32) -> i32 {
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetThemePartSize(
+    _: Handle,
+    _: Handle,
+    _: i32,
+    _: i32,
+    _: *const Rect,
+    _: i32,
+    _: *mut Size,
+) -> i32 {
+    NO_THEME_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DrawThemeBackground(
+    _: Handle,
+    _: Handle,
+    _: i32,
+    _: i32,
+    _: *const Rect,
+    _: *const Rect,
+) -> i32 {
+    NO_THEME_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetThemeSysFont(_: Handle, _: i32, _: *mut abi::LogicalFont) -> i32 {
+    0x80004001u32 as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnableThemeDialogTexture(window: Handle, _flags: u32) -> i32 {
+    unsafe { SetWindowTheme(window, ptr::null(), ptr::null()) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DrawThemeTextEx(
+    _theme: Handle,
+    _dc: Handle,
+    _part: i32,
+    _state: i32,
+    _text: *const u16,
+    _length: i32,
+    _flags: u32,
+    _rect: *mut Rect,
+    _options: *const core::ffi::c_void,
+) -> i32 {
+    NO_THEME_HANDLE
+}
+
+// The classic desktop has no active visual styles or theme handles.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn IsThemeActive() -> i32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn IsAppThemed() -> i32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn GetWindowTheme(_window: Handle) -> Handle {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn IsThemeDialogTextureEnabled(_window: Handle) -> i32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowThemeAttribute(
+    window: Handle,
+    attribute: u32,
+    options: *const core::ffi::c_void,
+    size: u32,
+) -> i32 {
+    if attribute != 1 || options.is_null() || size != 8 {
+        return 0x80070057u32 as i32;
+    }
+    unsafe { SetWindowTheme(window, ptr::null(), ptr::null()) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetThemeColor(_: Handle, _: i32, _: i32, _: i32, _: *mut u32) -> i32 {
+    NO_THEME_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetThemeBackgroundContentRect(
+    _: Handle,
+    _: Handle,
+    _: i32,
+    _: i32,
+    _: *const Rect,
+    _: *mut Rect,
+) -> i32 {
+    NO_THEME_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DrawThemeBackgroundEx(
+    _: Handle,
+    _: Handle,
+    _: i32,
+    _: i32,
+    _: *const Rect,
+    _: *const core::ffi::c_void,
+) -> i32 {
+    NO_THEME_HANDLE
 }

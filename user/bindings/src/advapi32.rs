@@ -12,6 +12,8 @@ use core::ffi::c_void;
 )]
 #[cfg_attr(not(target_arch = "x86"), link(name = "advapi32", kind = "raw-dylib"))]
 unsafe extern "system" {
+    pub fn GetUserNameA(name: *mut u8, count: *mut u32) -> i32;
+    pub fn GetUserNameW(name: *mut u16, count: *mut u32) -> i32;
     pub fn RegCloseKey(key: Handle) -> i32;
     pub fn RegCreateKeyW(root: Handle, name: *const u16, result: *mut Handle) -> i32;
     pub fn RegCreateKeyExW(

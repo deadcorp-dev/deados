@@ -77,7 +77,7 @@ impl World {
                 }
                 Ok(())
             }
-            2 => {
+            2 | 3 => {
                 let tid = if handle == u64::MAX - 1 {
                     self.scheduler.current().unwrap()
                 } else {
@@ -109,6 +109,10 @@ impl World {
                     .inspect(self.process_refs[task.slot].as_ref().unwrap())
                     .unwrap()
                     .affinity();
+                // A zero GROUP_AFFINITY resets the thread to the target
+                // process mask on NT build 26100. SetThreadAffinityMask
+                // still rejects zero.
+                let a = if op == 3 && a == 0 { mask } else { a };
                 if a == 0 || a & !mask != 0 {
                     return Err(INVALID);
                 }

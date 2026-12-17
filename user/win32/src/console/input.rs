@@ -96,7 +96,7 @@ pub(super) unsafe fn keyboard(window: Handle, msg: u32, wp: usize, lp: isize) {
 }
 
 // Dispatch only the console's keyboard traffic during nonblocking queries.
-unsafe fn pump(handle: Handle) -> Result<(), u32> {
+pub(super) unsafe fn pump(handle: Handle) -> Result<(), u32> {
     let window = unsafe { GetConsoleWindow() };
     if handle != INPUT || window == 0 {
         return Err(6);

@@ -66,6 +66,19 @@ fn system_text(id: u32) -> Result<&'static str, u32> {
         1410 => "Class already exists.",
         1813 => "The specified resource type cannot be found in the image file.",
         1815 => "The specified resource language ID cannot be found in the image file.",
+        10022 => "An invalid argument was supplied.",
+        10043 => {
+            "The requested protocol has not been configured into the system, or no implementation for it exists."
+        }
+        10044 => "The support for the specified socket type does not exist in this address family.",
+        10047 => "An address incompatible with the requested protocol was used.",
+        10109 => "The specified class was not found.",
+        11001 => "No such host is known.",
+        11002 => {
+            "This is usually a temporary error during hostname resolution and means that the local server did not receive a response from an authoritative server."
+        }
+        11003 => "A non-recoverable error occurred during a database lookup.",
+        11004 => "The requested name is valid, but no data of the requested type was found.",
         _ => return Err(317),
     })
 }

@@ -11,7 +11,7 @@ use deados_kernel::memory::{
 };
 
 const PAGE: usize = 4096;
-const ENTRIES: usize = 512;
+pub(crate) const ENTRIES: usize = 512;
 const ROOT_INDEX: usize = 510;
 const BASE: u64 = 0xffff_ff00_0000_0000;
 const SLOT_BYTES: u64 = 1 << 30;
@@ -34,7 +34,7 @@ fn stopped_root() -> u64 {
     root
 }
 fn check_frame(address: u64) {
-    assert!(address >= 0x100000 && address & 4095 == 0 && address <= (1 << 32) - 4096);
+    assert!(address >= 0x100000 && address & 4095 == 0 && address <= deados_kernel::memory::MANAGED_BYTES - 4096);
 }
 fn table_read(address: u64, index: usize) -> u64 {
     check_frame(address);

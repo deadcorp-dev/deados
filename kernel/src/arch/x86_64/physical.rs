@@ -4,14 +4,14 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use deados_kernel::memory::{
-    Access, AddressSpace, Frame, MetadataAllocation, MetadataPage, PageInitializer, RootRetirement,
+    Access, AddressSpace, Frame, MANAGED_BYTES, MetadataAllocation, MetadataPage, PageInitializer, RootRetirement,
     SharedFrame, SpaceError,
 };
 pub(crate) struct Physical;
 /// Supervisor window over physical memory, shared by every root through
 /// PML4 slot 256: virtual = WINDOW + physical.
 pub(crate) const WINDOW: u64 = 0xffff_8000_0000_0000;
-/// Physical span the window covers (the boot directories' 4 GiB).
+/// The bootstrap mapping, including firmware and low device addresses.
 pub(crate) const WINDOW_BYTES: u64 = 1 << 32;
 /// PML4 slot 511, PDPT slot 510 maps the linked kernel image. Physical
 /// placement may differ from the link-time offset by a 2 MiB multiple.
@@ -21,10 +21,64 @@ const IMAGE_BYTES: u64 = 1 << 30;
 const _: () = assert!((WINDOW >> 39) & 511 == deados_paging::KERNEL_SLOTS[0] as u64);
 const _: () = assert!((IMAGE >> 39) & 511 == deados_paging::KERNEL_SLOTS[2] as u64);
 const _: () = assert!((IMAGE >> 30) & 511 == 510);
+const HIGH_DIRS: usize = ((MANAGED_BYTES - WINDOW_BYTES) >> 30) as usize;
+const _: () = assert!(MANAGED_BYTES <= 1 << 39 && MANAGED_BYTES % (1 << 30) == 0);
+
+#[repr(C, align(4096))]
+struct HighRam([[u64; 512]; HIGH_DIRS]);
+static mut HIGH_RAM: HighRam = HighRam([[0; 512]; HIGH_DIRS]);
+
+/// Extend PML4[256] before AP startup and before creating process roots.
+/// SAFETY: sole owner of the boot tables. The allocator calls install only
+/// for complete 2 MiB runs of free RAM, before any frame can be borrowed.
+pub(crate) unsafe fn admit_ram<'a>(
+    boot: &deados_bootinfo::BootInfo<'_>,
+    bitmap: &'a mut [u64],
+    retained: &[deados_kernel::memory::Range],
+) -> deados_kernel::memory::PhysicalMemory<'a> {
+    use deados_kernel::memory::PhysicalMemory;
+    const GIB: u64 = 1 << 30;
+    const NX: u64 = 1 << 63;
+    let limit = super::mmio::physical_limit().min(MANAGED_BYTES);
+    let end = boot.regions().filter(|r| r.usable()).map(|r| r.end()).max().unwrap_or(0);
+    let bytes = end.clamp(WINDOW_BYTES, limit);
+    let bitmap = &mut bitmap[..bytes.div_ceil(64 * 4096) as usize];
+    let root = boot_root();
+    assert_eq!(current_root(), root);
+    let pdpt = window::<u64>(kernel_links().upper[0]);
+    let dirs = (&raw mut HIGH_RAM).cast::<u64>();
+    let memory = PhysicalMemory::from_boot_mapped(boot, bitmap, retained, |base| {
+        if base < WINDOW_BYTES || base + (1 << 21) > limit || base & 0x1f_ffff != 0 {
+            return false;
+        }
+        let index = (base / GIB) as usize;
+        // Intel SDM Vol. 3A, IA-32e paging. Both levels are supervisor,
+        // writable and NX. Populate the leaf before publishing its parent.
+        unsafe {
+            let directory = dirs.add((index - (WINDOW_BYTES / GIB) as usize) * 512);
+            let parent = pdpt.add(index);
+            let link = image_physical(directory) | NX | 3;
+            let old = parent.read_volatile();
+            let slot = directory.add(((base >> 21) & 511) as usize);
+            if (old != 0 && old & !(1 << 5) != link) || slot.read_volatile() != 0 {
+                return false;
+            }
+            slot.write_volatile(base | NX | 0x83);
+            if old == 0 {
+                parent.write_volatile(link);
+            }
+        }
+        true
+    }).expect("physical RAM owner");
+    // All new translations are non-global. Publish them before first use.
+    unsafe { activate(root) };
+    memory
+}
+
 /// Supervisor pointer to physical memory through the shared window. Valid
 /// under every root; the caller owns the frame or device range.
 pub(crate) fn window<T>(physical: u64) -> *mut T {
-    assert!(physical < WINDOW_BYTES, "physical address outside the window");
+    assert!(physical < MANAGED_BYTES, "physical address outside the window");
     (WINDOW + physical) as *mut T
 }
 // Set once by the BSP before any descriptor, table or AP initialization.
@@ -67,7 +121,7 @@ impl PageInitializer for Physical {
     fn initialize(&mut self, physical: u64, prefix: &[u8]) -> Result<(), SpaceError> {
         if physical < 0x100000
             || physical & 4095 != 0
-            || physical > (1 << 32) - 4096
+            || physical > MANAGED_BYTES - 4096
             || prefix.len() > 4096
         {
             return Err(SpaceError::Initialization);
@@ -83,7 +137,7 @@ impl PageInitializer for Physical {
     fn copy_shared(&mut self, physical: u64, source: &SharedFrame) -> Result<(), SpaceError> {
         if physical < 0x100000
             || physical & 4095 != 0
-            || physical > (1 << 32) - 4096
+            || physical > MANAGED_BYTES - 4096
             || physical == source.address()
         {
             return Err(SpaceError::Initialization);
@@ -101,7 +155,7 @@ impl PageInitializer for Physical {
 /// Its supervisor alias remains valid while the opaque metadata loan exists.
 pub(crate) fn mapping_metadata(frame: Frame) -> Result<MetadataAllocation, (SpaceError, Frame)> {
     let physical = frame.address();
-    if physical < 0x100000 || physical & 4095 != 0 || physical > (1 << 32) - 4096 {
+    if physical < 0x100000 || physical & 4095 != 0 || physical > MANAGED_BYTES - 4096 {
         return Err((SpaceError::Initialization, frame));
     }
     let ptr = window::<MetadataPage>(physical);
@@ -120,7 +174,7 @@ pub(crate) fn mapping_metadata(frame: Frame) -> Result<MetadataAllocation, (Spac
 pub(crate) fn table_io() -> deados_kernel::memory::TableIo<Frame> {
     fn address(frame: &Frame) -> *mut u64 {
         let address = frame.address();
-        assert!(address >= 0x100000 && address & 4095 == 0 && address <= (1 << 32) - 4096);
+        assert!(address >= 0x100000 && address & 4095 == 0 && address <= MANAGED_BYTES - 4096);
         window::<u64>(address)
     }
     fn read(frame: &Frame, slot: usize) -> u64 {
@@ -184,7 +238,7 @@ pub(crate) fn update_system_data(frame: &SharedFrame, offset: usize, value: &[u8
             .checked_add(value.len())
             .is_some_and(|end| end <= 4096)
     );
-    assert!(frame.address() >= 0x100000 && frame.address() < (1 << 32));
+    assert!(frame.address() >= 0x100000 && frame.address() < MANAGED_BYTES);
     assert_eq!(current_root(), boot_root());
     assert_eq!(value.len(), 4);
     assert_eq!(offset & 3, 0);
@@ -202,7 +256,7 @@ fn stopped_alias(address: u64, offset: usize, len: usize) -> u64 {
     assert!(!super::smp::user_roots_live());
     assert_eq!(current_root(), boot_root());
     assert!(offset.checked_add(len).is_some_and(|end| end <= 4096));
-    assert!(address >= 0x100000 && address <= (1 << 32) - 4096);
+    assert!(address >= 0x100000 && address <= MANAGED_BYTES - 4096);
     window::<u8>(address + offset as u64) as u64
 }
 fn shared_alias(frame: &SharedFrame, offset: usize, len: usize) -> u64 {

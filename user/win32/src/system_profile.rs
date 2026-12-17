@@ -59,7 +59,7 @@ pub unsafe extern "system" fn SleepEx(delay: u32, alertable: i32) -> u32 {
     }
 }
 
-unsafe fn computer(kind: u32, out: *mut u16, len: *mut u32, short: u32) -> i32 {
+unsafe fn computer<T: From<u8>>(kind: u32, out: *mut T, len: *mut u32, short: u32) -> i32 {
     if kind >= 8 || len.is_null() {
         unsafe { SetLastError(87) };
         return 0;
@@ -89,7 +89,7 @@ unsafe fn computer(kind: u32, out: *mut u16, len: *mut u32, short: u32) -> i32 {
             c
         };
         unsafe {
-            out.add(i).write(c as u16);
+            out.add(i).write(T::from(c));
         }
     }
     unsafe { len.write(size) };
@@ -145,5 +145,16 @@ pub unsafe extern "system" fn SetThreadStackGuarantee(bytes: *mut u32) -> i32 {
         return 1;
     }
     unsafe { SetLastError(50) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetComputerNameExA(kind: u32, out: *mut u8, len: *mut u32) -> i32 {
+    unsafe { computer(kind, out, len, 234) }
+}
+// No memory-pressure event source. Do not hand out an unsignallable handle.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateMemoryResourceNotification(kind: u32) -> crate::Handle {
+    unsafe { SetLastError(if kind > 1 { 87 } else { 50 }) }
     0
 }

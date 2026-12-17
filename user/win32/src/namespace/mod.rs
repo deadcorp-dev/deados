@@ -7,6 +7,7 @@ use deados_bindings::shell32::{
 mod browse;
 mod desktop;
 mod host;
+mod identity;
 mod malloc;
 pub use malloc::SHGetMalloc;
 pub use browse::*;
@@ -298,4 +299,195 @@ pub unsafe extern "system" fn DragAcceptFiles(window: Handle, accept: i32) {
             } as i32,
         );
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHCreateItemFromIDList(
+    item: *const IdList,
+    iid: *const u8,
+    out: *mut Handle,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write(0) };
+    if iid.is_null() || item.is_null() {
+        return INVALID;
+    }
+    match unsafe { decode(item) } {
+        Ok(path) => unsafe { SHCreateItemFromParsingName(path.as_ptr(), 0, iid, out) },
+        Err(e) => hr(e),
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHCreateShellItem(
+    parent: *const IdList,
+    folder: *mut ShellFolder,
+    child: *const IdList,
+    out: *mut Handle,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write(0) };
+    if child.is_null() {
+        return INVALID;
+    }
+    if !parent.is_null() || !folder.is_null() {
+        return NOT_IMPL;
+    }
+    // IID_IShellItem, shobjidl_core.h.
+    let iid = [
+        0x1e, 0x6d, 0x82, 0x43, 0x18, 0xe7, 0xee, 0x42, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b,
+        0xfe,
+    ];
+    unsafe { SHCreateItemFromIDList(child, iid.as_ptr(), out) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHCreateStdEnumFmtEtc(
+    count: u32,
+    formats: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write(ptr::null_mut()) }
+    if count != 0 && formats.is_null() {
+        return INVALID;
+    }
+    NOT_IMPL
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetPathFromIDList(item: *const IdList, path: *mut u8) -> i32 {
+    unsafe { SHGetPathFromIDListA(item, path) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHBrowseForFolder(info: *mut BrowseInfo) -> *mut IdList {
+    if info.is_null() {
+        return fail(87) as _;
+    }
+    unsafe {
+        let Ok(title) = ansi::wide((*info).title.cast()) else {
+            return fail(206) as _;
+        };
+        let mut display = [0; 260];
+        let mut w = BrowseInfo {
+            owner: (*info).owner,
+            root: (*info).root,
+            display: display.as_mut_ptr(),
+            title: ansi::optional(&title),
+            flags: (*info).flags,
+            callback: (*info).callback,
+            parameter: (*info).parameter,
+            image: 0,
+        };
+        let id = SHBrowseForFolderW(&mut w);
+        if !id.is_null() {
+            if !(*info).display.is_null() {
+                let n = display.iter().position(|v| *v == 0).unwrap_or(259);
+                ansi::copy(&display[..n], (*info).display.cast(), 260);
+            }
+            (*info).image = w.image;
+        }
+        id
+    }
+}
+unsafe fn single_ansi(src: *const u8) -> Result<[u16; 261], i32> {
+    if src.is_null() {
+        return Err(87);
+    }
+    let mut buf = [0; 261];
+    for i in 0..260 {
+        let b = unsafe { src.add(i).read() };
+        if b == 0 {
+            if i == 0 || unsafe { src.add(i + 1).read() } != 0 {
+                return Err(50);
+            }
+            return Ok(buf);
+        }
+        buf[i] = nls::codepage::decode_byte(b)
+    }
+    Err(206)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHFileOperationA(op: *mut FileOperation) -> i32 {
+    if op.is_null() {
+        return 87;
+    }
+    unsafe {
+        (*op).aborted = 0;
+        let src = match single_ansi((*op).from.cast()) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let dst = if (*op).function == 3 {
+            [0; 261]
+        } else {
+            match single_ansi((*op).to.cast()) {
+                Ok(s) => s,
+                Err(e) => return e,
+            }
+        };
+        let mut w = FileOperation {
+            window: (*op).window,
+            function: (*op).function,
+            from: src.as_ptr(),
+            to: dst.as_ptr(),
+            flags: (*op).flags,
+            aborted: 0,
+            mappings: ptr::null_mut(),
+            title: ptr::null(),
+        };
+        let status = SHFileOperationW(&mut w);
+        (*op).aborted = w.aborted;
+        status
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Shell_NotifyIconA(message: u32, data: *const NotifyIconData) -> i32 {
+    if data.is_null() {
+        return fail(87) as i32;
+    }
+    // Only the prefix through hIcon is shared. Tooltip and balloon flags
+    // are rejected by the same notification provider as the W version.
+    unsafe {
+        let tip = core::mem::offset_of!(NotifyIconData, tip);
+        let size = (*data).size as usize;
+        if ![
+            tip + 64,
+            core::mem::offset_of!(NotifyIconData, guid) - 448,
+            core::mem::offset_of!(NotifyIconData, balloon_icon) - 448,
+            size_of::<NotifyIconData>() - 448,
+        ]
+        .contains(&size)
+        {
+            return fail(87) as i32;
+        }
+        let mut wide: NotifyIconData = core::mem::zeroed();
+        ptr::copy_nonoverlapping(data.cast::<u8>(), (&raw mut wide).cast(), tip);
+        wide.size = size_of::<NotifyIconData>() as u32;
+        Shell_NotifyIconW(message, &mut wide)
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetImageList(which: i32, iid: *const u8, out: *mut Handle) -> i32 {
+    if out.is_null() {
+        return 0x80004003u32 as i32;
+    }
+    unsafe { out.write(0) }
+    if iid.is_null() || !(0..=4).contains(&which) {
+        return INVALID;
+    }
+    if !matches!(which, 1 | 3) {
+        return NOT_IMPL;
+    }
+    unsafe { imagelist::system::query(imagelist::system::handle(), iid, out) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHBrowseForFolderA(info: *mut BrowseInfo) -> *mut IdList {
+    unsafe { SHBrowseForFolder(info) }
 }

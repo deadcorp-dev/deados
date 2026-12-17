@@ -1,11 +1,13 @@
 //! Enumeration and duplication over local certificate stores.
 //! DER decoding builds CERT_INFO views. No trust or chain validation.
 mod chain;
+mod conversion;
 mod message;
 mod fields;
 mod stores;
 mod signature;
 mod keys;
+mod oid;
 use crate::{AcquireSRWLockExclusive, ReleaseSRWLockExclusive, SetLastError, digest::*};
 use alloc::{boxed::Box, vec::Vec};
 use core::{ffi::c_void, ptr, slice};
@@ -24,10 +26,13 @@ struct Entry {
     sha1: [u8; 32],
     sha256: [u8; 32],
     refs: u32,
+    deleted: bool,
     cached: Option<keys::Key>,
 }
 struct State {
     next: usize,
+    sets: Vec<oid::Set>,
+    addresses: Vec<usize>,
     stores: Vec<stores::Record>,
     entries: Vec<Box<Entry>>,
     chains: Vec<Box<chain::Owned>>,
@@ -35,6 +40,8 @@ struct State {
 }
 static mut TABLE: State = State {
     next: 1,
+    sets: Vec::new(),
+    addresses: Vec::new(),
     stores: Vec::new(),
     entries: Vec::new(),
     chains: Vec::new(),
@@ -77,7 +84,9 @@ impl State {
         let i = self.index(ctx)?;
         let e = &mut self.entries[i];
         e.refs -= 1;
-        if e.refs == 0 && !self.stores.iter().any(|v| v.id == e.context.store as usize) {
+        if e.refs == 0
+            && (e.deleted || !self.stores.iter().any(|v| v.id == e.context.store as usize))
+        {
             self.entries.remove(i);
         }
         Ok(())
@@ -144,6 +153,7 @@ fn algorithm(input: &mut &[u8]) -> Option<Algorithm> {
     let oid: &[u8] = match item(&mut alg, 6)? {
         [42, 134, 72, 134, 247, 13, 1, 1, 1] => b"1.2.840.113549.1.1.1\0",
         [42, 134, 72, 134, 247, 13, 1, 1, 11] => b"1.2.840.113549.1.1.11\0",
+        [42, 134, 72, 134, 247, 13, 1, 1, 12] => b"1.2.840.113549.1.1.12\0",
         [42, 134, 72, 206, 61, 2, 1] => b"1.2.840.10045.2.1\0",
         [42, 134, 72, 206, 61, 4, 3, 2] => b"1.2.840.10045.4.3.2\0",
         _ => return None,
@@ -281,6 +291,7 @@ fn decode(store: Store, mut bytes: Vec<u8>) -> Option<Box<Entry>> {
         _serial: serial,
         _extensions: extensions,
         refs: 0,
+        deleted: false,
         cached: None,
     }))
 }
@@ -352,7 +363,7 @@ pub unsafe extern "system" fn CertAddEncodedCertificateToStore(
             && let Some(e) = s
                 .entries
                 .iter_mut()
-                .find(|e| e.context.store == store && e.bytes == data)
+                .find(|e| !e.deleted && e.context.store == store && e.bytes == data)
         {
             if disposition == 1 {
                 return Err(0x80092005);
@@ -409,15 +420,31 @@ pub unsafe extern "system" fn CertFindCertificateInStore(
             let i = s.index(prev)?;
             let source = s.entries[i].context.store;
             let position = s.position(store, source);
+            let old_len = s.entries.len();
             s.release(prev)?;
-            (position.ok_or(87u32)?, i + 1)
+            (position.ok_or(87u32)?, i + usize::from(s.entries.len() == old_len))
         };
         s.check(store)?;
         if flags != 0 {
             return Err(50);
         }
+        // CERT_FIND_SUBJECT_CERT uses only the issuer and serial in CERT_INFO.
+        let subject = if kind == 0xb0000 {
+            if param.is_null() {
+                return Err(87);
+            }
+            let p = param.cast::<CertInfo>();
+            let issuer = unsafe { &(*p).issuer };
+            let serial = unsafe { &(*p).serial };
+            if issuer.data.is_null() || serial.data.is_null() || !(1..=21).contains(&serial.len) {
+                return Err(87);
+            }
+            Some((issuer, unsafe { slice::from_raw_parts(serial.data, serial.len as usize) }))
+        } else {
+            None
+        };
         let search = match kind {
-            0 => None,
+            0 | 0xb0000 => None,
             0x10000 | 0x160000 => {
                 if param.is_null() {
                     return Err(87);
@@ -435,7 +462,11 @@ pub unsafe extern "system" fn CertFindCertificateInStore(
             let source = s.source(store, member);
             let skip = if member == first { start } else { 0 };
             for e in s.entries.iter_mut().skip(skip) {
-                if e.context.store == source
+                if !e.deleted && e.context.store == source
+                    && subject.is_none_or(|(issuer, serial)| {
+                        e._serial == serial
+                            && unsafe { fields::CertCompareCertificateName(1, issuer, &e._info.issuer) } != 0
+                    })
                     && search.is_none_or(|(id, hash)| e.property(id) == Ok(hash))
                 {
                     return e.take();
@@ -497,5 +528,101 @@ pub unsafe extern "system" fn CryptStringToBinaryA(
     _: *mut u32,
 ) -> i32 {
     unsafe { crate::SetLastError(50) };
+    0
+}
+
+// Generic object decoding and password-protected key import are outside
+// the local certificate profile. Do not expose partial decoded data.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptDecodeObjectEx(
+    _: u32, _: *const u8, _: *const u8, _: u32, _: u32, _: *const c_void,
+    _: *mut c_void, _: *mut u32,
+) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PFXImportCertStore(_: *const Blob, _: *const u16, _: u32) -> Store {
+    unsafe { SetLastError(50) };
+    ptr::null_mut()
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertVerifyRevocation(
+    _encoding: u32,
+    _kind: u32,
+    count: u32,
+    contexts: *const *const c_void,
+    _flags: u32,
+    _params: *const c_void,
+    status: *mut c_void,
+) -> i32 {
+    // CRYPT_E_NO_REVOCATION_DLL. Never imply that a certificate was checked.
+    let error = if count == 0 || contexts.is_null() || status.is_null() {
+        87
+    } else {
+        0x80092011
+    };
+    unsafe { SetLastError(error) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertDeleteCertificateFromStore(ctx: Context) -> i32 {
+    access(0, |s| {
+        if ctx.is_null() {
+            return Ok(1);
+        }
+        let i = s.index(ctx)?;
+        let store = s.entries[i].context.store;
+        if !s.entries[i].deleted && !store.is_null() {
+            s.entries[i].deleted = true;
+            s.notify(store);
+        }
+        s.release(ctx)?;
+        Ok(1)
+    })
+}
+
+// Signed CTLs and asymmetric CryptoAPI imports have no provider yet.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertCreateCTLContext(
+    _encoding: u32,
+    _encoded: *const u8,
+    _size: u32,
+) -> *const c_void {
+    unsafe { SetLastError(50) }
+    ptr::null()
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertFreeCTLContext(ctx: *const c_void) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    unsafe { SetLastError(87) }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptImportPublicKeyInfo(
+    _provider: usize,
+    _encoding: u32,
+    _info: *const c_void,
+    _key: *mut usize,
+) -> i32 {
+    unsafe { SetLastError(0x80090008) }
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptUIDlgCertMgr(_info: *const c_void) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptUIDlgViewCertificateW(
+    _info: *const c_void,
+    _changed: *mut i32,
+) -> i32 {
+    unsafe { SetLastError(50) };
     0
 }

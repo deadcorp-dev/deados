@@ -543,6 +543,7 @@ unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: is
         let input = GetDlgItem(window, INPUT);
         match message {
             0x110 => {
+                icon::builtin(window, &deados_branding::program::RUN);
                 SetWindowTextW(window, context.title.as_ptr());
                 if let Some(text) = &context.description {
                     describe(window, text);

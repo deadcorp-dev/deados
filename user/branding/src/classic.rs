@@ -14,6 +14,10 @@ pub enum Icon {
     Shutdown,
     Window,
     Desktop,
+    Ethernet,
+    EthernetOffline,
+    WirelessOffline,
+    Refresh,
 }
 const TRANSPARENT: u32 = 0x01000000;
 const DARK: u32 = colorref(62, 62, 62);
@@ -143,6 +147,61 @@ fn artwork(icon: Icon) -> Pixels {
             rect(&mut p, 7, 3, 1, 4, DARK);
         }
         Icon::Window => window(&mut p, 0, 1, 16, 14),
+        Icon::Ethernet | Icon::EthernetOffline | Icon::WirelessOffline => {
+            if matches!(icon, Icon::WirelessOffline) {
+                for bar in 0..5 {
+                    let h = 3 + bar * 3;
+                    rect(&mut p, 1 + bar * 3, 15 - h, 3, h, DARK);
+                    rect(&mut p, 2 + bar * 3, 16 - h, 1, h - 2, LIGHT);
+                }
+            } else {
+                frame(&mut p, 0, 1, 14, 11, SHADOW);
+                rect(&mut p, 2, 3, 10, 7, BLUE);
+                rect(&mut p, 2, 3, 10, 3, PALE);
+                rect(&mut p, 5, 12, 4, 2, DARK);
+                rect(&mut p, 3, 14, 8, 1, DARK);
+            }
+            if matches!(icon, Icon::Ethernet) {
+                rect(&mut p, 12, 11, 2, 5, DARK);
+                frame(&mut p, 9, 7, 7, 6, GOLD);
+                rect(&mut p, 11, 8, 3, 2, CREAM);
+                rect(&mut p, 11, 11, 3, 1, DARK);
+            } else {
+                for (width, color) in [(4, WHITE), (2, RED)] {
+                    for i in 0..6 {
+                        for x in [9 + i, 14 - i] {
+                            rect(
+                                &mut p,
+                                x + 1 - width / 2,
+                                9 + i + 1 - width / 2,
+                                width,
+                                width,
+                                color,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Icon::Refresh => {
+            for i in 0..2 {
+                let x = if i == 0 { 0 } else { 15 };
+                let d = if i == 0 { 1 } else { -1 };
+                let color = if i == 0 { BLUE } else { colorref(42, 127, 71) };
+                for j in 0..4 {
+                    rect(
+                        &mut p,
+                        x + d * (9 + j),
+                        x + d * 4 - 3 + j,
+                        1,
+                        7 - 2 * j,
+                        color,
+                    );
+                }
+                rect(&mut p, 4, x + d * 4 - i, 5, 2, color);
+                rect(&mut p, x + d * 3 - i, x + d * 6 - i, 2, 2, color);
+            }
+        }
         Icon::Desktop => {
             frame(&mut p, 0, 1, 16, 12, BLUE);
             rect(&mut p, 2, 3, 12, 8, PALE);

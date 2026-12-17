@@ -196,7 +196,7 @@ https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getvolume
 The read-only FAT directory hierarchy is independently authored in Rust.
 The shared directory records, dot/dotdot links, cluster addresses and VFAT
 name sets follow Microsoft's FAT32 File System Specification, version
-1.03 (FAT12/16/32, pages 23–28):
+1.03 (FAT12/16/32, pages 23â€“28):
 https://cscie92.dce.harvard.edu/spring2024/Microsoft%20Extensible%20Firmware%20Initiative%20FAT32%20File%20System%20Specification%2C%20Version%201.03%2C%2020001206.pdf
 ReactOS drivers/filesystems/vfatfs/dir.c and LiberNT
 drivers/filesystems/vfatfs/direntry.c provide compatible architecture
@@ -440,3 +440,294 @@ El Torito Bootable CD-ROM Format Specification 1.0, no-emulation entries
 T13 Enhanced Disk Drive specification, INT 13h extended read
 https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfirmwaretype
 https://learn.microsoft.com/en-us/windows/win32/api/winnt/ne-winnt-firmware_type
+
+Intel Sandy Bridge LVDS scanout
+-------------------------------
+Intel HD Graphics PRM for the 2011 Intel Core family
+Vol 1 part 2, global GTT entries and cache policy, sections 2.2.2 and 4.6
+https://cdrdv2-public.intel.com/690968/snb-ihd-os-vol1-part2.pdf
+Vol 3 part 2, mode changes, pipe source, panel fitter and primary planes
+Vol 3 part 3, LVDS control and supplement 1 for the PCH register offsets
+https://www.intel.com/content/www/us/en/docs/graphics-for-linux/developer-reference/1-0/intel-core-processor-2011.html
+https://cdrdv2-public.intel.com/690991/snb-ihd-os-vol3-part3b-register-offsets.pdf
+2nd Generation Intel Core Mobile Processor Family Datasheet, Vol 2
+Host bridge GGC, BDSM, BGSM and TOLUD, graphics GTTMMADR and GMADR
+https://www.intel.co.id/content/dam/www/public/us/en/documents/datasheets/2nd-gen-core-family-mobile-vol-2-datasheet.pdf
+
+Sandy Bridge BLT engine, 2011 Intel Core Graphics PRM Vol 1 Part 5
+SRC_COPY_BLT pp. 32-33, BR11, BR13 and BR14, BCS_HWS_PGA p. 90,
+BCS_MI_MODE pp. 93-94, BCS_RINGBUF pp. 101-104, MI commands pp. 115-123
+https://cdrdv2-public.intel.com/690975/snb-ihd-os-vol1-part5.pdf
+
+Sandy Bridge boot-owned BCS
+Intel PRM above, register declarations and public i915 references for
+Gen6 GT wake, GGTT cache policy, invalidation and status page selection.
+No implementation code imported.
+https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_gt_regs.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_engine_regs.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_gtt.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/intel_uncore.c
+https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_ggtt.c
+https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_ring_submission.c
+
+EHCI boot input and read-only storage
+-------------------------------------
+Intel EHCI 1.0, sections 2 to 4 and appendix B
+https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/ehci-specification-for-usb.pdf
+Intel 6 Series Chipset and C200 Series Chipset Datasheet, USB controllers
+https://www.intel.com/content/dam/www/public/us/en/documents/datasheets/6-chipset-c200-chipset-datasheet.pdf
+USB 2.0, chapters 9 and 11, and HID 1.11, section 7 and appendix B
+https://www.usb.org/document-library/usb-20-specification
+https://www.usb.org/sites/default/files/hid1_11.pdf
+USB Mass Storage Class Bulk-Only Transport 1.0, sections 3, 5 and 6
+https://www.usb.org/sites/default/files/usbmassbulk_10.pdf
+
+OpenGL and WGL
+--------------
+Windows SDK 10.0.26100.0, um/wingdi.h and um/gl/GL.h
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setpixelformat
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-wglmakecurrent
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-wgldeletecontext
+https://registry.khronos.org/OpenGL/specs/gl/glspec11.pdf
+Mesa demos 9.0.0, src/xdemos/glxgears.c (adapted scene, see NOTICE.md)
+https://deb.debian.org/debian/pool/main/m/mesa-demos/mesa-demos_9.0.0.orig.tar.gz
+LiberNT DLL build structure only, no renderer code reused
+https://github.com/LiberNT/LiberNT/blob/d1bcdd6df88ba66184735262b5d0dc9ec03cdcc5/dll/opengl/opengl32/CMakeLists.txt
+
+WLAN discovery, PCI identifiers only
+https://wiki.debian.org/iwlwifi/
+https://wireless.docs.kernel.org/en/latest/en/users/drivers/brcm80211.html
+IPv4 adapter list and buffer contract
+https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getadaptersinfo
+https://learn.microsoft.com/en-us/windows/win32/api/iptypes/ns-iptypes-ip_adapter_info
+
+Sandy Bridge offscreen comparison, Linux render node only
+https://docs.kernel.org/gpu/drm-uapi.html
+https://docs.kernel.org/gpu/i915.html
+libdrm 2.4.134 public headers intel_bufmgr.h and i915_drm.h
+
+Sandy Bridge offscreen 3D probe, 2011 Intel Core Graphics PRM
+Vol 2 Part 1, pipeline commands, synchronization and depth state
+https://cdrdv2-public.intel.com/690976/snb-ihd-os-vol2-part1.pdf
+Vol 1 Part 2 p. 61, graphics engine page fault register
+https://cdrdv2-public.intel.com/690968/snb-ihd-os-vol1-part2.pdf
+Vol 1 Part 3, hardware status page, MI_MODE, GFX_MODE, INSTPM,
+RCS ring registers and MI_BATCH_BUFFER_START (sections 1.1.2,
+1.1.5, 1.1.6 and 1.2.7)
+https://cdrdv2-public.intel.com/690971/snb-ihd-os-vol1-part3.pdf
+Vol 4 Part 1, render target writes, section 3.9.9
+https://cdrdv2-public.intel.com/690993/snb-ihd-os-vol4-part1.pdf
+Public command field checks against Mesa genxml and IGT Gen6 rendercopy.
+Checked original constant-color EU programs with intel-gen4asm and
+intel-gen4disasm. No third-party shader or implementation code imported.
+https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/intel/genxml
+https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_1.27.1.orig.tar.xz
+
+Intel Centrino Ultimate-N 6300 diagnostics
+Public CSR, host bus memory port, shadow NVM and firmware file declarations
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-csr.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/fw/file.h
+https://github.com/openbsd/src/blob/master/sys/dev/pci/if_iwnreg.h (revision 1.60)
+Interface notices in licenses/iwl6300/INTERFACES.txt
+Board identifiers, NVM layout checks and Intel firmware build measured on
+the HP EliteBook 8460p with Gentoo. See docs/audits/wlan.md.
+Intel 6000 receive queue and firmware notifications
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-fh.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-prph.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/iwl-trans.h.html
+https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/fw/api/cmdhdr.h.html
+
+Intel 6300 passive startup discovery
+Intel DVM scan, PHY and MPDU declarations in commands.h above and
+the receive index and ownership rules in iwl-fh.h. For one notification
+per RX buffer see FH_RCSR_CHNL0_RX_CONFIG_SINGLE_FRAME_MSK there and
+IWN_FH_RX_CONFIG_SINGLE_FRAME in OpenBSD iwn_hw_init below. Related scan status
+declarations for context only, subject to physical DVM verification
+https://android.googlesource.com/kernel/common/+/77a829804e5c5723bcc86a50febd4179aea39c98/drivers/net/wireless/iwlwifi/mvm/fw-api-scan.h
+IEEE 802.11 beacon and SSID wire layout, cross-checked against the
+public management frame and information element declarations
+https://codebrowser.dev/linux/linux/include/linux/ieee80211.h.html
+
+Intel 6300 firmware startup sequence and factory oscillator trim
+OpenBSD if_iwn.c revision 1.264, iwn5000_post_alive, the WiMAX coexistence
+and crystal calibration commands, the calibration-relative PROM fields
+and the iwn_hw_stop processor hold before scheduler and DMA shutdown.
+iwn_config and iwn5000_set_txpower for receiver setup, power command
+order and 16 dBm ceiling. See also iwn_eeprom_chan and iwn_fw_errmsg
+in if_iwnreg.h for channel limits and firmware error IDs. The 6300
+enhanced power record layout and three-chain fields are described by
+iwn_eeprom_enhinfo and iwn_read_eeprom_enhinfo.
+https://github.com/openbsd/src/blob/master/sys/dev/pci/if_iwn.c
+The Intel DVM declarations in commands.h define the command bodies,
+INIT mask and completion notification flag, iwl_rxon_cmd, iwl_alive_resp
+and iwl_error_event_table. Intel NVM declarations for the enhanced
+power table and size links, channel zero and half-dBm fields
+https://github.com/torvalds/linux/blob/v5.10/drivers/net/wireless/intel/iwlwifi/iwl-eeprom-parse.c
+Attribution and terms in
+licenses/iwl6300/INTERFACES.txt.
+
+Intel 6300 local diagnostic profiles
+OpenBSD if_iwn.c, iwn5000_nic_config, main power selection in
+iwn_hw_init and one-shot requests in iwn5000_query_calibration.
+DeadOS keeps the Intel DVM completion flag and tests the wider
+one-shot masks only in the fourth lab profile.
+https://github.com/openbsd/src/blob/master/sys/dev/pci/if_iwn.c
+Intel CSR_HW_IF_CONFIG_REG and APMG_PS_CTRL_REG field declarations
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-csr.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-prph.h
+NVM radio configuration fields and interface notices as above.
+
+Intel 6300 command queue and scan transport
+Intel iwl-csr.h, iwl-prph.h and iwl-fh.h for MAC clock permission,
+GP1 mailbox, APMG_PCIDEV_STT_REG, SCD_CHAINEXT_EN, the queue status
+fields, RX closed index and the FH transmit error and status registers.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-fh.h
+Intel 6000 family configuration, scd_chain_ext_wa
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/cfg/6000.c
+OpenBSD if_iwn.c iwn_apm_init and iwn5000_post_alive for the L1-Active
+disable and chain extension settings. DeadOS scopes both to the scan
+runtime queue. It polls the masked device without host interrupts.
+https://github.com/openbsd/src/blob/master/sys/dev/pci/if_iwn.c
+See licenses/iwl6300/INTERFACES.txt for notices.
+
+Intel 6300 HBUS timeouts and runtime link settings
+Intel iwl-prph.h HBUS_TIMEOUT and iwl-csr.h MAC access, GIO L0s and
+CSR_DBG_HPET_MEM_REG definitions. See iwl-fh.h for DMA idle flags.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-prph.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-csr.h
+OpenBSD iwn_apm_init for the L0s workarounds and flow-handler wait
+threshold before clock startup. The bounded sampling and recovery
+policy is specific to the DeadOS lab. See the interface notices in
+licenses/iwl6300/INTERFACES.txt.
+https://github.com/openbsd/src/blob/master/sys/dev/pci/if_iwn.c
+
+Intel 6300 scan DMA diagnostics
+Intel iwl-fh.h for the legacy 128-byte TFD, 36-bit transfer addresses,
+TSSR error/status and TCSR credit/buffer fields. CSR_FH_INT_STATUS and
+CSR_INT_BIT_HW_ERR are defined in iwl-csr.h. IWL_FIRST_TB_SIZE and
+the host command submission path describe the 20-byte first transfer.
+DeadOS uses consecutive ranges of its single pinned command page.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-fh.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-csr.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-trans.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/pcie/tx.c
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/scan.c
+The newer Intel iwl-prph.h names WMAL_TIMEOUT_VAL. The 8460p returned
+the same pattern on several registers. Its precise origin on this board
+is unknown. See licenses/iwl6300/INTERFACES.txt for notices.
+https://github.com/torvalds/linux/blob/master/drivers/net/wireless/intel/iwlwifi/iwl-prph.h
+
+Intel 6300 link startup and scan wait
+Intel iwl-csr.h CSR_GIO_REG_VAL_L0S_DISABLED and
+CSR_HW_IF_CONFIG_REG_BIT_HAP_WAKE_L1A, iwl-prph.h APMG_PCIDEV_STT_REG
+and iwl-fh.h FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN. See the interface
+notices in licenses/iwl6300/INTERFACES.txt. The ordering was checked
+against iwl_pcie_apm_config, iwl_pcie_apm_init, iwl_pcie_tx_start,
+iwn_apm_init and iwn5000_post_alive. The bounded, polled receive loop
+and mask restoration are specific to DeadOS.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/pcie/trans.c
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/pcie/tx.c
+https://github.com/openbsd/src/blob/master/sys/dev/pci/if_iwn.c
+
+Infrastructure beacon and RSN lookup
+Public IEEE 802.11 element identifiers, capability bits, cipher and AKM
+suite selectors and RSN fields. The bounded decoder and exact-name
+selection policy are local to DeadOS.
+https://github.com/torvalds/linux/blob/v6.12/include/linux/ieee80211.h
+https://w1.fi/wpa_supplicant/devel/wpa__common_8h_source.html
+
+Intel 6300 unassociated station table
+Intel DVM iwl_rxon_cmd, iwl_addsta_cmd, sta_id_modify, iwl_keyinfo,
+iwl_add_sta_resp, IWL_AP_ID and IWLAGN_BROADCAST_ID. See the interface
+notices in licenses/iwl6300/INTERFACES.txt. The command field layout
+and table invalidation rules are from the declarations. Bounded queue
+handling and the exact-match test policy are specific to DeadOS.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/sta.c
+
+Intel 6300 retry tables and empty management queue
+Supported Rates and Extended Supported Rates identifiers, IEEE and PLCP
+legacy rates, DVM link quality fields and antenna masks. BSS queue 0
+maps to the voice FIFO (3). The scheduler registers, queue context,
+ring alignment and per-channel idle bits follow Intel declarations.
+See licenses/iwl6300/INTERFACES.txt. The legacy basic rate selection,
+bounded empty queue test and fault checks are specific to DeadOS.
+https://github.com/torvalds/linux/blob/v6.12/include/linux/ieee80211.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/rs.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/main.c
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-prph.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-scd.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/iwl-fh.h
+
+Intel 6300 Open System and association client exchanges
+Public IEEE management header, authentication sequence, association
+request and response fields, AID range and legacy rates. DVM management
+frame timeout selection for association requests. Intel DVM iwl_tx_cmd, iwl_dram_scratch and iwlagn_tx_resp,
+non-QoS TID and legacy TFD layout. See licenses/iwl6300/INTERFACES.txt.
+The selection restrictions, bounded wait, power ceiling and one-shot
+lifetime belong to the DeadOS diagnostic.
+https://github.com/torvalds/linux/blob/v6.12/include/linux/ieee80211.h
+https://github.com/torvalds/linux/blob/v6.12/net/mac80211/mlme.c
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/tx.c
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/pcie/tx.c
+https://github.com/openbsd/src/blob/master/sys/dev/pci/if_iwnreg.h
+
+Offline WPA2-Personal client
+IEEE 802.11i four-way exchange, EAPOL-Key field definitions, AES key
+wrap and inverse cipher, HMAC and PBKDF2. Public hostap interfaces
+and client behavior were checked for descriptor flags, nonce ordering,
+PRF counter and reply lengths. Independently authored Rust. The synthetic
+test expectations use Python hashlib, hmac and cryptography AES key wrap.
+https://www.ieee802.org/16/liaison/docs/80211-05_0123r1.pdf
+https://w1.fi/wpa_supplicant/devel/wpa__common_8h_source.html
+https://github.com/vanhoefm/hostap-wpa3/blob/master/src/common/wpa_common.c
+https://github.com/vanhoefm/hostap-wpa3/blob/master/src/crypto/sha1-prf.c
+https://github.com/vanhoefm/hostap-wpa3/blob/master/src/rsn_supp/wpa.c
+https://www.rfc-editor.org/rfc/rfc3394
+https://www.rfc-editor.org/rfc/rfc8018
+https://www.rfc-editor.org/rfc/rfc2104
+https://doi.org/10.6028/NIST.FIPS.197-upd1
+
+CCMP-128 software data path and EAPOL transport
+RFC 3610 CCM formatting and RFC 1042 LLC/SNAP. Public 802.11 frame
+declarations, CCMP nonce and AAD fields, EtherType and Intel DVM
+completion layouts checked against these references. Independently
+authored Rust. Synthetic test packets generated with Python AESCCM.
+https://www.rfc-editor.org/rfc/rfc3610
+https://www.rfc-editor.org/rfc/rfc1042
+https://github.com/torvalds/linux/blob/v6.12/include/linux/ieee80211.h
+https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/if_ether.h
+https://github.com/torvalds/linux/blob/v6.12/net/wireless/util.c
+https://github.com/torvalds/linux/blob/v6.12/net/mac80211/wpa.c
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+
+Intel 6300 associated receiver
+DVM timing record, filter flags, command ordering, power table lifetime
+and legacy control response rate masks. The 802.11 TIM layout supplies
+the DTIM count and period. Independently authored Rust.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/rxon.c
+https://github.com/torvalds/linux/blob/v6.12/include/linux/ieee80211.h
+
+Intel 6300 WPA2 client replies
+DVM non-QoS data frame fields, station rate selection, TX flags,
+timeout and completion declarations. The bounded transport uses the
+existing PSK client and independently generated synthetic test vectors.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/tx.c
+
+Intel 6300 associated receiver
+DVM statistics and missed-beacon notification identifiers, missed-beacon
+counter layout and IEEE 802.11 management frame subtypes. The polling
+budget and link expiry interval are DeadOS development policy.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+https://github.com/torvalds/linux/blob/v6.12/include/linux/ieee80211.h
+
+Intel 6300 protected data transmission
+DVM TX flags, non-aggregate completion fields and PCIe queue write
+pointer. Data uses the existing non-QoS station and software CCMP.
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/pcie/tx.c

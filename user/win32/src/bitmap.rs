@@ -4,10 +4,12 @@ use super::*;
 use alloc::vec::Vec;
 use core::{
     ffi::c_void,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 use deados_bindings::{Bitmap, RgbQuad};
 mod bits;
+mod alpha;
+mod metafile;
 mod display_dc;
 pub use display_dc::CreateDCW;
 mod lettering;
@@ -34,7 +36,7 @@ pub(crate) fn resource_count() -> Option<u32> {
     access(|t| {
         // Count each DC in place of its private stock bitmap.
         let images = t.images.iter().flatten().count();
-        Ok(Some((images + t.tools.len()) as u32))
+        Ok(Some((images + t.tools.len() + t.meta.len()) as u32))
     })
 }
 fn valid(dc: Handle) -> bool {
@@ -50,6 +52,8 @@ struct MemoryDc {
     handle: Handle,
     stock: Handle,
     selected: Handle,
+    font: Handle,
+    background_mode: i32,
     stretch: i32,
 }
 struct Image {
@@ -68,25 +72,50 @@ struct Table {
     dc: [Option<MemoryDc>; 64],
     images: [Option<Image>; 192],
     styles: Vec<shapes::Style>,
+    saved: Vec<(MemoryDc, shapes::Style)>,
     tools: Vec<(Handle, shapes::Tool)>,
+    meta: Vec<(Handle, Vec<u32>)>,
+    fonts: Vec<(Handle, abi::LogicalFont)>,
 }
 static mut TABLE: Table = Table {
     next: FIRST,
     dc: [None; 64],
     images: [const { None }; 192],
     styles: Vec::new(),
+    saved: Vec::new(),
     tools: Vec::new(),
+    meta: Vec::new(),
+    fonts: Vec::new(),
 };
-static BUSY: AtomicBool = AtomicBool::new(false);
+static OWNER: AtomicU32 = AtomicU32::new(0);
 
-// Never call application code with this table borrowed. A concurrent caller
-// receives ERROR_BUSY rather than waiting on a suspended GUI thread.
+// Never call application code with this table borrowed. A bitmap upload can
+// span several time slices. Give the other thread a chance to finish without
+// blocking indefinitely on a suspended owner or reentering the table.
+fn acquire_table() -> bool {
+    let tid = unsafe { GetCurrentThreadId() };
+    if tid == 0 {
+        return false;
+    }
+    let claim = || OWNER.compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed);
+    let Err(mut owner) = claim() else { return true };
+    let start = unsafe { GetTickCount64() };
+    while owner != tid && unsafe { GetTickCount64() }.wrapping_sub(start) < 1000 {
+        unsafe { Sleep(1) };
+        match claim() {
+            Ok(_) => return true,
+            Err(current) => owner = current,
+        }
+    }
+    false
+}
+
 fn access<T: Default>(f: impl FnOnce(&mut Table) -> Result<T, u32>) -> T {
-    if BUSY.swap(true, Ordering::Acquire) {
+    if !acquire_table() {
         return error(170);
     }
     let result = f(unsafe { &mut *(&raw mut TABLE) });
-    BUSY.store(false, Ordering::Release);
+    OWNER.store(0, Ordering::Release);
     result.unwrap_or_else(error)
 }
 impl Table {
@@ -152,6 +181,8 @@ pub unsafe extern "system" fn CreateCompatibleDC(source: Handle) -> Handle {
             handle,
             stock,
             selected: stock,
+            font: unsafe { GetStockObject(13) },
+            background_mode: 2,
             stretch: 1,
         });
         Ok(handle)
@@ -173,6 +204,7 @@ pub unsafe extern "system" fn DeleteDC(dc: Handle) -> i32 {
                 .ok_or(6u32)?;
         let record = t.dc[index].take().unwrap();
         t.remove(record.stock)?;
+        t.saved.retain(|(d, _)| d.handle != dc);
         t.styles.retain(|s| s.dc != dc);
         Ok(1)
     })
@@ -201,9 +233,17 @@ pub unsafe extern "system" fn CreateCompatibleBitmap(
 pub(super) fn select(dc: Handle, h: Handle) -> Handle {
     access(|t| {
         let old = *t.dc(dc)?;
+        if !local(h) {
+            let mut details = abi::FontDetails::default();
+            if h == 0 || native(abi::FONT_DETAILS, h as u64, 0, (&raw mut details) as u64) != 1 {
+                return Err(6);
+            }
+            t.dc(dc)?.font = h;
+            return Ok(old.font);
+        }
         if h != old.selected && h != old.stock {
             t.image(h)?;
-            if t.in_use(h) {
+            if t.in_use(h) || t.saved.iter().any(|(d, _)| d.handle != dc && d.selected == h) {
                 return Err(170);
             }
         }
@@ -216,14 +256,14 @@ pub(super) fn current(dc: Handle, kind: u32) -> Handle {
         let d = t.dc(dc)?;
         match kind {
             7 => Ok(d.selected),
-            6 => Ok(unsafe { GetStockObject(13) }),
+            6 => Ok(d.font),
             _ => Err(50),
         }
     })
 }
 pub(super) fn delete(h: Handle) -> i32 {
     access(|t| {
-        if t.in_use(h) {
+        if t.in_use(h) || t.saved.iter().any(|(d, _)| d.selected == h) {
             return Err(170);
         }
         t.remove(h)?;
@@ -361,4 +401,206 @@ pub unsafe extern "system" fn CreateBitmap(
         }
         t.add(image)
     })
+}
+
+// Snapshot an image strip while the bitmap table is reserved. The caller
+// can delete either source bitmap immediately after ImageList_Add.
+pub(super) fn image_strip(bitmap: Handle, mask: Handle) -> Option<Vec<[u32; 256]>> {
+    access(|t| {
+        let b = t.image(bitmap)?;
+        if b.height != 16 || b.width % 16 != 0 || b.width > 1024 {
+            return Err(87);
+        }
+        let width = b.width;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(width / 16).map_err(|_| 8u32)?;
+        for index in 0..width / 16 {
+            pixels.push(core::array::from_fn(|i| {
+                b.read(index * 16 + i % 16, i / 16) & 0xffffff
+            }));
+        }
+        if mask != 0 {
+            let m = t.image(mask)?;
+            if m.depth != 1 || m.width != width || m.height != 16 {
+                return Err(87);
+            }
+            for (index, image) in pixels.iter_mut().enumerate() {
+                for (i, pixel) in image.iter_mut().enumerate() {
+                    if m.read(index * 16 + i % 16, i / 16) != 0 {
+                        *pixel = 0x1000000
+                    }
+                }
+            }
+        }
+        Ok(Some(pixels))
+    })
+}
+
+// The only admitted mapping is MM_TEXT with both origins at (0, 0).
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LPtoDP(dc: Handle, points: *mut Point, count: i32) -> i32 {
+    if count < 0 || (count != 0 && points.is_null()) {
+        return error(87);
+    }
+    if !valid(dc) {
+        return error(6);
+    }
+    1
+}
+unsafe fn origin(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32 {
+    if !valid(dc) {
+        return error(6);
+    }
+    if x != 0 || y != 0 {
+        return error(50);
+    }
+    if !old.is_null() {
+        unsafe {
+            old.write_unaligned(Point::default());
+        }
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetViewportOrgEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32 {
+    unsafe { origin(dc, x, y, old) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowOrgEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32 {
+    unsafe { origin(dc, x, y, old) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OffsetWindowOrgEx(
+    dc: Handle,
+    x: i32,
+    y: i32,
+    old: *mut Point,
+) -> i32 {
+    unsafe { origin(dc, x, y, old) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetMapMode(dc: Handle, mode: i32) -> i32 {
+    if !valid(dc) {
+        return error(6);
+    }
+    match mode {
+        1 => 1, // MM_TEXT, the only coordinate transform in this provider.
+        2..=8 => error(50),
+        _ => error(87),
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DPtoLP(dc: Handle, points: *mut Point, count: i32) -> i32 {
+    // MM_TEXT with zero origins is its own inverse.
+    unsafe { LPtoDP(dc, points, count) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetMapMode(dc: Handle) -> i32 {
+    if valid(dc) { 1 } else { error(6) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetROP2(dc: Handle) -> i32 {
+    if valid(dc) { 13 } else { error(6) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetTextAlign(dc: Handle) -> u32 {
+    if !valid(dc) {
+        unsafe { SetLastError(6) };
+        return u32::MAX;
+    }
+    access(|t| Ok(t.style(dc)?.align))
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowOrgEx(dc: Handle, out: *mut Point) -> i32 {
+    if out.is_null() {
+        return error(87);
+    }
+    unsafe { origin(dc, 0, 0, out) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetViewportOrgEx(dc: Handle, out: *mut Point) -> i32 {
+    unsafe { GetWindowOrgEx(dc, out) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OffsetViewportOrgEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32 {
+    unsafe { origin(dc, x, y, old) }
+}
+
+pub(super) fn set_background_mode(dc: Handle, mode: i32) -> i32 {
+    if !matches!(mode, 1 | 2) {
+        return error(87);
+    }
+    access(|t| Ok(core::mem::replace(&mut t.dc(dc)?.background_mode, mode)))
+}
+
+// GetObject returns the requested LOGFONT, even if the mapper selected
+// another family. Stock fonts have no creation request in this process.
+pub(super) fn create_logical_font(font: abi::LogicalFont) -> Handle {
+    access(|t| {
+        t.fonts.try_reserve(1).map_err(|_| 8u32)?;
+        let result = native(abi::CREATE_FONT, (&raw const font) as u64, 0, 0);
+        if result == u64::MAX {
+            return Err(87);
+        }
+        let handle = result as Handle;
+        t.fonts.push((handle, font));
+        Ok(handle)
+    })
+}
+
+pub(super) fn logical_font(object: Handle) -> Option<abi::LogicalFont> {
+    access(|t| {
+        if let Some((_, font)) = t.fonts.iter().find(|f| f.0 == object) {
+            return Ok(Some(*font));
+        }
+        if object == 0 || (object != unsafe { GetStockObject(13) }
+            && object != unsafe { GetStockObject(17) }) {
+            return Ok(None);
+        }
+        let mut f = abi::FontDetails::default();
+        if native(abi::FONT_DETAILS, object as u64, 0, (&raw mut f) as u64) != 1 {
+            return Err(6);
+        }
+        Ok(Some(abi::LogicalFont {
+            height: f.height,
+            weight: f.weight,
+            face: f.name,
+            ..abi::LogicalFont::default()
+        }))
+    })
+}
+
+pub(super) fn menu_mark(bitmap: Handle, mut put: impl FnMut(i32, i32, u32)) {
+    access(|t| {
+        let b = t.image(bitmap)?;
+        let w = b.width.min(16);
+        let h = b.height.min(16);
+        for y in 0..h {
+            for x in 0..w {
+                put(
+                    x as i32 - w as i32 / 2,
+                    y as i32 - h as i32 / 2,
+                    b.read(x, y) & 0xffffff,
+                )
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetLayout(dc: Handle, layout: u32) -> u32 {
+    if !valid(dc) || layout != 0 {
+        unsafe { SetLastError(if !valid(dc) { 6 } else { 50 }) }
+        return u32::MAX;
+    }
+    0
 }

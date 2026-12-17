@@ -1,0 +1,273 @@
+// Compiled on the build host. Both systems receive the same Shader Model 4.1 programs.
+struct Vertex {
+    float4 position : POSITION;
+    float4 color : COLOR0;
+};
+struct Varyings {
+    float4 position : SV_Position;
+    float4 color : COLOR0;
+};
+cbuffer Parameters : register(b0) {
+    float4 scale;
+    float4 offset;
+};
+Varyings vertex(Vertex v) {
+    Varyings o;
+    o.position = v.position * scale + offset;
+    o.color = v.color;
+    return o;
+}
+Varyings instanced(float4 local : POSITION, float4 origin : ORIGIN, float4 color : COLOR0) {
+    Varyings o;
+    o.position = (local + origin) * scale + offset;
+    o.color = color;
+    return o;
+}
+float4 pixel(Varyings input) : SV_Target {
+    return input.color.bgra * scale;
+}
+
+Texture2D<float4> image : register(t0);
+SamplerState filtering : register(s0);
+
+float4 textured(Varyings input) : SV_Target {
+    return image.Sample(filtering, input.color.xy) * scale;
+}
+
+struct Targets {
+    float4 shaded : SV_Target0;
+    float4 material : SV_Target1;
+};
+
+Targets layered(Varyings input) {
+    Targets result;
+    result.shaded = image.SampleLevel(filtering, input.color.xy, offset.x) * scale;
+    result.material = scale;
+    return result;
+}
+
+[maxvertexcount(6)]
+void geometry(triangle Varyings v[3], inout TriangleStream<Varyings> stream) {
+    Varyings o;
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        o.position = v[i].position * scale + offset;
+        o.color = v[i].color;
+        stream.Append(o);
+    }
+    stream.RestartStrip();
+    [unroll] for (uint j = 0; j < 3; ++j) {
+        o.position = v[j].position * scale + offset.yxzw;
+        o.color = v[j].color;
+        stream.Append(o);
+    }
+}
+
+// Generate a tile without a vertex buffer. One indexed quad uses the
+// four combinations of the two low bits of SV_VertexID.
+Varyings tiles(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
+    float2 corner = uint2(vertexID & 1, (vertexID >> 1) & 1);
+    float2 cell = uint2(instanceID & 7, instanceID >> 3);
+    Varyings o;
+    o.position = float4(cell * float2(0.25, -0.5) + corner * float2(0.1875, -0.375)
+                      + float2(-0.96875, 0.9375), 0, 1);
+    o.color = float4(1 - cell.x / 8, 1 - cell.y / 4, cell.x / 4, 1);
+    return o;
+}
+
+Varyings shifted(uint instanceID : SV_InstanceID, float4 delta : SHIFT, uint vertexID : SV_VertexID) {
+    Varyings o = tiles(vertexID, instanceID);
+    o.position += delta;
+    return o;
+}
+
+// The shader reads a static corner table and two views into one dispatch result.
+Buffer<float4> corners : register(t125);
+Buffer<float4> origins : register(t126);
+Buffer<float4> colors : register(t127);
+
+Varyings fetch(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
+    Varyings o;
+    o.position = corners[vertexID] + origins[instanceID];
+    o.color = colors[instanceID].bgra;
+    return o;
+}
+
+// Interpret the fourth component of b0 as an integer, view-relative mip.
+Varyings texels(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
+    Varyings o = tiles(vertexID, instanceID);
+    o.color = image.Load(int3(instanceID & 7, instanceID >> 3, asuint(scale.w))).bgra;
+    return o;
+}
+
+Texture2D paletteTex : register(t11);
+SamplerState paletteSampler : register(s15);
+
+Varyings filtered(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
+    Varyings o = tiles(vertexID, instanceID);
+    float2 cell = uint2(instanceID & 7, instanceID >> 3);
+    float2 uv = cell * float2(0.125, 0.25) + scale.xy;
+    o.color = paletteTex.SampleLevel(paletteSampler, uv, scale.w).bgra;
+    return o;
+}
+
+Texture2D baseMap : register(t126);
+Texture2D detailMap : register(t127);
+SamplerState baseSampler : register(s15);
+SamplerState detailSampler : register(s14);
+
+float4 combined(Varyings input) : SV_Target {
+    float4 base = baseMap.Sample(baseSampler, input.color.xy);
+    float4 detail = detailMap.Sample(detailSampler, input.color.yx);
+    return base * scale + detail;
+}
+
+float4 weighted(Varyings input) : SV_Target {
+    float4 base = baseMap.Sample(baseSampler, input.color.xy);
+    float4 detail = detailMap.Sample(detailSampler, input.color.yx);
+    return base * scale + detail * offset;
+}
+
+float4 reorder(Varyings input) : SV_Target {
+    float4 base = baseMap.Sample(baseSampler, input.color.xy);
+    float4 detail = detailMap.Sample(detailSampler, input.color.yx);
+    return base.bgra * scale - detail.argb;
+}
+
+float4 splitChannels(Varyings input) : SV_Target {
+    float4 base = baseMap.Sample(baseSampler, input.color.xy);
+    float4 detail = detailMap.Sample(detailSampler, input.color.yx);
+    float4 color;
+    color.xz = base.zx * scale.xz - detail.wy;
+    color.yw = base.yw * scale.yw + detail.xz;
+    return color;
+}
+
+// Encode the dimensions and visible level count without sampling any texels.
+float4 dimensions(Varyings input) : SV_Target {
+    uint w, h, levels;
+    detailMap.GetDimensions(asuint(scale.x), w, h, levels);
+    return float4(w, h, levels, levels) * scale.yzww;
+}
+
+float4 firstSize(Varyings input) : SV_Target {
+    float w, h;
+    detailMap.GetDimensions(w, h);
+    return float4(h, w, h, w) * scale;
+}
+
+float4 texelSize(Varyings input) : SV_Target {
+    float w, h;
+    detailMap.GetDimensions(w, h);
+    return scale / float4(w, h, h, w);
+}
+
+float4 neighbor(Varyings input) : SV_Target {
+    float w, h;
+    detailMap.GetDimensions(w, h);
+    float2 uv = input.color.xy + 1.0 / float2(w, h);
+    return detailMap.SampleLevel(detailSampler, uv, 0);
+}
+
+Varyings dimensionGrid(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
+    Varyings o = tiles(vertexID, instanceID);
+    uint w, h, levels;
+    paletteTex.GetDimensions(instanceID >> 3, w, h, levels);
+    o.color = float4(levels, h, w, 1) * float4(64./255, 48./255, 24./255, 1);
+    return o;
+}
+
+float4 scaledUV(Varyings input) : SV_Target {
+    float2 uv = input.color.xy * scale.xy + scale.zw;
+    return detailMap.Sample(detailSampler, uv);
+}
+
+float4 curvedUV(Varyings input) : SV_Target {
+    float2 uv = input.color.xy * input.color.xy;
+    return detailMap.Sample(detailSampler, uv * scale.xy + scale.zw);
+}
+
+float4 lookupUV(Varyings input) : SV_Target {
+    float2 uv = baseMap.Sample(baseSampler, input.color.xy).rg;
+    return detailMap.Sample(detailSampler, uv);
+}
+
+float4 directedUV(Varyings input) : SV_Target {
+    float2 uv = input.color.xy;
+    return detailMap.SampleGrad(detailSampler, uv, ddx(uv) * scale.xy, ddy(uv) * scale.zw);
+}
+
+float4 perPixelUV(Varyings input) : SV_Target {
+    float2 uv = baseMap.Sample(baseSampler, input.color.xy).bb;
+    return detailMap.SampleGrad(detailSampler, input.color.xy, uv, scale.xy);
+}
+
+float4 biased(Varyings input) : SV_Target {
+    return detailMap.SampleBias(detailSampler, input.color.xy, scale.x);
+}
+
+float4 varyingBias(Varyings input) : SV_Target {
+    float bias = input.color.x * scale.x;
+    return detailMap.SampleBias(detailSampler, input.color.xy, bias, int2(-8,7));
+}
+
+float4 offsetSample(Varyings input) : SV_Target {
+    return detailMap.Sample(detailSampler, input.color.xy, int2(7,-8));
+}
+
+float4 offsetLevel(Varyings input) : SV_Target {
+    return detailMap.SampleLevel(detailSampler, scale.xy, scale.w, int2(3,-2));
+}
+
+float4 offsetGrad(Varyings input) : SV_Target {
+    return detailMap.SampleGrad(detailSampler, input.color.xy, scale.xy, scale.zw, int2(-3,2));
+}
+
+float4 offsetLoad(Varyings input) : SV_Target {
+    return detailMap.Load(asint(scale.xyw), int2(-3,2));
+}
+
+Texture2DArray arrayMap : register(t13);
+
+float4 arrayLoad(Varyings input) : SV_Target {
+    return arrayMap.Load(asint(scale), int2(1,-1));
+}
+
+float4 arrayLevel(Varyings input) : SV_Target {
+    return arrayMap.SampleLevel(detailSampler, scale.xyz, scale.w);
+}
+
+float4 arrayInfo(Varyings input) : SV_Target {
+    uint w, h, slices, levels;
+    arrayMap.GetDimensions(asuint(scale.x), w, h, slices, levels);
+    return float4(w, h, slices, levels) * scale.yzww;
+}
+
+float4 arrayUV(Varyings input) : SV_Target {
+    float layer = input.color.x * scale.z + scale.w;
+    return arrayMap.Sample(detailSampler, float3(input.color.xy, layer));
+}
+
+Targets arrayPair(Varyings input) {
+    Targets result;
+    result.shaded = arrayUV(input);
+    result.material = result.shaded.bgra;
+    return result;
+}
+
+Varyings arrayGrid(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
+    Varyings o = tiles(vertexID, instanceID);
+    o.color = arrayMap.Load(int4(instanceID & 7, 0, instanceID >> 3, 0)).bgra;
+    return o;
+}
+
+Varyings shiftedLoad(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
+    Varyings o = tiles(vertexID, instanceID);
+    o.color = image.Load(int3(instanceID & 7, instanceID >> 3, asuint(scale.w)), int2(-1,1)).bgra;
+    return o;
+}
+
+Varyings shiftedLevel(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
+    Varyings o = tiles(vertexID, instanceID);
+    o.color = paletteTex.SampleLevel(paletteSampler, scale.xy, scale.w, int2(2,-1)).bgra;
+    return o;
+}

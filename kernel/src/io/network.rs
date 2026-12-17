@@ -1,4 +1,4 @@
-//! Poll the single started miniport under the kernel scheduler's device owner.
+//! Poll one started miniport under the kernel scheduler's device owner.
 //! The Ethernet and IPv4 protocol state never accesses I/O or DMA directly.
 use crate::drivers::{intel_gigabit::IntelGigabit, rtl8139::Rtl8139, serial::Serial};
 use core::fmt::Write;
@@ -57,7 +57,7 @@ impl Nic {
 
 pub(crate) struct Network {
     nic: Nic,
-    stack: Client,
+    pub(crate) stack: Client,
     link: bool,
     last_config: Option<(Config, u64)>,
     last_gateway: Gateway,

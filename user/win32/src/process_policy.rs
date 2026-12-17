@@ -181,3 +181,15 @@ pub unsafe extern "system" fn GetProductInfo(
     unsafe { out.write_unaligned(0) };
     1
 }
+
+// The fixed NX policy cannot be changed after process creation.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetProcessDEPPolicy(flags: u32) -> i32 {
+    if cfg!(target_pointer_width = "64") {
+        return fail(50);
+    }
+    if flags & !3 != 0 || flags == 2 {
+        return fail(87);
+    }
+    fail(5)
+}

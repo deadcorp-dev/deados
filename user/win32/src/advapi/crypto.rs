@@ -380,7 +380,7 @@ pub unsafe extern "system" fn CryptDestroyHash(hash: usize) -> i32 {
 }
 
 // Legacy CALG_RC4 PLAINTEXTKEYBLOB interop only. Keep the stream position
-// across partial decrypts and restore the initial state on the final block.
+// across partial operations and restore the initial state on the final block.
 struct Session {
     blob: [u8; 28],
     len: usize,
@@ -404,7 +404,7 @@ impl Session {
             self.s.swap(i, j as usize);
         }
     }
-    fn decrypt(&mut self, b: &mut [u8]) {
+    fn transform(&mut self, b: &mut [u8]) {
         for x in b {
             self.i = self.i.wrapping_add(1);
             let i = self.i as usize;
@@ -511,7 +511,7 @@ pub unsafe extern "system" fn CryptDecrypt(
             return Err(87);
         };
         let bytes = unsafe { slice::from_raw_parts_mut(data, *len as usize) };
-        k.decrypt(bytes);
+        k.transform(bytes);
         if last != 0 {
             k.reset()
         }
@@ -618,4 +618,214 @@ pub unsafe extern "system" fn ReportEventW(
         }
         Ok(())
     })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptEncrypt(
+    key: usize,
+    hash: usize,
+    last: i32,
+    flags: u32,
+    data: *mut u8,
+    len: *mut u32,
+    capacity: u32,
+) -> i32 {
+    access(|t| {
+        if flags != 0 {
+            return Err(BAD_FLAGS);
+        }
+        if len.is_null() {
+            return Err(87);
+        }
+        let n = unsafe { *len } as usize;
+        if n > isize::MAX as usize {
+            return Err(87);
+        }
+        if hash != 0 && t.hash(hash)?.result.is_some() {
+            return Err(BAD_STATE);
+        }
+        if !matches!(t.get(key)?, Object::Key(_)) {
+            return Err(87);
+        }
+        // RC4 has no padding. A size query must not advance the stream or hash.
+        if data.is_null() {
+            return Ok(());
+        }
+        if n > capacity as usize {
+            return Err(234);
+        }
+        let bytes = unsafe { slice::from_raw_parts_mut(data, n) };
+        if hash != 0 {
+            t.hash(hash)?.update(bytes)
+        }
+        let Object::Key(k) = t.get(key)? else {
+            return Err(87);
+        };
+        k.transform(bytes);
+        if last != 0 {
+            k.reset()
+        }
+        Ok(())
+    })
+}
+
+// Use the same plaintext session-key representation and RNG as CryptImportKey
+// and CryptGenRandom. The temporary blob is wiped even on failure.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptGenKey(
+    provider: usize,
+    algorithm: u32,
+    flags: u32,
+    out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return failure(87);
+    }
+    if algorithm != 0x6801 {
+        return failure(BAD_ALG);
+    }
+    if flags & 0xfffe != 0 {
+        return failure(BAD_FLAGS);
+    }
+    let bits = match flags >> 16 {
+        0 => 128,
+        b if (40..=128).contains(&b) && b % 8 == 0 => b,
+        _ => return failure(BAD_FLAGS),
+    };
+    let mut blob = [0u8; 28];
+    blob[..8].copy_from_slice(&[8, 2, 0, 0, 1, 0x68, 0, 0]);
+    blob[8..12].copy_from_slice(&(bits / 8).to_le_bytes());
+    let status = unsafe {
+        if CryptGenRandom(provider, bits / 8, blob.as_mut_ptr().add(12)) == 0 {
+            0
+        } else {
+            CryptImportKey(provider, blob.as_ptr(), 12 + bits / 8, 0, flags & 1, out)
+        }
+    };
+    for b in &mut blob {
+        unsafe { ptr::write_volatile(b, 0) }
+    }
+    status
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptGetKeyParam(
+    key: usize,
+    param: u32,
+    data: *mut u8,
+    len: *mut u32,
+    flags: u32,
+) -> i32 {
+    access(|t| {
+        let Object::Key(k) = t.get(key)? else {
+            return Err(87);
+        };
+        if flags != 0 {
+            return Err(BAD_FLAGS);
+        }
+        let value = match param {
+            7 => 0x6801u32,
+            8 => 0,
+            9 => (k.len as u32 - 12) * 8,
+            _ => return Err(BAD_TYPE),
+        };
+        unsafe { copy(data, len, &value.to_le_bytes()) }
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptSetKeyParam(
+    key: usize,
+    _param: u32,
+    data: *const u8,
+    flags: u32,
+) -> i32 {
+    access(|t| {
+        let Object::Key(_) = t.get(key)? else {
+            return Err(87);
+        };
+        if flags != 0 {
+            return Err(BAD_FLAGS);
+        }
+        if data.is_null() {
+            return Err(87);
+        }
+        Err(BAD_TYPE)
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegisterEventSourceA(
+    server: *const u8,
+    name: *const u8,
+) -> *mut c_void {
+    unsafe {
+        if !server.is_null() {
+            crate::SetLastError(50);
+            return core::ptr::null_mut();
+        }
+        let name = match crate::ansi::wide(name) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::SetLastError(e);
+                return core::ptr::null_mut();
+            }
+        };
+        RegisterEventSourceW(core::ptr::null(), crate::ansi::optional(&name))
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReportEventA(
+    source: *mut c_void,
+    kind: u16,
+    category: u16,
+    id: u32,
+    sid: *mut c_void,
+    count: u16,
+    size: u32,
+    strings: *const *const u8,
+    data: *mut c_void,
+) -> i32 {
+    unsafe {
+        if count != 0 && strings.is_null() {
+            crate::SetLastError(87);
+            return 0;
+        }
+        if !sid.is_null() || size != 0 {
+            crate::SetLastError(50);
+            return 0;
+        }
+        let mut wide = Vec::new();
+        let mut pointers = Vec::new();
+        let mut units = 0;
+        for i in 0..count as usize {
+            let s = match crate::ansi::wide(strings.add(i).read()) {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::SetLastError(e);
+                    return 0;
+                }
+            };
+            units += s.len().max(1);
+            if units > deados_abi::DEBUG_STRING_UNITS {
+                crate::SetLastError(1503);
+                return 0;
+            }
+            if wide.try_reserve(1).is_err() || pointers.try_reserve(1).is_err() {
+                crate::SetLastError(8);
+                return 0;
+            }
+            pointers.push(crate::ansi::optional(&s));
+            wide.push(s);
+        }
+        ReportEventW(
+            source,
+            kind,
+            category,
+            id,
+            sid,
+            count,
+            size,
+            pointers.as_ptr(),
+            data,
+        )
+    }
 }

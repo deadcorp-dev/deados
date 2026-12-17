@@ -99,6 +99,27 @@ pub struct SurfaceDesc {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct VertexElement {
+    pub stream: u16,
+    pub offset: u16,
+    pub kind: u8,
+    pub method: u8,
+    pub usage: u8,
+    pub index: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IndexBufferDesc {
+    pub format: u32,
+    pub kind: u32,
+    pub usage: u32,
+    pub pool: u32,
+    pub size: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VertexBufferDesc {
     pub format: u32,
@@ -132,6 +153,27 @@ pub struct ColorValue {
     pub b: f32,
     pub a: f32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Light {
+    pub kind: u32,
+    pub diffuse: ColorValue,
+    pub specular: ColorValue,
+    pub ambient: ColorValue,
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub range: f32,
+    pub falloff: f32,
+    pub attenuation: [f32; 3],
+    pub theta: f32,
+    pub phi: f32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<Light>() == 104);
+    assert!(core::mem::offset_of!(Light, direction) == 64);
+    assert!(core::mem::offset_of!(Light, attenuation) == 84);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -256,6 +298,14 @@ const _: () = {
     assert!(size_of::<AdapterIdentifier>() == if WIDE { 1104 } else { 1100 });
     assert!(align_of::<AdapterIdentifier>() == if WIDE { 8 } else { 4 });
     assert!(size_of::<SurfaceDesc>() == 32);
+    assert!(size_of::<VertexElement>() == 8);
+    assert!(align_of::<VertexElement>() == 2);
+    assert!(offset_of!(VertexElement, offset) == 2);
+    assert!(offset_of!(VertexElement, kind) == 4);
+    assert!(offset_of!(VertexElement, index) == 7);
+    assert!(size_of::<IndexBufferDesc>() == 20);
+    assert!(align_of::<IndexBufferDesc>() == 4);
+    assert!(offset_of!(IndexBufferDesc, size) == 16);
     assert!(size_of::<VertexBufferDesc>() == 24);
     assert!(offset_of!(LockedRect, bits) == if WIDE { 8 } else { 4 });
     assert!(size_of::<LockedRect>() == if WIDE { 16 } else { 8 });

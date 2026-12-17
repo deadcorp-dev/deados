@@ -189,9 +189,52 @@ pub unsafe extern "system" fn EndDeferWindowPos(batch: Handle) -> i32 {
     let mut list = unsafe { (*p).take().unwrap() };
     unsafe { apply(&mut list.items) }
 }
+// ShowWindow commits visibility directly, outside the SetWindowPos path.
+// Notify the owning thread synchronously after both style and session state
+// agree. The callback may hide or destroy the window before it returns.
+pub(super) unsafe fn visibility_changed(window: Handle, show: i32) {
+    const SWP_SHOWWINDOW: u32 = 0x40;
+    const SWP_HIDEWINDOW: u32 = 0x80;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_NOZORDER: u32 = 4;
+    const SWP_NOSIZE: u32 = 1;
+    const SWP_NOMOVE: u32 = 2;
+
+    let flags = match show {
+        0 => SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
+        1 | 5 => SWP_SHOWWINDOW,
+        4 => SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
+        8 => SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        _ => return,
+    };
+    let mut rect = Rect::default();
+    unsafe {
+        // Child positions use parent client coordinates. Message-only
+        // windows have no on-screen visibility transition.
+        if !window_record(window).is_some_and(|w| w.style & 0x40000000 == 0 && w.parent != usize::MAX - 2)
+            || GetWindowRect(window, &mut rect) == 0
+        {
+            return;
+        }
+        let mut position = Position {
+            window,
+            after: 0,
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+            flags: flags | SWP_NOSIZE | SWP_NOMOVE,
+        };
+        SendMessageW(window, 0x47, 0, (&raw mut position) as isize);
+    }
+}
+
 // A pure activation or visibility change needs no geometry transaction.
 // Keep these operations out of deferred batches, which commit atomically.
 fn standalone(w: Window, after: Handle, flags: u32) -> bool {
+    if flags & !0x608 == 0x57 {
+        return true; // SHOWWINDOW, NOACTIVATE, NOZORDER, NOMOVE, NOSIZE
+    }
     if flags & !0x600 == 0x97 {
         return true; // HIDEWINDOW, NOACTIVATE, NOZORDER, NOMOVE, NOSIZE
     }
@@ -240,6 +283,14 @@ pub unsafe extern "system" fn SetWindowPos(
                     return error(1400);
                 }
                 change_window(window, |w| w.style &= !0x10000000);
+            } else if position.flags & 0x40 != 0 {
+                if w.style & 0x10000000 != 0 {
+                    return 1;
+                }
+                if native(abi::SHOW, window as u64, 4, 0) == u64::MAX {
+                    return error(1400);
+                }
+                change_window(window, |w| w.style |= 0x10000000);
             } else if SetForegroundWindow(window) == 0 {
                 return error(5);
             }

@@ -326,8 +326,8 @@ def exercise_spares(send, wait_for, about_pid, keyboard, mouse):
     wait_for(rf"(?s)USB HID Keyboard stopped.*USB HID keyboard ready slot={slots['key2']}\b", hub.end())
     send("device_del pointer", 0.4)
     wait_for(rf"(?s)USB HID Mouse stopped.*USB HID mouse ready slot={slots['mouse2']}\b", hub.end())
-    # From About (240,590) to OK (409,322), ending with a one-count move.
-    for dx, dy in [(30, -45), (30, -45), (24, -44), (1, 0)]:
+    # From About (240,608) to OK (409,322), ending with a one-count move.
+    for dx, dy in [(30, -54), (30, -45), (24, -44), (1, 0)]:
         send(f"mouse_move {dx} {dy}", 0.15)
     send("screendump spare-pointer.ppm", 0.3)
     send("mouse_button 1", 0.15)
@@ -480,8 +480,9 @@ def exercise_desktop(folder, iso, kvm, hub):
             check_row("settings", 552)
             send("mouse_move -4 -32", 0.15)
             check_row("programs-again", 488)
+            # About DeadOS follows the Gears entry in Programs.
             send("mouse_move 50 50", 0.04)
-            send("mouse_move 26 1", 0.3)
+            send("mouse_move 26 10", 0.3)
             send("mouse_button 1", 0.15)
             send("mouse_button 0", 0.6)
             about_pid = wait_for(r"(?s)USB HID Mouse stopped.*desktop PE role=2 pid=(\d+) ").group(1)

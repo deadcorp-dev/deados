@@ -394,14 +394,22 @@ pub(crate) fn finish_alertable_wait(status: i32) -> i32 {
 
 pub(crate) fn run_user_apcs() -> i32 {
     loop {
-        let mut apc = abi::UserApc::default();
-        let status = unsafe { invoke(abi::APC_SERVICE, 1, (&raw mut apc) as u64, 0, 0, 0, 0) };
+        let mut apc = abi::ApcDelivery::default();
+        let status = unsafe { invoke(abi::APC_SERVICE, 2, (&raw mut apc) as u64, 0, 0, 0, 0) };
         if status != 1 {
             return status;
         }
         // The queuing application supplies a routine in this same process.
-        let routine = unsafe { core::mem::transmute::<usize, ApcRoutine>(apc.callback as usize) };
-        unsafe { routine(apc.data as usize) };
+        let callback = apc.routine.callback as usize;
+        let data = apc.routine.data as usize;
+        if apc.kind == 2 {
+            type Completion = unsafe extern "system" fn(u32, u32, usize);
+            let routine = unsafe { core::mem::transmute::<usize, Completion>(callback) };
+            unsafe { routine(crate::files::status_error(apc.status as i32), apc.bytes, data) };
+        } else {
+            let routine = unsafe { core::mem::transmute::<usize, ApcRoutine>(callback) };
+            unsafe { routine(data) };
+        }
     }
 }
 
@@ -475,7 +483,10 @@ pub unsafe extern "system" fn InitializeCriticalSectionAndSpinCount(
 ) -> i32 {
     unsafe {
         section.write(CriticalSection {
-            debug_info: 0,
+            // Windows build 26100 marks an initialized section without an
+            // allocated debug record with -1 on both x86 and x86_64.
+            // DeleteCriticalSection clears this opaque field back to zero.
+            debug_info: usize::MAX,
             lock_count: -1,
             recursion_count: 0,
             owning_thread: 0,
@@ -670,4 +681,55 @@ pub unsafe extern "system" fn ReleaseSRWLockShared(lock: *mut SrwLock) {
             Err(actual) => current = actual,
         }
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenSemaphoreA(
+    access: u32,
+    inherit: i32,
+    name: *const u8,
+) -> Handle {
+    let mut output = [0u16; 260];
+    let Ok(name) = (unsafe { ansi_name(name, &mut output) }) else {
+        return 0;
+    };
+    unsafe { OpenSemaphoreW(access, inherit, name) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SignalObjectAndWait(
+    signal: Handle,
+    target: Handle,
+    timeout: u32,
+    alertable: i32,
+) -> u32 {
+    // Signalling and entering the wait need not be atomic. Resolve the
+    // object kind in one dispatcher call so a reused handle cannot change it.
+    unsafe {
+        if modify(abi::SYNC_SIGNAL, signal, 1, ptr::null_mut()) == 0 {
+            return u32::MAX;
+        }
+        crate::WaitForSingleObjectEx(target, timeout, alertable)
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenEventA(access: u32, inherit: i32, name: *const u8) -> Handle {
+    let mut buf = [0; 260];
+    match unsafe { ansi_name(name, &mut buf) } {
+        Ok(wide) => unsafe { OpenEventW(access, inherit, wide) },
+        Err(()) => 0,
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InterlockedCompareExchange(
+    destination: *mut i32,
+    exchange: i32,
+    comparand: i32,
+) -> i32 {
+    // Win32 requires a writable LONG aligned on a 32-bit boundary.
+    let cell = unsafe { AtomicI32::from_ptr(destination) };
+    cell.compare_exchange(comparand, exchange, Ordering::SeqCst, Ordering::SeqCst)
+        .unwrap_or_else(|old| old)
 }

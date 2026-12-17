@@ -169,6 +169,8 @@ pub unsafe extern "system" fn DrawTextW(
         true
     } else if format & NO_CLIP != 0 {
         (unsafe { TextOutW(dc, x, y, text, count as i32) }) != 0
+    } else if crate::bitmap::local(dc) {
+        unsafe { crate::bitmap::ExtTextOutW(dc, x, y, 4, &area, text, count as u32, core::ptr::null()) != 0 }
     } else {
         let packet = abi::ClippedText {
             text: abi::Text {
@@ -231,4 +233,51 @@ pub unsafe extern "system" fn DrawTextW(
     } else {
         0
     }
+}
+
+#[repr(C)]
+pub struct DrawTextParams {
+    size: u32,
+    tab_length: i32,
+    left: i32,
+    right: i32,
+    drawn: u32,
+}
+const _: () = {
+    assert!(size_of::<DrawTextParams>() == 20);
+    assert!(core::mem::offset_of!(DrawTextParams, drawn) == 16);
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DrawTextExW(
+    dc: Handle,
+    text: *mut u16,
+    count: i32,
+    rect: *mut Rect,
+    format: u32,
+    params: *mut DrawTextParams,
+) -> i32 {
+    let Some(p) = (unsafe { params.as_mut() }) else {
+        return unsafe { DrawTextW(dc, text, count, rect, format) };
+    };
+    if p.size != size_of::<DrawTextParams>() as u32 || rect.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut area = unsafe { rect.read() };
+    area.left = area.left.saturating_add(p.left);
+    area.right = area.right.saturating_sub(p.right);
+    let result = unsafe { DrawTextW(dc, text, count, &mut area, format) };
+    if result != 0 {
+        p.drawn = if count < 0 {
+            (unsafe { crate::lstrlenW(text) }) as u32
+        } else {
+            count as u32
+        };
+        if format & 0x400 != 0 {
+            area.left = area.left.saturating_sub(p.left);
+            area.right = area.right.saturating_add(p.right);
+            unsafe { rect.write(area) }
+        }
+    }
+    result
 }

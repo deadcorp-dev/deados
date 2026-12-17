@@ -19,4 +19,4 @@ pub const BOX_WORDS: usize = 5;
 pub const ARENA_BYTES: usize = 24 * 1024 * 1024;
 pub const INPUT_WORDS: usize =
     HEADER + MAX_DAMAGE * (1 + crate::WINDOW_CAPACITY) * BOX_WORDS + ARENA_BYTES / 4;
-pub const OUTPUT_WORDS: usize = 1920 * 1080;
+pub const OUTPUT_WORDS: usize = 1920 * 1200;

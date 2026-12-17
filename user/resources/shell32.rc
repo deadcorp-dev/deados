@@ -33,7 +33,7 @@ END
 STRINGTABLE
 BEGIN
     200 "About %1"
-    201 "Version %1-x64 (%2)"
+    201 "Version %1 (%2)"
     300 "Run"
     301 "Could not open %1. (Windows error %2)"
     302 "Choose something to open"

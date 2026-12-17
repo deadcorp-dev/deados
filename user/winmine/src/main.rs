@@ -460,28 +460,7 @@ pub extern "system" fn start() -> ! {
             background: 15,
         }
         .create();
-        gui::caption_icon(
-            window,
-            &[
-                "................",
-                ".....ddd........",
-                ".....dyd........",
-                "......d.........",
-                ".....ddd........",
-                "....ddddd.......",
-                "...dddhddd......",
-                "..dddhhhddd.....",
-                ".dddhhhddddd....",
-                "..ddddddddd.....",
-                "...ddddddd......",
-                "....ddddd.......",
-                ".....ddd........",
-                "................",
-                "................",
-                "................",
-            ],
-            &[(b'd', 0x30343a), (b'h', 0x9ba4ac), (b'y', 0xf0c25b)],
-        );
+        gui::program_icon(window, &win32::program::MINEFIELD);
         if !gui::menu_bar(
             window,
             &[

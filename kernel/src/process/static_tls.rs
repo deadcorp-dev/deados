@@ -26,7 +26,10 @@ impl StaticTls {
             bytes: 0,
         };
         let mut end = MODULES as u32 * width;
-        for index in catalog.initialization_order().into_iter().flatten() {
+        // Allocate static TLS in image load order. Executable code can
+        // address slot zero directly, even when a DLL has its own template.
+        // The separate dependency order still governs attach callbacks.
+        for index in 0..catalog.len() {
             let module = catalog.get(index).unwrap();
             let Some(tls) = module.file.static_tls().map_err(|_| 193u32)? else {
                 continue;

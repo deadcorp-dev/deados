@@ -12,7 +12,7 @@ pub(super) struct Extension {
 }
 #[repr(C)]
 pub struct Usage {
-    count: u32,
+    pub(super) count: u32,
     ids: *mut *mut u8,
 }
 const _: () = {
@@ -357,5 +357,57 @@ pub unsafe extern "system" fn CertGetNameStringW(
         ptr::copy_nonoverlapping(text.as_ptr(), out, copied);
         out.add(copied).write(0);
         Ok((copied + 1) as u32)
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertFindExtension(
+    oid: *const u8,
+    count: u32,
+    extensions: *mut Extension,
+) -> *mut Extension {
+    if !oid.is_null() && !extensions.is_null() {
+        let id = unsafe { CStr::from_ptr(oid.cast()) };
+        for index in 0..count as usize {
+            let item = unsafe { extensions.add(index) };
+            let name = unsafe { (*item).oid };
+            if !name.is_null() && unsafe { CStr::from_ptr(name.cast()) } == id {
+                return item;
+            }
+        }
+    }
+    ptr::null_mut()
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertGetNameStringA(
+    ctx: Context,
+    kind: u32,
+    flags: u32,
+    param: *const c_void,
+    out: *mut u8,
+    len: u32,
+) -> u32 {
+    access(0, |s| unsafe {
+        let info = &s.entries[s.index(ctx)?]._info;
+        if flags & !1 != 0 || !matches!(kind, 1 | 3..=7) {
+            return Err(50);
+        }
+        let text = display(info, kind, flags, param).unwrap_or_default();
+        let mut copied = 0;
+        for value in char::decode_utf16(text) {
+            if !out.is_null() && len != 0 {
+                if copied == len - 1 {
+                    break;
+                }
+                let unit = crate::nls::codepage::encode_scalar(value.unwrap_or('?'));
+                out.add(copied as usize).write(unit);
+            }
+            copied += 1;
+        }
+        if !out.is_null() && len != 0 {
+            out.add(copied as usize).write(0);
+        }
+        Ok(copied + 1)
     })
 }

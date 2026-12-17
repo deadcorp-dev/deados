@@ -168,6 +168,8 @@ def verify(root):
         'run': {'SHRunDialogW', 'GetCommandLineW', 'ExitProcess'},
         'taskmgr': {'InitCommonControlsEx', 'DialogBoxParamW', 'CreateToolhelp32Snapshot', 'Process32FirstW', 'Process32NextW', 'GetSystemTimes', 'GetProcessTimes', 'K32GetProcessMemoryInfo', 'K32GetPerformanceInfo', 'GetMenu', 'SetMenu', 'LoadMenuW'},
         'devmgmt': {'InitCommonControlsEx','CM_Get_Device_ID_List_SizeW','CM_Get_Device_ID_ListW','CM_Locate_DevNodeW','CM_Get_DevNode_Status','CM_Get_DevNode_Registry_PropertyW','ImageList_LoadImageW','CreateWindowExW','LoadMenuW'},
+        'dxdiag': {'InitCommonControlsEx','DialogBoxParamW','GetNativeSystemInfo','GlobalMemoryStatusEx','EnumDisplayDevicesW','EnumDisplaySettingsW','CM_Get_DevNode_Registry_PropertyW','DeadosQueryDisplayDiagnostics','Direct3DCreate9','wglCreateContext','glReadPixels','SwapBuffers','D3D10CreateDeviceAndSwapChain','D3D10CreateDeviceAndSwapChain1','D3D11CreateDeviceAndSwapChain','D3D11CreateDevice','QueryPerformanceCounter','QueryPerformanceFrequency','GetProcAddress','WriteFile'},
+        'glxgears': {'CreateWindowExW','ChoosePixelFormat','SetPixelFormat','SwapBuffers','wglCreateContext','wglMakeCurrent','wglDeleteContext','glFrustum','glNewList','glCallList','glNormal3f','glVertex3f','SetTimer','GetTickCount64'},
         'winmine': {'CreateWindowExW','DrawTextW','GetTickCount64','CreateMenu','SetMenu'},
         'notepad': {'CreateWindowExW','CreateFileW','ReadFile','WriteFile','SetMenu'},
         'dwm': {'VirtualAlloc', 'ExitProcess', 'DeadOSCompositor'},

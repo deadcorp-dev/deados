@@ -40,3 +40,22 @@ pub extern "system" fn timeEndPeriod(ms: u32) -> u32 {
 pub unsafe extern "system" fn timeGetTime() -> u32 {
     unsafe { crate::GetTickCount() }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn timeGetDevCaps(
+    caps: *mut deados_bindings::TimeCaps,
+    size: u32,
+) -> u32 {
+    use deados_bindings::TimeCaps;
+    if caps.is_null() || size < size_of::<TimeCaps>() as u32 {
+        return TIMERR_NOCANDO;
+    }
+    // Observed range on NT 10 build 26100.
+    unsafe {
+        caps.write(TimeCaps {
+            minimum: 1,
+            maximum: 1_000_000,
+        })
+    };
+    0
+}

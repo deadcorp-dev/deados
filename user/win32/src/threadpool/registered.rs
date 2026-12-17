@@ -41,7 +41,7 @@ fn fail(code: u32) -> i32 {
     unsafe { SetLastError(code) };
     0
 }
-fn duplicate(h: Handle) -> Handle {
+pub(super) fn duplicate(h: Handle) -> Handle {
     let mut copy = 0;
     if unsafe { DuplicateHandle(usize::MAX, h, usize::MAX, &mut copy, 0, 0, 2) } == 0 {
         0

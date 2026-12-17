@@ -20,12 +20,16 @@ pub const GUI_SERVICE: u64 = 0x1000;
 pub const FILE_REPLACE_SERVICE: u64 = 0x1001;
 pub const TICK_SERVICE: u64 = 0x1002;
 pub const MODULE_SERVICE: u64 = 0x1003;
-pub const PROCESS_MODULE_CAPACITY: usize = 48;
+pub const PROCESS_MODULE_CAPACITY: usize = 96;
 /// Module-service status: another thread owns the process loader. The caller
 /// waits with thread service 13 and retries; it never reaches applications.
 pub const LOADER_BUSY: u32 = 0xffff_0001;
-// Clock values only: operation 0 UTC FILETIME, 1 performance count, 2 frequency.
+// Clock values: operation 0 UTC FILETIME, 1 performance count, 2 frequency.
 pub const CLOCK_SERVICE: u64 = 0x1004;
+// Timer resolution uses 100 ns units. Set takes desired, enable, output.
+// Query takes three output pointers. Both return NTSTATUS.
+pub const CLOCK_SET_RESOLUTION: u64 = 3;
+pub const CLOCK_QUERY_RESOLUTION: u64 = 4;
 // Current-process error-mode state: operation 0 read, 1 replace, returning old.
 pub const ERROR_MODE_SERVICE: u64 = 0x1005;
 /// Process snapshot transport, exclusively between KERNEL32 and the kernel.
@@ -110,6 +114,8 @@ pub const SYSTEM_TIMES_SERVICE: u64 = 0x1007;
 /// NtQuerySystemInformation's processor-performance subset.
 pub const PROCESSOR_TIMES_SERVICE: u64 = 0x100d;
 /// Private thread creation, current-thread exit and exit-status query;
+/// operation 0 takes a ThreadStart pointer and a group-zero affinity mask
+/// (zero inherits the process mask).
 /// operation 13 waits while another thread owns the process loader.
 pub const THREAD_SERVICE: u64 = 0x100e;
 /// Thread operations 29 and 30 exchange a terminated UTF-16 buffer.
@@ -129,6 +135,8 @@ pub const SYNC_CANCEL_TIMER: u64 = 7;
 pub const SYNC_CREATE_EX: u64 = 8;
 pub const SYNC_FLUSH_WRITES: u64 = 9;
 pub const SYNC_YIELD: u64 = 10;
+pub const SYNC_SIGNAL: u64 = 11;
+pub const THREAD_TERMINATE: u64 = 31;
 pub const WAIT_MANY_SERVICE: u64 = 0x1011;
 pub const WAIT_ALL: u64 = 1;
 pub const WAIT_ALERTABLE: u64 = 2;
@@ -201,6 +209,21 @@ pub struct UserApc {
     pub callback: u64,
     pub data: u64,
 }
+/// Extended private alertable-wait delivery. Kind 1 is a user APC and
+/// kind 2 is a Win32 file completion with the original OVERLAPPED pointer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ApcDelivery {
+    pub routine: UserApc,
+    pub status: u32,
+    pub bytes: u32,
+    pub kind: u32,
+    pub reserved: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<ApcDelivery>() == 32);
+    assert!(core::mem::offset_of!(ApcDelivery, status) == 16);
+};
 /// Byte offset of the exception record from RSP at the native dispatcher entry.
 pub const NATIVE_EXCEPTION_RECORD_OFFSET: u64 = 0x4f0;
 /// Byte offset of the machine frame (Rip, Cs, EFlags, Rsp, Ss) that follows
@@ -420,7 +443,686 @@ pub struct DeviceQuery {
 const _: () = assert!(core::mem::size_of::<DeviceQuery>() == 784);
 /// Read-only snapshot of the started Ethernet adapter. Result 0 means no
 /// adapter, 1 publishes the snapshot; MAX indicates invalid output memory.
+/// IPv4 DNS exchange. Operation 0 submits an ASCII host, 1 consumes the
+/// result. The request nonce and process ID identify the caller.
+pub const DNS_SERVICE: u64 = 0x1034;
+pub const DNS_ADDRESS: u64 = 1 << 32;
+/// Active TCP endpoint. Socket token and caller PID must both match.
+pub const TCP_SERVICE: u64 = 0x1035;
+/// Private development images only. No raw device or address selection.
+pub const LAB_SERVICE: u64 = 0x1036;
+pub const LAB_RANDOM: u64 = 0;
+pub const LAB_LOG: u64 = 1;
+pub const LAB_SCREEN: u64 = 2;
+/// Private development operation. Cursor selects a fixed scene or carries
+/// three XY pairs in unsigned eighth-pixel units under LAB_TRIANGLE_TAG.
+/// The driver returns verified top-down RGB, or tagged BGRA for shading and texture requests.
+pub const LAB_RENDER_SCENE: u64 = 4;
+pub const LAB_TRIANGLE_TAG: u64 = 1 << 48;
+pub const LAB_TRIANGLE_SCENE: u32 = 3;
+/// Cursor bits 8..9 select a tile, bits 0..7 give the face count.
+/// The first 320 bytes of rgb hold the little-endian input before readback.
+pub const LAB_BATCH_TAG: u64 = 2 << 48;
+pub const LAB_BATCH_SCENE: u32 = 4;
+/// One full 64x64 image. Only the low eight count bits accompany the tag.
+/// Input uses the same fixed LabFaces snapshot as LAB_BATCH_TAG.
+pub const LAB_CANVAS_TAG: u64 = 3 << 48;
+pub const LAB_CANVAS_SCENE: u32 = 5;
+/// Exactly this cursor selects one clipped coverage triangle. The first
+/// 24 bytes of LabRenderCanvas.rgb hold signed little-endian 24.8 XY.
+pub const LAB_RASTER_TAG: u64 = 4 << 48;
+pub const LAB_RASTER_SCENE: u32 = 6;
+pub type LabRaster = [[i32; 2]; 3];
+/// One fixed affine RGB shader, with signed Q16 slopes and intercepts.
+/// Input at rgb[0]. Output is BGRA, with 0 for covered and 255 for
+/// uncovered in the fourth byte, independent of application alpha.
+pub const LAB_SHADE_TAG: u64 = 5 << 48;
+pub const LAB_SHADE_SCENE: u32 = 7;
+pub type LabShadedCanvas = LabRenderScene<{ 64 * 64 * 4 }>;
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct LabShade {
+    pub points: LabRaster,
+    pub planes: [[i32; 3]; 3],
+}
+/// One 16x16 BGRA8 window. The first two planes are U and V in
+/// texel units. The last plane must be zero. No addresses cross the ABI.
+pub const LAB_TEXTURE_TAG: u64 = 6 << 48;
+pub const LAB_TEXTURE_SCENE: u32 = 8;
+/// Same snapshot as LAB_TEXTURE_TAG, with bilinear filtering. The
+/// device requires exactly representable 1/256-texel coordinates.
+pub const LAB_LINEAR_TAG: u64 = 7 << 48;
+pub const LAB_LINEAR_SCENE: u32 = 9;
+/// Same input as LabTexture, with unrestricted application alpha.
+/// 4096 BGRA8 samples followed by 64 little-endian coverage rows.
+pub const LAB_RGBA_TAG: u64 = 8 << 48;
+pub const LAB_RGBA_SCENE: u32 = 10;
+pub const LAB_RGBA_LINEAR_TAG: u64 = 9 << 48;
+pub const LAB_RGBA_LINEAR_SCENE: u32 = 11;
+/// LabRgbaCanvas with Q16 U/W, V/W and 1/W in LabTexture.
+pub const LAB_PROJECT_TAG: u64 = 10 << 48;
+pub const LAB_PROJECT_SCENE: u32 = 12;
+/// Homogeneous planes as in LAB_PROJECT_TAG. Bilinear weights use
+/// eight fractional bits after division, rounded or truncated.
+pub const LAB_PROJECT_LINEAR_TAG: u64 = 13 << 48;
+pub const LAB_PROJECT_LINEAR_SCENE: u32 = 15;
+pub const LAB_PROJECT_TRUNC_TAG: u64 = 14 << 48;
+pub const LAB_PROJECT_TRUNC_SCENE: u32 = 16;
+/// Input at byte 24 of LabShadedCanvas. Results occupy the upper-left
+/// 16 by 16 words with a row pitch of 64 words.
+pub const LAB_WORDS_TAG: u64 = 11 << 48;
+pub const LAB_WORDS_SCENE: u32 = 13;
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct LabWords {
+    pub base: u32,
+    /// (operation, immediate), zero padded. Bits 0..6 hold a DXBC
+    /// opcode. Bit 7 selects binary32 ADD or MUL for the whole chain.
+    /// Bit 8 selects dispatch X for integer operations only.
+    pub operations: [[u32; 2]; 8],
+    pub values: [u32; 256],
+}
+const _: () = {
+    assert!(size_of::<LabWords>() == 1092 && align_of::<LabWords>() == 4);
+    assert!(
+        core::mem::offset_of!(LabWords, operations) == 4
+            && core::mem::offset_of!(LabWords, values) == 68
+    );
+};
+/// Bit 9 of a paired operation selects the second column.
+pub const LAB_PAIR_TAG: u64 = 12 << 48;
+pub const LAB_PAIR_SCENE: u32 = 14;
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct LabWordPair {
+    pub first: LabWords,
+    pub second: [u32; 256],
+}
+const _: () = {
+    assert!(size_of::<LabWordPair>() == 2116 && align_of::<LabWordPair>() == 4);
+    assert!(
+        core::mem::offset_of!(LabWordPair, first) == 0
+            && core::mem::offset_of!(LabWordPair, second) == 1092
+    );
+};
+pub type LabRgbaCanvas = LabRenderScene<{ 64 * 64 * 4 + 64 * 8 }>;
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct LabTexture {
+    pub shade: LabShade,
+    pub texels: [u32; 256],
+}
+pub type LabRenderCanvas = LabRenderScene<{ 64 * 64 * 3 }>;
+pub type LabFaces = [[u16; 8]; 20];
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct LabRenderScene<const N: usize = { 32 * 32 * 3 }> {
+    pub frequency: u64,
+    pub ticks: u64,
+    pub sequence: u32,
+    pub scene: u32,
+    pub rgb: [u8; N],
+}
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<LabRenderScene>() == 3096 && align_of::<LabRenderScene>() == 8);
+    assert!(offset_of!(LabRenderScene, ticks) == 8);
+    assert!(offset_of!(LabRenderScene, sequence) == 16);
+    assert!(offset_of!(LabRenderScene, scene) == 20);
+    assert!(offset_of!(LabRenderScene, rgb) == 24);
+    assert!(size_of::<LabRenderCanvas>() == 12312 && align_of::<LabRenderCanvas>() == 8);
+    assert!(offset_of!(LabRenderCanvas, ticks) == 8);
+    assert!(offset_of!(LabRenderCanvas, sequence) == 16);
+    assert!(offset_of!(LabRenderCanvas, scene) == 20);
+    assert!(offset_of!(LabRenderCanvas, rgb) == 24);
+    assert!(size_of::<LabTexture>() == 1084 && align_of::<LabTexture>() == 4);
+    assert!(offset_of!(LabTexture, texels) == 60);
+    assert!(size_of::<LabShade>() == 60 && align_of::<LabShade>() == 4);
+    assert!(offset_of!(LabShade, planes) == 24);
+    assert!(size_of::<LabShadedCanvas>() == 16408 && align_of::<LabShadedCanvas>() == 8);
+    assert!(offset_of!(LabShadedCanvas, rgb) == 24);
+    assert!(size_of::<LabRgbaCanvas>() == 16920 && align_of::<LabRgbaCanvas>() == 8);
+    assert!(offset_of!(LabRgbaCanvas, rgb) == 24);
+    assert!(size_of::<LabRaster>() == 24 && align_of::<LabRaster>() == 4);
+    assert!(size_of::<LabFaces>() == 320 && align_of::<LabFaces>() == 2);
+};
+/// One timed replay of retained pixels per path. Cursor bit 0 selects GPU
+/// first, bit 1 selects the centered window instead of the whole desktop.
+pub const LAB_DISPLAY_COPY: u64 = 3;
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct LabDisplayCopy {
+    pub frequency: u64,
+    pub cpu_ticks: u64,
+    pub accelerated_ticks: u64,
+    pub width: u32,
+    pub height: u32,
+    pub copy_width: u32,
+    pub copy_height: u32,
+    pub gpu_rows: u32,
+    pub submissions: u32,
+}
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<LabDisplayCopy>() == 48 && align_of::<LabDisplayCopy>() == 8);
+    assert!(offset_of!(LabDisplayCopy, width) == 24);
+    assert!(offset_of!(LabDisplayCopy, gpu_rows) == 40);
+    assert!(offset_of!(LabDisplayCopy, submissions) == 44);
+};
+pub const TCP_OPEN: u64 = 0;
+pub const TCP_STATUS: u64 = 1;
+pub const TCP_SEND: u64 = 2;
+pub const TCP_RECV: u64 = 3;
+pub const TCP_PEEK: u64 = 4;
+pub const TCP_SHUTDOWN: u64 = 5;
+pub const TCP_CLOSE: u64 = 6;
+// Private TCP_SERVICE operation modifier. The loopback table belongs to
+// the session, independent of adapters. Addresses pack IPv4 in bits 0..31
+// (network bytes in memory) and a host-order port in bits 32..47.
+pub const TCP_LOOPBACK: u64 = 0x100;
+pub const TCP_LISTEN: u64 = 7;
+pub const TCP_CONNECT: u64 = 8;
+pub const TCP_ACCEPT: u64 = 9;
+pub const TCP_NAME: u64 = 10;
+pub const TCP_PEER: u64 = 11;
+pub const TCP_RECV_LIMIT: u64 = 12;
+pub const TCP_ERROR: u64 = 1 << 63;
+pub const TCP_EOF: u64 = 1 << 32;
+pub const TCP_WRITABLE: u64 = 1 << 33;
 pub const NETWORK_INFO_SERVICE: u64 = 0x100b;
+// Private, fixed-size snapshots. Legacy callers still see the first started NIC.
+pub const NETWORK_LIST_SERVICE: u64 = 0x102f;
+pub const ADAPTER_DIAGNOSTICS_SERVICE: u64 = 0x1030;
+pub const WLAN_INVENTORY_SERVICE: u64 = 0x1031;
+pub const WLAN_RESUME_SERVICE: u64 = 0x1032;
+pub const WLAN_LAB_SERVICE: u64 = 0x1033;
+pub const WLAN_LAB_REPORT: u32 = 0;
+pub const WLAN_LAB_TESTS: usize = 6;
+pub const WLAN_LAB_RESET: u32 = 7;
+pub const WLAN_LAB_BEGIN: u32 = 8;
+// Alternative passive discovery actions share the last scan result slot.
+pub const WLAN_LAB_LISTEN_2G: u32 = 9;
+pub const WLAN_LAB_LISTEN_5G: u32 = 10;
+pub const WLAN_LAB_FIND_2G: u32 = 11;
+pub const WLAN_LAB_FIND_5G: u32 = 12;
+pub const WLAN_LAB_STATION_2G: u32 = 13;
+pub const WLAN_LAB_STATION_5G: u32 = 14;
+pub const WLAN_LAB_LINK_2G: u32 = 15;
+pub const WLAN_LAB_LINK_5G: u32 = 16;
+pub const WLAN_LAB_AUTH_2G: u32 = 17;
+pub const WLAN_LAB_ASSOC_2G: u32 = 18;
+pub const WLAN_LAB_EAPOL_2G: u32 = 19;
+pub const WLAN_LAB_WPA2_2G: u32 = 20;
+pub const WLAN_LAB_CONNECT_2G: u32 = 21;
+pub const WLAN_LAB_LINK_STATUS: u32 = 22;
+pub const WLAN_LAB_DISCONNECT: u32 = 23;
+pub const WLAN_LAB_DHCP: u32 = 24;
+
+/// One isolated wireless DHCP client. Addresses use network byte order.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct WlanDhcp {
+    pub phase: u32,
+    pub gateway: u32,
+    pub offers: u32,
+    pub acks: u32,
+    pub tx_ok: u32,
+    pub tx_failed: u32,
+    pub address: [u8; 4],
+    pub mask: [u8; 4],
+    pub router: [u8; 4],
+    pub dns: [u8; 4],
+    pub lease_seconds: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<WlanDhcp>() == 44);
+    assert!(core::mem::align_of::<WlanDhcp>() == 4);
+    assert!(core::mem::offset_of!(WlanDhcp, tx_ok) == 16);
+    assert!(core::mem::offset_of!(WlanDhcp, address) == 24);
+    assert!(core::mem::offset_of!(WlanDhcp, lease_seconds) == 40);
+};
+
+pub const WLAN_LINK_IDLE: u32 = 0;
+pub const WLAN_LINK_ACTIVE: u32 = 1;
+pub const WLAN_LINK_LOST: u32 = 2;
+pub const WLAN_LINK_BLOCKED: u32 = 3;
+pub const WLAN_LINK_FAULT: u32 = 4;
+pub const WLAN_LINK_STOP_FAILED: u32 = 5;
+
+/// Current or last retained association. No frame or key bytes.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct WlanLink {
+    pub state: u32,
+    pub aid: u16,
+    pub channel: u8,
+    pub reserved: u8,
+    pub beacons: u32,
+    pub accepted: u32,
+    pub dropped: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<WlanLink>() == 20);
+    assert!(core::mem::align_of::<WlanLink>() == 4);
+    assert!(core::mem::offset_of!(WlanLink, aid) == 4);
+    assert!(core::mem::offset_of!(WlanLink, channel) == 6);
+    assert!(core::mem::offset_of!(WlanLink, beacons) == 8);
+    assert!(core::mem::offset_of!(WlanLink, dropped) == 16);
+};
+
+/// One synchronous private lab exchange. PMK and fresh client nonce
+/// are input only. Never return them in reports or completion records.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct WlanHandshake {
+    pub lookup: WlanLookup,
+    pub pmk: [u8; 32],
+    pub nonce: [u8; 32],
+}
+
+/// One synchronous lookup or client diagnostic. Input is only name[..len]. A nonzero
+/// channel describes the first validated match, never a connection.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct WlanLookup {
+    pub name: [u8; 32],
+    pub len: u32,
+    pub bssid: [u8; 6],
+    pub channel: u8,
+    pub reserved: u8,
+    pub interval: u16,
+    pub capability: u16,
+    pub flags: u32,
+}
+pub const WLAN_MATCH_MULTIPLE: u32 = 1;
+pub const WLAN_MATCH_REJECTED: u32 = 2;
+pub const WLAN_MATCH_RSN: u32 = 4;
+pub const WLAN_MATCH_GROUP_CCMP: u32 = 8;
+pub const WLAN_MATCH_PAIRWISE_CCMP: u32 = 16;
+pub const WLAN_MATCH_PSK: u32 = 32;
+pub const WLAN_MATCH_SAE: u32 = 64;
+pub const WLAN_MATCH_MFPC: u32 = 128;
+pub const WLAN_MATCH_MFPR: u32 = 256;
+/// Both table entries were acknowledged before verified teardown.
+pub const WLAN_MATCH_STATION_ACK: u32 = 512;
+/// Retry tables and management queue ready. Only LINK reports basic rate.
+pub const WLAN_MATCH_LINK_READY: u32 = 1024;
+pub const WLAN_MATCH_RATE_SHIFT: u32 = 16;
+/// AUTH/ASSOC upper half holds firmware or AP status, or AID on association.
+pub const WLAN_AUTH_SHIFT: u32 = 11;
+pub const WLAN_AUTH_STATUS_SHIFT: u32 = 16;
+pub const WLAN_AUTH_RESTRICTED: u32 = 1;
+pub const WLAN_AUTH_NO_BEACON: u32 = 2;
+pub const WLAN_AUTH_NO_COMPLETION: u32 = 3;
+pub const WLAN_AUTH_TX_FAILED: u32 = 4;
+pub const WLAN_AUTH_NO_REPLY: u32 = 5;
+pub const WLAN_AUTH_RESPONSE: u32 = 6;
+pub const WLAN_ASSOC_NO_COMPLETION: u32 = 7;
+pub const WLAN_ASSOC_TX_FAILED: u32 = 8;
+pub const WLAN_ASSOC_NO_REPLY: u32 = 9;
+pub const WLAN_ASSOC_REFUSED: u32 = 10;
+pub const WLAN_ASSOC_ACCEPTED: u32 = 11;
+/// EAPOL action only. Both states retain the AID in the upper half.
+pub const WLAN_FIRST_KEY: u32 = 12;
+pub const WLAN_NO_FIRST_KEY: u32 = 13;
+pub const WLAN_KEY_TIMEOUT: u32 = 14;
+pub const WLAN_KEY_TX_TIMEOUT: u32 = 15;
+pub const WLAN_KEY_TX_FAILED: u32 = 16;
+pub const WLAN_HANDSHAKE: u32 = 17;
+pub const WLAN_ASSOC_RETAINED: u32 = 18;
+
+const _: () = {
+    assert!(core::mem::size_of::<WlanHandshake>() == 116);
+    assert!(core::mem::align_of::<WlanHandshake>() == 4);
+    assert!(core::mem::offset_of!(WlanHandshake, lookup) == 0);
+    assert!(core::mem::offset_of!(WlanHandshake, pmk) == 52);
+    assert!(core::mem::offset_of!(WlanHandshake, nonce) == 84);
+    assert!(core::mem::size_of::<WlanLookup>() == 52);
+    assert!(core::mem::align_of::<WlanLookup>() == 4);
+    assert!(core::mem::offset_of!(WlanLookup, bssid) == 36);
+    assert!(core::mem::offset_of!(WlanLookup, flags) == 48);
+};
+pub const NETWORK_LIMIT: usize = 4;
+pub const WLAN_LIMIT: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NetworkList {
+    pub active: u32,
+    pub reserved: u32,
+    pub slots: [NetworkInfo; NETWORK_LIMIT],
+}
+const _: () = {
+    assert!(core::mem::size_of::<NetworkList>() == 200);
+    assert!(core::mem::offset_of!(NetworkList, slots) == 8);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanDevice {
+    pub vendor: u16,
+    pub device: u16,
+    pub segment: u16,
+    pub bus: u8,
+    pub slot: u8,
+    pub function: u8,
+    pub revision: u8,
+    pub recognized: u8,
+    pub reserved: u8,
+    pub firmware_bytes: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanInventory {
+    pub count: u32,
+    pub omitted: u32,
+    pub devices: [WlanDevice; WLAN_LIMIT],
+}
+/// Optional diagnostic extension. The original request length still returns
+/// just the inventory prefix. Status is per slot, never a connection claim.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanRadio {
+    pub mac: [u8; 6],
+    pub nvm_version: u16,
+    pub radio: u16,
+    pub calibration: u8,
+    pub channels_2g: u8,
+    pub channels_5g: u8,
+    pub rf_switch: u8,
+    pub firmware: u8,
+    pub calibration_records: u8,
+}
+pub const WLAN_RF_ALLOWED: u8 = 1;
+pub const WLAN_RF_BLOCKED: u8 = 2;
+pub const WLAN_FW_REJECTED: u8 = 1;
+pub const WLAN_FW_VERIFIED: u8 = 2;
+pub const WLAN_FW_FAILED: u8 = 3;
+pub const WLAN_FW_DEFERRED: u8 = 4;
+pub const WLAN_FW_INIT_IRQ: u8 = 5;
+pub const WLAN_FW_INIT_REPLY: u8 = 6;
+pub const WLAN_FW_INIT_TIMEOUT: u8 = 7;
+pub const WLAN_FW_BAD_REPLY: u8 = 8;
+pub const WLAN_FW_RX_FAILED: u8 = 9;
+pub const WLAN_FW_INIT_ERROR: u8 = 10;
+pub const WLAN_FW_NO_REPLY: u8 = 11;
+pub const WLAN_FW_CALIB_COMPLETE: u8 = 12;
+pub const WLAN_FW_COMMAND_FAILED: u8 = 13;
+pub const WLAN_FW_COMMAND_TIMEOUT: u8 = 14;
+pub const WLAN_FW_CALIB_TIMEOUT: u8 = 15;
+pub const WLAN_FW_CALIB_INVALID: u8 = 16;
+pub const WLAN_FW_RUNTIME_ACK: u8 = 17;
+pub const WLAN_FW_RUNTIME_QUEUE: u8 = 18;
+pub const WLAN_FW_RUNTIME_NO_REPLY: u8 = 19;
+pub const WLAN_FW_RUNTIME_FAILED: u8 = 20;
+pub const WLAN_FW_REPLAY_TIMEOUT: u8 = 21;
+pub const WLAN_FW_REPLAY_REJECTED: u8 = 22;
+pub const WLAN_FW_SCAN_COMPLETE: u8 = 23;
+pub const WLAN_FW_SCAN_TIMEOUT: u8 = 24;
+pub const WLAN_FW_SCAN_INVALID: u8 = 25;
+pub const WLAN_FW_COEX_FAILED: u8 = 26;
+pub const WLAN_FW_CRYSTAL_FAILED: u8 = 27;
+pub const WLAN_FW_CALIB_EMPTY: u8 = 28;
+pub const WLAN_FW_CALIB_FULL: u8 = 29;
+// Probe failures use WlanRadio.firmware even before NVM is available.
+pub const WLAN_PROBE_PROFILE: u8 = 30;
+pub const WLAN_PROBE_PNP: u8 = 31;
+pub const WLAN_PROBE_MAP: u8 = 32;
+pub const WLAN_PROBE_PCI: u8 = 33;
+pub const WLAN_PROBE_TIMER: u8 = 34;
+pub const WLAN_PROBE_REMOVED: u8 = 35;
+pub const WLAN_PROBE_REVISION: u8 = 36;
+pub const WLAN_PROBE_BUSY: u8 = 37;
+pub const WLAN_PROBE_READY: u8 = 38;
+pub const WLAN_PROBE_CLOCK: u8 = 39;
+pub const WLAN_PROBE_SIGNATURE: u8 = 40;
+pub const WLAN_PROBE_LOCK: u8 = 41;
+pub const WLAN_PROBE_READ: u8 = 42;
+pub const WLAN_PROBE_ECC: u8 = 43;
+pub const WLAN_PROBE_IDENTITY: u8 = 44;
+pub const WLAN_PROBE_LAYOUT: u8 = 45;
+pub const WLAN_PROBE_MAC: u8 = 46;
+pub const WLAN_PROBE_RADIO: u8 = 47;
+pub const WLAN_PROBE_TRIM: u8 = 48;
+pub const WLAN_PROBE_RESTORE: u8 = 49;
+pub const WLAN_PROBE_QUIESCE: u8 = 50;
+pub const WLAN_PROBE_FAILED: u8 = 51;
+pub const WLAN_FW_RF_INTERRUPTED: u8 = 52;
+pub const WLAN_FW_RECEIVER_SETUP: u8 = 53;
+pub const WLAN_FW_RECEIVER_CONFIG: u8 = 54;
+pub const WLAN_FW_RECEIVER_PENDING: u8 = 55;
+pub const WLAN_FW_LAB_READY: u8 = 56;
+pub const WLAN_FW_RECEIVER_READY: u8 = 57;
+pub const WLAN_PROBE_HBUS: u8 = 58;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanInventoryV2 {
+    pub inventory: WlanInventory,
+    pub radios: [WlanRadio; WLAN_LIMIT],
+}
+/// Distinct broadcast names from the first radio to finish passive discovery.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct WlanName {
+    pub ssid: [u8; 32],
+    pub len: u8,
+    pub bands: u8, // bits 0/1 denote observations on 2.4/5 GHz
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct WlanScan {
+    pub slot: u8, // one based, zero if no scan completed
+    pub count: u8,
+    pub truncated: u8,
+    pub channels: u8,
+    pub entries: [WlanName; 12],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanInventoryV3 {
+    pub v2: WlanInventoryV2,
+    pub scan: WlanScan,
+}
+/// Last firmware startup stage only. No raw frame data or bus addresses.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanStartup {
+    pub ids: [u8; 16],
+    pub received: u8,
+    pub stage: u8, // 1 INIT, 2 runtime
+    pub command: u8,
+    pub index: u8,
+    pub reply: u8,
+    pub flags: u8,
+    pub length: u16,
+    pub word: u32,
+    pub operations: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanInventoryV4 {
+    pub v3: WlanInventoryV3,
+    pub startup: [WlanStartup; WLAN_LIMIT],
+}
+/// Control replies and failed stop checks from the last firmware stage.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanProgress {
+    pub interrupt: u32,
+    pub status: u32,
+    pub stop: u16,
+    pub length: u16,
+    pub cause: u8, // WLAN_FW_* or WLAN_PROBE_* before teardown
+    pub index: u8,
+    pub band: u8, // 0 no scan, 2 for 2.4 GHz or 5 for 5 GHz
+    pub expected: u8,
+    pub results: u8,
+    pub flags: u8,
+    pub last: u8, // Scan control ID, or queued RX ID for WLAN_FW_RECEIVER_PENDING.
+    pub channel: u8,
+}
+pub const WLAN_STOP_HALT: u16 = 1 << 0;
+pub const WLAN_STOP_TX: u16 = 1 << 1;
+pub const WLAN_STOP_QUEUE: u16 = 1 << 2;
+pub const WLAN_STOP_SCHEDULER: u16 = 1 << 3;
+pub const WLAN_STOP_RX: u16 = 1 << 4;
+pub const WLAN_STOP_DRAIN: u16 = 1 << 5;
+pub const WLAN_STOP_PCI: u16 = 1 << 6;
+pub const WLAN_STOP_RESET: u16 = 1 << 7;
+pub const WLAN_SCAN_POSTED: u8 = 1;
+pub const WLAN_SCAN_ACK: u8 = 2;
+pub const WLAN_SCAN_STARTED: u8 = 4;
+pub const WLAN_SCAN_DONE: u8 = 8;
+/// RXON dwell counts in results/expected, matched PHY/MPDU pairs in status.
+pub const WLAN_SCAN_LISTEN: u8 = 16;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanInventoryV5 {
+    pub v4: WlanInventoryV4,
+    pub progress: [WlanProgress; WLAN_LIMIT],
+}
+
+/// Selected firmware error metadata. No device addresses or packet data.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanFirmwareFault {
+    pub valid: u32,
+    pub id: u32,
+    pub line: u32,
+    pub command: u32,
+}
+
+/// Private, boot-local hardware diagnostics. No addresses, frames or SSIDs.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanLabRow {
+    pub startup: WlanStartup,
+    pub progress: WlanProgress,
+    pub fault: WlanFirmwareFault,
+    pub firmware: u8, // zero for unattempted tests
+    pub profile: u8,
+    pub records: u8,
+    pub names: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanLabReport {
+    pub slot: u32,
+    pub stopped: u32,
+    pub rows: [WlanLabRow; WLAN_LAB_TESTS],
+}
+/// Control state for the most recent posted lab scan. The v1 prefix
+/// remains readable using its original byte count.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanLabReportV2 {
+    pub v1: WlanLabReport,
+    pub before: u32,
+    pub after: u32,
+    pub closed_before: u32,
+    pub closed_after: u32,
+    pub gp: u32,
+    pub mailbox: u32,
+    pub tx_error: u32,
+    pub tx_status: u32,
+    pub queue: u32,
+    pub scheduler: u32,
+}
+/// Post-publication samples for the last band. Times are observations,
+/// measured from the scan doorbell, not firmware timestamps.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanLabReportV3 {
+    pub v2: WlanLabReportV2,
+    pub samples: u32,
+    pub last_good_us: u32,
+    pub last_pointer: u32,
+    pub first_bad_us: u32,
+    pub first_gp: u32,
+    pub first_interrupt: u32,
+    pub fault: u32,    // 0 none, 1 TX status, 2 queue pointer, 3 clock, 4 TX error
+    pub recovery: u32, // 0 unconfirmed, 1 during scan, 2 only after processor hold
+}
+/// Test 6 command and pre-shutdown DMA state. DMA fields are meaningful
+/// only on a posted command with a hardware-error interrupt (bit 29).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanLabReportV4 {
+    pub v3: WlanLabReportV3,
+    pub command_bytes: u32,
+    pub completed_channels: u32,
+    pub dma_us: u32,
+    pub fh_interrupt: u32,
+    pub dma_error: u32,
+    pub dma_status: u32,
+    pub dma_credit: u32,
+    pub dma_buffer: u32,
+}
+const _: () = {
+    assert!(core::mem::offset_of!(WlanLabReportV4, v3) == 0);
+    assert!(core::mem::offset_of!(WlanLabReportV4, command_bytes) == 512);
+    assert!(core::mem::offset_of!(WlanLabReportV4, fh_interrupt) == 524);
+    assert!(core::mem::size_of::<WlanLabReportV4>() == 544);
+    assert!(core::mem::align_of::<WlanLabReportV4>() == 4);
+    assert!(core::mem::offset_of!(WlanLabReportV3, v2) == 0);
+    assert!(core::mem::offset_of!(WlanLabReportV3, samples) == 480);
+    assert!(core::mem::size_of::<WlanLabReportV3>() == 512);
+    assert!(core::mem::align_of::<WlanLabReportV3>() == 4);
+    assert!(core::mem::offset_of!(WlanLabReportV2, v1) == 0);
+    assert!(core::mem::offset_of!(WlanLabReportV2, before) == 440);
+    assert!(core::mem::size_of::<WlanLabReportV2>() == 480);
+    assert!(core::mem::align_of::<WlanLabReportV2>() == 4);
+    assert!(core::mem::size_of::<WlanLabRow>() == 72);
+    assert!(core::mem::offset_of!(WlanLabRow, firmware) == 68);
+    assert!(core::mem::offset_of!(WlanLabReport, rows) == 8);
+    assert!(core::mem::size_of::<WlanLabReport>() == 440);
+    assert!(core::mem::align_of::<WlanLabReport>() == 4);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WlanInventoryV6 {
+    pub v5: WlanInventoryV5,
+    pub faults: [WlanFirmwareFault; WLAN_LIMIT],
+}
+const _: () = {
+    assert!(core::mem::size_of::<WlanFirmwareFault>() == 16);
+    assert!(core::mem::offset_of!(WlanFirmwareFault, command) == 12);
+    assert!(core::mem::offset_of!(WlanInventoryV6, faults) == 1092);
+    assert!(core::mem::size_of::<WlanInventoryV6>() == 1220);
+    assert!(core::mem::align_of::<WlanInventoryV6>() == 4);
+    assert!(core::mem::size_of::<WlanProgress>() == 20);
+    assert!(core::mem::offset_of!(WlanProgress, stop) == 8);
+    assert!(core::mem::offset_of!(WlanProgress, cause) == 12);
+    assert!(core::mem::offset_of!(WlanProgress, channel) == 19);
+    assert!(core::mem::offset_of!(WlanInventoryV5, progress) == 932);
+    assert!(core::mem::size_of::<WlanInventoryV5>() == 1092);
+    assert!(core::mem::align_of::<WlanInventoryV5>() == 4);
+    assert!(core::mem::size_of::<WlanStartup>() == 32);
+    assert!(core::mem::offset_of!(WlanStartup, length) == 22);
+    assert!(core::mem::offset_of!(WlanStartup, word) == 24);
+    assert!(core::mem::offset_of!(WlanInventoryV4, startup) == 676);
+    assert!(core::mem::size_of::<WlanInventoryV4>() == 932);
+    assert!(core::mem::align_of::<WlanInventoryV4>() == 4);
+    assert!(core::mem::size_of::<WlanName>() == 34);
+    assert!(core::mem::offset_of!(WlanName, bands) == 33);
+    assert!(core::mem::size_of::<WlanScan>() == 412);
+    assert!(core::mem::offset_of!(WlanScan, entries) == 4);
+    assert!(core::mem::offset_of!(WlanInventoryV3, scan) == 264);
+    assert!(core::mem::size_of::<WlanInventoryV3>() == 676);
+    assert!(core::mem::align_of::<WlanInventoryV3>() == 4);
+    assert!(core::mem::size_of::<WlanRadio>() == 16);
+    assert!(core::mem::offset_of!(WlanRadio, calibration_records) == 15);
+    assert!(core::mem::offset_of!(WlanRadio, nvm_version) == 6);
+    assert!(core::mem::offset_of!(WlanInventoryV2, radios) == 136);
+    assert!(core::mem::size_of::<WlanInventoryV2>() == 264);
+    assert!(core::mem::size_of::<WlanDevice>() == 16);
+    assert!(core::mem::offset_of!(WlanDevice, firmware_bytes) == 12);
+    assert!(core::mem::offset_of!(WlanInventory, devices) == 8);
+    assert!(core::mem::size_of::<WlanInventory>() == 136);
+};
+
 /// Private native diagnostic snapshot; no Windows structure or raw DMA addresses.
 pub const NETWORK_DIAGNOSTICS_SERVICE: u64 = 0x1019;
 pub const NET_DIAG_INTEL: u32 = 1;
@@ -433,7 +1135,7 @@ pub struct NetworkDiagnostics {
     pub flags: u32,
     pub speed_mbps: u32,
     pub dhcp_phase: u32, // disconnected, discover, request, probe, bound, conflict
-    pub gateway: u32, // none, resolving, awaiting echo, reachable, timeout
+    pub gateway: u32,    // none, resolving, awaiting echo, reachable, timeout
     pub received: u64,
     pub submitted: u64,
     pub dropped: u64,
@@ -501,8 +1203,6 @@ const _: () = assert!(core::mem::size_of::<NetworkDiagnosticsV3>() == 200);
 const _: () = assert!(core::mem::offset_of!(NetworkDiagnosticsV3, v2) == 0);
 const _: () = assert!(core::mem::offset_of!(NetworkDiagnosticsV3, chipset_flags) == 160);
 
-
-
 /// Logical drive query: operation 0 returns assigned-letter bitmask;
 /// operation ASCII uppercase letter writes the retained volume descriptor.
 pub const VOLUME_QUERY_SERVICE: u64 = 0x100c;
@@ -518,6 +1218,7 @@ pub const JOB_SERVICE: u64 = 0x1027;
 pub const PROTECTION_KEY_SERVICE: u64 = 0x1028;
 pub const COMPLETION_SERVICE: u64 = 0x1029;
 pub const CHANNEL_SERVICE: u64 = 0x102a;
+pub const CHANNEL_CREATE_UNNAMED: u64 = 0x100;
 pub const SELF_PROCESS_SERVICE: u64 = 0x102b;
 pub const CONSOLE_SERVICE: u64 = 0x102c;
 pub const VOLUME_EJECT_SERVICE: u64 = 0x102d;
@@ -576,6 +1277,7 @@ pub const PIPE_PEEK: u64 = 4;
 pub const RANGE_SHARED: u64 = 5;
 pub const RANGE_EXCLUSIVE: u64 = 6;
 pub const RANGE_UNLOCK: u64 = 7;
+pub const STREAM_OPEN_NULL: u64 = 8;
 pub const STREAM_ERROR: u64 = 1 << 63;
 pub const STREAM_WAIT: u64 = u64::MAX;
 #[repr(C)]
@@ -613,6 +1315,15 @@ const _: () = assert!(core::mem::size_of::<NetworkInfo>() == 48);
 const _: () = assert!(core::mem::offset_of!(NetworkInfo, pci_vendor) == 28);
 const _: () = assert!(core::mem::offset_of!(NetworkInfo, pci_device) == 30);
 const _: () = assert!(core::mem::offset_of!(NetworkInfo, lease_obtained) == 32);
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreadSnapshotEntry {
+    pub tid: u32,
+    pub pid: u32,
+    pub priority: i32,
+}
+const _: () = assert!(core::mem::size_of::<ThreadSnapshotEntry>() == 12);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ProcessSnapshotEntry {
@@ -689,6 +1400,28 @@ pub struct FileReplace {
 }
 const _: () = assert!(core::mem::size_of::<FileReplace>() == 64);
 pub const SCREEN: u64 = 0;
+/// Private SCREEN query. No register values, addresses or kernel pointers.
+pub const SCREEN_DIAGNOSTICS: u64 = 3;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayDiagnostics {
+    pub firmware: [u32; 3], // width, height, pitch in bytes
+    pub output: [u32; 3],   // zero if no confirmed output
+    pub desktop: [u32; 2],
+    pub viewport: [u32; 2],
+    pub pipe: u32, // 0 unavailable, 1 A, 2 B
+    pub panel: [u32; 2],
+    pub linear_pages: u32,
+    pub required_pages: u32,
+    pub last_change_failed: u32,
+    pub probe: [u8; 64], // zero-padded ASCII
+}
+const _: () = {
+    assert!(core::mem::size_of::<DisplayDiagnostics>() == 128);
+    assert!(core::mem::align_of::<DisplayDiagnostics>() == 4);
+    assert!(core::mem::offset_of!(DisplayDiagnostics, output) == 12);
+    assert!(core::mem::offset_of!(DisplayDiagnostics, probe) == 64);
+};
 pub const CREATE: u64 = 1;
 pub const SHOW: u64 = 2;
 pub const DESTROY: u64 = 3;
@@ -810,6 +1543,12 @@ pub const DELETE_DISPLAY_DC: u64 = 103;
 pub const LAST_MESSAGE: u64 = 104;
 /// Live pointer capabilities: bit 0 mouse present, bit 1 vertical wheel.
 pub const POINTER_CAPS: u64 = 105;
+pub const ADD_FONT_FILE: u64 = 106;
+/// Render an abi::Text run into a fixed tile of 8-bit coverage for a memory DC.
+pub const FONT_MASK: u64 = 107;
+pub const MASK_WIDTH: usize = 128;
+pub const MASK_HEIGHT: usize = 32;
+pub type FontMask = [u8; MASK_WIDTH * MASK_HEIGHT];
 /// Fixed session defaults shared by physical input and USER32 queries.
 pub const MOUSE_PARAMETERS: [i32; 3] = [6, 10, 1];
 pub const MOUSE_SPEED: i32 = 10;
@@ -838,6 +1577,12 @@ pub mod graphics {
     pub const CONTEXT_INDEX: u64 = 18;
     pub const QUEUED: u64 = 19;
     pub const ADAPTER_TYPE: u64 = 20;
+    // Private synchronous renderer. Query with no words. Submit one
+    // fixed tile as [tag_low, tag_high, frame_low, frame_high, bytes].
+    // The existing LabRenderScene layouts are shared with replay.
+    pub const TILE_VERSION: u64 = 21;
+    pub const RENDER_TILE: u64 = 22;
+    pub const TILE_V1: u32 = 1;
 }
 // Private PCM transport. Results are zero on refusal, otherwise 1 + padding.
 pub const AUDIO_RENDER: u64 = 95;
@@ -856,6 +1601,30 @@ pub const SHELL_POS: u64 = 5;
 pub const SHELL_SELECT: u64 = 6;
 pub const SHELL_REFRESH: u64 = 7;
 pub const SHELL_NOTIFY: u64 = 8;
+pub const SHELL_AUDIO: u64 = 9;
+pub const SHELL_TASK_ICON: u64 = 10;
+pub const SHELL_DESKTOP: u64 = 11;
+pub const SHELL_INSTALL: u64 = 12;
+pub const INSTALL_TARGETS: usize = 5;
+pub const INSTALL_ATA: u32 = 1;
+pub const INSTALL_AHCI: u32 = 2;
+pub const INSTALL_VIRTIO: u32 = 3;
+
+/// Private shell contract. Query returns a slot-bound target. To install,
+/// return the same record with fat_bits set to 16 or 32. No user LBAs.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstallTarget {
+    pub sectors: u64,
+    pub slot: u32,
+    pub transport: u32,
+    pub fat_bits: u32,
+    pub reserved: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<InstallTarget>() == 24);
+    assert!(core::mem::offset_of!(InstallTarget, fat_bits) == 16);
+};
 pub type ShellPath = [u16; 260];
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -890,7 +1659,6 @@ pub struct FontDetails {
     pub glyphs: u16,
 }
 const _: () = assert!(core::mem::size_of::<FontDetails>() == 104);
-
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -933,6 +1701,9 @@ const _: () = assert!(core::mem::size_of::<Placement>() == 24);
 pub const PROP_GET: u64 = 0;
 pub const PROP_SET: u64 = 1;
 pub const PROP_REMOVE: u64 = 2;
+pub const PROP_NEXT: u64 = 3;
+pub const READ_USER_NAME: u64 = 4;
+pub const READ_GLOBAL_ATOM: u64 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1158,22 +1929,34 @@ pub struct SpawnOptions {
     pub show: u32,
     pub handle_count: u32,
     pub handles: [u32; 32],
-    pub job:u32,
-    pub suspended:u32,
-    pub token:u32,
-    pub desktop:u64,
-    pub desktop_units:u32,
-    pub reserved:u32,
+    pub job: u32,
+    pub suspended: u32,
+    pub token: u32,
+    pub desktop: u64,
+    pub desktop_units: u32,
+    /// One-based indices into the explicit inherited handle list.
+    /// Zero means no corresponding standard stream.
+    pub standard: [u8; 3],
+    pub detached: u8,
 }
 impl SpawnOptions {
     pub fn valid_window(&self) -> bool {
-        self.startup_flags & !0x181 == 0 && self.show == self.startup_flags & 1
+        self.detached <= 1
+            && self.startup_flags & !0x181 == 0
+            // With STARTF_USESHOWWINDOW accept SW_HIDE or SW_SHOWNORMAL.
+            // Otherwise the unused show field must remain zero.
+            && self.show <= (self.startup_flags & 1)
+            && self.standard.iter().all(|&index| {
+                index == 0
+                    || self.startup_flags & 0x100 != 0 && u32::from(index) <= self.handle_count
+            })
     }
 }
 const _: () = {
     assert!(core::mem::size_of::<SpawnOptions>() == 168);
     assert!(core::mem::offset_of!(SpawnOptions, handles) == 12);
     assert!(core::mem::offset_of!(SpawnOptions, desktop) == 152);
+    assert!(core::mem::offset_of!(SpawnOptions, standard) == 164);
 };
 
 /// Win32 priority-class bits carried unchanged in Spawn.flags.
@@ -1187,7 +1970,9 @@ pub struct Spawn {
     pub flags: u32,
     pub command: u64,
     pub command_units: u32,
-    pub reserved: u32,
+    /// Expand the explicit standard stream list with every other
+    /// inheritable handle while the parent handle table is stopped.
+    pub inherit_all: u32,
     pub directory: u64,
     pub directory_units: u32,
     pub reserved2: u32,

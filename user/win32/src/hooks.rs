@@ -123,3 +123,13 @@ pub(super) unsafe fn retrieved(message: *mut Message, remove: bool) {
         }
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowsHookExA(
+    kind: i32,
+    callback: Option<deados_bindings::HookProc>,
+    module: Handle,
+    thread: u32,
+) -> Handle {
+    unsafe { SetWindowsHookExW(kind, callback, module, thread) }
+}

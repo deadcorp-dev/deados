@@ -1,4 +1,4 @@
-//! Synchronous anonymous pipes and file byte-range locks.
+//! Synchronous pipes and file byte-range locks.
 use crate::{Handle, SetLastError, Sleep, arch};
 use core::ffi::c_void;
 use deados_abi as abi;
@@ -103,6 +103,37 @@ pub unsafe extern "system" fn PeekNamedPipe(
     1
 }
 
+pub(crate) unsafe fn open_null(
+    name: *const u16,
+    access: u32,
+    creation: u32,
+    flags: u32,
+    inherit: bool,
+) -> Option<Handle> {
+    let name = unsafe { crate::process::units(name, 7) }?;
+    let leaf = name
+        .strip_prefix(&[92, 92, 46, 92])
+        .or_else(|| name.strip_prefix(&[92, 92, 63, 92]))
+        .unwrap_or(name);
+    if !crate::accounts::same(leaf, "NUL") {
+        return None;
+    }
+    if creation != 3 || flags & !0x001fffff != 0 || access & !0xc012019f != 0 {
+        fail(50);
+        return Some(Handle::MAX);
+    }
+    let rights = u64::from(access & 0x80000001 != 0) | (u64::from(access & 0x40000002 != 0) << 1);
+    Some(
+        match request(abi::STREAM_OPEN_NULL, usize::from(inherit), rights, 0) {
+            Ok(handle) => handle as Handle,
+            Err(error) => {
+                fail(error);
+                Handle::MAX
+            }
+        },
+    )
+}
+
 pub(crate) unsafe fn transfer(
     handle: Handle,
     data: *mut c_void,
@@ -110,6 +141,28 @@ pub(crate) unsafe fn transfer(
     returned: *mut u32,
     write: bool,
 ) -> i32 {
+    match transfer_bytes(handle, data, count, write) {
+        Ok(done) => {
+            if !returned.is_null() {
+                unsafe { returned.write(done) };
+            }
+            1
+        }
+        Err((error, done)) => {
+            if !returned.is_null() {
+                unsafe { returned.write(done) };
+            }
+            fail(error)
+        }
+    }
+}
+
+fn transfer_bytes(
+    handle: Handle,
+    data: *mut c_void,
+    count: u32,
+    write: bool,
+) -> Result<u32, (u32, u32)> {
     let op = if write {
         abi::PIPE_WRITE
     } else {
@@ -124,13 +177,10 @@ pub(crate) unsafe fn transfer(
             u64::from(count - done),
         ) {
             Ok(value) => done += value as u32,
-            Err(error) => return fail(error),
-        }
-        if !returned.is_null() {
-            unsafe { returned.write(done) };
+            Err(error) => return Err((error, done)),
         }
         if !write || done == count {
-            return 1;
+            return Ok(done);
         }
     }
 }
@@ -194,4 +244,73 @@ pub unsafe extern "system" fn UnlockFileEx(
     overlapped: *mut deados_bindings::Overlapped,
 ) -> i32 {
     unsafe { range(handle, 0, reserved, low, high, overlapped, true) }
+}
+
+// The original APIs are synchronous. LockFile requests an exclusive lock
+// and fails immediately on a conflicting range.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LockFile(
+    file: Handle,
+    low: u32,
+    high: u32,
+    bytes: u32,
+    bytes_high: u32,
+) -> i32 {
+    let start = u64::from(low) | (u64::from(high) << 32);
+    let count = u64::from(bytes) | (u64::from(bytes_high) << 32);
+    request(abi::RANGE_EXCLUSIVE, file, start, count).map_or_else(fail, |_| 1)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn UnlockFile(
+    file: Handle,
+    low: u32,
+    high: u32,
+    bytes: u32,
+    bytes_high: u32,
+) -> i32 {
+    let start = u64::from(low) | (u64::from(high) << 32);
+    let count = u64::from(bytes) | (u64::from(bytes_high) << 32);
+    request(abi::RANGE_UNLOCK, file, start, count).map_or_else(fail, |_| 1)
+}
+
+/// Synchronous pipes use the same endpoint owner on both the
+/// native and Win32 paths. The native API returns NTSTATUS, not LastError.
+pub(crate) unsafe fn native_pipe(
+    kind: u32,
+    handle: Handle,
+    io: *mut crate::files::IoStatusBlock,
+    data: *mut c_void,
+    count: u32,
+    write: bool,
+) -> i32 {
+    if io.is_null() {
+        return 0xc0000005u32 as i32;
+    }
+    let (status, transferred) = if kind == 1 {
+        unsafe { crate::channels::synchronous_io(handle, data, count, write) }
+    } else {
+        match transfer_bytes(handle, data, count, write) {
+            Ok(done) => (0u32, done),
+            Err((e, done)) => (
+                match e {
+                    5 => 0xc0000022,
+                    6 => 0xc0000008,
+                    109 => 0xc000014b,
+                    232 => 0xc00000b1,
+                    998 => 0xc0000005,
+                    _ => 0xc000000d,
+                },
+                done,
+            ),
+        }
+    };
+    unsafe {
+        io.write_unaligned(crate::files::IoStatusBlock {
+            status,
+            information: transferred as usize,
+            ..Default::default()
+        });
+    }
+    status as i32
 }

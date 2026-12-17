@@ -34,6 +34,7 @@ pub unsafe extern "system" fn LoadAcceleratorsW(instance: Handle, name: *const u
             return 0;
         }
     }
+    let _guard=guard();
     for i in 0..TABLES {
         let p = unsafe { (&raw mut CACHE).cast::<Option<Vec<u8>>>().add(i) };
         if let Some(table) = unsafe { &*p } {
@@ -67,8 +68,7 @@ pub unsafe extern "system" fn LoadAcceleratorsA(instance: Handle, name: *const u
     }
 }
 unsafe fn command(table: Handle, msg: &Message) -> Option<u16> {
-    let index = table.checked_sub(BASE).filter(|i| *i < TABLES)?;
-    let entries = unsafe { (&*(&raw const CACHE).cast::<Option<Vec<u8>>>().add(index)).as_ref() }?;
+
     let virtual_key = match msg.message {
         0x100 | 0x104 => true,
         0x102 | 0x106 => false,
@@ -80,6 +80,8 @@ unsafe fn command(table: Handle, msg: &Message) -> Option<u16> {
             modifiers |= mask
         }
     }
+    let lock=guard();
+    let entries=lock.lookup(table)?;
     for row in entries.chunks_exact(8) {
         let flags = word(row, 0);
         if (flags & 1 != 0) != virtual_key || word(row, 2) as usize != msg.wparam {
@@ -121,4 +123,134 @@ pub unsafe extern "system" fn TranslateAcceleratorW(
         SendMessageW(window, 0x111, 0x10000 | usize::from(id), 0);
     }
     1
+}
+
+use crate::nls::codepage::{decode_byte, encode_scalar};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+#[repr(C)]
+pub struct Accel {
+    flags: u8,
+    key: u16,
+    id: u16,
+}
+const _: () = assert!(size_of::<Accel>() == 6 && core::mem::offset_of!(Accel, key) == 2);
+
+static mut OWNED: [Option<Vec<u8>>; TABLES] = [const { None }; TABLES];
+static LOCK: AtomicBool = AtomicBool::new(false);
+struct Guard;
+fn guard() -> Guard {
+    while LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop()
+    }
+    Guard
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        LOCK.store(false, Ordering::Release)
+    }
+}
+impl Guard {
+    fn lookup(&self, table: Handle) -> Option<&[u8]> {
+        let i = table.checked_sub(BASE)?;
+        unsafe {
+            if i < TABLES {
+                (&*(&raw const CACHE))[i].as_deref()
+            } else {
+                (&*(&raw const OWNED)).get(i - TABLES)?.as_deref()
+            }
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateAcceleratorTableA(items: *const Accel, count: i32) -> Handle {
+    unsafe { create_table(items, count, true) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateAcceleratorTableW(items: *const Accel, count: i32) -> Handle {
+    unsafe { create_table(items, count, false) }
+}
+
+unsafe fn create_table(items: *const Accel, count: i32, ansi: bool) -> Handle {
+    if items.is_null() || !(1..=32767).contains(&count) {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(count as usize * 8).is_err() {
+        unsafe { SetLastError(8) };
+        return 0;
+    }
+    for item in unsafe { core::slice::from_raw_parts(items, count as usize) } {
+        let key = if !ansi || item.flags & 1 != 0 {
+            item.key
+        } else {
+            decode_byte(item.key as u8)
+        };
+        for value in [u16::from(item.flags & 31), key, item.id, 0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let _guard = guard();
+    for (i, slot) in unsafe { &mut *(&raw mut OWNED) }.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(bytes);
+            return BASE + TABLES + i;
+        }
+    }
+    unsafe { SetLastError(8) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CopyAcceleratorTableA(
+    table: Handle,
+    out: *mut Accel,
+    count: i32,
+) -> i32 {
+    let lock = guard();
+    let Some(entries) = lock.lookup(table) else {
+        unsafe { SetLastError(6) };
+        return 0;
+    };
+    if out.is_null() {
+        return (entries.len() / 8) as i32;
+    }
+    let n = (entries.len() / 8).min(count.max(0) as usize);
+    for (i, row) in entries.chunks_exact(8).take(n).enumerate() {
+        let flags = row[0] & 31;
+        let key = word(row, 2);
+        let key = if flags & 1 != 0 {
+            key
+        } else {
+            u16::from(char::from_u32(u32::from(key)).map_or(b'?', encode_scalar))
+        };
+        unsafe {
+            out.add(i).write(Accel {
+                flags,
+                key,
+                id: word(row, 4),
+            })
+        }
+    }
+    n as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DestroyAcceleratorTable(table: Handle) -> i32 {
+    let owned = {
+        let _guard = guard();
+        unsafe { &mut *(&raw mut OWNED) }
+            .get_mut(table.wrapping_sub(BASE + TABLES))
+            .and_then(Option::take)
+    };
+    if owned.is_some() {
+        1
+    } else {
+        unsafe { SetLastError(6) };
+        0
+    }
 }

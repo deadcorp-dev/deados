@@ -81,6 +81,12 @@ impl PointerWidth {
     fn fields(self) -> [usize; 7] {
         match self { Self::Bits32 => FIELDS32, Self::Bits64 => FIELDS }
     }
+    pub const fn standard_offsets(self) -> [usize; 3] {
+        match self {
+            Self::Bits32 => [offset_of!(Parameters32, input), offset_of!(Parameters32, output), offset_of!(Parameters32, error)],
+            Self::Bits64 => [offset_of!(Parameters, input), offset_of!(Parameters, output), offset_of!(Parameters, error)],
+        }
+    }
     pub const fn window_flags_offset(self) -> usize {
         let start = match self {
             Self::Bits32 => offset_of!(Parameters32, window),
@@ -116,6 +122,10 @@ const _: () = {
     assert!(offset_of!(UnicodeString32, buffer) == 4);
     assert!(size_of::<Directory32>() == 12);
     assert!(size_of::<DriveDirectory32>() == 16);
+    assert!(PointerWidth::Bits32.standard_offsets()[0] == 0x18);
+    assert!(PointerWidth::Bits32.standard_offsets()[2] == 0x20);
+    assert!(PointerWidth::Bits64.standard_offsets()[0] == 0x20);
+    assert!(PointerWidth::Bits64.standard_offsets()[2] == 0x30);
     assert!(PointerWidth::Bits32.window_flags_offset() == 0x68);
     assert!(PointerWidth::Bits64.window_flags_offset() == 0xa4);
     assert!(HEADER_SIZE32 == 0x2a4);

@@ -58,6 +58,7 @@ pub(super) struct Operation {
     pub slot: usize,
     pub ov: u64,
     thread: ThreadId,
+    callback: u64,
     event: Option<Reference>,
     packet: bool,
     immediate: bool,
@@ -93,6 +94,11 @@ impl Manager {
     }
 }
 impl World {
+    pub(crate) fn font_file(&self, slot: usize, h: u64) -> Option<&'static [u8]> {
+        let r = self.io_reference(slot, h, 1).ok()?;
+        let file = self.file_objects.inspect(r).ok()?;
+        self.files.immutable_bytes(file.node())
+    }
     pub(super) fn io_reference(&self, slot: usize, h: u64, access: u32) -> Result<&Reference, u32> {
         let book = self
             .processes
@@ -170,13 +176,49 @@ impl World {
         }
         .map_err(|_| FAULT)
     }
+    pub(super) fn check_apc_capacity(&self, tid: ThreadId) -> Result<(), u32> {
+        // Reserve space before issuing I/O. A subsequent QueueUserAPC
+        // must never displace a completion already promised to this thread.
+        let queued = self
+            .scheduler
+            .context(tid)
+            .map_err(|_| BAD)?
+            .user_apcs
+            .iter()
+            .flatten()
+            .count();
+        let pending = self
+            .completions
+            .pending
+            .iter()
+            .flatten()
+            .filter(|op| op.thread == tid && op.callback != 0)
+            .count();
+        if queued + pending >= USER_APC_SLOTS {
+            Err(FULL)
+        } else {
+            Ok(())
+        }
+    }
+    pub(super) fn cancel_thread_apcs(&mut self, tid: ThreadId) {
+        self.cancel_requests(|op| op.thread == tid && op.callback != 0);
+    }
     pub(super) fn io_begin(
         &mut self,
         slot: usize,
         id: u64,
         ov: u64,
         immediate: bool,
+        callback: u64,
     ) -> Result<usize, u32> {
+        if callback != 0 {
+            if !self.task(slot).layout.contains(callback, 1)
+                || self.completions.binding(id)?.port.is_some()
+            {
+                return Err(INVALID);
+            }
+            self.check_apc_capacity(self.scheduler.current().unwrap())?;
+        }
         if ov == 0
             || self
                 .completions
@@ -207,16 +249,28 @@ impl World {
             return Err(FAULT);
         }
         let at = ov + 2 * word + 8;
-        let raw = if word == 8 {
+        // FileEx leaves hEvent entirely to the caller.
+        let raw = if callback != 0 {
+            0
+        } else if word == 8 {
             self.read::<u64>(slot, at).map_err(|_| FAULT)?
         } else {
             self.read::<u32>(slot, at).map_err(|_| FAULT)? as u64
         };
-        let binding = self.completions.binding(id)?;
-        let packet =
-            binding.port.is_some() && raw & 1 == 0 && (!immediate || binding.modes & 1 == 0);
-        if packet {
-            let p = self.ports.inspect(binding.port.as_ref().unwrap()).unwrap();
+        // ReadFile/WriteFile may supply an OVERLAPPED byte offset on a
+        // synchronous file. Complete the event and status normally, without
+        // creating an asynchronous binding or reserving a port packet.
+        let binding = match self.completions.binding(id) {
+            Ok(binding) => Some(binding),
+            Err(INVALID) if immediate => None,
+            Err(error) => return Err(error),
+        };
+        let port = binding
+            .filter(|b| raw & 1 == 0 && (!immediate || b.modes & 1 == 0))
+            .and_then(|b| b.port.as_ref());
+        let packet = port.is_some();
+        if let Some(port) = port {
+            let p = self.ports.inspect(port).unwrap();
             if p.reserved + p.len >= CAPACITY {
                 return Err(FULL);
             }
@@ -264,6 +318,7 @@ impl World {
             slot,
             ov,
             thread: self.scheduler.current().unwrap(),
+            callback,
             event,
             packet,
             immediate,
@@ -284,6 +339,27 @@ impl World {
             .io_status(op.slot, op.ov, status, bytes)
             .err()
             .unwrap_or(status);
+        if op.callback != 0 && !(op.immediate && (status as i32) < 0) {
+            let task = self
+                .scheduler
+                .context_mut(op.thread)
+                .expect("issuing thread");
+            let entry = task
+                .user_apcs
+                .iter_mut()
+                .find(|e| e.is_none())
+                .expect("reserved I/O APC");
+            *entry = Some(abi::ApcDelivery {
+                routine: abi::UserApc {
+                    callback: op.callback,
+                    data: op.ov,
+                },
+                status,
+                bytes,
+                kind: 2,
+                reserved: 0,
+            });
+        }
         if let Some(r) = op.event {
             self.sync_objects
                 .inspect_mut(&r)
@@ -404,11 +480,11 @@ impl World {
         let id = self.io_id(slot, h)?;
         match op {
             4 => self.io_attach(id)?,
-            5 => {
-                self.completions.binding(id)?;
-            }
+            // GetOverlappedResult can also inspect a synchronous transfer.
+            // io_id has already checked the live file handle.
+            5 => {}
             6 if arg <= 3 => self.completions.binding_mut(id)?.modes |= arg as u32,
-            7 => return self.io_begin(slot, id, arg, true).map(|i| i as u32),
+            7 => return self.io_begin(slot, id, arg, true, 0).map(|i| i as u32),
             8 => {
                 let thread = self.scheduler.current().unwrap();
                 if !self.cancel_requests(|v| {

@@ -282,7 +282,11 @@ fn search_from(
     }
     // Explicit DEFAULT_DIRS applies to this load only. Never fall through
     // to the current directory or PATH for this dependency graph.
-    let search = if flags == 0x1100 { 0xe00 } else { world.task(slot).dll_search };
+    let search = if matches!(flags, 0x1000 | 0x1100) {
+        0xe00
+    } else {
+        world.task(slot).dll_search
+    };
     let application = world.modules[slot].path(0).ok_or(126u32)?;
     let parent_len = application.iter().rposition(|c| *c == 92).ok_or(126u32)?;
     let mut parent = [0; 512];
@@ -434,7 +438,15 @@ fn dependencies(
     flags: u32,
     top: Option<u64>,
 ) -> Result<(), u32> {
-    while let Some(name) = catalog.missing_dependency().map_err(module_error)? {
+    while let Some(name) = catalog
+        .check_dependencies(|image, library, symbol| {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: unresolved import image={image:?} library={library:?} symbol={symbol:?}"
+            );
+        })
+        .map_err(module_error)?
+    {
         let alternate = if let Some(base) = top {
             let path = catalog.path(catalog.index(base).map_err(module_error)?).ok_or(126u32)?;
             let end = path.iter().rposition(|c| *c == 92).ok_or(126u32)?;
@@ -442,8 +454,16 @@ fn dependencies(
         } else {
             None
         };
-        let node = search_from(world, slot, name, flags, true, alternate)?;
-        add_node(world, slot, catalog, regions, files, node)?;
+        search_from(world, slot, name, flags, true, alternate)
+            .and_then(|node| add_node(world, slot, catalog, regions, files, node))
+            .inspect_err(|error| {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: DLL dependency {} error={error} modules={}/{MODULES}",
+                    name.as_str(),
+                    catalog.len()
+                );
+            })?;
     }
     for index in 0..catalog.len() {
         catalog.link_imports(index).map_err(module_error)?;
@@ -589,7 +609,7 @@ impl World {
     ) -> Result<u64, u32> {
         let phase = self.loader_phase(slot);
         let nested = (phase == Mode::Startup as u64 || phase == Mode::Loading as u64)
-            && matches!(flags, 0 | 0x800);
+            && matches!(flags, 0 | 0x800 | 0x1000);
         if nested {
             if let Ok(base) = self.module_handle(slot, Some(name)) {
                 self.modules[slot].retain(base).map_err(module_error)?;
@@ -604,7 +624,7 @@ impl World {
             }
             return self.load_resource_file(slot, name, flags);
         }
-        if !matches!(flags, 0 | 8 | 0x800 | 0x1100) {
+        if !matches!(flags, 0 | 8 | 0x800 | 0x1000 | 0x1100) {
             return Err(50);
         }
         if matches!(flags, 8 | 0x1100) && !matches!(name, [_, 58, 47 | 92, ..] | [92, 92, ..]) {
@@ -622,7 +642,7 @@ impl World {
             if let Some(index) = catalog.find(key.as_str()) {
                 catalog.get(index).unwrap().base
             } else {
-                let node = search(self, slot, key, flags == 0x800, true)?;
+                let node = search_from(self, slot, key, flags, true, None)?;
                 add_node(self, slot, &mut catalog, &mut regions, &mut files, node)?
             }
         } else if let Ok(base) = self.module_handle(slot, Some(name)) {

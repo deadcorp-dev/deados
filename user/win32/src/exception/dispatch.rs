@@ -427,3 +427,18 @@ unsafe extern "system" fn unwind32(
     }
     syscall_failed(unsafe { NtRaiseException(record, context, 0) })
 }
+
+// No debugger or WER handoff. Fail-fast skips all user exception filters.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RaiseFailFastException(
+    record: *const ExceptionRecord,
+    _context: *const Context,
+    _flags: u32,
+) -> ! {
+    let code = if record.is_null() {
+        0xc0000602
+    } else {
+        unsafe { (*record).code }
+    };
+    terminate(code)
+}

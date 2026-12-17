@@ -1,0 +1,285 @@
+//! Graphics and compute resource bindings and immediate dispatch.
+use super::*;
+
+mod image;
+
+pub(in super::super) unsafe extern "system" fn feature(
+    _: *mut Device,
+    query: u32,
+    data: *mut u32,
+    bytes: u32,
+) -> i32 {
+    // D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS is one BOOL. A partial
+    // interpreter does not qualify for the optional hardware capability.
+    if query != 4 {
+        return UNSUPPORTED;
+    }
+    if data.is_null() || bytes != 4 {
+        return ARG;
+    }
+    unsafe {
+        data.write_unaligned(0);
+    }
+    0
+}
+
+unsafe fn same_buffer(a: *mut View, b: *mut View) -> bool {
+    unsafe { !a.is_null() && !b.is_null() && (*a).resource == (*b).resource }
+}
+
+pub(in super::super) unsafe extern "system" fn set_srv<const STAGE: usize>(
+    ctx: *mut Immediate,
+    start: u32,
+    count: u32,
+    views: *const *mut View,
+) {
+    if count == 0 {
+        return;
+    }
+    unsafe {
+        let n = count as usize;
+        let start = start as usize;
+        if start + n > program::GRAPHICS_SLOTS || views.is_null() {
+            return fault(ctx);
+        }
+        // Validate and pin the entire incoming range before releasing any
+        // old view. Swapping two context-held slots must keep both alive.
+        let mut next = GraphicsViews::default().slots;
+        for (i, slot) in next[..n].iter_mut().enumerate() {
+            let v = views.add(i).read();
+            if !valid_view(ctx, v, 8) {
+                return fault(ctx);
+            }
+            let Some(view) = v.as_ref() else {
+                continue;
+            };
+            let state = &(*ctx).state;
+            if view.is_buffer() {
+                if STAGE == 0 || view.float4_buffer() != (STAGE == 1) {
+                    return fault(ctx);
+                }
+                if same_buffer(v, state.cs_uav.0) || state.writing_stream(view.resource) {
+                    continue;
+                }
+            } else {
+                if state.output_overlaps(v) {
+                    continue;
+                }
+            }
+            slot.set(v);
+        }
+        let state = &mut (*ctx).state;
+        let slots: &mut [_] = match STAGE {
+            0 => &mut state.ps_srv.slots,
+            1 => &mut state.vs_srv.slots,
+            _ => &mut state.cs_srv.slots,
+        };
+        slots[start..start + n].swap_with_slice(&mut next[..n]);
+    }
+}
+
+pub(in super::super) unsafe extern "system" fn set_uav(
+    ctx: *mut Immediate,
+    start: u32,
+    count: u32,
+    views: *const *mut View,
+    _: *const u32,
+) {
+    // Initial counts have no effect without append/counter views.
+    if count == 0 {
+        return;
+    }
+    unsafe {
+        if start != 0 || count != 1 || views.is_null() || !valid_view(ctx, *views, 128) {
+            return fault(ctx);
+        }
+        let v = *views;
+        let state = &mut (*ctx).state;
+        // An entire buffer is one subresource, even for disjoint views.
+        for slot in state.cs_srv.slots.iter_mut().chain(&mut state.vs_srv.slots) {
+            if same_buffer(v, slot.0) {
+                slot.set(ptr::null_mut());
+            }
+        }
+        if let Some(view) = v.as_ref() {
+            for stream in &mut state.streams {
+                if stream.buffer.0 == view.resource {
+                    *stream = Stream::default();
+                }
+            }
+            if state.index.0 == view.resource {
+                state.index.set(ptr::null_mut());
+                state.index_format = 0;
+                state.index_offset = 0;
+            }
+        }
+        state.cs_uav.set(v);
+    }
+}
+
+pub(in super::super) unsafe extern "system" fn get_srv<const STAGE: usize>(
+    ctx: *mut Immediate,
+    start: u32,
+    count: u32,
+    out: *mut *mut View,
+) {
+    if count == 0 {
+        return;
+    }
+    unsafe {
+        let state = &(*ctx).state;
+        let slots: &[_] = match STAGE {
+            0 => &state.ps_srv.slots,
+            1 => &state.vs_srv.slots,
+            _ => &state.cs_srv.slots,
+        };
+        let first = start as usize;
+        let Some(range) = slots.get(first..first + count as usize) else {
+            return fault(ctx);
+        };
+        if out.is_null() {
+            return fault(ctx);
+        }
+        for (i, slot) in range.iter().enumerate() {
+            slot.get(out.add(i));
+        }
+    }
+}
+
+pub(in super::super) unsafe extern "system" fn get_uav(
+    ctx: *mut Immediate,
+    start: u32,
+    count: u32,
+    out: *mut *mut View,
+) {
+    if count == 0 {
+        return;
+    }
+    unsafe {
+        if start != 0 || count != 1 || out.is_null() {
+            return fault(ctx);
+        }
+        (*ctx).state.cs_uav.get(out);
+    }
+}
+
+unsafe fn run(
+    state: &Pipeline,
+    device: &mut deados_softgl::CoverageSource,
+    groups: [u32; 2],
+) -> Option<()> {
+    unsafe {
+        let Payload::Kernel(program) = &state.shaders[5].0.as_ref()?.payload else {
+            return None;
+        };
+        let mut constants: [&[u32]; CBUFFERS] = [&[]; CBUFFERS];
+        for (index, slot) in state.cs_constants.iter().enumerate() {
+            if program.constants[index] == 0 {
+                continue;
+            }
+            if let Some(buffer) = slot.0.as_ref() {
+                // Pinned, unmapped, 16-byte aligned allocations. A constant
+                // buffer cannot also be bound as a writable resource.
+                let data = buffer.buffer_bytes()?;
+                constants[index] =
+                    core::slice::from_raw_parts(data.as_ptr().cast::<u32>(), data.len() / 4);
+            }
+        }
+        let dst = state.cs_uav.0;
+        if state
+            .streams
+            .iter()
+            .any(|stream| state.compute_writes(stream.buffer.0))
+            || state.compute_writes(state.index.0)
+            || state
+                .vs_srv
+                .slots
+                .iter()
+                .any(|slot| same_buffer(slot.0, dst))
+        {
+            return None;
+        }
+        // Inputs can share one allocation. The output must be disjoint
+        // from all bound inputs, including slots unused by the shader.
+        let mut inputs: [&[u32]; INPUTS] = [&[]; INPUTS];
+        let mut textures = [None; INPUTS];
+        for (i, slot) in state.cs_srv.slots.iter().enumerate() {
+            if same_buffer(slot.0, dst) {
+                return None;
+            }
+            if let (Some(v), Some(stride)) = (slot.0.as_ref(), program.inputs[i]) {
+                let (words, len) = v.words(stride)?;
+                inputs[i] = core::slice::from_raw_parts(words, len);
+            } else if let (Some(v), Some(array)) = (slot.0.as_ref(), program.textures[i]) {
+                // Both binding orders exclude overlapping render targets.
+                // The only writable CS view is a disjoint buffer.
+                if v.is_array() != array || state.output_overlaps(slot.0) {
+                    return None;
+                }
+                textures[i] = Some(v.source()?);
+            }
+        }
+        let (words, len) = dst.as_ref()?.words(program.output?)?;
+        let output = core::slice::from_raw_parts_mut(words, len);
+        if device.accepts_words() {
+            let mut attempted = false;
+            let mut paired = false;
+            let mut floating = false;
+            let mapped = program.map_words(
+                groups,
+                &constants,
+                inputs,
+                output,
+                |base, ops, values, second, result| {
+                    paired |= second.is_some();
+                    floating |= ops[0][0] & 128 != 0;
+                    attempted = true;
+                    device.words(base, ops, values, second, result)
+                },
+            );
+            if attempted {
+                crate::graphics_api::coverage::report_words(
+                    mapped,
+                    paired,
+                    program.output == Some(0),
+                    floating,
+                );
+                if mapped.is_some() {
+                    return mapped;
+                }
+            }
+        }
+        let mut blocks: [image::Block; INPUTS] = core::array::from_fn(|_| image::Block::default());
+        let mut remaining = 4096;
+        program.dispatch_images(groups, &constants, inputs, output, |slot, query| {
+            let Some(source) = textures[slot] else {
+                return [0.; 4];
+            };
+            if let program::TextureRead::Load(at) = query
+                && let Some(pixel) = blocks[slot].read(device, &mut remaining, source, at)
+            {
+                return fragment::unpack(pixel, source.desc.format);
+            }
+            fragment::read_texture(source, &state.samplers[2], query)
+        })
+    }
+}
+
+pub(in super::super) unsafe extern "system" fn dispatch_groups(
+    ctx: *mut Immediate,
+    x: u32,
+    y: u32,
+    z: u32,
+) {
+    if x == 0 || y == 0 || z == 0 {
+        return;
+    }
+    unsafe {
+        if (*ctx).state.skip_command() {
+            return;
+        }
+        if z != 1 || run(&(*ctx).state, &mut (*ctx).coverage, [x, y]).is_none() {
+            fault(ctx);
+        }
+    }
+}

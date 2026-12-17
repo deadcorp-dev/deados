@@ -141,3 +141,29 @@ pub unsafe extern "system" fn HidP_GetUsages(
 pub unsafe extern "system" fn HidP_MaxUsageListLength(_: i32, _: u16, _: Data) -> u32 {
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn HidP_GetScaledUsageValue(
+    _: i32,
+    _: u16,
+    _: u16,
+    _: u16,
+    _: *mut i32,
+    _: Data,
+    _: *const u8,
+    _: u32,
+) -> u32 {
+    INVALID_PREPARSED_DATA
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn HidP_GetUsagesEx(
+    _: i32,
+    _: u16,
+    _: *mut [u16; 2],
+    _: *mut u32,
+    _: Data,
+    _: *const u8,
+    _: u32,
+) -> u32 {
+    INVALID_PREPARSED_DATA
+}

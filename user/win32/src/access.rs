@@ -151,3 +151,42 @@ pub unsafe extern "system" fn BuildExplicitAccessWithNameW(
         trustee(&raw mut (*out).trustee, name, 1);
     }
 }
+
+unsafe fn set_principal(sd: *mut Descriptor, sid: usize, defaulted: i32, owner: bool) -> i32 {
+    if sd.is_null() {
+        return fail(87);
+    }
+    unsafe {
+        if sd.cast::<u8>().read() != 1 {
+            return fail(1305);
+        }
+        if sd.cast::<u16>().add(1).read() & RELATIVE != 0 {
+            return fail(1338);
+        }
+        let flag = if owner {
+            (*sd).owner = sid;
+            1
+        } else {
+            (*sd).group = sid;
+            2
+        };
+        (*sd).control = ((*sd).control & !flag) | if defaulted != 0 { flag } else { 0 };
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetSecurityDescriptorOwner(
+    sd: *mut Descriptor,
+    owner: usize,
+    defaulted: i32,
+) -> i32 {
+    unsafe { set_principal(sd, owner, defaulted, true) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetSecurityDescriptorGroup(
+    sd: *mut Descriptor,
+    group: usize,
+    defaulted: i32,
+) -> i32 {
+    unsafe { set_principal(sd, group, defaulted, false) }
+}

@@ -11,7 +11,11 @@ pub extern "system" fn ntohl(n: u32) -> u32 {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn getpeername(id: usize, out: *mut SockAddrIn, len: *mut i32) -> i32 {
     call(-1, |net| {
-        let peer = net.get(id)?.remote.ok_or(NOT_CONNECTED)?;
+        let socket = net.get(id)?;
+        if socket.connecting {
+            return Err(NOT_CONNECTED);
+        }
+        let peer = socket.remote.ok_or(NOT_CONNECTED)?;
         unsafe { output(out, len, peer) }
     })
 }
@@ -331,6 +335,7 @@ pub unsafe extern "system" fn WSAIoctl(
 // Only receive destinations, OVERLAPPED and address outputs remain borrowed.
 const PENDING: usize = 0x103;
 enum Action {
+    Accept(usize, u32),
     Send(Option<SockAddrIn>),
     Receive(*mut SockAddrIn, *mut i32),
 }
@@ -372,6 +377,9 @@ impl Transfer {
         }
         let len = self.bytes.len() as i32;
         match &self.action {
+            Action::Accept(target, local) => unsafe {
+                accept_into(n, self.id, *target, self.descriptors[0], *local)
+            },
             Action::Send(target) => unsafe {
                 sendto_once(
                     n,
@@ -484,6 +492,17 @@ unsafe fn submit(
                     }
                 }
             }
+            Action::Accept(target, _) => {
+                if net
+                    .transfers
+                    .iter()
+                    .any(|t| matches!(t.action, Action::Accept(id, _) if id == target))
+                {
+                    return Err(INVALID);
+                }
+                descriptors.try_reserve_exact(1).map_err(|_| 10055u32)?;
+                descriptors.push(bufs[0]);
+            }
             Action::Receive(..) => {
                 descriptors
                     .try_reserve_exact(bufs.len())
@@ -503,6 +522,9 @@ unsafe fn submit(
         };
         match t.poll(net) {
             Err(AGAIN) => {
+                if net.get(id)?.stream.is_some() {
+                    transport::monitor(net)?;
+                }
                 (*ov).internal = PENDING;
                 (*ov).internal_high = 0;
                 net.transfers.push(t);
@@ -558,5 +580,112 @@ pub unsafe extern "system" fn WSAGetOverlappedResult(
                 0,
             ),
         }
+    }
+}
+
+// AcceptEx and GetAcceptExSockaddrs share a private IPv4 address layout.
+// The socket supplied by the caller keeps its identity and event registration.
+unsafe fn accept_into(
+    net: &mut Net,
+    listener: usize,
+    target: usize,
+    data: Buffer,
+    local: u32,
+) -> Result<i32> {
+    let socket = net.get(target)?;
+    if socket.kind != TCP || socket.local.port != 0 || socket.remote.is_some() {
+        return Err(INVALID);
+    }
+    let listen = net.get(listener)?;
+    if listen.kind != TCP || listen.backlog == 0 {
+        return Err(INVALID);
+    }
+    let (origin, remote) = net.accept_stream(listener, target, data.length != 0)?;
+    unsafe {
+        let addr = data.data.add(data.length as usize + 16);
+        addr.cast::<SockAddrIn>().write_unaligned(origin);
+        addr.add(local as usize)
+            .cast::<SockAddrIn>()
+            .write_unaligned(remote);
+        if data.length == 0 {
+            return Ok(0);
+        }
+        recvfrom_once(
+            net,
+            target,
+            data.data,
+            data.length as i32,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AcceptEx(
+    listener: usize,
+    target: usize,
+    out: *mut u8,
+    len: u32,
+    local: u32,
+    remote: u32,
+    done: *mut u32,
+    ov: *mut Overlapped,
+) -> i32 {
+    if out.is_null()
+        || ov.is_null()
+        || local < 32
+        || remote < 32
+        || u64::from(len) + u64::from(local) + u64::from(remote) > isize::MAX as u64
+    {
+        return fail(FAULT, 0);
+    }
+    let buf = Buffer {
+        length: len,
+        data: out,
+    };
+    i32::from(
+        unsafe {
+            submit(
+                listener,
+                &buf,
+                1,
+                done,
+                0,
+                ov,
+                Action::Accept(target, local),
+            )
+        } == 0,
+    )
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetAcceptExSockaddrs(
+    out: *mut u8,
+    len: u32,
+    local: u32,
+    remote: u32,
+    a: *mut *mut SockAddrIn,
+    an: *mut i32,
+    b: *mut *mut SockAddrIn,
+    bn: *mut i32,
+) {
+    if out.is_null()
+        || local < 32
+        || remote < 32
+        || a.is_null()
+        || b.is_null()
+        || an.is_null()
+        || bn.is_null()
+        || u64::from(len) + u64::from(local) + u64::from(remote) > isize::MAX as u64
+    {
+        return;
+    }
+    unsafe {
+        let first = out.add(len as usize + 16);
+        a.write(first.cast());
+        b.write(first.add(local as usize).cast());
+        an.write(16);
+        bn.write(16);
     }
 }

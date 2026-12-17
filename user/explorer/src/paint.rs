@@ -47,6 +47,8 @@ pub fn destroy() {
 struct Tray {
     icons: i32,
     outer: Rect,
+    network: Rect,
+    speaker: Rect,
     clock: Rect,
     desktop: Rect,
 }
@@ -58,7 +60,8 @@ fn tray(window: Handle) -> Tray {
     let right = client.right - TRAY_INSET;
     let clock_width = unsafe { CLOCK_WIDTH };
     let icons = unsafe { shell32::SHDesktopService(shell32::HOST_COUNT, 0, 0) } as i32;
-    let left = (right - DESKTOP_WIDTH - CLOCK_GAP - clock_width - 2 - icons * 20).max(START.right);
+    let left =
+        (right - DESKTOP_WIDTH - CLOCK_GAP - clock_width - 2 - (icons + 2) * 20).max(START.right);
     let outer = Rect {
         left,
         top: 4,
@@ -74,8 +77,18 @@ fn tray(window: Handle) -> Tray {
     Tray {
         icons,
         outer,
-        clock: Rect {
+        network: Rect {
             left: outer.left + 1 + icons * 20,
+            right: outer.left + 1 + (icons + 1) * 20,
+            ..desktop
+        },
+        speaker: Rect {
+            left: outer.left + 1 + (icons + 1) * 20,
+            right: outer.left + 1 + (icons + 2) * 20,
+            ..desktop
+        },
+        clock: Rect {
+            left: outer.left + 1 + (icons + 2) * 20,
             right: desktop.left - CLOCK_GAP,
             ..desktop
         },
@@ -85,7 +98,7 @@ fn tray(window: Handle) -> Tray {
 pub fn notify(window: Handle, message: u32, lparam: isize) -> bool {
     let (x, y) = win32::gui::coordinates(lparam);
     let tray = tray(window);
-    if !contains(tray.outer, x, y) || x >= tray.clock.left || x <= tray.outer.left {
+    if !contains(tray.outer, x, y) || x >= tray.network.left || x <= tray.outer.left {
         return false;
     }
     let index = (x - tray.outer.left - 1) / 20;
@@ -93,6 +106,14 @@ pub fn notify(window: Handle, message: u32, lparam: isize) -> bool {
         shell32::SHDesktopService(shell32::HOST_CLICK, index as usize, message as isize);
     }
     true
+}
+
+pub fn network(window: Handle) -> Rect {
+    tray(window).network
+}
+
+pub fn speaker(window: Handle) -> Rect {
+    tray(window).speaker
 }
 
 pub fn desktop(window: Handle) -> Rect {
@@ -133,12 +154,12 @@ pub unsafe fn icon(
     }
 }
 
-unsafe fn fill(dc: Handle, r: Rect, color: i32) {
+pub(super) unsafe fn fill(dc: Handle, r: Rect, color: i32) {
     unsafe {
         FillRect(dc, &r, GetSysColorBrush(color));
     }
 }
-unsafe fn edge(dc: Handle, r: Rect, light: i32, dark: i32) -> Rect {
+pub(super) unsafe fn edge(dc: Handle, r: Rect, light: i32, dark: i32) -> Rect {
     unsafe {
         fill(
             dc,
@@ -244,6 +265,8 @@ pub fn paint(
     pressed: bool,
     task_pressed: Handle,
     desktop_pressed: bool,
+    network_pressed: bool,
+    speaker_pressed: bool,
 ) {
     unsafe {
         let mut client = Rect::default();
@@ -348,8 +371,6 @@ pub fn paint(
                 if active { 21 } else { 22 },
                 if active { 22 } else { 16 },
             );
-            // The taskbar uses a generic small window glyph until class
-            // icons are provided by USER. It never guesses executable names.
             if foreground == task {
                 let w = (label.right - label.left).max(0) as usize;
                 let h = (label.bottom - label.top).max(0) as usize;
@@ -380,15 +401,17 @@ pub fn paint(
                     );
                 }
             }
-            icon(
-                dc,
-                Icon::Window,
-                label.left + 1,
-                label.top + (label.bottom - label.top - 16) / 2,
-                16,
-                background,
-                true,
-            );
+            let x = label.left + 2;
+            let y = label.top + (label.bottom - label.top - 16) / 2;
+            let request = [task as usize as i32, x, y];
+            if shell32::SHDesktopService(
+                shell32::HOST_TASK_ICON,
+                dc as usize,
+                request.as_ptr() as isize,
+            ) == 0
+            {
+                icon(dc, Icon::Window, x, y, 16, background, true);
+            }
             label.left += 21;
             label.right -= 2;
             let text: Vec<u16> = title.encode_utf16().collect();
@@ -408,6 +431,22 @@ pub fn paint(
             let item = [index, tray.outer.left + 3 + index * 20, (HEIGHT - 16) / 2];
             shell32::SHDesktopService(shell32::HOST_DRAW, dc as usize, item.as_ptr() as isize);
         }
+        if network_pressed {
+            edge(dc, tray.network, 16, 20);
+        }
+        icon(
+            dc,
+            crate::network::icon(),
+            tray.network.left + 2,
+            (HEIGHT - 16) / 2,
+            16,
+            background,
+            true,
+        );
+        if speaker_pressed {
+            edge(dc, tray.speaker, 16, 20);
+        }
+        crate::speaker::draw(dc, tray.speaker.left + 2, (HEIGHT - 16) / 2, background);
         let mut text = tray.clock;
         DrawTextW(
             dc,

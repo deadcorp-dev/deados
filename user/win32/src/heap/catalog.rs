@@ -9,6 +9,7 @@ pub(super) struct Heap {
     pub(super) first: AtomicUsize,
     pub(super) cookie: usize,
     pub(super) fixed: AtomicBool,
+    pub(super) generate_exceptions: AtomicBool,
     live: AtomicBool,
     owner: AtomicUsize,
     depth: AtomicUsize,
@@ -19,6 +20,7 @@ impl Heap {
             first: AtomicUsize::new(0),
             cookie: COOKIE,
             fixed: AtomicBool::new(false),
+            generate_exceptions: AtomicBool::new(false),
             live: AtomicBool::new(live),
             owner: AtomicUsize::new(0),
             depth: AtomicUsize::new(0),
@@ -98,7 +100,7 @@ fn fail(code: u32) -> i32 {
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn HeapCreate(flags: u32, initial: usize, maximum: usize) -> Handle {
-    if flags & !1 != 0 {
+    if flags & !(1 | super::GENERATE_EXCEPTIONS) != 0 {
         return fail(50) as Handle;
     }
     if maximum != 0 && initial > maximum {
@@ -137,6 +139,8 @@ pub unsafe extern "system" fn HeapCreate(flags: u32, initial: usize, maximum: us
         }
         heap.first.store(address, Ordering::Relaxed);
         heap.fixed.store(maximum != 0, Ordering::Relaxed);
+        heap.generate_exceptions
+            .store(flags & super::GENERATE_EXCEPTIONS != 0, Ordering::Relaxed);
         heap.live.store(true, Ordering::Release);
         return heap.id();
     }

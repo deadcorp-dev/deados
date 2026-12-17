@@ -56,6 +56,17 @@ pub unsafe extern "system" fn DragQueryFileW(
     output: *mut u16,
     capacity: u32,
 ) -> u32 {
+    unsafe { query_file(drop, index, output.cast(), capacity, false) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DragQueryFileA(
+    drop: Handle, index: u32, output: *mut u8, capacity: u32,
+) -> u32 {
+    unsafe { query_file(drop, index, output, capacity, true) }
+}
+
+unsafe fn query_file(drop: Handle, index: u32, output: *mut u8, capacity: u32, ansi: bool) -> u32 {
     unsafe {
         with_drop(drop, |header, list| {
             let wide = header.wide != 0;
@@ -87,6 +98,23 @@ pub unsafe extern "system" fn DragQueryFileW(
                 return Some(count);
             }
             let (start, len) = selected?;
+            if ansi {
+                let mut n = 0usize;
+                for ch in char::decode_utf16((0..len).map(|i| unit(start + i).unwrap())) {
+                    if !output.is_null() {
+                        if n >= capacity.checked_sub(1)? as usize {
+                            break;
+                        }
+                        output.add(n).write(ch.map_or(b'?', nls::codepage::encode_scalar));
+                    }
+                    n += 1;
+                }
+                if !output.is_null() && capacity > 0 {
+                    output.add(n).write(0);
+                }
+                return Some(n as u32);
+            }
+            let output = output.cast::<u16>();
             if output.is_null() {
                 return u32::try_from(len).ok();
             }

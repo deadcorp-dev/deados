@@ -199,3 +199,84 @@ extern "system" fn set_all(_: Object, _: *const u16) -> u32 {
 extern "system" fn clear(_: Object) -> u32 {
     UNSUPPORTED
 }
+
+// Resolve the same machine classes and open verbs as ShellExecute.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AssocQueryStringW(
+    flags: u32,
+    kind: u32,
+    association: *const u16,
+    extra: *const u16,
+    out: *mut u16,
+    len: *mut u32,
+) -> u32 {
+    if len.is_null() || association.is_null() {
+        return INVALID;
+    }
+    if flags & !0x1020 != 0 || !matches!(kind, 1..=3 | 20) {
+        return UNSUPPORTED;
+    }
+    let Ok(verb) = (unsafe { text(extra) }) else {
+        return INVALID;
+    };
+    if !verb.is_empty() && !super::equal_ascii(verb, "open") {
+        return UNSUPPORTED;
+    }
+    let Ok(name) = (unsafe { text(association) }) else {
+        return INVALID;
+    };
+    let mut class = [0u16; 2048];
+    let mut buffer = [0u16; 2048];
+    let protocol = flags & 0x1000 != 0;
+    let n = match unsafe { lookup(name, protocol as u32, 0, &mut class) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let mut result = if protocol {
+        if !matches!(kind, 1 | 2) {
+            return UNSUPPORTED;
+        }
+        &class[..n]
+    } else if kind == 20 {
+        &class[..n]
+    } else {
+        if class[..n].contains(&92) {
+            return INVALID;
+        }
+        let suffix = if kind == 3 { "" } else { r"shell\open\command" };
+        match unsafe { value(&class[..n], suffix, &[], &mut buffer, &mut [0u64; 514]) } {
+            Ok(k) => &buffer[..k],
+            Err(e) => return lookup_error(e),
+        }
+    };
+    if kind == 2 {
+        if let Some(rest) = result.strip_prefix(&[34]) {
+            let Some(end) = rest.iter().position(|&x| x == 34) else {
+                return INVALID;
+            };
+            result = &rest[..end]
+        } else if let Some(end) = result.iter().position(|&x| x == 32 || x == 9) {
+            result = &result[..end]
+        }
+    }
+    let cap = if out.is_null() {
+        0
+    } else {
+        (unsafe { len.read() }) as usize
+    };
+    unsafe { len.write(result.len() as u32 + 1) }
+    if out.is_null() {
+        return 1;
+    }
+    if cap <= result.len() && flags & 32 != 0 {
+        return 0x80004003;
+    }
+    if cap != 0 {
+        let n = result.len().min(cap - 1);
+        unsafe {
+            ptr::copy_nonoverlapping(result.as_ptr(), out, n);
+            out.add(n).write(0)
+        }
+    }
+    u32::from(cap <= result.len())
+}

@@ -56,7 +56,7 @@ impl GlobalAtoms {
         let found = self.0.iter().position(|entry| {
             entry.references != 0 && entry.namespace==namespace
                 && entry.length as usize == name.len()
-                && entry.name[..name.len()] == folded[..name.len()]
+                && entry.name[..name.len()].iter().copied().map(upper).eq(folded[..name.len()].iter().copied())
         });
         let index = match found {
             Some(index) => {
@@ -74,7 +74,11 @@ impl GlobalAtoms {
                     .ok_or(NO_MEMORY)?;
                 self.0[index] = Entry {
                     namespace,
-                    name: folded,
+                    name: {
+                        let mut original = [0; MAX_NAME];
+                        original[..name.len()].copy_from_slice(name);
+                        original
+                    },
                     length: name.len() as u8,
                     references: 1,
                 };
@@ -135,6 +139,20 @@ impl World {
                 }
                 self.global_atoms.lookup(namespace,text, operation == 0)
             }
+            deados_abi::READ_USER_NAME | deados_abi::READ_GLOBAL_ATOM => {
+                let (table, owner) = if operation == deados_abi::READ_USER_NAME {
+                    (&self.user_names.0, 0)
+                } else {
+                    (&self.global_atoms.0, namespace)
+                };
+                let index = u16::try_from(value).ok()
+                    .and_then(|id| id.checked_sub(FIRST_STRING_ATOM)).ok_or(INVALID)?;
+                let item = *table.get(usize::from(index))
+                    .filter(|e| e.references != 0 && e.namespace == owner).ok_or(INVALID)?;
+                // The caller supplies a fixed MAX_NAME-unit capture buffer.
+                self.write(slot, length, &item.name).map_err(|_| 0xc0000005u32)?;
+                Ok(u16::from(item.length))
+            }
             2 if length == 0 => self
                 .global_atoms
                 .release(namespace,u16::try_from(value).map_err(|_| INVALID)?),
@@ -187,6 +205,19 @@ impl World {
             return Ok(5);
         }
         let mut request: PropertyRequest = self.read(slot, address)?;
+        if operation == deados_abi::PROP_NEXT {
+            let namespace = self.atom_namespace(slot);
+            let start = usize::try_from(request.length).map_err(|_| ())?;
+            let next = self.properties.iter().enumerate().skip(start).find_map(|(i, entry)| {
+                entry.filter(|p| p.namespace == namespace && p.window == window).map(|p| (i, p))
+            });
+            let Some((index, p)) = next else { return Ok(259) };
+            request.length = index as u64 + 1;
+            request.name = u64::from(p.atom);
+            request.value = p.value;
+            self.write(slot, address, &request)?;
+            return Ok(0);
+        }
         if operation > PROP_REMOVE || request.name == 0 {
             return Ok(87);
         }

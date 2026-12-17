@@ -53,7 +53,7 @@ static mut GDT: [u64; GDT_ENTRIES] = [0; GDT_ENTRIES];
 static mut TSS: Tss = Tss([0; 104]);
 // Recovery may edit an address space through the same memory owner as a
 // syscall. Give that lane the same kernel stack budget; user commit is separate.
-const TRAP_BYTES: usize = 2097152;
+const TRAP_BYTES: usize = super::user::BSP_ENTRY_BYTES;
 static mut TRAP: Stack<TRAP_BYTES> = Stack([0; TRAP_BYTES]);
 static mut DOUBLE_FAULT: Stack<8192> = Stack([0; 8192]);
 static mut NMI: Stack<8192> = Stack([0; 8192]);

@@ -66,13 +66,21 @@ pub unsafe extern "system" fn CharLowerBuffW(text: *mut u16, count: u32) -> u32 
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CharUpperBuffA(text: *mut u8, count: u32) -> u32 {
+    unsafe { change_case_a(text, count, true) }
+}
+
+fn case_a(byte: u8, upper: bool) -> u8 {
+    let unit = case(decode_byte(byte), upper);
+    encode_scalar(char::from_u32(unit as u32).unwrap_or('?'))
+}
+
+unsafe fn change_case_a(text: *mut u8, count: u32, upper: bool) -> u32 {
     if text.is_null() {
         return 0;
     }
     for i in 0..count as usize {
         let p = unsafe { text.add(i) };
-        let unit = case(decode_byte(unsafe { p.read() }), true);
-        unsafe { p.write(encode_scalar(char::from_u32(unit as u32).unwrap_or('?'))) }
+        unsafe { p.write(case_a(p.read(), upper)) }
     }
     count
 }
@@ -202,4 +210,87 @@ pub unsafe extern "system" fn LoadStringA(
             count as usize,
         )
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsCharAlphaW(unit: u16) -> i32 {
+    i32::from(ctype::string_type(Kind::Ctype1, unit) & 0x100 != 0)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharLowerW(text: *mut u16) -> *mut u16 {
+    if text.addr() <= 65535 {
+        return case(text.addr() as u16, false) as usize as *mut u16;
+    }
+    let mut p = text;
+    while unsafe { p.read() } != 0 {
+        unsafe {
+            p.write(case(p.read(), false));
+            p = p.add(1)
+        }
+    }
+    text
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharLowerBuffA(text: *mut u8, count: u32) -> u32 {
+    unsafe { change_case_a(text, count, false) }
+}
+
+unsafe fn case_string_a(text: *mut u8, upper: bool) -> *mut u8 {
+    if text.addr() <= 65535 {
+        return case_a(text.addr() as u8, upper) as usize as *mut u8;
+    }
+    let mut p = text;
+    while unsafe { p.read() } != 0 {
+        unsafe {
+            p.write(case_a(p.read(), upper));
+            p = p.add(1);
+        }
+    }
+    text
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharLowerA(text: *mut u8) -> *mut u8 {
+    unsafe { case_string_a(text, false) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharUpperA(text: *mut u8) -> *mut u8 {
+    unsafe { case_string_a(text, true) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharNextExA(_page: u16, current: *const u8, _flags: u32) -> *mut u8 {
+    unsafe { CharNextA(current) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CharPrevExA(
+    _page: u16,
+    start: *const u8,
+    current: *const u8,
+    _flags: u32,
+) -> *mut u8 {
+    unsafe { CharPrevA(start, current) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsCharAlphaA(c: u8) -> i32 {
+    unsafe { IsCharAlphaW(crate::nls::codepage::decode_byte(c)) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsCharAlphaNumericW(c: u16) -> i32 {
+    i32::from(ctype::string_type(Kind::Ctype1, c) & 0x104 != 0)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsCharAlphaNumericA(c: u8) -> i32 {
+    unsafe { IsCharAlphaNumericW(crate::nls::codepage::decode_byte(c)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RealGetWindowClassW(
+    window: Handle,
+    name: *mut u16,
+    count: u32,
+) -> u32 {
+    unsafe { GetClassNameW(window, name, count.min(i32::MAX as u32) as i32) as u32 }
 }

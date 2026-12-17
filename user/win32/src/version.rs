@@ -177,7 +177,32 @@ pub unsafe extern "system" fn VerifyVersionInfoW(
     condition_mask: u64,
 ) -> i32 {
     let wanted = unsafe { requested(information) };
-    let error = match rules::verify(&compatible(), &wanted, type_mask, condition_mask) {
+    verify(&wanted, type_mask, condition_mask)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn VerifyVersionInfoA(
+    information: *const deados_bindings::OsVersionInfoExA,
+    type_mask: u32,
+    condition_mask: u64,
+) -> i32 {
+    // The ANSI service pack string changes the offsets of the numeric tail.
+    let info = unsafe { information.read_unaligned() };
+    let wanted = Version {
+        major: info.major,
+        minor: info.minor,
+        build: info.build,
+        platform: info.platform,
+        service_pack_major: info.service_pack_major,
+        service_pack_minor: info.service_pack_minor,
+        suite: info.suite_mask,
+        product: info.product_type,
+    };
+    verify(&wanted, type_mask, condition_mask)
+}
+
+fn verify(wanted: &Version, type_mask: u32, condition_mask: u64) -> i32 {
+    let error = match rules::verify(&compatible(), wanted, type_mask, condition_mask) {
         Outcome::Satisfied => return 1,
         Outcome::Mismatch => OLD_WIN_VERSION,
         Outcome::Invalid => BAD_ARGUMENTS,

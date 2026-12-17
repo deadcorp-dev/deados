@@ -258,7 +258,7 @@ impl DmaPool {
             .find(|r| r.is_none())
             .ok_or("DMA slots")?;
         let run = memory
-            .allocate_run(size_of::<T>().div_ceil(PAGE))
+            .allocate_run32(size_of::<T>().div_ceil(PAGE))
             .map_err(|_| "DMA RAM")?;
         let extent =
             Extent::new(run.address(), (run.pages() * PAGE) as u64).expect("allocator extent");

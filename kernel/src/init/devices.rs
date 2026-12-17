@@ -4,11 +4,11 @@ use crate::drivers::{
     display::Display,
     hal::DmaPool,
     input::Controller,
-    pci, intel_gigabit,
+    pci, intel_gigabit, iwl6300,
     rtl8139::{Adapter, Rtl8139},
     serial::Serial,
     storage::{Ata, DISKS, Disk},
-    virtblk, xhci,
+    virtblk, ehci, xhci,
 };
 use crate::io::{Devices, Network};
 use core::fmt::Write;
@@ -29,11 +29,12 @@ impl Devices {
         mode: Framebuffer,
         screen: u64,
         bochs: Option<crate::drivers::bochs::Bochs>,
+        intel: Option<crate::drivers::intel_display::Candidate>,
         device_start: u64,
         device_end: u64,
         inventory: &pci::Inventory,
         memory: &mut PhysicalMemory<'_>,
-        boot: &deados_bootinfo::BootInfo<'_>,
+        boot: &deados_bootinfo::BootInfo<'static>,
         mapper: &mut crate::drivers::hal::BootMmio,
     ) -> (Self, Display, Option<Controller>, Option<Ata>) {
         let mut manager = Manager::new().expect("PnP owner");
@@ -48,7 +49,16 @@ impl Devices {
                 count: 3,
             },
         ];
-        let (display, display_service) = if let Some(bochs) = bochs {
+        let mut panel_status = None;
+        let mut inspection = None;
+        let mut gt_base = None;
+        let (display, display_service) = if let Some(video) = intel {
+            let registers = Resource::Memory {
+                start: video.base,
+                bytes: crate::drivers::intel_display::MMIO,
+            };
+            (manager.discover_pci(video.pci, &[resources[0], registers]).unwrap(), "intelpanel")
+        } else if let Some(bochs) = bochs {
             (
                 manager.discover_pci(bochs.pci(), &resources).unwrap(),
                 "bochsvga",
@@ -98,26 +108,65 @@ impl Devices {
             )
             .unwrap();
         let display_owner = manager.start(display, registry, display_service, || {
-            Ok(Some(unsafe { Display::claim(mode, screen, bochs) }))
+            let panel = if let Some(video) = intel {
+                match unsafe { video.start(boot, mapper, mode, &mut inspection) } {
+                    Ok((panel, base)) => {
+                        gt_base = Some(base);
+                        panel_status = Some("native 1366x768 available");
+                        Some(panel)
+                    }
+                    Err(reason) => {
+                        panel_status = Some(reason);
+                        bootlog::line(format_args!("deados: Intel LVDS skipped: {reason}"));
+                        // No register was written. Release the reservations
+                        // so the original firmware plane can be bound.
+                        return Ok(None);
+                    }
+                }
+            } else {
+                None
+            };
+            Ok(Some(unsafe { Display::claim(mode, screen, bochs, panel) }))
         });
         report(&manager, display);
         // Configuration failures precede reservation and device access.
         // Leave the PCI node visible with its failure and bind the fixed
         // firmware plane independently. Never take over a partial start.
-        let (display, display_owner) = match display_owner {
+        let (display, mut display_owner) = match display_owner {
             Ok(Some(owner)) => (display, owner),
-            Err(Error::Disabled | Error::Configuration) if bochs.is_some() => {
+            Ok(None) | Err(Error::Disabled | Error::Configuration)
+                if bochs.is_some() || intel.is_some() => {
                 let fixed = manager
                     .discover("FIRMWARE\\FRAMEBUFFER\\0", "DEADOS\\BOOTDISPLAY", &resources[..1])
                     .expect("firmware display node");
                 let started = manager.start(fixed, registry, "bootdisplay", || {
-                    Ok(Some(unsafe { Display::claim(mode, screen, None) }))
+                    Ok(Some(unsafe { Display::claim(mode, screen, None, None) }))
                 });
                 report(&manager, fixed);
                 (fixed, started.expect("configured fallback").expect("fixed display"))
             }
             _ => panic!("no configured boot display"),
         };
+        display_owner.inspection = inspection;
+        // Normal and verbose boots use the same validated graphics path.
+        // Leave the firmware-only recovery entry and CPU checkpoint alone.
+        let software = boot.command().split_ascii_whitespace()
+            .any(|arg| matches!(arg, "basic-display" | "verify-boot"));
+        if software {
+            bootlog::line(format_args!("deados: software graphics requested"));
+        } else if let (Some(video), Some(base), true) = (intel, gt_base, display_owner.intel_panel()) {
+            // SAFETY: the display service owns the entire permanent
+            // register BAR and has validated the single LVDS plane.
+            // The panel touches only display registers and reads GGTT.
+            let result = unsafe { crate::drivers::intel_bcs::Blitter::start(
+                base, inventory.function(video.pci), video.stolen, &mut dma, memory,
+            ) };
+            display_owner.install_blitter(result);
+        } else {
+            bootlog::line(format_args!("deados: Gen6 BLT skipped (no Intel panel owner)"));
+            bootlog::line(format_args!("deados: Gen6 RCS skipped (no Intel panel owner)"));
+        }
+        display_owner.panel_status = panel_status.or(intel.map(|_| "Intel panel service unavailable"));
         bootlog::line(format_args!(
             "deados: boot: initializing i8042 keyboard/mouse"
         ));
@@ -155,9 +204,14 @@ impl Devices {
             }
         };
         let mut usb = None;
+        let mut ehci = [const { None }; ehci::HOSTS];
+        let ehci_usb = boot.command().split_ascii_whitespace().any(|v| v == "ehci-usb");
         let mut audio = None;
-        let mut network_id = None;
-        let mut network = None;
+        let mut networks = [const { None }; deados_abi::NETWORK_LIMIT];
+        let mut wlan = deados_abi::WlanInventoryV2::default();
+        let mut wlan_startup = [iwl6300::Snapshot::default(); deados_abi::WLAN_LIMIT];
+        let mut radios = [const { None }; deados_abi::WLAN_LIMIT];
+        let firmware = wlan_firmware(boot);
         let mut external = core::array::from_fn(|_| None);
         let mut external_ids = [None; DISKS];
         let mut slot = 0;
@@ -182,11 +236,13 @@ impl Devices {
                 record.extended_config,
                 record.capabilities
             );
-            if bochs.is_some_and(|video| video.pci().address == record.address) {
+            if bochs.is_some_and(|video| video.pci().address == record.address)
+                || intel.is_some_and(|video| video.pci.address == record.address)
+            {
                 continue;
             }
             if let Some(model) = intel_gigabit::Model::from_record(record) {
-                if network.is_none() {
+                if let Some(port) = networks.iter_mut().find(|port| port.is_none()) {
                     if let Some(adapter) = intel_gigabit::Adapter::from_record(record, inventory) {
                         let id = manager.discover_pci(record, &[Resource::Memory {
                             start: adapter.base, bytes: intel_gigabit::BAR_BYTES,
@@ -205,8 +261,7 @@ impl Devices {
                         }
                         report(&manager, id);
                         if let Ok(Some(owner)) = result {
-                            network_id = Some(id);
-                            network = Some(owner);
+                            *port = Some((id, owner));
                         }
                         continue;
                     }
@@ -216,7 +271,9 @@ impl Devices {
                     continue;
                 }
             }
-            if record.matches(0x10ec, 0x8139, 0x0200) && network.is_none() {
+            if record.matches(0x10ec, 0x8139, 0x0200)
+                && let Some(port) = networks.iter_mut().find(|port| port.is_none())
+            {
                 if let Some(adapter) = Adapter::from_record(record, inventory) {
                     let id = manager
                         .discover_pci(
@@ -232,8 +289,7 @@ impl Devices {
                             .map(|nic| Some(Network::new(nic)))
                     }) {
                         Ok(owner) => {
-                            if owner.is_some() { network_id = Some(id); }
-                            network = owner;
+                            *port = owner.map(|owner| (id, owner));
                         },
                         Err(error) => {
                             if manager.device(id).unwrap().state == State::Discovered {
@@ -288,6 +344,42 @@ impl Devices {
                 let id = manager.discover_pci(record, &[]).unwrap();
                 manager.resource_failure(id).unwrap();
                 report(&manager, id);
+                continue;
+            }
+            if let Some(index) = ehci.iter().position(Option::is_none)
+                && let Some(bytes) = ehci::bar_bytes(record, inventory.function(record), ehci_usb)
+            {
+                let Some(pci::Bar::Memory { base, wide: false, prefetch: false }) =
+                    record.bars[0].filter(|b| matches!(b, pci::Bar::Memory { base, .. }
+                        if *base != 0 && *base % bytes == 0))
+                else {
+                    let id = manager.discover_pci(record, &[]).unwrap();
+                    manager.resource_failure(id).unwrap();
+                    report(&manager, id);
+                    continue;
+                };
+                let resource = Resource::Memory { start: base, bytes };
+                let id = manager.discover_pci(record, &[resource]).unwrap();
+                let result = manager.start_pci_class(id, registry, "usbehci", || {
+                    // SAFETY: this matched controller owns the reserved BAR.
+                    let regs = unsafe { mapper.map(boot, base, bytes) };
+                    regs.and_then(|m| {
+                        ehci::Controller::start(record, inventory.function(record), m, &mut dma, memory)
+                    })
+                    .map(Some)
+                    .map_err(|error| {
+                        let _ = writeln!(Serial::emergency(), "deados: EHCI start failed {error}");
+                        0xc0000185
+                    })
+                });
+                if manager.device(id).unwrap().state == State::Discovered {
+                    manager.resource_failure(id).unwrap();
+                }
+                report(&manager, id);
+                if let Ok(Some(owner)) = result {
+                    // SAFETY: this BSP startup slot is assigned once.
+                    ehci[index] = Some((id, unsafe { ehci::Host::install(index, owner) }));
+                }
                 continue;
             }
             if usb.is_none() && let Some(bytes) = xhci::bar_bytes(record) {
@@ -371,10 +463,59 @@ impl Devices {
             if ahci::matches(record) {
                 continue;
             }
+            let index = wlan.inventory.count as usize;
+            let name = deados_kernel::drivers::wlan::observe(
+                &mut wlan.inventory, record, firmware.as_ref(),
+            );
+            if index < radios.len() && name.is_some() && record.matches(0x8086, 0x4238, 0x0280) {
+                wlan.radios[index].firmware = deados_abi::WLAN_PROBE_PROFILE;
+            }
+            if let Some(description) = name
+                && index < radios.len()
+                && let Some(adapter) = iwl6300::Adapter::from_record(record, inventory)
+            {
+                let id = manager.discover_pci(record, &[Resource::Memory {
+                    start: adapter.base, bytes: iwl6300::BAR_BYTES,
+                }]).unwrap();
+                manager.describe(id, "Intel Ultimate-N 6300 (diagnostics)").unwrap();
+                let radio = &mut wlan.radios[index];
+                radio.firmware = deados_abi::WLAN_PROBE_PNP;
+                let result = manager.start(id, registry, "iwl6300", || {
+                    radio.firmware = deados_abi::WLAN_PROBE_MAP;
+                    let bytes = firmware.as_ref().and_then(|fw| fw.for_device(record));
+                    let mapping = unsafe { mapper.map_bar(boot, adapter.bar, iwl6300::BAR_BYTES) };
+                    mapping.and_then(|m| iwl6300::Controller::start(
+                        adapter, m, bytes, radio, &mut wlan_startup[index],
+                        iwl6300::Test::from_command(boot.command())
+                            .map(|test| (&mut dma, &mut *memory, test)),
+                    )).map(Some).map_err(|error| {
+                        bootlog::line(format_args!("deados: {description} start failed: {error}"));
+                        0xc0000185
+                    })
+                });
+                if manager.device(id).unwrap().state == State::Discovered {
+                    manager.resource_failure(id).unwrap();
+                }
+                report(&manager, id);
+                if let Ok(Some(owner)) = result {
+                    radios[index] = Some((id, owner));
+                }
+                continue;
+            }
             let id = manager.discover_pci(record, &[]).unwrap();
+            if let Some(description) = name {
+                manager.describe(id, description).expect("WLAN identity");
+            }
             manager.unsupported(id).unwrap();
             unbound += 1;
         }
+        bootlog::line(format_args!(
+            "deados: network started={} WLAN recognized={} other={} omitted={}",
+            networks.iter().flatten().count(),
+            wlan.inventory.devices.iter().filter(|d| d.recognized != 0).count(),
+            wlan.inventory.devices[..wlan.inventory.count as usize].iter().filter(|d| d.recognized == 0).count(),
+            wlan.inventory.omitted,
+        ));
         // Existing VirtIO slots keep their original letters. SATA disks fill
         // the remaining slots, in controller BDF and port order.
         let mut ahci = [const { None }; crate::io::AHCI_CONTROLLERS];
@@ -501,16 +642,29 @@ impl Devices {
             Self {
                 manager,
                 display,
-                _dma: dma,
+                dma,
                 usb,
+                ehci,
                 removable: Default::default(),
                 audio,
                 verify_mmio: None,
                 interrupts: None,
                 input,
                 storage,
-                network_id,
-                network,
+                networks,
+                wlan,
+                wlan_startup,
+                wlan_owner: None,
+                wlan_link: Default::default(),
+                wlan_ip: None,
+                wlan_lab: {
+                    let mut lab = deados_abi::WlanLabReportV4::default();
+                    lab.v3.v2.v1.slot = radios.iter()
+                        .position(|port| port.as_ref().is_some_and(|(_, radio)| radio.lab_enabled()))
+                        .map_or(0, |i| i as u32 + 1);
+                    lab
+                },
+                radios,
                 external,
                 external_ids,
                 ahci,
@@ -521,6 +675,31 @@ impl Devices {
             disk_owner,
         )
     }
+}
+
+/// PhysicalMemory excludes every boot module from allocation through
+/// shutdown. A deferred radio can retain its verified immutable image.
+fn wlan_firmware(boot: &deados_bootinfo::BootInfo<'static>)
+    -> Option<deados_kernel::drivers::wlan::Firmware<'static>>
+{
+    use crate::arch::physical;
+    use deados_kernel::drivers::wlan::{Firmware, MAX_MODULE};
+    let mut modules = boot.modules().filter(|m| m.command == "wlan-firmware");
+    let module = modules.next()?;
+    let size = module.end.checked_sub(module.start)?;
+    if modules.next().is_some() || size == 0 || size > MAX_MODULE as u64
+        || module.end > physical::WINDOW_BYTES || !boot.usable_range(module.start, size)
+    {
+        bootlog::line(format_args!("deados: WLAN firmware module rejected"));
+        return None;
+    }
+    // SAFETY: a single, bounded immutable boot module within the direct map.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(physical::window::<u8>(module.start), size as usize)
+    };
+    let firmware = Firmware::parse(bytes);
+    bootlog::line(format_args!("deados: WLAN firmware integrity={}", firmware.is_some()));
+    firmware
 }
 
 pub(crate) fn report(manager: &Manager<{ crate::io::DEVICE_CAPACITY }>, id: DeviceId) {

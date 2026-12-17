@@ -9,7 +9,11 @@ use deados_kernel::{
 
 // Boot files can refault directly from their immutable module. They do
 // not need a writable staging buffer. Each page still owns a commitment.
-const IMMUTABLE_LIMIT: usize = 32 * 1024 * 1024;
+#[path = "section_pages.rs"]
+mod section_pages;
+use section_pages::Pages;
+
+const IMMUTABLE_LIMIT: usize = 96 * 1024 * 1024;
 const PAGES: usize = IMMUTABLE_LIMIT / 4096;
 const _: () = assert!(foreign::MAX_FILE_BYTES <= IMMUTABLE_LIMIT);
 // Pagefile-backed sections have no DOSFS staging buffer. Keep the
@@ -108,7 +112,7 @@ impl BackingPage {
 pub(super) struct Backing {
     file: Option<Node<'static>>,
     bytes: usize,
-    frames: [Option<BackingPage>; PAGES],
+    frames: Pages,
 }
 
 fn release_pages(memory: &mut PhysicalMemory<'_>, pages: &mut [Option<BackingPage>]) {
@@ -122,23 +126,6 @@ fn release_pages(memory: &mut PhysicalMemory<'_>, pages: &mut [Option<BackingPag
             }
         }
     }
-}
-fn reserve_pages(
-    memory: &mut PhysicalMemory<'_>,
-    pages: &mut [Option<BackingPage>],
-) -> Result<(), u32> {
-    if pages.len() > memory.commit_available() || pages.len() > memory.shared_available() {
-        return Err(NO_MEMORY);
-    }
-    for page in pages {
-        assert!(page.is_none());
-        *page = Some(BackingPage::Pending(
-            memory
-                .reserve_shared_commit()
-                .expect("admitted backing charge"),
-        ));
-    }
-    Ok(())
 }
 enum CapturedPatch<'a> {
     Small(usize),
@@ -173,16 +160,16 @@ impl Backing {
         let mut backing = Self {
             file,
             bytes,
-            frames: core::array::from_fn(|_| None),
+            frames: Pages::empty(),
         };
-        reserve_pages(memory, &mut backing.frames[..pages])?;
+        backing.frames.grow(memory, pages)?;
         Ok(backing)
     }
     fn matches(&self, node: Node<'static>) -> bool {
         self.file.is_some_and(|file| file.same_file(node))
     }
     fn resident(&self, page: usize) -> Option<&SharedFrame> {
-        self.frames.get(page)?.as_ref()?.resident()
+        self.frames.get(page)?.resident()
     }
     /// Snapshot the coherent file range into independent staging. Dirty
     /// resident aliases take precedence; only missing pages need storage.
@@ -331,7 +318,7 @@ impl Backing {
         let node = lease.node();
         assert!(self.matches(node));
         assert!(size >= self.bytes);
-        if size > PAGES * 4096 {
+        if size > foreign::MAX_FILE_BYTES {
             return Err(NO_MEMORY);
         }
         if mapped_writer {
@@ -342,8 +329,9 @@ impl Backing {
         .map_err(crate::syscall::file::lookup_error)?;
         let old_pages = self.bytes.div_ceil(4096);
         let pages = size.div_ceil(4096);
-        let mut staged: [Option<BackingPage>; PAGES] = core::array::from_fn(|_| None);
-        reserve_pages(memory, &mut staged[old_pages..pages])?;
+        // The stopped owner holds exclusive access. Growth only appends
+        // pending charges. No view gains access until durable publication.
+        self.frames.grow(memory, pages)?;
         let overlay = |index, output: &mut [u8]| {
             if let Some(frame) = self.resident(index) {
                 physical::read_shared(frame, 0, output);
@@ -375,7 +363,7 @@ impl Backing {
             ),
         };
         if let Err(status) = result {
-            release_pages(memory, &mut staged);
+            self.frames.truncate(memory, old_pages);
             return Err(status);
         }
         files
@@ -403,9 +391,6 @@ impl Backing {
                     physical::write_shared(frame, left - at, out);
                 }
             }
-        }
-        for i in old_pages..pages {
-            self.frames[i] = staged[i].take();
         }
         self.bytes = size;
         Ok(())
@@ -455,8 +440,8 @@ fn protection(raw: u32) -> Result<Protection, u32> {
         _ => Err(UNSUPPORTED),
     }
 }
-fn intersects(a: u64, b: u64) -> bool {
-    a < b.saturating_add(8) && b < a.saturating_add(8)
+fn intersects(a: u64, len_a: u64, b: u64, len_b: u64) -> bool {
+    a < b.saturating_add(len_b) && b < a.saturating_add(len_a)
 }
 
 impl World {
@@ -470,8 +455,9 @@ impl World {
         if header & 0xff != 1 || (header >> 16) & !0x0c != 0 {
             return Err(UNSUPPORTED);
         }
-        let fields: [u64; 4] = self.read(slot, address.checked_add(8).ok_or(FAULT)?)
-            .map_err(|_| FAULT)?;
+        let fields = self.section_words::<4>(
+            slot, address.checked_add(self.section_width(slot)).ok_or(FAULT)?,
+        )?;
         if fields[..3] != [0; 3] {
             return Err(UNSUPPORTED);
         }
@@ -499,9 +485,9 @@ impl World {
         if attributes == 0 {
             return Ok(([0; 260], false, 0));
         }
-        let a: [u64; 6] = self.read(slot, attributes).map_err(|_| FAULT)?;
+        let a = self.section_words::<6>(slot, attributes)?;
         let flags = a[3] as u32;
-        if a[0] as u32 != 48 {
+        if a[0] as u32 != 6 * self.section_width(slot) as u32 {
             return Err(INVALID);
         }
         if a[1] != 0 || a[5] != 0 || flags & !0x80 != 0 {
@@ -510,7 +496,7 @@ impl World {
         if a[2] == 0 {
             return Ok(([0; 260], flags & 0x80 != 0, a[4]));
         }
-        let d: [u64; 2] = self.read(slot, a[2]).map_err(|_| FAULT)?;
+        let d = self.section_words::<2>(slot, a[2])?;
         let length = (d[0] & 0xffff) as usize;
         let maximum = ((d[0] >> 16) & 0xffff) as usize;
         if length == 0 || length & 1 != 0 || maximum < length || length > 1024 || d[1] & 1 != 0 {
@@ -541,11 +527,38 @@ impl World {
         Ok((name, flags & 0x80 != 0, a[4]))
     }
 
-    fn output(&mut self, slot: usize, pointer: u64) -> Result<(), u32> {
-        if pointer & 7 != 0 {
+    // The syscall packet uses fixed-width addresses, while the pointed-to
+    // OBJECT_ATTRIBUTES, UNICODE_STRING, handles and SIZE_Ts use the caller ABI.
+    fn section_width(&self, slot: usize) -> u64 {
+        match self.task(slot).layout {
+            deados_kernel::memory::UserLayout::Compat32 => 4,
+            deados_kernel::memory::UserLayout::Native64 => 8,
+        }
+    }
+
+    fn section_words<const N: usize>(&self, slot: usize, address: u64) -> Result<[u64; N], u32> {
+        if self.section_width(slot) == 4 {
+            let words: [u32; N] = self.read(slot, address).map_err(|_| FAULT)?;
+            Ok(words.map(u64::from))
+        } else {
+            self.read(slot, address).map_err(|_| FAULT)
+        }
+    }
+
+    fn section_write_word(&mut self, slot: usize, address: u64, value: u64) -> Result<(), u32> {
+        if self.section_width(slot) == 4 {
+            self.write(slot, address, &u32::try_from(value).map_err(|_| INVALID)?)
+        } else {
+            self.write(slot, address, &value)
+        }
+        .map_err(|_| FAULT)
+    }
+
+    fn section_output(&mut self, slot: usize, pointer: u64, bytes: u64) -> Result<(), u32> {
+        if pointer & (bytes - 1) != 0 {
             return Err(0x80000002);
         }
-        self.prepare_user_write(slot, pointer, 8).map_err(|_| FAULT)
+        self.prepare_user_write(slot, pointer, bytes).map_err(|_| FAULT)
     }
 
     fn release_backing(&mut self, reference: Reference) {
@@ -554,7 +567,7 @@ impl World {
             .release(reference)
             .expect("retained backing reference")
         {
-            release_pages(&mut self.memory, &mut backing.frames);
+            backing.frames.truncate(&mut self.memory, 0);
         }
     }
     fn destroy_section(&mut self, section: Section) {
@@ -706,7 +719,7 @@ impl World {
             match self.section_backings.create(backing) {
                 Ok(reference) => Ok(reference),
                 Err((_, mut backing)) => {
-                    release_pages(&mut self.memory, &mut backing.frames);
+                    backing.frames.truncate(&mut self.memory, 0);
                     Err(NO_MEMORY)
                 }
             }
@@ -1277,7 +1290,7 @@ impl World {
             }
             (r.output, r.attributes, r.desired, Some(r))
         };
-        self.output(slot, out)?;
+        self.section_output(slot, out, self.section_width(slot))?;
         let (name, open_if, descriptor) = self.section_name(slot, attributes)?;
         if open && descriptor != 0 {
             return Err(UNSUPPORTED);
@@ -1451,7 +1464,7 @@ impl World {
         }
         self.release_section(reference);
         let handle = granted?;
-        self.write(slot, out, &u64::from(handle.raw()))
+        self.section_write_word(slot, out, u64::from(handle.raw()))
             .expect("checked section output");
         Ok(if existing && !open { EXISTS } else { 0 })
     }
@@ -1461,6 +1474,7 @@ impl World {
         if r.reserved != 0 {
             return Err(INVALID);
         }
+        let width = self.section_width(caller);
         // NT probes the declared output before validating the information
         // class, length or handle, and accepts a four-byte-aligned record.
         // The optional SIZE_T result pointer can be unaligned.
@@ -1470,7 +1484,7 @@ impl World {
                 return Err(0x80000002);
             }
             if !space.permits(r.information, r.length, Access::Write)
-                || (r.returned != 0 && !space.permits(r.returned, 8, Access::Write))
+                || (r.returned != 0 && !space.permits(r.returned, width, Access::Write))
             {
                 return Err(FAULT);
             }
@@ -1480,6 +1494,9 @@ impl World {
             SECTION_ORIGINAL_BASE_INFORMATION_CLASS, SECTION_RELOCATION_INFORMATION_CLASS,
         };
         let required = match r.class {
+            SECTION_BASIC_INFORMATION_CLASS if width == 4 => 16,
+            SECTION_IMAGE_INFORMATION_CLASS | SECTION_RELOCATION_INFORMATION_CLASS
+            | SECTION_ORIGINAL_BASE_INFORMATION_CLASS if width == 4 => return Err(UNSUPPORTED),
             SECTION_BASIC_INFORMATION_CLASS => {
                 core::mem::size_of::<abi::SectionBasicInformation>() as u64
             }
@@ -1573,18 +1590,17 @@ impl World {
         self.prepare_user_write(caller, r.information, required)
             .map_err(|_| FAULT)?;
         if r.returned != 0 {
-            self.prepare_user_write(caller, r.returned, 8)
+            self.prepare_user_write(caller, r.returned, width)
                 .map_err(|_| FAULT)?;
         }
         match record {
             ResultRecord::Basic(info) => {
                 // Native SectionBasicInformation writes the defined fields,
                 // not the four ABI padding bytes after AllocationAttributes.
-                self.write(caller, r.information, &info.base_address)
+                self.section_write_word(caller, r.information, info.base_address)?;
+                self.write(caller, r.information + width, &info.allocation_attributes)
                     .map_err(|_| FAULT)?;
-                self.write(caller, r.information + 8, &info.allocation_attributes)
-                    .map_err(|_| FAULT)?;
-                self.write(caller, r.information + 16, &info.maximum_size)
+                self.write(caller, r.information + 2 * width, &info.maximum_size)
                     .map_err(|_| FAULT)?;
             }
             ResultRecord::Image(info) => self
@@ -1597,8 +1613,7 @@ impl World {
         // As on NT, the optional return length is written last, including
         // when the caller deliberately overlaps it with the result.
         if r.returned != 0 {
-            self.write(caller, r.returned, &required)
-                .map_err(|_| FAULT)?;
+            self.section_write_word(caller, r.returned, required)?;
         }
         Ok(())
     }
@@ -1628,18 +1643,20 @@ impl World {
         {
             return Err(UNSUPPORTED);
         }
-        if intersects(r.base, r.size)
-            || (r.offset != 0 && (intersects(r.base, r.offset) || intersects(r.size, r.offset)))
+        let width = self.section_width(caller);
+        if intersects(r.base, width, r.size, width)
+            || (r.offset != 0 && (intersects(r.base, width, r.offset, 8)
+                || intersects(r.size, width, r.offset, 8)))
         {
             return Err(INVALID);
         }
-        self.output(caller, r.base)?;
-        self.output(caller, r.size)?;
+        self.section_output(caller, r.base, width)?;
+        self.section_output(caller, r.size, width)?;
         if r.offset != 0 {
-            self.output(caller, r.offset)?;
+            self.section_output(caller, r.offset, 8)?;
         }
-        let base: u64 = self.read(caller, r.base).map_err(|_| FAULT)?;
-        let size: u64 = self.read(caller, r.size).map_err(|_| FAULT)?;
+        let [base] = self.section_words(caller, r.base)?;
+        let [size] = self.section_words(caller, r.size)?;
         let offset = if r.offset == 0 {
             0
         } else {
@@ -1722,6 +1739,11 @@ impl World {
             deados_kernel::memory::RegionError::Invalid => INVALID,
             _ => NO_MEMORY,
         })?;
+        // A 32-bit caller may target a native process. Reject a result that
+        // cannot be reported before retaining the section or publishing a view.
+        if width == 4 && (region.base > u32::MAX as u64 || region.bytes > u32::MAX as u64) {
+            return Err(CONFLICT);
+        }
         region.kind = if image.is_some() {
             RegionKind::ImageSection
         } else {
@@ -1812,9 +1834,9 @@ impl World {
             offset,
             section: reference,
         });
-        self.write(caller, r.base, &region.base)
+        self.section_write_word(caller, r.base, region.base)
             .expect("checked map base");
-        self.write(caller, r.size, &region.bytes)
+        self.section_write_word(caller, r.size, region.bytes)
             .expect("checked map size");
         if r.offset != 0 {
             self.write(caller, r.offset, &offset)
@@ -2425,12 +2447,7 @@ impl World {
         let mut cached = 0;
         for (index, backing) in self.section_backings.bodies().enumerate() {
             if let Some(node) = backing.file {
-                let pages = backing
-                    .frames
-                    .iter()
-                    .flatten()
-                    .filter(|p| p.resident().is_some())
-                    .count();
+                let pages = backing.frames.resident_count();
                 if pages != 0 {
                     cached += pages;
                     nodes[index] = Some(node);

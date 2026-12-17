@@ -211,3 +211,37 @@ pub unsafe extern "system" fn WinHelpA(_: Handle, _: *const u8, _: u32, _: usize
     unsafe { SetLastError(2) };
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetLastActivePopup(window: Handle) -> Handle {
+    let Some(info) = query(window) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    if info.owner_window == 0 {
+        let active = unsafe { GetForegroundWindow() };
+        if active != 0 && query(active).is_some_and(|w| w.owner_window as Handle == window) {
+            return active;
+        }
+    }
+    window
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WaitForInputIdle(_process: Handle, _timeout: u32) -> u32 {
+    // No process-wide first-idle notification is available yet.
+    unsafe { SetLastError(50) }
+    u32::MAX
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumDesktopWindows(
+    desktop: Handle,
+    callback: Option<unsafe extern "system" fn(Handle, isize) -> i32>,
+    lp: isize,
+) -> i32 {
+    if desktop != 0 && desktop != unsafe { station::GetThreadDesktop(GetCurrentThreadId()) } {
+        unsafe { SetLastError(6) };
+        return 0;
+    }
+    unsafe { EnumWindows(callback, lp) }
+}

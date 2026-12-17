@@ -5,13 +5,14 @@ use deados_bindings::PaletteEntry;
 
 const STOCK: Handle = 0x64000000;
 pub(crate) fn stock(index: i32) -> Option<Handle> {
-    matches!(index, 0..=8 | 15).then_some(STOCK.wrapping_add(index as usize))
+    matches!(index, 0..=8 | 15 | 18 | 19).then_some(STOCK.wrapping_add(index as usize))
 }
 pub(super) enum Tool {
     Pen(Option<u32>),
     Pattern(usize, Vec<u32>),
     Palette(Vec<PaletteEntry>),
 }
+mod paths;
 struct PaintClip {
     update: Vec<Rect>,
     selected: Option<Vec<Rect>>,
@@ -21,14 +22,23 @@ pub(super) struct Style {
     pub(super) dc: Handle,
     pen: Handle,
     brush: Handle,
+    dc_brush: u32,
+    dc_pen: u32,
+    pub(super) text: u32,
+    pub(super) background: u32,
     palette: Handle,
     realized: Vec<u32>,
     origin: Point,
     pub(super) position: Point,
     pub(super) align: u32,
+    pub(super) extra: i32,
     pub(super) clip: Option<Vec<Rect>>,
     paint: Option<PaintClip>,
     graphics_mode: i32,
+    arc_direction: i32,
+    poly_fill: i32,
+    path: Option<paths::Path>,
+    miter: f32,
 }
 impl Table {
     fn add_tool(&mut self, tool: Tool) -> Result<Handle, u32> {
@@ -63,14 +73,23 @@ impl Table {
             dc,
             pen: STOCK + 7,
             brush: STOCK,
+            dc_brush: 0xffffff,
+            dc_pen: 0,
+            text: 0,
+            background: 0xffffff,
             palette: STOCK + 15,
             realized: Vec::new(),
             origin: Point::default(),
             position: Point::default(),
             align: 0,
+            extra: 0,
             clip: None,
             paint: None,
             graphics_mode: 1,
+            arc_direction: 1,
+            poly_fill: 1,
+            path: None,
+            miter: 10.0,
         });
         Ok(self.styles.last_mut().unwrap())
     }
@@ -117,8 +136,8 @@ fn solid(h: Handle) -> Option<u32> {
 pub(crate) fn select_tool(dc: Handle, h: Handle) -> Option<Handle> {
     access(|t| {
         let pen = match (h.checked_sub(STOCK), t.tool(h)) {
-            (Some(6..=8), _) | (_, Some(Tool::Pen(_))) => true,
-            (Some(0..=5), _) | (_, Some(Tool::Pattern(..))) => false,
+            (Some(6..=8 | 19), _) | (_, Some(Tool::Pen(_))) => true,
+            (Some(0..=5 | 18), _) | (_, Some(Tool::Pattern(..))) => false,
             _ if solid(h).is_some() => false,
             _ => return Ok(None),
         };
@@ -128,15 +147,25 @@ pub(crate) fn select_tool(dc: Handle, h: Handle) -> Option<Handle> {
     })
 }
 pub(crate) fn delete_tool(h: Handle) -> Option<i32> {
-    if (STOCK..=STOCK + 15).contains(&h) {
+    if (STOCK..=STOCK + 19).contains(&h) {
         return Some(0);
     }
     access(|t| {
-        if t.styles
+        if t.dc.iter().flatten().any(|d| d.font == h)
+            || t.saved.iter().any(|(d, _)| d.font == h)
+            || t.styles
             .iter()
+            .chain(t.saved.iter().map(|(_, style)| style))
             .any(|s| s.pen == h || s.brush == h || s.palette == h)
         {
             return Ok(Some(0));
+        }
+        if let Some(i) = t.fonts.iter().position(|f| f.0 == h) {
+            if native(abi::DELETE_OBJECT, h as u64, 0, 0) == u64::MAX {
+                return Ok(Some(0));
+            }
+            t.fonts.swap_remove(i);
+            return Ok(Some(1));
         }
         let Some(i) = t.tools.iter().position(|e| e.0 == h) else {
             return Ok(None);
@@ -272,6 +301,9 @@ pub unsafe extern "system" fn UpdateColors(dc: Handle) -> i32 {
 fn move_point(dc: Handle, x: i32, y: i32, old: *mut Point, brush: bool) -> i32 {
     access(|t| {
         let s = t.style(dc)?;
+        if !brush && let Some(path) = s.path.as_mut().filter(|p| p.open) {
+            path.separate = true;
+        }
         let p = if brush {
             &mut s.origin
         } else {
@@ -383,32 +415,36 @@ pub(crate) fn end_clip(dc: Handle) {
 }
 
 pub(crate) fn set_clip(dc: Handle, region: Option<Vec<Rect>>, mode: i32) -> i32 {
-    access(|t| {
-        let s = t.style(dc)?;
-        let prior = match &s.paint {
-            Some(paint) => &paint.selected,
-            None => &s.clip,
-        };
-        let selected = if mode == 5 {
-            region
+    access(|t| apply_clip(t, dc, region, mode))
+}
+fn apply_clip(t: &mut Table, dc: Handle, region: Option<Vec<Rect>>, mode: i32) -> Result<i32, u32> {
+    let extent = if mode == 4 { Some(surface_bounds(t, dc)?) } else { None };
+    let s = t.style(dc)?;
+    let prior = match &s.paint {
+        Some(paint) => &paint.selected,
+        None => &s.clip,
+    };
+    let selected = if mode == 5 {
+        region
+    } else {
+        let other = region.as_deref().ok_or(6u32)?;
+        Some(if let Some(prev) = prior.as_ref() {
+            regions::combine(prev, other, mode)?
+        } else if let Some(extent) = extent {
+            regions::combine(&[extent], other, mode)?
+        } else if mode == 1 {
+            region.unwrap()
         } else {
-            let other = region.as_deref().ok_or(6u32)?;
-            Some(if let Some(prev) = prior.as_ref() {
-                regions::combine(prev, other, mode)?
-            } else if mode == 1 {
-                region.unwrap()
-            } else {
-                return Err(50);
-            })
-        };
-        if let Some(paint) = &mut s.paint {
-            s.clip = Some(visible(&paint.update, selected.as_deref())?);
-            paint.selected = selected;
-        } else {
-            s.clip = selected;
-        }
-        Ok(s.clip.as_deref().map_or(2, regions::kind))
-    })
+            return Err(50);
+        })
+    };
+    if let Some(paint) = &mut s.paint {
+        s.clip = Some(visible(&paint.update, selected.as_deref())?);
+        paint.selected = selected;
+    } else {
+        s.clip = selected;
+    }
+    Ok(s.clip.as_deref().map_or(2, regions::kind))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn IntersectClipRect(
@@ -457,17 +493,7 @@ pub unsafe extern "system" fn GetClipBox(dc: Handle, out: *mut Rect) -> i32 {
         return error(87);
     }
     access(|t| {
-        let mut extent = Rect::default();
-        if local(dc) {
-            let image = t.surface(dc)?;
-            extent.right = image.width as i32;
-            extent.bottom = image.height as i32;
-        } else {
-            let window = unsafe { WindowFromDC(dc) };
-            if window == 0 || unsafe { GetClientRect(window, &mut extent) } == 0 {
-                return Err(6);
-            }
-        }
+        let extent = surface_bounds(t, dc)?;
         let visible = match t.style(dc)?.clip.as_deref() {
             Some(clip) => regions::combine(clip, &[extent], 1)?,
             None => regions::rectangle(extent)?,
@@ -509,7 +535,10 @@ impl Ink<'_> {
         }
     }
 }
-fn brush(tools: &[(Handle, Tool)], id: Handle, origin: Point) -> Result<Ink<'_>, u32> {
+fn brush(tools: &[(Handle, Tool)], id: Handle, origin: Point, dc_brush: u32) -> Result<Ink<'_>, u32> {
+    if id == STOCK + 18 {
+        return Ok(Ink::Color(rgb(dc_brush)));
+    }
     if id == STOCK + 5 {
         return Ok(Ink::None);
     }
@@ -523,11 +552,12 @@ fn brush(tools: &[(Handle, Tool)], id: Handle, origin: Point) -> Result<Ink<'_>,
         Ok(Ink::WindowBrush(id, color))
     }
 }
-fn stroke(tools: &[(Handle, Tool)], id: Handle) -> Result<Ink<'_>, u32> {
+fn stroke(tools: &[(Handle, Tool)], id: Handle, dc_pen: u32) -> Result<Ink<'_>, u32> {
     let value = match id.checked_sub(STOCK) {
         Some(6) => Some(0xffffff),
         Some(7) => Some(0),
         Some(8) => None,
+        Some(19) => Some(dc_pen),
         _ => match tools.iter().find(|t| t.0 == id) {
             Some((_, Tool::Pen(c))) => *c,
             _ => return Err(6),
@@ -542,6 +572,35 @@ struct Target<'a> {
     clip: Option<&'a [Rect]>,
 }
 impl Target<'_> {
+    // Both entry points use a one-unit outline. FrameRect also admits
+    // equal endpoints. On build 26100 the two vertical strips then span
+    // the interval between top + 1 and bottom - 1 in either order.
+    fn frame(&mut self, r: Rect, ink: &Ink<'_>) -> Result<(), u32> {
+        let below = r.top.saturating_add(1);
+        let above = r.bottom.saturating_sub(1);
+        self.paint(Rect { bottom: below, ..r }, ink)?;
+        if above != r.top {
+            self.paint(Rect { top: above, ..r }, ink)?;
+        }
+        let sides = Rect {
+            top: below.min(above),
+            bottom: below.max(above),
+            ..r
+        };
+        self.paint(
+            Rect {
+                right: r.left.saturating_add(1),
+                ..sides
+            },
+            ink,
+        )?;
+        let left = r.right.saturating_sub(1);
+        if left != r.left {
+            self.paint(Rect { left, ..sides }, ink)?;
+        }
+        Ok(())
+    }
+
     fn paint(&mut self, rect: Rect, ink: &Ink<'_>) -> Result<(), u32> {
         if matches!(ink, Ink::None) {
             return Ok(());
@@ -616,7 +675,9 @@ impl Table {
         dc: Handle,
         f: impl FnOnce(&mut Target<'_>, &mut Style, &[(Handle, Tool)]) -> Result<(), u32>,
     ) -> Result<i32, u32> {
-        self.style(dc)?;
+        if self.style(dc)?.path.as_ref().is_some_and(|p| p.open) {
+            return Err(50);
+        }
         let image = if local(dc) {
             let h = self.dc(dc)?.selected;
             Some(
@@ -642,18 +703,34 @@ impl Table {
     }
 }
 pub(crate) fn fill(dc: Handle, rect: Rect, id: Handle) -> Option<i32> {
-    let mut handled = local(dc) || local(id) || (STOCK..=STOCK + 5).contains(&id);
+    let mut handled = local(dc) || local(id) || id == STOCK + 18 || (STOCK..=STOCK + 5).contains(&id);
     let status = access(|t| {
         handled |= t.styles.iter().any(|s| s.dc == dc && s.clip.is_some());
         if !handled {
             return Ok(0);
         }
         t.with_target(dc, |dest, s, tools| {
-            dest.paint(rect, &brush(tools, id, s.origin)?)
+            dest.paint(rect, &brush(tools, id, s.origin, s.dc_brush)?)
         })
     });
     handled.then_some(status)
 }
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FrameRect(dc: Handle, rect: *const Rect, id: Handle) -> i32 {
+    let Some(&r) = (unsafe { rect.as_ref() }) else {
+        return error(87);
+    };
+    if r.right < r.left || r.bottom < r.top {
+        return 0;
+    }
+    access(|t| {
+        t.with_target(dc, |dest, s, tools| {
+            let ink = brush(tools, if id == 0 { s.brush } else { id }, s.origin, s.dc_brush)?;
+            dest.frame(r, &ink)
+        })
+    })
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn Rectangle(
     dc: Handle,
@@ -668,9 +745,16 @@ pub unsafe extern "system" fn Rectangle(
         return i32::from(valid(dc));
     }
     access(|t| {
+        if let Some(p) = t.style(dc)?.path.as_mut().filter(|p| p.open) {
+            p.record(&[
+                Point { x: left, y: top }, Point { x: right - 1, y: top },
+                Point { x: right - 1, y: bottom - 1 }, Point { x: left, y: bottom - 1 },
+            ], false, true)?;
+            return Ok(1);
+        }
         t.with_target(dc, |dest, s, tools| {
-            let pen = stroke(tools, s.pen)?;
-            let fill = brush(tools, s.brush, s.origin)?;
+            let pen = stroke(tools, s.pen, s.dc_pen)?;
+            let fill = brush(tools, s.brush, s.origin, s.dc_brush)?;
             if matches!(pen, Ink::None) {
                 return dest.paint(
                     Rect {
@@ -691,71 +775,968 @@ pub unsafe extern "system" fn Rectangle(
                 },
                 &fill,
             )?;
-            for r in [
+            dest.frame(
                 Rect {
                     left,
                     top,
                     right,
-                    bottom: top + 1,
-                },
-                Rect {
-                    left,
-                    top: bottom - 1,
-                    right,
                     bottom,
                 },
-                Rect {
-                    left,
-                    top,
-                    right: left + 1,
-                    bottom,
-                },
-                Rect {
-                    left: right - 1,
-                    top,
-                    right,
-                    bottom,
-                },
-            ] {
-                dest.paint(r, &pen)?;
-            }
-            Ok(())
+                &pen,
+            )
         })
     })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn LineTo(dc: Handle, x: i32, y: i32) -> i32 {
     access(|t| {
+        let s = t.style(dc)?;
+        if let Some(p) = s.path.as_mut().filter(|p| p.open) {
+            p.record(&[s.position, Point { x, y }], true, false)?;
+            s.position = Point { x, y };
+            return Ok(1);
+        }
         t.with_target(dc, |dest, s, tools| {
-            let ink = stroke(tools, s.pen)?;
-            let (mut a, mut b) = (s.position.x, s.position.y);
-            if a.abs_diff(x) > 32768 || b.abs_diff(y) > 32768 || [x, y, a, b].contains(&i32::MAX) {
-                return Err(87);
-            }
-            let (dx, dy) = ((x - a).abs(), -(y - b).abs());
-            let mut residual = dx + dy;
-            while a != x || b != y {
-                dest.paint(
-                    Rect {
-                        left: a,
-                        top: b,
-                        right: a + 1,
-                        bottom: b + 1,
-                    },
-                    &ink,
-                )?;
-                let twice = 2 * residual;
-                if twice >= dy {
-                    residual += dy;
-                    a += if a < x { 1 } else { -1 };
-                }
-                if twice <= dx {
-                    residual += dx;
-                    b += if b < y { 1 } else { -1 };
-                }
-            }
+            let ink = stroke(tools, s.pen, s.dc_pen)?;
+            line(dest, s.position, Point {x,y}, &ink)?;
             s.position = Point { x, y };
             Ok(())
         })
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Ellipse(
+    dc: Handle,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> i32 {
+    let (w, h) = (left.abs_diff(right), top.abs_diff(bottom));
+    if w == 0 || h == 0 {
+        return i32::from(valid(dc));
+    }
+    if w > 8192 || h > 8192 || w as usize * h as usize > MAX_PIXELS {
+        return error(87);
+    }
+    let (x, y) = (left.min(right), top.min(bottom));
+    let (w, h) = (w as i32, h as i32);
+    // Test pixel centers in doubled coordinates. A row is symmetric, so
+    // find its first covered pixel with a bounded integer binary search.
+    let inset = |row: i32| {
+        if row < 0 || row >= h {
+            return w;
+        }
+        let dy = i64::from(2 * row + 1 - h);
+        let limit = (i64::from(h).pow(2) - dy * dy) * i64::from(w).pow(2);
+        let (mut lo, mut hi) = (0, w / 2);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let dx = i64::from(w - 2 * mid - 1);
+            if (dx * i64::from(h)).pow(2) <= limit {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    access(|t| {
+        t.with_target(dc, |dest, s, tools| {
+            let pen = stroke(tools, s.pen, s.dc_pen)?;
+            let fill = brush(tools, s.brush, s.origin, s.dc_brush)?;
+            let mut previous = w;
+            let mut edge = inset(0);
+            for row in 0..h {
+                let next = inset(row + 1);
+                let span = |a, b| Rect {
+                    left: x + a,
+                    right: x + b,
+                    top: y + row,
+                    bottom: y + row + 1,
+                };
+                if matches!(pen, Ink::None) {
+                    dest.paint(span(edge, w - edge), &fill)?;
+                } else {
+                    let inside = (edge + 1).max(previous).max(next);
+                    if 2 * inside >= w {
+                        dest.paint(span(edge, w - edge), &pen)?;
+                    } else {
+                        dest.paint(span(edge, inside), &pen)?;
+                        dest.paint(span(inside, w - inside), &fill)?;
+                        dest.paint(span(w - inside, w - edge), &pen)?;
+                    }
+                }
+                previous = edge;
+                edge = next;
+            }
+            Ok(())
+        })
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetPaletteEntries(
+    id: Handle,
+    start: u32,
+    count: u32,
+    out: *mut PaletteEntry,
+) -> u32 {
+    access(|t| {
+        let Some(Tool::Palette(entries)) = t.tool(id) else {
+            return Err(6);
+        };
+        if out.is_null() {
+            return Ok(entries.len() as u32);
+        }
+        let Some(rest) = entries.get(start as usize..) else {
+            return Ok(0);
+        };
+        let n = rest.len().min(count as usize);
+        unsafe { core::ptr::copy_nonoverlapping(rest.as_ptr(), out, n) }
+        Ok(n as u32)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetPaletteEntries(
+    id: Handle,
+    start: u32,
+    count: u32,
+    input: *const PaletteEntry,
+) -> u32 {
+    if input.is_null() {
+        return error(87);
+    }
+    access(|t| {
+        let Some((_, Tool::Palette(entries))) = t.tools.iter_mut().find(|(h, _)| *h == id) else {
+            return Err(6);
+        };
+        let Some(rest) = entries.get_mut(start as usize..) else {
+            return Ok(0);
+        };
+        let n = rest.len().min(count as usize);
+        let source = unsafe { core::slice::from_raw_parts(input, n) };
+        if source.iter().any(|entry| entry.flags != 0) {
+            return Err(50);
+        }
+        rest[..n].copy_from_slice(source);
+        for style in &mut t.styles {
+            if style.palette == id {
+                style.realized.clear()
+            }
+        }
+        Ok(n as u32)
+    })
+}
+
+pub(crate) fn memory_color(dc: Handle, background: bool, value: Option<u32>) -> u32 {
+    access(|t| {
+        let s = t.style(dc)?;
+        let slot = if background {
+            &mut s.background
+        } else {
+            &mut s.text
+        };
+        let old = *slot;
+        if let Some(color) = value {
+            *slot = color & 0xffffff
+        }
+        Ok(Some(old))
+    })
+    .unwrap_or(u32::MAX)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetBkColor(dc: Handle) -> u32 {
+    if local(dc) {
+        return memory_color(dc, true, None);
+    }
+    native(abi::DC_BACKGROUND, dc as u64, 0, 0) as u32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetTextColor(dc: Handle) -> u32 {
+    if local(dc) {
+        return memory_color(dc, false, None);
+    }
+    let mut line = abi::TextDecoration::default();
+    if native(abi::TEXT_DECORATION, dc as u64, (&raw mut line) as u64, 0) == 1 {
+        line.color
+    } else {
+        u32::MAX
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetDCBrushColor(dc: Handle, color: u32) -> u32 {
+    access(|t| {
+        Ok(Some(core::mem::replace(
+            &mut t.style(dc)?.dc_brush,
+            color & 0xffffff,
+        )))
+    })
+    .unwrap_or(u32::MAX)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetDCPenColor(dc: Handle, color: u32) -> u32 {
+    access(|t| {
+        Ok(Some(core::mem::replace(
+            &mut t.style(dc)?.dc_pen,
+            color & 0xffffff,
+        )))
+    })
+    .unwrap_or(u32::MAX)
+}
+
+fn copied<T: Copy>(source: &[T]) -> Result<Vec<T>, u32> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(source.len()).map_err(|_| 8u32)?;
+    out.extend_from_slice(source);
+    Ok(out)
+}
+// Only memory DCs have all their selectable state in this process.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SaveDC(dc: Handle) -> i32 {
+    if !local(dc) {
+        return error(if valid(dc) { 50 } else { 6 });
+    }
+    access(|t| {
+        let d = *t.dc(dc)?;
+        let level = t.saved.iter().filter(|(m, _)| m.handle == dc).count() + 1;
+        if level > 64 {
+            return Err(8);
+        }
+        t.saved.try_reserve(1).map_err(|_| 8u32)?;
+        let s = t.style(dc)?;
+        if s.paint.is_some() || s.path.is_some() {
+            return Err(50);
+        }
+        let style = Style {
+            dc,
+            pen: s.pen,
+            brush: s.brush,
+            dc_brush: s.dc_brush,
+            dc_pen: s.dc_pen,
+            text: s.text,
+            background: s.background,
+            palette: s.palette,
+            realized: copied(&s.realized)?,
+            origin: s.origin,
+            position: s.position,
+            align: s.align,
+            extra: s.extra,
+            clip: s.clip.as_deref().map(copied).transpose()?,
+            paint: None,
+            graphics_mode: s.graphics_mode,
+            arc_direction: s.arc_direction,
+            poly_fill: s.poly_fill,
+            path: None,
+            miter: s.miter,
+        };
+        t.saved.push((d, style));
+        Ok(level as i32)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RestoreDC(dc: Handle, level: i32) -> i32 {
+    if !local(dc) {
+        return error(if valid(dc) { 50 } else { 6 });
+    }
+    access(|t| {
+        t.dc(dc)?;
+        let count = t.saved.iter().filter(|(d, _)| d.handle == dc).count() as i32;
+        let index = if level < 0 { count + level } else { level - 1 };
+        if index < 0 || index >= count {
+            return Err(87);
+        }
+        let i = t
+            .saved
+            .iter()
+            .enumerate()
+            .filter(|(_, (d, _))| d.handle == dc)
+            .nth(index as usize)
+            .ok_or(87u32)?
+            .0;
+        let style = t.styles.iter_mut().find(|s| s.dc == dc).ok_or(6u32)?;
+        let (d, s) = t.saved.remove(i);
+        *style = s;
+        *t.dc(dc)? = d;
+        let mut keep = index;
+        t.saved.retain(|(entry, _)| {
+            if entry.handle != dc {
+                return true;
+            }
+            keep -= 1;
+            keep >= 0
+        });
+        Ok(1)
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LogPen {
+    style: u32,
+    width: Point,
+    color: u32,
+}
+const _: () = {
+    assert!(size_of::<LogPen>() == 16);
+    assert!(core::mem::offset_of!(LogPen, color) == 12);
+};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreatePenIndirect(pen: *const LogPen) -> Handle {
+    if pen.is_null() {
+        return error(87);
+    }
+    let pen = unsafe { pen.read_unaligned() };
+    unsafe { CreatePen(pen.style as i32, pen.width.x, pen.color) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetObjectType(object: Handle) -> u32 {
+    if object == 0 || object > u32::MAX as usize {
+        return error(6);
+    }
+    if local(object) {
+        return access(|t| {
+            if t.dc(object).is_ok() {
+                return Ok(10);
+            }
+            if t.meta.iter().any(|(id, _)| *id == object) {
+                return Ok(13);
+            }
+            if t.image(object).is_ok() {
+                return Ok(7);
+            }
+            match t.tool(object) {
+                Some(Tool::Pen(_)) => Ok(1),
+                Some(Tool::Pattern(..)) => Ok(2),
+                Some(Tool::Palette(_)) => Ok(5),
+                None => Err(6),
+            }
+        });
+    }
+    match object.wrapping_sub(STOCK) {
+        0..=5 | 18 => return 2,
+        6..=8 | 19 => return 1,
+        15 => return 5,
+        _ => {}
+    }
+    if unsafe { regions::object_exists(object) } {
+        return 8;
+    }
+    if native(abi::SOLID_BRUSH_COLOR, object as u64, 1, 0) != u64::MAX {
+        return 2;
+    }
+    if valid(object) {
+        return 3;
+    }
+    let mut font = abi::FontDetails::default();
+    if native(abi::FONT_DETAILS, object as u64, 0, (&raw mut font) as u64) == 1 {
+        return 6;
+    }
+    error(6)
+}
+
+fn surface_bounds(t: &mut Table, dc: Handle) -> Result<Rect, u32> {
+    let mut extent = Rect::default();
+    if local(dc) {
+        let image = t.surface(dc)?;
+        extent.right = image.width as i32;
+        extent.bottom = image.height as i32;
+    } else {
+        let window = unsafe { WindowFromDC(dc) };
+        if window == 0 || unsafe { GetClientRect(window, &mut extent) } == 0 {
+            return Err(6);
+        }
+    }
+    Ok(extent)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RectVisible(dc: Handle, rect: *const Rect) -> i32 {
+    let Some(rect) = (unsafe { rect.as_ref() }) else {
+        return error(87);
+    };
+    access(|t| {
+        let extent = surface_bounds(t, dc)?;
+        let area = Rect {
+            left: rect.left.max(extent.left),
+            top: rect.top.max(extent.top),
+            right: rect.right.min(extent.right),
+            bottom: rect.bottom.min(extent.bottom),
+        };
+        if area.left >= area.right || area.top >= area.bottom {
+            return Ok(0);
+        }
+        let visible = t.style(dc)?.clip.as_ref().is_none_or(|clip| {
+            clip.iter().any(|r| r.left < area.right && r.right > area.left
+                && r.top < area.bottom && r.bottom > area.top)
+        });
+        Ok(i32::from(visible))
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ExcludeClipRect(
+    dc: Handle,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> i32 {
+    let rects = if left >= right || top >= bottom {
+        Vec::new()
+    } else {
+        match regions::rectangle(Rect { left, top, right, bottom }) {
+            Ok(v) => v,
+            Err(e) => return error(e),
+        }
+    };
+    set_clip(dc, Some(rects), 4)
+}
+
+fn line(dest: &mut Target<'_>, from: Point, to: Point, ink: &Ink<'_>) -> Result<(), u32> {
+    let Point { x, y } = to;
+    let (mut a, mut b) = (from.x, from.y);
+    if a.abs_diff(x) > 32768 || b.abs_diff(y) > 32768 || [x, y, a, b].contains(&i32::MAX) {
+        return Err(87);
+    }
+    let (dx, dy) = ((x - a).abs(), -(y - b).abs());
+    let mut residual = dx + dy;
+    while a != x || b != y {
+        dest.paint(
+            Rect {
+                left: a,
+                top: b,
+                right: a + 1,
+                bottom: b + 1,
+            },
+            ink,
+        )?;
+        let twice = 2 * residual;
+        if twice >= dy {
+            residual += dy;
+            a += if a < x { 1 } else { -1 };
+        }
+        if twice <= dx {
+            residual += dx;
+            b += if b < y { 1 } else { -1 };
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ExtCreatePen(
+    style: u32,
+    width: u32,
+    brush: *const deados_bindings::LogBrush,
+    count: u32,
+    _dashes: *const u32,
+) -> Handle {
+    let Some(b) = (unsafe { brush.as_ref() }) else {
+        return error(87);
+    };
+    if !matches!(style, 0 | 0x10000 | 5 | 0x10005) || width != 1 || count != 0 || b.style != 0 {
+        return error(50);
+    }
+    unsafe { CreatePen((style & 15) as i32, 1, b.color) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetPolyFillMode(dc: Handle, mode: i32) -> i32 {
+    if !matches!(mode, 1 | 2) {
+        return error(87);
+    }
+    access(|t| Ok(core::mem::replace(&mut t.style(dc)?.poly_fill, mode)))
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetArcDirection(dc: Handle, direction: i32) -> i32 {
+    if !matches!(direction, 1 | 2) {
+        return error(87);
+    }
+    access(|t| {
+        Ok(core::mem::replace(
+            &mut t.style(dc)?.arc_direction,
+            direction,
+        ))
+    })
+}
+unsafe fn fixed_extent(dc: Handle, out: *mut Point, optional: bool) -> i32 {
+    if !valid(dc) {
+        return error(6);
+    }
+    if out.is_null() {
+        return if optional { 1 } else { error(87) };
+    }
+    // MM_TEXT has a fixed 1:1 mapping and ignores requested extents.
+    unsafe { out.write(Point { x: 1, y: 1 }) };
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetWindowExtEx(dc: Handle, out: *mut Point) -> i32 {
+    unsafe { fixed_extent(dc, out, false) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetViewportExtEx(dc: Handle, out: *mut Point) -> i32 {
+    unsafe { fixed_extent(dc, out, false) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWindowExtEx(dc: Handle, _x: i32, _y: i32, out: *mut Point) -> i32 {
+    unsafe { fixed_extent(dc, out, true) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetViewportExtEx(
+    dc: Handle,
+    _x: i32,
+    _y: i32,
+    out: *mut Point,
+) -> i32 {
+    unsafe { fixed_extent(dc, out, true) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDCOrgEx(dc: Handle, out: *mut Point) -> i32 {
+    if out.is_null() {
+        return error(87);
+    }
+    if !valid(dc) {
+        return error(6);
+    }
+    let mut origin = Point::default();
+    if !local(dc) && unsafe { ClientToScreen(WindowFromDC(dc), &mut origin) } == 0 {
+        return 0;
+    }
+    unsafe { out.write(origin) };
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetRandomRgn(dc: Handle, region: Handle, index: i32) -> i32 {
+    if !valid(dc) || !unsafe { regions::object_exists(region) } {
+        unsafe { SetLastError(6) };
+        return -1;
+    }
+    match index {
+        1 | 3 => unsafe { GetClipRgn(dc, region) },
+        2 => 0,
+        4 => {
+            let mut origin = Point::default();
+            if unsafe { GetDCOrgEx(dc, &mut origin) } == 0 {
+                return -1;
+            }
+            access(|t| {
+                let mut r = surface_bounds(t, dc)?;
+                r.left += origin.x;
+                r.right += origin.x;
+                r.top += origin.y;
+                r.bottom += origin.y;
+                unsafe { regions::assign(region, &[r])? };
+                Ok(Some(1))
+            })
+            .unwrap_or(-1)
+        }
+        _ => {
+            unsafe { SetLastError(87) };
+            -1
+        }
+    }
+}
+fn path(dc: Handle, points: &[Point], closed: bool) -> i32 {
+    draw_path(dc, points, closed, false)
+}
+fn draw_path(dc: Handle, points: &[Point], closed: bool, continued: bool) -> i32 {
+    access(|t| {
+        let s = t.style(dc)?;
+        if let Some(p) = s.path.as_mut().filter(|p| p.open) {
+            p.record(points, continued, closed)?;
+            if continued {
+                s.position = *points.last().unwrap();
+            }
+            return Ok(1);
+        }
+        t.with_target(dc, |dest, s, tools| {
+            let pen = stroke(tools, s.pen, s.dc_pen)?;
+            if closed {
+                let fill = brush(tools, s.brush, s.origin, s.dc_brush)?;
+                for r in regions::polygon(points, &[points.len() as i32], s.poly_fill)? {
+                    dest.paint(r, &fill)?
+                }
+            }
+            for pair in points.windows(2) {
+                line(dest, pair[0], pair[1], &pen)?
+            }
+            if closed {
+                line(dest, points[points.len() - 1], points[0], &pen)?
+            }
+            if continued {
+                s.position = *points.last().unwrap();
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Polyline(dc: Handle, points: *const Point, count: i32) -> i32 {
+    if points.is_null() || !(2..=4096).contains(&count) {
+        return error(87);
+    }
+    path(
+        dc,
+        unsafe { core::slice::from_raw_parts(points, count as usize) },
+        false,
+    )
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Polygon(dc: Handle, points: *const Point, count: i32) -> i32 {
+    if points.is_null() || !(2..=4096).contains(&count) {
+        return error(87);
+    }
+    path(
+        dc,
+        unsafe { core::slice::from_raw_parts(points, count as usize) },
+        true,
+    )
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PolyBezier(dc: Handle, points: *const Point, count: u32) -> i32 {
+    if points.is_null() || !(4..=385).contains(&count) || count % 3 != 1 {
+        return error(87);
+    }
+    let points = unsafe { core::slice::from_raw_parts(points, count as usize) };
+    bezier(dc, points, false)
+}
+fn bezier(dc: Handle, points: &[Point], continued: bool) -> i32 {
+    let count = points.len();
+    let mut curve = Vec::new();
+    if curve
+        .try_reserve_exact(count as usize / 3 * 32 + 1)
+        .is_err()
+    {
+        return error(8);
+    }
+    curve.push(points[0]);
+    for segment in points.windows(4).step_by(3) {
+        for b in 1i64..=32 {
+            let a = 32 - b;
+            let at = |get: fn(Point) -> i32| {
+                let mut n = 0;
+                for (&p, w) in
+                    segment
+                        .iter()
+                        .zip([a * a * a, 3 * a * a * b, 3 * a * b * b, b * b * b])
+                {
+                    n += i64::from(get(p)) * w
+                }
+                ((n + 16384) >> 15) as i32
+            };
+            curve.push(Point {
+                x: at(|p| p.x),
+                y: at(|p| p.y),
+            })
+        }
+    }
+    draw_path(dc, &curve, false, continued)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RoundRect(
+    dc: Handle,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    w: i32,
+    h: i32,
+) -> i32 {
+    let outer = Rect {
+        left: left.min(right),
+        right: left.max(right),
+        top: top.min(bottom),
+        bottom: top.max(bottom),
+    };
+    access(|t| {
+        t.with_target(dc, |dest, s, tools| {
+            let pen = stroke(tools, s.pen, s.dc_pen)?;
+            let fill = brush(tools, s.brush, s.origin, s.dc_brush)?;
+            let all = regions::rounded(outer, w, h)?;
+            let mut inner = Vec::new();
+            if outer.left + 2 < outer.right && outer.top + 2 < outer.bottom {
+                inner = regions::rounded(
+                    Rect {
+                        left: outer.left + 1,
+                        right: outer.right - 1,
+                        top: outer.top + 1,
+                        bottom: outer.bottom - 1,
+                    },
+                    w.saturating_abs().saturating_sub(2).max(0),
+                    h.saturating_abs().saturating_sub(2).max(0),
+                )?
+            }
+            let border = regions::combine(&all, &inner, 4)?;
+            for r in all {
+                dest.paint(r, &fill)?
+            }
+            for r in border {
+                dest.paint(r, &pen)?
+            }
+            Ok(())
+        })
+    })
+}
+
+// Sample each quadrant using the rational half-angle parametrization.
+// Choose the endpoint rays in ellipse coordinates before rounding pixels.
+fn elliptic_path(dc: Handle, r: Rect, start: Point, end: Point, kind: u8) -> i32 {
+    let w = r.right.abs_diff(r.left);
+    let h = r.bottom.abs_diff(r.top);
+    if !(2..=32768).contains(&w) || !(2..=32768).contains(&h) {
+        return error(87);
+    }
+    let direction = access(|t| Ok(t.style(dc)?.arc_direction));
+    if direction == 0 {
+        return 0;
+    }
+    let x = f64::from(r.left.min(r.right));
+    let y = f64::from(r.top.min(r.bottom));
+    let rx = f64::from(w - 1) / 2.;
+    let ry = f64::from(h - 1) / 2.;
+    let unit = |index: usize| {
+        let t = (index % 64) as f64 / 64.;
+        let (a, b) = ((1. - t * t) / (1. + t * t), 2. * t / (1. + t * t));
+        match index / 64 % 4 {
+            0 => (a, -b),
+            1 => (-b, -a),
+            2 => (-a, b),
+            _ => (b, a),
+        }
+    };
+    let nearest = |p: Point| {
+        let (u, v) = (
+            (f64::from(p.x) - x - rx) / rx,
+            (f64::from(p.y) - y - ry) / ry,
+        );
+        let (mut best, mut score) = (0, f64::NEG_INFINITY);
+        for i in 0..256 {
+            let (a, b) = unit(i);
+            let dot = a * u + b * v;
+            if dot > score {
+                score = dot;
+                best = i
+            }
+        }
+        best
+    };
+    let (first, last) = (nearest(start), nearest(end));
+    let step = if direction == 1 { 1 } else { 255 };
+    let mut points = Vec::new();
+    if points.try_reserve_exact(258).is_err() {
+        return error(8);
+    }
+    for i in 0..=256 {
+        let index = (first + i * step) % 256;
+        let (a, b) = unit(index);
+        let p = Point {
+            x: x as i32 + ((1. + a) * rx + 0.5) as i32,
+            y: y as i32 + ((1. + b) * ry + 0.5) as i32,
+        };
+        points.push(p);
+        if i != 0 && index == last {
+            break;
+        }
+    }
+    if kind == 2 {
+        points.push(Point {
+            x: (x + rx) as i32,
+            y: (y + ry) as i32,
+        })
+    }
+    path(dc, &points, kind != 0)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Arc(
+    dc: Handle,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) -> i32 {
+    elliptic_path(
+        dc,
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        Point { x: x1, y: y1 },
+        Point { x: x2, y: y2 },
+        0,
+    )
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Chord(
+    dc: Handle,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) -> i32 {
+    elliptic_path(
+        dc,
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        Point { x: x1, y: y1 },
+        Point { x: x2, y: y2 },
+        1,
+    )
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Pie(
+    dc: Handle,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) -> i32 {
+    elliptic_path(
+        dc,
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        Point { x: x1, y: y1 },
+        Point { x: x2, y: y2 },
+        2,
+    )
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ExtFloodFill(
+    dc: Handle,
+    x: i32,
+    y: i32,
+    color: u32,
+    mode: u32,
+) -> i32 {
+    if mode > 1 || x < 0 || y < 0 {
+        return error(87);
+    }
+    if !local(dc) {
+        return error(50);
+    }
+    access(|t| {
+        t.with_target(dc, |dest, s, tools| {
+            let fill = brush(tools, s.brush, s.origin, s.dc_brush)?;
+            let image = dest.image.as_ref().ok_or(6u32)?;
+            let (w, h) = (image.width, image.height);
+            if x as usize >= w || y as usize >= h {
+                return Err(87);
+            }
+            let mut seen = Vec::new();
+            let mut pending = Vec::new();
+            seen.try_reserve_exact(w * h).map_err(|_| 8u32)?;
+            seen.resize(w * h, false);
+            let mut push = |pos: usize, queue: &mut Vec<usize>| -> Result<(), u32> {
+                if seen[pos] {
+                    return Ok(());
+                }
+                seen[pos] = true;
+                let (a, b) = (pos % w, pos / w);
+                if dest
+                    .clip
+                    .is_none_or(|clip| inside(clip, a as i32, b as i32))
+                    && ((image.read(a, b) & 0xffffff == rgb(color)) == (mode == 1))
+                {
+                    queue.try_reserve(1).map_err(|_| 8u32)?;
+                    queue.push(pos)
+                }
+                Ok(())
+            };
+            push(y as usize * w + x as usize, &mut pending)?;
+            if pending.is_empty() {
+                return Err(87);
+            }
+            let mut i = 0;
+            while i < pending.len() {
+                let p = pending[i];
+                i += 1;
+                if p % w > 0 {
+                    push(p - 1, &mut pending)?
+                }
+                if p % w + 1 < w {
+                    push(p + 1, &mut pending)?
+                }
+                if p >= w {
+                    push(p - w, &mut pending)?
+                }
+                if p + w < w * h {
+                    push(p + w, &mut pending)?
+                }
+            }
+            for p in pending {
+                let (left, top) = ((p % w) as i32, (p / w) as i32);
+                dest.paint(
+                    Rect {
+                        left,
+                        top,
+                        right: left + 1,
+                        bottom: top + 1,
+                    },
+                    &fill,
+                )?;
+            }
+            Ok(())
+        })
+    })
+}
+
+/// A logical RGB halftone palette for true-color displays. Reserve the
+/// conventional ten system colors at each end of the palette.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateHalftonePalette(dc: Handle) -> Handle {
+    const SYSTEM: [u32; 20] = [
+        0, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xc0c0c0, 0xc0dcc0,
+        0xf0caa6, 0xf0fbff, 0xa4a0a0, 0x808080, 0x0000ff, 0x00ff00, 0x00ffff, 0xff0000, 0xff00ff,
+        0xffff00, 0xffffff,
+    ];
+    access(|t| {
+        t.style(dc)?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(256).map_err(|_| 8u32)?;
+        for index in 0..256 {
+            let color = match index {
+                0..=9 => SYSTEM[index],
+                10..=225 => {
+                    let value = (index - 10) as u32;
+                    51 * ((value % 6) | ((value / 6 % 6) << 8) | ((value / 36) << 16))
+                }
+                226..=245 => 0x010101 * ((index - 225) as u32 * 255 / 21),
+                _ => SYSTEM[index - 236],
+            };
+            let [red, green, blue, _] = color.to_le_bytes();
+            entries.push(PaletteEntry {
+                red,
+                green,
+                blue,
+                flags: if (10..246).contains(&index) { 4 } else { 0 },
+            });
+        }
+        t.add_tool(Tool::Palette(entries))
     })
 }

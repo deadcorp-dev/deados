@@ -147,6 +147,9 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
     let protection: u64 = world
         .read(caller, frame.rsp.checked_add(48).ok_or(FAULT)?)
         .map_err(|_| FAULT)?;
+    const MEM_TOP_DOWN: u64 = 0x0010_0000;
+    let top_down = flags & MEM_TOP_DOWN != 0;
+    let flags = flags & !MEM_TOP_DOWN;
     if flags & !0x3000 != 0 || flags & 0x3000 == 0 {
         return Err(UNSUPPORTED);
     }
@@ -181,11 +184,12 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
     let priority = world.allocation_priority(slot);
     let reserve = flags & 0x2000 != 0 || requested == 0;
     let (base, count, pending) = if reserve {
-        let region = world
-            .task(slot)
-            .regions
-            .choose(requested, bytes, protection)
-            .map_err(region_error)?;
+        let regions = &world.task(slot).regions;
+        let region = if top_down && requested == 0 {
+            regions.choose_top_down(bytes, protection)
+        } else {
+            regions.choose(requested, bytes, protection)
+        }.map_err(region_error)?;
         (region.base, region.bytes, Some(region))
     } else {
         let (base, count) = page_range(requested, bytes)?;
@@ -271,12 +275,14 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
             world.task_mut(slot).startup_data = pending;
         }
     }
-    let _ = writeln!(
-        crate::drivers::serial::Serial::emergency(),
-        "deados: VM allocated pid={} base={base:#x} bytes={count} reserve={reserve} commit={}",
-        world.pids[slot],
-        flags & 0x1000 != 0
-    );
+    if crate::init::trace_vm() {
+        let _ = writeln!(
+            crate::drivers::serial::Serial::emergency(),
+            "deados: VM allocated pid={} base={base:#x} bytes={count} reserve={reserve} commit={}",
+            world.pids[slot],
+            flags & 0x1000 != 0
+        );
+    }
     Ok(())
 }
 fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
@@ -335,12 +341,14 @@ fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
         }
     }
     operands.publish(world, caller, base, bytes)?;
-    let _ = writeln!(
-        crate::drivers::serial::Serial::emergency(),
-        "deados: VM freed pid={} base={base:#x} bytes={bytes} kind={:#x}",
-        world.pids[slot],
-        frame.r9
-    );
+    if crate::init::trace_vm() {
+        let _ = writeln!(
+            crate::drivers::serial::Serial::emergency(),
+            "deados: VM freed pid={} base={base:#x} bytes={bytes} kind={:#x}",
+            world.pids[slot],
+            frame.r9
+        );
+    }
     Ok(())
 }
 fn overlaps(a: u64, a_bytes: u64, b: u64, b_bytes: u64) -> bool {
@@ -440,13 +448,23 @@ fn protect_image(
     if !matches!(protection, Protection::Read | Protection::ReadWrite) {
         return Err(UNSUPPORTED);
     }
-    // Reject gaps and immutable pages before touching any initializer.
+    // Reject gaps and executable pages before touching any initializer.
     space
         .validate_image_data(base, bytes)
         .map_err(space_error)?;
     for page in (base..end).step_by(4096) {
         let space = world.task(slot).space.as_ref().unwrap();
-        if space.protection_run(page, page + 4096).0 == Some(Protection::WriteCopy) {
+        let current = space.protection_run(page, page + 4096).0;
+        if current == Some(Protection::Read) {
+            if space.is_image_pending(page) {
+                world.resolve_image_page(slot, page, Access::Read).map_err(space_error)?;
+            }
+            world
+                .edit_space(slot, |edit| {
+                    edit.detach_image_data(page, &mut crate::arch::physical::Physical)
+                })
+                .map_err(space_error)?;
+        } else if current == Some(Protection::WriteCopy) {
             world
                 .prepare_user_write(slot, page, 4096)
                 .map_err(|_| 0xc0000017u32)?;

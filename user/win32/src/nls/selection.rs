@@ -312,3 +312,17 @@ pub unsafe extern "system" fn GetGeoInfoW(
     }
     need
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn SetThreadLocale(locale: u32) -> i32 {
+    // All supported default locale selectors resolve to the one installed LCID.
+    match locale {
+        0x400 | 0x800 | 0x409 => 1,
+        _ => fail(87),
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSystemDefaultLangID() -> u16 {
+    GetUserDefaultLangID()
+}

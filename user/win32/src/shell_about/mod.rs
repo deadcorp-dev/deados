@@ -15,6 +15,7 @@ unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: is
     unsafe {
         match message {
             0x110 => {
+                icon::builtin(window, &deados_branding::program::ABOUT);
                 SetWindowLongPtrW(window, 16, lp);
                 let context = &*(lp as *const About);
                 SetWindowTextW(window, context.title.as_ptr());
@@ -81,7 +82,7 @@ pub unsafe extern "system" fn ShellAboutW(
         if instance == 0 {
             return Err(126);
         }
-        let release: Vec<u16> = env!("CARGO_PKG_VERSION").encode_utf16().collect();
+        let release: Vec<u16> = deados_branding::RELEASE.encode_utf16().collect();
         let build: Vec<u16> = option_env!("DEADOS_RELEASE_ID")
             .unwrap_or("unversioned-development-build")
             .encode_utf16()

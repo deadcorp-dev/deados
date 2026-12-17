@@ -96,19 +96,27 @@ pub unsafe extern "system" fn SHDesktopService(
     data: isize,
 ) -> usize {
     let result = match operation {
-        HOST_REGISTER | HOST_COUNT | HOST_CLICK | HOST_SELECTION => native(
+        HOST_REGISTER | HOST_COUNT | HOST_CLICK | HOST_SELECTION
+        | deados_bindings::shell32::HOST_DESKTOP
+        | deados_bindings::shell32::HOST_INSTALL => native(
             abi::SHELL_HOST,
             operation.into(),
             parameter as u64,
             data as u64,
         ),
-        HOST_DRAW if data != 0 => {
+        deados_bindings::shell32::HOST_AUDIO => native(
+            abi::SHELL_HOST,
+            abi::SHELL_AUDIO,
+            parameter as u64,
+            data as u64,
+        ),
+        HOST_DRAW | deados_bindings::shell32::HOST_TASK_ICON if data != 0 => {
             let [index, x, y] = unsafe { (data as *const [i32; 3]).read() };
             let mut pixels = [0u32; 256];
             if native(
                 abi::SHELL_HOST,
                 operation.into(),
-                index as u64,
+                index as u32 as u64,
                 pixels.as_mut_ptr() as u64,
             ) != 1
             {
@@ -127,5 +135,84 @@ pub unsafe extern "system" fn SHDesktopService(
         fail(6)
     } else {
         result as usize
+    }
+}
+
+// The session host receives refresh requests but has no PIDL subscription
+// service. Never issue a registration that cannot deliver notifications.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHChangeNotifyRegister(
+    _window: crate::Handle,
+    _sources: i32,
+    _events: i32,
+    _message: u32,
+    count: i32,
+    entries: *const core::ffi::c_void,
+) -> u32 {
+    unsafe {
+        crate::SetLastError(if count != 1 || entries.is_null() {
+            87
+        } else {
+            50
+        })
+    };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHChangeNotifyDeregister(_cookie: u32) -> i32 {
+    unsafe { crate::SetLastError(6) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHOpenWithDialog(
+    _owner: crate::Handle,
+    info: *const core::ffi::c_void,
+) -> i32 {
+    if info.is_null() {
+        return 0x80070057u32 as i32;
+    }
+    // No application chooser is available. Do not execute a default verb.
+    0x80004001u32 as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetStockIconInfo(
+    _id: i32,
+    _flags: u32,
+    info: *mut core::ffi::c_void,
+) -> i32 {
+    // The shell image list contains pixels only. The mandatory extractable
+    // file location and icon resource index cannot be supplied.
+    if info.is_null() {
+        return 0x80070057u32 as i32;
+    }
+    0x80004001u32 as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHQueryUserNotificationState(out: *mut u32) -> i32 {
+    if out.is_null() {
+        return 0x80004003u32 as i32;
+    }
+    // The interactive shell has no quiet time or presentation policy.
+    let window = unsafe { crate::GetForegroundWindow() };
+    let mut r = crate::Rect::default();
+    let full = window != 0
+        && unsafe { crate::GetWindowRect(window, &mut r) } != 0
+        && r.left == 0
+        && r.top == 0
+        && r.right == unsafe { crate::GetSystemMetrics(0) }
+        && r.bottom == unsafe { crate::GetSystemMetrics(1) };
+    unsafe { out.write(if full { 2 } else { 5 }) }
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Shell_NotifyIconGetRect(
+    id: *const core::ffi::c_void,
+    rect: *mut Rect,
+) -> i32 {
+    if id.is_null() || rect.is_null() {
+        INVALID
+    } else {
+        NOT_IMPL
     }
 }

@@ -1,0 +1,308 @@
+//! Shared x64 D3D10/11 provider. Device creation accepts the supported
+//! single-threaded profiles. Each context discovers optional GPU operations.
+use super::{Guid, INVALID, Method, NO_INTERFACE, This, UNKNOWN, UNSUPPORTED};
+use crate::{Handle, guid};
+use alloc::alloc::{Layout, alloc, dealloc};
+use core::{
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+mod pipeline;
+mod program;
+use pipeline::*;
+mod resource;
+mod swap;
+mod tables;
+use resource::*;
+pub(super) use swap::create_swap;
+use swap::*;
+use tables::*;
+
+const ARG: i32 = 0x80070057u32 as i32;
+const MEMORY: i32 = 0x8007000eu32 as i32;
+const DEVICE: Guid = guid(0xdb6f6ddb_ac77_4e88_8253_819df9bbf140);
+const CONTEXT: Guid = guid(0xc0bfa96c_e089_44fb_8eaf_26f8796190da);
+const CHILD: Guid = guid(0x1841e5c8_16b0_489b_bcc8_44cfb0d5deae);
+
+fn allocate<T>(value: T) -> *mut T {
+    unsafe {
+        let p = alloc(Layout::new::<T>()).cast::<T>();
+        if !p.is_null() {
+            p.write(value);
+        }
+        p
+    }
+}
+
+// Each of these interfaces has one controlling identity. All objects except
+// the embedded immediate context have an independent allocation.
+trait Interface: Sized {
+    fn supports(&self, id: Guid) -> bool;
+    fn refs(&self) -> &AtomicU32;
+    // Bound children stay allocated without keeping the device alive in a
+    // cycle. Only the first external reference holds a device reference.
+    fn binding(&self) -> Option<(&AtomicU32, *mut Device)> {
+        None
+    }
+    unsafe fn destroy(this: *mut Self);
+    unsafe fn retain(this: *mut Self) -> u32 {
+        unsafe {
+            let count = (*this).refs().fetch_add(1, Ordering::Relaxed) + 1;
+            if count == 1
+                && let Some((_, device)) = (*this).binding()
+            {
+                add(device);
+            }
+            count
+        }
+    }
+    unsafe fn drop_ref(this: *mut Self) -> u32 {
+        let n = unsafe { (*this).refs().fetch_sub(1, Ordering::AcqRel) - 1 };
+        if n == 0 {
+            unsafe {
+                if let Some((pins, device)) = (*this).binding() {
+                    if pins.load(Ordering::Acquire) == 0 {
+                        Self::destroy(this);
+                    }
+                    release(device);
+                } else {
+                    Self::destroy(this);
+                }
+            }
+        }
+        n
+    }
+}
+
+unsafe extern "system" fn query<T: Interface>(
+    this: *mut T,
+    id: *const Guid,
+    out: *mut *mut T,
+) -> i32 {
+    if out.is_null() {
+        return 0x80004003u32 as i32;
+    }
+    unsafe {
+        out.write(ptr::null_mut());
+        if id.is_null() || !(id.read() == UNKNOWN || (*this).supports(id.read())) {
+            return NO_INTERFACE;
+        }
+        T::retain(this);
+        out.write(this);
+    }
+    0
+}
+
+unsafe extern "system" fn add<T: Interface>(this: *mut T) -> u32 {
+    unsafe { T::retain(this) }
+}
+unsafe extern "system" fn release<T: Interface>(this: *mut T) -> u32 {
+    unsafe { T::drop_ref(this) }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Api {
+    Ten,
+    TenOne,
+    Eleven,
+}
+
+const TEN_CHILD: Guid = guid(0x9b7e4c00_342c_4106_a19f_4f2704f689f0);
+const TEN_DEVICE: Guid = guid(0x9b7e4c0f_342c_4106_a19f_4f2704f689f0);
+const TEN_DEVICE1: Guid = guid(0x9b7e4c8f_342c_4106_a19f_4f2704f689f0);
+
+#[repr(C)]
+struct Device {
+    table: *const Method,
+    refs: AtomicU32,
+    flags: u32,
+    api: Api,
+    level: u32,
+    fault: i32,
+    context: Immediate,
+    // Weak entries. Drop the context and its bindings before this list.
+    states: alloc::vec::Vec<*mut State>,
+}
+
+#[repr(C)]
+struct Immediate {
+    table: *const Method,
+    refs: AtomicU32,
+    device: *mut Device,
+    state: Pipeline,
+    counters: Counters,
+    coverage: deados_softgl::CoverageSource,
+}
+
+impl Interface for Device {
+    fn supports(&self, id: Guid) -> bool {
+        match self.api {
+            Api::Eleven => id == DEVICE,
+            Api::Ten | Api::TenOne => matches!(id, TEN_DEVICE | TEN_DEVICE1),
+        }
+    }
+    fn refs(&self) -> &AtomicU32 {
+        &self.refs
+    }
+    unsafe fn destroy(this: *mut Self) {
+        unsafe {
+            ptr::drop_in_place(this);
+            dealloc(this.cast(), Layout::new::<Self>())
+        }
+    }
+}
+
+impl Interface for Immediate {
+    fn supports(&self, id: Guid) -> bool {
+        matches!(id, CONTEXT | CHILD)
+    }
+    fn refs(&self) -> &AtomicU32 {
+        &self.refs
+    }
+    // One device reference while there are external context references.
+    // Device creation is restricted to SINGLETHREADED.
+    unsafe fn retain(this: *mut Self) -> u32 {
+        unsafe {
+            let count = (*this).refs.fetch_add(1, Ordering::Relaxed) + 1;
+            if count == 1 {
+                add((*this).device);
+            }
+            count
+        }
+    }
+    unsafe fn destroy(this: *mut Self) {
+        unsafe {
+            release((*this).device);
+        }
+    }
+}
+
+pub(crate) unsafe fn create_device(
+    api: Api,
+    flags: u32,
+    selected: u32,
+    desc: *const c_void,
+    swap: *mut Handle,
+    device: *mut Handle,
+    level: *mut u32,
+    context: *mut Handle,
+) -> i32 {
+    if flags & 1 == 0 || flags & !0x21 != 0 {
+        return UNSUPPORTED;
+    }
+    if !swap.is_null() && desc.is_null() {
+        return ARG;
+    }
+    if device.is_null() && context.is_null() && swap.is_null() {
+        if !level.is_null() {
+            unsafe { level.write(selected) };
+        }
+        return 1; // S_FALSE, the caller requested no objects.
+    }
+    let d = allocate(Device {
+        api,
+        table: if api == Api::Eleven {
+            DEVICE_TABLE.as_ptr()
+        } else {
+            TEN_TABLE.as_ptr()
+        },
+        refs: AtomicU32::new(1),
+        flags: if api == Api::Ten {
+            flags & !0x20
+        } else {
+            flags
+        },
+        level: selected,
+        fault: 0,
+        states: alloc::vec::Vec::new(),
+        context: Immediate {
+            table: CONTEXT_TABLE.as_ptr(),
+            refs: AtomicU32::new(0),
+            device: ptr::null_mut(),
+            state: Pipeline::default(),
+            counters: Counters::default(),
+            coverage: crate::graphics_api::coverage::provider::<
+                { crate::graphics_api::coverage::D3D },
+            >(),
+        },
+    });
+    if d.is_null() {
+        return MEMORY;
+    }
+    unsafe {
+        (*d).context.device = d;
+        // Hold the only external device reference until the chain and its
+        // back buffer have been created. Publish no partial result on failure.
+        if !swap.is_null() {
+            let mut factory = ptr::null_mut();
+            let mut hr = super::CreateDXGIFactory1(&super::FACTORY1, &mut factory);
+            if hr == 0 {
+                hr = create_swap(factory, d.cast(), desc.cast(), swap.cast());
+                super::release(factory);
+            }
+            if hr != 0 {
+                release(d);
+                return hr;
+            }
+        }
+        if !context.is_null() {
+            immediate(d, context.cast());
+        }
+        if !level.is_null() {
+            level.write(feature_level(d));
+        }
+        if device.is_null() {
+            release(d);
+        } else {
+            device.write(d as Handle);
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn immediate(d: *mut Device, out: *mut *mut Immediate) {
+    if !out.is_null() {
+        unsafe {
+            let ctx = &raw mut (*d).context;
+            add(ctx);
+            out.write(ctx);
+        }
+    }
+}
+
+unsafe fn owner(d: *mut Device, out: *mut *mut Device) {
+    if !out.is_null() {
+        unsafe {
+            add(d);
+            out.write(d);
+        }
+    }
+}
+
+unsafe extern "system" fn context_device(ctx: *mut Immediate, out: *mut *mut Device) {
+    unsafe { owner((*ctx).device, out) }
+}
+
+unsafe extern "system" fn feature_level(d: *mut Device) -> u32 {
+    unsafe { (*d).level }
+}
+unsafe extern "system" fn flags(d: *mut Device) -> u32 {
+    unsafe { (*d).flags }
+}
+unsafe extern "system" fn reason(d: *mut Device) -> i32 {
+    unsafe { (*d).fault }
+}
+unsafe extern "system" fn zero(_: *mut c_void) -> u32 {
+    0
+}
+unsafe extern "system" fn flush(_: *mut Immediate) {} // All commands execute synchronously.
+
+// Void commands have no HRESULT channel. Latch an error and refuse
+// subsequent readback and presentation rather than displaying stale pixels.
+unsafe fn fault(ctx: *mut Immediate) {
+    unsafe {
+        (*(*ctx).device).fault = INVALID;
+    }
+}

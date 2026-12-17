@@ -88,3 +88,48 @@ pub unsafe extern "system" fn RegisterWindowMessageA(name: *const u8) -> u32 {
         }
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegisterClipboardFormatA(name: *const u8) -> u32 {
+    unsafe { RegisterWindowMessageA(name) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GlobalAddAtomA(name: *const u8) -> u16 {
+    if name.addr() <= 65535 {
+        return unsafe { GlobalAddAtomW(name.cast()) };
+    }
+    match unsafe { crate::ansi::wide(name) } {
+        Ok(wide) => unsafe { GlobalAddAtomW(wide.as_ptr()) },
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+
+pub(crate) fn read_name(op: u64, atom: u32, buffer: &mut [u16; 255]) -> usize {
+    service(op, atom as u64, buffer.as_mut_ptr() as u64) as usize
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClipboardFormatNameA(format: u32, out: *mut u8, cap: i32) -> i32 {
+    if out.is_null() || cap <= 0 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut buf = [0; 255];
+    let n = read_name(deados_abi::READ_USER_NAME, format, &mut buf);
+    if n == 0 {
+        return 0;
+    }
+    let mut used = 0;
+    for ch in char::decode_utf16(buf[..n].iter().copied()).take(cap as usize - 1) {
+        unsafe {
+            out.add(used)
+                .write(ch.map_or(b'?', crate::nls::codepage::encode_scalar))
+        };
+        used += 1;
+    }
+    unsafe { out.add(used).write(0) };
+    used as i32
+}

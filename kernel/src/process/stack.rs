@@ -9,21 +9,17 @@ pub fn thread_layout(
     bytes: u64,
     reserve_only: bool,
 ) -> Result<StackLayout, Error> {
-    let (reserve, commit) = if bytes == 0 {
-        (default.reserve, default.commit)
-    } else if reserve_only {
-        (
-            bytes.checked_add(65535).ok_or(Error::Address)? & !65535,
-            default.commit,
-        )
+    let explicit_reserve = reserve_only && bytes != 0;
+    let requested = if bytes == 0 || explicit_reserve { default.commit } else { bytes };
+    let commit = requested.checked_add(4095).ok_or(Error::Address)? & !4095;
+    // On NT 10 build 26100 even a zero-size CreateThread request gets
+    // MiB rounding when the PE commit reaches the raw image reserve.
+    let reserve = if explicit_reserve {
+        bytes.checked_add(65535).ok_or(Error::Address)? & !65535
+    } else if requested >= default.reserve {
+        requested.checked_add(0xfffff).ok_or(Error::Address)? & !0xfffff
     } else {
-        let commit = bytes.checked_add(4095).ok_or(Error::Address)? & !4095;
-        let reserve = if commit >= default.reserve {
-            commit.checked_add(0xfffff).ok_or(Error::Address)? & !0xfffff
-        } else {
-            default.reserve
-        };
-        (reserve, commit)
+        default.reserve.checked_add(65535).ok_or(Error::Address)? & !65535
     };
     let reserve = reserve.max(commit.checked_add(4096 + 65535).ok_or(Error::Address)? & !65535);
     Ok(StackLayout { reserve, commit })
@@ -84,6 +80,19 @@ impl Stack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_image_reserve_is_compared_before_granularity_rounding() {
+        let defaults = StackLayout { reserve: 4096, commit: 4096 };
+        for requested in [0, 4096, 32768] {
+            let layout = thread_layout(defaults, requested, false).unwrap();
+            assert_eq!(layout.reserve, 1048576);
+            assert_eq!(layout.commit, requested.max(4096));
+        }
+        let larger = StackLayout { reserve: 8192, ..defaults };
+        assert_eq!(thread_layout(larger, 0, false).unwrap().reserve, 65536);
+        assert_eq!(thread_layout(larger, 32768, false).unwrap().reserve, 1048576);
+    }
+
     #[test]
     fn worker_stack_sizes_preserve_commit_reservation_alignment_and_guard() {
         let default = StackLayout {

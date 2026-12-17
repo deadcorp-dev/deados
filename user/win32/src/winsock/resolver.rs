@@ -1,4 +1,4 @@
-//! Local resolution for the same IPv4 and service namespace as
+//! IPv4 resolution for the same IPv4 and service namespace as
 //! gethostbyname/getservbyname. Result nodes own their address and name.
 use super::*;
 
@@ -45,6 +45,47 @@ struct Node<I, T> {
     canonical: [T; 256],
 }
 
+pub(super) fn ipv4(name: &[u8], numeric: bool) -> Result<u32> {
+    if let Some(address) = parse(name) {
+        return Ok(address);
+    }
+    let text = name.strip_suffix(b".").unwrap_or(name);
+    if numeric
+        || text.is_empty()
+        || text.len() > 253
+        || text.iter().all(|c| c.is_ascii_digit() || *c == b'.')
+        || text.rsplit(|c| *c == b'.').next().is_some_and(|label| {
+            label.eq_ignore_ascii_case(b"invalid") || label.eq_ignore_ascii_case(b"localhost")
+        })
+    {
+        return Err(11001);
+    }
+    let mut random = [0; 4];
+    if !crate::random::fill(&mut random) {
+        return Err(11002);
+    }
+    let token = u64::from(u32::from_ne_bytes(random));
+    let status = unsafe {
+        crate::arch::service(
+            deados_abi::DNS_SERVICE,
+            &[0, token, text.as_ptr() as u64, text.len() as u64],
+        )
+    };
+    if status != 0 {
+        return Err(status as u32);
+    }
+    loop {
+        unsafe { Sleep(10) };
+        let result = unsafe { crate::arch::service(deados_abi::DNS_SERVICE, &[1, token]) };
+        if result & deados_abi::DNS_ADDRESS != 0 {
+            return Ok(result as u32);
+        }
+        if result != 0 {
+            return Err(result as u32);
+        }
+    }
+}
+
 fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, h: Hints) -> Result<SockAddrIn> {
     if !locked(|n| n.users != 0) {
         return Err(NOT_STARTED);
@@ -75,7 +116,7 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, h: Hints) -> Result<Sock
         {
             LOCAL
         }
-        Some(name) => parse(name).ok_or(11001u32)?,
+        Some(name) => ipv4(name, h.flags & 4 != 0)?,
     };
     let port = match service {
         None | Some([]) => 0,
@@ -462,9 +503,12 @@ pub unsafe extern "system" fn getnameinfo(
         }
     }
     let protocol = if flags & 16 == 0 { b"tcp\0" } else { b"udp\0" };
-    let number = SERVICES.iter()
-        .find(|&&(_, p, proto)| flags & 8 == 0 && p == u16::from_be(address.port) && proto == protocol)
-        .map_or(&digits[i..], |&(name, _, _)| &name[..name.len()-1]);
+    let number = SERVICES
+        .iter()
+        .find(|&&(_, p, proto)| {
+            flags & 8 == 0 && p == u16::from_be(address.port) && proto == protocol
+        })
+        .map_or(&digits[i..], |&(name, _, _)| &name[..name.len() - 1]);
     if want_host && host_len as usize <= name.len()
         || want_service && service_len as usize <= number.len()
     {

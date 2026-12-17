@@ -568,3 +568,50 @@ pub unsafe extern "system" fn PathQuoteSpacesW(path: *mut u16) {
         unsafe { quote(path, text.len()) };
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PathCombineA(
+    dest: *mut u8,
+    dir: *const u8,
+    file: *const u8,
+) -> *mut u8 {
+    if dest.is_null() {
+        return ptr::null_mut();
+    }
+    let widen = |p: *const u8, buffer: &mut [u16; MAX_PATH]| {
+        if p.is_null() {
+            return Some(0);
+        }
+        let input = unsafe { bytes(p, MAX_PATH) }?;
+        for (slot, &byte) in buffer.iter_mut().zip(input) {
+            *slot = byte.into()
+        }
+        Some(input.len())
+    };
+    let mut left = [0; MAX_PATH];
+    let mut right = [0; MAX_PATH];
+    let mut result = [0; MAX_PATH];
+    let length = if dir.is_null() && file.is_null() {
+        None
+    } else {
+        widen(dir, &mut left)
+            .zip(widen(file, &mut right))
+            .and_then(|(a, b)| combine(&left[..a], &right[..b], &mut result))
+    };
+    result[length.unwrap_or(0)] = 0;
+    for (i, &unit) in result[..=length.unwrap_or(0)].iter().enumerate() {
+        unsafe { dest.add(i).write(unit as u8) }
+    }
+    if length.is_some() {
+        dest
+    } else {
+        ptr::null_mut()
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PathStripPathA(path: *mut u8) {
+    if let Some(text) = unsafe { bytes(path, MAX_PATH) } {
+        let start = filename(text);
+        unsafe { ptr::copy(path.add(start), path, text.len() + 1 - start) }
+    }
+}

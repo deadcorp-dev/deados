@@ -209,6 +209,20 @@ impl Ini {
             .find_map(|(_, entry)| equal(entry.name, key).then(|| unquote(entry.value)))
     }
 
+    pub(super) fn section_values(&self, name: &[u16]) -> Result<Option<Vec<u16>>, u32> {
+        let Some(section) = self.find(name) else {
+            return Ok(None);
+        };
+        let mut values = buffer(section.end - section.body + 1)?;
+        for (_, entry) in self.entries(section) {
+            values.extend_from_slice(entry.name);
+            values.push(EQUAL);
+            values.extend_from_slice(entry.value);
+            values.push(NUL);
+        }
+        Ok(Some(values))
+    }
+
     pub(super) fn names(&self, section: Option<&[u16]>) -> Result<Option<Vec<u16>>, u32> {
         let section = if let Some(name) = section {
             let Some(section) = self.find(name) else {

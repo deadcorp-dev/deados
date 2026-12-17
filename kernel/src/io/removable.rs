@@ -1,10 +1,12 @@
-//! Root-port USB storage changes, serialized on the desktop BSP.
+//! USB storage changes, serialized on the desktop BSP.
 //! Retire old letters and partition loans before admitting replacements.
 use super::{DEVICE_CAPACITY, DataVolume, Devices};
 use crate::{
     drivers::{
+        ehci,
         serial::Serial,
         storage::{DATA_DISKS, Disk},
+        xhci,
     },
     init::files::SystemVolume,
 };
@@ -20,13 +22,68 @@ use deados_kernel::{
     registry::Registry,
 };
 
+// Keep the original xHCI slot numbers stable. EHCI devices use separate
+// boot-only slots and never reuse an address after removal.
+const TOTAL: usize = SLOTS + ehci::HOSTS * ehci::DRIVES;
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Xhci(&'a xhci::Host, usize),
+    Ehci(&'a ehci::Host, usize),
+}
+impl Source<'_> {
+    fn open(self, connection: u64, writes: bool) -> Result<Disk, &'static str> {
+        match self {
+            Self::Xhci(h, i) => h.open(i, connection, writes).map(Disk::Usb),
+            Self::Ehci(h, i) => h.open(i, connection, writes).map(Disk::Ehci),
+        }
+    }
+    fn eject(self, connection: u64) -> Result<(), &'static str> {
+        match self {
+            Self::Xhci(h, i) => h.eject(i, connection),
+            Self::Ehci(h, i) => h.eject(i, connection),
+        }
+    }
+}
+
+fn sources<'a>(
+    opening: bool,
+    usb: &'a Option<(DeviceId, xhci::Host)>,
+    ehci: &'a [Option<(DeviceId, ehci::Host)>; ehci::HOSTS],
+) -> ([u64; TOTAL], [Option<Source<'a>>; TOTAL]) {
+    let mut connections = [0; TOTAL];
+    let mut ready = [None; TOTAL];
+    if let Some((_, host)) = usb {
+        let (slots, idle) = host.connections();
+        connections[..SLOTS].copy_from_slice(&slots);
+        // Only opening a disk needs the control pipe. Eject invalidates the loan.
+        if idle || !opening {
+            for (i, entry) in ready[..SLOTS].iter_mut().enumerate() {
+                *entry = Some(Source::Xhci(host, i));
+            }
+        }
+    }
+    for (n, controller) in ehci.iter().enumerate() {
+        let Some((_, host)) = controller else {
+            continue;
+        };
+        for (i, address) in host.connections().into_iter().enumerate() {
+            let at = SLOTS + n * ehci::DRIVES + i;
+            connections[at] = address;
+            ready[at] = Some(Source::Ehci(host, i));
+        }
+    }
+    (connections, ready)
+}
+
 const _: () = assert!(VOLUME_SLOTS <= u8::BITS as usize);
 
 #[derive(Default)]
 pub(crate) struct Removable {
-    bindings: [Option<Binding>; SLOTS],
+    bindings: [Option<Binding>; TOTAL],
     pub(crate) notify: bool,
     pub(crate) fat32_writes: bool,
+    pub(crate) lab_ehci_writes: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -58,15 +115,16 @@ impl Devices {
             .enumerate()
             .find_map(|(i, b)| b.filter(|b| b.letters & (1 << n) != 0).map(|b| (i, b)))
             .ok_or(50u32)?;
-        let (_, host) = self.usb.as_ref().ok_or(21u32)?;
-        if binding.retry_at.is_some() || host.connections().0[index] != binding.connection {
+        let (connections, sources) = sources(false, &self.usb, &self.ehci);
+        let source = sources[index].ok_or(21u32)?;
+        if binding.retry_at.is_some() || connections[index] != binding.connection {
             return Err(21);
         }
         storage
             .store
             .get_mut()
             .prepare_eject(binding.letters, files)?;
-        host.eject(index, binding.connection).map_err(|_| 21u32)
+        source.eject(binding.connection).map_err(|_| 21u32)
     }
 
     pub(crate) fn sync_storage(
@@ -77,8 +135,7 @@ impl Devices {
         registry: &Registry<'static, 2>,
         now: u64,
     ) {
-        let Some((_, host)) = &self.usb else { return };
-        let (connections, ready) = host.connections();
+        let (connections, ready) = sources(true, &self.usb, &self.ehci);
         let stores = storage.store.get_mut();
         for (index, binding) in self.removable.bindings.iter_mut().enumerate() {
             let Some(old) = binding.as_mut() else {
@@ -121,10 +178,8 @@ impl Devices {
             );
             *binding = None;
         }
-        if !ready {
-            return;
-        }
         for (index, connection) in connections.into_iter().enumerate() {
+            let Some(source) = ready[index] else { continue };
             if connection == 0 || self.removable.bindings[index].is_some() {
                 continue;
             }
@@ -146,8 +201,12 @@ impl Devices {
                 .discover(name.as_str(), "DEADOS\\USB_BULK_DISK", &[])
                 .expect("reserved USB disk node");
             let result = self.manager.start(id, registry, "usbstor", || {
-                host.open(index, connection, self.removable.fat32_writes)
-                    .map(|d| Some(Disk::Usb(d)))
+                source
+                    .open(connection, match source {
+                        Source::Ehci(..) => self.removable.lab_ehci_writes,
+                        Source::Xhci(..) => self.removable.fat32_writes,
+                    })
+                    .map(Some)
                     .map_err(|reason| {
                         let _ = writeln!(
                             Serial::emergency(),

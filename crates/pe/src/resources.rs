@@ -123,9 +123,40 @@ impl<'a, R: Fn(u32, usize) -> Option<&'a [u8]>> Resources<'a, R> {
     pub fn names(
         &self,
         kind: Name<'_>,
+        visit: impl FnMut(ResourceName<'_>) -> bool,
+    ) -> Result<bool, Error> {
+        self.visit_names(self.branch(0, kind, Error::TypeNotFound)?, visit)
+    }
+
+    pub fn types(&self, visit: impl FnMut(ResourceName<'_>) -> bool) -> Result<bool, Error> {
+        self.visit_names(0, visit)
+    }
+
+    pub fn languages(
+        &self,
+        kind: Name<'_>,
+        name: Name<'_>,
+        mut visit: impl FnMut(u16) -> bool,
+    ) -> Result<bool, Error> {
+        let kind = self.branch(0, kind, Error::TypeNotFound)?;
+        let table = self.branch(kind, name, Error::NameNotFound)?;
+        let (start, count) = self.entries(table)?;
+        for i in 0..count {
+            let item = self.meta(start + i * 8, 8)?;
+            let id = u16::try_from(dword(item, 0)).map_err(|_| Error::Malformed)?;
+            self.leaf(dword(item, 4))?;
+            if !visit(id) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn visit_names(
+        &self,
+        table: u32,
         mut visit: impl FnMut(ResourceName<'_>) -> bool,
     ) -> Result<bool, Error> {
-        let table = self.branch(0, kind, Error::TypeNotFound)?;
         let (start, count) = self.entries(table)?;
         for i in 0..count {
             let item = self.meta(start + i * 8, 8)?;

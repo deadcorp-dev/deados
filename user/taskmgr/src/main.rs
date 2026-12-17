@@ -892,6 +892,7 @@ unsafe extern "system" fn dialog(window: Handle, msg: u32, wp: usize, lp: isize)
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(window, 16, lp);
+            gui::program_icon(window, &program::TASKS);
             let parts = [85i32, 157, -1];
             if SendMessageW(
                 child(window, STATUS),
@@ -1103,6 +1104,7 @@ unsafe extern "system" fn dialog(window: Handle, msg: u32, wp: usize, lp: isize)
                 GetSysColorBrush(15) as isize
             }
             WM_DESTROY => {
+                gui::release_caption_icon(window);
                 KillTimer(window, TIMER);
                 0
             }

@@ -12,10 +12,20 @@ pub use deados_bindings::{
     ExitProcess, FindClose, FindData as FindDataW, FindFirstFileW, FindNextFileW,
     FreeEnvironmentStringsW, GetCommandLineW, GetEnvironmentStringsW, GetLastError, Handle,
 };
+mod calendar;
+mod format;
+mod jump;
+mod locale;
+mod locks;
 mod memory;
+mod numeric;
+mod paths;
 mod policy;
 mod seh;
 mod signals;
+mod stdlib;
+mod streams;
+mod strings;
 pub use memory::*;
 pub use policy::{
     __set_app_type, __setusermatherr, _amsg_exit, _set_error_mode, abort, set_terminate, sqrt,
@@ -57,10 +67,18 @@ pub unsafe extern "system" fn DeadosCrtInitialize(
                 if command.is_null() {
                     return 0;
                 }
+                if args::attach().is_err() {
+                    return 0;
+                }
+                locks::attach();
+                calendar::start();
+                streams::attach();
                 _wcmdln = command.cast_mut();
             }
             0 => {
                 termination::detach();
+                streams::detach();
+                locks::detach();
                 args::cleanup();
                 _wcmdln = ptr::null_mut();
             }

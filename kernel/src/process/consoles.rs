@@ -122,6 +122,27 @@ impl World {
                 self.consoles.used[slot] -= len;
                 Ok(len as u32)
             }
+            6 => {
+                if a == 0 || b == 0 {
+                    return Err(INVALID);
+                }
+                let owner = self.consoles.owner[slot].ok_or(BAD)?;
+                let mut ids = [0u32; SLOTS];
+                let mut count = 0;
+                for (i, attached) in self.consoles.owner.iter().enumerate() {
+                    if *attached == Some(owner) {
+                        ids[count] = self.pids[i];
+                        count += 1;
+                    }
+                }
+                if count as u64 <= b {
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(ids.as_ptr().cast::<u8>(), count * 4)
+                    };
+                    self.copy_to_user(slot, a, bytes).map_err(|_| FAULT)?;
+                }
+                Ok(count as u32)
+            }
             _ => Err(INVALID),
         }
     }

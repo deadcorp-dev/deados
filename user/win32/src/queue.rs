@@ -202,6 +202,9 @@ pub unsafe extern "system" fn GetWindowDC(window: Handle) -> Handle {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetDCEx(window: Handle, region: Handle, flags: u32) -> Handle {
+    if window == update::DESKTOP && region == 0 && flags & !3 == 0 {
+        return unsafe { GetDC(window) };
+    }
     if window == 0 || region != 0 || flags & !3 != 0 {
         unsafe { SetLastError(50) };
         return 0;
@@ -278,4 +281,14 @@ pub unsafe extern "system" fn MsgWaitForMultipleObjects(
     mask: u32,
 ) -> u32 {
     unsafe { MsgWaitForMultipleObjectsEx(count, handles, timeout, mask, u32::from(all != 0)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PostThreadMessageA(
+    thread: u32,
+    message: u32,
+    wp: usize,
+    lp: isize,
+) -> i32 {
+    unsafe { PostThreadMessageW(thread, message, wp, lp) }
 }

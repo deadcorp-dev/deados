@@ -45,6 +45,7 @@ impl Session<'_> {
             .blit(bytes, layout, blit)
             .map_err(|_| Error::InvalidParameter)?;
         if copied != 0 {
+            self.windows[index].as_mut().unwrap().unpainted = false;
             let r = blit
                 .target
                 .clipped((client.right as u32, client.bottom as u32))

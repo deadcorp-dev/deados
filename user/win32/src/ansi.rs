@@ -133,6 +133,54 @@ pub unsafe extern "system" fn GetEnvironmentVariableA(
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ExpandEnvironmentStringsA(
+    source: *const u8,
+    out: *mut u8,
+    cap: u32,
+) -> u32 {
+    let text = convert!(source, 0);
+    let needed = unsafe { crate::ExpandEnvironmentStringsW(optional(&text), ptr::null_mut(), 0) };
+    if needed == 0 {
+        return 0;
+    }
+    // On Windows 26100 with ACP 1252 the ANSI query and short-buffer
+    // paths require one byte beyond the terminated expansion.
+    if cap <= needed {
+        if cap != 0 && !out.is_null() {
+            unsafe { out.write(0) };
+        }
+        return needed + 1;
+    }
+    if out.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let mut expanded = Vec::new();
+    if expanded.try_reserve_exact(needed as usize).is_err() {
+        unsafe { SetLastError(8) };
+        return 0;
+    }
+    expanded.resize(needed as usize, 0);
+    let actual = unsafe {
+        crate::ExpandEnvironmentStringsW(text.as_ptr(), expanded.as_mut_ptr(), needed)
+    };
+    if actual == 0 {
+        return 0;
+    }
+    if actual > needed {
+        unsafe { SetLastError(122) };
+        return 0;
+    }
+    // Each UTF-16 unit, including each surrogate and the final NUL,
+    // produces one byte in this profile.
+    for (i, &unit) in expanded[..actual as usize].iter().enumerate() {
+        let byte = char::from_u32(u32::from(unit)).map_or(b'?', encode_scalar);
+        unsafe { out.add(i).write(byte) };
+    }
+    actual
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetEnvironmentVariableA(name: *const u8, value: *const u8) -> i32 {
     let name = convert!(name, 0);
     let value = convert!(value, 0);
@@ -393,32 +441,7 @@ pub unsafe extern "system" fn RegQueryValueExA(
         if status != 0 {
             return status;
         }
-        let string = matches!(ty, 1 | 2 | 7);
-        if string && bytes & 1 != 0 {
-            return 13;
-        }
-        let units = &buffer[..bytes as usize / 2];
-        let length = if string { encoded(units).count() as u32 } else { bytes };
-        if !kind.is_null() {
-            kind.write(ty);
-        }
-        let capacity = if data.is_null() { 0 } else { size.read() };
-        if !size.is_null() {
-            size.write(length);
-        }
-        if !data.is_null() {
-            if capacity < length {
-                return 234;
-            }
-            if string {
-                for (offset, byte) in encoded(units).enumerate() {
-                    data.add(offset).write(byte);
-                }
-            } else {
-                ptr::copy_nonoverlapping(buffer.as_ptr().cast(), data, length as usize);
-            }
-        }
-        0
+        copy_registry_value(&buffer, bytes, ty, kind, data, size)
     }
 }
 
@@ -486,7 +509,9 @@ pub unsafe extern "system" fn SystemParametersInfoA(
     data: *mut c_void,
     flags: u32,
 ) -> i32 {
-    // The font and nonclient metric records require ANSI-specific layouts.
+    if action == 0x29 {
+        return unsafe { crate::forms::ansi_nonclient(param, data) };
+    }
     if !matches!(action, 3 | 0x68 | 0x70 | 0x4a | 0x200a | 0x30) {
         unsafe { SetLastError(50) };
         return 0;
@@ -528,4 +553,102 @@ pub unsafe extern "system" fn VerQueryValueA(
         return 0;
     }
     unsafe { crate::file_version::VerQueryValueW(block, optional(&key), value, len) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RemoveDirectoryA(path: *const u8) -> i32 {
+    let path = convert!(path, 0);
+    unsafe { crate::RemoveDirectoryW(optional(&path)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CopyFileA(source: *const u8, target: *const u8, exclusive: i32) -> i32 {
+    let source = convert!(source, 0);
+    let target = convert!(target, 0);
+    unsafe { crate::files::CopyFileW(optional(&source), optional(&target), exclusive) }
+}
+
+unsafe fn copy_registry_value(
+    buffer: &[u16],
+    bytes: u32,
+    ty: u32,
+    kind: *mut u32,
+    data: *mut u8,
+    size: *mut u32,
+) -> i32 {
+    unsafe {
+        let string = matches!(ty, 1 | 2 | 7);
+        if string && bytes & 1 != 0 {
+            return 13;
+        }
+        let units = &buffer[..bytes as usize / 2];
+        let length = if string {
+            encoded(units).count() as u32
+        } else {
+            bytes
+        };
+        if !kind.is_null() {
+            kind.write(ty);
+        }
+        let capacity = if data.is_null() { 0 } else { size.read() };
+        if !size.is_null() {
+            size.write(length);
+        }
+        if !data.is_null() {
+            if capacity < length {
+                return 234;
+            }
+            if string {
+                for (offset, byte) in encoded(units).enumerate() {
+                    data.add(offset).write(byte);
+                }
+            } else {
+                ptr::copy_nonoverlapping(buffer.as_ptr().cast(), data, length as usize);
+            }
+        }
+        0
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegEnumValueA(
+    key: Handle,
+    index: u32,
+    name: *mut u8,
+    count: *mut u32,
+    reserved: *mut u32,
+    kind: *mut u32,
+    data: *mut u8,
+    size: *mut u32,
+) -> i32 {
+    if name.is_null() || count.is_null() || !reserved.is_null() || !data.is_null() && size.is_null()
+    {
+        return 87;
+    }
+    let mut label = [0u16; 513];
+    let mut len = label.len() as u32;
+    let mut buffer = [0u16; deados_abi::registry::MAX_DATA / 2];
+    let mut bytes = core::mem::size_of_val(&buffer) as u32;
+    let mut ty = 0;
+    unsafe {
+        let status = crate::advapi::RegEnumValueW(
+            key,
+            index,
+            label.as_mut_ptr(),
+            &mut len,
+            reserved,
+            &mut ty,
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        );
+        if status != 0 {
+            return status;
+        }
+        let text = &label[..len as usize];
+        let cap = count.read();
+        if encoded(text).count() >= cap as usize {
+            return 234;
+        }
+        count.write(copy(text, name, cap));
+        copy_registry_value(&buffer, bytes, ty, kind, data, size)
+    }
 }

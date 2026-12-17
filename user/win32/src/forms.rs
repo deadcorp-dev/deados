@@ -121,22 +121,22 @@ pub unsafe extern "system" fn FindWindowW(class: *const u16, title: *const u16) 
 }
 
 #[repr(C)]
-struct NonClientMetrics {
+struct NonClientMetrics<F = abi::LogicalFont> {
     size: u32,
     border: i32,
     scroll_width: i32,
     scroll_height: i32,
     caption_width: i32,
     caption_height: i32,
-    caption: abi::LogicalFont,
+    caption: F,
     small_width: i32,
     small_height: i32,
-    small: abi::LogicalFont,
+    small: F,
     menu_width: i32,
     menu_height: i32,
-    menu: abi::LogicalFont,
-    status: abi::LogicalFont,
-    message: abi::LogicalFont,
+    menu: F,
+    status: F,
+    message: F,
     padded_border: i32,
 }
 const _: () = {
@@ -145,6 +145,49 @@ const _: () = {
     assert!(core::mem::offset_of!(NonClientMetrics, message) == 408);
     assert!(core::mem::offset_of!(NonClientMetrics, padded_border) == 500);
 };
+
+fn nonclient<F: Copy>(param: u32, font: F, caption: F) -> NonClientMetrics<F> {
+    NonClientMetrics {
+        size: param,
+        border: 1,
+        scroll_width: 16,
+        scroll_height: 16,
+        caption_width: abi::CAPTION_BUTTON_WIDTH,
+        caption_height: abi::CAPTION_HEIGHT,
+        caption,
+        small_width: abi::CAPTION_BUTTON_WIDTH,
+        small_height: abi::CAPTION_HEIGHT,
+        small: font,
+        menu_width: abi::MENU_BAR_HEIGHT,
+        menu_height: abi::MENU_BAR_HEIGHT,
+        menu: font,
+        status: font,
+        message: font,
+        padded_border: 0,
+    }
+}
+
+pub(super) unsafe fn ansi_nonclient(param: u32, data: *mut c_void) -> i32 {
+    type Metrics = NonClientMetrics<bitmap::FontA>;
+    const _: () = {
+        assert!(size_of::<Metrics>() == 344);
+        assert!(core::mem::offset_of!(Metrics, message) == 280);
+        assert!(core::mem::offset_of!(Metrics, padded_border) == 340);
+    };
+    if data.is_null() || !matches!(param, 340 | 344)
+        || unsafe { data.cast::<u32>().read_unaligned() } != param
+    {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let font = desktop_font();
+    let caption = abi::LogicalFont { weight: 700, ..font };
+    let metrics = nonclient(param, bitmap::FontA::from_logical(&font), bitmap::FontA::from_logical(&caption));
+    unsafe {
+        core::ptr::copy_nonoverlapping((&raw const metrics).cast::<u8>(), data.cast(), param as usize);
+    }
+    1
+}
 
 fn desktop_font() -> abi::LogicalFont {
     let mut face = [0; 32];
@@ -214,24 +257,7 @@ pub unsafe extern "system" fn SystemParametersInfoW(
             unsafe { SetLastError(87) };
             return 0;
         }
-        let metrics = NonClientMetrics {
-            size: param,
-            border: 1,
-            scroll_width: 16,
-            scroll_height: 16,
-            caption_width: abi::CAPTION_BUTTON_WIDTH,
-            caption_height: abi::CAPTION_HEIGHT,
-            caption: abi::LogicalFont { weight: 700, ..font },
-            small_width: abi::CAPTION_BUTTON_WIDTH,
-            small_height: abi::CAPTION_HEIGHT,
-            small: font,
-            menu_width: abi::MENU_BAR_HEIGHT,
-            menu_height: abi::MENU_BAR_HEIGHT,
-            menu: font,
-            status: font,
-            message: font,
-            padded_border: 0,
-        };
+        let metrics = nonclient(param, font, abi::LogicalFont { weight: 700, ..font });
         unsafe {
             core::ptr::copy_nonoverlapping(
                 (&raw const metrics).cast::<u8>(),
@@ -311,4 +337,11 @@ pub unsafe extern "system" fn MessageBoxIndirectW(
         return 0;
     };
     unsafe { MessageBoxW(p.owner as Handle, text, caption, p.style) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetShellWindow() -> Handle {
+    // Explorer owns the desktop icon surface. GetDesktopWindow returns
+    // the session surface even before Explorer starts.
+    u32::try_from(native(abi::SHELL_HOST, abi::SHELL_DESKTOP, 0, 0)).unwrap_or(0) as Handle
 }

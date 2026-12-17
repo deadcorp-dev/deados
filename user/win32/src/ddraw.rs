@@ -26,6 +26,8 @@ unsafe impl Sync for Method {}
 macro_rules! table {
     ($($f:ident),*) => { [$(Method($f as *const ())),*] };
 }
+mod palette;
+use palette::create_palette;
 mod surface;
 // Keep the number of pointer-width arguments exact for x86 stdcall.
 unsafe extern "system" fn no1(_: usize) -> i32 {
@@ -52,6 +54,7 @@ struct Device {
     exclusive: AtomicBool,
     mode: AtomicU32,
     primary: AtomicBool,
+    resized: AtomicUsize,
 }
 unsafe fn object<T>(value: T, out: *mut *mut T) -> i32 {
     let p = unsafe { alloc(Layout::new::<T>()) }.cast::<T>();
@@ -92,6 +95,7 @@ pub unsafe extern "system" fn DirectDrawCreate(
                 exclusive: AtomicBool::new(false),
                 mode: AtomicU32::new(0),
                 primary: AtomicBool::new(false),
+                resized: AtomicUsize::new(0),
             },
             out.cast(),
         )
@@ -121,19 +125,24 @@ unsafe extern "system" fn add(p: *mut Device) -> u32 {
 unsafe extern "system" fn release(p: *mut Device) -> u32 {
     let n = unsafe { (*p).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
     if n == 0 {
-        unsafe { destroy(p) }
+        unsafe {
+            restore(p);
+            destroy(p)
+        }
     }
     n
 }
 fn rgb(bits: u32) -> PixelFormat {
-    let (red, green, blue) = if bits == 16 {
+    let (red, green, blue) = if bits == 8 {
+        (0, 0, 0)
+    } else if bits == 16 {
         (0xf800, 0x7e0, 0x1f)
     } else {
         (0xff0000, 0xff00, 0xff)
     };
     PixelFormat {
         size: 32,
-        flags: 0x40,
+        flags: if bits == 8 { 0x60 } else { 0x40 },
         bits,
         red,
         green,
@@ -159,17 +168,20 @@ fn current() -> SurfaceDesc {
         ..Default::default()
     }
 }
-// Exclusive applications render to a private 16-bit display inside their
+// Exclusive applications render to a private indexed or 16-bit display inside their
 // existing top-level window. The desktop compositor stays in native colour.
 const MODES: &[(u32, u32)] = &[(640, 480), (800, 600), (1024, 768)];
-fn software(width: u32, height: u32) -> SurfaceDesc {
+fn mode_id(w: u32, h: u32, bits: u32) -> u32 {
+    (u32::from(bits == 8) << 31) | (w << 16) | h
+}
+fn software(width: u32, height: u32, bits: u32) -> SurfaceDesc {
     SurfaceDesc {
         size: size_of::<SurfaceDesc>() as u32,
         flags: 0x4100e,
         width,
         height,
-        pitch: (2 * width) as i32,
-        format: rgb(16),
+        pitch: (bits / 8 * width) as i32,
+        format: rgb(bits),
         refresh: 60,
         ..Default::default()
     }
@@ -179,7 +191,11 @@ fn display(p: &Device) -> SurfaceDesc {
     if mode == 0 {
         current()
     } else {
-        software(mode >> 16, mode & 65535)
+        software(
+            (mode >> 16) & 32767,
+            mode & 65535,
+            if mode >> 31 != 0 { 8 } else { 16 },
+        )
     }
 }
 unsafe extern "system" fn mode(p: *mut Device, out: *mut SurfaceDesc) -> i32 {
@@ -201,7 +217,11 @@ unsafe extern "system" fn enumerate(
     if flags & !1 != 0 {
         return UNSUPPORTED;
     }
-    for mut d in core::iter::once(current()).chain(MODES.iter().map(|&(w, h)| software(w, h))) {
+    for mut d in core::iter::once(current()).chain(
+        MODES
+            .iter()
+            .flat_map(|&(w, h)| [software(w, h, 16), software(w, h, 8)]),
+    ) {
         if let Some(test) = unsafe { filter.as_ref() } {
             if test.size != d.size {
                 return INVALID;
@@ -232,11 +252,13 @@ unsafe extern "system" fn cooperative(p: *mut Device, window: Handle, flags: u32
         return INVALID;
     }
     let device = unsafe { &*p };
+    if !exclusive || window != device.window.load(Ordering::Acquire) {
+        unsafe {
+            restore(p);
+        }
+    }
     device.window.store(window, Ordering::Release);
     device.exclusive.store(exclusive, Ordering::Release);
-    if !exclusive {
-        device.mode.store(0, Ordering::Release)
-    }
     0
 }
 unsafe extern "system" fn set_mode(p: *mut Device, w: u32, h: u32, bits: u32) -> i32 {
@@ -244,17 +266,47 @@ unsafe extern "system" fn set_mode(p: *mut Device, w: u32, h: u32, bits: u32) ->
     if !device.exclusive.load(Ordering::Acquire) {
         return dd(225);
     }
-    if bits != 16 || !MODES.contains(&(w, h)) {
+    if !matches!(bits, 8 | 16) || !MODES.contains(&(w, h)) {
         return dd(120);
     }
     if device.primary.load(Ordering::Acquire) {
         return dd(430);
     }
-    device.mode.store((w << 16) | h, Ordering::Release);
+    // A desktop-sized borderless popup would otherwise cover unrelated
+    // windows outside the virtual display. Keep the display origin at (0,0)
+    // for clients using screen coordinates for mouse input.
+    let window = device.window.load(Ordering::Acquire);
+    let mut bounds = crate::Rect::default();
+    let desktop = current();
+    if window != 0
+        && (device.resized.load(Ordering::Acquire) == window
+            || (unsafe { crate::GetWindowLongW(window, -16) } as u32 & 0xc0c00000 == 0x80000000
+                && unsafe { crate::GetWindowRect(window, &mut bounds) } != 0
+                && (bounds.left, bounds.top, bounds.right, bounds.bottom)
+                    == (0, 0, desktop.width as i32, desktop.height as i32)
+                && (w, h) != (desktop.width, desktop.height)))
+    {
+        if unsafe { crate::MoveWindow(window, 0, 0, w as i32, h as i32, 1) } == 0 {
+            return UNSUPPORTED;
+        }
+        device.resized.store(window, Ordering::Release);
+    }
+    device.mode.store(mode_id(w, h, bits), Ordering::Release);
     0
 }
 unsafe extern "system" fn restore(p: *mut Device) -> i32 {
-    unsafe { (*p).mode.store(0, Ordering::Release) };
+    let device = unsafe { &*p };
+    device.mode.store(0, Ordering::Release);
+    let window = device.resized.swap(0, Ordering::AcqRel);
+    if window != 0 && unsafe { crate::IsWindow(window) } != 0 {
+        let desktop = current();
+        if unsafe {
+            crate::MoveWindow(window, 0, 0, desktop.width as i32, desktop.height as i32, 1)
+        } == 0
+        {
+            return UNSUPPORTED;
+        }
+    }
     0
 }
 static DEVICE: [Method; 23] = table!(
@@ -263,7 +315,7 @@ static DEVICE: [Method; 23] = table!(
     release,
     no1,
     no4,
-    no5,
+    create_palette,
     create,
     no3,
     enumerate,

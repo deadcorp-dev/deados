@@ -1,4 +1,4 @@
-# DeadOS 0.1.471
+# DeadOS 0.1.597
 
 Copyright (c) 2026 Patrik Nilsson.
 
@@ -34,3 +34,18 @@ FreeType and Google's font-rs, as described in crates/truetype/src/raster.rs.
 
 Generated boot images include Rust runtime notices under licenses/rust/.
 Legacy GRUB images also include GNU GRUB notices under licenses/grub/.
+
+## Mesa demos
+
+The Gears scene in `user/gears/src/scene.rs` adapts Brian Paul's
+`src/xdemos/glxgears.c` from [mesa-demos 9.0.0](https://deb.debian.org/debian/pool/main/m/mesa-demos/mesa-demos_9.0.0.orig.tar.gz).
+The Rust port uses a Win32 window, WGL and the mono rendering path.
+See [the license](licenses/mesa-demos/LICENSE.txt).
+
+## Intel 6300 wireless diagnostics
+
+The native Rust driver uses public Intel and OpenBSD interface declarations.
+See [interface notices](licenses/iwl6300/INTERFACES.txt). Intel's optional
+unmodified iwlwifi-6000-4.ucode is distributed separately under
+[Intel's terms](licenses/iwl6300/LICENCE.iwlwifi_firmware). The standard
+build does not bundle it.

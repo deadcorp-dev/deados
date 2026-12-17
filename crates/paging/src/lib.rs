@@ -1047,16 +1047,32 @@ impl<'a, T> Builder<'a, T> {
     /// frame. The caller has retired all CPUs and retains both capabilities;
     /// failures leave the original leaf untouched.
     pub fn privatize(&mut self, address: u64, expected: u64, physical: u64) -> Result<(), Error> {
+        self.replace_frame(address, expected, physical, Protection::WriteCopy, Protection::ReadWrite)
+    }
+
+    /// Detach a read-only data loan without publishing writable access.
+    pub fn replace_readonly(&mut self, address: u64, expected: u64, physical: u64) -> Result<(), Error> {
+        self.replace_frame(address, expected, physical, Protection::Read, Protection::Read)
+    }
+
+    fn replace_frame(
+        &mut self,
+        address: u64,
+        expected: u64,
+        physical: u64,
+        before: Protection,
+        after: Protection,
+    ) -> Result<(), Error> {
         self.validate_frame(physical)?;
         if !self.profile.page(address) || physical == expected {
             return Err(Error::Address);
         }
         let old = self.translate(address)?;
-        if old.physical != expected || old.protection != Protection::WriteCopy {
+        if old.physical != expected || old.protection != before {
             return Err(Error::AlreadyMapped);
         }
         let (table, slot) = self.leaf_index(address)?;
-        self.write(table, slot, physical | Protection::ReadWrite.flags());
+        self.write(table, slot, physical | after.flags());
         Ok(())
     }
 

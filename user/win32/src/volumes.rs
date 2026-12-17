@@ -3,7 +3,7 @@
 use crate::*;
 mod discovery;
 mod information;
-pub(crate) use information::object;
+pub(crate) use information::{GetFinalPathNameByHandleW, object};
 fn query(letter: u16) -> Option<abi::VolumeQuery> {
     let mut info = abi::VolumeQuery::default();
     (unsafe {
@@ -298,4 +298,63 @@ pub unsafe extern "system" fn CreateSymbolicLinkW(
         return space_error(123) as u8;
     }
     space_error(unsafe { link_volume(link) }.err().unwrap_or(50)) as u8
+}
+
+// Volume names come from the mounted filesystem. No label transaction exists.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetVolumeLabelW(root: *const u16, _label: *const u16) -> i32 {
+    if !root.is_null() && unsafe { crate::GetDriveTypeW(root) } == 1 {
+        unsafe { crate::SetLastError(3) }
+    } else {
+        unsafe { crate::SetLastError(50) }
+    }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetVolumeLabelA(root: *const u8, label: *const u8) -> i32 {
+    let (Ok(root), Ok(label)) = (unsafe { crate::ansi::wide(root) }, unsafe {
+        crate::ansi::wide(label)
+    }) else {
+        unsafe { crate::SetLastError(87) };
+        return 0;
+    };
+    unsafe { SetVolumeLabelW(crate::ansi::optional(&root), crate::ansi::optional(&label)) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateHardLinkA(
+    link: *const u8,
+    target: *const u8,
+    security: *mut core::ffi::c_void,
+) -> i32 {
+    let mut a = [0u16; 260];
+    let mut b = [0u16; 260];
+    for (src, dst) in [(link, &mut a), (target, &mut b)] {
+        if src.is_null() {
+            return space_error(87);
+        }
+        if unsafe { crate::MultiByteToWideChar(0, 0, src, -1, dst.as_mut_ptr(), 260) } == 0 {
+            return 0;
+        }
+    }
+    unsafe { CreateHardLinkW(a.as_ptr(), b.as_ptr(), security) }
+}
+// These volumes have no link-name enumerator. No find handle is issued.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindFirstFileNameW(
+    name: *const u16,
+    flags: u32,
+    n: *mut u32,
+    buf: *mut u16,
+) -> usize {
+    if name.is_null() || n.is_null() || buf.is_null() || flags != 0 {
+        space_error(87);
+    } else if unsafe { GetFileAttributesW(name) } != u32::MAX {
+        space_error(50);
+    }
+    usize::MAX
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FindNextFileNameW(_find: usize, _n: *mut u32, _buf: *mut u16) -> i32 {
+    space_error(6)
 }

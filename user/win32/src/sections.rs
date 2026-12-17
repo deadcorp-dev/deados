@@ -5,6 +5,15 @@ use core::{ffi::c_void, ptr};
 use deados_abi as abi;
 use deados_bindings::ntdll::{ObjectAttributes, UnicodeString};
 
+const _: () = {
+    let width = size_of::<usize>();
+    assert!(size_of::<ObjectAttributes>() == 6 * width);
+    assert!(core::mem::offset_of!(ObjectAttributes, object_name) == 2 * width);
+    assert!(core::mem::offset_of!(ObjectAttributes, security_descriptor) == 4 * width);
+    assert!(size_of::<UnicodeString>() == 2 * width);
+    assert!(core::mem::offset_of!(UnicodeString, buffer) == width);
+};
+
 unsafe fn call(op: u64, a: u64, b: u64) -> i32 {
     unsafe { ntdll::invoke(abi::SECTION_SERVICE, op, a, b, 0, 0, 0) }
 }
@@ -64,7 +73,7 @@ pub unsafe extern "system" fn NtMapViewOfSection(
 ) -> i32 {
     let request = abi::SectionMap {
         section: section as u64,
-        process: process as u64,
+        process: crate::arch::signed(process),
         base: base as u64,
         zero_bits: zero_bits as u64,
         commit_size: commit_size as u64,
@@ -79,7 +88,7 @@ pub unsafe extern "system" fn NtMapViewOfSection(
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtUnmapViewOfSection(process: Handle, base: *const c_void) -> i32 {
-    unsafe { call(3, process as u64, base as u64) }
+    unsafe { call(3, crate::arch::signed(process), base as u64) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -182,7 +191,7 @@ pub unsafe extern "system" fn CreateFileMappingW(
             unsafe { SetLastError(87) };
             return 0;
         }
-        if unsafe { (*attrs).inherit } != 0 || cfg!(target_pointer_width = "32") {
+        if unsafe { (*attrs).inherit } != 0 {
             unsafe { SetLastError(50) };
             return 0;
         }
@@ -369,4 +378,53 @@ pub unsafe extern "system" fn FlushViewOfFile(base: *const c_void, bytes: usize)
         failed(status);
         0
     }
+}
+
+// Query the same PE classification used by the loader, without mapping or
+// executing the image, resolving imports, or running initialization.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetBinaryTypeW(name: *const u16, output: *mut u32) -> i32 {
+    if name.is_null() || output.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let file = unsafe { crate::files::open(name, 0x80000000, 7, ptr::null(), 3, 0, 0) };
+    if file == Handle::MAX {
+        return 0;
+    }
+    let mut section = 0;
+    let status = unsafe {
+        NtCreateSection(&mut section, 1, ptr::null(), ptr::null(), 2, 0x01000000, file)
+    };
+    unsafe { ntdll::NtClose(file) };
+    if status < 0 {
+        failed(status);
+        return 0;
+    }
+    let mut info = core::mem::MaybeUninit::<abi::SectionImageInformation>::uninit();
+    let status = unsafe {
+        NtQuerySection(
+            section,
+            abi::SECTION_IMAGE_INFORMATION_CLASS,
+            info.as_mut_ptr().cast(),
+            size_of::<abi::SectionImageInformation>(),
+            ptr::null_mut(),
+        )
+    };
+    unsafe { ntdll::NtClose(section) };
+    if status < 0 {
+        failed(status);
+        return 0;
+    }
+    let info = unsafe { info.assume_init() };
+    let kind = match (info.machine, info.image_characteristics & 0x2002) {
+        (0x8664, 2) => 6,
+        (0x14c, 2) => 0,
+        _ => {
+            unsafe { SetLastError(193) };
+            return 0;
+        }
+    };
+    unsafe { output.write_unaligned(kind) };
+    1
 }

@@ -512,7 +512,35 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
                     0
                 }
             };
-            if item.flags & 8 != 0 {
+            let mark = item.checks[usize::from(item.flags & 8 != 0)];
+            if mark != 0 {
+                crate::bitmap::menu_mark(mark, |dx, dy, color| {
+                    let x = 13 + dx;
+                    let y = (rect.top + rect.bottom) / 2 + dy;
+                    if (0..current.width).contains(&x) && (rect.top..rect.bottom).contains(&y)
+                        && (0..current.height).contains(&y)
+                    {
+                        pixels[(y * current.width + x) as usize] = color;
+                    }
+                });
+            } else if item.flags & (super::RADIO | 8) == super::RADIO | 8 {
+                let y = (rect.top + rect.bottom) / 2;
+                for row in -2i32..=2 {
+                    let inset = i32::from(row.abs() == 2);
+                    fill(
+                        &mut pixels,
+                        current.width,
+                        current.height,
+                        Rect {
+                            left: 11 + inset,
+                            top: y + row,
+                            right: 16 - inset,
+                            bottom: y + row + 1,
+                        },
+                        ink,
+                    );
+                }
+            } else if item.flags & 8 != 0 {
                 let y = (rect.top + rect.bottom) / 2;
                 for step in 0..3 {
                     fill(

@@ -393,3 +393,326 @@ pub unsafe extern "system" fn RegSetValueW(
     }
     rc
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegEnumKeyExW(
+    key: Handle,
+    index: u32,
+    name: *mut u16,
+    count: *mut u32,
+    reserved: *mut u32,
+    class: *mut u16,
+    class_size: *mut u32,
+    last_write: *mut u64,
+) -> i32 {
+    if name.is_null() || count.is_null() || !reserved.is_null() {
+        return 87;
+    }
+    if !class.is_null() || !class_size.is_null() || !last_write.is_null() {
+        return 50;
+    }
+    let mut r = request(key);
+    r.kind = index;
+    let status = call(ENUM, key, &mut r);
+    if status != 0 {
+        return status;
+    }
+    unsafe {
+        if r.units >= count.read() || r.units as usize > r.name.len() {
+            return 234;
+        }
+        ptr::copy_nonoverlapping(r.name.as_ptr(), name, r.units as usize);
+        name.add(r.units as usize).write(0);
+        count.write(r.units);
+    }
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegGetValueW(
+    key: Handle,
+    subkey: *const u16,
+    name: *const u16,
+    flags: u32,
+    kind: *mut u32,
+    data: *mut u8,
+    size: *mut u32,
+) -> i32 {
+    if !data.is_null() && size.is_null() {
+        return 87;
+    }
+    let capacity = if data.is_null() { 0 } else { unsafe { size.read() } };
+    let finish = |status| {
+        if status != 0 && flags & 0x20000000 != 0 && capacity != 0 {
+            unsafe { ptr::write_bytes(data, 0, capacity as usize) };
+        }
+        status
+    };
+    let types = flags & 0xffff;
+    if flags & !0x3003ffff != 0 || flags & 0x30000 == 0x30000
+        || types != 0xffff && types & 4 != 0 && flags & 0x10000000 == 0 {
+        return finish(87);
+    }
+    let mut target = key;
+    let open = !subkey.is_null() && unsafe { subkey.read() } != 0;
+    if open {
+        if flags & 0x30000 != 0 {
+            return finish(50);
+        }
+        let rc = unsafe { RegOpenKeyExW(key, subkey, 0, 1, &mut target) };
+        if rc != 0 {
+            return finish(rc);
+        }
+    }
+    // Reserve room for missing string terminators. Never copy a partial
+    // value to the caller, even during expansion or type rejection.
+    let mut stored = [0u16; MAX_DATA / 2 + 2];
+    let mut n = MAX_DATA as u32;
+    let mut ty = 0;
+    let rc = unsafe {
+        RegQueryValueExW(target, name, ptr::null_mut(), &mut ty, stored.as_mut_ptr().cast(), &mut n)
+    };
+    if open {
+        unsafe { RegCloseKey(target) };
+    }
+    if rc != 0 {
+        return finish(rc);
+    }
+    let mut expanded = [0u16; 4096];
+    let mut source = stored.as_ptr();
+    if matches!(ty, 1 | 2 | 7) {
+        if n % 2 != 0 {
+            return finish(13);
+        }
+        let units = n as usize / 2;
+        if units == 0 || stored[units - 1] != 0 {
+            n += 2;
+        }
+        if ty == 7 && (n < 4 || stored[n as usize / 2 - 2] != 0) {
+            n += 2;
+        }
+        if ty == 2 && flags & 0x10000000 == 0 {
+            let units = unsafe {
+                crate::process::ExpandEnvironmentStringsW(source, expanded.as_mut_ptr(), expanded.len() as u32)
+            };
+            if units == 0 {
+                return finish(unsafe { crate::GetLastError() } as i32);
+            }
+            if units as usize > expanded.len() {
+                return finish(50);
+            }
+            ty = 1;
+            n = units * 2;
+            source = expanded.as_ptr();
+        }
+    }
+    unsafe {
+        if !kind.is_null() {
+            kind.write(ty);
+        }
+        if !size.is_null() {
+            size.write(n);
+        }
+    }
+    let mask = match ty {
+        0..=4 => 1 << ty,
+        7 => 32,
+        11 => 64,
+        _ => 0,
+    };
+    if types != 0 && types != 0xffff && types & mask == 0 {
+        return finish(1630);
+    }
+    if ty == 3 && (types == 0x18 && n != 4 || types == 0x48 && n != 8) {
+        return finish(1629);
+    }
+    if !data.is_null() {
+        if n > capacity {
+            return finish(234);
+        }
+        unsafe { ptr::copy_nonoverlapping(source.cast(), data, n as usize) };
+    }
+    0
+}
+
+// The local session has no credential store. No credential data is
+// consumed, allocated or retained.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredReadW(_: *const u16, _: u32, _: u32, _: *mut *mut c_void) -> i32 {
+    failure(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredWriteW(_: *const c_void, _: u32) -> i32 {
+    failure(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredDeleteW(_: *const u16, _: u32, _: u32) -> i32 {
+    failure(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredFree(memory: *mut c_void) {
+    if !memory.is_null() {
+        failure(87);
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegQueryInfoKeyW(
+    key: Handle,
+    class: *mut u16,
+    class_size: *mut u32,
+    reserved: *mut u32,
+    subkeys: *mut u32,
+    max_subkey: *mut u32,
+    max_class: *mut u32,
+    values: *mut u32,
+    max_name: *mut u32,
+    max_data: *mut u32,
+    security_size: *mut u32,
+    last_write: *mut u64,
+) -> i32 {
+    if !reserved.is_null() || (!class.is_null() && class_size.is_null()) {
+        return 87;
+    }
+    // The registry service exposes names and value lengths, but does not
+    // provide security descriptor sizes, timestamps or key classes.
+    if !class.is_null()
+        || !class_size.is_null()
+        || !max_class.is_null()
+        || !security_size.is_null()
+        || !last_write.is_null()
+    {
+        return 50;
+    }
+    let mut r = request(key);
+    let mut children = 0;
+    let mut longest = 0;
+    if !subkeys.is_null() || !max_subkey.is_null() {
+        loop {
+            r.kind = children;
+            match call(ENUM, key, &mut r) {
+                0 => {}
+                259 => break,
+                e => return e,
+            }
+            children += 1;
+            longest = longest.max(r.units);
+        }
+    }
+    let mut entries = 0;
+    let mut name = 0;
+    let mut bytes = 0;
+    if !values.is_null()
+        || !max_name.is_null()
+        || !max_data.is_null()
+        || (subkeys.is_null() && max_subkey.is_null())
+    {
+        loop {
+            r.kind = entries;
+            r.options = 1;
+            r.size = 0;
+            match call(ENUM_VALUE, key, &mut r) {
+                0 => {}
+                259 => break,
+                e => return e,
+            }
+            entries += 1;
+            name = name.max(r.units);
+            bytes = bytes.max(r.size);
+        }
+    }
+    for (out, v) in [
+        (subkeys, children),
+        (max_subkey, longest),
+        (values, entries),
+        (max_name, name),
+        (max_data, bytes),
+    ] {
+        if !out.is_null() {
+            unsafe { out.write(v) };
+        }
+    }
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegFlushKey(_key: Handle) -> i32 {
+    // The registry provider does not expose a hive flush operation.
+    50
+}
+
+// No persistent ACL writer or CryptoAPI key verification service.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetFileSecurityW(
+    _path: *const u16,
+    _info: u32,
+    _descriptor: *const c_void,
+) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptVerifySignatureW(
+    _hash: Handle,
+    _signature: *const u8,
+    _size: u32,
+    _key: Handle,
+    _description: *const u16,
+    _flags: u32,
+) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+
+#[repr(C)]
+pub struct ValueEntry {
+    name: *mut u16,
+    len: u32,
+    data: usize,
+    kind: u32,
+}
+const _: () = {
+    assert!(size_of::<ValueEntry>() == 4 * size_of::<usize>());
+    assert!(core::mem::offset_of!(ValueEntry, data) == 2 * size_of::<usize>());
+};
+// A single registry service call snapshots both value and type. Reading
+// several independently would violate the API's atomic snapshot contract.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegQueryMultipleValuesW(
+    key: Handle,
+    entries: *mut ValueEntry,
+    count: u32,
+    buffer: *mut u16,
+    total: *mut u32,
+) -> i32 {
+    if entries.is_null() || count == 0 || total.is_null() {
+        return 87;
+    }
+    if count != 1 {
+        return 50;
+    }
+    let cap = unsafe { total.read() };
+    if buffer.is_null() && cap != 0 {
+        return 87;
+    }
+    let mut req = request(key);
+    if !unsafe { capture(&mut req, (*entries).name) } {
+        return 206;
+    }
+    req.size = req.data.len() as u32;
+    let status = call(QUERY, key, &mut req);
+    if status != 0 {
+        return status;
+    }
+    unsafe {
+        total.write(req.size);
+        if buffer.is_null() || cap < req.size {
+            return 234;
+        }
+        ptr::copy_nonoverlapping(req.data.as_ptr(), buffer.cast(), req.size as usize);
+        (*entries).len = req.size;
+        (*entries).data = buffer as usize;
+        (*entries).kind = req.kind;
+    }
+    0
+}

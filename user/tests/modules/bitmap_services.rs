@@ -217,6 +217,50 @@ unsafe fn verify(dc: Handle) {
         );
     }
 }
+
+unsafe extern "system" fn upload(_: *mut c_void) -> u32 {
+    unsafe {
+        // Keep the worker's DC and bitmap entirely separate from the window DC.
+        let dc = CreateCompatibleDC(null_mut());
+        let header = BitmapInfoHeader::top_down_32(800, 600);
+        let mut pixels = null_mut();
+        let image = CreateDIBSection(dc, &header, 0, &mut pixels, null_mut(), 0);
+        require(!dc.is_null() && !image.is_null() && !pixels.is_null(), 35);
+        let old = SelectObject(dc, image);
+        require(!old.is_null(), 36);
+        for _ in 0..6 {
+            require(BitBlt(dc, 0, 0, 800, 600, dc, 0, 0, 0xcc0020) != 0, 37);
+        }
+        require(
+            SelectObject(dc, old) == image && DeleteObject(image) != 0 && DeleteDC(dc) != 0,
+            38,
+        );
+    }
+    0
+}
+
+unsafe fn concurrent_paint(window: Handle) {
+    unsafe {
+        let worker = CreateThread(null(), 0, Some(upload), null_mut(), 0, null_mut());
+        require(!worker.is_null(), 39);
+        loop {
+            let mut paint: PaintStruct = core::mem::zeroed();
+            require(!BeginPaint(window, &mut paint).is_null(), 40);
+            require(EndPaint(window, &paint) != 0, 41);
+            let status = WaitForSingleObject(worker, 1);
+            if status == 0 {
+                break;
+            }
+            require(status == 258, 42);
+        }
+        let mut exit = 1;
+        require(
+            GetExitCodeThread(worker, &mut exit) != 0 && exit == 0 && CloseHandle(worker) != 0,
+            43,
+        );
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn start() -> ! {
     unsafe {
@@ -260,6 +304,7 @@ pub extern "C" fn start() -> ! {
         require(!dc.is_null(), 4);
         verify(dc);
         require(ReleaseDC(w, dc) != 0, 5);
+        concurrent_paint(w);
         if interactive {
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
                 if m.message == 0x100 && m.wparam == 75 {

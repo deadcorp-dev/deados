@@ -54,7 +54,7 @@ pub unsafe extern "system" fn GetFileTime(
 pub unsafe extern "system" fn GetFileType(file: Handle) -> u32 {
     match crate::channels::kind(file) {
         1 | 2 => return 3,
-        3 => return 2,
+        3 | 4 => return 2,
         _ => {}
     }
     if crate::console::owns_handle(file) {
@@ -134,6 +134,9 @@ pub unsafe extern "system" fn SetFileInformationByHandle(
     data: *const c_void,
     bytes: u32,
 ) -> i32 {
+    if class == 3 {
+        return unsafe { super::transfer::rename_by_handle(file, data, bytes) };
+    }
     let (native, size) = match class {
         0 => (4, 40),
         4 => (13, 1),

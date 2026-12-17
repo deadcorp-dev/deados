@@ -77,7 +77,7 @@ impl FramePool {
     }
 }
 
-const FILES: usize = fs::FILES + foreign::NAMESPACE_SLOTS;
+const FILES: usize = fs::MAX_FILES + foreign::NAMESPACE_SLOTS;
 const NO_MEMORY: u32 = 0xc000009a;
 // Keep one DOSFS bank's worth of page metadata inline per identity.
 // Larger foreign files borrow an additional physical allocation. Indices contain

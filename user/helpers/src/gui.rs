@@ -330,6 +330,10 @@ pub fn owner_button_text(item: &DrawItem, text: &str, color: u32) {
     }
 }
 
+pub fn program_icon(window: Handle, art: &deados_branding::program::Art) -> bool {
+    caption_icon(window, &art.rows, art.palette)
+}
+
 /// Build a small icon from caller-owned original pixel artwork. The bitmap
 /// is a standard bottom-up RT_ICON image; USER copies it on creation.
 pub fn caption_icon(window: Handle, art: &[&str; 16], palette: &[(u8, u32)]) -> bool {

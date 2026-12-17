@@ -1,6 +1,6 @@
 //! IDirect3DDevice9 and its implicit swap chain. A device owns one
 //! back buffer and presents it to its window through GDI. Exclusive
-//! full-screen mode, depth-stencil buffers and additional swap chains are
+//! full-screen mode and additional swap chains are
 //! unsupported.
 use super::raster::{self, Vertex};
 use super::resource::{self, Image, Level, Owner, Resource};
@@ -20,7 +20,25 @@ pub(super) unsafe fn lock(device: *mut Device) -> Guard {
     unsafe { Guard::new(&raw const (*device).lock) }
 }
 
+/// Source binding. Several streams may retain the same buffer.
+#[derive(Clone, Copy, Default)]
+struct Stream {
+    buffer: *mut Resource,
+    offset: u32,
+    stride: u32,
+}
+
+impl Stream {
+    unsafe fn clear(device: *mut Device, slot: usize) {
+        let old = unsafe { core::mem::take(&mut (*device).streams[slot]) };
+        unsafe {
+            resource::unbind(old.buffer);
+        }
+    }
+}
+
 pub(super) struct State {
+    frequencies: [u32; STREAMS],
     pub(super) render: [u32; 256],
     pub(super) stage: [[u32; 33]; 8],
     pub(super) sampler: [[u32; 14]; 16],
@@ -29,8 +47,10 @@ pub(super) struct State {
     pub(super) transforms: Vec<Matrix>,
     pub(super) viewport: Viewport,
     pub(super) scissor: Rect,
-    pub(super) fvf: u32,
-    material: Material,
+    pub(super) material: Material,
+    pub(super) lights: [lighting::Slot; lighting::COUNT],
+    pub(super) constants: shader::PixelConstants,
+    pub(super) vertex_constants: shader::VertexConstants,
 }
 
 #[repr(C)]
@@ -53,16 +73,24 @@ pub(crate) struct Device {
     behavior: u32,
     pub(super) state: State,
     pub(super) textures: [*mut Resource; 16],
-    pub(super) stream: *mut Resource,
-    pub(super) stream_offset: u32,
-    pub(super) stream_stride: u32,
+    streams: [Stream; STREAMS],
+    indices: *mut Resource,
+    pub(super) shader: *mut shader::Shader<false>,
+    pub(super) vertex_shader: *mut shader::Shader<true>,
+    pub(super) declaration: *mut declaration::Declaration,
     pub(super) target: *mut Level,
+    pub(super) depth: *mut Level,
     in_scene: bool,
     software: bool,
     pub(super) memory: usize,
+    pub(super) managed_memory: usize,
+    /// Default-pool resources with external references and live queries.
     pub(super) defaults: u32,
+    pub(super) samples: u32,
+    pub(super) queries_lost: bool,
     last_present: i64,
     pub(super) scratch: Vec<Vertex>,
+    pub(super) coverage: deados_softgl::CoverageSource,
     present: Vec<u32>,
 }
 
@@ -73,6 +101,7 @@ fn float(value: f32) -> u32 {
 /// Documented initial values of every state the pipeline reads, and of
 /// the commonly queried ones it ignores.
 fn defaults(state: &mut State, width: u32, height: u32) {
+    state.frequencies.fill(1);
     let r = &mut state.render;
     *r = [0; 256];
     for (index, value) in [
@@ -150,8 +179,10 @@ fn defaults(state: &mut State, width: u32, height: u32) {
         sampler[10] = 1; // MAXANISOTROPY
     }
     state.transforms.fill(Matrix::IDENTITY);
-    state.fvf = 0;
     state.material = Material::default();
+    state.lights.fill(lighting::Slot::default());
+    state.vertex_constants = [[0.0; 4]; 256];
+    state.constants = [[0.0; 4]; 32];
     full(state, width, height);
 }
 
@@ -193,7 +224,7 @@ unsafe fn settle(p: &mut PresentParameters, focus: Handle) -> Result<(), i32> {
     {
         return Err(INVALID);
     }
-    if p.enable_auto_depth_stencil != 0 {
+    if p.enable_auto_depth_stencil != 0 && !depth_format(p.auto_depth_stencil_format) {
         return Err(NOT_AVAILABLE);
     }
     if p.back_buffer_format == FMT_UNKNOWN {
@@ -271,6 +302,7 @@ pub(super) unsafe fn create(
             focus,
             behavior,
             state: State {
+                frequencies: [1; STREAMS],
                 render: [0; 256],
                 stage: [[0; 33]; 8],
                 sampler: [[0; 14]; 16],
@@ -282,26 +314,46 @@ pub(super) unsafe fn create(
                     right: 0,
                     bottom: 0,
                 },
-                fvf: 0,
                 material: Material::default(),
+                lights: Default::default(),
+                constants: [[0.0; 4]; 32],
+                vertex_constants: [[0.0; 4]; 256],
             },
             textures: [ptr::null_mut(); 16],
-            stream: ptr::null_mut(),
-            stream_offset: 0,
-            stream_stride: 0,
+            streams: [Stream::default(); STREAMS],
+            indices: ptr::null_mut(),
+            declaration: ptr::null_mut(),
+            shader: ptr::null_mut(),
+            vertex_shader: ptr::null_mut(),
             target: ptr::null_mut(),
+            depth: ptr::null_mut(),
             in_scene: false,
             software: processing == 0x20,
             memory: 0,
+            managed_memory: 0,
             defaults: 0,
+            samples: 0,
+            queries_lost: false,
             last_present: 0,
             scratch: Vec::new(),
+            coverage: crate::graphics_api::coverage::provider::<
+                { crate::graphics_api::coverage::D3D9 },
+            >(),
             present: Vec::new(),
         });
-        let d = &mut *this;
-        d.target = &raw mut d.back;
-        defaults(&mut d.state, p.back_buffer_width, p.back_buffer_height);
+        (*this).target = &raw mut (*this).back;
         add_d3d(d3d);
+        let depth = match resource::auto_depth(this, &p) {
+            Ok(depth) => depth,
+            Err(e) => {
+                destroy(this);
+                return e;
+            }
+        };
+        let d = &mut *this;
+        defaults(&mut d.state, p.back_buffer_width, p.back_buffer_height);
+        d.depth = depth;
+        d.state.render[7] = u32::from(!depth.is_null());
         params.write_unaligned(p);
         out.write(this);
     }
@@ -331,17 +383,24 @@ unsafe fn destroy(this: *mut Device) {
 }
 unsafe fn unbind_all(this: *mut Device) {
     unsafe {
+        shader::Shader::replace(this, &mut (*this).vertex_shader, ptr::null_mut());
+        shader::Shader::replace(this, &mut (*this).shader, ptr::null_mut());
+        declaration::Declaration::replace(this, &mut (*this).declaration, ptr::null_mut());
         let textures = core::mem::replace(&mut (*this).textures, [ptr::null_mut(); 16]);
         for texture in textures {
             resource::unbind(texture);
         }
-        let stream = core::mem::replace(&mut (*this).stream, ptr::null_mut());
-        (*this).stream_offset = 0;
-        (*this).stream_stride = 0;
-        resource::unbind(stream);
+        for i in 0..STREAMS {
+            Stream::clear(this, i);
+        }
+        resource::unbind(core::mem::replace(&mut (*this).indices, ptr::null_mut()));
         let back = &raw mut (*this).back;
         let target = core::mem::replace(&mut (*this).target, back);
         resource::unbind(Level::resource(target));
+        let depth = core::mem::replace(&mut (*this).depth, ptr::null_mut());
+        if !depth.is_null() {
+            resource::unbind(Level::resource(depth));
+        }
     }
 }
 
@@ -443,17 +502,16 @@ unsafe extern "system" fn chain_count(_: *mut Device) -> u32 {
     1
 }
 
-/// Reset drops every device binding first, as SDL and other callers rely
-/// on, then fails while application-held default-pool resources remain.
+/// Only external references block reset. Device-only bindings are
+/// released when both new surfaces have been allocated successfully.
 unsafe extern "system" fn reset(this: *mut Device, params: *mut PresentParameters) -> i32 {
     if params.is_null() {
         return INVALID;
     }
     unsafe {
         let _guard = lock(this);
-        unbind_all(this);
-        (*this).in_scene = false;
         if (*this).defaults != 0 || (*this).image.locked {
+            (*this).queries_lost = true;
             return INVALID;
         }
         let mut p = params.read_unaligned();
@@ -468,10 +526,21 @@ unsafe extern "system" fn reset(this: *mut Device, params: *mut PresentParameter
             Ok(image) => image,
             Err(e) => return e,
         };
+        // Allocate both replacements before retiring the old bindings.
+        let depth = match resource::auto_depth(this, &p) {
+            Ok(depth) => depth,
+            Err(e) => return e,
+        };
+        unbind_all(this);
         let d = &mut *this;
+        d.in_scene = false;
+        d.samples = 0;
+        d.queries_lost = false;
+        d.depth = depth;
         d.image = image;
         d.params = p;
         defaults(&mut d.state, p.back_buffer_width, p.back_buffer_height);
+        d.state.render[7] = u32::from(!depth.is_null());
         params.write_unaligned(p);
     }
     OK
@@ -645,7 +714,11 @@ unsafe extern "system" fn get_gamma(_: *mut Device, _: u32, out: *mut GammaRamp)
 
 unsafe extern "system" fn set_target(this: *mut Device, index: u32, surface: *mut Level) -> i32 {
     unsafe {
-        if index != 0 || surface.is_null() || Level::usage(surface) & USAGE_RENDERTARGET == 0 {
+        if index != 0
+            || surface.is_null()
+            || Level::device(surface) != this
+            || Level::usage(surface) & USAGE_RENDERTARGET == 0
+        {
             return INVALID;
         }
         let _guard = lock(this);
@@ -674,15 +747,37 @@ unsafe extern "system" fn get_target(this: *mut Device, index: u32, out: *mut *m
     }
     OK
 }
-unsafe extern "system" fn set_depth(_: *mut Device, surface: *mut Level) -> i32 {
-    if surface.is_null() { OK } else { INVALID }
+unsafe extern "system" fn set_depth(this: *mut Device, surface: *mut Level) -> i32 {
+    unsafe {
+        let _guard = lock(this);
+        if !surface.is_null() {
+            if Level::device(surface) != this || Level::usage(surface) != USAGE_DEPTHSTENCIL {
+                return INVALID;
+            }
+            // Bind first so a self-assignment cannot retire the resource.
+            resource::bind(Level::resource(surface));
+        }
+        let old = core::mem::replace(&mut (*this).depth, surface);
+        if !old.is_null() {
+            resource::unbind(Level::resource(old));
+        }
+    }
+    OK
 }
-unsafe extern "system" fn get_depth(_: *mut Device, out: *mut *mut Level) -> i32 {
+unsafe extern "system" fn get_depth(this: *mut Device, out: *mut *mut Level) -> i32 {
     if out.is_null() {
         return INVALID;
     }
-    unsafe { out.write(ptr::null_mut()) };
-    NOT_FOUND
+    unsafe {
+        let _guard = lock(this);
+        let depth = (*this).depth;
+        out.write(depth);
+        if depth.is_null() {
+            return NOT_FOUND;
+        }
+        resource::surface_add(depth);
+    }
+    OK
 }
 unsafe extern "system" fn begin_scene(this: *mut Device) -> i32 {
     let _guard = unsafe { lock(this) };
@@ -708,12 +803,12 @@ unsafe extern "system" fn clear(
     rects: *const Rect,
     flags: u32,
     color: u32,
-    _z: f32,
-    _stencil: u32,
+    z: f32,
+    stencil: u32,
 ) -> i32 {
     unsafe {
         let _guard = lock(this);
-        raster::clear(this, count, rects, flags, color)
+        raster::clear(this, count, rects, flags, color, z, stencil)
     }
 }
 
@@ -852,7 +947,8 @@ unsafe extern "system" fn set_texture(
     }
     unsafe {
         if !texture.is_null()
-            && ((*texture).kind != RTYPE_TEXTURE
+            && ((*texture).device != this
+                || (*texture).kind != RTYPE_TEXTURE
                 || !matches!((*texture).pool, POOL_DEFAULT | POOL_MANAGED))
         {
             return INVALID;
@@ -971,6 +1067,146 @@ unsafe extern "system" fn set_patch_mode(_: *mut Device, segments: f32) -> i32 {
 unsafe extern "system" fn get_patch_mode(_: *mut Device) -> f32 {
     0.0
 }
+unsafe extern "system" fn set_indices(this: *mut Device, indices: *mut Resource) -> i32 {
+    unsafe {
+        let _guard = lock(this);
+        if !indices.is_null() && ((*indices).device != this || (*indices).kind != RTYPE_INDEXBUFFER)
+        {
+            return INVALID;
+        }
+        resource::bind(indices);
+        resource::unbind(core::mem::replace(&mut (*this).indices, indices));
+    }
+    OK
+}
+
+unsafe extern "system" fn get_indices(this: *mut Device, out: *mut *mut Resource) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        let _guard = lock(this);
+        let current = (*this).indices;
+        if !current.is_null() {
+            resource::add(current);
+        }
+        out.write(current);
+    }
+    OK
+}
+
+fn stream_offset(offset: u32, start: u32, stride: usize) -> Option<usize> {
+    (start as usize)
+        .checked_mul(stride)?
+        .checked_add(offset as usize)
+}
+
+/// Check each stream referenced by the declaration under the device lock.
+/// The final vertex needs its attributes, not the stride's trailing gap.
+/// Zero stride broadcasts one record, regardless of the starting index.
+unsafe fn bound_streams(
+    device: *mut Device,
+    first: u32,
+    count: usize,
+    instances: usize,
+) -> Option<[raster::Input; STREAMS]> {
+    unsafe {
+        let d = &*device;
+        let format = &d.declaration.as_ref()?.value.format;
+        let mut inputs = [raster::Input::default(); STREAMS];
+        for (i, &size) in format.sizes.iter().enumerate() {
+            if size == 0 {
+                continue;
+            }
+            let stream = d.streams[i];
+            let buffer = stream.buffer.as_ref()?;
+            let stride = stream.stride as usize;
+            if buffer.locks != 0 || (stride != 0 && stride < size) {
+                return None;
+            }
+            let setting = d.state.frequencies[i];
+            let indexed = d.state.frequencies[0] != 1;
+            if i != 0 && setting & 0x4000_0000 != 0 {
+                return None;
+            }
+            let span = frequency::window(
+                setting,
+                indexed,
+                first,
+                count,
+                instances,
+                stream.offset,
+                stride,
+                size,
+                buffer.bytes.len(),
+            )?;
+            inputs[i] = raster::Input {
+                data: buffer.bytes.as_ptr().add(span.start),
+                stride,
+                divisor: span.divisor,
+            };
+        }
+        Some(inputs)
+    }
+}
+
+unsafe extern "system" fn draw_indexed(
+    this: *mut Device,
+    kind: u32,
+    base: i32,
+    minimum: u32,
+    vertices: u32,
+    start: u32,
+    count: u32,
+) -> i32 {
+    let Some(needed) = raster::vertex_count(kind, count) else {
+        return INVALID;
+    };
+    if kind == 1 {
+        return INVALID;
+    }
+    let Ok(first) = u32::try_from(i64::from(base) + i64::from(minimum)) else {
+        return INVALID;
+    };
+    // SAFETY: both resources belong to this locked device. Verify the
+    // complete index range and vertex window before passing their addresses
+    // to the synchronous rasterizer, which checks each individual index.
+    unsafe {
+        let _guard = lock(this);
+        let Some(indices) = (*this).indices.as_ref() else {
+            return INVALID;
+        };
+        let Some(instances) = frequency::instances(
+            (*this).state.frequencies[0],
+            !(*this).vertex_shader.is_null(),
+            count,
+        ) else {
+            return INVALID;
+        };
+        let Some(streams) = bound_streams(this, first, vertices as usize, instances) else {
+            return INVALID;
+        };
+        if indices.locks != 0 {
+            return INVALID;
+        }
+        let wide = indices.buffer_format == FMT_INDEX32;
+        let size = if wide { 4 } else { 2 };
+        let available = indices.bytes.len() / size;
+        if start as usize > available || needed > available - start as usize {
+            return INVALID;
+        }
+        let source = raster::Source {
+            instance: 0,
+            streams,
+            vertices: vertices as usize,
+            minimum: minimum as usize,
+            indices: indices.bytes.as_ptr().add(start as usize * size),
+            wide,
+        };
+        raster::draw(this, kind, count, source, instances)
+    }
+}
+
 unsafe extern "system" fn draw_primitive(
     this: *mut Device,
     kind: u32,
@@ -979,25 +1215,24 @@ unsafe extern "system" fn draw_primitive(
 ) -> i32 {
     unsafe {
         let _guard = lock(this);
-        let stream = (*this).stream;
-        let stride = (*this).stream_stride as usize;
-        if stream.is_null() || stride == 0 {
+        let Some(vertices) = raster::vertex_count(kind, count) else {
+            return INVALID;
+        };
+        if (*this).state.frequencies[0] != 1 {
             return INVALID;
         }
-        let bytes = &(*stream).bytes;
-        let offset = (*this).stream_offset as usize + start as usize * stride;
-        if offset > bytes.len() {
+        let Some(streams) = bound_streams(this, start, vertices, 1) else {
             return INVALID;
-        }
-        let available = (bytes.len() - offset) / stride;
+        };
         let source = raster::Source {
-            data: bytes.as_ptr().add(offset),
-            stride,
-            vertices: available,
+            instance: 0,
+            streams,
+            vertices,
+            minimum: 0,
             indices: ptr::null(),
             wide: false,
         };
-        raster::draw(this, kind, count, &source)
+        raster::draw(this, kind, count, source, 1)
     }
 }
 unsafe extern "system" fn draw_primitive_up(
@@ -1009,26 +1244,30 @@ unsafe extern "system" fn draw_primitive_up(
 ) -> i32 {
     unsafe {
         let _guard = lock(this);
-        if data.is_null() || stride == 0 {
+        if (*this).state.frequencies[0] != 1 || data.is_null() || stride == 0 {
             return INVALID;
         }
         // The caller supplies exactly the vertices that the count needs.
         let Some(needed) = raster::vertex_count(kind, count) else {
             return INVALID;
         };
+        if needed
+            .checked_mul(stride as usize)
+            .is_none_or(|n| n > isize::MAX as usize)
+        {
+            return INVALID;
+        }
         let source = raster::Source {
-            data,
-            stride: stride as usize,
+            instance: 0,
+            streams: raster::Input::single(data, stride),
             vertices: needed,
+            minimum: 0,
             indices: ptr::null(),
             wide: false,
         };
-        let result = raster::draw(this, kind, count, &source);
+        let result = raster::draw(this, kind, count, source, 1);
         // Documented: user-pointer draws leave stream 0 unbound.
-        let stream = core::mem::replace(&mut (*this).stream, ptr::null_mut());
-        (*this).stream_offset = 0;
-        (*this).stream_stride = 0;
-        resource::unbind(stream);
+        Stream::clear(this, 0);
         result
     }
 }
@@ -1046,46 +1285,37 @@ unsafe extern "system" fn draw_indexed_up(
     unsafe {
         let _guard = lock(this);
         // D3DFMT_INDEX16 or D3DFMT_INDEX32.
-        if data.is_null() || indices.is_null() || stride == 0 || !matches!(format, 101 | 102) {
+        if (*this).state.frequencies[0] != 1
+            || data.is_null()
+            || indices.is_null()
+            || stride == 0
+            || !matches!(format, FMT_INDEX16 | FMT_INDEX32)
+        {
+            return INVALID;
+        }
+        let Some(offset) = stream_offset(0, min_index, stride as usize) else {
+            return INVALID;
+        };
+        if (vertices as usize)
+            .checked_mul(stride as usize)
+            .and_then(|n| n.checked_add(offset))
+            .is_none_or(|n| n > isize::MAX as usize)
+        {
             return INVALID;
         }
         let source = raster::Source {
-            data,
-            stride: stride as usize,
-            vertices: min_index as usize + vertices as usize,
+            instance: 0,
+            streams: raster::Input::single(data.wrapping_add(offset), stride),
+            vertices: vertices as usize,
+            minimum: min_index as usize,
             indices,
-            wide: format == 102,
+            wide: format == FMT_INDEX32,
         };
-        let result = raster::draw(this, kind, count, &source);
-        let stream = core::mem::replace(&mut (*this).stream, ptr::null_mut());
-        (*this).stream_offset = 0;
-        (*this).stream_stride = 0;
-        resource::unbind(stream);
+        let result = raster::draw(this, kind, count, source, 1);
+        Stream::clear(this, 0);
+        resource::unbind(core::mem::replace(&mut (*this).indices, ptr::null_mut()));
         result
     }
-}
-unsafe extern "system" fn set_declaration(_: *mut Device, declaration: usize) -> i32 {
-    if declaration == 0 { OK } else { INVALID }
-}
-unsafe extern "system" fn set_fvf(this: *mut Device, fvf: u32) -> i32 {
-    unsafe {
-        let _guard = lock(this);
-        (*this).state.fvf = fvf;
-    }
-    OK
-}
-unsafe extern "system" fn get_fvf(this: *mut Device, out: *mut u32) -> i32 {
-    unsafe {
-        let _guard = lock(this);
-        write(out, (*this).state.fvf)
-    }
-}
-// No programmable stages exist; only the fixed-function null object.
-unsafe extern "system" fn set_null(_: *mut Device, object: usize) -> i32 {
-    if object == 0 { OK } else { INVALID }
-}
-unsafe extern "system" fn get_null(_: *mut Device, out: *mut usize) -> i32 {
-    unsafe { write(out, 0) }
 }
 unsafe extern "system" fn set_stream(
     this: *mut Device,
@@ -1095,18 +1325,25 @@ unsafe extern "system" fn set_stream(
     stride: u32,
 ) -> i32 {
     unsafe {
-        if stream != 0
+        if stream as usize >= STREAMS
             || offset % 4 != 0
-            || (!buffer.is_null() && (*buffer).kind != RTYPE_VERTEXBUFFER)
+            || stride > 255
+            || (!buffer.is_null()
+                && ((*buffer).device != this || (*buffer).kind != RTYPE_VERTEXBUFFER))
         {
             return INVALID;
         }
         let _guard = lock(this);
-        let old = core::mem::replace(&mut (*this).stream, buffer);
-        (*this).stream_offset = offset;
-        (*this).stream_stride = stride;
+        let old = core::mem::replace(
+            &mut (*this).streams[stream as usize],
+            Stream {
+                buffer,
+                offset,
+                stride,
+            },
+        );
         resource::bind(buffer);
-        resource::unbind(old);
+        resource::unbind(old.buffer);
     }
     OK
 }
@@ -1117,41 +1354,41 @@ unsafe extern "system" fn get_stream(
     offset: *mut u32,
     stride: *mut u32,
 ) -> i32 {
-    if stream != 0 || buffer.is_null() || offset.is_null() || stride.is_null() {
+    if stream as usize >= STREAMS || buffer.is_null() || offset.is_null() || stride.is_null() {
         return INVALID;
     }
     unsafe {
         let _guard = lock(this);
-        let current = (*this).stream;
+        let selected = (*this).streams[stream as usize];
+        let current = selected.buffer;
         if !current.is_null() {
             resource::add(current);
         }
         buffer.write(current);
-        offset.write((*this).stream_offset);
-        stride.write((*this).stream_stride);
+        offset.write(selected.offset);
+        stride.write(selected.stride);
     }
     OK
 }
-unsafe extern "system" fn set_frequency(_: *mut Device, stream: u32, setting: u32) -> i32 {
-    if stream == 0 && setting == 1 {
-        OK
-    } else {
-        INVALID
-    }
-}
-unsafe extern "system" fn get_frequency(_: *mut Device, stream: u32, out: *mut u32) -> i32 {
-    if stream != 0 {
+unsafe extern "system" fn set_frequency(this: *mut Device, stream: u32, setting: u32) -> i32 {
+    if stream as usize >= STREAMS || !frequency::valid(stream, setting) {
         return INVALID;
     }
-    unsafe { write(out, 1) }
-}
-unsafe extern "system" fn create_query(_: *mut Device, _: u32, out: *mut usize) -> i32 {
-    if !out.is_null() {
-        unsafe { out.write(0) };
+    unsafe {
+        let _guard = lock(this);
+        (*this).state.frequencies[stream as usize] = setting;
     }
-    NOT_AVAILABLE
+    OK
 }
-
+unsafe extern "system" fn get_frequency(this: *mut Device, stream: u32, out: *mut u32) -> i32 {
+    if stream as usize >= STREAMS {
+        return INVALID;
+    }
+    unsafe {
+        let _guard = lock(this);
+        write(out, (*this).state.frequencies[stream as usize])
+    }
+}
 static DEVICE_METHODS: [Method; 119] = [
     Method(query as _),
     Method(add as _),
@@ -1179,10 +1416,10 @@ static DEVICE_METHODS: [Method; 119] = [
     Method(resource::create_texture as _),
     Method(no10 as _), // CreateVolumeTexture
     Method(no8 as _),  // CreateCubeTexture
-    Method(resource::create_vertex_buffer as _),
-    Method(no7 as _), // CreateIndexBuffer
+    Method(resource::create_buffer::<false> as _),
+    Method(resource::create_buffer::<true> as _),
     Method(resource::create_render_target as _),
-    Method(no9 as _), // CreateDepthStencilSurface
+    Method(resource::create_depth as _),
     Method(resource::update_surface as _),
     Method(resource::update_texture as _),
     Method(resource::render_target_data as _),
@@ -1204,10 +1441,10 @@ static DEVICE_METHODS: [Method; 119] = [
     Method(get_viewport as _),
     Method(set_material as _),
     Method(get_material as _),
-    Method(no3 as _), // SetLight
-    Method(no3 as _), // GetLight
-    Method(no3 as _), // LightEnable
-    Method(no3 as _), // GetLightEnable
+    Method(lighting::set as _),
+    Method(lighting::get as _),
+    Method(lighting::enable as _),
+    Method(lighting::enabled as _),
     Method(no3 as _), // SetClipPlane: MaxUserClipPlanes is zero
     Method(no3 as _), // GetClipPlane
     Method(set_render_state as _),
@@ -1235,20 +1472,20 @@ static DEVICE_METHODS: [Method; 119] = [
     Method(set_patch_mode as _),
     Method(get_patch_mode as _),
     Method(draw_primitive as _),
-    Method(no7 as _), // DrawIndexedPrimitive: no index buffers
+    Method(draw_indexed as _),
     Method(draw_primitive_up as _),
     Method(draw_indexed_up as _),
     Method(no7 as _), // ProcessVertices
-    Method(no3 as _), // CreateVertexDeclaration
-    Method(set_declaration as _),
-    Method(no2 as _), // GetVertexDeclaration
-    Method(set_fvf as _),
-    Method(get_fvf as _),
-    Method(no3 as _), // CreateVertexShader
-    Method(set_null as _),
-    Method(get_null as _),
-    Method(no4 as _), // SetVertexShaderConstantF
-    Method(no4 as _), // GetVertexShaderConstantF
+    Method(declaration::create as _),
+    Method(declaration::set as _),
+    Method(declaration::get as _),
+    Method(declaration::set_fvf as _),
+    Method(declaration::get_fvf as _),
+    Method(shader::create::<true> as _),
+    Method(shader::set_vertex as _),
+    Method(shader::get_vertex as _),
+    Method(shader::constants::<true, true> as _),
+    Method(shader::constants::<true, false> as _),
     Method(no4 as _), // SetVertexShaderConstantI
     Method(no4 as _), // GetVertexShaderConstantI
     Method(no4 as _), // SetVertexShaderConstantB
@@ -1257,21 +1494,21 @@ static DEVICE_METHODS: [Method; 119] = [
     Method(get_stream as _),
     Method(set_frequency as _),
     Method(get_frequency as _),
-    Method(set_null as _), // SetIndices
-    Method(get_null as _), // GetIndices
-    Method(no3 as _),      // CreatePixelShader
-    Method(set_null as _), // SetPixelShader
-    Method(get_null as _), // GetPixelShader
-    Method(no4 as _),      // SetPixelShaderConstantF
-    Method(no4 as _),      // GetPixelShaderConstantF
-    Method(no4 as _),      // SetPixelShaderConstantI
-    Method(no4 as _),      // GetPixelShaderConstantI
-    Method(no4 as _),      // SetPixelShaderConstantB
-    Method(no4 as _),      // GetPixelShaderConstantB
-    Method(no4 as _),      // DrawRectPatch
-    Method(no4 as _),      // DrawTriPatch
-    Method(no2 as _),      // DeletePatch
-    Method(create_query as _),
+    Method(set_indices as _),
+    Method(get_indices as _),
+    Method(shader::create::<false> as _),
+    Method(shader::set_pixel as _),
+    Method(shader::get_pixel as _),
+    Method(shader::constants::<false, true> as _),
+    Method(shader::constants::<false, false> as _),
+    Method(no4 as _), // SetPixelShaderConstantI
+    Method(no4 as _), // GetPixelShaderConstantI
+    Method(no4 as _), // SetPixelShaderConstantB
+    Method(no4 as _), // GetPixelShaderConstantB
+    Method(no4 as _), // DrawRectPatch
+    Method(no4 as _), // DrawTriPatch
+    Method(no2 as _), // DeletePatch
+    Method(queries::create as _),
 ];
 
 unsafe fn chain_device(this: *mut Chain) -> *mut Device {

@@ -119,6 +119,11 @@ pub unsafe extern "system" fn NtReadFile(
     offset: *const i64,
     key: *const u32,
 ) -> i32 {
+    if event == 0 && apc.is_none() && context.is_null() && offset.is_null() && key.is_null()
+        && let kind @ (1 | 2 | 4) = crate::channels::kind(handle)
+    {
+        return unsafe { crate::streams::native_pipe(kind, handle, io, output, length, false) };
+    }
     unsafe {
         ntdll::invoke9(
             6,
@@ -148,6 +153,11 @@ pub unsafe extern "system" fn NtWriteFile(
     offset: *const i64,
     key: *const u32,
 ) -> i32 {
+    if event == 0 && apc.is_none() && context.is_null() && offset.is_null() && key.is_null()
+        && let kind @ (1 | 2 | 4) = crate::channels::kind(handle)
+    {
+        return unsafe { crate::streams::native_pipe(kind, handle, io, input.cast_mut(), length, true) };
+    }
     unsafe {
         ntdll::invoke9(
             8,
@@ -398,6 +408,9 @@ pub(crate) unsafe fn open(
         security.inherit != 0
     };
     if template == 0 {
+        if let Some(h) = unsafe { crate::streams::open_null(name, access, creation, flags, inherit) } {
+            return h;
+        }
         if let Some(h) = unsafe { crate::serial::open(name,access,share,creation,flags,inherit) } {
             return h;
         }
@@ -405,7 +418,13 @@ pub(crate) unsafe fn open(
             return h;
         }
     }
-    if template != 0 || flags & !0x4e00ffff != 0 {
+    // The supported file systems expose no reparse points. Opening the
+    // entry itself therefore uses the normal lookup and sharing checks.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    if template != 0
+        || flags & !(0x4e00_ffff | FILE_FLAG_OPEN_REPARSE_POINT) != 0
+        || (creation == 2 && flags & FILE_FLAG_OPEN_REPARSE_POINT != 0)
+    {
         failure(0xc00000bbu32 as i32);
         return usize::MAX;
     }
@@ -764,7 +783,7 @@ pub unsafe extern "system" fn ReadFile(
             crate::completion::transfer(handle, output as *mut c_void, length, returned, overlapped.cast(), false)
         };
     }
-    if kind == 2 {
+    if matches!(kind, 2 | 4) {
         return unsafe { crate::streams::transfer(handle, output as *mut c_void, length, returned, false) };
     }
     let mut io = IoStatusBlock::default();
@@ -818,7 +837,7 @@ pub unsafe extern "system" fn WriteFile(
             crate::completion::transfer(handle, input as *mut c_void, length, returned, overlapped.cast(), true)
         };
     }
-    if kind == 2 {
+    if matches!(kind, 2 | 4) {
         return unsafe { crate::streams::transfer(handle, input as *mut c_void, length, returned, true) };
     }
     let mut io = IoStatusBlock::default();
@@ -1084,22 +1103,31 @@ pub unsafe extern "system" fn GetFileAttributesExW(
     1
 }
 
-// APC-based file completion cannot be delivered by the current dispatcher.
+fn alertable_pipe(handle: Handle, data: usize, count: u32, ov: usize, callback: usize, write: bool) -> i32 {
+    if ov == 0 || callback == 0 {
+        return failure(0xc000000du32 as i32);
+    }
+    if crate::channels::kind(handle) != 1 {
+        return failure(0xc00000bbu32 as i32);
+    }
+    let args = [data as u64, count.into(), ov as u64, 0, 0, 0, 0, callback as u64];
+    match crate::channels::call(if write { 10 } else { 9 }, handle, &args, &mut 0) {
+        Ok(_) => 1,
+        Err(error) => crate::completion::fail(error),
+    }
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn ReadFileEx(_: usize, _: *mut u8, _: u32, _: usize, _: usize) -> i32 {
-    unsafe { crate::SetLastError(50) };
-    0
+pub unsafe extern "system" fn ReadFileEx(
+    handle: Handle, buffer: *mut u8, count: u32, ov: usize, callback: usize,
+) -> i32 {
+    alertable_pipe(handle, buffer as usize, count, ov, callback, false)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn WriteFileEx(
-    _: usize,
-    _: *const u8,
-    _: u32,
-    _: usize,
-    _: usize,
+    handle: Handle, buffer: *const u8, count: u32, ov: usize, callback: usize,
 ) -> i32 {
-    unsafe { crate::SetLastError(50) };
-    0
+    alertable_pipe(handle, buffer as usize, count, ov, callback, true)
 }
 
 #[repr(C)]
@@ -1141,5 +1169,98 @@ pub unsafe extern "system" fn CreateFile2(
             v.attributes | v.flags | v.qos,
             v.template,
         )
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReOpenFile(
+    handle: Handle,
+    access: u32,
+    share: u32,
+    flags: u32,
+) -> Handle {
+    // A name lookup cannot safely request delete-on-close before checking
+    // identity. Refuse it until the file service supports a relative reopen.
+    if flags & 0xffff != 0 || flags & 0x04000000 != 0 {
+        unsafe { crate::SetLastError(if flags & 0xffff != 0 { 87 } else { 50 }) };
+        return Handle::MAX;
+    }
+    let original = match file_identity(handle) {
+        Ok(id) => id,
+        Err(status) => {
+            failure(status);
+            return Handle::MAX;
+        }
+    };
+    let mut path = [0u16; 564];
+    let n = unsafe {
+        crate::volumes::GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), path.len() as u32, 0)
+    } as usize;
+    if n < 6 || n >= path.len() {
+        return Handle::MAX;
+    }
+    let reopened = unsafe {
+        CreateFileW(path.as_ptr().add(4), access, share, ptr::null(), 3, flags, 0)
+    };
+    if reopened != Handle::MAX && file_identity(reopened) != Ok(original) {
+        unsafe {
+            ntdll::NtClose(reopened);
+            crate::SetLastError(2);
+        }
+        return Handle::MAX;
+    }
+    reopened
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCompressedFileSizeW(path: *const u16, high: *mut u32) -> u32 {
+    let mut info = core::mem::MaybeUninit::uninit();
+    if unsafe { GetFileAttributesExW(path, 0, info.as_mut_ptr()) } == 0 {
+        return u32::MAX;
+    }
+    let info = unsafe { info.assume_init() };
+    // EOF matches stored length only for ordinary, nonsparse files.
+    if info.attributes & (0x200 | 0x800) != 0 {
+        unsafe { crate::SetLastError(50) };
+        return u32::MAX;
+    }
+    if !high.is_null() {
+        unsafe { high.write(info.size_high) };
+    }
+    if info.size_low == u32::MAX {
+        unsafe { crate::SetLastError(0) }
+    }
+    info.size_low
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetFileValidData(file: Handle, length: i64) -> i32 {
+    // No session token carries SeManageVolumePrivilege. Never replace
+    // this operation with an EOF extension or expose uninitialized data.
+    let mut size = 0;
+    if unsafe { GetFileSizeEx(file, &mut size) } == 0 {
+        return 0;
+    }
+    unsafe {
+        crate::SetLastError(if length <= 0 || length > size {
+            87
+        } else {
+            1314
+        })
+    };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetFileAttributesExA(
+    name: *const u8,
+    class: i32,
+    output: *mut FileAttributeData,
+) -> i32 {
+    match unsafe { WideName::from_ansi(name) } {
+        Ok(wide) => unsafe { GetFileAttributesExW(wide.as_ptr(), class, output) },
+        Err(e) => {
+            unsafe { crate::SetLastError(e) };
+            0
+        }
     }
 }

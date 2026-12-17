@@ -2,6 +2,7 @@
 pub(crate) mod bar;
 mod popup;
 mod items;
+mod info;
 pub use items::{
     GetMenuItemInfoW, GetMenuItemRect, GetMenuStringW, InsertMenuA, InsertMenuItemW, InsertMenuW,
     LoadMenuA, ModifyMenuW, SetMenuItemInfoW,
@@ -13,7 +14,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 pub use popup::{EndMenu, TrackParameters, TrackPopupMenu, TrackPopupMenuEx};
 
-/// HMENU encoding: tag, slot generation from bit 6 and slot index. A slot
+/// HMENU encoding: tag, slot generation above the index and slot index. A slot
 /// retires (generation 0) once its generation is exhausted.
 #[cfg(target_pointer_width = "64")]
 const TAG: usize = 0x4d4e_0000_0000_0000;
@@ -22,11 +23,14 @@ const GENERATIONS: u32 = u32::MAX;
 #[cfg(target_pointer_width = "32")]
 const TAG: usize = 0x4d00_0000;
 #[cfg(target_pointer_width = "32")]
-const GENERATIONS: u32 = 0x3_ffff;
-const CAPACITY: usize = 64;
+const GENERATIONS: u32 = (1 << (24 - INDEX_BITS)) - 1;
+const INDEX_BITS: u32 = 8;
+const CAPACITY: usize = 1 << INDEX_BITS;
+pub(super) const RADIO: u32 = 0x200;
 pub(super) const SEPARATOR: u32 = 0x800;
 pub(super) const DISABLED: u32 = 3;
 pub(super) const OWNERDRAW: u32 = 0x100;
+pub(super) const RIGHT_JUSTIFY: u32 = 0x4000;
 
 #[derive(Clone)]
 pub(super) struct Item {
@@ -35,6 +39,7 @@ pub(super) struct Item {
     pub text: Vec<u16>,
     pub submenu: Handle,
     pub data: usize,
+    pub checks: [Handle; 2],
 }
 #[derive(Clone)]
 pub(super) struct Menu {
@@ -44,6 +49,8 @@ pub(super) struct Menu {
     pub owner: Handle,
     pub popup: bool,
     pub attached: Handle,
+    help: u32,
+    data: usize,
 }
 struct Slot {
     generation: u32,
@@ -56,11 +63,11 @@ static mut MENUS: [Slot; CAPACITY] = [const {
     }
 }; CAPACITY];
 fn encode(index: usize, generation: u32) -> Handle {
-    TAG | ((generation as usize) << 6) | index
+    TAG | ((generation as usize) << INDEX_BITS) | index
 }
 fn slot(handle: Handle) -> Result<usize, u32> {
-    let index = handle & 63;
-    let generation = ((handle >> 6) as u32) & GENERATIONS;
+    let index = handle & (CAPACITY - 1);
+    let generation = ((handle >> INDEX_BITS) as u32) & GENERATIONS;
     if generation == 0 || encode(index, generation) != handle {
         return Err(1401);
     }
@@ -108,6 +115,8 @@ fn create(popup: bool) -> Result<Handle, u32> {
                 owner: 0,
                 popup,
                 attached: 0,
+                help: 0,
+                data: 0,
             });
             crate::queue::LOCAL_USER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return Ok(encode(index, slot.generation));
@@ -145,7 +154,7 @@ pub unsafe extern "system" fn IsMenu(menu: Handle) -> i32 {
 }
 
 fn locate(menu: Handle, item: u32, position: bool, depth: usize) -> Result<(Handle, usize), u32> {
-    if depth >= CAPACITY {
+    if depth >= 64 {
         return Err(87);
     }
     let value = snapshot(menu)?;
@@ -183,8 +192,7 @@ fn store_item(menu: Handle, index: Option<usize>, replace: bool, mut item: Item)
     } else {
         0
     };
-    if item.flags & !(SEPARATOR | DISABLED | 8 | 0x1000 | OWNERDRAW) != 0
-        || (item.flags & OWNERDRAW != 0 && (!root.popup || item.flags & SEPARATOR != 0))
+    if item.flags & !(SEPARATOR | RADIO | DISABLED | 8 | 0x1000 | OWNERDRAW | RIGHT_JUSTIFY) != 0
     {
         return Err(50);
     }
@@ -434,6 +442,7 @@ fn from_items(items: Vec<template::Item>, popup: bool) -> Result<Handle, u32> {
                     text: item.text,
                     submenu,
                     data: 0,
+                    checks: [0; 2],
                 },
             ) {
                 if submenu != 0 {
@@ -489,4 +498,59 @@ pub unsafe extern "system" fn LoadMenuIndirectW(template: *const c_void) -> Hand
             0
         }
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CheckMenuRadioItem(
+    menu: Handle,
+    first: u32,
+    last: u32,
+    check: u32,
+    flags: u32,
+) -> i32 {
+    if flags & !0x400 != 0 || !(first..=last).contains(&check) {
+        return fail(87);
+    }
+    let by_position = flags & 0x400 != 0;
+    let (owner, selected) = match locate(menu, check, by_position, 0) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    edit(owner, |m| {
+        if m.items[selected].flags & SEPARATOR != 0 {
+            return 0;
+        }
+        for (index, item) in m.items.iter_mut().enumerate() {
+            let id = if by_position { index as u32 } else { item.id };
+            if (first..=last).contains(&id) && item.flags & SEPARATOR == 0 {
+                item.flags &= !(RADIO | 8);
+                if index == selected {
+                    item.flags |= RADIO | 8
+                }
+            }
+        }
+        1
+    })
+    .unwrap_or_else(fail)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetMenuDefaultItem(menu: Handle, item: u32, by_position: u32) -> i32 {
+    let (owner, selected) = if item == u32::MAX {
+        (menu, usize::MAX)
+    } else {
+        match locate(menu, item, by_position != 0, 0) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        }
+    };
+    edit(owner, |m| {
+        for (index, item) in m.items.iter_mut().enumerate() {
+            item.flags &= !0x1000;
+            if index == selected {
+                item.flags |= 0x1000
+            }
+        }
+        1
+    })
+    .unwrap_or_else(fail)
 }

@@ -1,0 +1,46 @@
+LANGUAGE 9, 1
+100 DIALOGEX 0, 0, 354, 245
+STYLE 0x82c808c0
+CAPTION "DeadOS DirectX Diagnostic Tool"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "", 10, "SysTabControl32", 0x50010000, 8, 7, 338, 13
+    CONTROL "", 100, "Static", 0x50000080, 20, 36, 79, 12
+    CONTROL "", 200, "Static", 0x50000080, 102, 36, 235, 12
+    CONTROL "", 101, "Static", 0x50000080, 20, 51, 79, 12
+    CONTROL "", 201, "Static", 0x50000080, 102, 51, 235, 12
+    CONTROL "", 102, "Static", 0x50000080, 20, 66, 79, 12
+    CONTROL "", 202, "Static", 0x50000080, 102, 66, 235, 12
+    CONTROL "", 103, "Static", 0x50000080, 20, 81, 79, 12
+    CONTROL "", 203, "Static", 0x50000080, 102, 81, 235, 12
+    CONTROL "", 104, "Static", 0x50000080, 20, 96, 79, 12
+    CONTROL "", 204, "Static", 0x50000080, 102, 96, 235, 12
+    CONTROL "", 105, "Static", 0x50000080, 20, 133, 79, 12
+    CONTROL "", 205, "Static", 0x50000080, 102, 133, 235, 12
+    CONTROL "", 106, "Static", 0x50000080, 20, 148, 79, 12
+    CONTROL "", 206, "Static", 0x50000080, 102, 148, 235, 12
+    CONTROL "", 107, "Static", 0x50000080, 20, 163, 79, 12
+    CONTROL "", 207, "Static", 0x50000080, 102, 163, 235, 12
+    CONTROL "", 108, "Static", 0x50000080, 20, 178, 79, 12
+    CONTROL "", 208, "Static", 0x50000080, 102, 178, 235, 12
+    CONTROL "", 109, "Static", 0x50000080, 20, 193, 79, 12
+    CONTROL "", 209, "Static", 0x50000080, 102, 193, 235, 12
+    GROUPBOX "", 20, 8, 23, 338, 90
+    GROUPBOX "", 21, 8, 120, 338, 90
+    PUSHBUTTON "&Refresh", 11, 229, 221, 55, 16
+    CONTROL "Test &Direct3D 9", 12, "Button", 0x40010000, 8, 221, 72, 16
+    CONTROL "Test &OpenGL", 13, "Button", 0x40010000, 85, 221, 85, 16
+    CONTROL "Run &Both", 14, "Button", 0x40010000, 175, 221, 52, 16
+    CONTROL "Run &All", 15, "Button", 0x40010000, 232, 221, 52, 16
+    CONTROL "Run &Benchmark", 16, "Button", 0x40010000, 8, 221, 92, 16
+    PUSHBUTTON "&Save Results...", 17, 137, 221, 84, 16
+    DEFPUSHBUTTON "E&xit", 1, 291, 221, 55, 16
+END
+
+// Keep the entire client area available for the API's back buffer.
+101 DIALOGEX 0, 0, 216, 199
+STYLE 0x86c808c0
+CAPTION "3D Test"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+END

@@ -121,6 +121,7 @@ pub struct File<'a> {
     directories: usize,
     directory_count: usize,
     machine: Machine,
+    sorted_exports: bool,
     pub preferred_base: u64,
     pub image_bytes: u32,
     pub header_bytes: u32,
@@ -204,6 +205,7 @@ impl<'a> File<'a> {
             directories: optional + directory_start,
             directory_count,
             machine,
+            sorted_exports: false,
             preferred_base: if pe32 {
                 u64::from(u32_at(opt, 28)?)
             } else {

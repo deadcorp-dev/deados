@@ -1,6 +1,6 @@
 //! Single 96-DPI display. Process awareness is set once and read by all
 //! threads. Logical and physical coordinates coincide at this scale.
-use crate::{Handle, SetLastError, geometry};
+use crate::{Handle, Rect, SetLastError, WS_CAPTION, abi, geometry};
 use core::sync::atomic::{AtomicIsize, Ordering};
 
 static PROCESS: AtomicIsize = AtomicIsize::new(0);
@@ -151,4 +151,79 @@ pub unsafe extern "system" fn GetScaleFactorForMonitor(_monitor: Handle, scale: 
         scale.write(100);
     }
     0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AdjustWindowRectExForDpi(
+    rect: *mut Rect,
+    style: u32,
+    menu: i32,
+    ex_style: u32,
+    dpi: u32,
+) -> i32 {
+    if rect.is_null() || dpi == 0 || dpi > i32::MAX as u32 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let caption = style & WS_CAPTION == WS_CAPTION;
+    let border = if caption {
+        abi::FRAME_BORDER
+    } else {
+        i32::from(style & 0x800000 != 0)
+    } + if ex_style & 0x200 != 0 { 2 } else { 0 };
+    let metric = |index| unsafe { GetSystemMetricsForDpi(index, dpi) };
+    let top = border + if caption { metric(4) } else { 0 } + if menu != 0 { metric(15) } else { 0 };
+    unsafe {
+        let r = &mut *rect;
+        let (Some(left), Some(top), Some(right), Some(bottom)) = (
+            r.left.checked_sub(border),
+            r.top.checked_sub(top),
+            r.right.checked_add(border),
+            r.bottom.checked_add(border),
+        ) else {
+            SetLastError(87);
+            return 0;
+        };
+        *r = Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+    }
+    1
+}
+
+// USER dispatches on one GUI thread. Creation can reenter for a second
+// window, so restore the outer WM_NCCREATE target on return.
+static NC_CREATE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub(super) unsafe fn dispatch_nc_create(
+    callback: crate::WindowProc,
+    id: Handle,
+    creation: isize,
+) -> isize {
+    let outer = NC_CREATE.swap(id, Ordering::Relaxed);
+    let result = unsafe { callback(id, 0x81, 0, creation) };
+    NC_CREATE.store(outer, Ordering::Relaxed);
+    result
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnableNonClientDpiScaling(window: Handle) -> i32 {
+    if window == 0 || unsafe { geometry::IsWindow(window) } == 0 {
+        unsafe { SetLastError(1400) };
+        return 0;
+    }
+    if NC_CREATE.load(Ordering::Relaxed) != window
+        || unsafe { crate::GetCurrentThreadId() } != crate::queue::thread()
+        || awareness(process()) != 2
+        || !unsafe { crate::window_record(window) }.is_some_and(|w| w.style & 0x40000000 == 0)
+    {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    // The automatic frame metrics already match the sole, fixed 96-DPI
+    // display. There are no monitor transitions or scale changes.
+    1
 }

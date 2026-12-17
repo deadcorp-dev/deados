@@ -178,3 +178,36 @@ pub unsafe extern "system" fn RoGetActivationFactory(
     }
     unsafe { activation(name, out) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RoGetAgileReference(
+    options: u32,
+    iid: *const core::ffi::c_void,
+    object: *mut core::ffi::c_void,
+    result: *mut *mut core::ffi::c_void,
+) -> i32 {
+    if result.is_null() {
+        return 0x80004003u32 as i32;
+    }
+    unsafe { result.write(core::ptr::null_mut()) };
+    if options > 1 || iid.is_null() || object.is_null() {
+        return 0x80070057u32 as i32;
+    }
+    0x80004001u32 as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateRandomAccessStreamOnFile(
+    path: *const u16,
+    _access: u32,
+    iid: *const core::ffi::c_void,
+    result: *mut *mut core::ffi::c_void,
+) -> i32 {
+    if result.is_null() {
+        return 0x80004003u32 as i32;
+    }
+    unsafe { result.write(core::ptr::null_mut()) };
+    if path.is_null() || iid.is_null() {
+        return 0x80070057u32 as i32;
+    }
+    0x80004001u32 as i32
+}

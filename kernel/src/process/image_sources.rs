@@ -12,9 +12,9 @@ use deados_kernel::{
 
 // One live retained backing per checked file identity, including tentative
 // metadata until the stopped loader publishes or rolls back its catalogue.
-pub(super) const CAPACITY: usize =
-    (super::SLOTS + 1) * super::loader::MODULES + 8;
-const _: () = assert!(CAPACITY <= 512);
+// Shared across processes. Exhaustion follows the existing has_slot check
+// even if a process still has space in its own module catalogue.
+pub(super) const CAPACITY: usize = crate::arch::snapshot::ENTRIES;
 /// Shared backing descriptor. The owning ObjectStore reference protects
 /// both the file identity and the lifetime of the parsed source.
 #[derive(Clone, Copy, Debug)]

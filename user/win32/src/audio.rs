@@ -40,6 +40,7 @@ struct Object {
 #[derive(Default)]
 struct State {
     buffer: *mut u8,
+    levels: [f32; 2],
     converter: Option<Converter>,
     frames: u32,
     reserved: u32,
@@ -75,16 +76,31 @@ impl State {
                 )
             };
             let n = converter.convert(src, dst, silent);
+            apply_levels(&mut dst[..n], self.levels);
             transport(abi::AUDIO_WRITE, dst.as_mut_ptr().cast(), n as u32)?;
             self.submitted += n as u64;
             self.converter = Some(converter);
         } else {
-            if silent {
+            // Preserve the reservation if transport refuses the packet.
+            // Retrying must not apply attenuation to an already scaled sample.
+            let data = if silent || self.levels != [1.0; 2] {
                 unsafe {
-                    self.buffer.write_bytes(0, frames as usize * 4);
+                    let output = self.buffer.add(self.frames as usize * 4);
+                    if silent {
+                        output.write_bytes(0, frames as usize * 4);
+                    } else {
+                        output.copy_from_nonoverlapping(self.buffer, frames as usize * 4);
+                        apply_levels(
+                            core::slice::from_raw_parts_mut(output.cast(), frames as usize),
+                            self.levels,
+                        );
+                    }
+                    output
                 }
-            }
-            transport(abi::AUDIO_WRITE, self.buffer, frames)?;
+            } else {
+                self.buffer
+            };
+            transport(abi::AUDIO_WRITE, data, frames)?;
             self.submitted += u64::from(frames);
         }
         Ok(())
@@ -318,13 +334,8 @@ unsafe extern "system" fn device(_: Obj, name: *const u16, out: Out) -> i32 {
 unsafe extern "system" fn notification(_: Obj, _: Obj) -> i32 {
     UNSUPPORTED
 }
-unsafe fn unsupported_output(out: Out) -> i32 {
-    if out.is_null() {
-        return POINTER;
-    }
-    unsafe { out.write(null_mut()) };
-    UNSUPPORTED
-}
+#[path = "audio_properties.rs"]
+mod store;
 static ENUMERATOR: EnumeratorVtable = EnumeratorVtable {
     unknown: UNKNOWN,
     endpoints,
@@ -354,8 +365,8 @@ unsafe extern "system" fn activate(
         create(&CLIENT, IID_CLIENT, null_mut(), out)
     }
 }
-unsafe extern "system" fn properties(_: Obj, _: u32, out: Out) -> i32 {
-    unsafe { unsupported_output(out) }
+unsafe extern "system" fn properties(_: Obj, mode: u32, out: Out) -> i32 {
+    unsafe { store::open(mode, out) }
 }
 unsafe extern "system" fn id(_: Obj, out: *mut *mut u16) -> i32 {
     if out.is_null() {
@@ -512,7 +523,7 @@ unsafe extern "system" fn initialize(
             let extra = if convert {
                 (frames * 160).div_ceil(147)
             } else {
-                0
+                frames
             };
             let bytes = (frames + extra) as usize * 4;
             let buffer = CoTaskMemAlloc(bytes).cast::<u8>();
@@ -524,6 +535,7 @@ unsafe extern "system" fn initialize(
                 return AUDIO | 10;
             }
             buffer.write_bytes(0, bytes);
+            s.levels = [1.0; 2];
             s.converter = convert.then(Converter::default);
             s.event_driven = flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK != 0;
             s.frames = frames;
@@ -664,6 +676,7 @@ unsafe extern "system" fn service(obj: Obj, iid: *const Uuid, out: Out) -> i32 {
         initialized(obj, |_| match *iid {
             IID_RENDER => create(&RENDER, IID_RENDER, obj, out),
             IID_CLOCK => create(&CLOCK, IID_CLOCK, obj, out),
+            IID_STREAM_VOLUME => create(&STREAM_VOLUME, IID_STREAM_VOLUME, obj, out),
             _ => NO_INTERFACE,
         })
     }
@@ -789,4 +802,91 @@ static RENDER: RenderVtable = RenderVtable {
     unknown: UNKNOWN,
     get,
     release: release_buffer,
+};
+
+fn apply_levels(frames: &mut [[i16; 2]], levels: [f32; 2]) {
+    if levels == [1.0; 2] {
+        return;
+    }
+    for frame in frames {
+        for channel in 0..2 {
+            frame[channel] = (f32::from(frame[channel]) * levels[channel]) as i16;
+        }
+    }
+}
+unsafe extern "system" fn channel_count(obj: Obj, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        initialized(obj, |s| {
+            out.write(s.levels.len() as u32);
+            0
+        })
+    }
+}
+unsafe extern "system" fn set_channel(obj: Obj, index: u32, level: f32) -> i32 {
+    if index >= 2 || !(0.0..=1.0).contains(&level) {
+        return INVALID;
+    }
+    unsafe {
+        initialized(obj, |s| {
+            s.levels[index as usize] = level;
+            0
+        })
+    }
+}
+unsafe extern "system" fn get_channel(obj: Obj, index: u32, out: *mut f32) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    if index >= 2 {
+        return INVALID;
+    }
+    unsafe {
+        initialized(obj, |s| {
+            out.write(s.levels[index as usize]);
+            0
+        })
+    }
+}
+unsafe extern "system" fn set_levels(obj: Obj, count: u32, input: *const f32) -> i32 {
+    if input.is_null() {
+        return POINTER;
+    }
+    if count != 2 {
+        return INVALID;
+    }
+    let levels = unsafe { input.cast::<[f32; 2]>().read_unaligned() };
+    if !levels.iter().all(|v| (0.0..=1.0).contains(v)) {
+        return INVALID;
+    }
+    unsafe {
+        initialized(obj, |s| {
+            s.levels = levels;
+            0
+        })
+    }
+}
+unsafe extern "system" fn get_levels(obj: Obj, count: u32, out: *mut f32) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    if count != 2 {
+        return INVALID;
+    }
+    unsafe {
+        initialized(obj, |s| {
+            out.cast::<[f32; 2]>().write_unaligned(s.levels);
+            0
+        })
+    }
+}
+static STREAM_VOLUME: StreamVolumeVtable = StreamVolumeVtable {
+    unknown: UNKNOWN,
+    count: channel_count,
+    set: set_channel,
+    get: get_channel,
+    set_all: set_levels,
+    get_all: get_levels,
 };

@@ -63,9 +63,12 @@ unsafe fn rasterize(
     {
         return Err(INVALID);
     }
-    if run.sideways != 0 || xy != 0.0 || yx != 0.0 || xx != yy || xx <= 0.0 {
+    if run.sideways != 0 || xy != 0.0 || xx != yy || xx <= 0.0 || yx.abs() > xx {
         return Err(UNSUPPORTED);
     }
+    // DWrite y grows downward, while TrueType y grows upward. The
+    // transform acts on the baseline position and the outline around it.
+    let shear = fonts::nearest(-yx / xx * 16384.0) as i16;
     let scale = dpi * xx;
     let size = run.em * scale;
     if !(0.5..=1024.0).contains(&size) || run.count > 65536 {
@@ -103,7 +106,7 @@ unsafe fn rasterize(
             pen + along
         };
         pen += if rtl { -advance } else { advance };
-        let x = logical * scale + dx * dpi;
+        let x = logical * scale + (dx + (origin[1] - up) * yx) * dpi;
         let y = (origin[1] - up) * scale + dy * dpi;
         if !(x.abs() < 4_000_000.0 && y.abs() < 4_000_000.0) {
             return Err(INVALID);
@@ -119,7 +122,8 @@ unsafe fn rasterize(
             let phase = if kind == 0 { 0 } else { [85, 0, -85][channel] };
             let x = (fixed + phase).div_euclid(256);
             let glyph = Glyph::new(&face, id, ppem, (fixed + phase).rem_euclid(256))
-                .map_err(|_| INVALID)?;
+                .map_err(|_| INVALID)?
+                .with_horizontal_shear(shear);
             let Some(placement) = glyph.placement().map_err(|_| FAIL)? else {
                 continue;
             };

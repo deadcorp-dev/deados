@@ -125,24 +125,42 @@ fn item_rects(window: Handle) -> Result<Vec<Rect>, u32> {
         .map_err(|_| 8u32)?;
     let font = unsafe { GetStockObject(17) };
     for item in &menu.items {
-        let mut visible = [0u16; 512];
-        let count = controls::display_text(&item.text, false, &mut visible);
-        let packet = abi::Text {
-            text: visible.as_ptr() as u64,
-            units: count as u32,
-            ..abi::Text::default()
+        let width = if item.flags & super::OWNERDRAW != 0 {
+            let mut measure = deados_bindings::MeasureItem {
+                control_type: 1,
+                control_id: 0,
+                item_id: item.id,
+                width: 0,
+                height: abi::MENU_BAR_HEIGHT as u32,
+                data: item.data,
+            };
+            unsafe { SendMessageW(window, 0x2c, 0, (&raw mut measure) as isize) };
+            if unsafe { GetMenu(window) } != record.menu || measure.width > 8192 {
+                return Err(87);
+            }
+            // The fixed 96-DPI menu bar includes side margins outside
+            // the owner's measured content (68 -> 82 on Windows 26100).
+            measure.width as i32 + 14
+        } else {
+            let mut visible = [0u16; 512];
+            let count = controls::display_text(&item.text, false, &mut visible);
+            let packet = abi::Text {
+                text: visible.as_ptr() as u64,
+                units: count as u32,
+                ..abi::Text::default()
+            };
+            let mut size = Size::default();
+            if native(
+                abi::FONT_EXTENT,
+                font as u64,
+                (&raw const packet) as u64,
+                (&raw mut size) as u64,
+            ) == u64::MAX
+            {
+                return Err(87);
+            }
+            (size.width + 12).max(18)
         };
-        let mut size = Size::default();
-        if native(
-            abi::FONT_EXTENT,
-            font as u64,
-            (&raw const packet) as u64,
-            (&raw mut size) as u64,
-        ) == u64::MAX
-        {
-            return Err(87);
-        }
-        let width = (size.width + 12).max(18);
         let right = x.checked_add(width).ok_or(8u32)?;
         rects.push(Rect {
             left: x,
@@ -151,6 +169,14 @@ fn item_rects(window: Handle) -> Result<Vec<Rect>, u32> {
             bottom: abi::MENU_BAR_HEIGHT - 1,
         });
         x = right;
+    }
+    if let Some(first) = menu.items.iter().position(|i| i.flags & super::RIGHT_JUSTIFY != 0) {
+        let bar = caption_rect(window).ok_or(1400u32)?;
+        let offset = (bar.right - bar.left - x - 2).max(0);
+        for rect in &mut rects[first..] {
+            rect.left += offset;
+            rect.right += offset;
+        }
     }
     Ok(rects)
 }
@@ -217,6 +243,26 @@ pub unsafe extern "system" fn DrawMenuBar(window: Handle) -> i32 {
             };
             if cell.right <= cell.left {
                 break;
+            }
+            if item.flags & super::OWNERDRAW != 0 {
+                let info = deados_bindings::DrawItem {
+                    control_type: 1,
+                    control_id: 0,
+                    item_id: item.id,
+                    action: 1,
+                    state: u32::from(selected) | (item.flags & 3) << 1 | (item.flags & 8),
+                    window: record.menu as _,
+                    dc: dc as _,
+                    rect: deados_bindings::Rect {
+                        left: cell.left, top: cell.top, right: cell.right, bottom: cell.bottom,
+                    },
+                    data: item.data,
+                };
+                SendMessageW(window, 0x2b, 0, (&raw const info) as isize);
+                if GetMenu(window) != record.menu {
+                    break;
+                }
+                continue;
             }
             if selected {
                 FillRect(dc, &cell, GetSysColorBrush(13));
@@ -513,4 +559,58 @@ pub(crate) unsafe fn key(message: &Message) -> bool {
         }
         _ => false,
     }
+}
+
+#[repr(C)]
+pub struct BarInfo {
+    size: u32,
+    rect: Rect,
+    menu: Handle,
+    window: Handle,
+    focus: u32,
+}
+const _: () = {
+    assert!(size_of::<BarInfo>() == if size_of::<Handle>() == 8 { 48 } else { 32 });
+    assert!(core::mem::offset_of!(BarInfo, menu) == if size_of::<Handle>() == 8 { 24 } else { 20 });
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetMenuBarInfo(
+    h: Handle,
+    object: i32,
+    item: i32,
+    out: *mut BarInfo,
+) -> i32 {
+    let Some(info) = (unsafe { out.as_mut() }) else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    if info.size as usize != size_of::<BarInfo>() || item < 0 {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if object != -3 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let Some(record) = (unsafe { window_record(h) }) else {
+        unsafe { SetLastError(1400) };
+        return 0;
+    };
+    let Some(rect) = (if item == 0 {
+        caption_rect(h)
+    } else {
+        screen_rect(h, (item - 1) as usize)
+    }) else {
+        return 0;
+    };
+    if record.menu == 0 {
+        return 0;
+    }
+    info.rect = rect;
+    info.menu = record.menu;
+    info.window = 0;
+    info.focus = u32::from(record.menu_selected >= 0)
+        | (u32::from(record.menu_selected >= 0 && (item == 0 || item - 1 == record.menu_selected))
+            << 1);
+    1
 }

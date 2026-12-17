@@ -421,3 +421,142 @@ pub unsafe extern "system" fn SetDIBits(
         )
     })
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetBitmapBits(
+    bitmap: Handle,
+    count: u32,
+    bits: *const c_void,
+) -> i32 {
+    if bits.is_null() {
+        return error(87);
+    }
+    access(|t| {
+        let image = t.image(bitmap)?;
+        // DDB scanlines are WORD aligned. Our backing rows are DWORD aligned.
+        let stride = (image.width * usize::from(image.depth)).div_ceil(16) * 2;
+        let rows = (count as usize / stride).min(image.height);
+        for y in 0..rows {
+            let offset = image.row(y);
+            // The input can be a view of DIB storage. Copy one complete row at
+            // a time, keeping the private padding out of the byte count.
+            unsafe {
+                core::ptr::copy(
+                    bits.cast::<u8>().add(y * stride),
+                    image.pixel_ptr().cast::<u8>().add(offset),
+                    stride,
+                );
+            }
+        }
+        Ok((rows * stride) as i32)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetICMMode(dc: Handle, mode: i32) -> i32 {
+    if !valid(dc) {
+        return error(6);
+    }
+    match mode {
+        1 | 3 => 1, // ICM_OFF and ICM_QUERY on an unmanaged DC
+        2 | 4 => error(50),
+        _ => error(87),
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetDIBColorTable(
+    dc: Handle,
+    start: u32,
+    count: u32,
+    input: *const RgbQuad,
+) -> u32 {
+    if input.is_null() {
+        return error(87);
+    }
+    access(|t| {
+        let b = t.surface(dc)?;
+        if !b.section {
+            return Err(87);
+        }
+        let Some(colors) = b.palette.get_mut(start as usize..) else {
+            return Ok(0);
+        };
+        let n = colors.len().min(count as usize);
+        unsafe {
+            core::ptr::copy(input, colors.as_mut_ptr(), n);
+        }
+        Ok(n as u32)
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateDIBitmap(
+    dc: Handle,
+    header: *const Header,
+    flags: u32,
+    bits: *const c_void,
+    info: *const Header,
+    usage: u32,
+) -> Handle {
+    if !valid(dc) {
+        return error(6);
+    }
+    if header.is_null()
+        || flags & !4 != 0
+        || usage != 0
+        || (flags != 0 && (bits.is_null() || info.is_null()))
+    {
+        return error(87);
+    }
+    let h = unsafe { &*header };
+    let Some(height) = h.height.checked_abs() else {
+        return error(87);
+    };
+    if h.size != 40 || h.width <= 0 || height == 0 {
+        return error(87);
+    }
+    access(|t| {
+        let depth = if local(dc) { t.surface(dc)?.depth } else { 32 };
+        let mut b = Image::new(h.width, height, depth, false, false, &[])?;
+        if flags == 4 {
+            unsafe {
+                transfer(
+                    &mut b,
+                    &*info,
+                    0,
+                    height as u32,
+                    bits.cast_mut().cast(),
+                    true,
+                )?;
+            }
+        }
+        t.add(b)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetBitmapBits(bitmap: Handle, count: i32, bits: *mut c_void) -> i32 {
+    access(|t| {
+        let image = t.image(bitmap)?;
+        let stride = (image.width * usize::from(image.depth)).div_ceil(16) * 2;
+        if bits.is_null() {
+            return Ok((stride * image.height) as i32);
+        }
+        let bytes = (count.unsigned_abs() as usize).min(stride * image.height);
+        for y in 0..bytes.div_ceil(stride) {
+            let offset = image.row(y);
+            unsafe {
+                core::ptr::copy(
+                    image.pixels().cast::<u8>().add(offset),
+                    bits.cast::<u8>().add(y * stride),
+                    stride.min(bytes - y * stride),
+                )
+            }
+        }
+        Ok(bytes as i32)
+    })
+}
+// This provider executes all drawing synchronously on the calling thread.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GdiFlush() -> i32 {
+    1
+}

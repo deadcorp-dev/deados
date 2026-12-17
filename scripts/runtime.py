@@ -20,10 +20,42 @@ MACHINES = {
 }
 # Interfaces the i386 Windows ABI does not define: table-based unwinding and
 # the C scope handler are AMD64 contracts.
-AMD64_ONLY = {"RtlAddFunctionTable", "RtlDeleteFunctionTable", "RtlLookupFunctionEntry", "RtlVirtualUnwind", "RtlUnwindEx", "__C_specific_handler"}
+AMD64_ONLY = {"RtlAddGrowableFunctionTable", "RtlGrowFunctionTable", "RtlDeleteGrowableFunctionTable",
+              "RtlAddFunctionTable", "RtlDeleteFunctionTable", "RtlLookupFunctionEntry", "RtlVirtualUnwind", "RtlUnwindEx", "__C_specific_handler"}
 # The owned msvcrt.dll implements AMD64 scope handling only.
 X86_ABSENT = {"msvcrt.dll"}
 PROVIDER_ORDINALS = {
+    # Windows 10 build 26100 WinLDAP export table.
+    ("wldap32.dll", "ldap_err2string"): 22,
+    ("wldap32.dll", "ldap_first_entry"): 26,
+    ("wldap32.dll", "ldap_next_entry"): 27,
+    ("wldap32.dll", "ldap_get_dn"): 30,
+    ("wldap32.dll", "ldap_first_attribute"): 32,
+    ("wldap32.dll", "ldap_next_attribute"): 33,
+    ("wldap32.dll", "ldap_get_values_len"): 35,
+    ("wldap32.dll", "ldap_msgfree"): 41,
+    ("wldap32.dll", "ldap_unbind_s"): 46,
+    ("wldap32.dll", "ldap_search_s"): 50,
+    ("wldap32.dll", "ldap_simple_bind_s"): 60,
+    ("wldap32.dll", "ldap_value_free_len"): 79,
+    ("wldap32.dll", "ldap_init"): 143,
+    ("wldap32.dll", "ldap_memfree"): 200,
+    ("wldap32.dll", "ldap_set_option"): 211,
+    ("wldap32.dll", "ber_free"): 301,
+    ("winspool.drv", "GetDefaultPrinterW"): 203,
+    ("oleaut32.dll", "LoadTypeLib"): 161,
+    ("oleaut32.dll", "VariantTimeToSystemTime"): 185,
+    ("oleaut32.dll", "VarUI4FromStr"): 277,
+    ("dsound.dll", "DirectSoundCreate8"): 11,
+    ("comctl32.dll", "InitCommonControls"): 17,
+    ("comctl32.dll", "SetWindowSubclass"): 410,
+    ("comctl32.dll", "GetWindowSubclass"): 411,
+    ("comctl32.dll", "RemoveWindowSubclass"): 412,
+    ("comctl32.dll", "DefSubclassProc"): 413,
+    ("shlwapi.dll", "SHCreateMemStream"): 12,
+    ("shell32.dll", "SHChangeNotifyRegister"): 2,
+    ("shell32.dll", "SHChangeNotifyDeregister"): 4,
+    ("shell32.dll", "SHCreateStdEnumFmtEtc"): 74,
     ("ws2_32.dll", "accept"): 1,
     ("ws2_32.dll", "bind"): 2,
     ("ws2_32.dll", "closesocket"): 3,
@@ -52,6 +84,9 @@ PROVIDER_ORDINALS = {
     ("ws2_32.dll", "getservbyname"): 55,
     ("ws2_32.dll", "getservbyport"): 56,
     ("ws2_32.dll", "gethostname"): 57,
+    ("ws2_32.dll", "WSAAsyncSelect"): 101,
+    ("dwmapi.dll", "DwmEnableComposition"): 102,
+    ("uxtheme.dll", "DrawThemeBackgroundEx"): 47,
     ("ws2_32.dll", "WSAGetLastError"): 111,
     ("ws2_32.dll", "WSASetLastError"): 112,
     ("ws2_32.dll", "WSAStartup"): 115,
@@ -66,11 +101,14 @@ PROVIDER_ORDINALS = {
     ("shlwapi.dll", "IsOS"): 437,
     ("oleaut32.dll", "SysAllocString"): 2,
     ("oleaut32.dll", "SysAllocStringLen"): 4,
+    ("oleaut32.dll", "SysReAllocStringLen"): 5,
     ("oleaut32.dll", "SysFreeString"): 6,
     ("oleaut32.dll", "SysStringLen"): 7,
     ("oleaut32.dll", "VariantInit"): 8,
     ("oleaut32.dll", "VariantClear"): 9,
     ("oleaut32.dll", "VariantCopy"): 10,
+    ("oleaut32.dll", "VariantChangeType"): 12,
+    ("oleaut32.dll", "SafeArrayCreate"): 15,
     ("oleaut32.dll", "SafeArrayDestroy"): 16,
     ("oleaut32.dll", "SafeArrayGetDim"): 17,
     ("oleaut32.dll", "SafeArrayGetUBound"): 19,
@@ -81,7 +119,10 @@ PROVIDER_ORDINALS = {
     ("oleaut32.dll", "SafeArrayPutElement"): 26,
     ("oleaut32.dll", "SafeArrayCopy"): 27,
     ("oleaut32.dll", "DispGetParam"): 28,
+    ("oleaut32.dll", "SafeArrayRedim"): 40,
     ("oleaut32.dll", "SafeArrayGetVartype"): 77,
+    ("oleaut32.dll", "VariantChangeTypeEx"): 147,
+    ("oleaut32.dll", "SafeArrayPtrOfIndex"): 148,
     ("oleaut32.dll", "SysStringByteLen"): 149,
     ("oleaut32.dll", "SysAllocStringByteLen"): 150,
     ("oleaut32.dll", "LoadRegTypeLib"): 162,
@@ -188,13 +229,12 @@ END
     return build_resources(source, directory / (library + "-version.obj"), machine)
 
 
-def build_machine(machine, release=None):
+def compile_runtime(machine, target, release=None, *, features=()):
     profile = MACHINES[machine]
     TARGET = profile["target"]
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
     host = next(line.split(": ", 1)[1] for line in subprocess.check_output(["rustc", "-Vv"], text=True).splitlines() if line.startswith("host: "))
     linker = sysroot / "lib/rustlib" / host / "bin" / ("rust-lld.exe" if os.name == "nt" else "rust-lld")
-    target = ROOT / profile["build"]
     environment = dict(os.environ)
     environment.pop("CARGO_ENCODED_RUSTFLAGS", None)
     environment["DEADOS_RELEASE_ID"] = release or release_id()
@@ -205,10 +245,18 @@ def build_machine(machine, release=None):
     subprocess.run([
         "cargo", "build", "--release", "--locked", "--offline", "--target", TARGET,
         "--manifest-path", str(ROOT / "user/runtime/Cargo.toml"), "--target-dir", str(target),
+        *(["--features", ",".join(features)] if features else []),
     ], cwd=ROOT, env=environment, check=True)
+    return target / TARGET / "release/deados_runtime.dll", linker
+
+
+def build_machine(machine, release=None):
+    profile = MACHINES[machine]
+    target = ROOT / profile["build"]
+    dll, linker = compile_runtime(machine, target, release)
     output = ROOT / profile["output"]
     output.mkdir(exist_ok=True)
-    shutil.copyfile(target / TARGET / "release/deados_runtime.dll", output / "deados_runtime.dll")
+    shutil.copyfile(dll, output / "deados_runtime.dll")
     exports = provider_exports(ROOT, machine)
     if machine == "x86":
         available = exported_names(output / "deados_runtime.dll")

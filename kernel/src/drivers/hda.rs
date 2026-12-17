@@ -112,9 +112,24 @@ pub(crate) struct Controller {
     pointer: u8,
     end: Option<u64>,
     pcm: Option<playback::Stream>,
+    level: u8,
+    muted: bool,
 }
 
 impl Controller {
+    pub(crate) fn output_level(&mut self, command: u64, value: u64) -> Option<u64> {
+        match (command, value) {
+            (0, 0) => {}
+            (1, 0) => self.muted = !self.muted,
+            (2, 0..=100) => {
+                self.level = value as u8;
+                self.muted = false;
+            }
+            _ => return None,
+        }
+        Some(u64::from(self.level) + 1 + (u64::from(self.muted) << 8))
+    }
+
     pub(crate) fn start(
         profile: Profile,
         record: pci::Record,
@@ -161,6 +176,8 @@ impl Controller {
             pointer: 0,
             end: None,
             pcm: None,
+            level: 100,
+            muted: false,
         };
         if let Err(e) = owner.initialize(profile) {
             owner.stop()?;

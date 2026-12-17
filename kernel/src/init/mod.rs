@@ -11,13 +11,19 @@ use crate::{
 };
 use core::fmt::Write;
 use deados_bootinfo::BootInfo;
-use deados_kernel::memory::{PhysicalMemory, Range};
+use deados_kernel::memory::Range;
 
 static TRACE_GUI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 // Per-move and per-paint COM1 output can block the desktop on every input report.
 pub(crate) fn trace_gui() -> bool {
     TRACE_GUI.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+static BRIEF_VM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn trace_vm() -> bool {
+    !BRIEF_VM.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 static TRACE_LOADER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -28,7 +34,9 @@ pub(crate) fn trace_loader() -> bool {
     TRACE_LOADER.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-static mut PHYSICAL_BITMAP: [u64; 16384] = [u64::MAX; 16384];
+const RAM_WORDS: usize = deados_kernel::memory::MANAGED_BYTES as usize / (64 * 4096);
+// from_regions initializes all active words before inspecting the bitmap.
+static mut PHYSICAL_BITMAP: [u64; RAM_WORDS] = [0; RAM_WORDS];
 
 pub(crate) struct Services {
     pub(crate) files: &'static mut crate::init::files::SystemVolume,
@@ -61,6 +69,9 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     } else {
         BootInfo::parse(bytes).expect("valid Multiboot2 information")
     };
+    if boot.command().split_ascii_whitespace().any(|arg| arg == "dev-lab") {
+        crate::drivers::serial::enable_log();
+    }
     let _ = writeln!(
         serial,
         "deados: boot handoff={} slide={:#x} firmware={:?}",
@@ -130,16 +141,35 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         .and_then(|video| {
             let bar = video.pci().bars[0]?;
             let mapping = unsafe { mmio.map_bar(&boot, bar, video.bytes()) }.ok()?;
-            Some((Some(video), mapping))
+            Some((Some(video), None, mapping))
         });
-    let (bochs, framebuffer) = runtime_modes.unwrap_or_else(|| {
+    let mut skipped = None;
+    let runtime_modes = runtime_modes.or_else(|| {
+        if pci.find(0x8086, 0x0126, 0x0300).is_none() {
+            return None;
+        }
+        if firmware_only {
+            skipped = Some("Basic display requested");
+            return None;
+        }
+        let candidate = match crate::drivers::intel_display::Candidate::find(&boot, mode, &pci) {
+            Ok(video) => video,
+            Err(reason) => {
+                skipped = Some(reason);
+                return None;
+            }
+        };
+        let bytes = deados_kernel::drivers::intel_display_protocol::BYTES;
+        let mapping = unsafe { mmio.map(&boot, mode.address, bytes) }
+            .map_err(|reason| skipped = Some(reason)).ok()?;
+        Some((None, Some(candidate), mapping))
+    });
+    let (bochs, intel, framebuffer) = runtime_modes.unwrap_or_else(|| {
         let mapping = unsafe { mmio.map(&boot, mode.address, mode.bytes()) }
             .expect("validated firmware framebuffer MMIO");
-        (None, mapping)
+        (None, None, mapping)
     });
-    let _ = writeln!(serial, "deados: display runtime modes={}", bochs.is_some());
-    // Bochs admission requires BAR0 to start at the firmware framebuffer, so
-    // either mapping places the first pixel at its virtual start.
+    // Both PCI paths require the aperture to start at the first boot pixel.
     let screen = framebuffer.virtual_start();
     let aperture = framebuffer.pages();
     if verbose {
@@ -153,10 +183,10 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         mode.width, mode.height, mode.pitch, mode.address
     ));
     bootlog::line(format_args!(
-        "deados: boot: regions={} modules={} runtime modes={}",
+        "deados: boot: regions={} modules={} runtime candidate={}",
         boot.regions().count(),
         boot.modules().count(),
-        bochs.is_some()
+        bochs.is_some() || intel.is_some()
     ));
     bootlog::line(format_args!("deados: boot: initializing physical RAM"));
     // SAFETY: the single boot invocation transfers the permanent bitmap once;
@@ -166,10 +196,16 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         boot.command().split_ascii_whitespace().any(|v| v == "trace-gui"),
         core::sync::atomic::Ordering::Relaxed,
     );
+    BRIEF_VM.store(
+        boot.command().split_ascii_whitespace().any(|v| v == "brief-vm"),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     TRACE_LOADER.store(boot.command().split_ascii_whitespace().any(|v| v == "trace-loader"),
         core::sync::atomic::Ordering::Relaxed);
-    let mut memory = PhysicalMemory::from_boot(&boot, bitmap, &[kernel, information])
-        .expect("physical RAM owner");
+    // SAFETY: boot identity has retired, the boot CPU owns the shared
+    // supervisor tables and no AP or process root exists yet.
+    let mut memory = unsafe { arch::physical::admit_ram(&boot, bitmap, &[kernel, information]) };
+    bootlog::line(format_args!("deados: managed RAM={} MiB", memory.ram_pages() / 256));
     let frame = memory.allocate().expect("usable physical page");
     bootlog::line(format_args!(
         "deados: physical page={:#x} free={}",
@@ -196,6 +232,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
             mode,
             screen,
             bochs,
+            intel,
             aperture.start,
             aperture.end,
             &pci,
@@ -204,11 +241,33 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
             &mut mmio,
         )
     };
+    if let Some(reason) = skipped {
+        display.panel_status = Some(reason);
+        bootlog::line(format_args!("deados: Intel LVDS skipped: {reason}"));
+    }
+    let _ = writeln!(serial, "deados: display runtime modes={}", display.fixed_target().is_none());
+    // Test the allocation before AP startup. Keep the result until the
+    // checkpoint clears the scrolling log and draws its final summary.
+    let copy_check = boot.command().split_ascii_whitespace()
+        .any(|v| v == "verify-boot")
+        .then(|| crate::drivers::intel_display::check_copy(&mut memory, display.inspection));
+    let render_check = copy_check.map(|_| crate::drivers::intel_display::check_render(&mut memory));
     devices.verify_mmio = verify_mmio;
     devices.removable.fat32_writes = boot
         .command()
         .split_ascii_whitespace()
         .any(|option| option == "usb-fat32-write");
+    devices.removable.lab_ehci_writes = devices.removable.fat32_writes
+        && boot.command().split_ascii_whitespace().any(|arg| arg == "dev-lab");
+    if boot.command().split_ascii_whitespace().any(|v| v == "verify-ehci") {
+        let result = devices.ehci.iter().flatten().try_fold(0, |total, (_, host)| {
+            host.verify_storage().map(|n| total + n)
+        });
+        devices.stop_ehci();
+        let count = result.expect("EHCI read-only storage verification");
+        bootlog::line(format_args!("deados: EHCI verified disks={count} DMA stopped"));
+        arch::stop(if count > 0 { 0x10 } else { 0x11 });
+    }
     if boot.command().split_ascii_whitespace().any(|v| v == "verify-xhci") {
         let Some((id, usb)) = devices.usb.take() else {
             bootlog::line(format_args!("deados: xHCI verification unavailable"));
@@ -272,7 +331,20 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         assert!(count != 0, "no AHCI verification disk");
     }
     if let Some(size) = boot.desktop() {
-        if size != display.dimensions() && !display.boot_desktop(size) {
+        if display.intel_panel() && size == deados_kernel::drivers::intel_display_protocol::PANEL {
+            // Retire the borrowed pitch before the first live stride update.
+            bootlog::finish();
+            let changed = display.change_mode(size.0, size.1);
+            if !display.online() {
+                bootlog::fatal(format_args!("deados: Intel LVDS rollback failed"));
+                arch::stop(0x11);
+            }
+            if verbose {
+                // SAFETY: the confirmed target fits the permanent mapping.
+                unsafe { bootlog::begin(display.output(), screen) };
+            }
+            bootlog::line(format_args!("deados: Intel LVDS 1366x768 applied={changed}"));
+        } else if size != display.dimensions() && !display.boot_desktop(size) {
             bootlog::line(format_args!(
                 "deados: boot: desktop {}x{} unavailable, keeping scanout", size.0, size.1
             ));
@@ -282,10 +354,15 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     let (keyboard, mouse) = input
         .as_ref()
         .map_or((false, false), |owner| owner.channels());
-    let (usb_keyboard, usb_mouse) = devices
+    let (mut usb_keyboard, mut usb_mouse) = devices
         .usb
         .as_ref()
         .map_or((false, false), |(_, usb)| usb.controller().channels());
+    for (_, hc) in devices.ehci.iter().flatten() {
+        let (keys, pointer) = hc.controller().channels();
+        usb_keyboard |= keys;
+        usb_mouse |= pointer;
+    }
     bootlog::line(format_args!(
         "deados: input ready keyboard={} mouse={} polling={}",
         match (keyboard, usb_keyboard) {
@@ -310,6 +387,12 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
     bootlog::line(format_args!(
         "deados: framebuffer ready {width}x{height}; boot slice ready"
     ));
+    // Allow other devices to finish before checking a late RF switch.
+    for index in 0..devices.radios.len() {
+        if devices.wlan.radios[index].firmware == deados_abi::WLAN_FW_DEFERRED {
+            devices.resume_wlan(index, &mut memory, true);
+        }
+    }
     // All boot-root MMIO edits precede secondary processor activation.
     bootlog::line(format_args!(
         "deados: boot: starting ACPI and secondary processors"
@@ -359,6 +442,19 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         "APIC verification unavailable"
     );
     bootlog::line(format_args!("deados: boot: scanning disk partitions"));
+    if let Some(module) = boot.modules().find(|m| m.command == "install-media") {
+        let length = module.end - module.start;
+        if boot.usable_range(module.start, length) {
+            // The boot memory owner pins immutable modules for this session.
+            let source = unsafe {
+                core::slice::from_raw_parts(
+                    arch::physical::window::<u8>(module.start),
+                    length as usize,
+                )
+            };
+            devices.partitions.set_installer(source);
+        }
+    }
     devices.partitions.scan(
         &mut disk,
         &mut devices.external,
@@ -398,6 +494,12 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
             env!("CARGO_PKG_VERSION"), boot.firmware(), arch::smp::online_count()
         ));
         let firmware = boot.framebuffer().unwrap();
+        let mode = display.output();
+        if display.intel_panel() && (mode.width, mode.height) == (1366, 768) {
+            bootlog::line(format_args!("Intel LVDS      1366x768 active"));
+        } else if let Some(status) = display.panel_status {
+            bootlog::line(format_args!("Intel LVDS      {status}"));
+        }
         bootlog::line(format_args!(
             "Firmware mode   {}x{}   pitch {} bytes", firmware.width, firmware.height, firmware.pitch
         ));
@@ -409,6 +511,22 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
             "Desktop         {width}x{height}   {}",
             if (width, height) == (mode.width, mode.height) { "1:1" } else { "scaled" }
         ));
+        if let Some(sample) = display.inspection {
+            bootlog::line(format_args!(
+                "Intel display   {}/{} linear pages   {}",
+                sample.linear_pages, deados_kernel::drivers::intel_display_protocol::PAGES,
+                sample.scratch.description()
+            ));
+        }
+        if let Some(result) = copy_check {
+            bootlog::line(format_args!("Gen6 copy check {result}"));
+        }
+        if let Some(result) = render_check {
+            match result {
+                Ok(()) => bootlog::line(format_args!("Gen6 3D check   passed (3 scenes + batch recovery + 64x64, CPU only)")),
+                Err(reason) => bootlog::line(format_args!("Gen6 3D check   failed ({reason}, CPU only)")),
+            }
+        }
         bootlog::line(format_args!(
             "Boot modules    {}   Free RAM {} MiB   ACPI RSDP {}",
             boot.modules().count(), memory.statistics().free_pages / 256, boot.acpi_rsdp().is_some()
@@ -424,6 +542,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         bootlog::line(format_args!(
             "                USB  keyboard={usb_keyboard} mouse={usb_mouse}"
         ));
+        devices.stop_ehci();
         bootlog::line(format_args!("\ndeados: boot: checkpoint complete; stopped before desktop"));
         bootlog::line(format_args!("Restart the computer to boot normally."));
         arch::stop(0x10);

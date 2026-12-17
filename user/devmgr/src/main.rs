@@ -465,6 +465,7 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                 0
             }
             WM_DESTROY => {
+                gui::release_caption_icon(w);
                 if let Some(s) = (&mut *(&raw mut STATE)).take() {
                     ImageList_Destroy(s.images);
                 }
@@ -525,6 +526,7 @@ pub extern "system" fn start() -> ! {
             DestroyMenu(menu);
             ExitProcess(2)
         }
+        gui::program_icon(w, &program::DEVICES);
         ShowWindow(w, 5);
         SetFocus(GetDlgItem(w, TREE));
         win32::gui::run_loop(w, |_| false, false)

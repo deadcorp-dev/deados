@@ -42,6 +42,30 @@ impl Blit {
     }
 }
 
+/// Byte ranges for a clipped, 1:1, same-format copy. Only created from
+/// validated source and destination rectangles. Shared with the Gen6 encoder.
+pub(super) struct DirectCopy {
+    pub from: usize,
+    pub to: usize,
+    pub bytes: usize,
+    pub rows: usize,
+}
+impl DirectCopy {
+    pub fn plan(command: Blit, src: Layout, dst: Layout, clipped: Rect) -> Option<Self> {
+        if command.op != RasterOp::Copy || command.scaled() || src.format() != dst.format() {
+            return None;
+        }
+        let x = command.source.left as usize + clipped.left.abs_diff(command.target.left) as usize;
+        let y = command.source.top as usize + clipped.top.abs_diff(command.target.top) as usize;
+        Some(Self {
+            from: src.at(x, y),
+            to: dst.at(clipped.left as usize, clipped.top as usize),
+            bytes: (clipped.right - clipped.left) as usize * 4,
+            rows: (clipped.bottom - clipped.top) as usize,
+        })
+    }
+}
+
 fn opaque(format: Format, pixel: u32) -> u32 {
     if format == Format::Bgrx {
         pixel | 0xff00_0000
@@ -104,19 +128,22 @@ impl Surface<'_> {
             return Ok(0);
         };
         let (s, d) = (command.source, command.target);
-        let direct = command.op == RasterOp::Copy
-            && !command.scaled()
-            && self.layout.format() == layout.format();
+        if let Some(copy) = DirectCopy::plan(command, layout, self.layout, r) {
+            if copy.bytes == layout.pitch() && copy.bytes == self.layout.pitch() {
+                let bytes = copy.rows * copy.bytes;
+                self.bytes[copy.to..copy.to + bytes]
+                    .copy_from_slice(&src[copy.from..copy.from + bytes]);
+            } else {
+                for row in 0..copy.rows {
+                    let from = copy.from + row * layout.pitch();
+                    let to = copy.to + row * self.layout.pitch();
+                    self.bytes[to..to + copy.bytes].copy_from_slice(&src[from..from + copy.bytes]);
+                }
+            }
+            return Ok(r.area());
+        }
         for y in r.top..r.bottom {
             let sy = sample(y, d.top, d.bottom, s.top, s.bottom);
-            if direct {
-                let sx = sample(r.left, d.left, d.right, s.left, s.right);
-                let from = layout.at(sx, sy);
-                let to = self.layout.at(r.left as usize, y as usize);
-                let count = (r.right - r.left) as usize * 4;
-                self.bytes[to..to + count].copy_from_slice(&src[from..from + count]);
-                continue;
-            }
             for x in r.left..r.right {
                 let sx = sample(x, d.left, d.right, s.left, s.right);
                 let from = layout.at(sx, sy);

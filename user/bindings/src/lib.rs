@@ -20,6 +20,7 @@ pub mod gdi32;
 pub mod iphlpapi;
 pub mod kernel32;
 pub mod ntdll;
+pub mod opengl32;
 pub mod ole32;
 pub mod oleaut32;
 pub mod rpcrt4;

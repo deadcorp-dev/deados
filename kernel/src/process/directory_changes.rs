@@ -126,7 +126,7 @@ impl World {
         if attach {
             self.io_attach(id)?
         }
-        let index = match self.io_begin(slot, id, ov, false) {
+        let index = match self.io_begin(slot, id, ov, false, 0) {
             Ok(index) => index,
             Err(e) => {
                 if attach {

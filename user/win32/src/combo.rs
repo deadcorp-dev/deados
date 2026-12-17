@@ -11,6 +11,7 @@ struct Combo {
     edit: Handle,
     list: Handle,
     height: i32,
+    selection_height: Option<i32>,
     drop_height: i32,
     drop_width: i32,
     dropped: bool,
@@ -147,7 +148,7 @@ unsafe fn layout(window: Handle) {
         if let Some(dc) = controls::FontDc::new(window) {
             GetTextExtentPoint32W(dc.handle, wide::<1>("M").as_ptr(), 1, &mut size);
         }
-        (*raw).height = max(1, size.height) + 6;
+        (*raw).height = (*raw).selection_height.unwrap_or(max(1, size.height)) + 6;
         let mut outer = Rect::default();
         GetWindowRect(window, &mut outer);
         if outer.bottom - outer.top != (*raw).height {
@@ -211,6 +212,9 @@ unsafe fn layout(window: Handle) {
     }
 }
 unsafe fn paint(window: Handle) {
+    if unsafe { IsWindowVisible(window) } == 0 {
+        return;
+    }
     unsafe {
         let Some(record) = window_record(window) else {
             return;
@@ -271,7 +275,38 @@ unsafe fn paint(window: Handle) {
         }
         if edit == 0 {
             let index = SendMessageW(list, 0x188, 0, 0);
-            if let Ok(text) = item_text(list, index) {
+            if record.style & 0x10 != 0 {
+                let focused = GetFocus() == window && !dropped;
+                let data = if index < 0 {
+                    0
+                } else {
+                    SendMessageW(list, 0x199, index as usize, 0) as usize
+                };
+                let info = deados_bindings::DrawItem {
+                    control_type: 3,
+                    control_id: record.control_id as u32,
+                    item_id: index as u32,
+                    action: 1,
+                    state: 0x1000
+                        | if focused { 0x11 } else { 0 }
+                        | if record.style & 0x08000000 != 0 { 4 } else { 0 },
+                    window: window as _,
+                    dc: dc as _,
+                    rect: deados_bindings::Rect {
+                        left: item.left,
+                        top: item.top,
+                        right: item.right,
+                        bottom: item.bottom,
+                    },
+                    data,
+                };
+                SendMessageW(
+                    record.parent,
+                    0x2b,
+                    record.control_id,
+                    (&raw const info) as isize,
+                );
+            } else if let Ok(text) = item_text(list, index) {
                 if record.font != 0 {
                     SelectObject(dc, record.font);
                 }
@@ -478,7 +513,10 @@ pub(crate) unsafe extern "system" fn procedure(
         if message == 0x81 {
             let creation = &*(lp as *const window::Creation);
             let kind = creation.style & 3;
-            if !matches!(kind, 2 | 3) || creation.style & (0x10 | 0x20 | 0x2000 | 0x4000) != 0 {
+            if !matches!(kind, 2 | 3)
+                || creation.style & (0x20 | 0x2000 | 0x4000) != 0
+                || creation.style & 0x10 != 0 && creation.style & 0x200 == 0
+            {
                 SetLastError(50);
                 return 0;
             }
@@ -491,6 +529,7 @@ pub(crate) unsafe extern "system" fn procedure(
                 edit: 0,
                 list: 0,
                 height: 22,
+                selection_height: None,
                 drop_height: max(18, creation.height - 22),
                 drop_width: 0,
                 dropped: false,
@@ -539,7 +578,11 @@ pub(crate) unsafe extern "system" fn procedure(
                 0x08000000,
                 wide::<10>("ComboLBox\0").as_ptr(),
                 ptr::null(),
-                0x80000000 | 0x800000 | 1 | if creation.style & 0x100 != 0 { 2 } else { 0 },
+                0x80000000
+                    | 0x800000
+                    | 1
+                    | if creation.style & 0x100 != 0 { 2 } else { 0 }
+                    | if creation.style & 0x10 != 0 { 0x50 } else { 0 },
                 0,
                 0,
                 max(32, creation.width),
@@ -550,6 +593,10 @@ pub(crate) unsafe extern "system" fn procedure(
                 ptr::null(),
             );
             if list == 0 {
+                return -1;
+            }
+            if state(window) != raw {
+                DestroyWindow(list);
                 return -1;
             }
             (*raw).list = list;
@@ -643,6 +690,28 @@ pub(crate) unsafe extern "system" fn procedure(
                     }
                 }
                 0
+            }
+            0x2b | 0x2c if lp != 0 => {
+                let Some(record) = window_record(window) else {
+                    return 0;
+                };
+                if message == 0x2b {
+                    let mut draw = (lp as *const deados_bindings::DrawItem).read();
+                    draw.control_type = 3;
+                    draw.control_id = record.control_id as u32;
+                    draw.window = window as _;
+                    SendMessageW(
+                        record.parent,
+                        message,
+                        record.control_id,
+                        (&raw const draw) as isize,
+                    )
+                } else {
+                    let measure = &mut *(lp as *mut deados_bindings::MeasureItem);
+                    measure.control_type = 3;
+                    measure.control_id = record.control_id as u32;
+                    SendMessageW(record.parent, message, record.control_id, lp)
+                }
             }
             0x111 => {
                 let code = wp >> 16;
@@ -837,6 +906,18 @@ pub(crate) unsafe extern "system" fn procedure(
                 rect.bottom += (*raw).drop_height;
                 (lp as *mut Rect).write(rect);
                 1
+            }
+            0x153 => {
+                if !(1..=8192).contains(&(lp as i32)) {
+                    return -1;
+                }
+                if wp as i32 == -1 {
+                    (*raw).selection_height = Some(lp as i32);
+                    layout(window);
+                    0
+                } else {
+                    SendMessageW((*raw).list, 0x1a0, wp, lp)
+                }
             }
             0x154 => {
                 if wp == usize::MAX {

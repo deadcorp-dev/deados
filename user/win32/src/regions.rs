@@ -28,6 +28,9 @@ unsafe fn find(id: Handle) -> Option<*mut Option<Region>> {
     }
     None
 }
+pub(super) unsafe fn object_exists(id: Handle) -> bool {
+    unsafe { object(id).is_some() }
+}
 unsafe fn object(id: Handle) -> Option<*mut Region> {
     if id == 0 {
         return None;
@@ -390,7 +393,7 @@ pub unsafe extern "system" fn CombineRgn(
     }
 }
 
-fn polygon(points: &[Point], counts: &[i32], mode: i32) -> Result<Vec<Rect>, u32> {
+pub(super) fn polygon(points: &[Point], counts: &[i32], mode: i32) -> Result<Vec<Rect>, u32> {
     let mut top = i32::MAX;
     let mut bottom = i32::MIN;
     for p in points {
@@ -496,8 +499,33 @@ pub unsafe extern "system" fn CreateBrushIndirect(
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetObjectW(object: Handle, count: i32, output: *mut c_void) -> i32 {
+    unsafe { get_object(object, count, output, false) }
+}
+
+unsafe fn get_object(object: Handle, count: i32, output: *mut c_void, ansi: bool) -> i32 {
     if bitmap::local(object) {
         return unsafe { bitmap::describe(object, count, output) };
+    }
+    if let Some(font) = bitmap::logical_font(object) {
+        const FACE: usize = core::mem::offset_of!(abi::LogicalFont, face);
+        const _: () = assert!(FACE == 28 && size_of::<abi::LogicalFont>() == 92);
+        let size = if ansi { FACE + 32 } else { size_of::<abi::LogicalFont>() };
+        if output.is_null() {
+            return size as i32;
+        }
+        if count <= 0 {
+            return 0;
+        }
+        let bytes = size.min(count as usize);
+        let prefix = if ansi { bytes.min(FACE) } else { bytes };
+        unsafe { core::ptr::copy_nonoverlapping((&raw const font).cast::<u8>(), output.cast(), prefix) };
+        if ansi {
+            for (i, ch) in font.face.iter().take(bytes - prefix).enumerate() {
+                let b = nls::codepage::encode_scalar(char::from_u32(*ch as u32).unwrap_or('?'));
+                unsafe { output.cast::<u8>().add(FACE + i).write(b) };
+            }
+        }
+        return bytes as i32;
     }
     let Ok(color) = u32::try_from(native(abi::SOLID_BRUSH_COLOR, object as u64, 0, 0)) else {
         return fail(6);
@@ -604,5 +632,232 @@ pub unsafe extern "system" fn GetWindowRgn(window: Handle, region: Handle) -> i3
             code
         }
         Err(e) => fail(e),
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InvalidateRgn(window: Handle, region: Handle, erase: i32) -> i32 {
+    if region == 0 {
+        return unsafe { crate::InvalidateRect(window, core::ptr::null(), erase) };
+    }
+    let rects = match unsafe { snapshot(region) } {
+        Ok(rects) => rects,
+        Err(e) => return fail(e),
+    };
+    for rect in rects {
+        if unsafe { crate::InvalidateRect(window, &rect, erase) } == 0 {
+            return 0;
+        }
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetObjectA(object: Handle, count: i32, output: *mut c_void) -> i32 {
+    unsafe { get_object(object, count, output, true) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RectInRegion(id: Handle, rect: *const Rect) -> i32 {
+    let Some(r) = (unsafe { rect.as_ref() }) else {
+        return fail(87);
+    };
+    let Some(region) = (unsafe { object(id) }) else {
+        return fail(6);
+    };
+    let (left, right) = (r.left.min(r.right), r.left.max(r.right));
+    let (top, bottom) = (r.top.min(r.bottom), r.top.max(r.bottom));
+    unsafe { &*region }
+        .rects
+        .iter()
+        .any(|b| b.left.max(left) < b.right.min(right) && b.top.max(top) < b.bottom.min(bottom))
+        as i32
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreatePolygonRgn(
+    points: *const Point,
+    count: i32,
+    mode: i32,
+) -> Handle {
+    unsafe { CreatePolyPolygonRgn(points, &count, 1, mode) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FrameRgn(
+    dc: Handle,
+    region: Handle,
+    brush: Handle,
+    width: i32,
+    height: i32,
+) -> i32 {
+    if width <= 0 || height <= 0 {
+        return fail(87);
+    }
+    if unsafe { GetCurrentObject(dc, 6) } == 0 {
+        return fail(6);
+    }
+    let source = match unsafe { snapshot(region) } {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    if source.len() > 1 {
+        return fail(50);
+    }
+    let Some(r) = source.first() else {
+        return 1;
+    };
+    let inner = Rect {
+        left: r.left.saturating_add(width),
+        top: r.top.saturating_add(height),
+        right: r.right.saturating_sub(width),
+        bottom: r.bottom.saturating_sub(height),
+    };
+    if inner.left >= inner.right || inner.top >= inner.bottom {
+        return unsafe { FillRect(dc, r, brush) };
+    }
+    let frame = match combine(&source, &[inner], 4) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    for rect in frame {
+        if unsafe { FillRect(dc, &rect, brush) } == 0 {
+            return 0;
+        }
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PtInRegion(region: Handle, x: i32, y: i32) -> i32 {
+    let Some(p) = (unsafe { object(region) }) else {
+        return fail(6);
+    };
+    i32::from(
+        unsafe { &(*p).rects }
+            .iter()
+            .any(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom),
+    )
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ExtCreateRegion(
+    matrix: *const f32,
+    bytes: u32,
+    data: *const u8,
+) -> Handle {
+    if data.is_null() || bytes < 32 {
+        return fail(87) as Handle;
+    }
+    if !matrix.is_null()
+        && unsafe { matrix.cast::<[f32; 6]>().read_unaligned() } != [1., 0., 0., 1., 0., 0.]
+    {
+        return fail(50) as Handle;
+    }
+    let h = unsafe { data.cast::<RegionHeader>().read_unaligned() };
+    if h.size != 32 || h.kind != 1 || h.count > (bytes - 32) / 16 || h.count as usize > LIMIT {
+        return fail(87) as Handle;
+    }
+    let mut rects = Vec::new();
+    if rects.try_reserve_exact(h.count as usize).is_err() {
+        return fail(8) as Handle;
+    }
+    for i in 0..h.count as usize {
+        let r = unsafe { data.add(32 + i * 16).cast::<Rect>().read_unaligned() };
+        if ![r.left, r.right, r.top, r.bottom]
+            .into_iter()
+            .all(coordinate)
+        {
+            return fail(87) as Handle;
+        }
+        if r.left < r.right && r.top < r.bottom {
+            rects.push(r)
+        }
+    }
+    unsafe { insert(combine(&rects, &[], 2)) }
+}
+pub(super) fn rounded(r: Rect, w: i32, h: i32) -> Result<Vec<Rect>, u32> {
+    let (left, right) = (r.left.min(r.right), r.left.max(r.right));
+    let (top, bottom) = (r.top.min(r.bottom), r.top.max(r.bottom));
+    if ![left, right, top, bottom].into_iter().all(coordinate) {
+        return Err(87);
+    }
+    if left == right || top == bottom {
+        return Ok(Vec::new());
+    }
+    let width = i64::from(w.saturating_abs().min(right - left));
+    let height = i64::from(h.saturating_abs().min(bottom - top));
+    if width < 2 || height < 2 {
+        return combine(
+            &[Rect {
+                left,
+                right,
+                top,
+                bottom,
+            }],
+            &[],
+            5,
+        );
+    }
+    if height > 8192 || width > 8192 {
+        return Err(8);
+    }
+    let mut bands = Bands::default();
+    let mut y = top;
+    while y < bottom {
+        let dy = (height - 1 - 2 * i64::from((y - top).min(bottom - 1 - y))).max(0);
+        let span = (width * width * (height * height - dy * dy)).isqrt() / height;
+        let inset = ((width - span) / 2) as i32;
+        let end = if dy == 0 {
+            (bottom - height as i32 / 2).max(y + 1)
+        } else {
+            y + 1
+        };
+        bands.emit(
+            y,
+            end,
+            &mut [(left + inset, 1, 0), (right - inset, -1, 0)],
+            |a, _| a > 0,
+        )?;
+        y = end
+    }
+    Ok(bands.out)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateRoundRectRgn(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    w: i32,
+    h: i32,
+) -> Handle {
+    unsafe {
+        insert(rounded(
+            Rect {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            w,
+            h,
+        ))
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateEllipticRgn(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Handle {
+    unsafe {
+        CreateRoundRectRgn(
+            left,
+            top,
+            right,
+            bottom,
+            right.saturating_sub(left),
+            bottom.saturating_sub(top),
+        )
     }
 }

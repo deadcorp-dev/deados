@@ -58,3 +58,81 @@ pub unsafe extern "system" fn ImmSetCompositionStringW(
 ) -> i32 {
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmAssociateContextEx(
+    window: Handle,
+    _context: Handle,
+    flags: u32,
+) -> i32 {
+    let error = if unsafe { crate::geometry::IsWindow(window) } == 0 {
+        1400
+    } else if flags & !7 != 0 {
+        87
+    } else {
+        50
+    };
+    unsafe { crate::SetLastError(error) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetCompositionStringA(
+    context: Handle,
+    index: u32,
+    buffer: *mut c_void,
+    bytes: u32,
+) -> i32 {
+    unsafe { ImmGetCompositionStringW(context, index, buffer, bytes) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmSetCompositionStringA(
+    context: Handle,
+    index: u32,
+    composition: *const c_void,
+    length: u32,
+    reading: *const c_void,
+    reading_length: u32,
+) -> i32 {
+    unsafe {
+        ImmSetCompositionStringW(context, index, composition, length, reading, reading_length)
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetDefaultIMEWnd(_window: Handle) -> Handle {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetConversionStatus(
+    _context: Handle,
+    _conversion: *mut u32,
+    _sentence: *mut u32,
+) -> i32 {
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmSetOpenStatus(_context: Handle, _open: i32) -> i32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetOpenStatus(_context: Handle) -> i32 {
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetVirtualKey(_window: Handle) -> u32 {
+    0xe5
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetCandidateListA(
+    context: Handle,
+    index: u32,
+    out: *mut c_void,
+    bytes: u32,
+) -> u32 {
+    // No context is attached to the US layout, so no encoded list is returned.
+    unsafe { ImmGetCandidateListW(context, index, out, bytes) }
+}

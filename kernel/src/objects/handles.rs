@@ -133,6 +133,12 @@ impl<const N: usize> HandleTable<N> {
             .flags)
     }
 
+    pub fn inheritable(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.entries.iter().enumerate().filter_map(|(slot, entry)| {
+            entry.as_ref()?.flags.inherit.then_some(Handle((slot as u32 + 1) * 4))
+        })
+    }
+
     fn duplicate_entry<T, const O: usize>(
         source: &Entry,
         objects: &mut ObjectStore<T, O>,

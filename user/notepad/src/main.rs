@@ -561,34 +561,7 @@ pub extern "system" fn start() -> ! {
             background: 15,
         }
         .create();
-        gui::caption_icon(
-            window,
-            &[
-                "................",
-                "..dddddddddd....",
-                "..dwwwwwwwbd....",
-                "..dwwwwwwwbd....",
-                "..dwwwwwwwbd....",
-                "..dwwbbbwwbd....",
-                "..dwwwwwwgbd....",
-                "..dwwbbbggbd....",
-                "..dwwwwggydd....",
-                "..dwbggyydd.....",
-                "..dwggyywbd.....",
-                "..dggyywwbd.....",
-                "..dgyywwwbd.....",
-                "..dywwwwwbd.....",
-                "..dddddddddd....",
-                "................",
-            ],
-            &[
-                (b'd', 0x536170),
-                (b'w', 0xfff9df),
-                (b'b', 0xa8b1cc),
-                (b'g', 0x8c5a17),
-                (b'y', 0xe4ac47),
-            ],
-        );
+        gui::program_icon(window, &win32::program::NOTEPAD);
         if !gui::menu_bar(
             window,
             &[

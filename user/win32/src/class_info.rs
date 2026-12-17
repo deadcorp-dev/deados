@@ -2,7 +2,7 @@
 use crate::*;
 use deados_bindings::WndClassW;
 
-unsafe fn find(instance: Handle, name: *const u16) -> Option<*mut Class> {
+unsafe fn find(instance: Handle, name: *const u16) -> Option<(usize, *mut Class)> {
     if name.is_null() {
         unsafe { SetLastError(87) };
         return None;
@@ -16,7 +16,7 @@ unsafe fn find(instance: Handle, name: *const u16) -> Option<*mut Class> {
         }
         if name.addr() == i + 1 || (name.addr() > 65535 && unsafe { equal(name, c.name.as_ptr()) })
         {
-            return Some(p);
+            return Some((i, p));
         }
     }
     unsafe { SetLastError(1411) };
@@ -51,7 +51,7 @@ pub unsafe extern "system" fn GetClassInfoW(
         unsafe { SetLastError(87) };
         return 0;
     }
-    let Some(p) = (unsafe { find(instance, name) }) else {
+    let Some((_, p)) = (unsafe { find(instance, name) }) else {
         return 0;
     };
     unsafe { output.write(information(&*p)) };
@@ -67,7 +67,7 @@ pub unsafe extern "system" fn GetClassInfoExW(
         unsafe { SetLastError(87) };
         return 0;
     }
-    let Some(p) = (unsafe { find(instance, name) }) else {
+    let Some((index, p)) = (unsafe { find(instance, name) }) else {
         return 0;
     };
     let c = unsafe { information(&*p) };
@@ -87,7 +87,9 @@ pub unsafe extern "system" fn GetClassInfoExW(
             small_icon: (*p).small_icon as _,
         })
     };
-    1
+    // Windows build 26100 returns the class atom as the nonzero BOOL.
+    // Callers can pass that value straight back to CreateWindowExW.
+    (index + 1) as i32
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetClassLongW(window: Handle, index: i32) -> u32 {
@@ -211,4 +213,23 @@ pub unsafe extern "system" fn UnregisterClassA(name: *const u8, instance: Handle
     }
     unsafe { SetLastError(1411) };
     0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetClassLongPtrA(hwnd: Handle, index: i32, value: isize) -> usize {
+    if matches!(index, -14 | -12 | -10 | -34) {
+        let Some(w) = (unsafe { window_record(hwnd) }) else {
+            unsafe { SetLastError(1400) };
+            return 0;
+        };
+        let c = unsafe { &mut *(&raw mut CLASSES).cast::<Class>().add(w.class_index) };
+        let field = match index {
+            -14 => &mut c.icon,
+            -12 => &mut c.cursor,
+            -10 => &mut c.brush,
+            _ => &mut c.small_icon,
+        };
+        return core::mem::replace(field, value as usize);
+    }
+    unsafe { SetClassLongW(hwnd, index, value as i32) as usize }
 }

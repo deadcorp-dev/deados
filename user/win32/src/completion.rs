@@ -4,6 +4,7 @@
 use crate::{Handle, files, ntdll, process};
 use core::{ffi::c_void, ptr};
 use deados_bindings::kernel32::Overlapped;
+mod changes;
 
 pub(super) fn fail(error: u32) -> i32 {
     unsafe { crate::SetLastError(error) };
@@ -243,4 +244,100 @@ pub unsafe extern "system" fn ReadDirectoryChangesW(
     } else {
         1
     }
+}
+
+#[repr(C)]
+pub struct CompletionEntry {
+    key: usize,
+    overlapped: *mut Overlapped,
+    internal: usize,
+    bytes: u32,
+}
+
+const _: () = {
+    const WORD: usize = size_of::<usize>();
+    assert!(size_of::<CompletionEntry>() == WORD * 4);
+    assert!(core::mem::offset_of!(CompletionEntry, overlapped) == WORD);
+    assert!(core::mem::offset_of!(CompletionEntry, internal) == WORD * 2);
+    assert!(core::mem::offset_of!(CompletionEntry, bytes) == WORD * 3);
+};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetQueuedCompletionStatusEx(
+    port: Handle,
+    entries: *mut CompletionEntry,
+    capacity: u32,
+    removed: *mut u32,
+    timeout: u32,
+    alertable: i32,
+) -> i32 {
+    if capacity == 0 || entries.is_null() || removed.is_null() {
+        return fail(87);
+    }
+    unsafe { removed.write(0) };
+    let start = unsafe { crate::GetTickCount64() };
+    let mut count = 0;
+    let mut packet = [0u64; 4];
+    while count < capacity {
+        match call(3, port, packet.as_mut_ptr() as u64, 0) {
+            Ok(258) | Err(_) if count != 0 => break,
+            Err(error) => return fail(error),
+            Ok(258) => {
+                if timeout != u32::MAX
+                    && unsafe { crate::GetTickCount64() }.wrapping_sub(start) >= timeout as u64
+                {
+                    return fail(258);
+                }
+                let wait = unsafe { crate::system_profile::SleepEx(1, alertable) };
+                if wait == 0xc0 {
+                    return fail(wait);
+                }
+                if wait == u32::MAX {
+                    return 0;
+                }
+            }
+            Ok(_) => {
+                let entry = CompletionEntry {
+                    key: packet[1] as usize,
+                    overlapped: packet[2] as *mut Overlapped,
+                    internal: packet[3] as usize,
+                    bytes: packet[0] as u32,
+                };
+                unsafe { entries.add(count as usize).write(entry) };
+                count += 1;
+            }
+        }
+    }
+    unsafe { removed.write(count) };
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtCancelIoFileEx(
+    h: Handle,
+    request: *const crate::files::IoStatusBlock,
+    result: *mut crate::files::IoStatusBlock,
+) -> i32 {
+    if result.is_null() {
+        return 0xc0000005u32 as i32;
+    }
+    // An OVERLAPPED begins with the two IO_STATUS_BLOCK words. The kernel
+    // only uses the request address as the cancellation key.
+    let status = unsafe {
+        ntdll::invoke(deados_abi::COMPLETION_SERVICE, 8, h as u64, request as u64, 0, 0, 0)
+    };
+    if status >= 0 {
+        unsafe { result.write(Default::default()) };
+        return 0;
+    }
+    status
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CancelSynchronousIo(thread: Handle) -> i32 {
+    // Synchronous requests are not queued in the overlapped completion table.
+    if unsafe { crate::thread_information::GetThreadId(thread) } == 0 {
+        return 0;
+    }
+    fail(50)
 }

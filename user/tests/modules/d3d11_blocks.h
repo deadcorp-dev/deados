@@ -1,0 +1,195 @@
+// Padded block rows. The last three mips of the 16x8 chain occupy
+// one block each, including the 4x2, 2x1 and 1x1 levels.
+namespace bc {
+static const DXGI_FORMAT formats[]={DXGI_FORMAT_BC1_UNORM,DXGI_FORMAT_BC2_UNORM,DXGI_FORMAT_BC3_UNORM};
+static UINT pitch(DXGI_FORMAT f) {return f==DXGI_FORMAT_BC1_UNORM?8:16;}
+static UINT alpha(DXGI_FORMAT f) {return f==DXGI_FORMAT_BC1_UNORM?255:153;}
+static void fill(UINT *p,DXGI_FORMAT f,UINT color) {
+    if (f!=DXGI_FORMAT_BC1_UNORM) {
+        p[0]=f==DXGI_FORMAT_BC2_UNORM?0x99999999:153;
+        p[1]=f==DXGI_FORMAT_BC2_UNORM?0x99999999:0;
+        p+=2;
+    }
+    const UINT rgb[]={0xf800,0x07e0,0x001f,0xffff};
+    p[0]=rgb[color];
+    p[1]=0;
+}
+
+static bool storage(ID3D11Device *d, ID3D11DeviceContext *c, DXGI_FORMAT f,
+                    ID3D11ShaderResourceView **out) {
+    const UINT step=pitch(f);
+    UINT flags=0;
+    const UINT required=D3D11_FORMAT_SUPPORT_TEXTURE2D|D3D11_FORMAT_SUPPORT_MIP|
+        D3D11_FORMAT_SUPPORT_SHADER_LOAD|D3D11_FORMAT_SUPPORT_SHADER_SAMPLE|D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+    check("bc_support",d->CheckFormatSupport(f,&flags)==S_OK && (flags&required)==required &&
+          !(flags&(D3D11_FORMAT_SUPPORT_RENDER_TARGET|D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)));
+    ID3D11Texture2D *src=nullptr,*dst=nullptr,*read=nullptr;
+    D3D11_TEXTURE2D_DESC t={16,8,5,2,f,{1,0},D3D11_USAGE_IMMUTABLE,D3D11_BIND_SHADER_RESOURCE};
+    static UINT data[10][40];
+    D3D11_SUBRESOURCE_DATA init[10];
+    for (UINT i=0;i<10;i++) {
+        for (UINT j=0;j<40;j++) data[i][j]=0x12340000+(i<<8)+j;
+        for (UINT y=0;y<2;y++) for (UINT x=0;x<4;x++) {
+            UINT k=i<=5 ? (i+x+2*y)%4 : (i-6)%4;
+            fill(data[i]+20*y+x*step/4,f,k);
+        }
+        init[i]={data[i],80,160};
+    }
+    bool ok=check("bc_init",d->CreateTexture2D(&t,init,&src)==S_OK && src);
+    t.Usage=D3D11_USAGE_DEFAULT;
+    ok &= check("bc_default",d->CreateTexture2D(&t,nullptr,&dst)==S_OK && dst);
+    t.Usage=D3D11_USAGE_STAGING;
+    t.BindFlags=0;
+    t.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    ok &= check("bc_stage",d->CreateTexture2D(&t,nullptr,&read)==S_OK && read);
+    if (ok) {
+        c->CopyResource(dst,src);
+        D3D11_BOX part={4,0,0,12,8,1};
+        c->UpdateSubresource(dst,0,&part,data[5],80,0);
+        D3D11_BOX block={8,4,0,12,8,1};
+        c->CopySubresourceRegion(dst,5,4,0,0,dst,0,&block);
+        // Verify all original bytes after a row-pitched update and a copy
+        // between different subresources of one texture.
+        c->CopyResource(read,dst);
+        for (UINT i=0;i<10;i++) {
+            D3D11_MAPPED_SUBRESOURCE m={};
+            if (c->Map(read,i,D3D11_MAP_READ,0,&m)!=S_OK) {ok=false;break;}
+            UINT w=i%5==0?4:i%5==1?2:1, h=i%5==0?2:1;
+            bool valid=m.pData && m.RowPitch>=w*step && m.DepthPitch>=m.RowPitch*h;
+            for (UINT y=0;valid && y<h;++y) for (UINT x=0;x<w;++x) {
+                auto p=(const UINT*)((const BYTE*)m.pData+y*m.RowPitch+x*step);
+                auto want=data[i]+20*y+x*step/4;
+                if (!i && (x==1 || x==2)) want=data[5]+20*y+(x-1)*step/4;
+                if (i==5 && !y && x==1) want=data[5]+20+step/4;
+                for (UINT j=0;j<step/4;++j) valid &= p[j]==want[j];
+            }
+            c->Unmap(read,i);
+            ok &= check("bc_bytes",valid);
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC v={f,D3D11_SRV_DIMENSION_TEXTURE2DARRAY};
+        v.Texture2DArray={1,3,1,1};
+        ok &= check("bc_array",d->CreateShaderResourceView(dst,&v,out)==S_OK && *out);
+    }
+    if(src) src->Release();
+    if(read) read->Release();
+    if(dst) dst->Release();
+    t={7,8,1,1,f,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    ID3D11Texture2D *bad=nullptr;
+    check("bc_width",d->CreateTexture2D(&t,nullptr,&bad)==E_INVALIDARG && !bad);
+    if(bad) {bad->Release();bad=nullptr;}
+    t.Width=8;
+    t.BindFlags=D3D11_BIND_RENDER_TARGET;
+    check("bc_target",d->CreateTexture2D(&t,nullptr,&bad)==E_INVALIDARG && !bad);
+    if(bad) bad->Release();
+    return ok;
+}
+
+static bool verify(ID3D11DeviceContext *c,ID3D11Buffer *read,ID3D11Buffer *dst,DXGI_FORMAT f,UINT pass) {
+    c->Dispatch(4,2,1);
+    c->CopyResource(read,dst);
+    D3D11_MAPPED_SUBRESOURCE m={};
+    if (c->Map(read,0,D3D11_MAP_READ,0,&m)!=S_OK) return false;
+    auto values=(const Record*)m.pData;
+    bool ok=true;
+    for (UINT i=0;i<512;i++) {
+        UINT x=i%32,y=i/32,slice=x/8,mip=y/4;
+        for (UINT j=0;j<4;j++) {
+            UINT rgba=j==3 ? alpha(f) : 255;
+            UINT color=((x?x-1:0)/4+2*(y/4)+pass)%4;
+            UINT want=(!x || x>8 || y>=8) ? 0 : (color==3 || j==3 || j==2-color) ? rgba : 0;
+            ok &= values[1+i].v[j]==want;
+            const UINT dims[]={mip<3?8u>>mip:0,mip<3?4u>>mip:0,mip<3?1u:0,3};
+            ok &= values[1+i+512].v[j]==dims[j];
+            bool valid=!slice && mip<3 && x<(8u>>mip) && y%4<(4u>>mip);
+            ok &= values[1+i+1024].v[j]==(valid && (j==3 || j==mip)?rgba:0);
+            ok &= values[1+i+1536].v[j]==(j==3 || j==0 ? rgba:0);
+            ok &= values[1+i+2048].v[j]==(j==3 || j==1 ? rgba:0);
+        }
+    }
+    c->Unmap(read,0);
+    return ok;
+}
+
+// The caller binds the textured quad and point sampler. Use a view
+// beginning at mip one. Exercise both partial writes and copy from a
+// staging allocation that has no shader-readable pixels of its own.
+static void draw(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11DepthStencilView *depth,
+                 ID3D11Texture2D *read,ID3D11Texture2D *back) {
+    for(auto f:formats) {
+        ID3D11Texture2D *texture=nullptr,*upload=nullptr;
+        ID3D11ShaderResourceView *srv=nullptr;
+        D3D11_TEXTURE2D_DESC t={16,16,2,1,f,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+        D3D11_SHADER_RESOURCE_VIEW_DESC v={f,D3D11_SRV_DIMENSION_TEXTURE2D};
+        v.Texture2D={1,1};
+        bool valid=d->CreateTexture2D(&t,nullptr,&texture)==S_OK && texture &&
+            d->CreateShaderResourceView(texture,&v,&srv)==S_OK && srv;
+        t.Usage=D3D11_USAGE_STAGING;
+        t.BindFlags=0;
+        t.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+        valid &= d->CreateTexture2D(&t,nullptr,&upload)==S_OK && upload;
+        D3D11_MAPPED_SUBRESOURCE m={};
+        if(check("bc_draw_ready",valid && c->Map(upload,1,D3D11_MAP_WRITE,0,&m)==S_OK)){
+            for(UINT y=0;y<2;y++) for(UINT x=0;x<2;x++)
+                fill((UINT*)((BYTE*)m.pData+y*m.RowPitch+x*pitch(f)),f,2*y+x);
+            c->Unmap(upload,1);
+            c->CopyResource(texture,upload);
+            UINT red[4];
+            fill(red,f,0);
+            D3D11_BOX patch={4,4,0,8,8,1};
+            c->UpdateSubresource(texture,1,&patch,red,pitch(f),0);
+            D3D11_BOX green={4,0,0,8,4,1};
+            c->CopySubresourceRegion(texture,1,0,4,0,upload,1,&green);
+            c->PSSetShaderResources(0,1,&srv);
+            c->ClearDepthStencilView(depth,D3D11_CLEAR_DEPTH,1,0);
+            c->Draw(6,0);
+            c->CopyResource(read,back);
+            if(check("bc_draw_read",c->Map(read,0,D3D11_MAP_READ,0,&m)==S_OK)) {
+                bool exact=true;
+                for(UINT y=0;y<48;y++) for(UINT x=0;x<64;x++) {
+                    UINT color=(x/32==y/32)?0xff0000:0xff00;
+                    auto row=(const UINT*)((const BYTE*)m.pData+y*m.RowPitch);
+                    exact &= row[x]==((alpha(f)<<24)|color);
+                }
+                check("bc_draw_pixels",exact);
+                c->Unmap(read,0);
+            }
+            ID3D11ShaderResourceView *none=nullptr;
+            c->PSSetShaderResources(0,1,&none);
+        }
+        if(srv) srv->Release();
+        if(texture) texture->Release();
+        if(upload) upload->Release();
+    }
+}
+
+static void compute(ID3D11Device *d, ID3D11DeviceContext *c,ID3D11Buffer *read,ID3D11Buffer *dst,
+                    ID3D11ComputeShader *sm40,ID3D11ComputeShader *sm41) {
+    for (auto f:formats) {
+        ID3D11Texture2D *image=nullptr;
+        ID3D11ShaderResourceView *array=nullptr,*input=nullptr,*none=nullptr;
+        D3D11_TEXTURE2D_DESC t={8,8,1,1,f,{1,0},D3D11_USAGE_DYNAMIC,D3D11_BIND_SHADER_RESOURCE,
+                                D3D11_CPU_ACCESS_WRITE};
+        bool valid=storage(d,c,f,&array);
+        valid &= check("bc_dynamic",d->CreateTexture2D(&t,nullptr,&image)==S_OK && image &&
+                  d->CreateShaderResourceView(image,nullptr,&input)==S_OK && input);
+        if(valid) {
+            c->CSSetShaderResources(127,1,&array);
+            for (UINT pass=0;pass<2;pass++) {
+                D3D11_MAPPED_SUBRESOURCE m={};
+                if(!check("bc_discard",c->Map(image,0,D3D11_MAP_WRITE_DISCARD,0,&m)==S_OK)) break;
+                for (UINT y=0;y<2;y++) for (UINT x=0;x<2;x++)
+                    fill((UINT*)((BYTE*)m.pData+y*m.RowPitch+x*pitch(f)),f,(x+2*y+pass)%4);
+                c->Unmap(image,0);
+                c->CSSetShaderResources(0,1,&input);
+                c->CSSetShader(pass?sm41:sm40,nullptr,0);
+                check(pass?"bc_cs41":"bc_cs40",verify(c,read,dst,f,pass));
+                c->CSSetShaderResources(0,1,&none);
+            }
+            c->CSSetShaderResources(127,1,&none);
+        }
+        if(array) array->Release();
+        if(input) input->Release();
+        if(image) image->Release();
+    }
+}
+}

@@ -7,6 +7,9 @@ use core::{
 use deados_bootinfo::{BootInfo, Region};
 
 pub const PAGE_BYTES: u64 = 4096;
+pub const MANAGED_BYTES: u64 = 64 << 30;
+const LOW_WORDS: usize = (1 << 32) / (64 * PAGE_BYTES as usize);
+const _: () = assert!(MANAGED_BYTES / PAGE_BYTES <= u32::MAX as u64);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 // Sixteen slot bits cover the expanded 256 MiB DOSPAGE1 geometry.
 // Keeping the owner and index in one word preserves Mapping's layout.
@@ -15,9 +18,10 @@ const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 const OWNER_LIMIT: u64 = u64::MAX >> SLOT_BITS;
 const PAGING_WORDS: usize = super::pagefile::MAX_SLOTS.div_ceil(64);
 const _: () = assert!(super::pagefile::MAX_SLOTS <= SLOT_MASK as usize);
-// Shared commitments are independent of resident PFNs. Allow a 32 MiB
-// immutable file alongside other data mappings and system data.
-const SHARED_CAPACITY: usize = 16384;
+// Shared commitments are independent of resident PFNs. A 96 MiB boot
+// mapping can coexist with network buffers and compositor surfaces.
+// This bounds metadata at 384 KiB. Actual charges still require RAM.
+const SHARED_CAPACITY: usize = 49152;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Range {
@@ -119,11 +123,17 @@ impl SharedFrame {
 }
 #[derive(Clone, Copy, Debug)]
 struct SharedRecord {
-    // The managed physical range is bounded to 4 GiB by from_regions.
-    address: u32,
+    // Store the page number so high frames keep their full identity
+    // without enlarging the fixed shared-page directory.
+    pfn: u32,
     references: NonZeroU32,
 }
 const _: () = assert!(core::mem::size_of::<Option<SharedRecord>>() == 8);
+impl SharedRecord {
+    fn address(self) -> u64 {
+        u64::from(self.pfn) * PAGE_BYTES
+    }
+}
 
 #[derive(Debug)]
 pub struct PhysicalMemory<'a> {
@@ -177,10 +187,45 @@ impl<'a> PhysicalMemory<'a> {
         )
     }
 
+    /// Extend the PC's pre-mapped low window only with complete 2 MiB
+    /// spans of free firmware RAM. A hole, reservation or failed mapping
+    /// excludes the span from both allocation and reported usable memory.
+    pub fn from_boot_mapped(
+        boot: &BootInfo<'_>,
+        bits: &'a mut [u64],
+        retained: &[Range],
+        install: impl FnMut(u64) -> bool,
+    ) -> Result<Self, Error> {
+        let mut memory = Self::from_boot(boot, bits, retained)?;
+        memory.map_high(install);
+        Ok(memory)
+    }
+
+    fn map_high(&mut self, mut install: impl FnMut(u64) -> bool) {
+        const WORDS: usize = 512 / 64;
+        let mut first = None;
+        for (index, group) in self.bits.chunks_mut(WORDS).enumerate().skip(LOW_WORDS / WORDS) {
+            let word = index * WORDS;
+            if group.len() == WORDS && group.iter().all(|&bits| bits == 0)
+                && install(word as u64 * 64 * PAGE_BYTES)
+            {
+                first.get_or_insert(word);
+            } else {
+                let unused = group.iter().map(|w| w.count_zeros() as usize).sum::<usize>();
+                self.ram_pages -= unused;
+                self.free -= unused;
+                group.fill(u64::MAX);
+            }
+        }
+        // Keep low memory available for boot devices. Ordinary page loans
+        // wrap back to low memory if all mapped high pages are in use.
+        self.hint = first.unwrap_or(0);
+    }
+
     /// Firmware-neutral physical memory admission. The two factories must
     /// return the same immutable classification and reservations on each pass.
-    /// The bitmap still limits this allocator to the first 4 GiB. The caller
-    /// must reserve all retained boot objects; no PC-specific address is assumed.
+    /// The caller supplies the managed bitmap span and reserves all retained
+    /// boot objects. No PC-specific address is assumed.
     pub fn from_regions<I, R>(
         regions: impl Fn() -> I,
         bits: &'a mut [u64],
@@ -191,7 +236,7 @@ impl<'a> PhysicalMemory<'a> {
         R: Iterator<Item = Range>,
     {
         if bits.is_empty()
-            || bits.len() > 16384
+            || bits.len() > MANAGED_BYTES as usize / (64 * PAGE_BYTES as usize)
             || regions().any(|r| r.base.checked_add(r.length).is_none())
             || retained().any(|r| r.start > r.end)
         {
@@ -307,6 +352,15 @@ impl<'a> PhysicalMemory<'a> {
     /// Find a contiguous run without consuming any bitmap bits on failure.
     /// Ordinary commitments and the reserved disk pool remain protected.
     pub fn allocate_run(&mut self, pages: usize) -> Result<FrameRun, Error> {
+        self.allocate_run_in(pages, self.bits.len())
+    }
+
+    /// Low-only DMA cannot consume a run that crosses the 32-bit boundary.
+    pub fn allocate_run32(&mut self, pages: usize) -> Result<FrameRun, Error> {
+        self.allocate_run_in(pages, LOW_WORDS)
+    }
+
+    fn allocate_run_in(&mut self, pages: usize, words: usize) -> Result<FrameRun, Error> {
         if pages == 0 {
             return Err(Error::Geometry);
         }
@@ -315,7 +369,7 @@ impl<'a> PhysicalMemory<'a> {
         }
         let mut start = 0;
         let mut length = 0;
-        for (word_index, &word) in self.bits.iter().enumerate() {
+        for (word_index, &word) in self.bits.iter().take(words).enumerate() {
             let mut bit = 0;
             while bit < 64 {
                 let shifted = word >> bit;
@@ -565,7 +619,7 @@ impl<'a> PhysicalMemory<'a> {
         if self.shared[..self.shared_limit]
             .iter()
             .flatten()
-            .any(|r| u64::from(r.address) == frame.address)
+            .any(|r| r.address() == frame.address)
         {
             return Err((Error::AllocationState, frame));
         }
@@ -650,7 +704,7 @@ impl<'a> PhysicalMemory<'a> {
         let Some(record) = self.shared[..self.shared_limit]
             .iter()
             .flatten()
-            .find(|r| u64::from(r.address) == frame.address)
+            .find(|r| r.address() == frame.address)
         else {
             return Err((Error::AllocationState, frame));
         };
@@ -678,7 +732,7 @@ impl<'a> PhysicalMemory<'a> {
         };
         self.shared_limit = self.shared_limit.max(index + 1);
         self.shared[index] = Some(SharedRecord {
-            address: u32::try_from(frame.address).expect("managed physical address"),
+            pfn: u32::try_from(frame.address / PAGE_BYTES).expect("managed page number"),
             references: NonZeroU32::MIN,
         });
         self.shared_resident += 1;
@@ -695,7 +749,7 @@ impl<'a> PhysicalMemory<'a> {
         let record = self.shared[..self.shared_limit]
             .iter_mut()
             .flatten()
-            .find(|r| u64::from(r.address) == frame.address)
+            .find(|r| r.address() == frame.address)
             .ok_or(Error::AllocationState)?;
         record.references = record.references.checked_add(1).ok_or(Error::Exhausted)?;
         Ok(SharedFrame {
@@ -713,7 +767,7 @@ impl<'a> PhysicalMemory<'a> {
         self.shared[..self.shared_limit]
             .iter()
             .flatten()
-            .find(|r| u64::from(r.address) == frame.address)
+            .find(|r| r.address() == frame.address)
             .map(|r| r.references.get())
     }
     pub fn release_shared(&mut self, frame: SharedFrame) -> Result<(), (Error, SharedFrame)> {
@@ -722,7 +776,7 @@ impl<'a> PhysicalMemory<'a> {
         }
         let Some(index) = self.shared[..self.shared_limit]
             .iter()
-            .position(|r| r.is_some_and(|r| u64::from(r.address) == frame.address))
+            .position(|r| r.is_some_and(|r| r.address() == frame.address))
         else {
             return Err((Error::AllocationState, frame));
         };
@@ -752,7 +806,7 @@ impl<'a> PhysicalMemory<'a> {
             && self.shared[..self.shared_limit]
                 .iter()
                 .flatten()
-                .any(|r| u64::from(r.address) == frame.address)
+                .any(|r| r.address() == frame.address)
     }
     pub(super) fn owns(&self, frame: &Frame) -> bool {
         let index = (frame.address / PAGE_BYTES) as usize;
@@ -760,7 +814,7 @@ impl<'a> PhysicalMemory<'a> {
             && !self.shared[..self.shared_limit]
                 .iter()
                 .flatten()
-                .any(|r| u64::from(r.address) == frame.address)
+                .any(|r| r.address() == frame.address)
             && self
                 .bits
                 .get(index / 64)
@@ -791,6 +845,69 @@ mod tests {
         bytes[..4].copy_from_slice(&length.to_le_bytes());
         bytes
     }
+    #[test]
+    fn high_frames_do_not_alias_low_shared_pages_or_escape_dma_limits() {
+        const HIGH: u64 = (32 << 30) + (2 << 20);
+        let regions = [
+            Region { base: 2 << 20, length: PAGE_BYTES, kind: 1 },
+            Region { base: HIGH, length: 2 << 20, kind: 1 },
+        ];
+        let mut bits = vec![0; ((HIGH + (2 << 20)) / (64 * PAGE_BYTES)) as usize];
+        let mut memory = PhysicalMemory::from_regions(
+            || regions.iter().copied(), &mut bits, core::iter::empty,
+        ).unwrap();
+        memory.map_high(|base| base == HIGH);
+        assert_eq!(memory.statistics().free_pages, 513);
+        let high = memory.allocate().unwrap();
+        assert_eq!(high.address(), HIGH);
+        let shared = memory.share(high).unwrap();
+        let other = memory.retain_shared(&shared).unwrap();
+        assert_eq!(memory.shared_reference_count(&shared), Some(2));
+        let dma = memory.allocate_run32(1).unwrap();
+        assert_eq!(dma.address(), 2 << 20);
+        assert!(matches!(memory.allocate_run32(1), Err(Error::Exhausted)));
+        let rest = memory.allocate_run(511).unwrap();
+        assert_eq!(rest.address(), HIGH + PAGE_BYTES);
+        memory.release_run(dma).unwrap();
+        let low = memory.allocate().unwrap();
+        assert_eq!(low.address(), 2 << 20);
+        let low = memory.share(low).unwrap();
+        memory.release_shared(other).unwrap();
+        memory.release_shared(shared).unwrap();
+        assert_eq!(memory.shared_reference_count(&low), Some(1));
+        memory.release_shared(low).unwrap();
+        memory.release_run(rest).unwrap();
+        assert_eq!(memory.statistics().free_pages, 513);
+        assert_eq!(memory.committed_pages(), 0);
+    }
+
+    #[test]
+    fn high_window_rejects_mixed_pages_trailing_fragments_and_failed_mappings() {
+        const BASE: u64 = 1 << 32;
+        const LARGE: u64 = 2 << 20;
+        let regions = [
+            Region { base: BASE, length: 4 * LARGE + PAGE_BYTES, kind: 1 },
+            Region { base: BASE + 1, length: 1, kind: 2 },
+        ];
+        let pinned = Range { start: BASE + LARGE, end: BASE + LARGE + 1 };
+        let mut bits = vec![0; LOW_WORDS + 33];
+        let mut memory = PhysicalMemory::from_regions(
+            || regions.iter().copied(), &mut bits, || core::iter::once(pinned),
+        ).unwrap();
+        let mut offered = Vec::new();
+        memory.map_high(|base| {
+            offered.push(base);
+            base == BASE + 3 * LARGE
+        });
+        assert_eq!(offered, [BASE + 2 * LARGE, BASE + 3 * LARGE]);
+        assert_eq!(memory.statistics().free_pages, 512);
+        assert_eq!(memory.ram_pages(), 513); // one retained RAM page
+        let run = memory.allocate_run(512).unwrap();
+        assert_eq!(run.address(), BASE + 3 * LARGE);
+        assert!(matches!(memory.allocate(), Err(Error::Exhausted)));
+        memory.release_run(run).unwrap();
+    }
+
     #[test]
     fn firmware_neutral_admission_reserves_overlaps_and_restores_frame() {
         let regions = [
@@ -1150,14 +1267,18 @@ mod tests {
     fn large_shared_backing_charges_and_aliases_recycle_records() {
         let mut bytes = boot_map();
         // Exhaust the shared records before RAM, including boot reservations.
-        let extent = (SHARED_CAPACITY as u64 + 1024) * PAGE_BYTES;
+        const PAGES: usize = SHARED_CAPACITY + 1024;
+        let extent = PAGES as u64 * PAGE_BYTES;
         bytes[32..40].copy_from_slice(&extent.to_le_bytes());
         let boot = BootInfo::parse(&bytes).unwrap();
-        let mut bits = [0; 1024];
+        let mut bits = [0; PAGES.div_ceil(64) + 1];
         let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
         let free = memory.statistics().free_pages;
         let available = memory.shared_available();
         assert_eq!(available, SHARED_CAPACITY);
+        // Keep room for a 96 MiB immutable mapping alongside six 8 MiB
+        // anonymous sections and the session's shared data.
+        assert!(available as u64 * PAGE_BYTES > (96 + 6 * 8) * 1024 * 1024);
         let mut pending = Vec::new();
         for _ in 0..available {
             pending.push(memory.reserve_shared_commit().unwrap());

@@ -51,3 +51,24 @@ pub const fn wide<const N: usize>(ascii: &str) -> [u16; N] {
     while index < N { units[index] = bytes[index] as u16; index += 1; }
     units
 }
+
+/// A broadcast SSID is arbitrary bytes. Keep control characters, NUL and
+/// non-ASCII bytes out of both console output and NUL-terminated GUI text.
+pub fn ssid(bytes: &[u8]) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut label = alloc::string::String::new();
+    for &byte in bytes {
+        match byte {
+            b'\\' => label.push_str("\\\\"),
+            0x20..=0x7e => label.push(byte as char),
+            _ => { let _ = write!(label, "\\x{byte:02X}"); }
+        }
+    }
+    label
+}
+
+#[cfg(test)]
+#[test]
+fn ssid_preserves_octets_in_one_line() {
+    assert_eq!(ssid(b"A\0B\r\n\\xFF\xff&"), r"A\x00B\x0D\x0A\\xFF\xFF&");
+}

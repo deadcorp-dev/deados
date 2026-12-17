@@ -221,7 +221,11 @@ unsafe fn update_default(window: Handle, focus: Handle) {
     for child in &list[..count] {
         if unsafe { SendMessageW(*child, 0x87, 0, 0) } & 0x30 != 0 {
             unsafe {
-                SendMessageW(*child, 0xf4, usize::from(*child == target), 1);
+                let base = match window_record(*child).map(|w| w.style & 0xf) {
+                    Some(14 | 15) => 14,
+                    _ => 0,
+                };
+                SendMessageW(*child, 0xf4, base + usize::from(*child == target), 1);
             }
         }
     }
@@ -480,24 +484,7 @@ unsafe fn construct(
     unsafe {
         change(index, |state| state.font = font);
     }
-    let alphabet = wide::<52>("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
-    let packet = abi::Text {
-        text: alphabet.as_ptr() as u64,
-        units: 52,
-        ..abi::Text::default()
-    };
-    let mut metrics = Size::default();
-    if native(
-        abi::FONT_EXTENT,
-        font as u64,
-        &packet as *const abi::Text as u64,
-        &mut metrics as *mut Size as u64,
-    ) == u64::MAX
-    {
-        return Err(87);
-    }
-    let horizontal = ((metrics.width / 26 + 1) / 2).max(1);
-    let vertical = metrics.height.max(1);
+    let (horizontal, vertical) = dialog_units(font)?;
     unsafe { change(index, |s| s.units = (horizontal, vertical)) };
     let width = scale(template.rect[2], horizontal, 4)? + 2 * abi::FRAME_BORDER;
     let height = scale(template.rect[3], vertical, 8)?
@@ -813,8 +800,19 @@ pub unsafe extern "system" fn CreateDialogParamW(
     if data == 0 {
         return 0;
     }
+    unsafe { modeless(instance, data as *const c_void, parent, callback, parameter, limit) }
+}
+
+pub(super) unsafe fn modeless(
+    instance: Handle,
+    data: *const c_void,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+    limit: usize,
+) -> Handle {
     let Ok((index, window, visible)) =
-        (unsafe { create(instance, data as *const c_void, parent, callback, limit) })
+        (unsafe { create(instance, data, parent, callback, limit) })
     else {
         return 0;
     };
@@ -954,4 +952,61 @@ pub unsafe extern "system" fn GetNextDlgTabItem(
         }
     }
     control
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DefDlgProcA(
+    window: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if unsafe { find(window) }.is_none() {
+        return unsafe { DefWindowProcA(window, message, wparam, lparam) };
+    }
+    unsafe { dialog_items::dispatch_ansi(procedure, window, message, wparam, lparam) }
+}
+
+fn dialog_units(font: Handle) -> Result<(i32, i32), u32> {
+    let alphabet = wide::<52>("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+    let packet = abi::Text {
+        text: alphabet.as_ptr() as u64,
+        units: 52,
+        ..abi::Text::default()
+    };
+    let mut metrics = Size::default();
+    if native(
+        abi::FONT_EXTENT,
+        font as u64,
+        &packet as *const abi::Text as u64,
+        &mut metrics as *mut Size as u64,
+    ) == u64::MAX
+    {
+        return Err(87);
+    }
+    let horizontal = ((metrics.width / 26 + 1) / 2).max(1);
+    let vertical = metrics.height.max(1);
+    Ok((horizontal, vertical))
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetDialogBaseUnits() -> i32 {
+    match dialog_units(unsafe { GetStockObject(13) }) {
+        Ok((x, y)) => x | (y << 16),
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateDialogIndirectParamA(
+    instance: Handle,
+    data: *const c_void,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+) -> Handle {
+    unsafe { modeless(instance, data, parent, callback, parameter, 65536) }
 }

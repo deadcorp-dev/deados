@@ -1,0 +1,709 @@
+use super::target;
+use crate::{INVALID_OPERATION, INVALID_VALUE, Programs};
+
+fn stage(p: &mut Programs, t: u32, src: &str) -> u32 {
+    let id = p.create(Some(t)).unwrap();
+    p.source(id, src.into()).unwrap();
+    p.compile(id).unwrap();
+    assert_eq!(
+        p.query(id, true, 0x8b81),
+        Ok(1),
+        "{:?}",
+        core::str::from_utf8(p.text(id, true, false).unwrap())
+    );
+    id
+}
+fn link(p: &mut Programs, v: &str, f: &str) -> u32 {
+    let id = p.create(None).unwrap();
+    for (t, s) in [(0x8b31, v), (0x8b30, f)] {
+        let shader = stage(p, t, s);
+        p.attach(id, shader, true).unwrap();
+        p.delete(shader, true).unwrap();
+    }
+    p.bind_attrib(id, 2, "pos").unwrap();
+    p.link(id).unwrap();
+    id
+}
+mod blocks;
+
+#[test]
+fn shadow_lookups_check_sampler_type_version_and_projection() {
+    let (mut c, _) = target();
+    c.depth_image(0xde1, 0, 0x8cac, [2, 1], 0, |x, _| {
+        if x == 0 { 0.25 } else { 0.75 }
+    });
+    c.parameter(0xde1, 0x2801, 0x2601);
+    c.parameter(0xde1, 0x884c, 0x884e);
+    let mut p = Programs::default();
+    for source in [
+        "#version 110\nuniform sampler2DShadow z;void main(){gl_FragColor=shadow2D(z,vec3(0.5,0.5,0.5));}",
+        "#version 110\nuniform sampler2DShadow z;void main(){gl_FragColor=shadow2DProj(z,vec4(1.,1.,1.,2.));}",
+    ] {
+        let id = link(
+            &mut p,
+            "#version 110\nattribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}",
+            source,
+        );
+        p.select(id).unwrap();
+        let value = p
+            .active()
+            .unwrap()
+            .fragment(&c.textures, [0.; 4], true, None, |_| Default::default());
+        assert_eq!(value, Some(([0.5, 0.5, 0.5, 1.], 0.)));
+    }
+    let id = link(
+        &mut p,
+        "#version 140\nin vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}",
+        "#version 140\nuniform sampler2DShadow z;out vec4 color;void main(){color=vec4(texture(z,vec3(0.5)),textureProj(z,vec4(1.,1.,1.,2.)),texture(z,vec3(0.25,0.5,0.5)),1.);}",
+    );
+    p.select(id).unwrap();
+    let value = p
+        .active()
+        .unwrap()
+        .fragment(&c.textures, [0.; 4], true, None, |_| Default::default());
+    assert_eq!(value, Some(([0.5, 0.5, 0., 1.], 0.)));
+    for expr in [
+        "shadow2D(z,vec2(0.))",
+        "shadow2DProj(z,vec3(0.))",
+        "texture2D(z,vec2(0.))",
+        "texture(z,vec3(0.))",
+    ] {
+        let id = p.create(Some(0x8b30)).unwrap();
+        p.source(
+            id,
+            alloc::format!(
+                "#version 110\nuniform sampler2DShadow z;void main(){{gl_FragColor={expr};}}"
+            )
+            .into_bytes(),
+        )
+        .unwrap();
+        p.compile(id).unwrap();
+        assert_eq!(p.query(id, true, 0x8b81), Ok(0));
+    }
+}
+
+#[test]
+fn texture_readbacks_feed_the_fragment_program() {
+    let mut p = Programs::default();
+    let id = link(
+        &mut p,
+        "attribute vec2 pos; varying vec2 uv; void main(){uv=pos;gl_Position=vec4(pos,0.0,1.0);}",
+        "uniform sampler2D a,b; varying vec2 uv; void main(){gl_FragColor=texture2D(a,uv)*0.5+texture2D(b,uv);}",
+    );
+    p.select(id).unwrap();
+    let b = p.location(id, "b", true).unwrap();
+    p.uniform(b, 1, 0x1404, false, |_| 3.).unwrap();
+    let program = p.active().unwrap();
+    let mut coverage = crate::CoverageSource::default().with_sampler(|_, _, src, out| {
+        let color = src[0];
+        out.fill(color);
+        Some(crate::Coverage {
+            sequence: if color == 0xffff0000 { 1 } else { 2 },
+            rows: [1; 64],
+        })
+    });
+    let tiles = coverage
+        .sample_inputs(program.sample_inputs(), |source, (unit, k, _)| {
+            assert_eq!(k, 0);
+            let color = match unit {
+                0 => 0xffff0000,
+                3 => 0x0000ff00,
+                _ => panic!(),
+            };
+            source.sample([[0., 0.], [8., 0.], [0., 8.]], [[0.; 2]; 3], |_, _| color)
+        })
+        .unwrap();
+    // With no texture objects bound, re-sampling would yield black.
+    let color = program.fragment(
+        &Default::default(),
+        [0.; 4],
+        true,
+        Some((&tiles, 0, 0)),
+        |_| Default::default(),
+    );
+    let color = color.map(|(rgba, _)| rgba);
+    assert_eq!(color, Some([0.5, 1., 0., 0.5]));
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(3);
+    let mut coverage = coverage.with_words(|base, ops, a, b, out| {
+        assert_eq!(base, 0);
+        assert_eq!(ops[..3], [[184, 0.5f32.to_bits()], [640, 0], [0; 2]]);
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = (f32::from_bits(a[i]) * 0.5 + f32::from_bits(b.unwrap()[i])).to_bits();
+        }
+        Some(NEXT.fetch_add(1, Ordering::Relaxed))
+    });
+    let pixels = coverage
+        .pixel_colors(Some(&tiles), || program.pixel_expression())
+        .unwrap();
+    assert_eq!(pixels.color(0, 0), color);
+    assert_eq!(pixels.color(1, 0), None);
+    assert_eq!(coverage.stats(), (6, 6));
+}
+
+#[test]
+fn failure_logs_and_program_lifetime() {
+    let mut p = Programs::default();
+    let shader = p.create(Some(0x8b31)).unwrap();
+    for src in [
+        "void main(){gl_Position=;}",
+        "void main(){gl_Position=vec4(0.0).xx;}",
+        "#if 1\nvoid main(){}",
+        "void main(){float a=unknown;}",
+    ] {
+        p.source(shader, src.into()).unwrap();
+        p.compile(shader).unwrap();
+        assert_eq!(p.query(shader, true, 0x8b81), Ok(0));
+        assert!(!p.text(shader, true, false).unwrap().is_empty())
+    }
+    p.delete(shader, true).unwrap();
+    assert_eq!(p.compile(shader), Err(INVALID_VALUE));
+    let v = "varying vec3 c; void main(){c=vec3(0.0);gl_Position=vec4(1.0);}";
+    let id = link(&mut p, v, "varying vec4 c; void main(){gl_FragColor=c;}");
+    assert_eq!(p.query(id, false, 0x8b82), Ok(0));
+    assert_eq!(p.select(id), Err(INVALID_OPERATION));
+    p.delete(id, false).unwrap();
+    let id = link(
+        &mut p,
+        v,
+        "varying vec3 c; void main(){gl_FragColor=vec4(c,1.0);}",
+    );
+    p.select(id).unwrap();
+    p.delete(id, false).unwrap();
+    assert!(p.exists(id, false));
+    p.select(0).unwrap();
+    assert!(!p.exists(id, false))
+}
+
+#[test]
+fn program_draws_from_buffers_with_matrix_loop_and_two_samplers() {
+    let (mut c, mut s) = target();
+    let id = link(
+        &mut c.programs,
+        r#"#version 120
+        attribute vec2 pos;
+        uniform mat4 transform;
+        varying vec2 uv;
+        void main(){gl_Position=transform*vec4(pos,0.0,1.0); uv=pos;}"#,
+        r#"#version 120
+        #define STEPS 2
+        #define LERP(a,b,t) mix(a,b,t)
+        #if defined(STEPS) && !defined(OFF)
+        uniform sampler2D a,b;
+        uniform float weights[STEPS];
+        varying vec2 uv;
+        float sum(){float total=0.0;for(int i=0;i<STEPS;++i){total+=weights[i];}return total;}
+        void main(){
+            if(uv.x<0.0)discard;
+            gl_FragColor=LERP(texture2D(a,uv),texture2D(b,uv),sum());
+        }
+        #else
+        unknown
+        #endif"#,
+    );
+    let p = &mut c.programs;
+    p.select(id).unwrap();
+    assert_eq!(p.location(id, "pos", false), Ok(2));
+    // A branch and discard precede both reads. Keep those reads in the VM.
+    assert!(p.active().unwrap().sample_inputs().next().is_none());
+    assert!(p.active().unwrap().pixel_expression().is_none());
+    assert_eq!(p.location(id, "weights[2]", true), Ok(-1));
+    let matrix = p.location(id, "transform", true).unwrap();
+    let weights = p.location(id, "weights", true).unwrap();
+    let b = p.location(id, "b", true).unwrap();
+    p.uniform(
+        matrix,
+        1,
+        0x8b5c,
+        false,
+        |i| if i % 5 == 0 { 1. } else { 0. },
+    )
+    .unwrap();
+    p.uniform(weights, 2, 0x1406, false, |_| 0.125).unwrap();
+    p.uniform(b, 1, 0x1404, false, |_| 3.).unwrap();
+    assert_eq!(
+        p.uniform(b, 1, 0x1406, false, |_| 0.),
+        Err(INVALID_OPERATION)
+    );
+    for (unit, name, color) in [(0, 9, [255, 0, 0, 255]), (3, 2, [0, 0, 255, 255])] {
+        c.active_texture(0x84c0 + unit);
+        c.bind_texture(0xde1, name);
+        c.parameter(0xde1, 0x2801, 0x2600);
+        c.image(0xde1, 0, 4, [3, 2], 0, |_, _| color)
+    }
+    let verts = [-1f32, -1., 3., -1., -1., 3.];
+    c.bind_buffer(0x8892, 1);
+    c.buffer_data(0x8892, 24, 0x88e4, |dst| {
+        for (v, d) in verts.into_iter().zip(dst.chunks_exact_mut(4)) {
+            d.copy_from_slice(&v.to_ne_bytes())
+        }
+    });
+    c.enable_attrib(2, true);
+    c.attrib_pointer(2, 2, 0x1406, false, 0, core::ptr::null());
+    c.bind_buffer(0x8892, 0);
+    c.bind_buffer(0x8893, 2);
+    c.buffer_data(0x8893, 3, 0x88e4, |d| d.copy_from_slice(&[0, 1, 2]));
+    // SAFETY: the draw references only owned buffer objects at byte offset zero.
+    let draw = |c: &mut crate::Context, s: &mut crate::Surface| unsafe {
+        c.draw(s, 4, 0, 3, Some((0x1401, core::ptr::null())))
+    };
+    draw(&mut c, &mut s);
+    assert_eq!(c.take_error(), 0);
+    assert_eq!(s.pixels()[131], 0);
+    assert_eq!(s.pixels()[139], 0xbf0040);
+    c.buffer_sub_data(0x8893, 2, 1, |b| b[0] = 4);
+    draw(&mut c, &mut s);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    c.delete_buffer(1);
+    c.delete_buffer(2);
+    assert!(!c.is_buffer(1));
+    c.delete_texture(2);
+    c.active_texture(0x84c0);
+    assert_eq!(c.query(0x8069).unwrap().0[0], 9);
+}
+
+#[test]
+fn batches_and_interpreter_agree_on_clipping_discard_and_partial_packets() {
+    let (mut c, mut s) = target();
+    let id = link(
+        &mut c.programs,
+        "attribute vec4 pos; varying vec4 v; void main(){v=pos;gl_Position=pos;}",
+        r#"varying vec4 v;
+           uniform sampler2D image;
+           uniform float level;
+           vec3 shade(vec3 x){
+               vec3 n=normalize(x);
+               return mix(abs(n),vec3(dot(n,n)),0.25);
+           }
+           void main(){
+               vec4 t=texture2D(image,v.xy);
+               if(level>0.0){if(v.y<0.0) discard;}
+               else if(v.x>0.0) discard;
+               vec3 n=gl_FrontFacing ? v.xyz : -v.xyz;
+               mat3 m=mat3(n, t.rgb, vec3(0.1,0.2,0.3));
+               gl_FragColor=vec4(shade(m*t.rgb),1.0);
+           }"#,
+    );
+    c.programs.select(id).unwrap();
+    let loc = c.programs.location(id, "level", true).unwrap();
+    c.parameter(0xde1, 0x2801, 0x2703);
+    for l in 0..4 {
+        c.image(0xde1, l, 4, [8 >> l, 8 >> l], 0, |x, y| {
+            [x as u8 * 30, y as u8 * 30, 40 + l as u8 * 50, 255]
+        });
+    }
+    let verts = [
+        [-1.4f32, -1., 0.2, 1.],
+        [1.2, -1., 0.4, 1.5],
+        [0., 1.1, 0.3, 1.],
+    ];
+    c.attrib_pointer(2, 4, 0x1406, false, 0, verts.as_ptr().cast());
+    c.enable_attrib(2, true);
+    let draw = |c: &mut crate::Context, s: &mut crate::Surface, indices: &[u8; 3]| {
+        c.submit(s, crate::Command::Clear(0x4100));
+        c.begin_query(0x8914, 8);
+        // SAFETY: the three supplied indices refer to the live array above.
+        unsafe { c.draw(s, 4, 0, 3, Some((0x1401, indices.as_ptr()))) };
+        c.end_query(0x8914);
+        let count = c.query_result(8, 0x8866).unwrap();
+        assert!(count > 0 && count < 256);
+        assert_eq!(c.take_error(), 0);
+        (count, s.pixels().to_vec())
+    };
+    let both = |c: &mut crate::Context, s: &mut crate::Surface| {
+        [(0., [0, 1, 2]), (1., [0, 2, 1])].map(|(level, indices)| {
+            c.programs
+                .uniform(loc, 1, 0x1406, false, |_| level)
+                .unwrap();
+            draw(c, s, &indices)
+        })
+    };
+    let actual = both(&mut c, &mut s);
+    c.programs.force_interpreter();
+    let expected = both(&mut c, &mut s);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn fragment_depth_controls_line_and_triangle_visibility_after_shading() {
+    use crate::{Command::*, Fixed as State};
+    let (mut c, mut s) = target();
+    let id = link(
+        &mut c.programs,
+        "#version 130\nin vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}",
+        "#version 130\nout vec4 col;void main(){col=vec4(1.);gl_FragDepth=gl_FragCoord.x*0.125-0.5;}",
+    );
+    c.programs.select(id).unwrap();
+    let exe = c.programs.active().unwrap();
+    assert!(exe.writes_depth());
+    assert!(exe.runner().is_none());
+    let pos = [
+        [-1f32, 0.],
+        [1., 0.],
+        [-1., -1.],
+        [1., -1.],
+        [1., 1.],
+        [-1., 1.],
+    ];
+    c.attrib_pointer(2, 2, 0x1406, false, 0, pos.as_ptr().cast());
+    c.enable_attrib(2, true);
+    for cmd in [
+        Enable(0xb71, true),
+        Fixed(State::DepthRange(0.75, 1.)),
+        Fixed(State::ClearDepth(0.5)),
+    ] {
+        c.submit(&mut s, cmd);
+    }
+    let mut id = 0;
+    c.gen_queries(1, |_, name| id = name);
+    for (mode, first, n, rows) in [(1, 0, 2, 1), (6, 2, 4, 16)] {
+        for (func, passed) in [(0x201, 8), (0x207, 16)] {
+            c.submit(&mut s, Fixed(State::DepthFunc(func)));
+            c.submit(&mut s, Clear(0x4100));
+            c.begin_query(0x8914, id);
+            // SAFETY: the array holds both the segment and the full-screen fan.
+            unsafe {
+                c.draw(&mut s, mode, first, n, None);
+            }
+            c.end_query(0x8914);
+            assert_eq!(c.query_result(id, 0x8866), Some(rows * passed));
+            assert_eq!(s.depth_at(1, 7), 0.);
+            assert_eq!(s.depth_at(5, 7), 0.1875);
+            assert_eq!(s.depth_at(14, 7), if passed == 8 { 0.5 } else { 1. });
+            assert_eq!(c.take_error(), 0);
+        }
+    }
+}
+
+#[test]
+fn visibility_tracks_depth_and_masks_and_resets_each_draw() {
+    use crate::{Command::*, Fixed as State, INVALID_ENUM};
+    let (mut c, mut s) = target();
+    let mut ids = [0; 2];
+    let target = 0x8914;
+    c.gen_queries(2, |i, id| ids[i] = id);
+    let [id, next] = ids;
+    assert_ne!(id, next);
+    assert!(!c.is_query(id));
+    c.begin_query(target, id);
+    c.begin_query(target, next);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    c.delete_queries(1, |_| id);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    assert_eq!(c.query_info(target, 0x8865), Some(id));
+    assert_eq!(c.query_result(id, 0x8866), None);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    for cmd in [
+        Clear(0x4100),
+        Enable(0xb71, true),
+        Fixed(State::ColorMask([false; 4])),
+    ] {
+        c.submit(&mut s, cmd)
+    }
+    super::triangle(&mut c, &mut s, 0., [1.; 3]);
+    c.end_query(target);
+    assert_eq!(c.query_result(id, 0x8866), Some(128));
+    assert!(s.pixels().iter().all(|&p| p == 0));
+    c.begin_query(target, id);
+    super::triangle(&mut c, &mut s, 0.5, [1.; 3]);
+    c.end_query(target);
+    assert_eq!(c.query_result(id, 0x8866), Some(0));
+    assert_eq!(c.query_result(id, 0x8867), Some(1));
+    c.begin_query(0, id);
+    assert_eq!(c.take_error(), INVALID_ENUM);
+    c.delete_queries(2, |i| ids[i]);
+    assert!(!c.is_query(id));
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn disabled_attributes_use_context_values_across_vertex_arrays() {
+    use crate::Command::{Attribute, Clear};
+    let (mut c, mut s) = target();
+    let id = link(
+        &mut c.programs,
+        "attribute vec2 pos; attribute vec2 shift; void main(){gl_Position=vec4(pos+shift,0.0,1.0);}",
+        "void main(){gl_FragColor=vec4(1.0);}",
+    );
+    c.programs.bind_attrib(id, 4, "shift").unwrap();
+    c.programs.link(id).unwrap();
+    c.programs.select(id).unwrap();
+    let pos = [-1f32, -1., 0., -1., 0., 1., -1., 1.];
+    let zero = [0f32; 8];
+    let indices = [0u8, 1, 2, 0, 2, 3];
+    c.attrib_pointer(2, 2, 0x1406, false, 0, pos.as_ptr().cast());
+    c.attrib_pointer(4, 2, 0x1406, false, 0, zero.as_ptr().cast());
+    c.enable_attrib(2, true);
+    let mut array = 0;
+    c.gen_vertex_arrays(1, |_, name| array = name);
+    c.bind_vertex_array(array);
+    c.submit(&mut s, Attribute(4, [1., 0., 0., 1.]));
+    c.bind_vertex_array(0);
+    assert_eq!(c.current_attrib(4), Some([1., 0., 0., 1.]));
+    for enabled in [false, true] {
+        c.enable_attrib(4, enabled);
+        c.submit(&mut s, Clear(0x4000));
+        // SAFETY: all six indices address both live four-element arrays.
+        unsafe { c.draw(&mut s, 4, 0, 6, Some((0x1401, indices.as_ptr()))) };
+        assert_eq!(s.pixels()[131] == 0xffffff, enabled);
+        assert_eq!(s.pixels()[139] == 0xffffff, !enabled);
+    }
+    assert_eq!(c.take_error(), 0);
+    c.submit(&mut s, Attribute(16, [0.; 4]));
+    assert_eq!(c.take_error(), INVALID_VALUE);
+    assert_eq!(c.current_attrib(0), None);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+}
+
+#[test]
+fn vertex_reuse_ends_at_draw_boundary() {
+    let (mut c, mut s) = target();
+    let id = link(
+        &mut c.programs,
+        "attribute vec2 pos; uniform float offset; void main(){gl_Position=vec4(pos.x+offset,pos.y,0.0,1.0);}",
+        "void main(){gl_FragColor=vec4(1.0);}",
+    );
+    c.programs.select(id).unwrap();
+    let loc = c.programs.location(id, "offset", true).unwrap();
+    let pos = [-1f32, -1., 0., -1., 0., 1., -1., 1.];
+    let indices = [0u8, 1, 2, 0, 2, 3];
+    c.attrib_pointer(2, 2, 0x1406, false, 0, pos.as_ptr().cast());
+    c.enable_attrib(2, true);
+    for i in [0, 1] {
+        c.submit(&mut s, crate::Command::Clear(0x4000));
+        c.programs
+            .uniform(loc, 1, 0x1406, false, |_| i as f32)
+            .unwrap();
+        // SAFETY: all six indices refer to the four live vertex records.
+        unsafe { c.draw(&mut s, 4, 0, 6, Some((0x1401, indices.as_ptr()))) };
+        assert_eq!(s.pixels()[131], if i == 0 { 0xffffff } else { 0 });
+        assert_eq!(s.pixels()[139], if i == 1 { 0xffffff } else { 0 });
+    }
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn versioned_shader_inputs_and_outputs() {
+    let mut p = Programs::default();
+    for (kind, src) in [
+        (
+            0x8b31,
+            "#version 120\nin vec4 a; void main(){gl_Position=a;}",
+        ),
+        (
+            0x8b31,
+            "#version 120\nvoid main(){gl_Position=vec4(float(gl_VertexID));}",
+        ),
+        (
+            0x8b31,
+            "#version 130\nvoid main(){gl_Position=vec4(float(gl_InstanceID));}",
+        ),
+        (0x8b31, "#version 140\nvoid main(){gl_InstanceID=0;}"),
+        (0x8b31, "#version 140\nvoid main(){gl_VertexID=0;}"),
+        (
+            0x8b30,
+            "#version 140\nout vec4 a; out vec4 a; void main(){a=vec4(0.);}",
+        ),
+        (
+            0x8b30,
+            "#version 140\nout vec4 a; void main(){gl_FragColor=a;}",
+        ),
+        (
+            0x8b30,
+            "#version 140\nout vec4 a; void main(){a=vec4(float(gl_InstanceID));}",
+        ),
+    ] {
+        let id = p.create(Some(kind)).unwrap();
+        p.source(id, src.into()).unwrap();
+        p.compile(id).unwrap();
+        assert_eq!(p.query(id, true, 0x8b81), Ok(0), "{src}");
+        p.delete(id, true).unwrap();
+    }
+    let id = link(
+        &mut p,
+        "#version 130\nin vec2 pos;out vec2 uv;void main(){uv=pos;gl_Position=vec4(pos,float(gl_VertexID),1.0);}",
+        "#version 130\nuniform sampler2D s; in vec2 uv;out vec4 color;void main(){color=texture(s,uv);}",
+    );
+    p.select(id).unwrap();
+}
+
+#[test]
+fn instanced_cache_and_divided_buffer_bounds() {
+    let (mut c, mut s) = target();
+    let id = link(
+        &mut c.programs,
+        "#version 120\n#extension GL_ARB_draw_instanced : require\nattribute vec2 pos;void main(){gl_Position=vec4(pos.x+float(gl_InstanceIDARB),pos.y,0.0,1.0);}",
+        "#version 120\nvoid main(){gl_FragColor=vec4(1.0);}",
+    );
+    c.programs.select(id).unwrap();
+    let pos = [-1f32, -1., 0., -1., 0., 1., -1., 1.];
+    let indices = [0u8, 1, 2, 0, 2, 3];
+    c.bind_buffer(0x8892, 1);
+    c.buffer_data(0x8892, 32, 0x88e4, |dst| {
+        for (v, d) in pos.into_iter().zip(dst.chunks_exact_mut(4)) {
+            d.copy_from_slice(&v.to_ne_bytes());
+        }
+    });
+    c.attrib_pointer(2, 2, 0x1406, false, 0, core::ptr::null());
+    c.enable_attrib(2, true);
+    // SAFETY: index storage lives through each call. The context checks
+    // vertex references against its own buffer, including divided inputs.
+    let draw = |c: &mut crate::Context, s: &mut crate::Surface, n| unsafe {
+        c.draw_instanced(s, 4, 0, 6, Some((0x1401, indices.as_ptr())), n)
+    };
+    draw(&mut c, &mut s, 2);
+    assert_eq!(c.take_error(), 0);
+    assert!(s.pixels().iter().all(|&p| p == 0xffffff));
+    c.attrib_divisor(2, 2);
+    draw(&mut c, &mut s, 8);
+    assert_eq!(c.take_error(), 0);
+    draw(&mut c, &mut s, 9);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    // Failure must close the primitive, including its partially filled cache.
+    c.attrib_divisor(2, 0);
+    c.submit(&mut s, crate::Command::Clear(0x4000));
+    draw(&mut c, &mut s, 1);
+    assert_eq!(c.take_error(), 0);
+    assert_eq!(s.pixels()[131], 0xffffff);
+    assert_eq!(s.pixels()[139], 0);
+}
+
+#[test]
+fn programmable_draw_uses_mask_then_falls_back_after_failure() {
+    let mut surface = crate::Surface::default();
+    assert!(surface.resize(64, 64));
+    let mut c = crate::Context::new(64, 64);
+    let id = link(
+        &mut c.programs,
+        "#version 140\nin vec2 pos;void main(){gl_Position=vec4(pos,0.0,1.0);}",
+        "#version 140\nout vec4 color;void main(){color=vec4(0.0,1.0,0.0,1.0);}",
+    );
+    c.programs.select(id).unwrap();
+    let verts = [[1f32, 8.], [253., 9.], [9., 254.]].map(|[x, y]| [x / 256. - 1., 1. - y / 256.]);
+    c.attrib_pointer(2, 2, 0x1406, false, 0, verts.as_ptr().cast());
+    c.enable_attrib(2, true);
+    surface.set_coverage_source(Some(|_| {
+        let mut rows = [0; 64];
+        rows[7] = 1 << 5;
+        Some(crate::Coverage { sequence: 1, rows })
+    }));
+    for i in 0..3 {
+        c.submit(&mut surface, crate::Command::Clear(0x4000));
+        // SAFETY: all three vertex pairs remain live.
+        unsafe {
+            c.draw(&mut surface, 4, 0, 3, None);
+        }
+        assert_eq!(surface.pixels()[7 * 64 + 5], 0x00ff00);
+        let count = surface.pixels().iter().filter(|&&p| p != 0).count();
+        if i == 0 {
+            assert_eq!(count, 1);
+        } else {
+            assert!(count > 400);
+        }
+        assert_eq!(surface.coverage_stats(), (1, 1));
+        assert_eq!(c.take_error(), 0);
+    }
+}
+
+#[test]
+fn fragment_outputs_are_bound_at_link_time_and_retire_with_the_program() {
+    let mut p = Programs::default();
+    let shader = "#version 130\nout vec4 a; out vec4 b; out vec4 unused; void main(){a=vec4(0.);b=vec4(1.);}";
+    let id = link(&mut p, "void main(){gl_Position=vec4(1.);}", shader);
+    assert_eq!(p.fragment_location(id, "unused"), Ok(-1));
+    let before = p.fragment_location(id, "b").unwrap();
+    p.bind_fragment(id, 0, "b").unwrap();
+    p.bind_fragment(id, 0, "unused").unwrap();
+    assert_eq!(p.fragment_location(id, "b"), Ok(before));
+    p.link(id).unwrap();
+    p.select(id).unwrap();
+    assert_eq!(p.fragment_location(id, "a"), Ok(1));
+    assert_eq!(p.fragment_location(id, "b"), Ok(0));
+    assert_eq!(p.fragment_location(id, "unused"), Ok(-1));
+    assert_eq!(p.bind_fragment(id, 8, "a"), Err(INVALID_VALUE));
+    assert_eq!(
+        p.bind_fragment(id, 3, "gl_reserved"),
+        Err(INVALID_OPERATION)
+    );
+    p.bind_fragment(id, 0, "a").unwrap();
+    p.link(id).unwrap();
+    assert_eq!(p.query(id, false, 0x8b82), Ok(0));
+    assert!(p.active().is_some());
+    assert_eq!(p.fragment_location(id, "a"), Err(INVALID_OPERATION));
+    p.bind_fragment(id, 7, "a").unwrap();
+    p.link(id).unwrap();
+    assert_eq!(p.fragment_location(id, "a"), Ok(7));
+    p.delete(id, false).unwrap();
+    assert_eq!(p.fragment_location(id, "a"), Ok(7));
+    p.select(0).unwrap();
+    assert_eq!(p.fragment_location(id, "a"), Err(INVALID_OPERATION));
+}
+
+#[test]
+fn linker_rejects_excess_active_fragment_outputs() {
+    let mut p = Programs::default();
+    let mut src = alloc::string::String::from("#version 140\n");
+    for i in 0..=crate::DRAW_BUFFERS {
+        src.push_str(&alloc::format!("out vec4 c{i};"));
+    }
+    src.push_str("void main(){");
+    for i in 0..=crate::DRAW_BUFFERS {
+        src.push_str(&alloc::format!("c{i}=vec4(1.);"));
+    }
+    src.push('}');
+    let id = link(&mut p, "void main(){gl_Position=vec4(0.);}", &src);
+    assert_eq!(p.query(id, false, 0x8b82), Ok(0));
+    assert!(!p.text(id, false, false).unwrap().is_empty());
+}
+
+#[test]
+fn varying_shader_consumes_returned_samples_and_retires_stale_color() {
+    use crate::{Command::*, CoverageSource};
+    let (mut c, mut s) = target();
+    let vs = "#version 130\nin vec2 pos;out vec4 rgb;void main(){rgb=vec4(pos*0.5+0.5,0.,1.);gl_Position=vec4(pos,0.,1.);}";
+    for fs in [
+        "#version 130\nin vec4 rgb;out vec4 c;void main(){c=rgb*rgb;}",
+        "#version 130\nin vec4 rgb;out vec4 c;void main(){if(rgb.x<0.5)discard;c=rgb;}",
+        "#version 130\nin vec4 rgb;out vec4 c;out vec4 d;void main(){c=rgb;d=rgb;}",
+    ] {
+        let id = link(&mut c.programs, vs, fs);
+        c.programs.select(id).unwrap();
+        let exe = c.programs.active().unwrap();
+        assert_eq!(exe.color_varying(), None);
+        assert!(
+            exe.affine_colors(|_| panic!("unsupported fragment program"))
+                .is_none()
+        );
+    }
+    let id = link(
+        &mut c.programs,
+        vs,
+        "#version 130\nin vec4 rgb;out vec4 c;void main(){c=rgb;}",
+    );
+    c.programs.select(id).unwrap();
+    let points = [[-1f32, 1.], [1., 1.], [-1., -1.]];
+    c.attrib_pointer(2, 2, 0x1406, false, 0, points.as_ptr().cast());
+    c.enable_attrib(2, true);
+    s.set_coverage_provider(CoverageSource::new(None).with_shader(|_, planes, pixels| {
+        assert_eq!(planes, [[4096, 0, 2048], [0, -4096, 63488], [0, 0, 0]]);
+        // Same RGB as the diagnostic background. The tag is authoritative.
+        pixels[2 * 64 + 3] = 0x00112233;
+        Some(7)
+    }));
+    for i in 0..3 {
+        c.submit(&mut s, Clear(0x4000));
+        // SAFETY: the three vertex attribute pairs remain live.
+        unsafe {
+            c.draw(&mut s, 4, 0, 3, None);
+        }
+        let lit = s.pixels().iter().filter(|&&p| p != 0).count();
+        if i == 0 {
+            assert_eq!(lit, 1);
+            assert_eq!(s.pixels()[2 * 16 + 3], 0x00112233);
+        } else {
+            assert_eq!(lit, 120);
+        }
+        assert_eq!(s.coverage_stats(), (1, 7));
+        assert_eq!(c.take_error(), 0);
+    }
+}

@@ -174,10 +174,7 @@ fn mode_info(id: u16, linear: bool) -> Option<Framebuffer> {
         .then_some(frame)
 }
 
-fn display<'a>(
-    map: &[Region],
-    package: &Package<'a>,
-) -> Result<(&'a str, Framebuffer, video::Size)> {
+fn display<'a>(map: &[Region], package: &Package<'a>) -> Result<(&'a str, Framebuffer)> {
     unsafe {
         (BUFFER as *mut u8).write_bytes(0, 512);
         (BUFFER as *mut [u8; 4]).write(*b"VBE2");
@@ -235,7 +232,7 @@ fn display<'a>(
                 }
                 checked(mode.id as u16).filter(|f| (f.width, f.height) == mode.size)
             },
-            "x64 BIOS",
+            "BIOS",
             package,
             key,
             || {
@@ -251,13 +248,10 @@ fn key() -> Option<menu::Key> {
     let code = call(0x16, 0, 0, 0, 0)[0] as u16;
     match (code >> 8, code as u8) {
         (_, 13) => Some(menu::Key::Enter),
-        (_, 68 | 100) => Some(menu::Key::Details),
-        (_, 76 | 108) => Some(menu::Key::Laptop),
+        (_, 69 | 101) => Some(menu::Key::Ehci),
         (_, 87 | 119) => Some(menu::Key::Write),
         (72, _) => Some(menu::Key::Up),
         (80, _) => Some(menu::Key::Down),
-        (75, _) => Some(menu::Key::Left),
-        (77, _) => Some(menu::Key::Right),
         _ => None,
     }
 }
@@ -279,7 +273,7 @@ fn boot() -> Result<()> {
     // Distinct E820-checked ranges above the low loader workspace.
     let image = unsafe { slice::from_raw_parts_mut(address as *mut u8, package.kernel.size) };
     let launch = package.kernel.load(image, address)?;
-    let (command, frame, desktop) = display(map, &package)?;
+    let (command, frame) = display(map, &package)?;
     let info = unsafe { slice::from_raw_parts_mut(info_address as *mut u8, INFO) };
     let mut handoff = Handoff::new(
         info,
@@ -288,7 +282,7 @@ fn boot() -> Result<()> {
         deados_bootinfo::Firmware::Bios,
         rsdp(),
     )?;
-    handoff.desktop(desktop)?;
+    handoff.desktop((frame.width, frame.height))?;
     package.modules(&mut handoff, archive)?;
     handoff.finish(map.iter().copied())?;
     // The active 4 GiB identity map covers the low entry and root.

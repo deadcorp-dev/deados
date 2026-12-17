@@ -45,7 +45,7 @@ impl Pool<Pages> for PhysicalMemory<'_> {
         if run
             .address()
             .checked_add(run.pages() as u64 * 4096)
-            .is_none_or(|end| end > 1 << 32)
+            .is_none_or(|end| end > deados_kernel::memory::MANAGED_BYTES)
         {
             self.release_run(run)
                 .expect("unpublished graphics allocation");
@@ -157,15 +157,37 @@ impl World {
         for (dst, bytes) in words.iter_mut().zip(input.chunks_exact(4)) {
             *dst = u32::from_le_bytes(bytes.try_into().unwrap());
         }
-        match self.request(self.pids[slot], code, &words[..input.len() / 4]) {
+        let words = &words[..input.len() / 4];
+        let result = if code == op::RENDER_TILE {
+            self.render_tile(slot, words)
+        } else {
+            self.request(self.pids[slot], code, words)
+        };
+        match result {
             Ok(value) => u64::from(value),
             Err(error) => u64::from(status(error)) << 32,
         }
     }
 
+    fn render_tile(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+        use deados_kernel::graphics::tile::Request;
+        let tile = Request::decode(words).ok_or(Error::InvalidParameter)?;
+        // The BSP owns the display for the whole call. A previous client
+        // may have retired the engine since this client queried it.
+        if !self.display.tile_renderer() {
+            return Err(Error::Unsupported);
+        }
+        let written = self.render_scene(slot, tile.tag, tile.address, tile.bytes)
+            .ok_or(Error::InvalidParameter)?;
+        Ok(written as u32)
+    }
+
     fn request(&mut self, owner: u32, code: u64, words: &[u32]) -> Result<u32> {
         let g = &mut self.graphics;
         match (code, words) {
+            (op::TILE_VERSION, []) => {
+                return Ok(if self.display.tile_renderer() { op::TILE_V1 } else { 0 });
+            }
             (op::COUNT, [1]) => return Ok(self.display.adapters().capacity() as u32),
             (op::COUNT, []) => return Ok(self.display.adapters().enumerate().count() as u32),
             (op::INFO, [i, field]) => {

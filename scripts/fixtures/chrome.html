@@ -8,12 +8,47 @@
   h1 { margin: 0; font-size: 32px }
   button { font: inherit; background: #166979; color: white; border: 0; padding: 8px 20px }
   .active { background: #f5dfac }
+  .scene { display: block; width: 100%; margin-top: 16px; color: #177d99 }
+  .active .scene { color: #bb5539 }
+  .active .sky { stop-color: #ec8661 }
+  .active .horizon { stop-color: #ffdf97 }
+  .active .sun { transform: translate(-45px, 30px) }
+  button svg { vertical-align: middle; margin-right: 6px }
+  .active button svg { transform: rotate(180deg) }
 </style>
 <main>
   <h1>Offline rendering check</h1>
+  <svg class="scene" viewBox="0 0 600 164" role="img" aria-label="Mountain lake at sunrise">
+    <defs>
+      <linearGradient id="sky" x2="0" y2="1">
+        <stop class="sky" stop-color="#6cc6e6"/>
+        <stop class="horizon" offset="1" stop-color="#e0f7ef"/>
+      </linearGradient>
+      <path id="pine" d="M0 0l-7 16h4l-7 14h6l-9 16h26l-9-16h6L3 16h4z"/>
+    </defs>
+    <path fill="url(#sky)" d="M0 0h600v122H0z"/>
+    <circle class="sun" cx="438" cy="48" r="30" fill="#fff2b0"/>
+    <path fill="currentColor" opacity=".52" d="M0 100L92 51l51 24 96-51 88 64 42-19 60 32 102-57 69 36v50H0z"/>
+    <path fill="#f3fbff" d="M199 45l40-21 38 28-29-11-8 9-11-12zM501 61l30-17 26 14-22-5-5 7-5-5z"/>
+    <path fill="currentColor" d="M0 52l83 38 69-26 72 41 78-16 67 21 79-19 39 5 113-44v112H0z"/>
+    <path fill="#fff" opacity=".32" d="M0 114h600v50H0z"/>
+    <path stroke="#fff" opacity=".7" stroke-width="2" d="M238 121h97m9 0h14m-39 9h70m-172 6h86m-36 11h65"/>
+    <g fill="#123d50">
+      <path d="M0 86l74 28 62 9 86 41H0zM600 82l-66 32-76 21-62 29h204z"/>
+      <use href="#pine" x="48" y="71"/><use href="#pine" x="78" y="82"/>
+      <use href="#pine" x="108" y="92"/><use href="#pine" x="522" y="80"/>
+      <use href="#pine" x="554" y="57"/><use href="#pine" x="575" y="69"/>
+    </g>
+    <path fill="none" stroke="#17314c" stroke-width="2" d="M305 29q7-1 12 5 4-7 13-7m8 16q5-1 9 4 4-6 10-6"/>
+  </svg>
   <p>Regular text, <strong>bold text</strong> and <em>italics</em>. 0123456789</p>
   <p id="status">Waiting for JavaScript</p>
-  <button type="button" autofocus>Change color</button>
+  <button type="button" autofocus>
+    <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" stroke="white" fill="none" stroke-width="2"/>
+      <path fill="white" d="M12 3a9 9 0 0 0 0 18z"/>
+    </svg>Change color
+  </button>
 </main>
 <script>
   const statusLine = document.getElementById("status");

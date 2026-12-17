@@ -6,7 +6,11 @@ license.workspace = true
 publish.workspace = true
 [features]
 exports = []
+gen6-coverage = []
+reference-coverage = []
+authenticode-lab = []
 [dependencies]
+deados-softgl = {path="../softgl"}
 deados-protection = { path = "../../crates/protection" }
 deados-truetype = { path = "../../crates/truetype" }
 deados-abi = {path="../../crates/abi"}

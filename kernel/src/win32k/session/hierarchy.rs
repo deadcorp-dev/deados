@@ -75,9 +75,13 @@ impl Session<'_> {
     pub(super) fn damage_dc(&mut self, owner: u32, id: u32, rect: Rect) -> Result<(), Error> {
         let index = self.dc_index(owner, id)?;
         let dc = self.contexts[index].unwrap();
-        let w = self.windows[self.index(owner, dc.window)?].unwrap();
+        let slot = self.index(owner, dc.window)?;
+        let w = self.windows[slot].unwrap();
         let (left, top, client) = dc.geometry(w);
         let r = intersect(rect, client);
+        if r.left < r.right && r.top < r.bottom {
+            self.windows[slot].as_mut().unwrap().unpainted = false;
+        }
         self.damage_plane(w, left, top, r);
         self.contexts[index].as_mut().unwrap().dirty = true;
         Ok(())
@@ -145,7 +149,12 @@ impl Window {
                 self.border,
             )
         } else {
-            (self.border, self.border, self.border, self.border)
+            // A child may start with no surface until its parent lays it out.
+            // Keep the requested border intact for a subsequent resize.
+            let (width, height) = (self.width as usize, self.height as usize);
+            let left = self.border.min(width);
+            let top = self.border.min(height);
+            (left, top, self.border.min(width - left), self.border.min(height - top))
         }
     }
 }
@@ -704,19 +713,24 @@ impl Session<'_> {
             return;
         }
         let client = self.client_bounds(window);
-        // Each visible window is enumerated at most once via its parent.
-        layers[*count] = Some(SceneLayer {
-            id: window.id,
-            owner: window.owner,
-            width: window.width,
-            offset: window.offset,
-            paint_snapshot: window.paint_snapshot,
-            surface_color: window.surface_color,
-            bounds,
-            visible,
-            client,
-        });
-        *count += 1;
+        // A borderless WS_EX_TRANSPARENT child can validate WM_PAINT without
+        // ever producing pixels. Keep the underlying scene and still visit
+        // descendants. Once drawn, the child publishes its retained surface.
+        if !window.paint_snapshot.map_or(window.unpainted, |p| p.unpainted) {
+            // Each visible window is enumerated at most once via its parent.
+            layers[*count] = Some(SceneLayer {
+                id: window.id,
+                owner: window.owner,
+                width: window.width,
+                offset: window.offset,
+                paint_snapshot: window.paint_snapshot,
+                surface_color: window.surface_color,
+                bounds,
+                visible,
+                client,
+            });
+            *count += 1;
+        }
         let child_clip = intersect(visible, client);
         let mut previous = 0;
         while let Some(child) = self

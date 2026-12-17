@@ -11,7 +11,11 @@ const PROCESS_MEMORY: u32 = 0x100;
 const DIE_ON_EXCEPTION: u32 = 0x400;
 const KILL: u32 = 0x2000;
 const ALL: u32 = 0x1f003f;
-const _: () = assert!(SLOTS <= 8);
+// A job snapshot must always hold the full membership. The system-wide
+// process limit is independent of this ABI boundary.
+fn full(info: &abi::JobSnapshot) -> bool {
+    info.active as usize >= info.pids.len()
+}
 
 pub(super) struct Job {
     owner: Sid,
@@ -155,6 +159,9 @@ impl World {
         if job.info.flags & ACTIVE != 0 && job.info.active >= job.info.limit {
             return Err(1816);
         }
+        if full(&job.info) {
+            return Err(8);
+        }
         self.jobs.retain(reference).map_err(|_| 8u32)
     }
 
@@ -163,6 +170,9 @@ impl World {
             let info = &self.jobs.inspect(r).unwrap().info;
             if info.flags & ACTIVE != 0 && info.active >= info.limit {
                 return Err(1816);
+            }
+            if full(info) {
+                return Err(8);
             }
         }
         Ok(())
@@ -246,6 +256,27 @@ impl World {
         if op == 0 {
             return self.create_job(slot, h, arg, extra);
         }
+        // IsProcessInJob accepts a null job to query any membership. Validate
+        // a supplied job even if the target has never belonged to one.
+        if op == 8 {
+            let process = self.process_reference(slot, arg, 0x400 | 0x1000)?;
+            let target = self.process_refs.iter()
+                .position(|entry| entry.as_ref() == Some(process))
+                .ok_or(0xc00000bbu32)?;
+            let member = self.memberships[target].as_ref();
+            if h == 0 {
+                return Ok(u32::from(member.is_some()));
+            }
+            let caller = self.processes.inspect(self.process_refs[slot].as_ref().unwrap()).unwrap();
+            let table = caller.handles();
+            let handle = Handle::from_raw(u32::try_from(h).map_err(|_| BAD)?);
+            let job = table.reference(handle, 0).map_err(|_| BAD)?;
+            self.jobs.inspect(job).map_err(|_| BAD)?;
+            if table.granted_access(handle).map_err(|_| BAD)? & 4 == 0 {
+                return Err(DENIED);
+            }
+            return Ok(u32::from(member == Some(job)));
+        }
         if op == 2 {
             self.account_cpu(1)
         }
@@ -290,6 +321,9 @@ impl World {
                         info.terminated.saturating_add(1);
                     self.job_exit[target] = Some(0);
                     return Err(0xc0000044);
+                }
+                if full(&info) {
+                    return Err(MEMORY);
                 }
                 let reference = self.jobs.retain(r).map_err(|_| MEMORY)?;
                 self.join_job(target, reference)

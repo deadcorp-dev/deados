@@ -326,7 +326,7 @@ impl<'f, const N: usize> Catalog<'f, N> {
             }
         }
         let index = self.length;
-        self.modules[index] = Some(Module { name, file, base });
+        self.modules[index] = Some(Module { name, file: file.prepare_exports(), base });
         self.lifecycle[index] = if file.characteristics & 0x2000 != 0 || file.directory(9).is_some() {
             Lifecycle::PENDING
         } else {

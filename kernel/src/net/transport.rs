@@ -1,0 +1,245 @@
+//! Outbound IPv4 endpoint ownership. Never use a previous lease's route.
+use super::{
+    dns::{Answer, Question},
+    *,
+};
+
+pub(super) struct Route {
+    next_hop: Ip,
+    pub(super) mac: Mac,
+    retry: u64,
+}
+
+impl Route {
+    pub(super) fn new(config: Config, destination: Ip) -> Option<Self> {
+        if destination == config.address || !unicast(destination) {
+            return None;
+        }
+        let next_hop = if on_link(destination, config.address, config.mask) {
+            destination
+        } else {
+            config.router
+        };
+        if !host_address(next_hop, config.mask) {
+            return None;
+        }
+        Some(Self {
+            next_hop,
+            mac: [0; 6],
+            retry: 0,
+        })
+    }
+
+    pub(super) fn learn(&mut self, ip: Ip, mac: Mac) {
+        if ip == self.next_hop && self.retry != 0 && self.mac == [0; 6] {
+            self.mac = mac;
+        }
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        now: u64,
+        mac: Mac,
+        local: Ip,
+        out: &mut [u8; FRAME_BYTES],
+    ) -> Option<usize> {
+        if now < self.retry {
+            return None;
+        }
+        self.retry = now.saturating_add(1000);
+        Some(arp(out, mac, BROADCAST, local, [0; 6], self.next_hop, 1))
+    }
+}
+
+struct Lookup {
+    owner: u32,
+    token: u32,
+    route: Route,
+    port: u16,
+    query: Question,
+    answer: Option<Answer>,
+    retry: u64,
+    deadline: u64,
+}
+
+impl Lookup {
+    fn poll(
+        &mut self,
+        now: u64,
+        mac: Mac,
+        config: Config,
+        out: &mut [u8; FRAME_BYTES],
+    ) -> Option<usize> {
+        if self.answer.is_some() || now >= self.deadline || now < self.retry {
+            return None;
+        }
+        if self.route.mac == [0; 6] {
+            return self.route.resolve(now, mac, config.address, out);
+        }
+        self.retry = now.saturating_add(1500);
+        let mut udp = [0; 520];
+        let n = 8 + self.query.encode(&mut udp[8..])?;
+        udp[..2].copy_from_slice(&self.port.to_be_bytes());
+        udp[2..4].copy_from_slice(&53u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&(n as u16).to_be_bytes());
+        let sum = transport_checksum(config.address, config.dns, 17, &udp[..n]);
+        udp[6..8].copy_from_slice(&if sum == 0 { 0xffff } else { sum }.to_be_bytes());
+        Some(ipv4(
+            out,
+            mac,
+            self.route.mac,
+            config.address,
+            config.dns,
+            17,
+            &udp[..n],
+        ))
+    }
+
+    fn receive(&mut self, config: Config, ip: &Ipv4<'_>) {
+        let p = ip.payload;
+        if self.answer.is_none()
+            // The ARP result selects the outbound hop. A DNS proxy
+            // can return the response through a different Ethernet peer.
+            && self.retry != 0
+            && ip.src == config.dns
+            && ip.dst == config.address
+            && p.len() >= 20
+            && p.len() <= 520
+            && be16(p, 0) == Some(53)
+            && be16(p, 2) == Some(self.port)
+            && be16(p, 4) == Some(p.len() as u16)
+            && (be16(p, 6) == Some(0) || transport_checksum(ip.src, ip.dst, 17, p) == 0)
+        {
+            self.answer = self.query.decode(&p[8..]);
+        }
+    }
+}
+
+// Keep the per-adapter allocation bounded, including streams draining a FIN.
+const STREAMS: usize = 8;
+pub(super) struct Transport {
+    lookup: Option<Lookup>,
+    pub(super) streams: [Option<tcp::Stream>; STREAMS],
+    next: usize,
+}
+
+impl Transport {
+    pub(super) const fn new() -> Self {
+        Self {
+            lookup: None,
+            streams: [const { None }; STREAMS],
+            next: 0,
+        }
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        now: u64,
+        mac: Mac,
+        config: Config,
+        out: &mut [u8; FRAME_BYTES],
+    ) -> Option<usize> {
+        if let Some(q) = &mut self.lookup {
+            if now >= q.deadline.saturating_add(1000) {
+                self.lookup = None;
+            } else if let Some(n) = q.poll(now, mac, config, out) {
+                return Some(n);
+            }
+        }
+        // A busy sender must leave turns for other flows' ACKs and retransmits.
+        for _ in 0..STREAMS {
+            let slot = &mut self.streams[self.next];
+            self.next = (self.next + 1) % STREAMS;
+            if let Some(stream) = slot {
+                if stream.retired(now) {
+                    *slot = None;
+                } else if let Some(size) = stream.poll(now, mac, config, out) {
+                    return Some(size);
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn learn(&mut self, ip: Ip, mac: Mac) {
+        for s in self.streams.iter_mut().flatten() {
+            s.learn(ip, mac);
+        }
+        if let Some(q) = &mut self.lookup {
+            q.route.learn(ip, mac);
+        }
+    }
+
+    pub(super) fn receive(&mut self, now: u64, config: Config, ip: &Ipv4<'_>) {
+        if ip.protocol == 6 {
+            for s in self.streams.iter_mut().flatten() {
+                s.receive(now, config, ip);
+            }
+        }
+        if ip.protocol == 17
+            && let Some(q) = &mut self.lookup
+        {
+            q.receive(config, ip);
+        }
+    }
+}
+
+impl Client {
+    pub fn release(&mut self, owner: u32) {
+        for slot in &mut self.transport.streams {
+            if slot.as_ref().is_some_and(|s| s.owned(owner)) {
+                *slot = None;
+            }
+        }
+        if self
+            .transport
+            .lookup
+            .as_ref()
+            .is_some_and(|q| q.owner == owner)
+        {
+            self.transport.lookup = None;
+        }
+    }
+
+    pub fn lookup(&mut self, now: u64, owner: u32, token: u32, name: &[u8]) -> Result<(), u32> {
+        let (config, _) = self.config().ok_or(11001u32)?;
+        let route = Route::new(config, config.dns).ok_or(11001u32)?;
+        let query = Question::new(token as u16, name).ok_or(11001u32)?;
+        if self
+            .transport
+            .lookup
+            .as_ref()
+            .is_some_and(|q| now < q.deadline)
+        {
+            return Err(11002);
+        }
+        self.transport.lookup = Some(Lookup {
+            owner,
+            token,
+            route,
+            port: 49152 | (token >> 16) as u16,
+            query,
+            answer: None,
+            retry: 0,
+            deadline: now.saturating_add(5000),
+        });
+        Ok(())
+    }
+
+    pub fn lookup_result(&mut self, now: u64, owner: u32, token: u32) -> Result<Option<Ip>, u32> {
+        let q = self
+            .transport
+            .lookup
+            .as_ref()
+            .filter(|q| q.owner == owner && q.token == token)
+            .ok_or(11002u32)?;
+        let result = match q.answer {
+            Some(Answer::Address(ip)) => Ok(Some(ip)),
+            Some(Answer::NotFound) => Err(11001),
+            None if now < q.deadline => return Ok(None),
+            _ => Err(11002),
+        };
+        self.transport.lookup = None;
+        result
+    }
+}

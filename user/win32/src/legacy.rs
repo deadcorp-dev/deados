@@ -184,3 +184,22 @@ pub unsafe extern "system" fn _lclose(file: i32) -> i32 {
         -1
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsBadStringPtrA(text: *const u8, max: usize) -> i32 {
+    let mut i = 0;
+    while i < max {
+        let ptr = text.wrapping_add(i);
+        let n = (4096 - (ptr.addr() & 4095)).min(max - i);
+        if bad_range(ptr.addr(), n, false) != 0 {
+            return 1;
+        }
+        for j in 0..n {
+            if unsafe { ptr.add(j).read() } == 0 {
+                return 0;
+            }
+        }
+        i += n;
+    }
+    0
+}

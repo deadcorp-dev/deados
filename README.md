@@ -36,6 +36,10 @@ for AMD64 UEFI and legacy BIOS. It creates `target/deados-data.raw` only if
 absent. The ISO also boots as a raw USB disk image. Secure Boot signing is
 unsupported.
 
+Both Start entries try [Intel Gen6 acceleration](docs/HARDWARE.md#experimental-gen6-application-rendering)
+on supported hardware and fall back to software. Choose **Basic display**
+to skip the Intel driver if startup hangs.
+
 ## Run
 
 From the repository root in WSL, boot the ISO with QEMU.
@@ -46,7 +50,9 @@ qemu-system-x86_64 -m 256M -cdrom target/deados.iso -boot order=d \
   -nic user,model=rtl8139
 ```
 
-Use a disposable disk image for filesystem experiments.
+The live desktop's **Install** icon opens [DeadOS setup](docs/HARDWARE.md#desktop-installer).
+Use a separate blank virtual disk of at least 65 MiB. Confirming installation
+erases the selected drive. Keep the existing data disk separate.
 
 ## Contributing and licensing
 

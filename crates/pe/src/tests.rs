@@ -482,6 +482,37 @@ fn exports_distinguish_callable_addresses_from_explicit_forwarders() {
 }
 
 #[test]
+fn prepared_exports_preserve_names_ordinals_and_partial_tables() {
+    let mut raw = fixture();
+    put32(&mut raw, 0x98 + 112, 0x1100);
+    put32(&mut raw, 0x98 + 116, 0x100);
+    put32(&mut raw, 0x310, 10);
+    put32(&mut raw, 0x314, 3);
+    put32(&mut raw, 0x318, 3);
+    put32(&mut raw, 0x31c, 0x1140);
+    put32(&mut raw, 0x320, 0x1150);
+    put32(&mut raw, 0x324, 0x1160);
+    for i in 0..3 {
+        put32(&mut raw, 0x340 + i * 4, 0x1000 + i as u32);
+        put32(&mut raw, 0x350 + i * 4, 0x1170 + i as u32 * 2);
+        put16(&mut raw, 0x360 + i * 2, (2 - i) as u16);
+    }
+    raw[0x370..0x376].copy_from_slice(b"A\0C\0E\0");
+    for last in [0x1174, 0x1170, 0x1172, u32::MAX] {
+        put32(&mut raw, 0x358, last);
+        let file = File::parse(&raw).unwrap();
+        let prepared = file.prepare_exports();
+        assert_eq!(prepared.sorted_exports, last == 0x1174);
+        for name in ["", "A", "B", "C", "E", "F", "a"] {
+            let symbol = Symbol::Name(name);
+            assert_eq!(prepared.export(symbol), file.export(symbol));
+        }
+        assert_eq!(prepared.export(Symbol::Ordinal(11)), Ok(Export::Address(0x1001)));
+        assert_eq!(prepared.export(Symbol::Name("A")), Ok(Export::Address(0x1002)));
+    }
+}
+
+#[test]
 fn sparse_patch_plan_matches_full_image_with_cross_page_and_overlapping_words() {
     // Raw data crosses a 4 KiB boundary; the remainder of the section is
     // virtual zero-fill. The relocation records deliberately overlap in

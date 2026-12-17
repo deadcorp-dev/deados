@@ -9,7 +9,7 @@ use deados_kernel::io::{
     storage::Error,
 };
 static mut ROOTS: [[u8; fs::ROOT_BYTES]; 2] = [[0; fs::ROOT_BYTES]; 2];
-static mut NAMES: [[u16; 1024]; fs::FILES] = [[0; 1024]; fs::FILES];
+static mut NAMES: [[u16; 1024]; fs::MAX_FILES] = [[0; 1024]; fs::MAX_FILES];
 static mut STAGING: [u8; fs::CAPACITY] = [0; fs::CAPACITY];
 /// Called once before any user process, on the BSP with exclusive static
 /// storage and an already matched/probed ATA owner. Every donated region is
@@ -52,7 +52,7 @@ unsafe fn mount_boot(
     };
     let mut store = Store::mount(device, unsafe { &mut *(&raw mut ROOTS) })?;
     let names = unsafe { &mut *(&raw mut NAMES) };
-    for name in names.iter_mut() {
+    for name in &mut names[..store.slots()] {
         volume
             .donate(Buffers {
                 name,
@@ -60,8 +60,8 @@ unsafe fn mount_boot(
             })
             .map_err(|_| Error::Full)?;
     }
-    let mut order = [(usize::MAX, usize::MAX); fs::FILES];
-    for (slot, place) in order.iter_mut().enumerate() {
+    let mut order = [(usize::MAX, usize::MAX); fs::MAX_FILES];
+    for (slot, place) in order[..store.slots()].iter_mut().enumerate() {
         if let Some(record) = store.entry(slot)? {
             *place = (record.units, slot);
         }

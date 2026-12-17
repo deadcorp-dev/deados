@@ -90,6 +90,16 @@ pub fn spawn(
     flags: u32,
     stdio: Option<[Handle; 3]>,
 ) -> Result<OwnedHandle, u32> {
+    spawn_with_id(application, line, flags, stdio).map(|(process, _)| process)
+}
+
+/// Keep the PID from CreateProcessW for callers tracking console membership.
+pub fn spawn_with_id(
+    application: Option<&[u16]>,
+    line: &[u16],
+    flags: u32,
+    stdio: Option<[Handle; 3]>,
+) -> Result<(OwnedHandle, u32), u32> {
     let executable = application.map(terminated);
     let mut command = terminated(line);
     let mut startup = StartupInfo::new();
@@ -118,5 +128,6 @@ pub fn spawn(
         return Err(unsafe { GetLastError() });
     }
     unsafe { CloseHandle(child.thread) };
-    unsafe { OwnedHandle::new(child.process) }.ok_or(6)
+    let process = unsafe { OwnedHandle::new(child.process) }.ok_or(6u32)?;
+    Ok((process, child.process_id))
 }

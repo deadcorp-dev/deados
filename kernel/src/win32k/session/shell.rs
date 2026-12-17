@@ -6,6 +6,7 @@ use deados_abi::{ShellIcon, ShellPath};
 #[derive(Default)]
 pub(super) struct Host {
     window: u32,
+    desktop: u32,
     message: u32,
     icons: [Option<ShellIcon>; 8],
     selection: Option<ShellPath>,
@@ -39,6 +40,20 @@ impl Session<'_> {
         self.shell.message = message;
         Ok(())
     }
+    pub fn register_shell_desktop(&mut self, owner: u32, id: u32) -> Result<(), Error> {
+        self.host(Some(owner))?;
+        let w = self.windows[self.index(owner, id)?].unwrap();
+        if self.shell.desktop != 0 || w.child || w.message_only || w.topmost {
+            return Err(Error::Handle);
+        }
+        self.shell.desktop = id;
+        Ok(())
+    }
+
+    pub fn shell_desktop(&self) -> u32 {
+        self.shell.desktop
+    }
+
     pub fn taskbar(&self) -> Result<Rect, Error> {
         let w = self.host(None)?;
         self.window_rect(w.owner, w.id)
@@ -112,6 +127,21 @@ impl Session<'_> {
         self.host(Some(owner))?;
         Ok(self.shell.icons.iter().flatten().count())
     }
+    // The shell cannot dereference a client process's HICON. Read the
+    // current frame snapshot by HWND so a recycled slot never aliases it.
+    pub fn task_icon(&self, owner: u32, id: u32) -> Result<Option<deados_abi::CaptionIcon>, Error> {
+        self.host(Some(owner))?;
+        let w = self.windows.iter().flatten()
+            .find(|w| w.id == id && !w.child)
+            .ok_or(Error::Handle)?;
+        Ok(w.icon.and_then(|i| self.caption_icons[i as usize]))
+    }
+
+    pub(super) fn task_icon_changed(&mut self) {
+        if let Ok(host) = self.host(None) {
+            let _ = self.send(host, self.shell.message, 0, 0, 0);
+        }
+    }
     pub fn shell_icon(&self, owner: u32, index: usize) -> Result<deados_abi::CaptionIcon, Error> {
         self.host(Some(owner))?;
         self.shell
@@ -150,6 +180,9 @@ impl Session<'_> {
             self.shell = Host::default();
             return;
         }
+        if id == self.shell.desktop {
+            self.shell.desktop = 0;
+        }
         let mut changed = false;
         for icon in &mut self.shell.icons {
             if icon.is_some_and(|v| v.window == id) {
@@ -186,6 +219,14 @@ mod tests {
                 .unwrap();
             let client = super::super::tests::window(gui, 2, 20);
             gui.register_shell(1, bar, 0x8100).unwrap();
+            let image = [0x00445566; 256];
+            assert_eq!(gui.task_icon(1, client), Ok(None));
+            gui.set_caption_icon(2, client, Some(image)).unwrap();
+            assert_eq!(gui.task_icon(2, client), Err(Error::Owner));
+            assert_eq!(gui.task_icon(1, client), Ok(Some(image)));
+            assert_eq!(gui.receive(1).unwrap().message, 0x8100);
+            gui.set_caption_icon(2, client, None).unwrap();
+            assert_eq!(gui.task_icon(1, client), Ok(None));
             let icon = ShellIcon {
                 window: client,
                 id: 43,
@@ -202,6 +243,7 @@ mod tests {
             let m = gui.receive(2).unwrap();
             assert_eq!((m.message, m.wparam, m.lparam), (0x8080, 43, 0x202));
             gui.destroy(2, client).unwrap();
+            assert_eq!(gui.task_icon(1, client), Err(Error::Handle));
             assert_eq!(gui.shell_count(1), Ok(0));
             let mut path = [0; 260];
             path[0] = 65;

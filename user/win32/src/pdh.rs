@@ -245,3 +245,36 @@ pub unsafe extern "system" fn PdhGetFormattedCounterValue(
     }
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PdhEnumObjectsW(
+    source: *const u16,
+    machine: *const u16,
+    out: *mut u16,
+    count: *mut u32,
+    _detail: u32,
+    _refresh: i32,
+) -> u32 {
+    if count.is_null() {
+        return ARGUMENT;
+    }
+    if !source.is_null() || (!machine.is_null() && unsafe { machine.read() } != 0) {
+        return NO_DATA;
+    }
+    let names = b"Memory\0System\0\0";
+    unsafe {
+        let capacity = count.read();
+        if capacity < names.len() as u32 {
+            count.write(names.len() as u32);
+            return 0x800007d2; // PDH_MORE_DATA
+        }
+        if out.is_null() {
+            return ARGUMENT;
+        }
+        for (i, &value) in names.iter().enumerate() {
+            out.add(i).write(value.into());
+        }
+        count.write(names.len() as u32);
+    }
+    0
+}

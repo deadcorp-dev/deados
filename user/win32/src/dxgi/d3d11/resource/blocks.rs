@@ -1,0 +1,157 @@
+//! Block-compressed resources retain the original DDS-compatible rows.
+//! Only shader-readable textures also allocate decoded RGBA pixels,
+//! after the last aligned compressed slice. No mapped pointer or byte
+//! copy can reach the decoded region.
+use super::*;
+use deados_softgl::BlockFormat;
+
+pub(super) fn compression(format: u32) -> Option<BlockFormat> {
+    match linear_format(format) {
+        71 => Some(BlockFormat::Bc1),
+        74 => Some(BlockFormat::Bc2),
+        77 => Some(BlockFormat::Bc3),
+        _ => None,
+    }
+}
+
+// These SDK flags have the same values for D3D10 and D3D11.
+// Expose only operations that have resource and view implementations.
+pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
+    _: *mut Device,
+    format: u32,
+    out: *mut u32,
+) -> i32 {
+    if out.is_null() {
+        return ARG;
+    }
+    const TEXTURE2D: u32 = 0x20;
+    const LOAD: u32 = 0x100;
+    const SAMPLE: u32 = 0x200;
+    const MIP: u32 = 0x1000;
+    const TARGET: u32 = 0x4000;
+    const BLEND: u32 = 0x8000;
+    const DEPTH: u32 = 0x10000;
+    const LOCK: u32 = 0x20000;
+    let texture = TEXTURE2D | LOAD | SAMPLE | MIP | LOCK;
+    let flags = match format {
+        _ if typeless(format) => TEXTURE2D | MIP | LOCK,
+        28 | 29 | BGRA | 91 => texture | TARGET | BLEND,
+        D32 | D24S8 => TEXTURE2D | DEPTH,
+        _ if compression(format).is_some() => texture,
+        _ => return UNSUPPORTED,
+    };
+    unsafe { out.write(flags) }
+    0
+}
+
+impl TextureDesc {
+    pub(in crate::dxgi::d3d11) fn compressed(self) -> bool {
+        compression(self.format).is_some()
+    }
+
+    pub(super) fn decoded(self) -> bool {
+        self.bind & 8 != 0 && self.compressed()
+    }
+
+    // Only called after dimensions, mip and slice counts are bounded.
+    pub(super) fn offset_bytes(self, mip: u32) -> usize {
+        let Some(fmt) = compression(self.format) else {
+            return self.offset_pixels(mip) * 4;
+        };
+        (0..mip)
+            .map(|i| {
+                let level = self.level(i);
+                let columns = level.width.div_ceil(4) as usize;
+                let rows = level.height.div_ceil(4) as usize;
+                (columns * rows * fmt.bytes()).next_multiple_of(16)
+            })
+            .sum()
+    }
+}
+
+impl Desc {
+    pub(super) fn block_side(self) -> u32 {
+        if matches!(self, Self::Texture(t) if t.compressed()) {
+            4
+        } else {
+            1
+        }
+    }
+
+    pub(super) fn row_bytes(self, width: u32) -> u32 {
+        width.div_ceil(self.block_side()) * self.unit()
+    }
+
+    pub(super) fn rows(self, height: u32) -> u32 {
+        height.div_ceil(self.block_side())
+    }
+
+    pub(super) fn byte_offset(self, x: u32, y: u32) -> usize {
+        let side = self.block_side();
+        ((y / side) * self.pitch() + (x / side) * self.unit()) as usize
+    }
+
+    pub(super) fn raw_bytes(self) -> usize {
+        match self {
+            Self::Buffer(b) => b.bytes as usize,
+            Self::Texture(t) => t.offset_bytes(t.mips) * t.slices as usize,
+        }
+    }
+
+    pub(super) fn bytes(self) -> usize {
+        let extra = match self {
+            Self::Texture(t) if t.decoded() => t.offset_pixels(t.mips) * 4 * t.slices as usize,
+            _ => 0,
+        };
+        self.raw_bytes() + extra
+    }
+}
+
+impl Resource {
+    /// Only call with a live, validated resource and no simultaneous
+    /// access to the affected subresource. A partial write starts on a
+    /// block boundary. The last block can straddle the logical mip edge.
+    pub(super) unsafe fn decode(&self, index: u32, area: Option<Region>) {
+        let Desc::Texture(t) = self.desc else { return };
+        if !t.decoded() {
+            return;
+        }
+        let fmt = compression(t.format).unwrap();
+        let mip = index % t.mips;
+        let slice = (index / t.mips) as usize;
+        let level = t.level(mip);
+        let desc = Desc::Texture(level);
+        let region = area.unwrap_or_else(|| desc.full());
+        let src = slice * t.offset_bytes(t.mips) + t.offset_bytes(mip);
+        let dest = slice * t.offset_pixels(t.mips) + t.offset_pixels(mip);
+        // Both offsets refer to disjoint aligned chains in the same
+        // allocation. Borrow exactly one level from each, skipping padding.
+        let (bytes, pixels) = unsafe {
+            let from = self.bytes.add(src);
+            let to = self
+                .bytes
+                .add(self.desc.raw_bytes())
+                .cast::<u32>()
+                .add(dest);
+            (
+                core::slice::from_raw_parts(
+                    from,
+                    (desc.pitch() * desc.rows(level.height)) as usize,
+                ),
+                core::slice::from_raw_parts_mut(to, (level.width * level.height) as usize),
+            )
+        };
+        for y in (region.top..region.bottom).step_by(4) {
+            for x in (region.left..region.right).step_by(4) {
+                let start = desc.byte_offset(x, y);
+                let block = fmt.decode(&bytes[start..start + fmt.bytes()]).unwrap();
+                for j in 0..4.min(level.height - y) {
+                    let at = ((y + j) * level.width + x) as usize;
+                    for i in 0..4.min(level.width - x) as usize {
+                        pixels[at + i] = u32::from_le_bytes(block[4 * j as usize + i]);
+                    }
+                }
+            }
+        }
+    }
+}

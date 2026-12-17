@@ -117,6 +117,45 @@ pub struct ProcessEntry {
     pub image: [u16; 260],
 }
 
+/// PROCESSENTRY32 (ANSI).
+#[repr(C)]
+pub struct ProcessEntryA {
+    pub size: u32,
+    pub usage: u32,
+    pub pid: u32,
+    pub heap: usize,
+    pub module_id: u32,
+    pub threads: u32,
+    pub parent_pid: u32,
+    pub base_priority: i32,
+    pub flags: u32,
+    pub image: [u8; 260],
+}
+
+/// TIMECAPS.
+#[repr(C)]
+pub struct TimeCaps {
+    pub minimum: u32,
+    pub maximum: u32,
+}
+
+/// CHAR_INFO with the ANSI member of the character union selected.
+#[repr(C, align(2))]
+pub struct CharInfoA {
+    pub ascii: u8,
+    pub padding: u8,
+    pub attributes: u16,
+}
+
+const _: () = assert!(
+    size_of::<TimeCaps>() == 8
+        && size_of::<CharInfoA>() == 4
+        && core::mem::offset_of!(CharInfoA, attributes) == 2
+        && core::mem::offset_of!(ProcessEntryA, image) == core::mem::offset_of!(ProcessEntry, image)
+        && size_of::<ProcessEntryA>() == if cfg!(target_pointer_width = "64") { 304 } else { 296 }
+);
+
+
 /// PROCESS_MEMORY_COUNTERS.
 #[repr(C)]
 pub struct ProcessMemory {
@@ -163,6 +202,25 @@ const _: () = assert!(
         && core::mem::offset_of!(PerformanceInformation, commit_total) == 4
         && core::mem::offset_of!(PerformanceInformation, handle_count) == 44
 );
+/// MEMORYSTATUS uses SIZE_T for the six byte counts.
+#[repr(C)]
+pub struct LegacyMemoryStatus {
+    pub size: u32,
+    pub load: u32,
+    pub total_physical: usize,
+    pub available_physical: usize,
+    pub total_pagefile: usize,
+    pub available_pagefile: usize,
+    pub total_virtual: usize,
+    pub available_virtual: usize,
+}
+
+const _: () = assert!(
+    size_of::<LegacyMemoryStatus>() == 8 + 6 * size_of::<usize>()
+        && core::mem::offset_of!(LegacyMemoryStatus, total_physical) == 8
+        && core::mem::offset_of!(LegacyMemoryStatus, available_virtual) == 8 + 5 * size_of::<usize>()
+);
+
 /// MEMORYSTATUSEX.
 #[repr(C)]
 pub struct MemoryStatus {

@@ -100,15 +100,20 @@ impl Cpu {
 fn teb_descriptor(base: u64) -> u64 {
     super::faults::teb_descriptor(u32::try_from(base).unwrap_or(0))
 }
+// Both BSP entry paths can create a process. The optimized image builder
+// alone needs over 1 MiB, with caller and mapping frames live around it.
+// A nested x86 spawn exceeded 2 MiB on the INT 2E path. Keep the trap and
+// native syscall budgets together, separate from the small AP return stacks.
+pub(super) const BSP_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 #[repr(C, align(16))]
-struct Stack([u8; 2097152]);
+struct Stack([u8; BSP_ENTRY_BYTES]);
 static mut CPUS: [Cpu; super::smp::MAX_CPUS] = [const { Cpu::new() }; super::smp::MAX_CPUS];
 const AP_STACK_BYTES: usize = 65536;
 #[repr(C, align(16))]
 struct ApStack([u8; AP_STACK_BYTES]);
 static mut AP_STACKS: [ApStack; super::smp::MAX_CPUS - 1] =
     [const { ApStack([0; AP_STACK_BYTES]) }; super::smp::MAX_CPUS - 1];
-static mut STACK: Stack = Stack([0; 2097152]);
+static mut STACK: Stack = Stack([0; BSP_ENTRY_BYTES]);
 // user.S and faults.S address these fields by constant offset.
 const _: () = {
     assert!(core::mem::size_of::<Context>() == 672);
@@ -182,7 +187,7 @@ pub(super) unsafe fn enter_on(
     }
     assert!(slot < super::smp::MAX_CPUS);
     let stack = if slot == 0 {
-        (&raw mut STACK).cast::<u8>() as u64 + 2097152
+        (&raw mut STACK).cast::<u8>() as u64 + BSP_ENTRY_BYTES as u64
     } else {
         (&raw mut AP_STACKS).cast::<u8>() as u64 + slot as u64 * AP_STACK_BYTES as u64
     };

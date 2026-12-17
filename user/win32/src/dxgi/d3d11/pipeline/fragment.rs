@@ -1,0 +1,341 @@
+//! 2D texel access, filtering and output merger for the software draw lab.
+use super::super::program::{Lod, TextureRead, Vector};
+use super::address::{CLAMP, coordinate};
+use super::*;
+
+pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
+    let mut bytes = pixel.to_le_bytes();
+    if linear_format(format) == BGRA {
+        bytes.swap(0, 2);
+    }
+    if srgb(format) {
+        deados_softgl::srgb::rgba(bytes)
+    } else {
+        bytes.map(|b| f32::from(b) / 255.)
+    }
+}
+
+pub(super) fn read_texture(
+    source: TextureSource<'_>,
+    samplers: &[Slot<State>; program::SAMPLERS],
+    read: TextureRead,
+) -> Vector {
+    let desc = source.desc;
+    match read {
+        TextureRead::Dimensions(mip) => {
+            // desc already describes the visible mip range. An out-of-range
+            // request loses the extents but retains the view's level count.
+            let levels = desc.mips as f32;
+            let layers = if source.stride == 0 {
+                0.
+            } else {
+                desc.slices as f32
+            };
+            if mip >= desc.mips {
+                return [0., 0., 0., levels];
+            }
+            let level = desc.level(mip);
+            [level.width as f32, level.height as f32, layers, levels]
+        }
+        TextureRead::Load([x, y, slice, mip]) => {
+            if slice >= desc.slices {
+                return [0.; 4];
+            }
+            Texture {
+                desc,
+                pixels: source.pixels(slice as usize),
+                sampler: None,
+            }
+            .load(x, y, mip)
+        }
+        TextureRead::Sample {
+            sampler,
+            uv: [u, v],
+            slice,
+            lod,
+            offset,
+        } => {
+            let slice = if source.stride == 0 {
+                0
+            } else {
+                filter::array_slice(slice, desc.slices)
+            };
+            let t = Texture {
+                desc,
+                pixels: source.pixels(slice),
+                sampler: samplers[sampler].sampler(),
+            };
+            let bits = t.sampler.map_or(filter::DEFAULT, |s| s.filter);
+            let level = match lod {
+                Lod::Explicit(level) => level,
+                Lod::Gradients { dx, dy, bias } if filter::needs_lod(bits, desc.mips) => {
+                    let squared = |[u, v]: [f32; 2]| {
+                        let du = u * desc.width as f32;
+                        let dv = v * desc.height as f32;
+                        du * du + dv * dv
+                    };
+                    deados_softgl::mip_lod(squared(dx).max(squared(dy)).max(f32::MIN_POSITIVE))
+                        + bias
+                }
+                Lod::Gradients { .. } => 0.,
+            };
+            t.sample(u, v, bits, level, offset)
+        }
+    }
+}
+
+pub(super) fn texture_tile(
+    coverage: &mut deados_softgl::CoverageSource,
+    screen: [[f32; 2]; 3],
+    uv: [[f32; 2]; 3],
+    inverse: [f32; 3],
+    source: TextureSource<'_>,
+    sampler: &SamplerDesc,
+    offset: [i8; 2],
+) -> Option<deados_softgl::Shaded> {
+    let d = source.desc;
+    if source.stride != 0 || sampler.address[..2].contains(&4) || !filter::supported(sampler.filter)
+    {
+        return None;
+    }
+    let scale = |d: TextureDesc| uv.map(|[u, v]| [u * d.width as f32, v * d.height as f32]);
+    let lod = if filter::needs_lod(sampler.filter, d.mips) {
+        let rho2 = coverage.footprint(screen, scale(d), inverse)?;
+        deados_softgl::mip_lod(rho2.max(f32::MIN_POSITIVE))
+    } else {
+        0.
+    };
+    let filter::Selection {
+        linear,
+        base,
+        fraction,
+    } = selection(d, Some(sampler), sampler.filter, lod);
+    if linear && (srgb(d.format) || fraction != 0.) {
+        // The two bilinear readbacks would already be rounded to UNORM8.
+        return None;
+    }
+    let mut sample = |i| {
+        let level = d.level(i);
+        let texture = Texture {
+            // The point sampler transports encoded bytes losslessly.
+            desc: TextureDesc {
+                format: linear_format(level.format),
+                ..level
+            },
+            pixels: source.pixels(0).get(d.offset_pixels(i)..)?,
+            sampler: Some(sampler),
+        };
+        let (w, h) = (level.width as f32, level.height as f32);
+        let shaded =
+            coverage.mapped_level(screen, scale(level), inverse, linear, i != 0, |x, y| {
+                // Address each level independently, relative to the view.
+                let rgba =
+                    texture.filter((x as f32 + 0.5) / w, (y as f32 + 0.5) / h, false, offset);
+                pack(rgba, BGRA)
+            });
+        if d.compressed() && i == 0 && !linear && fraction == 0. {
+            coverage.report_block_sampling(&shaded);
+        }
+        if srgb(d.format) {
+            if i == 0 && fraction == 0. {
+                coverage.report_srgb_sampling(&shaded);
+            }
+            shaded.map(deados_softgl::Shaded::srgb)
+        } else {
+            shaded
+        }
+    };
+    let first = sample(base)?;
+    if fraction == 0. {
+        Some(first)
+    } else {
+        first.between(sample(base + 1)?, fraction)
+    }
+}
+
+fn selection(
+    desc: TextureDesc,
+    sampler: Option<&SamplerDesc>,
+    bits: u32,
+    lod: f32,
+) -> filter::Selection {
+    let lod = sampler.map_or(lod, |s| (lod + s.bias).clamp(s.min_lod, s.max_lod));
+    filter::select(bits, lod, desc.mips)
+}
+
+struct Texture<'a> {
+    desc: TextureDesc,
+    pixels: &'a [u32],
+    sampler: Option<&'a SamplerDesc>,
+}
+impl Texture<'_> {
+    fn load(&self, x: u32, y: u32, mip: u32) -> Vector {
+        // The view starts at its most detailed mip. Check before shifting
+        // dimensions or computing a row, including for negative HLSL inputs.
+        if mip >= self.desc.mips {
+            return [0.; 4];
+        }
+        let level = self.desc.level(mip);
+        if x >= level.width || y >= level.height {
+            return [0.; 4];
+        }
+        let at = self.desc.offset_pixels(mip) + (y * level.width + x) as usize;
+        unpack(self.pixels[at], level.format)
+    }
+
+    fn sample(&self, u: f32, v: f32, bits: u32, lod: f32, texel_offset: [i8; 2]) -> Vector {
+        if !lod.is_finite() {
+            return [0.; 4];
+        }
+        let filter::Selection {
+            linear,
+            base,
+            fraction,
+        } = selection(self.desc, self.sampler, bits, lod);
+        let sample = |i| {
+            let offset = self.desc.offset_pixels(i);
+            Self {
+                desc: self.desc.level(i),
+                pixels: &self.pixels[offset..],
+                sampler: self.sampler,
+            }
+            .filter(u, v, linear, texel_offset)
+        };
+        let a = sample(base);
+        if fraction == 0. {
+            return a;
+        }
+        let b = sample(base + 1);
+        core::array::from_fn(|i| a[i] + (b[i] - a[i]) * fraction)
+    }
+
+    fn filter(&self, u: f32, v: f32, linear: bool, offset: [i8; 2]) -> Vector {
+        if !u.is_finite() || !v.is_finite() {
+            return [0.; 4];
+        }
+        let ([s, t, _], border) = self.sampler.map_or(([CLAMP; 3], [1.; 4]), |sampler| {
+            (sampler.address, sampler.border)
+        });
+        let (left, right, fx) = coordinate(u, self.desc.width, s, linear, offset[0]);
+        let (top, bottom, fy) = coordinate(v, self.desc.height, t, linear, offset[1]);
+        let read = |x: Option<usize>, y: Option<usize>| {
+            // BorderColor is already RGBA, independently of storage order.
+            let (Some(x), Some(y)) = (x, y) else {
+                return border;
+            };
+            unpack(
+                self.pixels[y * self.desc.width as usize + x],
+                self.desc.format,
+            )
+        };
+        if !linear {
+            return read(left, top);
+        }
+        let mix = |a: Vector, b: Vector, f: f32| core::array::from_fn(|i| a[i] + (b[i] - a[i]) * f);
+        mix(
+            mix(read(left, top), read(right, top), fx),
+            mix(read(left, bottom), read(right, bottom), fx),
+            fy,
+        )
+    }
+}
+
+fn compare<T: PartialOrd>(function: u32, a: T, b: T) -> bool {
+    match function {
+        1 => false,
+        2 => a < b,
+        3 => a == b,
+        4 => a <= b,
+        5 => a > b,
+        6 => a != b,
+        7 => a >= b,
+        8 => true,
+        _ => false,
+    }
+}
+
+pub(super) fn depth_test(output: &Output, format: u32, stored: &mut u32, z: f32) -> bool {
+    let state = output.depth.depth();
+    let depth = state.is_none_or(|s| s.enable != 0);
+    let func = state.map_or(2, |s| s.function);
+    let write = depth && state.is_none_or(|s| s.write != 0);
+    if format == D32 {
+        if depth && !compare(func, z, f32::from_bits(*stored)) {
+            return false;
+        }
+        if write {
+            *stored = z.to_bits();
+        }
+        return true;
+    }
+    let incoming = depth24(z);
+    let passes_depth = !depth || compare(func, incoming, *stored & 0xffffff);
+    if let Some(s) = state.filter(|s| s.stencil != 0) {
+        // The current rasterizer culls back faces before the fragment stage.
+        let reference = output.stencil_ref as u8;
+        let old = (*stored >> 24) as u8;
+        let [fail, zfail, pass, test] = s.front;
+        let accepts = compare(test, reference & s.read_mask, old & s.read_mask);
+        let op = if !accepts {
+            fail
+        } else if !passes_depth {
+            zfail
+        } else {
+            pass
+        };
+        let next = match op {
+            1 => old,
+            2 => 0,
+            3 => reference,
+            4 => old.saturating_add(1),
+            5 => old.saturating_sub(1),
+            6 => !old,
+            7 => old.wrapping_add(1),
+            8 => old.wrapping_sub(1),
+            _ => unreachable!(),
+        };
+        let merged = (old & !s.write_mask) | (next & s.write_mask);
+        *stored = (*stored & 0xffffff) | ((merged as u32) << 24);
+        if !accepts {
+            return false;
+        }
+    }
+    if passes_depth && write {
+        *stored = (*stored & 0xff000000) | incoming;
+    }
+    passes_depth
+}
+
+pub(super) fn blend(output: &Output, target: usize, stored: u32, src: Vector, format: u32) -> u32 {
+    let Some(state) = output.blend.blend(target) else {
+        return pack(src, format);
+    };
+    let dst = unpack(stored, format);
+    let src = src.map(|v| v.clamp(0., 1.));
+    let color = core::array::from_fn(|i| {
+        if state.mask & (1 << i) == 0 {
+            return dst[i];
+        }
+        if state.enable == 0 {
+            return src[i];
+        }
+        let factor = |kind| match kind {
+            1 => 0.,
+            2 => 1.,
+            5 => src[3],
+            6 => 1. - src[3],
+            7 => dst[3],
+            8 => 1. - dst[3],
+            14 => output.factor[i],
+            15 => 1. - output.factor[i],
+            _ => unreachable!(),
+        };
+        let (s, d) = if i == 3 {
+            (state.src_alpha, state.dst_alpha)
+        } else {
+            (state.src, state.dst)
+        };
+        src[i] * factor(s) + dst[i] * factor(d)
+    });
+    pack(color, format)
+}

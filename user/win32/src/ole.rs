@@ -82,14 +82,18 @@ struct DropTarget {
     window: Handle,
     object: *mut c_void,
 }
+mod context;
 struct Apartment {
+    context: *mut context::Context,
     sta: bool,
     main: bool,
     filter: *mut c_void,
+    error: *mut c_void,
     count: u32,
     ole: u32,
     classes: [Option<Class>; 16],
     drops: [Option<DropTarget>; 32],
+    external: alloc::vec::Vec<*mut c_void>,
 }
 static MAIN_STA: AtomicBool = AtomicBool::new(false);
 static MTA_THREADS: AtomicU32 = AtomicU32::new(0);
@@ -167,13 +171,16 @@ fn initialize(flags: u32, ole: bool) -> i32 {
             return MEMORY;
         }
         state.write(Apartment {
+            context: ptr::null_mut(),
             sta,
             main: false,
             filter: ptr::null_mut(),
+            error: ptr::null_mut(),
             count: 1,
             ole: u32::from(ole),
             classes: [None; 16],
             drops: [None; 32],
+            external: alloc::vec::Vec::new(),
         });
         if TlsSetValue(index, state.cast()) == 0 {
             CoTaskMemFree(state.cast());
@@ -201,8 +208,17 @@ pub(crate) fn detach() {
             MTA_THREADS.fetch_sub(1, Ordering::AcqRel);
         }
         CoTaskMemFree(state.cast());
+        if !apartment.context.is_null() {
+            release(apartment.context.cast());
+        }
+        if !apartment.error.is_null() {
+            release(apartment.error);
+        }
         if !apartment.filter.is_null() {
             release(apartment.filter);
+        }
+        for object in apartment.external {
+            release(object);
         }
         for drop in apartment.drops.into_iter().flatten() {
             release(drop.object)
@@ -594,14 +610,54 @@ pub unsafe extern "system" fn CoCreateFreeThreadedMarshaler(_: Handle, out: *mut
     unsafe { out.write(0) };
     UNSUPPORTED
 }
-// No provider publishes an IErrorInfo object yet.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetErrorInfo(reserved: u32, object: Handle) -> i32 {
+    if reserved != 0 {
+        return INVALID;
+    }
+    let object = object as *mut c_void;
+    unsafe {
+        // AddRef and Release can re-enter COM. Hold no apartment reference
+        // over either callback. GetErrorInfo transfers this reference.
+        if !object.is_null() {
+            add_ref(object);
+        }
+        let Some(state) = current().as_mut() else {
+            if object.is_null() {
+                return 0;
+            }
+            release(object);
+            return NOT_INITIALIZED;
+        };
+        let old = core::mem::replace(&mut state.error, object);
+        if !old.is_null() {
+            release(old);
+        }
+    }
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RoOriginateErrorW(
+    error: i32,
+    _length: u32,
+    _message: *const u16,
+) -> i32 {
+    // An uninitialized thread has no COM channel on which to publish
+    // error information. Restricted error objects are not supported yet.
+    i32::from(error < 0 && !initialized())
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetErrorInfo(reserved: u32, out: *mut Handle) -> i32 {
     if out.is_null() || reserved != 0 {
         return INVALID;
     }
-    unsafe { out.write(0) };
-    1
+    let object = unsafe { current().as_mut() }.map_or(ptr::null_mut(), |state| {
+        core::mem::replace(&mut state.error, ptr::null_mut())
+    });
+    unsafe { out.write(object as Handle) };
+    i32::from(object.is_null())
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -622,4 +678,310 @@ pub unsafe extern "system" fn CLSIDFromString(text: *const u16, out: *mut Uuid) 
         }
     }
     0x800401f3u32 as i32
+}
+
+#[repr(C)]
+pub struct StorageMedium {
+    kind: u32,
+    data: usize,
+    owner: *mut c_void,
+}
+const _: () = {
+    assert!(size_of::<StorageMedium>() == 3 * size_of::<usize>());
+    assert!(core::mem::offset_of!(StorageMedium, data) == size_of::<usize>());
+    assert!(core::mem::offset_of!(StorageMedium, owner) == 2 * size_of::<usize>());
+};
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReleaseStgMedium(medium: *mut StorageMedium) {
+    let Some(m) = (unsafe { medium.as_ref() }) else {
+        return;
+    };
+    let (kind, data, owner) = (m.kind, m.data, m.owner);
+    unsafe {
+        if data != 0 {
+            match kind {
+                1 if owner.is_null() => {
+                    crate::GlobalFree(data);
+                }
+                2 => {
+                    if owner.is_null() {
+                        crate::DeleteFileW(data as *const u16);
+                    }
+                    CoTaskMemFree(data as *mut c_void);
+                }
+                4 | 8 => release(data as *mut c_void),
+                16 if owner.is_null() => {
+                    crate::DeleteObject(data);
+                }
+                32 | 64 if owner.is_null() => crate::SetLastError(50),
+                _ => {}
+            }
+        }
+        if !owner.is_null() {
+            release(owner)
+        }
+    }
+}
+// The existing in-memory IStream can own a fresh buffer. There is no
+// HGLOBAL-backed storage object whose handle can be returned to the caller.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateStreamOnHGlobal(
+    global: Handle,
+    delete: i32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write(ptr::null_mut()) }
+    if global != 0 || delete == 0 {
+        return UNSUPPORTED;
+    }
+    let stream = unsafe { crate::shlwapi::stream::SHCreateMemStream(ptr::null(), 0) };
+    if stream.is_null() {
+        return MEMORY;
+    }
+    unsafe { out.write(stream) }
+    0
+}
+// No COM proxy security or IDataObject clipboard transport is installed.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoSetProxyBlanket(
+    proxy: *mut c_void,
+    _auth: u32,
+    _authz: u32,
+    _name: *const u16,
+    _level: u32,
+    _impersonation: u32,
+    _identity: *mut c_void,
+    _capabilities: u32,
+) -> i32 {
+    if proxy.is_null() {
+        INVALID
+    } else {
+        UNSUPPORTED
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OleGetClipboard(out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    UNSUPPORTED
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OleSetClipboard(_data: *mut c_void) -> i32 {
+    UNSUPPORTED
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DoDragDrop(
+    data: *mut c_void,
+    source: *mut c_void,
+    _allowed: u32,
+    effect: *mut u32,
+) -> i32 {
+    if effect.is_null() {
+        return POINTER;
+    }
+    unsafe { effect.write(0) }
+    if source.is_null() || data.is_null() {
+        INVALID
+    } else {
+        UNSUPPORTED
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoTaskMemRealloc(p: *mut c_void, size: usize) -> *mut c_void {
+    unsafe {
+        if p.is_null() {
+            CoTaskMemAlloc(size)
+        } else if size == 0 {
+            CoTaskMemFree(p);
+            ptr::null_mut()
+        } else {
+            crate::HeapReAlloc(GetProcessHeap(), 0, p, size)
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsEqualGUID(a: *const Uuid, b: *const Uuid) -> i32 {
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    i32::from(unsafe { a.cast::<[u8; 16]>().read() == b.cast::<[u8; 16]>().read() })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn StringFromCLSID(id: *const Uuid, out: *mut *mut u16) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe {
+        out.write(ptr::null_mut());
+        if id.is_null() {
+            return INVALID;
+        }
+        let s = CoTaskMemAlloc(78).cast::<u16>();
+        if s.is_null() {
+            return MEMORY;
+        }
+        if StringFromGUID2(id, s, 39) != 39 {
+            CoTaskMemFree(s.cast());
+            return INVALID;
+        }
+        out.write(s)
+    }
+    0
+}
+// No COM proxy/stub transport or compound file provider is installed.
+// Don't return apartment-local pointers as marshaled interfaces.
+unsafe fn unavailable_object(out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    UNSUPPORTED
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoMarshalInterThreadInterfaceInStream(
+    iid: *const Uuid,
+    obj: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    let status = unsafe { unavailable_object(out) };
+    if iid.is_null() || obj.is_null() {
+        return INVALID;
+    }
+    if !initialized() {
+        return NOT_INITIALIZED;
+    }
+    status
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoGetInterfaceAndReleaseStream(
+    stream: *mut c_void,
+    iid: *const Uuid,
+    out: *mut *mut c_void,
+) -> i32 {
+    let status = unsafe { unavailable_object(out) };
+    if stream.is_null() {
+        return INVALID;
+    }
+    unsafe { release(stream) };
+    if iid.is_null() {
+        return INVALID;
+    }
+    status
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateItemMoniker(
+    _delimiter: *const u16,
+    item: *const u16,
+    out: *mut *mut c_void,
+) -> i32 {
+    let status = unsafe { unavailable_object(out) };
+    if item.is_null() { INVALID } else { status }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn StgCreateDocfile(
+    _name: *const u16,
+    _mode: u32,
+    reserved: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    let status = unsafe { unavailable_object(out) };
+    if reserved != 0 { INVALID } else { status }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn StgOpenStorage(
+    name: *const u16,
+    _priority: *mut c_void,
+    _mode: u32,
+    _exclude: *const *const u16,
+    reserved: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    let status = unsafe { unavailable_object(out) };
+    if name.is_null() || reserved != 0 {
+        return INVALID;
+    }
+    if unsafe { crate::files::GetFileAttributesW(name) } == u32::MAX {
+        return 0x80030002u32 as i32;
+    }
+    status
+}
+
+// In-process COM does not configure RPC authentication or impersonation.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoInitializeSecurity(
+    _descriptor: usize,
+    _count: i32,
+    _services: usize,
+    reserved: usize,
+    _auth: u32,
+    _level: u32,
+    _auth_list: usize,
+    _capabilities: u32,
+    reserved2: usize,
+) -> i32 {
+    if reserved != 0 || reserved2 != 0 {
+        0x80070057u32 as i32
+    } else {
+        0x80004001u32 as i32
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoGetMalloc(context: u32, out: *mut *mut c_void) -> i32 {
+    if context != 1 {
+        return INVALID;
+    }
+    unsafe { crate::namespace::SHGetMalloc(out) }
+}
+// In-process objects only. Keep one strong reference per lock, and remove
+// the registration before calling back into the object on unlock.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CoLockObjectExternal(
+    object: *mut c_void,
+    lock: i32,
+    _last_unlock_releases: i32,
+) -> i32 {
+    if object.is_null() {
+        return INVALID;
+    }
+    if !initialized() {
+        return NOT_INITIALIZED;
+    }
+    unsafe {
+        if lock != 0 {
+            add_ref(object);
+            let Some(state) = current().as_mut() else {
+                release(object);
+                return NOT_INITIALIZED;
+            };
+            if state.external.try_reserve(1).is_err() {
+                release(object);
+                return MEMORY;
+            }
+            state.external.push(object);
+        } else {
+            let external = &mut (*current()).external;
+            let Some(i) = external.iter().rposition(|&p| p == object) else {
+                return INVALID;
+            };
+            external.swap_remove(i);
+            release(object)
+        }
+    }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OleFlushClipboard() -> i32 {
+    UNSUPPORTED
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OleIsCurrentClipboard(data: *mut c_void) -> i32 {
+    if data.is_null() { INVALID } else { 1 }
 }

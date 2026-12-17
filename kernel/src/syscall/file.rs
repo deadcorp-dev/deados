@@ -172,6 +172,11 @@ struct CapturedName {
     trailing: bool,
 }
 fn capture_name(world: &World, slot: usize, address: u64) -> Result<CapturedName, u32> {
+    let (root, flags, units, count) = capture_path(world, slot, address)?;
+    resolve_name(world, slot, root, flags, &units[..count])
+}
+
+fn capture_path(world: &World, slot: usize, address: u64) -> Result<(u64, u32, [u16; 512], usize), u32> {
     // OBJECT_ATTRIBUTES uses one caller-width slot per member, including
     // the padding after Length and Attributes on AMD64.
     let word = word_size(world, slot);
@@ -204,8 +209,10 @@ fn capture_name(world: &World, slot: usize, address: u64) -> Result<CapturedName
     if count != 0 && buffer & 1 != 0 {
         return Err(ALIGN);
     }
-    let units = world.text(slot, buffer, count / 2).map_err(|_| FAULT)?;
-    resolve_name(world, slot, pointer(1), flags, &units[..count / 2])
+    let units = if count == 0 { [0; 512] } else {
+        world.text(slot, buffer, count / 2).map_err(|_| FAULT)?
+    };
+    Ok((pointer(1), flags, units, count / 2))
 }
 
 fn capture_unicode(world: &World, slot: usize, address: u64) -> Result<(usize, u64), u32> {
@@ -392,6 +399,13 @@ fn name(
     canonical: &mut [u16; 512],
 ) -> Result<(Node<'static>, u32, usize), u32> {
     let name = capture_name(world, slot, address)?;
+    resolve_captured(world, name, canonical)
+}
+fn resolve_captured(
+    world: &mut World,
+    name: CapturedName,
+    canonical: &mut [u16; 512],
+) -> Result<(Node<'static>, u32, usize), u32> {
     let (node, len) = lookup_expanded(
         world,
         &name.path[..name.units],
@@ -509,6 +523,48 @@ fn write_handle(world: &mut World, slot: usize, address: u64, handle: Handle) ->
         .map_err(|_| FAULT)
 }
 
+fn pipe_rights(access: u32) -> Result<u32, u32> {
+    match access {
+        0x80100000 => Ok(1),
+        0x40100000 | 0x40100080 => Ok(2),
+        _ => Err(UNSUPPORTED),
+    }
+}
+
+fn publish_pipe(
+    world: &mut World, slot: usize, raw: u32, output: u64, io: IoStatus, information: usize,
+) -> Result<u32, u32> {
+    let handle = Handle::from_raw(raw);
+    if let Err(status) = write_handle(world, slot, output, handle)
+        .and_then(|_| io.publish(world, slot, 0, information))
+    {
+        world.close(slot, handle, true).expect("unpublished pipe");
+        return Err(status);
+    }
+    Ok(0)
+}
+
+pub(crate) fn create_unnamed_pipe(world: &mut World, slot: usize, packet: u64) -> Result<u32, u32> {
+    let [output, attributes, status, access, share, quotas, timeout]: [u64; 7] =
+        world.read(slot, packet).map_err(|_| FAULT)?;
+    let word = word_size(world, slot);
+    writable(world, slot, output, word)?;
+    let io = IoStatus::capture(world, slot, status)?;
+    disjoint(world, slot, output, word, status, io.bytes())?;
+    let (root, flags, _, count) = capture_path(world, slot, attributes)?;
+    let rights = pipe_rights(u32::try_from(access).map_err(|_| INVALID)?)?;
+    if count != 0 || root == 0 || flags & !0x42 != 0 || share != u64::from(3 - rights) {
+        return Err(UNSUPPORTED);
+    }
+    let interval: i64 = world.read(slot, timeout).map_err(|_| FAULT)?;
+    if interval > 0 {
+        return Err(UNSUPPORTED);
+    }
+    let ms = u32::try_from(interval.unsigned_abs().div_ceil(10_000)).map_err(|_| INVALID)?;
+    let h = world.create_unnamed_pipe(slot, root, rights, flags & 2 != 0, quotas, ms)?;
+    publish_pipe(world, slot, h, output, io, 2)
+}
+
 fn open(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let word = word_size(world, slot);
     writable(world, slot, frame.r10, word)?;
@@ -517,7 +573,29 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let share = stack(world, slot, frame, 0)? as u32;
     let options = stack(world, slot, frame, 1)? as u32;
     let mut canonical = [0; 512];
-    let (node, flags, len) = name(world, slot, frame.r8, &mut canonical)?;
+    let (root, flags, units, count) = capture_path(world, slot, frame.r8)?;
+    let path = &units[..count];
+    let pipe_root = root == 0 && path.iter().copied().eq("\\Device\\NamedPipe\\".encode_utf16());
+    if pipe_root || (path.is_empty() && root != 0 && world.is_pipe_endpoint(slot, root)) {
+        if flags & !0x42 != 0 {
+            return Err(UNSUPPORTED);
+        }
+        let access = frame.rdx as u32;
+        let handle = if pipe_root {
+            if access != 0x80100000 || share != 3 || options != 0x20 {
+                return Err(UNSUPPORTED);
+            }
+            world.open_pipe_directory(slot, flags & 2 != 0)?
+        } else {
+            if share != 0 || options != 0x60 {
+                return Err(UNSUPPORTED);
+            }
+            world.connect_unnamed_pipe(slot, root, pipe_rights(access)?, flags & 2 != 0)?
+        };
+        return publish_pipe(world, slot, handle, frame.r10, io, 1);
+    }
+    let name = resolve_name(world, slot, root, flags, path)?;
+    let (node, flags, len) = resolve_captured(world, name, &mut canonical)?;
     let handle = publish(
         world,
         slot,
@@ -651,7 +729,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         }
     }
     if changing
-        && (world.file_objects.statistics().objects >= 64
+        && (world.file_objects.statistics().objects >= crate::process::desktop::FILE_OBJECTS
             || world
                 .processes
                 .inspect(world.process_refs[slot].as_ref().unwrap())

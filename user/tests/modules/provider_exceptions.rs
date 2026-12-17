@@ -17,6 +17,19 @@ unsafe extern "system" {
     fn RtlDeleteFunctionTable(ptr: *mut u32) -> u8;
     fn RtlLookupFunctionEntry(pc: H, base: *mut H, history: H) -> *mut u32;
 }
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlAddGrowableFunctionTable(
+        out: *mut H,
+        entries: *mut u32,
+        count: u32,
+        capacity: u32,
+        base: H,
+        end: H,
+    ) -> u32;
+    fn RtlGrowFunctionTable(key: H, count: u32);
+    fn RtlDeleteGrowableFunctionTable(key: H);
+}
 static STEP: AtomicU32 = AtomicU32::new(0);
 const TEST: u32 = 0xe1000001;
 unsafe extern "system" fn first(p: *mut Pointers) -> i32 {
@@ -65,6 +78,38 @@ pub(super) unsafe fn test(mem: H) -> u32 {
                 "table-delete",
                 RtlDeleteFunctionTable(ptr) != 0
                     && RtlLookupFunctionEntry(mem + 0x182, &mut base, 0).is_null(),
+            );
+        }
+        let mut key = 0;
+        let status = RtlAddGrowableFunctionTable(&mut key, ptr, 0, 2, mem, mem + 0x1000);
+        check("grow-add", status == 0 && key != 0);
+        if status == 0 {
+            check(
+                "grow-empty",
+                RtlLookupFunctionEntry(mem + 0x100, &mut base, 0).is_null(),
+            );
+            RtlGrowFunctionTable(key, 1);
+            check(
+                "grow-first",
+                RtlLookupFunctionEntry(mem + 0x100, &mut base, 0) == ptr && base == mem,
+            );
+            check(
+                "grow-hidden",
+                RtlLookupFunctionEntry(mem + 0x180, &mut base, 0).is_null(),
+            );
+            RtlGrowFunctionTable(key, 2);
+            check(
+                "grow-second",
+                RtlLookupFunctionEntry(mem + 0x18f, &mut base, 0) == ptr.add(3),
+            );
+            check(
+                "grow-end",
+                RtlLookupFunctionEntry(mem + 0x190, &mut base, 0).is_null(),
+            );
+            RtlDeleteGrowableFunctionTable(key);
+            check(
+                "grow-delete",
+                RtlLookupFunctionEntry(mem + 0x100, &mut base, 0).is_null(),
             );
         }
         let tail = AddVectoredExceptionHandler(0, last);

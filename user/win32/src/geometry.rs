@@ -351,3 +351,13 @@ pub unsafe extern "system" fn ClientToScreen(window: Handle, point: *mut Point) 
 pub unsafe extern "system" fn ScreenToClient(window: Handle, point: *mut Point) -> i32 {
     i32::from(window != 0 && unsafe { map(0, window, point, 1) }.is_some())
 }
+
+// The desktop uses one physical coordinate space, without DPI virtualization.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetPhysicalCursorPos(point: *mut Point) -> i32 {
+    unsafe { GetCursorPos(point) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WindowFromPhysicalPoint(point: Point) -> Handle {
+    unsafe { WindowFromPoint(point) }
+}

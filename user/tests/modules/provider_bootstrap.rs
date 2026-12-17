@@ -226,6 +226,25 @@ pub unsafe fn test() -> u32 {
             );
         }
         check!("prng.free", module != 0 && FreeLibrary(module) != 0);
+        let name = w(b"dwrite.dll\0");
+        let dw = LoadLibraryExW(name.as_ptr(), 0, 0x1000);
+        check!(
+            "load.default.resolve",
+            dw != 0 && GetProcAddress(dw, c"DWriteCreateFactory".as_ptr().cast()) != 0
+        );
+        if dw != 0 {
+            let again = LoadLibraryExW(name.as_ptr(), 0, 0x1000);
+            check!(
+                "load.default.retain",
+                again == dw && FreeLibrary(again) != 0 && GetModuleHandleW(name.as_ptr()) == dw
+            );
+            check!("load.default.release", FreeLibrary(dw) != 0);
+        }
+        check!(
+            "load.default.missing",
+            LoadLibraryExW(w(b"deados_missing_library.dll\0").as_ptr(), 0, 0x1000) == 0
+                && GetLastError() == 126
+        );
         check!("ldr.after", lists(0));
         let mut path = [0u16; 512];
         let n = super::GetModuleFileNameW(0, path.as_mut_ptr(), 512) as usize;

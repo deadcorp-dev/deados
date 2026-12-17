@@ -2,6 +2,7 @@
 //! completed rows into private RAM, then damaged spans reach the front buffer.
 //! Cursor-only writes outside a frame remain immediate.
 use super::{bochs::Bochs, clock::ticks};
+mod benchmark;
 use deados_bootinfo::Framebuffer;
 use deados_kernel::{
     graphics::{
@@ -11,7 +12,10 @@ use deados_kernel::{
     win32k::gdi::Pixels,
 };
 
+type Panel = deados_kernel::drivers::intel_display_protocol::Panel<super::intel_display::Io>;
+
 enum Port {
+    Intel(Panel),
     Firmware(BasicDisplay),
     Vga(Bochs),
 }
@@ -21,24 +25,28 @@ impl Miniport for Port {
         match self {
             Self::Firmware(port) => port.adapter(),
             Self::Vga(port) => port.adapter(),
+            Self::Intel(port) => port.adapter(),
         }
     }
     fn mode(&self, index: usize) -> Option<Layout> {
         match self {
             Self::Firmware(port) => port.mode(index),
             Self::Vga(port) => port.mode(index),
+            Self::Intel(port) => port.mode(index),
         }
     }
     fn target(&self, source: Layout) -> Layout {
         match self {
             Self::Firmware(port) => port.target(source),
             Self::Vga(port) => port.target(source),
+            Self::Intel(port) => port.target(source),
         }
     }
     fn program(&mut self, mode: Layout) -> bool {
         match self {
             Self::Firmware(port) => port.program(mode),
             Self::Vga(port) => port.program(mode),
+            Self::Intel(port) => port.program(mode),
         }
     }
 }
@@ -60,10 +68,19 @@ struct Statistics {
 
 pub(crate) struct Display {
     head: Head<Port>,
+    blitter: Option<super::intel_bcs::Blitter>,
+    blt_status: Option<&'static str>,
+    blt_frames: u64,
+    blt_full: Option<(u32, u32)>,
+    pub(crate) panel_status: Option<&'static str>,
+    pub(crate) inspection: Option<deados_kernel::drivers::intel_display_protocol::Inspection>,
+    last_change_failed: bool,
     screen: u64,
     target: Framebuffer,
     viewport: Option<Viewport>,
     back: &'static mut [u32],
+    // A completed direct scanout also retains its pixels. Only buffered
+    // modes have a matching RAM image that may be indexed by desktop size.
     valid: bool,
     rows: [(u16, u16); ROWS],
     start: Option<u64>,
@@ -73,15 +90,28 @@ pub(crate) struct Display {
 impl Display {
     /// SAFETY: init donates the sole validated, supervisor-only MMIO range
     /// and back buffer once. Retire boot diagnostics before the first write.
-    pub(crate) unsafe fn claim(mode: Framebuffer, screen: u64, bochs: Option<Bochs>) -> Self {
+    pub(crate) unsafe fn claim(
+        mode: Framebuffer,
+        screen: u64,
+        bochs: Option<Bochs>,
+        panel: Option<Panel>,
+    ) -> Self {
         let boot = Layout::new(mode.width, mode.height, mode.pitch as usize, Format::Bgrx)
             .expect("validated boot geometry");
-        let head = bochs
-            .and_then(|vga| Head::start(Port::Vga(vga), boot))
+        let head = panel
+            .and_then(|panel| Head::start(Port::Intel(panel), boot))
+            .or_else(|| bochs.and_then(|vga| Head::start(Port::Vga(vga), boot)))
             .or_else(|| Head::start(Port::Firmware(BasicDisplay(boot)), boot))
             .expect("fixed boot plane");
         Self {
             head,
+            blitter: None,
+            blt_status: None,
+            blt_frames: 0,
+            blt_full: None,
+            panel_status: None,
+            inspection: None,
+            last_change_failed: false,
             screen,
             target: mode,
             viewport: None,
@@ -91,6 +121,39 @@ impl Display {
             start: None,
             stats: Statistics::default(),
         }
+    }
+    pub(crate) fn install_blitter(&mut self, result: Result<super::intel_bcs::Blitter, &'static str>) {
+        let status = match result {
+            Ok(blitter) => {
+                self.blitter = Some(blitter);
+                "BCS offscreen copy passed"
+            }
+            Err(reason) => reason,
+        };
+        super::bootlog::line(format_args!("deados: Gen6 BLT {status}"));
+        self.blt_status = Some(status);
+    }
+
+    fn retire_blitter(&mut self, reason: &'static str) {
+        use core::fmt::Write;
+        self.blitter = None;
+        self.blt_status = Some(reason);
+        let _ = writeln!(super::serial::Serial::emergency(),
+            "deados: Gen6 BLT retired after {} frames: {reason}", self.blt_frames);
+    }
+
+    pub(crate) fn tile_renderer(&self) -> bool {
+        self.online() && self.buffered() && self.blitter.is_some()
+    }
+
+    pub(crate) fn lab_frame(&self) -> Option<&[u8]> {
+        if !self.valid || !self.online() || !self.buffered() {
+            return None;
+        }
+        let (w, h) = self.dimensions();
+        let pixels = self.back.get(..(w as usize).checked_mul(h as usize)?)?;
+        // The initialized logical BGRX plane has no physical pitch padding.
+        Some(unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast(), core::mem::size_of_val(pixels)) })
     }
     pub(crate) fn adapters(&self) -> &Registry {
         self.head.registry()
@@ -110,7 +173,8 @@ impl Display {
     pub(crate) fn change_mode(&mut self, width: u32, height: u32) -> bool {
         // Both programming and rollback may clear VRAM.
         self.abort_frame();
-        if !self.head.switch((width, height)) {
+        self.last_change_failed = !self.head.switch((width, height));
+        if self.last_change_failed {
             return false;
         }
         self.update_viewport();
@@ -152,6 +216,61 @@ impl Display {
                 // SAFETY: only the visible portion of the physical row.
                 unsafe { row.add(x as usize).write_volatile(0) }
             }
+        }
+    }
+
+    pub(crate) fn intel_panel(&self) -> bool {
+        self.adapters().enumerate().next().is_some_and(|adapter| {
+            adapter.kind == deados_kernel::graphics::adapter::Kind::IntelGen6
+        })
+    }
+
+    pub(crate) fn output(&self) -> Framebuffer {
+        let target = self.head.target();
+        let (width, height) = target.dimensions();
+        Framebuffer {
+            width,
+            height,
+            pitch: target.pitch() as u32,
+            ..self.target
+        }
+    }
+
+    pub(crate) fn diagnostics(&self) -> deados_abi::DisplayDiagnostics {
+        use deados_kernel::drivers::intel_display_protocol::PAGES;
+        let (w, h) = self.dimensions();
+        let output = self.output();
+        let viewport = self
+            .viewport
+            .map_or([w, h], |v| [v.x(w) - v.x(0), v.y(h) - v.y(0)]);
+        let mut probe = [0; 64];
+        if let Some(reason) = self.panel_status {
+            let n = reason.len().min(probe.len() - 1);
+            probe[..n].copy_from_slice(&reason.as_bytes()[..n]);
+            if let Some(sample) = self.inspection {
+                let note = self.blt_status.unwrap_or_else(|| sample.scratch.description()).as_bytes();
+                if n + 1 + note.len() < probe.len() {
+                    probe[n] = b'\n';
+                    probe[n + 1..n + 1 + note.len()].copy_from_slice(note);
+                }
+            }
+        }
+        let sample = self.inspection.unwrap_or_default();
+        deados_abi::DisplayDiagnostics {
+            firmware: [self.target.width, self.target.height, self.target.pitch],
+            output: if self.online() {
+                [output.width, output.height, output.pitch]
+            } else {
+                [0; 3]
+            },
+            desktop: [w, h],
+            viewport,
+            pipe: sample.pipe,
+            panel: sample.panel,
+            linear_pages: sample.linear_pages,
+            required_pages: if self.inspection.is_some() { PAGES } else { 0 },
+            last_change_failed: u32::from(self.last_change_failed),
+            probe,
         }
     }
 
@@ -274,7 +393,7 @@ impl Display {
         for y in 0..h {
             self.write_pixels(0, y, &row[..w as usize]);
         }
-        self.valid = self.online() && self.buffered();
+        self.valid = self.online();
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -307,7 +426,7 @@ impl Pixels for Display {
         if x >= w || y >= h || !self.online() {
             return None;
         }
-        if self.valid {
+        if self.valid && self.buffered() {
             return Some(self.back[(y * w + x) as usize]);
         }
         let (x, y) = self.viewport.map_or((x, y), |v| (v.x(x), v.y(y)));
@@ -331,9 +450,34 @@ impl Pixels for Display {
         if !self.online() {
             return;
         }
-        self.valid = self.buffered();
-        if self.valid {
+        if self.buffered() {
             let (w, h) = self.dimensions();
+            if self.viewport.is_none() && let Some(blitter) = self.blitter.as_mut() {
+                let rows = &mut self.rows[..h as usize];
+                match blitter.present(self.head.target(), self.back, rows) {
+                    Ok(Some(copied)) => {
+                        if self.blt_full != Some((w, h))
+                            && copied == (0..h as usize)
+                            && rows.iter().all(|&span| span == (0, w as u16))
+                        {
+                            use core::fmt::Write;
+                            self.blt_full = Some((w, h));
+                            let _ = writeln!(super::serial::Serial::emergency(),
+                                "deados: Gen6 BLT full desktop fenced {w}x{h}");
+                        }
+                        rows[copied.clone()].fill(EMPTY);
+                        self.blt_frames += 1;
+                        if self.blt_frames == 1 {
+                            use core::fmt::Write;
+                            self.blt_status = Some("BCS desktop copy active");
+                            let _ = writeln!(super::serial::Serial::emergency(),
+                                "deados: Gen6 BLT first desktop fence {w}x{h} rows={}", copied.len());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => self.retire_blitter(reason),
+                }
+            }
             for y in 0..h {
                 let (left, right) = core::mem::replace(&mut self.rows[y as usize], EMPTY);
                 if left >= right {
@@ -344,6 +488,7 @@ impl Pixels for Display {
                 self.stats.pixels += self.scanout(u32::from(left), y, pixels);
             }
         }
+        self.valid = true;
         let elapsed = ticks().saturating_sub(start);
         self.stats.frames += 1;
         self.stats.elapsed = self.stats.elapsed.saturating_add(elapsed);

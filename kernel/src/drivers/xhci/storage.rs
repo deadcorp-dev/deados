@@ -361,30 +361,7 @@ impl Disk<'_> {
     fn verify(&mut self) -> Result<()> {
         let sectors = self.start()?;
         self.probe().map_err(|_| "USB verification probe")?;
-        if sectors < 105 {
-            return Err("USB verification capacity");
-        }
-        let mut data = [0; MAX_TRANSFER + SECTOR];
-        let mut digest = 2166136261u32;
-        // Wrap both 16-entry rings and exercise the final legal extent.
-        for n in 0..=40 {
-            let (lba, len) = if n == 40 {
-                (sectors - 65, data.len())
-            } else {
-                (n, SECTOR)
-            };
-            self.read_sectors(lba, &mut data[..len])
-                .map_err(|_| "USB verification read")?;
-            for &byte in &data[..len] {
-                digest = (digest ^ u32::from(byte)).wrapping_mul(16777619);
-            }
-        }
-        if self.read_sectors(sectors - 64, &mut data) != Err(Error::Range)
-            || self.read_sectors(0, &mut data[..511]) != Err(Error::Range)
-            || self.write_sectors(0, &data) != Err(Error::Unsupported)
-        {
-            return Err("USB verification bounds");
-        }
+        let digest = crate::drivers::storage::verify_usb_reads(self)?;
         let _ = writeln!(
             Serial::emergency(),
             "deados: USB storage verified sectors={sectors} digest={digest:08x}"
@@ -467,22 +444,7 @@ impl Disk<'_> {
         {
             return Err("invalid max LUN");
         }
-        if !self.execute(Command::Ready, &mut [])? {
-            // Clear initial unit attention once. Do not retry absent media.
-            let mut sense = [0; 18];
-            if !self.execute(Command::Sense, &mut sense)?
-                || sense[0] & 0x7f != 0x70
-                || sense[2] & 15 != 6
-                || !self.execute(Command::Ready, &mut [])?
-            {
-                return Err("medium not ready");
-            }
-        }
-        let mut capacity = [0; 8];
-        if !self.execute(Command::Capacity, &mut capacity)? {
-            return Err("capacity failed");
-        }
-        bot::sectors(capacity)
+        bot::probe_capacity(|command, bytes| self.execute(command, bytes))
     }
 
     fn connected(&self) -> Result<()> {

@@ -3,11 +3,14 @@
 pub mod adapter;
 pub mod compositor;
 pub mod device;
+pub mod intel_3d;
+pub mod intel_blt;
 pub mod memory;
 pub mod present;
 pub mod render;
 pub mod scheduler;
 pub mod surface;
+pub mod tile;
 
 #[cfg(test)]
 mod tests;

@@ -5,6 +5,15 @@
 #![allow(non_snake_case)]
 extern crate alloc;
 mod allocation;
+mod printing;
+mod trust;
+mod accessibility;
+mod subclass;
+mod caret;
+mod property_sheet;
+mod dsound;
+mod color;
+mod dinput;
 mod dxgi;
 mod d3d9;
 mod ddraw;
@@ -16,6 +25,11 @@ mod pdh;
 mod dwm;
 mod oleacc;
 mod netapi;
+mod mpr;
+mod wevtapi;
+mod esent;
+mod ncrypt;
+mod services;
 mod winevent;
 mod window_properties;
 mod restart;
@@ -24,6 +38,7 @@ mod tbs;
 mod accounts;
 mod winhttp;
 mod internet;
+mod ldap;
 mod imm;
 mod cng;
 mod notifications;
@@ -38,6 +53,7 @@ mod tracing;
 mod token;
 mod shell_args;
 mod sddl;
+mod sspi;
 mod access;
 mod dwrite;
 mod serial;
@@ -66,6 +82,9 @@ pub use comdlg::{CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OpenF
 mod edit;
 mod icon;
 mod update;
+mod scroll;
+mod rebar;
+pub use scroll::*;
 pub use update::*;
 mod pointer;
 pub use pointer::*;
@@ -121,6 +140,8 @@ pub use messagebox::MessageBoxW;
 mod statusbar;
 mod tab;
 mod classic;
+mod toolbar;
+mod syslink;
 pub use tab::InitCommonControlsEx;
 mod template;
 pub use controls::{GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW};
@@ -193,6 +214,10 @@ mod automation;
 pub use automation::*;
 mod ole;
 mod audio;
+mod diagnostics;
+mod desktop_services;
+mod gdiplus;
+mod acm;
 pub use ole::{
     CoCreateGuid, CoCreateInstance, CoGetObject, CoInitialize, CoInitializeEx, CoRegisterClassObject,
     CoRevokeClassObject, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, OleInitialize, OleUninitialize,
@@ -479,8 +504,11 @@ struct Window {
     menu_selected: i32,
     translation: Option<KeyTranslation>,
     small_icon: Handle,
+    large_icon: Handle,
+    owned_icon: Handle,
     style: u32,
     full_client: bool,
+    initial_geometry: bool,
     font: Handle,
     brush: Handle,
     text: [u16; 512],
@@ -494,6 +522,7 @@ struct Window {
     user_data: isize,
     extra: usize,
     extra_bytes: usize,
+    bars: [scroll::Bar; 2],
 }
 // This process-local metadata table is separate from the session-wide HWND
 // table. Leave room for nested dialogs without exhausting loader image space.
@@ -523,8 +552,11 @@ impl Window {
         menu_selected: -1,
         translation: None,
         small_icon: 0,
+        large_icon: 0,
+        owned_icon: 0,
         style: 0,
         full_client: false,
+        initial_geometry: false,
         font: 0,
         brush: 0,
         text: [0; 512],
@@ -538,6 +570,7 @@ impl Window {
         user_data: 0,
         extra: 0,
         extra_bytes: 0,
+        bars: [scroll::Bar::NEW; 2],
     };
 }
 static mut WINDOWS: [Window; WINDOW_CAPACITY] = [Window::EMPTY; WINDOW_CAPACITY];
@@ -580,6 +613,9 @@ unsafe fn change_window(id: Handle, change: impl FnOnce(&mut Window)) -> bool {
         if id != 0 && unsafe { (*ptr).id == id } {
             change(unsafe { &mut *ptr });
             if unsafe { (*ptr).id == 0 } {
+                subclass::release(index);
+                caret::release(index);
+                controls::release_note(index);
                 WINDOW_OWNERS[index].store(0, core::sync::atomic::Ordering::Release);
             }
             return true;
@@ -709,39 +745,9 @@ pub unsafe extern "system" fn AdjustWindowRectEx(
     menu: i32,
     ex_style: u32,
 ) -> i32 {
-    if rect.is_null() {
-        unsafe { SetLastError(87) };
-        return 0;
-    }
-    let caption = style & WS_CAPTION == WS_CAPTION;
-    let border = if caption {
-        abi::FRAME_BORDER
-    } else {
-        i32::from(style & 0x800000 != 0)
-    } + if ex_style & 0x200 != 0 { 2 } else { 0 };
-    let top = border
-        + if caption { abi::CAPTION_HEIGHT } else { 0 }
-        + if menu != 0 { abi::MENU_BAR_HEIGHT } else { 0 };
-    unsafe {
-        let r = &mut *rect;
-        let (Some(left), Some(top), Some(right), Some(bottom)) = (
-            r.left.checked_sub(border),
-            r.top.checked_sub(top),
-            r.right.checked_add(border),
-            r.bottom.checked_add(border),
-        ) else {
-            SetLastError(87);
-            return 0;
-        };
-        *r = Rect {
-            left,
-            top,
-            right,
-            bottom,
-        };
-    }
-    1
+    unsafe { dpi::AdjustWindowRectExForDpi(rect, style, menu, ex_style, 96) }
 }
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetSysColor(index: i32) -> u32 {
     abi::system_color(index as u32)
@@ -970,8 +976,11 @@ pub unsafe extern "system" fn CreateWindowExW(
                     menu_selected: -1,
                     translation: None,
                     small_icon: 0,
+                    large_icon: 0,
+                    owned_icon: 0,
                     style,
                     full_client: style & WS_CAPTION == 0,
+                    initial_geometry: style & 0x40000000 == 0 && parent != usize::MAX - 2,
                     font: 0,
                     brush: class.brush,
                     text,
@@ -985,7 +994,13 @@ pub unsafe extern "system" fn CreateWindowExW(
                     user_data: 0,
                     extra,
                     extra_bytes: class.window_extra,
+                    bars: [scroll::Bar::NEW; 2],
                 });
+            }
+            if style & (WS_CAPTION | 0x40000000) == WS_CAPTION
+                && (class.small_icon != 0 || class.icon != 0)
+            {
+                unsafe { icon::publish(id, 0, 0, &class) };
             }
             if style & 0x40000000 == 0 && menu != 0 {
                 if let Err(error) = unsafe { menu::bar::attach(id, menu, false) } {
@@ -1023,7 +1038,7 @@ pub unsafe extern "system" fn CreateWindowExW(
                 exstyle,
             };
             let creation = &creation as *const Creation as isize;
-            if unsafe { callback(id, 0x81, 0, creation) } == 0 {
+            if unsafe { dpi::dispatch_nc_create(callback, id, creation) } == 0 {
                 unsafe { window::destroy(id, false) };
                 return 0;
             }
@@ -1036,6 +1051,12 @@ pub unsafe extern "system" fn CreateWindowExW(
             }
             if unsafe { procedure(id) }.is_none() {
                 return 0;
+            }
+            if !overlapped {
+                unsafe { window::initial_geometry(id) };
+                if unsafe { procedure(id) }.is_none() {
+                    return 0;
+                }
             }
             if style & 0x10000000 != 0 {
                 unsafe {
@@ -1201,8 +1222,14 @@ pub unsafe extern "system" fn ShowWindow(window: Handle, show: i32) -> i32 {
                 } else {
                     record.style |= 0x10000000;
                 }
-            })
-        };
+            });
+            if (result != 0) != (show != 0) {
+                placement::visibility_changed(window, show);
+            }
+            if show != 0 {
+                window::initial_geometry(window);
+            }
+        }
         result as i32
     }
 }
@@ -1357,10 +1384,16 @@ pub unsafe extern "system" fn GetKeyState(key: i32) -> i16 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetBkColor(dc: Handle, color: u32) -> u32 {
+    if bitmap::local(dc) {
+        return bitmap::memory_color(dc, true, Some(color));
+    }
     native(abi::BACKGROUND_COLOR, dc as u64, u64::from(color), 0) as u32
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetBkMode(dc: Handle, mode: i32) -> i32 {
+    if bitmap::local(dc) {
+        return bitmap::set_background_mode(dc, mode);
+    }
     let old = native(abi::BACKGROUND_MODE, dc as u64, mode as u64, 0);
     if old == u64::MAX {
         unsafe { SetLastError(87) };
@@ -1524,8 +1557,11 @@ pub unsafe extern "system" fn EndPaint(window: Handle, paint: *const PaintStruct
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetDC(window: Handle) -> Handle {
-    let op = if window == 0 { abi::SCREEN_DC } else { abi::GET_DC };
-    let result = native(op, window as u64, 0, 0);
+    let result = if window == 0 || window == update::DESKTOP {
+        native(abi::SCREEN_DC, 0, 0, 0)
+    } else {
+        native(abi::GET_DC, window as u64, 0, 0)
+    };
     if result == u64::MAX {
         0
     } else {
@@ -1542,7 +1578,7 @@ pub unsafe extern "system" fn WindowFromDC(dc: Handle) -> Handle {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ReleaseDC(window: Handle, dc: Handle) -> i32 {
-    let result = if window == 0 {
+    let result = if window == 0 || window == update::DESKTOP {
         native(abi::SCREEN_DC, 2, dc as u64, 0)
     } else {
         native(abi::RELEASE_DC, window as u64, dc as u64, 0)
@@ -1597,13 +1633,7 @@ pub unsafe extern "system" fn CreateFontIndirectW(font: *const abi::LogicalFont)
         unsafe { SetLastError(87) };
         return 0;
     }
-    let result = native(abi::CREATE_FONT, font as u64, 0, 0);
-    if result == u64::MAX {
-        unsafe { SetLastError(87) };
-        0
-    } else {
-        result as Handle
-    }
+    bitmap::create_logical_font(unsafe { font.read_unaligned() })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateFontW(
@@ -1746,6 +1776,9 @@ pub unsafe extern "system" fn DeleteObject(object: Handle) -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetTextColor(dc: Handle, color: u32) -> u32 {
+    if bitmap::local(dc) {
+        return bitmap::memory_color(dc, false, Some(color));
+    }
     native(abi::TEXT_COLOR, dc as u64, color as u64, 0) as u32
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -1776,14 +1809,25 @@ pub unsafe extern "system" fn GetTextExtentPoint32W(
         units: units as u32,
         ..abi::Text::default()
     };
-    i32::from(
-        native(
-            abi::TEXT_EXTENT,
-            dc as u64,
-            (&raw const packet) as u64,
-            size as u64,
-        ) != u64::MAX,
-    )
+    let (op, object) = if bitmap::local(dc) {
+        let font = bitmap::current(dc, 6);
+        if font == 0 {
+            return 0;
+        }
+        (abi::FONT_EXTENT, font)
+    } else {
+        (abi::TEXT_EXTENT, dc)
+    };
+    if native(op, object as u64, (&raw const packet) as u64, size as u64) == u64::MAX {
+        return 0;
+    }
+    let width = i64::from(unsafe { (*size).width }) + i64::from(bitmap::extra_spacing(dc)) * i64::from(units);
+    let Ok(width) = i32::try_from(width) else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    unsafe { (*size).width = width };
+    1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetDIBitsToDevice(

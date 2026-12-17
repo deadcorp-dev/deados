@@ -1,5 +1,5 @@
-//! Firmware mode numbers are opaque. The menu exposes distinct dimensions
-//! only, with a conservative fallback if a panel provides no useful timing.
+//! Select an advertised firmware mode automatically. Firmware mode
+//! numbers are opaque and can differ between machines.
 use crate::Result;
 use deados_bootinfo::Framebuffer;
 
@@ -28,35 +28,6 @@ pub fn preferred(data: &[u8]) -> Option<Size> {
 pub struct Mode {
     pub id: u32,
     pub size: Size,
-}
-
-pub const LAPTOP: Size = (1366, 768);
-
-/// Insert the laptop desktop in resolution order without inventing a
-/// firmware mode ID. Automatic boot stays on a physical mode.
-pub struct Choices<'a> {
-    modes: &'a [Mode],
-    fallback: Option<usize>,
-    pub laptop: usize,
-    pub initial: usize,
-}
-
-impl Choices<'_> {
-    pub fn len(&self) -> usize {
-        self.modes.len() + usize::from(self.fallback.is_some())
-    }
-    pub fn physical(&self, index: usize) -> usize {
-        index + usize::from(self.fallback.is_some() && index >= self.laptop)
-    }
-    pub fn resolve(&self, choice: usize) -> (usize, Size) {
-        if let Some(output) = self.fallback {
-            if choice == self.laptop {
-                return (output, LAPTOP);
-            }
-        }
-        let index = choice - usize::from(self.fallback.is_some() && choice > self.laptop);
-        (index, self.modes[index].size)
-    }
 }
 
 pub struct Modes {
@@ -107,26 +78,17 @@ impl Modes {
             .or_else(|| find((1366, 768)))
             .or_else(|| self.safe())
     }
-    pub fn choices(&self, panel: Option<Size>, current: Option<Size>) -> Option<Choices<'_>> {
-        let initial = self.initial(panel, current)?;
-        let modes = self.list();
-        let laptop = modes.partition_point(|mode| mode.size < LAPTOP);
-        let fallback = if modes.get(laptop).is_some_and(|mode| mode.size == LAPTOP) {
-            None
-        } else {
-            // Prefer a real panel timing, then a smaller widescreen target.
-            panel
-                .and_then(|size| modes.iter().position(|m| m.size == size))
-                .or_else(|| self.initial(Some(LAPTOP), current))
-        };
-        let mut choices = Choices {
-            modes,
-            fallback,
-            laptop,
-            initial,
-        };
-        choices.initial = choices.physical(initial);
-        Some(choices)
+    /// Even a failed SetMode can invalidate the menu framebuffer.
+    /// Reacquire the known working mode before transferring control.
+    pub fn switch(
+        &self,
+        output: usize,
+        safe: usize,
+        mut set: impl FnMut(Mode) -> Option<Framebuffer>,
+    ) -> Result<Framebuffer> {
+        set(self.list()[output])
+            .or_else(|| set(self.list()[safe]))
+            .ok_or("unable to restore menu graphics mode")
     }
     fn safe(&self) -> Option<usize> {
         self.list()
@@ -170,27 +132,27 @@ mod tests {
         assert_eq!(preferred(&b), None);
     }
     #[test]
-    fn laptop_shortcut_uses_only_advertised_outputs() {
+    fn refused_automatic_mode_reacquires_the_working_framebuffer() {
         let mut modes = Modes::new();
-        assert!(modes.choices(None, None).is_none());
         modes.add(7, (1024, 768));
-        let c = modes.choices(None, None).unwrap();
-        assert_eq!(c.len(), 2);
-        assert_eq!(c.resolve(c.initial), (0, (1024, 768)));
-        assert_eq!(c.resolve(c.laptop), (0, LAPTOP));
         modes.add(8, (1280, 720));
-        modes.add(9, (1600, 900));
-        let c = modes.choices(None, Some((1600, 900))).unwrap();
-        assert_eq!(c.resolve(c.laptop), (1, LAPTOP));
-        assert_eq!(c.resolve(c.initial), (2, (1600, 900)));
-        for (i, m) in modes.list().iter().enumerate() {
-            assert_eq!(c.resolve(c.physical(i)), (i, m.size));
-        }
-        modes.add(11, LAPTOP);
-        let c = modes.choices(Some(LAPTOP), None).unwrap();
-        assert_eq!(c.len(), 4);
-        assert_eq!(c.laptop, c.initial);
-        assert_eq!(c.resolve(c.laptop), (2, LAPTOP));
+        let mut calls = 0;
+        let frame = modes
+            .switch(1, 0, |mode| {
+                calls += 1;
+                assert_eq!(mode.id, if calls == 1 { 8 } else { 7 });
+                (mode.id == 7).then_some(Framebuffer {
+                    address: 0xe0000000,
+                    width: mode.size.0,
+                    height: mode.size.1,
+                    pitch: mode.size.0 * 4,
+                    rgb: false,
+                })
+            })
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!((frame.width, frame.height), (1024, 768));
+        assert!(modes.switch(1, 0, |_| None).is_err());
     }
     #[test]
     fn exact_panel_then_matching_widescreen_then_current() {

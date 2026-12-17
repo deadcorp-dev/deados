@@ -113,3 +113,56 @@ pub unsafe extern "system" fn DwmEnableBlurBehindWindow(window:Handle,blur:*cons
  if unsafe{IsWindow(window)}==0{return BAD_HANDLE}
  NOT_IMPL
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DwmIsCompositionEnabled(enabled: *mut i32) -> i32 {
+    if enabled.is_null() {
+        return INVALID;
+    }
+    unsafe { enabled.write(0) }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DwmEnableComposition(action: u32) -> i32 {
+    if action > 1 {
+        return INVALID;
+    }
+    NOT_IMPL
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DwmGetColorizationColor(color: *mut u32, opaque: *mut i32) -> i32 {
+    if color.is_null() || opaque.is_null() {
+        return INVALID;
+    }
+    NOT_IMPL
+}
+fn iconic(window: Handle) -> i32 {
+    if unsafe { IsWindow(window) } == 0 {
+        return BAD_HANDLE;
+    }
+    NOT_IMPL
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DwmInvalidateIconicBitmaps(window: Handle) -> i32 {
+    iconic(window)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DwmSetIconicThumbnail(
+    window: Handle,
+    bitmap: Handle,
+    flags: u32,
+) -> i32 {
+    if bitmap == 0 || flags & !1 != 0 {
+        return INVALID;
+    }
+    iconic(window)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DwmSetIconicLivePreviewBitmap(
+    window: Handle,
+    bitmap: Handle,
+    _offset: *const i32,
+    flags: u32,
+) -> i32 {
+    unsafe { DwmSetIconicThumbnail(window, bitmap, flags) }
+}

@@ -1,7 +1,7 @@
 //! Kernel-owned immutable process snapshot and enumeration cursor. The public
 //! PROCESSENTRY32W layout remains in the Win32 provider, not this object.
 use super::*;
-use deados_abi::{ModuleSnapshotEntry, ProcessSnapshotEntry};
+use deados_abi::{ModuleSnapshotEntry, ProcessSnapshotEntry, ThreadSnapshotEntry};
 
 #[derive(Clone, Copy, Default)]
 struct Image {
@@ -71,6 +71,9 @@ pub(super) struct Snapshot {
     entries: [Option<ProcessSnapshotEntry>; SLOTS],
     next: usize,
     images: Option<Images>,
+    threads: [ThreadSnapshotEntry; THREAD_SLOTS],
+    thread_count: usize,
+    thread_next: usize,
     owner: Sid,
 }
 impl Secured for Snapshot {
@@ -95,7 +98,7 @@ impl Secured for Snapshot {
 
 impl World {
     fn take_snapshot(&mut self, caller: usize, flags: u64, pid: u64) -> Result<u32, u32> {
-        if flags == 0 || flags & !(2 | 8 | 16) != 0 {
+        if flags == 0 || flags & !(2 | 4 | 8 | 16) != 0 {
             return Err(50);
         }
         let images = if flags & (8 | 16) != 0 {
@@ -149,7 +152,22 @@ impl World {
             });
             count += 1;
         }
+        let mut threads = [ThreadSnapshotEntry { tid: 0, pid: 0, priority: 0 }; THREAD_SLOTS];
+        let mut thread_count = 0;
+        if flags & 4 != 0 {
+            for t in self.live_threads.iter().flatten() {
+                threads[thread_count] = ThreadSnapshotEntry {
+                    tid: t.tid.raw(),
+                    pid: self.pids[t.slot],
+                    priority: i32::from(self.scheduler.priority(t.tid).map_err(|_| 31u32)?),
+                };
+                thread_count += 1;
+            }
+        }
         let snapshot = Snapshot {
+            threads,
+            thread_count,
+            thread_next: 0,
             entries,
             images,
             next: 0,
@@ -181,7 +199,7 @@ impl World {
         handle: u64,
         address: u64,
         first: bool,
-        modules: bool,
+        operation: u64,
     ) -> Result<u32, u32> {
         if handle > u32::MAX as u64 {
             return Err(6);
@@ -196,7 +214,12 @@ impl World {
             .map_err(|_| 6u32)?;
         let snapshot = self.snapshots.inspect(object).map_err(|_| 6u32)?;
         // Advance only the requested cursor and only after a successful copy.
-        let at = if modules {
+        let at = if operation == 48 || operation == 49 {
+            let at = if first { 0 } else { snapshot.thread_next };
+            let entry = snapshot.threads[..snapshot.thread_count].get(at).copied().ok_or(18u32)?;
+            self.write(caller, address, &entry).map_err(|_| 998u32)?;
+            at
+        } else if operation >= 6 {
             let images = snapshot.images.as_ref().ok_or(18u32)?;
             let at = if first { 0 } else { images.next };
             let entry = images.entry(at)?;
@@ -216,7 +239,9 @@ impl World {
             .reference(Handle::from_raw(handle as u32), 1)
             .expect("retained snapshot handle");
         let snapshot = self.snapshots.inspect_mut(object).unwrap();
-        if modules {
+        if operation == 48 || operation == 49 {
+            snapshot.thread_next = at + 1
+        } else if operation >= 6 {
             snapshot.images.as_mut().unwrap().next = at + 1
         } else {
             snapshot.next = at + 1
@@ -463,8 +488,8 @@ impl World {
     ) -> u64 {
         let result = match operation {
             0 => self.take_snapshot(caller, a, b),
-            1 | 2 | 6 | 7 => {
-                self.snapshot_entry(caller, a, b, matches!(operation, 1 | 6), operation >= 6)
+            1 | 2 | 6 | 7 | 48 | 49 => {
+                self.snapshot_entry(caller, a, b, matches!(operation, 1 | 6 | 48), operation)
             }
             16 => self
                 .write(caller, a, &arch::smp::processor_ids())

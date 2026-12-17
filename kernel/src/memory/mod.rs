@@ -8,7 +8,7 @@ mod regions;
 mod space;
 pub use frame_list::{FRAMES_PER_LIST_PAGE, FrameList, FrameListPage, ListAllocation, ListSource};
 pub use physical::{
-    Error, Frame, FrameRun, PAGE_BYTES, PagingSlot, PhysicalMemory, Range, SharedCommitment, SharedFrame, Statistics,
+    Error, Frame, FrameRun, MANAGED_BYTES, PAGE_BYTES, PagingSlot, PhysicalMemory, Range, SharedCommitment, SharedFrame, Statistics,
 };
 pub use pressure::{CachePressure, ImagePressure, PrivatePressure};
 pub use read_ahead::{Direction, PAGE_IN_BATCH, ReadAhead, StoredRun, speculative_budget};

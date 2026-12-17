@@ -938,3 +938,204 @@ unsafe fn pick(request: *mut OpenFileName, save: bool) -> i32 {
 pub unsafe extern "system" fn CommDlgExtendedError() -> u32 {
     unsafe { EXTENDED_ERROR }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ChooseColorW(request: *mut c_void) -> i32 {
+    // No color picker template is installed. Distinguish this from Cancel.
+    unsafe {
+        EXTENDED_ERROR = if request.is_null() { 2 } else { 6 };
+        SetLastError(50);
+    }
+    0
+}
+
+// OPENFILENAMEA and W have the same pointer layout. Keep all string
+// buffers local until the shared picker has accepted the selection.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSaveFileNameA(request: *mut OpenFileName) -> i32 {
+    unsafe { pick_ansi(request, true) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetOpenFileNameA(request: *mut OpenFileName) -> i32 {
+    unsafe { pick_ansi(request, false) }
+}
+
+unsafe fn pick_ansi(request: *mut OpenFileName, save: bool) -> i32 {
+    let fail = |extended, error| {
+        unsafe {
+            EXTENDED_ERROR = extended;
+            SetLastError(error);
+        }
+        0
+    };
+    if request.is_null() {
+        return fail(2, 87);
+    }
+    if unsafe { (*request).size } as usize != size_of::<OpenFileName>() {
+        return fail(1, 87);
+    }
+    let input = unsafe { request.read() };
+    if input.file.is_null() || input.max_file == 0 {
+        return fail(2, 87);
+    }
+    let prepare = || -> Result<_, u32> {
+        let directory = unsafe { ansi::wide(input.directory.cast()) }?;
+        let title = unsafe { ansi::wide(input.title.cast()) }?;
+        let ext = unsafe { ansi::wide(input.default_extension.cast()) }?;
+        let mut filter = Vec::new();
+        if !input.filter.is_null() {
+            let mut last = false;
+            for i in 0..32767 {
+                let b = unsafe { input.filter.cast::<u8>().add(i).read() };
+                filter.try_reserve(1).map_err(|_| 8u32)?;
+                filter.push(nls::codepage::decode_byte(b));
+                if b == 0 && (i == 0 || last) {
+                    break;
+                }
+                last = b == 0;
+            }
+            if filter.len() >= 32767 {
+                return Err(87);
+            }
+        }
+        let buffer = |n: u32| -> Result<Vec<u16>, u32> {
+            let mut bytes = Vec::new();
+            let limit = n.min(32768) as usize;
+            bytes.try_reserve_exact(limit).map_err(|_| 8u32)?;
+            bytes.resize(limit, 0);
+            Ok(bytes)
+        };
+        let mut file = buffer(input.max_file)?;
+        let mut terminated = false;
+        for (i, u) in file.iter_mut().enumerate() {
+            let b = unsafe { input.file.cast::<u8>().add(i).read() };
+            if b == 0 {
+                terminated = true;
+                break;
+            }
+            *u = nls::codepage::decode_byte(b)
+        }
+        if !terminated {
+            return Err(87);
+        }
+        Ok((
+            directory,
+            title,
+            ext,
+            filter,
+            file,
+            buffer(input.max_file_title)?,
+        ))
+    };
+    let (directory, title, ext, filter, mut file, mut name) = match prepare() {
+        Ok(v) => v,
+        Err(e) => return fail(2, e),
+    };
+    let mut config = OpenFileName {
+        directory: ansi::optional(&directory),
+        title: ansi::optional(&title),
+        default_extension: ansi::optional(&ext),
+        filter: ansi::optional(&filter),
+        file: file.as_mut_ptr(),
+        max_file: file.len() as u32,
+        file_title: if input.file_title.is_null() {
+            ptr::null_mut()
+        } else {
+            name.as_mut_ptr()
+        },
+        max_file_title: name.len() as u32,
+        ..input
+    };
+    if unsafe { pick(&mut config, save) } == 0 {
+        if unsafe { CommDlgExtendedError() } == 0x3003 && input.max_file >= 2 {
+            unsafe { input.file.write_unaligned(file[0]) }
+        }
+        return 0;
+    }
+    unsafe {
+        let n = file.iter().position(|&u| u == 0).unwrap_or(file.len());
+        ansi::copy(&file[..n], input.file.cast(), input.max_file);
+        if !input.file_title.is_null() && !name.is_empty() {
+            let n = name.iter().position(|&u| u == 0).unwrap_or(name.len());
+            ansi::copy(&name[..n], input.file_title.cast(), input.max_file_title);
+        }
+        (*request).flags = config.flags;
+        (*request).filter_index = config.filter_index;
+        (*request).file_offset = config.file_offset;
+        (*request).extension_offset = config.extension_offset;
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ChooseFontW(request: *mut c_void) -> i32 {
+    // The dialog template is unavailable. Leave the caller's LOGFONT intact.
+    unsafe {
+        EXTENDED_ERROR = if request.is_null() { 2 } else { 6 };
+        SetLastError(50);
+    }
+    0
+}
+
+// The current common dialog provider has no printer backend.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PrintDlgA(request: *mut c_void) -> i32 {
+    unsafe {
+        EXTENDED_ERROR = if request.is_null() { 2 } else { 0x1008 };
+        SetLastError(50)
+    }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PageSetupDlgA(request: *mut c_void) -> i32 {
+    unsafe { PrintDlgA(request) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ChooseColorA(request: *mut c_void) -> i32 {
+    unsafe { ChooseColorW(request) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ChooseFontA(request: *mut c_void) -> i32 {
+    unsafe { ChooseFontW(request) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredUIPromptForWindowsCredentialsW(
+    _info: *const c_void,
+    _error: u32,
+    _package: *mut u32,
+    _input: *const c_void,
+    _input_size: u32,
+    _output: *mut *mut c_void,
+    _size: *mut u32,
+    _save: *mut i32,
+    _flags: u32,
+) -> u32 {
+    50
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PrintDlgExW(request: *mut c_void) -> u32 {
+    if request.is_null() {
+        0x80070057
+    } else {
+        0x80004001
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredUIPromptForCredentialsW(
+    _info: *const c_void,
+    _target: *const u16,
+    _context: *mut c_void,
+    _error: u32,
+    _user: *mut u16,
+    _user_cap: u32,
+    _password: *mut u16,
+    _password_cap: u32,
+    _save: *mut i32,
+    _flags: u32,
+) -> u32 {
+    50
+}

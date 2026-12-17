@@ -200,3 +200,14 @@ pub(crate) fn case(unit: u16, upper: bool) -> u16 {
         single(ch.to_lowercase(), unit)
     }
 }
+
+// None of the installed single-byte code pages or UTF-8 use DBCS lead bytes.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsDBCSLeadByteEx(page: u32, byte: u8) -> i32 {
+    let mut info: CpInfo = unsafe { core::mem::zeroed() };
+    if unsafe { GetCPInfo(page, &mut info) } == 0 {
+        return 0;
+    }
+    i32::from(info.lead_byte.chunks_exact(2).take_while(|r| r[0] != 0)
+        .any(|r| (r[0]..=r[1]).contains(&byte)))
+}

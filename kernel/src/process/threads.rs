@@ -65,21 +65,32 @@ impl World {
         if !self.task(slot).layout.contains(callback, 1) {
             return Err(INVALID);
         }
+        self.check_apc_capacity(tid)?;
         let task = self.scheduler.context_mut(tid).expect("live APC target");
         let entry = task
             .user_apcs
             .iter_mut()
             .find(|entry| entry.is_none())
             .ok_or(NO_MEMORY)?;
-        *entry = Some(abi::UserApc { callback, data });
+        *entry = Some(abi::ApcDelivery {
+            routine: abi::UserApc { callback, data },
+            kind: 1,
+            ..Default::default()
+        });
         Ok(())
     }
 
-    pub(crate) fn receive_user_apc(&mut self, slot: usize, output: u64) -> Result<u32, u32> {
+    pub(crate) fn receive_user_apc(&mut self, slot: usize, output: u64, extended: bool) -> Result<u32, u32> {
         let Some(apc) = self.scheduler.current_context_mut().unwrap().user_apcs[0] else {
             return Ok(0);
         };
-        self.write(slot, output, &apc).map_err(|_| ACCESS_VIOLATION)?;
+        if extended {
+            self.write(slot, output, &apc)
+        } else if apc.kind == 1 {
+            self.write(slot, output, &apc.routine)
+        } else {
+            return Err(UNSUPPORTED);
+        }.map_err(|_| ACCESS_VIOLATION)?;
         let queue = &mut self.scheduler.current_context_mut().unwrap().user_apcs;
         queue.copy_within(1.., 0);
         queue[USER_APC_SLOTS - 1] = None;
@@ -99,11 +110,11 @@ impl World {
         }
     }
 
-    pub(crate) fn create_thread(&mut self, slot: usize, address: u64) -> Result<u32, u32> {
+    pub(crate) fn create_thread(&mut self, slot: usize, address: u64, mask: u64) -> Result<u32, u32> {
         let request: abi::ThreadStart = self.read(slot, address).map_err(|_| ACCESS_VIOLATION)?;
         let runtime = self.task(slot);
         let compat = runtime.layout == deados_kernel::memory::UserLayout::Compat32;
-        let teb_bytes = if compat { startup::TEB_BYTES32 } else { 4096 };
+        let teb_bytes = if compat { startup::TEB_BYTES32 } else { startup::TEB_BYTES64 };
         let space = runtime.space.as_ref().unwrap();
         if !space.permits(request.wrapper, 1, Access::Execute)
             || !space.permits(request.entry, 1, Access::Execute)
@@ -111,7 +122,14 @@ impl World {
         {
             return Err(ACCESS_VIOLATION);
         }
-        let layout = stack_layout(runtime.stack_layout, request.stack_bytes, request.flags)?;
+        // The worker comparison uses the image's unrounded defaults, before
+        // applying allocation granularity or the WOW64 primary stack floor.
+        let image = &self.modules[slot].get(0).ok_or(INVALID)?.file;
+        let defaults = StackLayout {
+            reserve: image.stack_reserve,
+            commit: image.stack_commit.max(4096),
+        };
+        let layout = stack_layout(defaults, request.stack_bytes, request.flags)?;
         let mut regions = runtime.regions.clone();
         let tls_extent = runtime.static_tls.range(layout.reserve + teb_bytes as u64);
         let mut region = regions
@@ -130,14 +148,20 @@ impl World {
         if process.handles().available() == 0 || self.thread_objects.statistics().objects == THREAD_OBJECTS {
             return Err(NO_MEMORY);
         }
-        let affinity = process.affinity();
+        // A zero service argument inherits the process mask. Validate the
+        // requested group-zero subset before mapping or publishing a thread.
+        if mask & !process.affinity() != 0 {
+            return Err(INVALID);
+        }
+        let affinity = if mask == 0 { process.affinity() } else { mask };
         let level = process.priority_class().base();
         let token = process.token().clone();
         let dacl=*process.token_default_dacl();
         let pid = process.id().raw();
         let stack = Stack::new(region.base, layout).map_err(|_| INVALID)?;
         let teb = region.base + layout.reserve;
-        let mut teb_image = [0u8; startup::TEB_BYTES32];
+        const _: () = assert!(startup::TEB_BYTES32 == startup::TEB_BYTES64);
+        let mut teb_image = [0u8; startup::TEB_BYTES64];
         let tls = if tls_extent.is_empty() { 0 } else { region.base + tls_extent.start };
         if compat {
             startup::build_teb32(ThreadStartup32 {
@@ -212,7 +236,7 @@ impl World {
             error_mode: 0,
             execution_state: Default::default(),
             user_apcs: [None; USER_APC_SLOTS],
-            tls: [0; TLS_SLOTS],
+            tls_expansion: [0; EXPANSION_SLOTS],
         };
         let reference = self.process_refs[slot].as_ref().unwrap();
         let tid = match self
@@ -331,6 +355,7 @@ impl World {
 
     pub(super) fn retire_thread(&mut self, index: usize, status: i32) {
         let live = self.live_threads[index].take().unwrap();
+        self.cancel_thread_apcs(live.tid);
         if let Some(token)=live.impersonation{
             self.primary_tokens.release(token).expect("live impersonation token");
         }
@@ -375,6 +400,41 @@ impl World {
             self.exit(slot, status);
             return;
         }
+        self.exit_one_thread(slot, tid, status);
+    }
+
+    pub(crate) fn terminate_thread_handle(
+        &mut self,
+        slot: usize,
+        handle: u64,
+        status: i32,
+    ) -> Result<(), u32> {
+        let handle = u32::try_from(handle).map_err(|_| 0xc0000008u32)?;
+        let process = self.processes.inspect(self.process_refs[slot].as_ref().unwrap()).unwrap();
+        let reference = process.handles().reference(Handle::from_raw(handle), 1)
+            .map_err(|e| if e == deados_kernel::objects::Error::AccessDenied {
+                0xc0000022u32
+            } else {
+                0xc0000008u32
+            })?;
+        let thread = self.thread_objects.inspect(reference).map_err(|_| 0xc0000024u32)?;
+        if thread.exit.is_some() {
+            return Err(0xc000004b);
+        }
+        let tid = thread.id;
+        // Only this process's address space is active for GUI and TEB teardown.
+        if !self.live_threads.iter().flatten().any(|t| t.slot == slot && t.tid == tid) {
+            return Err(UNSUPPORTED);
+        }
+        if self.scheduler.current() == Some(tid) {
+            self.exit_thread(slot, status);
+        } else {
+            self.exit_one_thread(slot, tid, status);
+        }
+        Ok(())
+    }
+
+    fn exit_one_thread(&mut self, slot: usize, tid: ThreadId, status: i32) {
         // A worker can own the GUI queue while the primary thread waits.
         let primary = self.task(slot).gui_thread == Some(tid);
         let route = if primary { 0 } else { tid.raw() };
@@ -560,6 +620,25 @@ impl World {
         Ok(priority)
     }
 
+    // Use the scheduler's TEB address, never the user-writable TIB self pointer.
+    // All threads are stopped while these resident TEB cells are checked and
+    // cleared. Do not release an index if any cell is inaccessible.
+    fn clear_base_tls(&mut self, slot: usize, offset: u64, width: usize) -> Result<(), u32> {
+        let mut cells = [0; THREAD_SLOTS];
+        let mut count = 0;
+        for entry in self.live_threads.iter().flatten().filter(|t| t.slot == slot) {
+            cells[count] = self.scheduler.context(entry.tid).unwrap().teb + offset;
+            count += 1;
+        }
+        for &cell in &cells[..count] {
+            self.prepare_user_write(slot, cell, width as u64).map_err(|_| ACCESS_VIOLATION)?;
+        }
+        for &cell in &cells[..count] {
+            self.copy_to_user(slot, cell, &[0; 8][..width]).map_err(|_| ACCESS_VIOLATION)?;
+        }
+        Ok(())
+    }
+
     /// Process-allocated dynamic TLS index, thread-owned opaque pointer value.
     /// This is separate from PE static TLS and loader callbacks.
     pub(crate) fn tls_call(
@@ -569,43 +648,54 @@ impl World {
         index: u64,
         value: u64,
     ) -> Result<u32, u32> {
-        if operation == 5 {
-            let mask = &mut self.task_mut(slot).tls_mask;
-            for (word, bits) in mask.iter_mut().enumerate() {
-                if *bits != u64::MAX {
-                    let bit = (!*bits).trailing_zeros();
-                    *bits |= 1u64 << bit;
-                    return Ok(word as u32 * 64 + bit);
-                }
-            }
-            return Err(NO_MEMORY);
-        }
-        let index = usize::try_from(index)
-            .ok()
-            .filter(|&i| i < TLS_SLOTS)
-            .ok_or(INVALID)?;
-        let allocated = self.task(slot).tls_mask[index / 64] & (1u64 << (index % 64)) != 0;
+        let index = if operation == 5 {
+            self.task(slot).tls_mask.iter().enumerate().find_map(|(word, &bits)| {
+                (bits != u64::MAX).then(|| word * 64 + bits.trailing_ones() as usize)
+            }).ok_or(NO_MEMORY)?
+        } else {
+            usize::try_from(index).ok().filter(|&i| i < TLS_SLOTS).ok_or(INVALID)?
+        };
+        let bit = 1u64 << (index % 64);
+        let allocated = self.task(slot).tls_mask[index / 64] & bit != 0;
+        let (base, width) = match self.task(slot).layout {
+            deados_kernel::memory::UserLayout::Native64 => (startup::TEB64_TLS_SLOTS, 8),
+            deados_kernel::memory::UserLayout::Compat32 => (startup::TEB32_TLS_SLOTS, 4),
+        };
+        let offset = (base + index * width) as u64;
+        let expansion = index.checked_sub(startup::BASE_TLS_SLOTS);
         match operation {
+            5 => {
+                if expansion.is_none() {
+                    self.clear_base_tls(slot, offset, width)?;
+                }
+                self.task_mut(slot).tls_mask[index / 64] |= bit;
+                return Ok(index as u32);
+            }
             6 => {
                 if !allocated {
                     return Err(INVALID);
                 }
-                self.task_mut(slot).tls_mask[index / 64] &= !(1u64 << (index % 64));
-                for entry in self
-                    .live_threads
-                    .iter()
-                    .flatten()
-                    .filter(|t| t.slot == slot)
-                {
-                    self.scheduler.context_mut(entry.tid).unwrap().tls[index] = 0;
+                if let Some(i) = expansion {
+                    for entry in self.live_threads.iter().flatten().filter(|t| t.slot == slot) {
+                        self.scheduler.context_mut(entry.tid).unwrap().tls_expansion[i] = 0;
+                    }
+                } else {
+                    self.clear_base_tls(slot, offset, width)?;
                 }
+                self.task_mut(slot).tls_mask[index / 64] &= !bit;
             }
             7 => {
                 // The documented fast base slots return NULL even after free.
-                if !allocated && index >= 64 {
-                    return Err(INVALID);
-                }
-                let data = self.scheduler.current_context_mut().unwrap().tls[index];
+                let task = self.scheduler.current_context_mut().unwrap();
+                let data = if let Some(i) = expansion {
+                    if !allocated { return Err(INVALID); }
+                    task.tls_expansion[i]
+                } else {
+                    let cell = task.teb + offset;
+                    let mut bytes = [0; 8];
+                    self.capture_user(slot, cell, &mut bytes[..width]).map_err(|_| ACCESS_VIOLATION)?;
+                    u64::from_le_bytes(bytes)
+                };
                 self.write(slot, value, &data)
                     .map_err(|_| ACCESS_VIOLATION)?;
             }
@@ -613,7 +703,14 @@ impl World {
                 if !allocated {
                     return Err(INVALID);
                 }
-                self.scheduler.current_context_mut().unwrap().tls[index] = value;
+                let task = self.scheduler.current_context_mut().unwrap();
+                if let Some(i) = expansion {
+                    task.tls_expansion[i] = value;
+                } else {
+                    let cell = task.teb + offset;
+                    self.copy_to_user(slot, cell, &value.to_le_bytes()[..width])
+                        .map_err(|_| ACCESS_VIOLATION)?;
+                }
             }
             _ => return Err(INVALID),
         }

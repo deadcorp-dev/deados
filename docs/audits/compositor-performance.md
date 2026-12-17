@@ -151,3 +151,29 @@ a physical laptop.
 
 Final ISO SHA-256
 `b6b444c7adb427f3ca138bc58828e6885021cc4a1c9ea99d881d61c2bf0df742`.
+
+## BasicDisplay at 1920 by 1200
+
+On 2026-12-17 the previous 1920 by 1080 output limit rejected a
+2,304,000-pixel damage rectangle. A QEMU UEFI guest using the previous
+ISO reached the 1920 by 1200 Explorer desktop but never attached the
+compositor. Direct presentation also reported no retained frame, so
+even a small update requested composition of the entire desktop.
+
+The revised limit adds 900 KiB of kernel back buffer. The DWM size test
+accepts the native frame and rejects an additional row. All six DWM
+library tests and 602 kernel library tests passed with 15 ignored.
+
+On the regular 0.1.597 image, `scripts/verify_deadboot.py --wuxga`
+checked the fixed firmware adapter and first 2,304,000-pixel compositor
+publication on both SeaBIOS and OVMF. Gears animated, paused, stepped,
+reset, resumed and closed. A separate OVMF run at 2560 by 1440 passed
+the same interaction checks using direct kernel composition.
+
+In an OVMF guest at 1920 by 1200, Run opened DxDiag, keyboard input
+selected 3D Tests and a USB mouse click started Direct3D 9. Basic Render
+matched both views and presented 50 frames in 5,147 ms. This is a QEMU
+TCG observation. The Dell XPS has not been measured on the new image.
+
+ISO SHA-256
+`39556c0495fb24b2eb282ab460dcc8ca485675bf2443a0b45ce733138ad8fa38`.

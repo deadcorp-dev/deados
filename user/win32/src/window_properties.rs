@@ -10,6 +10,7 @@ use core::{
 };
 use deados_bindings::oleaut32::{Variant, VariantValue};
 
+mod memory;
 const STORE: [u8; 16] = guid(0x886d8eeb_8cf2_4446_8d02_cdba1dbdcf99);
 const UNKNOWN: [u8; 16] = guid(0x00000000_0000_0000_c000_000000000046);
 const POINTER: i32 = 0x80004003u32 as i32;
@@ -30,6 +31,7 @@ pub struct Store {
     vtable: &'static Methods,
     refs: AtomicU32,
     hwnd: Handle,
+    memory: memory::Memory,
 }
 #[repr(C)]
 struct Methods {
@@ -58,6 +60,7 @@ static METHODS: Methods = Methods {
     commit,
 };
 enum Value {
+    Guid([u8; 16]),
     Scalar(u16, u32),
     Text(Vec<u16>),
 }
@@ -99,7 +102,10 @@ unsafe extern "system" fn add(this: This) -> u32 {
 unsafe extern "system" fn release(this: This) -> u32 {
     let n = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1 };
     if n == 0 {
-        unsafe { CoTaskMemFree(this.cast()) }
+        unsafe {
+            ptr::drop_in_place(this);
+            CoTaskMemFree(this.cast());
+        }
     }
     n
 }
@@ -108,10 +114,11 @@ unsafe extern "system" fn count(this: This, out: *mut u32) -> i32 {
         return POINTER;
     }
     let hwnd = unsafe { (*this).hwnd };
-    if !local(hwnd) {
+    if hwnd != 0 && !local(hwnd) {
         return WINDOW;
     }
-    let all = unsafe { &*(&raw const ENTRIES) };
+    let (_guard, entries) = unsafe { memory::entries(this) };
+    let all = unsafe { &*entries };
     unsafe { out.write(all.iter().filter(|e| e.window == hwnd).count() as u32) };
     0
 }
@@ -120,10 +127,11 @@ unsafe extern "system" fn at(this: This, index: u32, out: *mut Key) -> i32 {
         return POINTER;
     }
     let hwnd = unsafe { (*this).hwnd };
-    if !local(hwnd) {
+    if hwnd != 0 && !local(hwnd) {
         return WINDOW;
     }
-    let all = unsafe { &*(&raw const ENTRIES) };
+    let (_guard, entries) = unsafe { memory::entries(this) };
+    let all = unsafe { &*entries };
     let Some(entry) = all.iter().filter(|e| e.window == hwnd).nth(index as usize) else {
         return INVALID;
     };
@@ -138,10 +146,11 @@ unsafe extern "system" fn get(this: This, key: *const Key, out: *mut Variant) ->
     }
     unsafe { out.write(core::mem::zeroed()) };
     let hwnd = unsafe { (*this).hwnd };
-    if !local(hwnd) {
+    if hwnd != 0 && !local(hwnd) {
         return WINDOW;
     }
-    let all = unsafe { &*(&raw const ENTRIES) };
+    let (_guard, entries) = unsafe { memory::entries(this) };
+    let all = unsafe { &*entries };
     let Some(entry) = all
         .iter()
         .find(|e| e.window == hwnd && e.key == unsafe { *key })
@@ -154,6 +163,7 @@ unsafe extern "system" fn get(this: This, key: *const Key, out: *mut Variant) ->
                 (*out).kind = *kind;
                 (*out).value.int = *bits as i32;
             }
+            Value::Guid(id) => return memory::InitPropVariantFromCLSID(id, out),
             Value::Text(text) => {
                 let data = CoTaskMemAlloc(text.len() * 2);
                 if data.is_null() {
@@ -173,12 +183,13 @@ unsafe extern "system" fn set(this: This, key: *const Key, input: *const Variant
         return POINTER;
     }
     let hwnd = unsafe { (*this).hwnd };
-    if !local(hwnd) {
+    if hwnd != 0 && !local(hwnd) {
         return WINDOW;
     }
     let key = unsafe { *key };
     let kind = unsafe { (*input).kind };
-    let all = unsafe { &mut *(&raw mut ENTRIES) };
+    let (_guard, entries) = unsafe { memory::entries(this) };
+    let all = unsafe { &mut *entries };
     let index = all.iter().position(|e| e.window == hwnd && e.key == key);
     let value = match kind {
         0 => {
@@ -192,6 +203,13 @@ unsafe extern "system" fn set(this: This, key: *const Key, input: *const Variant
             kind,
             unsafe { (&raw const (*input).value).cast::<u16>().read() } as u32,
         ),
+        72 => {
+            let p = unsafe { (*input).value.pointer.cast::<[u8; 16]>() };
+            if p.is_null() {
+                return INVALID;
+            }
+            Value::Guid(unsafe { p.read_unaligned() })
+        }
         31 => {
             let p = unsafe { (*input).value.pointer.cast::<u16>() };
             if p.is_null() {
@@ -224,7 +242,7 @@ unsafe extern "system" fn set(this: This, key: *const Key, input: *const Variant
     0
 }
 unsafe extern "system" fn commit(this: This) -> i32 {
-    if local(unsafe { (*this).hwnd }) {
+    if unsafe { (*this).hwnd } == 0 || local(unsafe { (*this).hwnd }) {
         0
     } else {
         WINDOW
@@ -258,6 +276,7 @@ pub unsafe extern "system" fn SHGetPropertyStoreForWindow(
             vtable: &METHODS,
             refs: AtomicU32::new(1),
             hwnd,
+            memory: memory::Memory::default(),
         });
         out.write(this);
     }
@@ -273,6 +292,7 @@ pub unsafe extern "system" fn PropVariantClear(value: *mut Variant) -> i32 {
         match (*value).kind {
             0 | 1 | 2 | 3 | 4 | 5 | 11 | 16..=23 | 64 => {}
             30 | 31 | 72 => CoTaskMemFree((*value).value.pointer),
+            65 => CoTaskMemFree((*value).value.record[1] as *mut _),
             _ => return UNSUPPORTED,
         }
         value.write(core::mem::zeroed());

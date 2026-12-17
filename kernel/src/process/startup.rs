@@ -10,8 +10,16 @@ pub const BASE: u64 = 0x600000000;
 pub const PEB64_PARAMETERS: u64 = 0x20;
 pub const TEB: u64 = BASE + 4096;
 pub const TEB64_STATIC_TLS: usize = 0x58;
-pub const PARAMETERS: u64 = BASE + 8192;
-pub const CAPACITY: usize = 90112;
+// NT 10 build 26100 _TEB and _TEB32 public symbols, TlsSlots[64].
+// The native array occupies the second page, separate from both the
+// process parameters and the loader's static TLS vector.
+pub const TEB64_TLS_SLOTS: usize = 0x1480;
+pub const TEB32_TLS_SLOTS: usize = 0xe10;
+pub const BASE_TLS_SLOTS: usize = 64;
+pub const TEB_BYTES64: usize = 8192;
+const PARAMETER_OFFSET64: usize = 4096 + TEB_BYTES64;
+pub const PARAMETERS: u64 = BASE + PARAMETER_OFFSET64 as u64;
+pub const CAPACITY: usize = PARAMETER_OFFSET64 + 81920;
 pub const ENVIRONMENT_UNITS: usize = 4096;
 
 pub fn build(
@@ -24,12 +32,12 @@ pub fn build(
     let parameters = Plan::new(input).map_err(|_| ())?;
     // Reserve capacity for later process-owned environment updates. This is
     // unrelated to a reference process allocation or native heap slack.
-    let parameter_end = 8192 + parameters.parameter_bytes() as usize;
+    let parameter_end = PARAMETER_OFFSET64 + parameters.parameter_bytes() as usize;
     let extent = (parameter_end + ENVIRONMENT_UNITS * 2).next_multiple_of(4096);
     if extent > CAPACITY { return Err(()); }
-    parameters.admit(CAPACITY - 8192, PARAMETERS).map_err(|_| ())?;
+    parameters.admit(CAPACITY - PARAMETER_OFFSET64, PARAMETERS).map_err(|_| ())?;
     output[..extent].fill(0);
-    parameters.build(&mut output[8192..extent], PARAMETERS).map_err(|_| ())?;
+    parameters.build(&mut output[PARAMETER_OFFSET64..extent], PARAMETERS).map_err(|_| ())?;
     // Wine's public win64 PEB fields: ImageBaseAddress, ProcessParameters,
     // NumberOfProcessors, OSMajorVersion, OSMinorVersion and OSPlatformId.
     for (field, value) in [(0x10, image), (PEB64_PARAMETERS as usize, PARAMETERS)] {
@@ -109,7 +117,10 @@ const _: () = {
     assert!(TEB32_STATIC_TLS == 0x2c);
     assert!(offset_of!(Teb32Prefix, peb) == 0x30);
     assert!(offset_of!(Teb32Prefix, last_error) == 0x34);
-    assert!(TEB32_DEALLOCATION_STACK + 4 <= TEB_BYTES32);
+    assert!(TEB32_DEALLOCATION_STACK + 4 == TEB32_TLS_SLOTS);
+    assert!(TEB32_TLS_SLOTS + 4 * BASE_TLS_SLOTS <= TEB_BYTES32);
+    assert!(TEB64_TLS_SLOTS + 8 * BASE_TLS_SLOTS <= TEB_BYTES64);
+    assert!(TEB + TEB_BYTES64 as u64 == PARAMETERS);
 };
 
 /// Caller supplies the independently admitted process and stack reservations
@@ -368,7 +379,7 @@ mod tests {
         assert!(count <= CAPACITY);
         assert_eq!(u32::from_le_bytes(bytes[0xb8..0xbc].try_into().unwrap()),4);
         assert_eq!(
-            u16::from_le_bytes(bytes[8192 + 0x70..8192 + 0x72].try_into().unwrap()),
+            u16::from_le_bytes(bytes[PARAMETER_OFFSET64 + 0x70..PARAMETER_OFFSET64 + 0x72].try_into().unwrap()),
             65532
         );
         let before = bytes;
@@ -405,7 +416,9 @@ mod tests {
         assert_eq!(qword(0x20), PARAMETERS);
         assert_eq!(qword(4096 + 0x60), BASE);
         assert_eq!(qword(4096 + 0x30), TEB);
-        let command_at = (qword(8192 + 0x78) - BASE) as usize;
+        let slots = 4096 + TEB64_TLS_SLOTS;
+        assert!(bytes[slots..slots + 8 * BASE_TLS_SLOTS].iter().all(|&b| b == 0));
+        let command_at = (qword(PARAMETER_OFFSET64 + 0x78) - BASE) as usize;
         for (index, unit) in command.into_iter().enumerate() {
             assert_eq!(
                 u16::from_le_bytes(
@@ -416,7 +429,7 @@ mod tests {
                 unit
             );
         }
-        let environment = (qword(8192 + 0x80) - BASE) as usize;
+        let environment = (qword(PARAMETER_OFFSET64 + 0x80) - BASE) as usize;
         assert!(environment + ENVIRONMENT_UNITS * 2 <= length);
         assert!(bytes[length..].iter().all(|b| *b == 0xa5));
         let before = bytes;

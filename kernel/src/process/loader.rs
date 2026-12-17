@@ -39,7 +39,10 @@ pub(super) struct OwnedImage {
     pub base: u64,
     pub reference: Reference,
 }
-const BINDINGS: usize = 1024;
+// Per-image scratch is reused for every member of the dependency graph.
+// Large GUI libraries import over 3,000 entries, including ordinal imports.
+const BINDINGS: usize = 4096;
+const _: () = assert!(size_of::<[Binding; BINDINGS]>() <= 64 * 1024);
 #[path = "image_patches.rs"]
 mod image_patches;
 use image_patches::PatchPages;
@@ -81,7 +84,7 @@ pub(super) fn system_directory(layout: UserLayout) -> [u16; 35] {
 }
 fn admit_image<const G: usize>(
     volume: &crate::init::files::SystemVolume,
-    objects: &ObjectStore<FileDescription<'static>, 64>,
+    objects: &ObjectStore<FileDescription<'static>, { super::FILE_OBJECTS }>,
     token: &Token<G>,
     node: Node<'static>,
 ) -> Result<(), u32> {
@@ -177,7 +180,12 @@ pub(super) fn prepare<const G: usize>(
     let file = world.stage_loader_image(node)?;
     let layout = layout_for(file.machine())?;
     let private = deados_pe::assembly::dependencies(file);
-    let stack = StackLayout::from_pe(&file).map_err(|_| 193u32)?;
+    let mut stack = StackLayout::from_pe(&file).map_err(|_| 193u32)?;
+    // Observed on build 26100 WOW64 for the primary thread only. Keep the
+    // original PE sizes for thread creation and SectionImageInformation.
+    if layout == deados_kernel::memory::UserLayout::Compat32 {
+        stack.reserve = stack.reserve.max(256 * 1024);
+    }
     // Keep virtual stack reservations inside the user range; commitment is
     // separately bounded by actual address-space/physical-memory capacity.
     if stack.reserve > 64 * 1024 * 1024 {

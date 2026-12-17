@@ -263,3 +263,140 @@ pub unsafe extern "system" fn EnumResourceNamesW(
         Err(e) => { unsafe { SetLastError(e) }; 0 }
     }
 }
+
+fn enum_result(r: Result<bool, u32>) -> i32 {
+    let e = match r {
+        Ok(true) => return 1,
+        Ok(false) => 15106,
+        Err(e) => e,
+    };
+    unsafe { SetLastError(e) };
+    0
+}
+unsafe fn resource_ansi(p: *const u8) -> Result<alloc::vec::Vec<u16>, u32> {
+    if p.addr() <= 65535 {
+        return Ok(alloc::vec::Vec::new());
+    }
+    unsafe { crate::ansi::wide(p) }
+}
+fn selector(p: *const u8, v: &[u16]) -> *const u16 {
+    if v.is_empty() { p.cast() } else { v.as_ptr() }
+}
+fn narrow_name(
+    value: deados_pe::resources::ResourceName<'_>,
+    buffer: &mut alloc::vec::Vec<u8>,
+) -> Result<*mut u8, u32> {
+    use deados_pe::resources::ResourceName;
+    match value {
+        ResourceName::Id(id) => Ok(usize::from(id) as *mut u8),
+        ResourceName::Utf16Le(bytes) => {
+            buffer.clear();
+            buffer.try_reserve(bytes.len() / 2 + 1).map_err(|_| 8u32)?;
+            buffer.extend(
+                char::decode_utf16(
+                    bytes
+                        .chunks_exact(2)
+                        .map(|p| u16::from_le_bytes([p[0], p[1]])),
+                )
+                .map(|c| c.map_or(b'?', crate::nls::codepage::encode_scalar)),
+            );
+            buffer.push(0);
+            Ok(buffer.as_mut_ptr())
+        }
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumResourceTypesA(
+    h: Handle,
+    callback: Option<unsafe extern "system" fn(Handle, *mut u8, isize) -> i32>,
+    param: isize,
+) -> i32 {
+    enum_result((|| unsafe {
+        let call = callback.ok_or(87u32)?;
+        let h = module(h)?;
+        let t = tree(h)?;
+        let mut buf = alloc::vec::Vec::new();
+        let mut result = Ok(false);
+        if t.types(|v| match narrow_name(v, &mut buf) {
+            Ok(s) => call(h, s, param) != 0,
+            Err(e) => {
+                result = Err(e);
+                false
+            }
+        })
+        .map_err(error)?
+        {
+            return Ok(true);
+        }
+        result
+    })())
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumResourceNamesA(
+    h: Handle,
+    kind: *const u8,
+    callback: Option<unsafe extern "system" fn(Handle, *const u8, *mut u8, isize) -> i32>,
+    param: isize,
+) -> i32 {
+    enum_result((|| unsafe {
+        let call = callback.ok_or(87u32)?;
+        let h = module(h)?;
+        let t = tree(h)?;
+        let k = resource_ansi(kind)?;
+        let mut buf = alloc::vec::Vec::new();
+        let mut result = Ok(false);
+        if t.names(name(selector(kind, &k))?, |v| {
+            match narrow_name(v, &mut buf) {
+                Ok(s) => call(h, kind, s, param) != 0,
+                Err(e) => {
+                    result = Err(e);
+                    false
+                }
+            }
+        })
+        .map_err(error)?
+        {
+            return Ok(true);
+        }
+        result
+    })())
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumResourceLanguagesA(
+    h: Handle,
+    kind: *const u8,
+    id: *const u8,
+    callback: Option<unsafe extern "system" fn(Handle, *const u8, *const u8, u16, isize) -> i32>,
+    param: isize,
+) -> i32 {
+    enum_result((|| unsafe {
+        let call = callback.ok_or(87u32)?;
+        let h = module(h)?;
+        let t = tree(h)?;
+        let k = resource_ansi(kind)?;
+        let n = resource_ansi(id)?;
+        t.languages(name(selector(kind, &k))?, name(selector(id, &n))?, |lang| {
+            call(h, kind, id, lang, param) != 0
+        })
+        .map_err(error)
+    })())
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumResourceLanguagesW(
+    h: Handle,
+    kind: *const u16,
+    id: *const u16,
+    callback: Option<unsafe extern "system" fn(Handle, *const u16, *const u16, u16, isize) -> i32>,
+    param: isize,
+) -> i32 {
+    enum_result((|| unsafe {
+        let call = callback.ok_or(87u32)?;
+        let h = module(h)?;
+        let t = tree(h)?;
+        t.languages(name(kind)?, name(id)?, |lang| {
+            call(h, kind, id, lang, param) != 0
+        })
+        .map_err(error)
+    })())
+}

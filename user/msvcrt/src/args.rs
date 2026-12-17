@@ -247,5 +247,200 @@ pub(super) unsafe fn cleanup() {
     unsafe {
         drop(ptr::replace(&raw mut ARGUMENTS, None));
         drop(ptr::replace(&raw mut ENVIRONMENT, None));
+        drop(ptr::replace(&raw mut ARGS_A, None));
+        drop(ptr::replace(&raw mut CURRENT, None));
+        drop(ptr::replace(&raw mut INITIAL, None));
+        _acmdln = ptr::null_mut();
+        __initenv = ptr::null_mut();
+    }
+}
+
+// ANSI storage stays separate so callers of __wgetmainargs keep their pointers.
+struct Narrow {
+    rows: Vec<Vec<u8>>,
+    pointers: Vec<*mut u8>,
+}
+impl Narrow {
+    unsafe fn from_wide(strings: Strings) -> Result<Self, i32> {
+        let mut rows = Vec::new();
+        let mut pointers = Vec::new();
+        rows.try_reserve_exact(strings.rows.len())
+            .map_err(|_| ENOMEM)?;
+        pointers
+            .try_reserve_exact(strings.rows.len() + 1)
+            .map_err(|_| ENOMEM)?;
+        for wide in strings.rows {
+            let mut row = unsafe { narrow(&wide) }?;
+            pointers.push(row.as_mut_ptr());
+            rows.push(row);
+        }
+        pointers.push(ptr::null_mut());
+        Ok(Self { rows, pointers })
+    }
+}
+
+pub(super) unsafe fn narrow(wide: &[u16]) -> Result<Vec<u8>, i32> {
+    let mut row = Vec::new();
+    row.try_reserve_exact(wide.len()).map_err(|_| ENOMEM)?;
+    let n = unsafe {
+        deados_bindings::WideCharToMultiByte(
+            0,
+            0,
+            wide.as_ptr(),
+            wide.len() as i32,
+            row.as_mut_ptr(),
+            wide.len() as i32,
+            ptr::null(),
+            ptr::null_mut(),
+        )
+    };
+    if n <= 0 {
+        return Err(EINVAL);
+    }
+    unsafe { row.set_len(n as usize) };
+    Ok(row)
+}
+pub(super) unsafe fn wide(s: *const u8) -> Result<Vec<u16>, i32> {
+    if s.is_null() {
+        return Err(EINVAL);
+    }
+    let n = unsafe { crate::strlen(s.cast()) };
+    if n > 32766 {
+        return Err(EINVAL);
+    }
+    let mut row = Vec::new();
+    row.try_reserve_exact(n + 1).map_err(|_| ENOMEM)?;
+    let n = unsafe {
+        deados_bindings::MultiByteToWideChar(0, 0, s, -1, row.as_mut_ptr(), (n + 1) as i32)
+    };
+    if n <= 0 {
+        return Err(EINVAL);
+    }
+    unsafe { row.set_len(n as usize) };
+    Ok(row)
+}
+static mut ARGS_A: Option<Narrow> = None;
+static mut INITIAL: Option<Narrow> = None;
+static mut CURRENT: Option<Narrow> = None;
+#[unsafe(no_mangle)]
+pub static mut __initenv: *mut *mut u8 = ptr::null_mut();
+#[unsafe(no_mangle)]
+pub static mut _acmdln: *mut u8 = ptr::null_mut();
+
+pub(super) unsafe fn attach() -> Result<(), i32> {
+    unsafe {
+        let command = deados_bindings::GetCommandLineA();
+        if command.is_null() {
+            return Err(ENOMEM);
+        }
+        let mut snapshot = Narrow::from_wide(environment()?)?;
+        _acmdln = command;
+        __initenv = snapshot.pointers.as_mut_ptr();
+        (&raw mut INITIAL).write(Some(snapshot));
+        Ok(())
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __getmainargs(
+    argc: *mut i32,
+    argv: *mut *mut *mut u8,
+    env: *mut *mut *mut u8,
+    wildcard: i32,
+    startup: *const Startup,
+) -> i32 {
+    unsafe {
+        if argc.is_null()
+            || argv.is_null()
+            || env.is_null()
+            || startup.is_null()
+            || !matches!((*startup).new_mode, 0 | 1)
+        {
+            ERRNO = EINVAL;
+            return -1;
+        }
+        match arguments(wildcard != 0).and_then(|a| Narrow::from_wide(a)) {
+            Ok(mut next) => {
+                argc.write(next.rows.len() as i32);
+                argv.write(next.pointers.as_mut_ptr());
+                env.write(__initenv);
+                NEW_MODE = (*startup).new_mode;
+                drop(ptr::replace(&raw mut ARGS_A, Some(next)));
+                0
+            }
+            Err(e) => {
+                ERRNO = e;
+                -1
+            }
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getenv(name: *const u8) -> *mut u8 {
+    unsafe {
+        if name.is_null() || *name == 0 {
+            return ptr::null_mut();
+        }
+        let key = core::slice::from_raw_parts(name, crate::strlen(name.cast()));
+        let snapshot = (&*(&raw const CURRENT))
+            .as_ref()
+            .or((&*(&raw const INITIAL)).as_ref());
+        if let Some(snapshot) = snapshot {
+            for row in &snapshot.rows {
+                if row.get(key.len()) == Some(&b'=') && key.eq_ignore_ascii_case(&row[..key.len()])
+                {
+                    return row.as_ptr().add(key.len() + 1).cast_mut();
+                }
+            }
+        }
+        ptr::null_mut()
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _putenv(expr: *const u8) -> i32 {
+    unsafe {
+        let result = (|| -> Result<(), i32> {
+            let mut row = wide(expr)?;
+            let at = row
+                .iter()
+                .position(|&v| v == 61)
+                .filter(|&i| i != 0)
+                .ok_or(EINVAL)?;
+            row[at] = 0;
+            let value = if row[at + 1] == 0 {
+                ptr::null()
+            } else {
+                row.as_ptr().add(at + 1)
+            };
+            let mut next = environment()?;
+            next.rows.retain(|entry| {
+                entry.len() <= at
+                    || entry[at] != 61
+                    || !entry[..at]
+                        .iter()
+                        .copied()
+                        .map(folded)
+                        .eq(row[..at].iter().copied().map(folded))
+            });
+            if !value.is_null() {
+                let mut addition = copy_string(&row[..row.len() - 1])?;
+                addition[at] = 61;
+                push(&mut next.rows, addition)?;
+            }
+            let snapshot = Narrow::from_wide(next)?;
+            if deados_bindings::SetEnvironmentVariableW(row.as_ptr(), value) == 0
+                && !(value.is_null() && GetLastError() == 203)
+            {
+                return Err(EINVAL);
+            }
+            drop(ptr::replace(&raw mut CURRENT, Some(snapshot)));
+            Ok(())
+        })();
+        match result {
+            Ok(()) => 0,
+            Err(e) => {
+                ERRNO = e;
+                -1
+            }
+        }
     }
 }

@@ -599,3 +599,42 @@ exports!(
     GetPrivateProfileStructW,
     WritePrivateProfileStructW
 );
+
+unsafe fn get_section<T: Unit>(
+    section: *const T,
+    output: *mut T,
+    capacity: u32,
+    file: *const T,
+) -> Result<u32, u32> {
+    let section = unsafe { argument(section, false) }?;
+    let section = section_name(section.as_deref())?;
+    let file = unsafe { argument(file, false) }?;
+    let found = profile_path(file.as_deref())
+        .and_then(|path| load(&path))
+        .and_then(|doc| doc.section_values(section));
+    match found {
+        Ok(Some(values)) => emit(output, capacity, &values, true, 0),
+        Ok(None) => emit(output, capacity, &[], false, NOT_FOUND),
+        Err(error) => emit(output, capacity, &[], false, error),
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetPrivateProfileSectionW(
+    section: *const u16,
+    output: *mut u16,
+    capacity: u32,
+    file: *const u16,
+) -> u32 {
+    complete(unsafe { get_section(section, output, capacity, file) }, 0)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetPrivateProfileSectionA(
+    section: *const u8,
+    output: *mut u8,
+    capacity: u32,
+    file: *const u8,
+) -> u32 {
+    complete(unsafe { get_section(section, output, capacity, file) }, 0)
+}

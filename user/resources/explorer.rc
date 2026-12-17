@@ -40,6 +40,12 @@ BEGIN
         MENUITEM SEPARATOR
         MENUITEM "P&roperties", 41
     END
+    POPUP "My Computer"
+    BEGIN
+        MENUITEM "&Open", 46
+        MENUITEM SEPARATOR
+        MENUITEM "P&roperties", 47
+    END
 END
 
 // Classic display settings, authored for DeadOS's supported functionality.
@@ -81,4 +87,54 @@ BEGIN
     CONTROL "", 102, "Static", 0x50000080, 10, 29, 216, 13
     DEFPUSHBUTTON "&Revert", 2, 163, 55, 63, 14
     PUSHBUTTON "&Keep changes", 1, 92, 55, 65, 14
+END
+
+202 DIALOGEX 0, 0, 312, 236
+STYLE 0x82c808c0
+CAPTION "System Properties"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    DEFPUSHBUTTON "OK", 1, 254, 214, 50, 15
+    PUSHBUTTON "&Device Manager...", 110, 8, 214, 83, 15
+    PUSHBUTTON "&Refresh", 111, 197, 214, 52, 15
+    CONTROL "Processor (CPU)", 101, "Static", 0x50000080, 19, 62, 59, 11
+    CONTROL "", 102, "Static", 0x50000080, 80, 62, 215, 11
+    CONTROL "", 103, "Static", 0x50000080, 80, 75, 215, 11
+    CONTROL "Memory (RAM)", 104, "Static", 0x50000080, 19, 92, 59, 11
+    CONTROL "", 105, "Static", 0x50000080, 80, 92, 215, 11
+    CONTROL "Graphics (GPU)", 106, "Static", 0x50000080, 19, 110, 59, 11
+    CONTROL "", 107, "Static", 0x50000080, 80, 110, 215, 11
+    CONTROL "", 108, "Static", 0x50000080, 80, 123, 215, 11
+    CONTROL "", 112, "ListBox", 0x50a10000, 17, 158, 278, 42
+    // Keep group frames behind their sibling controls in dialog Z order.
+    GROUPBOX "Computer", 100, 8, 47, 296, 94
+    GROUPBOX "Storage", 109, 8, 146, 296, 61
+END
+
+203 DIALOGEX 0, 0, 264, 142
+STYLE 0x80c808c0
+CAPTION "Install DeadOS"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "&Disk:", 100, "Static", 0x50000000, 12, 15, 50, 11
+    CONTROL "", 101, "ComboBox", 0x50210003, 66, 12, 186, 98
+    CONTROL "&File system:", 102, "Static", 0x50000000, 12, 36, 50, 11
+    CONTROL "", 103, "ComboBox", 0x50210003, 66, 33, 186, 60
+    CONTROL "Installing will erase all data on the selected drive.", 105, "Static", 0x50000080, 19, 70, 226, 11
+    CONTROL "Setup creates a 64 MiB volume and leaves the rest unused.", 106, "Static", 0x50000080, 19, 83, 226, 11
+    PUSHBUTTON "&Install...", 107, 124, 117, 62, 15, 0x08000000
+    DEFPUSHBUTTON "Cancel", 2, 192, 117, 60, 15
+    GROUPBOX "Warning", 104, 11, 55, 242, 48
+END
+
+204 DIALOGEX 0, 0, 260, 100
+STYLE 0x80c808c0
+CAPTION "Erase drive and install DeadOS?"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "", 101, "Static", 0x50000080, 12, 12, 236, 12
+    CONTROL "This will wipe the entire drive. All files will be lost.", 102, "Static", 0x50000080, 12, 33, 236, 11
+    CONTROL "You cannot undo this action.", 103, "Static", 0x50000080, 12, 46, 236, 11
+    DEFPUSHBUTTON "Cancel", 2, 188, 74, 60, 15
+    PUSHBUTTON "&Erase and install", 108, 12, 74, 90, 15
 END

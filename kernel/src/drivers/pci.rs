@@ -2,7 +2,7 @@
 //! Conventional mechanism 1 remains available for uncovered segment zero.
 //! Every driver access remains on the stopped BSP I/O lane.
 use crate::{
-    arch::{in32, out16, out32},
+    arch::{in32, out8, out16, out32},
     drivers::{
         hal::{BootMmio, MmioMapping},
         serial::Serial,
@@ -56,6 +56,22 @@ impl Function {
             return None;
         }
         Some((self.read(offset & !3) >> ((offset & 2) * 8)) as u16)
+    }
+    /// SAFETY: the stopped BSP owns this configuration byte. Do not
+    /// overwrite adjacent firmware semaphores with a wider access.
+    pub(crate) unsafe fn write8(self, offset: u16, value: u8) -> Option<()> {
+        if offset > 0xfff { return None; }
+        match self.0 {
+            Transport::Ports(address) => unsafe {
+                out32(0xcf8, address.mechanism1(offset & !3)?);
+                out8(0xcfc + (offset & 3), value);
+            },
+            Transport::Ecam(base) => {
+                assert_boot_root();
+                unsafe { ((base + u64::from(offset)) as *mut u8).write_volatile(value) };
+            }
+        }
+        Some(())
     }
     /// SAFETY: exclusive PCI configuration owner on the stopped BSP;
     /// caller understands this register's write and W1C semantics.

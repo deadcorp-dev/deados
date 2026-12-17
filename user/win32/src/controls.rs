@@ -38,6 +38,10 @@ pub(crate) unsafe fn register_builtin(name: *const u16) {
     if name as usize <= 65535 {
         return;
     }
+    if unsafe { equal(name, wide::<8>("SysLink\0").as_ptr()) } {
+        unsafe { crate::classic::register(0x8000) };
+        return;
+    }
     let (class, procedure) = if unsafe { equal(name, BUTTON.as_ptr()) } {
         (BUTTON.as_ptr(), button as WindowProc)
     } else if unsafe { equal(name, STATIC.as_ptr()) } {
@@ -526,7 +530,7 @@ unsafe fn paint_button(window: Handle, record: Window) {
             return;
         }
         let mut face = rect;
-        if record.style & 0xf == 1 {
+        if matches!(record.style & 0xf, 1 | 15) {
             face = edge(dc, face, 6, 6);
         }
         let pressed = record.state & 1 != 0;
@@ -551,13 +555,32 @@ unsafe fn paint_button(window: Handle, record: Window) {
             right: rect.right + offset,
             bottom: rect.bottom + offset,
         };
-        DrawTextW(
-            dc,
-            record.text.as_ptr(),
-            record.text_len as i32,
-            &mut label,
-            0x20 | 1 | 4,
-        );
+        if matches!(record.style & 0xf, 14 | 15) {
+            label.left += 12;
+            label.top += 7;
+            label.right -= 8;
+            let text = &record.text[..record.text_len];
+            let title = text.iter().position(|&c| c == 10).unwrap_or(text.len());
+            DrawTextW(dc, text.as_ptr(), title as i32, &mut label, 0x8020);
+            if let Some(slot) = note_slot(window) {
+                let note = slot.read();
+                label.top += size.height + 5;
+                let body = if note.len != 0 {
+                    &note.text[..note.len]
+                } else {
+                    text.get(title + 1..).unwrap_or_default()
+                };
+                draw_note(dc, label, body);
+            }
+        } else {
+            DrawTextW(
+                dc,
+                record.text.as_ptr(),
+                record.text_len as i32,
+                &mut label,
+                0x20 | 1 | 4,
+            );
+        }
         if GetFocus() == window {
             let focus = inset(rect, 4);
             native(abi::FOCUS_RECT, dc as u64, &focus as *const Rect as u64, 0);
@@ -601,18 +624,21 @@ unsafe extern "system" fn button(
     }
     match message {
         0x81 => {
-            if record.style & 0xf > 3 && record.style & 0xf != 0xb {
+            if !matches!(record.style & 0xf, 0..=3 | 11 | 14 | 15) {
                 unsafe { SetLastError(50) };
                 0
             } else {
                 1
             }
         }
+        0x1609..=0x160b if matches!(record.style & 0xf, 14 | 15) => {
+            unsafe { command_note(window, message, wparam, lparam) }
+        }
         0x87 => {
             0x2000
                 | match record.style & 0xf {
-                    0 => 0x20,
-                    1 => 0x10,
+                    0 | 14 => 0x20,
+                    1 | 15 => 0x10,
                     _ => 0,
                 }
         }
@@ -756,7 +782,7 @@ unsafe extern "system" fn button(
             0
         }
         0xf4 => {
-            if wparam & 0xf <= 3 {
+            if matches!(wparam & 0xf, 0..=3 | 14 | 15) {
                 unsafe {
                     change_window(window, |item| {
                         item.style = (item.style & !0xf) | (wparam as u32 & 0xf)
@@ -810,5 +836,92 @@ unsafe extern "system" fn button(
                 })
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+// The window slot's owning thread is the only reader or writer.
+#[derive(Copy, Clone)]
+struct Note {
+    text: [u16; 512],
+    len: usize,
+}
+const EMPTY_NOTE: Note = Note {
+    text: [0; 512],
+    len: 0,
+};
+static mut NOTES: [Note; WINDOW_CAPACITY] = [EMPTY_NOTE; WINDOW_CAPACITY];
+pub(crate) fn release_note(index: usize) {
+    unsafe {
+        (&raw mut NOTES).cast::<Note>().add(index).write(EMPTY_NOTE);
+    }
+}
+fn note_slot(window: Handle) -> Option<*mut Note> {
+    (0..WINDOW_CAPACITY)
+        .find(|&i| local_slot(i) && local_window(i).id == window)
+        .map(|i| unsafe { (&raw mut NOTES).cast::<Note>().add(i) })
+}
+unsafe fn command_note(window: Handle, msg: u32, w: usize, l: isize) -> isize {
+    let Some(slot) = note_slot(window) else {
+        return 0;
+    };
+    unsafe {
+        if msg == 0x1609 {
+            let mut note = EMPTY_NOTE;
+            if l != 0 {
+                let Some(text) = process::units(l as *const u16, 511) else {
+                    SetLastError(122);
+                    return 0;
+                };
+                note.text[..text.len()].copy_from_slice(text);
+                note.len = text.len();
+            }
+            slot.write(note);
+            InvalidateRect(window, core::ptr::null(), 1);
+            return 1;
+        }
+        let note = slot.read();
+        if msg == 0x160b {
+            return note.len as isize;
+        }
+        if w == 0 || l == 0 {
+            SetLastError(87);
+            return 0;
+        }
+        let capacity = w as *mut u32;
+        if capacity.read_unaligned() as usize <= note.len {
+            capacity.write_unaligned(note.len as u32 + 1);
+            SetLastError(122);
+            return 0;
+        }
+        core::ptr::copy_nonoverlapping(note.text.as_ptr(), l as *mut u16, note.len + 1);
+        1
+    }
+}
+
+unsafe fn draw_note(dc: Handle, mut rect: Rect, text: &[u16]) {
+    let mut extent = Size::default();
+    for mut line in text.split(|c| *c == 10) {
+        while !line.is_empty() && rect.top < rect.bottom {
+            let mut n = line.len();
+            while n > 0 {
+                if unsafe { GetTextExtentPoint32W(dc, line.as_ptr(), n as i32, &mut extent) } == 0 {
+                    return;
+                }
+                if extent.width <= rect.right - rect.left {
+                    break;
+                }
+                let Some(space) = line[..n].iter().rposition(|&c| c == 32) else {
+                    break;
+                };
+                n = space;
+            }
+            if n > 0 {
+                unsafe {
+                    DrawTextW(dc, line.as_ptr(), n as i32, &mut rect, 0x8820);
+                }
+            }
+            rect.top += extent.height.max(1);
+            line = line.get(n + 1..).unwrap_or_default();
+        }
     }
 }

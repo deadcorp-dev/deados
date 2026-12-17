@@ -35,7 +35,7 @@ impl<'a> Pages<'a> {
             return Err("invalid allocation");
         }
         let mut address = 0xffff_ffff;
-        // The physical window and retained module descriptors currently end at 4 GiB.
+        // The bootstrap window and retained module descriptors end at 4 GiB.
         if unsafe { (services.allocate)(MAX_ADDRESS, kind, size / PAGE, &mut address) } != 0 {
             return Err("not enough contiguous RAM below 4 GiB");
         }
@@ -126,13 +126,10 @@ impl<'a> Firmware<'a> {
         }
         match (key.scan, key.ch) {
             (_, 13) => Some(menu::Key::Enter),
-            (_, 68 | 100) => Some(menu::Key::Details),
-            (_, 76 | 108) => Some(menu::Key::Laptop),
+            (_, 69 | 101) => Some(menu::Key::Ehci),
             (_, 87 | 119) => Some(menu::Key::Write),
             (1, _) => Some(menu::Key::Up),
             (2, _) => Some(menu::Key::Down),
-            (3, _) => Some(menu::Key::Right),
-            (4, _) => Some(menu::Key::Left),
             _ => None,
         }
     }
@@ -198,7 +195,7 @@ impl<'a> Firmware<'a> {
         }
     }
 
-    fn display<'b>(&self, package: &Package<'b>) -> Result<(&'b str, Framebuffer, video::Size)> {
+    fn display<'b>(&self, package: &Package<'b>) -> Result<(&'b str, Framebuffer)> {
         unsafe {
             let mut gop = null_mut();
             if (self.bs.handle)(self.st.out_handle, &GOP, &mut gop) != 0 {
@@ -259,7 +256,7 @@ impl<'a> Firmware<'a> {
                     };
                     (frame.valid_extent() && frame.bytes() <= mode.bytes as u64).then_some(frame)
                 },
-                "x64 UEFI",
+                "UEFI",
                 package,
                 || self.key(),
                 || {
@@ -306,7 +303,7 @@ impl<'a> Firmware<'a> {
         let launch = package.kernel.load(&mut image.bytes()[offset..], address)?;
         let mut info = Pages::new(self.bs, INFO, LOADER_DATA)?;
         let info_address = info.address;
-        let (command, frame, desktop) = self.display(&package)?;
+        let (command, frame) = self.display(&package)?;
         let mut handoff = Handoff::new(
             info.bytes(),
             command,
@@ -314,7 +311,7 @@ impl<'a> Firmware<'a> {
             deados_bootinfo::Firmware::Uefi,
             self.rsdp(),
         )?;
-        handoff.desktop(desktop)?;
+        handoff.desktop((frame.width, frame.height))?;
         package.modules(&mut handoff, base)?;
         let mut storage = Pages::new(self.bs, 256 * 1024, LOADER_DATA)?;
         let map = storage.bytes();

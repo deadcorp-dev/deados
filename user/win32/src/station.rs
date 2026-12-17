@@ -294,6 +294,44 @@ pub unsafe extern "system" fn GetSecurityInfo(
     if descriptor.is_null() {
         return 87;
     }
+    let mut bytes = [0u8; SD_CAPACITY];
+    let mut end = 0;
+    let status = descriptor_bytes(h, kind, info, &mut bytes, &mut end);
+    if status != 0 {
+        return status;
+    }
+    let base = unsafe { crate::LocalAlloc(0, end) } as *mut u8;
+    if base.is_null() {
+        return 8;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), base, end);
+        for (out, offset) in [(owner, 4), (group, 8), (sacl, 12), (dacl, 16)] {
+            if !out.is_null()
+                && (bytes[offset] != 0
+                    || offset == 16 && info & 4 != 0
+                    || offset == 12 && info & 16 != 0)
+            {
+                out.write(if bytes[offset] == 0 {
+                    ptr::null_mut()
+                } else {
+                    base.add(bytes[offset] as usize)
+                });
+            }
+        }
+        descriptor.write(base);
+    }
+    0
+}
+
+const SD_CAPACITY: usize = 20 + 2 * SYSTEM.len() + 512 + 28;
+fn descriptor_bytes(
+    h: Handle,
+    kind: u32,
+    info: u32,
+    bytes: &mut [u8; SD_CAPACITY],
+    length: &mut usize,
+) -> u32 {
     let obj = match kind {
         7 if info & !0x17 == 0 => match query(h) {
             Ok(v) => v,
@@ -319,7 +357,7 @@ pub unsafe extern "system" fn GetSecurityInfo(
     if obj.access & 0x20000 == 0 {
         return 5;
     }
-    let mut bytes = [0u8; 20 + 2 * SYSTEM.len() + 512 + 28];
+
     bytes[0] = 1;
     bytes[2] = (info & 4) as u8;
     bytes[3] = 0x80;
@@ -354,26 +392,104 @@ pub unsafe extern "system" fn GetSecurityInfo(
         bytes[end..end + len].copy_from_slice(&obj.dacl[..len]);
         end += len;
     }
-    let base = unsafe { crate::LocalAlloc(0, end) } as *mut u8;
-    if base.is_null() {
-        return 8;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), base, end);
-        for (out, offset) in [(owner, 4), (group, 8), (sacl, 12), (dacl, 16)] {
-            if !out.is_null()
-                && (bytes[offset] != 0
-                    || offset == 16 && info & 4 != 0
-                    || offset == 12 && info & 16 != 0)
-            {
-                out.write(if bytes[offset] == 0 {
-                    ptr::null_mut()
-                } else {
-                    base.add(bytes[offset] as usize)
-                });
-            }
-        }
-        descriptor.write(base);
-    }
+
+    *length = end;
     0
+}
+unsafe fn read_security(
+    h: Handle,
+    kind: u32,
+    info: u32,
+    out: *mut u8,
+    size: u32,
+    needed: *mut u32,
+) -> i32 {
+    let mut bytes = [0u8; SD_CAPACITY];
+    let mut end = 0;
+    let status = descriptor_bytes(h, kind, info, &mut bytes, &mut end);
+    unsafe {
+        if status != 0 {
+            SetLastError(status);
+            return 0;
+        }
+        if needed.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        needed.write(end as u32);
+        if out.is_null() || size < end as u32 {
+            SetLastError(122);
+            return 0;
+        }
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out, end);
+        1
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetFileSecurityW(
+    name: *const u16,
+    info: u32,
+    out: *mut u8,
+    size: u32,
+    needed: *mut u32,
+) -> i32 {
+    unsafe {
+        if name.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        let h = crate::files::CreateFileW(name, 0x20000, 7, ptr::null(), 3, 0x02000000, 0);
+        if h == Handle::MAX {
+            return 0;
+        }
+        let ok = read_security(h, 1, info, out, size, needed);
+        let error = crate::GetLastError();
+        crate::CloseHandle(h);
+        if ok == 0 {
+            SetLastError(error)
+        }
+        ok
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetUserObjectSecurity(
+    h: Handle,
+    info: *const u32,
+    out: *mut u8,
+    size: u32,
+    needed: *mut u32,
+) -> i32 {
+    unsafe {
+        if info.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        read_security(h, 7, info.read(), out, size, needed)
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenDesktopA(
+    name: *const u8,
+    _flags: u32,
+    _inherit: i32,
+    _access: u32,
+) -> Handle {
+    // The default desktop pseudo handle cannot be reopened as an owned handle.
+    unsafe { SetLastError(if name.is_null() { 87 } else { 50 }) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetNamedSecurityInfoW(
+    name: *mut u16,
+    _kind: u32,
+    _info: u32,
+    _owner: *mut u8,
+    _group: *mut u8,
+    _dacl: *mut u8,
+    _sacl: *mut u8,
+) -> u32 {
+    // Named files and services have no mutable security store. This
+    // API returns a Win32 error directly, unlike SetFileSecurityW.
+    if name.is_null() { 87 } else { 50 }
 }

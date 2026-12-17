@@ -149,3 +149,55 @@ pub unsafe extern "system" fn StrToIntExW(text: *const u16, flags: u32, result: 
     unsafe { result.write(value.unwrap_or(0)) };
     i32::from(value.is_some())
 }
+
+// Compare digit runs without converting to a fixed-width integer. Equal
+// values with more leading zeroes sorted first on Windows build 26100.
+unsafe fn digits(mut p: *const u16) -> (*const u16, usize, usize) {
+    let mut zeroes = 0;
+    while unsafe { p.read() } == 48 {
+        zeroes += 1;
+        p = unsafe { p.add(1) }
+    }
+    let mut n = 0;
+    while (48..=57).contains(&unsafe { p.add(n).read() }) {
+        n += 1
+    }
+    (p, n, zeroes)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn StrCmpLogicalW(mut a: *const u16, mut b: *const u16) -> i32 {
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    let mut accent = Ordering::Equal;
+    loop {
+        let (x, y) = unsafe { (a.read(), b.read()) };
+        if (48..=57).contains(&x) && (48..=57).contains(&y) {
+            let (left, n, zeroes) = unsafe { digits(a) };
+            let (right, m, padding) = unsafe { digits(b) };
+            let order = n
+                .cmp(&m)
+                .then_with(|| unsafe {
+                    core::slice::from_raw_parts(left, n).cmp(core::slice::from_raw_parts(right, m))
+                })
+                .then(padding.cmp(&zeroes));
+            if order != Ordering::Equal {
+                return order as i32;
+            }
+            a = unsafe { left.add(n) };
+            b = unsafe { right.add(m) };
+        } else {
+            let (base, secondary) = weight(x);
+            let (other, mark) = weight(y);
+            if base != other {
+                return base.cmp(&other) as i32;
+            }
+            if x == 0 {
+                return accent as i32;
+            }
+            accent = accent.then(secondary.cmp(&mark));
+            a = unsafe { a.add(1) };
+            b = unsafe { b.add(1) };
+        }
+    }
+}

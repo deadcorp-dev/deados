@@ -464,6 +464,11 @@ unsafe extern "system" {
     pub fn GetVersion() -> u32;
     pub fn GetVersionExA(information: *mut crate::OsVersionInfoA) -> i32;
     pub fn GetVersionExW(information: *mut crate::OsVersionInfo) -> i32;
+    pub fn VerifyVersionInfoA(
+        information: *const crate::OsVersionInfoExA,
+        type_mask: u32,
+        condition_mask: u64,
+    ) -> i32;
     pub fn VerifyVersionInfoW(
         information: *const crate::OsVersionInfoEx,
         type_mask: u32,
@@ -714,6 +719,7 @@ unsafe extern "system" {
         length: usize,
     ) -> usize;
     pub fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
+    pub fn HeapReAlloc(heap: Handle, flags: u32, address: *mut c_void, bytes: usize) -> *mut c_void;
     pub fn HeapFree(heap: Handle, flags: u32, address: *mut c_void) -> i32;
     pub fn LoadLibraryA(name: *const u8) -> Handle;
     pub fn LoadLibraryExA(name: *const u8, file: Handle, flags: u32) -> Handle;
@@ -721,6 +727,7 @@ unsafe extern "system" {
     pub fn SetDllDirectoryW(path: *const u16) -> i32;
     pub fn GetProcAddress(module: Handle, symbol: *const u8) -> *const c_void;
     pub fn FreeLibrary(module: Handle) -> i32;
+    pub fn ExpandEnvironmentStringsA(source: *const u8, dest: *mut u8, size: u32) -> u32;
     pub fn ExpandEnvironmentStringsW(source: *const u16, dest: *mut u16, size: u32) -> u32;
     pub fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
     pub fn GetFileAttributesW(path: *const u16) -> u32;
@@ -822,6 +829,7 @@ unsafe extern "system" {
     pub fn AllocConsole() -> i32;
     pub fn FreeConsole() -> i32;
     pub fn GetConsoleWindow() -> Handle;
+    pub fn GetConsoleProcessList(ids: *mut u32, capacity: u32) -> u32;
     pub fn SetConsoleMode(console: Handle, mode: u32) -> i32;
     pub fn ReadConsoleA(
         handle: Handle, data: *mut u8, count: u32, read: *mut u32, control: *const c_void,
@@ -1094,6 +1102,7 @@ unsafe extern "system" {
     pub fn K32GetProcessMemoryInfo(process: Handle, info: *mut ProcessMemory, size: u32) -> i32;
     pub fn K32EmptyWorkingSet(process: Handle) -> i32;
     pub fn SetProcessWorkingSetSize(process: Handle, min: usize, max: usize) -> i32;
+    pub fn GlobalMemoryStatus(status: *mut crate::LegacyMemoryStatus);
     pub fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     pub fn K32GetPerformanceInfo(info: *mut PerformanceInformation, size: u32) -> i32;
     pub fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;

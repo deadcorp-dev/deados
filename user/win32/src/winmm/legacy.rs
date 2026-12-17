@@ -74,3 +74,32 @@ pub unsafe extern "system" fn timeSetEvent(_: u32, _: u32, _: usize, _: usize, _
 pub unsafe extern "system" fn timeKillEvent(_: u32) -> u32 {
     TIMERR_NOCANDO
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn mixerGetControlDetailsW(
+    _: Handle,
+    _details: *mut c_void,
+    flags: u32,
+) -> u32 {
+    mixer_error(flags)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn mixerGetLineControlsW(
+    _: Handle,
+    _controls: *mut c_void,
+    flags: u32,
+) -> u32 {
+    mixer_error(flags)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn mixerGetLineInfoW(_: Handle, _line: *mut c_void, flags: u32) -> u32 {
+    mixer_error(flags)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn mixerGetID(_: Handle, _id: *mut u32, flags: u32) -> u32 {
+    mixer_error(flags)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PlaySoundW(_sound: *const u16, _module: Handle, _flags: u32) -> i32 {
+    0
+}

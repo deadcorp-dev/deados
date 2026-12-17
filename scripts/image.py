@@ -6,15 +6,39 @@ from runtime import provider_exports
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('root',type=Path)
 parser.add_argument('--output',type=Path)
+wireless = parser.add_mutually_exclusive_group()
+wireless.add_argument('--iwl6300-lab', action='store_true',
+    help='Enable local NETDIAG /WLAN experiments on the default entry')
+wireless.add_argument('--iwl6300-scan', action='store_true',
+    help='Run one passive Intel 6300 scan after runtime calibration on the default entry')
+wireless.add_argument('--iwl6300-runtime', action='store_true',
+    help='Run Intel 6300 INIT calibration and replay records into runtime firmware')
+wireless.add_argument('--iwl6300-calibrate', action='store_true',
+    help='Test the Intel 6300 initialization command queue after RX ALIVE')
+wireless.add_argument('--iwl6300-rx', action='store_true',
+    help='Enable the Intel 6300 initialization RX test on the default boot entry')
+parser.add_argument('--wlan-firmware', nargs=2, metavar=('VVVV:DDDD', 'FILE'),
+    help='Stage one locally supplied wireless firmware image for a PCI vendor and device')
 parser.add_argument('--compat32-fixture',type=Path,
     help='Explicit verification-only PE32 boot module; requires a separate output ISO')
 parser.add_argument('--provider-fixture', type=Path,
     help='Add the provider comparison executable to a new verification ISO')
+# Older local build commands can keep their flags. Selection now happens
+# in the kernel for every image, independently of development services.
+for option in ("--intel-graphics", "--intel-blt", "--intel-rcs"):
+    parser.add_argument(option, action="store_true", help=argparse.SUPPRESS)
+parser.add_argument('--dev-lab', action='store_true', help='Enable private development diagnostics')
+parser.add_argument('--d3d11-lab-runtime', type=Path,
+    help='Use instrumented coverage callbacks for a private verification fixture')
+parser.add_argument('--brief-vm', action='store_true',
+    help='Omit successful virtual memory allocation and release lines on COM1')
 parser.add_argument('--fixture-tree', type=Path,
     help='Add a verification-only tree of boot files to a new, private ISO')
 parser.add_argument('--fixture-writable', action='append', default=[], metavar='PATH',
     help='Copy a relative verification tree file into private RAM at boot')
 controller = parser.add_mutually_exclusive_group()
+controller.add_argument('--verify-ehci', action='store_true',
+    help='Check EHCI storage and DMA teardown on a separate verification ISO')
 controller.add_argument('--verify-xhci', action='store_true',
     help='Enumerate USB root ports and stop xHCI on a separate verification ISO')
 controller.add_argument('--verify-hda', action='store_true',
@@ -22,8 +46,18 @@ controller.add_argument('--verify-hda', action='store_true',
 parser.add_argument('--legacy-grub', action='store_true',
     help='Build the BIOS-only GRUB comparison image instead of DeadBoot')
 args=parser.parse_args()
-verify_controller = args.verify_hda or args.verify_xhci
+if (args.intel_graphics or args.intel_blt or args.intel_rcs) and (
+        not args.output or args.output.exists() or args.output.is_symlink()
+        or args.output.resolve() == (args.root/'target/deados.iso').resolve()):
+    parser.error('Intel acceleration is automatic. Remove obsolete graphics flags to build the standard ISO.')
+if (args.iwl6300_rx or args.iwl6300_calibrate or args.iwl6300_runtime or args.iwl6300_scan or args.iwl6300_lab) and (not args.wlan_firmware or args.wlan_firmware[0] != '8086:4238'):
+    parser.error('Intel 6300 tests require --wlan-firmware 8086:4238 FILE')
+verify_controller = args.verify_hda or args.verify_xhci or args.verify_ehci
 writable = set(args.fixture_writable)
+if args.d3d11_lab_runtime and not args.dev_lab:
+    parser.error('--d3d11-lab-runtime requires --dev-lab')
+if args.dev_lab and not args.fixture_tree:
+    parser.error('--dev-lab requires a private fixture ISO')
 if writable and not args.fixture_tree:
     parser.error('--fixture-writable requires --fixture-tree')
 if args.fixture_tree and (args.compat32_fixture or verify_controller or args.provider_fixture
@@ -51,7 +85,7 @@ licenses=image/'licenses';licenses.mkdir()
 shutil.copyfile(root/'LICENSE',licenses/'DeadOS-LICENSE')
 shutil.copyfile(root/'NOTICE.md',licenses/'DeadOS-NOTICE.md')
 shutil.copyfile(root/'DESIGN-REFERENCES.txt',licenses/'DESIGN-REFERENCES.txt')
-for component in ['wine','reactos','rust-allocator','llvm']:
+for component in ['wine','reactos','rust-allocator','llvm','mesa-demos','iwl6300']:
     shutil.copytree(root/'licenses'/component,licenses/component)
 if args.legacy_grub:
     (image/'boot/grub').mkdir()
@@ -66,18 +100,38 @@ if notices.parent!=(root/'target').resolve() or not notices.name.startswith('rus
 shutil.copytree(notices,licenses/'rust')
 shutil.copyfile(root/'target/x86_64-unknown-none/release/deados-kernel',image/'boot/deados-kernel')
 modules=[]
+if args.wlan_firmware:
+    import hashlib, re, struct
+    identity, source = args.wlan_firmware
+    if not re.fullmatch(r'[0-9a-fA-F]{4}:[0-9a-fA-F]{4}', identity):
+        parser.error('Expected a WLAN PCI ID in VVVV:DDDD form')
+    vendor, device = (int(part, 16) for part in identity.split(':'))
+    if vendor in (0, 0xffff) or not Path(source).is_file():
+        parser.error('Invalid WLAN vendor or missing firmware file')
+    with Path(source).open('rb') as stream:
+        payload = stream.read((4 << 20) + 1)
+    if not 0 < len(payload) <= 4 << 20:
+        parser.error('WLAN firmware must contain 1 byte to 4 MiB')
+    header = struct.pack('<8sHHI', b'DWLAN001', vendor, device, len(payload))
+    digest = hashlib.sha256(header + payload).digest()
+    (image/'boot/wlan.fw').write_bytes(header + digest + payload)
+    modules.append(('wlan.fw', 'wlan-firmware'))
 from registry_image import build
 for name in build(root,output=image/'boot'):
     modules.append((name,'registry-'+name))
-for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','cmd.exe','winmine.exe','notepad.exe','calc.exe']:
+for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','dxdiag.exe','cmd.exe','winmine.exe','glxgears.exe','notepad.exe','calc.exe']:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)
     modules.append((name,name))
 shutil.copyfile(root/'target/user/dwm.exe',image/'boot/dwm.exe')
 modules.append(('dwm.exe','compositor:dwm.exe'))
 providers=['deados_runtime.dll',*provider_exports(root,'x64')]
 for name in providers:
-    shutil.copyfile(root/'target/user'/name,image/'boot'/name)
-    modules.append((name,name))
+    source = root/'target/user'/name
+    if name == 'deados_runtime.dll' and args.d3d11_lab_runtime:
+        source = args.d3d11_lab_runtime
+    shutil.copyfile(source,image/'boot'/name)
+    # The boot namespace only infers System32 for .exe and .dll files.
+    modules.append((name, name if name.endswith('.dll') else 'file:/Windows/System32/'+name))
 providers32=['deados_runtime.dll',*provider_exports(root,'x86')]
 for name in providers32:
     source='x86-'+name
@@ -94,9 +148,21 @@ for family,names in [('wine-system',['README.md','system.sfd','genttf.ff'])]:
     destination=licenses/family/'source';destination.mkdir(parents=True,exist_ok=True)
     for name in names:shutil.copyfile(root/'fonts'/family/'source'/name,destination/name)
 shutil.copytree(root/'fonts/reactos-vga',licenses/'reactos-vga')
-command = 'verbose-boot'
+command = 'verbose-boot dev-lab' if args.dev_lab else 'verbose-boot'
+if args.brief_vm:
+    command += ' brief-vm'
+if args.iwl6300_rx:
+    command += ' iwl6300-rx'
+if args.iwl6300_calibrate:
+    command += ' iwl6300-calibrate'
+if args.iwl6300_lab:
+    command += ' iwl6300-lab'
+if args.iwl6300_scan:
+    command += ' iwl6300-scan'
+if args.iwl6300_runtime:
+    command += ' iwl6300-runtime'
 if verify_controller:
-    command += ' verify-xhci' if args.verify_xhci else ' verify-hda'
+    command += ' verify-ehci' if args.verify_ehci else ' verify-xhci' if args.verify_xhci else ' verify-hda'
 if args.compat32_fixture:
     name='deados-compat32-test.exe'
     shutil.copyfile(args.compat32_fixture,image/'boot'/name)
@@ -104,6 +170,11 @@ if args.compat32_fixture:
     command += ' verify-compat32'
 if args.fixture_tree:
     command += ' trace-loader'
+    if args.dev_lab:
+        import hashlib
+        kernel_id = hashlib.sha256((image/'boot/deados-kernel').read_bytes()).hexdigest()[:16]
+        command += ' lab-kernel=' + kernel_id
+        print('DevLink kernel', kernel_id, flush=True)
     # Keep the executable, configuration and media in the same boot
     # volume. A single module also preserves spaces in asset names.
     with (image/'boot/fixture-tree').open('xb') as archive:
@@ -144,7 +215,9 @@ if args.provider_fixture:
 output=args.output or root/'target/deados.iso'
 if not args.legacy_grub:
     from deadboot import build as build_deadboot
-    build_deadboot(root, image, modules, output, command, 0 if args.fixture_tree else 5)
+    build_deadboot(root, image, modules, output, command, 0 if args.fixture_tree and not args.dev_lab else 5,
+                   install=not (args.fixture_tree or args.compat32_fixture or args.provider_fixture
+                                or args.wlan_firmware or verify_controller))
 else:
     config=(root/'boot/grub.cfg').read_text(encoding='utf-8')
     config=config.replace('    start_deados verbose-boot\n',f'    start_deados {command}\n')

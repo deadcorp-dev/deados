@@ -3,18 +3,18 @@ use super::*;
 use core::cell::UnsafeCell;
 use deados_bindings::SrwLock;
 
-struct Locked<T> {
+pub(super) struct Locked<T> {
     lock: UnsafeCell<SrwLock>,
     data: UnsafeCell<T>,
 }
 impl<T> Locked<T> {
-    fn new(v: T) -> Self {
+    pub(super) fn new(v: T) -> Self {
         Self {
             lock: UnsafeCell::new(SrwLock { ptr: 0 }),
             data: UnsafeCell::new(v),
         }
     }
-    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         unsafe {
             crate::AcquireSRWLockExclusive(self.lock.get());
             let r = f(&mut *self.data.get());

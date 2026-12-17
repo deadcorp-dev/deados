@@ -8,10 +8,20 @@ use core::ptr::null_mut;
 unsafe extern "system" {
     fn CreateIoCompletionPort(file: H, existing: H, key: H, n: u32) -> H;
     fn PostQueuedCompletionStatus(port: H, bytes: u32, key: H, ov: H) -> i32;
+    fn GetQueuedCompletionStatusEx(
+        port: H,
+        entries: *mut H,
+        count: u32,
+        removed: *mut u32,
+        ms: u32,
+        alertable: i32,
+    ) -> i32;
     fn GetQueuedCompletionStatus(port: H, bytes: *mut u32, key: *mut H, ov: *mut H, ms: u32)
     -> i32;
     fn SetFileCompletionNotificationModes(file: H, m: u8) -> i32;
     fn GetOverlappedResult(file: H, ov: H, n: *mut u32, wait: i32) -> i32;
+    fn LockFileEx(file: H, flags: u32, reserved: u32, lo: u32, hi: u32, ov: H) -> i32;
+    fn UnlockFileEx(file: H, reserved: u32, lo: u32, hi: u32, ov: H) -> i32;
     fn CancelIo(file: H) -> i32;
     fn CancelIoEx(file: H, ov: H) -> i32;
     fn CreateFileA(
@@ -61,6 +71,28 @@ pub unsafe fn test() -> u32 {
                 && GetLastError() == 258
                 && address == 0
         );
+        let mut entries = [0usize; 8];
+        let mut removed = 99;
+        check!(
+            "iocp-batch-empty",
+            GetQueuedCompletionStatusEx(port, entries.as_mut_ptr(), 2, &mut removed, 0, 0) == 0
+                && GetLastError() == 258
+                && removed == 0
+        );
+        check!(
+            "iocp-batch-invalid",
+            GetQueuedCompletionStatusEx(port, entries.as_mut_ptr(), 0, &mut removed, 0, 0) == 0
+                && GetLastError() == 87
+        );
+        check!(
+            "iocp-batch-order",
+            PostQueuedCompletionStatus(port, 35, 43, 57) != 0
+                && PostQueuedCompletionStatus(port, 36, 44, 58) != 0
+                && GetQueuedCompletionStatusEx(port, entries.as_mut_ptr(), 2, &mut removed, 0, 1)
+                    != 0
+                && removed == 2
+                && entries == [43, 57, 0, 35, 44, 58, 0, 36]
+        );
         let mut dir = [0u8; 520];
         let mut path = [0u8; 520];
         if GetTempPathA(520, dir.as_mut_ptr()) == 0
@@ -85,6 +117,25 @@ pub unsafe fn test() -> u32 {
             ) != 0
                 && bytes == 2
                 && format == 0
+        );
+        let other = CreateFileA(path.as_ptr(), 0xc0000000, 7, 0, 3, 0, 0);
+        let mut range = [0usize; 4];
+        let pos = range.as_mut_ptr() as H;
+        check!(
+            "lock-whole-shared",
+            LockFileEx(ordinary, 1, 0, u32::MAX, u32::MAX, pos) != 0
+                && LockFileEx(other, 3, 0, 1, 0, pos) == 0
+                && GetLastError() == 33
+                && UnlockFileEx(ordinary, 0, u32::MAX, u32::MAX, pos) != 0
+        );
+        check!(
+            "lock-whole-exclusive",
+            LockFileEx(other, 3, 0, u32::MAX, u32::MAX, pos) != 0
+                && LockFileEx(ordinary, 1, 0, 1, 0, pos) == 0
+                && GetLastError() == 33
+                && CloseHandle(other) != 0
+                && LockFileEx(ordinary, 1, 0, 1, 0, pos) != 0
+                && UnlockFileEx(ordinary, 0, 1, 0, pos) != 0
         );
         CloseHandle(ordinary);
         let file = CreateFileA(path.as_ptr(), 0xc0000000, 7, 0, 3, 0x40000000, 0);

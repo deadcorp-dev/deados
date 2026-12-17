@@ -837,7 +837,7 @@ impl Stores {
             let partition = disk.partition();
             let usb = matches!(
                 &disk,
-                MountDisk::Whole(crate::drivers::storage::Disk::Usb(_))
+                MountDisk::Whole(crate::drivers::storage::Disk::Usb(_) | crate::drivers::storage::Disk::Ehci(_))
                     | MountDisk::UsbPartition { .. }
             );
             if matches!(disk, MountDisk::UsbPartition { .. }) && layout.format != Format::Fat32 {
@@ -845,9 +845,9 @@ impl Stores {
             }
             if self.mount_namespace
                 && layout.format == Format::Fat32
-                && let MountDisk::Whole(crate::drivers::storage::Disk::Usb(d)) = &mut disk
+                && let MountDisk::Whole(d) = &mut disk
             {
-                d.enable_writes();
+                d.enable_usb_writes();
             }
             let mut writable = disk.writable();
             let item = if self.mount_namespace
@@ -885,10 +885,10 @@ impl Stores {
                         ) {
                             Ok(fs) => Ok(Filesystem::Fat(fs)),
                             Err((mut disk, Error::Unsupported | Error::Full, buffer)) if usb => {
-                                if let MountDisk::Whole(crate::drivers::storage::Disk::Usb(d))
+                                if let MountDisk::Whole(d)
                                 | MountDisk::UsbPartition { view: d, .. } = &mut disk
                                 {
-                                    d.restrict();
+                                    d.restrict_usb();
                                 }
                                 self.release_fat_loan(index, memory);
                                 writable = false;
@@ -1152,7 +1152,8 @@ impl Stores {
                         }
                     };
                     self.release_fat_loan(i, memory);
-                    let MountDisk::Whole(crate::drivers::storage::Disk::Usb(mut usb)) = disk else {
+                    use crate::drivers::storage::Disk;
+                    let MountDisk::Whole(mut usb @ (Disk::Usb(_) | Disk::Ehci(_))) = disk else {
                         unreachable!("only USB disk loans can be withdrawn");
                     };
                     usb.stop().expect("retire USB loan");
@@ -1333,7 +1334,7 @@ impl Stores {
     pub(crate) fn boot_space(&self) -> Result<(u64, u64), Error> {
         let Some(store) = &self.boot else { return Ok((0, 0)) };
         let sectors = (fs::CAPACITY / 512) as u64;
-        Ok((fs::FILES as u64 * sectors, store.free_slots()? as u64 * sectors))
+        Ok((store.slots() as u64 * sectors, store.free_slots()? as u64 * sectors))
     }
     pub(crate) fn has_boot(&self) -> bool {
         self.boot.is_some()

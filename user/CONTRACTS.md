@@ -16,6 +16,36 @@ and validation of the shared providers. The A wrappers use the installed
 ANSI code page. VirtualAllocEx and VirtualFreeEx inherit the native memory
 service's process restrictions. VERSION queries read the PE version resource
 and support fixed, translation and string values without running image code.
+
+The [PhotoCraft audit](../docs/audits/photocraft.md) distinguishes import
+resolution from application startup. The following limits apply to these
+shared desktop interfaces.
+
+- SHCreateMemStream copies the initial buffer. IStream clones share storage
+  and have independent seek positions. Direct reads, writes, seeks, resize,
+  copy and statistics use a 32-bit size limit. Transactions and region
+  locks are unsupported.
+- Common control subclass helpers support up to 16 callbacks per local
+  window on the owner thread. The desktop tracks one hidden, non-bitmap
+  caret per GUI thread. It has no blinking caret, touch input, synthesized
+  SendInput events or IME context service. Physical and logical coordinates
+  coincide on the single display.
+- GDI draws filled and outlined ellipses with the current brush, pen and
+  clip. SetBitmapBits copies complete WORD-aligned rows. Font enumeration
+  covers the session's Latin catalog. GetFontData reads selected outline
+  files and individual sfnt tables. Only unmanaged color mode is available.
+- The process and module queries in PSAPI share KERNEL32's existing limits.
+  The system reports one NUMA node. Extended allocation calls accept
+  ordinary allocations without extended parameters. Firmware DIMM sizes
+  and per-process I/O counters are unavailable. Native device control
+  supports synchronous requests handled by the existing I/O provider.
+  Registry key summaries enumerate names and value sizes without class,
+  security or timestamp metadata.
+- Local printer discovery returns an empty set. Print jobs and tickets,
+  trust verification and catalog services, anonymous impersonation,
+  Direct2D factory creation, WinRT agile references and file streams, UI
+  Automation providers, visual styles and the color chooser report failure
+  or return no object. A successful DLL load conveys no trust decision.
 There is no satellite resource merge.
 
 WriteProcessMemory accepts writable regions of the calling process with
@@ -37,9 +67,11 @@ end on the first resume that makes the thread runnable. The child owns
 any remaining reservation. The creator cannot grant the startup buffer
 execute permission while the child is in this state.
 
-CreateRemoteThread and CreateRemoteThreadEx accept only the caller and
-use CreateThread after checking access. Extended attribute lists are
-unsupported. FlushInstructionCache accepts the current
+CreateRemoteThread and CreateRemoteThreadEx accept only the calling process.
+The latter supports an empty list or a single GROUP_AFFINITY attribute.
+The kernel checks the nonzero group-zero mask against the process mask
+before publishing the thread. Other thread attributes are unsupported.
+FlushInstructionCache accepts the current
 process pseudo-handle and serializes the whole instruction stream on the
 single active processor. Runtime exception module registration stores
 up to 16 path and context pairs per process. The local unhandled exception
@@ -49,8 +81,17 @@ Application restart settings store a command line and flags in the process.
 Queries accept the current-process pseudo-handle. Registration does not
 schedule a relaunch on crash, hang, patch or reboot.
 
-DirectWrite supports the original IDWriteFactory, shared and isolated
-instances, typed rendering parameters, typography features and text formats.
+DirectWrite exposes IDWriteFactory through IDWriteFactory3 with a common
+IUnknown identity, shared and isolated instances, typed rendering parameters,
+typography features and text formats. CreateNumberSubstitution supports
+DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE. GetSystemFontFallback maps the
+first contiguous UTF-16 span returned by the text source. It tries the
+requested family in a provider collection, then installed families in
+catalog order. Selection uses glyph coverage and nearest weight with
+unit scale. An uncovered scalar returns no font. Locale-specific ranking,
+fallback builders and color glyph runs are unavailable. IDWriteFontCollection1
+and IDWriteFontFamily1 expose the local catalog and font locality. Font sets,
+downloads, face references and IDWriteFont3 are unavailable.
 The system collection exposes the session's TrueType outlines with English
 names. Family lookup, selection by nearest available weight, face metrics,
 Unicode coverage, glyph indices, horizontal design metrics and OpenType
@@ -58,13 +99,21 @@ table access use the installed faces. GetFiles exposes each outline via a
 session loader and an immutable file stream. The reference key belongs
 to the file and fragments borrow stream storage. Boot resources have no
 modification time. The stream reports E_NOTIMPL for GetLastWriteTime.
+Each factory tracks custom file and collection loaders separately. File
+references copy their nonempty key and retain the loader. Enumeration
+reads at most seven single-face TrueType files, each up to 16 MiB, with
+family names up to 32 UTF-16 units. The collection retains the files and
+their validated outline data. GetFiles on a custom face returns the
+original file. There is no custom collection cache or support for TTC,
+CFF or variable font axes.
+
 Horizontal GDI-compatible metrics round to the device pixel grid without
-TrueType hinting. Glyph run analysis supports upright, uniformly scaled
-installed outlines, optional advances and offsets, bi-level and RGB
-coverage, and clipped texture copies. Each run supports up to 65,536
+TrueType hinting. Glyph run analysis supports uniform positive scaling,
+horizontal shear up to one unit per unit of height, optional advances
+and offsets, bi-level and RGB coverage, and clipped texture copies. Each run supports up to 65,536
 glyphs and a 16 MiB mask. Pixel sizes are rounded to 1 through 1,024.
-The session reports standard grayscale font smoothing. Newer factory
-interfaces, custom loaders, synthetic styles, automatic fallback,
+The session reports standard grayscale font smoothing. Later factory
+interfaces, automatic style synthesis,
 shaping, text layouts and geometry sinks are unavailable. The factory returns E_NOINTERFACE for unknown interfaces
 and unsupported creation methods return E_NOTIMPL.
 
@@ -74,24 +123,352 @@ location and world region. FoldStringW uses the installed composition
 table, common BMP digits, compatibility forms and Latin ligatures. It has
 no full Unicode normalization database.
 
-Toolhelp can retain process and module snapshots with separate cursors.
+Toolhelp retains process, thread and module snapshots with separate cursors.
+Thread records capture thread ID, owning process ID and scheduler priority.
+The shell registers its desktop window separately from the taskbar. USER32
+returns that handle until the desktop or shell host is destroyed, subject
+to the calling job's window restrictions.
 The snapshot path pool holds 2048 UTF-16 units. Live PSAPI module queries
 use the process loader catalogue. K32GetMappedFileNameW covers loaded PE
 images only. Foreign module enumeration requires process query and read
 access. A 32-bit caller cannot enumerate a native 64-bit target.
 
+IP Helper `GetAdaptersInfo` returns the started IPv4 adapters as a linked
+list in the caller's buffer. It reports the required byte count on overflow
+and returns `ERROR_NO_DATA` when no adapter has started. Each interface has
+a boot-local index independent of its link and lease. The private DeadOS
+network diagnostics and [WLAN inventory](../docs/HARDWARE.md#wireless-discovery-and-intel-6300-diagnostics)
+do not expose a Windows WLAN provider. `DeadosQueryWlanInventory` accepts
+an aligned buffer of exactly 136 bytes (PCI inventory), 264 bytes
+(inventory and per-device diagnostics), 676 bytes (also the startup
+scan), 932 bytes (also startup messages), 1092 bytes (also per-slot
+scan progress and teardown) or 1220 bytes (also firmware errors).
+The shorter layouts remain unchanged. The progress stop mask identifies
+unconfirmed checks, and its cause byte describes a preceding error when
+available. A firmware fault record with valid set to one supplies an
+error ID, firmware line and last command header. Other fault records
+are zero. Faults exclude device addresses and frame contents.
+When the progress cause is `WLAN_FW_RECEIVER_PENDING`, `last` holds the
+queued message ID that blocked receiver setup or direct tuning.
+Scan completion for a single band does not establish a usable list.
+Only the completed inventory scan carries names.
+A zero NVM version means no board data was obtained.
+The firmware status byte can still carry a `WLAN_PROBE_*` failure in
+that case. Validated board data and startup messages survive a later
+failure. Only a live controller supplies switch state on request.
+The firmware status byte describes the boot test or latest lab action. It distinguishes a
+processor ALIVE interrupt from an INIT ALIVE message received by DMA.
+The final byte of each 16-byte radio record reports the number of
+accepted records after INIT calibration completes, even if runtime
+replay then fails. It remains zero if INIT calibration did not complete.
+Runtime acknowledgement means every replay command received a matching
+reply. No test outcome indicates link state. Explorer uses this inventory
+for the wireless portion of the taskbar network panel and `GetAdaptersInfo`
+for assigned Ethernet IPv4 addresses. It makes no Internet reachability
+or wireless association claim.
+
+The private `DeadosResumeWlan` takes a one-based inventory slot. Only
+the boot-selected diagnostic for a deferred controller is eligible.
+Inventory calls remain read-only. The synchronous result is 0 for a
+completed diagnostic, 87 for an invalid slot, 1168 for no pending
+startup, 21 for an RF block or 31 for test failure. Query the inventory
+again for the specific status. A retry that starts and then loses RF
+reports `WLAN_FW_RF_INTERRUPTED` and cannot be restarted again.
+
+The private NTDLL export DeadosLabRead(op, cursor, buffer, bytes)
+returns a 64-bit result or UINT64_MAX on failure. Only dev-lab boots
+enable these operations. Operation 1 reads up to 4,088 bytes of serial
+history with an eight-byte little-endian first byte position. Operation
+2 with a null buffer and zero bytes returns width and height in the low
+and high halves. An exact-sized destination receives a snapshot of the
+retained logical BGRX desktop. The session stops users during capture.
+Operation 3 runs one paired display copy on an idle, unscaled Intel
+blitter development desktop. Cursor bit 0 requests GPU first and bit 1
+selects a centered 640 by 400 area. Other bits must be zero. The exact
+48-byte result contains three 64-bit counts (TSC frequency in Hz, CPU
+ticks, accelerated ticks) and six 32-bit values (desktop width and height,
+copy width and height, GPU rows, submissions). Success returns 48.
+Operation 4 requests one offscreen draw after the Gen6 boot test.
+Cursor 0 draws near first, 1 draws far first and 2 draws near first
+without depth testing. A local caller can set bits 63 through 48 to
+the value 1 and supply six bytes in the low 48 bits, least significant
+first (x0, y0, x1, y1, x2, y2). This selects scene 3 and moves the near
+triangle in the first scene. Each coordinate is 1 through 255 in eighths
+of a pixel. The signed area must be positive in top-down coordinates.
+For each directed edge AB, the cross product of B minus A and (4,4)
+minus A must be nonzero modulo eight to exclude sample-center ties.
+For a batch set bits 63 through 48 to 2, bits 9 through 8 to the
+tile index (top left, top right, bottom left, bottom right), and bits
+7 through 0 to a face count from 1 through 20. All other bits must
+be zero. The kernel snapshots 320 input bytes starting at byte 24
+of the same record. Each 16-byte face has six little-endian 16-bit
+coordinates in eighths of a pixel (1 through 511), then four bytes
+for green, red, blue and layer. The same signed area and sample-center
+rules apply. Layer 0 uses depth 0.25 and layer 1 uses 0.75. Strict
+LESS keeps the first face at equal depth. Only the counted faces
+are used. Success returns scene 4 and replaces the input with one
+32 by 32 tile of the 64 by 64 canvas. A rejected tile returns
+UINT64_MAX without publishing a frame. A completed draw can consume
+a sequence number even if its pixels fail verification.
+
+For scenes 0 through 4 the exact 3,096-byte result
+contains the 64-bit TSC frequency and elapsed ticks, a 32-bit sequence
+and scene index, then 32 rows of 32 RGB triples in top-down order.
+Success returns 3,096.
+
+For a complete 64 by 64 frame, set bits 63 through 48 to 3, bits
+7 through 0 to the face count and all other bits to zero. This uses
+the same 320-byte input at byte 24, ordering and validation rules.
+The exact 12,312-byte record has the same header and 64 top-down
+rows of 64 RGB triples. Success returns 12,312 and scene 5. A
+tile-only boot rejects this request before submitting or advancing
+the render sequence.
+
+Six additional local operation 4 requests require that same full
+canvas reservation. Only the high 16 cursor bits may be nonzero.
+Tag 4 reads six signed 24.8 coordinates at byte 24, each within
+4096 pixels of zero, with positive signed area. It returns scene 6
+in a 12,312-byte record. Tag 5 uses the same positions and adds
+three triples of signed Q16 coefficients at byte 48. Each triple
+gives the X slope, Y slope and value at the first pixel center.
+Absolute slopes are at most one and absolute intercepts at most 64.
+Tag 6 uses two such planes for U and V in texel units, requires a
+zero third plane and adds 256 opaque BGRA8 texels at byte 84, in
+16 rows of 16. The device clamps coordinates to this private image.
+Tag 7 takes the same snapshot with bilinear filtering. Each Q16
+coefficient must be a multiple of 256 for exact 1/256-texel units.
+Tags 5 through 7 return scenes 7 through 9 respectively in a
+16,408-byte record with the same header. Each top-down BGRA pixel has a zero
+fourth byte for coverage or the clear value 0xff112233.
+
+Tags 8 and 9 accept the tag 6 and 7 inputs respectively with arbitrary
+alpha in every texel. They return scenes 10 and 11 in a 16,920-byte
+record. The 24-byte header precedes 4096 BGRA8 samples and 64
+little-endian 64-bit coverage rows. Bit x of row y indicates that
+sample (x,y) is covered, independently of its color and opacity.
+Uncovered pixels retain 0xff112233. Tag 10 uses the same RGBA record
+and returns scene 12. Its three planes are U/W, V/W and 1/W in Q16.
+The last plane must remain in [1/256, 64] over the full tile. Nearest
+sampling divides the first two planes by the third before clamping
+each coordinate to the source window.
+
+Tag 11 uses a 16,408-byte record for independent word
+transforms. At byte 24 the input contains a 32-bit dispatch base
+aligned to 256 and below 2^20, eight pairs of 32-bit operation and
+operand fields, then 256 input words. At least one operation is
+required. Unused trailing pairs must be zero. Codes 1, 30, 41, 60,
+82, 85 and 87 select AND, addition, left shift, OR, multiplication,
+logical right shift and XOR. Shifts accept 0 through 31. For AND,
+addition, OR and XOR, bit 8 selects the global X index and requires
+a zero operand field. Scene 13 returns the result in the upper-left
+16 by 16 words with a row pitch of 64 words after the header.
+Tag 12 appends 256 more input words at byte 1116 of the same
+record. At least one operation must use bit 9 to select the second
+column with a zero operand field. This is valid for AND, addition,
+OR, multiplication and XOR. The two selector bits are mutually
+exclusive. Scene 14 uses the same result layout as scene 13.
+
+For binary32 arithmetic each active operation sets bit 7. Codes
+128 and 184 add and multiply by the immediate operand interpreted
+as binary32. Tag 12 also permits 640 and 696 to add and multiply by
+the second column with a zero operand field. Float chains exclude
+bit 8 and integer operations. Inputs and each separately rounded
+result must be normal or signed zero. The kernel rejects the full
+request before submission if any lane fails validation.
+
+Tags 13 and 14 use the tag 10 inputs and RGBA record with bilinear
+filtering. Tag 13 rounds the projected texel coordinates to the
+nearest 1/256 and returns scene 15. Tag 14 rounds them down to a
+multiple of 1/256 and returns scene 16. The half-texel offset and
+four clamped taps apply independently to each axis and channel.
+Other tags or record sizes fail.
+
+No addresses, GPU command streams or executable shader code
+are accepted. The agent requires local screen opt-in for operations
+2 through 4. The display copy comparison returns no pixels.
+The operating system offers no per-user isolation for these development
+diagnostics. See [deadctl](../docs/DEADCTL.md).
+
+The private NTDLL export `DeadosWlanLab(action, report, bytes)` addresses
+the first controller prepared by the [Intel 6300 lab boot](../docs/HARDWARE.md#intel-6300-local-tests).
+Action 0 accepts four-byte aligned reports of 440, 480, 512 or 544 bytes. The
+one-based slot and stopped flag are 32-bit words followed by six 72-byte
+rows. A zero firmware byte marks an unused row. The 480-byte form appends
+ten 32-bit words for test 6. These hold the initial and final queue read
+pointers, initial and final RX closed indices, GP, GP1, TX error, TX
+status and the queue and scheduler shutdown readbacks. Interpret the
+extension only when row 6 has `WLAN_SCAN_POSTED`. The 512-byte form adds
+eight 32-bit words for the last request. They give the sample count, time
+and Q4 pointer of the last good sample before a fault, first failure
+time, GP and interrupt values at failure, fault source and recovery.
+Times are microseconds since posting. The driver now samples Q4 after
+completion or the reply deadline. An earlier interrupt can leave the
+sample count at zero. Zero for the last good time can also mean only
+the pre-scan pointer was available. Fault codes 1 to 4
+mean TX status, Q4, clock and TX error respectively. Zero means no
+sampled fault. Recovery 1 means a retry succeeded before processor hold,
+2 means access was confirmed only after processor hold. Zero gives no
+recovery confirmation. None of these fields confirms a scan reply.
+The 544-byte form adds eight 32-bit words. The first two give the
+posted command size including the four-byte header and the number of
+channels completed in earlier requests. When interrupt bit 29 is set
+on that request, the remaining words give the elapsed microseconds at
+fault handling, FH interrupt status, TX error, TX status, channel 7
+credit and buffer status. Unavailable register values are all ones.
+All versions retain results across a radio reset. The report carries no frame data,
+device addresses or network names. Actions 1 through 6 run one fixed
+test, 7 checks and resets the stopped processor and 8 clears the rows.
+Actions 9 and 10 request direct listening on 2.4 and 5 GHz respectively.
+They replace row 6 and set `WLAN_SCAN_LISTEN` in the progress flags.
+For this mode, `channel` is the current or last channel, `results` and
+`expected` count completed and planned intervals, and `status` counts
+matched PHY/MPDU pairs. `WLAN_SCAN_DONE` means all intervals elapsed.
+Only a successful inventory result after shutdown contains network names.
+These actions take a null pointer and zero bytes. CMD coordinates the
+batch through separate synchronous calls. Status 0 means the request
+completed. Check each row for firmware success. Other results include 87
+for invalid arguments, 13 for a failed report copy, 50 for an unavailable
+lab, 21 for an RF block and 31 for a halted lab. A halted lab allows
+only report reads. Results are shared across processes until reboot.
+
+Actions 11 and 12 use direct listening on 2.4 and 5 GHz respectively.
+They require a four-byte aligned 52-byte WlanLookup. The first 32 bytes
+hold the name followed by its 32-bit length (1 to 32, at least one nonzero
+octet). Only the declared name is input. On a completed survey the first
+validated match supplies BSSID, channel, beacon interval in TU, capability
+and flags for the advertised RSN suites and management frame protection.
+A zero channel means no usable match. Flags also indicate multiple profiles
+or rejected matching frames. The lookup is local to this call. Row 6 and
+the normal inventory are replaced as for direct listening. An incomplete
+firmware survey returns 1117 unless a more specific lab error applies.
+
+Actions 13 and 14 extend the same per-band lookup with an opt-in
+[station table test](../docs/HARDWARE.md#intel-6300-local-tests).
+The record layout is unchanged. The WLAN_MATCH_STATION_ACK bit (512)
+requires both firmware acknowledgments and successful teardown. A
+completed survey can return status 0 with this bit clear if there was
+no eligible match. The caller must test the bit before reporting a pass.
+No station survives shutdown and the flag does not indicate association.
+
+Actions 15 and 16 use the same WlanLookup for the 2.4 and 5 GHz link
+test respectively. Bits 16 through 23 of flags contain the selected
+legacy basic rate in 500 kb/s units or zero for no compatible rate.
+WLAN_MATCH_LINK_READY (1024) requires acknowledged firmware retry tables
+and a verified empty management queue followed by clean shutdown. The
+rate alone never implies a successful test. No packet data or DMA address
+is accepted or returned.
+
+Action 17 reuses WlanLookup for the opt-in 2.4 GHz Open System client
+test. Bits 11 through 15 of flags indicate restricted (1), fresh beacon
+missing (2), missing TX completion (3), firmware TX failure (4), no AP
+reply (5), or AP response (6). For 4 and 6, bits 16 through 31 carry
+the firmware or IEEE status respectively. No rate occupies these bits
+for action 17. First check call success, a nonzero channel and the
+station and queue flags. Only state 6 with status zero after verified
+shutdown indicates acceptance. It conveys no WPA or connectivity state.
+
+Action 18 uses the same 52-byte lookup for the 2.4 GHz association
+diagnostic. States 1 through 6 describe the authentication step. State
+7 means no association TX completion, 8 TX failure, 9 no valid reply,
+10 refusal and 11 acceptance. The upper 16 bits hold firmware status
+for 8, AP status for 10 and the validated association ID for 11. Only
+state 11 after successful teardown indicates an accepted association
+response. There is no persistent link or WPA key exchange.
+
+Action 19 accepts the same 52-byte lookup and 2.4 GHz restrictions.
+It preserves the earlier failure states. After AP acceptance it returns
+state 12 for a matching first EAPOL-Key message or state 13 for a completed
+wait without one. Both retain the AID in bits 16 through 31. These states
+require the association TX completion, firmware acknowledgement of
+timing, associated RXON and the power limit, and clean radio shutdown.
+The fresh beacon must supply usable timing before the driver transmits.
+No key data or packet contents cross action 19.
+
+Action 20 adds a development-only WPA2 test. The four-byte aligned
+116-byte WlanHandshake contains a WlanLookup at offset 0, a 32-byte
+pairwise master key at offset 52 and a fresh 32-byte station nonce at
+offset 84. Each call consumes one pair of nonzero inputs. The caller
+must clear both fields on every return. After capturing a writable
+request, the service clears them before radio I/O. Only lookup results
+are published. This action accepts no arbitrary frame data.
+
+The result uses the same five-bit state at bit 11 and 16-bit value at
+bit 16. Authentication and association failures keep their earlier
+states. State 13 means no first message, 14 means message two was
+acknowledged without a verified message three, 15 reports a missing TX
+completion and 16 a failed transmission. States 13 and 14 retain the
+AID. State 15 carries the Q0 slot and 16 the firmware status. State 17
+requires a verified third message, a successful matching fourth-message
+completion and clean teardown. It returns the AID and releases the radio.
+
+Action 21 uses the same WlanHandshake input and failure reports as
+action 20. State 18 returns the AID after the fourth transmission
+completes and retains the receiver under the caller's process ID.
+Another radio operation returns 170 while the link is active. Failed
+result delivery, owner exit and link failure release the receiver.
+
+Action 22 reads a four-byte aligned 20-byte WlanLink snapshot. State
+at offset 0 is a u32 with values 0 idle, 1 associated, 2 lost, 3 RF
+blocked, 4 device fault and 5 shutdown failure. AID is a u16 at 4,
+channel a byte at 6 and byte 7 reserved zero. Saturating u32 counters
+at 8, 12 and 16 count beacons, accepted data and rejected data.
+Only state 1 indicates an active link. Action 23 takes a null pointer
+and zero length. Only the owner may disconnect an active link. Other
+callers receive 5. Neither action exports keys or packet contents.
+
+Action 24 starts the retained link's private IPv4 client on first use
+and returns a snapshot on every call. Without a lab it returns 50,
+without a link 1167 and for a different owner 5. A failed initial
+copy-out cancels the start. The four-byte aligned 44-byte WlanDhcp
+result contains six u32 fields at offsets 0 through 20 for DHCP phase,
+gateway state, offers, DHCP ACKs, acknowledged data frames and failed
+data frames. Phases 1 through 5 mean discover, request, address probe,
+bound and conflict hold. Gateway values 0 through 4 mean none, ARP,
+waiting for a reply, reachable and timeout. IPv4 address, mask, router
+and DNS occupy offsets 24, 28, 32 and 36 in network byte order. Lease
+duration in seconds is a u32 at 40. Only the bound phase publishes
+configuration. This action never installs an application route.
+
+In the 676-byte and 932-byte forms, the scan starts at byte 264. A one-based inventory
+slot identifies the first radio with a completed passive scan. Zero
+means no completed scan, distinct from a nonzero slot with zero names.
+The next three bytes give the name count (0 to 12), truncation flag and
+number of channels scanned. Each 34-byte entry contains up to 32 raw
+SSID octets followed by length and band mask (1 for 2.4 GHz, 2 for 5 GHz).
+The list is immutable for this boot. Hidden names are omitted and
+identical byte strings are merged across bands. Explorer and NETDIAG
+escape backslashes and render nonprintable or non-ASCII bytes as
+`\xHH`. Names are never used as commands or written to the boot log.
+
+The 932-byte form appends eight 32-byte startup records at offset 676.
+Each describes the latest attempted DMA firmware stage for the same
+inventory slot. Stage zero has no trace, 1 means INIT and 2 means runtime.
+Up to 16 message IDs precede the received count and stage. Command ID
+and queue index refer to the last prepared startup command. A zero reply
+ID indicates no matching response. Flags and length are from the
+response header, with length including the four-byte command header.
+Only an eight-byte reply supplies a raw response word. Its interpretation
+is command-specific. The last dword records observed result operation
+bits, including observations preceding a timeout. No scan frames or DMA
+addresses are exposed through this trace.
+
 Winsock event selection tracks read, write, accept, connect and close on
-the existing in-process IPv4 sockets. The catalogue exposes TCP and UDP.
+the in-process IPv4 sockets. Adapter-backed TCP clients can also select
+read, write, connect and close. A per-process worker checks adapter
+readiness and pending overlapped I/O while external streams need service.
+WSAAsyncSelect uses the same readiness and rearm state, delivering one
+message per enabled event to a window in the calling process. Accept
+inherits the notification target with the accepted socket's identity.
+The catalogue exposes TCP and UDP.
 A duplication ticket is valid once, in the same process, while the
 endpoint is open. The local namespace holds up to 64 service registrations
 with a single IPv4 address pair each and 32 snapshot lookups.
 Vector operations support synchronous and event-based overlapped I/O.
 Up to 64 pending transfers of at most 16 MiB each and 32 asynchronous
 address lookups are supported. Completion callbacks are unsupported.
-Address results must be released with the matching provider. The resolver
-covers numeric IPv4, local names and the installed service table. IPv6
-address formatting does not add IPv6 transport. External DNS and network
-connectivity are outside this provider.
+Address results must be released with the matching provider. IPv6
+address formatting does not add IPv6 transport. See Windows Sockets for
+the separate first-adapter IPv4 and DNS limits.
 
 WinMM exposes the existing HDA renderer as one output device when present.
 There is no capture endpoint. Waveform output accepts 16-bit stereo PCM
@@ -139,6 +516,7 @@ System and execution requests inhibit system idle, display requests inhibit
 display idle. Away mode and localized resource reasons are unsupported.
 
 Jobs support one membership per process. Children inherit membership.
+IsProcessInJob queries a live process against a specific job or any job.
 The session supports up to 16 jobs. Basic accounting, process IDs, active
 process limits and termination on last handle close are implemented.
 Lowering an active process limit to zero leaves current members running
@@ -166,6 +544,10 @@ current parent and zero policy values. Other parent selection and policy
 changes fail. A restricted DLL search can include the application folder,
 the configured DLL directory and the system folder.
 
+RegQueryMultipleValuesW can take one value in a single registry service
+call. Larger requests fail with ERROR_NOT_SUPPORTED because independent
+queries cannot supply a consistent snapshot.
+
 Native key mutation targets the same volatile profile as HKCU, under the
 current desktop token's SID. Machine hives stay read-only. Counted strings
 use the process heap for owned buffers. NT error translation covers the
@@ -175,6 +557,29 @@ available synchronization names. Volume names identify the current mount
 profile. Volume path resolution is limited to drive mounts. Size and free
 space queries are supported only on the boot filesystem. The desktop has
 one console session and an empty MSIX package catalogue.
+
+### Local diagnostics, drawing and property storage
+
+DbgHelp supports eight independent symbol sessions. The default search
+path is the current directory. With module enumeration enabled, lookups
+cover named PE exports in loaded local images. StackWalk64 follows flat
+i386 frame-pointer chains. FPO recovery, PDB and source lines, remote
+symbols, symbol servers and minidump generation are unavailable.
+
+Each DC can record up to 4096 path points for line, polygon, rectangle
+and flattened cubic segments. Painting or selecting the completed path
+consumes it. Path widening and saving an active path are unsupported.
+GdiAlphaBlend handles memory surfaces with constant or premultiplied
+alpha. Enhanced metafiles retain a validated in-memory copy up to 16 MiB.
+Unscaled playback covers pixels, moves, lines, ellipses and rectangles.
+There is no recording or printer DC. Selected TrueType faces provide
+glyph indices, ranges, advance and bearing queries, and glyph metrics.
+Uniscribe supports a single printable ASCII run with a per-font cache.
+Bitmap fonts use character codes. Complex scripts and bidi are unsupported.
+
+PROPSYS memory stores retain their own values through final release.
+Property name resolution covers a fixed set of canonical keys. Numeric
+and string comparisons do not provide general variant coercion.
 
 ## Rust support is optional
 
@@ -212,15 +617,16 @@ PROV_RSA_AES contexts with the default provider or its enumerated name.
 BCryptGenRandom accepts the system-preferred flag with a null handle or
 the RNG pseudo-handle without that flag. The
 legacy input-entropy flag is ignored. For nonempty requests, both
-CryptGenRandom and BCryptGenRandom use RDRAND directly and report failure
-if the instruction is unavailable or retries run out. This limited random
-source does not implement the Windows default provider's DRBG.
+CryptGenRandom and BCryptGenRandom use RDRAND and report failure on
+exhausted retries. Without RDRAND only private dev-lab boots with a
+provisioned, successfully rotated seed use HMAC_DRBG. This limited
+implementation does not reproduce the Windows default provider.
 SystemFunction036 (RtlGenRandom) draws from the same source. The CNG
 provider supports streaming SHA-1 and SHA-256 with private hash state.
 Open hashes survive closing the algorithm handle. HMAC, reusable hashes,
 public-key algorithms and persisted key containers remain unavailable.
 ProcessPrng uses the same source with a pointer-sized byte count. It
-reports failure if the guest CPU cannot supply randomness. Windows
+reports failure if no random source is available. Windows
 documents an unconditional success return.
 
 ADVAPI32 builds ACL headers, absolute descriptors and trustee records
@@ -232,8 +638,10 @@ up to 4096 bytes owned by LocalFree. Conversion alone does not grant
 object access or imply support for all policies at object creation.
 LookupAccountNameW resolves selected English well-known principals on
 the local system, including SYSTEM, Everyone, built-in aliases and the
-application package group. For known primary token SIDs, GetUserNameW
-returns the account name and counts the terminator. GetUserNameExW
+application package group. For known primary token SIDs, GetUserNameA/W
+return the account name and count the terminator. With a short buffer the
+ANSI call reports twice that count for the supported ASCII names, as
+observed on Windows build 26100 with code page 1252. GetUserNameExW
 supports the SAM-compatible name format. The desktop is a standalone
 workstation with no domain, workgroup or cloud join. NETAPI32 returns
 local join status and basic machine role. Remote queries, SAM account
@@ -255,9 +663,15 @@ Component, ACE and subauthority pointers borrow the source record. String
 SID conversions use LocalFree storage and support decimal subauthorities,
 hexadecimal authorities and the SDDL provider's known aliases.
 
+GetExplicitEntriesFromAclW copies ordinary access grants and denials
+and their SIDs into one LocalFree allocation. Object and audit entries are
+unsupported. The desktop has no service control manager, alternate logon
+session launcher, lookup-only job open or system TCP table snapshot.
+
 ADVAPI32 exposes provider names and types, incremental SHA-1 and
 PROV_RSA_AES SHA-256 hashes, hash value injection and retrieval, and
-legacy RC4 plaintext key blob import, export and decryption. RC4 is
+legacy RC4 session key generation, key length and algorithm queries,
+plaintext key blob import, export and decryption. RC4 is
 for legacy interoperation only. Verification contexts return NTE_NO_KEY
 for user keys and NTE_BAD_KEYSET for signing. Local Unicode event sources
 send type, category, event ID and insertion strings to the serial diagnostic
@@ -266,11 +680,20 @@ and persistent event logs are unsupported.
 
 CRYPT32 memory stores support adding encoded certificates, enumeration,
 find-any and SHA-1/SHA-256 thumbprint searches, context reference counting
-and hash properties. Local collection stores retain ordered siblings.
+and hash properties. Deletion consumes the supplied reference and removes
+the certificate from enumeration. Other references remain valid. The local
+OID table supports lookup and release of explicitly installed functions
+with a null module. Registry loading, signed CTLs, persisted NCrypt keys,
+certificate-management UI and credential prompts are unavailable.
+Local collection stores retain ordered siblings.
 Logical system stores are process-local, initially empty and volatile.
 The DER subset supports RSA and EC public keys, v3 extensions, common
 name and alternative name queries, and key and enhanced key usage.
-Binary queries parse X.509 and CMS SignedData. Signer authentication,
+Binary queries parse X.509 and CMS SignedData. File queries also extract
+the first revision 2 PKCS #7 signature from a PE certificate table up to
+16 MiB. CryptMsgGetParam returns version 1 issuer-and-serial signer records
+in caller storage. CERT_FIND_SUBJECT_CERT searches for that identity.
+These operations only inspect metadata. Native signer authentication,
 revocation checking and system trust anchors are unavailable. Issuer
 search follows at most 16 local elements. Every chain reports a partial
 chain or an untrusted root. Explicit signature checks support RSA PKCS#1
@@ -278,6 +701,17 @@ v1.5 with SHA-256. Private key acquisition can return an explicitly
 cached, caller-owned provider handle. It cannot load private keys.
 Closing a store ordinarily leaves outstanding contexts usable until
 their last reference is freed.
+
+WinVerifyTrust defaults to TRUST_E_PROVIDER_UNKNOWN. For isolated tests,
+run `python scripts/cache_authenticode.py OUTPUT FILE [FILE ...]` on a
+trusted 64-bit Windows host. Set `DEADOS_WVT_CACHE` to the absolute output
+path and pass `features=["authenticode-lab"]` to `runtime.compile_runtime`
+for a private test build. The host checks each file with the generic
+noninteractive verification action. The embedded cache accepts only
+stateless file requests with matching policy, extension, size and full-file
+SHA-256, within one hour of the check according to the guest clock.
+This assumes trusted build inputs and time. No guest chain evaluation or
+revocation refresh occurs. Do not distribute test runtimes.
 
 Data protection uses a private authenticated record format with optional
 entropy and an encrypted description. The secret lasts only for the
@@ -291,21 +725,88 @@ authentication tags. Both APIs require AES-NI and RDRAND and accept up to
 SHELL32 IsUserAnAdmin (also ordinal 680) tests enabled Administrators
 membership on the effective token.
 
+IP Helper exposes IPv4 adapter and loopback rows through GetIfTable2.
+Free the returned allocation with FreeMibTable. Interface indices, LUIDs,
+names and GUIDs identify the current adapter slots. GUIDs also incorporate
+the MAC address. Rate and traffic data are unavailable and read as zero.
+No DHCP parameter requests or lease management are available.
+DnsQuery_W accepts standard synchronous A queries, returns one address
+with zero TTL and uses DnsFree with DnsFreeRecordList for cleanup.
+
 ## Windows Sockets
 
-WS2_32 provides IPv4 stream and datagram endpoints within one process.
-It supports local bind, listen, connect and accept, blocking and nonblocking
-I/O, shutdown, readiness with up to 64 sockets per set, and selected
-socket options. Up to 256 endpoints share a process, including pending
-connections. The last WSACleanup drops all endpoints. Legacy name queries
-cover the local host, numeric IPv4 addresses and a small service table.
-No cross-process traffic, external TCP or UDP, DNS or IPv6 is available.
-Connections outside IPv4 loopback fail with WSAENETUNREACH.
+WS2_32 supports IPv4 TCP loopback across processes without an adapter.
+The kernel owns a session-wide table of 256 bound endpoints, including
+listeners and both sides of each connection. A queued connection belongs
+to the listener until accept. Closing the listener resets queued connections
+and leaves accepted streams intact. Bind accepts 127/8 or the wildcard
+address and assigns ephemeral ports in 49152?65535. Wildcard binds
+overlap every local address on that port. Concurrent overlapping TCP binds
+are rejected even with SO_REUSEADDR.
+
+Each direction has a 16 KiB receive queue. Calls may transfer fewer bytes
+than requested. Send shutdown allows queued data to drain before EOF
+and leaves the reverse direction available. Blocking waits and Winsock
+event registrations sample kernel readiness at intervals up to 10 ms.
+The process owns up to 256 socket handles before aliases. Its final
+WSACleanup closes its endpoints. Process exit also releases kernel state.
+UDP delivery remains process-local. Readiness sets hold up to 64 sockets.
+Legacy name queries cover the local host, numeric IPv4 addresses and a
+small service table.
+
+An initially unbound IPv4 stream can also connect through the first
+Ethernet adapter. Up to eight external connections and one DNS lookup
+can run at a time. Nonblocking connect reports WSAEWOULDBLOCK while
+the handshake is in progress. WSAEnumNetworkEvents reports the outcome
+in FD_CONNECT. SO_ERROR consumes the saved asynchronous socket error.
+The adapter requires a DHCP lease and the client needs the shared random
+source described above. The stream supports send, receive, peek, timeouts,
+select, WSAPoll and shutdown. It has a 4 KiB receive window and sends one
+segment at a time. No external listen, pre-bound external connect, generic
+UDP, IPv6 or cross-process socket handle transfer is available. See docs/HARDWARE.md
+for transport limits.
+
+The shared IPv4 resolver can send an ASCII A question to the DHCP DNS
+server. Numeric-only queries and reserved invalid names stay local.
+The resolver consumes one address. It has no search suffix, cache,
+DNSSEC, TCP fallback or reverse network lookup. No public Schannel or
+general HTTPS implementation is implied by the private TLS client.
+WSAPoll checks local read and write readiness, pending accepts, EOF and
+invalid descriptors. There is no out-of-band source. The if_nametoindex
+lookup is limited to the identifiers returned by GetAdaptersInfo.
+
+WinINet supports direct synchronous ANSI HTTP GET over IPv4. Responses
+must use Content-Length or close the connection and fit in 4 MiB including
+headers. Handles inherit timeouts, context and status callbacks. Closing
+a session invalidates its connections and requests. InternetCrackUrlA
+splits HTTP, HTTPS and FTP URLs without decoding. InternetCanonicalizeUrlA
+handles HTTP and HTTPS with ASCII authorities without user information,
+default port removal, path dot segments and selected escaping options.
+It preserves the query and fragment without decoding. InternetSetCookieW
+accepts simple ASCII host-only session cookies for HTTP in this process.
+TLS, proxies, redirects, asynchronous I/O, uploads, chunked responses,
+persistent cookies and wide session creation are unavailable.
+
+The limited WLDAP32 exports use the WinLDAP and WinBER C calling convention.
+There is no LDAP session, transport or message allocator. Initialization
+returns null and directory operations report errors.
+
+The offline WinHTTP profile cannot create a session. Option, callback,
+authentication and upload calls reject unsupported operations or invalid
+handles. SSPI exposes a version 1 ANSI table with no packages.
+No credential vault, password-protected key import or
+CNG cipher and key agreement provider is available. The default certificate
+chain query supports the basic parameter block, current time and local
+issuer search without usage constraints. Every root remains untrusted.
+A chain result alone does not establish TLS authentication.
 
 ## COM and Automation
 
 OLE32 supports per-thread initialization counts, STA/MTA exclusion,
 task memory, GUIDs and same-thread in-process multiple-use factories.
+CoGetMalloc shares the shell task allocator. External locks retain local
+COM objects until unlock or thread apartment teardown. Remote object
+disconnection and OLE clipboard rendering are unavailable.
 CoGetApartmentType distinguishes the first STA, secondary STAs and
 explicit or implicit MTA membership. CoIncrementMTAUsage supports up to
 64 outstanding process-wide cookies. CoDecrementMTAUsage releases a cookie
@@ -313,6 +814,9 @@ on any thread. Neutral and application STAs are
 unsupported. CoRegisterMessageFilter retains one filter per STA, transfers
 the old reference on request and releases the filter on teardown.
 There is no cross-apartment call dispatcher to invoke the filter.
+CoGetObjectContext exposes IUnknown and IContextCallback for explicitly
+initialized threads. Callback dispatch requires the original thread and
+the same live context. There is no marshaling to another apartment.
 Class monikers accept the clsid:GUID: syntax without bind options.
 Each apartment has 16 registrations and 32 local drop-target slots.
 Registration retains the interface until revocation or cleanup.
@@ -366,6 +870,10 @@ The desktop supports the canonical DPI contexts on a single virtual
 96-DPI panel. Awareness is selected once per process. GetSystemMetricsForDpi
 scales the classic caption, menu, button, icon, scrolling and minimum
 size metrics. The screen and fixed frame strokes retain their dimensions.
+AdjustWindowRectExForDpi uses those caption and menu metrics. SHCORE
+exposes the same monitor and awareness calls as the scaling API set.
+EnableNonClientDpiScaling accepts per-monitor-aware top-level windows
+during WM_NCCREATE on the GUI thread. The display stays at 96 DPI.
 Thread overrides,
 manifest DPI selection, different per-monitor scale factors and physical
 density measurements are unsupported. The BIOS power profile cannot
@@ -380,6 +888,9 @@ request returns E_NOTFOUND. EnumAudioEndpoints returns a snapshot of
 matching devices, including an empty collection for capture. GetId returns
 a caller-owned opaque string. GetDevice reopens the logical analog endpoint
 by that ID. Free returned ID strings with CoTaskMemFree.
+OpenPropertyStore supports read-only access to the friendly name, device
+description, interface name, form factor and native format. Strings and
+format blobs are caller-owned and released with PropVariantClear.
 Activate supports IAudioClient. GetMixFormat
 returns caller-owned WAVEFORMATEXTENSIBLE PCM allocated with CoTaskMemAlloc.
 
@@ -394,6 +905,12 @@ an event with SetEventHandle before Start. While running, the device signals
 it at most once per 10 ms when at least 480 device frames are free. The
 kernel retains a reference until replacement, stream close or process exit.
 Other stream flags and sample formats are unsupported.
+IAudioStreamVolume supplies two independent linear gains from zero to one.
+Click the taskbar speaker for a vertical volume slider and Mute checkbox.
+The arrow keys adjust the level and Space toggles mute. Right-clicking the
+speaker offers preset levels. Changes apply to new packets, leaving samples
+already queued for DMA unchanged. The master setting belongs to the
+controller and resets at boot.
 Initialize provides 100 to 1000 ms of capacity. GetBufferSize and
 GetCurrentPadding report frames at the client rate. IAudioRenderClient
 permits one outstanding packet. ReleaseBuffer accepts the full reservation,
@@ -418,6 +935,10 @@ and [render packets](https://learn.microsoft.com/en-us/windows/win32/api/audiocl
 
 ## Shell path utilities and RPC UUIDs
 
+The local profile maps CSIDL_COMMON_APPDATA and FOLDERID_ProgramData
+to ProgramData at the system drive root. Folder creation and existence
+checks follow the same flags as the other physical folder lookups.
+
 SHLWAPI IsOS reports the local NT workstation profile. QISearch uses
 the first table entry for IUnknown and retains successful results.
 SHLWAPI supplies the selected legacy `MAX_PATH` path operations, string
@@ -426,7 +947,10 @@ ANSI file-URL conversion. File and directory tests query the shared file
 provider with caller-width NT attributes. The string comparison profile
 covers simple English and Latin ordering. Locale-specific collation, DBCS
 paths and general URL canonicalization remain outside this profile.
-`IsCharSpaceW` is also exported at ordinal 29.
+StrCmpLogicalW compares ASCII digit runs by value, then by leading
+zero count. SHCreateMemStream and IsCharSpaceW are also exported at
+ordinals 12 and 29. SHAutoComplete has no completion source. SHDeleteKeyW
+shares the registry provider's recursive deletion limit.
 PathMatchSpecW compares the full supplied name against semicolon-separated
 patterns within the legacy path bound. It skips leading spaces in each
 pattern and supports DOS star, question mark and extension matching.
@@ -472,6 +996,10 @@ handle. Explicit security descriptors remain unsupported.
 The desktop environment publishes USERPROFILE, APPDATA and LOCALAPPDATA
 for the Default profile. The corresponding Shell paths can be used for
 writes when a writable system data volume supplies those directories.
+ExpandEnvironmentStringsA/W preserve unknown variables. The ANSI call
+uses Windows-1252. As observed on build 26100, its size query and short
+buffer result include one extra byte beyond the terminated text. Success
+returns the actual byte count including the terminator.
 
 ## Temporary files and legacy file seek
 
@@ -536,6 +1064,11 @@ holds no such handle. When other handles share delete access, Windows
 removes the name at once; DeadOS keeps it pending until the last handle
 closes, as `DeleteFileW` does.
 
+CreateFileW accepts [FILE_FLAG_OPEN_REPARSE_POINT](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+on ordinary files. The supported volumes expose no reparse points, so the
+same lookup and sharing checks apply. The combination with CREATE_ALWAYS
+remains unsupported.
+
 CreateFileW supports FILE_FLAG_DELETE_ON_CLOSE on writable regular files.
 The requesting open includes DELETE access. Compatible readers can still
 open with FILE_SHARE_DELETE until the final copy of the requesting handle
@@ -583,7 +1116,9 @@ the destination handle. Stop retains the partial destination. Both abort
 with `ERROR_REQUEST_ABORTED` when cleanup succeeds. Restartable copies
 and `CopyFile2` progress callbacks remain unsupported.
 
-`MoveFileW` and `MoveFileExW` support same-volume renames. A destination
+`MoveFileW` and `MoveFileExW` support same-volume renames. MoveFileExA
+and FileRenameInfo share this path. The handle form requires a null root
+and a terminated path inside the supplied record. A destination
 collision without replacement gives `ERROR_ALREADY_EXISTS`. DOSFS renames
 a directory and its descendants in one root update. An open descendant
 blocks the move. File replacement requires a closed, writable target.
@@ -593,7 +1128,7 @@ and metadata updates.
 
 ## Operating system version
 
-`GetVersionExA/W`, `GetVersion` and `VerifyVersionInfoW` apply the main
+`GetVersionExA/W`, `GetVersion` and `VerifyVersionInfoA/W` apply the main
 executable's embedded process manifest (RT_MANIFEST 1). Without a Windows 8.1
 or Windows 10 `supportedOS` entry, a newer system reports 6.2.9200. A Windows
 8.1 entry reports 6.3.9600. A Windows 10 entry reports the real version.
@@ -610,9 +1145,9 @@ record faults.
 
 `VerSetConditionMask` sets bit 63 in every nonzero result. The highest
 requested type bit selects the condition slot. The x86 and AMD64 entries
-differ beyond bit 63, as on NT 10. `VerifyVersionInfoW` reports
+differ beyond bit 63, as on NT 10. `VerifyVersionInfoA/W` report
 `ERROR_OLD_WIN_VERSION` for an unmet request and `ERROR_BAD_ARGUMENTS` for an
-invalid one. It checks the suite with AND or OR, then product type, platform,
+invalid one. They check the suite with AND or OR, then product type, platform,
 and build. Major, minor and service-pack numbers compare as one ordered
 version. A zero condition mask compares every field with condition zero.
 
@@ -703,6 +1238,10 @@ private assemblies. Shared assembly stores, policies and redirects are unsupport
 An absolute LoadLibraryExW request with LOAD_WITH_ALTERED_SEARCH_PATH
 uses the top DLL's directory in place of the executable directory when
 searching for dependencies. The substitution ends before initialization.
+LOAD_LIBRARY_SEARCH_DEFAULT_DIRS alone searches the application directory,
+configured user DLL directory and system directory for the requested
+basename and its dependencies after private assembly resolution. It does
+not add the current directory or PATH or change the process search policy.
 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR combined with LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
 requires an absolute name. After private assembly resolution the dependency
 search uses the DLL directory first, then the application directory, the
@@ -740,10 +1279,13 @@ The loader does not process the delay-import directory. As on Windows, the
 image's linked helper resolves a delay-loaded import on its first call through
 LoadLibraryExW and GetProcAddress, including the helper's missing-module path.
 
+The loader supports 96 images per process and 4,096 imports per image.
 Executables and DLLs can carry a PE static TLS directory. Each thread has
-a 32-slot vector at TEB.ThreadLocalStoragePointer (0x58 on AMD64 and 0x2c
+a 96-slot vector at TEB.ThreadLocalStoragePointer (0x58 on AMD64 and 0x2c
 on I386). Each block starts with the relocated template and ends in zero
-fill. Startup assigns slots in initialization order. LoadLibrary assigns
+fill. Startup assigns slots in image load order, starting with the
+executable when it has a TLS template. The dependency order still
+governs initialization callbacks. LoadLibrary assigns
 stable slots to new modules and initializes every live thread before the
 first process-attach callback. Existing threads receive no retroactive
 thread-attach notification. TLS callbacks precede DllMain. Detach and
@@ -770,7 +1312,36 @@ static TLS, and an unknown handle fails with ERROR_MOD_NOT_FOUND. Windows
 thread leaves through ExitThread, DLLs receive DLL_THREAD_DETACH and the
 process ends without a DLL_PROCESS_DETACH pass.
 
+## Legacy desktop services
+
+Timer queues support the default queue, 32 explicit queues and 64 timers per
+process. Callbacks for one timer run serially. Individual timer deletion can
+signal a completion event. Queue deletion supports a null handle or a blocking
+wait. Directory change notifications use up to 32 waitable events per process.
+Each owns a directory handle and an overlapped read. FindNextChangeNotification
+rearms after completion and FindCloseChangeNotification cancels a pending read
+before releasing its storage. TerminateThread supports same-process threads.
+
+PropertySheetW hosts up to seven pages in a modal tabbed dialog. Wizard and
+modeless sheets are unsupported. SetMapMode supports MM_TEXT. AddFontResourceExW
+uses immutable TrueType files with private and non-enumerable flags. The
+automation numeric parser uses English decimal conventions and rounds ties
+to even. AcceptEx and GetAcceptExSockaddrs use the provider's local IPv4 TCP
+transport and event-based overlapped I/O.
+
+DirectSoundCreate8 exposes a software playback ring for 16-bit stereo PCM on
+the HDA output. Lock and Unlock support wrapping writes. Frequency conversion
+uses nearest samples. Simultaneous mixing, 3D audio, effects and position
+notifications are unsupported. SoftGL shares one color plane across supported
+read buffers. glGetFloatv includes fixed-function matrices and current state.
+
 ## Stack growth and selected C runtime contracts
+
+For I386 images the primary thread reserves at least 256 KiB. Worker creation
+uses the original PE sizes. When a commit request reaches the image reserve,
+the worker reserve rounds up in MiB units. This also applies when the request
+defaults to a PE commit equal to the reserve. These small-stack rules reflect
+[Windows build 26100 WOW64 observations](../docs/audits/project64.md).
 
 Each thread retains its PE reservation and initial commitment separately. A
 user-mode nonpresent read/write of the next adjacent stack page can commit one
@@ -786,7 +1357,8 @@ The owned msvcrt DLL exposes actual writable `_commode`, `_fmode` and
 entry that initializes `_wcmdln` from this process's command line before client
 entry and clears it during detach. The raw zero defaults for the two mode
 globals match the selected native legacy msvcrt contract, tested with a fresh
-authored PE. CRT stream/file functions are not yet exported.
+authored PE. The narrow command line and initial environment are available
+through `_acmdln` and `__initenv` from process attach until detach.
 
 `_initterm` invokes non-null constructors in the caller's half-open table.
 `_initterm_e` also stops and returns the first nonzero initializer result.
@@ -797,8 +1369,29 @@ keeps unmatched patterns, and preserves each path prefix. Sorting follows the
 file provider's selected ASCII case-insensitive namespace. Repeated calls
 replace argv and retain the owned first-call environment snapshot. Returned
 arrays are NUL-terminated pointer tables; allocation failures report errno.
-The startup descriptor sets the queryable new-handler mode. CRT malloc/new
-and their failure-handler policies are not yet exported.
+The startup descriptor sets the queryable new-handler mode. `__getmainargs`
+uses the same parser with ANSI conversion and returns the initial environment.
+`_putenv` updates the process environment and replaces the snapshot used by
+`getenv`. The process heap backs malloc, calloc, realloc and free. C++ new
+and allocation failure callbacks remain unsupported.
+
+The AMD64 CRT has 64 stream slots including three borrowed standard handles.
+CRT-opened files own their handles until close or detach. Disk streams use
+lazy 8 KiB read-ahead unless setvbuf supplies a different size, a caller
+buffer or unbuffered mode. Large binary reads can bypass the buffer. Raw
+bytes are buffered before CRLF and Ctrl-Z processing on text streams.
+Position queries and relative seeks account for unread bytes, text lookahead
+and one byte of pushback. Only read-only files opened for reading reuse a
+buffer across seeks. Borrowed standard handles and descriptor reads do not
+initiate read-ahead. Stream close releases CRT allocations and leaves caller
+buffers alone. `_fdopen` accepts existing CRT slots only. File searches and
+metadata use the Win32 namespace.
+
+Formatting and scanning cover selected integer, floating, string and character
+conversions with AMD64 variadic arguments. Output is staged in memory. The
+printf family excludes `%n` and limits floating precision to 1024 digits.
+Character classification uses the single-byte C locale. Calendar conversion
+uses the guest's UTC clock. CRT error, locale and signal state is process-wide.
 
 `atexit` and `_onexit` own a fallible, heap-backed callback queue. Full cleanup
 runs it in reverse registration order and accepts registrations during a
@@ -819,10 +1412,19 @@ GetEnvironmentStringsW returns an independently allocated snapshot which remains
 valid across environment changes, and FreeEnvironmentStringsW releases it. CRT
 startup uses those ABI calls rather than private process-parameter access.
 See [the CRT provider](msvcrt/README.md) for its build and ownership boundary.
-CRT buffered streams and general C/C++ exception contracts remain unimplemented.
+General C/C++ exception support remains incomplete.
 These conventional DLL contracts are independent of opt-in Rust startup helpers.
 
 ## Current compatibility profile
+
+ANSI Toolhelp process enumeration and PSAPI EnumProcesses use the existing
+process snapshot provider. EnumProcesses reports bytes copied and closes
+its private snapshot. The ANSI console title, input and rectangular output
+adapters use OEM 437. FlushConsoleInputBuffer clears pending input on the
+owned console. IsDBCSLeadByteEx uses the admitted code page's lead-byte ranges.
+The multimedia timer reports periods from 1 to 1,000,000 ms. ExtractIconExW
+counts PE icon groups and extracts small icons within the existing 16 by 16
+DIB profile. Large icon output and standalone ICO files remain unsupported.
 
 GetModuleFileNameW and GetModuleFileNameA return the retained module path,
 including the main executable; the A form converts it through the ANSI code
@@ -924,10 +1526,12 @@ require PROCESS_VM_OPERATION. Queries require PROCESS_QUERY_INFORMATION as
 specified by the public VirtualQueryEx contract; query-limited-only handles
 are not admitted by this initial profile. The caller receives a 28-byte
 I386 or 48-byte AMD64 basic information record and a native-width length.
-The current process can seal writable PE data as read-only and restore
-read-write access. Clean copy-on-write aliases become private before the
-change. Immutable image frames, managed stacks, resource views and system
-data keep their existing permissions. Loader-owned image allocation protection reports DeadOS's
+The current process can switch committed non-executable PE data between
+read-only and read-write access. Clean aliases become private before the
+change. DeadOS currently reports PAGE_READWRITE immediately for detached
+data, even before the first write. The original shared frames, executable
+pages, managed stacks, resource views and system data keep their existing
+permissions. Loader-owned image allocation protection reports DeadOS's
 loader policy; native SEC_IMAGE views report PAGE_EXECUTE_WRITECOPY. Guard, private-memory
 PAGE_WRITECOPY protection and cache modifiers remain unsupported; data-section
 copy-on-write views and optional private paging are described below.
@@ -956,7 +1560,10 @@ working-set/commit accounting, kernel-buffer copies and multi-CPU access.
 CreateFileMappingW/OpenFileMappingW, MapViewOfFile/MapViewOfFileEx,
 UnmapViewOfFile and FlushViewOfFile use the shared section owner behind
 NtCreateSection/NtOpenSection/NtMapViewOfSection/NtUnmapViewOfSection.
-AMD64 CreateFileMappingW accepts noninheritable security attributes with
+The section service captures names, absolute descriptors, handles, base
+addresses and sizes using the calling process's pointer width. The file
+offset and the maximum section size remain 64-bit on both architectures.
+CreateFileMappingW accepts noninheritable security attributes with
 an absolute descriptor using the default owner and group, no SACL, and
 an explicit DACL of up to 512 bytes. The kernel captures and validates
 ordinary allow and deny entries at creation. The initial handle gets its
@@ -1047,7 +1654,9 @@ extension failure reports STATUS_SECTION_NOT_EXTENDED.
 
 NtQuerySection is exported through the shared NTDLL provider. It requires
 SECTION_QUERY (1) on a real section handle, not a mapping address or
-file handle. The supported x64 classes are:
+file handle. The i386 provider currently supports SectionBasicInformation
+only, using a 16-byte record and a four-byte return length. The supported
+x86_64 classes are:
 
 | Class | Record size | Returned fields |
 | --- | ---: | --- |
@@ -1163,10 +1772,12 @@ flushes inspect only resident backing pages. Section/file growth reserves
 additional capabilities transactionally, and teardown releases both unused
 charges and residents. File-backed sections and views can span up to
 32 MiB on FAT32 and 8 MiB on FAT12/16, exFAT and NTFS. Read-only mappings
-of immutable boot files can span up to 32 MiB. Anonymous sections support
+of immutable boot files can span up to 96 MiB. Section backing metadata
+uses one supervisor frame per 128 pages, allocated on growth and returned
+on rollback or final release. Anonymous sections support
 up to 8 MiB within the shared commitment budget. DOSFS sections remain at 1 MiB.
-There are up to 96 live section objects, 96 backing objects, 192
-views per process, and 16384 global shared-record slots including system
+There are up to 256 live section objects, 256 backing objects, 192
+views per process, and 49152 global shared-record slots including system
 data. Reservations consume a shared-record slot and RAM commitment but
 not a resident PFN; an admitted full view still needs available page-table
 space, and COW views need their own private commitments.
@@ -1191,7 +1802,7 @@ OS-data mappings remain intact until root retirement. CPU translation
 retirement is unchanged (AP join, non-PCID roots); hardware Accessed and
 Dirty bits do not have long-lived mutable Rust aliases.
 
-Each process can track 512 virtual address regions, shared among images,
+Each process can track 2,048 virtual address regions, shared among images,
 stacks, process data, mapped views and private reservations.
 The current owner-directory ceilings are 1024 hardware table descriptors
 and 6144 logical metadata groups (at most 393216 leaves, or 1536 MiB,
@@ -1714,7 +2325,9 @@ dependency is used.
 GetProcessHeaps enumerates the default heap and up to 32 live private heaps.
 HeapCreate uses independent, page-backed segment lists. A nonzero maximum
 commits the full rounded size at creation. Growable heaps add segments.
-Executable heaps and exception-on-failure flags are unsupported. The provider
+HeapCreate, HeapAlloc and HeapReAlloc support HEAP_GENERATE_EXCEPTIONS.
+On allocation failure the provider releases its heap guard before raising
+STATUS_NO_MEMORY. Executable heaps remain unsupported. The provider
 retains internal serialization even when a caller supplies HEAP_NO_SERIALIZE.
 HeapLock is recursive per thread and per heap. HeapDestroy rejects the
 default heap and releases all segments of a private heap.
@@ -1762,14 +2375,31 @@ token lacks the symbolic link creation privilege.
 
 Anonymous pipes use up to 16 independent 4 KiB byte queues, with separate
 read and write handles. Synchronous ReadFile and WriteFile retry empty and
-full queues at millisecond intervals. PeekNamedPipe copies without consuming.
+full queues at millisecond intervals. NtReadFile and NtWriteFile share
+these queues for synchronous transfers without an event, APC, offset or key. PeekNamedPipe copies without consuming.
 Duplicate handles keep their endpoint alive. These anonymous endpoints do
 not support overlapped transfers or custom security descriptors.
 
-Local named pipes support up to 16 instances per desktop session with
+NUL is a synchronous character endpoint. Reads return zero bytes and
+writes discard the supplied bytes. Handles support inheritance and duplication.
+
+The native pipe directory supports handle-relative, unnamed byte streams.
+NtCreateNamedPipeFile accepts one asynchronous server instance with
+a relative timeout. NtOpenFile connects a synchronous client through the
+server handle. ReadFileEx and WriteFileEx on overlapped pipes ignore
+hEvent and reserve a callback slot on the submitting thread. Immediate
+errors suppress the callback. Completion and cancellation use the same
+alertable waits as user APCs. Completion-port bindings are excluded.
+
+Local named pipes support up to 48 instances per desktop session with
 same-user access, byte or message mode, synchronous or overlapped I/O,
 transaction replies and handle-specific read modes. The namespace folds
-ASCII case. Each direction holds up to 64 KiB and 64 message boundaries.
+ASCII case. NtQueryObject reports File and counts handles to each pipe
+endpoint separately across processes. Named instances retain their server
+spelling under \Device\NamedPipe\. Unnamed and detached endpoints have no
+reported name. Windows pointer-count bias and disconnected name errors
+are outside this subset. Each direction holds up to 64 KiB and 64 message
+boundaries.
 Larger individual writes fail. A server may supply a self-relative security
 descriptor with default ownership and an ordinary DACL up to 512 bytes.
 The kernel captures this policy for client and additional instance opens.
@@ -1777,11 +2407,15 @@ Only an absent SACL or a single untrusted label with no policy bits is
 supported. Other mandatory policies, remote paths, impersonation and
 remote collection limits are unavailable.
 
-There are 16 completion ports with 128 packets apiece and 64 outstanding
+There are 128 completion ports with 128 packets apiece and 64 outstanding
 requests per session. A duplicated file end shares its association, key
 and notification flags. A request retains its event until completion or
 cancellation. Bit zero of the event handle suppresses port delivery.
-Disk transfers at explicit offsets finish inline. Port waits poll at
+Disk transfers at explicit offsets finish inline. A synchronous disk handle
+also accepts an OVERLAPPED byte offset and publishes the event, byte count
+and status without acquiring a port association. GetQueuedCompletionStatusEx
+waits for the first packet and drains available packets up to capacity.
+Port waits poll at
 millisecond intervals and do not implement worker concurrency throttling
 or file-handle signaling. An event can be supplied for an explicit wait.
 
@@ -1800,8 +2434,9 @@ width and mismatched framing, without physical baud-rate pacing. DeviceIoControl
 supports serial baud and timeout queries and updates, modem status, and
 FSCTL_GET_COMPRESSION on uncompressed files. Unsupported control codes fail.
 
-LockFileEx and UnlockFileEx support synchronous disk handles with an offset
-in OVERLAPPED and a null event. Up to 128 byte ranges share the session.
+LockFile and UnlockFile support synchronous disk handles. LockFileEx
+and UnlockFileEx accept an offset in OVERLAPPED and a null event.
+Nonempty unsigned byte ranges can extend through the last 64-bit offset. Up to 128 byte ranges share the session.
 Locks belong to an open description and disappear on its final close.
 Read and write requests check overlapping ranges before transfer. A mapped
 view does not take this path. Blocking lock acquisition retries on contention
@@ -1853,6 +2488,10 @@ the same user by PID or parent. Attached writers share a 4096-unit output
 queue serviced by the window owner, and writes can be short. Closing the
 host detaches its clients. The display is windowed. The host retains input,
 editing and screen buffer access. Changing the code page is unsupported.
+A console-subsystem child on the interactive desktop joins the parent's
+console for output unless detached or given explicit standard handles.
+GetConsoleProcessList reports membership. CMD waits for attached commands,
+services the window and collects the exit status. START runs independently.
 
 The console's keyboard queue supports event counts, OEM peeks, UTF-16
 reads and record injection on its GUI thread. Up to 16 control handlers
@@ -1897,7 +2536,8 @@ actions. Default and unmapped cases continue the search; ignore and handled
 cases can continue execution. Callback resets, floating subcodes, nested public
 exception-pointer state and final DLL unload/reload are tested against native
 Windows. abort invokes a registered SIGABRT callback before its fallback error
-path. Asynchronous console events and raise remain unsupported; per-thread CRT initialization is not yet implemented.
+path. `raise` dispatches supported signals synchronously. Asynchronous console
+events and per-thread CRT initialization remain unsupported.
 
 __C_specific_handler uses the public C scope-table format for filters and
 finally callbacks. A positive filter result performs an actual targeted unwind
@@ -1917,9 +2557,12 @@ state, including all XMM registers. RtlLookupFunctionEntry searches the actual
 mapped image's PE exception directory by binary search. It validates the
 matching entry independently of unrelated ranges. An unloaded DLL no
 longer supplies an entry. For AMD64 code outside the image catalogue,
-RtlAddFunctionTable retains up to 128 sorted, nonoverlapping tables of
-version-1 entries. The caller owns the entries through RtlDeleteFunctionTable.
-Unwind history caching and callback tables remain unsupported.
+RtlAddFunctionTable and RtlAddGrowableFunctionTable share 128 registrations.
+Each table holds sorted, nonoverlapping entries. Growable tables may start
+empty. RtlGrowFunctionTable publishes an increased prefix within the declared
+capacity and address range. Callers retain the storage and keep published
+entries stable until RtlDeleteFunctionTable or RtlDeleteGrowableFunctionTable
+respectively. Unwind history caching and callback tables remain unsupported.
 
 RtlVirtualUnwind interprets validated version-1 x64 metadata: partial prologues,
 small/large allocations, frame registers, integer/XMM saves, machine frames and
@@ -1983,9 +2626,10 @@ CreateProcessA converts application, command line, current directory and
 ANSI environment strings through Windows-1252. CREATE_UNICODE_ENVIRONMENT
 passes a UTF-16 block through unchanged. Both A and W use the common
 4096-unit environment limit. STARTF_FORCEOFFFEEDBACK keeps the ordinary
-cursor. STARTF_USESHOWWINDOW admits SW_SHOWNORMAL, supplied on the first
-ShowWindow call and on SW_SHOWDEFAULT. STARTF_USESTDHANDLES supports
-three null standard handles. CREATE_SUSPENDED holds the initial thread
+cursor. STARTF_USESHOWWINDOW admits SW_HIDE and SW_SHOWNORMAL, supplied on
+the first ShowWindow call and on SW_SHOWDEFAULT. STARTF_USESTDHANDLES supports
+null handles and inheritable handles selected for the child. Output and
+error may refer to a single listed handle. CREATE_SUSPENDED holds the initial thread
 until resume. DETACHED_PROCESS uses the existing detached startup path.
 The W path accepts a named noninteractive station and desktop of up to
 255 UTF-16 units. The first connection resolves the pair and checks both
@@ -1996,8 +2640,9 @@ With EXTENDED_STARTUPINFO_PRESENT and bInheritHandles set, an explicit
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST selects up to 32 distinct inheritable
 handles. The child retains the same numeric slots, granted access and
 flags for objects supported by DuplicateHandle. A failed transfer unwinds
-earlier copies before cancelling the unpublished process. Blanket
-inheritance and redirection of standard handles remain unsupported.
+earlier copies before cancelling the unpublished process. Without a
+handle list, bInheritHandles selects all inheritable handles within the
+same limit. Unredirected console children can share the parent console.
 PROC_THREAD_ATTRIBUTE_JOB_LIST accepts one job for a parent outside a
 job. Membership is installed before initial dispatch.
 
@@ -2022,7 +2667,9 @@ thread. One-shot requests reset idle timers. Exit releases outstanding
 requests, and explicit shutdown remains independent. This profile has no
 automatic suspend or display blanking policy. Away mode is unsupported.
 InitializeSListHead initializes aligned 8-byte I386 and 16-byte AMD64
-headers. This does not add interlocked list operations.
+headers. Push, pop and flush operate on the full header. Pop and flush
+serialize removals within a process to protect the next pointer during
+ownership transfer. Lists shared between processes are unsupported.
 Drive-qualified executable and module names now use the same file namespace
 and mount admission as ordinary file opens. A mounted D: through K: volume can
 supply an AMD64 process image, its current directory, startup dependencies
@@ -2145,7 +2792,7 @@ trees, custom thread security attributes and fully synchronized CRT
 state remain unsupported.
 DllMain thread notifications and loader serialization follow the module
 loading contract. Initial stack commitments or reservation sizes are supported
-within the bounded stack and mapping capacities (eight live processes, 112
+within the bounded stack and mapping capacities (12 live processes, 160
 total live threads, including one process and thread for the compositor).
 Worker code should use the implemented native/Win32
 memory, file and process/thread contracts; this is not a general thread-safe
@@ -2168,16 +2815,18 @@ process/thread objects and the implemented dispatcher types. Wait-any selects
 the lowest ready index, wait-all first checks every distinct object then commits acquisition
 atomically, and zero/finite/infinite waits use the scheduler. A wait owns
 counted references until completion, timeout or thread retirement. The
-process handle table admits 384 handles and the dispatcher store 256 objects.
-The desktop session supports 112 live threads and 128 thread objects,
-including objects retained by handles after thread exit.
+process handle table admits 5,120 handles and the session dispatcher store
+admits 6,144 objects. The session can retain 256 open file descriptions.
+The desktop session supports 160 live threads and 192 thread objects,
+including objects retained by handles after thread exit. Each job still admits
+at most eight members, matching the capacity of its process ID snapshot.
 Same-process QueueUserAPC checks the thread handle's THREAD_SET_CONTEXT access
 and queues up to 16 callbacks per thread. An alertable Ex wait delivers queued
 callbacks FIFO in the target thread and returns WAIT_IO_COMPLETION before
 consuming a signaled object. New workers deliver pre-start callbacks after
 loader initialization. Exiting threads discard their queue. Cross-process
-APCs, I/O-completion APCs, absolute NT wait times, custom synchronization
-security attributes and blanket handle inheritance remain outside this profile.
+APCs, absolute NT wait times and custom synchronization security
+attributes remain outside this profile.
 
 Waitable timers share the dispatcher store and named-object namespace. They
 support manual and synchronization reset, relative or absolute UTC due times,
@@ -2209,6 +2858,8 @@ work, waits and timers accept the default callback environment. Each object
 uses one worker, with a second worker for work submissions when capacity
 permits. Workers hold references through callback return, including deferred
 DLL release. Closing a public handle does not wait for executing callbacks.
+CallbackMayRunLong reports whether another worker on that object is
+available. Custom pools and memory pressure notifications are unsupported.
 
 FLS provides 127 indexes across up to 64 active threads and suspended
 fibers. Thread conversion preserves FLS values. Cooperative switches save
@@ -2222,8 +2873,12 @@ EncodePointer and DecodePointer share a process-local key.
 Without hardware random support the fallback only provides obfuscation.
 
 I386 workers enter with a caller-width stack frame and independent TEB32,
-and share the process PEB32. Dynamic TLS allocates up to 1088 process indexes with independent per-thread
-values, clearing live slots on free and on new-thread creation. TlsGetValue
+and share the process PEB32. Dynamic TLS allocates up to 1088 process indexes
+with independent per-thread values, clearing live slots on free and on
+new-thread creation. The first 64 values use the TEB's TlsSlots array at
+0x1480 on AMD64 and 0xe10 on i386. The two-page AMD64 TEB is separate from
+process parameters and static TLS. The remaining 1024 values have private
+per-thread storage without a user-visible expansion array. TlsGetValue
 sets last error to zero on success. PE static TLS follows the module loading
 contract above. GetThreadErrorMode and SetThreadErrorMode own
 independent per-thread state (initial zero, valid mask 0x8003), while the
@@ -2335,7 +2990,8 @@ input. A successful call leaves the last error unchanged.
 
 The mounted system namespace has a shared 8192-node budget. Writable data buffers,
 handles, loaded-image tables and individual object pools retain separate bounds.
-The writable data-volume format has 16 records.
+The writable [DOSFS data volume](../docs/HARDWARE.md) has 16 records by
+default or 30 when created with `--files 30`.
 
 ## Shared OS data
 
@@ -2505,6 +3161,16 @@ WM_WINDOWPOSCHANGED, WM_MOVE or WM_SIZE.
 A failed DeferWindowPos discards its batch. Callback side effects are
 outside the placement transaction.
 
+For ordinary top-level windows owned by the caller's GUI thread, ShowWindow
+sends WM_WINDOWPOSCHANGED synchronously after a visibility transition
+with SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SW_SHOW or SW_SHOWNA.
+The callback receives the current bounds and the show or hide flag.
+Top-level popups receive initial WM_SIZE and WM_MOVE after WM_CREATE.
+Ordinary overlapped windows defer the pair until first shown unless
+a size change has already supplied the dimensions. Hiding and showing
+the same window does not repeat the initial pair.
+The full Windows notification sequence and Z-order hints remain incomplete.
+
 LISTBOX accepts LBS_NODATA with LBS_OWNERDRAWFIXED and without LBS_SORT
 or LBS_HASSTRINGS. LB_SETCOUNT changes the virtual row count.
 The parent measures and draws rows. WM_SETREDRAW controls redraw.
@@ -2550,8 +3216,11 @@ MessageBoxIndirectW accepts strings and resource IDs within MessageBoxW's
 profile. Custom icons, callbacks and language selection remain limited.
 
 LoadAcceleratorsA/W retains up to 32 distinct PE tables of up to 64 KiB
-each for the process lifetime. TranslateAcceleratorW sends WM_COMMAND
-for matching keys. System menu accelerators are outside this profile.
+each for the process lifetime. CreateAcceleratorTableA owns a separate
+copy in one of 32 dynamic slots. CopyAcceleratorTableA accepts both kinds
+of tables. DestroyAcceleratorTable releases dynamic tables only.
+TranslateAcceleratorA/W sends WM_COMMAND for matching keys.
+System menu accelerators are outside this profile.
 wsprintfA/W use the C variadic convention and Windows-1252 for narrow
 text. The formatter caps output at 1024 units plus the terminator. Callers
 must supply enough space. Overlong cross-encoding fields can differ from
@@ -2602,6 +3271,9 @@ and hotkeys. Worker queues support posted messages and HWND timers. Synchronous
 foreign sends are unsupported. Hooks are limited to 32 GUI-thread WH_GETMESSAGE and
 WH_MSGFILTER callbacks. ShowWindowAsync queues local show requests.
 SetActiveWindow and BringWindowToTop use the foreground activation rules.
+A new foreground owner queues WM_ACTIVATEAPP for both applications'
+top-level windows on their primary queues. The other thread ID comes
+from the window creator. Child and message-only windows are excluded.
 GetWindowDC and GetDCEx support owned windows and the DCX_WINDOW and
 DCX_CACHE flags. External clipping regions are unsupported.
 
@@ -2663,7 +3335,9 @@ BI_RGB or bottom-up BI_RLE8. It returns a caller-owned display bitmap.
 File loading, scaling and LR_CREATEDIBSECTION for bitmaps are unsupported.
 
 The runtime supports 64 memory DCs and 192 bitmap slots per process,
-including each DC's initial monochrome bitmap. A bitmap can be selected
+including each DC's initial monochrome bitmap. Contending threads retry
+bitmap table access for up to one second. Reentry and sustained contention
+return ERROR_BUSY. A bitmap can be selected
 into one DC at a time. Deleting the DC releases its stock bitmap and
 leaves caller-owned bitmaps intact. BI_RGB sections support
 1, 8 and 32 bits per pixel, either row orientation, a maximum side of
@@ -2688,6 +3362,9 @@ area. It does not account for occlusion by other windows.
 BitBlt and StretchBlt support positive-size SRCCOPY with overlap, clipping at the
 destination and stretch modes 1 through 3. StretchDIBits uses the same
 path for complete 32-bit BI_RGB images with either row orientation.
+It accepts a 40-byte header or a 44-byte BITMAPINFO size. Unscaled
+window transfers up to 4 MiB without an application clip skip the
+intermediate pixel buffer.
 A completed DIB upload to a client DC requests presentation even when
 the application keeps that DC open across frames. During a paint
 transaction the compositor retains the previous image until EndPaint.
@@ -2759,7 +3436,9 @@ WM_PAINT does not receive automatic repeats until another invalidation.
 
 The drawing provider keeps the pen, brush, logical palette, brush
 origin, current point and clipping bands per DC. LineTo and Rectangle
-use a solid cosmetic or null pen. Pattern brushes snapshot a color
+use a solid cosmetic or null pen. FrameRect draws a one-unit border
+with the supplied brush and the current clip, preserving the selected
+brush and the interior. Pattern brushes snapshot a color
 bitmap. Region clips cover shapes, fills, SetPixel and SRCCOPY.
 Palette indices resolve through the selected logical palette. The
 true-color display has no physical palette. RealizePalette maps no
@@ -2801,9 +3480,12 @@ submenus; the Run dialog uses the classic 227x95-DLU Shell layout.
 The window-bound RegisterHotKey/UnregisterHotKey subset supports Ctrl+Esc,
 Win+R and Win+D, with no-repeat and lifetime cleanup. The Windows key alone,
 thread hotkeys and multiple registrations with the same HWND/id are not yet
-implemented. Task buttons currently use an original generic window glyph;
-per-window icon retrieval, real notification-area icons and shell namespace/
-logon management remain unsupported.
+implemented. Task buttons use a copy of the current caption icon, with a
+generic window glyph for windows that supply no usable icon. The registered
+shell reads pixels by window ID without borrowing a process-local HICON.
+Programs groups Calculator, Command Prompt and Notepad under Accessories,
+and Gears and Minefield under Games. Both submenus use the same artwork as
+the program windows. Shell namespace and logon management remain limited.
 Explorer owns an opaque, nonactivating desktop surface below application
 windows, with My Computer, Network, Recycle Bin and Command Prompt icons.
 Single-click selection and double-click activation are retained. The desktop
@@ -2834,7 +3516,16 @@ On a fixed firmware display these modes describe desktop source sizes.
 The first entry is the physical size. Smaller sources and larger sources
 up to 1366 by 768 scale with preserved aspect ratio. EnumDisplayDevicesW
 describes the fixed target separately. Standard VGA can also offer a
-1366 by 768 desktop on an aligned physical output.
+1366 by 768 desktop on an aligned physical output. On supported Sandy
+Bridge LVDS hardware the Intel miniport exposes a native 1366 by 768
+plane and uses the firmware plane for other sizes. EnumDisplayDevicesW
+identifies the active Intel adapter only after a successful probe.
+Explorer's Advanced button reads a private, size-checked 128-byte
+`DeadosQueryDisplayDiagnostics` snapshot via NTDLL. It reports the boot
+framebuffer, confirmed output, current desktop and viewport, the last
+mode switch failure flag and any Intel startup observations. No device
+addresses or register access are exposed. Opening the report leaves
+pending dialog choices intact.
 CDS_TEST checks the requested mode without changing scanout. Registry
 reset/update, multiple monitors, rotation and other pixel formats are
 unsupported. The chooser confirms live changes within fifteen seconds
@@ -2853,11 +3544,16 @@ an eligible launcher (revoked by subsequent hardware input). Interactive ShowWin
 and restore use the same permission for foreign top-level windows. A minimized
 window remains enumerable and
 visible in the style sense, while its surface is omitted from composition.
-COMCTL32 exports InitCommonControlsEx for single-row tabs, text-only
+COMCTL32 exports InitCommonControls at ordinal 17 for the classic class
+groups. Subclass installation, query, removal and default dispatch have
+ordinals 410 through 413. InitCommonControlsEx supports single-row tabs, text-only
 report list views, classic Unicode status bars and
 single-selection Unicode tree views. Tree views retain hierarchical items,
 expansion, keyboard/mouse selection, notification callbacks and vertical
-scrolling; image lists load 16x16 uncompressed bitmap resource strips.
+scrolling. Image lists load 16x16 uncompressed bitmap resource strips.
+ImageList_Create and ImageList_Add support up to 64 classic 16x16
+images per list. The list owns a snapshot of the GDI strip and optional
+monochrome mask. Rendering uses RGB and mask bits without alpha blending.
 The ICC_WIN95_CLASSES groups also register progress, up-down, trackbar,
 hotkey, header, toolbar, tooltip and animation classes. Progress supports
 range, position and stepping. Trackbars and up-down controls support
@@ -2875,30 +3571,1076 @@ uses the division of responsibilities in Microsoft's
 The current implementation is a CPU engine with a small Windows ABI
 subset. It cannot load Windows display drivers.
 
-The DirectDraw provider exposes the original `IDirectDraw` and
-`IDirectDrawSurface` interfaces. A software display can use 640x480,
-800x600 or 1024x768 RGB565 in the application's existing window. Exclusive
-mode applies to that virtual display. It leaves the desktop mode and
-other applications unchanged. A primary surface can have one attached
-back buffer. Off-screen surfaces use system memory. Locking, flipping
-and equal-size copies between distinct surfaces support software drawing,
-including a single source color key. GDI presents converted pixels to the
-client area. There is no physical display takeover, vertical blank
-synchronization, stretching, palette support or normal-mode primary surface.
+The experimental OpenGL provider exposes one double-buffered generic
+RGB window format with depth. GDI32 owns pixel format selection and
+`SwapBuffers`. A window keeps its format and buffers until destruction.
+WGL binds one current context per thread. Failed switches unbind the
+caller. A context cannot be bound or deleted by a competing thread.
+The runtime releases bindings on normal thread exit and window destruction.
 
-The separate D3D9 provider exposes Direct3DCreate9 with one CPU-rendered
+The [mesh diagnostic](../docs/DEADCTL.md#intel-offscreen-rendering) links
+the shared renderer directly and opts its private surface into GPU
+coverage. The diagnostic rejects a frame if any face used software
+coverage.
+
+The standard x64 runtime checks the private graphics service for WGL,
+Direct3D 9 and the shared Direct3D 10, 10.1 and 11 device. On a
+[supported system](../docs/HARDWARE.md#experimental-gen6-application-rendering)
+it automatically offloads eligible rendering and compute operations.
+The CPU handles the supported subset when the engine is unavailable or
+the interface version is unknown. The 32-bit runtime has no GPU callbacks.
+No application changes or development services are required.
+
+`TILE_VERSION` takes no words and returns 1 for the current interface
+or 0 when unavailable. `RENDER_TILE` takes five 32-bit words. The tag
+and calling process's frame address each occupy two words, low word
+first. The last word gives the exact input/output frame size. The
+kernel captures the descriptor, rechecks engine availability, reads
+the input from the frame, validates its geometry or word operations
+and prepares the output range before submission. It reports success
+only after verified readback and copy to the caller. The layout is
+shared with the diagnostic protocol.
+The graphics call admits a single small or wide triangle, a signed
+raster tile, color planes, RGBA sampling or a scalar or paired word
+request. There are no batch commands, caller-selected GPU addresses
+or persistent objects. Failures leave the renderer's software path
+available. This private operation does not change public adapter types.
+
+The `gen6-coverage` diagnostic runtime adds reporting and exercises
+request rejection even when the engine is absent. The standalone
+DevLink benchmark retains the development service for older kernels.
+
+Compact requests translate triangles to positive eighth-pixel positions
+on a 32 by 32 or 64 by 64 target and exclude possible pixel-center ties.
+Other triangles with exact 1/256-pixel positions can use a grid of 64
+by 64 tiles. The grid covers up to 4096 pixels per axis from the
+integer origin, within the driver's signed coordinate bounds. The
+provider translates the original vertices for each tile and uses
+the top-left rule at shared edges. All 64 by 64 paths need a 16-page
+graphics reservation. D3D9 shifts integer sample centers by half a
+pixel for the device and keeps its original interpolation convention.
+
+The renderer also accepts opaque RGB gradients with constant
+reciprocal W and exactly representable signed Q16 color planes.
+The GPU computes a saturated RGB value per sample. WGL uses this
+for smooth untextured colors and a vec4 varying with up to two
+uniform additions or multiplications before the fragment output.
+Scale and bias may come from ordinary uniforms or uniform blocks.
+This path requires one output, exact vertex results and disabled
+blending, alpha test and polygon offset. D3D9 can use these colors as fixed-function diffuse
+inputs without textures or a pixel shader. The D3D10/11 provider
+accepts one full output MOV or a varying times a uniform or literal
+power of two with blending disabled. Application depth, stencil,
+write masks and the D3D9 combiner remain in the calling renderer.
+Nearest sampling accepts exact Q16 texel planes at constant W. At
+varying W it requires positive reciprocal W and exact Q16 planes
+for U/W, V/W and 1/W. Each source window is translated before
+division by subtracting its origin times the reciprocal W plane.
+The provider rejects windows near a tap boundary where reciprocal
+roundoff could change the nearest texel. Fixed-function GL combines a constant primary
+color with each source texel before sampling when Q is one. The
+path also handles a direct GLSL texture read, a D3D9 texture
+sample and a D3D10/11 point sample from a 2D view,
+optionally multiplied by white. The D3D9 provider passes the sampled
+bytes through its regular fragment path, including the combiner or
+pixel shader, alpha and depth tests, write masks and blending.
+
+Programmable GL and Direct3D 9 through 11 draws can also use up to two
+point-sampled results as inputs to a longer fragment shader. Each
+result belongs to a specific instruction. The GLSL path accepts
+direct sampler uniforms and interpolated UVs before the first
+control transfer in a straight-line main entry. D3D9 accepts direct
+2D TEXLD instructions with independently declared texture coordinates
+and samplers. Direct3D 10/11 accepts
+implicit SAMPLE on non-array 2D views with direct input registers,
+coordinate swizzles and immediate texel offsets. Neither readback
+is used if the second one fails or its coverage differs.
+
+The private renderer can evaluate a complete straight-line color
+expression for one output. It accepts a point sample followed by up
+to eight component-wise floating-point additions or multiplications.
+The other operand can be a draw constant or a sample from the
+same pair. Both samples can have their own chain of operations with
+constants before a sum or product, for example `a * weightA + b * weightB`.
+The two chains, the combining operation and any subsequent operations
+share the eight-operation limit. The CPU gathers selected RGBA components, including
+replicated lanes, and can negate a sample or constant before
+submission. Subtraction uses addition of a negated operand. A
+swizzle of an intermediate result reorders the entire chain,
+including each constant and both sample selections. Repeated uses
+of the second input must select the same signed components and
+require an unmodified second input.
+GLSL accepts scalar float literals, float and vec4 uniforms, copies
+and vector arithmetic in a body of at most 12 instructions.
+Direct3D can merge masked writes with matching sample instructions
+and matching operation counts in each stage. D3D9 also resolves
+local DEF constants.
+Saturating instructions, negation of arithmetic results and
+incompatible masked writes use the interpreter.
+A multiply-add costs two separately rounded operations. Constants
+are resolved from the current draw.
+
+The renderer packs covered samples into 256-lane blocks and submits
+one word request per channel and stage. A separate transform of
+the second input takes four additional requests per block before
+the two results can be combined. Both stages count toward the
+4,096 arithmetic requests per triangle. Results stay in binary32
+until the ordinary output merger.
+If a request fails, the whole expression runs in the interpreter
+using the completed texture reads. Other programs, including dependent
+texture reads, retain the interpreter. Uncovered Direct3D lanes can
+still supply quad derivatives. Blending, depth, write masks and queries
+remain in the calling renderer.
+
+Bilinear filtering uses the same texture inputs. At constant W it
+requires an exact 1/256-texel grid. At varying W it uses the same Q16
+planes as nearest sampling. A covered coordinate within 1/262144
+texel of a weight transition inside the window keeps the triangle
+on the fallback path. The private sampler rounds the weights to the
+nearest 1/256 for GL and D3D9 and truncates them for D3D10/11. The
+Direct3D software samplers use the same respective rules. GL software
+filtering retains floating-point weights. A window includes the extra
+row and column needed for the four taps. GL excludes legacy CLAMP
+for linear reads. Fixed-function GL accepts RGBA replacement or
+modulation by white for linear samples. The Direct3D 10/11 provider
+excludes border addressing. D3D9 uses the filter selected by the
+triangle footprint for each read. Programmable D3D9 draws filter
+bilinear samples in software to preserve fractional channels.
+The provider applies address modes to a 16 by 16 source window.
+Each RGBA sample retains its own alpha and coverage. GL alpha tests
+and blending and D3D10/11 blending can consume direct nearest samples.
+Filtered inputs to those operations stay on the CPU to avoid early
+rounding. Each sampled level uses destination pieces from 8 to 64
+pixels per side with at most 4096 requests per triangle.
+
+The private sampler also generates lower texture levels for GL,
+Direct3D 9 and Direct3D 10/11. Each 16 by 16 source window gives
+up to 8 by 8 filtered pixels. Dimensions must be even or one, with
+at most 4096 submissions per level. Odd reductions, point filtering
+and larger jobs use the CPU. The provider checks coverage and the
+shared completion sequence before accepting a tile. A failed tile
+retires the reduction callback and recomputes the entire level in
+software. See [automatic mip generation](../docs/audits/d3d11.md#automatic-mip-generation).
+
+Fixed-function GL, direct GLSL reads, Direct3D 9 and the shared
+Direct3D 10/11 path can use mipmapped textures at constant W.
+The CPU selects levels and spatial filters from the texel gradients.
+GL and Direct3D 10/11 require exact Q16 base-texel gradients.
+GL requires a complete chain. Direct3D uses the visible mip range
+and applies sampler bias and LOD clamps. Each selected level must fit
+the device's texel-plane limits independently. A fractional LOD with
+point filtering uses two readbacks with identical coverage. The CPU
+interpolates their RGBA values before final quantization. Fractional
+bilinear filtering, perspective-dependent LOD and other unsupported
+cases keep the ordinary coverage or software path. The x64
+Direct3D 11 provider also supports selected integer and binary32 compute tiles.
+
+Named framebuffer draws share the window's completion sequence and
+fallback state. A failed request retires that request type for the
+drawable, D3D9 device or immediate context. A stale completion retires
+all request types. A failed color tile discards all color tiles
+before any application writes. A failed mask likewise discards the
+whole mask and falls back to software coverage.
+The separate `reference-coverage` feature always uses CPU masks
+for testing. See [coverage verification](../docs/audits/d3d11.md#shared-triangle-coverage).
+
+The x64 runtime exposes private process counters to `dxdiag`. They count
+Gen6 tile requests that passed or failed the transport's readback checks.
+A later sequence check or a failed neighboring tile can still force software
+rendering. These counts cannot establish GPU utilization or how many whole
+frames ran on hardware. Older runtimes can run the tests without counters.
+
+The `dxdiag` Benchmark tab runs two checked chevron views followed by 60
+timed draws per graphics API. It measures draw and present calls, excluding
+mesh construction and timer waits. DirectCompute runs one validation dispatch
+and 60 timed dispatches with staging readback. The tab includes warm-up in
+request counts. Text and CSV reports also give separate counts for measured
+work. Successful results cover only the tested operations and device profile.
+
+Run `dxdiag /auto` from an interactive desktop for all checks and benchmarks.
+The preview windows open and close automatically. Use `/test` or `/benchmark`
+instead of `/auto` to run a single phase. Append `/api` and a selector from
+the table to run one test. Esc in a preview stops the suite and saves
+partial results.
+
+| Selector | Workload |
+| --- | --- |
+| `d3d9` | Direct3D 9 triangle list from user memory |
+| `d3d9i` | Direct3D 9 indexed triangle list with 16-bit indices |
+| `gl` | OpenGL fixed-function immediate mode |
+| `gl2` | OpenGL 2.0 vertex and fragment shaders with a vertex buffer |
+| `gl3` | OpenGL 3.0 vertex array object with indexed drawing and GLSL 1.30 |
+| `gl3.1` | OpenGL 3.1 instanced drawing with GLSL 1.40 and two chevrons |
+| `d3d10`, `d3d10.1`, `d3d11` | Windowed Direct3D shader draws with readback on the diagnostic device |
+| `compute` | DirectCompute 4.1 integer dispatch with staging readback |
+
+The GL version labels identify specific features tested in a WGL context.
+They do not certify a complete context version. Programmable GL checks
+require the fragment shader to restore red and blue channel order. The
+instancing check samples the body and notch of each instance independently.
+The indexed tests share 88 vertices and 132 indices for the 44 triangles.
+
+The command reserves new `.txt` and `.csv` files before testing. The default
+prefix is `dxdiag-<uptime-ms>-<pid>` at the root of D: when present, otherwise
+C:. Set an explicit filename prefix with e.g. `/out "C:\run one"`. Both files
+must be new. Progress and diagnostics go to the debug log and available stdout.
+The CSV `gpu_activity` column distinguishes software, fallback, CPU reference,
+mixed results, missing evidence and GPU readbacks. Benchmark activity requires
+readbacks during the measured work. Warm-up rejections also trigger a warning.
+
+Exit flags combine by bitwise OR. A zero result requires every selected test
+to pass with GPU readbacks and no rejections, and both files to save.
+
+| Bit value | Meaning |
+| --- | --- |
+| 1 | A test failed or the runtime did not support it |
+| 2 | A passing test used software, had a rejection or lacked GPU evidence |
+| 4 | The user stopped the suite |
+| 8 | Report creation or writing failed |
+| 16 | Invalid command line |
+
+`opengl32.dll` exposes the Windows 1.1 entry points implemented by the
+software renderer. The fixed-function subset supports immediate
+geometry, indexed and sequential client arrays, compile-only geometry lists,
+modelview, projection and texture matrices, a directional light, one user
+clip plane, scissoring, face culling, alpha and depth tests, RGB masks,
+blending and back-buffer readback. A context owns its texture names, images
+and array descriptors. The application owns the client array data until
+the draw consumes it. Display lists retain the submitted vertex values.
+Legacy state includes vertex fog (linear, exponential and squared exponential),
+linear texture coordinate generation and a single directional light with
+ambient and color material controls. Fog is approximated at vertices.
+Layer buffer swaps support the main plane only.
+
+With a current context, `wglGetProcAddress` also resolves selected OpenGL
+2.0 commands and later buffer, vertex array and framebuffer commands. Both version
+strings label the implementation experimental. A context owns its shader
+and program objects, buffer storage and vertex array objects. A linked
+program retains its compiled stages across shader deletion. Deletion of
+a current program takes effect on unbind.
+Array pointers capture the array buffer binding. An element buffer makes
+the indices argument a byte offset. Buffer-backed reads check the range
+against the current storage at draw time. `glGetBufferSubData` supports
+bounded readback. `glGetBufferParameteriv` reports size, usage, access
+and mapping state. Indexed draws may reuse a transformed vertex within
+the same instance of a draw call.
+
+`glDrawArraysInstanced` and `glDrawElementsInstanced` repeat the primitive
+sequence with a zero-based instance ID. `glVertexAttribDivisor` sets
+per-array attribute stepping. A nonzero divisor fetches the instance ID
+divided by that value with the fraction discarded. Ordinary draws use
+instance zero. All three commands have ARB aliases. There is no base
+instance or indirect draw support.
+
+`glMultiDrawArrays` and `glMultiDrawElements` submit separate primitive
+sequences and skip zero counts. `glDrawRangeElements` rejects a reversed
+range and uses the ordinary indexed storage checks. `glIsEnabled` reports
+supported fixed-function capabilities, client arrays and primitive restart.
+The restart enable and index belong to the context. A matching index ends
+the current primitive before attribute fetch and starts a fresh sequence
+within the same instance. Non-indexed draws compare the index with
+`first + n` as observed on the [tested Windows driver](../docs/audits/ioquake3.md#primitive-restart-and-multiple-draws).
+
+The default vertex array and named arrays each store their element
+binding, generic attributes and supported fixed-function array descriptors.
+`glGenVertexArrays` reserves a name until its first bind. Deleting the
+current array restores the default. A named array rejects non-null client
+pointers without an array buffer. Deleting a buffer detaches it from the
+current array. Other arrays retain the old store until their final
+reference is replaced or deleted, even if the buffer name is reused.
+
+`glVertexAttrib1f` through `glVertexAttrib4f` and their vector forms
+supply context-wide floating-point values for disabled inputs. Attribute
+zero submits a vertex in immediate mode. The integer, float, double and
+pointer attribute queries read descriptors from the active array. The
+current-value query reads context state instead. Slot zero has no
+queryable current position. Legacy attribute aliases on some Windows
+drivers differ from this model. See the [vertex input checks](../docs/audits/ioquake3.md#vertex-input-checks).
+
+Whole-store and range mappings point directly into CPU storage. Each
+buffer can have one live mapping across all its bindings. The mapping
+pointer expires on unmap, successful store replacement, buffer deletion
+or context destruction. Explicit flushes validate offsets relative to the
+mapped range. Uploads, readbacks, copies and draws consuming a mapped
+buffer fail. The array, element and two copy targets support bounded
+copies between unmapped stores and nonoverlapping copies within one
+store. Persistent mappings and GPU-backed GL storage are unsupported.
+
+Each context can run one query per target concurrently. A name keeps
+its first target. Deleting an active name fails. Results are synchronous
+at `glEndQuery`. `GL_SAMPLES_PASSED` counts samples surviving coverage,
+discard, alpha and depth tests even with color and depth writes disabled.
+`GL_PRIMITIVES_GENERATED` counts assembled primitives before clipping.
+`GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN` counts complete primitives
+stored across all selected outputs.
+
+Transform feedback captures `gl_Position` and supported user vertex
+outputs into CPU buffer storage. Selection takes effect on successful
+link. Interleaved records allow 64 components. Separate records allow
+four buffers with up to four components each. Indexed ranges require
+four-byte alignment. Points, lines and triangles include expanded
+strips, loops and fans. A primitive that would overflow any selected
+range writes nothing and consumes no space. Active capture prevents
+program changes, relinking the active program and indexed output
+rebinding. Vertex-only draws require rasterizer discard, which also
+suppresses clears. There are no feedback objects, pause or resume.
+
+Blend state supports constant colors,
+separate RGB and alpha factors and equations, addition, both subtraction
+orders, minimum and maximum. The RGB drawable treats destination alpha
+as one and does not store the alpha result.
+
+The GLSL interpreter accepts a subset of 1.10 and 1.20 including numeric
+expressions, vectors, square matrices, constant-size arrays, functions,
+conditionals, counted loops, 2D sampling and fragment discard. Selected
+1.30 and 1.40 syntax adds stage inputs and outputs, named vec4 fragment
+outputs, `texture` for sampler2D and sampler2DShadow, `gl_VertexID` and, from 1.40,
+`gl_InstanceID`. Enabling GL_ARB_draw_instanced also provides
+`gl_InstanceIDARB`. See the [instancing checks](../docs/audits/ioquake3.md#instancing-checks).
+The interpreter supports
+one compiled shader per stage, 16 generic attribute locations and 12
+four-component varying slots. Compilation and linking have separate
+status and diagnostic logs. Execution is bounded to 65,536 instructions
+per invocation. A failed vertex invocation stops the draw and a failed
+fragment invocation drops the fragment. Type checking and preprocessing
+are partial. Integer calculations use float registers. Derivatives, math
+functions, mip selection and line coverage are approximate.
+
+GLSL 1.40 accepts uninstanced uniform blocks with shared or std140
+layout. Both use std140 offsets. The supported members are float,
+int, bool, floating-point vectors, square matrices and fixed arrays
+of those types. Matrix order may be specified on a block or member.
+Each stage accepts up to 12 blocks of 16 KiB, subject to the compiler
+limits. There are 24 indexed uniform buffer slots with 16-byte offset
+alignment. Base bindings follow storage replacement. Explicit ranges
+keep their offset and length. A draw needs an unmapped, sufficiently
+large store for each referenced block. The provider reports
+INVALID_OPERATION if data is unavailable. This is a local guard for
+undersized ranges, whose rendering results are undefined in GL.
+
+The program exposes block names, member indices, offsets, strides,
+matrix order and per-stage references. Members have no uniform
+location. A successful link resets block bindings to slot zero.
+Packed layouts, structures and block instances remain unsupported.
+See the [uniform buffer checks](../docs/audits/ioquake3.md#uniform-buffer-checks).
+
+Eligible fragment shaders run in groups of up to 16 covered samples
+from one triangle. The compiler tracks individual components and drops
+unused calculations. Partial groups flush before the next triangle.
+Loops, indirect indexing, transformed texture coordinates and unsupported
+batch operations retain the per-fragment interpreter. Both paths use
+the same textures and final color and depth operations.
+
+Surfaces and 2D textures are limited to 4096 per dimension. The programmable
+path has 16 texture bindings. Fixed-function sampling uses unit zero.
+Color textures accept unsigned-byte uploads, partial updates, framebuffer
+copies, nearest and linear sampling and supplied mip levels.
+For TEXTURE_2D, glGenerateMipmap and glGenerateMipmapEXT replace
+levels one through the 1 by 1 tail of the active texture. Generation
+filters color from the previous level at normalized destination centers.
+Depth levels average the previous level's texels in each destination
+footprint, then round to the destination precision.
+The base and any levels beyond the tail survive. Existing framebuffer
+attachments follow the new image at the same level. Generation is
+explicit and unsupported during display-list compilation.
+RGB window drawables have depth storage and no stencil or destination
+alpha plane.
+
+A context can bind separate read and draw framebuffers. Each named
+framebuffer has eight color attachment points, an optional depth
+texture level or renderbuffer and an optional stencil renderbuffer.
+Color accepts a 2D RGB or RGBA texture level or an
+8-bit-per-channel RGB or RGBA renderbuffer, including SRGB8_ALPHA8.
+RGBA targets retain destination alpha for masking, blending,
+sampling and readback. Depth storage uses floats
+with quantization for 16-bit and 24-bit targets. Both 32-bit depth
+formats use the available float precision. Depth-only rendering requires
+all color selectors set to `GL_NONE`. `glReadPixels` supports
+`GL_DEPTH_COMPONENT` independently of the color selector.
+
+Named renderbuffers support STENCIL_INDEX8, DEPTH24_STENCIL8 and
+DEPTH32F_STENCIL8. A combined attachment sets both points. Replacing
+one keeps the other alive. Separate front and back stencil state covers
+the comparison, reference, read and write masks and all eight operations.
+Discard and alpha rejection suppress stencil changes. Stencil failure,
+depth failure and passage select distinct operations before color writes
+and occlusion counting. Clears respect the front write mask and scissor.
+`glClearBufferiv` currently supports the stencil selector only.
+`glClearBufferfi` clears depth and stencil together.
+
+`glReadPixels` accepts STENCIL_INDEX with unsigned byte, unsigned short,
+unsigned int or float and DEPTH_STENCIL with UNSIGNED_INT_24_8 or
+FLOAT_32_UNSIGNED_INT_24_8_REV. Packed reads require both planes.
+See the [depth-stencil checks](../docs/audits/ioquake3.md#depth-and-stencil-renderbuffers).
+
+Depth textures support DEPTH_COMPONENT16, DEPTH_COMPONENT24 and
+DEPTH_COMPONENT32F. An unsized DEPTH_COMPONENT texture uses 24 bits.
+TexImage2D, TexSubImage2D and ReadPixels accept depth as unsigned
+bytes, unsigned shorts, unsigned integers or floats. CopyTexSubImage2D
+reads the bound depth plane for a depth destination. Level queries
+report depth size and type. Texture parameter queries cover the
+minification and magnification filters, S and T wrap, depth mode,
+comparison mode and comparison function.
+
+Raw depth sampling uses luminance by default and supports red, alpha
+and intensity modes. With COMPARE_REF_TO_TEXTURE enabled, the sampler
+compares each depth tap before linear or mip filtering. Fixed-function
+sampling uses the projected R coordinate. GLSL supports the two-argument
+`shadow2D` and `shadow2DProj` calls and, from 1.30, scalar `texture`
+and `textureProj` calls with sampler2DShadow.
+
+On x64 the Gen6 point sampler can fetch depth from direct varying
+coordinates. It transports the four bytes of each stored float and
+returns coverage separately. The renderer expands the scalar after
+readback, before mixing mip levels. The fragment interpreter compares
+shadow samples against the interpolated reference, dividing by Q for
+projected lookups. Linear depth filters, shadow comparisons across two
+mips and unsupported coordinates use software. Fixed-function depth
+reads require white modulation, a non-alpha view and comparison off
+for device sampling.
+See the [depth texture checks](../docs/audits/ioquake3.md#depth-textures-and-shadow-samplers)
+and [Gen6 readback evidence](../docs/audits/ioquake3.md#gen6-depth-texture-reads).
+
+GLSL fragment shaders can write `gl_FragDepth`. A static assignment
+defers comparison until the scalar shader completes. The rasterizer
+clamps the result to [0, 1] and tests it at attachment precision,
+without reapplying the depth range. Discard, failed tests and the
+depth write mask prevent storage. Sampled inputs can still come
+from Gen6. The CPU runs the shader and performs depth testing and
+writes. See [fragment depth checks](../docs/audits/ioquake3.md#fragment-depth-writes).
+
+`glDrawBuffers` routes up to eight simultaneous color outputs. Fixed
+function colors and `gl_FragColor` broadcast to all selected buffers.
+Constant indices into `gl_FragData` select individual outputs in the
+scalar interpreter. `glBindFragDataLocation` reserves locations for
+named outputs on the next link. `glGetFragDataLocation` returns the
+linked locations. Active output collisions fail linking. Each slot
+has a write mask and blend enable.
+Blend factors and equations are shared. Indexed Boolean and integer
+queries cover these masks and enables. `glClearBufferfv` clears one
+color output or the depth buffer without changing the saved clear values.
+
+`glBlitFramebuffer` copies single-sample color to every selected output
+with nearest or linear filtering. Depth and stencil copies require nearest filtering
+and matching formats. Scaling, reversed axes and destination scissoring
+use the original rectangles. Missing planes are ignored. Overlapping
+copies of the same image have undefined results.
+
+Named framebuffer attachments expose GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING.
+GL_FRAMEBUFFER_SRGB defaults to disabled. When enabled, clears and draws
+encode RGB separately for each sRGB destination. Blending decodes the
+destination first. A blit decodes the sRGB source before filtering and
+encodes each sRGB output after filtering. Alpha and linear attachments
+keep their ordinary representation. ReadPixels returns stored color
+bytes and texture sampling follows the texture format independently
+of this switch. The default window pixel format remains linear.
+
+The drawable area is the intersection of the attachment extents.
+Redefining an image changes its storage for all attached framebuffers.
+Deleting an attached object detaches it from the bound read and draw
+framebuffers. Inactive framebuffers retain their references across name
+reuse. Incomplete targets reject rendering and readback. Sampling an
+image while rendering into it is unsupported. See the [two-pass
+checks](../docs/audits/ioquake3.md#framebuffer-checks).
+
+Precompressed S3TC uploads support RGB and RGBA DXT1 and RGBA DXT3
+and DXT5 on TEXTURE_2D. CompressedTexImage2D, CompressedTexSubImage2D
+and GetCompressedTexImage accept the core and ARB names. Subimages
+start on block boundaries and can end in a partial block at the image
+edge. Readback returns the supplied blocks. GetTexLevelParameteriv
+and GetTexLevelParameterfv expose width, height, internal format,
+border, compression and compressed size. COMPRESSED_TEXTURE_FORMATS
+lists the four linear variants and their four sRGB counterparts.
+Compressed levels cannot serve as framebuffer targets. Automatic
+compression, ordinary subimage writes into compressed levels and
+generation of compressed mipmaps are unsupported.
+
+SRGB, SRGB8, SRGB_ALPHA and SRGB8_ALPHA8 retain encoded bytes.
+Sampling converts RGB to linear light before interpolation and leaves
+alpha linear. Uncompressed mip generation uses the same conversion and
+stores encoded RGB. The same formats support framebuffer attachment.
+
+Texture uploads in display lists, texture borders, other compressed formats,
+general pixel transfer, fixed-function multitexturing, fragment output
+arrays declared by applications, multisampling, packed depth-stencil
+textures, cube maps, context sharing, GLX and
+installable client drivers remain unsupported. The extension string is empty.
+See the [Gears comparison](../docs/audits/gears.md) and
+[ioquake3 renderer checks](../docs/audits/ioquake3.md#opengl-2-renderer).
+
+The DirectDraw provider exposes the original IDirectDraw,
+IDirectDrawSurface and IDirectDrawPalette interfaces. Software modes
+include 640x480, 800x600 and 1024x768 in indexed 8-bit color or RGB565.
+Exclusive mode applies to a virtual display inside the application's
+window. A desktop-sized borderless popup is resized to the display
+at the screen origin and restored on mode release. The physical desktop
+mode stays unchanged. A primary surface can have one attached back
+buffer. Off-screen surfaces use system memory. Locking, flipping and
+equal-size copies between distinct surfaces of the same depth support
+software drawing, including a single source color key. A surface retains
+its attached 256-entry palette. Palette updates redraw an unlocked
+primary and take effect on unlock otherwise. GDI presents converted
+pixels to the client area. There is no physical display takeover,
+vertical blank synchronization, stretching or normal-mode primary surface.
+
+The separate D3D9 provider exposes Direct3DCreate9 with one
 adapter and a windowed device. It supports a single 32-bit back buffer,
 fixed-function vertices, one texture stage, scissoring and alpha blending.
+There are eight indexed slots for directional and point lights. The
+fixed-function path computes diffuse, ambient and emissive colors and
+supports linear vertex fog on untransformed triangles. Spotlights,
+specular highlights, range fog and table fog are unsupported.
 Present copies the rendered image to the client DC through GDI. Frame pacing
 uses a timer and does not synchronize with physical vertical blanking.
-Shaders, depth buffers, full-screen swap chains, multisampling and general
-Direct3D 9 compatibility are outside this profile.
+
+Both D3D9 runtimes support full and partial 2D mip chains for
+A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5 and A4R4G4B4.
+The four 16-bit formats are sampled textures only. Lockable levels keep
+the original packed words. Unlock expands the modified area into BGRA
+for sampling. Automatic mip generation is unavailable for these formats.
+Zero levels without automatic generation requests the complete chain down
+to 1 by 1. Each surface retains the texture and shares its level's
+lock state. UpdateTexture copies matching levels from system memory
+to the default pool, scaling the level-zero dirty region outwards.
+The destination may omit the most detailed source levels. The device
+accounts for all retained default and managed levels.
+
+D3D9 triangle draws support point and linear spatial and mip filters,
+sampler LOD bias, MAXMIPLEVEL and managed SetLOD. With mip filtering
+disabled the tested HAL ignores MAXMIPLEVEL. Perspective-dependent
+mip selection and blending between bilinearly filtered levels use
+software. Anisotropy, cube maps and volume textures remain unsupported.
+
+D3DSAMP_SRGBTEXTURE decodes RGB for A8R8G8B8, X8R8G8B8 and DXT1
+through DXT5 before spatial and mip filtering. Alpha stays linear.
+Fixed-function draws and ps_2_0 shaders keep decoded samples in
+floating point through blending. D3DRS_SRGBWRITEENABLE encodes
+RGB for A8R8G8B8 and X8R8G8B8 clears and draws. When enabled,
+blending reads the destination in linear light and encodes the
+result before the write mask. Both switches default to false.
+The device reports POSTBLENDSRGBCONVERT. LockRect still exposes
+the original bytes. The sampler state does not change stored mips.
+
+DXT1 through DXT5 textures accept explicit mip chains with top-level
+dimensions divisible by four. Each tail level retains at least one
+block. LockRect returns a byte pitch per block row. UpdateTexture
+rounds dirty regions out to block boundaries at each level.
+UpdateSurface accepts block-aligned rectangles including short
+edge blocks. Lockable levels retain the compressed bytes. Sampleable
+levels also count their decoded BGRA pixels against the device budget.
+DXT2 and DXT4 keep the supplied premultiplied colors. Render targets
+are unsupported. The format query for automatic mip generation returns
+D3DOK_NOAUTOGEN and creation with that flag exposes just one level.
+
+For A8R8G8B8 and X8R8G8B8, D3DUSAGE_AUTOGENMIPMAP accepts zero or one requested levels in
+the default and managed pools. The texture exposes level zero.
+Generated levels count against the same budget as explicit levels.
+Point and linear generation are supported, with linear as the default.
+Writes to the base or filter changes invalidate generated levels.
+GenerateMipSubLevels or the next mip-filtered draw refreshes them.
+UpdateTexture copies only the matching source level for these
+destinations. See the [mip checks](../docs/audits/d3d11.md#direct3d-9-mip-chains).
+
+Both the 32-bit and 64-bit D3D9 providers expose IDirect3DQuery9
+for events, occlusion, timestamps, timestamp frequency and disjoint
+intervals. A null creation output tests availability. Zero-byte
+GetData calls poll status. End completes synchronously. Completed
+results can be read repeatedly, including shorter low-byte reads.
+Queries hold their device alive and must be released before Reset.
+A reset blocked by live default resources or queries invalidates
+query operations until a successful reset.
+
+The D3D9 occlusion count includes samples surviving coverage, alpha,
+depth and stencil tests, regardless of the color write mask. A new
+Begin resets the device count, including for other open occlusion
+queries, as observed on the tested Windows HAL. End snapshots a DWORD.
+The [timing and visibility checks](../docs/audits/d3d11.md#direct3d-9-queries-and-command-timestamps)
+cover ordinary rendering and the private coverage path.
+
+D3D9 supports 16 vertex streams and 16-bit or 32-bit index buffers.
+Each stream has independent offset, stride and binding state. Zero
+stride repeats a single record. Indexed programmable draws use
+`D3DSTREAMSOURCE_INDEXEDDATA` on stream zero for the instance count
+and `D3DSTREAMSOURCE_INSTANCEDATA` on other streams for their divisors.
+Each divided stream advances independently from its own byte offset.
+Frequencies survive a stream rebind and reset to one on device reset.
+The aggregate primitive limit is 0x00ffffff per draw. Nonindexed
+frequency division and fixed-function instancing are unsupported.
+User-pointer draws accept only stream zero with frequency one.
+SetFVF and explicit declarations share one binding. The renderer reads
+FLOAT3 or FLOAT4 positions, FLOAT4 transformed positions, packed diffuse
+color and one selected set of float texture coordinates. Fixed-function
+stage zero supports D3DTTFF_COUNT2 for two-component coordinates on
+untransformed vertices. Explicit
+declarations may include aligned gaps. The layout must fit in the
+stream stride. An empty declaration cannot draw.
+Indexed draws accept a signed base vertex and validate the index window
+and the declared vertex range before rasterization. DrawIndexedPrimitiveUP
+clears stream zero and the index binding. Default-pool resources held only by
+a device binding are retired on successful reset.
+
+Automatic and explicit depth surfaces accept D16, D24X8 and D24S8 with
+one sample. They must cover the color target. D24S8 supports separate
+depth and stencil clears, both winding directions, masks and all eight
+stencil operations. Depth and stencil tests run after alpha rejection.
+
+The CPU vertex stage accepts a subset of vs_2_0 programs with
+POSITION0, NORMAL0, COLOR0/1 and TEXCOORD0 through TEXCOORD7 inputs.
+It maps declarations by semantic and supports 12 temporaries and 256
+float constants. Clip-space position, diffuse color and the first two UV
+pairs feed the existing clipper and rasterizer. Transformed positions
+require fixed-function processing.
+
+The pixel stage accepts a subset of ps_2_0 bytecode with either
+vertex stage. It supports interpolated diffuse color, 12 temporary
+registers, 32 float constants, local DEF, MOV, ADD, SUB, MAD, MUL,
+DP3, DP4, MIN and MAX. Up to two direct 2D TEXLD instructions can
+read t0 or t1 with any declared sampler from s0 through s15. They
+can share coordinates, samplers or textures. Both reads require
+bound, unlocked resources distinct from the render target. Dependent
+reads are unsupported. The fixed-function combiner still has one
+stage. Shader colors stay in floating point until the output merger.
+The single color output goes through alpha, depth, stencil and blending.
+Unsupported programs fail creation. The device does not advertise
+Shader Model 2.0. Depth locking, W buffers, depth bias,
+full-screen swap chains and multisampling remain unsupported. See the
+[depth and index checks](../docs/audits/d3d11.md#direct3d-9-depth-and-indexed-draws),
+[declaration and shader checks](../docs/audits/d3d11.md#direct3d-9-declarations-and-pixel-shaders)
+and [two-sampler checks](../docs/audits/d3d11.md#direct3d-9-two-sampler-shaders).
 
 DXGI factory and factory1 objects enumerate this boot's graphics registry.
 Adapter and adapter1 descriptions use the same LUIDs as D3DKMT. PCI IDs and
 memory budgets are not exposed and those fields are zero. Adapters keep a
-reference to the parent factory. There is no hotplug, output interface,
-swap chain, window association, private data store or D3D driver support.
+reference to the parent factory. Hotplug, output interfaces, window
+association, private data storage and hardware D3D drivers remain
+unsupported. The x64 runtime can create a windowed swap chain for the
+CPU device described below. On x86, otherwise valid Direct3D 10, 10.1
+and 11 device requests return `DXGI_ERROR_UNSUPPORTED`. See the
+[graphics development plan](../docs/GRAPHICS.md).
+
+#### Direct3D 10 and 11 devices
+
+The standard x64 runtime includes a single-threaded CPU test device.
+For `D3D11CreateDevice` and `D3D11CreateDeviceAndSwapChain`, pass a null
+adapter and software module, the WARP driver type, SDK 7,
+`D3D11_CREATE_DEVICE_SINGLETHREADED` and an explicit feature-level list.
+Both functions select the first supported test profile (10_0 or 10_1).
+The 10_0 profile accepts
+Shader Model 4.0 bytecode and rejects 4.1. BGRA support is the only
+optional creation flag. The combined entry point can return a context
+alone or create a device and its windowed chain together. A failed
+chain creation leaves the object outputs null.
+The device does not implement a full feature level or run Microsoft WARP.
+The optional `reference-coverage` and `gen6-coverage` builds are for
+private test images.
+
+The device also accepts native D3D10 and D3D10.1 WARP creation requests
+through `d3d10.dll` (SDK 29) and `d3d10_1.dll` (SDK 32). Both require
+`D3D10_CREATE_DEVICE_SINGLETHREADED`. The base
+entry points select 10_0 and ignore the BGRA flag. The 10.1 functions
+accept 10_0 and 10_1. The ID3D10Device1 interface shares the base device
+identity. It exposes a subset of device commands for input layouts,
+vertex and index buffers, constants, vertex, geometry and pixel shaders,
+a single viewport, render targets, clears, draws, uploads and copies.
+The resources implement their own 10.x Map, Unmap and GetDesc methods.
+Keep resources and shaders alive while bound. The 10.x interfaces
+support 2D shader-resource views, vertex and pixel samplers, depth
+targets, depth/stencil state and additive blending. The 10.1 methods
+also accept extended shader-resource and blend descriptors. Unsupported
+void commands latch a failure visible through GetDeviceRemovedReason.
+
+The device supports ordinary vertex, index and constant buffers,
+single-sample 2D RGBA8 and BGRA8 UNORM textures, initial data, staging
+maps, dynamic discard writes, copies, default-resource updates and 2D
+render-target clears. Operations complete synchronously. A windowed DXGI
+discard chain owns one RGBA8 or BGRA8 render-target buffer. The base
+D3D10 creation path rejects a BGRA8 chain. `Present(0, 0)` copies
+it to the window through GDI. Resizing requires release of both the buffer
+and its views. The immediate context, resources, views and swap chain keep
+their owners alive.
+
+Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB for
+single-sample shader inputs and transfers. CheckFormatSupport exposes
+the implemented 2D texture, sampling, shader load, mip and CPU access
+flags for these formats. It also covers RGBA8 and BGRA8 UNORM and
+UNORM_SRGB color targets, the corresponding five typeless storage
+formats and D32_FLOAT and D24_UNORM_S8_UINT depth targets. Other
+format queries remain unsupported.
+
+Typeless textures require an explicit typed view in the same family.
+A typed texture retains its format. Maps and compatible copies preserve
+stored bytes. An sRGB shader view converts RGB to linear light before
+filtering. An sRGB target blends in linear light and encodes the result
+on write, including clears. Uncompressed mip generation follows the
+shader view format. Alpha stays linear. The swap chain still requires
+an ordinary UNORM format.
+
+The top level of a compressed texture must have both dimensions
+divisible by four. Map returns the original blocks and a byte pitch
+per block row. Subresource boxes start at block boundaries and can
+end at the logical mip edge. Every nonempty mip occupies at least one
+block. Dynamic textures have one slice and one level. Shader inputs
+keep a decoded RGBA8 chain alongside the compressed data. Writes
+refresh affected blocks before shader access. Both chains count
+toward the allocation limit. The device rejects compressed render
+targets and automatic generation of compressed mipmaps.
+
+The immediate context executes a subset of Shader Model 4.x DXBC vertex,
+geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
+up to four registers per file, one constant buffer at b0 per stage and
+32 straight-line instructions. Arithmetic covers MOV, ADD, MUL and MAD.
+Vertex and pixel shaders also accept DIV, UTOF and source negation
+on MOV, ADD, MUL and MAD. Both allow masked temporary and output
+writes. All four components of each declared output must be written
+before RET. The vertex stage also supports AND, scalar-count USHR
+and up to 32 scalar or vector immediate operands.
+The pixel stage supports DERIV_RTX, DERIV_RTY,
+LD, SAMPLE, SAMPLE_L, SAMPLE_D and SAMPLE_B. The geometry stage reads
+triangles and emits triangle strips with EMIT, CUT and EMITTHENCUT. It
+requires a declared maximum of 1 to 12 vertices and complete output writes
+before each emission. Register indices must be immediate. Validation
+checks container bounds, declarations and operands. It does not check
+the DXBC checksum.
+
+Direct3D 10, 10.1 and 11 share stream output on the x64 device.
+`CreateGeometryShaderWithStreamOutput` accepts supported geometry
+bytecode or vertex bytecode describing the preceding stage. Stream zero
+captures complete triangles before clipping, including when the pixel
+shader and render targets are unbound. One output buffer can combine
+components, gaps and trailing padding. Multiple output buffers allow
+one element per slot with inferred strides. The declaration uses at
+most 64 components, four slots and a 2048-byte stride.
+
+`SOSetTargets` replaces all output bindings. A byte offset resets the
+buffer's filled size. UINT_MAX resumes appending across draws and
+unbinds. If one required buffer is absent or full, none receives any
+part of that triangle. Outputs displace conflicting inputs. After
+unbinding, `DrawAuto` uses the filled size, input offset and stride of
+the vertex buffer at slot zero. Capture runs on the CPU. Subsequent
+draws use the same raster paths as explicit draws. Signature-only
+blobs and multiple geometry streams are unsupported.
+
+The x64 Direct3D 10, 10.1 and 11 devices support event queries,
+occlusion counts and predicates, stream-output statistics and overflow
+predicates. The 10.x methods live on the asynchronous object. The
+11 methods use the immediate context. End completes synchronously.
+GetData accepts the exact result size or a zero-byte status poll.
+Predicate hints are valid only on occlusion predicates and prohibit
+GetData. Timestamp and timestamp-disjoint queries return a tick
+count and a frequency with a discontinuity flag, respectively.
+Pipeline statistics and per-stream query types are unavailable.
+
+Direct3D 9 through 11 use the system performance counter for the
+synchronous renderer. Timestamps record command completion, including
+CPU execution and any wait for Intel readback. The renderer reports
+a disjoint interval if the frequency changes or the clock goes
+backward. These timings do not isolate GPU execution time.
+
+Stream statistics count complete triangles written and total triangles
+requested before clipping. Occlusion counts single samples that survive
+coverage, the sample mask and depth testing. A bound depth target can
+receive a depth-only pass with no pixel shader or color target.
+Overlapping query intervals use independent baselines. Predication
+skips supported draws, dispatches, copies, updates and clears when
+the predicate equals the bound comparison value. ClearState drops the
+binding. The query object retains its completed result until reissued.
+
+`Draw`, `DrawIndexed`, `DrawInstanced` and `DrawIndexedInstanced` accept
+triangle lists with up to four float4 attributes across 32 input slots
+and optional R16_UINT or R32_UINT indices. Each slot has its own stride,
+offset and per-vertex or per-instance classification. Appended offsets
+follow declaration order within each slot. All elements of a slot must
+agree on the step rate. Per-vertex elements require rate zero. Per-instance
+elements start at StartInstanceLocation and advance every InstanceDataStepRate
+instances. Rate zero holds the starting record fixed. The device limits a
+draw to 1,048,576 vertices or indices across all instances. Indirect draws
+remain unsupported.
+
+The vertex stage accepts scalar unsigned SV_VertexID and SV_InstanceID
+in the x component of separate input registers. These inputs count toward
+the four-register limit and need no layout elements. A shader using only
+generated inputs can run with a null layout and no vertex buffers.
+SV_VertexID is the draw-local ordinal for a non-indexed draw and the
+unadjusted index for an indexed draw. SV_InstanceID starts at zero for
+each draw. StartVertexLocation, BaseVertexLocation and StartInstanceLocation
+affect buffer addressing separately from these IDs.
+
+The vertex stage accepts explicit R32G32B32A32_FLOAT buffer views on
+ordinary and raw-capable shader resource buffers. VSSetShaderResources
+and VSGetShaderResources operate on ranges of t0 through t127. Each
+binding retains its view and getters return caller-owned references.
+LD reads a float4 at the unsigned element index in the address's x
+component, relative to FirstElement. A null slot or an index outside
+NumElements returns four zeros. Binding the buffer for compute output
+clears all its vertex shader views. Trying to rebind them during output
+leaves those slots null. Other typed buffer formats remain unsupported.
+
+Vertex and pixel shaders support unfiltered LD from the single-sample
+color Texture2D views above. Integer x and y select a texel. The w lane
+selects the mip relative to MostDetailedMip. A null view, an invalid mip
+or a coordinate outside the selected level returns four zeros. Binding an
+overlapping render target clears the affected shader resource views. A
+conflicting read binding stays null. Disjoint mip ranges can be read and
+written in one draw.
+
+Texture2DArray storage supports up to 512 slices of single-sample
+RGBA8, BGRA8, BC1, BC2 or BC3 in the same storage and view formats.
+The device limits the allocation to 512 MiB
+including subresource padding. Multi-slice resources support default
+and immutable shader inputs and staging transfers. Each slice contains
+a complete mip chain. Initial data, mapping, updates and region copies
+use subresource index mip + slice * resource mip count. Whole-resource
+copies require matching mip counts and array sizes. Multi-slice dynamic
+textures, depth buffers and cubes remain unsupported.
+
+Default-usage arrays accept render-target views selecting one mip and
+a contiguous range of slices. The default view selects mip zero and
+every slice. ClearRenderTargetView fills every selected slice. Draws
+write the first visible slice of each output. The device does not support
+SV_RenderTargetArrayIndex. Simultaneous targets must match in width,
+height and visible slice count. Multiple outputs may use the same
+resource when their subresources are disjoint.
+
+An array shader view selects a contiguous range of slices and the same
+mip range on each slice. The array dimension remains present for a
+single visible slice. Vertex and pixel shaders use the third coordinate
+as a view-relative slice. Integer LD returns zero outside either range.
+Filtered samples round the slice to nearest even and clamp it to the
+view, independently of sampler addressing. Only U and V affect gradients
+and filtering. Both mip contributions come from the same slice.
+
+Vertex and pixel shaders can query a Texture2D view with GetDimensions
+(RESINFO). The unsigned mip index is relative to MostDetailedMip.
+The result holds width, height, zero and the view's level count before
+swizzling. A mip outside the view returns zero extents while preserving
+the count. A null binding returns zero extents and zero levels. The
+interpreter supports unsigned, floating-point and reciprocal floating-point
+results. Reciprocal mode inverts only width and height, yielding positive
+infinity for zero extents. Texture2DArray queries return the visible
+slice count in the third component for a valid mip and zero for an
+invalid mip. Reciprocal mode leaves this count unchanged. Buffer queries remain unsupported.
+
+Texture2D loads and samples accept one static signed offset from -8 to +7
+on each axis. A load adds the offset before checking bounds. A filtered
+read applies the offset in texels of each mip before address resolution,
+including both levels of a trilinear sample. Buffer loads reject offsets.
+
+Vertex shaders can also use SampleLevel on these views with normalized
+coordinates and an explicit mip level relative to the view. Vertex and
+pixel sampler bindings are independent. Each stage supports setting and
+querying ranges of s0 through s15. Bindings retain the sampler, getters
+return caller-owned references and ClearState releases the bindings.
+Both stages can select any of these slots. A null sampler uses linear
+filtering across texels and levels with clamp addressing.
+
+The device supports one viewport, clockwise fronts, homogeneous clipping,
+perspective interpolation and up to four matching color targets with
+shared or independent blend settings and channel masks. Bindings preserve
+the objects until replaced, cleared or released with the device. Getter
+coverage is partial.
+
+The pixel stage samples multiple uncompressed or BC1 through BC3 Texture2D views
+with normalized coordinates. PSSetShaderResources and PSGetShaderResources
+operate on ranges of t0 through t127 independent of the vertex stage.
+Each binding retains its view and getters return caller-owned references.
+Each sample selects its own texture, sampler and coordinate pair. Each
+axis independently supports wrap, mirror, clamp, border or mirror-once
+addressing. Mirror alternates direction on successive tiles. Mirror-once
+reflects at zero and clamps at the far edge. Border uses the sampler's
+RGBA color for each out-of-range tap before filtering, including alpha.
+An unbound view still reads as zero.
+
+Minification, magnification and mip filtering independently support
+point or linear sampling. After bias and sampler limits, a positive
+LOD selects minification and zero or a negative LOD selects magnification.
+This choice precedes restriction to the view's mip range, even for
+a single visible level. Mip selection then uses the nearest level or
+interpolates between levels with the same spatial filter on both.
+Comparison, minimum and maximum filters remain unsupported.
+Both stages accept explicit LOD from a scalar literal or a component of
+a constant, input or temporary register. Pixel shaders can use SampleBias
+to add a per-pixel scalar to the gradient-derived LOD. The sampler bias
+also applies before the sampler and view limits.
+
+The pixel shader runs in even-aligned 2 by 2 groups. Uncovered and
+depth-rejected pixels supply values for derivatives without writing color.
+Each implicit sample derives one pair of gradients from the current UVs
+across the top row and down the left column. UVs may be calculated by
+arithmetic or an earlier texture read. SampleGrad takes two normalized
+gradients per pixel. Both paths estimate isotropic LOD from the larger
+gradient length in texels. Anisotropic filtering remains unsupported.
+
+GenerateMips accepts power-of-two UNORM color textures with default
+usage, render-target and shader-resource binding and the generation
+flag. It processes each visible array slice independently, starting
+at the most detailed mip in the view and stopping at the last visible
+level. Four-tap averages round ties to even. Only one subresource
+can be mapped at a time.
+Binding an output clears every overlapping input view. Attempts to bind
+a conflicting input leave that slot null. Views of a single resource
+conflict only if both their mip ranges and slice ranges intersect.
+
+The output merger supports one matching D32_FLOAT or D24_UNORM_S8_UINT
+buffer, independent depth and stencil clears, masked front-face stencil
+operations, depth comparisons, optional depth writes, single-sample
+coverage and channel write masks. The two color targets can use independent
+blend settings and write masks. Additive blend equations support zero, one,
+source and destination alpha, constant factors and their inverses.
+The device reuses identical live state descriptors per device.
+
+The device accepts up to 256 executable SHEX compute instructions and 16
+temporary vectors. Compute constant buffers occupy slots b0 through b13
+and support up to 4,096 immediately indexed vectors each. A missing
+buffer or a read beyond its bound data returns zero. Setting a range
+preserves the other slots. Graphics stages still use only b0.
+
+Scalar and vector operations include MOV, MOVC, IADD, IMAD, UMAD, INEG,
+AND, OR, NOT, XOR, ISHL, ISHR, USHR, IEQ, INE, ILT, IGE, ULT, UGE,
+IMIN, IMAX, UMIN and UMAX. IMUL and UMUL write high and low product
+words. UDIV writes quotient and remainder, both 0xffffffff on a zero
+divisor. Either output may be null. Two live destinations must have
+identical masks and distinct temporary registers. All swizzles read
+the original values before either result is written.
+
+Single-precision operations include ADD, MUL, unfused MAD, DIV, MIN,
+MAX, EQ, NE, GE and LT. Floating-point arithmetic flushes subnormals
+to signed zero. Data movement preserves the underlying bits. ITOF and
+UTOF convert signed and unsigned 32-bit integers to floats. FTOI and
+FTOU truncate toward zero, clamp overflow and map NaN to zero. Scalar
+and four-component immediate literals are supported.
+
+DP2, DP3 and DP4 multiply and accumulate in component order and copy
+the result to the selected destination components. ROUND_NE rounds ties
+to even. ROUND_NI, ROUND_PI and ROUND_Z round toward negative infinity,
+positive infinity and zero. Floating-point source modifiers support
+negation, absolute value and negated absolute value. Saturation clamps
+supported floating-point results to [0, 1] and maps NaN to zero. Double
+precision and relative constant-buffer indexing remain unsupported.
+
+Structured IF/ELSE and LOOP blocks can nest eight levels. BREAK and
+BREAKC exit the innermost loop. Each loop needs an exit. A nested RET
+terminates the current invocation if no later group barrier exists.
+Only components written on all paths may be read after a branch.
+Values first assigned inside a loop are unavailable after that loop.
+The interpreter limits execution to 4,096 steps per thread and
+33,554,432 per dispatch. Exceeding
+either budget faults the context and may leave earlier writes visible.
+
+The t0 through t127 inputs and u0 output accept views of default structured
+or raw buffers. Structured accesses use element indices, immediate
+word-aligned field offsets and records of one to four words. Raw accesses
+use word-aligned byte addresses relative to explicit R32_TYPELESS views.
+Raw inputs start on 16-byte boundaries and raw outputs on 256-byte
+boundaries. Reads beyond a view or from a null input return zero. Stores
+beyond a view have no effect. Binding u0 removes every input from the
+same buffer. A conflicting input binding leaves that slot null.
+
+The same compute input slots accept Texture2D and Texture2DArray
+views of RGBA8, BGRA8, BC1, BC2 and BC3 UNORM or UNORM_SRGB textures.
+CSSetSamplers and
+CSGetSamplers manage s0 through s15 independently of graphics
+bindings. LD, RESINFO, SAMPLE_L and SAMPLE_D use view-relative
+levels and slices. Signed texel offsets apply along X and Y.
+Out-of-range loads and unbound textures return zero. Explicit LOD
+and gradient samples use the graphics sampler's addressing and
+filtering rules. A render target or depth attachment evicts
+overlapping compute inputs. Binding a conflicting input yields a
+null slot. Disjoint slices and levels can stay bound together.
+
+Raw buffers can also supply vertex, instance and index streams.
+After unbinding u0, DrawIndexed can read both ranges of the same buffer
+directly. IAGetVertexBuffers and IAGetIndexBuffer return the current
+bindings with references for the caller. Binding a buffer for compute
+output clears matching vertex and index bindings and their metadata.
+Requesting those inputs while the output is bound leaves their pointers
+null and sets the requested stride, offsets and index format. ClearState
+preserves the vertex stride and offset if the slot was already null.
+These metadata rules follow the tested Windows 10.0.26100.8457 WARP device.
+
+Dispatch executes synchronously in one or two dimensions with up to 768
+threads per group, 65,535 groups per axis and 1,048,576 total threads.
+SV_DispatchThreadID gives global coordinates. SV_GroupID selects the
+group, SV_GroupThreadID gives local coordinates and SV_GroupIndex
+is the flattened local index. One structured g0 array holds one record of
+one to four words per thread. Each thread may write its own record and
+read any record within the group. GroupMemoryBarrierWithGroupSync
+completes a phase for all threads before any continue. Barriers inside
+branches or loops, other synchronization scopes, counters and indirect
+dispatch remain unsupported. The device answers the
+D3D10.x hardware options query with the optional compute flag clear.
+
+There is no back-face rendering, multisampling, fullscreen,
+synchronization interval or explicit hardware adapter selection.
+The standard provider can offload triangles and selected RGB and
+texture expressions to an active Gen6 engine.
+Compute LD requests can fetch a 16 by 16 block from the nearest
+sampler. Each slot caches one block for the duration of a dispatch,
+keyed by origin, mip and slice. All 256 coverage bits and the shared
+device sequence must pass before any texel is used. Up to 4096
+blocks may be submitted per dispatch. A rejected request retires
+the fetch callback and falls back to CPU reads. Format conversion,
+filtered compute samples and dimension queries remain on the CPU.
+See [DirectCompute image inputs](../docs/audits/d3d11.md#directcompute-image-inputs).
+
+The Gen6 compiler recognizes one- and two-dimensional cs_4_0 and cs_4_1
+dispatches over structured or raw records of one to four words.
+Buffer offsets may be nonnegative affine functions of
+`SV_DispatchThreadID.xy`, `SV_GroupID.xy`, `SV_GroupThreadID.xy` and
+`SV_GroupIndex` with coefficients from literals or constant buffers.
+Local indices use the declared group shape even at clipped edges.
+Input views have independent layouts. Output stores must use one
+disjoint layout, optionally tiled, transposed or padded. Raw byte
+addresses must be word-aligned, fit in 32 bits and keep stores within
+a single record. The CPU gathers input columns and scatters successful
+results. A linear thread index can use the device lane ID. Other
+supported coordinate expressions consume an input column.
+
+A leading unsigned bounds test may restrict work to a rectangle at
+the origin by enclosing the body or returning outside it. The compiler
+preserves the original coordinates and buffer pitches when packing
+surviving threads. A conditional return before a later thread-group
+barrier is unsupported. Empty rectangles and unrecognized control
+flow use the interpreter when supported by the decoder.
+See the [2D dispatch checks](../docs/audits/d3d11.md#two-dimensional-compute-dispatches).
+
+A straight-line shader with complete groups can use a single
+`GroupMemoryBarrierWithGroupSync` between shared writes and reads.
+Each thread writes its own `SV_GroupIndex` slot. For each read the
+compiler must identify one in-range writer in the same group and a
+defined component. The CPU gathers that writer's input words and the
+GPU evaluates the expression for the reader. This also handles a
+group that spans two packets. It does not issue a GPU barrier. See
+[thread groups and shared memory](../docs/audits/d3d11.md#thread-groups-and-shared-memory).
+
+Each output component may use up to eight
+integer or binary32 operations on one input component with an optional second
+component from the same or another input view. Both components can
+undergo independent operations with constants or supported thread ID
+operands before they are combined. Both branches and the operations
+that follow share the eight-operation limit. The second branch, if
+needed, runs first on the same thread IDs. Repeated reads of the second
+component must use the same source, modifier and operations. The
+provider handles component reordering, masked register updates and
+stores to a subset of a record. It resolves literal and constant-buffer
+operands at dispatch time. Signed and
+unsigned low products wrap modulo 2^32. The floating-point path
+accepts ADD, MUL and MAD on normal values and signed zero. MAD
+uses a separately rounded multiply followed by an add. The CPU applies
+a supported source modifier to each direct input during gathering or
+to a resolved constant before submission. This includes float negate,
+absolute value, negated absolute value and wrapping integer negation.
+Modifiers on intermediate results, mixed integer and floating-point
+steps in a single component and saturation stay on the interpreter.
+Scalar and paired float requests retire independently of the integer paths.
+The output view must be disjoint from all input buffers.
+The provider stages all components and tiles before updating the UAV.
+A failed tile discards the pending output and reruns the dispatch on
+the CPU. Other shader stages and more complex compute kernels,
+including multiple synchronization phases, stay on the CPU when
+supported by the interpreter.
+Unsupported drawing commands latch an error visible to
+`GetDeviceRemovedReason`, `Map` and `Present`. This diagnostic behavior
+has no Windows compatibility claim. See the [comparison procedure](../docs/audits/d3d11.md).
 
 ### Adapters and memory
 
@@ -3006,8 +4748,11 @@ publication, zero for discarded work, or an error on an invalid transfer.
 This feedback is independent of BasicRender command completion and
 provides no vertical blank or physical refresh guarantee.
 
-The back buffer holds 1920 x 1080 pixels across at most 2048 rows.
-Larger firmware surfaces use kernel composition with direct row writes.
+The back buffer holds 2,304,000 pixels across at most 2048 rows, enough
+for a 1920 x 1200 desktop. Larger surfaces use kernel composition with
+direct row writes. The front buffer retains unchanged regions between
+frames. Cursor underlay reads use the active surface. A mode change or
+aborted frame invalidates retained contents and forces a complete repaint.
 If the compositor exits or leaves pending work or a borrowed frame stalled
 for five seconds of boot processor user or idle time, the session
 discards the frame, repaints synchronously and attempts one restart per
@@ -3049,8 +4794,10 @@ Run it with argument `b` only in DeadOS to test the private driver.
 
 The desktop path currently supports a single display and opaque window
 layers. Shared GPU textures, public DWM effects and hardware-timed flips
-remain outside this profile. Hardware acceleration
-requires a real user-mode driver interface, GPU address spaces, pageable
+remain outside this profile. The [Gen6 copy path](../docs/HARDWARE.md#experimental-gen6-desktop-copies)
+only transfers pixels after composition. It exposes no new application
+commands or GPU handles. General GPU rendering still requires a user-mode
+driver interface, GPU address spaces, pageable
 residency, DMA validation, interrupts, preemption, device reset and
 hardware-specific timing support.
 
@@ -3116,6 +4863,9 @@ staging work are accounted separately. Processor counters are totals, not wall t
 GlobalMemoryStatusEx reports physical RAM and free pages from the allocator;
 commit availability is bounded by admitted RAM and disk commitments and the caller's
 mapping capacity, and virtual availability by its real reservation table.
+GlobalMemoryStatus writes the legacy record size and the same six byte
+counts, saturating each at SIZE_T_MAX. The x86 profile does not emulate
+historical application-specific memory limits.
 Task Manager displays the actual allocator commit charge and physical availability.
 
 Task Manager is an ordinary `taskmgr.exe` PE with resource menus for each page,
@@ -3234,11 +4984,20 @@ is released. Ordinary read-only DCs do not request a refresh. The
 [graphics presentation path](#graphics-kernel-and-gdi32-thunks) also
 accepts owned client updates from the software renderer.
 
-Small window icons support owned 16x16 32-bpp RT_ICON images via CreateIconFromResourceEx,
-DestroyIcon and WM_SETICON/WM_GETICON (small icons only; no scaling, large
-icons, partial alpha or shared icon loading yet). The kernel retains a
-bounded copy and composes it in the caption rather than allowing the
-application to paint non-client chrome.
+A borderless WS_EX_TRANSPARENT child that has never drawn leaves the
+underlying scene visible. Input, clipping and descendant windows remain
+active. Its first published drawing enables the retained surface as a whole.
+Partial transparency and general sibling paint ordering remain unsupported.
+
+CreateIconFromResourceEx accepts owned 16x16 32-bpp RT_ICON images.
+CreateIcon accepts 32-bpp sources from 16 through 256 pixels per dimension.
+The classic desktop retains a 16x16 rendition with binary transparency,
+sampling pixel centers and thresholding alpha at 128. WM_SETICON and
+WM_GETICON track separate large and small handles. For the caption and task
+button, USER tries the window's small icon, its large icon, then the class's
+small and large icons in that order. Full-size drawing and partial alpha are
+unavailable.
+DestroyIcon rejects handles still assigned to a window.
 
 Minefield is an independent mine-clearing puzzle with original artwork:
 three board sizes, delayed first-safe placement, flood reveal, flagging,
@@ -3246,6 +5005,13 @@ adjacent-square reveal, win/loss, elapsed time and keyboard control.
 The application owns its board and actions; the shell only launches it.
 
 ## My Computer and additional disks
+
+Right-click My Computer on the desktop and choose Properties to open
+System Properties. Refresh reads the processor identity and logical count,
+usable and available physical memory, primary display adapter and mode,
+and logical drive capacities again. Memory reflects the OS memory manager's
+usable pages. Storage reflects volume capacity and free space where reported.
+The Device Manager button opens the device inventory.
 
 Explorer's My Computer opens a modeless browser with live logical drives,
 filesystem names, mount status, directory listing, address navigation and
@@ -3398,3 +5164,24 @@ and a zero lParam for top-level windows. My Computer refreshes the
 current directory and returns to the drive list if the directory has
 disappeared. This path does not send per-volume or device-interface
 arrival and removal records.
+
+## Additional classic control and drawing limits
+
+An initially empty, noncaptioned child window can have a border. Its
+client extent stays nonnegative and resizing restores the border.
+Horizontal rebars accept up to 32 bands. Unicode toolbars support one row
+of up to 64 buttons with inline labels, a caller-owned image list and
+parent command notifications. Drag customization and string pools are
+unsupported. Standard scroll positions and ranges belong to the owning
+thread's window record. They do not provide interactive nonclient thumbs.
+
+Memory DCs support up to 64 saved states per DC. Saved selections retain
+their objects until a restore or DC deletion. Window DC snapshots and
+nonzero mapping origins are unsupported. LPtoDP uses the identity mapping.
+FrameRgn accepts rectangular regions. GradientFill handles horizontal and
+vertical rectangles. GDI+ version 1 supports independent startup tokens, notification
+hooks, caller-owned HDC graphics, clears, solid pixel or world pens and
+line segments with optional sampled smoothing. A process can hold 256
+sessions, hooks, graphics and pens in total. Image codecs, bitmap locks,
+transforms and image drawing remain unsupported. DDEML, shell hook registration, clipboard format
+name retrieval and icon metadata extraction remain unsupported.

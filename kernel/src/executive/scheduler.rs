@@ -58,6 +58,9 @@ pub struct Reaped<C, P> {
 #[derive(Debug)]
 pub struct Scheduler<C, const N: usize, const CPUS: usize = 1> {
     threads: [Option<Thread<C>>; N],
+    // A hint only. Check the full identity even after a collision or reap.
+    // Avoid walking every large saved context on each wait poll.
+    hints: [usize; N],
     // Dispatch ownership is independent of the saved register context.
     // Callers serialize access to this state and must stop a running CPU
     // before retiring its context. The legacy entry points target CPU 0.
@@ -74,11 +77,18 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         assert!(CPUS != 0);
         Self {
             threads: [const { None }; N],
+            hints: [0; N],
             current: [None; CPUS],
             order: 0,
         }
     }
     fn index(&self, id: ThreadId) -> Result<usize, Error> {
+        if N != 0 {
+            let index = self.hints[(id.raw() / 4) as usize % N];
+            if self.threads[index].as_ref().is_some_and(|t| t.id == id) {
+                return Ok(index);
+            }
+        }
         self.threads
             .iter()
             .position(|v| v.as_ref().is_some_and(|t| t.id == id))
@@ -189,6 +199,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             .expect("preflighted process")
             .activate()
             .expect("preflighted process state");
+        self.hints[(id.raw() / 4) as usize % N] = index;
         self.threads[index] = Some(Thread {
             id,
             process: pid,
@@ -636,6 +647,11 @@ mod tests {
         let low = scheduler.spawn(&mut processes, &owner, 0x1000, 3).unwrap();
         let high = scheduler.spawn(&mut processes, &owner, 0x2000, 9).unwrap();
         assert_eq!(processes.statistics().references, 3);
+        // Model a newer thread hashing to the older thread's hint. The
+        // live identities must still select distinct saved contexts.
+        scheduler.hints[(low.raw() / 4) as usize % 4] = scheduler.index(high).unwrap();
+        assert_eq!(scheduler.context(low), Ok(&0x1000));
+        assert_eq!(scheduler.context(high), Ok(&0x2000));
         assert_eq!(scheduler.dispatch().unwrap().unwrap().thread, high);
         scheduler.wait_current(7).unwrap();
         assert_eq!(scheduler.wake(8), Ok(0));

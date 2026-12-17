@@ -217,33 +217,7 @@ pub extern "system" fn start() -> ! {
             background: 15,
         }
         .create();
-        gui::caption_icon(
-            window,
-            &[
-                "................",
-                "..ddddddddddd...",
-                "..dllllllllld...",
-                "..dlbbbbbbbld...",
-                "..dlbbbbbbbld...",
-                "..dllllllllld...",
-                "..dssdssdssd....",
-                "..dssdssdssd....",
-                "..dllllllllld...",
-                "..dssdssdssd....",
-                "..dssdssdssd....",
-                "..dllllllllld...",
-                "..dssdssdssd....",
-                "..dssdssdssd....",
-                "..ddddddddddd...",
-                "................",
-            ],
-            &[
-                (b'd', 0x33333b),
-                (b'l', 0xb9c3ce),
-                (b'b', 0x53704a),
-                (b's', 0x6d7992),
-            ],
-        );
+        gui::program_icon(window, &win32::program::CALCULATOR);
         if !gui::menu_bar(
             window,
             &[

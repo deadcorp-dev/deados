@@ -1,6 +1,6 @@
 [package]
 name = "deados-runtime"
-version = "0.1.471"
+version = "0.1.597"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -18,8 +18,12 @@ doctest = false
 [features]
 default = ["exports"]
 exports = []
+gen6-coverage = []
+reference-coverage = []
+authenticode-lab = []
 
 [dependencies]
+deados-softgl = {path="../softgl"}
 deados-protection = { path = "../../crates/protection" }
 deados-truetype = { path = "../../crates/truetype" }
 deados-abi = {path = "../../crates/abi"}

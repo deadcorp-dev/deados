@@ -6,6 +6,7 @@ pub mod fat;
 mod file;
 pub mod foreign;
 pub mod fs;
+pub mod install;
 pub mod ntfs;
 pub mod paths;
 pub mod pnp;

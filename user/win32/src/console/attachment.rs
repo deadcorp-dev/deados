@@ -11,6 +11,17 @@ fn call(op: u64, a: u64, b: u64) -> Result<u32, u32> {
         Ok(s as u32)
     }
 }
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetConsoleProcessList(ids: *mut u32, capacity: u32) -> u32 {
+    match call(6, ids as u64, capacity.into()) {
+        Ok(count) => count,
+        Err(error) => {
+            fail(error);
+            0
+        }
+    }
+}
+
 pub(super) fn host(window: Handle) -> Result<(), u32> {
     call(0, window as u64, 0).map(|_| ())
 }
@@ -86,6 +97,17 @@ pub unsafe extern "system" fn AttachConsole(pid: u32) -> i32 {
     if let Err(e) = call(1, pid as u64, 0) {
         return fail(e);
     }
+    install();
+    1
+}
+
+pub(super) fn inherit() {
+    if call(3, 0, 0).is_ok() {
+        install();
+    }
+}
+
+fn install() {
     CLIENT.store(true, Ordering::Release);
     input::reset();
     unsafe {
@@ -93,7 +115,6 @@ pub unsafe extern "system" fn AttachConsole(pid: u32) -> i32 {
         SetStdHandle((-11i32) as u32, OUTPUT);
         SetStdHandle((-12i32) as u32, OUTPUT);
     }
-    1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetConsoleDisplayMode(mode: *mut u32) -> i32 {

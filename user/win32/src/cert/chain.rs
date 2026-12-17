@@ -119,7 +119,7 @@ impl State {
                     .iter()
                     .enumerate()
                     .find(|(j, other)| {
-                        !ids.contains(j)
+                        !other.deleted && !ids.contains(j)
                             && self.position(store, other.context.store).is_some()
                             && unsafe { same(1, &info.issuer, &other._info.subject) } != 0
                     })
@@ -229,7 +229,7 @@ pub unsafe extern "system" fn CertFindChainInStore(
         for m in 0..s.sources(store) {
             let h = s.source(store, m);
             for (i, e) in s.entries.iter().enumerate() {
-                if e.context.store != h {
+                if e.deleted || e.context.store != h {
                     continue;
                 }
                 if let Some(last) = skip {
@@ -262,5 +262,73 @@ pub unsafe extern "system" fn CertFindChainInStore(
 pub unsafe extern "system" fn CertFreeCertificateChain(chain: *const Chain) {
     if !chain.is_null() {
         access((), |s| s.drop_chain(chain).map(|_| ()))
+    }
+}
+
+#[repr(C)]
+pub struct ChainParameters {
+    bytes: u32,
+    usage: UsageMatch,
+}
+#[repr(C)]
+struct UsageMatch {
+    kind: u32,
+    usage: fields::Usage,
+}
+const _: () = {
+    assert!(size_of::<ChainParameters>() == 4 * size_of::<usize>());
+    assert!(core::mem::offset_of!(ChainParameters, usage) == size_of::<usize>());
+};
+
+// The default engine builds a descriptive local chain only. The existing
+// builder reports every root as untrusted. Never discard an unsupported
+// usage constraint or claim to have checked revocation.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertGetCertificateChain(
+    engine: usize,
+    ctx: Context,
+    time: *const FileTime,
+    store: Store,
+    params: *const ChainParameters,
+    flags: u32,
+    reserved: *const c_void,
+    out: *mut *const Chain,
+) -> i32 {
+    access(0, |s| unsafe {
+        if params.is_null() || out.is_null() || !reserved.is_null() {
+            return Err(87);
+        }
+        if engine != 0
+            || !time.is_null()
+            || flags != 0
+            || (*params).bytes as usize != size_of::<ChainParameters>()
+            || (*params).usage.usage.count != 0
+        {
+            return Err(50);
+        }
+        let index = s.index(ctx)?;
+        let source = if store.is_null() {
+            s.entries[index].context.store
+        } else {
+            s.check(store)?;
+            store
+        };
+        let chain = s.chain(source, index)?;
+        out.write(chain);
+        Ok(1)
+    })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertCreateCertificateChainEngine(
+    _: *const c_void,
+    _: *mut usize,
+) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertFreeCertificateChainEngine(engine: usize) {
+    if engine != 0 {
+        unsafe { SetLastError(6) };
     }
 }

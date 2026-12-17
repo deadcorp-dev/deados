@@ -19,9 +19,9 @@ pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
             | abi::POST | abi::QUEUE_STATUS | abi::LAST_MESSAGE | abi::TIMER | abi::KILL_TIMER
             | abi::WINDOW_RECT | abi::CLIENT_RECT | abi::IS_VISIBLE | abi::WINDOW_GEOMETRY
             | abi::GET_DC | abi::RELEASE_DC | abi::STRETCH_MODE | abi::BLIT
-            | abi::WINDOW_REGION | abi::FONT_SOURCE | abi::FONT_DETAILS | abi::CURRENT_OBJECT
+            | abi::WINDOW_REGION | abi::FONT_SOURCE | abi::FONT_DETAILS | abi::FONT_MASK | abi::CURRENT_OBJECT
             | abi::SCREEN_DC | abi::DELETE_DISPLAY_DC | abi::TEXT_EXTENT
-            | abi::CREATE_FONT | abi::SELECT_FONT | abi::DELETE_OBJECT | abi::STOCK_OBJECT
+            | abi::ADD_FONT_FILE | abi::CREATE_FONT | abi::SELECT_FONT | abi::DELETE_OBJECT | abi::STOCK_OBJECT
     ) {
         return true;
     }
@@ -271,7 +271,24 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::CURSOR_POSITION => {
             world.write(slot, a, &world.gui.cursor_position())?;
-            1
+            if b == 1 {
+                // Return the same resource numbers accepted by CURSOR_SHAPE.
+                // A custom glyph has no session-wide USER handle.
+                use deados_kernel::win32k::user::Shape;
+                match world.gui.cursor_shape() {
+                    Shape::Hidden => 0,
+                    Shape::Custom(_) => 1,
+                    Shape::Arrow => 32512,
+                    Shape::IBeam => 32513,
+                    Shape::Cross => 32515,
+                    Shape::SizeNwse => 32642,
+                    Shape::SizeNesw => 32643,
+                    Shape::SizeWe => 32644,
+                    Shape::SizeNs => 32645,
+                }
+            } else {
+                1
+            }
         }
         abi::WINDOW_AT_POINT => u64::from(world.gui.window_at_point((a as i32, b as i32))),
         abi::CHILD_AT_POINT if c <= 7 => {
@@ -544,6 +561,21 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             1
         }
         abi::GET_FOCUS => u64::from(world.gui.get_focus(owner)),
+        abi::ADD_FONT_FILE => {
+            let bytes = world.font_file(slot, a).ok_or(())?;
+            u64::from(world.gui.add_font_file(owner, u32::try_from(b).map_err(|_| ())?, bytes))
+        }
+        abi::FONT_MASK => {
+            let font = u32::try_from(a).map_err(|_| ())?;
+            let packet: abi::Text = world.read(slot, b)?;
+            let units = packet.units as usize;
+            let text = world.text(slot, packet.text, units)?;
+            let mut tile: abi::FontMask = [0; abi::MASK_WIDTH * abi::MASK_HEIGHT];
+            world.gui.font_mask(owner, font, &text[..units], (packet.x, packet.y), &mut tile)
+                .map_err(|_| ())?;
+            world.copy_to_user(slot, c, &tile)?;
+            1
+        }
         abi::FONT_SOURCE => {
             let bytes = world.gui.outline_data(u32::try_from(a).map_err(|_| ())?).ok_or(())?;
             if b != 0 {
@@ -632,6 +664,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         abi::POINTER_CAPS => world.pointer_caps(),
         // USER32 can identify a fixed scanout separately from its active
         // desktop dimensions. A programmable adapter has no fixed target.
+        abi::SCREEN if a == 2 => u64::from(world.display.intel_panel()),
+        abi::SCREEN if a == abi::SCREEN_DIAGNOSTICS => {
+            if c != size_of::<abi::DisplayDiagnostics>() as u64 || b & 3 != 0 || b == 0 {
+                return Ok(Some(0));
+            }
+            let snapshot = world.display.diagnostics();
+            u64::from(world.write(slot, b, &snapshot).is_ok())
+        }
         abi::SCREEN if a == 1 => {
             let (w,h) = world.display.fixed_target().unwrap_or_default();
             u64::from(w) | (u64::from(h) << 32)
@@ -698,7 +738,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             let text = world.text(slot, packet.title, packet.title_units as usize)?;
             let id = world
                 .gui
-                .create_on_queue(owner, route, packet, &text[..packet.title_units as usize])
+                .create_for_thread(owner, route, current.raw(), packet, &text[..packet.title_units as usize])
                 .map_err(|error| {
                     if crate::init::trace_loader() {
                         let _ = writeln!(
@@ -1069,6 +1109,13 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 world.gui.finish_selection(owner).map_err(|_| ())?;
                 1
             }
+            abi::SHELL_DESKTOP if c == 0 && b == 0 => {
+                let id = world.gui.shell_desktop();
+                if world.job_window_allowed(slot, id) { u64::from(id) } else { 0 }
+            }
+            abi::SHELL_DESKTOP if c == 0 => u64::from(
+                world.gui.register_shell_desktop(owner, u32::try_from(b).map_err(|_| ())?).is_ok(),
+            ),
             abi::SHELL_POS => {
                 let rect = world.gui.taskbar().map_err(|_| ())?;
                 world.write(slot, b, &rect)?;
@@ -1079,6 +1126,45 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 u64::from(world.gui.shell_select(path).is_ok())
             }
             abi::SHELL_REFRESH => u64::from(world.gui.shell_refresh().is_ok()),
+            abi::SHELL_TASK_ICON => {
+                let id = u32::try_from(b).map_err(|_| ())?;
+                if let Some(pixels) = world.gui.task_icon(owner, id).map_err(|_| ())? {
+                    world.write(slot, c, &pixels)?;
+                    1
+                } else {
+                    0
+                }
+            }
+            abi::SHELL_INSTALL if world.roles[slot] == 0 => {
+                world.gui.shell_count(owner).map_err(|_| ())?;
+                match b {
+                    0 => u64::from(world.devices.partitions.live()),
+                    1 => {
+                        let query: abi::InstallTarget = world.read(slot, c)?;
+                        if let Some(target) = world.devices.partitions.target(query.slot) {
+                            world.write(slot, c, &target)?;
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    2 | 3 => {
+                        let target = world.read(slot, c)?;
+                        // Zero means failure. 1..=101 encodes percent + 1.
+                        world.devices.partitions.install(target, b == 2)
+                            .map_or(0, |percent| u64::from(percent) + 1)
+                    }
+                    _ => return Err(()),
+                }
+            }
+            abi::SHELL_AUDIO => {
+                // Only the registered taskbar can change the master level.
+                world.gui.shell_count(owner).map_err(|_| ())?;
+                match world.devices.audio.as_mut() {
+                    Some((_, audio)) => audio.output_level(b, c).ok_or(())?,
+                    None => 0,
+                }
+            }
             abi::SHELL_NOTIFY => {
                 let icon = world.read(slot, c)?;
                 u64::from(world.gui.notify_icon(owner, b, icon).is_ok())

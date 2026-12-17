@@ -182,6 +182,14 @@ impl World {
             self.gui.invalidate_frame();
             return Ok(0);
         }
+        // A live mode change can outgrow the compositor buffer. Consume
+        // this wakeup locally without exporting a frame the service cannot
+        // return. Keep the channel available for a later smaller mode.
+        if !self.display.buffered() {
+            self.compositor.channel.begin().ok_or(())?;
+            self.gui.present(&mut self.display, &mut self.cursor);
+            return Ok(0);
+        }
         let mut scene = Scene::default();
         self.gui
             .prepare_scene(&self.display, &self.cursor, &mut scene);

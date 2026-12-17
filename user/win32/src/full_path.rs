@@ -188,3 +188,95 @@ pub unsafe extern "system" fn GetFullPathNameW(
         }
     }
 }
+
+/// The explicit search list replaces the application, current, system,
+/// Windows and PATH directories. A path component bypasses the list.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SearchPathW(
+    list: *const u16,
+    file: *const u16,
+    extension: *const u16,
+    capacity: u32,
+    output: *mut u16,
+    part: *mut *mut u16,
+) -> u32 {
+    let fail = |code| {
+        unsafe { SetLastError(code) };
+        0
+    };
+    let Some(file) = (unsafe { crate::process::units(file, PATH_LIMIT - 1) }) else {
+        return fail(if file.is_null() { INVALID_PARAMETER } else { NAME_TOO_LONG });
+    };
+    if file.is_empty() || (capacity != 0 && output.is_null()) {
+        return fail(INVALID_PARAMETER);
+    }
+    let leaf = file.rsplit(|&c| separator(c) || c == 58).next().unwrap_or_default();
+    let suffix = if extension.is_null() || leaf.contains(&46) {
+        &[][..]
+    } else if let Some(ext) = unsafe { crate::process::units(extension, PATH_LIMIT - 1) } {
+        ext
+    } else {
+        return fail(NAME_TOO_LONG);
+    };
+    let mut candidate = [0; PATH_LIMIT];
+    let mut search = |dir: &[u16]| {
+        let slash = dir.last().is_some_and(|&c| !separator(c) && c != 58);
+        let length = dir.len() + usize::from(slash) + file.len() + suffix.len();
+        if length >= PATH_LIMIT {
+            return None;
+        }
+        candidate[..dir.len()].copy_from_slice(dir);
+        let mut start = dir.len();
+        if slash {
+            candidate[start] = 92;
+            start += 1;
+        }
+        candidate[start..start + file.len()].copy_from_slice(file);
+        candidate[start + file.len()..length].copy_from_slice(suffix);
+        candidate[length] = 0;
+        unsafe {
+            let attributes = crate::GetFileAttributesW(candidate.as_ptr());
+            if attributes == u32::MAX || attributes & 16 != 0 {
+                return None;
+            }
+            Some(GetFullPathNameW(candidate.as_ptr(), capacity, output, part))
+        }
+    };
+    if leaf.len() != file.len() {
+        return search(&[]).unwrap_or_else(|| fail(2));
+    }
+    let mut env = [0; 4096];
+    let dirs = if !list.is_null() {
+        let Some(dirs) = (unsafe { crate::process::units(list, 32766) }) else {
+            return fail(NAME_TOO_LONG);
+        };
+        dirs
+    } else {
+        let mut path = [0; PATH_LIMIT];
+        let n = unsafe { crate::GetModuleFileNameW(0, path.as_mut_ptr(), PATH_LIMIT as u32) } as usize;
+        if n < PATH_LIMIT && let Some(i) = path[..n].iter().rposition(|&c| separator(c))
+            && let Some(result) = search(&path[..=i]) {
+            return result;
+        }
+        if let Some(result) = search(&[]) {
+            return result;
+        }
+        let n = unsafe { crate::GetSystemDirectoryW(path.as_mut_ptr(), PATH_LIMIT as u32) } as usize;
+        if n > 0 && n < PATH_LIMIT && let Some(result) = search(&path[..n]) {
+            return result;
+        }
+        if let Some(result) = search(crate::directories::windows_directory()) {
+            return result;
+        }
+        let name = deados_abi::ascii_wide::<5>("PATH\0");
+        let n = unsafe {
+            crate::GetEnvironmentVariableW(name.as_ptr(), env.as_mut_ptr(), env.len() as u32)
+        } as usize;
+        if n >= env.len() {
+            return fail(NAME_TOO_LONG);
+        }
+        &env[..n]
+    };
+    dirs.split(|&c| c == 59).filter(|dir| !dir.is_empty()).find_map(search)
+        .unwrap_or_else(|| fail(2))
+}

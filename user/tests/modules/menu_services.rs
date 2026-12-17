@@ -33,6 +33,43 @@ fn info(mask: u32) -> MenuItemInfo {
         ..Default::default()
     }
 }
+unsafe fn popup_set() {
+    unsafe {
+        // Keep enough distinct menus alive to cross a six-bit slot boundary.
+        let mut menus = [null_mut(); 96];
+        for (i, menu) in menus.iter_mut().enumerate() {
+            *menu = CreatePopupMenu();
+            require(!menu.is_null(), 91);
+            let mut item = info(0x42);
+            item.id = i as u32 + 1;
+            item.text = b"Caf\xe9\0".as_ptr().cast_mut().cast();
+            require(InsertMenuItemA(*menu, 0, 1, &item) != 0, 92);
+        }
+        for (i, menu) in menus.into_iter().enumerate() {
+            let mut bytes = [0xaa; 6];
+            let mut item = info(0x42);
+            item.text = bytes.as_mut_ptr().cast();
+            item.count = 5;
+            require(
+                GetMenuItemInfoA(menu, 0, 1, &mut item) != 0
+                    && item.id == i as u32 + 1
+                    && item.count == 4
+                    && bytes == *b"Caf\xe9\0\xaa",
+                93,
+            );
+            item.mask = 0x40;
+            item.text = b"New\0".as_ptr().cast_mut().cast();
+            require(SetMenuItemInfoA(menu, 0, 1, &item) != 0, 94);
+            require(
+                GetMenuStringA(menu, 0, bytes.as_mut_ptr(), 3, POS) == 2
+                    && bytes[..4] == *b"Ne\0\xe9",
+                95,
+            );
+            require(DestroyMenu(menu) != 0 && IsMenu(menu) == 0, 96);
+        }
+    }
+}
+
 unsafe fn contents() {
     unsafe {
         let menu = CreatePopupMenu();
@@ -209,6 +246,14 @@ unsafe fn contents() {
 static mut GEOMETRY: bool = false;
 unsafe extern "system" fn procedure(w: Handle, m: u32, wp: usize, lp: isize) -> isize {
     unsafe {
+        if m == 0x2c && lp != 0 {
+            let item = &mut *(lp as *mut MeasureItem);
+            if item.control_type == 1 && item.item_id == 197 {
+                item.width = 68;
+                item.height = 14;
+                return 1;
+            }
+        }
         if m == 0x11f && lp != 0 && wp & 65535 == 77 {
             let mut r = Rect::default();
             GEOMETRY = GetMenuItemRect(null_mut(), lp as Handle, 0, &mut r) != 0
@@ -246,6 +291,7 @@ unsafe fn window(interactive: bool) {
                 && InsertMenuW(popup, 1, POS | 1, 78, wide(b"Options\0").as_ptr()) != 0,
             52,
         );
+        require(InsertMenuW(menu, 1, POS | 0x100, 197, null()) != 0, 100);
         let w = CreateWindowExW(
             0,
             name.as_ptr(),
@@ -279,6 +325,13 @@ unsafe fn window(interactive: bool) {
                 && r.bottom > r.top
                 && r.right <= bounds.right,
             56,
+        );
+        let mut owner_rect = Rect::default();
+        require(
+            GetMenuItemRect(w, menu, 1, &mut owner_rect) != 0
+                && owner_rect.left >= r.right
+                && owner_rect.right - owner_rect.left > 68,
+            101,
         );
         // A private transport record is larger than MSG on I386.
         #[repr(C)]
@@ -365,6 +418,7 @@ pub extern "C" fn start() -> ! {
             42,
         );
         require(GetAsyncKeyState(256) == 0, 43);
+        popup_set();
         contents();
         let mut end = GetCommandLineW();
         while end.read_volatile() != 0 {

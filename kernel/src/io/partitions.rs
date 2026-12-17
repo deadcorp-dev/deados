@@ -7,6 +7,8 @@ use crate::drivers::{
     storage::{Ata, DISKS, Disk},
 };
 use core::{cell::RefCell, fmt::Write};
+use deados_abi::{self as abi, InstallTarget};
+use deados_kernel::io::install::{self, CopyJob, Image};
 use deados_kernel::{
     io::{
         foreign::{self, Format, Layout},
@@ -34,7 +36,11 @@ enum Discovery {
         node: DeviceId,
     },
 }
+const _: () = assert!(abi::INSTALL_TARGETS == DISKS);
 pub(crate) struct PartitionDisks {
+    media: Option<&'static [u8]>,
+    targets: [Option<InstallTarget>; abi::INSTALL_TARGETS],
+    copying: Option<(InstallTarget, CopyJob<'static>)>,
     inventory: [Option<Discovery>; DISK_COUNT],
     parents: [Option<DeviceId>; DISK_COUNT],
     bank: &'static [RefCell<Option<PhysicalDisk>>; DISK_COUNT],
@@ -86,7 +92,7 @@ pub(crate) enum MountDisk {
     Whole(Disk),
     UsbPartition {
         id: DeviceId,
-        view: crate::drivers::xhci::UsbDisk,
+        view: Disk,
     },
     Partition {
         id: DeviceId,
@@ -164,10 +170,89 @@ impl PartitionDisks {
         let bank = unsafe { &*(&raw const PARTITION_BANK) };
         assert!(bank.iter().all(|cell| cell.borrow().is_none()));
         Self {
+            media: None,
+            targets: [None; abi::INSTALL_TARGETS],
+            copying: None,
             inventory: [const { None }; DISK_COUNT],
             parents: [None; DISK_COUNT],
             bank,
         }
+    }
+    pub(crate) fn set_installer(&mut self, source: &'static [u8]) {
+        if Image::parse(source, 32).is_some() && Image::parse(source, 16).is_some() {
+            self.media = Some(source);
+        }
+    }
+    pub(crate) fn live(&self) -> bool {
+        self.media.is_some()
+    }
+    fn reserve_target(&mut self, index: usize, transport: u32, disk: &mut impl Block) -> bool {
+        if !self.live()
+            || index >= self.targets.len()
+            || self.inventory[index].is_some()
+            || install::eligible(disk) != Ok(true)
+        {
+            return false;
+        }
+        self.targets[index] = Some(InstallTarget {
+            slot: index as u32,
+            sectors: disk.sectors(),
+            transport,
+            ..InstallTarget::default()
+        });
+        true
+    }
+    pub(crate) fn target(&self, index: u32) -> Option<InstallTarget> {
+        self.targets.get(index as usize).copied().flatten()
+    }
+
+    /// The bank retains ownership through shutdown. Only disks reserved
+    /// before mounting can enter this path, never a loaned partition view.
+    pub(crate) fn install(&mut self, target: InstallTarget, begin: bool) -> Result<u32, Error> {
+        let index = target.slot as usize;
+        let disk = self.bank.get(index).ok_or(Error::Range)?;
+        let mut disk = disk.try_borrow_mut().map_err(|_| Error::Device)?;
+        let disk = disk.as_mut().ok_or(Error::Absent)?;
+        if disk.sectors() != target.sectors || self.inventory[index].is_some() {
+            return Err(Error::Unsupported);
+        }
+        if begin {
+            if self.copying.is_some()
+                || self.target(target.slot)
+                    != Some(InstallTarget {
+                        fat_bits: 0,
+                        ..target
+                    })
+            {
+                return Err(Error::Unsupported);
+            }
+            let image = Image::parse(self.media.ok_or(Error::Absent)?, target.fat_bits)
+                .ok_or(Error::Corrupt)?;
+            let job = CopyJob::begin(image, disk)?;
+            self.targets[index] = None;
+            self.copying = Some((target, job));
+            return Ok(0);
+        }
+        let (active, job) = self.copying.as_mut().ok_or(Error::Absent)?;
+        if *active != target {
+            return Err(Error::Unsupported);
+        }
+        let result = match disk {
+            PhysicalDisk::Ata(d) => job.advance(d),
+            PhysicalDisk::External(d @ (Disk::Virtio(_) | Disk::Ahci(_))) if d.writable() => {
+                job.advance(d)
+            }
+            _ => Err(Error::Unsupported),
+        };
+        if !matches!(result, Ok(0..=99)) {
+            self.copying = None;
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: system install disk={index} FAT{} result={result:?}",
+                target.fat_bits
+            );
+        }
+        result
     }
     fn instance(
         manager: &Manager<DEVICE_CAPACITY>,
@@ -324,7 +409,7 @@ impl PartitionDisks {
         Some(Discovery::Valid { table, children })
     }
     fn authored_ata(disk: &mut Ata) -> bool {
-        if disk.sectors() != fs::SECTORS {
+        if fs::geometry(disk.sectors()).is_none() {
             return false;
         }
         // Either alternating root may be the active one. Full DOSFS
@@ -346,6 +431,7 @@ impl PartitionDisks {
         if let Some(disk) = ata.as_mut() {
             self.inventory[0] = Self::discover(disk, legacy, manager, registry);
             if self.inventory[0].is_some() || !Self::authored_ata(disk) {
+                self.reserve_target(0, abi::INSTALL_ATA, disk);
                 self.parents[0] = Some(legacy);
                 *self.bank[0].borrow_mut() = ata.take().map(PhysicalDisk::Ata);
                 let _ = writeln!(
@@ -360,7 +446,16 @@ impl PartitionDisks {
             };
             let id = ids[slot].expect("admitted disk owner");
             self.inventory[slot + 1] = Self::discover(disk, id, manager, registry);
-            if self.inventory[slot + 1].is_some() {
+            let reserved = match disk {
+                Disk::Virtio(_) if disk.writable() => {
+                    self.reserve_target(slot + 1, abi::INSTALL_VIRTIO, disk)
+                }
+                Disk::Ahci(_) if disk.writable() => {
+                    self.reserve_target(slot + 1, abi::INSTALL_AHCI, disk)
+                }
+                _ => false,
+            };
+            if reserved || self.inventory[slot + 1].is_some() {
                 // Take the transport itself, not just a flag which a later
                 // mount or pagefile path might accidentally ignore.
                 self.parents[slot + 1] = ids[slot].take();
@@ -476,15 +571,15 @@ impl PartitionDisks {
                 };
                 if only.is_some()
                     && layout.format == Format::Fat32
-                    && let Some(PhysicalDisk::External(Disk::Usb(usb))) =
+                    && let Some(PhysicalDisk::External(usb @ (Disk::Usb(_) | Disk::Ehci(_)))) =
                         self.bank[disk].borrow_mut().as_mut()
                     && partition::WriteExtent::fat32(part, usb.sectors()).is_some()
                 {
                     if !probed {
-                        usb.enable_writes();
+                        usb.enable_usb_writes();
                         probed = true;
                     }
-                    if let Some(view) = usb.partition(part) {
+                    if let Some(view) = usb.usb_partition(part) {
                         *slot = Some(MountDisk::UsbPartition { id: child.id, view });
                         continue;
                     }

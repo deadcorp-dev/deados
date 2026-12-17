@@ -2,6 +2,29 @@
 use crate::{Handle, Rect, SetLastError, display, equal, geometry, wide};
 use deados_bindings::display::{DevModeW, DisplayDeviceW};
 
+/// Private NTDLL snapshot. The kernel checks the entire destination range.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DeadosQueryDisplayDiagnostics(
+    out: *mut deados_abi::DisplayDiagnostics,
+    bytes: u32,
+) -> u32 {
+    if out.is_null()
+        || !out.is_aligned()
+        || bytes as usize != size_of::<deados_abi::DisplayDiagnostics>()
+    {
+        return 87;
+    }
+    match crate::native(
+        deados_abi::SCREEN,
+        deados_abi::SCREEN_DIAGNOSTICS,
+        out as u64,
+        bytes.into(),
+    ) {
+        1 => 0,
+        _ => 998,
+    }
+}
+
 fn nonempty(r: Rect) -> bool {
     r.left < r.right && r.top < r.bottom
 }
@@ -78,7 +101,9 @@ pub unsafe extern "system" fn EnumDisplayDevicesW(
     let (name, label, state) = if parent.is_null() {
         (
             "\\\\.\\DISPLAY1",
-            if fixed == 0 {
+            if crate::native(deados_abi::SCREEN, 2, 0, 0) == 1 {
+                "Intel HD Graphics (Sandy Bridge LVDS)"
+            } else if fixed == 0 {
                 "Bochs Graphics Adapter (QEMU Standard VGA)"
             } else {
                 description = alloc::format!(
