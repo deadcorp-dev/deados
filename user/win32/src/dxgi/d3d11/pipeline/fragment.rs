@@ -3,6 +3,7 @@ use super::super::program::{Lod, TextureRead, Vector};
 use super::address::{CLAMP, coordinate};
 use super::*;
 
+#[inline]
 pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
     let mut bytes = pixel.to_le_bytes();
     if linear_format(format) == BGRA {
@@ -254,6 +255,7 @@ fn compare<T: PartialOrd>(function: u32, a: T, b: T) -> bool {
     }
 }
 
+#[inline]
 pub(super) fn depth_test(output: &Output, format: u32, stored: &mut u32, z: f32) -> bool {
     let state = output.depth.depth();
     let depth = state.is_none_or(|s| s.enable != 0);
@@ -306,10 +308,14 @@ pub(super) fn depth_test(output: &Output, format: u32, stored: &mut u32, z: f32)
     passes_depth
 }
 
+#[inline]
 pub(super) fn blend(output: &Output, target: usize, stored: u32, src: Vector, format: u32) -> u32 {
     let Some(state) = output.blend.blend(target) else {
         return pack(src, format);
     };
+    if state.enable == 0 && state.mask == 15 {
+        return pack(src, format);
+    }
     let dst = unpack(stored, format);
     let src = src.map(|v| v.clamp(0., 1.));
     let color = core::array::from_fn(|i| {

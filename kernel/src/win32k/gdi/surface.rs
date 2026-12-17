@@ -50,9 +50,43 @@ impl<P: Pixels> Pixels for Clipped<'_, P> {
         .flatten()
     }
     fn write(&mut self, x: u32, y: u32, value: u32) {
-        if self.read(x, y).is_some() {
+        let (w, h) = self.pixels.dimensions();
+        if x < w
+            && y < h
+            && i64::from(x) >= i64::from(self.rect.left)
+            && i64::from(x) < i64::from(self.rect.right)
+            && i64::from(y) >= i64::from(self.rect.top)
+            && i64::from(y) < i64::from(self.rect.bottom)
+        {
             self.pixels.write(x, y, value);
         }
+    }
+    fn solid(&mut self, rect: Rect, color: u32) -> usize {
+        let clipped = Rect {
+            left: rect.left.max(self.rect.left),
+            top: rect.top.max(self.rect.top),
+            right: rect.right.min(self.rect.right),
+            bottom: rect.bottom.min(self.rect.bottom),
+        };
+        if clipped.left >= clipped.right || clipped.top >= clipped.bottom {
+            return 0;
+        }
+        self.pixels.solid(clipped, color)
+    }
+    fn write_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        let yi = i64::from(y);
+        if yi < i64::from(self.rect.top) || yi >= i64::from(self.rect.bottom) {
+            return;
+        }
+        let start = i64::from(x).max(i64::from(self.rect.left));
+        let end = (i64::from(x) + pixels.len() as i64).min(i64::from(self.rect.right));
+        if start >= end {
+            return;
+        }
+        let skip = (start - i64::from(x)) as usize;
+        let len = (end - start) as usize;
+        self.pixels
+            .write_row(start as u32, y, &pixels[skip..skip + len]);
     }
 }
 impl Pixels for Surface<'_> {

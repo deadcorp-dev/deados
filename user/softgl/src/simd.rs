@@ -61,6 +61,112 @@ impl F4 {
             ))
         }
     }
+    #[inline]
+    pub fn neg(self) -> Self {
+        Self(unsafe { _mm_xor_ps(self.0, _mm_set1_ps(-0.0)) })
+    }
+    #[inline]
+    pub fn abs(self) -> Self {
+        Self(unsafe { _mm_andnot_ps(_mm_set1_ps(-0.0), self.0) })
+    }
+    #[inline]
+    pub fn min(self, other: Self) -> Self {
+        Self(unsafe { _mm_min_ps(self.0, other.0) })
+    }
+    #[inline]
+    pub fn max(self, other: Self) -> Self {
+        Self(unsafe { _mm_max_ps(self.0, other.0) })
+    }
+    #[inline]
+    pub fn clamp(self, lo: Self, hi: Self) -> Self {
+        self.max(lo).min(hi)
+    }
+    #[inline]
+    pub fn step(edge: Self, x: Self) -> Self {
+        unsafe {
+            let lt = _mm_cmplt_ps(x.0, edge.0);
+            Self(_mm_andnot_ps(lt, _mm_set1_ps(1.0)))
+        }
+    }
+    #[inline]
+    pub fn cmp_lt(self, other: Self) -> Self {
+        Self(unsafe { _mm_and_ps(_mm_cmplt_ps(self.0, other.0), _mm_set1_ps(1.0)) })
+    }
+    #[inline]
+    pub fn cmp_le(self, other: Self) -> Self {
+        Self(unsafe { _mm_and_ps(_mm_cmple_ps(self.0, other.0), _mm_set1_ps(1.0)) })
+    }
+    #[inline]
+    pub fn cmp_gt(self, other: Self) -> Self {
+        Self(unsafe { _mm_and_ps(_mm_cmpgt_ps(self.0, other.0), _mm_set1_ps(1.0)) })
+    }
+    #[inline]
+    pub fn cmp_ge(self, other: Self) -> Self {
+        Self(unsafe { _mm_and_ps(_mm_cmpge_ps(self.0, other.0), _mm_set1_ps(1.0)) })
+    }
+    #[inline]
+    pub fn cmp_eq(self, other: Self) -> Self {
+        Self(unsafe { _mm_and_ps(_mm_cmpeq_ps(self.0, other.0), _mm_set1_ps(1.0)) })
+    }
+    #[inline]
+    pub fn cmp_ne(self, other: Self) -> Self {
+        Self(unsafe { _mm_and_ps(_mm_cmpneq_ps(self.0, other.0), _mm_set1_ps(1.0)) })
+    }
+    #[inline]
+    pub fn cmp_not(self) -> Self {
+        Self(unsafe { _mm_and_ps(_mm_cmpeq_ps(self.0, _mm_setzero_ps()), _mm_set1_ps(1.0)) })
+    }
+    #[inline]
+    pub fn cmp_and(self, other: Self) -> Self {
+        unsafe {
+            let z = _mm_setzero_ps();
+            let m = _mm_and_ps(_mm_cmpneq_ps(self.0, z), _mm_cmpneq_ps(other.0, z));
+            Self(_mm_and_ps(m, _mm_set1_ps(1.0)))
+        }
+    }
+    #[inline]
+    pub fn cmp_or(self, other: Self) -> Self {
+        unsafe {
+            let z = _mm_setzero_ps();
+            let m = _mm_or_ps(_mm_cmpneq_ps(self.0, z), _mm_cmpneq_ps(other.0, z));
+            Self(_mm_and_ps(m, _mm_set1_ps(1.0)))
+        }
+    }
+    #[inline]
+    pub fn transpose4(r0: Self, r1: Self, r2: Self, r3: Self) -> [Self; 4] {
+        // SAFETY: baseline SSE register shuffles.
+        unsafe {
+            let t0 = _mm_unpacklo_ps(r0.0, r1.0);
+            let t1 = _mm_unpackhi_ps(r0.0, r1.0);
+            let t2 = _mm_unpacklo_ps(r2.0, r3.0);
+            let t3 = _mm_unpackhi_ps(r2.0, r3.0);
+            [
+                Self(_mm_movelh_ps(t0, t2)),
+                Self(_mm_movehl_ps(t2, t0)),
+                Self(_mm_movelh_ps(t1, t3)),
+                Self(_mm_movehl_ps(t3, t1)),
+            ]
+        }
+    }
+    #[inline]
+    pub fn pack_rgb4(r: Self, g: Self, b: Self) -> [u32; 4] {
+        // SAFETY: baseline SSE2 register conversions; NaN maps to 0 matching `clamp` + `as u32`.
+        unsafe {
+            let zero = _mm_setzero_ps();
+            let one = _mm_set1_ps(1.0);
+            let scale = _mm_set1_ps(255.0);
+            let half = _mm_set1_ps(0.5);
+            let quant = |x: __m128| {
+                let c = _mm_min_ps(_mm_max_ps(x, zero), one);
+                _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(c, scale), half))
+            };
+            let ri = _mm_slli_epi32(quant(r.0), 16);
+            let gi = _mm_slli_epi32(quant(g.0), 8);
+            let bi = quant(b.0);
+            let packed = _mm_or_si128(_mm_or_si128(ri, gi), bi);
+            core::mem::transmute::<__m128i, [u32; 4]>(packed)
+        }
+    }
 }
 macro_rules! op {
     ($trait:ident,$method:ident,$intrinsic:ident) => {

@@ -81,6 +81,68 @@ impl CoverageSource {
             self.reduction = None;
             // Rewrite even the earlier, successfully completed tiles.
         }
+        if w == 2 * nx && h == 2 * ny {
+            match filter {
+                MipFilter::Linear => {
+                    const M: u32 = 0x00ff_00ff;
+                    for y in 0..ny {
+                        let r0 = &src[2 * y * w..2 * y * w + w];
+                        let r1 = &src[(2 * y + 1) * w..(2 * y + 1) * w + w];
+                        let out = &mut dst[y * nx..y * nx + nx];
+                        for x in 0..nx {
+                            let p0 = read(r0[2 * x]);
+                            let p1 = read(r0[2 * x + 1]);
+                            let p2 = read(r1[2 * x]);
+                            let p3 = read(r1[2 * x + 1]);
+                            let rb = (p0 & M) + (p1 & M) + (p2 & M) + (p3 & M);
+                            let ga = ((p0 >> 8) & M)
+                                + ((p1 >> 8) & M)
+                                + ((p2 >> 8) & M)
+                                + ((p3 >> 8) & M);
+                            let avg = (((rb + 0x0002_0002) >> 2) & M)
+                                | ((((ga + 0x0002_0002) >> 2) & M) << 8);
+                            out[x] = store(avg);
+                        }
+                    }
+                    return Some(());
+                }
+                MipFilter::LinearEven => {
+                    const M: u32 = 0x00ff_00ff;
+                    const ONE: u32 = 0x0001_0001;
+                    for y in 0..ny {
+                        let r0 = &src[2 * y * w..2 * y * w + w];
+                        let r1 = &src[(2 * y + 1) * w..(2 * y + 1) * w + w];
+                        let out = &mut dst[y * nx..y * nx + nx];
+                        for x in 0..nx {
+                            let p0 = read(r0[2 * x]);
+                            let p1 = read(r0[2 * x + 1]);
+                            let p2 = read(r1[2 * x]);
+                            let p3 = read(r1[2 * x + 1]);
+                            let rb = (p0 & M) + (p1 & M) + (p2 & M) + (p3 & M);
+                            let ga = ((p0 >> 8) & M)
+                                + ((p1 >> 8) & M)
+                                + ((p2 >> 8) & M)
+                                + ((p3 >> 8) & M);
+                            let avg_rb = ((rb + ONE + ((rb >> 2) & ONE)) >> 2) & M;
+                            let avg_ga = ((ga + ONE + ((ga >> 2) & ONE)) >> 2) & M;
+                            out[x] = store(avg_rb | (avg_ga << 8));
+                        }
+                    }
+                    return Some(());
+                }
+                MipFilter::Point => {
+                    for y in 0..ny {
+                        let r = &src[(2 * y + 1) * w..(2 * y + 1) * w + w];
+                        let out = &mut dst[y * nx..y * nx + nx];
+                        for x in 0..nx {
+                            out[x] = r[2 * x + 1];
+                        }
+                    }
+                    return Some(());
+                }
+                _ => {}
+            }
+        }
         for y in 0..ny {
             for x in 0..nx {
                 let out = &mut dst[y * nx + x];

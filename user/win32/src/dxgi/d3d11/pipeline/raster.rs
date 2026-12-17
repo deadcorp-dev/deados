@@ -316,6 +316,14 @@ impl Raster<'_> {
         {
             return Some(());
         }
+        if (0..6).all(|plane| {
+            distance(corners[0][self.position], plane) >= 0.
+                && distance(corners[1][self.position], plane) >= 0.
+                && distance(corners[2][self.position], plane) >= 0.
+        }) {
+            self.fill(corners);
+            return Some(());
+        }
         let mut polygon = [ZERO; 12];
         polygon[..3].copy_from_slice(&corners);
         let mut n = 3;
@@ -431,20 +439,36 @@ impl Raster<'_> {
         };
         let pairs = [(p[1], p[2]), (p[2], p[0]), (p[0], p[1])];
         let min = pairs.map(|(a, b)| i64::from(!inclusive(a, b)));
+        let ex = pairs.map(|(a, b)| -(b[1] - a[1]) * 256);
+        let ey = pairs.map(|(a, b)| (b[0] - a[0]) * 256);
+        let ex2 = ex.map(|d| d * 2);
         let width = i64::from(self.desc.width);
         let height = i64::from(self.desc.height);
-        for y in range(1, self.desc.height).step_by(2) {
-            for x in range(0, self.desc.width).step_by(2) {
+        let x_range = range(0, self.desc.width);
+        let y_range = range(1, self.desc.height);
+        if x_range.is_empty() || y_range.is_empty() {
+            return;
+        }
+        let has_shaded_or_colors = shaded.is_some() || colors.is_some();
+        let x_start = x_range.start;
+        for y in y_range.step_by(2) {
+            let mut row_e = pairs.map(|(a, b)| edge(a, b, [x_start * 256 + 128, y * 256 + 128]));
+            for x in x_range.clone().step_by(2) {
+                let e0 = row_e;
+                let e1 = [e0[0] + ex[0], e0[1] + ex[1], e0[2] + ex[2]];
+                let e2 = [e0[0] + ey[0], e0[1] + ey[1], e0[2] + ey[2]];
+                let e3 = [e2[0] + ex[0], e2[1] + ex[1], e2[2] + ex[2]];
+                row_e = [e0[0] + ex2[0], e0[1] + ex2[1], e0[2] + ex2[2]];
+                let edges = [e0, e1, e2, e3];
                 // Coverage and depth/stencil writes belong only to real
                 // fragments. Helper pixels can extend past a target edge.
                 let mut covered = [None; 4];
                 let mut shaded_colors = [[0.; 4]; 4];
-                let edges = [0, 1, 2, 3].map(|lane| {
+                for lane in 0..4 {
                     let px = x + (lane & 1) as i64;
                     let py = y + (lane >> 1) as i64;
-                    let point = [px * 256 + 128, py * 256 + 128];
-                    let e = pairs.map(|(a, b)| edge(a, b, point));
-                    let inside = if shaded.is_some() || colors.is_some() {
+                    let e = edges[lane];
+                    let inside = if has_shaded_or_colors {
                         let (x, y) = (px as usize, py as usize);
                         shaded
                             .as_ref()
@@ -459,7 +483,7 @@ impl Raster<'_> {
                     } else if let Some(tile) = &mask {
                         tile.contains(px as usize, py as usize)
                     } else {
-                        (0..3).all(|i| e[i] >= min[i])
+                        e[0] >= min[0] && e[1] >= min[1] && e[2] >= min[2]
                     };
                     if px < width && py < height && inside {
                         let at = (py * width + px) as usize;
@@ -476,8 +500,7 @@ impl Raster<'_> {
                             covered[lane] = Some(at);
                         }
                     }
-                    e
-                });
+                }
                 let Some(ps) = self.ps else { continue };
                 if covered.iter().all(Option::is_none) {
                     continue;

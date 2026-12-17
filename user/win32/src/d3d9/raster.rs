@@ -770,7 +770,22 @@ impl Raster<'_> {
     }
 
     /// Shades, tests, blends and stores one pixel.
+    #[inline]
     unsafe fn shade(
+        &mut self,
+        x: usize,
+        y: usize,
+        z: f32,
+        ccw: bool,
+        diffuse: [i32; 4],
+        uv: Coordinates,
+        selection: [Selection; 2],
+    ) {
+        unsafe { self.shade_inner::<false>(x, y, z, ccw, diffuse, uv, selection) }
+    }
+
+    #[inline]
+    unsafe fn shade_inner<const DEPTH_TESTED: bool>(
         &mut self,
         x: usize,
         y: usize,
@@ -788,7 +803,9 @@ impl Raster<'_> {
                 })
             });
             // SAFETY: the draw owns the same clipped sample as below.
-            return unsafe { self.shade_color(x, y, z, ccw, diffuse, samples) };
+            return unsafe {
+                self.shade_color_inner::<DEPTH_TESTED>(x, y, z, ccw, diffuse, samples)
+            };
         }
         let [u, v] = uv[0];
         let texel = self.textures[0].map_or([0; 4], |t| {
@@ -796,11 +813,25 @@ impl Raster<'_> {
         });
         // SAFETY: this is the same clipped sample and retained draw state.
         unsafe {
-            self.shade_texel(x, y, z, ccw, diffuse, texel);
+            self.shade_texel_inner::<DEPTH_TESTED>(x, y, z, ccw, diffuse, texel);
         }
     }
 
+    #[inline]
     unsafe fn shade_texel(
+        &mut self,
+        x: usize,
+        y: usize,
+        z: f32,
+        ccw: bool,
+        diffuse: [i32; 4],
+        texel: [i32; 4],
+    ) {
+        unsafe { self.shade_texel_inner::<false>(x, y, z, ccw, diffuse, texel) }
+    }
+
+    #[inline]
+    unsafe fn shade_texel_inner<const DEPTH_TESTED: bool>(
         &mut self,
         x: usize,
         y: usize,
@@ -836,7 +867,7 @@ impl Raster<'_> {
         }
         // SAFETY: the caller has clipped the sample to the target.
         unsafe {
-            self.output(x, y, z, ccw, src[3], |p, old| match p.blend {
+            self.output_inner::<DEPTH_TESTED>(x, y, z, ccw, src[3], |p, old| match p.blend {
                 None => pack(src),
                 Some(b) => {
                     let dst = unpack(old);
@@ -856,7 +887,21 @@ impl Raster<'_> {
         }
     }
 
+    #[inline]
     unsafe fn shade_color(
+        &mut self,
+        x: usize,
+        y: usize,
+        z: f32,
+        ccw: bool,
+        diffuse: [i32; 4],
+        samples: [[f32; 4]; 2],
+    ) {
+        unsafe { self.shade_color_inner::<false>(x, y, z, ccw, diffuse, samples) }
+    }
+
+    #[inline]
+    unsafe fn shade_color_inner<const DEPTH_TESTED: bool>(
         &mut self,
         x: usize,
         y: usize,
@@ -875,10 +920,23 @@ impl Raster<'_> {
             color::fixed(&self.pixel, diffuse, samples[0])
         };
         // SAFETY: the caller has clipped the sample to the target.
-        unsafe { self.merge_color(x, y, z, ccw, src) }
+        unsafe { self.merge_color_inner::<DEPTH_TESTED>(x, y, z, ccw, src) }
     }
 
+    #[inline]
     unsafe fn merge_color(&mut self, x: usize, y: usize, z: f32, ccw: bool, src: [f32; 4]) {
+        unsafe { self.merge_color_inner::<false>(x, y, z, ccw, src) }
+    }
+
+    #[inline]
+    unsafe fn merge_color_inner<const DEPTH_TESTED: bool>(
+        &mut self,
+        x: usize,
+        y: usize,
+        z: f32,
+        ccw: bool,
+        src: [f32; 4],
+    ) {
         let mut src = src.map(|v| v.clamp(0., 1.));
         if let Some(color) = self.fog_color {
             let f = self.fog_factor(x, y);
@@ -888,13 +946,14 @@ impl Raster<'_> {
         }
         // SAFETY: the caller has clipped the sample to the target.
         unsafe {
-            self.output(x, y, z, ccw, channel(src[3] * 255.), |p, old| {
+            self.output_inner::<DEPTH_TESTED>(x, y, z, ccw, channel(src[3] * 255.), |p, old| {
                 color::merge(p, old, src)
             })
         }
     }
 
-    unsafe fn output(
+    #[inline]
+    unsafe fn output_inner<const DEPTH_TESTED: bool>(
         &mut self,
         x: usize,
         y: usize,
@@ -909,19 +968,24 @@ impl Raster<'_> {
                 return;
             }
         }
-        if let Some(depth) = &mut self.depth {
-            if !depth.test(x, y, z, ccw) {
-                return;
-            }
+        if !DEPTH_TESTED
+            && let Some(depth) = &mut self.depth
+            && !depth.test(x, y, z, ccw)
+        {
+            return;
         }
         // Count surviving samples even when color writes are disabled.
         *self.samples = self.samples.wrapping_add(1);
         unsafe {
             let target = self.target.add(y * self.pitch + x);
-            let old = *target;
-            // Targets without alpha read destination alpha as one.
-            let out = merge(p, old | self.force);
-            *target = ((out & p.mask) | (old & !p.mask)) | self.force;
+            if p.blend.is_none() && p.mask == u32::MAX {
+                *target = merge(p, self.force) | self.force;
+            } else {
+                let old = *target;
+                // Targets without alpha read destination alpha as one.
+                let out = merge(p, old | self.force);
+                *target = ((out & p.mask) | (old & !p.mask)) | self.force;
+            }
         }
     }
 
@@ -1281,6 +1345,10 @@ impl Raster<'_> {
             return;
         }
         let mask = self.coverage.tile(screen);
+        let flat_diffuse = flat.map(|color| color.map(channel));
+        let early_depth = self.pixel.test.is_none() && self.depth.is_some();
+        let has_tex1 = textures[1].is_some();
+        let ccw = area < 0;
         for y in top as i32..=bottom as i32 {
             let (mut left, mut right) = (self.clip[0], self.clip[2] - 1);
             if let Some(tile) = &mask {
@@ -1329,9 +1397,20 @@ impl Raster<'_> {
                 for x in left..=right {
                     let k = (x - left) as f32;
                     let g = |i: usize| f[i] + dx[i] * k;
-                    let inv = if perspective { 1.0 / g(0) } else { 1.0 };
-                    let diffuse = match flat {
-                        Some(color) => color.map(channel),
+                    let z = g(9);
+                    if early_depth
+                        && let Some(depth) = &mut self.depth
+                        && !depth.test(x as usize, y as usize, z, ccw)
+                    {
+                        continue;
+                    }
+                    let inv = if perspective && (flat_diffuse.is_none() || textured) {
+                        1.0 / g(0)
+                    } else {
+                        1.0
+                    };
+                    let diffuse = match flat_diffuse {
+                        Some(color) => color,
                         None => [
                             channel(g(1) * inv),
                             channel(g(2) * inv),
@@ -1339,22 +1418,32 @@ impl Raster<'_> {
                             channel(g(4) * inv),
                         ],
                     };
-                    let uv: Coordinates =
-                        core::array::from_fn(|i| [g(5 + 2 * i) * inv, g(6 + 2 * i) * inv]);
+                    let uv: Coordinates = if textured {
+                        [
+                            [g(5) * inv, g(6) * inv],
+                            if has_tex1 {
+                                [g(7) * inv, g(8) * inv]
+                            } else {
+                                [0.0, 0.0]
+                            },
+                        ]
+                    } else {
+                        [[0.0; 2]; 2]
+                    };
                     let selected = if varying {
                         core::array::from_fn(|i| choose(i, uv[i], inv))
                     } else {
                         selection
                     };
-                    self.shade(
-                        x as usize,
-                        y as usize,
-                        g(9),
-                        area < 0,
-                        diffuse,
-                        uv,
-                        selected,
-                    );
+                    if early_depth {
+                        self.shade_inner::<true>(
+                            x as usize, y as usize, z, ccw, diffuse, uv, selected,
+                        );
+                    } else {
+                        self.shade_inner::<false>(
+                            x as usize, y as usize, z, ccw, diffuse, uv, selected,
+                        );
+                    }
                 }
             }
         }

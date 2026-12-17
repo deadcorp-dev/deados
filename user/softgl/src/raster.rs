@@ -66,8 +66,11 @@ impl Vertex {
     }
 }
 
+#[inline]
 pub(super) fn pack(rgb: [f32; 3]) -> u32 {
-    let [r, g, b] = rgb.map(|c| (c.clamp(0., 1.) * 255. + 0.5) as u32);
+    let r = (rgb[0].clamp(0., 1.) * 255. + 0.5) as u32;
+    let g = (rgb[1].clamp(0., 1.) * 255. + 0.5) as u32;
+    let b = (rgb[2].clamp(0., 1.) * 255. + 0.5) as u32;
     r << 16 | g << 8 | b
 }
 
@@ -123,6 +126,87 @@ impl Surface {
             }),
             ..Default::default()
         }
+    }
+
+    pub(super) fn blit_nearest_color_from(
+        &mut self,
+        src: &Surface,
+        x_start: i32,
+        x_end: i32,
+        x_from: f64,
+        x_to: f64,
+        x_scale: f64,
+        x_limit: i32,
+        y_start: i32,
+        y_end: i32,
+        y_from: f64,
+        y_to: f64,
+        y_scale: f64,
+        y_limit: i32,
+    ) -> bool {
+        // Fast path for non-sRGB nearest color blits without f64 roundtrips.
+        if let Some(a) = &self.attachment
+            && a.colors.iter().any(|p| p.color_stride != 0 && p.srgb)
+        {
+            return false;
+        }
+        let unit_x = x_scale == 1.0 && x_from == x_to;
+        let unit_y = y_scale == 1.0 && y_from == y_to;
+        if unit_x && unit_y && self.attachment.is_none() {
+            if let Some(src_att) = &src.attachment {
+                let plane = &src_att.colors[0];
+                if plane.color_stride == 0 {
+                    return false;
+                }
+                let x0 = x_start.max(0) as usize;
+                let x1 = x_end.min(x_limit) as usize;
+                if x0 >= x1 {
+                    return true;
+                }
+                let y0 = y_start.max(0);
+                let y1 = y_end.min(y_limit);
+                let dw = self.width;
+                let dh = self.height;
+                let stride = plane.color_stride;
+                let src_px = &plane.pixels;
+                let dst_px = &mut self.pixels;
+                for dy in y0..y1 {
+                    let s_row = &src_px[dy as usize * stride + x0..dy as usize * stride + x1];
+                    let d_off = (dh - 1 - dy as usize) * dw + x0;
+                    let d_row = &mut dst_px[d_off..d_off + (x1 - x0)];
+                    for (dst, &[r, g, b, _]) in d_row.iter_mut().zip(s_row) {
+                        *dst = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                    }
+                }
+                return true;
+            }
+        }
+        for dy in y_start..y_end {
+            let sy_f = y_from + (dy as f64 + 0.5 - y_to) * y_scale;
+            if !(sy_f >= 0.0 && sy_f < y_limit as f64) {
+                continue;
+            }
+            let sy = sy_f as i32;
+            for dx in x_start..x_end {
+                let sx_f = x_from + (dx as f64 + 0.5 - x_to) * x_scale;
+                if !(sx_f >= 0.0 && sx_f < x_limit as f64) {
+                    continue;
+                }
+                let [r, g, b, a] = src.rgba(sx_f as i32, sy);
+                if let Some(image) = &mut self.attachment {
+                    for plane in &mut image.colors {
+                        if plane.color_stride != 0 {
+                            plane.pixels[dy as usize * plane.color_stride + dx as usize] =
+                                [r, g, b, if plane.alpha { a } else { 255 }];
+                        }
+                    }
+                } else {
+                    let at = (self.height - 1 - dy as usize) * self.width + dx as usize;
+                    self.pixels[at] = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn store_blit(
@@ -337,12 +421,17 @@ impl Surface {
                         plane.alpha && write & 0xff000000 != 0,
                     ];
                     let rgba = color_bytes(color, plane.srgb);
+                    let all_channels = channels == [true; 4];
                     for y in self.height - b..self.height - t {
                         let row = y * plane.color_stride;
-                        for p in &mut plane.pixels[row + l..row + r] {
-                            for i in 0..4 {
-                                if channels[i] {
-                                    p[i] = rgba[i];
+                        if all_channels {
+                            plane.pixels[row + l..row + r].fill(rgba);
+                        } else {
+                            for p in &mut plane.pixels[row + l..row + r] {
+                                for i in 0..4 {
+                                    if channels[i] {
+                                        p[i] = rgba[i];
+                                    }
                                 }
                             }
                         }
@@ -490,12 +579,33 @@ impl Surface {
         }
     }
     pub(super) fn polygon(&mut self, input: &[Vertex], ctx: &Context, source: Vertex) {
+        let planes = if ctx.flags & CLIP == 0 { 6 } else { 7 };
+        let n = input.len();
+        if n <= 4
+            && (0..planes).all(|plane| input.iter().all(|v| v.distance(plane) >= 0.))
+        {
+            let mut a = [Vertex::default(); 4];
+            a[..n].copy_from_slice(input);
+            self.emit_projected(&mut a[..n], ctx, source);
+            return;
+        }
+        self.clip_and_emit_polygon(input, ctx, source, planes);
+    }
+
+    #[inline(never)]
+    fn clip_and_emit_polygon(
+        &mut self,
+        input: &[Vertex],
+        ctx: &Context,
+        source: Vertex,
+        planes: usize,
+    ) {
         // A convex quad gains at most one vertex for each clipping plane.
         let mut a = [Vertex::default(); 11];
         let mut b = a;
         let mut n = input.len();
         a[..n].copy_from_slice(input);
-        for plane in 0..if ctx.flags & CLIP == 0 { 6 } else { 7 } {
+        for plane in 0..planes {
             if a[..n].iter().all(|v| v.distance(plane) >= 0.) {
                 continue;
             }
@@ -527,8 +637,12 @@ impl Surface {
             n = k;
             core::mem::swap(&mut a, &mut b);
         }
+        self.emit_projected(&mut a[..n], ctx, source);
+    }
 
-        for v in &mut a[..n] {
+    fn emit_projected(&mut self, a: &mut [Vertex], ctx: &Context, source: Vertex) {
+        let n = a.len();
+        for v in a.iter_mut() {
             if !self.project(v, ctx) {
                 return;
             }
@@ -543,7 +657,7 @@ impl Surface {
         }
         match ctx.state.polygon[back as usize] {
             0x1b00 => {
-                for &v in &a[..n] {
+                for &v in a.iter() {
                     self.line(ctx, v, v)
                 }
             }
@@ -760,21 +874,384 @@ impl Surface {
             |d| -> [f32; 3] { [0, 1, 3].map(|i| gradient(d, tri.map(|v| v.uv[i] * v.p[3]))) };
         let (du, dv) = (derivatives(dx), derivatives(dy));
         use crate::shader::batch::{LANES, Packet, Triangle};
+        use crate::simd::F4;
         let late = exe.is_some_and(|p| p.writes_depth());
         let mut runner = exe.filter(|_| samples.is_none()).and_then(|e| e.runner());
         let geometry = Triangle {
             tri: &tri,
             dx,
             dy,
-            front,
         };
+        let draw_slot = if !self.offscreen() {
+            ctx.state.draw.iter().position(|&mode| mode != 0)
+        } else {
+            None
+        };
+        let fast_opaque = !self.offscreen()
+            && ctx.flags & (ALPHA | STENCIL) == 0
+            && !ctx.queries.samples_active()
+            && draw_slot.is_some_and(|slot| {
+                !ctx.state.blend_enabled[slot]
+                    && (ctx.state.color_mask[slot] & 0xffffff) == 0xffffff
+            });
+        let depth_enabled = ctx.flags & DEPTH != 0 && !self.depth.is_empty();
+        let depth_func = ctx.state.depth_func;
+        let depth_write = depth_enabled && ctx.state.depth_mask;
+        let span_len = xs.end - xs.start;
+        // Conservative scanline span clamping skips uncovered bbox pixels while
+        // keeping exact edge tie rules via a 1-pixel margin on both ends.
+        let clamp_span = |e0: [f32; 3]| -> Option<(usize, usize)> {
+            let mut lo = 0usize;
+            let mut hi = span_len;
+            let limit = span_len as f32;
+            for i in 0..3 {
+                let d = dx[i];
+                if d > 0. {
+                    if e0[i] < 0. {
+                        let t = -e0[i] / d;
+                        if t >= limit {
+                            return None;
+                        }
+                        lo = lo.max((t as usize).saturating_sub(1));
+                    }
+                } else if d < 0. {
+                    if e0[i] < 0. {
+                        return None;
+                    }
+                    let t = -e0[i] / d;
+                    if t < limit {
+                        hi = hi.min(t as usize + 2);
+                    }
+                } else if e0[i] < 0. || (e0[i] == 0. && !include[i]) {
+                    return None;
+                }
+            }
+            (lo < hi).then_some((lo, hi))
+        };
+
+        // Fast specialized opaque default-framebuffer paths (no offscreen FBO,
+        // alpha test, stencil, blending, partial color mask, or occlusion query).
+        if fast_opaque && coverage.is_none() && samples.is_none() && colors.is_none() && exe.is_none()
+        {
+            let width = self.width;
+            let az = a.p[2];
+            let bz = b.p[2];
+            let cz = c.p[2];
+            let aw = a.p[3];
+            let bw = b.p[3];
+            let cw = c.p[3];
+            let z_less = depth_enabled && depth_func == 0x201;
+            if let Some(t) = &tex {
+                let [tw, th] = t.size();
+                let needs_fp = t.needs_footprint();
+                let uses_ref = t.uses_reference();
+                let abs_area = area.abs();
+                let d01 = F4::from([du[0], du[1], dv[0], dv[1]]);
+                let d2 = F4::from([du[2], du[2], dv[2], dv[2]]);
+                let twh = F4::from([tw, th, tw, th]);
+                let area4 = F4::splat(abs_area);
+                let flat = ctx.flat;
+                let flat_color = [source.rgb[0], source.rgb[1], source.rgb[2], source.alpha];
+                let a_rgba = F4::from([a.rgb[0], a.rgb[1], a.rgb[2], a.alpha]);
+                let b_rgba = F4::from([b.rgb[0], b.rgb[1], b.rgb[2], b.alpha]);
+                let c_rgba = F4::from([c.rgb[0], c.rgb[1], c.rgb[2], c.alpha]);
+                for y in ys {
+                    let row_base = y * width;
+                    let e0: [f32; 3] = core::array::from_fn(|i| {
+                        let p = edges[i].0.p;
+                        dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
+                    });
+                    let Some((lo, hi)) = clamp_span(e0) else {
+                        continue;
+                    };
+                    let mut e = e0;
+                    for _ in 0..lo {
+                        e[0] += dx[0];
+                        e[1] += dx[1];
+                        e[2] += dx[2];
+                    }
+                    for x in xs.start + lo..xs.start + hi {
+                        let [u0, v0, w0] = e;
+                        e[0] += dx[0];
+                        e[1] += dx[1];
+                        e[2] += dx[2];
+                        if !((u0 > 0. || (u0 == 0. && include[0]))
+                            && (v0 > 0. || (v0 == 0. && include[1]))
+                            && (w0 > 0. || (w0 == 0. && include[2])))
+                        {
+                            continue;
+                        }
+                        let at = row_base + x;
+                        let depth = ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
+                        if z_less {
+                            if !(depth < self.depth[at]) {
+                                continue;
+                            }
+                        } else if depth_enabled && !compare(depth_func, depth, self.depth[at]) {
+                            continue;
+                        }
+                        let (u, v, w) = (u0 * aw, v0 * bw, w0 * cw);
+                        let den = u * a.uv[3] + v * b.uv[3] + w * c.uv[3];
+                        if den == 0. {
+                            continue;
+                        }
+                        let q0 = u * a.uv[0] + v * b.uv[0] + w * c.uv[0];
+                        let q1 = u * a.uv[1] + v * b.uv[1] + w * c.uv[1];
+                        let q2 = if uses_ref {
+                            u * a.uv[2] + v * b.uv[2] + w * c.uv[2]
+                        } else {
+                            0.
+                        };
+                        let [uv0, uv1, reference, scale] =
+                            (F4::from([q0, q1, q2, 1.]) / F4::from([den, den, den, u + v + w]))
+                                .array();
+                        let rho = if needs_fp {
+                            let uvuv = F4::from([uv0, uv1, uv0, uv1]);
+                            let g = ((d01 - uvuv * d2) * twh * area4) / F4::splat(den);
+                            let sq = (g * g).array();
+                            (sq[0] + sq[1]).max(sq[2] + sq[3])
+                        } else {
+                            0.
+                        };
+                        let base_color = if flat {
+                            flat_color
+                        } else {
+                            ((a_rgba * F4::splat(u)
+                                + b_rgba * F4::splat(v)
+                                + c_rgba * F4::splat(w))
+                                * F4::splat(scale))
+                                .array()
+                        };
+                        let color = t.apply([uv0, uv1], rho, base_color, reference);
+                        if depth_write {
+                            self.depth[at] = depth;
+                        }
+                        self.pixels[at] = pack([color[0], color[1], color[2]]);
+                    }
+                }
+                return;
+            }
+            if ctx.flat {
+                let packed = pack(source.rgb);
+                for y in ys {
+                    let row_base = y * width;
+                    let e0: [f32; 3] = core::array::from_fn(|i| {
+                        let p = edges[i].0.p;
+                        dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
+                    });
+                    let Some((lo, hi)) = clamp_span(e0) else {
+                        continue;
+                    };
+                    let mut e = e0;
+                    for _ in 0..lo {
+                        e[0] += dx[0];
+                        e[1] += dx[1];
+                        e[2] += dx[2];
+                    }
+                    for x in xs.start + lo..xs.start + hi {
+                        let [u0, v0, w0] = e;
+                        e[0] += dx[0];
+                        e[1] += dx[1];
+                        e[2] += dx[2];
+                        if !((u0 > 0. || (u0 == 0. && include[0]))
+                            && (v0 > 0. || (v0 == 0. && include[1]))
+                            && (w0 > 0. || (w0 == 0. && include[2])))
+                        {
+                            continue;
+                        }
+                        let at = row_base + x;
+                        let depth = ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
+                        if z_less {
+                            if !(depth < self.depth[at]) {
+                                continue;
+                            }
+                            if depth_write {
+                                self.depth[at] = depth;
+                            }
+                        } else if depth_enabled {
+                            if !compare(depth_func, depth, self.depth[at]) {
+                                continue;
+                            }
+                            if depth_write {
+                                self.depth[at] = depth;
+                            }
+                        }
+                        self.pixels[at] = packed;
+                    }
+                }
+                return;
+            }
+            // Smooth-shaded untextured opaque path
+            let a_rgb = F4::from([a.rgb[0], a.rgb[1], a.rgb[2], 0.]);
+            let b_rgb = F4::from([b.rgb[0], b.rgb[1], b.rgb[2], 0.]);
+            let c_rgb = F4::from([c.rgb[0], c.rgb[1], c.rgb[2], 0.]);
+            for y in ys {
+                let row_base = y * width;
+                let e0: [f32; 3] = core::array::from_fn(|i| {
+                    let p = edges[i].0.p;
+                    dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
+                });
+                let Some((lo, hi)) = clamp_span(e0) else {
+                    continue;
+                };
+                let mut e = e0;
+                for _ in 0..lo {
+                    e[0] += dx[0];
+                    e[1] += dx[1];
+                    e[2] += dx[2];
+                }
+                for x in xs.start + lo..xs.start + hi {
+                    let [u0, v0, w0] = e;
+                    e[0] += dx[0];
+                    e[1] += dx[1];
+                    e[2] += dx[2];
+                    if !((u0 > 0. || (u0 == 0. && include[0]))
+                        && (v0 > 0. || (v0 == 0. && include[1]))
+                        && (w0 > 0. || (w0 == 0. && include[2])))
+                    {
+                        continue;
+                    }
+                    let at = row_base + x;
+                    let depth = ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
+                    if z_less {
+                        if !(depth < self.depth[at]) {
+                            continue;
+                        }
+                    } else if depth_enabled && !compare(depth_func, depth, self.depth[at]) {
+                        continue;
+                    }
+                    let (u, v, w) = (u0 * aw, v0 * bw, w0 * cw);
+                    let scale = F4::splat(1. / (u + v + w));
+                    let rgb = ((a_rgb * F4::splat(u)
+                        + b_rgb * F4::splat(v)
+                        + c_rgb * F4::splat(w))
+                        * scale)
+                        .array();
+                    if depth_write {
+                        self.depth[at] = depth;
+                    }
+                    self.pixels[at] = pack([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+            return;
+        }
+
+        // Hoisted batch-shader scanline path (skips per-pixel fallback branches).
+        if let Some(ref mut run) = runner
+            && coverage.is_none()
+            && samples.is_none()
+            && colors.is_none()
+        {
+            run.prepare(front);
+            let mut packet = Packet::default();
+            let width = self.width;
+            let height = self.height;
+            let (az, bz, cz) = (a.p[2], b.p[2], c.p[2]);
+            let (aw, bw, cw) = (a.p[3], b.p[3], c.p[3]);
+            let z_less = depth_enabled && depth_func == 0x201 && ctx.flags & STENCIL == 0;
+            let opaque_fast = fast_opaque && !late;
+            for y in ys {
+                let row_base = y * width;
+                let fy = (height - y) as f32 - 0.5;
+                let e0: [f32; 3] = core::array::from_fn(|i| {
+                    let p = edges[i].0.p;
+                    dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
+                });
+                let Some((lo, hi)) = clamp_span(e0) else {
+                    continue;
+                };
+                let mut e = e0;
+                for _ in 0..lo {
+                    e[0] += dx[0];
+                    e[1] += dx[1];
+                    e[2] += dx[2];
+                }
+                for x in xs.start + lo..xs.start + hi {
+                    let [u0, v0, w0] = e;
+                    e[0] += dx[0];
+                    e[1] += dx[1];
+                    e[2] += dx[2];
+                    if !((u0 > 0. || (u0 == 0. && include[0]))
+                        && (v0 > 0. || (v0 == 0. && include[1]))
+                        && (w0 > 0. || (w0 == 0. && include[2])))
+                    {
+                        continue;
+                    }
+                    let at = row_base + x;
+                    let depth = ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
+                    if !late {
+                        if z_less {
+                            if !(depth < self.depth[at]) {
+                                continue;
+                            }
+                        } else if !self.early_pass(ctx, at, depth) {
+                            continue;
+                        }
+                    }
+                    let (u, v, w) = (u0 * aw, v0 * bw, w0 * cw);
+                    let sum = u + v + w;
+                    let coord = [x as f32 + 0.5, fy, depth, sum * inv];
+                    packet.push(at, coord, [u, v, w], 1. / sum);
+                    if packet.count == LANES {
+                        if opaque_fast {
+                            run.shade_opaque(
+                                &ctx.textures,
+                                &geometry,
+                                &mut packet,
+                                &mut self.depth,
+                                depth_write,
+                                &mut self.pixels,
+                            );
+                        } else {
+                            run.shade(&ctx.textures, &geometry, &mut packet, |at, z, color| {
+                                self.write(ctx, at, z, color, front)
+                            });
+                        }
+                    }
+                }
+            }
+            if opaque_fast {
+                run.shade_opaque(
+                    &ctx.textures,
+                    &geometry,
+                    &mut packet,
+                    &mut self.depth,
+                    depth_write,
+                    &mut self.pixels,
+                );
+            } else {
+                run.shade(&ctx.textures, &geometry, &mut packet, |at, z, color| {
+                    self.write(ctx, at, z, color, front)
+                });
+            }
+            return;
+        }
+
+        if let Some(run) = &mut runner {
+            run.prepare(front);
+        }
         let mut packet = Packet::default();
+        let frag_grads = exe.is_some_and(|p| p.needs_gradients());
         for y in ys {
-            let mut e: [f32; 3] = core::array::from_fn(|i| {
+            let e0: [f32; 3] = core::array::from_fn(|i| {
                 let p = edges[i].0.p;
                 dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
             });
-            for x in xs.clone() {
+            let (lo, hi) = if coverage.is_none() && samples.is_none() {
+                let Some(span) = clamp_span(e0) else {
+                    continue;
+                };
+                span
+            } else {
+                (0, span_len)
+            };
+            let mut e = e0;
+            for _ in 0..lo {
+                e[0] += dx[0];
+                e[1] += dx[1];
+                e[2] += dx[2];
+            }
+            for x in xs.start + lo..xs.start + hi {
                 let [u, v, w] = e;
                 let inside = match (&coverage, &samples) {
                     (Some(mask), _) => mask.contains(x, y),
@@ -811,23 +1288,42 @@ impl Surface {
                     if let Some(run) = &mut runner {
                         packet.push(at, coord, [u, v, w], scale);
                         if packet.count == LANES {
-                            run.shade(&ctx.textures, &geometry, &mut packet, |at, z, color| {
-                                self.write(ctx, at, z, color, front)
-                            });
+                            if fast_opaque && !late {
+                                run.shade_opaque(
+                                    &ctx.textures,
+                                    &geometry,
+                                    &mut packet,
+                                    &mut self.depth,
+                                    depth_write,
+                                    &mut self.pixels,
+                                );
+                            } else {
+                                run.shade(&ctx.textures, &geometry, &mut packet, |at, z, color| {
+                                    self.write(ctx, at, z, color, front)
+                                });
+                            }
                         }
                         continue;
                     }
                     let interp = |i: usize| {
                         let (l, m, n) = (a.vary[i], b.vary[i], c.vary[i]);
-                        let val: [f32; 4] =
-                            core::array::from_fn(|j| (u * l[j] + v * m[j] + w * n[j]) * scale);
+                        let val = ((F4::from(l) * F4::splat(u)
+                            + F4::from(m) * F4::splat(v)
+                            + F4::from(n) * F4::splat(w))
+                            * F4::splat(scale))
+                            .array();
+                        if !frag_grads {
+                            return (val, [0.; 4], [0.; 4]);
+                        }
+                        let v_val = F4::from(val);
+                        let fl = F4::from(l) - v_val;
+                        let fm = F4::from(m) - v_val;
+                        let fn_ = F4::from(n) - v_val;
                         let deriv = |d: [f32; 3], sign: f32| {
-                            core::array::from_fn(|j| {
-                                let delta = d[0] * a.p[3] * (l[j] - val[j])
-                                    + d[1] * b.p[3] * (m[j] - val[j])
-                                    + d[2] * c.p[3] * (n[j] - val[j]);
-                                delta * scale * sign
-                            })
+                            let delta = fl * F4::splat(d[0] * a.p[3])
+                                + fm * F4::splat(d[1] * b.p[3])
+                                + fn_ * F4::splat(d[2] * c.p[3]);
+                            (delta * F4::splat(scale * sign)).array()
                         };
                         (val, deriv(dx, 1.), deriv(dy, -1.))
                     };
@@ -837,9 +1333,15 @@ impl Surface {
                         front,
                         samples.as_ref().map(|t| (t, x, y)),
                         interp,
-                    ) && (!late || self.early_pass(ctx, at, z))
-                    {
-                        self.write(ctx, at, z, color, front)
+                    ) {
+                        if fast_opaque && !late {
+                            if depth_write {
+                                self.depth[at] = z;
+                            }
+                            self.pixels[at] = pack([color[0], color[1], color[2]]);
+                        } else if !late || self.early_pass(ctx, at, z) {
+                            self.write(ctx, at, z, color, front);
+                        }
                     }
                     continue;
                 }
@@ -860,14 +1362,25 @@ impl Surface {
                     if den == 0. {
                         continue;
                     }
-                    let uv = [uvq(0) / den, uvq(1) / den];
-                    let [tw, th] = t.size();
-                    let footprint = |d: [f32; 3]| {
-                        let x = (d[0] - uv[0] * d[2]) * tw / (den * inv);
-                        let y = (d[1] - uv[1] * d[2]) * th / (den * inv);
-                        x * x + y * y
+                    let inv_den = 1. / den;
+                    let uv = [uvq(0) * inv_den, uvq(1) * inv_den];
+                    let rho = if t.needs_footprint() {
+                        let [tw, th] = t.size();
+                        let s = inv_den * area.abs();
+                        let ux = (du[0] - uv[0] * du[2]) * tw * s;
+                        let uy = (du[1] - uv[1] * du[2]) * th * s;
+                        let vx = (dv[0] - uv[0] * dv[2]) * tw * s;
+                        let vy = (dv[1] - uv[1] * dv[2]) * th * s;
+                        (ux * ux + uy * uy).max(vx * vx + vy * vy)
+                    } else {
+                        0.
                     };
-                    color = t.apply(uv, footprint(du).max(footprint(dv)), color, uvq(2) / den);
+                    let reference = if t.uses_reference() {
+                        uvq(2) * inv_den
+                    } else {
+                        0.
+                    };
+                    color = t.apply(uv, rho, color, reference);
                 }
                 self.write(ctx, at, depth, color, front);
             }
@@ -876,9 +1389,20 @@ impl Surface {
         // writes cannot affect the depth test of another lane. Flush before
         // processing the next primitive to preserve blending and depth order.
         if let Some(run) = &mut runner {
-            run.shade(&ctx.textures, &geometry, &mut packet, |at, z, color| {
-                self.write(ctx, at, z, color, front)
-            });
+            if fast_opaque && !late {
+                run.shade_opaque(
+                    &ctx.textures,
+                    &geometry,
+                    &mut packet,
+                    &mut self.depth,
+                    depth_write,
+                    &mut self.pixels,
+                );
+            } else {
+                run.shade(&ctx.textures, &geometry, &mut packet, |at, z, color| {
+                    self.write(ctx, at, z, color, front)
+                });
+            }
         }
     }
     fn early_pass(&self, c: &Context, at: usize, z: f32) -> bool {

@@ -50,16 +50,23 @@ limited to the HD Audio profiles below.
 Boot the standard DeadBoot ISO and double-click **Install**. Choose a disk
 by slot, transport and capacity, select FAT32 or FAT16 and click **Install**.
 Check the disk again in the confirmation window. **Cancel** is the default.
-**Erase and install** replaces the disk layout. Treat all existing data on
-the target as lost. Quick formatting leaves unused sectors untouched and
-provides no secure erasure.
+**Erase and install** deletes every partition on the selected disk,
+including any other operating systems and recovery partitions. Back up
+files before proceeding. Setup does not securely erase unused sectors.
 
-Use a separate, blank fixed disk of at least 65 MiB with 512-byte logical
-sectors. Setup can use the primary ATA master and writable VirtIO or AHCI
-data slots. It excludes partitioned and ambiguous disks, mounted volumes,
-USB devices and the paging slot. It requires zeroed first, second and final
-sectors and rechecks them before starting. This check cannot establish that
-a disk contains no valuable data. Attach disks before booting the ISO.
+Attach the disk before booting the ISO. Setup accepts blank and previously
+used fixed disks of at least 65 MiB with 512-byte logical sectors, including
+MBR, GPT and unrecognized layouts. Supported targets are the primary ATA
+master and writable VirtIO or AHCI data slots. USB devices, the paging
+slot and the active DOSFS system store are excluded.
+
+After confirmation, Setup checks the capacity and compares the first,
+second and final sectors with the boot scan. It dismounts only the selected
+disk's volumes. Close open files on that disk and retry if it is busy.
+Restart from the ISO if the layout changed. Once writing starts, a failure
+can leave the disk unusable. Setup invalidates the old boot record and
+replaces both [GPT headers](https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html)
+when present.
 
 Setup writes and verifies a 64 MiB system volume at the 1 MiB boundary,
 then publishes the MBR. Remaining space is unallocated. Use FAT32 for UEFI

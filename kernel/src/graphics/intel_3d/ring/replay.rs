@@ -272,24 +272,53 @@ fn draw(
         );
     }
     let side = if color.len() == WORDS { 32 } else { 64 };
-    for (pixel, out) in color.iter_mut().enumerate() {
-        let x = 256 * (pixel % side) as i64 + 128;
-        let y = 256 * (pixel / side) as i64 + 128;
-        if (0..3).all(|i| {
-            let (a, b) = points[i];
-            let (c, d) = points[(i + 1) % 3];
-            let bias = i64::from(d > b || d == b && c < a);
-            (x - a) * (d - b) + bias <= (y - b) * (c - a)
-        }) {
-            // Positive finite float bits preserve depth order.
-            let stored = &mut depth[y_word(pixel, side)];
-            if !less || z < *stored {
-                *out = shader.color(x / 256, y / 256);
-                if less {
-                    *stored = z;
+    let side_i = side as i64;
+    let min_x = points[0].0.min(points[1].0).min(points[2].0);
+    let max_x = points[0].0.max(points[1].0).max(points[2].0);
+    let min_y = points[0].1.min(points[1].1).min(points[2].1);
+    let max_y = points[0].1.max(points[1].1).max(points[2].1);
+    let x0 = ((min_x - 128).div_euclid(256)).clamp(0, side_i) as usize;
+    let x1 = ((max_x - 128).div_euclid(256) + 1).clamp(0, side_i) as usize;
+    let y0 = ((min_y - 128).div_euclid(256)).clamp(0, side_i) as usize;
+    let y1 = ((max_y - 128).div_euclid(256) + 1).clamp(0, side_i) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return Ok(());
+    }
+    let sx0 = 256 * x0 as i64 + 128;
+    let sy0 = 256 * y0 as i64 + 128;
+    let mut row_e = [0i64; 3];
+    let mut de_dx = [0i64; 3];
+    let mut de_dy = [0i64; 3];
+    for i in 0..3 {
+        let (a, b) = points[i];
+        let (c, d) = points[(i + 1) % 3];
+        let bias = i64::from(d > b || d == b && c < a);
+        row_e[i] = (sy0 - b) * (c - a) - (sx0 - a) * (d - b) - bias;
+        de_dx[i] = -(d - b) * 256;
+        de_dy[i] = (c - a) * 256;
+    }
+    for y in y0..y1 {
+        let mut e = row_e;
+        let row_base = y * side;
+        for x in x0..x1 {
+            if e[0] >= 0 && e[1] >= 0 && e[2] >= 0 {
+                let pixel = row_base + x;
+                // Positive finite float bits preserve depth order.
+                let stored = &mut depth[y_word(pixel, side)];
+                if !less || z < *stored {
+                    color[pixel] = shader.color(x as i64, y as i64);
+                    if less {
+                        *stored = z;
+                    }
                 }
             }
+            e[0] += de_dx[0];
+            e[1] += de_dx[1];
+            e[2] += de_dx[2];
         }
+        row_e[0] += de_dy[0];
+        row_e[1] += de_dy[1];
+        row_e[2] += de_dy[2];
     }
     Ok(())
 }
@@ -324,8 +353,8 @@ impl<const P: usize> Plan<P> {
         if used > WORDS
             || used % 2 != 0
             || b.ring[START] != super::BATCH_START
-            || b.ring[..START].iter().any(|&v| v != 0)
-            || b.ring[TAIL as usize / 4..].iter().any(|&v| v != 0)
+            || !super::all_equal(&b.ring[..START], 0)
+            || !super::all_equal(&b.ring[TAIL as usize / 4..], 0)
         {
             return Err(Error::Ring);
         }

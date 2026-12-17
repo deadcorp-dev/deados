@@ -155,6 +155,7 @@ impl Viewport {
         count: u32,
         mut put: impl FnMut(u32, u32, u32),
     ) -> u64 {
+        #[inline]
         fn sample(i: u32, source: u32, size: u32) -> (usize, usize, u32) {
             // Downscaled sources are bounded by 1366 x 768. Preserve eight
             // fractional bits until the filter is applied.
@@ -162,10 +163,12 @@ impl Viewport {
             let a = fixed >> 8;
             (a as usize, (a + 1).min(source - 1) as usize, fixed & 255)
         }
+        #[inline]
         fn blend(a: u32, b: u32, fraction: u32) -> u32 {
-            let channel =
-                |mask| (((a & mask) * (256 - fraction) + (b & mask) * fraction) >> 8) & mask;
-            channel(0xff00ff) | channel(0x00ff00)
+            let inv = 256 - fraction;
+            let rb = (((a & 0xff00ff) * inv + (b & 0xff00ff) * fraction) >> 8) & 0xff00ff;
+            let g = (((a & 0x00ff00) * inv + (b & 0x00ff00) * fraction) >> 8) & 0x00ff00;
+            rb | g
         }
         let (w, h) = self.source;
         let (tw, th) = self.size;
@@ -173,18 +176,67 @@ impl Viewport {
         let right = ((x + count) * tw).div_ceil(w);
         let top = y * th / h;
         let bottom = ((y + 1) * th).div_ceil(h);
+        if left >= right || top >= bottom {
+            return 0;
+        }
+        // Step fixed = ((2 * col + 1) * w - tw) * 128 / tw with exact integer DDA
+        // instead of executing a division per pixel.
+        let num0 = ((2 * left + 1) * w - tw) * 128;
+        let init_q = num0 / tw;
+        let init_rem = num0 % tw;
+        let step = 256 * w;
+        let step_q = step / tw;
+        let step_rem = step % tw;
+        let max_col = (w - 1) as usize;
+        let ox = self.origin.0;
+        let oy = self.origin.1;
         for row in top..bottom {
             let (a, b, fy) = sample(row, h, th);
             let above = &pixels[a * w as usize..][..w as usize];
             let below = &pixels[b * w as usize..][..w as usize];
-            for col in left..right {
-                let (i, j, fx) = sample(col, w, tw);
-                let color = blend(
-                    blend(above[i], above[j], fx),
-                    blend(below[i], below[j], fx),
-                    fy,
-                );
-                put(self.origin.0 + col, self.origin.1 + row, color);
+            let mut q = init_q;
+            let mut rem = init_rem;
+            let dy = oy + row;
+            if fy == 0 || a == b {
+                for col in left..right {
+                    let i = (q >> 8) as usize;
+                    let j = (i + 1).min(max_col);
+                    let fx = q & 255;
+                    let color = if fx == 0 {
+                        above[i] & 0x00ff_ffff
+                    } else {
+                        blend(above[i], above[j], fx)
+                    };
+                    put(ox + col, dy, color);
+                    q += step_q;
+                    rem += step_rem;
+                    if rem >= tw {
+                        rem -= tw;
+                        q += 1;
+                    }
+                }
+            } else {
+                for col in left..right {
+                    let i = (q >> 8) as usize;
+                    let j = (i + 1).min(max_col);
+                    let fx = q & 255;
+                    let color = if fx == 0 {
+                        blend(above[i], below[i], fy)
+                    } else {
+                        blend(
+                            blend(above[i], above[j], fx),
+                            blend(below[i], below[j], fx),
+                            fy,
+                        )
+                    };
+                    put(ox + col, dy, color);
+                    q += step_q;
+                    rem += step_rem;
+                    if rem >= tw {
+                        rem -= tw;
+                        q += 1;
+                    }
+                }
             }
         }
         u64::from((right - left) * (bottom - top))

@@ -56,19 +56,64 @@ pub fn update_row(
 ) -> Option<core::ops::Range<usize>> {
     assert_eq!(back.len(), pixels.len());
     const RGB: u32 = 0x00ff_ffff;
-    let changed = |(old, new): (&u32, &u32)| *old != new & RGB;
+    let len = pixels.len();
     let range = if valid {
-        let start = back.iter().zip(pixels).position(changed)?;
-        let last = back[start..]
-            .iter()
-            .zip(&pixels[start..])
-            .rposition(changed)?;
-        start..start + last + 1
+        // Scan 4 pixels per branch to skip unchanged prefixes/suffixes quickly.
+        let chunks = len / 4;
+        let mut c = 0;
+        while c < chunks {
+            let i = c * 4;
+            let diff = (back[i] ^ (pixels[i] & RGB))
+                | (back[i + 1] ^ (pixels[i + 1] & RGB))
+                | (back[i + 2] ^ (pixels[i + 2] & RGB))
+                | (back[i + 3] ^ (pixels[i + 3] & RGB));
+            if diff != 0 {
+                break;
+            }
+            c += 1;
+        }
+        let mut start = c * 4;
+        while start < len && back[start] == (pixels[start] & RGB) {
+            start += 1;
+        }
+        if start == len {
+            return None;
+        }
+        let mut end = len;
+        while end - start >= 4 {
+            let i = end - 4;
+            let diff = (back[i] ^ (pixels[i] & RGB))
+                | (back[i + 1] ^ (pixels[i + 1] & RGB))
+                | (back[i + 2] ^ (pixels[i + 2] & RGB))
+                | (back[i + 3] ^ (pixels[i + 3] & RGB));
+            if diff != 0 {
+                break;
+            }
+            end = i;
+        }
+        while end > start && back[end - 1] == (pixels[end - 1] & RGB) {
+            end -= 1;
+        }
+        start..end
     } else {
-        0..pixels.len()
+        0..len
     };
-    for (old, new) in back[range.clone()].iter_mut().zip(&pixels[range.clone()]) {
-        *old = new & RGB;
+    let dst = &mut back[range.clone()];
+    let src = &pixels[range.clone()];
+    let mut dst_chunks = dst.chunks_exact_mut(4);
+    let mut src_chunks = src.chunks_exact(4);
+    for (d, s) in (&mut dst_chunks).zip(&mut src_chunks) {
+        d[0] = s[0] & RGB;
+        d[1] = s[1] & RGB;
+        d[2] = s[2] & RGB;
+        d[3] = s[3] & RGB;
+    }
+    for (d, &s) in dst_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(src_chunks.remainder())
+    {
+        *d = s & RGB;
     }
     Some(range)
 }

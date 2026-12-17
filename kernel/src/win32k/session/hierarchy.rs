@@ -43,6 +43,7 @@ impl Footprint {
 pub(super) struct Publication {
     previous: [Option<Footprint>; WINDOWS],
     pending: crate::graphics::present::Damage,
+    previous_count: u16,
     initialized: bool,
 }
 impl Default for Publication {
@@ -50,6 +51,7 @@ impl Default for Publication {
         Self {
             previous: [None; WINDOWS],
             pending: Default::default(),
+            previous_count: 0,
             initialized: false,
         }
     }
@@ -90,9 +92,20 @@ impl Session<'_> {
 
 fn copy_scene_pixels(arena: &[u8], offset: usize, pixels: &mut [u32]) {
     // All window rows and snapshots are packed BGRX little-endian data.
+    const RGB2: u64 = 0x00ff_ffff_00ff_ffff;
     let bytes = &arena[offset..offset + pixels.len() * 4];
-    for (out, bytes) in pixels.iter_mut().zip(bytes.chunks_exact(4)) {
-        *out = u32::from_le_bytes(bytes.try_into().unwrap()) & 0x00ff_ffff;
+    let mut dst_pairs = pixels.chunks_exact_mut(2);
+    let mut src_pairs = bytes.chunks_exact(8);
+    for (out, chunk) in (&mut dst_pairs).zip(&mut src_pairs) {
+        let pair = u64::from_le_bytes(chunk.try_into().unwrap()) & RGB2;
+        out[0] = pair as u32;
+        out[1] = (pair >> 32) as u32;
+    }
+    if let (Some(out), Some(tail)) = (
+        dst_pairs.into_remainder().first_mut(),
+        src_pairs.remainder().get(..4),
+    ) {
+        *out = u32::from_le_bytes(tail.try_into().unwrap()) & 0x00ff_ffff;
     }
 }
 
@@ -103,20 +116,20 @@ impl SceneLayer {
         self.offset + (local_y * self.width as usize + local_x) * 4
     }
 
-    fn composite(&self, arena: &[u8], y: i32, damage: Rect, row: &mut [u32]) {
-        let v = intersect(self.visible, damage);
-        if y < v.top || y >= v.bottom || v.left >= v.right {
-            return;
-        }
+    fn composite_span(&self, arena: &[u8], y: i32, v: Rect, origin_x: i32, span: &mut [u32]) {
+        let start = (v.left - origin_x) as usize;
+        let end = (v.right - origin_x) as usize;
         let offset = self.offset(v.left, y);
-        copy_scene_pixels(arena, offset, &mut row[v.left as usize..v.right as usize]);
+        copy_scene_pixels(arena, offset, &mut span[start..end]);
 
         // While GDI paints a window, its new working client is not visible.
         // The frame and menu continue to come from the current live surface.
         if let Some(snapshot) = self.paint_snapshot {
             let client = intersect(v, self.client);
             if y >= client.top && y < client.bottom && client.left < client.right {
-                let clipped = &mut row[client.left as usize..client.right as usize];
+                let c_start = (client.left - origin_x) as usize;
+                let c_end = (client.right - origin_x) as usize;
+                let clipped = &mut span[c_start..c_end];
                 let sy = (y - self.client.top) as usize;
                 let sx = (client.left - self.client.left) as usize;
                 if sy < snapshot.height as usize && sx < snapshot.width as usize {
@@ -130,6 +143,14 @@ impl SceneLayer {
                 }
             }
         }
+    }
+
+    fn composite(&self, arena: &[u8], y: i32, damage: Rect, row: &mut [u32]) {
+        let v = intersect(self.visible, damage);
+        if y < v.top || y >= v.bottom || v.left >= v.right {
+            return;
+        }
+        self.composite_span(arena, y, v, 0, row);
     }
 }
 
@@ -189,7 +210,10 @@ impl Session<'_> {
     pub(super) fn stack_key(&self, window: Window) -> (bool, u64) {
         let mut root = self.root_window(window);
         let mut topmost = root.topmost;
-        while let Some(owner) = self.parent_window(root) {
+        while root.parent != 0 {
+            let Some(owner) = self.parent_window(root) else {
+                break;
+            };
             root = self.root_window(owner);
             topmost |= root.topmost;
         }
@@ -701,10 +725,11 @@ impl Session<'_> {
         &self,
         window: Window,
         clip: Rect,
-        layers: &mut [Option<SceneLayer>; WINDOWS],
+        children: &[u16],
+        layers: &mut [Option<SceneLayer>],
         count: &mut usize,
     ) {
-        if !self.visible(window) {
+        if !window.visible || window.minimized {
             return;
         }
         let bounds = self.bounds(window);
@@ -731,17 +756,28 @@ impl Session<'_> {
             });
             *count += 1;
         }
+        if children.is_empty() {
+            return;
+        }
         let child_clip = intersect(visible, client);
         let mut previous = 0;
-        while let Some(child) = self
-            .windows
-            .iter()
-            .flatten()
-            .filter(|w| w.child && w.parent == window.id && w.visible && w.z > previous)
-            .min_by_key(|w| w.z)
-            .copied()
-        {
-            self.collect_scene(child, child_clip, layers, count);
+        loop {
+            let mut next: Option<Window> = None;
+            for &slot in children {
+                let Some(w) = self.windows[usize::from(slot)] else {
+                    continue;
+                };
+                if w.parent == window.id
+                    && w.z > previous
+                    && next.is_none_or(|best| w.z < best.z)
+                {
+                    next = Some(w);
+                }
+            }
+            let Some(child) = next else {
+                break;
+            };
+            self.collect_scene(child, child_clip, children, layers, count);
             previous = child.z;
         }
     }
@@ -749,32 +785,57 @@ impl Session<'_> {
         self.publication.initialized = false;
     }
 
-    /// Take accumulated damage exactly once, under the session owner. Both
-    /// consumers use identical geometry, clipping and paint visibility.
-    pub fn prepare_scene(&mut self, display: &impl Pixels, cursor: &Cursor, scene: &mut Scene) {
+    fn scan_visible(&self, roots: &mut [((bool, u64), u16); WINDOWS], children: &mut [u16; WINDOWS]) -> (usize, usize) {
+        let mut root_count = 0;
+        let mut child_count = 0;
+        for (slot, entry) in self.windows.iter().enumerate() {
+            let Some(window) = *entry else {
+                continue;
+            };
+            if !window.visible {
+                continue;
+            }
+            if window.child {
+                children[child_count] = slot as u16;
+                child_count += 1;
+            } else {
+                let key = if window.parent == 0 {
+                    (window.topmost, window.z)
+                } else {
+                    self.stack_key(window)
+                };
+                roots[root_count] = (key, slot as u16);
+                root_count += 1;
+            }
+        }
+        if root_count > 1 {
+            roots[..root_count].sort_unstable_by_key(|&(key, _)| key);
+        }
+        (root_count, child_count)
+    }
+
+    fn finish_collect(
+        &mut self,
+        display: &impl Pixels,
+        cursor: &Cursor,
+        roots: &[((bool, u64), u16)],
+        children: &[u16],
+        layers: &mut [Option<SceneLayer>],
+        prev_scene_count: usize,
+    ) -> (usize, bool, crate::graphics::present::Damage) {
         let screen = Rect {
             left: 0,
             top: 0,
             right: self.width as i32,
             bottom: self.height as i32,
         };
-        scene.frame = Frame::default();
-        let layers = &mut scene.layers;
-        layers[..scene.count].fill(None);
+        layers[..prev_scene_count].fill(None);
         let mut count = 0;
-        let mut previous = (false, 0);
-        while let Some(window) = self
-            .windows
-            .iter()
-            .flatten()
-            .filter(|w| !w.child && w.visible && self.stack_key(**w) > previous)
-            .min_by_key(|w| self.stack_key(**w))
-            .copied()
-        {
-            self.collect_scene(window, screen, layers, &mut count);
-            previous = self.stack_key(window);
+        for &(_, slot) in roots {
+            if let Some(window) = self.windows[usize::from(slot)] {
+                self.collect_scene(window, screen, children, layers, &mut count);
+            }
         }
-        scene.count = count;
         let shape = self.cursor_shape();
         let full = !display.retains_frame()
             || !self.publication.initialized
@@ -786,8 +847,10 @@ impl Session<'_> {
         }
         // Compare in stacking order. A move, hide, reparent or reorder
         // invalidates both footprints, even if neither client repainted.
-        for (old, layer) in self.publication.previous.iter_mut().zip(layers.iter()) {
-            let new = layer.as_ref().map(Footprint::from);
+        let compare_len = count.max(usize::from(self.publication.previous_count));
+        for i in 0..compare_len {
+            let old = &mut self.publication.previous[i];
+            let new = layers.get(i).and_then(|l| l.as_ref()).map(Footprint::from);
             if !full && *old != new {
                 for area in [*old, new].into_iter().flatten() {
                     changes.add(area.rect());
@@ -795,10 +858,118 @@ impl Session<'_> {
             }
             *old = new;
         }
+        self.publication.previous_count = count as u16;
         self.publication.initialized = true;
-        scene.frame.full = full;
+        let mut damage = crate::graphics::present::Damage::default();
         for &rect in changes.rectangles() {
-            scene.frame.damage.add(intersect(rect, screen));
+            damage.add(intersect(rect, screen));
+        }
+        (count, full, damage)
+    }
+
+    /// Take accumulated damage exactly once, under the session owner. Both
+    /// consumers use identical geometry, clipping and paint visibility.
+    pub fn prepare_scene(&mut self, display: &impl Pixels, cursor: &Cursor, scene: &mut Scene) {
+        scene.frame = Frame::default();
+        let mut roots = [((false, 0u64), 0u16); WINDOWS];
+        let mut children = [0u16; WINDOWS];
+        let (rc, cc) = self.scan_visible(&mut roots, &mut children);
+        let (count, full, damage) = self.finish_collect(
+            display,
+            cursor,
+            &roots[..rc],
+            &children[..cc],
+            &mut scene.layers,
+            scene.count,
+        );
+        scene.count = count;
+        scene.frame.full = full;
+        scene.frame.damage = damage;
+    }
+
+    #[inline(never)]
+    fn present_with_layers<const L: usize>(
+        &mut self,
+        display: &mut impl Pixels,
+        cursor: &mut Cursor,
+        roots: &[((bool, u64), u16)],
+        children: &[u16],
+    ) {
+        let mut layers = [None; L];
+        let (count, full, damage) =
+            self.finish_collect(display, cursor, roots, children, &mut layers, 0);
+        let shape = self.cursor_shape();
+        display.begin_frame();
+        let overlay = cursor.begin_composite(self.width, self.height, shape, full).is_ok();
+        let rects = damage.rectangles();
+        if !rects.is_empty() {
+            let max_span = rects
+                .iter()
+                .map(|r| (r.right - r.left) as usize)
+                .max()
+                .unwrap_or(0);
+            if max_span <= 256 {
+                self.composite_damage::<256>(&layers[..count], rects, display, cursor, overlay);
+            } else {
+                self.composite_damage::<8192>(&layers[..count], rects, display, cursor, overlay);
+            }
+        }
+        display.finish_frame();
+    }
+
+    #[inline(never)]
+    fn composite_damage<const N: usize>(
+        &self,
+        layers: &[Option<SceneLayer>],
+        damage: &[Rect],
+        display: &mut impl Pixels,
+        cursor: &mut Cursor,
+        overlay: bool,
+    ) {
+        let mut row = [0u32; N];
+        let mut active: [(usize, Rect); WINDOWS] = [(0, Rect::default()); WINDOWS];
+        for &area in damage {
+            let span_len = (area.right - area.left) as usize;
+            // Opaque BGRX layers fully beneath a covering window cannot affect
+            // this rectangle, and a covering base needs no background fill.
+            let covered = layers.iter().rposition(|layer| {
+                layer.as_ref().is_some_and(|l| {
+                    let v = l.visible;
+                    v.left <= area.left
+                        && v.top <= area.top
+                        && v.right >= area.right
+                        && v.bottom >= area.bottom
+                })
+            });
+            let first = covered.unwrap_or(0);
+            let mut active_count = 0;
+            for (i, layer) in layers.iter().enumerate().skip(first) {
+                if let Some(l) = layer {
+                    let v = intersect(l.visible, area);
+                    if v.left < v.right && v.top < v.bottom {
+                        active[active_count] = (i, v);
+                        active_count += 1;
+                    }
+                }
+            }
+            let span = &mut row[..span_len];
+            for y in area.top..area.bottom {
+                if covered.is_none() {
+                    span.fill(0x3a6ea5);
+                }
+                for &(idx, v) in &active[..active_count] {
+                    if y >= v.top && y < v.bottom {
+                        layers[idx]
+                            .as_ref()
+                            .unwrap()
+                            .composite_span(self.arena, y, v, area.left, span);
+                    }
+                }
+                if overlay {
+                    cursor.composite_row(y as u32, area.left, span);
+                }
+                display.write_row(area.left as u32, y as u32, span);
+            }
         }
     }
 
@@ -806,28 +977,14 @@ impl Session<'_> {
         if display.dimensions() != (self.width, self.height) || self.width > 8192 {
             return;
         }
-        let mut scene = Scene::default();
-        self.prepare_scene(display, cursor, &mut scene);
-        let shape = self.cursor_shape();
-        let full = scene.frame.full;
-        display.begin_frame();
-        let overlay = cursor.begin_composite(self.width, self.height, shape, full).is_ok();
-        let mut row = [0u32; 8192];
-        for &area in scene.frame.damage.rectangles() {
-            for y in area.top..area.bottom {
-                let pixels = &mut row[area.left as usize..area.right as usize];
-                pixels.fill(0x3a6ea5);
-                for layer in scene.layers[..scene.count].iter().flatten() {
-                    layer.composite(self.arena, y, area, &mut row);
-                }
-                let span = &mut row[area.left as usize..area.right as usize];
-                if overlay {
-                    cursor.composite_row(y as u32, area.left, span);
-                }
-                display.write_row(area.left as u32, y as u32, span);
-            }
+        let mut roots = [((false, 0u64), 0u16); WINDOWS];
+        let mut children = [0u16; WINDOWS];
+        let (rc, cc) = self.scan_visible(&mut roots, &mut children);
+        if rc + cc <= 16 {
+            self.present_with_layers::<16>(display, cursor, &roots[..rc], &children[..cc]);
+        } else {
+            self.present_with_layers::<WINDOWS>(display, cursor, &roots[..rc], &children[..cc]);
         }
-        display.finish_frame();
     }
     fn hit_child(&self, window: Window, point: (i32, i32)) -> Window {
         if contains(self.client_bounds(window), point) {

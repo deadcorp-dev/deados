@@ -3101,6 +3101,22 @@ impl World {
         let _ = writeln!(Serial::emergency(), "deados: shutdown processes retired");
         arch::power::finish(action, self.sleep)
     }
+    pub(crate) fn install(
+        &mut self,
+        target: abi::InstallTarget,
+        begin: bool,
+    ) -> Result<u32, deados_kernel::io::storage::Error> {
+        if begin {
+            self.devices.begin_install(
+                target,
+                self.storage.as_mut(),
+                self.files,
+                &mut self.memory,
+            )
+        } else {
+            self.devices.partitions.advance_install(target)
+        }
+    }
     pub(crate) fn eject_volume(&mut self, letter: u64) -> u64 {
         let Some(storage) = self.storage.as_mut() else {
             return 50;

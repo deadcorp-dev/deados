@@ -94,6 +94,7 @@ fn sqrt(v: f32) -> f32 {
     }
     out
 }
+#[inline]
 pub(super) fn log2(v: f32) -> f32 {
     if v <= 0. {
         return f32::NEG_INFINITY;
@@ -145,7 +146,7 @@ impl Machine {
         Ok(Self { r, grad })
     }
     pub fn run(&mut self, code: &[Op], textures: &Textures) -> bool {
-        self.run_sampled(code, textures, None)
+        self.run_impl::<false>(code, textures, None)
     }
 
     pub fn run_sampled(
@@ -153,7 +154,22 @@ impl Machine {
         code: &[Op],
         textures: &Textures,
         samples: Option<(&crate::SampleTiles, usize, usize)>,
+        gradients: bool,
     ) -> bool {
+        if gradients {
+            self.run_impl::<true>(code, textures, samples)
+        } else {
+            self.run_impl::<false>(code, textures, samples)
+        }
+    }
+
+    fn run_impl<const GRADIENTS: bool>(
+        &mut self,
+        code: &[Op],
+        textures: &Textures,
+        samples: Option<(&crate::SampleTiles, usize, usize)>,
+    ) -> bool {
+        use crate::simd::F4;
         let r = &mut self.r;
         let g = &mut self.grad;
         let mut stack = [0; 32];
@@ -192,23 +208,51 @@ impl Machine {
                 }
                 Op::Mov(d, a) => {
                     r[d] = r[a];
-                    g[d] = g[a]
+                    if GRADIENTS {
+                        g[d] = g[a];
+                    }
                 }
                 Op::Shuffle(d, a, mask) => {
-                    r[d] = mask.map(|j| r[a][j as usize]);
-                    g[d] = Grad {
-                        x: mask.map(|j| g[a].x[j as usize]),
-                        y: mask.map(|j| g[a].y[j as usize]),
-                    };
+                    let src = r[a];
+                    r[d] = [
+                        src[mask[0] as usize],
+                        src[mask[1] as usize],
+                        src[mask[2] as usize],
+                        src[mask[3] as usize],
+                    ];
+                    if GRADIENTS {
+                        let gx = g[a].x;
+                        let gy = g[a].y;
+                        g[d] = Grad {
+                            x: [
+                                gx[mask[0] as usize],
+                                gx[mask[1] as usize],
+                                gx[mask[2] as usize],
+                                gx[mask[3] as usize],
+                            ],
+                            y: [
+                                gy[mask[0] as usize],
+                                gy[mask[1] as usize],
+                                gy[mask[2] as usize],
+                                gy[mask[3] as usize],
+                            ],
+                        };
+                    }
                 }
                 Op::Insert(d, a, mask, n) => {
                     let src = r[a];
-                    let grad = g[a];
-                    for j in 0..n {
-                        let k = mask[j] as usize;
-                        r[d][k] = src[j];
-                        g[d].x[k] = grad.x[j];
-                        g[d].y[k] = grad.y[j];
+                    if GRADIENTS {
+                        let grad = g[a];
+                        for j in 0..n {
+                            let k = mask[j] as usize;
+                            r[d][k] = src[j];
+                            g[d].x[k] = grad.x[j];
+                            g[d].y[k] = grad.y[j];
+                        }
+                    } else {
+                        for j in 0..n {
+                            r[d][mask[j] as usize] = src[j];
+                        }
                     }
                 }
                 Op::Index(d, a, i, count, stride) => {
@@ -218,7 +262,9 @@ impl Machine {
                     }
                     for j in 0..stride {
                         r[d + j] = r[a + k * stride + j];
-                        g[d + j] = g[a + k * stride + j]
+                        if GRADIENTS {
+                            g[d + j] = g[a + k * stride + j];
+                        }
                     }
                 }
                 Op::Lane(d, a, i, n) => {
@@ -227,10 +273,12 @@ impl Machine {
                         return false;
                     }
                     r[d] = [r[a][k]; 4];
-                    g[d] = Grad {
-                        x: [g[a].x[k]; 4],
-                        y: [g[a].y[k]; 4],
-                    };
+                    if GRADIENTS {
+                        g[d] = Grad {
+                            x: [g[a].x[k]; 4],
+                            y: [g[a].y[k]; 4],
+                        };
+                    }
                 }
                 Op::Mat(d, m, v, n, transpose) => {
                     let val = r[v];
@@ -251,30 +299,44 @@ impl Machine {
                     let (a, b, c) = (r[ia], r[ib], r[ic]);
                     let yes = |v: bool| if v { 1. } else { 0. };
                     let scalar = |v: bool| [yes(v); 4];
-                    let each =
-                        |f: fn(f32, f32, f32) -> f32| core::array::from_fn(|i| f(a[i], b[i], c[i]));
                     // Carry screen gradients through affine coordinate math.
-                    if matches!(op, Add | Sub | Mul | Div | Neg) {
-                        let deriv = |x: V, y: V| {
-                            core::array::from_fn(|i| match op {
-                                Add => x[i] + y[i],
-                                Sub => x[i] - y[i],
-                                Mul => x[i] * b[i] + a[i] * y[i],
-                                Div => (x[i] * b[i] - a[i] * y[i]) / (b[i] * b[i]),
-                                _ => -x[i],
-                            })
-                        };
-                        g[d] = Grad {
-                            x: deriv(g[ia].x, g[ib].x),
-                            y: deriv(g[ia].y, g[ib].y),
+                    if GRADIENTS && matches!(op, Add | Sub | Mul | Div | Neg) {
+                        let fa = F4::from(a);
+                        let fb = F4::from(b);
+                        let (gxa, gxb) = (F4::from(g[ia].x), F4::from(g[ib].x));
+                        let (gya, gyb) = (F4::from(g[ia].y), F4::from(g[ib].y));
+                        g[d] = match op {
+                            Add => Grad {
+                                x: (gxa + gxb).array(),
+                                y: (gya + gyb).array(),
+                            },
+                            Sub => Grad {
+                                x: (gxa - gxb).array(),
+                                y: (gya - gyb).array(),
+                            },
+                            Mul => Grad {
+                                x: (gxa * fb + fa * gxb).array(),
+                                y: (gya * fb + fa * gyb).array(),
+                            },
+                            Div => {
+                                let bb = fb * fb;
+                                Grad {
+                                    x: ((gxa * fb - fa * gxb) / bb).array(),
+                                    y: ((gya * fb - fa * gyb) / bb).array(),
+                                }
+                            }
+                            _ => Grad {
+                                x: gxa.neg().array(),
+                                y: gya.neg().array(),
+                            },
                         };
                     }
                     r[d] = match op {
-                        Add => each(|x, y, _| x + y),
-                        Sub => each(|x, y, _| x - y),
-                        Mul => each(|x, y, _| x * y),
-                        Div => each(|x, y, _| x / y),
-                        Neg => a.map(|x| -x),
+                        Add => (F4::from(a) + F4::from(b)).array(),
+                        Sub => (F4::from(a) - F4::from(b)).array(),
+                        Mul => (F4::from(a) * F4::from(b)).array(),
+                        Div => (F4::from(a) / F4::from(b)).array(),
+                        Neg => F4::from(a).neg().array(),
                         Not => scalar(a[0] == 0.),
                         And => scalar(a[0] != 0. && b[0] != 0.),
                         Or => scalar(a[0] != 0. || b[0] != 0.),
@@ -284,28 +346,75 @@ impl Machine {
                         Le => scalar(a[0] <= b[0]),
                         Gt => scalar(a[0] > b[0]),
                         Ge => scalar(a[0] >= b[0]),
-                        Less => core::array::from_fn(|i| yes(a[i] < b[i])),
-                        Greater => core::array::from_fn(|i| yes(a[i] > b[i])),
+                        Less => F4::from(a).cmp_lt(F4::from(b)).array(),
+                        Greater => F4::from(a).cmp_gt(F4::from(b)).array(),
                         Any => scalar(a[..n].iter().any(|&v| v != 0.)),
                         All => scalar(a[..n].iter().all(|&v| v != 0.)),
                         Int => a.map(|x| x as i32 as f32),
-                        Abs => a.map(f32::abs),
+                        Abs => F4::from(a).abs().array(),
                         Sign => a.map(|x| yes(x > 0.) - yes(x < 0.)),
-                        Min => each(|x, y, _| x.min(y)),
-                        Max => each(|x, y, _| x.max(y)),
-                        Clamp => each(|x, y, z| x.max(y).min(z)),
-                        Mix => each(|x, y, z| x + (y - x) * z),
-                        Step => each(|x, y, _| if y < x { 0. } else { 1. }),
-                        Mod => each(|x, y, _| x - y * floor(x / y)),
+                        Min => F4::from(a).min(F4::from(b)).array(),
+                        Max => F4::from(a).max(F4::from(b)).array(),
+                        Clamp => F4::from(a).clamp(F4::from(b), F4::from(c)).array(),
+                        Mix => F4::from(a).mix(F4::from(b), F4::from(c)).array(),
+                        Step => F4::step(F4::from(a), F4::from(b)).array(),
+                        Mod => core::array::from_fn(|i| a[i] - b[i] * floor(a[i] / b[i])),
                         Floor => a.map(floor),
                         Fract => a.map(|x| x - floor(x)),
-                        Sin => a.map(sin),
-                        Cos => a.map(|x| sin(x + core::f32::consts::FRAC_PI_2)),
-                        Sqrt => a.map(sqrt),
-                        Rsqrt => a.map(|x| 1. / sqrt(x)),
-                        Log2 => a.map(log2),
-                        Exp2 => a.map(exp2),
-                        Pow => each(|x, y, _| if y == 0. { 1. } else { exp2(log2(x) * y) }),
+                        Sin => {
+                            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
+                                [sin(a[0]); 4]
+                            } else {
+                                a.map(sin)
+                            }
+                        }
+                        Cos => {
+                            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
+                                [sin(a[0] + core::f32::consts::FRAC_PI_2); 4]
+                            } else {
+                                a.map(|x| sin(x + core::f32::consts::FRAC_PI_2))
+                            }
+                        }
+                        Sqrt => F4::from(a).sqrt().array(),
+                        Rsqrt => (F4::splat(1.) / F4::from(a).sqrt()).array(),
+                        Log2 => {
+                            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
+                                [log2(a[0]); 4]
+                            } else {
+                                a.map(log2)
+                            }
+                        }
+                        Exp2 => {
+                            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
+                                [exp2(a[0]); 4]
+                            } else {
+                                a.map(exp2)
+                            }
+                        }
+                        Pow => {
+                            if n == 1
+                                && a[1] == a[0]
+                                && a[2] == a[0]
+                                && a[3] == a[0]
+                                && b[1] == b[0]
+                                && b[2] == b[0]
+                                && b[3] == b[0]
+                            {
+                                [if b[0] == 0. {
+                                    1.
+                                } else {
+                                    exp2(log2(a[0]) * b[0])
+                                }; 4]
+                            } else {
+                                core::array::from_fn(|i| {
+                                    if b[i] == 0. {
+                                        1.
+                                    } else {
+                                        exp2(log2(a[i]) * b[i])
+                                    }
+                                })
+                            }
+                        }
                         Length => [sqrt(dot(a, a, n)); 4],
                         Dot => [dot(a, b, n); 4],
                         Cross => [
@@ -316,12 +425,12 @@ impl Machine {
                         ],
                         Reflect => {
                             let k = 2. * dot(a, b, n);
-                            core::array::from_fn(|i| a[i] - k * b[i])
+                            (F4::from(a) - F4::splat(k) * F4::from(b)).array()
                         }
                         Normalize => {
                             let len = sqrt(dot(a, a, n));
                             if len > 0. {
-                                a.map(|x| x / len)
+                                (F4::from(a) / F4::splat(len)).array()
                             } else {
                                 [0.; 4]
                             }
@@ -357,13 +466,17 @@ impl Machine {
                                 continue;
                             }
                             let uv = [b[0] / q, b[1] / q];
-                            let footprint = |v: V| {
-                                let dq = if projected { v[3] } else { 0. };
-                                let x = w * (v[0] - uv[0] * dq) / q;
-                                let y = h * (v[1] - uv[1] * dq) / q;
-                                x * x + y * y
+                            let rho = if tex.needs_footprint() {
+                                let footprint = |v: V| {
+                                    let dq = if projected { v[3] } else { 0. };
+                                    let x = w * (v[0] - uv[0] * dq) / q;
+                                    let y = h * (v[1] - uv[1] * dq) / q;
+                                    x * x + y * y
+                                };
+                                footprint(g[ib].x).max(footprint(g[ib].y))
+                            } else {
+                                0.
                             };
-                            let rho = footprint(g[ib].x).max(footprint(g[ib].y));
                             if let Shadow { scalar, .. } = op {
                                 tex.shadow(uv, rho, b[2] / q, scalar)
                             } else {

@@ -18,8 +18,20 @@ pub(super) fn clear(image: &mut Image, area: [u32; 4], flags: u32, z: f32, stenc
         (if flags & 2 != 0 { max } else { 0 }) | (if flags & 4 != 0 { 0xff00_0000 } else { 0 });
     let bits = (quantize(z, max) | stencil << 24) & mask;
     let [left, top, right, bottom] = area.map(|x| x as usize);
+    let pitch = image.width as usize;
+    if mask == u32::MAX {
+        if left == 0 && right == pitch {
+            image.pixels[top * pitch..bottom * pitch].fill(bits);
+        } else {
+            for y in top..bottom {
+                let row = y * pitch;
+                image.pixels[row + left..row + right].fill(bits);
+            }
+        }
+        return;
+    }
     for y in top..bottom {
-        let row = y * image.width as usize;
+        let row = y * pitch;
         for sample in &mut image.pixels[row + left..row + right] {
             *sample = (*sample & !mask) | bits;
         }

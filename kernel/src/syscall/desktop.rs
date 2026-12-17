@@ -1151,7 +1151,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     2 | 3 => {
                         let target = world.read(slot, c)?;
                         // Zero means failure. 1..=101 encodes percent + 1.
-                        world.devices.partitions.install(target, b == 2)
+                        world.install(target, b == 2)
                             .map_or(0, |percent| u64::from(percent) + 1)
                     }
                     _ => return Err(()),

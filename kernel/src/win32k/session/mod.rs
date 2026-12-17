@@ -4487,37 +4487,52 @@ impl<'a> Session<'a> {
         }
         let (dc, w) = self.dc_window(owner, id)?;
         let (left, top, client) = dc.geometry(w);
-        let start = w.offset + top * w.width as usize * 4 + left * 4;
-        let mut surface = Surface::new(
-            &mut self.arena[start..w.offset + w.bytes],
-            client.right as u32,
-            client.bottom as u32,
-            w.width as usize * 4,
-        )
-        .map_err(|_| Error::Geometry)?;
-        for (index, pixel) in pixels.iter().enumerate() {
-            let dx = x + index as i32;
-            if dx >= 0 && y >= 0 {
-                surface.write(dx as u32, y as u32, *pixel);
-            }
+        let pitch = w.width as usize * 4;
+        let start = w.offset + top * pitch + left * 4;
+        if client.right <= 0 || client.bottom <= 0 {
+            return Err(Error::Geometry);
         }
-        if !pixels.is_empty()
-            && y >= 0
-            && y < client.bottom
-            && x < client.right
-            && x.saturating_add(pixels.len() as i32) > 0
-        {
-            self.damage_dc(
-                owner,
-                id,
-                Rect {
-                    left: x,
-                    top: y,
-                    right: x + pixels.len() as i32,
-                    bottom: y + 1,
-                },
-            )?;
+        // Validate backing slice bounds identically to Surface::new.
+        let required = (client.bottom as usize - 1) * pitch + client.right as usize * 4;
+        if w.offset + w.bytes < start + required {
+            return Err(Error::Geometry);
         }
+        if pixels.is_empty() || y < 0 || y >= client.bottom {
+            return Ok(());
+        }
+        let clip_left = x.max(0);
+        let clip_right = x.saturating_add(pixels.len() as i32).min(client.right);
+        if clip_left >= clip_right {
+            return Ok(());
+        }
+        let src_start = (clip_left - x) as usize;
+        let count = (clip_right - clip_left) as usize;
+        let src = &pixels[src_start..src_start + count];
+        let row_off = start + y as usize * pitch + clip_left as usize * 4;
+        let dst = &mut self.arena[row_off..row_off + count * 4];
+        const RGB: u32 = 0x00ff_ffff;
+        let mut src_pairs = src.chunks_exact(2);
+        let mut dst_pairs = dst.chunks_exact_mut(8);
+        for (out, pair) in (&mut dst_pairs).zip(&mut src_pairs) {
+            let word = u64::from(pair[0] & RGB) | (u64::from(pair[1] & RGB) << 32);
+            out.copy_from_slice(&word.to_le_bytes());
+        }
+        if let (Some(out), Some(&p)) = (
+            dst_pairs.into_remainder().get_mut(..4),
+            src_pairs.remainder().first(),
+        ) {
+            out.copy_from_slice(&(p & RGB).to_le_bytes());
+        }
+        self.damage_dc(
+            owner,
+            id,
+            Rect {
+                left: x,
+                top: y,
+                right: x + pixels.len() as i32,
+                bottom: y + 1,
+            },
+        )?;
         Ok(())
     }
     /// USER owns precise client bands. A show from another process can

@@ -2,7 +2,7 @@
 //! graph. Each live node produces one channel for a packet of pixels. Moves,
 //! swizzles and constructor inserts only rename values. Other bytecode,
 //! including loops and dynamic indexing, stays on the scalar interpreter.
-use super::{Batch, Kind, LANES, Node, Slot};
+use super::{Batch, Kind, Node, Slot, splat_row};
 use crate::shader::{Code, Op, Storage, vm::Builtin as B};
 use alloc::vec::Vec;
 use core::{array::from_fn, cell::RefCell};
@@ -275,14 +275,39 @@ impl Builder {
             node.args = node.args.map(|id| remap[id as usize]);
             plan.push(node)
         }
+        let mut const_slots = Vec::new();
+        let mut exec = Vec::new();
+        for (d, &node) in plan.iter().enumerate() {
+            let slot = d as Slot;
+            match node.kind {
+                Kind::Zero | Kind::One => {
+                    const_slots.try_reserve(1).ok()?;
+                    const_slots.push((slot, node.kind));
+                }
+                Kind::Input(j, _) if j != 1 => {
+                    const_slots.try_reserve(1).ok()?;
+                    const_slots.push((slot, node.kind));
+                }
+                Kind::Channel => {}
+                _ => {
+                    exec.try_reserve(1).ok()?;
+                    exec.push((slot, node));
+                }
+            }
+        }
         let mut scratch = Vec::new();
         scratch.try_reserve_exact(plan.len()).ok()?;
-        scratch.resize(plan.len(), [0.; LANES]);
+        scratch.resize(plan.len(), splat_row(0.));
+        let kill = remap[self.killed as usize];
+        let has_kill = self.killed != 0;
         Some(RefCell::new(Batch {
             plan,
+            const_slots,
+            exec,
             scratch,
             output: self.regs[0].map(|i| remap[i as usize]),
-            kill: remap[self.killed as usize],
+            kill,
+            has_kill,
         }))
     }
 }

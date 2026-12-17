@@ -130,7 +130,15 @@ pub fn compose<'a>(input: &'a mut [u32], output: &'a mut [u32]) -> Option<(u64, 
             return None;
         }
         let tile = output.get_mut(used..end)?;
-        tile.fill(0x003a6ea5);
+        let covered = layers > 0
+            && rest.len() >= BOX_WORDS
+            && rest[0] == damage.x as u32
+            && rest[1] == damage.y as u32
+            && rest[2] == damage.width as u32
+            && rest[3] == damage.height as u32;
+        if !covered {
+            tile.fill(0x003a6ea5);
+        }
         rest = overlay(rest, &damage, layers, tile)?;
         used = end;
     }

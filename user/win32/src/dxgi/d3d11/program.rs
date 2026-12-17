@@ -8,6 +8,159 @@ pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
 pub(super) const SAMPLERS: usize = u16::BITS as usize;
 
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
+
+#[inline(always)]
+fn vadd(a: Vector, b: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        core::mem::transmute::<__m128, Vector>(_mm_add_ps(va, vb))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+    }
+}
+
+#[inline(always)]
+fn vsub(a: Vector, b: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        core::mem::transmute::<__m128, Vector>(_mm_sub_ps(va, vb))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
+    }
+}
+
+#[inline(always)]
+fn vmul(a: Vector, b: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        core::mem::transmute::<__m128, Vector>(_mm_mul_ps(va, vb))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
+    }
+}
+
+#[inline(always)]
+fn vdiv(a: Vector, b: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        core::mem::transmute::<__m128, Vector>(_mm_div_ps(va, vb))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [a[0] / b[0], a[1] / b[1], a[2] / b[2], a[3] / b[3]]
+    }
+}
+
+#[inline(always)]
+fn vmad(a: Vector, b: Vector, c: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        let vc = core::mem::transmute::<Vector, __m128>(c);
+        core::mem::transmute::<__m128, Vector>(_mm_add_ps(_mm_mul_ps(va, vb), vc))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [
+            a[0] * b[0] + c[0],
+            a[1] * b[1] + c[1],
+            a[2] * b[2] + c[2],
+            a[3] * b[3] + c[3],
+        ]
+    }
+}
+
+#[inline(always)]
+fn vand(a: Vector, b: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        core::mem::transmute::<__m128, Vector>(_mm_and_ps(va, vb))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [
+            f32::from_bits(a[0].to_bits() & b[0].to_bits()),
+            f32::from_bits(a[1].to_bits() & b[1].to_bits()),
+            f32::from_bits(a[2].to_bits() & b[2].to_bits()),
+            f32::from_bits(a[3].to_bits() & b[3].to_bits()),
+        ]
+    }
+}
+
+#[inline(always)]
+fn vneg(a: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        core::mem::transmute::<__m128, Vector>(_mm_xor_ps(va, _mm_set1_ps(-0.0)))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [-a[0], -a[1], -a[2], -a[3]]
+    }
+}
+
+#[inline(always)]
+fn apply_swizzle(v: Vector, swizzle: u8) -> Vector {
+    if swizzle == 0xe4 {
+        v
+    } else {
+        [
+            v[(swizzle & 3) as usize],
+            v[((swizzle >> 2) & 3) as usize],
+            v[((swizzle >> 4) & 3) as usize],
+            v[((swizzle >> 6) & 3) as usize],
+        ]
+    }
+}
+
+#[inline(always)]
+fn apply_source(v: Vector, s: Source) -> Vector {
+    let out = apply_swizzle(v, s.swizzle);
+    if s.negate { vneg(out) } else { out }
+}
+
+#[inline(always)]
+fn write_masked(dst: &mut Vector, value: Vector, mask: u8) {
+    if mask == 15 {
+        *dst = value;
+    } else {
+        if mask & 1 != 0 {
+            dst[0] = value[0];
+        }
+        if mask & 2 != 0 {
+            dst[1] = value[1];
+        }
+        if mask & 4 != 0 {
+            dst[2] = value[2];
+        }
+        if mask & 8 != 0 {
+            dst[3] = value[3];
+        }
+    }
+}
+
 pub(super) enum Lod {
     Explicit(f32),
     Gradients {
@@ -951,16 +1104,99 @@ impl Program {
         let mut temps = [ZERO; N];
         let mut outputs = [ZERO; N];
         for (pc, instr) in self.code[..self.length].iter().enumerate() {
-            if matches!(instr.op, 9 | 19 | 20) {
-                if instr.op != 9 {
+            let op = instr.op;
+            if matches!(op, 9 | 19 | 20) {
+                if op != 9 {
                     emit(Some(outputs[0]));
                 }
-                if instr.op != 19 {
+                if op != 19 {
                     emit(None);
                 }
                 continue;
             }
-            let read_at = |pixel: usize, s: Source, lane: usize| {
+            let [a, b, c] = instr.src;
+            let dst_idx = instr.index as usize;
+            let mask = instr.mask;
+            let to_output = instr.output;
+
+            // Fast vector arithmetic / move paths: hoist op dispatch outside pixel & lane loops
+            // and write in-place since non-derivative ops only read this pixel's registers.
+            if matches!(op, 0 | 1 | 14 | 50 | 54 | 56 | 85 | 86) {
+                let const_a = match a.kind {
+                    2 => Some(apply_source(constants[a.index as usize], a)),
+                    6 => Some(apply_source(self.literals[a.index as usize], a)),
+                    _ => None,
+                };
+                let const_b = match b.kind {
+                    2 => Some(apply_source(constants[b.index as usize], b)),
+                    6 => Some(apply_source(self.literals[b.index as usize], b)),
+                    _ => None,
+                };
+                let const_c = match c.kind {
+                    2 => Some(apply_source(constants[c.index as usize], c)),
+                    6 => Some(apply_source(self.literals[c.index as usize], c)),
+                    _ => None,
+                };
+                for pixel in 0..N {
+                    let load = |s: Source, pre: Option<Vector>| -> Vector {
+                        if let Some(v) = pre {
+                            return v;
+                        }
+                        let raw = match s.kind {
+                            0 => temps[pixel][s.index as usize],
+                            1 => input[pixel][0][s.index as usize],
+                            i => input[pixel][(i - 3) as usize][s.index as usize],
+                        };
+                        apply_source(raw, s)
+                    };
+                    let value = match op {
+                        54 => load(a, const_a),
+                        0 => vadd(load(a, const_a), load(b, const_b)),
+                        56 => vmul(load(a, const_a), load(b, const_b)),
+                        50 => vmad(load(a, const_a), load(b, const_b), load(c, const_c)),
+                        14 => vdiv(load(a, const_a), load(b, const_b)),
+                        1 => vand(load(a, const_a), load(b, const_b)),
+                        85 => {
+                            let va = load(a, const_a);
+                            let sh = load(b, const_b)[0].to_bits();
+                            [
+                                f32::from_bits(va[0].to_bits().wrapping_shr(sh)),
+                                f32::from_bits(va[1].to_bits().wrapping_shr(sh)),
+                                f32::from_bits(va[2].to_bits().wrapping_shr(sh)),
+                                f32::from_bits(va[3].to_bits().wrapping_shr(sh)),
+                            ]
+                        }
+                        _ => {
+                            let va = load(a, const_a);
+                            [
+                                va[0].to_bits() as f32,
+                                va[1].to_bits() as f32,
+                                va[2].to_bits() as f32,
+                                va[3].to_bits() as f32,
+                            ]
+                        }
+                    };
+                    let dst = if to_output {
+                        &mut outputs[pixel][dst_idx]
+                    } else {
+                        &mut temps[pixel][dst_idx]
+                    };
+                    write_masked(dst, value, mask);
+                }
+                continue;
+            }
+
+            let read_vec = |pixel: usize, s: Source| -> Vector {
+                let raw = match s.kind {
+                    0 => temps[pixel][s.index as usize],
+                    1 => input[pixel][0][s.index as usize],
+                    2 => constants[s.index as usize],
+                    6 => self.literals[s.index as usize],
+                    i => input[pixel][(i - 3) as usize][s.index as usize],
+                };
+                apply_source(raw, s)
+            };
+            let read_lane = |pixel: usize, s: Source, lane: usize| -> f32 {
                 let file: &[Vector] = match s.kind {
                     0 => &temps[pixel],
                     1 => input[pixel][0],
@@ -971,20 +1207,37 @@ impl Program {
                 let v = file[s.index as usize][((s.swizzle >> (2 * lane)) & 3) as usize];
                 if s.negate { -v } else { v }
             };
-            let [a, b, c] = instr.src;
+
+            if matches!(op, 11 | 12) {
+                // DERIV_RTX and DERIV_RTY share one difference per quad.
+                let neighbor = if op == 11 { 1 } else { 2 };
+                let diff = vsub(read_vec(neighbor, a), read_vec(0, a));
+                let file = if to_output {
+                    &mut outputs
+                } else {
+                    &mut temps
+                };
+                for registers in file.iter_mut() {
+                    write_masked(&mut registers[dst_idx], diff, mask);
+                }
+                continue;
+            }
+
             // Capture both differences before overwriting a source temp.
             // A previous texture read can itself supply the coordinates.
-            let gradients = if matches!(instr.op, 69 | 74) && N == 4 {
-                [1, 2].map(|neighbor| [0, 1].map(|i| read_at(neighbor, a, i) - read_at(0, a, i)))
+            let gradients = if matches!(op, 69 | 74) && N == 4 {
+                [1, 2].map(|neighbor| {
+                    [0, 1].map(|i| read_lane(neighbor, a, i) - read_lane(0, a, i))
+                })
             } else {
                 [[0.; 2]; 2]
             };
             let values: [Vector; N] = core::array::from_fn(|pixel| {
-                let read = |s, lane| read_at(pixel, s, lane);
-                if matches!(instr.op, 45 | 61) {
+                let read = |s, lane| read_lane(pixel, s, lane);
+                if matches!(op, 45 | 61) {
                     let slot = instr.resource as usize;
                     let x = read(a, 0).to_bits();
-                    let v = if instr.op == 61 {
+                    let v = if op == 61 {
                         let size = texture(slot, TextureRead::Dimensions(x));
                         dimensions(size, instr.resinfo_mode)
                     } else if self.textures & (1u128 << slot) != 0 {
@@ -1010,12 +1263,8 @@ impl Program {
                             .copied()
                             .unwrap_or([0.; 4])
                     };
-                    core::array::from_fn(|i| v[((instr.resource_swizzle >> (2 * i)) & 3) as usize])
-                } else if matches!(instr.op, 11 | 12) {
-                    // DERIV_RTX and DERIV_RTY share one difference per quad.
-                    let neighbor = if instr.op == 11 { 1 } else { 2 };
-                    core::array::from_fn(|lane| read_at(neighbor, a, lane) - read_at(0, a, lane))
-                } else if matches!(instr.op, 69 | 72..=74) {
+                    apply_swizzle(v, instr.resource_swizzle)
+                } else {
                     let value = sampled(pc, pixel).unwrap_or_else(|| {
                         texture(
                             instr.resource as usize,
@@ -1028,7 +1277,7 @@ impl Program {
                                 } else {
                                     0.
                                 },
-                                lod: match instr.op {
+                                lod: match op {
                                     72 => Lod::Explicit(read(b, 0)),
                                     73 => Lod::Gradients {
                                         dx: [read(b, 0), read(b, 1)],
@@ -1038,47 +1287,23 @@ impl Program {
                                     _ => Lod::Gradients {
                                         dx: gradients[0],
                                         dy: gradients[1],
-                                        bias: if instr.op == 74 { read(b, 0) } else { 0. },
+                                        bias: if op == 74 { read(b, 0) } else { 0. },
                                     },
                                 },
                             },
                         )
                     });
-                    core::array::from_fn(|i| {
-                        value[((instr.resource_swizzle >> (2 * i)) & 3) as usize]
-                    })
-                } else {
-                    core::array::from_fn(|lane| match instr.op {
-                        0 => read(a, lane) + read(b, lane),
-                        1 => f32::from_bits(read(a, lane).to_bits() & read(b, lane).to_bits()),
-                        14 => read(a, lane) / read(b, lane),
-                        85 => f32::from_bits(
-                            read(a, lane).to_bits().wrapping_shr(read(b, 0).to_bits()),
-                        ),
-                        86 => read(a, lane).to_bits() as f32,
-                        50 => read(a, lane) * read(b, lane) + read(c, lane),
-                        54 => read(a, lane),
-                        _ => read(a, lane) * read(b, lane),
-                    })
+                    apply_swizzle(value, instr.resource_swizzle)
                 }
             });
-            let file = if instr.output {
+            let file = if to_output {
                 &mut outputs
             } else {
                 &mut temps
             };
             // All sources see the previous register, including in-place swizzles.
             for (registers, value) in file.iter_mut().zip(values) {
-                let dst = &mut registers[instr.index as usize];
-                if instr.mask == 15 {
-                    *dst = value;
-                } else {
-                    for (i, v) in value.into_iter().enumerate() {
-                        if instr.mask & (1 << i) != 0 {
-                            dst[i] = v;
-                        }
-                    }
-                }
+                write_masked(&mut registers[dst_idx], value, mask);
             }
         }
         outputs

@@ -1,14 +1,14 @@
 //! Boot partition discovery and physical-disk lifetime. Partition-bearing
 //! or ambiguous media never enter the writable whole-device mount or paging
 //! paths. Eligible data extents may loan a bounded logical volume.
-use super::DEVICE_CAPACITY;
+use super::{DEVICE_CAPACITY, DataVolume, Devices};
 use crate::drivers::{
     serial::Serial,
     storage::{Ata, DISKS, Disk},
 };
 use core::{cell::RefCell, fmt::Write};
 use deados_abi::{self as abi, InstallTarget};
-use deados_kernel::io::install::{self, CopyJob, Image};
+use deados_kernel::io::install::{CopyJob, Image, Snapshot};
 use deados_kernel::{
     io::{
         foreign::{self, Format, Layout},
@@ -39,7 +39,7 @@ enum Discovery {
 const _: () = assert!(abi::INSTALL_TARGETS == DISKS);
 pub(crate) struct PartitionDisks {
     media: Option<&'static [u8]>,
-    targets: [Option<InstallTarget>; abi::INSTALL_TARGETS],
+    targets: [Option<(InstallTarget, Snapshot)>; abi::INSTALL_TARGETS],
     copying: Option<(InstallTarget, CopyJob<'static>)>,
     inventory: [Option<Discovery>; DISK_COUNT],
     parents: [Option<DeviceId>; DISK_COUNT],
@@ -171,7 +171,7 @@ impl PartitionDisks {
         assert!(bank.iter().all(|cell| cell.borrow().is_none()));
         Self {
             media: None,
-            targets: [None; abi::INSTALL_TARGETS],
+            targets: [const { None }; abi::INSTALL_TARGETS],
             copying: None,
             inventory: [const { None }; DISK_COUNT],
             parents: [None; DISK_COUNT],
@@ -186,52 +186,44 @@ impl PartitionDisks {
     pub(crate) fn live(&self) -> bool {
         self.media.is_some()
     }
-    fn reserve_target(&mut self, index: usize, transport: u32, disk: &mut impl Block) -> bool {
-        if !self.live()
-            || index >= self.targets.len()
-            || self.inventory[index].is_some()
-            || install::eligible(disk) != Ok(true)
-        {
+    fn record_target(&mut self, index: usize, transport: u32, disk: &mut impl Block) -> bool {
+        if !self.live() || index >= self.targets.len() {
             return false;
         }
-        self.targets[index] = Some(InstallTarget {
+        let Ok(snapshot) = Snapshot::read(disk) else {
+            return false;
+        };
+        let target = InstallTarget {
             slot: index as u32,
             sectors: disk.sectors(),
             transport,
             ..InstallTarget::default()
-        });
+        };
+        self.targets[index] = Some((target, snapshot));
         true
     }
     pub(crate) fn target(&self, index: u32) -> Option<InstallTarget> {
-        self.targets.get(index as usize).copied().flatten()
+        self.targets.get(index as usize)?.as_ref().map(|t| t.0)
     }
 
-    /// The bank retains ownership through shutdown. Only disks reserved
-    /// before mounting can enter this path, never a loaned partition view.
-    pub(crate) fn install(&mut self, target: InstallTarget, begin: bool) -> Result<u32, Error> {
+    fn mounted_letters(&self, index: usize) -> u8 {
+        let Some(Discovery::Valid { children, .. }) = &self.inventory[index] else {
+            return 0;
+        };
+        children
+            .iter()
+            .flatten()
+            .filter_map(|child| child.letter)
+            .fold(0, |mask, letter| mask | (1 << (letter - u16::from(b'D'))))
+    }
+
+    pub(crate) fn advance_install(&mut self, target: InstallTarget) -> Result<u32, Error> {
         let index = target.slot as usize;
         let disk = self.bank.get(index).ok_or(Error::Range)?;
         let mut disk = disk.try_borrow_mut().map_err(|_| Error::Device)?;
         let disk = disk.as_mut().ok_or(Error::Absent)?;
         if disk.sectors() != target.sectors || self.inventory[index].is_some() {
             return Err(Error::Unsupported);
-        }
-        if begin {
-            if self.copying.is_some()
-                || self.target(target.slot)
-                    != Some(InstallTarget {
-                        fat_bits: 0,
-                        ..target
-                    })
-            {
-                return Err(Error::Unsupported);
-            }
-            let image = Image::parse(self.media.ok_or(Error::Absent)?, target.fat_bits)
-                .ok_or(Error::Corrupt)?;
-            let job = CopyJob::begin(image, disk)?;
-            self.targets[index] = None;
-            self.copying = Some((target, job));
-            return Ok(0);
         }
         let (active, job) = self.copying.as_mut().ok_or(Error::Absent)?;
         if *active != target {
@@ -431,7 +423,7 @@ impl PartitionDisks {
         if let Some(disk) = ata.as_mut() {
             self.inventory[0] = Self::discover(disk, legacy, manager, registry);
             if self.inventory[0].is_some() || !Self::authored_ata(disk) {
-                self.reserve_target(0, abi::INSTALL_ATA, disk);
+                self.record_target(0, abi::INSTALL_ATA, disk);
                 self.parents[0] = Some(legacy);
                 *self.bank[0].borrow_mut() = ata.take().map(PhysicalDisk::Ata);
                 let _ = writeln!(
@@ -446,16 +438,21 @@ impl PartitionDisks {
             };
             let id = ids[slot].expect("admitted disk owner");
             self.inventory[slot + 1] = Self::discover(disk, id, manager, registry);
-            let reserved = match disk {
+            let target = match disk {
                 Disk::Virtio(_) if disk.writable() => {
-                    self.reserve_target(slot + 1, abi::INSTALL_VIRTIO, disk)
+                    self.record_target(slot + 1, abi::INSTALL_VIRTIO, disk)
                 }
                 Disk::Ahci(_) if disk.writable() => {
-                    self.reserve_target(slot + 1, abi::INSTALL_AHCI, disk)
+                    self.record_target(slot + 1, abi::INSTALL_AHCI, disk)
                 }
                 _ => false,
             };
-            if reserved || self.inventory[slot + 1].is_some() {
+            // Preserve whole-device data mounts on the live desktop. Setup
+            // can reclaim their transport only after a successful dismount.
+            let partitioned = self.inventory[slot + 1].is_some();
+            if partitioned
+                || (target && !foreign::probe(disk).is_ok_and(|l| l.format != Format::Unknown))
+            {
                 // Take the transport itself, not just a flag which a later
                 // mount or pagefile path might accidentally ignore.
                 self.parents[slot + 1] = ids[slot].take();
@@ -502,20 +499,7 @@ impl PartitionDisks {
     /// The caller has already dropped all filesystem loans on this disk.
     pub(super) fn detach_usb(&mut self, slot: usize, manager: &mut Manager<DEVICE_CAPACITY>) {
         let index = slot + 1;
-        let mut remove = |id| {
-            if manager.device(id).unwrap().state == State::Started {
-                manager.stop(id, || Ok(())).expect("stop USB partition");
-            }
-            manager.remove_child(id).expect("remove USB partition");
-        };
-        match self.inventory[index].take().expect("USB partition owner") {
-            Discovery::Rejected { node, .. } => remove(node),
-            Discovery::Valid { children, .. } => {
-                for child in children.into_iter().flatten() {
-                    remove(child.id);
-                }
-            }
-        }
+        self.remove_children(index, manager);
         let Some(PhysicalDisk::External(mut disk)) = self.bank[index].borrow_mut().take() else {
             unreachable!("missing removable disk")
         };
@@ -523,6 +507,26 @@ impl PartitionDisks {
         manager
             .stop(parent, || disk.stop().map_err(|_| 0xc0000185))
             .expect("stop USB disk");
+    }
+
+    fn remove_children(&mut self, index: usize, manager: &mut Manager<DEVICE_CAPACITY>) {
+        let mut remove = |id| {
+            if manager.device(id).unwrap().state == State::Started {
+                manager.stop(id, || Ok(())).expect("stop disk partition");
+            }
+            manager.remove_child(id).expect("remove disk partition");
+        };
+        let Some(discovery) = self.inventory[index].take() else {
+            return;
+        };
+        match discovery {
+            Discovery::Rejected { node, .. } => remove(node),
+            Discovery::Valid { children, .. } => {
+                for child in children.into_iter().flatten() {
+                    remove(child.id);
+                }
+            }
+        }
     }
 
     fn select(
@@ -692,5 +696,73 @@ impl PartitionDisks {
                 );
             }
         }
+    }
+}
+
+impl Devices {
+    /// Called only after shell confirmation. On the stopped BSP no open,
+    /// mapping or USB change can interleave the idle check and withdrawal.
+    pub(crate) fn begin_install(
+        &mut self,
+        target: InstallTarget,
+        storage: Option<&mut DataVolume>,
+        files: &mut crate::init::files::SystemVolume,
+        memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
+    ) -> Result<u32, Error> {
+        let p = &mut self.partitions;
+        let index = target.slot as usize;
+        let (expected, saved) = p
+            .targets
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(Error::Absent)?;
+        if p.copying.is_some()
+            || *expected
+                != (InstallTarget {
+                    fat_bits: 0,
+                    ..target
+                })
+        {
+            return Err(Error::Unsupported);
+        }
+        let image =
+            Image::parse(p.media.ok_or(Error::Absent)?, target.fat_bits).ok_or(Error::Corrupt)?;
+        let mut bank = p.bank[index].try_borrow_mut().map_err(|_| Error::Device)?;
+        let job = if let Some(disk) = bank.as_mut() {
+            let job = CopyJob::begin(image, disk, saved)?;
+            let letters = p.mounted_letters(index);
+            if letters != 0 {
+                let storage = storage.ok_or(Error::Absent)?;
+                let stores = storage.store.get_mut();
+                stores
+                    .prepare_eject(letters, files)
+                    .map_err(|_| Error::Device)?;
+                if !stores.withdraw(letters, files, &mut storage.cache, memory) {
+                    return Err(Error::Device);
+                }
+            }
+            job
+        } else {
+            // An unpartitioned FAT/exFAT/NTFS mount owns its transport.
+            let slot = index.checked_sub(1).ok_or(Error::Absent)?;
+            let id = self.external_ids[slot].ok_or(Error::Absent)?;
+            let storage = storage.ok_or(Error::Absent)?;
+            let stores = storage.store.get_mut();
+            stores
+                .prepare_eject(1 << slot, files)
+                .map_err(|_| Error::Device)?;
+            let job = CopyJob::begin(image, stores.fixed_disk(slot)?, saved)?;
+            let disk = stores.take_fixed(slot, files, &mut storage.cache, memory)?;
+            *bank = Some(PhysicalDisk::External(disk));
+            p.parents[index] = Some(id);
+            self.external_ids[slot] = None;
+            job
+        };
+        drop(bank);
+        p.remove_children(index, &mut self.manager);
+        self.removable.notify = true;
+        p.targets[index] = None;
+        p.copying = Some((target, job));
+        Ok(0)
     }
 }

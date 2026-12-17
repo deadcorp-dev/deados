@@ -449,15 +449,11 @@ impl Filesystem {
     fn into_device(self) -> MountDisk {
         backend!(self, v => v.into_device())
     }
+    fn device_mut(&mut self) -> Result<&mut MountDisk, Error> {
+        mutable_backend!(self, v => Ok(v.device_mut()))
+    }
     fn stop(&mut self) -> Result<(), Error> {
-        let disk = match self {
-            Self::Fat(v) => v.device_mut(),
-            Self::FatReadOnly(_) => return Err(Error::Unsupported),
-            Self::Exfat(v) => v.device_mut(),
-            Self::ExfatReadOnly(_) => return Err(Error::Unsupported),
-            Self::Ntfs(v) => v.device_mut(),
-            Self::NtfsReadOnly(_) => return Err(Error::Unsupported),
-        };
+        let disk = self.device_mut()?;
         let flush = disk.flush();
         let stop = disk.stop();
         flush.and(stop)
@@ -1110,7 +1106,7 @@ impl Stores {
 
     /// Hide all letters together. Keep the corresponding slots reserved
     /// while old handles and mapped files are still pinned.
-    pub(super) fn withdraw(
+    fn withdraw_names(
         &mut self,
         letters: u8,
         files: &mut SystemVolume,
@@ -1132,6 +1128,61 @@ impl Stores {
             }
         }
         cache.forget_stale(files, memory);
+        ready
+    }
+
+    /// Whole fixed disks with an existing filesystem retain their normal
+    /// mount until Setup has validated the target and checked for open files.
+    pub(super) fn fixed_disk(&mut self, slot: usize) -> Result<&mut MountDisk, Error> {
+        let disk = match self.external.get_mut(slot).and_then(Option::as_mut) {
+            Some(External::Detected(disk, _)) => disk,
+            Some(External::Mounted {
+                fs,
+                partition: None,
+                writable: true,
+            }) => fs.device_mut()?,
+            _ => return Err(Error::Absent),
+        };
+        use crate::drivers::storage::Disk;
+        if matches!(disk, MountDisk::Whole(Disk::Virtio(_) | Disk::Ahci(_))) && disk.writable() {
+            Ok(disk)
+        } else {
+            Err(Error::Unsupported)
+        }
+    }
+
+    pub(super) fn take_fixed(
+        &mut self,
+        slot: usize,
+        files: &mut SystemVolume,
+        cache: &mut Cache,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> Result<crate::drivers::storage::Disk, Error> {
+        self.fixed_disk(slot)?;
+        let letters = 1 << slot;
+        if !self.withdraw_names(letters, files, cache, memory) {
+            return Err(Error::Device);
+        }
+        let disk = match self.external[slot].take().unwrap() {
+            External::Mounted { fs, .. } => fs.into_device(),
+            External::Detected(disk, _) => disk,
+        };
+        self.release_fat_loan(slot, memory);
+        self.offline &= !letters;
+        let MountDisk::Whole(disk) = disk else {
+            unreachable!()
+        };
+        Ok(disk)
+    }
+
+    pub(super) fn withdraw(
+        &mut self,
+        letters: u8,
+        files: &mut SystemVolume,
+        cache: &mut Cache,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> bool {
+        let ready = self.withdraw_names(letters, files, cache, memory);
         if ready {
             for i in 0..DISKS {
                 if letters & (1 << i) != 0 {

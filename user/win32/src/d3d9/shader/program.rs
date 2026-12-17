@@ -49,10 +49,109 @@ pub(crate) struct Read {
     pub(crate) slot: usize,
 }
 
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
+
+#[inline(always)]
+fn vadd(a: Vector, b: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        core::mem::transmute::<__m128, Vector>(_mm_add_ps(va, vb))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+    }
+}
+
+#[inline(always)]
+fn vsub(a: Vector, b: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        core::mem::transmute::<__m128, Vector>(_mm_sub_ps(va, vb))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
+    }
+}
+
+#[inline(always)]
+fn vmul(a: Vector, b: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        core::mem::transmute::<__m128, Vector>(_mm_mul_ps(va, vb))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
+    }
+}
+
+#[inline(always)]
+fn vmad(a: Vector, b: Vector, c: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let vb = core::mem::transmute::<Vector, __m128>(b);
+        let vc = core::mem::transmute::<Vector, __m128>(c);
+        core::mem::transmute::<__m128, Vector>(_mm_add_ps(_mm_mul_ps(va, vb), vc))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [
+            a[0] * b[0] + c[0],
+            a[1] * b[1] + c[1],
+            a[2] * b[2] + c[2],
+            a[3] * b[3] + c[3],
+        ]
+    }
+}
+
+#[inline(always)]
+fn vneg(a: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        core::mem::transmute::<__m128, Vector>(_mm_xor_ps(va, _mm_set1_ps(-0.0)))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [-a[0], -a[1], -a[2], -a[3]]
+    }
+}
+
+#[inline(always)]
+fn vsat(a: Vector) -> Vector {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        let va = core::mem::transmute::<Vector, __m128>(a);
+        let clamped = _mm_min_ps(_mm_max_ps(va, _mm_setzero_ps()), _mm_set1_ps(1.0));
+        core::mem::transmute::<__m128, Vector>(clamped)
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        [
+            a[0].clamp(0.0, 1.0),
+            a[1].clamp(0.0, 1.0),
+            a[2].clamp(0.0, 1.0),
+            a[3].clamp(0.0, 1.0),
+        ]
+    }
+}
+
 pub(crate) struct Program<const VERTEX: bool> {
     pub(crate) words: Vec<u32>,
     code: Vec<Instruction>,
-    definitions: Vec<Option<Vector>>,
+    defs: Vec<Vector>,
     pub(crate) inputs: [Option<Semantic>; 16],
     pub(crate) outputs: [u8; 4],
     pub(crate) reads: [Option<Read>; 2],
@@ -85,6 +184,7 @@ enum Register {
     Temp(usize),
     Input(Semantic),
     Constant(usize),
+    Defined(usize),
 }
 #[derive(Clone, Copy)]
 struct Source {
@@ -94,11 +194,20 @@ struct Source {
 }
 
 impl Source {
+    #[inline(always)]
     fn apply(self, vector: Vector) -> Vector {
-        core::array::from_fn(|i| {
-            let x = vector[((self.swizzle >> (i * 2)) & 3) as usize];
-            if self.negate { -x } else { x }
-        })
+        let v = if self.swizzle == 0xe4 {
+            vector
+        } else {
+            let s = self.swizzle;
+            [
+                vector[(s & 3) as usize],
+                vector[((s >> 2) & 3) as usize],
+                vector[((s >> 4) & 3) as usize],
+                vector[((s >> 6) & 3) as usize],
+            ]
+        };
+        if self.negate { vneg(v) } else { v }
     }
 }
 
@@ -119,6 +228,7 @@ fn source<const VERTEX: bool>(
     temps: &[u8; TEMP],
     color: u8,
     inputs: &[Option<Semantic>; 16],
+    def_slots: &[Option<usize>],
 ) -> Result<Source, Error> {
     let swizzle = (token >> 16) as u8;
     let mut read = 0u8;
@@ -131,7 +241,10 @@ fn source<const VERTEX: bool>(
         (0, i) if i < TEMP && read & !temps[i] == 0 => Register::Temp(i),
         (1, i) if VERTEX && i < 16 => Register::Input(inputs[i].ok_or(Invalid)?),
         (1, 0) if !VERTEX && read & !color == 0 => Register::Input(Semantic::Color(0)),
-        (2, i) if i < Program::<VERTEX>::LIMIT => Register::Constant(i),
+        (2, i) if i < Program::<VERTEX>::LIMIT => match def_slots.get(i).copied().flatten() {
+            Some(slot) => Register::Defined(slot),
+            None => Register::Constant(i),
+        },
         _ => return Err(Invalid),
     };
     let modifier = (token >> 24) & 15;
@@ -150,7 +263,8 @@ impl<const VERTEX: bool> Program<VERTEX> {
     pub(crate) fn compile(mut tokens: impl Iterator<Item = u32>) -> Result<Self, Error> {
         let mut words = Vec::new();
         let mut code = Vec::new();
-        let mut definitions = Vec::new();
+        let mut defs = Vec::new();
+        let mut def_slots: Vec<Option<usize>> = Vec::new();
         let mut declarations = [None; 16];
         let mut temps = [0; TEMP];
         let mut color = 0;
@@ -195,7 +309,7 @@ impl<const VERTEX: bool> Program<VERTEX> {
                 return Ok(Self {
                     words,
                     code,
-                    definitions,
+                    defs,
                     inputs: declarations,
                     outputs,
                     reads,
@@ -238,16 +352,19 @@ impl<const VERTEX: bool> Program<VERTEX> {
                 if args[0] & !255 != 0xa00f0000 || i >= Self::LIMIT {
                     return Err(Invalid);
                 }
-                if i >= definitions.len() {
-                    definitions
-                        .try_reserve(i + 1 - definitions.len())
+                if i >= def_slots.len() {
+                    def_slots
+                        .try_reserve(i + 1 - def_slots.len())
                         .map_err(|_| Memory)?;
-                    definitions.resize(i + 1, None);
+                    def_slots.resize(i + 1, None);
                 }
-                if definitions[i].is_some() {
+                if def_slots[i].is_some() {
                     return Err(Invalid);
                 }
-                definitions[i] = Some(core::array::from_fn(|j| f32::from_bits(args[j + 1])));
+                let slot = defs.len();
+                defs.try_reserve(1).map_err(|_| Memory)?;
+                defs.push(core::array::from_fn(|j| f32::from_bits(args[j + 1])));
+                def_slots[i] = Some(slot);
                 continue;
             }
             let (op, arity) = match op {
@@ -314,7 +431,14 @@ impl<const VERTEX: bool> Program<VERTEX> {
                     _ => mask,
                 };
                 for i in 0..arity {
-                    inputs[i] = source::<VERTEX>(args[i + 1], read, &temps, color, &declarations)?;
+                    inputs[i] = source::<VERTEX>(
+                        args[i + 1],
+                        read,
+                        &temps,
+                        color,
+                        &declarations,
+                        &def_slots,
+                    )?;
                 }
             }
             if dest >= OUT {
@@ -333,6 +457,7 @@ impl<const VERTEX: bool> Program<VERTEX> {
         }
     }
 
+    #[inline]
     fn evaluate(
         &self,
         constants: &[Vector],
@@ -345,33 +470,66 @@ impl<const VERTEX: bool> Program<VERTEX> {
                 let vector = match s.register {
                     Register::Temp(i) => temps[i],
                     Register::Input(semantic) => input(semantic),
-                    Register::Constant(i) => self
-                        .definitions
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(constants[i]),
+                    Register::Constant(i) => constants[i],
+                    Register::Defined(i) => self.defs[i],
                 };
                 s.apply(vector)
             };
-            let [a, b, c] = inst.inputs.map(read);
             let result: Vector = match inst.op {
-                Op::Dot3 | Op::Dot4 => {
-                    let n = if matches!(inst.op, Op::Dot3) { 3 } else { 4 };
-                    [(0..n).map(|i| a[i] * b[i]).sum(); 4]
-                }
-                Op::Mov => a,
                 Op::Sample(i) => samples[i],
-                Op::Add => core::array::from_fn(|i| a[i] + b[i]),
-                Op::Sub => core::array::from_fn(|i| a[i] - b[i]),
-                Op::Mad => core::array::from_fn(|i| a[i] * b[i] + c[i]),
-                Op::Mul => core::array::from_fn(|i| a[i] * b[i]),
-                Op::Min => core::array::from_fn(|i| a[i].min(b[i])),
-                Op::Max => core::array::from_fn(|i| a[i].max(b[i])),
+                Op::Mov => read(inst.inputs[0]),
+                Op::Add => vadd(read(inst.inputs[0]), read(inst.inputs[1])),
+                Op::Sub => vsub(read(inst.inputs[0]), read(inst.inputs[1])),
+                Op::Mul => vmul(read(inst.inputs[0]), read(inst.inputs[1])),
+                Op::Mad => vmad(
+                    read(inst.inputs[0]),
+                    read(inst.inputs[1]),
+                    read(inst.inputs[2]),
+                ),
+                Op::Dot3 => {
+                    let p = vmul(read(inst.inputs[0]), read(inst.inputs[1]));
+                    [p[0] + p[1] + p[2]; 4]
+                }
+                Op::Dot4 => {
+                    let p = vmul(read(inst.inputs[0]), read(inst.inputs[1]));
+                    [p[0] + p[1] + p[2] + p[3]; 4]
+                }
+                Op::Min => {
+                    let (a, b) = (read(inst.inputs[0]), read(inst.inputs[1]));
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].min(b[2]),
+                        a[3].min(b[3]),
+                    ]
+                }
+                Op::Max => {
+                    let (a, b) = (read(inst.inputs[0]), read(inst.inputs[1]));
+                    [
+                        a[0].max(b[0]),
+                        a[1].max(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                }
             };
-            for (i, x) in result.into_iter().enumerate() {
-                if inst.mask & (1 << i) != 0 {
-                    temps[inst.dest][i] = if inst.saturate { x.clamp(0.0, 1.0) } else { x };
+            let dst = &mut temps[inst.dest];
+            if inst.mask == 15 {
+                *dst = if inst.saturate { vsat(result) } else { result };
+            } else {
+                let out = if inst.saturate { vsat(result) } else { result };
+                let m = inst.mask;
+                if m & 1 != 0 {
+                    dst[0] = out[0];
+                }
+                if m & 2 != 0 {
+                    dst[1] = out[1];
+                }
+                if m & 4 != 0 {
+                    dst[2] = out[2];
+                }
+                if m & 8 != 0 {
+                    dst[3] = out[3];
                 }
             }
         }
@@ -407,15 +565,8 @@ impl Program<false> {
                     let v = temps[i]?.swizzle(s.swizzle);
                     if s.negate { v.negated() } else { Some(v) }
                 }
-                Register::Constant(i) => {
-                    let v = self
-                        .definitions
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(constants[i]);
-                    Some(PixelExpr::constant(s.apply(v)))
-                }
+                Register::Constant(i) => Some(PixelExpr::constant(s.apply(constants[i]))),
+                Register::Defined(i) => Some(PixelExpr::constant(s.apply(self.defs[i]))),
                 _ => None,
             };
             let [a, b, c] = inst.inputs;
@@ -437,6 +588,7 @@ impl Program<false> {
 
     /// Keep decoded samples and shader output in linear light until the
     /// output merger. Both arguments and the return value use BGRA order.
+    #[inline]
     pub(crate) fn shade_linear(
         &self,
         constants: &PixelConstants,

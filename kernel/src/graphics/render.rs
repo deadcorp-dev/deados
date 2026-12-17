@@ -74,25 +74,46 @@ fn opaque(format: Format, pixel: u32) -> u32 {
     }
 }
 
+#[inline]
+fn scale_u8(v: u32, a: u32) -> u32 {
+    let t = v * a + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline]
+fn scale_pair(pair: u32, a: u32) -> u32 {
+    let t = pair * a + 0x0080_0080;
+    ((t + ((t >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
+}
+
+#[inline]
+fn sat_add_pair(a: u32, b: u32) -> u32 {
+    let sum = a + b;
+    let carry = ((sum & 0x0100_0100) >> 8) * 255;
+    (sum | carry) & 0x00ff_00ff
+}
+
+#[inline]
+fn source_over(src: u32, dst: u32, opacity: u32) -> u32 {
+    // Round each 8-bit product to nearest. Saturation prevents
+    // malformed premultiplied input spilling into adjacent channels.
+    let alpha = scale_u8(src >> 24, opacity);
+    let inv = 255 - alpha;
+    let s_rb = scale_pair(src & 0x00ff_00ff, opacity);
+    let s_ga = scale_pair((src >> 8) & 0x00ff_00ff, opacity);
+    let d_rb = scale_pair(dst & 0x00ff_00ff, inv);
+    let d_ga = scale_pair((dst >> 8) & 0x00ff_00ff, inv);
+    sat_add_pair(s_rb, d_rb) | (sat_add_pair(s_ga, d_ga) << 8)
+}
+
+#[inline]
 fn combine(op: RasterOp, src: u32, dst: u32) -> u32 {
     match op {
         RasterOp::Copy => src,
         RasterOp::And => src & dst,
         RasterOp::Or => src | dst,
         RasterOp::Xor => src ^ dst,
-        RasterOp::SourceOver { opacity } => {
-            // Round each 8-bit product to nearest. Saturation prevents
-            // malformed premultiplied input spilling into adjacent channels.
-            let scale = |v: u32, a: u32| (v * a + 127) / 255;
-            let alpha = scale(src >> 24, u32::from(opacity));
-            let mut out = 0;
-            for shift in [0, 8, 16, 24] {
-                let s = scale((src >> shift) & 255, u32::from(opacity));
-                let d = scale((dst >> shift) & 255, 255 - alpha);
-                out |= (s + d).min(255) << shift;
-            }
-            out
-        }
+        RasterOp::SourceOver { opacity } => source_over(src, dst, u32::from(opacity)),
     }
 }
 
@@ -104,6 +125,12 @@ fn sample(position: i32, start: i32, end: i32, low: i32, high: i32) -> usize {
             / u64::from(end.abs_diff(start))) as usize
 }
 
+#[inline]
+fn fill_row(row: &mut [u8], pixel: [u8; 4]) {
+    let (pixels, _) = row.as_chunks_mut::<4>();
+    pixels.fill(pixel);
+}
+
 impl Surface<'_> {
     pub fn fill(&mut self, rect: Rect, color: u32) -> usize {
         let Some(r) = rect.clipped(self.layout.dimensions()) else {
@@ -111,10 +138,14 @@ impl Surface<'_> {
         };
         let pixel = self.layout.encode(color);
         let width = (r.right - r.left) as usize * 4;
-        for y in r.top..r.bottom {
-            let at = self.layout.at(r.left as usize, y as usize);
-            for dst in self.bytes[at..at + width].chunks_exact_mut(4) {
-                dst.copy_from_slice(&pixel);
+        if width == self.layout.pitch() {
+            let start = self.layout.at(r.left as usize, r.top as usize);
+            let total = width * (r.bottom - r.top) as usize;
+            fill_row(&mut self.bytes[start..start + total], pixel);
+        } else {
+            for y in r.top..r.bottom {
+                let at = self.layout.at(r.left as usize, y as usize);
+                fill_row(&mut self.bytes[at..at + width], pixel);
             }
         }
         r.area()
@@ -142,13 +173,127 @@ impl Surface<'_> {
             }
             return Ok(r.area());
         }
+        let src_or = if layout.format() == Format::Bgrx {
+            0xff00_0000
+        } else {
+            0
+        };
+        let dst_or = if self.layout.format() == Format::Bgrx {
+            0xff00_0000
+        } else {
+            0
+        };
+        let dst_mask = if self.layout.format() == Format::Bgrx {
+            0x00ff_ffff
+        } else {
+            u32::MAX
+        };
+        let cols = (r.right - r.left) as usize;
+        if !command.scaled() {
+            let sx0 = s.left as usize + r.left.abs_diff(d.left) as usize;
+            let sy0 = s.top as usize + r.top.abs_diff(d.top) as usize;
+            let row_bytes = cols * 4;
+            for row in 0..(r.bottom - r.top) as usize {
+                let s_off = layout.at(sx0, sy0 + row);
+                let d_off = self.layout.at(r.left as usize, r.top as usize + row);
+                let s_row = &src[s_off..s_off + row_bytes];
+                let d_row = &mut self.bytes[d_off..d_off + row_bytes];
+                match command.op {
+                    RasterOp::Copy => {
+                        for (dst, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
+                            let v = (u32::from_le_bytes(sp.try_into().unwrap()) | src_or) & dst_mask;
+                            dst.copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    RasterOp::SourceOver { opacity } => {
+                        let op = u32::from(opacity);
+                        for (dst, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
+                            let sv = u32::from_le_bytes(sp.try_into().unwrap()) | src_or;
+                            let dv = u32::from_le_bytes(dst.try_into().unwrap()) | dst_or;
+                            let v = source_over(sv, dv, op) & dst_mask;
+                            dst.copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    other => {
+                        for (dst, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
+                            let sv = u32::from_le_bytes(sp.try_into().unwrap()) | src_or;
+                            let dv = u32::from_le_bytes(dst.try_into().unwrap()) | dst_or;
+                            let v = combine(other, sv, dv) & dst_mask;
+                            dst.copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            return Ok(r.area());
+        }
+        // Scaled path: replace per-pixel 64-bit divisions with exact integer DDA stepping.
+        let dx_den = u64::from(d.right.abs_diff(d.left));
+        let sx_span = u64::from(s.right.abs_diff(s.left));
+        let sx_num0 = u64::from(r.left.abs_diff(d.left)) * sx_span;
+        let sx_init_q = s.left as usize + (sx_num0 / dx_den) as usize;
+        let sx_init_rem = sx_num0 % dx_den;
+        let sx_step_q = (sx_span / dx_den) as usize;
+        let sx_step_rem = sx_span % dx_den;
+
+        let dy_den = u64::from(d.bottom.abs_diff(d.top));
+        let sy_span = u64::from(s.bottom.abs_diff(s.top));
+        let sy_num0 = u64::from(r.top.abs_diff(d.top)) * sy_span;
+        let mut sy = s.top as usize + (sy_num0 / dy_den) as usize;
+        let mut sy_rem = sy_num0 % dy_den;
+        let sy_step_q = (sy_span / dy_den) as usize;
+        let sy_step_rem = sy_span % dy_den;
+
+        let row_bytes = cols * 4;
         for y in r.top..r.bottom {
-            let sy = sample(y, d.top, d.bottom, s.top, s.bottom);
-            for x in r.left..r.right {
-                let sx = sample(x, d.left, d.right, s.left, s.right);
-                let from = layout.at(sx, sy);
-                let source = u32::from_le_bytes(src[from..from + 4].try_into().unwrap());
-                self.merge_pixel(x, y, opaque(layout.format(), source), command.op);
+            let s_row_base = sy * layout.pitch();
+            let d_off = self.layout.at(r.left as usize, y as usize);
+            let d_row = &mut self.bytes[d_off..d_off + row_bytes];
+            let mut sx = sx_init_q;
+            let mut sx_rem = sx_init_rem;
+            if command.op == RasterOp::Copy && src_or == 0 && dst_mask == u32::MAX {
+                for dst in d_row.chunks_exact_mut(4) {
+                    let from = s_row_base + sx * 4;
+                    dst.copy_from_slice(&src[from..from + 4]);
+                    sx += sx_step_q;
+                    sx_rem += sx_step_rem;
+                    if sx_rem >= dx_den {
+                        sx_rem -= dx_den;
+                        sx += 1;
+                    }
+                }
+            } else if command.op == RasterOp::Copy {
+                for dst in d_row.chunks_exact_mut(4) {
+                    let from = s_row_base + sx * 4;
+                    let v = (u32::from_le_bytes(src[from..from + 4].try_into().unwrap()) | src_or)
+                        & dst_mask;
+                    dst.copy_from_slice(&v.to_le_bytes());
+                    sx += sx_step_q;
+                    sx_rem += sx_step_rem;
+                    if sx_rem >= dx_den {
+                        sx_rem -= dx_den;
+                        sx += 1;
+                    }
+                }
+            } else {
+                for dst in d_row.chunks_exact_mut(4) {
+                    let from = s_row_base + sx * 4;
+                    let sv = u32::from_le_bytes(src[from..from + 4].try_into().unwrap()) | src_or;
+                    let dv = u32::from_le_bytes(dst.try_into().unwrap()) | dst_or;
+                    let v = combine(command.op, sv, dv) & dst_mask;
+                    dst.copy_from_slice(&v.to_le_bytes());
+                    sx += sx_step_q;
+                    sx_rem += sx_step_rem;
+                    if sx_rem >= dx_den {
+                        sx_rem -= dx_den;
+                        sx += 1;
+                    }
+                }
+            }
+            sy += sy_step_q;
+            sy_rem += sy_step_rem;
+            if sy_rem >= dy_den {
+                sy_rem -= dy_den;
+                sy += 1;
             }
         }
         Ok(r.area())

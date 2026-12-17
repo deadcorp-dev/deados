@@ -95,14 +95,33 @@ fn sample_texels(data: &[u32; 256], u: i32, v: i32, linear: bool) -> u32 {
     };
     let (l, r, x) = axis(u);
     let (t, b, y) = axis(v);
-    let mut result = 0;
-    for shift in [0u32, 8, 16, 24] {
-        let channel = |i: usize| (data[i] >> shift) & 255;
-        let row = |j| channel(j * 16 + l) * (256 - x) + channel(j * 16 + r) * x;
-        let value = (row(t) * (256 - y) + row(b) * y + 32768) >> 16;
-        result |= value << shift;
-    }
-    result
+    let t_row = t * 16;
+    let b_row = b * 16;
+    let p00 = u64::from(data[t_row + l]);
+    let p10 = u64::from(data[t_row + r]);
+    let p01 = u64::from(data[b_row + l]);
+    let p11 = u64::from(data[b_row + r]);
+    let split = |p: u64| -> (u64, u64) {
+        (
+            (p & 0xff) | (((p >> 16) & 0xff) << 32),
+            ((p >> 8) & 0xff) | (((p >> 24) & 0xff) << 32),
+        )
+    };
+    let (l00, h00) = split(p00);
+    let (l10, h10) = split(p10);
+    let (l01, h01) = split(p01);
+    let (l11, h11) = split(p11);
+    let wx = u64::from(x);
+    let iwx = 256 - wx;
+    let wy = u64::from(y);
+    let iwy = 256 - wy;
+    let round = 0x0000_8000_0000_8000u64;
+    let lo = (l00 * iwx + l10 * wx) * iwy + (l01 * iwx + l11 * wx) * wy + round;
+    let hi = (h00 * iwx + h10 * wx) * iwy + (h01 * iwx + h11 * wx) * wy + round;
+    (((lo >> 16) & 0xff)
+        | (((hi >> 16) & 0xff) << 8)
+        | (((lo >> 48) & 0xff) << 16)
+        | (((hi >> 48) & 0xff) << 24)) as u32
 }
 
 impl<'a> Batch<'a> {
@@ -215,6 +234,51 @@ impl<'a> Batch<'a> {
             return None;
         }
         let (colors, mask) = output.split_at_mut(4096 * 4);
+        if let Some(points) = self.raster {
+            let mut row_e = [0i64; 3];
+            let mut de_dx = [0i64; 3];
+            let mut de_dy = [0i64; 3];
+            let mut min_e = [0i64; 3];
+            for i in 0..3 {
+                let a = points[i];
+                let b = points[(i + 1) % 3];
+                row_e[i] = cross(a, b, [128, 128]);
+                de_dx[i] = -i64::from(b[1] - a[1]) * 256;
+                de_dy[i] = i64::from(b[0] - a[0]) * 256;
+                min_e[i] = if b[1] < a[1] || (b[1] == a[1] && b[0] > a[0]) {
+                    0
+                } else {
+                    1
+                };
+            }
+            for y in 0..64usize {
+                let mut e = row_e;
+                let row_px = &pixels[y * 64..(y + 1) * 64];
+                let row_out = &mut colors[y * 256..(y + 1) * 256];
+                let row_mask = &mut mask[y * 8..(y + 1) * 8];
+                for group in 0..8usize {
+                    let base = group * 8;
+                    let mut bits = 0u8;
+                    let dst_group = &mut row_out[base * 4..(base + 8) * 4];
+                    for bit in 0..8usize {
+                        let px = row_px[base + bit];
+                        dst_group[bit * 4..bit * 4 + 4].copy_from_slice(&px.to_le_bytes());
+                        if px != CLEAR || (e[0] >= min_e[0] && e[1] >= min_e[1] && e[2] >= min_e[2])
+                        {
+                            bits |= 1 << bit;
+                        }
+                        e[0] += de_dx[0];
+                        e[1] += de_dx[1];
+                        e[2] += de_dx[2];
+                    }
+                    row_mask[group] = bits;
+                }
+                row_e[0] += de_dy[0];
+                row_e[1] += de_dy[1];
+                row_e[2] += de_dy[2];
+            }
+            return Some(());
+        }
         mask.fill(0);
         for (i, (dst, &pixel)) in colors.chunks_exact_mut(4).zip(pixels).enumerate() {
             dst.copy_from_slice(&pixel.to_le_bytes());
@@ -287,6 +351,200 @@ impl<'a> Batch<'a> {
 
     pub(super) fn reference(self, pixel: usize) -> (u32, usize) {
         self.sample(pixel, 0)
+    }
+
+    pub(super) fn for_each_reference<E>(
+        self,
+        mut visit: impl FnMut(usize, u32, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(points) = self.raster {
+            let mut row_e = [0i64; 3];
+            let mut de_dx = [0i64; 3];
+            let mut de_dy = [0i64; 3];
+            let mut min_e = [0i64; 3];
+            for i in 0..3 {
+                let a = points[i];
+                let b = points[(i + 1) % 3];
+                row_e[i] = cross(a, b, [128, 128]);
+                de_dx[i] = -i64::from(b[1] - a[1]) * 256;
+                de_dy[i] = i64::from(b[0] - a[0]) * 256;
+                min_e[i] = if b[1] < a[1] || (b[1] == a[1] && b[0] > a[0]) {
+                    0
+                } else {
+                    1
+                };
+            }
+            if let Some(map) = self.words {
+                for y in 0..64usize {
+                    let mut e = row_e;
+                    let base = y * 64;
+                    for x in 0..64usize {
+                        let pixel = base + x;
+                        if e[0] >= min_e[0] && e[1] >= min_e[1] && e[2] >= min_e[2] {
+                            visit(pixel, map.apply(pixel), 0)?;
+                        } else {
+                            visit(pixel, CLEAR, 2)?;
+                        }
+                        e[0] += de_dx[0];
+                        e[1] += de_dx[1];
+                        e[2] += de_dx[2];
+                    }
+                    row_e[0] += de_dy[0];
+                    row_e[1] += de_dy[1];
+                    row_e[2] += de_dy[2];
+                }
+                return Ok(());
+            }
+            if let Some(planes) = self.planes {
+                let [p0, p1, p2] = *planes;
+                let mut row_p = [p0[2], p1[2], p2[2]];
+                if let Some((texture, linear)) = self.texels {
+                    let alpha_mask = if self.keep_alpha { u32::MAX } else { 0xffffff };
+                    let truncate = self.truncate;
+                    for y in 0..64usize {
+                        let mut e = row_e;
+                        let mut p = row_p;
+                        let base = y * 64;
+                        for x in 0..64usize {
+                            if e[0] >= min_e[0] && e[1] >= min_e[1] && e[2] >= min_e[2] {
+                                let [u, v, q] = p;
+                                let bgra = if q > 0 && linear {
+                                    let bias = if truncate { 0 } else { q / 2 };
+                                    let q64 = i64::from(q);
+                                    let b64 = i64::from(bias);
+                                    let uq = ((i64::from(u.clamp(0, 16 * q)) * 256 + b64) / q64)
+                                        as i32
+                                        * 256;
+                                    let vq = ((i64::from(v.clamp(0, 16 * q)) * 256 + b64) / q64)
+                                        as i32
+                                        * 256;
+                                    sample_texels(texture, uq, vq, true)
+                                } else if q > 0 {
+                                    let ux = u.div_euclid(q).clamp(0, 15) as usize;
+                                    let vy = v.div_euclid(q).clamp(0, 15) as usize;
+                                    texture[vy * 16 + ux]
+                                } else {
+                                    sample_texels(texture, u, v, linear)
+                                };
+                                visit(base + x, bgra & alpha_mask, 0)?;
+                            } else {
+                                visit(base + x, CLEAR, 2)?;
+                            }
+                            e[0] += de_dx[0];
+                            e[1] += de_dx[1];
+                            e[2] += de_dx[2];
+                            p[0] += p0[0];
+                            p[1] += p1[0];
+                            p[2] += p2[0];
+                        }
+                        row_e[0] += de_dy[0];
+                        row_e[1] += de_dy[1];
+                        row_e[2] += de_dy[2];
+                        row_p[0] += p0[1];
+                        row_p[1] += p1[1];
+                        row_p[2] += p2[1];
+                    }
+                    return Ok(());
+                }
+                for y in 0..64usize {
+                    let mut e = row_e;
+                    let mut p = row_p;
+                    let base = y * 64;
+                    for x in 0..64usize {
+                        if e[0] >= min_e[0] && e[1] >= min_e[1] && e[2] >= min_e[2] {
+                            let r = ((p[0].clamp(0, 65536) * 255 + 32768) >> 16) as u32;
+                            let g = ((p[1].clamp(0, 65536) * 255 + 32768) >> 16) as u32;
+                            let b = ((p[2].clamp(0, 65536) * 255 + 32768) >> 16) as u32;
+                            visit(base + x, (r << 16) | (g << 8) | b, 0)?;
+                        } else {
+                            visit(base + x, CLEAR, 2)?;
+                        }
+                        e[0] += de_dx[0];
+                        e[1] += de_dx[1];
+                        e[2] += de_dx[2];
+                        p[0] += p0[0];
+                        p[1] += p1[0];
+                        p[2] += p2[0];
+                    }
+                    row_e[0] += de_dy[0];
+                    row_e[1] += de_dy[1];
+                    row_e[2] += de_dy[2];
+                    row_p[0] += p0[1];
+                    row_p[1] += p1[1];
+                    row_p[2] += p2[1];
+                }
+                return Ok(());
+            }
+            for y in 0..64usize {
+                let mut e = row_e;
+                let base = y * 64;
+                for x in 0..64usize {
+                    if e[0] >= min_e[0] && e[1] >= min_e[1] && e[2] >= min_e[2] {
+                        visit(base + x, 0xffff_0000, 0)?;
+                    } else {
+                        visit(base + x, CLEAR, 2)?;
+                    }
+                    e[0] += de_dx[0];
+                    e[1] += de_dx[1];
+                    e[2] += de_dx[2];
+                }
+                row_e[0] += de_dy[0];
+                row_e[1] += de_dy[1];
+                row_e[2] += de_dy[2];
+            }
+            return Ok(());
+        }
+
+        let side = self.side();
+        let (ox, oy) = self.origin();
+        let x0 = ox * 8 + 4;
+        let y0 = oy * 8 + 4;
+        let n = self.faces.len();
+        let mut row_e = [[0i32; 3]; LIMIT];
+        let mut ex = [[0i32; 3]; LIMIT];
+        let mut ey = [[0i32; 3]; LIMIT];
+        let mut colors = [0u32; LIMIT];
+        let mut layers = [0usize; LIMIT];
+        for (idx, f) in self.faces.iter().enumerate() {
+            colors[idx] = 0xff00_0000 | (u32::from(f[6]) << 8) | u32::from(f[7] & 255);
+            layers[idx] = usize::from(f[7] >> 8);
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let ax = i32::from(f[2 * i]);
+                let ay = i32::from(f[2 * i + 1]);
+                let bx = i32::from(f[2 * j]);
+                let by = i32::from(f[2 * j + 1]);
+                row_e[idx][i] = (bx - ax) * (y0 - ay) - (by - ay) * (x0 - ax);
+                ex[idx][i] = -(by - ay) * 8;
+                ey[idx][i] = (bx - ax) * 8;
+            }
+        }
+        for y in 0..side {
+            let mut cur_e = row_e;
+            let base = y * side;
+            for x in 0..side {
+                let mut best_color = CLEAR;
+                let mut best_layer = 2usize;
+                for idx in 0..n {
+                    let e = cur_e[idx];
+                    cur_e[idx][0] = e[0] + ex[idx][0];
+                    cur_e[idx][1] = e[1] + ex[idx][1];
+                    cur_e[idx][2] = e[2] + ex[idx][2];
+                    let layer = layers[idx];
+                    if layer < best_layer && e[0] > 0 && e[1] > 0 && e[2] > 0 {
+                        best_color = colors[idx];
+                        best_layer = layer;
+                    }
+                }
+                visit(base + x, best_color, best_layer)?;
+            }
+            for idx in 0..n {
+                row_e[idx][0] += ey[idx][0];
+                row_e[idx][1] += ey[idx][1];
+                row_e[idx][2] += ey[idx][2];
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn far_color(self, pixel: usize) -> Option<u32> {

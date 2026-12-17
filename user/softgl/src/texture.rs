@@ -670,14 +670,17 @@ pub(super) struct Sampler<'a> {
     last: usize,
     env: u32,
 }
+#[inline]
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     F4::from(a).mix(F4::from(b), F4::splat(t)).array()
 }
+#[inline]
 fn floor(v: f32) -> i32 {
     let i = v as i32;
     i.saturating_sub((v < i as f32) as i32)
 }
 impl Image {
+    #[inline]
     fn address(&self, wrap: [u32; 2], x: i32, y: i32) -> Option<usize> {
         let mut at = 0;
         for (i, c) in [x, y].into_iter().enumerate().rev() {
@@ -692,10 +695,12 @@ impl Image {
         }
         Some(at)
     }
+    #[inline]
     fn encoded(&self, wrap: [u32; 2], x: i32, y: i32) -> [u8; 4] {
         self.address(wrap, x, y)
             .map_or([0; 4], |at| self.pixels[at])
     }
+    #[inline]
     fn fetch(&self, wrap: [u32; 2], x: i32, y: i32) -> Rgba {
         if self.depth_bits() != 0 {
             let z = self.address(wrap, x, y).map_or(0., |at| self.depth[at]);
@@ -708,6 +713,7 @@ impl Image {
             F4::rgba(bytes).array()
         }
     }
+    #[inline]
     fn sample(
         &self,
         wrap: [u32; 2],
@@ -789,6 +795,26 @@ impl Image {
             a.mix(b, fx)
         };
         scan(t).mix(scan(b), fy).array()
+    }
+    #[inline]
+    fn sample_bilinear_pot(&self, uv: [f32; 2]) -> F4 {
+        let [w, h] = self.size;
+        let x = uv[0] * w as f32 - 0.5;
+        let y = uv[1] * h as f32 - 0.5;
+        let ix = floor(x);
+        let iy = floor(y);
+        let fx = F4::splat(x - ix as f32);
+        let fy = F4::splat(y - iy as f32);
+        let wm = w - 1;
+        let hm = h - 1;
+        let l = ix as usize & wm;
+        let r = ix.saturating_add(1) as usize & wm;
+        let t = (iy as usize & hm) * w;
+        let b = (iy.saturating_add(1) as usize & hm) * w;
+        let pixels = &self.pixels;
+        let top = F4::rgba(pixels[t + l]).mix(F4::rgba(pixels[t + r]), fx);
+        let bot = F4::rgba(pixels[b + l]).mix(F4::rgba(pixels[b + r]), fx);
+        top.mix(bot, fy)
     }
 }
 impl Sampler<'_> {
@@ -898,19 +924,38 @@ impl Sampler<'_> {
         result
     }
 
+    #[inline]
     pub fn size(&self) -> [f32; 2] {
         self.base.size.map(|v| v as f32)
     }
+    #[inline]
+    pub fn needs_footprint(&self) -> bool {
+        self.last != 0 || self.obj.min != self.obj.mag
+    }
+    #[inline]
+    pub fn uses_reference(&self) -> bool {
+        self.obj.compare && self.base.depth_bits() != 0
+    }
+    #[inline]
     pub fn apply(&self, uv: [f32; 2], rho2: f32, color: Rgba, reference: f32) -> Rgba {
-        self.combine(self.shadow(uv, rho2, reference, false), color)
+        let tex = if self.base.depth_bits() == 0 {
+            self.lookup(uv, rho2)
+        } else {
+            self.shadow(uv, rho2, reference, false)
+        };
+        self.combine(tex, color)
     }
 
+    #[inline]
     fn combine(&self, tex: Rgba, mut color: Rgba) -> Rgba {
         let fmt = if self.base.depth_bits() != 0 {
             self.obj.depth_mode
         } else {
             self.base.format
         };
+        if self.env == MODULATE && fmt == Format::Rgba {
+            return (F4::from(color) * F4::from(tex)).array();
+        }
         if fmt != Format::Alpha {
             for i in 0..3 {
                 color[i] = match self.env {
@@ -930,8 +975,12 @@ impl Sampler<'_> {
         }
         color
     }
+    #[inline]
     fn selection(&self, rho2: f32) -> (bool, usize, f32) {
         let t = self.obj;
+        if self.last == 0 && t.min == t.mag {
+            return (t.mag & 1 != 0, 0, 0.);
+        }
         let mag = rho2
             <= if t.mag == LINEAR && matches!(t.min, 0x2700 | 0x2702) {
                 2.
@@ -954,8 +1003,99 @@ impl Sampler<'_> {
         }
     }
 
+    #[inline]
     pub fn lookup(&self, uv: [f32; 2], rho2: f32) -> Rgba {
+        if self.base.depth_bits() == 0 {
+            let (linear, base, fraction) = self.selection(rho2);
+            let wrap = self.obj.wrap;
+            if linear
+                && wrap == [REPEAT, REPEAT]
+                && !self.base.srgb()
+                && self.base.size[0].is_power_of_two()
+                && self.base.size[1].is_power_of_two()
+            {
+                let first = self
+                    .obj
+                    .level(base)
+                    .unwrap_or(self.base)
+                    .sample_bilinear_pot(uv);
+                return if fraction == 0. {
+                    first.array()
+                } else {
+                    let second = self
+                        .obj
+                        .level(base + 1)
+                        .unwrap_or(self.base)
+                        .sample_bilinear_pot(uv);
+                    first.mix(second, F4::splat(fraction)).array()
+                };
+            }
+            let first = self
+                .obj
+                .level(base)
+                .unwrap_or(self.base)
+                .sample(wrap, uv, linear, None);
+            return if fraction == 0. {
+                first
+            } else {
+                let second = self
+                    .obj
+                    .level(base + 1)
+                    .unwrap_or(self.base)
+                    .sample(wrap, uv, linear, None);
+                mix(first, second, fraction)
+            };
+        }
         self.shadow(uv, rho2, 0., false)
+    }
+
+    /// Fast batch lookup when mip level and filter are fixed across all lanes.
+    /// Writes directly into 4 SoA rows (`[F4; 4]` per RGBA channel).
+    pub fn lookup_fixed_batch(
+        &self,
+        u: &[F4; 4],
+        v: &[F4; 4],
+        count: usize,
+        out: &mut [[F4; 4]; 4],
+    ) -> bool {
+        if self.needs_footprint() || self.base.depth_bits() != 0 || self.base.srgb() {
+            return false;
+        }
+        let linear = self.obj.mag & 1 != 0;
+        let wrap = self.obj.wrap;
+        let im = self.base;
+        let [w, h] = im.size;
+        let groups = (count + 3) >> 2;
+        if linear && wrap == [REPEAT, REPEAT] && w.is_power_of_two() && h.is_power_of_two() {
+            for g in 0..groups {
+                let ua = u[g].array();
+                let va = v[g].array();
+                let p0 = im.sample_bilinear_pot([ua[0], va[0]]);
+                let p1 = im.sample_bilinear_pot([ua[1], va[1]]);
+                let p2 = im.sample_bilinear_pot([ua[2], va[2]]);
+                let p3 = im.sample_bilinear_pot([ua[3], va[3]]);
+                let [r, g_, b, a] = F4::transpose4(p0, p1, p2, p3);
+                out[0][g] = r;
+                out[1][g] = g_;
+                out[2][g] = b;
+                out[3][g] = a;
+            }
+            return true;
+        }
+        for g in 0..groups {
+            let ua = u[g].array();
+            let va = v[g].array();
+            let p0 = F4::from(im.sample(wrap, [ua[0], va[0]], linear, None));
+            let p1 = F4::from(im.sample(wrap, [ua[1], va[1]], linear, None));
+            let p2 = F4::from(im.sample(wrap, [ua[2], va[2]], linear, None));
+            let p3 = F4::from(im.sample(wrap, [ua[3], va[3]], linear, None));
+            let [r, g_, b, a] = F4::transpose4(p0, p1, p2, p3);
+            out[0][g] = r;
+            out[1][g] = g_;
+            out[2][g] = b;
+            out[3][g] = a;
+        }
+        true
     }
 
     fn reference(&self, value: f32) -> f32 {
@@ -979,6 +1119,7 @@ impl Sampler<'_> {
         self.depth_result(if passed { 1. } else { 0. }, scalar)
     }
 
+    #[inline]
     pub fn shadow(&self, uv: [f32; 2], rho2: f32, reference: f32, scalar: bool) -> Rgba {
         let compare = (self.obj.compare && self.base.depth_bits() != 0)
             .then(|| (self.obj.compare_func, self.reference(reference)));

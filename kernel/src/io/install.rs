@@ -6,18 +6,25 @@ const START: usize = 2048;
 const VOLUME: usize = 64 * 2048;
 const END: usize = (START + VOLUME) * SECTOR;
 
-pub fn eligible(disk: &mut impl Block) -> Result<bool, Error> {
-    if disk.sectors() < (START + VOLUME) as u64 || disk.media_offset() != 0 {
-        return Ok(false);
-    }
-    let mut buffer = [0; SECTOR];
-    for sector in [0, 1, disk.sectors() - 1] {
-        disk.read(sector, &mut buffer)?;
-        if buffer != [0; SECTOR] {
-            return Ok(false);
+/// Remember the exact boot record and both GPT header locations. The fixed
+/// transport remains owned by this slot for the lifetime of the live boot.
+pub struct Snapshot {
+    sectors: u64,
+    records: [[u8; SECTOR]; 3],
+}
+
+impl Snapshot {
+    pub fn read(disk: &mut impl Block) -> Result<Self, Error> {
+        let sectors = disk.sectors();
+        if sectors < (START + VOLUME) as u64 || disk.media_offset() != 0 {
+            return Err(Error::Unsupported);
         }
+        let mut records = [[0; SECTOR]; 3];
+        for (lba, record) in [0, 1, sectors - 1].into_iter().zip(&mut records) {
+            disk.read(lba, record)?;
+        }
+        Ok(Self { sectors, records })
     }
-    Ok(true)
 }
 
 #[derive(Clone, Copy)]
@@ -87,23 +94,48 @@ pub struct CopyJob<'a> {
     image: Image<'a>,
     position: usize,
     verifying: bool,
+    clear_mbr: bool,
+    clear_backup: Option<u64>,
 }
 
 impl<'a> CopyJob<'a> {
-    pub fn begin(image: Image<'a>, disk: &mut impl Block) -> Result<Self, Error> {
-        // Only accept a still empty MBR. Leave sector zero alone until commit.
-        if !eligible(disk)? {
+    pub fn begin(image: Image<'a>, disk: &mut impl Block, saved: &Snapshot) -> Result<Self, Error> {
+        let now = Snapshot::read(disk)?;
+        if now.sectors != saved.sectors || now.records != saved.records {
             return Err(Error::Unsupported);
         }
+        // The image replaces LBA 1. Invalidate the backup GPT header too,
+        // unless the verified image itself reaches the last sector.
+        let last = now.sectors - 1;
+        let backup = last >= (image.size / SECTOR) as u64 && &now.records[2][..8] == b"EFI PART";
         Ok(Self {
             image,
             position: SECTOR,
             verifying: false,
+            clear_mbr: now.records[0] != [0; SECTOR],
+            clear_backup: backup.then_some(last),
         })
     }
 
     /// Bound work per dispatch. Discard the job on error or completion.
     pub fn advance(&mut self, disk: &mut impl Block) -> Result<u32, Error> {
+        if !self.verifying && self.position == SECTOR {
+            // Retire the old layout before overwriting its contents. Only
+            // publish the new MBR after the entire copy passes readback.
+            if let Some(last) = self.clear_backup {
+                disk.write(last, &[0; SECTOR])?;
+            }
+            if self.clear_mbr {
+                disk.write(0, &[0; SECTOR])?;
+            }
+            if self.clear_mbr || self.clear_backup.is_some() {
+                disk.flush()?;
+                verify(disk, 0, &[0; SECTOR])?;
+                if let Some(last) = self.clear_backup {
+                    verify(disk, last, &[0; SECTOR])?;
+                }
+            }
+        }
         let mut offset = self.position;
         for part in self.image.parts {
             if offset >= part.len() {
@@ -189,8 +221,12 @@ mod tests {
             if self.fault == Some(sector) {
                 return Err(Error::Device);
             }
-            assert_eq!(self.flushes, u32::from(sector == 0));
-            self.data[sector as usize] = *input;
+            let index = if sector == self.capacity - 1 {
+                4
+            } else {
+                sector as usize
+            };
+            self.data[index] = *input;
             Ok(())
         }
         fn flush(&mut self) -> Result<(), Error> {
@@ -208,21 +244,62 @@ mod tests {
     fn rejects_short_disk_and_changed_metadata_before_writing() {
         let mut disk = Disk::new();
         disk.capacity -= 1;
-        assert!(CopyJob::begin(IMAGE, &mut disk).is_err());
+        assert!(Snapshot::read(&mut disk).is_err());
         for index in [0, 1, 4] {
             let mut disk = Disk::new();
-            assert_eq!(eligible(&mut disk), Ok(true));
+            let saved = Snapshot::read(&mut disk).unwrap();
             disk.data[index][27] = 9;
-            assert!(CopyJob::begin(IMAGE, &mut disk).is_err());
+            assert!(CopyJob::begin(IMAGE, &mut disk, &saved).is_err());
             assert_eq!(disk.data[index][27], 9);
             assert_eq!(disk.flushes, 0);
         }
     }
 
     #[test]
+    fn replaces_used_disks_and_invalidates_backup_gpt_before_publication() {
+        for gpt in [false, true] {
+            let mut disk = Disk::new();
+            disk.data[0][450] = if gpt { 0xee } else { 7 };
+            disk.data[0][510..].copy_from_slice(&[0x55, 0xaa]);
+            disk.data[4] = [42; SECTOR];
+            if gpt {
+                for index in [1, 4] {
+                    disk.data[index][..8].copy_from_slice(b"EFI PART");
+                }
+            }
+            let original = disk.data.clone();
+            let saved = Snapshot::read(&mut disk).unwrap();
+            let mut job = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
+            assert_eq!(disk.data, original);
+            for progress in [25, 37, 62, 75, 87, 100] {
+                assert_eq!(job.advance(&mut disk), Ok(progress));
+                assert_eq!(disk.data[0], [u8::from(progress == 100); SECTOR]);
+                assert_eq!(disk.data[4], [if gpt { 0 } else { 42 }; SECTOR]);
+            }
+            assert_eq!(disk.data[1], [1; SECTOR]);
+            assert_eq!(disk.flushes, 3);
+        }
+    }
+
+    #[test]
+    fn backup_failure_aborts_before_overwriting_the_old_volume() {
+        let mut disk = Disk::new();
+        disk.data[0][450] = 0xee;
+        disk.data[4][..8].copy_from_slice(b"EFI PART");
+        let saved = Snapshot::read(&mut disk).unwrap();
+        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
+        disk.fault = Some(disk.capacity - 1);
+        assert_eq!(job.advance(&mut disk), Err(Error::Device));
+        assert_eq!(disk.data[0][450], 0xee);
+        assert_eq!(disk.data[1], [0; SECTOR]);
+        assert_eq!(disk.flushes, 0);
+    }
+
+    #[test]
     fn publishes_boot_sector_only_after_verification() {
         let mut disk = Disk::new();
-        let mut job = CopyJob::begin(IMAGE, &mut disk).unwrap();
+        let saved = Snapshot::read(&mut disk).unwrap();
+        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
         for progress in [25, 37, 62, 75, 87, 100] {
             assert_eq!(disk.data[0], [0; SECTOR]);
             assert_eq!(job.advance(&mut disk), Ok(progress));
@@ -236,18 +313,20 @@ mod tests {
     #[test]
     fn failed_write_leaves_mbr_empty_and_protects_changed_metadata() {
         let mut disk = Disk::new();
-        let mut job = CopyJob::begin(IMAGE, &mut disk).unwrap();
+        let saved = Snapshot::read(&mut disk).unwrap();
+        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
         disk.fault = Some(2);
         job.advance(&mut disk).unwrap();
         assert_eq!(job.advance(&mut disk), Err(Error::Device));
         assert_eq!(disk.data[0], [0; SECTOR]);
-        assert!(CopyJob::begin(IMAGE, &mut disk).is_err());
+        assert!(CopyJob::begin(IMAGE, &mut disk, &saved).is_err());
     }
 
     #[test]
     fn readback_mismatch_leaves_mbr_empty() {
         let mut disk = Disk::new();
-        let mut copy = CopyJob::begin(IMAGE, &mut disk).unwrap();
+        let saved = Snapshot::read(&mut disk).unwrap();
+        let mut copy = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
         for _ in 0..3 {
             copy.advance(&mut disk).unwrap();
         }

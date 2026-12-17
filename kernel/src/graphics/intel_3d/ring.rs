@@ -252,7 +252,7 @@ impl<const P: usize> Plan<P> {
             return Err(Error::Placement);
         }
         for guard in [&b.color_guard, &b.depth_guard, &b.sync_guard] {
-            if guard.iter().any(|&v| v != CANARY) {
+            if !all_equal(guard, CANARY) {
                 return Err(Error::Guard);
             }
         }
@@ -287,19 +287,32 @@ impl<const P: usize> Plan<P> {
         case: Case,
         report: impl FnOnce(&super::Mismatch),
     ) -> Result<[usize; 3], Error> {
+        self.inspect_impl::<N, false>(b, case, report)
+            .map(|(counts, _)| counts)
+    }
+
+    fn inspect_impl<const N: usize, const CHECK_Y_DEPTH: bool>(
+        &self,
+        b: &Backing<N>,
+        case: Case,
+        report: impl FnOnce(&super::Mismatch),
+    ) -> Result<([usize; 3], bool), Error> {
         self.check_guards(b)?;
         let pixels = case.side().pow(2);
         if pixels > N {
             return Err(Error::Placement);
         }
-        if b.color[pixels..]
-            .iter()
-            .chain(&b.depth[pixels..])
-            .any(|&v| v != CANARY)
-        {
+        if !all_equal(&b.color[pixels..], CANARY) || !all_equal(&b.depth[pixels..], CANARY) {
             return Err(Error::Guard);
         }
-        self.readback(b, case).map_err(|mismatch| {
+        super::verify_draw_impl::<CHECK_Y_DEPTH>(
+            case,
+            self.generation,
+            &b.color[..pixels],
+            &b.depth[..pixels],
+            &b.sync,
+        )
+        .map_err(|mismatch| {
             report(&mismatch);
             // verify_draw checks every completion marker and padding word
             // before color. A first bad color can still hide later damage.
@@ -314,30 +327,41 @@ impl<const P: usize> Plan<P> {
     }
 
     fn check<const N: usize>(&self, b: &Backing<N>, case: Case) -> Result<(), Error> {
-        self.check_device(b, case)?;
-        // The CPU model has a known unswizzled Y layout. A histogram alone
-        // misses depth values exchanged between two samples.
-        for p in 0..case.side().pow(2) {
-            let index = if case.depth() {
-                super::reference(case, p).1
-            } else {
-                2
-            };
-            let expected = [super::NEAR, super::FAR, ONE][index];
-            if b.depth[y_word(p, case.side())] != expected {
-                return Err(Error::Depth);
-            }
+        let (_, y_depth_ok) = self.inspect_impl::<N, true>(b, case, |_| {})?;
+        if !y_depth_ok {
+            return Err(Error::Depth);
         }
         Ok(())
     }
 }
 
+#[inline]
+fn all_equal(words: &[u32], expected: u32) -> bool {
+    let chunks = words.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        if ((c[0] ^ expected) | (c[1] ^ expected) | (c[2] ^ expected) | (c[3] ^ expected)) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&v| v == expected)
+}
+
 // Vol 1 Part 2 fig. 4-6. A Y tile contains eight columns of 32 OWords.
 // Each OWord contains four adjacent D32_FLOAT pixels.
+#[inline]
+pub(super) fn y_word_at(pixel: usize, side: usize) -> usize {
+    y_word(pixel, side)
+}
+
+#[inline]
 fn y_word(pixel: usize, side: usize) -> usize {
-    let (x, y) = (pixel % side, pixel / side);
-    let tile = (y / 32) * (side / 32) + x / 32;
-    tile * WORDS + (x % 32 / 4) * 128 + (y % 32) * 4 + x % 4
+    let shift = if side == 32 { 5 } else { 6 };
+    let mask = side - 1;
+    let x = pixel & mask;
+    let y = pixel >> shift;
+    let tile = (y >> 5) * (side >> 5) + (x >> 5);
+    (tile << 10) + (((x & 31) >> 2) << 7) + ((y & 31) << 2) + (x & 3)
 }
 
 /// Rehearse boot and runtime submissions in RAM before AP startup. The addresses

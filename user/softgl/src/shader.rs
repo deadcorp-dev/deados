@@ -10,6 +10,7 @@ mod preprocess;
 mod vm;
 
 /// Isotropic mip level from the larger squared texel gradient.
+#[inline]
 pub fn mip_lod(rho_squared: f32) -> f32 {
     0.5 * vm::log2(rho_squared)
 }
@@ -169,6 +170,7 @@ impl Outputs {
 pub(super) struct Executable {
     feedback: feedback::Layout,
     pub(crate) vertex_only: bool,
+    frag_gradients: bool,
     blocks: Vec<Block>,
     stages: [Stage; 2],
     outputs: Outputs,
@@ -281,6 +283,18 @@ impl Executable {
         } else {
             Outputs::link(&f, frag_bindings)?
         };
+        let frag_gradients = f.ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::Math(
+                    vm::Builtin::Dx
+                        | vm::Builtin::Dy
+                        | vm::Builtin::Tex
+                        | vm::Builtin::Shadow { .. },
+                    ..
+                )
+            )
+        });
         Ok(Self {
             // The packet compiler emits one color. Keep all indexed
             // results in the scalar register file until blending finishes.
@@ -293,6 +307,7 @@ impl Executable {
             blocks,
             feedback,
             vertex_only,
+            frag_gradients,
             stages: [Stage::new(v)?, Stage::new(f)?],
             uniforms,
             attributes,
@@ -540,8 +555,14 @@ impl Executable {
         Some(colors)
     }
 
+    #[inline]
     pub(super) fn writes_depth(&self) -> bool {
         self.stages[1].code.frag_depth.is_some()
+    }
+
+    #[inline]
+    pub(super) fn needs_gradients(&self) -> bool {
+        self.frag_gradients
     }
 
     pub(super) fn fragment(
@@ -561,12 +582,19 @@ impl Executable {
             state.r[at] = [coord[2]; 4];
         }
         state.r[2] = [if front { 1. } else { 0. }; 4];
-        for (j, &(_, dst)) in self.vary.iter().enumerate() {
-            let (v, x, y) = interp(j);
-            state.r[dst] = v;
-            state.grad[dst] = Grad { x, y };
+        if self.frag_gradients {
+            for (j, &(_, dst)) in self.vary.iter().enumerate() {
+                let (v, x, y) = interp(j);
+                state.r[dst] = v;
+                state.grad[dst] = Grad { x, y };
+            }
+        } else {
+            for (j, &(_, dst)) in self.vary.iter().enumerate() {
+                let (v, _, _) = interp(j);
+                state.r[dst] = v;
+            }
         }
-        if !state.run_sampled(&stage.code.ops, tex, samples) {
+        if !state.run_sampled(&stage.code.ops, tex, samples, self.frag_gradients) {
             return None;
         }
         let color = match &self.outputs {

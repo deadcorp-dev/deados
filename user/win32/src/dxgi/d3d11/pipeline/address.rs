@@ -10,6 +10,7 @@ pub(super) fn supported(mode: u32) -> bool {
     matches!(mode, WRAP | MIRROR | CLAMP | BORDER | MIRROR_ONCE)
 }
 
+#[inline]
 pub(super) fn coordinate(
     value: f32,
     size: u32,
@@ -39,27 +40,58 @@ pub(super) fn coordinate(
     let x = scaled - if linear { 0.5 } else { 0. };
     let base = x as i32 - i32::from(x < (x as i32) as f32);
     let shifted = base + i32::from(offset);
-    let tap = |i: i32| {
-        let index = match mode {
-            WRAP => i.rem_euclid(width),
-            MIRROR => {
-                let t = i.rem_euclid(2 * width);
-                t.min(2 * width - 1 - t)
-            }
-            CLAMP => i.clamp(0, width - 1),
-            BORDER if (0..width).contains(&i) => i,
-            MIRROR_ONCE => i.max(-1 - i).min(width - 1),
-            _ => return None,
-        };
-        Some(index as usize)
-    };
+    let next = shifted + 1;
     // Match WARP's eight-bit linear weights. Keep the integer tap
     // separate so negative coordinates truncate toward the lower tap.
     let fraction = x - base as f32;
     let weight = if linear {
-        (fraction * 256.) as u32 as f32 / 256.
+        (fraction * 256.) as u32 as f32 * (1.0 / 256.0)
     } else {
         fraction
     };
-    (tap(shifted), tap(shifted + 1), weight)
+    let (a, b) = match mode {
+        WRAP if (width & (width - 1)) == 0 => {
+            let mask = width - 1;
+            (
+                Some((shifted & mask) as usize),
+                Some((next & mask) as usize),
+            )
+        }
+        WRAP => (
+            Some(shifted.rem_euclid(width) as usize),
+            Some(next.rem_euclid(width) as usize),
+        ),
+        MIRROR if (width & (width - 1)) == 0 => {
+            let mask = (width << 1) - 1;
+            let t0 = shifted & mask;
+            let t1 = next & mask;
+            (
+                Some(t0.min(mask - t0) as usize),
+                Some(t1.min(mask - t1) as usize),
+            )
+        }
+        MIRROR => {
+            let n2 = 2 * width;
+            let t0 = shifted.rem_euclid(n2);
+            let t1 = next.rem_euclid(n2);
+            (
+                Some(t0.min(n2 - 1 - t0) as usize),
+                Some(t1.min(n2 - 1 - t1) as usize),
+            )
+        }
+        CLAMP => (
+            Some(shifted.clamp(0, width - 1) as usize),
+            Some(next.clamp(0, width - 1) as usize),
+        ),
+        BORDER => (
+            (0..width).contains(&shifted).then_some(shifted as usize),
+            (0..width).contains(&next).then_some(next as usize),
+        ),
+        MIRROR_ONCE => (
+            Some(shifted.max(-1 - shifted).min(width - 1) as usize),
+            Some(next.max(-1 - next).min(width - 1) as usize),
+        ),
+        _ => (None, None),
+    };
+    (a, b, weight)
 }

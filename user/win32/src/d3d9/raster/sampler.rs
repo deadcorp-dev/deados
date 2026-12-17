@@ -73,45 +73,105 @@ impl Sampler {
     }
 }
 
-pub(super) fn fetch(image: &Image, sampler: &Sampler, x: i32, y: i32) -> u32 {
-    let size = [image.width as i32, image.height as i32];
-    let wrap = |mode: u32, i: i32, n: i32| -> Option<i32> {
-        match mode {
-            1 => Some(i.rem_euclid(n)),
-            2 => {
-                let m = i.rem_euclid(2 * n);
-                Some(if m >= n { 2 * n - 1 - m } else { m })
+#[inline(always)]
+fn wrap_axis(mode: u32, i: i32, n: i32) -> Option<usize> {
+    let idx = match mode {
+        1 => {
+            if (n & (n - 1)) == 0 {
+                i & (n - 1)
+            } else {
+                i.rem_euclid(n)
             }
-            3 => Some(i.clamp(0, n - 1)),
-            _ => (0..n).contains(&i).then_some(i),
         }
+        2 => {
+            let n2 = 2 * n;
+            let m = if (n & (n - 1)) == 0 {
+                i & (n2 - 1)
+            } else {
+                i.rem_euclid(n2)
+            };
+            if m >= n { n2 - 1 - m } else { m }
+        }
+        3 => i.clamp(0, n - 1),
+        _ => return (0..n).contains(&i).then_some(i as usize),
     };
+    Some(idx as usize)
+}
+
+#[inline]
+pub(super) fn fetch(image: &Image, sampler: &Sampler, x: i32, y: i32) -> u32 {
     let (Some(x), Some(y)) = (
-        wrap(sampler.address[0], x, size[0]),
-        wrap(sampler.address[1], y, size[1]),
+        wrap_axis(sampler.address[0], x, image.width as i32),
+        wrap_axis(sampler.address[1], y, image.height as i32),
     ) else {
         return sampler.border;
     };
 
-    image.pixels[y as usize * image.width as usize + x as usize] | Image::fill(image.format)
+    image.pixels[y * image.width as usize + x] | Image::fill(image.format)
+}
+
+#[inline(always)]
+fn read_word(
+    pixels: &[u32],
+    width: usize,
+    fill: u32,
+    border: u32,
+    x: Option<usize>,
+    y: Option<usize>,
+) -> u32 {
+    match (x, y) {
+        (Some(x), Some(y)) => pixels[y * width + x] | fill,
+        _ => border,
+    }
 }
 
 // Keep all 16 fractional bits through the blend between levels.
+#[inline]
 fn spatial(image: &Image, sampler: &Sampler, u: f32, v: f32, linear: bool) -> [i32; 4] {
     let (u, v) = (u * image.width as f32, v * image.height as f32);
-    let texel = |x, y| unpack(fetch(image, sampler, x, y));
     if !linear {
-        return texel(floor(u), floor(v)).map(|c| c << 16);
+        return unpack(fetch(image, sampler, floor(u), floor(v))).map(|c| c << 16);
     }
     let ([x, y, r, b], [ax, ay]) = taps(u, v);
-    let t = [texel(x, y), texel(r, y), texel(x, b), texel(r, b)];
-    core::array::from_fn(|i| {
-        let top = t[0][i] * (256 - ax) + t[1][i] * ax;
-        let bottom = t[2][i] * (256 - ax) + t[3][i] * ax;
-        top * (256 - ay) + bottom * ay
-    })
+    let w = image.width as i32;
+    let h = image.height as i32;
+    let lx = wrap_axis(sampler.address[0], x, w);
+    let rx = wrap_axis(sampler.address[0], r, w);
+    let ty = wrap_axis(sampler.address[1], y, h);
+    let by = wrap_axis(sampler.address[1], b, h);
+    let fill = Image::fill(image.format);
+    let stride = image.width as usize;
+    let pixels = &image.pixels;
+    let p00 = read_word(pixels, stride, fill, sampler.border, lx, ty);
+    let p10 = read_word(pixels, stride, fill, sampler.border, rx, ty);
+    let p01 = read_word(pixels, stride, fill, sampler.border, lx, by);
+    let p11 = read_word(pixels, stride, fill, sampler.border, rx, by);
+    let split = |p: u32| -> (u64, u64) {
+        let p = u64::from(p);
+        (
+            (p & 0xff) | (((p >> 16) & 0xff) << 32),
+            ((p >> 8) & 0xff) | (((p >> 24) & 0xff) << 32),
+        )
+    };
+    let (l00, h00) = split(p00);
+    let (l10, h10) = split(p10);
+    let (l01, h01) = split(p01);
+    let (l11, h11) = split(p11);
+    let wx = ax as u64;
+    let iwx = (256 - ax) as u64;
+    let wy = ay as u64;
+    let iwy = (256 - ay) as u64;
+    let lo = (l00 * iwx + l10 * wx) * iwy + (l01 * iwx + l11 * wx) * wy;
+    let hi = (h00 * iwx + h10 * wx) * iwy + (h01 * iwx + h11 * wx) * wy;
+    [
+        (lo & 0xffff_ffff) as i32,
+        (hi & 0xffff_ffff) as i32,
+        (lo >> 32) as i32,
+        (hi >> 32) as i32,
+    ]
 }
 
+#[inline]
 fn taps(u: f32, v: f32) -> ([i32; 4], [i32; 2]) {
     let (fu, fv) = (u - 0.5, v - 0.5);
     let (x, y) = (floor(fu), floor(fv));
@@ -123,6 +183,7 @@ fn taps(u: f32, v: f32) -> ([i32; 4], [i32; 2]) {
 }
 
 impl Selection {
+    #[inline]
     pub(super) fn sample_color(
         self,
         texture: &Resource,
@@ -130,18 +191,53 @@ impl Selection {
         u: f32,
         v: f32,
     ) -> [f32; 4] {
-        let mix =
-            |a: [f32; 4], b: [f32; 4], t: f32| core::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+        let mix = |a: [f32; 4], b: [f32; 4], t: f32| {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+                a[3] + (b[3] - a[3]) * t,
+            ]
+        };
         let read = |level| {
             let image = texture.image_at(level);
-            let texel = |x, y| super::color::unpack(fetch(image, sampler, x, y), sampler.decode);
             let (s, t) = (u * image.width as f32, v * image.height as f32);
             if !self.linear {
-                return texel(floor(s), floor(t));
+                return super::color::unpack(
+                    fetch(image, sampler, floor(s), floor(t)),
+                    sampler.decode,
+                );
             }
             let ([x, y, r, b], [fx, fy]) = taps(s, t);
-            let row = |j| mix(texel(x, j), texel(r, j), fx as f32 / 256.);
-            mix(row(y), row(b), fy as f32 / 256.)
+            let w = image.width as i32;
+            let h = image.height as i32;
+            let lx = wrap_axis(sampler.address[0], x, w);
+            let rx = wrap_axis(sampler.address[0], r, w);
+            let ty = wrap_axis(sampler.address[1], y, h);
+            let by = wrap_axis(sampler.address[1], b, h);
+            let fill = Image::fill(image.format);
+            let stride = image.width as usize;
+            let pixels = &image.pixels;
+            let decode = sampler.decode;
+            let c00 = super::color::unpack(
+                read_word(pixels, stride, fill, sampler.border, lx, ty),
+                decode,
+            );
+            let c10 = super::color::unpack(
+                read_word(pixels, stride, fill, sampler.border, rx, ty),
+                decode,
+            );
+            let c01 = super::color::unpack(
+                read_word(pixels, stride, fill, sampler.border, lx, by),
+                decode,
+            );
+            let c11 = super::color::unpack(
+                read_word(pixels, stride, fill, sampler.border, rx, by),
+                decode,
+            );
+            let tfx = fx as f32 * (1.0 / 256.0);
+            let tfy = fy as f32 * (1.0 / 256.0);
+            mix(mix(c00, c10, tfx), mix(c01, c11, tfx), tfy)
         };
         let a = read(self.level);
         if self.fraction == 0. {
@@ -151,6 +247,7 @@ impl Selection {
         }
     }
 
+    #[inline]
     pub(super) fn sample(self, texture: &Resource, sampler: &Sampler, u: f32, v: f32) -> [i32; 4] {
         let read = |i| spatial(texture.image_at(i), sampler, u, v, self.linear);
         let a = read(self.level);

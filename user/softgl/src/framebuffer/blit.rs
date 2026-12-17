@@ -226,6 +226,29 @@ impl Context {
             let (Some(x), Some(y)) = (axis(0), axis(1)) else {
                 return Ok(());
             };
+            // Direct zero-allocation fast path when reading from an FBO into
+            // the window (or vice versa) with non-sRGB nearest color filtering.
+            if color && !depth && !stencil && filter == NEAREST && !decode && read.window != draw.window {
+                let mut done = false;
+                if !read.window && draw.window {
+                    c.with_images(read.colors, Attachment::Empty, Attachment::Empty, rs, |_, src_surf| {
+                        done = window.blit_nearest_color_from(
+                            src_surf, x.start, x.end, x.from, x.to, x.scale, x.limit,
+                            y.start, y.end, y.from, y.to, y.scale, y.limit,
+                        );
+                    });
+                } else if read.window && !draw.window {
+                    c.with_images(draw.colors, Attachment::Empty, Attachment::Empty, ds, |_, dst_surf| {
+                        done = dst_surf.blit_nearest_color_from(
+                            window, x.start, x.end, x.from, x.to, x.scale, x.limit,
+                            y.start, y.end, y.from, y.to, y.scale, y.limit,
+                        );
+                    });
+                }
+                if done {
+                    return Ok(());
+                }
+            }
             // Stage a single clipped row so even two bindings of the same
             // storage never alias. Overlapping self-blits are unspecified.
             let mut row = Vec::new();

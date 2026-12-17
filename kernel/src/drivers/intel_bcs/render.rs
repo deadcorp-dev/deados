@@ -57,12 +57,16 @@ impl Render {
         {
             return Ok(batch.copy_rgba(snapshot.colors(), rgb).map(|()| sequence));
         }
-        for (out, pixel) in rgb.chunks_exact_mut(stride).zip(snapshot.colors()) {
-            if shaded {
+        if shaded {
+            for (out, pixel) in rgb.chunks_exact_mut(4).zip(snapshot.colors()) {
                 out.copy_from_slice(&pixel.to_le_bytes());
-            } else {
+            }
+        } else {
+            for (out, pixel) in rgb.chunks_exact_mut(3).zip(snapshot.colors()) {
                 let [b, g, r, _] = pixel.to_le_bytes();
-                out.copy_from_slice(&[r, g, b]);
+                out[0] = r;
+                out[1] = g;
+                out[2] = b;
             }
         }
         Ok(Some(sequence))
@@ -151,8 +155,9 @@ impl Memory for Render {
         // SAFETY: the owner stopped the parser, observed idle and completed
         // a sync flush. The display owner serializes staging and readback.
         // Keep the original CPU commands for comparison on a rejected tile.
-        // Never read the device-owned status page.
-        flush_lines(&self.dma, 4096, bytes - 4096);
+        // Never read the device-owned status page. Only flush the read-only
+        // command/state pages if an overlap mismatch requires comparing them.
+        flush_lines(&self.dma, OUTPUT_OFFSET, bytes - OUTPUT_OFFSET);
         unsafe {
             ptr::copy_nonoverlapping(
                 self.dma.as_ptr().cast::<u8>().add(OUTPUT_OFFSET),
@@ -186,6 +191,7 @@ impl Render {
             }
         });
         if result == Err(Error::Overlap) {
+            flush_lines(&self.dma, 4096, OUTPUT_OFFSET - 4096);
             // SAFETY: the ring, batch and state pages are initialized,
             // cache-flushed and idle. Compare only these read-only inputs
             // while the owner still excludes staging and new submissions.

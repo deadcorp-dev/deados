@@ -151,7 +151,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 status(
                     w,
                     "No eligible disk",
-                    "Connect an unpartitioned fixed disk of at least 65 MiB.",
+                    "Connect a writable fixed disk of at least 65 MiB.",
                     "Restart from the installation media to scan again.",
                 );
                 EnableWindow(GetDlgItem(w, DISK), 0);
@@ -196,7 +196,17 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                     EnableWindow(GetDlgItem(w, id), 0);
                 }
                 if SetTimer(w, 1, 16, None) == 0 || service(2, &mut target) != 1 {
-                    finish(w, setup, false);
+                    KillTimer(w, 1);
+                    status(
+                        w,
+                        "Installation could not start",
+                        "The disk may be busy, unavailable or changed.",
+                        "Close open files and retry. Restart to rescan disks.",
+                    );
+                    for id in [DISK, FORMAT, INSTALL, IDCANCEL as i32] {
+                        EnableWindow(GetDlgItem(w, id), 1);
+                    }
+                    SetFocus(GetDlgItem(w, IDCANCEL as i32));
                 } else {
                     setup.active.set(Some(target));
                     status(

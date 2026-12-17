@@ -326,12 +326,55 @@ impl Display {
             }
             return u64::from((end - v.x(x)) * (bottom - top));
         }
-        let dst = self.address(x, y);
-        for (i, &pixel) in pixels.iter().enumerate() {
-            // SAFETY: 1:1 scanout uses the validated active pitch.
-            unsafe {
-                dst.add(i)
-                    .write_volatile(self.target.convert(pixel & 0x00ff_ffff))
+        let mut dst = self.address(x, y);
+        let mut slice = pixels;
+        const RGB: u32 = 0x00ff_ffff;
+        if !self.target.rgb {
+            // Pair adjacent BGRX pixels into 64-bit aligned MMIO writes.
+            if !slice.is_empty() && (dst as usize) & 7 != 0 {
+                // SAFETY: 1:1 scanout uses the validated active pitch.
+                unsafe { dst.write_volatile(slice[0] & RGB) };
+                dst = unsafe { dst.add(1) };
+                slice = &slice[1..];
+            }
+            let mut dst64 = dst.cast::<u64>();
+            let mut pairs = slice.chunks_exact(2);
+            for pair in &mut pairs {
+                let word = u64::from(pair[0] & RGB) | (u64::from(pair[1] & RGB) << 32);
+                // SAFETY: dst64 is 8-byte aligned and bounded by the validated span.
+                unsafe {
+                    dst64.write_volatile(word);
+                    dst64 = dst64.add(1);
+                }
+            }
+            if let Some(&last) = pairs.remainder().first() {
+                // SAFETY: trailing single pixel within validated span.
+                unsafe { dst64.cast::<u32>().write_volatile(last & RGB) };
+            }
+        } else {
+            if !slice.is_empty() && (dst as usize) & 7 != 0 {
+                let c = self.target.convert(slice[0] & RGB);
+                // SAFETY: 1:1 scanout uses the validated active pitch.
+                unsafe { dst.write_volatile(c) };
+                dst = unsafe { dst.add(1) };
+                slice = &slice[1..];
+            }
+            let mut dst64 = dst.cast::<u64>();
+            let mut pairs = slice.chunks_exact(2);
+            for pair in &mut pairs {
+                let c0 = self.target.convert(pair[0] & RGB);
+                let c1 = self.target.convert(pair[1] & RGB);
+                let word = u64::from(c0) | (u64::from(c1) << 32);
+                // SAFETY: dst64 is 8-byte aligned and bounded by the validated span.
+                unsafe {
+                    dst64.write_volatile(word);
+                    dst64 = dst64.add(1);
+                }
+            }
+            if let Some(&last) = pairs.remainder().first() {
+                let c = self.target.convert(last & RGB);
+                // SAFETY: trailing single pixel within validated span.
+                unsafe { dst64.cast::<u32>().write_volatile(c) };
             }
         }
         pixels.len() as u64
@@ -360,13 +403,16 @@ impl Display {
             self.stats.pixels += self.scanout(x, y, &pixels[..count]);
             return;
         }
-        for (i, &pixel) in pixels[..count].iter().enumerate() {
-            let new = pixel & 0x00ff_ffff;
-            if self.valid && self.back[row + i] == new {
-                continue;
-            }
-            self.back[row + i] = new;
-            self.stats.pixels += self.scanout(x + i as u32, y, core::slice::from_ref(&new));
+        if let Some(changed) = deados_kernel::graphics::present::update_row(
+            &mut self.back[row..row + count],
+            &pixels[..count],
+            self.valid,
+        ) {
+            self.stats.pixels += self.scanout(
+                x + changed.start as u32,
+                y,
+                &self.back[row + changed.start..row + changed.end],
+            );
         }
     }
     pub(crate) fn clear(&mut self, bgrx: u32) {
@@ -389,9 +435,14 @@ impl Display {
             self.valid = true;
             return;
         }
-        let row = [bgrx; 8192];
+        let chunk = [bgrx; 256];
         for y in 0..h {
-            self.write_pixels(0, y, &row[..w as usize]);
+            let mut x = 0;
+            while x < w {
+                let n = (w - x).min(chunk.len() as u32);
+                self.write_pixels(x, y, &chunk[..n as usize]);
+                x += n;
+            }
         }
         self.valid = self.online();
     }

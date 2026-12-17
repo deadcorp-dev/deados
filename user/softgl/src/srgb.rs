@@ -38,6 +38,37 @@ const fn table<const N: usize>(offset: f64) -> [f32; N] {
 static LINEAR: [f32; 256] = table(0.);
 static THRESHOLDS: [f32; 255] = table(0.5);
 
+// Direct IEEE-754 bucket index covering [THRESHOLDS[0], THRESHOLDS[254]).
+// Each bucket spans 2^17 ULP (1/64 of an octave), containing at most two
+// quantization thresholds, verified at compile time below.
+const BUCKET_SHIFT: u32 = 17;
+const BASE_BITS: u32 = THRESHOLDS[0].to_bits() & !((1u32 << BUCKET_SHIFT) - 1);
+const MAX_BITS: u32 = THRESHOLDS[254].to_bits();
+const BUCKET_COUNT: usize = (((MAX_BITS - BASE_BITS) >> BUCKET_SHIFT) + 1) as usize;
+
+const fn build_encode_lut() -> [u8; BUCKET_COUNT] {
+    let mut lut = [0u8; BUCKET_COUNT];
+    let mut b = 0usize;
+    let mut k = 0usize;
+    while b < BUCKET_COUNT {
+        let bucket_start = BASE_BITS + ((b as u32) << BUCKET_SHIFT);
+        while k < 254 && THRESHOLDS[k].to_bits() < bucket_start {
+            k += 1;
+        }
+        lut[b] = k as u8;
+        let bucket_end = bucket_start + (1u32 << BUCKET_SHIFT);
+        let mut hi = k;
+        while hi < 254 && THRESHOLDS[hi].to_bits() < bucket_end {
+            hi += 1;
+        }
+        assert!(hi - k <= 2);
+        b += 1;
+    }
+    lut
+}
+
+static ENCODE_LUT: [u8; BUCKET_COUNT] = build_encode_lut();
+
 pub fn decode(value: u8) -> f32 {
     LINEAR[value as usize]
 }
@@ -46,9 +77,20 @@ pub fn rgba([r, g, b, a]: [u8; 4]) -> [f32; 4] {
     [decode(r), decode(g), decode(b), f32::from(a) / 255.]
 }
 
+#[inline]
 pub fn encode(value: f32) -> u8 {
     // Half steps in encoded space. Negative inputs and NaNs map to zero.
-    THRESHOLDS.partition_point(|&threshold| threshold <= value) as u8
+    if !(value >= THRESHOLDS[0]) {
+        return 0;
+    }
+    if value >= THRESHOLDS[254] {
+        return 255;
+    }
+    let idx = ((value.to_bits() - BASE_BITS) >> BUCKET_SHIFT) as usize;
+    let mut k = ENCODE_LUT[idx] as usize;
+    k += usize::from(THRESHOLDS[k] <= value);
+    k += usize::from(THRESHOLDS[k] <= value);
+    k as u8
 }
 
 #[cfg(test)]

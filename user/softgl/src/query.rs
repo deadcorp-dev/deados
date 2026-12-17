@@ -30,6 +30,10 @@ impl Queries {
     // Called after coverage, alpha/discard and depth tests, independently
     // of the color and depth write masks.
     #[inline]
+    pub fn samples_active(&self) -> bool {
+        self.active[0].is_some()
+    }
+    #[inline]
     pub fn pass(&self) {
         self.increment(0)
     }

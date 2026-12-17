@@ -514,29 +514,82 @@ pub enum Mismatch {
 
 // Integer pixel-center reference, independent of the vertex and shader encodings.
 // Both hypotenuses miss every pixel center, so there are no edge-rule ties.
-fn reference(case: Case, pixel: usize) -> (u32, usize) {
+fn for_each_reference<E>(
+    case: Case,
+    mut visit: impl FnMut(usize, u32, usize) -> Result<(), E>,
+) -> Result<(), E> {
     if let Case::Batch(b) = case {
-        return b.reference(pixel);
+        return b.for_each_reference(visit);
     }
-    let x = (pixel % SIDE) as i32 * 2 + 1;
-    let y = (pixel / SIDE) as i32 * 2 + 1;
-    let inside = |left: i32, top: i32, width: i32, height: i32| {
-        let dx = x - 2 * left;
-        let dy = y - 2 * top;
-        dx > 0 && dy > 0 && dx * height + dy * width < 2 * width * height
-    };
-    let far = inside(8, 9, 20, 16);
-    let near = match case {
-        Case::Moving(triangle) => (0..3).all(|i| triangle.edge(i, [4 * x, 4 * y]) > 0),
-        _ => inside(2, 3, 24, 20),
-    };
-    if near && (case.depth() || !far) {
-        (RED, 0)
-    } else if far {
-        (GREEN, 1)
-    } else {
-        (CLEAR, 2)
+    let use_depth = case.depth();
+    match case {
+        Case::Moving(triangle) => {
+            let mut row_e = [0i32; 3];
+            let mut ex = [0i32; 3];
+            let mut ey = [0i32; 3];
+            for i in 0..3 {
+                let [a, b] = triangle.0[i].map(i32::from);
+                let [c, d] = triangle.0[(i + 1) % 3].map(i32::from);
+                row_e[i] = (c - a) * (4 - b) - (d - b) * (4 - a);
+                ex[i] = -(d - b) * 8;
+                ey[i] = (c - a) * 8;
+            }
+            for y in 0..SIDE {
+                let mut e = row_e;
+                let base = y * SIDE;
+                let dy_far = (y as i32 * 2 + 1) - 18;
+                let far_y_ok = dy_far > 0;
+                let far_y_term = dy_far * 20;
+                for x in 0..SIDE {
+                    let dx_far = (x as i32 * 2 + 1) - 16;
+                    let far = far_y_ok && dx_far > 0 && dx_far * 16 + far_y_term < 640;
+                    let near = e[0] > 0 && e[1] > 0 && e[2] > 0;
+                    e[0] += ex[0];
+                    e[1] += ex[1];
+                    e[2] += ex[2];
+                    let (rgba, idx) = if near && (use_depth || !far) {
+                        (RED, 0)
+                    } else if far {
+                        (GREEN, 1)
+                    } else {
+                        (CLEAR, 2)
+                    };
+                    visit(base + x, rgba, idx)?;
+                }
+                row_e[0] += ey[0];
+                row_e[1] += ey[1];
+                row_e[2] += ey[2];
+            }
+        }
+        _ => {
+            for y in 0..SIDE {
+                let base = y * SIDE;
+                let py = y as i32 * 2 + 1;
+                let dy_far = py - 18;
+                let far_y_ok = dy_far > 0;
+                let far_y_term = dy_far * 20;
+                let dy_near = py - 6;
+                let near_y_ok = dy_near > 0;
+                let near_y_term = dy_near * 24;
+                for x in 0..SIDE {
+                    let px = x as i32 * 2 + 1;
+                    let dx_far = px - 16;
+                    let far = far_y_ok && dx_far > 0 && dx_far * 16 + far_y_term < 640;
+                    let dx_near = px - 4;
+                    let near = near_y_ok && dx_near > 0 && dx_near * 20 + near_y_term < 960;
+                    let (rgba, idx) = if near && (use_depth || !far) {
+                        (RED, 0)
+                    } else if far {
+                        (GREEN, 1)
+                    } else {
+                        (CLEAR, 2)
+                    };
+                    visit(base + x, rgba, idx)?;
+                }
+            }
+        }
     }
+    Ok(())
 }
 
 /// Check all pixels, including untouched background. Count depth values in the
@@ -553,7 +606,18 @@ fn verify_draw(
     depth: &[u32],
     sync: &Page,
 ) -> Result<[usize; 3], Mismatch> {
-    let pixels = case.side() * case.side();
+    verify_draw_impl::<false>(case, generation, color, depth, sync).map(|(c, _)| c)
+}
+
+fn verify_draw_impl<const CHECK_Y_DEPTH: bool>(
+    case: Case,
+    generation: u32,
+    color: &[u32],
+    depth: &[u32],
+    sync: &Page,
+) -> Result<([usize; 3], bool), Mismatch> {
+    let side = case.side();
+    let pixels = side * side;
     if color.len() != pixels || depth.len() != pixels {
         return Err(Mismatch::Size);
     }
@@ -565,15 +629,36 @@ fn verify_draw(
             return Err(Mismatch::Marker { slot, actual });
         }
     }
-    for (word, &actual) in sync.iter().enumerate() {
-        if actual != 0 && (word / 16 >= MARKER_COUNT || word % 16 >= 2) {
-            return Err(Mismatch::SyncPadding { word, actual });
+    // Check padding words in marker slots 0..MARKER_COUNT and all trailing words 64..1024.
+    for slot in 0..MARKER_COUNT {
+        let base = slot * 16 + 2;
+        for (i, &actual) in sync[base..base + 14].iter().enumerate() {
+            if actual != 0 {
+                return Err(Mismatch::SyncPadding {
+                    word: base + i,
+                    actual,
+                });
+            }
+        }
+    }
+    let tail_start = MARKER_COUNT * 16;
+    for (ci, chunk) in sync[tail_start..].chunks_exact(4).enumerate() {
+        if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) != 0 {
+            for (k, &actual) in chunk.iter().enumerate() {
+                if actual != 0 {
+                    return Err(Mismatch::SyncPadding {
+                        word: tail_start + ci * 4 + k,
+                        actual,
+                    });
+                }
+            }
         }
     }
     let mut colors = [0; 3];
     let mut actual = [0; 3];
-    for pixel in 0..pixels {
-        let (rgba, index) = reference(case, pixel);
+    let use_depth = case.depth();
+    let mut y_depth_ok = true;
+    for_each_reference(case, |pixel, rgba, index| {
         if color[pixel] != rgba {
             return Err(Mismatch::Color {
                 pixel,
@@ -594,12 +679,23 @@ fn verify_draw(
             }
         };
         actual[bucket] += 1;
-    }
-    let expected = if case.depth() { colors } else { [0, 0, pixels] };
+        if CHECK_Y_DEPTH && y_depth_ok {
+            let expected_z = if use_depth {
+                [NEAR, FAR, ONE][index]
+            } else {
+                ONE
+            };
+            if depth[ring::y_word_at(pixel, side)] != expected_z {
+                y_depth_ok = false;
+            }
+        }
+        Ok(())
+    })?;
+    let expected = if use_depth { colors } else { [0, 0, pixels] };
     if expected != actual {
         return Err(Mismatch::Counts { expected, actual });
     }
-    Ok(colors)
+    Ok((colors, y_depth_ok))
 }
 
 #[cfg(test)]

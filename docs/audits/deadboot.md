@@ -417,3 +417,38 @@ including any holes in the firmware map.
 The live and installation packages both contained the tested kernel.
 ISO SHA-256
 `4416fd5e8d4607ff86b4a791e2b4fd4d9a1adaccaffc23ffcab1ffe81ecb7c1b`.
+
+## Repartitioning in desktop Setup on 2026-12-17
+
+The previous 0.1.597 image showed **No eligible disk** in QEMU TCG with
+three populated disks. The updated ISO (SHA-256
+`e01d36ddc66328548025f3eda69e1c71c88531a7f9e7faca73996ed27b851afe`)
+listed the 96 MiB ATA and 160 MiB SATA disks with MBR partitions and
+the 128 MiB VirtIO disk with two GPT partitions. All four FAT16 volumes
+had files. The picker started empty and Install was disabled.
+
+The confirmation identified the selected disk, bus, capacity and FAT
+format. Escape and Enter each returned to Setup with all three SHA-256
+hashes unchanged. Clicking **Erase and install** on the VirtIO disk
+changed only its hash. The completed target disappeared on reopening
+Setup. Repeating the operation on SATA left the ATA disk unchanged.
+
+Both targets had one 64 MiB FAT32 partition at LBA 2048. Neither GPT
+header signature remained. `fsck.fat -n` passed and mtools read the EFI
+loader, system package and license notice. The VirtIO disk booted alone
+under OVMF and the SATA disk booted alone under SeaBIOS. Both reached
+the same desktop without the live installer.
+
+In a second guest Setup omitted a 64 MiB SATA disk. Running Calculator
+from the 128 MiB whole-disk FAT32 volume blocked installation on that
+disk after confirmation. All hashes matched the original images. After
+closing Calculator, Setup successfully installed and verified FAT32.
+A 96 MiB ATA disk with an invalid GPT header rejected by the partition
+parser was selectable and completed FAT16 installation. Both volumes
+passed `fsck.fat -n` and the same mtools read checks. The undersized disk
+was unchanged.
+
+The Windows x86-64 workspace library suite passed 721 tests with 15
+ignored, including installer tests for metadata changes, backup header
+write failure and MBR publication order. Only disposable virtual disks
+were used. Physical storage controllers were not tested.

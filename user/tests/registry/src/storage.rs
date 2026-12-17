@@ -91,8 +91,12 @@ pub unsafe fn run() {
         assert_eq!(standard[0], 1 << 20);
         assert_eq!(standard[1], 6);
         let mut network = [0u64; 7];
+        // The provider checks both native record layouts against the bindings in ntdll.rs.
         assert_eq!(
-            files::NtQueryFullAttributesFile(&attributes, network.as_mut_ptr().cast()),
+            files::NtQueryFullAttributesFile(
+                (&raw const attributes).cast(),
+                network.as_mut_ptr().cast(),
+            ),
             0
         );
         assert_eq!(&network[4..6], &standard[..2]);

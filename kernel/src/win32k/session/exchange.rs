@@ -227,7 +227,10 @@ impl Session<'_> {
             (fence >> 32) as u32,
             boxes.len() as u32,
         ]))?;
-        let mut row = [0; 8192];
+        let has_snapshot = scene.layers[..scene.count]
+            .iter()
+            .flatten()
+            .any(|l| l.paint_snapshot.is_some());
         for &damage in boxes {
             let count = contributors(&scene.layers[..scene.count], damage).count();
             put(Fragment::Words(&descriptor(damage, count as u32)))?;
@@ -238,21 +241,33 @@ impl Session<'_> {
                 if layer.paint_snapshot.is_none() && width == layer.width as usize {
                     let start = layer.offset(v.left, v.top);
                     put(Fragment::Pixels(&self.arena[start..start + pixels(v) * 4]))?;
+                } else if has_snapshot && layer.paint_snapshot.is_some() {
+                    self.export_snapshot_rows(layer, v, &mut put)?;
                 } else {
                     for y in v.top..v.bottom {
-                        if layer.paint_snapshot.is_some() {
-                            layer.composite(self.arena, y, v, &mut row);
-                            put(Fragment::Words(&row[v.left as usize..v.right as usize]))?;
-                        } else {
-                            let start = layer.offset(v.left, y);
-                            put(Fragment::Pixels(&self.arena[start..start + width * 4]))?;
-                        }
+                        let start = layer.offset(v.left, y);
+                        put(Fragment::Pixels(&self.arena[start..start + width * 4]))?;
                     }
                 }
             }
         }
         scene.frame.fence = fence;
         Ok(core::mem::take(&mut scene.frame))
+    }
+
+    #[inline(never)]
+    fn export_snapshot_rows(
+        &self,
+        layer: &SceneLayer,
+        v: Rect,
+        put: &mut impl FnMut(Fragment<'_>) -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        let mut row = [0; 8192];
+        for y in v.top..v.bottom {
+            layer.composite(self.arena, y, v, &mut row);
+            put(Fragment::Words(&row[v.left as usize..v.right as usize]))?;
+        }
+        Ok(())
     }
 
     pub fn frame_live(&self, frame: &Frame) -> bool {
@@ -281,17 +296,38 @@ impl Session<'_> {
         cursor
             .begin_composite(self.width, self.height, shape, frame.full)
             .map_err(|_| ())?;
-        let mut row = [0; 8192];
         display.begin_frame();
-        for &r in frame.damage.rectangles() {
-            let span = &mut row[..(r.right - r.left) as usize];
-            for y in r.top..r.bottom {
-                read(span)?;
-                cursor.composite_row(y as u32, r.left, span);
-                display.write_row(r.left as u32, y as u32, span);
-            }
+        let rects = frame.damage.rectangles();
+        let max_span = rects
+            .iter()
+            .map(|r| (r.right - r.left) as usize)
+            .max()
+            .unwrap_or(0);
+        if max_span <= 256 {
+            present_frame_rows::<256>(rects, display, cursor, &mut read)?;
+        } else {
+            present_frame_rows::<8192>(rects, display, cursor, &mut read)?;
         }
         display.finish_frame();
         Ok(())
     }
+}
+
+#[inline(never)]
+fn present_frame_rows<const N: usize>(
+    rects: &[Rect],
+    display: &mut impl Pixels,
+    cursor: &mut Cursor,
+    read: &mut impl FnMut(&mut [u32]) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let mut row = [0u32; N];
+    for &r in rects {
+        let span = &mut row[..(r.right - r.left) as usize];
+        for y in r.top..r.bottom {
+            read(span)?;
+            cursor.composite_row(y as u32, r.left, span);
+            display.write_row(r.left as u32, y as u32, span);
+        }
+    }
+    Ok(())
 }

@@ -185,9 +185,14 @@ impl Bus for Port {
                 );
             }
         }
-        // Reused probe pages retain UC graphics mappings.
+        // Reused probe pages retain UC graphics mappings. Flush only the
+        // staged byte span (rounded up to 64-byte cache lines).
         if offset < BYTES {
-            self.flush(offset, BYTES - offset);
+            let staged = count * (rect.bottom - rect.top) as usize * 4;
+            let len = ((staged + 63) & !63).min(BYTES - offset);
+            if len != 0 {
+                self.flush(offset, len);
+            }
         }
     }
     fn publish(&mut self, words: &[u32]) {

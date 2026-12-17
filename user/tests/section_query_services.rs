@@ -391,16 +391,13 @@ unsafe fn named_section() {
         let string = UnicodeString {
             length,
             maximum_length: length + 2,
-            padding: 0,
             buffer: path.as_ptr(),
         };
         let attrs = ObjectAttributes {
-            length: 48,
-            padding: 0,
+            length: core::mem::size_of::<ObjectAttributes>() as u32,
             root_directory: null_mut(),
             object_name: &string,
             attributes: 0,
-            padding2: 0,
             security_descriptor: null(),
             security_quality_of_service: null(),
         };
