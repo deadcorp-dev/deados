@@ -86,7 +86,10 @@ fn split_draws(backend: Backend) -> TestResult<()> {
         return Err("Missing D3D11 renderer".into());
     };
     let views = [scene::mesh(0.), scene::mesh(0.5)];
-    let check = |i: usize| device.draw_lists(&views[i], size, Some(i == 1), 3, None);
+    let check = |i: usize| {
+        device.draw_lists(&views[i], size, Some(i == 1), 3, None)?;
+        device.present()
+    };
     check(0)?;
     check(1)?;
     let mut time = Timing::new()?;
@@ -148,6 +151,7 @@ fn retained_draws(backend: Backend) -> TestResult<()> {
                 Ok(())
             }),
         )?;
+        device.present()?;
         let d = before.since().ok_or("counters reset")?;
         if flushes != 3 || d.valid != u64::from(gpu) || d.rejected != 0 {
             return Err(format!("retained draw {}", d.label()));
@@ -160,6 +164,7 @@ fn retained_draws(backend: Backend) -> TestResult<()> {
             66,
             Some(&mut || other.draw(Api::D3D11, size, &back, Some(true))),
         )?;
+        device.present()?;
         let d = before.since().ok_or("counters reset")?;
         if d.valid != u64::from(gpu) || d.rejected != u64::from(gpu) {
             return Err(format!("eviction {}", d.label()));
@@ -187,12 +192,19 @@ fn swap_draws(backend: Backend) -> TestResult<()> {
             return Err("Missing swap renderer".into());
         };
         let before = Activity::snapshot().ok_or("counters unavailable")?;
-        for back in [false, true] {
+        // Present a continuation, an entire inline list and an already
+        // flushed target. Alternate the poses to catch stale scanout.
+        for (back, flushed) in [(false, false), (true, false), (false, true)] {
             let mesh = scene::mesh(if back { 0.5 } else { 0. });
-            if back {
+            if flushed {
+                device.draw_lists(&mesh, size, None, mesh.len(), None)?;
+                device.flush();
+                device.present()?;
+            } else if back {
                 device.draw(&mesh, size, None)?;
             } else {
                 device.draw_lists(&mesh, size, None, 33, Some(&mut || Ok(())))?;
+                device.present()?;
             }
             let dc = unsafe { GetDC(target.0) };
             if dc.is_null() {
@@ -208,7 +220,7 @@ fn swap_draws(backend: Backend) -> TestResult<()> {
             }
         }
         let d = before.since().ok_or("counters reset")?;
-        if d.presents != 2 * u64::from(gpu) || d.valid != 0 || d.rejected != 0 {
+        if d.presents != 3 * u64::from(gpu) || d.valid != 0 || d.rejected != 0 {
             return Err(format!("D3D{name} swap {}", d.label()));
         }
         // A hidden window must revert to the ordinary composition path.
@@ -226,7 +238,7 @@ fn swap_draws(backend: Backend) -> TestResult<()> {
     }
     unsafe {
         OutputDebugStringA(
-            c"d3d-swap restored both views and hidden fallback"
+            c"d3d-swap restored inline and flushed views and hidden fallback"
                 .as_ptr()
                 .cast(),
         )

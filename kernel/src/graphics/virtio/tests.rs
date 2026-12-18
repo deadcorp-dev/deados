@@ -947,6 +947,77 @@ fn virgl_continuation_omits_only_the_color_and_depth_clear() {
 }
 
 #[test]
+fn virgl_swap_fits_full_geometry_and_cursor_and_matches_separate_commands() {
+    use crate::graphics::present::CursorMask;
+    use deados_abi::graphics::TRIANGLE_VERTICES;
+    use virgl::{CursorCache, GEOMETRY_BYTES, Geometry, Op, PACKET, Resource::Color};
+    let mut vertices = vec![0; TRIANGLE_VERTICES * 8];
+    for (i, v) in vertices.chunks_exact_mut(8).enumerate() {
+        v[0] = (i as f32 / TRIANGLE_VERTICES as f32).to_bits();
+        v[3] = 1f32.to_bits();
+    }
+    let frame = frames::Frame {
+        count: TRIANGLE_VERTICES,
+        dst: Region {
+            x: 7,
+            y: 9,
+            width: 512,
+            height: 512,
+        },
+        screen: Region::full(1024, 768),
+        mask: Some(CursorMask {
+            rows: [(1 << CursorMask::SIDE) - 1; CursorMask::SIDE],
+            ..Default::default()
+        }),
+    };
+    let mut combined = vec![0; PACKET / 4];
+    let mut draw = combined.clone();
+    let mut blit = combined.clone();
+    let mut separate = Geometry::new(vec![0; GEOMETRY_BYTES / 4]);
+    let mut fused = Geometry::new(vec![0; GEOMETRY_BYTES / 4]);
+    let mut original = CursorCache::default();
+    let mut cache = CursorCache::default();
+    for clear in [Some([0; 3]), None] {
+        let mut n = 0;
+        separate
+            .stage(&vertices, clear, None, |op| {
+                n = op.encode(1, &mut draw).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let m = Op::Blit(Color, frame.dst, frame.screen, frame.mask.as_ref())
+            .encode_cached(2, &mut blit, &mut original)
+            .unwrap();
+        fused
+            .stage(&vertices, clear, Some(&frame), |op| {
+                let k = op.encode_cached(1, &mut combined, &mut cache).unwrap();
+                assert_eq!(k, n + m - 8);
+                assert_eq!(&combined[8..n], &draw[8..n]);
+                assert_eq!(&combined[n..k], &blit[8..m]);
+                assert_eq!(combined[6] as usize, (k - 8) * 4);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(cache.uploads, 1);
+    }
+    assert_eq!(
+        cache.bytes,
+        (CursorMask::SIDE * CursorMask::SIDE * 32) as u64
+    );
+    let mut invalid = frame;
+    invalid.dst.x = 800;
+    assert!(
+        fused
+            .stage(&vertices, None, Some(&invalid), |op| {
+                op.encode(3, &mut combined)
+                    .map(|_| ())
+                    .ok_or("outside scanout")
+            })
+            .is_err()
+    );
+}
+
+#[test]
 fn virgl_second_frame_draws_offscreen_and_blits_from_the_matching_surface() {
     use virgl::{GEOMETRY_BYTES, Geometry, Op, Resource::*};
     let mut dst = [0; 512];

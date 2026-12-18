@@ -719,19 +719,24 @@ impl Renderer {
         count: usize,
         rect: Readback,
         background: [u32; 3],
+        frame: Option<&Frame>,
     ) -> Result<Option<u32>, &'static str> {
         let (words, _) = Self::words(&self.input, count, false, 0).ok_or("vertex count")?;
         let ticket = self.target.stage(owner, previous, rect, |resume| {
-            self.geometry.draw(words, None, None, |op| {
-                let Op::Draw(draw) = op else {
-                    return Err("expected plain draw");
-                };
-                queue.render(
-                    Op::Stage(draw, (!resume).then_some(background)),
-                    &mut self.packets,
-                )
-            })
+            self.geometry
+                .stage(words, (!resume).then_some(background), frame, |op| {
+                    queue.render(op, &mut self.packets)
+                })?;
+            if let Some(f) = frame {
+                Self::flush_swap(queue, f.dst, f.screen)?;
+            }
+            Ok(())
         })?;
+        if ticket.is_some()
+            && let Some(f) = frame
+        {
+            self.published_swap(f.mask.is_some());
+        }
         if previous != 0 && ticket.is_some() && !self.continued {
             self.continued = true;
             let _ = writeln!(
@@ -971,15 +976,28 @@ impl Renderer {
         screen: Region,
         mask: Option<CursorMask>,
     ) -> Result<(), &'static str> {
+        let start = Start::now();
         queue.render(
             Op::Blit(Color, dst, screen, mask.as_ref()),
             &mut self.packets,
         )?;
-        queue.send(super::Command::Flush(dst), screen.width, screen.height)?;
-        self.front = 0;
-        self.masked += u64::from(mask.is_some());
-        self.presents += 1;
+        queue.profile.record(Stage::SwapBlit, start);
+        Self::flush_swap(queue, dst, screen)?;
+        self.published_swap(mask.is_some());
         Ok(())
+    }
+
+    fn flush_swap(queue: &mut Queue, dst: Region, screen: Region) -> Result<(), &'static str> {
+        let start = Start::now();
+        queue.send(super::Command::Flush(dst), screen.width, screen.height)?;
+        queue.profile.record(Stage::SwapFlush, start);
+        Ok(())
+    }
+
+    fn published_swap(&mut self, masked: bool) {
+        self.front = 0;
+        self.masked += u64::from(masked);
+        self.presents += 1;
     }
 
     pub(super) fn move_cursor(

@@ -1,6 +1,6 @@
-//! One private VirGL input loan and one direct client. A swap captures
-//! the draw, then EndPaint queues it. A restore drains both frame slots
-//! before reading the latest published color or rendering a staged paint.
+//! One private VirGL input loan and one direct client. WGL paints queue
+//! at EndPaint. DXGI presents publish synchronously outside a paint.
+//! Restoration drains both frame slots before reading the latest color.
 use super::{Serial, World, abi};
 use core::fmt::Write;
 #[cfg(feature = "virgl-profile")]
@@ -19,14 +19,48 @@ pub(super) struct Scanout {
     front: Option<DirectClient>,
     staged: Option<(DirectClient, usize)>,
     swaps: u64,
+    #[cfg(feature = "virgl-profile")]
+    swap: SwapProfile,
     keys: u64,
     motions: u64,
     barriers: u64,
     resources: u64,
 }
 
+#[cfg(feature = "virgl-profile")]
+#[derive(Default)]
+struct SwapProfile {
+    window: u64,
+    compositor: u64,
+    busy: u64,
+    restores: u64,
+    // Keep a bounded histogram of desktop calls that forced a color read.
+    calls: [(u64, u64); 12],
+}
+
 impl Scanout {
     pub(super) fn report(&self) {
+        #[cfg(feature = "virgl-profile")]
+        {
+            let p = &self.swap;
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: VirGL swaps direct={} window={} compositor={} busy={} restores={}",
+                self.swaps,
+                p.window,
+                p.compositor,
+                p.busy,
+                p.restores
+            );
+            for (op, n) in p.calls {
+                if n != 0 {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: VirGL swap barrier op={op} count={n}"
+                    );
+                }
+            }
+        }
         if self.keys != 0 || self.motions != 0 || self.barriers != 0 {
             let _ = writeln!(
                 Serial::emergency(),
@@ -73,10 +107,13 @@ impl World {
             return Err(Error::InvalidParameter);
         };
         let owner = self.pids[slot];
-        let client = self
-            .gui
-            .swap_client(owner, window, &self.cursor)
-            .ok_or(Error::Unsupported)?;
+        let Some(client) = self.gui.swap_client(owner, window, &self.cursor) else {
+            #[cfg(feature = "virgl-profile")]
+            {
+                self.direct.swap.window += 1;
+            }
+            return Err(Error::Unsupported);
+        };
         let r = client.region;
         if (width, height) != (r.width, r.height)
             || !self.compositor.channel.idle()
@@ -85,24 +122,33 @@ impl World {
             || self.direct.staged.is_some()
             || self.direct.front.is_some_and(|old| old != client)
         {
+            #[cfg(feature = "virgl-profile")]
+            {
+                if !self.compositor.channel.idle() {
+                    self.direct.swap.compositor += 1;
+                } else {
+                    self.direct.swap.busy += 1;
+                }
+            }
             return Err(Error::Busy);
         }
         let result = (|| {
-            let ticket = if count == 0 {
-                if previous == 0 || lo != 0 || hi != 0 {
-                    return Err(Error::InvalidParameter);
-                }
-                previous
-            } else {
-                self.stage_triangles(slot, &words[1..])?
-            };
+            if count != 0 {
+                // Capture and publish under the same exclusive display loan.
+                // A failed draw or flush cannot publish a new target ticket.
+                return self.stage_triangles(slot, &words[1..], Some(r));
+            }
+            // An explicit Flush may already have sent the entire frame.
+            if previous == 0 || lo != 0 || hi != 0 {
+                return Err(Error::InvalidParameter);
+            }
             let mask = self.cursor.mask(r.x, r.y, r.width, r.height);
             self.display
                 .gpu
                 .as_mut()
                 .ok_or(Error::Lost)?
-                .publish_target(owner, ticket, r, mask)?;
-            Ok(ticket)
+                .publish_target(owner, previous, r, mask)?;
+            Ok(previous)
         })();
         if result.is_ok() {
             self.direct.front = Some(client);
@@ -368,6 +414,17 @@ impl World {
                 _ => {}
             }
         }
+        #[cfg(feature = "virgl-profile")]
+        if self.direct.front.is_some_and(|c| c.paint == 0)
+            && let Some(entry) = self
+                .direct
+                .swap
+                .calls
+                .iter_mut()
+                .find(|(code, n)| *n == 0 || *code == op)
+        {
+            *entry = (op, entry.1 + 1);
+        }
         self.restore_scanout();
     }
 
@@ -376,6 +433,10 @@ impl World {
     }
 
     fn resolve_scanout(&mut self) -> Result<()> {
+        #[cfg(feature = "virgl-profile")]
+        if self.direct.front.is_some_and(|c| c.paint == 0) {
+            self.direct.swap.restores += 1;
+        }
         let front = self.direct.front.take().map(|client| (client, None));
         let paint = self
             .direct

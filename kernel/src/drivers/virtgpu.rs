@@ -17,6 +17,7 @@ use deados_kernel::{
         present::CursorMask,
         virtio::{
             BAR_BYTES, Command, Region, Registers,
+            frames::Frame,
             virgl::{Readback, Texture},
         },
     },
@@ -346,12 +347,27 @@ impl Gpu {
         count: usize,
         rect: Readback,
         background: [u32; 3],
+        client: Option<(Region, Option<CursorMask>)>,
     ) -> Result<u32, Error> {
         if !self.supports_triangles() || !self.service_present(true) {
             return Err(Error::Lost);
         }
         let renderer = self.renderer.as_mut().ok_or(Error::Unsupported)?;
-        match renderer.stage(&mut self.queue, owner, previous, count, rect, background) {
+        let frame = client.map(|(dst, mask)| Frame {
+            count,
+            dst,
+            screen: self.full,
+            mask,
+        });
+        match renderer.stage(
+            &mut self.queue,
+            owner,
+            previous,
+            count,
+            rect,
+            background,
+            frame.as_ref(),
+        ) {
             Ok(ticket) => ticket.ok_or(Error::InvalidHandle),
             Err(reason) => {
                 self.failed = true;

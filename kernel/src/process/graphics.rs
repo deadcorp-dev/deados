@@ -11,6 +11,7 @@ use deados_kernel::graphics::{
     render::{Blit, RasterOp},
     scheduler::{Command, Presenter},
     surface::{Format, Layout, Rect},
+    virtio::Region,
 };
 
 pub(super) type Engine = Graphics<Pages>;
@@ -180,7 +181,7 @@ impl World {
             op::PRESENT_TRIANGLES | op::PRESENT_GEOMETRY => {
                 self.stage_scanout(slot, words, code == op::PRESENT_GEOMETRY)
             }
-            op::STAGE_TRIANGLES => self.stage_triangles(slot, words),
+            op::STAGE_TRIANGLES => self.stage_triangles(slot, words, None),
             op::PRESENT_TARGET => self.present_target(slot, words),
             op::DISCARD_TRIANGLES => match words {
                 [ticket] => self
@@ -385,7 +386,12 @@ impl World {
         Ok(())
     }
 
-    pub(super) fn stage_triangles(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+    pub(super) fn stage_triangles(
+        &mut self,
+        slot: usize,
+        words: &[u32],
+        client: Option<Region>,
+    ) -> Result<u32> {
         use deados_kernel::graphics::virtio::virgl::Readback;
         let &[lo, hi, count, width, height, previous, ref suffix @ ..] = words else {
             return Err(Error::InvalidParameter);
@@ -406,7 +412,8 @@ impl World {
                 return Err(Error::Unsupported);
             }
             self.capture_triangles(slot, &mut gpu, pair(lo, hi), count, &[], false)?;
-            gpu.stage(self.pids[slot], previous, count, rect, background)
+            let target = client.map(|r| (r, self.cursor.mask(r.x, r.y, r.width, r.height)));
+            gpu.stage(self.pids[slot], previous, count, rect, background, target)
         })();
         self.display.gpu = Some(gpu);
         result

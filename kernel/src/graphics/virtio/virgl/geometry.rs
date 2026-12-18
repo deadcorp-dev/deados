@@ -148,6 +148,25 @@ impl<B: AsMut<[u32]>> Geometry<B> {
         self.draw_with_lighting(data, texture, target, None, send)
     }
 
+    /// Plain clip-space draws have no UV or lighting payload. Even a
+    /// full vertex stream leaves room for the blit and entire cursor.
+    /// The caller has drained older presentations before lending scanout.
+    pub fn stage(
+        &mut self,
+        vertices: &[u32],
+        clear: Option<[u32; 3]>,
+        frame: Option<&super::super::frames::Frame>,
+        send: impl FnOnce(Op<'_>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.draw(vertices, None, frame.map(|f| (f.dst, f.screen)), |op| {
+            let Op::Draw(mut draw) = op else {
+                return Err("expected plain draw");
+            };
+            draw.mask = frame.and_then(|f| f.mask.as_ref());
+            send(Op::Stage(draw, clear))
+        })
+    }
+
     pub fn draw_with_lighting(
         &mut self,
         data: &[u32],

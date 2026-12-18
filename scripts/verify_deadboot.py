@@ -446,6 +446,19 @@ def check_virgl_profile(log, expected):
               f"max_us={peak * us:.2f} {ticks=}", flush=True)
 
 
+def shutdown_desktop(send):
+    # Anchor at the bottom left, then select Start > Shut Down.
+    for _ in range(12):
+        send("mouse_move -75 75", 0.1)
+    send("mouse_move 12 -7")
+    for step in range(2):
+        send("mouse_button 1")
+        send("mouse_button 0", 0.7)
+        if step == 0:
+            send("mouse_move 59 -16")
+    send("sendkey ret 80", 1)
+
+
 def check_virtio(send, wait, folder, limited, basic, reference, virgl, textures, log, profile, inside_only):
     width, height = map(int, wait(r"framebuffer ready (\d+)x(\d+)").groups())
     if virgl:
@@ -502,16 +515,7 @@ def check_virtio(send, wait, folder, limited, basic, reference, virgl, textures,
         # All three gears reach the GPU before back-face culling.
         if vertices != (20 + 10 + 10) * 11 * 6:
             raise RuntimeError(f"Expected grouped Gears display lists, saw {vertices} vertices")
-    # Anchor at the bottom left, then select Start > Shut Down.
-    for _ in range(12):
-        send("mouse_move -75 75", 0.1)
-    send("mouse_move 12 -7")
-    for step in range(2):
-        send("mouse_button 1")
-        send("mouse_button 0", 0.7)
-        if step == 0:
-            send("mouse_move 59 -16")
-    send("sendkey ret 80", 1)
+    shutdown_desktop(send)
     wait("VirtIO-GPU detached=true reset, backing released")
     if virgl:
         draws, read_bytes, presents, restores, textured, uploads, mips, composed = map(int, wait(
@@ -625,7 +629,7 @@ def check_virtio(send, wait, folder, limited, basic, reference, virgl, textures,
                 "FlushPublish": retired, "FlushLatency": retired, "MaskedLatency": masked,
                 "CursorMove": requests, "CursorLatency": moves,
                 "CursorWait": waits, "Clear": draws + color_reads,
-                "Color": draws, "Depth": draws,
+                "Color": draws, "Depth": draws, "SwapBlit": 0, "SwapFlush": 0,
                 "Map": draws, "Copy": draws, "RestoreRead": color_reads, "RestoreCopy": color_reads,
             })
         print(f"VirGL {presents} direct, {draws} buffered, {composed} composed, {restores} restores, "

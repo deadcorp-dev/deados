@@ -196,7 +196,8 @@ impl Pipeline {
         size: [i32; 2],
         check_back: Option<bool>,
     ) -> TestResult<()> {
-        self.draw_lists(mesh, size, check_back, mesh.len(), None)
+        self.draw_lists(mesh, size, check_back, mesh.len(), None)?;
+        self.present()
     }
 
     pub(in crate::graphics) fn draw_lists(
@@ -245,7 +246,7 @@ impl Pipeline {
                 if start + count < vertices.len()
                     && let Some(hook) = &mut after_flush
                 {
-                    method!(c,gpu.slot(70,111),()->())(c.0);
+                    self.flush();
                     hook()?;
                 }
             }
@@ -268,6 +269,15 @@ impl Pipeline {
                 Ok(())
             })?;
         }
+        Ok(())
+    }
+
+    pub(in crate::graphics) fn flush(&self) {
+        let c = self.gpu.ctx();
+        unsafe { method!(c,self.gpu.slot(70,111),()->())(c.0) }
+    }
+
+    pub(in crate::graphics) fn present(&self) -> TestResult<()> {
         check("Present", unsafe {
             method!(self.swap,8,(u32,u32)->i32)(self.swap.0, 0, 0)
         })

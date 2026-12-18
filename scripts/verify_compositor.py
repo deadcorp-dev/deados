@@ -279,6 +279,28 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
 
     wait("compositor present pid=", 300)
     time.sleep(2)
+    if program == "dxgi":
+        from verify_deadboot import shutdown_desktop
+        from verify_dxgi import TRIALS
+        for _ in range(TRIALS):
+            serial_start = serial.stat().st_size
+            key("meta_l-r")
+            time.sleep(1.7)
+            for name in "spc ctrl-a d x d i a g spc slash b e n c h m a r k spc slash a p i spc d 3 d 1 1 ret".split():
+                key(name)
+            # Independent wall time for the visible trial, including
+            # warm-up, timer waits and teardown of the preview window.
+            hwnd = wait(r"window show role=4 hwnd=(\d+) mode=5", 60, .01)[1]
+            start = time.monotonic()
+            wait(rf"window destroyed role=4 pid=\d+ hwnd={hwnd}\b", 90, .01)
+            print(f"Preview {hwnd} host_ms={(time.monotonic() - start) * 1000:.1f}", flush=True)
+            event = wait(r'debug A pid=(\d+) "dxdiag exit flags (\d+)', 90)
+            if event[2] != "0":
+                raise RuntimeError(f"DxDiag exit flags {event[2]}")
+            wait(rf"desktop process exited pid={event[1]} status=0 mappings_retired=true")
+            time.sleep(1)
+        shutdown_desktop(input_command)
+        return
     if program in ("virgl", "apis", "textures", "compute", "standard", "paired"):
         from lab_gpu import api_report, compute_report, texture_report
         if program in ("standard", "paired", "virgl"):
@@ -311,7 +333,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 raise RuntimeError(f"Unexpected D3D11 split draw results: {trials}")
             if b'debug A pid=' + pid.encode() + b' "d3d-retained flush and eviction passed"' not in events:
                 raise RuntimeError("Missing Direct3D target lifetime check")
-            if b'debug A pid=' + pid.encode() + b' "d3d-swap restored both views and hidden fallback"' not in events:
+            if b'debug A pid=' + pid.encode() + b' "d3d-swap restored inline and flushed views and hidden fallback"' not in events:
                 raise RuntimeError("Missing DXGI window restoration check")
             if (b"VirGL DXGI client=128x128 " in events) != virgl:
                 raise RuntimeError("Unexpected DXGI scanout path")
@@ -749,6 +771,8 @@ def main():
     workload.add_argument("--triangle", action="store_true", help="Exercise triangle.exe on a Gen6 development ISO")
     workload.add_argument("--paired-compare", action="store_true", help="Check standard runtime on a DevLink image")
     parser.add_argument("--virgl", action="store_true", help="Use VirtIO VGA GL and require a fenced triangle readback")
+    workload.add_argument("--dxgi-benchmark", action="store_true",
+                          help="Run three visible D3D11 trials with VirGL and a temporary report disk")
     workload.add_argument("--standard-compare", action="store_true", help="Check standard runtime fallback")
     workload.add_argument("--compute-compare", action="store_true", help="Run the DirectCompute reference profile")
     workload.add_argument("--texture-compare", action="store_true", help="Check OpenGL texture filters on reference tiles")
@@ -766,8 +790,10 @@ def main():
     args = parser.parse_args()
     if args.virgl and (args.d3d_capture or args.d3d_frames):
         parser.error("VirGL scanout has no QEMU surface for PNG capture")
-    if args.virgl and (not (args.standard_compare or args.d3d_reference) or args.coverage):
-        parser.error("--virgl requires --standard-compare or --d3d-reference without tile instrumentation")
+    if args.dxgi_benchmark and not args.virgl:
+        parser.error("--dxgi-benchmark requires --virgl")
+    if args.virgl and (not (args.standard_compare or args.d3d_reference or args.dxgi_benchmark) or args.coverage):
+        parser.error("Use --virgl with --standard-compare, --d3d-reference or --dxgi-benchmark without tile instrumentation")
     if args.suite_capture and (not args.gpu_suite or args.suite_capture.exists()):
         parser.error("--suite-capture requires --gpu-suite and a new path")
     if args.d3d_frames and (not args.d3d_reference or args.d3d_frames.exists()):
@@ -777,9 +803,11 @@ def main():
                                     for name in ("bars", "instances", "combined", "uv", "offset", "address", "mm", "array", "rt", "ids", "texels", "filtered", "dimensions", "fetch", "create", "ten", "ten1"))):
         parser.error("--d3d-capture requires --d3d-reference and a new path")
     reference = args.d9_reference or args.gl_reference or args.d3d_reference
-    run_graphics = args.paired_compare or args.standard_compare or args.compute_compare or args.texture_compare or args.api_compare or args.gpu_suite or args.triangle or args.mesh or reference is not None
+    run_graphics = args.dxgi_benchmark or args.paired_compare or args.standard_compare or args.compute_compare or args.texture_compare or args.api_compare or args.gpu_suite or args.triangle or args.mesh or reference is not None
     program = "apis" if args.api_compare else "gpu" if args.gpu_suite else "d3d" if args.d3d_reference else "d9" if args.d9_reference else "gl"
-    if args.paired_compare:
+    if args.dxgi_benchmark:
+        program = "dxgi"
+    elif args.paired_compare:
         program = "paired"
     elif args.standard_compare:
         program = "virgl" if args.virgl else "standard"
@@ -793,8 +821,9 @@ def main():
         video = (["-vga", "none", "-device", "virtio-vga-gl,xres=1024,yres=768"]
                  if args.virgl else
                  ["-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768"])
+        machine = "q35,i8042=off" if args.resize else "pc,i8042=off" if args.dxgi_benchmark else "pc"
         command = [
-            "qemu-system-x86_64", "-machine", "q35,i8042=off" if args.resize else "pc",
+            "qemu-system-x86_64", "-machine", machine,
             "-accel", "kvm" if args.kvm else "tcg", "-cpu", "host" if args.kvm else "max",
             "-smp", "2", "-m", "2048M" if run_graphics else "512M", *video,
             "-boot", "order=d",
@@ -805,7 +834,11 @@ def main():
             f"wav,id=sink,path={directory / 'audio.wav'},out.frequency=48000",
             "-device", "intel-hda,id=sound", "-device", "hda-output,bus=sound.0,audiodev=sink",
         ]
-        if args.resize:
+        if args.dxgi_benchmark:
+            import storage_image
+            disk = storage_image.create(directory / "reports.raw")
+            command += ["-drive", f"file={disk},format=raw,if=ide,index=0"]
+        if args.resize or args.dxgi_benchmark:
             command += ["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,bus=hc.0,port=1",
                         "-device", "usb-mouse,bus=hc.0,port=2"]
         with subprocess.Popen(command) as vm, socket.socket(socket.AF_UNIX) as client:
@@ -829,6 +862,12 @@ def main():
                                  args.d3d_capture or args.suite_capture, args.d3d_frames, args.coverage, args.virgl)
                     else:
                         (resize if args.resize else exercise)(vm, stream, directory)
+                    if args.dxgi_benchmark:
+                        from verify_dxgi import check
+                        if vm.wait(timeout=30) != 0:
+                            raise RuntimeError(f"QEMU exited with status {vm.returncode}")
+                        check((directory / "serial.log").read_text(errors="replace"), disk)
+                        return
                     if args.virgl:
                         log = (directory / "serial.log").read_bytes()
                         draw = re.search(rb"VirGL application draw vertices=(\d+) color and depth fenced", log)

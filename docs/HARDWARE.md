@@ -562,8 +562,11 @@ opacity and color masks of at most 21 rows. The driver blits the
 client, draws one point per opaque cursor pixel onto the scanout and
 flushes once. A dedicated 14,112-byte host vertex buffer holds the
 last cursor. Matching masks, placement and screen geometry reuse the
-points across frames. Draws with inline vertices can fill the packet,
-so their blit and cursor draw travel separately.
+points across frames. WGL draws with inline vertices can fill the
+packet, so their blit and cursor draw travel separately. A [plain DXGI
+draw](audits/d3d11.md#combined-dxgi-draw-and-blit) fits all three
+operations in one packet even at the vertex limit. The scanout flush
+still has its own fence.
 
 On a clean desktop, queued keys and [button-free pointer movement](audits/graphics.md#moving-the-cursor-over-a-published-client)
 can leave the published color on the GPU. For a move touching the
@@ -617,6 +620,13 @@ adds per-stage timing for Gears verification. At shutdown it also
 reports [frame submission intervals](audits/graphics.md#timer-driven-frame-submission)
 and when the driver observed each previous flush. The measurement
 hooks and their storage compile out of ordinary kernels.
+
+To check visible D3D11 presentation, run
+`sh scripts/virgl.sh --compare target/deados.iso --dxgi-benchmark`.
+The verifier runs three DxDiag trials and checks reports on a temporary
+disk against the driver's shutdown counts. A kernel with `virgl-profile`
+also reports separate blit and flush waits, fallback reasons and desktop
+calls that triggered color restoration.
 
 The miniport negotiates the VirGL feature and checks overlapping
 triangles, two transformed and lit groups, changed texture samples and

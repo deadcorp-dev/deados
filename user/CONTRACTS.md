@@ -3649,10 +3649,12 @@ read or discard a newer target.
 
 `PRESENT_TARGET` takes the owner's window followed by the same staging
 arguments including RGB. Zero vertices with a null pointer require a
-live ticket. Otherwise the kernel checks client eligibility before
-submitting the final packet. A successful fenced blit and scanout flush
-return the current ticket. The published color remains available to
-restore the desktop even after the caller discards its ticket.
+live ticket, as when the application has already flushed all draws.
+After checking client eligibility the kernel blits that target or
+submits the final draw and blit together. The scanout flush must
+complete before the kernel returns the ticket. The published color
+remains available to restore the desktop even after the caller
+discards its ticket.
 
 `DRAW_TRIANGLES` and `PRESENT_TRIANGLES` can append three words after any texture arguments
 to select object-space lighting. These give the low and high pointer words

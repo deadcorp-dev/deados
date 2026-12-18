@@ -11,9 +11,11 @@ between WGL and Direct3D 10 through 11. [Adjacent Direct3D draws](audits/d3d11.m
 can share one submission and readback. [Retained VirGL targets](audits/d3d11.md#retained-virgl-targets)
 preserve color and depth across explicit flushes and full packets.
 [Direct DXGI presentation](audits/d3d11.md#direct-dxgi-presentation) can
-publish an eligible window from the retained color plane. DxDiag counts
-direct presents separately from readbacks. Keep the replay and window
-restoration checks when adding an Intel batch path alongside Gen6 tiles.
+publish an eligible window from the retained color plane. The final
+draw and blit can [share one fence](audits/d3d11.md#combined-dxgi-draw-and-blit).
+DxDiag counts direct presents separately from readbacks. Keep the replay
+and window restoration checks when adding an Intel batch path alongside
+Gen6 tiles.
 
 ## What to build next
 

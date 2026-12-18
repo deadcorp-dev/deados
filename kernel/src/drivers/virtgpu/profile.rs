@@ -43,6 +43,8 @@ pub(crate) enum Stage {
     Depth,
     Map,
     Copy,
+    SwapBlit,
+    SwapFlush,
     RestoreRead,
     RestoreCopy,
 }
@@ -151,6 +153,8 @@ impl Profile {
             Depth,
             Map,
             Copy,
+            SwapBlit,
+            SwapFlush,
             RestoreRead,
             RestoreCopy,
         ] {
