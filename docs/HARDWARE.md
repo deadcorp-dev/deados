@@ -482,6 +482,151 @@ during active scan and checks readback after the next vertical blank.
 Other sizes use the original firmware plane. See the
 [verification notes](audits/intel-display.md) for test coverage.
 
+**QEMU VirtIO-GPU** uses the VGA-compatible device as the primary display.
+To boot a disposable guest without attaching a data disk, run
+
+```sh
+qemu-system-x86_64 -machine q35 -m 1G -smp 2 -cdrom target/deados.iso \
+  -vga none -device virtio-vga,xres=1024,yres=768 -nic none -serial stdio
+```
+
+The `virtiogpu` miniport matches PCI 1af4:1050 class 0300 with the active
+firmware aperture at BAR 0. It accepts tightly packed BGRX up to 16 MiB
+and reads the modern common and notification capabilities in BAR 2.
+The firmware size stays fixed. Desktop scaling follows BasicDisplay.
+The basic display and CPU checkpoint entries bypass the driver.
+
+The [Virtio 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+PCI transport uses a polled split control queue and direct guest physical
+addresses. One pinned color buffer backs a persistent host 2D resource
+on scanout zero. Each update transfers and flushes the bounding rectangle
+of changed rows, or the full target when scaling. Cursor updates use the
+same queue. Completion requires the matching fence. The plain
+`virtio-vga` device provides 2D display updates. Hardware cursors and
+additional heads are outside this profile.
+
+A rejected startup allocation returns to the firmware plane after reset.
+Runtime command failure takes the path offline. Shutdown disables the
+scanout, detaches the backing and releases the host resource. After queue
+activation the guest can reclaim the queue page and color buffer only
+after confirmed reset. See the [guest checks](audits/graphics.md#virtio-gpu-2d-scanout).
+
+**VirtIO-GPU with VirGL** adds 3D rendering and direct presentation for a subset of
+OpenGL display lists. Use QEMU's [GL backend](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)
+with matching SDL and OpenGL modules and virglrenderer. The following
+launches a live guest from the repo root in Linux or Debian WSL.
+
+```sh
+sh scripts/virgl.sh target/deados.iso
+```
+
+The launcher uses `-device virtio-vga-gl -display sdl,gl=on`. On WSL
+with `/dev/dxg` it selects Mesa D3D12 unless `GALLIUM_DRIVER` is set.
+Check the host renderer with `GALLIUM_DRIVER=d3d12 glxinfo -B`.
+VirGL can also run on a software host renderer. Open **Programs > Gears**
+and press **T** to cycle through nearest filtering, linear filtering and
+untextured rendering. **M** toggles a 256 by 256 mipmapped texture
+and restores the previous mode. Compatible lists share a submission.
+For Gears, a vertex shader transforms positions and normals and applies
+ambient and directional lighting. Each gear has its own matrix and
+material, so rotation can reuse the same device geometry. At the end of
+painting, VirGL can copy a fully visible client directly from the color
+target to the desktop scanout. Up to two frames with registered
+geometry can be in flight. Each slot has a command packet, a descriptor
+chain and separate color and depth targets. The second slot adds
+128 KiB of guest command storage and 1 MiB of guest color backing.
+Its depth target stays on the host.
+
+On an idle queue the driver submits a registered draw and its blit
+together. An overlapping frame renders offscreen. The scheduler checks each
+completion by descriptor and fence, then issues the next blit only
+after the older flush completes. A third frame needs one free slot.
+Readback, changes to resident resources, 2D updates and shutdown
+drain both slots. Registering or releasing a mesh or texture can leave
+the published color on the GPU if no paint is staged. Uploads and
+buffered draws remain synchronous.
+
+A whole client that needs composition at the end of painting can still
+use the captured GPU draw. The driver drains outstanding frames, renders
+offscreen and transfers only color into the window. The compositor
+handles occlusion by other windows. The application retains the
+batch for later OpenGL access to color and depth.
+
+For a [stationary cursor](audits/graphics.md#resident-cursor-points)
+over an otherwise unobstructed client, each frame carries clipped
+opacity and color masks of at most 21 rows. The driver blits the
+client, draws one point per opaque cursor pixel onto the scanout and
+flushes once. A dedicated 14,112-byte host vertex buffer holds the
+last cursor. Matching masks, placement and screen geometry reuse the
+points across frames. Draws with inline vertices can fill the packet,
+so their blit and cursor draw travel separately.
+
+On a clean desktop, queued keys and [button-free pointer movement](audits/graphics.md#moving-the-cursor-over-a-published-client)
+can leave the published color on the GPU. For a move touching the
+client, the driver copies the old glyph's box from the latest clean
+color target to scanout, draws the new clipped glyph and flushes
+their combined bounds. The copy covers at most 21 by 21 pixels.
+
+The [cursor queue](audits/graphics.md#asynchronous-cursor-movement)
+holds one GPU operation and one pending destination. The input
+handler queues the move without waiting for its fences. Further
+moves replace the pending destination while keeping the original
+erase box. Returning to the start cancels the pending move.
+
+[Cursor and frame overlap](audits/graphics.md#overlapping-a-frame-with-a-cursor-update)
+uses the same two slots. After outstanding frames retire, the cursor
+takes the slot of the last published color and keeps it through the
+flush. A draw using registered geometry and resident textures can
+render into the other slot immediately. Its blit waits for the cursor
+flush. A matching full frame carries the latest glyph and replaces
+any unsubmitted move for that same client and screen. CPU transfers,
+resource changes and shutdown still drain outstanding work.
+
+The desktop updates glyph pixels outside the client with separate
+2D transfers on each side so their bounds cannot cross a corner.
+These transfers remain synchronous. A staged paint still requires
+a 21-pixel clearance at both endpoints to avoid a restore. Shutdown
+reports retained input, input barriers, cursor requests, submissions,
+retirements, waits, vertex uploads and pixels copied to erase old glyphs.
+
+The driver keeps vertex and index buffers across frames. WGL can
+register immutable object geometry and submit its process-owned handle
+with updated matrices and lighting.
+SoftGL compiles eligible lists and reuses their registered draw ranges
+on subsequent frames. At window destruction WGL reports list assembly,
+reuse and the number of vertices skipped. Textures can also stay
+registered across filter and wrap changes. WGL saves the sampler
+used for each successful swap so switching textures before a full
+clear can skip color and depth readback. An untextured swap of lit
+object groups can [survive context deletion](audits/graphics.md#retiring-the-last-untextured-swap)
+and retire with the window without reading either plane. Ordinary draws
+can still use an unpinned geometry range and texture slot. Shutdown counters track
+how much geometry and texture data the kernel copies from the process.
+Separate counters report device uploads, handle lifetime, lit groups, reuse,
+direct presents, full buffered draws, composed draws, published color
+restores and readback bytes.
+The asynchronous counters report submissions, completed flushes,
+submissions with a previous frame outstanding and blocking waits.
+Draw waits include separately submitted blits. The optional
+[`virgl-profile` kernel feature](audits/graphics.md#virgl-timing-profile)
+adds per-stage timing for Gears verification. At shutdown it also
+reports [frame submission intervals](audits/graphics.md#timer-driven-frame-submission)
+and when the driver observed each previous flush. The measurement
+hooks and their storage compile out of ordinary kernels.
+
+The miniport negotiates the VirGL feature and checks overlapping
+triangles, two transformed and lit groups, changed texture samples and
+a pinned mip chain under cache pressure in a private context before
+exposing it to WGL. Before binding the display it also submits six
+frames, checks cursor ordering and verifies distinct colors in the
+two targets. If a probe or
+scanout attachment fails, the driver
+resets the device and starts a fresh 2D queue.
+The existing compositor handles occlusion, scaling and the cursor. The
+[provider contract](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks)
+and [VirGL verification](audits/graphics.md#virgl-display-lists) describe
+the limits and host setup.
+
 **QEMU Standard VGA** requires PCI 1234:1111, class 0300, memory decode,
 a matching 32-bit memory BAR0 and an active linear DISPI ID4 or ID5
 mode with 32-bit tightly packed rows and zero offsets. The miniport
@@ -552,6 +697,24 @@ Each eligible tile requires synchronous GPU readback. The CPU still
 prepares inputs, merges pixels and handles ineligible work. Enabling
 the driver can make small draws slower. No application speedup has
 been established.
+
+The live Gen6 driver uses the existing guarded global graphics
+translation table (GGTT) mappings. After a verified draw by the same
+process it compares the relocated 4 KiB state page with the previous
+CPU image. Only changed 64-byte lines of vertex, shader, sampler and
+texture data need another DMA upload. A change of process, process
+exit or rejected submission invalidates reuse. The driver always
+refreshes commands, targets, guards and completion data.
+
+The boot checkpoint also constructs an inactive per-process graphics
+translation table (PPGTT) in RAM. The kernel reserves virtual addresses
+from 512 MiB to 1 GiB with one invalid guard page after each allocation.
+Each staged directory includes only the pinned resources for one
+submission. The checkpoint checks backing allocation, translation,
+ownership and delayed release. It never writes the directory to the
+GGTT or enables PPGTT. Enabling translation affects both rendering
+and blits and requires coordinated changes to both engines. See
+[Intel Sandy Bridge PRM volume 1 part 2, section 2.3](https://cdrdv2-public.intel.com/690968/snb-ihd-os-vol1-part2.pdf#page=8).
 
 ### Experimental Gen6 desktop copies
 

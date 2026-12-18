@@ -252,6 +252,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         .any(|v| v == "verify-boot")
         .then(|| crate::drivers::intel_display::check_copy(&mut memory, display.inspection));
     let render_check = copy_check.map(|_| crate::drivers::intel_display::check_render(&mut memory));
+    let gpu_memory = copy_check.map(|_| crate::process::desktop::check_gpu_memory(&mut memory));
     devices.verify_mmio = verify_mmio;
     devices.removable.fat32_writes = boot
         .command()
@@ -520,6 +521,12 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         }
         if let Some(result) = copy_check {
             bootlog::line(format_args!("Gen6 copy check {result}"));
+        }
+        if let Some(result) = gpu_memory {
+            match result {
+                Ok(()) => bootlog::line(format_args!("Gen6 memory     passed (inactive PPGTT, CPU only)")),
+                Err(reason) => bootlog::line(format_args!("Gen6 memory     failed ({reason:?})")),
+            }
         }
         if let Some(result) = render_check {
             match result {

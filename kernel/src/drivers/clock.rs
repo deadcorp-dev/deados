@@ -7,6 +7,18 @@ pub(crate) struct Clock {
     utc_at_start: u64,
     speaker_until: Option<u64>,
 }
+// Intel SDM Vol 2, RDTSC. Drain preceding scanout stores and keep later
+// work on the far side of the timestamp. Also act as a compiler barrier.
+pub(crate) fn stamp() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: MFENCE and LFENCE are available on the AMD64 baseline.
+    unsafe {
+        core::arch::asm!("mfence", "lfence", "rdtsc", "lfence",
+            out("eax") lo, out("edx") hi, options(nostack, preserves_flags));
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
 pub(crate) fn ticks() -> u64 {
     let lo: u32;
     let hi: u32;

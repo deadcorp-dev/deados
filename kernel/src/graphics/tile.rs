@@ -11,6 +11,19 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn texture(words: &[u32]) -> Option<Self> {
+        let request = Self::decode(words)?;
+        matches!(
+            request.tag,
+            abi::LAB_RGBA_TAG
+                | abi::LAB_RGBA_LINEAR_TAG
+                | abi::LAB_PROJECT_TAG
+                | abi::LAB_PROJECT_LINEAR_TAG
+                | abi::LAB_PROJECT_TRUNC_TAG
+        )
+        .then_some(request)
+    }
+
     pub fn decode(words: &[u32]) -> Option<Self> {
         let &[lo, hi, ptr, upper, size] = words else {
             return None;
@@ -48,6 +61,16 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stored_windows_only_accept_rgba_draws() {
+        let mut args = [0, (abi::LAB_RGBA_TAG >> 32) as u32, 4096, 0, 16920];
+        assert!(Request::texture(&args).is_some());
+        assert!(Request::texture(&args[..4]).is_none());
+        args[1] = (abi::LAB_WORDS_TAG >> 32) as u32;
+        args[4] = 16408;
+        assert!(Request::decode(&args).is_some());
+        assert!(Request::texture(&args).is_none());
+    }
     #[test]
     fn exact_frame_for_each_operation() {
         for (tag, bytes) in [

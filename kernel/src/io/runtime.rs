@@ -252,6 +252,9 @@ impl Devices {
             "PCI\\VEN_8086&DEV_0126" if node.service == Some("intelpanel") => {
                 ("Intel HD Graphics (Sandy Bridge LVDS)", "Display")
             }
+            "PCI\\VEN_1AF4&DEV_1050" if node.service == Some("virtiogpu") => {
+                ("VirtIO GPU (2D)", "Display")
+            }
             "DEADOS\\BOOTDISPLAY" => ("BasicDisplay (firmware)", "Display"),
             "DEADOS\\I8042" => ("i8042 keyboard and mouse controller", "System"),
             "DEADOS\\DISK_PARTITION" => ("Disk partition (unmounted)", "Volume"),
@@ -306,6 +309,7 @@ impl Devices {
     pub(crate) fn quiesce(
         &mut self,
         display: &mut Display,
+        memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
         input: &mut Option<Controller>,
         storage: Option<&mut DataVolume>,
         mut paging: Option<&mut PagingDevice>,
@@ -408,8 +412,7 @@ impl Devices {
         }
         self.manager
             .stop(self.display, || {
-                display.shutdown();
-                Ok(())
+                display.shutdown(memory).then_some(()).ok_or(0xc0000185)
             })
             .expect("display quiescence");
         if let Some(fabric) = self.interrupts.as_ref() {

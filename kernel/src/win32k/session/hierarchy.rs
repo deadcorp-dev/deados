@@ -58,6 +58,10 @@ impl Default for Publication {
 }
 
 impl Session<'_> {
+    pub(super) fn clean_frame(&self) -> bool {
+        self.publication.initialized && self.publication.pending.rectangles().is_empty()
+    }
+
     pub(super) fn damage_window(&mut self, w: Window) {
         self.publication.pending.add(self.bounds(w));
     }

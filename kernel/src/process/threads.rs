@@ -438,6 +438,7 @@ impl World {
         // A worker can own the GUI queue while the primary thread waits.
         let primary = self.task(slot).gui_thread == Some(tid);
         let route = if primary { 0 } else { tid.raw() };
+        self.restore_scanout();
         self.gui.retire_queue(self.pids[slot], route);
         self.retire_properties();
         if primary {

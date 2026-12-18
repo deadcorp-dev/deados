@@ -246,6 +246,17 @@ impl<const N: usize> Manager<N> {
         device.failure = Some(Error::Resource);
         Ok(())
     }
+    /// A probe can return no owner after complete rollback even though
+    /// the device is present. This cannot release a failed start's claims.
+    pub fn probe_failure(&mut self, id: DeviceId, status: u32) -> Result<(), Error> {
+        if self.device(id)?.state != State::Absent {
+            return Err(Error::State);
+        }
+        let device = self.devices[id.index].as_mut().unwrap();
+        device.state = State::Failed;
+        device.failure = Some(Error::Driver(status));
+        Ok(())
+    }
     pub fn device(&self, id: DeviceId) -> Result<&Device, Error> {
         if id.domain != self.domain {
             return Err(Error::Identity);
@@ -576,6 +587,10 @@ mod tests {
             Ok(None)
         );
         assert_eq!(manager.device(absent).unwrap().state, State::Absent);
+        assert_eq!(manager.probe_failure(first, 1), Err(Error::State));
+        manager.probe_failure(absent, 0xc0000185).unwrap();
+        assert_eq!(manager.device(absent).unwrap().state, State::Failed);
+        assert_eq!(manager.device(absent).unwrap().failure, Some(Error::Driver(0xc0000185)));
         manager.stop(first, || Ok(())).unwrap();
         assert_eq!(manager.device(first).unwrap().state, State::Stopped);
         assert_eq!(

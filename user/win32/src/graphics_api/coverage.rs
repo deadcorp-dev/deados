@@ -6,6 +6,13 @@ use deados_softgl::Coverage;
 #[path = "activity.rs"]
 mod activity;
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(feature = "reference-coverage", feature = "gen6-coverage"))
+))]
+#[path = "window_cache.rs"]
+mod window_cache;
+
 pub(crate) const GL: u8 = 0;
 pub(crate) const D3D9: u8 = 1;
 #[cfg(target_arch = "x86_64")]
@@ -542,15 +549,21 @@ mod tiles {
         for (dst, v) in frame.rgb.chunks_exact_mut(4).zip(params) {
             dst.copy_from_slice(&v.to_le_bytes());
         }
-        if let Some(source) = texels {
-            let at = core::mem::offset_of!(LabTexture, texels);
-            for (dst, word) in frame.rgb[at..].chunks_exact_mut(4).zip(source) {
-                dst.copy_from_slice(&word.to_le_bytes());
-            }
-        }
         let size = size_of::<LabRenderScene<N>>();
         let request = activity::hardware::Request::default();
-        let n = submit_frame(tag, &mut frame);
+        #[cfg(not(feature = "gen6-coverage"))]
+        let cached = texels.and_then(|source| window_cache::submit(source, tag, &mut frame));
+        #[cfg(feature = "gen6-coverage")]
+        let cached: Option<u64> = None;
+        let n = cached.unwrap_or_else(|| {
+            if let Some(source) = texels {
+                let at = core::mem::offset_of!(LabTexture, texels);
+                for (dst, word) in frame.rgb[at..].chunks_exact_mut(4).zip(source) {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            submit_frame(tag, &mut frame)
+        });
         if n != size as u64 || frame.scene != scene || !(1..(1 << 28)).contains(&frame.sequence) {
             return None;
         }

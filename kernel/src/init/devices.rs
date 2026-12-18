@@ -52,12 +52,25 @@ impl Devices {
         let mut panel_status = None;
         let mut inspection = None;
         let mut gt_base = None;
+        let software = boot.command().split_ascii_whitespace()
+            .any(|arg| matches!(arg, "basic-display" | "verify-boot"));
+        let virtio = if !software && bochs.is_none() && intel.is_none() {
+            crate::drivers::virtgpu::Candidate::probe(inventory, mode)
+        } else {
+            None
+        };
         let (display, display_service) = if let Some(video) = intel {
             let registers = Resource::Memory {
                 start: video.base,
                 bytes: crate::drivers::intel_display::MMIO,
             };
             (manager.discover_pci(video.pci, &[resources[0], registers]).unwrap(), "intelpanel")
+        } else if let Some(video) = virtio {
+            let registers = Resource::Memory {
+                start: video.base,
+                bytes: deados_kernel::graphics::virtio::BAR_BYTES,
+            };
+            (manager.discover_pci(video.pci, &[resources[0], registers]).unwrap(), "virtiogpu")
         } else if let Some(bochs) = bochs {
             (
                 manager.discover_pci(bochs.pci(), &resources).unwrap(),
@@ -126,8 +139,22 @@ impl Devices {
             } else {
                 None
             };
-            Ok(Some(unsafe { Display::claim(mode, screen, bochs, panel) }))
+            let gpu = if let Some(video) = virtio {
+                match unsafe { video.start(boot, mapper, mode, memory) } {
+                    Ok(gpu) => Some(gpu),
+                    Err(reason) => {
+                        bootlog::line(format_args!("deados: VirtIO-GPU skipped: {reason}"));
+                        return Ok(None);
+                    }
+                }
+            } else {
+                None
+            };
+            Ok(Some(unsafe { Display::claim(mode, screen, bochs, panel, gpu) }))
         });
+        if virtio.is_some() && matches!(display_owner, Ok(None)) {
+            manager.probe_failure(display, 0xc0000185).expect("rolled back display");
+        }
         report(&manager, display);
         // Configuration failures precede reservation and device access.
         // Leave the PCI node visible with its failure and bind the fixed
@@ -135,12 +162,12 @@ impl Devices {
         let (display, mut display_owner) = match display_owner {
             Ok(Some(owner)) => (display, owner),
             Ok(None) | Err(Error::Disabled | Error::Configuration)
-                if bochs.is_some() || intel.is_some() => {
+                if bochs.is_some() || intel.is_some() || virtio.is_some() => {
                 let fixed = manager
                     .discover("FIRMWARE\\FRAMEBUFFER\\0", "DEADOS\\BOOTDISPLAY", &resources[..1])
                     .expect("firmware display node");
                 let started = manager.start(fixed, registry, "bootdisplay", || {
-                    Ok(Some(unsafe { Display::claim(mode, screen, None, None) }))
+                    Ok(Some(unsafe { Display::claim(mode, screen, None, None, None) }))
                 });
                 report(&manager, fixed);
                 (fixed, started.expect("configured fallback").expect("fixed display"))
@@ -148,10 +175,11 @@ impl Devices {
             _ => panic!("no configured boot display"),
         };
         display_owner.inspection = inspection;
+        if display_owner.virgl() {
+            manager.describe(display, "VirtIO GPU (VirGL)").expect("active 3D display");
+        }
         // Normal and verbose boots use the same validated graphics path.
         // Leave the firmware-only recovery entry and CPU checkpoint alone.
-        let software = boot.command().split_ascii_whitespace()
-            .any(|arg| matches!(arg, "basic-display" | "verify-boot"));
         if software {
             bootlog::line(format_args!("deados: software graphics requested"));
         } else if let (Some(video), Some(base), true) = (intel, gt_base, display_owner.intel_panel()) {
@@ -238,6 +266,7 @@ impl Devices {
             );
             if bochs.is_some_and(|video| video.pci().address == record.address)
                 || intel.is_some_and(|video| video.pci.address == record.address)
+                || virtio.is_some_and(|video| video.pci.address == record.address)
             {
                 continue;
             }

@@ -42,6 +42,10 @@ impl Channel {
         self.pending.is_some() && self.acquired.is_none()
     }
 
+    pub fn idle(&self) -> bool {
+        self.pending.is_none() && self.acquired.is_none()
+    }
+
     pub fn stalled(&self, now: u64) -> Option<u32> {
         let since = self
             .acquired

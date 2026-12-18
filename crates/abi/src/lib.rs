@@ -1572,7 +1572,7 @@ pub mod graphics {
     pub const PRESENT: u64 = 15;
     pub const FILL: u64 = 16;
     pub const BLIT: u64 = 17;
-    pub const MAX_WORDS: usize = 13;
+    pub const MAX_WORDS: usize = 16;
     pub const CONTEXT_SLOTS: usize = 16;
     pub const CONTEXT_INDEX: u64 = 18;
     pub const QUEUED: u64 = 19;
@@ -1583,6 +1583,49 @@ pub mod graphics {
     pub const TILE_VERSION: u64 = 21;
     pub const RENDER_TILE: u64 = 22;
     pub const TILE_V1: u32 = 1;
+    // Optional immutable 16x16 BGRA8 window. Upload takes the low/high
+    // source pointer, release takes the returned handle. The draw takes
+    // RENDER_TILE's five words followed by the handle, with LabShade input.
+    pub const CREATE_TEXTURE_WINDOW: u64 = 23;
+    pub const RELEASE_TEXTURE_WINDOW: u64 = 24;
+    pub const RENDER_TEXTURE_WINDOW: u64 = 25;
+    // Private opaque triangle lists. A vertex contains clip XYZW and
+    // RGBA as eight binary32 words. Output is BGRX then binary32 depth.
+    pub const TRIANGLE_LIMIT: u64 = 26;
+    pub const DRAW_TRIANGLES: u64 = 27;
+    pub const PRESENT_TRIANGLES: u64 = 28;
+    // Private immutable object geometry. Creation takes vertex pointer,
+    // count and optional UV pointer. Draws replace the vertex pointer
+    // with [handle, 0] and remove the UV pointer from the texture suffix.
+    pub const CREATE_GEOMETRY: u64 = 29;
+    pub const RELEASE_GEOMETRY: u64 = 30;
+    pub const DRAW_GEOMETRY: u64 = 31;
+    pub const PRESENT_GEOMETRY: u64 = 32;
+    // Register the same pixel pointer pair and descriptor used by draws.
+    // With TEXTURE_HANDLE a draw instead takes [image handle, 0, descriptor].
+    pub const CREATE_IMAGE: u64 = 33;
+    pub const RELEASE_IMAGE: u64 = 34;
+    pub const TRIANGLE_SIDE: usize = 512;
+    pub const TRIANGLE_VERTICES: usize = 3072;
+    // Optional lit group table: exclusive vertex end and ten vec4s
+    // (MVP rows, normal rows, light, ambient product, diffuse).
+    pub const TRIANGLE_GROUPS: usize = 8;
+    pub const TRIANGLE_GROUP_WORDS: usize = 41;
+    // The optional UV and RGBA8 pointer pairs precede the dimensions and
+    // sampler flags. With mip filtering the image pointer addresses an
+    // array of u64 pixel pointers ordered from level zero down to 1x1.
+    pub const TRIANGLE_TEXTURE_SIDE: usize = 256;
+    pub const TRIANGLE_TEXTURE_LEVELS: usize = TRIANGLE_TEXTURE_SIDE.ilog2() as usize + 1;
+    pub const TEXTURE_LINEAR: u32 = 1 << 16;
+    pub const TEXTURE_EDGE_S: u32 = 1 << 17;
+    pub const TEXTURE_EDGE_T: u32 = 1 << 18;
+    pub const TEXTURE_MAG_DIFFERENT: u32 = 1 << 19;
+    pub const TEXTURE_MIP_NEAREST: u32 = 1 << 20;
+    pub const TEXTURE_MIP_LINEAR: u32 = 2 << 20;
+    // Keep the original low bytes for small, single-level requests.
+    pub const TEXTURE_WIDTH_256: u32 = 1 << 22;
+    pub const TEXTURE_HEIGHT_256: u32 = 1 << 23;
+    pub const TEXTURE_HANDLE: u32 = 1 << 24;
 }
 // Private PCM transport. Results are zero on refusal, otherwise 1 + padding.
 pub const AUDIO_RENDER: u64 = 95;

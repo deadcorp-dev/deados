@@ -213,6 +213,7 @@ impl World {
                 if address == 0 && size == 0 {
                     return Some(dims);
                 }
+                self.restore_scanout();
                 let bytes = self.display.lab_frame()?.len() as u64;
                 if bytes != size {
                     return None;

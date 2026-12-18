@@ -19,7 +19,7 @@
       },
       "ReleaseVersion": {
         "type": "sz",
-        "data": "0.1.601"
+        "data": "0.1.626"
       },
       "SystemRoot": {
         "type": "sz",
@@ -80,6 +80,11 @@
       "Type": {"type": "dword", "data": 1},
       "Start": {"type": "dword", "data": 0},
       "HardwareID": {"type": "sz", "data": "PCI\\VEN_1234&DEV_1111"}
+    },
+    "CurrentControlSet\\Services\\virtiogpu": {
+      "Type": {"type": "dword", "data": 1},
+      "Start": {"type": "dword", "data": 0},
+      "HardwareID": {"type": "sz", "data": "PCI\\VEN_1AF4&DEV_1050"}
     },
     "CurrentControlSet\\Services\\i8042": {
       "Type": {"type": "dword", "data": 1},

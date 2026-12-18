@@ -1,6 +1,7 @@
 //! Mono scene adapted from Mesa demos 9.0.0, src/xdemos/glxgears.c.
 //! Copyright (C) 1999-2001 Brian Paul. See licenses/mesa-demos/LICENSE.txt.
 //! Rust port with WGL presentation and the original OpenGL display lists.
+extern crate alloc;
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
 use win32::opengl32::*;
 const QUADS: u32 = 7;
@@ -42,7 +43,10 @@ unsafe fn gear(inner: f32, outer: f32, width: f32, teeth: usize) {
     let (base, tip, h) = (outer - 0.35, outer + 0.35, width * 0.5);
     let step = TAU / teeth as f32;
     let da = step * 0.25;
-    let vertex = |[x, y]: [f32; 2], z| unsafe { glVertex3f(x, y, z) };
+    let vertex = |[x, y]: [f32; 2], z| unsafe {
+        glTexCoord2f(x * 0.25 + 0.5, (y + z * 0.5) * 0.25 + 0.5);
+        glVertex3f(x, y, z)
+    };
     let tooth = |a: f32| {
         [
             point(base, a),
@@ -122,6 +126,96 @@ unsafe fn gear(inner: f32, outer: f32, width: f32, teeth: usize) {
         }
         glEnd();
     }
+}
+
+/// Use a repeating brushed checker pattern with a narrow polished edge.
+pub unsafe fn texture(mode: u8) {
+    const TEX: u32 = 0xde1;
+    unsafe {
+        glBindTexture(TEX, 0);
+        if mode == 0 {
+            glDisable(TEX);
+            return;
+        }
+        if mode == 1 {
+            let image: [[u8; 4]; 32 * 32] = core::array::from_fn(|i| {
+                let (x, y) = (i % 32, i / 32);
+                let shade = if x % 8 == 0 || y % 8 == 0 {
+                    255
+                } else if (x / 8 + y / 8) % 2 == 0 {
+                    196
+                } else {
+                    105
+                };
+                [shade, shade, shade, 255]
+            });
+            glTexImage2D(
+                TEX,
+                0,
+                0x8058,
+                32,
+                32,
+                0,
+                0x1908,
+                0x1401,
+                image.as_ptr().cast(),
+            );
+        }
+        let filter = if mode == 1 { 0x2600 } else { 0x2601 };
+        glTexParameteri(TEX, 0x2800, filter);
+        glTexParameteri(TEX, 0x2801, filter);
+        glEnable(TEX);
+    }
+}
+
+/// A fine checker whose mip levels have distinct tints to show changes in LOD.
+pub unsafe fn mipmap(name: &mut u32) -> bool {
+    const TEX: u32 = 0xde1;
+    unsafe {
+        if *name == 0 {
+            let mut pixels = alloc::vec::Vec::new();
+            if pixels.try_reserve_exact(256 * 256).is_err() {
+                return false;
+            }
+            glGenTextures(1, name);
+            if *name == 0 {
+                return false;
+            }
+            glBindTexture(TEX, *name);
+            for level in 0..=8 {
+                let side = 256usize >> level;
+                pixels.clear();
+                let tint = 240 - 18 * level as u8;
+                for y in 0..side {
+                    for x in 0..side {
+                        let shade = if level == 0 && (x ^ y) & 1 == 0 {
+                            60
+                        } else {
+                            tint
+                        };
+                        pixels.push([shade, 255 - shade / 2, 200, 255]);
+                    }
+                }
+                glTexImage2D(
+                    TEX,
+                    level,
+                    0x8058,
+                    side as i32,
+                    side as i32,
+                    0,
+                    0x1908,
+                    0x1401,
+                    pixels.as_ptr().cast(),
+                );
+            }
+            glTexParameteri(TEX, 0x2800, 0x2601);
+            glTexParameteri(TEX, 0x2801, 0x2703);
+        } else {
+            glBindTexture(TEX, *name);
+        }
+        glEnable(TEX);
+    }
+    true
 }
 
 pub unsafe fn init() -> u32 {

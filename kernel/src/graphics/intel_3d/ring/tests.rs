@@ -10,6 +10,46 @@ const BASES: [u32; 5] = [
 const FIRST: u64 = 0x12_ffff_b000;
 
 #[test]
+fn persistent_inputs_survive_replay_and_upload_only_changed_lines() {
+    use super::super::Batch;
+    let tri = [[0, 0], [64 * 256, 0], [0, 64 * 256]];
+    let uv = [[16384, 0, 8192], [0, 16384, 8192], [0; 3]];
+    let mut texels = [0xff112233; 256];
+    let mut plan = canvas::CanvasPlan::shadow(FIRST).unwrap();
+    let mut stage: Canvas = blank_target();
+    let mut resident = [u32::MAX; WORDS];
+    for (i, expected) in [16 * 4096, 14 * 4096, 14 * 4096 + 64, 15 * 4096]
+        .into_iter()
+        .enumerate()
+    {
+        if i == 2 {
+            texels[255] ^= 0x1234;
+        }
+        let case = Case::Batch(Batch::rgba(&tri, &uv, &texels, false).unwrap());
+        plan.advance(FIRST).unwrap();
+        let (used, upload) = plan.stage_upload(&mut stage, case, i == 0, i != 3).unwrap();
+        let mut bytes = 0;
+        upload.ranges(|offset, len| {
+            assert!(offset + len <= size_of::<Canvas>());
+            assert_eq!((offset | len) & 63, 0);
+            assert!(i == 0 || offset >= 4096);
+            let start = offset.max(STATE);
+            let end = (offset + len).min(OUTPUT_OFFSET);
+            if start < end {
+                let words = (start - STATE) / 4..(end - STATE) / 4;
+                resident[words.clone()].copy_from_slice(&stage.state[words]);
+            }
+            bytes += len;
+        });
+        assert_eq!(bytes, expected);
+        assert_eq!(stage.state, resident);
+        stage.state = resident;
+        plan.replay(&mut stage, used).unwrap();
+        plan.check(&stage, case).unwrap();
+    }
+}
+
+#[test]
 fn canvas_retires_then_reuses_the_ring() {
     let mut image: Canvas = blank_target();
     rehearse_canvas(&mut image, FIRST).unwrap();

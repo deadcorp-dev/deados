@@ -1,0 +1,351 @@
+//! One private VirGL input loan and one direct client. A swap captures
+//! the draw, then EndPaint queues it. A restore drains both frame slots
+//! before reading the latest published color or rendering a staged paint.
+use super::{Serial, World, abi};
+use core::fmt::Write;
+#[cfg(feature = "virgl-profile")]
+use deados_kernel::graphics::virtio::cadence::Mark;
+use deados_kernel::{
+    drivers::input::Event,
+    graphics::{
+        device::{Error, Result},
+        virtio::virgl::Readback,
+    },
+    win32k::session::DirectClient,
+};
+
+#[derive(Default)]
+pub(super) struct Scanout {
+    front: Option<DirectClient>,
+    staged: Option<(DirectClient, usize)>,
+    keys: u64,
+    motions: u64,
+    barriers: u64,
+    resources: u64,
+}
+
+impl Scanout {
+    pub(super) fn report(&self) {
+        if self.keys != 0 || self.motions != 0 || self.barriers != 0 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: VirGL input retained_keys={} retained_motion={} barriers={} retained_resources={}",
+                self.keys,
+                self.motions,
+                self.barriers,
+                self.resources
+            );
+        }
+    }
+}
+
+impl World {
+    #[cfg(feature = "virgl-profile")]
+    pub(crate) fn paint_mark(&mut self, owner: u32, window: u32, mark: Mark) {
+        if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.cadence()
+                .mark((owner, window), mark, crate::drivers::clock::stamp);
+        }
+    }
+
+    #[cfg(feature = "virgl-profile")]
+    pub(crate) fn paint_message(&mut self, owner: u32, msg: &abi::Message) {
+        let window = msg.window as u32;
+        match msg.message {
+            0x113 => self.paint_mark(owner, window, Mark::Timer),
+            0x0f => self.paint_mark(owner, window, Mark::Paint),
+            // Interactive redraws can follow a long pause.
+            0x100 | 0x104 => {
+                if let Some(gpu) = self.display.gpu.as_mut() {
+                    gpu.cadence().interrupt((owner, window));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn stage_scanout(
+        &mut self,
+        slot: usize,
+        words: &[u32],
+        retained: bool,
+    ) -> Result<u32> {
+        let &[lo, hi, count, dc, width, height, ref suffix @ ..] = words else {
+            return Err(Error::InvalidParameter);
+        };
+        let count = count as usize;
+        if count == 0
+            || count % 3 != 0
+            || count > abi::graphics::TRIANGLE_VERTICES
+            || Readback::new(width, height).is_none()
+        {
+            return Err(Error::InvalidParameter);
+        }
+        let owner = self.pids[slot];
+        // Visibility can change before EndPaint. Capture once and choose
+        // between a direct blit and a color-only paint at publication.
+        let client = self.gui.paint_client(owner, dc).ok_or(Error::Unsupported)?;
+        if (width, height) != (client.region.width, client.region.height)
+            || !self.display.direct_ready()
+            || self.graphics.usage().pins != 0
+            || self.direct.staged.is_some()
+            || self.direct.front.is_some_and(|old| {
+                old.owner != owner || old.window != client.window || old.region != client.region
+            })
+        {
+            return Err(Error::Busy);
+        }
+        #[cfg(feature = "virgl-profile")]
+        self.paint_mark(owner, client.window, Mark::Capture);
+        let address = u64::from(lo) | (u64::from(hi) << 32);
+        let mut gpu = self.display.gpu.take().ok_or(Error::Unsupported)?;
+        let result = (|| {
+            self.capture_triangles(slot, &mut gpu, address, count, suffix, retained)?;
+            self.direct.staged = Some((client, count));
+            Ok(1)
+        })();
+        self.display.gpu = Some(gpu);
+        #[cfg(feature = "virgl-profile")]
+        if result.is_ok() {
+            self.paint_mark(owner, client.window, Mark::Staged);
+        }
+        result
+    }
+
+    pub(crate) fn end_scanout(&mut self, owner: u32, dc: u32) -> Result<bool> {
+        let Some((client, count)) = self
+            .direct
+            .staged
+            .filter(|(client, _)| client.owner == owner && client.paint == dc)
+        else {
+            // A different paint can force a restore, but it does not
+            // own the deferred draw or its completion status.
+            self.restore_scanout();
+            return Ok(false);
+        };
+        #[cfg(feature = "virgl-profile")]
+        self.paint_mark(owner, client.window, Mark::End);
+        // The previous fence may have failed while this paint was staging.
+        if !self
+            .display
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.supports_triangles())
+        {
+            self.direct.staged = None;
+            return Err(Error::Lost);
+        }
+        if self.compositor.channel.idle()
+            && self.display.direct_ready()
+            && self.gui.direct_client(owner, dc, &self.cursor) == Some(client)
+        {
+            self.direct.staged = None;
+            let r = client.region;
+            let mask = self.cursor.mask(r.x, r.y, r.width, r.height);
+            #[cfg(feature = "virgl-profile")]
+            if let Some(gpu) = self.display.gpu.as_mut() {
+                gpu.cadence().arm((owner, client.window));
+            }
+            if !self
+                .display
+                .gpu
+                .as_mut()
+                .is_some_and(|gpu| gpu.present_client(count, r, mask))
+            {
+                self.direct.front = None;
+                return Err(Error::Lost);
+            }
+            self.direct.front = Some(client);
+            return Ok(true);
+        }
+        // Finish the draw into the writable client, leaving the snapshot
+        // and any cursor underlay intact until normal desktop composition.
+        self.resolve_scanout()?;
+        Ok(false)
+    }
+
+    pub(super) fn service_scanout(&mut self) {
+        if self.direct.front.is_some()
+            && let Some(gpu) = self.display.gpu.as_mut()
+            && !gpu.service_present(false)
+        {
+            self.direct.front = None;
+            self.gui.invalidate_frame();
+        }
+    }
+
+    /// Keep a published image across queue-only input. A staged paint
+    /// shares its region, but must remain separate from the published
+    /// snapshot if a cursor or desktop update needs CPU access.
+    pub(super) fn prepare_scanout_input(&mut self, event: Event) {
+        let Some(client) = self
+            .direct
+            .front
+            .or_else(|| self.direct.staged.map(|s| s.0))
+        else {
+            return;
+        };
+        if !self.display.direct_ready()
+            || !self.compositor.channel.idle()
+            || !self.gui.retain_direct_input(
+                client,
+                &self.cursor,
+                event,
+                self.direct.staged.is_none(),
+            )
+        {
+            self.direct.barriers += 1;
+            self.restore_scanout();
+        }
+    }
+
+    pub(super) fn move_input_cursor(&mut self, dx: i32, dy: i32) {
+        let Some(client) = self.direct.front.filter(|_| self.direct.staged.is_none()) else {
+            let _ = self.cursor.move_relative(&mut self.display, dx, dy);
+            return;
+        };
+        let r = client.region;
+        let Ok((old, new)) = self.cursor.move_direct(&mut self.display, r, dx, dy) else {
+            self.restore_scanout();
+            return;
+        };
+        if !self
+            .display
+            .gpu
+            .as_mut()
+            .is_some_and(|gpu| gpu.move_cursor(r, old.as_ref(), new.as_ref()))
+        {
+            self.restore_scanout();
+            self.gui.invalidate_frame();
+        }
+    }
+
+    pub(super) fn retained_scanout_input(&mut self, event: Event) {
+        if self.direct.front.is_some() && self.display.direct_ready() {
+            match event {
+                Event::Key(_) => self.direct.keys += 1,
+                Event::Pointer(p) if p.dx != 0 || p.dy != 0 => self.direct.motions += 1,
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn sync_cursor_shape(&mut self) -> Result<()> {
+        let shape = self.gui.cursor_shape();
+        if !self.cursor.retained_shape(shape) {
+            // A shape change hides the old glyph and samples the new
+            // underlay, which can include a directly presented frame.
+            self.restore_scanout();
+            self.cursor
+                .set_shape(&mut self.display, shape)
+                .map_err(|_| Error::Lost)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scanout_barrier(&mut self, op: u64, arg: u64) {
+        if self.direct.front.is_none() && self.direct.staged.is_none() {
+            return;
+        }
+        // Permit queries, queued messages and disjoint cursor updates.
+        // Restore before changing geometry, accessing client pixels,
+        // switching graphics clients or returning a borrowed paint DC.
+        if matches!(
+            op,
+            abi::CLOCK
+                | abi::RECEIVE
+                | abi::PEEK_MESSAGE
+                | abi::POST
+                | abi::QUEUE_STATUS
+                | abi::LAST_MESSAGE
+                | abi::WINDOW_INFO
+                | abi::WINDOW_RECT
+                | abi::WINDOW_GEOMETRY
+                | abi::CLIENT_RECT
+                | abi::IS_VISIBLE
+                | abi::SCREEN_DC
+                | abi::GUI_THREAD
+                | abi::INVALIDATE
+                | abi::PAINT_STATE
+                | abi::END_PAINT
+                | abi::GET_FOCUS
+                | abi::FOREGROUND_WINDOW
+                | abi::KEY_STATE
+                | abi::CURSOR_POSITION
+                // Shape changes pass through sync_cursor_shape.
+                | abi::CURSOR_SHAPE
+                | abi::CURSOR_COUNT
+                | abi::CURRENT_OBJECT
+                | abi::WINDOW_PROPERTY
+                | abi::LAST_INPUT_TIME
+                | abi::KEYBOARD_STATE
+                | abi::GET_CAPTURE
+                | abi::ASYNC_KEY_STATE
+                | abi::SCREEN
+                | abi::GET_DC
+                | abi::WINDOW_AT_POINT
+                | abi::CHILD_AT_POINT
+                | abi::ENUM_WINDOWS
+                | abi::POINTER_CAPS
+                | abi::STOCK_OBJECT
+                | abi::IMAGE_BASE
+                | abi::GUI_RESOURCES
+        ) || (op == abi::BEGIN_PAINT && self.direct.staged.is_none())
+        {
+            return;
+        }
+        if op == abi::GRAPHICS {
+            use abi::graphics::*;
+            match arg {
+                PRESENT_TRIANGLES | PRESENT_GEOMETRY => return,
+                // Resident resource changes drain the frame queue but do
+                // not overwrite the published color. A staged draw still
+                // owns the shared input and may reference a released handle.
+                CREATE_GEOMETRY | RELEASE_GEOMETRY | CREATE_IMAGE | RELEASE_IMAGE
+                    if self.direct.staged.is_none() =>
+                {
+                    self.direct.resources += 1;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.restore_scanout();
+    }
+
+    pub(crate) fn restore_scanout(&mut self) {
+        let _ = self.resolve_scanout();
+    }
+
+    fn resolve_scanout(&mut self) -> Result<()> {
+        let front = self.direct.front.take().map(|client| (client, None));
+        let paint = self
+            .direct
+            .staged
+            .take()
+            .map(|(client, n)| (client, Some(n)));
+        for (client, staged) in [front, paint].into_iter().flatten() {
+            #[cfg(feature = "virgl-profile")]
+            if let Some(gpu) = self.display.gpu.as_mut() {
+                gpu.cadence().interrupt((client.owner, client.window));
+            }
+            let copied = self
+                .display
+                .restore_client(client.region, staged, &mut self.cursor)
+                .and_then(|(bytes, start)| {
+                    self.gui.restore_client(client, bytes, staged.is_none())?;
+                    Some(start)
+                });
+            if let Some(start) = copied {
+                if let Some(gpu) = self.display.gpu.as_mut() {
+                    gpu.record(crate::drivers::virtgpu::profile::Stage::RestoreCopy, start);
+                }
+            } else {
+                self.gui.invalidate_frame();
+                let _ = writeln!(Serial::emergency(), "deados: VirGL client restore failed");
+                return Err(Error::Lost);
+            }
+        }
+        Ok(())
+    }
+}

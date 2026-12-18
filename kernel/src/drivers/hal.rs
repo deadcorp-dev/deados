@@ -1,6 +1,8 @@
 //! Boot-owned translated MMIO and pinned coherent DMA resources.
 //! Devices below 4 GiB use the kernel window; higher devices use a permanent
 //! kernel aperture. Both are shared by every root.
+mod pages;
+pub(crate) use pages::Pages;
 use core::{
     marker::PhantomData,
     mem::{align_of, size_of},

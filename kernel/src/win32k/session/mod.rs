@@ -14,6 +14,7 @@ mod hierarchy;
 pub use hierarchy::{Fragment, Frame, Scene};
 mod placement;
 mod presentation;
+pub use presentation::DirectClient;
 mod queue;
 mod pointer;
 mod shell;
@@ -560,6 +561,168 @@ mod tests {
             // latest composed pixel rather than stale scanout.
             cursor.move_relative(&mut display, 10, 0).unwrap();
             assert_eq!(display.read(160, 120), Some(0x3a6ea5));
+        });
+    }
+
+    #[test]
+    fn direct_client_requires_exclusive_paint_and_restores_both_generations() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            gui.show(1, w, 5).unwrap();
+            let dc = gui.acquire_dc(1, w).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert!(gui.direct_client(1, dc, &cursor).is_none());
+            let paint = gui.acquire_paint_dc(1, w).unwrap();
+            assert!(gui.direct_client(2, dc, &cursor).is_none());
+            let client = gui.direct_client(1, dc, &cursor).unwrap();
+            assert_eq!(client.paint, paint);
+            let n = (client.region.width * client.region.height * 4) as usize;
+            assert!(gui.restore_client(client, &[0; 1], true).is_none());
+            gui.restore_client(client, &std::vec![0x11; n], true).unwrap();
+            gui.restore_client(client, &std::vec![0x22; n], false).unwrap();
+            gui.invalidate_frame();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(30, 50), Some(0x111111));
+            assert!(gui.release_dc(1, paint).unwrap());
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(30, 50), Some(0x222222));
+            let other = window(gui, 2, 45);
+            gui.show(2, other, 5).unwrap();
+            gui.present(&mut display, &mut cursor);
+            gui.acquire_paint_dc(1, w).unwrap();
+            assert!(gui.direct_client(1, dc, &cursor).is_none());
+        });
+    }
+
+    #[test]
+    fn composed_gpu_paint_preserves_the_snapshot_cursor_and_covering_window() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            gui.show(1, w, 5).unwrap();
+            let dc = gui.acquire_dc(1, w).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            let before = display.read(30, 50);
+            cursor.move_relative(&mut display, -130, -70).unwrap();
+            assert!(gui.paint_client(1, dc).is_none());
+            let paint = gui.acquire_paint_dc(1, w).unwrap();
+            assert!(gui.paint_client(2, dc).is_none());
+            let client = gui.paint_client(1, dc).unwrap();
+            assert!(gui.direct_client(1, dc, &cursor) == Some(client));
+            let r = client.region;
+            assert!(cursor.mask(r.x, r.y, r.width, r.height).is_some());
+            assert_eq!(client.paint, paint);
+            let nested = gui.acquire_paint_dc(1, w).unwrap();
+            assert!(gui.paint_client(1, dc).is_none());
+            assert!(!gui.release_dc(1, nested).unwrap());
+
+            let other = window(gui, 2, 45);
+            gui.show(2, other, 5).unwrap();
+            assert!(gui.paint_client(1, dc) == Some(client));
+            let bytes = (client.region.width * client.region.height * 4) as usize;
+            let pixels = std::vec![0x6a; bytes];
+            assert!(gui.restore_client(client, &pixels[1..], false).is_none());
+            gui.restore_client(client, &pixels, false).unwrap();
+            gui.present(&mut display, &mut cursor);
+            let covered = display.read(55, 50);
+            cursor.move_relative(&mut display, 130, 70).unwrap();
+            assert_eq!(display.read(30, 50), before);
+            assert!(gui.direct_client(1, dc, &cursor).is_none());
+            cursor.move_relative(&mut display, -130, -70).unwrap();
+            assert!(gui.finish_scanout(1, paint, Ok(false)).unwrap().0);
+            assert!(gui.paint_client(1, dc).is_none());
+            assert!(gui.restore_client(client, &pixels, false).is_none());
+            gui.present(&mut display, &mut cursor);
+            cursor.move_relative(&mut display, 130, 70).unwrap();
+            assert_eq!(display.read(30, 50), Some(0x6a6a6a));
+            assert_ne!(covered, Some(0x6a6a6a));
+            assert_eq!(display.read(55, 50), covered);
+            gui.destroy(2, other).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(55, 50), Some(0x6a6a6a));
+        });
+    }
+
+    #[test]
+    fn failed_gpu_paint_retires_the_snapshot_and_reports_dc_lifetime() {
+        for private in [false, true] {
+            session(|gui| {
+                let w = window(gui, 1, 20);
+                let slot = gui.index(1, w).unwrap();
+                gui.windows[slot].as_mut().unwrap().own_dc = private;
+                gui.show(1, w, 5).unwrap();
+                let mut display = RecordingScanout::new();
+                let mut cursor = Cursor::new(320, 240).unwrap();
+                gui.present(&mut display, &mut cursor);
+                assert!(gui.clean_frame());
+                let dc = gui.acquire_paint_dc(1, w).unwrap();
+                let lost = Err(crate::graphics::device::Error::Lost);
+                assert_eq!(gui.finish_scanout(1, dc, lost), Ok((false, private)));
+                assert!(!gui.clean_frame());
+                assert!(gui.windows[slot].unwrap().paint_snapshot.is_none());
+                assert_eq!(gui.window_from_dc(1, dc).is_ok(), private);
+                let next = gui.acquire_paint_dc(1, w).unwrap();
+                assert_eq!(next == dc, private);
+                assert_eq!(gui.finish_dc(1, next, true), Ok((true, private)));
+            });
+        }
+    }
+
+    #[test]
+    fn overlapping_cursor_motion_requires_a_clean_published_client() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            gui.show(1, w, 5).unwrap();
+            let dc = gui.acquire_dc(1, w).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            let paint = gui.acquire_paint_dc(1, w).unwrap();
+            let client = gui.direct_client(1, dc, &cursor).unwrap();
+            assert!(!gui.finish_scanout(1, paint, Ok(true)).unwrap().0);
+            let clear = |gui: &Session<'_>, cursor: &Cursor, event| {
+                gui.retain_direct_input(client, cursor, event, false)
+            };
+            assert!(clear(gui, &cursor, key()));
+            assert!(clear(gui, &cursor, pointer(i16::MAX, i16::MIN, 0)));
+            assert!(!clear(gui, &cursor, pointer(1, 1, 1)));
+            assert!(!clear(gui, &cursor, Event::Lost(crate::drivers::input::Channel::Mouse)));
+            let Event::Pointer(mut p) = pointer(0, 0, 0) else { unreachable!() };
+            p.y_overflow = true;
+            assert!(!clear(gui, &cursor, Event::Pointer(p)));
+            let (x, y) = cursor.position();
+            let r = client.region;
+            let right = (r.x + r.width) as i16 - x as i16;
+            let dy = y as i16 - r.y as i16;
+            assert!(clear(gui, &cursor, pointer(right + 21, dy, 0)));
+            assert!(!clear(gui, &cursor, pointer(right + 20, dy, 0)));
+            assert!(!clear(gui, &cursor, pointer(right - 1, dy, 0)));
+
+            assert!(gui.retain_direct_input(client, &cursor, pointer(right - 1, dy, 0), true));
+            assert!(!gui.retain_direct_input(client, &cursor, pointer(right - 1, dy, 1), true));
+
+            // A staged paint cannot supply the old cursor underlay.
+            let (dx, dy) = (i32::from(right - 1), -i32::from(dy));
+            cursor.move_relative(&mut display, dx, dy).unwrap();
+            assert!(!clear(gui, &cursor, pointer(i16::MAX, 0, 0)));
+            assert!(gui.retain_direct_input(client, &cursor, pointer(i16::MAX, 0, 0), true));
+            assert!(clear(gui, &cursor, key()));
+            assert_eq!(cursor.move_relative(&mut display, -dx, -dy).unwrap(), (x, y));
+
+            gui.capture = w;
+            assert!(!clear(gui, &cursor, pointer(0, 0, 0)));
+            gui.capture = 0;
+            gui.buttons = 1;
+            assert!(!clear(gui, &cursor, pointer(0, 0, 0)));
+            gui.buttons = 0;
+            gui.drag = Some((w, 0, 0));
+            assert!(!clear(gui, &cursor, pointer(1, 1, 0)));
+            gui.drag = None;
+            gui.invalidate_frame();
+            assert!(!clear(gui, &cursor, key()));
         });
     }
 

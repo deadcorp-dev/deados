@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::CoverageSource;
 use crate::texture::SampleUse;
+mod lists;
 
 #[derive(Default)]
 pub struct Surface {
@@ -16,6 +17,7 @@ pub struct Surface {
     stencil: Vec<u8>,
     stencil_stride: usize,
     pub(super) coverage: CoverageSource,
+    batch: lists::Batch,
 }
 
 // Texture and renderbuffer rows start at the lower left, whereas
@@ -323,7 +325,7 @@ impl Surface {
         if (w, h) == (self.width, self.height) {
             return true;
         }
-        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        if self.batch.collecting || w == 0 || h == 0 || w > 4096 || h > 4096 {
             return false;
         }
         let n = w * h;
@@ -579,11 +581,16 @@ impl Surface {
         }
     }
     pub(super) fn polygon(&mut self, input: &[Vertex], ctx: &Context, source: Vertex) {
+        if self.object_pending() {
+            for i in 2..input.len() {
+                self.batch
+                    .push([input[0], input[i - 1], input[i]], ctx.flat, source);
+            }
+            return;
+        }
         let planes = if ctx.flags & CLIP == 0 { 6 } else { 7 };
         let n = input.len();
-        if n <= 4
-            && (0..planes).all(|plane| input.iter().all(|v| v.distance(plane) >= 0.))
-        {
+        if n <= 4 && (0..planes).all(|plane| input.iter().all(|v| v.distance(plane) >= 0.)) {
             let mut a = [Vertex::default(); 4];
             a[..n].copy_from_slice(input);
             self.emit_projected(&mut a[..n], ctx, source);
@@ -675,6 +682,10 @@ impl Surface {
     }
 
     fn triangle(&mut self, mut tri: [Vertex; 3], ctx: &Context, source: Vertex) {
+        if self.batch.collecting {
+            self.batch.push(tri, ctx.flat, source);
+            return;
+        }
         // RGB storage is top down, reversing the sign of front faces.
         let cross = |a: Vertex, b: Vertex, c: Vertex| {
             (b.p[0] - a.p[0]) * (c.p[1] - a.p[1]) - (b.p[1] - a.p[1]) * (c.p[0] - a.p[0])
@@ -877,11 +888,7 @@ impl Surface {
         use crate::simd::F4;
         let late = exe.is_some_and(|p| p.writes_depth());
         let mut runner = exe.filter(|_| samples.is_none()).and_then(|e| e.runner());
-        let geometry = Triangle {
-            tri: &tri,
-            dx,
-            dy,
-        };
+        let geometry = Triangle { tri: &tri, dx, dy };
         let draw_slot = if !self.offscreen() {
             ctx.state.draw.iter().position(|&mode| mode != 0)
         } else {
@@ -931,7 +938,11 @@ impl Surface {
 
         // Fast specialized opaque default-framebuffer paths (no offscreen FBO,
         // alpha test, stencil, blending, partial color mask, or occlusion query).
-        if fast_opaque && coverage.is_none() && samples.is_none() && colors.is_none() && exe.is_none()
+        if fast_opaque
+            && coverage.is_none()
+            && samples.is_none()
+            && colors.is_none()
+            && exe.is_none()
         {
             let width = self.width;
             let az = a.p[2];
@@ -1002,9 +1013,9 @@ impl Surface {
                         } else {
                             0.
                         };
-                        let [uv0, uv1, reference, scale] =
-                            (F4::from([q0, q1, q2, 1.]) / F4::from([den, den, den, u + v + w]))
-                                .array();
+                        let [uv0, uv1, reference, scale] = (F4::from([q0, q1, q2, 1.])
+                            / F4::from([den, den, den, u + v + w]))
+                        .array();
                         let rho = if needs_fp {
                             let uvuv = F4::from([uv0, uv1, uv0, uv1]);
                             let g = ((d01 - uvuv * d2) * twh * area4) / F4::splat(den);
@@ -1020,7 +1031,7 @@ impl Surface {
                                 + b_rgba * F4::splat(v)
                                 + c_rgba * F4::splat(w))
                                 * F4::splat(scale))
-                                .array()
+                            .array()
                         };
                         let color = t.apply([uv0, uv1], rho, base_color, reference);
                         if depth_write {
@@ -1122,11 +1133,10 @@ impl Surface {
                     }
                     let (u, v, w) = (u0 * aw, v0 * bw, w0 * cw);
                     let scale = F4::splat(1. / (u + v + w));
-                    let rgb = ((a_rgb * F4::splat(u)
-                        + b_rgb * F4::splat(v)
-                        + c_rgb * F4::splat(w))
-                        * scale)
-                        .array();
+                    let rgb =
+                        ((a_rgb * F4::splat(u) + b_rgb * F4::splat(v) + c_rgb * F4::splat(w))
+                            * scale)
+                            .array();
                     if depth_write {
                         self.depth[at] = depth;
                     }
@@ -1311,7 +1321,7 @@ impl Surface {
                             + F4::from(m) * F4::splat(v)
                             + F4::from(n) * F4::splat(w))
                             * F4::splat(scale))
-                            .array();
+                        .array();
                         if !frag_grads {
                             return (val, [0.; 4], [0.; 4]);
                         }

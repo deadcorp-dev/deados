@@ -51,17 +51,31 @@ fn main() {
         let base = scene::init();
         assert_ne!(base, 0);
         scene::reshape(300, 300);
-        scene::draw(base, 0., 20., 30.);
-        assert_eq!(glGetError(), 0);
-        let mut rgb = vec![0u8; 300 * 300 * 3];
-        glReadPixels(0, 0, 300, 300, 0x1907, 0x1401, rgb.as_mut_ptr());
-        assert_eq!(glGetError(), 0);
-        assert_ne!(SwapBuffers(dc), 0);
-        let mut data = b"P6\n300 300\n255\n".to_vec();
-        for row in rgb.chunks(900).rev() {
-            data.extend(row)
+        let mut mipmap = 0;
+        for (mode, file) in [
+            (0, "gl-reference"),
+            (1, "gl-nearest"),
+            (2, "gl-linear"),
+            (3, "gl-mipmap"),
+        ] {
+            if mode == 3 {
+                assert!(scene::mipmap(&mut mipmap));
+            } else {
+                scene::texture(mode);
+            }
+            scene::draw(base, 0., 20., 30.);
+            assert_eq!(glGetError(), 0);
+            let mut rgb = vec![0u8; 300 * 300 * 3];
+            glReadPixels(0, 0, 300, 300, 0x1907, 0x1401, rgb.as_mut_ptr());
+            assert_eq!(glGetError(), 0);
+            assert_ne!(SwapBuffers(dc), 0);
+            let mut data = b"P6\n300 300\n255\n".to_vec();
+            for row in rgb.chunks(900).rev() {
+                data.extend(row)
+            }
+            std::fs::write(format!("target/{file}.ppm"), data).unwrap();
         }
-        std::fs::write("target/gl-reference.ppm", data).unwrap();
+        glDeleteTextures(1, &mipmap);
         glDeleteLists(base, 3);
         assert_eq!(glGetError(), 0);
         assert_ne!(wglMakeCurrent(null_mut(), null_mut()), 0);

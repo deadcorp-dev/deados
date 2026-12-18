@@ -2,6 +2,20 @@
 //! composed independently, including when a window moves off the screen.
 use deados_abi::Rect;
 
+/// Opaque pixels of the currently displayed software cursor, clipped
+/// to the client. Bit zero of each row is at client-relative x.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CursorMask {
+    pub x: u32,
+    pub y: u32,
+    pub rows: [u32; Self::SIDE],
+    pub white: [u32; Self::SIDE],
+}
+
+impl CursorMask {
+    pub const SIDE: usize = 21;
+}
+
 const LIMIT: usize = deados_abi::compositor::MAX_DAMAGE;
 
 #[derive(Default)]

@@ -30,7 +30,7 @@ impl World {
             rgb: [0; 64 * 64 * 3],
         };
         self.display
-            .render_offscreen(Case::Batch(batch), &mut frame)?;
+            .render_offscreen(self.pids[slot], Case::Batch(batch), &mut frame)?;
         self.write(slot, address, &frame).ok()?;
         Some(size)
     }
@@ -85,43 +85,69 @@ impl World {
             rgb: [0; 64 * 64 * 4],
         };
         self.display
-            .render_offscreen(Case::Batch(batch), &mut frame)?;
+            .render_offscreen(self.pids[slot], Case::Batch(batch), &mut frame)?;
         self.write(slot, address, &frame).ok()?;
         Some(size)
     }
 
     #[inline(never)]
-    fn render_rgba(&mut self, slot: usize, address: u64, cursor: u64) -> Option<u64> {
+    pub(super) fn render_rgba(
+        &mut self,
+        slot: usize,
+        address: u64,
+        cursor: u64,
+        window: Option<(u32, u64)>,
+    ) -> Option<u64> {
         use deados_kernel::graphics::intel_3d::{Batch, Case};
         let size = size_of::<abi::LabRgbaCanvas>() as u64;
         let input = address.checked_add(core::mem::offset_of!(abi::LabRgbaCanvas, rgb) as u64)?;
-        let texture = self.read::<abi::LabTexture>(slot, input).ok()?;
+        let captured;
+        let shade = if window.is_some() {
+            captured = None;
+            self.read::<abi::LabShade>(slot, input).ok()?
+        } else {
+            let texture = self.read::<abi::LabTexture>(slot, input).ok()?;
+            captured = Some(texture.texels);
+            texture.shade
+        };
+        self.prepare_user_write(slot, address, size).ok()?;
+        let texels = if let Some((id, ticket)) = window {
+            use deados_kernel::graphics::memory::gpu::Kind;
+            let (
+                Kind::Texture {
+                    width: 16,
+                    height: 16,
+                    levels: 1,
+                },
+                _,
+                bytes,
+            ) = self.gpu.view(self.pids[slot], id, ticket).ok()?
+            else {
+                return None;
+            };
+            // SAFETY: Pages starts at a page boundary. All bit patterns
+            // are valid u32s, and this immutable borrow ends before retire.
+            let bytes: &[u8; 1024] = bytes.try_into().ok()?;
+            unsafe { &*bytes.as_ptr().cast::<[u32; 256]>() }
+        } else {
+            captured.as_ref()?
+        };
         let linear = cursor == abi::LAB_RGBA_LINEAR_TAG;
         let batch = if matches!(
             cursor,
             abi::LAB_PROJECT_LINEAR_TAG | abi::LAB_PROJECT_TRUNC_TAG
         ) {
             Batch::projected_linear(
-                &texture.shade.points,
-                &texture.shade.planes,
-                &texture.texels,
+                &shade.points,
+                &shade.planes,
+                texels,
                 cursor == abi::LAB_PROJECT_TRUNC_TAG,
             )
         } else if cursor == abi::LAB_PROJECT_TAG {
-            Batch::projected(
-                &texture.shade.points,
-                &texture.shade.planes,
-                &texture.texels,
-            )
+            Batch::projected(&shade.points, &shade.planes, texels)
         } else {
-            Batch::rgba(
-                &texture.shade.points,
-                &texture.shade.planes,
-                &texture.texels,
-                linear,
-            )
+            Batch::rgba(&shade.points, &shade.planes, texels, linear)
         }?;
-        self.prepare_user_write(slot, address, size).ok()?;
         let mut frame = abi::LabRgbaCanvas {
             frequency: self.clock.frequency(),
             ticks: 0,
@@ -140,7 +166,7 @@ impl World {
             rgb: [0; 4096 * 4 + 512],
         };
         self.display
-            .render_offscreen(Case::Batch(batch), &mut frame)?;
+            .render_offscreen(self.pids[slot], Case::Batch(batch), &mut frame)?;
         self.write(slot, address, &frame).ok()?;
         Some(size)
     }
@@ -165,7 +191,7 @@ impl World {
                     | abi::LAB_PROJECT_TRUNC_TAG
             ) && size == size_of::<abi::LabRgbaCanvas>() as u64 =>
             {
-                self.render_rgba(slot, address, cursor)
+                self.render_rgba(slot, address, cursor, None)
             }
             _ if matches!(
                 cursor,
@@ -209,7 +235,8 @@ impl World {
                     scene,
                     rgb: [0; 32 * 32 * 3],
                 };
-                self.display.render_offscreen(case, &mut frame)?;
+                self.display
+                    .render_offscreen(self.pids[slot], case, &mut frame)?;
                 self.write(slot, address, &frame).ok()?;
                 Some(size)
             }

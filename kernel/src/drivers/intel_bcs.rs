@@ -62,14 +62,19 @@ impl Blitter {
         Ok(Self(engine, render))
     }
 
+    pub(crate) fn retire(&mut self, pid: u32) {
+        self.1.retire(pid);
+    }
+
     pub(crate) fn draw(
         &mut self,
+        pid: u32,
         case: deados_kernel::graphics::intel_3d::Case,
         rgb: &mut [u8],
     ) -> Option<Result<u32, &'static str>> {
         // A discarded tile yields no frame. Only a transport or verification
         // fault retires the shared blitter in the display owner.
-        self.1.draw(&mut self.0, case, rgb).transpose()
+        self.1.draw(&mut self.0, pid, case, rgb).transpose()
     }
 
     pub(crate) fn sequence(&self) -> u64 {

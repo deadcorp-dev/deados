@@ -22,13 +22,13 @@ pub(super) const GUI_FONT: GdiObject = GdiObject {
 
 #[derive(Clone, Copy)]
 pub(super) struct DeviceContext {
-    id: u32,
+    pub(super) id: u32,
     pub owner: u32,
     pub window: u32,
     pub menu: bool,
     created_display: bool,
     private: bool,
-    outer: bool,
+    pub(super) outer: bool,
     pub painting: bool,
     pub dirty: bool,
     pub font: u32,
@@ -241,6 +241,31 @@ impl Session<'_> {
         dc: u32,
         end_paint: bool,
     ) -> Result<(bool, bool), Error> {
+        self.finish_dc_inner(owner, dc, end_paint, false)
+    }
+
+    /// EndPaint must retire the snapshot and tell USER whether the DC
+    /// survived, even if a GPU fence failed. Only a completed client
+    /// copy or an ordinary GDI paint requests desktop publication.
+    pub fn finish_scanout(
+        &mut self,
+        owner: u32,
+        dc: u32,
+        result: crate::graphics::device::Result<bool>,
+    ) -> Result<(bool, bool), Error> {
+        if result.is_err() {
+            self.invalidate_frame();
+        }
+        self.finish_dc_inner(owner, dc, true, result != Ok(false))
+    }
+
+    fn finish_dc_inner(
+        &mut self,
+        owner: u32,
+        dc: u32,
+        end_paint: bool,
+        skip_publication: bool,
+    ) -> Result<(bool, bool), Error> {
         let index = self.dc_index(owner, dc)?;
         let context = self.contexts[index].unwrap();
         if context.created_display {
@@ -277,14 +302,14 @@ impl Session<'_> {
         } else {
             context.dirty && (context.menu || w.paint_snapshot.is_none())
         };
-        if context.painting && publish {
+        if context.painting && publish && !skip_publication {
             // Damage recorded during painting may already have been
             // consumed while composing the old snapshot.
             let window = *w;
             self.damage_window(window);
         }
         self.reap_deleted_fonts();
-        Ok((publish, context.private))
+        Ok((publish && !skip_publication, context.private))
     }
     pub fn release_screen_dc(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
         let index = self.dc_index(owner, dc)?;

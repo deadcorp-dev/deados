@@ -14,6 +14,32 @@ pub(in crate::graphics) const PAIRS: usize = 5;
 pub const PAGES: usize = PAIRS * 2;
 pub const BYTES: usize = PAGES * PAGE as usize;
 pub const OUTPUT_OFFSET: usize = core::mem::offset_of!(Backing, color);
+const STATE: usize = core::mem::offset_of!(Backing, state);
+
+/// Only the relocated state page (including vertex and sampler inputs)
+/// is immutable to the GPU. Ring, commands, targets, guards and completion
+/// are always reset. Skip the status page after the first publication.
+pub struct Upload {
+    changed: u64,
+    first: bool,
+    end: usize,
+}
+
+impl Upload {
+    pub fn ranges(&self, mut write: impl FnMut(usize, usize)) {
+        let mut start = if self.first { 0 } else { PAGE as usize };
+        for line in 0..64 {
+            if self.changed & (1 << line) == 0 {
+                let end = STATE + line * 64;
+                if start < end {
+                    write(start, end - start);
+                }
+                start = end + 64;
+            }
+        }
+        write(start, self.end - start);
+    }
+}
 pub const FENCE_OFFSET: usize = core::mem::offset_of!(Backing, sync) + super::FINAL_SLOT * 64;
 pub const CANVAS_FENCE: usize = core::mem::offset_of!(Canvas, sync) + super::FINAL_SLOT * 64;
 const CANARY: u32 = 0xa5a5_a5a5;
@@ -197,6 +223,39 @@ impl<const P: usize> Plan<P> {
         let used = self.prepare(b, &Probe::for_draw(case, self.generation))?;
         b.status.fill(0);
         Ok(used)
+    }
+
+    /// The caller retains the staging state across draws. Reuse requires
+    /// the same owner, unchanged mappings and verified prior completion.
+    pub fn stage_upload<const N: usize>(
+        &self,
+        b: &mut Backing<N>,
+        case: Case,
+        first: bool,
+        reuse: bool,
+    ) -> Result<(usize, Upload), Error> {
+        let old = b.state;
+        let used = self.stage(b, case)?;
+        let mut changed = u64::MAX;
+        if reuse && !first {
+            for (i, (a, b)) in old
+                .chunks_exact(16)
+                .zip(b.state.chunks_exact(16))
+                .enumerate()
+            {
+                if a == b {
+                    changed &= !(1 << i);
+                }
+            }
+        }
+        Ok((
+            used,
+            Upload {
+                changed,
+                first,
+                end: P * PAGE as usize,
+            },
+        ))
     }
 
     fn prepare<const N: usize>(&self, b: &mut Backing<N>, probe: &Probe) -> Result<usize, Error> {

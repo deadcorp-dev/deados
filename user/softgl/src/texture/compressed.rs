@@ -81,7 +81,7 @@ impl Context {
         if bytes as usize != len {
             return self.error(INVALID_VALUE);
         }
-        let levels = &mut self.textures.active_mut().levels;
+        let levels = &mut self.textures.edit().levels;
         if let Some(at) = offset {
             let Some(Some(im)) = levels.get_mut(n) else {
                 return self.error(INVALID_OPERATION);

@@ -9,6 +9,7 @@ pub enum Kind {
     StandardVga = 2,
     BasicRender = 3,
     IntelGen6 = 4,
+    VirtioGpu = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

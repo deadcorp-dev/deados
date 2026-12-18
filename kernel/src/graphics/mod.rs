@@ -11,6 +11,7 @@ pub mod render;
 pub mod scheduler;
 pub mod surface;
 pub mod tile;
+pub mod virtio;
 
 #[cfg(test)]
 mod tests;

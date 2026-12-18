@@ -6,6 +6,8 @@ use crate::{
     process::desktop::World,
 };
 use core::fmt::Write;
+#[cfg(feature = "virgl-profile")]
+use deados_kernel::graphics::virtio::cadence::Mark;
 use deados_abi as abi;
 use deados_kernel::{memory::Access, objects::Handle};
 /// One thread owns desktop input. Additional queues can dispatch posted
@@ -65,6 +67,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         return Err(());
     }
     let a = frame.rdx;
+    world.scanout_barrier(op, a);
     let b = frame.r8;
     let c = frame.r9;
     if matches!(
@@ -250,7 +253,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             } else {
                 u64::from(world.gui.show_cursor(owner, a != 0).map_err(|_| ())? as u32)
             };
-            world.cursor.set_shape(&mut world.display, world.gui.cursor_shape()).map_err(|_| ())?;
+            world.sync_cursor_shape().map_err(|_| ())?;
             result
         }
         abi::MOUSE_TRACKING => {
@@ -664,6 +667,8 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         abi::POINTER_CAPS => world.pointer_caps(),
         // USER32 can identify a fixed scanout separately from its active
         // desktop dimensions. A programmable adapter has no fixed target.
+        abi::SCREEN if a == 2 && world.display.virgl() => 3,
+        abi::SCREEN if a == 2 && world.display.virtio_gpu() => 2,
         abi::SCREEN if a == 2 => u64::from(world.display.intel_panel()),
         abi::SCREEN if a == abi::SCREEN_DIAGNOSTICS => {
             if c != size_of::<abi::DisplayDiagnostics>() as u64 || b & 3 != 0 || b == 0 {
@@ -826,8 +831,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             } else {
                 world.scheduler.current_context_mut().unwrap().auxiliary_queue = true;
             }
+            #[cfg(feature = "virgl-profile")]
+            if route == 0 && !peek && let Some(gpu) = world.display.gpu.as_mut() {
+                gpu.cadence().receive(owner, crate::drivers::clock::stamp);
+            }
             if let Some(message) = world.gui.read_thread_message(owner, route, filter, !peek || filter.flags & 1 != 0) {
                 world.write(slot, a, &message)?;
+                #[cfg(feature = "virgl-profile")]
+                if !peek || filter.flags & 1 != 0 {
+                    world.paint_message(owner, &message);
+                }
                 world.scheduler.current_context_mut().unwrap().record_message(&message);
                 u64::from(peek || message.message != 0x12)
             } else if peek {
@@ -856,16 +869,29 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             }
             1
         }
-        abi::BEGIN_PAINT => world
-            .gui
-            .acquire_paint_dc(owner, a as u32)
-            .map_err(|_| ())? as u64,
+        abi::BEGIN_PAINT => {
+            #[cfg(feature = "virgl-profile")]
+            world.paint_mark(owner, a as u32, Mark::Begin);
+            let dc = world.gui.acquire_paint_dc(owner, a as u32).map_err(|_| ())?;
+            #[cfg(feature = "virgl-profile")]
+            world.paint_mark(owner, a as u32, Mark::Acquired);
+            u64::from(dc)
+        }
         abi::END_PAINT | abi::RELEASE_DC => {
             let painting = op == abi::END_PAINT;
-            let (publish, retained) = world.gui
-                .finish_dc(owner, b as u32, painting).map_err(|_| ())?;
+            let dc = b as u32;
+            let (publish, retained) = if painting {
+                let result = world.end_scanout(owner, dc);
+                world.gui.finish_scanout(owner, dc, result)
+            } else {
+                world.gui.finish_dc(owner, dc, false)
+            }.map_err(|_| ())?;
             if publish {
                 world.present_desktop();
+            }
+            #[cfg(feature = "virgl-profile")]
+            if painting {
+                world.paint_mark(owner, a as u32, Mark::Finished);
             }
             if painting && crate::init::trace_gui() {
                 let _ = writeln!(
@@ -881,9 +907,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             world.gui.release_screen_dc(owner, u32::try_from(b).map_err(|_| ())?).map_err(|_| ())?;
             1
         }
-        abi::SCREEN_DC if a == 3 => world.gui
-            .window_from_dc(owner, u32::try_from(b).map_err(|_| ())?)
-            .map_err(|_| ())?.ok_or(())? as u64,
+        abi::SCREEN_DC if a == 3 => {
+            let window = world.gui
+                .window_from_dc(owner, u32::try_from(b).map_err(|_| ())?)
+                .map_err(|_| ())?.ok_or(())?;
+            #[cfg(feature = "virgl-profile")]
+            world.paint_mark(owner, window, Mark::DcLookup);
+            u64::from(window)
+        }
         abi::DELETE_DISPLAY_DC => {
             world.gui.delete_display_dc(owner, u32::try_from(a).map_err(|_| ())?).map_err(|_| ())?;
             1
@@ -1038,12 +1069,17 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             .gui
             .text_color(owner, a as u32, b as u32)
             .map_err(|_| ())? as u64,
-        abi::PAINT_STATE => u64::from(
-            world
-                .gui
-                .paint_state(owner, u32::try_from(a).map_err(|_| ())?, b)
-                .map_err(|_| ())?,
-        ),
+        abi::PAINT_STATE => {
+            let window = u32::try_from(a).map_err(|_| ())?;
+            let full = world.gui.paint_state(owner, window, b).map_err(|_| ())?;
+            #[cfg(feature = "virgl-profile")]
+            match b {
+                1 => world.paint_mark(owner, window, Mark::Invalidate),
+                2 => world.paint_mark(owner, window, Mark::Validated),
+                _ => {}
+            }
+            u64::from(full)
+        }
         abi::REPARENT => {
             let previous = world
                 .gui

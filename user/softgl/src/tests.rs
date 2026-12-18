@@ -1,4 +1,5 @@
 use super::{Command::*, Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Surface};
+mod display_list;
 mod feedback;
 mod mapping;
 mod shader;
@@ -130,6 +131,190 @@ fn restart_closes_each_line_loop_before_the_next_fetch() {
     }
     assert!(other.pixels().iter().any(|&p| p != 0));
     assert_eq!(s.pixels(), other.pixels());
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn lit_lists_keep_object_vertices_and_replay_saved_transforms_and_materials() {
+    let (mut c, mut s) = target();
+    for cap in [0xb44, 0xb50, 0x4000, 0xb71, 0xba1] {
+        c.submit(&mut s, Enable(cap, true));
+    }
+    let id = c.gen_lists(2);
+    for (n, color) in [[1., 0., 0., 1.], [0., 1., 0., 1.]].into_iter().enumerate() {
+        c.new_list(id + n as u32, 0x1300);
+        for cmd in [
+            Material(0x404, 0x1602, color),
+            Shade(0x1d00),
+            Begin(4),
+            Normal([1., 0., 0.]),
+            Vertex([-0.5, -1., 0.]),
+            Vertex([0.5, -1., 0.]),
+            Normal([0., 0., 2.]),
+            Vertex([0., 1., 0.]),
+            End,
+        ] {
+            c.submit(&mut s, cmd);
+        }
+        c.end_list();
+    }
+    s.set_list_renderer(16, 36, |v, _, _, groups, _, _| {
+        assert_eq!(&v[..3], &v[3..]);
+        assert_eq!(
+            v[0].map(f32::from_bits),
+            [-0.5, -1., 0., 1., 0., 0., 2., 0.]
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!([groups[0][0], groups[1][0]], [3, 6]);
+        assert_eq!(
+            [groups[0][4], groups[1][4]].map(f32::from_bits),
+            [-0.5, 0.5]
+        );
+        false
+    });
+    c.submit(&mut s, Translate([-0.5, 0., 0.]));
+    assert!(c.submit_grouped(&mut s, Call(id)));
+    for cmd in [Push, Translate([1., 0., 0.]), Call(id + 1), Pop] {
+        assert!(c.submit_grouped(&mut s, cmd));
+    }
+    assert!(s.present_lists(&c, |v, _, _, g, _| v.len() == 6 && g.len() == 2));
+    s.finish_list_batch(&mut c);
+    assert_eq!(s.pixels()[8 * 16 + 4], 0xff0000);
+    assert_eq!(s.pixels()[8 * 16 + 12], 0x00ff00);
+    c.submit(&mut s, Enable(0xba1, false));
+    s.set_list_renderer(16, 36, |_, _, _, groups, _, _| {
+        assert!(groups.is_empty());
+        false
+    });
+    c.submit(&mut s, Call(id));
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn display_list_merges_nearest_samples_and_replays_rejected_draws() {
+    let (mut c, mut s) = target();
+    c.submit(&mut s, Enable(0xb71, true));
+    let id = c.gen_lists(1);
+    c.new_list(id, 0x1300);
+    triangle(&mut c, &mut s, 0., [1., 0., 0.]);
+    c.end_list();
+    s.set_list_renderer(16, 36, |v, size, _, _, _, out| {
+        assert_eq!(size, [16, 16]);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].map(f32::from_bits), [-1., 1., 0., 1., 1., 0., 0., 1.]);
+        out[256..].fill(1f32.to_bits());
+        out[136] = 0xff001122;
+        out[256 + 136] = 0.5f32.to_bits();
+        true
+    });
+    c.submit(&mut s, Call(id));
+    assert_eq!(s.pixels()[136], 0x1122);
+    assert_eq!(s.depth_at(8, 7), 0.5);
+    triangle(&mut c, &mut s, -0.5, [0., 1., 0.]);
+    c.submit(&mut s, Call(id));
+    assert_eq!(s.pixels()[136], 0xff00);
+    s.set_list_renderer(16, 36, |_, _, _, _, _, out| {
+        out.fill(u32::MAX);
+        true
+    });
+    c.submit(&mut s, Clear(0x4100));
+    c.submit(&mut s, Call(id));
+    assert_eq!(s.pixels()[136], 0xff0000);
+    s.set_list_renderer(16, 36, |_, _, _, _, _, _| {
+        panic!("scissor must bypass batching")
+    });
+    c.submit(&mut s, Enable(0xc11, true));
+    c.submit(&mut s, Call(id));
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn direct_swap_keeps_back_buffer_until_full_clear_or_cpu_access() {
+    let (mut c, mut s) = target();
+    c.submit(&mut s, Enable(0xb71, true));
+    let id = c.gen_lists(1);
+    c.new_list(id, 0x1300);
+    triangle(&mut c, &mut s, 0., [1., 0., 0.]);
+    c.end_list();
+    s.set_list_renderer(16, 36, |_, _, _, _, _, _| {
+        panic!("full clear needs no readback")
+    });
+    assert!(c.submit_grouped(&mut s, Call(id)));
+    assert!(s.present_lists(&c, |v, size, _, _, _| v.len() == 3 && size == [16, 16]));
+    assert!(!c.submit_grouped(&mut s, Clear(0x4100)));
+    s.set_list_renderer(16, 36, |_, _, _, _, _, _| false);
+    assert!(c.submit_grouped(&mut s, Call(id)));
+    assert!(s.present_lists(&c, |_, _, _, _, _| true));
+    c.submit(&mut s, Clear(0x100));
+    assert_eq!(s.pixels()[136], 0xff0000);
+    assert!(c.submit_grouped(&mut s, Call(id)));
+    assert!(!s.present_lists(&c, |_, _, _, _, _| panic!("existing color must survive")));
+    s.finish_list_batch(&mut c);
+    c.submit(&mut s, Clear(0x4000));
+    assert!(c.submit_grouped(&mut s, Call(id)));
+    assert!(!s.present_lists(&c, |_, _, _, _, _| panic!("existing depth must survive")));
+    s.finish_list_batch(&mut c);
+    assert_eq!(s.depth_at(8, 7), 0.5);
+}
+
+#[test]
+fn grouped_lists_keep_transforms_and_resolve_packed_samples_once() {
+    let (mut c, mut s) = target();
+    assert!(s.resize(13, 11));
+    c.submit(&mut s, Enable(0xb71, true));
+    let id = c.gen_lists(1);
+    c.new_list(id, 0x1300);
+    triangle(&mut c, &mut s, 0., [1., 0., 0.]);
+    c.end_list();
+    s.set_list_renderer(16, 36, |v, size, _, _, _, out| {
+        assert_eq!(size, [13, 11]);
+        assert_eq!(out.len(), 2 * 143);
+        assert_eq!(v.len(), 6);
+        assert_eq!(v[0][2], 0f32.to_bits());
+        assert_eq!(v[3][2], (-0.5f32).to_bits());
+        out[143..].fill(1f32.to_bits());
+        out[142] = 0xff778899;
+        out[143 + 142] = 0.25f32.to_bits();
+        true
+    });
+    for cmd in [Call(id), Push, Translate([0., 0., -0.5]), Call(id), Pop] {
+        assert!(c.submit_grouped(&mut s, cmd));
+    }
+    assert!(!s.resize(16, 16));
+    s.finish_list_batch(&mut c);
+    assert_eq!(s.pixels()[142], 0x778899);
+    assert_eq!(s.depth_at(12, 0), 0.25);
+    assert!(s.resize(16, 16));
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn grouped_lists_split_at_capacity_and_replay_before_incompatible_work() {
+    let (mut c, mut s) = target();
+    c.submit(&mut s, Enable(0xb71, true));
+    let id = c.gen_lists(2);
+    c.new_list(id, 0x1300);
+    triangle(&mut c, &mut s, 0., [1., 0., 0.]);
+    c.end_list();
+    c.new_list(id + 1, 0x1300);
+    c.submit(&mut s, Clear(0x4100));
+    c.end_list();
+    s.set_list_renderer(16, 36, |v, _, _, _, _, out| {
+        assert!(matches!(v.len(), 12 | 3));
+        out.fill(u32::MAX);
+        false
+    });
+    for _ in 0..4 {
+        assert!(c.submit_grouped(&mut s, Call(id)));
+    }
+    assert_eq!(s.pixels()[136], 0xff0000);
+    assert!(c.submit_grouped(&mut s, Call(id)));
+    assert!(!c.submit_grouped(&mut s, Call(id + 1)));
+    assert_eq!(s.pixels()[136], 0);
+    assert_eq!(s.depth_at(8, 7), 1.);
+    assert!(c.submit_grouped(&mut s, Call(id)));
+    assert!(!c.submit_grouped(&mut s, Enable(0xc11, true)));
+    assert_eq!(s.pixels()[136], 0xff0000);
     assert_eq!(c.take_error(), 0);
 }
 

@@ -1,10 +1,8 @@
 //! Core names are PE exports. WGL extension lookup remains separate.
+pub(super) use super::wgl::command;
 use super::wgl::{current, resize};
 use deados_softgl::Command;
 mod legacy;
-pub(super) fn command(cmd: Command) {
-    current(|c, s| c.submit(s, cmd))
-}
 unsafe fn vector(name: u32, supported: u32, p: *const f32, cmd: impl FnOnce([f32; 4]) -> Command) {
     current(|c, s| {
         // Other parameter names can describe shorter vectors.
@@ -116,11 +114,11 @@ pub unsafe extern "system" fn glEndList() {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glDeleteLists(id: u32, count: i32) {
-    current(|c, _| c.delete_lists(id, count))
+    super::wgl::delete_objects(|c| c.delete_lists(id, count))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glGetError() -> u32 {
-    current(|c, _| c.take_error())
+    super::wgl::take_error()
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glGetString(name: u32) -> *const u8 {

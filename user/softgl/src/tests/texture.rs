@@ -3,6 +3,186 @@ use crate::{Command::*, Fixed as State, INVALID_ENUM, INVALID_OPERATION, INVALID
 const TEX: u32 = 0xde1;
 
 #[test]
+fn image_handles_follow_content_mips_and_object_lifetime() {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static RELEASED: AtomicU32 = AtomicU32::new(0);
+    fn release(id: u32) {
+        assert_eq!(RELEASED.fetch_or(1 << id, Relaxed) & (1 << id), 0);
+    }
+    let (mut c, mut s) = target();
+    let retain = |c: &crate::Context, id: u32| {
+        c.textures
+            .list_texture(&[])
+            .unwrap()
+            .retain_image(|| Some(id), release)
+    };
+    c.bind_texture(TEX, 7);
+    c.image(TEX, 0, 0x8058, [2, 2], 0, |_, _| [128; 4]);
+    c.parameter(TEX, 0x2801, 0x2600);
+    assert_eq!(retain(&c, 0), None);
+    assert_eq!(retain(&c, 1), Some(1));
+    c.parameter(TEX, 0x2801, 0x2601);
+    c.parameter(TEX, 0x2802, 0x812f);
+    assert_eq!(retain(&c, 2), Some(1));
+    c.generate_mipmap(&mut s, TEX);
+    c.parameter(TEX, 0x2801, 0x2700);
+    assert_eq!(retain(&c, 2), Some(2));
+    c.parameter(TEX, 0x2801, 0x2703);
+    assert_eq!(retain(&c, 3), Some(2));
+    c.parameter(TEX, 0x2801, 0x2601);
+    assert_eq!(retain(&c, 3), Some(3));
+    c.sub_image(TEX, 1, [0, 0], [1, 1], |_, _| [19; 4]);
+    assert_eq!(RELEASED.load(Relaxed), 14);
+    c.parameter(TEX, 0x2801, 0x2703);
+    assert_eq!(c.textures.list_texture(&[]).unwrap().levels[1][0], [19; 4]);
+    assert_eq!(retain(&c, 4), Some(4));
+    let serial = c.textures.serial(7).unwrap();
+    c.textures.attached_mut(serial, 0).unwrap().pixels[0] = [1; 4];
+    assert_eq!(retain(&c, 5), Some(5));
+    c.delete_texture(7);
+    assert_eq!(RELEASED.load(Relaxed), 62);
+    c.bind_texture(TEX, 7);
+    c.parameter(TEX, 0x2801, 0x2601);
+    c.image(TEX, 0, 0x8058, [2, 2], 0, |_, _| [128; 4]);
+    assert_eq!(retain(&c, 6), Some(6));
+    for id in [8, 9] {
+        c.bind_texture(TEX, id);
+        c.parameter(TEX, 0x2801, 0x2600);
+        c.image(TEX, 0, 0x8058, [1, 1], 0, |_, _| [20; 4]);
+        assert_eq!(retain(&c, id), Some(id));
+    }
+    assert_eq!(RELEASED.load(Relaxed), 126);
+    c.bind_texture(TEX, 8);
+    assert_eq!(retain(&c, 10), Some(8));
+    assert_eq!(c.take_error(), 0);
+    drop(c);
+    assert_eq!(RELEASED.load(Relaxed), 126 | (1 << 8) | (1 << 9));
+}
+
+#[test]
+fn list_sampler_requires_complete_mips_and_preserves_filters() {
+    let (mut c, _) = target();
+    c.parameter(TEX, 0x2800, 0x2601);
+    c.image(TEX, 0, 0x8058, [7, 3], 0, |_, _| [1; 4]);
+    c.image(TEX, 1, 0x8058, [3, 1], 0, |_, _| [2; 4]);
+    assert!(c.textures.list_texture(&[]).is_none());
+    c.image(TEX, 2, 0x8058, [1, 1], 0, |_, _| [3; 4]);
+    for filter in 0x2700..=0x2703 {
+        c.parameter(TEX, 0x2801, filter);
+        let t = c.textures.list_texture(&[]).unwrap();
+        assert_eq!(t.linear, filter & 1 != 0);
+        assert!(t.mag_linear);
+        assert_eq!(t.mip_linear, Some(filter & 2 != 0));
+        assert_eq!(t.levels.map(|s| s.len()), [21, 3, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(t.levels[2][0], [3; 4]);
+    }
+    c.image(TEX, 1, 0x8058, [2, 1], 0, |_, _| [2; 4]);
+    assert!(c.textures.list_texture(&[]).is_none());
+    c.parameter(TEX, 0x2801, 0x2600);
+    let t = c.textures.list_texture(&[]).unwrap();
+    assert_eq!(t.mip_linear, None);
+    assert!(t.levels[1].is_empty());
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn linear_immediate_batch_resolves_before_disabling_texture() {
+    let (mut c, mut s) = target();
+    c.image(TEX, 0, 0x8051, [128, 1], 0, |_, _| [64, 32, 16, 0]);
+    c.parameter(TEX, 0x2801, 0x2601);
+    c.parameter(TEX, 0x2803, 0x812f);
+    c.submit(&mut s, Enable(0xb71, true));
+    c.submit(&mut s, Enable(TEX, true));
+    s.set_list_renderer(16, 36, |v, _, texture, _, _, out| {
+        let t = texture.unwrap();
+        assert!(t.linear);
+        assert_eq!(t.clamp, [false, true]);
+        assert_eq!(t.size, [128, 1]);
+        assert_eq!(t.coords.len(), v.len());
+        assert_eq!(t.levels[0][127], [64, 32, 16, 255]);
+        out[256..].fill(1f32.to_bits());
+        out[136] = 0x112233;
+        out[256 + 136] = 0.5f32.to_bits();
+        true
+    });
+    for cmd in [
+        Begin(4),
+        Vertex([-1., -1., 0.]),
+        Vertex([1., -1., 0.]),
+        Vertex([0., 1., 0.]),
+        End,
+    ] {
+        assert!(c.submit_grouped(&mut s, cmd));
+    }
+    assert!(!c.submit_grouped(&mut s, Enable(TEX, false)));
+    assert_eq!(s.pixels()[136], 0x112233);
+    assert_eq!(s.depth_at(8, 7), 0.5);
+    c.image(TEX, 0, 0x8051, [257, 1], 0, |_, _| [255; 4]);
+    c.submit(&mut s, Enable(TEX, true));
+    assert!(!c.submit_grouped(&mut s, Begin(4)));
+    c.submit(&mut s, End);
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn textured_batch_preserves_coords_and_replays_after_rejection() {
+    let (mut c, mut s) = target();
+    c.image(TEX, 0, 0x8058, [2, 2], 0, |x, y| {
+        [x as u8 * 255, y as u8 * 255, 0, 255]
+    });
+    c.parameter(TEX, 0x2801, 0x2600);
+    c.parameter(TEX, 0x2800, 0x2600);
+    c.parameter(TEX, 0x2802, 0x812f);
+    c.submit(&mut s, Enable(0xb71, true));
+    c.submit(&mut s, Enable(TEX, true));
+    s.set_list_renderer(16, 36, |_, _, texture, _, _, _| {
+        let t = texture.unwrap();
+        assert_eq!(t.size, [2, 2]);
+        assert_eq!(t.levels[0][1], [255, 0, 0, 255]);
+        assert_eq!(t.clamp, [true, false]);
+        assert!(!t.linear);
+        false
+    });
+    let triangle = |q| {
+        [
+            Begin(4),
+            Tex([0.75 * q, 0.25 * q, 0., q]),
+            Vertex([-1., -1., 0.]),
+            Vertex([1., -1., 0.]),
+            Vertex([0., 1., 0.]),
+            End,
+        ]
+    };
+    let id = c.gen_lists(1);
+    c.new_list(id, 0x1300);
+    for cmd in triangle(1.) {
+        c.submit(&mut s, cmd);
+    }
+    c.end_list();
+    assert!(c.submit_grouped(&mut s, Call(id)));
+    assert!(s.present_lists(&c, |_, _, t, _, _| {
+        t.unwrap().coords == [[0.75f32.to_bits(), 0.25f32.to_bits()]; 3]
+    }));
+    s.finish_list_batch(&mut c);
+    assert_eq!(s.pixels()[136], 0xff0000);
+    c.submit(&mut s, Clear(0x4100));
+    s.set_list_renderer(16, 36, |_, _, _, _, _, _| {
+        panic!("projective coordinates require replay")
+    });
+    for cmd in triangle(2.) {
+        assert!(c.submit_grouped(&mut s, cmd));
+    }
+    assert!(!s.present_lists(&c, |_, _, _, _, _| panic!("projective present")));
+    s.finish_list_batch(&mut c);
+    assert_eq!(s.pixels()[136], 0xff0000);
+    for min in 0x2700..=0x2703 {
+        c.parameter(TEX, 0x2801, min);
+        assert!(!c.submit_grouped(&mut s, Call(id)));
+    }
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
 fn scissor_restricts_lines_and_normal_transform_handles_nonuniform_scale() {
     let (mut c, mut s) = target();
     for cmd in [

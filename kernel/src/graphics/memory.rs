@@ -5,6 +5,8 @@ use super::{
     surface::{Layout, Rect, Surface},
 };
 
+pub mod gpu;
+
 pub trait Pool<B> {
     /// Return exclusive page-aligned resident storage, or no loan on failure.
     fn reserve(&mut self, pages: usize) -> Option<B>;

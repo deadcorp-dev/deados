@@ -1,66 +1,75 @@
 //! The BSP owns the engine, allocator and desktop for the duration of a
 //! dispatch. No user pointer or mutable window reference escapes capture.
-use super::{Display, PhysicalMemory, Serial, Session, World, physical};
+use super::{Display, PhysicalMemory, Serial, Session, World};
+use crate::drivers::hal::Pages;
+use crate::drivers::virtgpu::profile::{Stage, Start};
 use core::fmt::Write;
 use deados_abi::graphics as op;
-use deados_kernel::{
-    graphics::{
-        device::{Error, Graphics, Result},
-        memory::Pool,
-        render::{Blit, RasterOp},
-        scheduler::{Command, Presenter},
-        surface::{Format, Layout, Rect},
-    },
-    memory::FrameRun,
+use deados_kernel::graphics::{
+    device::{Error, Graphics, Result},
+    memory::{Pool, gpu},
+    render::{Blit, RasterOp},
+    scheduler::{Command, Presenter},
+    surface::{Format, Layout, Rect},
 };
 
 pub(super) type Engine = Graphics<Pages>;
-pub(super) struct Pages(FrameRun);
+pub(super) type Resources = gpu::Resources<Pages>;
 
-impl AsRef<[u8]> for Pages {
-    fn as_ref(&self) -> &[u8] {
-        // SAFETY: this loan owns every page, below the direct-window limit.
-        unsafe {
-            core::slice::from_raw_parts(
-                physical::window::<u8>(self.0.address()),
-                self.0.pages() * 4096,
-            )
-        }
-    }
-}
-impl AsMut<[u8]> for Pages {
-    fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: there are no device or userspace aliases of the run.
-        unsafe {
-            core::slice::from_raw_parts_mut(
-                physical::window::<u8>(self.0.address()),
-                self.0.pages() * 4096,
-            )
-        }
-    }
-}
-impl Pool<Pages> for PhysicalMemory<'_> {
-    fn reserve(&mut self, pages: usize) -> Option<Pages> {
-        let run = self.allocate_run(pages).ok()?;
-        if run
-            .address()
-            .checked_add(run.pages() as u64 * 4096)
-            .is_none_or(|end| end > deados_kernel::memory::MANAGED_BYTES)
+/// Checkpoint only. Exercise the real frame allocator without giving the
+/// device a table, a user pointer or any of the test pages.
+pub(crate) fn check_gpu_memory(memory: &mut PhysicalMemory<'_>) -> Result<()> {
+    let before = memory.statistics().free_pages;
+    let mut resources = Resources::new(16 * 4096, 4 * 4096);
+    let mut pending = None;
+    let result = (|| {
+        let texture = resources.create(
+            memory,
+            1,
+            gpu::Kind::Texture {
+                width: 16,
+                height: 16,
+                levels: 5,
+            },
+        )?;
+        let indices = resources.create(memory, 1, gpu::Kind::Index16 { count: 3 })?;
+        resources.upload(1, texture, 1360, &[1, 2, 3, 4])?;
+        let ticket = resources.pin(1, &[texture, indices])?;
+        pending = Some(ticket);
+        let (_, address, data) = resources.view(1, texture, ticket)?;
+        let mut directory = [0; 1024];
+        let mut tables: Pages = Pool::reserve(memory, 1).ok_or(Error::NoMemory)?;
+        let staged = resources.stage_tables(1, ticket, &mut tables, &mut directory);
+        let entries = tables.as_ref();
+        let valid = directory[(address >> 22) as usize] & 1 != 0
+            && entries[0] & 1 != 0
+            && entries[4..8] == [0; 4]
+            && entries[8] & 1 != 0
+            && entries[..4] != entries[8..12];
+        Pool::release(memory, tables);
+        if staged? != 1
+            || !valid
+            || data[1360..] != [1, 2, 3, 4]
+            || resources.view(2, texture, ticket).is_ok()
         {
-            self.release_run(run)
-                .expect("unpublished graphics allocation");
-            return None;
+            return Err(Error::Lost);
         }
-        // Initialize raw storage before lending out even a shared byte slice.
-        unsafe {
-            core::ptr::write_bytes(physical::window::<u8>(run.address()), 0, pages * 4096);
+        resources.destroy(memory, 1, texture)?;
+        if memory.statistics().free_pages + 2 != before
+            || resources.view(1, texture, ticket).is_ok()
+        {
+            return Err(Error::Lost);
         }
-        Some(Pages(run))
+        Ok(())
+    })();
+    resources.terminate(memory, 1);
+    if let Some(ticket) = pending {
+        resources.retire(memory, 1, ticket)?;
     }
-    fn release(&mut self, pages: Pages) {
-        self.release_run(pages.0)
-            .expect("exclusive graphics allocation");
+    if before != memory.statistics().free_pages {
+        return Err(Error::Lost);
     }
+    result
 }
 
 struct Desktop<'a> {
@@ -129,6 +138,12 @@ impl World {
 
     pub(super) fn retire_graphics(&mut self, slot: usize) {
         let owner = self.pids[slot];
+        self.display.retire_render_state(owner);
+        if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.release_geometry(owner, None);
+            gpu.release_image(owner, None);
+        }
+        self.gpu.terminate(&mut self.memory, owner);
         let count = self.graphics.handle_count(owner);
         if count == 0 {
             return;
@@ -158,14 +173,293 @@ impl World {
             *dst = u32::from_le_bytes(bytes.try_into().unwrap());
         }
         let words = &words[..input.len() / 4];
-        let result = if code == op::RENDER_TILE {
-            self.render_tile(slot, words)
-        } else {
-            self.request(self.pids[slot], code, words)
+        let result = match code {
+            op::CREATE_IMAGE | op::RELEASE_IMAGE => self.image_buffer(slot, code, words),
+            op::CREATE_GEOMETRY | op::RELEASE_GEOMETRY => self.geometry_buffer(slot, code, words),
+            op::PRESENT_TRIANGLES | op::PRESENT_GEOMETRY => {
+                self.stage_scanout(slot, words, code == op::PRESENT_GEOMETRY)
+            }
+            op::DRAW_TRIANGLES | op::DRAW_GEOMETRY => {
+                self.draw_triangles(slot, words, code == op::DRAW_GEOMETRY)
+            }
+            op::RENDER_TILE => self.render_tile(slot, words),
+            op::CREATE_TEXTURE_WINDOW | op::RELEASE_TEXTURE_WINDOW | op::RENDER_TEXTURE_WINDOW => {
+                self.texture_window(slot, code, words)
+            }
+            _ => self.request(self.pids[slot], code, words),
         };
         match result {
             Ok(value) => u64::from(value),
             Err(error) => u64::from(status(error)) << 32,
+        }
+    }
+
+    // The scanout barrier resolves a staged paint before any registration
+    // can overwrite capture scratch or any release can unpin a range.
+    fn geometry_buffer(&mut self, slot: usize, code: u64, words: &[u32]) -> Result<u32> {
+        let owner = self.pids[slot];
+        let mut gpu = self.display.gpu.take().ok_or(Error::Unsupported)?;
+        let result = (|| {
+            if code == op::RELEASE_GEOMETRY {
+                let &[id] = words else {
+                    return Err(Error::InvalidParameter);
+                };
+                return (gpu.release_geometry(owner, Some(id)) == 1)
+                    .then_some(0)
+                    .ok_or(Error::InvalidHandle);
+            }
+            if !gpu.supports_triangles() {
+                return Err(Error::Unsupported);
+            }
+            let &[lo, hi, count, ref rest @ ..] = words else {
+                return Err(Error::InvalidParameter);
+            };
+            let coords = match *rest {
+                [] => None,
+                [u, v] => Some(pair(u, v)),
+                _ => return Err(Error::InvalidParameter),
+            };
+            let count = count as usize;
+            // The BSP owns the renderer until the handle is published.
+            // Check quota before touching either client stream.
+            if !gpu.can_register(owner) {
+                return Err(Error::NoMemory);
+            }
+            let start = Start::now();
+            let (vertices, uv) = gpu
+                .geometry_input(count, coords.is_some())
+                .ok_or(Error::InvalidParameter)?;
+            self.capture_user(slot, pair(lo, hi), vertices)
+                .map_err(|_| Error::Access)?;
+            if let Some(ptr) = coords {
+                self.capture_user(slot, ptr, uv)
+                    .map_err(|_| Error::Access)?;
+            }
+            let handle = gpu.register_geometry(owner, count, coords.is_some());
+            if !gpu.supports_triangles() {
+                return Err(Error::Lost);
+            }
+            let handle = handle.ok_or(Error::InvalidParameter)?;
+            gpu.record(Stage::Geometry, start);
+            Ok(handle)
+        })();
+        self.display.gpu = Some(gpu);
+        result
+    }
+
+    fn image_buffer(&mut self, slot: usize, code: u64, words: &[u32]) -> Result<u32> {
+        use deados_kernel::graphics::virtio::virgl::Texture;
+        let owner = self.pids[slot];
+        let mut gpu = self.display.gpu.take().ok_or(Error::Unsupported)?;
+        let result = (|| match (code, words) {
+            (op::RELEASE_IMAGE, [id]) => (gpu.release_image(owner, Some(*id)) == 1)
+                .then_some(0)
+                .ok_or(Error::InvalidHandle),
+            (op::CREATE_IMAGE, [lo, hi, flags]) => {
+                if !gpu.supports_triangles() {
+                    return Err(Error::Unsupported);
+                }
+                let t = Texture::decode(*flags).ok_or(Error::InvalidParameter)?;
+                let start = Start::now();
+                let dest = gpu.image_input(owner, t).ok_or(Error::NoMemory)?;
+                self.capture_image(slot, t, pair(*lo, *hi), dest)?;
+                let id = gpu.register_image(owner, t).ok_or(Error::Lost)?;
+                gpu.record(Stage::Image, start);
+                Ok(id)
+            }
+            _ => Err(Error::InvalidParameter),
+        })();
+        self.display.gpu = Some(gpu);
+        result
+    }
+
+    fn capture_image(
+        &self,
+        slot: usize,
+        t: deados_kernel::graphics::virtio::virgl::Texture,
+        pixels: u64,
+        image: &mut [u8],
+    ) -> Result<()> {
+        // Snapshot the table once, then capture each complete level.
+        // No client pointers survive the syscall or reach the device.
+        let mut table = [0; op::TRIANGLE_TEXTURE_LEVELS * 8];
+        if t.mipmapped() {
+            let n = (t.last() as usize + 1) * 8;
+            self.capture_user(slot, pixels, &mut table[..n])
+                .map_err(|_| Error::Access)?;
+        } else {
+            table[..8].copy_from_slice(&pixels.to_le_bytes());
+        }
+        let mut offset = 0;
+        for ((w, h), ptr) in t.levels().zip(table.chunks_exact(8)) {
+            let end = offset + (w * h * 4) as usize;
+            self.capture_user(
+                slot,
+                u64::from_le_bytes(ptr.try_into().unwrap()),
+                &mut image[offset..end],
+            )
+            .map_err(|_| Error::Access)?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture_triangles(
+        &self,
+        slot: usize,
+        gpu: &mut crate::drivers::virtgpu::Gpu,
+        address: u64,
+        count: usize,
+        suffix: &[u32],
+        retained: bool,
+    ) -> Result<()> {
+        use deados_kernel::graphics::virtio::virgl::Texture;
+        let start = Start::now();
+        let buffer = if retained {
+            Some((
+                self.pids[slot],
+                u32::try_from(address).map_err(|_| Error::InvalidHandle)?,
+            ))
+        } else {
+            None
+        };
+        let (suffix, matrices, groups) = match suffix {
+            [prefix @ .., lo, hi, n]
+                if prefix.is_empty() || prefix.len() == if retained { 3 } else { 5 } =>
+            {
+                if !(1..=op::TRIANGLE_GROUPS).contains(&(*n as usize)) {
+                    return Err(Error::InvalidParameter);
+                }
+                (prefix, pair(*lo, *hi), *n as usize)
+            }
+            _ if retained => return Err(Error::InvalidParameter),
+            _ => (suffix, 0, 0),
+        };
+        let (flags, coords, pixels) = match *suffix {
+            [] => (None, 0, 0),
+            [lo, hi, flags] if retained => (Some(flags), 0, pair(lo, hi)),
+            [u, v, lo, hi, flags] if !retained => (Some(flags), pair(u, v), pair(lo, hi)),
+            _ => return Err(Error::InvalidParameter),
+        };
+        let mut handle = None;
+        let texture = if let Some(flags) = flags {
+            if flags & op::TEXTURE_HANDLE != 0 {
+                let id = u32::try_from(pixels).map_err(|_| Error::InvalidHandle)?;
+                handle = Some((self.pids[slot], id));
+            }
+            Some(Texture::decode(flags & !op::TEXTURE_HANDLE).ok_or(Error::InvalidParameter)?)
+        } else {
+            None
+        };
+        let (vertices, uv, constants, image) = gpu
+            .input(count, texture, groups, buffer, handle)
+            .ok_or(Error::InvalidParameter)?;
+        for (src, dst) in [(address, vertices), (coords, uv), (matrices, constants)] {
+            if !dst.is_empty() {
+                self.capture_user(slot, src, dst)
+                    .map_err(|_| Error::Access)?;
+            }
+        }
+        if let Some(t) = texture
+            && handle.is_none()
+        {
+            self.capture_image(slot, t, pixels, image)?;
+        }
+        gpu.valid(count)
+            .then_some(())
+            .ok_or(Error::InvalidParameter)?;
+        gpu.record(Stage::Capture, start);
+        Ok(())
+    }
+
+    fn draw_triangles(&mut self, slot: usize, words: &[u32], retained: bool) -> Result<u32> {
+        use deados_kernel::graphics::virtio::virgl::Readback;
+        let &[
+            lo,
+            hi,
+            count,
+            dst,
+            upper,
+            size,
+            width,
+            height,
+            ref suffix @ ..,
+        ] = words
+        else {
+            return Err(Error::InvalidParameter);
+        };
+        let rect = Readback::new(width, height).ok_or(Error::InvalidParameter)?;
+        let count = count as usize;
+        if count == 0
+            || count > op::TRIANGLE_VERTICES
+            || count % 3 != 0
+            || size as usize != 2 * rect.plane_bytes()
+        {
+            return Err(Error::InvalidParameter);
+        }
+        // The BSP owns the display until this synchronous dispatch returns.
+        // Keep the loan local so the VM helpers can borrow the caller's space.
+        let mut gpu = self.display.gpu.take().ok_or(Error::Unsupported)?;
+        let result = (|| {
+            if !gpu.supports_triangles() {
+                return Err(Error::Unsupported);
+            }
+            self.capture_triangles(slot, &mut gpu, pair(lo, hi), count, suffix, retained)?;
+            let address = pair(dst, upper);
+            let start = Start::now();
+            self.prepare_user_write(slot, address, size.into())
+                .map_err(|_| Error::Access)?;
+            gpu.record(Stage::Map, start);
+            let planes = gpu.draw(count, rect).ok_or(Error::Lost)?;
+            let start = Start::now();
+            let space = self.task(slot).space.as_ref().unwrap();
+            for (index, plane) in planes.into_iter().enumerate() {
+                let offset = (index * rect.plane_bytes()) as u64;
+                crate::arch::physical::write_user(space, address + offset, plane)
+                    .map_err(|_| Error::Access)?;
+            }
+            gpu.record(Stage::Copy, start);
+            Ok(size)
+        })();
+        self.display.gpu = Some(gpu);
+        result
+    }
+
+    fn texture_window(&mut self, slot: usize, code: u64, words: &[u32]) -> Result<u32> {
+        let owner = self.pids[slot];
+        let kind = gpu::Kind::Texture {
+            width: 16,
+            height: 16,
+            levels: 1,
+        };
+        match (code, words) {
+            (op::RELEASE_TEXTURE_WINDOW, [id]) => {
+                self.gpu.destroy(&mut self.memory, owner, *id)?;
+                Ok(0)
+            }
+            _ if !self.display.tile_renderer() => Err(Error::Unsupported),
+            (op::CREATE_TEXTURE_WINDOW, [lo, hi]) => {
+                let mut bytes = [0; 1024];
+                self.capture_user(slot, pair(*lo, *hi), &mut bytes)
+                    .map_err(|_| Error::Access)?;
+                let id = self.gpu.create(&mut self.memory, owner, kind)?;
+                if let Err(e) = self.gpu.upload(owner, id, 0, &bytes) {
+                    self.gpu.destroy(&mut self.memory, owner, id)?;
+                    return Err(e);
+                }
+                Ok(id)
+            }
+            (op::RENDER_TEXTURE_WINDOW, [args @ .., id]) => {
+                let tile = deados_kernel::graphics::tile::Request::texture(args)
+                    .ok_or(Error::InvalidParameter)?;
+                let ticket = self.gpu.pin(owner, &[*id])?;
+                let result = self.render_rgba(slot, tile.address, tile.tag, Some((*id, ticket)));
+                // The device sees only the private DMA copy. Even a failed
+                // shutdown cannot retain a reference to the system backing.
+                self.gpu.retire(&mut self.memory, owner, ticket)?;
+                result.map(|n| n as u32).ok_or(Error::InvalidParameter)
+            }
+            _ => Err(Error::InvalidParameter),
         }
     }
 
@@ -177,7 +471,8 @@ impl World {
         if !self.display.tile_renderer() {
             return Err(Error::Unsupported);
         }
-        let written = self.render_scene(slot, tile.tag, tile.address, tile.bytes)
+        let written = self
+            .render_scene(slot, tile.tag, tile.address, tile.bytes)
             .ok_or(Error::InvalidParameter)?;
         Ok(written as u32)
     }
@@ -185,8 +480,19 @@ impl World {
     fn request(&mut self, owner: u32, code: u64, words: &[u32]) -> Result<u32> {
         let g = &mut self.graphics;
         match (code, words) {
+            (op::TRIANGLE_LIMIT, []) => {
+                return Ok(if self.display.virgl() {
+                    op::TRIANGLE_VERTICES as u32
+                } else {
+                    0
+                });
+            }
             (op::TILE_VERSION, []) => {
-                return Ok(if self.display.tile_renderer() { op::TILE_V1 } else { 0 });
+                return Ok(if self.display.tile_renderer() {
+                    op::TILE_V1
+                } else {
+                    0
+                });
             }
             (op::COUNT, [1]) => return Ok(self.display.adapters().capacity() as u32),
             (op::COUNT, []) => return Ok(self.display.adapters().enumerate().count() as u32),

@@ -62,6 +62,30 @@ mod d3dkmt {
     thread_local! {
         static VERSION: Cell<Result<u32, i32>> = const { Cell::new(Ok(1)) };
         static COUNT: Cell<usize> = const { Cell::new(0) };
+        static WINDOW: Cell<Option<[u32;256]>> = const { Cell::new(None) };
+        static STORED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(not(feature = "gen6-coverage"))]
+    #[test]
+    fn standard_texture_reuses_then_replaces_immutable_window() {
+        let mut gl = crate::provider::provider::<{ crate::provider::GL }>();
+        let mut data = core::array::from_fn(|i| 0xff012300 | i as u32);
+        let mut out = [0; 4096];
+        for i in 0..4 {
+            if i == 3 {
+                data[255] = 0xffabcdef;
+            }
+            gl.fetch(&data, &mut out).unwrap();
+            for row in 0..16 {
+                assert_eq!(
+                    &out[row * 64..row * 64 + 16],
+                    &data[row * 16..row * 16 + 16]
+                );
+            }
+            assert_eq!(STORED.get(), i.min(2));
+            assert_eq!(WINDOW.get().is_some(), matches!(i, 1 | 2));
+        }
     }
 
     #[cfg(not(feature = "gen6-coverage"))]
@@ -97,8 +121,38 @@ mod d3dkmt {
             assert!(words.is_empty());
             return VERSION.get();
         }
+        let words = match (code, words) {
+            (abi::graphics::CREATE_TEXTURE_WINDOW, [lo, hi]) => {
+                let address = u64::from(*lo) | (u64::from(*hi) << 32);
+                // SAFETY: the provider lends the complete source array for this call.
+                let data = unsafe { (address as *const [u32; 256]).read() };
+                assert!(WINDOW.replace(Some(data)).is_none());
+                return Ok(42);
+            }
+            (abi::graphics::RELEASE_TEXTURE_WINDOW, [42]) => {
+                assert!(WINDOW.take().is_some());
+                return Ok(0);
+            }
+            (abi::graphics::RENDER_TEXTURE_WINDOW, [args @ .., 42]) => {
+                let tile = super::tile::Request::texture(args).unwrap();
+                // SAFETY: the provider lends the validated frame until the
+                // replay completes. Reconstitute the original inline image.
+                let frame = unsafe { &mut *(tile.address as *mut abi::LabRgbaCanvas) };
+                let at = core::mem::offset_of!(abi::LabTexture, texels);
+                for (bytes, word) in frame.rgb[at..]
+                    .chunks_exact_mut(4)
+                    .zip(WINDOW.get().unwrap())
+                {
+                    assert_eq!(bytes, [0; 4]);
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+                STORED.set(STORED.get() + 1);
+                args
+            }
+            (abi::graphics::RENDER_TILE, _) => words,
+            _ => panic!("unexpected graphics call"),
+        };
         COUNT.set(COUNT.get() + 1);
-        assert_eq!(code, abi::graphics::RENDER_TILE);
         if VERSION.get() != Ok(abi::graphics::TILE_V1) {
             return Err(-1);
         }

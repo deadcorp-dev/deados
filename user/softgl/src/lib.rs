@@ -7,6 +7,7 @@ mod arrays;
 mod block;
 pub use block::BlockFormat;
 mod coverage;
+mod display_list;
 mod framebuffer;
 pub use framebuffer::COLORS as DRAW_BUFFERS;
 mod query;
@@ -27,7 +28,23 @@ pub use coverage::{
 };
 use math::{ID, Matrix, mul, transform, unit};
 pub use raster::Surface;
+/// Exclusive vertex end followed by ten binary32 constant vectors.
+pub type LitGroup = [u32; 41];
 use raster::Vertex;
+
+/// A synchronous draw borrows the complete sampled levels and a parallel UV stream.
+pub struct ListTexture<'a> {
+    cache: &'a texture::images::Cache,
+    serial: u64,
+    pub size: [usize; 2],
+    pub levels: [&'a [[u8; 4]]; 9],
+    pub coords: &'a [[u32; 2]],
+    pub linear: bool,
+    pub mag_linear: bool,
+    /// None for level zero, Some(false) for nearest mip, Some(true) for trilinear.
+    pub mip_linear: Option<bool>,
+    pub clamp: [bool; 2],
+}
 
 const INVALID_ENUM: u32 = 0x500;
 const INVALID_VALUE: u32 = 0x501;
@@ -83,6 +100,7 @@ pub enum Command {
 struct List {
     id: u32,
     code: Vec<Command>,
+    plan: Option<display_list::Plan>,
     inside: bool,
     failed: bool,
 }
@@ -220,12 +238,13 @@ impl Context {
             self.error(INVALID_OPERATION);
             return;
         }
-        let Some(list) = self.recording.take() else {
+        let Some(mut list) = self.recording.take() else {
             return;
         };
         if list.failed {
             return;
         }
+        list.plan = display_list::Plan::compile(&list.code);
         if let Some(slot) = self.lists.iter_mut().find(|l| l.id == list.id) {
             *slot = list
         } else if self.lists.try_reserve(1).is_ok() {
@@ -244,7 +263,55 @@ impl Context {
         }
     }
 
+    /// WGL keeps the drawable and context paired until resolution or
+    /// detachment of an independent swap.
+    /// A successful swap saves its sampler for replay. Apply later binding
+    /// and filtering commands immediately so queries and errors stay ordered.
+    pub fn submit_grouped(&mut self, s: &mut Surface, cmd: Command) -> bool {
+        use Command::*;
+        if self.recording.is_none() {
+            match cmd {
+                Enable(0xde1, _)
+                | Fixed(crate::Fixed::Bind(0xde1, _))
+                | Fixed(crate::Fixed::Parameter(0xde1, 0x2800..=0x2803, _))
+                    if self.primitive == 0 && s.presented_lists() =>
+                {
+                    self.dispatch(s, cmd, 0);
+                    return true;
+                }
+                Begin(4..=9)
+                    if self.flags & state::TEXTURE != 0 && s.begin_list_batch(self, &[], None) =>
+                {
+                    self.dispatch(s, cmd, 0);
+                    return true;
+                }
+                Tex(_) | Vertex(_) | Position(_) | Normal(_) | Color(_) | Rgba(_) | End
+                    if self.primitive != 0 && s.list_pending() =>
+                {
+                    self.dispatch(s, cmd, 0);
+                    s.split_full_batch(self);
+                    return true;
+                }
+                Call(id) => {
+                    self.call_list(s, id, 0, true);
+                    return s.list_pending();
+                }
+                Push | Pop | Rotate(..) | Translate(_) if s.list_pending() => {
+                    self.dispatch(s, cmd, 0);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.submit(s, cmd);
+        false
+    }
+
     pub fn submit(&mut self, s: &mut Surface, cmd: Command) {
+        if s.list_pending() {
+            s.discard_if_overwritten(self, cmd);
+            s.finish_list_batch(self);
+        }
         if let Some(list) = &mut self.recording {
             if list.failed {
                 return;
@@ -290,21 +357,42 @@ impl Context {
         }
     }
 
+    fn call_list(&mut self, s: &mut Surface, id: u32, depth: u8, defer: bool) {
+        if depth >= 64 {
+            return self.error(0x503);
+        }
+        let Some(i) = self.lists.iter().position(|l| l.id == id) else {
+            return;
+        };
+        let list = &self.lists[i];
+        let batch = s.begin_list_batch(self, &list.code, list.plan);
+        if batch && s.reused_list() {
+            list.plan.unwrap().apply(self);
+            if !defer {
+                s.finish_list_batch(self);
+            }
+            return;
+        }
+        if !batch {
+            s.finish_list_batch(self);
+        }
+        for j in 0..self.lists[i].code.len() {
+            let cmd = self.lists[i].code[j];
+            self.dispatch(s, cmd, depth + 1);
+            if batch {
+                s.split_full_batch(self);
+            }
+        }
+        if batch && !defer {
+            s.finish_list_batch(self);
+        }
+    }
+
     fn run(&mut self, s: &mut Surface, cmd: Command, depth: u8) {
         use Command::*;
         let m = self.mode;
         match cmd {
-            Call(id) => {
-                if depth >= 64 {
-                    return self.error(0x503);
-                }
-                if let Some(i) = self.lists.iter().position(|l| l.id == id) {
-                    for j in 0..self.lists[i].code.len() {
-                        let c = self.lists[i].code[j];
-                        self.dispatch(s, c, depth + 1);
-                    }
-                }
-            }
+            Call(id) => self.call_list(s, id, depth, false),
             Normal(n) => self.normal = n,
             Color(c) => {
                 self.color = c.map(|f| f.clamp(0., 1.));
@@ -478,6 +566,19 @@ impl Context {
                 return self.error(INVALID_OPERATION);
             };
             return self.emit_vertex(s, v);
+        }
+        if s.object_pending() {
+            // Assemble the original polygons. The normal occupies the
+            // color field until lighting runs in the vertex shader.
+            return self.emit_vertex(
+                s,
+                Vertex {
+                    p: position,
+                    rgb: self.normal,
+                    uv: self.texcoord,
+                    ..Vertex::default()
+                },
+            );
         }
         let eye = transform(self.matrices[0], position);
         let p = transform(self.matrices[1], eye);

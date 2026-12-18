@@ -3,6 +3,7 @@
 use super::{Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, OUT_OF_MEMORY, Surface};
 use crate::simd::F4;
 mod compressed;
+pub(super) mod images;
 mod transfer;
 use alloc::vec::Vec;
 use transfer::Texel;
@@ -158,7 +159,22 @@ impl Object {
         self.levels.get(n)?.as_ref()
     }
 }
+/// Only the state that can change between a successful list swap and
+/// a later resolve. WGL resolves before editing or deleting the image.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ListSampler {
+    Disabled,
+    Texture {
+        name: u32,
+        serial: u64,
+        min: u32,
+        mag: u32,
+        wrap: [u32; 2],
+    },
+}
+
 pub(super) struct Textures {
+    images: images::Cache,
     objects: Vec<Object>,
     serial: u64,
     default: Object,
@@ -170,6 +186,7 @@ impl Default for Textures {
     fn default() -> Self {
         Self {
             objects: Vec::new(),
+            images: images::Cache::default(),
             serial: 0,
             default: Object::new(0),
             current: [None; 16],
@@ -190,6 +207,14 @@ impl Textures {
             None => &mut self.default,
         }
     }
+    // Every path that can change level storage invalidates the sampled
+    // image first. Sampler parameters alone leave the pixels unchanged.
+    fn edit(&mut self) -> &mut Object {
+        let serial = self.active().serial;
+        self.images.invalidate(serial);
+        self.active_mut()
+    }
+
     pub fn binding(&self) -> u32 {
         self.active().id
     }
@@ -210,6 +235,7 @@ impl Textures {
             .level(level)
     }
     pub(super) fn attached_mut(&mut self, serial: u64, level: usize) -> Option<&mut Image> {
+        self.images.invalidate(serial);
         self.objects
             .iter_mut()
             .find(|o| o.serial == serial)?
@@ -256,6 +282,41 @@ impl Textures {
     pub fn sampler(&self) -> Option<Sampler<'_>> {
         self.sampler_at(0)
     }
+    pub(super) fn list_texture<'a>(
+        &'a self,
+        coords: &'a [[u32; 2]],
+    ) -> Option<crate::ListTexture<'a>> {
+        let s = self.sampler()?;
+        if s.env != MODULATE
+            || !matches!(s.obj.min, NEAREST | LINEAR | 0x2700..=0x2703)
+            || s.obj.compare
+            || s.base.srgb()
+            || s.base.color_alpha().is_none()
+            || !s.obj.wrap.iter().all(|&w| matches!(w, REPEAT | EDGE))
+            || !s.base.size.iter().all(|n| (1..=256).contains(n))
+        {
+            return None;
+        }
+        let mut levels: [&[[u8; 4]]; 9] = [&[]; 9];
+        for (i, dst) in levels.get_mut(..=s.last)?.iter_mut().enumerate() {
+            let im = s.obj.level(i)?;
+            if im.color_alpha().is_none() || im.pixels.len() != im.size[0] * im.size[1] {
+                return None;
+            }
+            *dst = &im.pixels;
+        }
+        Some(crate::ListTexture {
+            cache: &self.images,
+            serial: s.obj.serial,
+            size: s.base.size,
+            levels,
+            coords,
+            linear: s.obj.min & 1 != 0,
+            mag_linear: s.obj.mag == LINEAR,
+            mip_linear: (s.obj.min >= 0x2700).then_some(s.obj.min & 2 != 0),
+            clamp: s.obj.wrap.map(|w| w == EDGE),
+        })
+    }
     pub fn sampler_at(&self, unit: usize) -> Option<Sampler<'_>> {
         let obj = self
             .current
@@ -296,6 +357,78 @@ impl Textures {
 }
 
 impl Context {
+    pub(crate) fn list_sampler(&self) -> ListSampler {
+        if self.flags & crate::state::TEXTURE == 0 {
+            return ListSampler::Disabled;
+        }
+        let t = &self.textures;
+        let obj = t.current[0].map_or(&t.default, |i| &t.objects[i]);
+        ListSampler::Texture {
+            name: obj.id,
+            serial: obj.serial,
+            min: obj.min,
+            mag: obj.mag,
+            wrap: obj.wrap,
+        }
+    }
+
+    pub(crate) fn editing_sampler(&self, sampler: ListSampler) -> bool {
+        matches!(sampler, ListSampler::Texture { serial, .. }
+            if self.textures.active().serial == serial)
+    }
+
+    /// The replay closure only draws. It cannot change the object table.
+    /// Look up the generation again because creating names can move entries.
+    pub(crate) fn replay_with_sampler(
+        &mut self,
+        sampler: ListSampler,
+        draw: impl FnOnce(&mut Context),
+    ) {
+        use crate::state::TEXTURE;
+        let flags = self.flags;
+        let ListSampler::Texture {
+            name,
+            serial,
+            min,
+            mag,
+            wrap,
+        } = sampler
+        else {
+            self.flags &= !TEXTURE;
+            draw(self);
+            self.flags = flags;
+            return;
+        };
+        let t = &mut self.textures;
+        let binding = if name == 0 {
+            None
+        } else if let Ok(i) = t.lookup(name)
+            && t.objects[i].serial == serial
+        {
+            Some(i)
+        } else {
+            // A caller bypassed the edit barrier. Never sample a reused name.
+            return self.error(INVALID_OPERATION);
+        };
+        let previous = core::mem::replace(&mut t.current[0], binding);
+        let obj = match binding {
+            Some(i) => &mut t.objects[i],
+            None => &mut t.default,
+        };
+        let live = (obj.min, obj.mag, obj.wrap);
+        (obj.min, obj.mag, obj.wrap) = (min, mag, wrap);
+        self.flags |= TEXTURE;
+        draw(self);
+        self.flags = flags;
+        let t = &mut self.textures;
+        let obj = match binding {
+            Some(i) => &mut t.objects[i],
+            None => &mut t.default,
+        };
+        (obj.min, obj.mag, obj.wrap) = live;
+        t.current[0] = previous;
+    }
+
     pub fn gen_textures(&mut self, count: usize, mut emit: impl FnMut(usize, u32)) {
         if !self.outside() {
             return;
@@ -337,6 +470,7 @@ impl Context {
         let t = &mut self.textures;
         if let Ok(i) = t.lookup(id) {
             let serial = t.objects[i].serial;
+            t.images.invalidate(serial);
             t.objects[i].deleted = true;
             for binding in &mut t.current {
                 if *binding == Some(i) {
@@ -491,7 +625,7 @@ impl Context {
                 pixels.push(read(x, y).convert(format))
             }
         }
-        let levels = &mut self.textures.active_mut().levels;
+        let levels = &mut self.textures.edit().levels;
         if n >= levels.len() {
             if levels.try_reserve(n + 1 - levels.len()).is_err() {
                 return self.error(OUT_OF_MEMORY);
@@ -511,7 +645,7 @@ impl Context {
         if target != TEXTURE_2D {
             return self.error(INVALID_ENUM);
         }
-        let object = self.textures.active_mut();
+        let object = self.textures.edit();
         let Some(base) = object.level(0) else {
             return;
         };
@@ -604,7 +738,7 @@ impl Context {
         if level as usize >= LEVELS || offset.iter().chain(&size).any(|&n| n < 0) {
             return self.error(INVALID_VALUE);
         }
-        let Some(Some(im)) = self.textures.active_mut().levels.get_mut(level as usize) else {
+        let Some(Some(im)) = self.textures.edit().levels.get_mut(level as usize) else {
             return self.error(INVALID_OPERATION);
         };
         let [x, y] = offset.map(|i| i as usize);

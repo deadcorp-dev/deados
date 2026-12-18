@@ -21,6 +21,9 @@ struct Demo {
     pitch: f32,
     yaw: f32,
     paused: bool,
+    texture: u8,
+    mipmap: u32,
+    show_mips: bool,
     elapsed: u64,
     tick: u64,
     start: u64,
@@ -55,7 +58,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 DestroyWindow(window);
                 0
             }
-            WM_KEYDOWN if matches!(wp, 32 | 37..=40 | 82) => {
+            WM_KEYDOWN if matches!(wp, 32 | 37..=40 | 77 | 82 | 84) => {
                 if let Some(s) = (*(&raw mut DEMO)).as_mut() {
                     match wp {
                         32 if lp & (1 << 30) == 0 => s.paused = !s.paused,
@@ -63,6 +66,21 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                         39 => s.yaw -= 5.,
                         38 => s.pitch += 5.,
                         40 => s.pitch -= 5.,
+                        77 if lp & (1 << 30) == 0 => {
+                            if s.show_mips {
+                                scene::texture(s.texture);
+                                s.show_mips = false;
+                            } else if scene::mipmap(&mut s.mipmap) {
+                                s.show_mips = true;
+                            } else {
+                                s.failed = true;
+                            }
+                        }
+                        84 if lp & (1 << 30) == 0 => {
+                            s.show_mips = false;
+                            s.texture = (s.texture + 1) % 3;
+                            scene::texture(s.texture);
+                        }
                         82 => {
                             s.pitch = 20.;
                             s.yaw = 30.;
@@ -124,6 +142,9 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 KillTimer(window, 1);
                 let mut status = 0;
                 if let Some(s) = (*(&raw mut DEMO)).take() {
+                    if s.mipmap != 0 {
+                        glDeleteTextures(1, &s.mipmap);
+                    }
                     glDeleteLists(s.lists, 3);
                     let ok = glGetError() == 0;
                     let detached =
@@ -193,6 +214,9 @@ pub extern "system" fn start() -> ! {
             pitch: 20.,
             yaw: 30.,
             paused: false,
+            texture: 0,
+            mipmap: 0,
+            show_mips: false,
             elapsed: 0,
             tick: now,
             start: now,

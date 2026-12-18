@@ -3515,7 +3515,11 @@ ChangeDisplaySettingsW for the [active display miniport](../docs/HARDWARE.md#des
 On a fixed firmware display these modes describe desktop source sizes.
 The first entry is the physical size. Smaller sources and larger sources
 up to 1366 by 768 scale with preserved aspect ratio. EnumDisplayDevicesW
-describes the fixed target separately. Standard VGA can also offer a
+describes the fixed target separately. The QEMU VirtIO-VGA miniport
+uses the same fixed-size scaling and reports `VirtIO GPU (2D)` or
+`VirtIO GPU (VirGL)` after the corresponding probe. The public adapter
+remains display-only. BasicRender retains its separate handles and budget.
+Standard VGA can also offer a
 1366 by 768 desktop on an aligned physical output. On supported Sandy
 Bridge LVDS hardware the Intel miniport exposes a native 1366 by 768
 plane and uses the firmware plane for other sizes. EnumDisplayDevicesW
@@ -3578,6 +3582,245 @@ WGL binds one current context per thread. Failed switches unbind the
 caller. A context cannot be bound or deleted by a competing thread.
 The runtime releases bindings on normal thread exit and window destruction.
 
+On a verified [VirtIO-VGA GL device](../docs/HARDWARE.md#desktop-display),
+the standard x64 WGL provider batches eligible opaque fixed-function
+display lists on default drawables up to 512 by 512. VirGL interpolates
+colors and rasterizes filled triangles with LESS depth testing and depth
+writes. Consecutive eligible lists can share one submission across matrix
+pushes, pops, translations and rotations.
+
+For up to eight compatible lists, VirGL transforms object positions and
+normals, applies normalization, global ambient and directional LIGHT0
+diffuse lighting, then clips and culls. Each list has a separate draw
+range with its own matrices and material. This requires GL_NORMALIZE,
+CCW front faces, back-face culling, a full drawable viewport, default
+depth range, unit vertex W and an identity texture matrix when textured.
+The material must stay constant across primitives within each list.
+Flat faces use the provoking vertex normal at every corner. Other
+eligible batches use CPU transformation, lighting, clipping and culling.
+The provider resolves pending vertices before unrelated GL
+commands, reads, context changes, resize or teardown. `glGetError` can
+read the accumulated error without resolving geometry. The buffered path merges
+the nearest returned samples into the existing color and depth buffers.
+Eligible textured display lists and immediate filled primitives use
+one unit-zero 2D RGB or RGBA texture with MODULATE. Each dimension must
+be in 1..=256. Minification and magnification independently select
+nearest or linear filtering. Minification can also select the nearest
+mip level or interpolate between levels. Mip filtering requires all
+levels down to 1 by 1. Each axis can independently repeat or clamp to
+edge. VirGL interpolates UVs with perspective correction. Projective
+texture coordinates (Q other than one), compressed or sRGB data,
+blending, partial RGB writes, scissor, programmable shaders, sample
+queries and framebuffer objects use software. Rejected batches replay
+on the CPU from saved projected vertices or from object vertices and
+the matrices, material and light captured for each draw range.
+
+The private `TRIANGLE_LIMIT` query returns zero or a maximum of 3072
+vertices. `DRAW_TRIANGLES` takes the input pointer in low and high words,
+vertex count, output pointer in low and high words, exact output byte
+count, drawable width and height. Both dimensions must be in 1..=512.
+By default each captured vertex has four finite clip coordinates and
+four normalized color components in binary32. The kernel constructs the commands and
+shaders. No device addresses, resource handles or shader text cross this
+interface. Each synchronous batch clears both offscreen targets and reads
+back the drawable rectangle as two tightly packed planes, BGRA8 then
+binary32 depth, totaling eight bytes per pixel. The kernel retains the
+private context and 512 by 512 targets across calls until shutdown.
+
+Both triangle requests can append three words after any texture arguments
+to select object-space lighting. These give the low and high pointer words
+and a count of 1..=8 records. Each record starts with an increasing,
+exclusive vertex end divisible by three. The last end must equal the
+vertex count. Ten binary32 vectors of four components follow in row order.
+They hold four model-view-projection rows, three padded inverse-transpose
+normal rows, a light direction, ambient product and diffuse material.
+Ambient alpha is one and diffuse alpha is zero. In this mode each vertex
+contains object XYZ, one, normal XYZ and zero. All vertex and constant
+components must be finite with magnitude at most 65536.
+
+The pointer forms of both requests capture complete expanded geometry.
+The kernel compares each corner with the preceding triangle. Reuse
+requires bitwise-equal position, color or normal, and any texture coordinates.
+If packing the shared vertices and 16-bit indices reduces the payload,
+VirGL draws in the original order using a private index buffer.
+Otherwise the draw uses consecutive vertices.
+
+The vertex buffer holds four ranges each for positions with color or
+normal and for UVs. The index buffer has four independent ranges.
+A range can supply an exact matching prefix, so changing a texture,
+UVs or vertex colors can leave other streams resident. Each stream
+replaces unpinned ranges in rotation. The kernel updates the CPU copies
+only after the upload or draw fence retires. A failed submission
+invalidates the ranges and handles. Only the kernel selects buffer
+offsets and index values.
+
+For lit lists the private `CREATE_GEOMETRY` request captures immutable
+object vertices and optional UVs. It takes low and high vertex pointer
+words, a vertex count and optionally two UV pointer words. The count
+must be a positive multiple of three up to 3072. The returned nonzero
+handle belongs to the calling process and pins the ranges it uses.
+Matching ranges can have multiple pins. Up to two handles per process
+and three per device leave at least one writable range for ordinary
+draws. `RELEASE_GEOMETRY` takes one handle. Process exit releases any
+remaining handles. A released handle cannot name a later registration.
+
+`DRAW_GEOMETRY` and `PRESENT_GEOMETRY` replace the vertex pointer with
+the handle and a zero word, retain the original count, omit the UV
+pointer and require the lighting table. Ownership, count, texture
+presence and group boundaries are checked on each submission. WGL
+keeps one plain and one textured snapshot per drawable. When assembling
+a batch it compares the full vertex and UV streams bit for bit before
+reusing a handle. A change to either stream replaces that snapshot.
+If registration fails, WGL can still submit the pointer form. Drawable
+destruction releases both snapshots.
+
+At `glEndList`, SoftGL records primitive counts, expanded vertex counts
+and final state for eligible lit lists. A list can skip command replay
+if it sets the shading mode and normal before the first vertex, sets
+texture coordinates before that vertex when textured, and contains
+only supported primitives, attributes and material changes. Color
+commands use ordinary replay. Each reusable definition gets a unique
+generation across redefinitions and contexts. A matching sequence
+of generations reuses the drawable's registered draw ranges without
+reassembling or comparing vertex arrays. Each call still updates current
+attributes, material, shading mode and generated primitive queries.
+The provider supplies fresh transforms and lighting and selects the
+current texture. The kernel constructs the VirGL packet for each batch.
+
+On a shorter or divergent sequence, SoftGL recovers the matching prefix
+from the saved object vertices and UVs before completing the new batch.
+The same copies support software replay if the renderer rejects the
+draw. Deleting a list or reusing its name cannot change pending work.
+
+For a whole, on-screen top-level client on an unscaled display,
+`SwapBuffers` can use `PRESENT_TRIANGLES` during a single active paint.
+The private request contains the vertex pointer in two words, vertex
+count, client DC, width and height. The kernel checks ownership and
+computes the destination from the window. It holds private input or
+pinned geometry until the matching `EndPaint` or an earlier operation
+that needs the pixels. For `PRESENT_GEOMETRY`, a successful direct
+`EndPaint` accepts the frame for execution. Up to two draws using
+registered geometry and either no texture or a registered image can
+be in flight. The scheduler publishes them in submission order, even
+if the later draw finishes first. A third draw waits for a free slot.
+CPU access to the direct client drains both slots and restores the
+last published color target. Registration, release, pointer uploads
+and shutdown also wait for outstanding frames. Creating or releasing
+a geometry or image handle can preserve the published color on the GPU.
+A staged paint still resolves before a handle change because it can
+share upload storage or reference the handle being released. A delayed
+device error takes the driver offline and invalidates the desktop frame.
+Direct draws with copied vertices still wait for the flush before returning.
+Only one client can occupy this path. Its starting buffers must be black
+with depth one. WGL keeps the batch for swap-copy semantics
+until CPU access requires replay or a full color and depth clear replaces it.
+
+A successful swap saves the sampled texture name, object generation,
+filters and wrap modes, or records that texturing was disabled.
+Subsequent 2D binds, filter and wrap changes, and texture enable changes
+take effect immediately. They can leave the old batch pending, as can
+name generation and image uploads to a different object. Defining or
+editing the sampled image resolves the batch first. The same saved
+sampler applies to hardware and software replay. A partial clear
+preserves the unaffected plane. A full unmasked color and depth clear
+can discard the batch without transferring either plane.
+
+After a successful untextured swap of lit object groups, the drawable
+owns the mesh, transforms and lighting needed to reproduce both planes.
+Deleting lists or textures, unbinding the context and deleting it can
+leave that swap pending. Binding another context resolves the old
+frame first, with software replay if the GPU rejects the draw. Window
+destruction can discard the saved swap after the destruction callbacks
+return. Other batches, including textured swaps and unsubmitted work,
+still resolve before object deletion or unbinding.
+
+Both private triangle requests can append five words for texturing.
+The first two pairs are low/high pointers to one binary32 UV pair per
+vertex and tightly packed RGBA8 pixels. With mip filtering the second
+pointer instead addresses an array of 64-bit pixel pointers, one per
+level starting at zero. Each level halves both dimensions, rounding
+down and clamping each to one. The final word has the following layout.
+
+| Bits | Meaning |
+| --- | --- |
+| 0..7, 8..15 | Low bytes of width and height |
+| 16 | Linear minification within a level |
+| 17, 18 | Clamp S, T to edge |
+| 19 | Magnification filter differs from minification within a level |
+| 20..21 | Mip selection (0 disabled, 1 nearest, 2 linear) |
+| 22, 23 | Width and height high bits for 256 |
+| 24 | Use an immutable image handle in place of the pixel pointer pair |
+| 25..31 | Reserved, must be zero |
+
+The private `CREATE_IMAGE` request takes the pixel pointer pair and
+descriptor with bit 24 clear. The kernel captures the level pointer
+table when present and all sampled pixels. It returns a process-owned
+handle after the view and all uploads have retired. On a draw with
+bit 24 set, the two pixel words hold the handle and zero. The kernel
+checks ownership, dimensions and level count. The descriptor supplies
+the current filter and wrap modes. Image handles work with both
+geometry handles and ordinary vertices. Without an image handle, each
+draw captures its own pixels. The kernel captures UVs at geometry
+registration or pointer submission. Each UV component must be finite
+and in [-65536, 65536].
+
+WGL caches two registrations per context by texture object generation
+and sampled level count. Texture edits, mip generation, mutable
+framebuffer access and deletion invalidate that object's registrations.
+`RELEASE_IMAGE` takes one handle. Context teardown releases cached
+handles and process exit retires any remaining ones. Two handles per
+process and three per device leave at least one of the four image slots
+available for pointer draws. WGL uses that path if registration fails.
+
+An upload can share an existing slot with identical dimensions, level
+count and bytes across every sampled level. On a miss the driver picks
+the least recently used unpinned slot and writes complete rows in chunks
+of at most 64 KiB. It replaces the view and resource if the level layout
+changes. Shutdown releases all slots.
+
+A stationary software cursor can remain over an otherwise eligible
+direct client. Each pending frame captures the opaque pixels of the
+visible glyph. After the whole client blit the driver draws the clipped
+glyph directly on scanout. The private color target remains free of
+cursor pixels. On restore the desktop copy receives the overlay and
+the cursor saves the latest underlay.
+The window and paint snapshot receive only the original client colors.
+
+If another window covers the client, the desktop has pending damage
+or the compositor is busy at `EndPaint`, the kernel
+renders the captured batch offscreen and reads just the color plane
+into the writable client. The normal paint publication then composites
+the window and cursor. If a transfer fails during
+[`EndPaint`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-endpaint),
+the driver reports the failure and the kernel invalidates the desktop.
+USER still retires the paint clip or releases the DC as appropriate.
+Partly off-screen clients, nested paints and swaps outside a paint
+cannot use this path. WGL still resolves both color and depth when
+it needs the framebuffer in application memory.
+
+A clean desktop can keep the published client on the GPU across
+queued keys and button-free pointer input.
+While only the published frame is active, the cursor can enter, move
+within and leave the client. The driver queues the erase and redraw
+on the GPU. Rapid movement can replace a pending cursor destination
+before it reaches the screen. A new frame may render offscreen during
+a cursor update. Its presentation follows the cursor flush and can
+include the latest pending destination. This affects only the visual
+update. Before CPU cursor operations resume, the driver finishes
+queued work and the desktop restores the published color and
+refreshes the saved pixels beneath the current glyph.
+With a replacement paint staged, both endpoints must still leave room
+for every supported cursor shape. Changing the shape restores the
+client before replacing the glyph. Capture, drag, button transitions,
+lost input and pointer overflow force a restore before dispatch.
+If dispatch requests desktop composition, the kernel restores the
+client before presenting the change.
+
+A restore reads the published color into the desktop and window copies,
+including an active paint snapshot. An interrupted replacement is
+rendered separately into the writable client. Depth stays private to
+the rendering path.
+
 The [mesh diagnostic](../docs/DEADCTL.md#intel-offscreen-rendering) links
 the shared renderer directly and opts its private surface into GPU
 coverage. The diagnostic rejects a frame if any face used software
@@ -3602,9 +3845,32 @@ only after verified readback and copy to the caller. The layout is
 shared with the diagnostic protocol.
 The graphics call admits a single small or wide triangle, a signed
 raster tile, color planes, RGBA sampling or a scalar or paired word
-request. There are no batch commands, caller-selected GPU addresses
-or persistent objects. Failures leave the renderer's software path
+request. There are no batch commands or caller-selected GPU addresses.
+Failures leave the renderer's software path
 available. This private operation does not change public adapter types.
+
+The standard x64 provider can keep one immutable 16 by 16 BGRA8 window
+per process. The first draw sends inline pixels. On a consecutive match
+the provider calls `CREATE_TEXTURE_WINDOW` with the low and high words
+of a pointer to 1,024 bytes. The kernel copies them into one zeroed page
+and returns a process-owned handle. `RENDER_TEXTURE_WINDOW` appends the
+handle to the five tile words and reads only the `LabShade` input from
+the frame. Only RGBA sampling tags and the original full output size
+are accepted. A changed window releases the handle with
+`RELEASE_TEXTURE_WINDOW`. Process exit releases outstanding windows.
+Competing calls can send inline data. If creation fails, the provider
+keeps using inline tiles. A failed submitted draw is never retried.
+
+The [resource manager](../kernel/src/graphics/memory/gpu.rs) reserves
+up to 64 pages of system backing, at most 32 per process, with a
+32-page working set for the texture service. Pinning validates the whole
+request before displacing idle entries in least-recently-used order.
+Eviction preserves the system copy. A closed handle immediately stops
+resolving. Its storage and address stay reserved until the last pin
+retires. The hardware reads only kernel-generated DMA data.
+Vertex and index buffers, mip chains and color and depth/stencil targets
+have internal backing layouts. They are not yet bindable as persistent
+application resources. See [Gen6 mappings](../docs/HARDWARE.md#experimental-gen6-application-rendering).
 
 The `gen6-coverage` diagnostic runtime adds reporting and exercises
 request rejection even when the engine is absent. The standalone

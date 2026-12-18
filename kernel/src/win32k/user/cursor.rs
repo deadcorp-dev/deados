@@ -1,7 +1,9 @@
-use crate::win32k::gdi::Pixels;
+use crate::{graphics::present::CursorMask, win32k::gdi::Pixels};
+mod direct;
+
 const WIDTH: usize = 12;
 const HEIGHT: usize = 18;
-const MAX_PIXELS: usize = 21 * 21;
+const MAX_PIXELS: usize = Cursor::MAX_SIDE * Cursor::MAX_SIDE;
 const ARROW: [[u8; WIDTH]; HEIGHT] = [
     *b"X           ",
     *b"XX          ",
@@ -153,6 +155,9 @@ pub struct Cursor {
     under: [Option<u32>; MAX_PIXELS],
 }
 impl Cursor {
+    /// Bounds both the saved underlay and the direct presentation guard.
+    pub(crate) const MAX_SIDE: usize = CursorMask::SIDE;
+
     pub fn new(width: u32, height: u32) -> Result<Self, Error> {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return Err(Error::Mode);
@@ -204,6 +209,7 @@ impl Cursor {
                 }
             }
         }
+        surface.flush_writes();
         self.visible = false;
         Ok(())
     }
@@ -227,6 +233,7 @@ impl Cursor {
                 }
             }
         }
+        surface.flush_writes();
         self.visible = true;
         Ok(())
     }
@@ -242,10 +249,47 @@ impl Cursor {
         }
         Ok(())
     }
-    /// Direct moves restore and re-save the underlay synchronously. A
-    /// different shape needs a fresh overlay, including its previous area.
-    pub(crate) fn retained_shape(&self, shape: Shape) -> bool {
+    /// A different shape needs a fresh overlay, including its previous area.
+    pub fn retained_shape(&self, shape: Shape) -> bool {
         self.visible && self.shape == shape
+    }
+
+    /// Snapshot just the visible ink. Holes in a glyph must still show
+    /// the new frame. No cursor storage is borrowed by an in-flight blit.
+    pub fn mask(&self, x: u32, y: u32, width: u32, height: u32) -> Option<CursorMask> {
+        if !self.visible {
+            return None;
+        }
+        let (w, h, hx, hy) = self.shape.geometry();
+        let left = i64::from(self.x) - i64::from(hx) - i64::from(x);
+        let top = i64::from(self.y) - i64::from(hy) - i64::from(y);
+        if left >= i64::from(width) || top >= i64::from(height)
+            || left + w as i64 <= 0 || top + h as i64 <= 0 {
+            return None;
+        }
+        let mut mask = CursorMask {
+            x: left.max(0) as u32,
+            y: top.max(0) as u32,
+            ..Default::default()
+        };
+        for row in 0..h {
+            let py = top + row as i64;
+            if !(0..i64::from(height)).contains(&py) {
+                continue;
+            }
+            for col in 0..w {
+                let px = left + col as i64;
+                if (0..i64::from(width)).contains(&px) && self.under[row * w + col].is_some() {
+                    let i = (py as u32 - mask.y) as usize;
+                    let bit = 1 << (px as u32 - mask.x);
+                    mask.rows[i] |= bit;
+                    if self.shape.ink(col, row) == b'.' {
+                        mask.white[i] |= bit;
+                    }
+                }
+            }
+        }
+        mask.rows.iter().any(|&r| r != 0).then_some(mask)
     }
 
     /// Keep the saved pixels outside the damage when updating only part
@@ -267,7 +311,10 @@ impl Cursor {
         self.visible = true;
         Ok(())
     }
-    pub(crate) fn composite_row(&mut self, y: u32, left: i32, row: &mut [u32]) {
+    pub fn composite_row(&mut self, y: u32, left: i32, row: &mut [u32]) {
+        if !self.visible {
+            return;
+        }
         let (width, height, hx, hy) = self.shape.geometry();
         let local_y = y as i64 - (self.y as i64 - hy as i64);
         if !(0..height as i64).contains(&local_y) {
@@ -288,6 +335,15 @@ impl Cursor {
             }
         }
     }
+    /// The direct client must check the same clipped destination that
+    /// show() will use when it saves the new cursor underlay.
+    pub(crate) fn relative_position(&self, dx: i32, dy: i32) -> (u32, u32) {
+        let clip = |p, delta, size: u32| {
+            (i64::from(p) + i64::from(delta)).clamp(0, i64::from(size - 1)) as u32
+        };
+        (clip(self.x, dx, self.width), clip(self.y, dy, self.height))
+    }
+
     pub fn move_relative(
         &mut self,
         surface: &mut impl Pixels,
@@ -297,8 +353,7 @@ impl Cursor {
         self.mode(surface)?;
         let was_visible = self.visible;
         self.hide(surface)?;
-        self.x = (i64::from(self.x) + i64::from(dx)).clamp(0, i64::from(self.width - 1)) as u32;
-        self.y = (i64::from(self.y) + i64::from(dy)).clamp(0, i64::from(self.height - 1)) as u32;
+        (self.x, self.y) = self.relative_position(dx, dy);
         if was_visible {
             self.show(surface)?;
         }
@@ -309,6 +364,33 @@ impl Cursor {
 mod tests {
     use super::*;
     use crate::win32k::gdi::{Rect, Surface, fill_rect};
+    #[test]
+    fn clipped_mask_and_restored_underlay_follow_visible_ink() {
+        let mut bytes = [0; 32 * 32 * 4];
+        let mut surface = Surface::new(&mut bytes, 32, 32, 128).unwrap();
+        let mut cursor = Cursor::new(32, 32).unwrap();
+        assert!(cursor.mask(0, 0, 32, 32).is_none());
+        cursor.show(&mut surface).unwrap();
+        cursor.set_shape(&mut surface, Shape::Cross).unwrap();
+        let mask = cursor.mask(14, 14, 5, 5).unwrap();
+        assert_eq!((mask.x, mask.y), (0, 0));
+        assert_eq!(&mask.rows[..5], &[14, 31, 31, 31, 14]);
+        assert_eq!(&mask.white[..5], &[10, 27, 0, 27, 10]);
+        assert!(cursor.mask(0, 0, 14, 14).is_none());
+        for y in 14..19 {
+            let mut row = [0x123456; 5];
+            cursor.composite_row(y, 14, &mut row);
+            surface.write_row(14, y, &row);
+        }
+        cursor.hide(&mut surface).unwrap();
+        for y in 0..32 {
+            for x in 0..32 {
+                let inside = (14..19).contains(&x) && (14..19).contains(&y);
+                assert_eq!(surface.read(x, y), Some(if inside { 0x123456 } else { 0 }));
+            }
+        }
+    }
+
     #[test]
     fn moving_and_hiding_restores_the_original_surface_even_at_edges() {
         let mut bytes = [0; 32 * 32 * 4];

@@ -17,12 +17,17 @@ type Panel = deados_kernel::drivers::intel_display_protocol::Panel<super::intel_
 enum Port {
     Intel(Panel),
     Firmware(BasicDisplay),
+    Virtio(BasicDisplay),
     Vga(Bochs),
 }
 
 impl Miniport for Port {
     fn adapter(&self) -> Adapter {
         match self {
+            Self::Virtio(port) => Adapter {
+                kind: deados_kernel::graphics::adapter::Kind::VirtioGpu,
+                ..port.adapter()
+            },
             Self::Firmware(port) => port.adapter(),
             Self::Vga(port) => port.adapter(),
             Self::Intel(port) => port.adapter(),
@@ -30,21 +35,21 @@ impl Miniport for Port {
     }
     fn mode(&self, index: usize) -> Option<Layout> {
         match self {
-            Self::Firmware(port) => port.mode(index),
+            Self::Firmware(port) | Self::Virtio(port) => port.mode(index),
             Self::Vga(port) => port.mode(index),
             Self::Intel(port) => port.mode(index),
         }
     }
     fn target(&self, source: Layout) -> Layout {
         match self {
-            Self::Firmware(port) => port.target(source),
+            Self::Firmware(port) | Self::Virtio(port) => port.target(source),
             Self::Vga(port) => port.target(source),
             Self::Intel(port) => port.target(source),
         }
     }
     fn program(&mut self, mode: Layout) -> bool {
         match self {
-            Self::Firmware(port) => port.program(mode),
+            Self::Firmware(port) | Self::Virtio(port) => port.program(mode),
             Self::Vga(port) => port.program(mode),
             Self::Intel(port) => port.program(mode),
         }
@@ -68,6 +73,7 @@ struct Statistics {
 
 pub(crate) struct Display {
     head: Head<Port>,
+    pub(crate) gpu: Option<super::virtgpu::Gpu>,
     blitter: Option<super::intel_bcs::Blitter>,
     blt_status: Option<&'static str>,
     blt_frames: u64,
@@ -95,16 +101,19 @@ impl Display {
         screen: u64,
         bochs: Option<Bochs>,
         panel: Option<Panel>,
+        gpu: Option<super::virtgpu::Gpu>,
     ) -> Self {
         let boot = Layout::new(mode.width, mode.height, mode.pitch as usize, Format::Bgrx)
             .expect("validated boot geometry");
         let head = panel
             .and_then(|panel| Head::start(Port::Intel(panel), boot))
             .or_else(|| bochs.and_then(|vga| Head::start(Port::Vga(vga), boot)))
+            .or_else(|| gpu.as_ref().and_then(|_| Head::start(Port::Virtio(BasicDisplay(boot)), boot)))
             .or_else(|| Head::start(Port::Firmware(BasicDisplay(boot)), boot))
             .expect("fixed boot plane");
         Self {
             head,
+            gpu,
             blitter: None,
             blt_status: None,
             blt_frames: 0,
@@ -159,7 +168,7 @@ impl Display {
         self.head.registry()
     }
     pub(crate) fn online(&self) -> bool {
-        self.adapters().path().is_some()
+        self.adapters().path().is_some() && self.gpu.as_ref().is_none_or(|gpu| gpu.online())
     }
     pub(crate) fn dimensions(&self) -> (u32, u32) {
         self.head.current().dimensions()
@@ -171,6 +180,10 @@ impl Display {
         self.head.layout((width, height)).is_some()
     }
     pub(crate) fn change_mode(&mut self, width: u32, height: u32) -> bool {
+        if self.gpu.as_ref().is_some_and(|gpu| !gpu.online()) {
+            self.last_change_failed = true;
+            return false;
+        }
         // Both programming and rollback may clear VRAM.
         self.abort_frame();
         self.last_change_failed = !self.head.switch((width, height));
@@ -217,6 +230,56 @@ impl Display {
                 unsafe { row.add(x as usize).write_volatile(0) }
             }
         }
+    }
+
+    pub(crate) fn virtio_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    pub(crate) fn virgl(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|gpu| gpu.supports_triangles())
+    }
+
+    pub(crate) fn direct_ready(&self) -> bool {
+        self.valid && self.buffered() && self.viewport.is_none() && self.start.is_none()
+            && self.gpu.as_ref().is_some_and(|gpu| gpu.direct_ready())
+    }
+
+    pub(crate) fn restore_client(
+        &mut self,
+        region: deados_kernel::graphics::virtio::Region,
+        staged: Option<usize>,
+        cursor: &mut deados_kernel::win32k::user::Cursor,
+    ) -> Option<(&[u8], super::virtgpu::profile::Start)> {
+        let (width, height) = self.dimensions();
+        if region.x.checked_add(region.width)? > width || region.y.checked_add(region.height)? > height
+            || !self.direct_ready() {
+            return None;
+        }
+        let gpu = self.gpu.as_mut()?;
+        let screen = gpu.screen as *mut u32;
+        let data = gpu.restore_client(region, staged)?;
+        let start = super::virtgpu::profile::Start::now();
+        if staged.is_none() {
+            // Until this point the actual scanout had newer pixels than
+            // both the damage comparison buffer and the 2D transfer backing.
+            for (y, row) in data.chunks_exact(region.width as usize * 4).enumerate() {
+                let at = (region.y as usize + y) * width as usize + region.x as usize;
+                let back = &mut self.back[at..at + region.width as usize];
+                for (pixel, p) in back.iter_mut().zip(row.chunks_exact(4)) {
+                    *pixel = u32::from_le_bytes(p.try_into().unwrap()) & 0x00ff_ffff;
+                }
+                // The GPU kept the ink on scanout while drawing a new
+                // underlay. Save it before any cursor hide or movement.
+                cursor.composite_row(region.y + y as u32, region.x as i32, back);
+                for (i, &color) in back.iter().enumerate() {
+                    // SAFETY: the unscaled, pinned BGRX plane covers the
+                    // checked screen rectangle. Both GPU fences retired.
+                    unsafe { screen.add(at + i).write_volatile(color) };
+                }
+            }
+        }
+        Some((data, start))
     }
 
     pub(crate) fn intel_panel(&self) -> bool {
@@ -276,7 +339,7 @@ impl Display {
 
     pub(crate) fn fixed_target(&self) -> Option<(u32, u32)> {
         let adapter = self.adapters().enumerate().next()?;
-        (adapter.kind == deados_kernel::graphics::adapter::Kind::BasicDisplay)
+        (self.gpu.is_some() || adapter.kind == deados_kernel::graphics::adapter::Kind::BasicDisplay)
             .then_some((self.target.width, self.target.height))
     }
 
@@ -292,7 +355,8 @@ impl Display {
     }
     fn address(&self, x: u32, y: u32) -> *mut u32 {
         let pitch = self.head.target().pitch() as u64;
-        (self.screen + u64::from(y) * pitch + u64::from(x) * 4) as *mut u32
+        let screen = self.gpu.as_ref().map_or(self.screen, |gpu| gpu.screen);
+        (screen + u64::from(y) * pitch + u64::from(x) * 4) as *mut u32
     }
 
     /// The caller bounds this span in the active desktop. On fixed hardware
@@ -379,6 +443,15 @@ impl Display {
         }
         pixels.len() as u64
     }
+    fn damage(&mut self, x: u32, y: u32, width: u32) {
+        if width != 0 && let Some(gpu) = self.gpu.as_mut() {
+            // Filter neighbors and borders may extend beyond the source span.
+            gpu.damage(self.viewport.is_none().then_some(
+                deados_kernel::graphics::virtio::Region { x, y, width, height: 1 },
+            ));
+        }
+    }
+
     fn write_pixels(&mut self, x: u32, y: u32, pixels: &[u32]) {
         let (w, h) = self.dimensions();
         if x >= w || y >= h || !self.online() {
@@ -400,6 +473,7 @@ impl Display {
             return;
         }
         if !buffered {
+            self.damage(x, y, count as u32);
             self.stats.pixels += self.scanout(x, y, &pixels[..count]);
             return;
         }
@@ -408,6 +482,7 @@ impl Display {
             &pixels[..count],
             self.valid,
         ) {
+            self.damage(x + changed.start as u32, y, changed.len() as u32);
             self.stats.pixels += self.scanout(
                 x + changed.start as u32,
                 y,
@@ -420,6 +495,9 @@ impl Display {
             return;
         }
         self.clear_borders();
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.damage(None);
+        }
         let (w, h) = self.dimensions();
         if self.viewport.is_some_and(Viewport::downscales) {
             // A solid fill has no interpolation or neighbor dependencies.
@@ -432,7 +510,8 @@ impl Display {
                     unsafe { self.address(x, y).write_volatile(color) }
                 }
             }
-            self.valid = true;
+            self.flush_writes();
+            self.valid = self.online();
             return;
         }
         let chunk = [bgrx; 256];
@@ -444,12 +523,14 @@ impl Display {
                 x += n;
             }
         }
+        self.flush_writes();
         self.valid = self.online();
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self, memory: &mut deados_kernel::memory::PhysicalMemory<'_>) -> bool {
         use core::fmt::Write;
         self.clear(0);
+        let stopped = self.gpu.take().is_none_or(|gpu| gpu.stop(memory));
         let restored = self.head.stop();
         let stats = &self.stats;
         let _ = writeln!(
@@ -460,6 +541,7 @@ impl Display {
             stats.elapsed,
             stats.longest
         );
+        stopped
     }
 }
 impl Pixels for Display {
@@ -493,6 +575,11 @@ impl Pixels for Display {
     }
     fn write_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
         self.write_pixels(x, y, pixels);
+    }
+    fn flush_writes(&mut self) {
+        if self.start.is_none() && let Some(gpu) = self.gpu.as_mut() {
+            gpu.flush();
+        }
     }
     fn finish_frame(&mut self) {
         let Some(start) = self.start.take() else {
@@ -534,12 +621,14 @@ impl Pixels for Display {
                 if left >= right {
                     continue;
                 }
+                self.damage(left.into(), y, (right - left).into());
                 let offset = (y * w) as usize;
                 let pixels = &self.back[offset + left as usize..offset + right as usize];
                 self.stats.pixels += self.scanout(u32::from(left), y, pixels);
             }
         }
-        self.valid = true;
+        self.flush_writes();
+        self.valid = self.online();
         let elapsed = ticks().saturating_sub(start);
         self.stats.frames += 1;
         self.stats.elapsed = self.stats.elapsed.saturating_add(elapsed);

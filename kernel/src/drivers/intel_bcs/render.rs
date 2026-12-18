@@ -14,6 +14,8 @@ pub(super) struct Render {
     dma: DmaBuffer<Canvas>,
     staging: DmaBuffer<Canvas>,
     boot: bool,
+    resident: Option<u32>,
+    reuse: bool,
 }
 
 pub(super) fn run(
@@ -27,6 +29,8 @@ pub(super) fn run(
         // published. No runtime allocation or address change is permitted.
         staging: pool.allocate(memory, 64)?,
         boot: true,
+        resident: None,
+        reuse: false,
     };
     owner.render_checkpoint(&mut render)?;
     render.boot = false;
@@ -34,9 +38,16 @@ pub(super) fn run(
 }
 
 impl Render {
+    pub(super) fn retire(&mut self, pid: u32) {
+        if self.resident == Some(pid) {
+            self.resident = None;
+        }
+    }
+
     pub(super) fn draw(
         &mut self,
         owner: &mut Engine<Port>,
+        pid: u32,
         case: Case,
         rgb: &mut [u8],
     ) -> Result<Option<u32>, &'static str> {
@@ -46,9 +57,12 @@ impl Render {
         if rgb.len() != stride * case.side().pow(2) + if rgba { 512 } else { 0 } {
             return Ok(None);
         }
+        // A rejected or failed transaction leaves no reusable state.
+        self.reuse = self.resident.take() == Some(pid);
         let Some(sequence) = owner.render_scene(self, case)? else {
             return Ok(None);
         };
+        self.resident = Some(pid);
         // SAFETY: both zeroed layouts start color at OUTPUT_OFFSET. Only
         // read the verified prefix for this request, under exclusive ownership.
         let snapshot = unsafe { &*self.staging.as_ptr() };
@@ -105,25 +119,31 @@ impl Memory for Render {
         }
         // SAFETY: exclusive CPU image. On subsequent scenes the engine has
         // completed, stopped and flushed. Leave the published HWS untouched.
-        let offset = if first { 0 } else { 4096 };
         let bytes = P * 4096;
         // SAFETY: the two plan layouts fit the aligned, zero-initialized
         // Canvas allocation. Only the chosen layout is borrowed at a time.
         unsafe {
-            if P == CANVAS_PAGES {
-                plan.stage(&mut *self.staging.as_ptr(), case)?;
+            let (_, upload) = if P == CANVAS_PAGES {
+                plan.stage_upload(&mut *self.staging.as_ptr(), case, first, self.reuse)?
             } else if bytes == BYTES {
-                plan.stage(&mut *self.staging.as_ptr().cast::<Backing>(), case)?;
+                plan.stage_upload(
+                    &mut *self.staging.as_ptr().cast::<Backing>(),
+                    case,
+                    first,
+                    self.reuse,
+                )?
             } else {
                 return Err(Error::Placement);
-            }
-            ptr::copy_nonoverlapping(
-                self.staging.as_ptr().cast::<u8>().add(offset),
-                self.dma.as_ptr().cast::<u8>().add(offset),
-                bytes - offset,
-            );
+            };
+            upload.ranges(|offset, length| {
+                ptr::copy_nonoverlapping(
+                    self.staging.as_ptr().cast::<u8>().add(offset),
+                    self.dma.as_ptr().cast::<u8>().add(offset),
+                    length,
+                );
+                flush_lines(&self.dma, offset, length);
+            });
         }
-        flush_lines(&self.dma, offset, bytes - offset);
         Ok(())
     }
 

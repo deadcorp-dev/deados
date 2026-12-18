@@ -43,6 +43,12 @@ impl Queries {
             v.set(v.get().saturating_add(1));
         }
     }
+    pub fn generated(&self, count: u32) {
+        if self.active[1].is_some() {
+            let v = &self.counts[1];
+            v.set(v.get().saturating_add(count));
+        }
+    }
     pub fn primitive(&self, written: bool) {
         self.increment(1);
         if written {

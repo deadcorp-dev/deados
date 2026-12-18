@@ -3,23 +3,20 @@
 use super::{Display, EMPTY};
 use deados_abi::LabDisplayCopy;
 
-// Intel SDM Vol 2, RDTSC. Drain preceding scanout stores and keep later
-// work on the far side of the timestamp. Also act as a compiler barrier.
-fn stamp() -> u64 {
-    let (lo, hi): (u32, u32);
-    // SAFETY: MFENCE and LFENCE are available on the AMD64 baseline.
-    unsafe {
-        core::arch::asm!("mfence", "lfence", "rdtsc", "lfence",
-            out("eax") lo, out("edx") hi, options(nostack, preserves_flags));
-    }
-    (u64::from(hi) << 32) | u64::from(lo)
-}
+use crate::drivers::clock::stamp;
 
 impl Display {
+    pub(crate) fn retire_render_state(&mut self, pid: u32) {
+        if let Some(blitter) = self.blitter.as_mut() {
+            blitter.retire(pid);
+        }
+    }
+
     /// One offscreen scene per request while the compositor is quiescent.
     /// Include wake, staging, execution, shutdown, verification and RGB copy.
     pub(crate) fn render_offscreen<const N: usize>(
         &mut self,
+        pid: u32,
         case: deados_kernel::graphics::intel_3d::Case,
         frame: &mut deados_abi::LabRenderScene<N>,
     ) -> Option<()> {
@@ -29,7 +26,7 @@ impl Display {
         }
         let blitter = self.blitter.as_mut()?;
         let start = stamp();
-        match blitter.draw(case, &mut frame.rgb)? {
+        match blitter.draw(pid, case, &mut frame.rgb)? {
             Ok(sequence) => {
                 frame.ticks = stamp().checked_sub(start)?;
                 frame.sequence = sequence;

@@ -29,6 +29,8 @@ pub trait Pixels {
             }
         }
     }
+    /// Publish immediate writes made outside a frame, e.g. a cursor overlay.
+    fn flush_writes(&mut self) {}
     /// All damaged spans of the current frame have been published.
     fn finish_frame(&mut self) {}
 }

@@ -83,6 +83,9 @@ mod faults;
 mod compositor;
 #[path = "graphics.rs"]
 mod graphics;
+#[path = "direct.rs"]
+mod direct;
+pub(crate) use graphics::check_gpu_memory;
 #[path = "render_tile.rs"]
 mod render_tile;
 #[path = "handles.rs"]
@@ -381,7 +384,9 @@ pub(crate) struct World {
     verify_registry: bool,
     verify_providers: bool,
     graphics: graphics::Engine,
+    gpu: graphics::Resources,
     compositor: compositor::Service,
+    direct: direct::Scanout,
     pub(crate) gui: Session<'static>,
     pub(crate) display: Display,
     input: Option<Controller>,
@@ -563,6 +568,8 @@ pub(crate) unsafe fn run(
         audio_event: None,
         last_input_poll: None,
         graphics: graphics::Engine::new(Default::default()),
+        // The current private service admits one page per texture window.
+        gpu: graphics::Resources::new(64 * 4096, 32 * 4096),
         memory,
         shared_data,
         image_pool: unsafe { image_pool::ImagePool::new() },
@@ -682,6 +689,7 @@ pub(crate) unsafe fn run(
         verify_registry,
         verify_providers,
         compositor: compositor::Service::new(boot),
+        direct: direct::Scanout::default(),
         gui,
         display,
         input,
@@ -2839,6 +2847,7 @@ impl World {
         Ok(())
     }
     pub(crate) fn exit(&mut self, slot: usize, status: i32) {
+        self.restore_scanout();
         self.account_cpu(1);
         if self.cpu_slot == Some(slot) {
             self.cpu_slot = None;
@@ -3088,8 +3097,10 @@ impl World {
         if let Some(storage) = self.storage.as_mut() {
             storage.cache.shutdown(&mut self.memory);
         }
+        self.direct.report();
         self.devices.quiesce(
             &mut self.display,
+            &mut self.memory,
             &mut self.input,
             self.storage.as_mut(),
             self.paging.as_mut().map(RefCell::get_mut),
@@ -3143,8 +3154,13 @@ impl World {
     }
 
     pub(crate) fn pump(&mut self) {
+        #[cfg(feature = "virgl-profile")]
+        if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.cadence().pump(true, crate::drivers::clock::stamp);
+        }
         self.poll_serial();
         self.clock.service_speaker();
+        self.service_scanout();
         if self.graphics.pending() != 0 {
             self.service_graphics();
         }
@@ -3168,6 +3184,10 @@ impl World {
             self.last_input_poll = self.poll_input().then_some(now);
         }
         self.pump_storage_and_waits();
+        #[cfg(feature = "virgl-profile")]
+        if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.cadence().pump(false, crate::drivers::clock::stamp);
+        }
     }
 
     fn poll_input(&mut self) -> bool {
@@ -3182,21 +3202,18 @@ impl World {
                 return true;
             };
             self.power.user_activity(self.clock.milliseconds());
+            self.prepare_scanout_input(event);
             if let deados_kernel::drivers::input::Event::Pointer(pointer) = event {
-                let _ = self.cursor.move_relative(
-                    &mut self.display,
-                    i32::from(pointer.dx),
-                    -i32::from(pointer.dy),
-                );
+                self.move_input_cursor(i32::from(pointer.dx), -i32::from(pointer.dy));
             }
             match self.gui.input_at(event, self.clock.milliseconds()) {
                 Ok(true) => self.present_desktop(),
                 Ok(false) => {
-                    let _ = self
-                        .cursor
-                        .set_shape(&mut self.display, self.gui.cursor_shape());
+                    let _ = self.sync_cursor_shape();
+                    self.retained_scanout_input(event);
                 }
                 Err(error) => {
+                    self.restore_scanout();
                     let _ = writeln!(Serial::emergency(), "deados: input refused error={error:?}");
                 }
             }
@@ -3240,6 +3257,8 @@ impl World {
                     if self.write(slot, address, &message).is_err() {
                         u64::MAX
                     } else {
+                        #[cfg(feature = "virgl-profile")]
+                        self.paint_message(self.pids[slot], &message);
                         self.scheduler.context_mut(tid).unwrap().record_message(&message);
                         u64::from(message.message != 0x12)
                     }
@@ -3266,6 +3285,8 @@ impl World {
     /// entering them, request a stop on every AP and acquire the completed
     /// contexts. No user root is then active on an AP.
     pub(crate) fn stop_users(&mut self) {
+        #[cfg(feature = "virgl-profile")]
+        let entered = crate::drivers::clock::stamp();
         for cpu in 1..arch::smp::MAX_CPUS {
             if self.scheduler.current_on(cpu).unwrap().is_some() {
                 arch::smp::request_stop(cpu);
@@ -3300,6 +3321,10 @@ impl World {
             accounting.user_ticks = accounting.user_ticks.saturating_add(result.elapsed);
         }
         assert!(!arch::smp::user_roots_live());
+        #[cfg(feature = "virgl-profile")]
+        if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.cadence().stopped(entered, crate::drivers::clock::stamp);
+        }
     }
 
     /// Execute captured services under the BSP owner without executing user
@@ -3526,6 +3551,10 @@ impl World {
         }
         self.cpu_since = now;
         self.cpu_mode = mode;
+        #[cfg(feature = "virgl-profile")]
+        if mode != 1 && let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.cadence().resume(mode == 0, crate::drivers::clock::stamp);
+        }
     }
     pub(crate) fn create_persistent_file(
         &mut self,

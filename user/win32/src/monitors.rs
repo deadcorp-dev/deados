@@ -101,17 +101,19 @@ pub unsafe extern "system" fn EnumDisplayDevicesW(
     let (name, label, state) = if parent.is_null() {
         (
             "\\\\.\\DISPLAY1",
-            if crate::native(deados_abi::SCREEN, 2, 0, 0) == 1 {
-                "Intel HD Graphics (Sandy Bridge LVDS)"
-            } else if fixed == 0 {
-                "Bochs Graphics Adapter (QEMU Standard VGA)"
-            } else {
-                description = alloc::format!(
-                    "Firmware {} x {} (other sizes scaled)",
-                    fixed as u32,
-                    fixed >> 32
-                );
-                description.as_str()
+            match crate::native(deados_abi::SCREEN, 2, 0, 0) {
+                1 => "Intel HD Graphics (Sandy Bridge LVDS)",
+                2 => "VirtIO GPU (2D)",
+                3 => "VirtIO GPU (VirGL)",
+                _ if fixed == 0 => "Bochs Graphics Adapter (QEMU Standard VGA)",
+                _ => {
+                    description = alloc::format!(
+                        "Firmware {} x {} (other sizes scaled)",
+                        fixed as u32,
+                        fixed >> 32
+                    );
+                    description.as_str()
+                }
             },
             5,
         )

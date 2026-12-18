@@ -9,6 +9,7 @@ pub(crate) mod storage;
 pub(crate) mod pci;
 pub(crate) mod rtl8139;
 pub(crate) mod virtblk;
+pub(crate) mod virtgpu;
 pub(crate) mod hal;
 pub(crate) mod message_irq;
 pub(crate) mod ahci;

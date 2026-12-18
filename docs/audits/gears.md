@@ -8,13 +8,18 @@ X11 and GLX. See [the source attribution](../../NOTICE.md#mesa-demos).
 The three display lists have 20, 10 and 10 teeth. The initial view is
 20 degrees about X and 30 about Y. The drive gear turns at 70 degrees
 per second. Arrows rotate by five degrees. Space pauses, R resets and
-Escape exits. The title samples completed swaps over five seconds.
+Escape exits. T cycles a repeating 32 by 32 checker texture through
+nearest filtering, linear filtering and off. M switches to a separate
+256 by 256 texture with nine tinted levels and trilinear filtering.
+Press M again to return to the previous texture setting. The title samples completed
+swaps over five seconds.
 This measures the entire timed application, including the 16 ms timer.
 The GLX command line, stereo and swap interval options are outside this port.
 
 The [Win32 provider](../../user/win32/src/graphics_api/wgl.rs) binds a
-rendering context to a window. The [software renderer](../../user/softgl)
-draws the scene. Gears uses GDI32 to select the pixel format and swap
+rendering context to a window. The [renderer](../../user/softgl)
+can submit opaque display lists to [VirGL](graphics.md#virgl-display-lists)
+or draw them in software. Gears uses GDI32 to select the pixel format and swap
 buffers, and OPENGL32 for WGL and rendering calls.
 
 ## Reproducing the checks
@@ -39,6 +44,14 @@ rotation, reset, resume and process teardown. It compares all 300 by 300
 client pixels at reset and allows up to 90 pixels outside a one-level
 tolerance in any RGB channel. Without the reference it still checks the
 three colors and interaction.
+
+For `--virgl` or `--virtio-gpu`, add `--texture-references target`
+to check the paused scene against `gl-nearest.ppm`, `gl-linear.ppm` and
+`gl-mipmap.ppm` from the same Windows run. The verifier also requires
+that switching back restores the linear frame and disabling textures
+restores the original reset frame byte for byte. The new mipmapped
+scene allows two channel levels for the software renderer. Its one-level
+comparison is also reported. See [the results](graphics.md#mipmaps-and-texture-residency).
 
 ## Evidence
 

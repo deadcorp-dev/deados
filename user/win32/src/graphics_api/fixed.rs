@@ -153,7 +153,7 @@ pub unsafe extern "system" fn glTexImage2D(
     kind: u32,
     pixels: *const u8,
 ) {
-    current(|c, _| {
+    super::wgl::texture_update(true, |c| {
         let Some(layout) = Layout::new(c, format, kind, w, h, false) else {
             return;
         };
@@ -179,7 +179,7 @@ pub unsafe extern "system" fn glTexSubImage2D(
     kind: u32,
     pixels: *const u8,
 ) {
-    current(|c, _| {
+    super::wgl::texture_update(true, |c| {
         let Some(layout) = Layout::new(c, format, kind, w, h, false) else {
             return;
         };
@@ -284,7 +284,7 @@ pub unsafe extern "system" fn glReadPixels(
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glGenTextures(n: i32, names: *mut u32) {
-    current(|c, _| {
+    super::wgl::texture_update(false, |c| {
         if n < 0 || n as usize > isize::MAX as usize / 4 || (n > 0 && names.is_null()) {
             return c.error(0x501);
         }
@@ -297,7 +297,7 @@ pub unsafe extern "system" fn glGenTextures(n: i32, names: *mut u32) {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glDeleteTextures(n: i32, names: *const u32) {
-    current(|c, _| {
+    super::wgl::delete_objects(|c| {
         if !c.outside() {
             return;
         }
@@ -415,8 +415,7 @@ pub unsafe extern "system" fn glArrayElement(i: i32) {
     current(|c, s| unsafe { c.element(s, i as usize) })
 }
 
-// The CPU rasterizer executes commands synchronously before releasing
-// the current-context lock. No queued draws remain to flush or wait on.
+// current() resolves pending display lists and waits for their fences.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glFlush() {
     current(|c, _| {

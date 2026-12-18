@@ -118,12 +118,14 @@ impl World {
     }
 
     pub(crate) fn present_desktop(&mut self) {
+        self.restore_scanout();
         if !self.compositor.channel.request(self.compositor_time()) {
             self.gui.present(&mut self.display, &mut self.cursor);
         }
     }
 
     pub(crate) fn invalidate_desktop(&mut self) {
+        self.restore_scanout();
         self.compositor.channel.retire(false);
         self.gui.invalidate_frame();
     }
