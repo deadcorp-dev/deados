@@ -62,6 +62,8 @@ const _: () = {
 #[derive(Clone, Copy, Default)]
 pub(in super::super) struct Counters {
     pub(super) samples: u64,
+    // A nearest-depth readback cannot count intermediate passing fragments.
+    pub(super) measuring: usize,
     pub(super) stream: Statistics,
 }
 impl Statistics {
@@ -74,6 +76,7 @@ impl Counters {
     fn since(self, base: Self) -> Self {
         Self {
             samples: self.samples.wrapping_sub(base.samples),
+            measuring: 0,
             stream: Statistics {
                 written: self.stream.written.wrapping_sub(base.stream.written),
                 needed: self.stream.needed.wrapping_sub(base.stream.needed),
@@ -118,7 +121,12 @@ impl Interface for QueryObject {
         Some((&self.pins, self.device))
     }
     unsafe fn destroy(this: *mut Self) {
-        unsafe { dealloc(this.cast(), Layout::new::<Self>()) }
+        unsafe {
+            if (*this).measuring_samples() {
+                (*(*this).device).context.counters.measuring -= 1;
+            }
+            dealloc(this.cast(), Layout::new::<Self>())
+        }
     }
 }
 
@@ -214,6 +222,9 @@ pub(in super::super) unsafe extern "system" fn begin_query(
             };
             Status::Timing(range)
         } else {
+            if matches!((*q).desc.kind, OCCLUSION | VISIBLE) && !(*q).measuring_samples() {
+                (*ctx).counters.measuring += 1;
+            }
             Status::Measuring((*ctx).counters)
         };
     }
@@ -238,12 +249,21 @@ pub(in super::super) unsafe extern "system" fn end_query(ctx: *mut Immediate, q:
                 };
                 Status::Interval(hz, changed)
             }
-            Status::Measuring(base) => Status::Ready(current.since(base)),
+            Status::Measuring(base) => {
+                if (*q).measuring_samples() {
+                    (*ctx).counters.measuring -= 1;
+                }
+                Status::Ready(current.since(base))
+            }
             _ => return fault(ctx),
         };
     }
 }
 impl QueryObject {
+    fn measuring_samples(&self) -> bool {
+        matches!(self.desc.kind, OCCLUSION | VISIBLE) && matches!(self.status, Status::Measuring(_))
+    }
+
     fn boolean(&self, counts: Counters) -> bool {
         match self.desc.kind {
             EVENT => true,

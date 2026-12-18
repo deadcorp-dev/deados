@@ -3615,6 +3615,12 @@ queries and framebuffer objects use software. Rejected batches replay
 on the CPU from saved projected vertices or from object vertices and
 the matrices, material and light captured for each draw range.
 
+WGL and the x64 Direct3D 10, 10.1 and 11 device share the synchronous
+VirGL triangle submission and readback checks. Both require the exact
+byte count and a complete depth plane with values in [0, 1] before
+merging any pixels. Retained geometry, texture streams and direct
+presentation are currently specific to WGL.
+
 The private `TRIANGLE_LIMIT` query returns zero or a maximum of 3072
 vertices. `DRAW_TRIANGLES` takes the input pointer in low and high words,
 vertex count, output pointer in low and high words, exact output byte
@@ -4011,7 +4017,9 @@ The separate `reference-coverage` feature always uses CPU masks
 for testing. See [coverage verification](../docs/audits/d3d11.md#shared-triangle-coverage).
 
 The x64 runtime exposes private process counters to `dxdiag`. They count
-Gen6 tile requests that passed or failed the transport's readback checks.
+Gen6 tiles and VirGL triangle batches that passed or failed the
+transport's readback checks separately. Direct presentations bypass
+these counters. A VirGL host can itself use a software renderer.
 A later sequence check or a failed neighboring tile can still force software
 rendering. These counts cannot establish GPU utilization or how many whole
 frames ran on hardware. Older runtimes can run the tests without counters.
@@ -4499,6 +4507,23 @@ chain creation leaves the object outputs null.
 The device does not implement a full feature level or run Microsoft WARP.
 The optional `reference-coverage` and `gen6-coverage` builds are for
 private test images.
+
+On VirGL the standard runtime can rasterize an opaque triangle list
+in one offscreen batch. The CPU runs the vertex shader, clips and snaps
+positions and evaluates affine pixel colors at the corners. Each
+triangle requires equal reciprocal W, normalized colors, alpha one
+and vertex depths that round-trip through signed clip space. The draw
+requires a single linear RGBA8 or BGRA8 target, full unblended writes,
+the default viewport depth range and writable D32 depth with strict
+LESS. The [triangle transport](../docs/audits/d3d11.md#shared-virgl-triangle-submission)
+limits apply before and after clipping. Geometry shaders, stream output,
+stencil and active occlusion or visibility queries bypass this path.
+
+The immediate context owns the scratch buffers. The nearest returned
+sample replaces the previous color and depth only if it passes LESS.
+A rejected readback or a late incompatible triangle causes software
+replay of the buffered triangles in draw order. DXGI presentation
+continues to use the CPU image.
 
 The device also accepts native D3D10 and D3D10.1 WARP creation requests
 through `d3d10.dll` (SDK 29) and `d3d10_1.dll` (SDK 32). Both require

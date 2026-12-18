@@ -511,8 +511,11 @@ scanout, detaches the backing and releases the host resource. After queue
 activation the guest can reclaim the queue page and color buffer only
 after confirmed reset. See the [guest checks](audits/graphics.md#virtio-gpu-2d-scanout).
 
-**VirtIO-GPU with VirGL** adds 3D rendering and direct presentation for a subset of
-OpenGL display lists. Use QEMU's [GL backend](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)
+**VirtIO-GPU with VirGL** adds triangle rendering for selected OpenGL and
+x64 Direct3D 10, 10.1 and 11 draws. Eligible OpenGL display lists also
+support direct presentation. Direct3D reads back color and depth before
+presentation. See the [guest checks](audits/d3d11.md#shared-virgl-triangle-submission).
+Use QEMU's [GL backend](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)
 with matching SDL and OpenGL modules and virglrenderer. The following
 launches a live guest from the repo root in Linux or Debian WSL.
 

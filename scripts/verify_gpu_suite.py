@@ -89,6 +89,7 @@ def main():
     parser.add_argument("--reuse-build", action="store_true", help="Reuse a current scripts/build.py build")
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--paired", action="store_true", help="Build and check a DevLink image with the standard runtime")
+    profiles.add_argument("--virgl", action="store_true", help="Require VirGL D3D10/11 batches with the standard runtime")
     profiles.add_argument("--standard", action="store_true", help="Check ordinary WGL and D3D9 through D3D11 without lab services")
     profiles.add_argument("--compute", action="store_true", help="Compare D3D11 compute dispatches with WARP")
     profiles.add_argument("--textures", action="store_true", help="Check nearest and linear window sampling")
@@ -99,7 +100,8 @@ def main():
         subprocess.run([sys.executable, "-B", "scripts/build.py"], cwd=ROOT, check=True)
     out = verify_d3d11.OUT
     out.mkdir(parents=True, exist_ok=True)
-    wsl = ["wsl", "-d", args.distro, "--", "python3", "-B"]
+    distro = ["wsl", "-d", args.distro, "--"]
+    wsl = [*distro, "python3", "-B"]
 
     def relative(path):
         return path.relative_to(ROOT).as_posix()
@@ -108,7 +110,7 @@ def main():
         work = Path(folder)
         tree = work / "tree"
         tree.mkdir()
-        if args.apis or args.textures or args.compute or args.standard or args.paired:
+        if args.apis or args.textures or args.compute or args.standard or args.virgl or args.paired:
             import lab_gpu
             profile = "compute" if args.compute else "textures" if args.textures else "apis"
             lab_gpu.build_compare(ROOT, "standard" if args.paired else profile)
@@ -129,13 +131,17 @@ def main():
                 iso.rename(target)
                 print("Private standard image", target)
                 return
-            if args.standard:
+            if args.standard or args.virgl:
                 iso = work / "standard.iso"
                 subprocess.run([*wsl, "scripts/image.py", ".", "--brief-vm",
                                 "--fixture-tree", relative(tree), "--output", relative(iso)],
                                cwd=ROOT, check=True)
-                subprocess.run([*wsl, "scripts/verify_compositor.py", relative(iso),
-                                "--standard-compare"], cwd=ROOT, check=True)
+                if args.virgl:
+                    subprocess.run([*distro, "sh", "scripts/virgl.sh", "--compare", relative(iso), "--standard-compare"],
+                                   cwd=ROOT, check=True)
+                else:
+                    subprocess.run([*wsl, "scripts/verify_compositor.py", relative(iso),
+                                    "--standard-compare"], cwd=ROOT, check=True)
                 return
             feature = "reference-coverage"
             dll, _ = runtime.compile_runtime("x64", out / feature / "runtime", features=(feature,))

@@ -5,6 +5,8 @@ use deados_softgl::Coverage;
 #[cfg(target_arch = "x86_64")]
 #[path = "activity.rs"]
 mod activity;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use activity::report_batch;
 
 #[cfg(all(
     target_arch = "x86_64",

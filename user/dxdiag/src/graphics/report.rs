@@ -84,7 +84,7 @@ pub(crate) fn text(results: &Results) -> String {
             );
         }
     }
-    out.push_str("\r\n[Method]\r\nGraphics timings include draw and present. They exclude the two validation views, mesh generation and timer waits.\r\nCompute timings include dispatch and staging readback. Input upload and result comparison are excluded.\r\nGPU counts include warm-up. Timed counts cover measured operations only. Each count represents a tile request, not a frame.\r\n");
+    out.push_str("\r\n[Method]\r\nGraphics timings include draw and present. They exclude the two validation views, mesh generation and timer waits.\r\nCompute timings include dispatch and staging readback. Input upload and result comparison are excluded.\r\nGPU counts include warm-up. Timed counts cover measured operations only. Counts measure Intel tile requests or VirGL batch readbacks.\r\n");
     for (name, reports) in [
         ("Visual and compute checks", &results.checks),
         ("Benchmark", &results.benchmarks),

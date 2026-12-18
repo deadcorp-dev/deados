@@ -83,7 +83,7 @@ impl Report {
     }
 
     pub fn has_gpu_readbacks(&self) -> bool {
-        self.gpu_status() == "GPU readbacks"
+        matches!(self.gpu_status(), "GPU readbacks" | "VirGL readbacks")
     }
 
     pub fn stopped(&self) -> bool {

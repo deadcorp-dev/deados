@@ -134,6 +134,7 @@ struct Immediate {
     state: Pipeline,
     counters: Counters,
     coverage: deados_softgl::CoverageSource,
+    batch: Batch,
 }
 
 impl Interface for Device {
@@ -223,6 +224,7 @@ pub(crate) unsafe fn create_device(
             device: ptr::null_mut(),
             state: Pipeline::default(),
             counters: Counters::default(),
+            batch: Batch::new(),
             coverage: crate::graphics_api::coverage::provider::<
                 { crate::graphics_api::coverage::D3D },
             >(),

@@ -6,6 +6,13 @@ These are development goals. See the [provider contracts](../user/CONTRACTS.md#g
 for current application support and [Gen6 acceleration](HARDWARE.md#experimental-gen6-application-rendering)
 for automatic hardware selection and software fallback.
 
+The standard runtime now shares [VirGL triangle submission](audits/d3d11.md#shared-virgl-triangle-submission)
+between WGL and Direct3D 10 through 11. The next comparison should
+measure draw, readback and presentation separately on the same scenes.
+Use those timings to prioritize keeping color and depth resident across
+draws. Preserve the software replay checks when adding an Intel batch
+path alongside the existing Gen6 tiles.
+
 ## What to build next
 
 1. **Direct3D resources and presentation.** The [x64 resource probe](audits/d3d11.md)

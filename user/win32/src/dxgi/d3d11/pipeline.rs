@@ -10,6 +10,7 @@ mod input;
 mod queries;
 pub(super) use queries::*;
 mod raster;
+pub(super) use raster::Batch;
 mod state;
 mod stream;
 pub(super) use state::*;
@@ -785,6 +786,7 @@ pub(super) unsafe extern "system" fn draw(ctx: *mut Immediate, count: u32, start
             &(*ctx).state,
             &mut (*ctx).coverage,
             &mut (*ctx).counters,
+            &mut (*ctx).batch,
             count,
             start,
             None,
@@ -808,6 +810,7 @@ pub(super) unsafe extern "system" fn draw_indexed(
             &(*ctx).state,
             &mut (*ctx).coverage,
             &mut (*ctx).counters,
+            &mut (*ctx).batch,
             count,
             start,
             Some(base),
@@ -833,6 +836,7 @@ pub(super) unsafe extern "system" fn draw_instanced(
             &(*ctx).state,
             &mut (*ctx).coverage,
             &mut (*ctx).counters,
+            &mut (*ctx).batch,
             count,
             start,
             None,
@@ -859,6 +863,7 @@ pub(super) unsafe extern "system" fn draw_indexed_instanced(
             &(*ctx).state,
             &mut (*ctx).coverage,
             &mut (*ctx).counters,
+            &mut (*ctx).batch,
             count,
             start,
             Some(base),

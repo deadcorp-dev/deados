@@ -53,7 +53,7 @@ def d3d9_shaders(work, fxc):
     return softgl
 
 
-def compile_probe(tree):
+def compile_probe(tree, *, modern_only=False):
     vc, kit, sdk = sdk_tools()
     fxc = kit / "bin" / sdk.name / "x64/fxc.exe"
     softgl = d3d9_shaders(tree.parent, fxc)
@@ -149,8 +149,9 @@ def compile_probe(tree):
     subprocess.run([
         vc / "bin/Hostx64/x64/cl.exe", "/nologo", "/O2", "/GS-", "/GR-", "/Zl", "/Oi", "/std:c++17",
         *("/I" + str(p) for p in (tree.parent, vc / "include", sdk / "shared", sdk / "um", sdk / "ucrt")),
-        "/DDEADOS_GRAPHICS_SUITE", "/Fo" + str(tree.parent) + "/", "/Fe" + str(exe),
-        "user/tests/modules/d3d9.cpp", "user/tests/modules/d3d11.cpp",
+        *([] if modern_only else ["/DDEADOS_GRAPHICS_SUITE", "user/tests/modules/d3d9.cpp"]),
+        "/Fo" + str(tree.parent) + "/", "/Fe" + str(exe),
+        "user/tests/modules/d3d11.cpp",
         "/link", "/nodefaultlib", "/entry:start", "/subsystem:console",
         "/libpath:" + str(kit / "Lib" / sdk.name / "um/x64"),
         "d3d9.lib", "d3d11.lib", "d3d10.lib", "d3d10_1.lib", "dxgi.lib", "user32.lib", "kernel32.lib", "gdi32.lib", "/Brepro",
@@ -163,18 +164,27 @@ def main():
     parser.add_argument("--distro", default="Debian", help="WSL distribution with the image tools and QEMU")
     parser.add_argument("--reuse-build", action="store_true", help="Reuse an up-to-date scripts/build.py build")
     parser.add_argument("--coverage", choices=("reference", "gen6"), help="Exercise reference tiles or Gen6 fallback on QEMU")
+    parser.add_argument("--virgl", action="store_true", help="Check VirGL execution and visible presentation in QEMU")
+    parser.add_argument("--modern-only", action="store_true", help="Run the D3D10/11 probe independently of the D3D9 HAL")
     parser.add_argument("--record", action="store_true", help="Encode the QEMU cube frames with host FFmpeg")
     parser.add_argument("--capture", action="store_true", help="Save the bars, instances, grids and final Direct3D desktop under target/d3d11-lab")
     args = parser.parse_args()
+    if args.virgl and (args.record or args.capture):
+        parser.error("VirGL scanout has no QEMU surface for PNG capture")
+    if args.modern_only and args.coverage:
+        parser.error("The coverage verifier requires D3D9 and D3D10/11 together")
+    if args.virgl and args.coverage:
+        parser.error("--virgl uses the standard runtime")
     if not args.reuse_build:
         subprocess.run([sys.executable, "-B", "scripts/build.py"], cwd=ROOT, check=True)
-    wsl = ["wsl", "-d", args.distro, "--", "python3", "-B"]
+    distro = ["wsl", "-d", args.distro, "--"]
+    wsl = [*distro, "python3", "-B"]
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         work = Path(directory)
         tree = work / "tree"
         tree.mkdir()
-        exe = compile_probe(tree)
+        exe = compile_probe(tree, modern_only=args.modern_only)
         digest = hashlib.sha256(exe.read_bytes()).hexdigest()
         version = subprocess.check_output(["cmd.exe", "/d", "/c", "ver"], text=True).strip()
         key = hashlib.sha256((digest + version).encode()).hexdigest()[:20]
@@ -199,7 +209,8 @@ def main():
                         *instrumentation, "--output", relative(iso)], cwd=ROOT, check=True)
         frames = work / "frames"
         capture = OUT / (work.name + "-d3d.png")
-        subprocess.run([*wsl, "scripts/verify_compositor.py", relative(iso),
+        verifier = [*distro, "sh", "scripts/virgl.sh", "--compare"] if args.virgl else [*wsl, "scripts/verify_compositor.py"]
+        subprocess.run([*verifier, relative(iso),
                         "--d3d-reference", relative(reference),
                         *(["--coverage", args.coverage] if args.coverage else []),
                         *(["--d3d-frames", relative(frames)] if args.record else []),

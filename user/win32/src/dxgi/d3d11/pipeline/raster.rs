@@ -2,6 +2,8 @@
 //! interpolation. Positions are clipped before viewport projection.
 use super::super::program::{Registers, Vector, ZERO};
 use super::*;
+mod batch;
+pub(in crate::dxgi::d3d11) use batch::Batch;
 
 fn vector(data: &[u8], offset: usize) -> Option<Vector> {
     let bytes = data.get(offset..offset + 16)?;
@@ -41,6 +43,7 @@ pub(super) unsafe fn draw(
     s: &Pipeline,
     coverage: &mut deados_softgl::CoverageSource,
     counters: &mut Counters,
+    batch: &mut Batch,
     count: u32,
     start: u32,
     base: Option<i32>,
@@ -212,7 +215,8 @@ pub(super) unsafe fn draw(
                 None
             };
             let desc = shape?;
-            Some(Raster {
+            let mut r = Raster {
+                batch: None,
                 coverage,
                 samples: &mut counters.samples,
                 ps,
@@ -225,7 +229,15 @@ pub(super) unsafe fn draw(
                 samplers: &s.samplers[0],
                 depth,
                 output: &s.output,
-            })
+            };
+            if counters.measuring == 0
+                && stream.is_none()
+                && gs.is_none()
+                && batch.begin(&r, count * instances)
+            {
+                r.batch = Some(batch);
+            }
+            Some(r)
         };
         let mut writer = match stream {
             Some(decl) => Some(stream::Writer::new(s, decl)?),
@@ -277,11 +289,15 @@ pub(super) unsafe fn draw(
                 }
             }
         }
+        if let Some(raster) = &mut raster {
+            raster.finish_batch();
+        }
     }
     Some(())
 }
 
 struct Raster<'a> {
+    batch: Option<&'a mut Batch>,
     coverage: &'a mut deados_softgl::CoverageSource,
     samples: &'a mut u64,
     ps: Option<&'a Program>,
@@ -381,6 +397,18 @@ impl Raster<'_> {
             return;
         }
         let screen = p.map(|xy| xy.map(|v| v as f32 / 256.));
+        if let Some(batch) = self.batch.take() {
+            if inverse[0] == inverse[1]
+                && inverse[0] == inverse[2]
+                && let Some(colors) = self.ps.and_then(|ps| ps.affine(&v, &self.pc))
+                && batch.push(v, screen, self.position, inverse[0], colors)
+            {
+                self.batch = Some(batch);
+                return;
+            }
+            // A late incompatible triangle must follow the buffered prefix.
+            self.replay(batch);
+        }
         // Both blending and sRGB encoding need the unquantized fragment.
         let precise = self.output.blend.blend(0).is_some_and(|b| b.enable != 0)
             || self.targets[0]

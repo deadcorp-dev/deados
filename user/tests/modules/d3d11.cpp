@@ -599,6 +599,63 @@ static void textured_quad(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChai
     if (read_only) read_only->Release();
 }
 
+// The same viewport and shader as the gradient test. Each check reads
+// all 64 by 48 pixels, including the clear outside the 32 by 32 viewport.
+static void opaque_batch(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11Texture2D *back,
+                         ID3D11Texture2D *dst, ID3D11RenderTargetView *view) {
+    D3D11_TEXTURE2D_DESC desc = {64,48,1,1,DXGI_FORMAT_D32_FLOAT,{1,0},
+                                D3D11_USAGE_DEFAULT,D3D11_BIND_DEPTH_STENCIL};
+    ID3D11Texture2D *z = nullptr;
+    ID3D11DepthStencilView *depth = nullptr;
+    if (!check("batch_depth", d->CreateTexture2D(&desc,nullptr,&z)==S_OK && z)) return;
+    bool ok = d->CreateDepthStencilView(z,nullptr,&depth)==S_OK && depth;
+    z->Release();
+    if (!check("batch_view",ok)) return;
+    // Near gradient first, then an opaque white triangle behind it.
+    float v[][8] = {
+        {0,0,.25f,1, 1,0,0,1}, {1,0,.25f,1, 0,1,0,1}, {0,1,.25f,1, 0,0,1,1},
+        {0,0,.75f,1, 1,1,1,1}, {1,0,.75f,1, 1,1,1,1}, {0,1,.75f,1, 1,1,1,1},
+    };
+    ID3D11Buffer *vb = make_buffer(d,v,sizeof(v),D3D11_BIND_VERTEX_BUFFER);
+    if (check("batch_buffer",vb!=nullptr)) {
+        UINT stride=sizeof(v[0]), offset=0;
+        c->IASetVertexBuffers(0,1,&vb,&stride,&offset);
+        c->OMSetRenderTargets(1,&view,depth);
+        const float orange[] = {1,.5f,0,1};
+        auto clear = [&]() {
+            c->ClearRenderTargetView(view,orange);
+            c->ClearDepthStencilView(depth,D3D11_CLEAR_DEPTH,1,0);
+        };
+        clear();
+        c->Draw(6,0);
+        check("batch_nearest",pixels_match(c,dst,back,false));
+        c->Draw(3,3);
+        check("batch_prior_depth",pixels_match(c,dst,back,false));
+        D3D11_QUERY_DESC qd={D3D11_QUERY_OCCLUSION,0};
+        ID3D11Query *q=nullptr;
+        if (check("batch_query",d->CreateQuery(&qd,&q)==S_OK && q)) {
+            clear();
+            c->Begin(q);
+            c->Draw(3,3);
+            c->Draw(3,0);
+            c->End(q);
+            UINT64 passed=0;
+            check("batch_samples",queries::wait(c,q,&passed,sizeof(passed)) && passed==2*496);
+            q->Release();
+        }
+        // Reject the second triangle after accepting the prefix. At equal
+        // depth a replay in reverse order would incorrectly keep white.
+        for (int i=3;i<6;i++) { v[i][2]=.25f; v[i][7]=.5f; }
+        c->UpdateSubresource(vb,0,nullptr,v,0,0);
+        clear();
+        c->Draw(6,0);
+        check("batch_replay",pixels_match(c,dst,back,false));
+        c->OMSetRenderTargets(1,&view,nullptr);
+        vb->Release();
+    }
+    depth->Release();
+}
+
 static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *chain,
                      ID3D11Texture2D *back, ID3D11Texture2D *dst, ID3D11RenderTargetView *view) {
     ID3D11VertexShader *vs = nullptr;
@@ -661,6 +718,11 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     check("bound_constant", held == pc);
     c->Draw(3, 1);
     check("draw_pixels", pixels_match(c, dst, back, false));
+    ID3D11Buffer *original = nullptr;
+    c->IAGetVertexBuffers(0,1,&original,nullptr,nullptr);
+    opaque_batch(d,c,back,dst,view);
+    c->IASetVertexBuffers(0,1,&original,&stride,&offset);
+    if (original) original->Release();
     // Same eighth-pixel triangle as gl_instances.rs translated by the viewport.
     static const float tile[][8] = {
         {1.f/256,8.f/256,0,1, 0,1,0,1},

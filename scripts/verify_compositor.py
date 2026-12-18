@@ -244,8 +244,8 @@ def draw_capture(path, name):
     return path.with_name(f"{path.stem}-{name}.png")
 
 
-def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", capture_path=None, frames=None, coverage=None):
-    """Launch a graphics probe on the desktop with standard VGA."""
+def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", capture_path=None, frames=None, coverage=None, virgl=False):
+    """Launch a graphics probe on the guest desktop."""
     serial = directory / "serial.log"
     screen = directory / "triangle.ppm"
     scene = "mesh" if mesh else "triangle"
@@ -279,9 +279,9 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
 
     wait("compositor present pid=", 300)
     time.sleep(2)
-    if program in ("apis", "textures", "compute", "standard", "paired"):
+    if program in ("virgl", "apis", "textures", "compute", "standard", "paired"):
         from lab_gpu import api_report, compute_report, texture_report
-        if program in ("standard", "paired"):
+        if program in ("standard", "paired", "virgl"):
             log = serial.read_bytes()
             flags = re.search(rb"deados: boot regions=\d+ modules=\d+ command=([^\r\n]+)", log)
             required = {b"dev-lab"} if program == "paired" else set()
@@ -295,7 +295,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
         serial_start = serial.stat().st_size
         mode = "standard" if program == "paired" else program
         launch("spc slash " + " ".join(mode), "api")
-        tag = {"standard": "gen6-api", "textures": "gen6-texture", "apis": "gen6-api", "compute": "gen6-compute"}[mode]
+        tag = {"virgl": "virgl-api", "standard": "gen6-api", "textures": "gen6-texture", "apis": "gen6-api", "compute": "gen6-compute"}[mode]
         pid = wait(rf'debug A pid=(\d+) "{tag} ', 60)[1]
         status = wait(rf"desktop process exited pid={pid} status=(\d+) mappings_retired=true", 120)[1]
         events = serial.read_bytes()[serial_start:]
@@ -304,7 +304,10 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 print(line.decode(errors="replace"))
         if status != "0":
             raise RuntimeError(f"API comparison exited with status {status}")
-        if mode == "standard":
+        if mode == "virgl":
+            api_report(events, virgl=True)
+            print("Verified six VirGL batches, six software profiles and process cleanup")
+        elif mode == "standard":
             api_report(events, standard=True)
             lab = "lab dimensions" if program == "paired" else "lab refusal"
             print(f"Verified nine standard software profiles, {lab} and process cleanup")
@@ -397,11 +400,18 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                     hit = data.find(rows[anchor], hit + 1)
                 return False
 
+            def capture_screen():
+                if virgl:
+                    from verify_deadboot import gl_screenshot
+                    gl_screenshot(screen, 1024, 768)
+                else:
+                    request(stream, "screendump", filename=str(screen))
+
             def check_frame(label):
                 event = wait(rf'debug A pid={pid} "{label}=1\\n"|desktop process exited pid={pid} ', 60)
                 if f"{label}=1" in event[0]:
                     for _ in range(12):
-                        request(stream, "screendump", filename=str(screen))
+                        capture_screen()
                         if presented({"present": 5, "address_present": 18}.get(label, 10)):
                             return True
                         time.sleep(.075)
@@ -554,7 +564,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                         if f"{label}=1" not in event[0]:
                             return None
                         for _ in range(10):
-                            request(stream, "screendump", filename=str(screen))
+                            capture_screen()
                             data = desktop_rgb(screen)
                             def pixel(x, y):
                                 at = ((244+y)*1024+344+x)*3
@@ -724,6 +734,7 @@ def main():
     workload.add_argument("--resize", action="store_true", help="Exercise Explorer corner sizing with USB input")
     workload.add_argument("--triangle", action="store_true", help="Exercise triangle.exe on a Gen6 development ISO")
     workload.add_argument("--paired-compare", action="store_true", help="Check standard runtime on a DevLink image")
+    parser.add_argument("--virgl", action="store_true", help="Use VirtIO VGA GL and require a fenced triangle readback")
     workload.add_argument("--standard-compare", action="store_true", help="Check standard runtime fallback")
     workload.add_argument("--compute-compare", action="store_true", help="Run the DirectCompute reference profile")
     workload.add_argument("--texture-compare", action="store_true", help="Check OpenGL texture filters on reference tiles")
@@ -739,6 +750,10 @@ def main():
     parser.add_argument("--d3d-capture", type=Path, help="Save the verified Direct3D desktop, bars, instances and grids as new PNGs")
     parser.add_argument("--kvm", action="store_true", help="Use KVM instead of TCG")
     args = parser.parse_args()
+    if args.virgl and (args.d3d_capture or args.d3d_frames):
+        parser.error("VirGL scanout has no QEMU surface for PNG capture")
+    if args.virgl and (not (args.standard_compare or args.d3d_reference) or args.coverage):
+        parser.error("--virgl requires --standard-compare or --d3d-reference without tile instrumentation")
     if args.suite_capture and (not args.gpu_suite or args.suite_capture.exists()):
         parser.error("--suite-capture requires --gpu-suite and a new path")
     if args.d3d_frames and (not args.d3d_reference or args.d3d_frames.exists()):
@@ -753,7 +768,7 @@ def main():
     if args.paired_compare:
         program = "paired"
     elif args.standard_compare:
-        program = "standard"
+        program = "virgl" if args.virgl else "standard"
     elif args.compute_compare:
         program = "compute"
     elif args.texture_compare:
@@ -761,12 +776,16 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         directory = Path(work)
         qmp = directory / "qmp"
+        video = (["-vga", "none", "-device", "virtio-vga-gl,xres=1024,yres=768"]
+                 if args.virgl else
+                 ["-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768"])
         command = [
             "qemu-system-x86_64", "-machine", "q35,i8042=off" if args.resize else "pc",
             "-accel", "kvm" if args.kvm else "tcg", "-cpu", "host" if args.kvm else "max",
-            "-smp", "2", "-m", "2048M" if run_graphics else "512M", "-vga", "std",
-            "-global", "VGA.xres=1024", "-global", "VGA.yres=768", "-boot", "order=d",
-            "-cdrom", str(args.iso.resolve(strict=True)), "-nic", "none", "-display", "none",
+            "-smp", "2", "-m", "2048M" if run_graphics else "512M", *video,
+            "-boot", "order=d",
+            "-cdrom", str(args.iso.resolve(strict=True)), "-nic", "none",
+            "-display", "sdl,gl=on" if args.virgl else "none",
             "-serial", f"file:{directory / 'serial.log'}", "-qmp", f"unix:{qmp},server=on,wait=off",
             "-monitor", "none", "-no-reboot", "-audiodev",
             f"wav,id=sink,path={directory / 'audio.wav'},out.frequency=48000",
@@ -793,9 +812,15 @@ def main():
                     request(stream, "qmp_capabilities")
                     if run_graphics:
                         graphics(vm, stream, directory, args.mesh, reference, program,
-                                 args.d3d_capture or args.suite_capture, args.d3d_frames, args.coverage)
+                                 args.d3d_capture or args.suite_capture, args.d3d_frames, args.coverage, args.virgl)
                     else:
                         (resize if args.resize else exercise)(vm, stream, directory)
+                    if args.virgl:
+                        log = (directory / "serial.log").read_bytes()
+                        draw = re.search(rb"VirGL application draw vertices=(\d+) color and depth fenced", log)
+                        if not draw or int(draw[1]) != (132 if args.standard_compare else 6):
+                            raise RuntimeError(f"Unexpected first VirGL draw: {draw}")
+                        print("Verified fenced VirGL readback, vertices", int(draw[1]))
                     request(stream, "quit")
             finally:
                 if vm.poll() is None:

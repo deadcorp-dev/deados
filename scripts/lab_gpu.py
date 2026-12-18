@@ -152,10 +152,11 @@ def shader_report(events):
 API_CASES = ("d3d9", "indexed9", "d3d10", "d3d101", "d3d11", "gl", "gl20", "gl30", "gl31")
 
 
-def api_report(events, *, reference=False, standard=False, paired=False):
+def api_report(events, *, reference=False, standard=False, paired=False, virgl=False):
     """Match both views and distinguish CPU reference tiles from GPU requests."""
-    records = re.findall(rb'debug A pid=(\d+) "gen6-api ([^"]+)"', events)
-    if sum((reference, standard, paired)) > 1:
+    tag = b"virgl-api" if virgl else b"gen6-api"
+    records = re.findall(rb'debug A pid=(\d+) "' + tag + rb' ([^"]+)"', events)
+    if sum((reference, standard, paired, virgl)) > 1:
         raise ValueError("Conflicting API comparison modes")
     cases = API_CASES
     if len(records) != len(cases):
@@ -168,14 +169,16 @@ def api_report(events, *, reference=False, standard=False, paired=False):
             raise ValueError(f"Invalid comparison for {name}")
         front, back = map(int, match.groups())
         # DxDiag's chevron contains 44 triangles. GL 3.1 draws two
-        # instances. One accepted request per view cannot prove coverage.
+        # instances. Gen6 counts tiles and VirGL counts whole batches.
         per_view = 0 if reference or standard else 88 if name == "gl31" else 44
+        if virgl:
+            per_view = int(name in ("d3d10", "d3d101", "d3d11"))
         if front != per_view or back != per_view:
             raise ValueError(f"Unexpected per-view readback count for {name}")
         counts[name] = front + back
     markers = re.findall(rb'debug A pid=' + pid + rb' "coverage ([^"]+)"', events)
     suffix = b" reference tile" if reference else b" Gen6 readback"
-    expected = [] if standard or paired else [kind + b" raster" + suffix for kind in (b"D3D9", b"D3D", b"GL")]
+    expected = [] if standard or paired or virgl else [kind + b" raster" + suffix for kind in (b"D3D9", b"D3D", b"GL")]
     if markers != expected:
         raise ValueError("Missing or mixed graphics paths")
     return counts

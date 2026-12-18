@@ -508,8 +508,10 @@ pub extern "system" fn start() -> ! {
         unsafe { ExitProcess(if passed { 0 } else { 1 }) }
     }
     #[cfg(api_compare)]
-    if arg("/apis") || arg("/standard") {
-        let passed = graphics::compare(if arg("/standard") {
+    if arg("/apis") || arg("/standard") || arg("/virgl") {
+        let passed = graphics::compare(if arg("/virgl") {
+            graphics::Backend::Virgl
+        } else if arg("/standard") {
             graphics::Backend::Software
         } else {
             graphics::Backend::Reference

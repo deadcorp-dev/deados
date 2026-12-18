@@ -1,7 +1,13 @@
-//! Process-local counts of synchronous Gen6 requests. Count at the transport
+//! Process-local counts of synchronous Gen6 tiles and VirGL batches. Count at the transport
 //! boundary, before the optional once-per-operation debug messages. The
 //! renderers may discard a whole draw after one or more valid readbacks.
 use core::sync::atomic::{AtomicU64, Ordering};
+
+static BATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn report_batch(accepted: bool) {
+    BATCHES[usize::from(!accepted)].fetch_add(1, Ordering::Relaxed);
+}
 
 static VALID: AtomicU64 = AtomicU64::new(0);
 static REJECTED: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +30,7 @@ pub extern "system" fn DeadosGraphicsCounter(index: u32) -> u64 {
         0 => 0,
         1 => VALID.load(Ordering::Relaxed),
         2 => REJECTED.load(Ordering::Relaxed),
+        3 | 4 => BATCHES[(index - 3) as usize].load(Ordering::Relaxed),
         _ => u64::MAX,
     }
 }

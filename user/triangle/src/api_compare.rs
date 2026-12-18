@@ -1,4 +1,4 @@
-// Included in the private DevLink build only. A hidden popup gives each
+// The private API probe uses a hidden popup to give each
 // renderer a fresh pixel format and swap chain without stealing focus.
 use alloc::format;
 use core::ptr::{null, null_mut};
@@ -44,6 +44,7 @@ pub(super) enum Backend {
     StandardHardware,
     Reference,
     Software,
+    Virgl,
 }
 
 fn exercise(api: Api, backend: Backend) -> TestResult<[u64; 2]> {
@@ -60,10 +61,13 @@ fn exercise(api: Api, backend: Backend) -> TestResult<[u64; 2]> {
         let delta = before.since().ok_or("counters reset")?;
         let valid = match backend {
             Backend::Hardware | Backend::StandardHardware => {
-                !delta.reference() && !delta.software() && delta.valid > 0
+                !delta.reference() && !delta.software() && !delta.virgl() && delta.valid > 0
             }
             Backend::Reference => delta.reference() && delta.valid == 0,
-            Backend::Software => delta.software() && delta.valid == 0,
+            Backend::Virgl if matches!(api, Api::D3D10 | Api::D3D101 | Api::D3D11) => {
+                delta.virgl() && delta.valid == 1
+            }
+            Backend::Software | Backend::Virgl => delta.software() && delta.valid == 0,
         };
         if !valid || delta.rejected != 0 {
             return Err(format!("view {i} {}", delta.label()));
@@ -74,7 +78,7 @@ fn exercise(api: Api, backend: Backend) -> TestResult<[u64; 2]> {
 }
 
 pub(super) fn compare(backend: Backend) -> bool {
-    if backend == Backend::Software {
+    if matches!(backend, Backend::Software | Backend::Virgl) {
         // Verify the image type without reading any desktop pixels.
         // Only the paired fixture has access to the lab service.
         let result =
@@ -86,7 +90,12 @@ pub(super) fn compare(backend: Backend) -> bool {
             result == u64::MAX
         };
         if !expected {
-            unsafe { OutputDebugStringA(c"gen6-api unexpected lab status".as_ptr().cast()) };
+            let error = if backend == Backend::Virgl {
+                c"virgl-api unexpected lab status"
+            } else {
+                c"gen6-api unexpected lab status"
+            };
+            unsafe { OutputDebugStringA(error.as_ptr().cast()) };
             return false;
         }
     }
@@ -102,9 +111,14 @@ pub(super) fn compare(backend: Backend) -> bool {
         ("gl31", Api::Gl31),
     ] {
         let result = exercise(api, backend);
+        let tag = if backend == Backend::Virgl {
+            "virgl-api"
+        } else {
+            "gen6-api"
+        };
         let line = match &result {
-            Ok([front, back]) => format!("gen6-api {name} matched front={front} back={back}\0"),
-            Err(error) => format!("gen6-api {name} failed {error}\0"),
+            Ok([front, back]) => format!("{tag} {name} matched front={front} back={back}\0"),
+            Err(error) => format!("{tag} {name} failed {error}\0"),
         };
         // SAFETY: the string stays live through the synchronous debug call.
         unsafe { OutputDebugStringA(line.as_ptr()) };
