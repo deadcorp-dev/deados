@@ -196,7 +196,7 @@ impl Pipeline {
         size: [i32; 2],
         check_back: Option<bool>,
     ) -> TestResult<()> {
-        self.draw_lists(mesh, size, check_back, false)
+        self.draw_lists(mesh, size, check_back, mesh.len(), None)
     }
 
     pub(in crate::graphics) fn draw_lists(
@@ -204,7 +204,8 @@ impl Pipeline {
         mesh: &scene::Mesh,
         size: [i32; 2],
         check_back: Option<bool>,
-        separate_triangles: bool,
+        vertices_per_draw: usize,
+        mut after_flush: Option<&mut dyn FnMut() -> TestResult<()>>,
     ) -> TestResult<()> {
         let gpu = &self.gpu;
         let c = gpu.ctx();
@@ -238,12 +239,15 @@ impl Pipeline {
             );
             method!(c,gpu.slot(36,53),(Handle,u32,f32,u8)->())(c.0, self.depth.0, 1, 1., 0);
             let draw = method!(c,gpu.slot(9,13),(u32,u32)->());
-            if separate_triangles {
-                for start in (0..vertices.len()).step_by(3) {
-                    draw(c.0, 3, start as u32);
+            for start in (0..vertices.len()).step_by(vertices_per_draw) {
+                let count = vertices_per_draw.min(vertices.len() - start);
+                draw(c.0, count as u32, start as u32);
+                if start + count < vertices.len()
+                    && let Some(hook) = &mut after_flush
+                {
+                    method!(c,gpu.slot(70,111),()->())(c.0);
+                    hook()?;
                 }
-            } else {
-                draw(c.0, vertices.len() as u32, 0);
             }
         }
         gpu.status()?;

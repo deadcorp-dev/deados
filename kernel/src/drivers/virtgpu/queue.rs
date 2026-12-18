@@ -190,7 +190,7 @@ impl Queue {
             return Err("synchronous request during presentation");
         }
         self.submit_render(0, op, packets)?;
-        let draw = matches!(op, virgl::Op::Draw(_));
+        let draw = matches!(op, virgl::Op::Draw(_) | virgl::Op::Continue(_));
         let start = draw.then(Start::now);
         self.finish()?;
         if let Some(start) = start {
@@ -215,7 +215,10 @@ impl Queue {
         let words = unsafe {
             core::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<u32>(), bytes.len() / 4)
         };
-        let draw = matches!(op, virgl::Op::Draw(_) | virgl::Op::SecondDraw(_));
+        let draw = matches!(
+            op,
+            virgl::Op::Draw(_) | virgl::Op::Continue(_) | virgl::Op::SecondDraw(_)
+        );
         let encode = draw.then(Start::now);
         let mut cursor = self.cursor;
         let n = op

@@ -216,7 +216,7 @@ pub(in super::super) unsafe extern "system" fn begin_query(
         {
             return fault(ctx);
         }
-        flush(ctx);
+        resolve_draws(ctx);
         (*q).status = if (*q).desc.kind == DISJOINT {
             let Some(range) = timing::Interval::begin() else {
                 return fault(ctx);
@@ -235,7 +235,7 @@ pub(in super::super) unsafe extern "system" fn end_query(ctx: *mut Immediate, q:
         if !belongs(ctx, q) || (*ctx).state.predication.object.0 == q {
             return fault(ctx);
         }
-        flush(ctx);
+        resolve_draws(ctx);
         let current = (*ctx).counters;
         (*q).status = match (*q).status {
             _ if (*q).desc.kind == EVENT => Status::Ready(Counters::default()),

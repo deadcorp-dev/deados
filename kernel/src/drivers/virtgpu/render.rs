@@ -43,6 +43,8 @@ struct Motion {
 }
 
 pub(super) struct Renderer {
+    pub(super) target: virgl::Target,
+    continued: bool,
     frames: Frames,
     front: usize,
     overlaps: u64,
@@ -103,6 +105,8 @@ impl Renderer {
             return None;
         };
         Some(Self {
+            target: virgl::Target::default(),
+            continued: false,
             frames: Frames::default(),
             front: 0,
             overlaps: 0,
@@ -623,6 +627,9 @@ impl Renderer {
         rect: Readback,
         target: Option<Frame>,
     ) -> Result<(), &'static str> {
+        // Includes ordinary readbacks, direct presentation and composition
+        // of a staged paint. All can replace the primary framebuffer.
+        self.target.invalidate();
         let texture = if let Some((owner, id)) = self.image {
             Some(
                 self.images
@@ -704,10 +711,40 @@ impl Renderer {
         Ok(())
     }
 
+    pub(super) fn stage(
+        &mut self,
+        queue: &mut Queue,
+        owner: u32,
+        previous: u32,
+        count: usize,
+        rect: Readback,
+    ) -> Result<Option<u32>, &'static str> {
+        let (words, _) = Self::words(&self.input, count, false, 0).ok_or("vertex count")?;
+        let ticket = self.target.stage(owner, previous, rect, |resume| {
+            self.geometry.draw(words, None, None, |op| {
+                let Op::Draw(draw) = op else {
+                    return Err("expected plain draw");
+                };
+                queue.render(
+                    if resume { Op::Continue(draw) } else { op },
+                    &mut self.packets,
+                )
+            })
+        })?;
+        if previous != 0 && ticket.is_some() && !self.continued {
+            self.continued = true;
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: VirGL continued vertices={count} color and depth retained"
+            );
+        }
+        Ok(ticket)
+    }
+
     pub(super) fn draw(
         &mut self,
         queue: &mut Queue,
-        count: usize,
+        count: Option<usize>,
         rect: Readback,
     ) -> Result<[&[u8]; 2], &'static str> {
         // No previous client's samples survive a short or missing transfer.
@@ -717,11 +754,16 @@ impl Renderer {
         color[..bytes].fill(0);
         depth[..bytes].fill(0xff); // NaN forces software replay on incomplete depth.
         queue.profile.record(Stage::Clear, clear);
-        self.submit(queue, count, rect, None)?;
+        // None reads a previously fenced target after consuming its ticket.
+        if let Some(n) = count {
+            self.submit(queue, n, rect, None)?;
+        }
         self.read(queue, rect)?;
         self.draws += 1;
         self.read_bytes += (bytes * 2) as u64;
-        if self.draws == 1 {
+        if self.draws == 1
+            && let Some(count) = count
+        {
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: VirGL application draw vertices={count} color and depth fenced"

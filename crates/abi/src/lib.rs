@@ -1605,6 +1605,13 @@ pub mod graphics {
     // With TEXTURE_HANDLE a draw instead takes [image handle, 0, descriptor].
     pub const CREATE_IMAGE: u64 = 33;
     pub const RELEASE_IMAGE: u64 = 34;
+    // Plain triangle lists only. Stage [lo, hi, count, width, height, previous]
+    // returns a one-use ticket. Zero previous starts with cleared targets.
+    // Read [ticket, dst_lo, dst_hi, bytes, width, height] consumes the ticket.
+    // Discard takes just the ticket.
+    pub const STAGE_TRIANGLES: u64 = 35;
+    pub const READ_TRIANGLES: u64 = 36;
+    pub const DISCARD_TRIANGLES: u64 = 37;
     pub const TRIANGLE_SIDE: usize = 512;
     pub const TRIANGLE_VERTICES: usize = 3072;
     // Optional lit group table: exclusive vertex end and ten vec4s

@@ -45,7 +45,7 @@ pub enum Resource {
 use Resource::*;
 
 /// Origin-aligned rectangle in both targets, with tightly packed guest rows.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Readback {
     width: u32,
     height: u32,
@@ -62,6 +62,60 @@ impl Readback {
     }
 }
 
+/// One primary color/depth pair shared by every rendering client. Only
+/// the owner of the last fenced write may continue or read it.
+#[derive(Default)]
+pub struct Target {
+    serial: u32,
+    current: Option<(u32, Readback)>,
+}
+
+impl Target {
+    pub fn invalidate(&mut self) {
+        self.current = None;
+    }
+
+    pub fn retire(&mut self, owner: u32) {
+        if self.current.is_some_and(|(pid, _)| pid == owner) {
+            self.invalidate();
+        }
+    }
+
+    pub fn discard(&mut self, owner: u32, ticket: u32) -> bool {
+        if self.serial != ticket || !self.current.is_some_and(|(pid, _)| pid == owner) {
+            return false;
+        }
+        self.invalidate();
+        true
+    }
+
+    pub fn take(&mut self, owner: u32, ticket: u32, rect: Readback) -> bool {
+        self.current == Some((owner, rect)) && self.discard(owner, ticket)
+    }
+
+    /// A stale request leaves another client's target intact. After any
+    /// attempted write, even a failed one, the previous ticket is spent.
+    pub fn stage(
+        &mut self,
+        owner: u32,
+        previous: u32,
+        rect: Readback,
+        draw: impl FnOnce(bool) -> Result<(), &'static str>,
+    ) -> Result<Option<u32>, &'static str> {
+        let Some(next) = self.serial.checked_add(1) else {
+            return Ok(None);
+        };
+        if previous != 0 && !self.take(owner, previous, rect) {
+            return Ok(None);
+        }
+        self.invalidate();
+        draw(previous != 0)?;
+        self.serial = next;
+        self.current = Some((owner, rect));
+        Ok(Some(next))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Op<'a> {
     Context,
@@ -74,6 +128,7 @@ pub enum Op<'a> {
     Link(Resource),
     Pipeline,
     Draw(geometry::Draw<'a>),
+    Continue(geometry::Draw<'a>),
     SecondDraw(geometry::Draw<'a>),
     MoveCursor(Resource, CursorMove<'a>),
     Blit(Resource, Region, Region, Option<&'a CursorMask>),
@@ -197,6 +252,7 @@ impl Op<'_> {
             Self::Pipeline
             | Self::CursorSurface(_)
             | Self::Draw(_)
+            | Self::Continue(_)
             | Self::SecondDraw(_)
             | Self::MoveCursor(..)
             | Self::Blit(..)
@@ -214,12 +270,13 @@ impl Op<'_> {
                     Self::CreateView(t) => stream.create_view(t)?,
                     Self::DropView(t) => stream.packet(3, 6, &[t.view()])?,
                     Self::Upload(t, level, y, data) => stream.upload(t, level, y, data)?,
-                    Self::Draw(data) => stream.draw(data, Color)?,
+                    Self::Draw(data) => stream.draw(data, Color, true)?,
+                    Self::Continue(data) => stream.draw(data, Color, false)?,
                     Self::SecondDraw(data) => {
                         // Each submission leaves the shared context with its
                         // primary framebuffer bound, whichever runs first.
                         stream.packet(5, 0, &[1, 67, 66])?;
-                        stream.draw(data, SecondColor)?;
+                        stream.draw(data, SecondColor, true)?;
                         stream.packet(5, 0, &[1, 2, 1])?;
                     }
                     Self::MoveCursor(src, motion) => motion.encode(&mut stream, src)?,

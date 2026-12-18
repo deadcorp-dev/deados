@@ -301,9 +301,17 @@ unsafe extern "system" fn zero(_: *mut c_void) -> u32 {
 }
 // The single-threaded context owns the binding pins until the pending
 // triangles are resolved. No view or resource data may be borrowed here.
-unsafe extern "system" fn flush(ctx: *mut Immediate) {
+unsafe fn resolve_draws(ctx: *mut Immediate) {
     unsafe {
         if (*ctx).batch.resolve(&(*ctx).state).is_none() {
+            fault(ctx);
+        }
+    }
+}
+
+unsafe extern "system" fn flush_commands(ctx: *mut Immediate) {
+    unsafe {
+        if (*ctx).batch.flush_commands(&(*ctx).state).is_none() {
             fault(ctx);
         }
     }

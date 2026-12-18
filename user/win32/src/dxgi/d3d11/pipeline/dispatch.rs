@@ -278,7 +278,7 @@ pub(in super::super) unsafe extern "system" fn dispatch_groups(
         if (*ctx).state.skip_command() {
             return;
         }
-        flush(ctx);
+        resolve_draws(ctx);
         if z != 1 || run(&(*ctx).state, &mut (*ctx).coverage, [x, y]).is_none() {
             fault(ctx);
         }

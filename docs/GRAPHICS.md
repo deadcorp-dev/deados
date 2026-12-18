@@ -8,11 +8,12 @@ for automatic hardware selection and software fallback.
 
 The standard runtime now shares [VirGL triangle submission](audits/d3d11.md#shared-virgl-triangle-submission)
 between WGL and Direct3D 10 through 11. [Adjacent Direct3D draws](audits/d3d11.md#adjacent-virgl-draws)
-can share one submission and readback. The next comparison should
-measure draw, readback and presentation separately. Keeping color and
-depth resident across submissions requires ownership and invalidation
-when another context uses the GPU. Preserve the software replay checks
-when adding an Intel batch path alongside the existing Gen6 tiles.
+can share one submission and readback. [Retained VirGL targets](audits/d3d11.md#retained-virgl-targets)
+preserve color and depth across explicit flushes and full packets.
+The next comparison should measure draw, readback and presentation
+separately. Evaluate direct DXGI presentation for eligible visible
+windows and preserve the replay checks when adding an Intel batch
+path alongside the existing Gen6 tiles.
 
 ## What to build next
 

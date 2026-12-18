@@ -300,7 +300,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
         status = wait(rf"desktop process exited pid={pid} status=(\d+) mappings_retired=true", 120)[1]
         events = serial.read_bytes()[serial_start:]
         for line in events.splitlines():
-            if tag.encode() in line or b"coverage " in line or b"d3d11-split " in line:
+            if tag.encode() in line or b"coverage " in line or b"d3d11-split " in line or b"d3d-retained " in line:
                 print(line.decode(errors="replace"))
         if status != "0":
             raise RuntimeError(f"API comparison exited with status {status}")
@@ -309,6 +309,11 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                                 rb' "d3d11-split frames=60 draws=44 readbacks=(\d+) rejected=0 median_us=\d+ p95_us=\d+"', events)
             if trials != [b"60" if virgl else b"0"]:
                 raise RuntimeError(f"Unexpected D3D11 split draw results: {trials}")
+            if b'debug A pid=' + pid.encode() + b' "d3d-retained flush and eviction passed"' not in events:
+                raise RuntimeError("Missing Direct3D target lifetime check")
+            continued = b"VirGL continued vertices=33 color and depth retained" in events
+            if continued != virgl:
+                raise RuntimeError("Unexpected VirGL target continuation")
         if mode == "virgl":
             api_report(events, virgl=True)
             print("Verified six VirGL batches, six software profiles and process cleanup")

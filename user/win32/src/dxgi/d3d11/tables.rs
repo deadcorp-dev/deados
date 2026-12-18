@@ -279,7 +279,7 @@ pub(super) static CONTEXT_TABLE: [Method; 115] = [
     Method(get_samplers::<2> as _),      // CSGetSamplers
     Method(get_constants::<5> as _),     // CSGetConstantBuffers
     Method(clear_state as _),            // ClearState
-    Method(flush as _),                  // Flush
+    Method(flush_commands as _),         // Flush
     Method(zero as _),                   // GetType
     Method(zero as _),                   // GetContextFlags
     Method(reject3 as _),                // FinishCommandList

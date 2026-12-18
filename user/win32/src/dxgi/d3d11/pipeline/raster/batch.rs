@@ -5,8 +5,13 @@ use crate::graphics_api::triangles;
 use alloc::vec::Vec;
 use deados_abi::graphics::{TRIANGLE_SIDE, TRIANGLE_VERTICES};
 
+// Bound replay storage even if the application flushes after every draw.
+const REPLAY_VERTICES: usize = 4 * TRIANGLE_VERTICES;
+
 pub(in crate::dxgi::d3d11) struct Batch {
     available: bool,
+    size: [usize; 2],
+    target: triangles::Target,
     saved: Vec<[Registers; 3]>,
     vertices: Vec<[u32; 8]>,
     planes: Vec<u32>,
@@ -16,17 +21,19 @@ impl Batch {
     pub(in crate::dxgi::d3d11) fn new() -> Self {
         Self {
             available: triangles::available(),
+            size: [0; 2],
+            target: triangles::Target::default(),
             saved: Vec::new(),
             vertices: Vec::new(),
             planes: Vec::new(),
         }
     }
 
-    pub(super) fn accepts(&self, r: &Raster<'_>, count: u32) -> bool {
+    pub(super) fn accepts(&mut self, r: &Raster<'_>, count: u32) -> bool {
         let w = r.desc.width as usize;
         let h = r.desc.height as usize;
         if !self.available
-            || count as usize > TRIANGLE_VERTICES
+            || count as usize > REPLAY_VERTICES
             || !(1..=TRIANGLE_SIDE).contains(&w)
             || !(1..=TRIANGLE_SIDE).contains(&h)
             || r.viewport.min != 0.
@@ -47,32 +54,58 @@ impl Batch {
         {
             return false;
         }
+        self.size = [w, h];
         r.ps.is_some()
     }
 
     pub(super) fn fits(&self, count: u32) -> bool {
-        self.vertices.len() + count as usize <= TRIANGLE_VERTICES
+        self.saved.len() * 3 + count as usize <= REPLAY_VERTICES
+    }
+
+    fn stage(&mut self) -> bool {
+        if self.vertices.is_empty() {
+            return true;
+        }
+        if !self.target.stage(&self.vertices, self.size) {
+            self.available = triangles::available();
+            return false;
+        }
+        self.vertices.clear();
+        true
+    }
+
+    // Explicit Flush sends pending work but does not require CPU pixels.
+    pub(in crate::dxgi::d3d11) unsafe fn flush_commands(&mut self, s: &Pipeline) -> Option<()> {
+        if self.stage() {
+            return Some(());
+        }
+        unsafe { self.finish(s, true) }
     }
 
     // SAFETY: resolve before changing the pinned outputs, shaders, pixel
     // constants, viewport or output state, and before borrowing any pixels.
     // Earlier vertex inputs can already be gone. An affine PS has no SRVs.
     pub(in crate::dxgi::d3d11) unsafe fn resolve(&mut self, s: &Pipeline) -> Option<()> {
-        if self.vertices.is_empty() {
+        if self.saved.is_empty() {
             return Some(());
         }
-        let result = unsafe { self.render(s) };
+        unsafe { self.finish(s, false) }
+    }
+
+    unsafe fn finish(&mut self, s: &Pipeline, replay: bool) -> Option<()> {
+        let result = unsafe { self.render(s, replay) };
         // Even a broken binding must never route work to the next target.
+        self.target.discard();
         self.saved.clear();
         self.vertices.clear();
         result
     }
 
-    unsafe fn render(&mut self, s: &Pipeline) -> Option<()> {
+    unsafe fn render(&mut self, s: &Pipeline, replay: bool) -> Option<()> {
         unsafe {
             let (desc, pixels) = s.targets[0].0.as_mut()?.target()?;
             let (depth_desc, depth) = s.depth.0.as_mut()?.target()?;
-            if self.submit([desc.width as usize, desc.height as usize]) {
+            if !replay && self.submit() {
                 merge(desc.format, pixels, depth, &self.planes);
                 return Some(());
             }
@@ -104,7 +137,8 @@ impl Batch {
         Some(())
     }
 
-    fn submit(&mut self, size: [usize; 2]) -> bool {
+    fn submit(&mut self) -> bool {
+        let size = self.size;
         let words = 2 * size[0] * size[1];
         if self
             .planes
@@ -114,7 +148,12 @@ impl Batch {
             return false;
         }
         self.planes.resize(words, 0);
-        if !triangles::readback(&self.vertices, size, None, &[], None, &mut self.planes) {
+        let accepted = if self.target.held() {
+            self.stage() && self.target.read(size, &mut self.planes)
+        } else {
+            triangles::readback(&self.vertices, size, None, &[], None, &mut self.planes)
+        };
+        if !accepted {
             self.available = triangles::available();
             return false;
         }
@@ -129,7 +168,8 @@ impl Batch {
         inverse: f32,
         colors: [Vector; 3],
     ) -> bool {
-        if self.vertices.len() + 3 > TRIANGLE_VERTICES
+        if self.saved.len() * 3 + 3 > REPLAY_VERTICES
+            || self.vertices.len() == TRIANGLE_VERTICES && !self.stage()
             || self.vertices.try_reserve(3).is_err()
             || self.saved.try_reserve(1).is_err()
         {
@@ -163,6 +203,7 @@ impl Batch {
 impl Raster<'_> {
     pub(super) fn replay(&mut self, batch: &mut Batch) {
         // Vertex execution, clipping and stream bookkeeping already happened.
+        batch.target.discard();
         batch.vertices.clear();
         for triangle in batch.saved.drain(..) {
             self.fill(triangle);

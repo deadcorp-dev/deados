@@ -870,6 +870,70 @@ fn virgl_packets_separate_context_resource_and_guest_addresses() {
 }
 
 #[test]
+fn virgl_target_tickets_are_single_use_and_bound_to_owner_and_extent() {
+    use virgl::{Readback, Target};
+    let mut target = Target::default();
+    let rect = Readback::new(64, 48).unwrap();
+    let swapped = Readback::new(48, 64).unwrap();
+    let start = |resume: bool| {
+        assert!(!resume);
+        Ok(())
+    };
+    let first = target.stage(1, 0, rect, start).unwrap().unwrap();
+    assert_ne!(first, 0);
+    assert!(!target.take(1, first, swapped));
+    assert!(!target.discard(2, first));
+    assert_eq!(target.stage(2, first, rect, |_| panic!()), Ok(None));
+    assert_eq!(target.stage(1, first, swapped, |_| panic!()), Ok(None));
+    let second = target
+        .stage(1, first, rect, |resume| {
+            assert!(resume);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(!target.take(1, first, rect));
+    target.retire(2);
+    assert!(target.take(1, second, rect));
+    assert!(!target.take(1, second, rect));
+    let old = target.stage(1, 0, rect, start).unwrap().unwrap();
+    let new = target.stage(2, 0, rect, start).unwrap().unwrap();
+    assert_eq!(target.stage(1, old, rect, |_| panic!()), Ok(None));
+    assert_eq!(target.stage(2, new, rect, |_| Err("lost")), Err("lost"));
+    assert!(!target.take(2, new, rect));
+    let exited = target.stage(2, 0, rect, start).unwrap().unwrap();
+    target.retire(2);
+    assert!(!target.take(2, exited, rect));
+    let replaced = target.stage(2, 0, rect, start).unwrap().unwrap();
+    target.invalidate();
+    assert!(!target.take(2, replaced, rect));
+}
+
+#[test]
+fn virgl_continuation_omits_only_the_color_and_depth_clear() {
+    use virgl::{GEOMETRY_BYTES, Geometry, Op};
+    let mut normal = [0; 512];
+    let mut resumed = [0; 512];
+    Geometry::new(vec![0; GEOMETRY_BYTES / 4])
+        .draw(&quad(), None, None, |op| {
+            let Op::Draw(draw) = op else { panic!() };
+            let n = op.encode(1, &mut normal).unwrap();
+            let m = Op::Continue(draw).encode(1, &mut resumed).unwrap();
+            let clear = [0x80007, 5, 0, 0, 0, 0, 0, 0x3ff00000, 0];
+            let at = normal
+                .windows(clear.len())
+                .position(|v| v == clear)
+                .unwrap();
+            assert_eq!(n, m + clear.len());
+            assert_eq!(&normal[8..at], &resumed[8..at]);
+            assert_eq!(&normal[at + clear.len()..n], &resumed[at..m]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn virgl_second_frame_draws_offscreen_and_blits_from_the_matching_surface() {
     use virgl::{GEOMETRY_BYTES, Geometry, Op, Resource::*};
     let mut dst = [0; 512];

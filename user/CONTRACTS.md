@@ -3628,12 +3628,24 @@ count, drawable width and height. Both dimensions must be in 1..=512.
 By default each captured vertex has four finite clip coordinates and
 four normalized color components in binary32. The kernel constructs the commands and
 shaders. No device addresses, resource handles or shader text cross this
-interface. Each synchronous batch clears both offscreen targets and reads
+interface. `DRAW_TRIANGLES` clears both offscreen targets and reads
 back the drawable rectangle as two tightly packed planes, BGRA8 then
 binary32 depth, totaling eight bytes per pixel. The kernel retains the
 private context and 512 by 512 targets across calls until shutdown.
 
-Both triangle requests can append three words after any texture arguments
+For plain clip-space triangles, `STAGE_TRIANGLES` takes the vertex
+pointer pair, count, width, height and previous ticket. Zero starts
+with a full color and depth clear. A continuation requires the current
+ticket, the same process and the same dimensions. Each successful
+fence publishes a fresh nonzero ticket. The serial never wraps.
+`READ_TRIANGLES` consumes the ticket and takes the destination pointer
+pair, byte count and dimensions. `DISCARD_TRIANGLES` takes just the
+ticket. Process exit retires the owner's ticket. An ordinary offscreen
+draw, direct presentation or composition of a staged paint invalidates
+the previous contents before submission. A stale request cannot
+read or discard a newer target.
+
+`DRAW_TRIANGLES` and `PRESENT_TRIANGLES` can append three words after any texture arguments
 to select object-space lighting. These give the low and high pointer words
 and a count of 1..=8 records. Each record starts with an increasing,
 exclusive vertex end divisible by three. The last end must equal the
@@ -4017,8 +4029,9 @@ The separate `reference-coverage` feature always uses CPU masks
 for testing. See [coverage verification](../docs/audits/d3d11.md#shared-triangle-coverage).
 
 The x64 runtime exposes private process counters to `dxdiag`. They count
-Gen6 tiles and VirGL triangle batches that passed or failed the
-transport's readback checks separately. Direct presentations bypass
+Gen6 tiles and VirGL triangle readbacks separately. Successful intermediate
+VirGL submissions add no readbacks. Rejected submissions and failed
+readbacks increment the rejection count. Direct presentations bypass
 these counters. A VirGL host can itself use a software renderer.
 A later sequence check or a failed neighboring tile can still force software
 rendering. These counts cannot establish GPU utilization or how many whole
@@ -4515,24 +4528,25 @@ triangle requires equal reciprocal W, normalized colors, alpha one
 and vertex depths that round-trip through signed clip space. The draw
 requires a single linear RGBA8 or BGRA8 target, full unblended writes,
 the default viewport depth range and writable D32 depth with strict
-LESS. The [triangle transport](../docs/audits/d3d11.md#shared-virgl-triangle-submission)
-limits apply before and after clipping. Geometry shaders, stream output,
+LESS. Geometry shaders, stream output,
 stencil and active occlusion or visibility queries bypass this path.
 
 The immediate context copies the transformed vertices at draw time.
 Vertex and index buffers can then change. The context resolves pending
 work before changing the bound outputs, viewport, graphics shaders,
 pixel constants or output state. Clears, copies, maps, texture updates,
-mip generation, compute dispatch, query boundaries, `ClearState`,
-`Flush` and `Present` also resolve the batch. If the next draw would
-exceed the input limit, the previous batch resolves first.
+mip generation, compute dispatch, query boundaries, `ClearState` and
+`Present` also resolve the batch.
 
-Each submission reads color and depth once. The nearest returned sample
-replaces the previous color and depth only if it passes LESS. A rejected
-readback, excess vertices after clipping or a late incompatible triangle
-causes software replay of the buffered triangles in draw order. DXGI
-presentation continues to use the CPU image. GPU contents are private
-to one submission.
+`Flush` submits queued triangles and leaves both planes on the GPU.
+Each packet holds up to 3,072 vertices. Additional triangles continue
+on the same target. The context retains up to 12,288 clipped vertices
+for replay and resolves before a draw would exceed that budget.
+Larger draws use software. Resolution reads both planes once and
+replaces the previous color and depth only where the nearest sample
+passes LESS. A lost ticket, failed transport, excess vertices after
+clipping or late incompatible triangle causes software replay of the
+buffered triangles in draw order. DXGI presentation uses the CPU image.
 
 The device also accepts native D3D10 and D3D10.1 WARP creation requests
 through `d3d10.dll` (SDK 29) and `d3d10_1.dll` (SDK 32). Both require

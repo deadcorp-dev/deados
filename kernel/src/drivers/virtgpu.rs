@@ -12,6 +12,7 @@ use core::fmt::Write;
 use deados_bootinfo::{BootInfo, Framebuffer};
 use deados_kernel::{
     graphics::{
+        device::Error,
         memory::gpu::{Kind, ResourceSet},
         present::CursorMask,
         virtio::{
@@ -22,6 +23,11 @@ use deados_kernel::{
     memory::PhysicalMemory,
 };
 use queue::Queue;
+
+pub(crate) enum ReadSource {
+    Draw(usize),
+    Target { owner: u32, ticket: u32 },
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Candidate {
@@ -321,15 +327,59 @@ impl Gpu {
             .is_some_and(|renderer| renderer.valid(count))
     }
 
-    pub(crate) fn draw(&mut self, count: usize, rect: Readback) -> Option<[&[u8]; 2]> {
-        if !self.service_present(true) {
-            return None;
+    pub(crate) fn retire_target(&mut self, owner: u32) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.target.retire(owner);
         }
-        if !self.supports_triangles() || count > deados_abi::graphics::TRIANGLE_VERTICES {
-            return None;
+    }
+
+    pub(crate) fn discard_target(&mut self, owner: u32, ticket: u32) -> bool {
+        self.renderer
+            .as_mut()
+            .is_some_and(|r| r.target.discard(owner, ticket))
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        owner: u32,
+        previous: u32,
+        count: usize,
+        rect: Readback,
+    ) -> Result<u32, Error> {
+        if !self.supports_triangles() || !self.service_present(true) {
+            return Err(Error::Lost);
         }
-        match self.renderer.as_mut()?.draw(&mut self.queue, count, rect) {
-            Ok(data) => Some(data),
+        let renderer = self.renderer.as_mut().ok_or(Error::Unsupported)?;
+        match renderer.stage(&mut self.queue, owner, previous, count, rect) {
+            Ok(ticket) => ticket.ok_or(Error::InvalidHandle),
+            Err(reason) => {
+                self.failed = true;
+                let reset = self.queue.reset();
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: VirGL stage failed: {reason}, reset={reset}"
+                );
+                Err(Error::Lost)
+            }
+        }
+    }
+
+    pub(crate) fn draw(&mut self, rect: Readback, source: ReadSource) -> Result<[&[u8]; 2], Error> {
+        if !self.supports_triangles() || !self.service_present(true) {
+            return Err(Error::Lost);
+        }
+        let renderer = self.renderer.as_mut().ok_or(Error::Unsupported)?;
+        let draw = match source {
+            ReadSource::Target { owner, ticket } => {
+                if !renderer.target.take(owner, ticket, rect) {
+                    return Err(Error::InvalidHandle);
+                }
+                None
+            }
+            ReadSource::Draw(count) => Some(count),
+        };
+        match renderer.draw(&mut self.queue, draw, rect) {
+            Ok(data) => Ok(data),
             Err(reason) => {
                 self.failed = true;
                 let reset = self.queue.reset();
@@ -337,7 +387,7 @@ impl Gpu {
                     Serial::emergency(),
                     "deados: VirGL offline: {reason}, reset={reset}"
                 );
-                None
+                Err(Error::Lost)
             }
         }
     }

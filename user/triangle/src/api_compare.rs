@@ -86,7 +86,7 @@ fn split_draws(backend: Backend) -> TestResult<()> {
         return Err("Missing D3D11 renderer".into());
     };
     let views = [scene::mesh(0.), scene::mesh(0.5)];
-    let check = |i: usize| device.draw_lists(&views[i], size, Some(i == 1), true);
+    let check = |i: usize| device.draw_lists(&views[i], size, Some(i == 1), 3, None);
     check(0)?;
     check(1)?;
     let mut time = Timing::new()?;
@@ -114,6 +114,56 @@ fn split_draws(backend: Backend) -> TestResult<()> {
         || counts != [u64::from(gpu); COUNT]
     {
         return Err(delta.label());
+    }
+    Ok(())
+}
+
+// Four submissions share one color/depth pair. Then overwrite that pair
+// from a second device between submissions and check both images.
+fn retained_draws(backend: Backend) -> TestResult<()> {
+    let target_a = target(128)?;
+    let target_b = target(128)?;
+    let (other, size) = Renderer::new(Api::D3D11, target_b.0, &mut String::new())?;
+    let front = scene::mesh(0.);
+    let back = scene::mesh(0.5);
+    let gpu = backend == Backend::Virgl;
+    for api in [Api::D3D10, Api::D3D101, Api::D3D11] {
+        let (Renderer::Modern(device), _) = Renderer::new(api, target_a.0, &mut String::new())?
+        else {
+            return Err("Missing modern renderer".into());
+        };
+        let before = Activity::snapshot().ok_or("counters unavailable")?;
+        let mut flushes = 0;
+        device.draw_lists(
+            &front,
+            size,
+            Some(false),
+            33,
+            Some(&mut || {
+                flushes += 1;
+                let d = before.since().ok_or("counters reset")?;
+                if d.valid != 0 || d.rejected != 0 {
+                    return Err(format!("early readback at Flush {flushes}"));
+                }
+                Ok(())
+            }),
+        )?;
+        let d = before.since().ok_or("counters reset")?;
+        if flushes != 3 || d.valid != u64::from(gpu) || d.rejected != 0 {
+            return Err(format!("retained draw {}", d.label()));
+        }
+        let before = Activity::snapshot().ok_or("counters unavailable")?;
+        device.draw_lists(
+            &front,
+            size,
+            Some(false),
+            66,
+            Some(&mut || other.draw(Api::D3D11, size, &back, Some(true))),
+        )?;
+        let d = before.since().ok_or("counters reset")?;
+        if d.valid != u64::from(gpu) || d.rejected != u64::from(gpu) {
+            return Err(format!("eviction {}", d.label()));
+        }
     }
     Ok(())
 }
@@ -168,11 +218,14 @@ pub(super) fn compare(backend: Backend) -> bool {
         }
     }
     if matches!(backend, Backend::Virgl | Backend::Software)
-        && let Err(why) = split_draws(backend)
+        && let Err(why) = split_draws(backend).and_then(|_| retained_draws(backend))
     {
         let line = format!("d3d11-split failed {why}\0");
         unsafe { OutputDebugStringA(line.as_ptr()) };
         return false;
+    }
+    if matches!(backend, Backend::Virgl | Backend::Software) {
+        unsafe { OutputDebugStringA(c"d3d-retained flush and eviction passed".as_ptr().cast()) };
     }
     true
 }

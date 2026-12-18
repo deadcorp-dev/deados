@@ -509,7 +509,7 @@ impl Stream<'_> {
         Some(())
     }
 
-    pub(super) fn draw(&mut self, draw: Draw<'_>, color: Resource) -> Option<()> {
+    pub(super) fn draw(&mut self, draw: Draw<'_>, color: Resource, clear: bool) -> Option<()> {
         use Resource::{Indices, Vertices};
         let d = draw.streams;
         self.write_streams(d)?;
@@ -544,8 +544,10 @@ impl Stream<'_> {
         if indexed && draw.lighting.is_none() {
             self.packet(11, 0, &[Indices as u32, 2, d.indices.offset])?;
         }
-        // One clear per batch, binary64 depth clear of 1.0.
-        self.packet(7, 0, &[5, 0, 0, 0, 0, 0, 0x3ff00000, 0])?;
+        // Only a validated continuation may preserve color and depth.
+        if clear {
+            self.packet(7, 0, &[5, 0, 0, 0, 0, 0, 0x3ff00000, 0])?;
+        }
         if let Some(light) = draw.lighting {
             self.lit_draws(light, indexed.then_some(d.indices.offset), d.unique)?;
             if draw.texture.is_none() {

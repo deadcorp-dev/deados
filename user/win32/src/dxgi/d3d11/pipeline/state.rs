@@ -391,7 +391,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn set_blend(
         if !valid(ctx, p, BLEND) {
             return fault(ctx);
         }
-        flush(ctx);
+        resolve_draws(ctx);
         let output = &mut (*ctx).state.output;
         output.blend.set(p);
         output.factor = factor.as_ref().copied().unwrap_or([1.; 4]);
@@ -424,7 +424,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn set_depth_state(
         if !valid(ctx, p, DEPTH) {
             return fault(ctx);
         }
-        flush(ctx);
+        resolve_draws(ctx);
         let output = &mut (*ctx).state.output;
         output.depth.set(p);
         output.stencil_ref = reference;

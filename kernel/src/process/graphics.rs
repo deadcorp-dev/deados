@@ -140,6 +140,7 @@ impl World {
         let owner = self.pids[slot];
         self.display.retire_render_state(owner);
         if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.retire_target(owner);
             gpu.release_geometry(owner, None);
             gpu.release_image(owner, None);
         }
@@ -179,8 +180,19 @@ impl World {
             op::PRESENT_TRIANGLES | op::PRESENT_GEOMETRY => {
                 self.stage_scanout(slot, words, code == op::PRESENT_GEOMETRY)
             }
-            op::DRAW_TRIANGLES | op::DRAW_GEOMETRY => {
-                self.draw_triangles(slot, words, code == op::DRAW_GEOMETRY)
+            op::STAGE_TRIANGLES => self.stage_triangles(slot, words),
+            op::DISCARD_TRIANGLES => match words {
+                [ticket] => self
+                    .display
+                    .gpu
+                    .as_mut()
+                    .is_some_and(|gpu| gpu.discard_target(self.pids[slot], *ticket))
+                    .then_some(0)
+                    .ok_or(Error::InvalidHandle),
+                _ => Err(Error::InvalidParameter),
+            },
+            op::DRAW_TRIANGLES | op::DRAW_GEOMETRY | op::READ_TRIANGLES => {
+                self.draw_triangles(slot, words, code)
             }
             op::RENDER_TILE => self.render_tile(slot, words),
             op::CREATE_TEXTURE_WINDOW | op::RELEASE_TEXTURE_WINDOW | op::RENDER_TEXTURE_WINDOW => {
@@ -372,29 +384,51 @@ impl World {
         Ok(())
     }
 
-    fn draw_triangles(&mut self, slot: usize, words: &[u32], retained: bool) -> Result<u32> {
+    fn stage_triangles(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
         use deados_kernel::graphics::virtio::virgl::Readback;
-        let &[
-            lo,
-            hi,
-            count,
-            dst,
-            upper,
-            size,
-            width,
-            height,
-            ref suffix @ ..,
-        ] = words
-        else {
+        let &[lo, hi, count, width, height, previous] = words else {
             return Err(Error::InvalidParameter);
         };
         let rect = Readback::new(width, height).ok_or(Error::InvalidParameter)?;
         let count = count as usize;
-        if count == 0
-            || count > op::TRIANGLE_VERTICES
-            || count % 3 != 0
-            || size as usize != 2 * rect.plane_bytes()
-        {
+        if !(1..=op::TRIANGLE_VERTICES).contains(&count) || count % 3 != 0 {
+            return Err(Error::InvalidParameter);
+        }
+        let mut gpu = self.display.gpu.take().ok_or(Error::Unsupported)?;
+        let result = (|| {
+            if !gpu.supports_triangles() {
+                return Err(Error::Unsupported);
+            }
+            self.capture_triangles(slot, &mut gpu, pair(lo, hi), count, &[], false)?;
+            gpu.stage(self.pids[slot], previous, count, rect)
+        })();
+        self.display.gpu = Some(gpu);
+        result
+    }
+
+    fn draw_triangles(&mut self, slot: usize, words: &[u32], code: u64) -> Result<u32> {
+        use crate::drivers::virtgpu::ReadSource;
+        use deados_kernel::graphics::virtio::virgl::Readback;
+        let (source, output) = match (code, words) {
+            (op::READ_TRIANGLES, [ticket, output @ ..]) if output.len() == 5 => (
+                ReadSource::Target {
+                    owner: self.pids[slot],
+                    ticket: *ticket,
+                },
+                output,
+            ),
+            (op::DRAW_TRIANGLES | op::DRAW_GEOMETRY, [_, _, n, output @ ..])
+                if (1..=op::TRIANGLE_VERTICES).contains(&(*n as usize)) && n % 3 == 0 =>
+            {
+                (ReadSource::Draw(*n as usize), output)
+            }
+            _ => return Err(Error::InvalidParameter),
+        };
+        let &[dst, upper, size, width, height, ref suffix @ ..] = output else {
+            return Err(Error::InvalidParameter);
+        };
+        let rect = Readback::new(width, height).ok_or(Error::InvalidParameter)?;
+        if size as usize != 2 * rect.plane_bytes() {
             return Err(Error::InvalidParameter);
         }
         // The BSP owns the display until this synchronous dispatch returns.
@@ -404,13 +438,22 @@ impl World {
             if !gpu.supports_triangles() {
                 return Err(Error::Unsupported);
             }
-            self.capture_triangles(slot, &mut gpu, pair(lo, hi), count, suffix, retained)?;
+            if let ReadSource::Draw(count) = source {
+                self.capture_triangles(
+                    slot,
+                    &mut gpu,
+                    pair(words[0], words[1]),
+                    count,
+                    suffix,
+                    code == op::DRAW_GEOMETRY,
+                )?;
+            }
             let address = pair(dst, upper);
             let start = Start::now();
             self.prepare_user_write(slot, address, size.into())
                 .map_err(|_| Error::Access)?;
             gpu.record(Stage::Map, start);
-            let planes = gpu.draw(count, rect).ok_or(Error::Lost)?;
+            let planes = gpu.draw(rect, source)?;
             let start = Start::now();
             let space = self.task(slot).space.as_ref().unwrap();
             for (index, plane) in planes.into_iter().enumerate() {

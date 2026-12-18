@@ -178,6 +178,76 @@ pub(super) fn present(
     })
 }
 
+/// A successful stage rotates the ticket. Other clients can replace the
+/// target at any time, so callers retain replay data until readback.
+#[derive(Default)]
+pub(crate) struct Target(u32);
+
+impl Target {
+    pub(crate) fn held(&self) -> bool {
+        self.0 != 0
+    }
+
+    pub(crate) fn discard(&mut self) {
+        if self.held() {
+            let _ = crate::d3dkmt::call(op::DISCARD_TRIANGLES, &[self.0]);
+            self.0 = 0;
+        }
+    }
+
+    pub(crate) fn stage(&mut self, vertices: &[[u32; 8]], [w, h]: [usize; 2]) -> bool {
+        let input = vertices.as_ptr() as u64;
+        let args = [
+            input as u32,
+            (input >> 32) as u32,
+            vertices.len() as u32,
+            w as u32,
+            h as u32,
+            self.0,
+        ];
+        match crate::d3dkmt::call(op::STAGE_TRIANGLES, &args) {
+            Ok(ticket) if ticket != 0 => {
+                self.0 = ticket;
+                true
+            }
+            _ => {
+                super::coverage::report_batch(false);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn read(&mut self, [w, h]: [usize; 2], output: &mut [u32]) -> bool {
+        if !(1..=op::TRIANGLE_SIDE).contains(&w)
+            || !(1..=op::TRIANGLE_SIDE).contains(&h)
+            || output.len() != 2 * w * h
+        {
+            return false;
+        }
+        let ptr = output.as_mut_ptr() as u64;
+        let bytes = core::mem::size_of_val(output) as u32;
+        let args = [
+            self.0,
+            ptr as u32,
+            (ptr >> 32) as u32,
+            bytes,
+            w as u32,
+            h as u32,
+        ];
+        let accepted = crate::d3dkmt::call(op::READ_TRIANGLES, &args) == Ok(bytes);
+        if accepted {
+            self.0 = 0;
+        }
+        validate(accepted, output)
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
 /// Submit clip coordinates and normalized color, with optional WGL streams.
 /// The output is two tightly packed planes (BGRA8, then binary32 depth).
 pub(crate) fn readback(
@@ -217,8 +287,15 @@ pub(crate) fn readback(
         buffer,
         bytes,
     );
-    // No API may merge a partial or malformed depth plane.
-    let valid = accepted && output[w * h..].iter().all(|&bits| bits <= 1f32.to_bits());
+    validate(accepted, output)
+}
+
+// No API may merge a partial or malformed depth plane.
+fn validate(accepted: bool, output: &[u32]) -> bool {
+    let valid = accepted
+        && output[output.len() / 2..]
+            .iter()
+            .all(|&bits| bits <= 1f32.to_bits());
     super::coverage::report_batch(valid);
     valid
 }
