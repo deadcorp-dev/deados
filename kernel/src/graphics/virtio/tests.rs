@@ -880,6 +880,9 @@ fn virgl_target_tickets_are_single_use_and_bound_to_owner_and_extent() {
         Ok(())
     };
     let first = target.stage(1, 0, rect, start).unwrap().unwrap();
+    assert!(target.matches(1, first, rect));
+    assert!(!target.matches(2, first, rect));
+    assert!(!target.matches(1, first, swapped));
     assert_ne!(first, 0);
     assert!(!target.take(1, first, swapped));
     assert!(!target.discard(2, first));
@@ -919,7 +922,7 @@ fn virgl_continuation_omits_only_the_color_and_depth_clear() {
         .draw(&quad(), None, None, |op| {
             let Op::Draw(draw) = op else { panic!() };
             let n = op.encode(1, &mut normal).unwrap();
-            let m = Op::Continue(draw).encode(1, &mut resumed).unwrap();
+            let m = Op::Stage(draw, None).encode(1, &mut resumed).unwrap();
             let clear = [0x80007, 5, 0, 0, 0, 0, 0, 0x3ff00000, 0];
             let at = normal
                 .windows(clear.len())
@@ -928,6 +931,16 @@ fn virgl_continuation_omits_only_the_color_and_depth_clear() {
             assert_eq!(n, m + clear.len());
             assert_eq!(&normal[8..at], &resumed[8..at]);
             assert_eq!(&normal[at + clear.len()..n], &resumed[at..m]);
+            let rgb = [0.25f32, 0.5, 1.].map(f32::to_bits);
+            assert_eq!(Op::Stage(draw, Some(rgb)).encode(1, &mut resumed), Some(n));
+            assert_eq!(&resumed[at + 2..at + 5], &rgb);
+            assert_eq!(resumed[at + 5], 1f32.to_bits());
+            assert_eq!(&normal[at + 6..n], &resumed[at + 6..n]);
+            assert!(
+                Op::Stage(draw, Some([u32::MAX; 3]))
+                    .encode(1, &mut resumed)
+                    .is_none()
+            );
             Ok(())
         })
         .unwrap();

@@ -10,6 +10,7 @@ pub struct Activity {
     mode: u64,
     pub valid: u64,
     pub rejected: u64,
+    pub presents: u64,
     batches: [u64; 2],
 }
 
@@ -32,6 +33,7 @@ impl Activity {
                 mode,
                 valid: counter(1),
                 rejected: counter(2),
+                presents: counter(5),
                 // Older runtimes return MAX for unknown indices.
                 batches: [counter(3), counter(4)],
             })
@@ -47,13 +49,15 @@ impl Activity {
             end.batches[0].checked_sub(self.batches[0])?,
             end.batches[1].checked_sub(self.batches[1])?,
         ];
-        if valid != 0 || rejected != 0 {
+        let presents = end.presents.checked_sub(self.presents)?;
+        if valid != 0 || rejected != 0 || presents != 0 {
             // A VirGL readback is a batch. Never fold Intel tiles into that count.
             if self.mode != 0 || self.batches.contains(&u64::MAX) {
                 return None;
             }
             return Some(Self {
                 mode: 3,
+                presents,
                 valid,
                 rejected,
                 batches: end.batches,
@@ -62,6 +66,7 @@ impl Activity {
         Some(Self {
             batches: end.batches,
             mode: self.mode,
+            presents,
             valid: end.valid.checked_sub(self.valid)?,
             rejected: end.rejected.checked_sub(self.rejected)?,
         })
@@ -87,6 +92,15 @@ impl Activity {
             return "CPU reference";
         }
         if self.virgl() {
+            if self.presents != 0 {
+                return if rejected != 0 {
+                    "Mixed VirGL and fallback"
+                } else if self.valid == 0 {
+                    "VirGL presents"
+                } else {
+                    "VirGL presents and readbacks"
+                };
+            }
             return match (self.valid, rejected) {
                 (0, _) => "VirGL fallback",
                 (_, 0) => "VirGL readbacks",
@@ -105,6 +119,10 @@ impl Activity {
         match (self.mode, self.valid, self.rejected) {
             (0, ..) => "Software renderer".into(),
             (2, ..) => "CPU reference".into(),
+            (3, n, r) if self.presents != 0 => format!(
+                "VirGL: {} presents, {n} readbacks, {r} rejected",
+                self.presents
+            ),
             (3, n, r) => format!("VirGL: {n} batches, {r} rejected"),
             (_, 0, 0) => "No GPU requests".into(),
             (_, 0, n) => format!("Software fallback ({n} rejected)"),

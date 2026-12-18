@@ -718,6 +718,7 @@ impl Renderer {
         previous: u32,
         count: usize,
         rect: Readback,
+        background: [u32; 3],
     ) -> Result<Option<u32>, &'static str> {
         let (words, _) = Self::words(&self.input, count, false, 0).ok_or("vertex count")?;
         let ticket = self.target.stage(owner, previous, rect, |resume| {
@@ -726,7 +727,7 @@ impl Renderer {
                     return Err("expected plain draw");
                 };
                 queue.render(
-                    if resume { Op::Continue(draw) } else { op },
+                    Op::Stage(draw, (!resume).then_some(background)),
                     &mut self.packets,
                 )
             })
@@ -958,6 +959,26 @@ impl Renderer {
             self.front = 0;
             self.presented(count, dst);
         }
+        Ok(())
+    }
+
+    // The primary color is already fenced. Keep it as the source for
+    // cursor erasure and later desktop restoration until the next barrier.
+    pub(super) fn publish(
+        &mut self,
+        queue: &mut Queue,
+        dst: Region,
+        screen: Region,
+        mask: Option<CursorMask>,
+    ) -> Result<(), &'static str> {
+        queue.render(
+            Op::Blit(Color, dst, screen, mask.as_ref()),
+            &mut self.packets,
+        )?;
+        queue.send(super::Command::Flush(dst), screen.width, screen.height)?;
+        self.front = 0;
+        self.masked += u64::from(mask.is_some());
+        self.presents += 1;
         Ok(())
     }
 

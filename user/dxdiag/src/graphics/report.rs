@@ -34,8 +34,10 @@ impl Report {
         }
     }
     fn counts(&self) -> String {
-        self.activity
-            .map_or_else(|| "-".into(), |a| format!("{} / {}", a.valid, a.rejected))
+        self.activity.map_or_else(
+            || "-".into(),
+            |a| format!("{} / {} / {}", a.valid, a.presents, a.rejected),
+        )
     }
 }
 
@@ -59,7 +61,7 @@ pub fn benchmark_page(reports: &[Report; APIS.len()]) -> Page {
     });
     Page {
         groups: [
-            "60 frames   -   FPS, median / P95, GPU readbacks / rejected",
+            "60 frames   -   FPS, median / P95, readbacks / presents / rejected",
             "Additional tests   -   60 frames or 60 compute dispatches with readback",
         ],
         rows,
@@ -84,7 +86,7 @@ pub(crate) fn text(results: &Results) -> String {
             );
         }
     }
-    out.push_str("\r\n[Method]\r\nGraphics timings include draw and present. They exclude the two validation views, mesh generation and timer waits.\r\nCompute timings include dispatch and staging readback. Input upload and result comparison are excluded.\r\nGPU counts include warm-up. Timed counts cover measured operations only. Counts measure Intel tile requests or VirGL batch readbacks.\r\n");
+    out.push_str("\r\n[Method]\r\nGraphics timings include draw and present. They exclude the two validation views, mesh generation and timer waits.\r\nCompute timings include dispatch and staging readback. Input upload and result comparison are excluded.\r\nGPU counts include warm-up. Timed counts cover measured operations only. Counts separate Intel tile or VirGL batch readbacks from direct DXGI presents.\r\n");
     for (name, reports) in [
         ("Visual and compute checks", &results.checks),
         ("Benchmark", &results.benchmarks),
@@ -127,8 +129,8 @@ pub(crate) fn text(results: &Results) -> String {
                 if let Some(a) = data {
                     let _ = write!(
                         out,
-                        "{label} readbacks = {}\r\n{label} rejected = {}\r\n",
-                        a.valid, a.rejected
+                        "{label} readbacks = {}\r\n{label} presents = {}\r\n{label} rejected = {}\r\n",
+                        a.valid, a.presents, a.rejected
                     );
                 }
             }
@@ -139,7 +141,7 @@ pub(crate) fn text(results: &Results) -> String {
 
 pub(crate) fn csv(results: &Results) -> String {
     let mut out = String::from(
-        "build,test,api,result,renderer,path,checks_passed,compute_advertised,samples,operations_per_second,median_us,p95_us,total_us,gpu_readbacks,gpu_rejected,timed_gpu_readbacks,timed_gpu_rejected,gpu_activity\r\n",
+        "build,test,api,result,renderer,path,checks_passed,compute_advertised,samples,operations_per_second,median_us,p95_us,total_us,gpu_readbacks,gpu_rejected,timed_gpu_readbacks,timed_gpu_rejected,gpu_activity,gpu_presents,timed_gpu_presents\r\n",
     );
     let build = option_env!("DEADOS_RELEASE_ID").unwrap_or(crate::UNKNOWN);
     for (name, reports) in [
@@ -171,10 +173,16 @@ pub(crate) fn csv(results: &Results) -> String {
             }
             let _ = write!(
                 out,
-                "{checks},{advertised},{samples},{measurements},{},{},{}\r\n",
+                "{checks},{advertised},{samples},{measurements},{},{},{},{},{}\r\n",
                 counts(r.activity),
                 counts(r.timed_activity),
-                r.gpu_status()
+                r.gpu_status(),
+                r.activity
+                    .map(|a| a.presents.to_string())
+                    .unwrap_or_default(),
+                r.timed_activity
+                    .map(|a| a.presents.to_string())
+                    .unwrap_or_default()
             );
         }
     }

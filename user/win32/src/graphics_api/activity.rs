@@ -9,6 +9,12 @@ pub(crate) fn report_batch(accepted: bool) {
     BATCHES[usize::from(!accepted)].fetch_add(1, Ordering::Relaxed);
 }
 
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn report_present() {
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
 static VALID: AtomicU64 = AtomicU64::new(0);
 static REJECTED: AtomicU64 = AtomicU64::new(0);
 
@@ -31,6 +37,7 @@ pub extern "system" fn DeadosGraphicsCounter(index: u32) -> u64 {
         1 => VALID.load(Ordering::Relaxed),
         2 => REJECTED.load(Ordering::Relaxed),
         3 | 4 => BATCHES[(index - 3) as usize].load(Ordering::Relaxed),
+        5 => PRESENTS.load(Ordering::Relaxed),
         _ => u64::MAX,
     }
 }

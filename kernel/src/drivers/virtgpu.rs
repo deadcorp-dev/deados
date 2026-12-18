@@ -345,12 +345,13 @@ impl Gpu {
         previous: u32,
         count: usize,
         rect: Readback,
+        background: [u32; 3],
     ) -> Result<u32, Error> {
         if !self.supports_triangles() || !self.service_present(true) {
             return Err(Error::Lost);
         }
         let renderer = self.renderer.as_mut().ok_or(Error::Unsupported)?;
-        match renderer.stage(&mut self.queue, owner, previous, count, rect) {
+        match renderer.stage(&mut self.queue, owner, previous, count, rect, background) {
             Ok(ticket) => ticket.ok_or(Error::InvalidHandle),
             Err(reason) => {
                 self.failed = true;
@@ -394,6 +395,34 @@ impl Gpu {
 
     pub(crate) fn direct_ready(&self) -> bool {
         self.supports_triangles() && self.bound && self.damage.is_none()
+    }
+
+    pub(crate) fn publish_target(
+        &mut self,
+        owner: u32,
+        ticket: u32,
+        dst: Region,
+        mask: Option<CursorMask>,
+    ) -> Result<(), Error> {
+        let rect = Readback::new(dst.width, dst.height).ok_or(Error::InvalidParameter)?;
+        if !self.direct_ready() || !self.service_present(true) {
+            return Err(Error::Lost);
+        }
+        let renderer = self.renderer.as_mut().ok_or(Error::Unsupported)?;
+        if !renderer.target.matches(owner, ticket, rect) {
+            return Err(Error::InvalidHandle);
+        }
+        if let Err(reason) = renderer.publish(&mut self.queue, dst, self.full, mask) {
+            renderer.target.invalidate();
+            self.failed = true;
+            let reset = self.queue.reset();
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: VirGL publish failed: {reason}, reset={reset}"
+            );
+            return Err(Error::Lost);
+        }
+        Ok(())
     }
 
     pub(crate) fn present_client(

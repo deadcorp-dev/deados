@@ -195,21 +195,46 @@ impl Target {
         }
     }
 
-    pub(crate) fn stage(&mut self, vertices: &[[u32; 8]], [w, h]: [usize; 2]) -> bool {
-        let input = vertices.as_ptr() as u64;
+    pub(crate) fn stage(
+        &mut self,
+        vertices: &[[u32; 8]],
+        [w, h]: [usize; 2],
+        background: [u32; 3],
+        window: Option<u32>,
+    ) -> bool {
+        let input = if vertices.is_empty() {
+            0
+        } else {
+            vertices.as_ptr() as u64
+        };
+        let [r, g, b] = background;
         let args = [
+            window.unwrap_or(0),
             input as u32,
             (input >> 32) as u32,
             vertices.len() as u32,
             w as u32,
             h as u32,
             self.0,
+            r,
+            g,
+            b,
         ];
-        match crate::d3dkmt::call(op::STAGE_TRIANGLES, &args) {
+        let result = if window.is_some() {
+            crate::d3dkmt::call(op::PRESENT_TARGET, &args)
+        } else {
+            crate::d3dkmt::call(op::STAGE_TRIANGLES, &args[1..])
+        };
+        match result {
             Ok(ticket) if ticket != 0 => {
                 self.0 = ticket;
+                if window.is_some() {
+                    super::coverage::report_present();
+                }
                 true
             }
+            // Ineligible windows fall through to the regular readback.
+            _ if window.is_some() => false,
             _ => {
                 super::coverage::report_batch(false);
                 false

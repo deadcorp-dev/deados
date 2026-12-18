@@ -117,10 +117,54 @@ impl Session<'_> {
     /// Only an unobstructed client on a clean desktop can skip composition.
     pub fn direct_client(&self, owner: u32, dc: u32, cursor: &Cursor) -> Option<DirectClient> {
         let client = self.paint_client(owner, dc)?;
+        self.unobstructed(client, cursor)
+    }
+
+    /// DXGI can replace a complete client outside BeginPaint. Never bypass
+    /// an active paint snapshot, including one owned by another DC.
+    pub fn swap_client(&self, owner: u32, window: u32, cursor: &Cursor) -> Option<DirectClient> {
+        let w = self.windows[self.index(owner, window).ok()?]?;
+        if w.child
+            || w.transparent
+            || w.region.is_some()
+            || !self.visible(w)
+            || w.unpainted
+            || w.paint_snapshot.is_some()
+        {
+            return None;
+        }
+        let r = self.client_bounds(w);
+        if r.left < 0
+            || r.top < 0
+            || r.right > self.width as i32
+            || r.bottom > self.height as i32
+            || r.right <= r.left
+            || r.bottom <= r.top
+        {
+            return None;
+        }
+        let region = Region {
+            x: r.left as u32,
+            y: r.top as u32,
+            width: (r.right - r.left) as u32,
+            height: (r.bottom - r.top) as u32,
+        };
+        self.unobstructed(
+            DirectClient {
+                owner,
+                window,
+                paint: 0,
+                region,
+            },
+            cursor,
+        )
+    }
+
+    fn unobstructed(&self, client: DirectClient, cursor: &Cursor) -> Option<DirectClient> {
         if !self.clean_frame() || !cursor.retained_shape(self.cursor_shape()) {
             return None;
         }
-        let w = self.windows[self.index(owner, client.window).ok()?]?;
+        let w = self.windows[self.index(client.owner, client.window).ok()?]?;
         let r = self.client_bounds(w);
         let key = self.stack_key(w);
         for &other in self.windows.iter().flatten() {

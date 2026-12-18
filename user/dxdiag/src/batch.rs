@@ -195,7 +195,7 @@ pub fn run(args: &[u16], results: &mut Results) -> u32 {
             }
             if !slot.passed() {
                 flags |= FAILED;
-            } else if !slot.has_gpu_readbacks() {
+            } else if !slot.has_gpu_activity() {
                 flags |= GPU_WARNING;
             }
         }

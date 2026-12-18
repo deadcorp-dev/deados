@@ -181,6 +181,7 @@ impl World {
                 self.stage_scanout(slot, words, code == op::PRESENT_GEOMETRY)
             }
             op::STAGE_TRIANGLES => self.stage_triangles(slot, words),
+            op::PRESENT_TARGET => self.present_target(slot, words),
             op::DISCARD_TRIANGLES => match words {
                 [ticket] => self
                     .display
@@ -384,12 +385,17 @@ impl World {
         Ok(())
     }
 
-    fn stage_triangles(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+    pub(super) fn stage_triangles(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
         use deados_kernel::graphics::virtio::virgl::Readback;
-        let &[lo, hi, count, width, height, previous] = words else {
+        let &[lo, hi, count, width, height, previous, ref suffix @ ..] = words else {
             return Err(Error::InvalidParameter);
         };
         let rect = Readback::new(width, height).ok_or(Error::InvalidParameter)?;
+        let background = match suffix {
+            [] => [0; 3],
+            &[r, g, b] if r.max(g).max(b) <= 0x3f800000 => [r, g, b],
+            _ => return Err(Error::InvalidParameter),
+        };
         let count = count as usize;
         if !(1..=op::TRIANGLE_VERTICES).contains(&count) || count % 3 != 0 {
             return Err(Error::InvalidParameter);
@@ -400,7 +406,7 @@ impl World {
                 return Err(Error::Unsupported);
             }
             self.capture_triangles(slot, &mut gpu, pair(lo, hi), count, &[], false)?;
-            gpu.stage(self.pids[slot], previous, count, rect)
+            gpu.stage(self.pids[slot], previous, count, rect, background)
         })();
         self.display.gpu = Some(gpu);
         result

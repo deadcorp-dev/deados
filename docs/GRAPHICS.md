@@ -10,10 +10,10 @@ The standard runtime now shares [VirGL triangle submission](audits/d3d11.md#shar
 between WGL and Direct3D 10 through 11. [Adjacent Direct3D draws](audits/d3d11.md#adjacent-virgl-draws)
 can share one submission and readback. [Retained VirGL targets](audits/d3d11.md#retained-virgl-targets)
 preserve color and depth across explicit flushes and full packets.
-The next comparison should measure draw, readback and presentation
-separately. Evaluate direct DXGI presentation for eligible visible
-windows and preserve the replay checks when adding an Intel batch
-path alongside the existing Gen6 tiles.
+[Direct DXGI presentation](audits/d3d11.md#direct-dxgi-presentation) can
+publish an eligible window from the retained color plane. DxDiag counts
+direct presents separately from readbacks. Keep the replay and window
+restoration checks when adding an Intel batch path alongside Gen6 tiles.
 
 ## What to build next
 

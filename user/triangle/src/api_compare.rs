@@ -168,6 +168,72 @@ fn retained_draws(backend: Backend) -> TestResult<()> {
     Ok(())
 }
 
+// Verify the published window through GDI, independently of GetBuffer.
+// GetPixel forces the desktop to restore a directly presented client.
+fn swap_draws(backend: Backend) -> TestResult<()> {
+    let target = target(128)?;
+    unsafe {
+        ShowWindow(target.0, 5);
+        UpdateWindow(target.0);
+    }
+    let gpu = backend == Backend::Virgl;
+    for (name, api) in [
+        ("10", Api::D3D10),
+        ("10.1", Api::D3D101),
+        ("11", Api::D3D11),
+    ] {
+        let (Renderer::Modern(device), size) = Renderer::new(api, target.0, &mut String::new())?
+        else {
+            return Err("Missing swap renderer".into());
+        };
+        let before = Activity::snapshot().ok_or("counters unavailable")?;
+        for back in [false, true] {
+            let mesh = scene::mesh(if back { 0.5 } else { 0. });
+            if back {
+                device.draw(&mesh, size, None)?;
+            } else {
+                device.draw_lists(&mesh, size, None, 33, Some(&mut || Ok(())))?;
+            }
+            let dc = unsafe { GetDC(target.0) };
+            if dc.is_null() {
+                return Err("Missing client DC".into());
+            }
+            let colors = scene::samples(size[0], size[1], back).map(|(x, y)| {
+                let [r, g, b, _] = unsafe { GetPixel(dc, x, y) }.to_le_bytes();
+                [r, g, b]
+            });
+            unsafe { ReleaseDC(target.0, dc) };
+            if !scene::matches(colors) {
+                return Err(format!("D3D{name} swap pixels {colors:?}"));
+            }
+        }
+        let d = before.since().ok_or("counters reset")?;
+        if d.presents != 2 * u64::from(gpu) || d.valid != 0 || d.rejected != 0 {
+            return Err(format!("D3D{name} swap {}", d.label()));
+        }
+        // A hidden window must revert to the ordinary composition path.
+        unsafe { ShowWindow(target.0, 0) };
+        let before = Activity::snapshot().ok_or("counters unavailable")?;
+        device.draw(&scene::mesh(0.), size, None)?;
+        let d = before.since().ok_or("counters reset")?;
+        if d.presents != 0 || d.valid != u64::from(gpu) || d.rejected != 0 {
+            return Err(format!("hidden swap {}", d.label()));
+        }
+        unsafe {
+            ShowWindow(target.0, 5);
+            UpdateWindow(target.0);
+        }
+    }
+    unsafe {
+        OutputDebugStringA(
+            c"d3d-swap restored both views and hidden fallback"
+                .as_ptr()
+                .cast(),
+        )
+    };
+    Ok(())
+}
+
 pub(super) fn compare(backend: Backend) -> bool {
     if matches!(backend, Backend::Software | Backend::Virgl) {
         // Verify the image type without reading any desktop pixels.
@@ -218,7 +284,9 @@ pub(super) fn compare(backend: Backend) -> bool {
         }
     }
     if matches!(backend, Backend::Virgl | Backend::Software)
-        && let Err(why) = split_draws(backend).and_then(|_| retained_draws(backend))
+        && let Err(why) = split_draws(backend)
+            .and_then(|_| retained_draws(backend))
+            .and_then(|_| swap_draws(backend))
     {
         let line = format!("d3d11-split failed {why}\0");
         unsafe { OutputDebugStringA(line.as_ptr()) };

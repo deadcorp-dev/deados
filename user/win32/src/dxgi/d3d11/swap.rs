@@ -236,7 +236,6 @@ pub(super) unsafe extern "system" fn present(c: *mut Chain, interval: u32, flags
     if interval != 0 || flags != 0 {
         return UNSUPPORTED;
     }
-    unsafe { resolve_draws(&raw mut (*(*c).device).context) };
     let hr = unsafe { reason((*c).device) };
     if hr != 0 {
         return hr;
@@ -248,6 +247,20 @@ pub(super) unsafe extern "system" fn present(c: *mut Chain, interval: u32, flags
     if w == 0 || h == 0 {
         return 0x087a0001;
     } // DXGI_STATUS_OCCLUDED
+    unsafe {
+        let ctx = &mut (*(*c).device).context;
+        if (w, h) == (sd.width, sd.height)
+            && let Ok(window) = u32::try_from(sd.window)
+            && ctx.batch.present(&ctx.state, (*c).back, window)
+        {
+            return 0;
+        }
+        resolve_draws(ctx);
+        let hr = reason((*c).device);
+        if hr != 0 {
+            return hr;
+        }
+    }
     let (w, h) = (w as usize, h as usize);
     let (sw, sh) = (sd.width as usize, sd.height as usize);
     // Bound each GDI transfer to 4 MiB. Discard swaps ignore source alpha.

@@ -3634,16 +3634,25 @@ binary32 depth, totaling eight bytes per pixel. The kernel retains the
 private context and 512 by 512 targets across calls until shutdown.
 
 For plain clip-space triangles, `STAGE_TRIANGLES` takes the vertex
-pointer pair, count, width, height and previous ticket. Zero starts
-with a full color and depth clear. A continuation requires the current
-ticket, the same process and the same dimensions. Each successful
-fence publishes a fresh nonzero ticket. The serial never wraps.
+pointer pair, count, width, height and previous ticket. An optional
+suffix supplies three normalized binary32 RGB components. Zero as
+the previous ticket starts with a full color and depth clear. A
+continuation requires the current ticket, the same process and the
+same dimensions. Each successful draw fence publishes a fresh nonzero
+ticket. The serial never wraps.
 `READ_TRIANGLES` consumes the ticket and takes the destination pointer
 pair, byte count and dimensions. `DISCARD_TRIANGLES` takes just the
 ticket. Process exit retires the owner's ticket. An ordinary offscreen
-draw, direct presentation or composition of a staged paint invalidates
+draw, direct WGL presentation or composition of a staged paint invalidates
 the previous contents before submission. A stale request cannot
 read or discard a newer target.
+
+`PRESENT_TARGET` takes the owner's window followed by the same staging
+arguments including RGB. Zero vertices with a null pointer require a
+live ticket. Otherwise the kernel checks client eligibility before
+submitting the final packet. A successful fenced blit and scanout flush
+return the current ticket. The published color remains available to
+restore the desktop even after the caller discards its ticket.
 
 `DRAW_TRIANGLES` and `PRESENT_TRIANGLES` can append three words after any texture arguments
 to select object-space lighting. These give the low and high pointer words
@@ -4031,8 +4040,10 @@ for testing. See [coverage verification](../docs/audits/d3d11.md#shared-triangle
 The x64 runtime exposes private process counters to `dxdiag`. They count
 Gen6 tiles and VirGL triangle readbacks separately. Successful intermediate
 VirGL submissions add no readbacks. Rejected submissions and failed
-readbacks increment the rejection count. Direct presentations bypass
-these counters. A VirGL host can itself use a software renderer.
+readbacks increment the rejection count. Counter 5 records successful
+direct DXGI presents. Window ineligibility adds no rejection. Desktop
+restoration and WGL presentation are outside these counters. A VirGL
+host can itself use a software renderer.
 A later sequence check or a failed neighboring tile can still force software
 rendering. These counts cannot establish GPU utilization or how many whole
 frames ran on hardware. Older runtimes can run the tests without counters.
@@ -4072,11 +4083,13 @@ prefix is `dxdiag-<uptime-ms>-<pid>` at the root of D: when present, otherwise
 C:. Set an explicit filename prefix with e.g. `/out "C:\run one"`. Both files
 must be new. Progress and diagnostics go to the debug log and available stdout.
 The CSV `gpu_activity` column distinguishes software, fallback, CPU reference,
-mixed results, missing evidence and GPU readbacks. Benchmark activity requires
-readbacks during the measured work. Warm-up rejections also trigger a warning.
+mixed results, missing evidence, GPU readbacks and direct VirGL presents.
+The CSV reports `gpu_presents` and `timed_gpu_presents` separately.
+Benchmark activity requires a readback or direct present during measured
+work. Warm-up rejections also trigger a warning.
 
 Exit flags combine by bitwise OR. A zero result requires every selected test
-to pass with GPU readbacks and no rejections, and both files to save.
+to pass with GPU activity and no rejections, and both files to save.
 
 | Bit value | Meaning |
 | --- | --- |
@@ -4534,9 +4547,10 @@ stencil and active occlusion or visibility queries bypass this path.
 The immediate context copies the transformed vertices at draw time.
 Vertex and index buffers can then change. The context resolves pending
 work before changing the bound outputs, viewport, graphics shaders,
-pixel constants or output state. Clears, copies, maps, texture updates,
+pixel constants or output state. Copies, maps, texture updates,
 mip generation, compute dispatch, query boundaries, `ClearState` and
-`Present` also resolve the batch.
+ordinary composition also resolve the batch. Clears resolve it except
+for the paired clears after a direct present described below.
 
 `Flush` submits queued triangles and leaves both planes on the GPU.
 Each packet holds up to 3,072 vertices. Additional triangles continue
@@ -4546,7 +4560,18 @@ Larger draws use software. Resolution reads both planes once and
 replaces the previous color and depth only where the nearest sample
 passes LESS. A lost ticket, failed transport, excess vertices after
 clipping or late incompatible triangle causes software replay of the
-buffered triangles in draw order. DXGI presentation uses the CPU image.
+buffered triangles in draw order.
+
+A windowed discard swap can present the bound back buffer directly
+from VirGL when it matches the full client, starts with uniform color
+and D32 depth one, and has pending eligible triangles. The window must
+be visible, top-level, wholly on screen, unobstructed and outside a
+paint transaction on a clean desktop. Other swaps resolve to the CPU
+image and use GDI. A direct present retains replay data and depth.
+A subsequent matching color clear followed by a full depth clear can
+replace both planes without fetching them. A read or binding change
+between the clears resolves the previous draw before applying the color
+clear. Desktop pixel access restores the published color separately.
 
 The device also accepts native D3D10 and D3D10.1 WARP creation requests
 through `d3d10.dll` (SDK 29) and `d3d10_1.dll` (SDK 32). Both require

@@ -89,6 +89,10 @@ impl Target {
         true
     }
 
+    pub fn matches(&self, owner: u32, ticket: u32, rect: Readback) -> bool {
+        self.serial == ticket && self.current == Some((owner, rect))
+    }
+
     pub fn take(&mut self, owner: u32, ticket: u32, rect: Readback) -> bool {
         self.current == Some((owner, rect)) && self.discard(owner, ticket)
     }
@@ -128,7 +132,7 @@ pub enum Op<'a> {
     Link(Resource),
     Pipeline,
     Draw(geometry::Draw<'a>),
-    Continue(geometry::Draw<'a>),
+    Stage(geometry::Draw<'a>, Option<[u32; 3]>),
     SecondDraw(geometry::Draw<'a>),
     MoveCursor(Resource, CursorMove<'a>),
     Blit(Resource, Region, Region, Option<&'a CursorMask>),
@@ -252,7 +256,7 @@ impl Op<'_> {
             Self::Pipeline
             | Self::CursorSurface(_)
             | Self::Draw(_)
-            | Self::Continue(_)
+            | Self::Stage(..)
             | Self::SecondDraw(_)
             | Self::MoveCursor(..)
             | Self::Blit(..)
@@ -270,13 +274,18 @@ impl Op<'_> {
                     Self::CreateView(t) => stream.create_view(t)?,
                     Self::DropView(t) => stream.packet(3, 6, &[t.view()])?,
                     Self::Upload(t, level, y, data) => stream.upload(t, level, y, data)?,
-                    Self::Draw(data) => stream.draw(data, Color, true)?,
-                    Self::Continue(data) => stream.draw(data, Color, false)?,
+                    Self::Draw(data) => stream.draw(data, Color, Some([0; 4]))?,
+                    Self::Stage(data, rgb) => {
+                        if rgb.is_some_and(|c| c.into_iter().any(|v| v > ONE)) {
+                            return None;
+                        }
+                        stream.draw(data, Color, rgb.map(|[r, g, b]| [r, g, b, ONE]))?;
+                    }
                     Self::SecondDraw(data) => {
                         // Each submission leaves the shared context with its
                         // primary framebuffer bound, whichever runs first.
                         stream.packet(5, 0, &[1, 67, 66])?;
-                        stream.draw(data, SecondColor, true)?;
+                        stream.draw(data, SecondColor, Some([0; 4]))?;
                         stream.packet(5, 0, &[1, 2, 1])?;
                     }
                     Self::MoveCursor(src, motion) => motion.encode(&mut stream, src)?,

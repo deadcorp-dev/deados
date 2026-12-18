@@ -565,6 +565,36 @@ mod tests {
     }
 
     #[test]
+    fn swap_requires_an_owned_uncovered_client_outside_paint() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            assert!(gui.swap_client(1, w, &cursor).is_none());
+            gui.show(1, w, 5).unwrap();
+            assert!(gui.swap_client(1, w, &cursor).is_none());
+            gui.present(&mut display, &mut cursor);
+            assert!(gui.swap_client(2, w, &cursor).is_none());
+            let client = gui.swap_client(1, w, &cursor).unwrap();
+            let n = (client.region.width * client.region.height * 4) as usize;
+            let paint = gui.acquire_paint_dc(1, w).unwrap();
+            assert!(gui.swap_client(1, w, &cursor).is_none());
+            gui.restore_client(client, &std::vec![0x37; n], true).unwrap();
+            gui.invalidate_frame();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(30, 50), Some(0x373737));
+            gui.release_dc(1, paint).unwrap();
+            let other = window(gui, 2, 45);
+            gui.show(2, other, 5).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert!(gui.swap_client(1, w, &cursor).is_none());
+            gui.destroy(2, other).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert!(gui.swap_client(1, w, &cursor).is_some());
+        });
+    }
+
+    #[test]
     fn direct_client_requires_exclusive_paint_and_restores_both_generations() {
         session(|gui| {
             let w = window(gui, 1, 20);

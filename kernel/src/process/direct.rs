@@ -18,6 +18,7 @@ use deados_kernel::{
 pub(super) struct Scanout {
     front: Option<DirectClient>,
     staged: Option<(DirectClient, usize)>,
+    swaps: u64,
     keys: u64,
     motions: u64,
     barriers: u64,
@@ -62,6 +63,63 @@ impl World {
             }
             _ => {}
         }
+    }
+
+    /// Validate the complete window before touching the shared color.
+    /// A failed eligibility check leaves both the previous front and any
+    /// queued triangles available for ordinary composition.
+    pub(super) fn present_target(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+        let &[window, lo, hi, count, width, height, previous, _, _, _] = words else {
+            return Err(Error::InvalidParameter);
+        };
+        let owner = self.pids[slot];
+        let client = self
+            .gui
+            .swap_client(owner, window, &self.cursor)
+            .ok_or(Error::Unsupported)?;
+        let r = client.region;
+        if (width, height) != (r.width, r.height)
+            || !self.compositor.channel.idle()
+            || !self.display.direct_ready()
+            || self.graphics.usage().pins != 0
+            || self.direct.staged.is_some()
+            || self.direct.front.is_some_and(|old| old != client)
+        {
+            return Err(Error::Busy);
+        }
+        let result = (|| {
+            let ticket = if count == 0 {
+                if previous == 0 || lo != 0 || hi != 0 {
+                    return Err(Error::InvalidParameter);
+                }
+                previous
+            } else {
+                self.stage_triangles(slot, &words[1..])?
+            };
+            let mask = self.cursor.mask(r.x, r.y, r.width, r.height);
+            self.display
+                .gpu
+                .as_mut()
+                .ok_or(Error::Lost)?
+                .publish_target(owner, ticket, r, mask)?;
+            Ok(ticket)
+        })();
+        if result.is_ok() {
+            self.direct.front = Some(client);
+            self.direct.swaps += 1;
+            if self.direct.swaps == 1 {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: VirGL DXGI client={width}x{height} at {},{} fenced",
+                    r.x,
+                    r.y
+                );
+            }
+        } else if matches!(result, Err(Error::Lost)) {
+            self.direct.front = None;
+            self.gui.invalidate_frame();
+        }
+        result
     }
 
     pub(super) fn stage_scanout(
@@ -297,7 +355,7 @@ impl World {
         if op == abi::GRAPHICS {
             use abi::graphics::*;
             match arg {
-                PRESENT_TRIANGLES | PRESENT_GEOMETRY => return,
+                PRESENT_TRIANGLES | PRESENT_GEOMETRY | PRESENT_TARGET | DISCARD_TRIANGLES => return,
                 // Resident resource changes drain the frame queue but do
                 // not overwrite the published color. A staged draw still
                 // owns the shared input and may reference a released handle.

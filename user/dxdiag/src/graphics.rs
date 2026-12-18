@@ -82,8 +82,11 @@ impl Report {
         }
     }
 
-    pub fn has_gpu_readbacks(&self) -> bool {
-        matches!(self.gpu_status(), "GPU readbacks" | "VirGL readbacks")
+    pub fn has_gpu_activity(&self) -> bool {
+        matches!(
+            self.gpu_status(),
+            "GPU readbacks" | "VirGL readbacks" | "VirGL presents" | "VirGL presents and readbacks"
+        )
     }
 
     pub fn stopped(&self) -> bool {
@@ -183,6 +186,7 @@ struct Run {
     renderer: Option<Renderer>,
     size: [i32; 2],
     start: u64,
+    timed_start: Option<Activity>,
     report: Report,
 }
 
@@ -220,9 +224,14 @@ impl Run {
         let draw = || renderer.draw(self.api, self.size, &mesh, check);
         if let (Some(t), None) = (trial, check) {
             if t.len == 0 {
-                self.report.timed_activity = Activity::snapshot();
+                self.timed_start = Activity::snapshot();
             }
             t.measure(draw)?;
+            if t.len == COUNT {
+                // Dropping the renderer can resolve the last published
+                // target. That transfer belongs to teardown, outside timing.
+                self.report.timed_activity = self.timed_start.and_then(Activity::since);
+            }
             return Ok(t.len == COUNT);
         }
         draw()?;
@@ -300,11 +309,11 @@ pub fn run(owner: Handle, api: Api, benchmark: bool) -> Report {
             Ok(()) => "Passed".into(),
             Err(reason) => reason,
         };
+        report.timed_activity = report.timed_activity.and_then(Activity::since);
     } else {
         report = render(owner, api, report);
     }
     report.activity = before.and_then(Activity::since);
-    report.timed_activity = report.timed_activity.and_then(Activity::since);
     report
 }
 
@@ -314,6 +323,7 @@ fn render(owner: Handle, api: Api, report: Report) -> Report {
         renderer: None,
         size: [0; 2],
         start: 0,
+        timed_start: None,
         report,
     };
     let status = unsafe {

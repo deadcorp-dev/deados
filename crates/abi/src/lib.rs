@@ -1612,6 +1612,8 @@ pub mod graphics {
     pub const STAGE_TRIANGLES: u64 = 35;
     pub const READ_TRIANGLES: u64 = 36;
     pub const DISCARD_TRIANGLES: u64 = 37;
+    // Stage an optional last packet and publish to an unobstructed client.
+    pub const PRESENT_TARGET: u64 = 38;
     pub const TRIANGLE_SIDE: usize = 512;
     pub const TRIANGLE_VERTICES: usize = 3072;
     // Optional lit group table: exclusive vertex end and ten vec4s

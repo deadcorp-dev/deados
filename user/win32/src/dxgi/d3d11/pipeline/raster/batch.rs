@@ -12,6 +12,9 @@ pub(in crate::dxgi::d3d11) struct Batch {
     available: bool,
     size: [usize; 2],
     target: triangles::Target,
+    background: Option<[u32; 3]>,
+    published: bool,
+    pending_color: Option<u32>,
     saved: Vec<[Registers; 3]>,
     vertices: Vec<[u32; 8]>,
     planes: Vec<u32>,
@@ -23,6 +26,9 @@ impl Batch {
             available: triangles::available(),
             size: [0; 2],
             target: triangles::Target::default(),
+            background: None,
+            published: false,
+            pending_color: None,
             saved: Vec::new(),
             vertices: Vec::new(),
             planes: Vec::new(),
@@ -55,23 +61,105 @@ impl Batch {
             return false;
         }
         self.size = [w, h];
+        if self.saved.is_empty() {
+            // The CPU merge normally preserves untouched samples. Only a
+            // uniform base and a far depth can be reproduced by one GPU clear.
+            self.background = r.targets[0].as_ref().and_then(|(desc, pixels)| {
+                let clear = pixels[0];
+                if !pixels.iter().all(|&p| p == clear)
+                    || !r.depth.as_ref()?.1.iter().all(|&z| z == 1f32.to_bits())
+                {
+                    return None;
+                }
+                let [mut red, green, mut blue, _] = clear.to_le_bytes();
+                if desc.format == BGRA {
+                    core::mem::swap(&mut red, &mut blue);
+                }
+                Some([red, green, blue].map(|c| (c as f32 / 255.).to_bits()))
+            });
+        }
         r.ps.is_some()
     }
 
     pub(super) fn fits(&self, count: u32) -> bool {
-        self.saved.len() * 3 + count as usize <= REPLAY_VERTICES
+        self.pending_color.is_none() && self.saved.len() * 3 + count as usize <= REPLAY_VERTICES
     }
 
     fn stage(&mut self) -> bool {
         if self.vertices.is_empty() {
             return true;
         }
-        if !self.target.stage(&self.vertices, self.size) {
+        if !self.target.stage(
+            &self.vertices,
+            self.size,
+            self.background.unwrap_or_default(),
+            None,
+        ) {
             self.available = triangles::available();
             return false;
         }
         self.vertices.clear();
         true
+    }
+
+    // SAFETY: the immediate context pins all bindings. Keep the ticket
+    // and replay data for subsequent depth use or a staging copy.
+    pub(in crate::dxgi::d3d11) unsafe fn present(
+        &mut self,
+        s: &Pipeline,
+        back: *mut Resource,
+        window: u32,
+    ) -> bool {
+        let Some(rgb) = self.background else {
+            return false;
+        };
+        if self.saved.is_empty()
+            || self.pending_color.is_some()
+            || !unsafe { s.targets[0].0.as_ref() }.is_some_and(|v| v.resource == back)
+            || !self
+                .target
+                .stage(&self.vertices, self.size, rgb, Some(window))
+        {
+            return false;
+        }
+        self.vertices.clear();
+        self.published = true;
+        true
+    }
+
+    // A color clear followed by a full depth clear supersedes both planes.
+    // Until then the old color must survive for ordered software replay.
+    pub(in crate::dxgi::d3d11) fn defer_color(
+        &mut self,
+        s: &Pipeline,
+        view: *mut View,
+        pixel: u32,
+    ) -> bool {
+        if !self.published || s.targets[0].0 != view {
+            return false;
+        }
+        self.pending_color = Some(pixel);
+        true
+    }
+
+    pub(in crate::dxgi::d3d11) unsafe fn clear_depth(
+        &mut self,
+        s: &Pipeline,
+        view: *mut View,
+    ) -> Option<()> {
+        if s.depth.0 == view && self.pending_color.is_some() {
+            self.reset();
+            return unsafe { self.apply_color(s) };
+        }
+        unsafe { self.resolve(s) }
+    }
+
+    unsafe fn apply_color(&mut self, s: &Pipeline) -> Option<()> {
+        if let Some(pixel) = self.pending_color.take() {
+            let (_, pixels) = unsafe { s.targets[0].0.as_mut()?.target()? };
+            pixels.fill(pixel);
+        }
+        Some(())
     }
 
     // Explicit Flush sends pending work but does not require CPU pixels.
@@ -94,11 +182,17 @@ impl Batch {
 
     unsafe fn finish(&mut self, s: &Pipeline, replay: bool) -> Option<()> {
         let result = unsafe { self.render(s, replay) };
+        self.reset();
+        let cleared = unsafe { self.apply_color(s) };
+        result.and(cleared)
+    }
+
+    fn reset(&mut self) {
         // Even a broken binding must never route work to the next target.
         self.target.discard();
         self.saved.clear();
         self.vertices.clear();
-        result
+        self.published = false;
     }
 
     unsafe fn render(&mut self, s: &Pipeline, replay: bool) -> Option<()> {
@@ -203,6 +297,7 @@ impl Batch {
 impl Raster<'_> {
     pub(super) fn replay(&mut self, batch: &mut Batch) {
         // Vertex execution, clipping and stream bookkeeping already happened.
+        batch.published = false;
         batch.target.discard();
         batch.vertices.clear();
         for triangle in batch.saved.drain(..) {
