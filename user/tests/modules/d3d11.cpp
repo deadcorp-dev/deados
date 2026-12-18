@@ -631,6 +631,23 @@ static void opaque_batch(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11Texture2
         check("batch_nearest",pixels_match(c,dst,back,false));
         c->Draw(3,3);
         check("batch_prior_depth",pixels_match(c,dst,back,false));
+        clear();
+        c->Draw(3,0);
+        c->Draw(3,3);
+        check("batch_split",pixels_match(c,dst,back,false));
+        // The white triangle at equal depth hides the gradient if
+        // the depth clear runs before the first draw has resolved.
+        for (int i=3;i<6;i++) v[i][2]=.25f;
+        c->UpdateSubresource(vb,0,nullptr,v,0,0);
+        clear();
+        c->Draw(3,3);
+        c->ClearDepthStencilView(depth,D3D11_CLEAR_DEPTH,1,0);
+        c->Draw(3,0);
+        c->OMSetRenderTargets(0,nullptr,nullptr);
+        check("batch_unbound",pixels_match(c,dst,back,false));
+        c->OMSetRenderTargets(1,&view,depth);
+        for (int i=3;i<6;i++) v[i][2]=.75f;
+        c->UpdateSubresource(vb,0,nullptr,v,0,0);
         D3D11_QUERY_DESC qd={D3D11_QUERY_OCCLUSION,0};
         ID3D11Query *q=nullptr;
         if (check("batch_query",d->CreateQuery(&qd,&q)==S_OK && q)) {
@@ -650,6 +667,11 @@ static void opaque_batch(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11Texture2
         clear();
         c->Draw(6,0);
         check("batch_replay",pixels_match(c,dst,back,false));
+        clear();
+        c->Draw(3,0);
+        c->Draw(3,3);
+        c->Flush();
+        check("batch_split_replay",pixels_match(c,dst,back,false));
         c->OMSetRenderTargets(1,&view,nullptr);
         vb->Release();
     }

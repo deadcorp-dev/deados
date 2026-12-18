@@ -385,6 +385,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_view(
         if (*v).kind != 32 || !owned((*ctx).device, r) || (*r).mapped {
             return fault(ctx);
         }
+        flush(ctx);
         let pixel = pack(color.read(), (*v).format);
         let Some((desc, data, _, stride)) = (*v).range() else {
             return fault(ctx);
@@ -436,6 +437,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_depth(
         {
             return fault(ctx);
         }
+        flush(ctx);
         let Some((desc, pixels)) = (*v).target() else {
             return fault(ctx);
         };
@@ -591,6 +593,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
         {
             return fault(ctx);
         }
+        flush(ctx);
         let Some((t, data, len, stride)) = (*v).range() else {
             return fault(ctx);
         };

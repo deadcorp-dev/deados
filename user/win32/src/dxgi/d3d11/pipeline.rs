@@ -348,6 +348,9 @@ unsafe fn bind_shader(ctx: *mut Immediate, s: *mut ShaderObject, stage: Option<u
         if !compatible(ctx, s, SHADER_TABLE.as_ptr()) || !s.is_null() && (*s).id != id {
             return fault(ctx);
         }
+        if matches!(stage, Some(0..=2)) {
+            flush(ctx);
+        }
         let state = &mut (*ctx).state;
         let slot = match stage {
             Some(i) => &mut state.shaders[i],
@@ -418,6 +421,9 @@ pub(super) unsafe extern "system" fn set_constants<const STAGE: usize>(
                 return fault(ctx);
             }
             slot.set(buffer);
+        }
+        if STAGE == 0 {
+            flush(ctx);
         }
         let state = &mut (*ctx).state;
         if STAGE == 5 {
@@ -659,6 +665,7 @@ pub(super) unsafe extern "system" fn set_viewport(
     v: *const Viewport,
 ) {
     unsafe {
+        flush(ctx);
         if count == 0 {
             (*ctx).state.viewport = None;
             return;
@@ -718,6 +725,7 @@ pub(super) unsafe extern "system" fn set_targets(
             shape = Some((t.width, t.height, t.slices));
             next[i] = view;
         }
+        flush(ctx);
         let s = &mut (*ctx).state;
         // Only views sharing a slice and a mip conflict, in any stage.
         for source in s
@@ -767,6 +775,7 @@ pub(super) unsafe extern "system" fn get_targets(
 }
 pub(super) unsafe extern "system" fn clear_state(ctx: *mut Immediate) {
     unsafe {
+        flush(ctx);
         let s = &mut (*ctx).state;
         let mut next = Pipeline::default();
         // Windows 10.0.26100 WARP preserves the stride and offset of a

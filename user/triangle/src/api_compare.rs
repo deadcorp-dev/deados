@@ -77,6 +77,47 @@ fn exercise(api: Api, backend: Backend) -> TestResult<[u64; 2]> {
     Ok(counts)
 }
 
+// Compare 44 separate Draw calls against the single-list view checks.
+// Time through staging readback, pixel validation and presentation.
+fn split_draws(backend: Backend) -> TestResult<()> {
+    let target = target(128)?;
+    let (Renderer::Modern(device), size) = Renderer::new(Api::D3D11, target.0, &mut String::new())?
+    else {
+        return Err("Missing D3D11 renderer".into());
+    };
+    let views = [scene::mesh(0.), scene::mesh(0.5)];
+    let check = |i: usize| device.draw_lists(&views[i], size, Some(i == 1), true);
+    check(0)?;
+    check(1)?;
+    let mut time = Timing::new()?;
+    let before = Activity::snapshot().ok_or("counters unavailable")?;
+    let mut counts = [0; COUNT];
+    for (i, count) in counts.iter_mut().enumerate() {
+        let frame = Activity::snapshot().ok_or("counters unavailable")?;
+        time.measure(|| check(i % 2))?;
+        *count = frame.since().ok_or("counters reset")?.valid;
+    }
+    let delta = before.since().ok_or("counters reset")?;
+    let stats = time.summary().ok_or("missing timing")?;
+    let line = format!(
+        "d3d11-split frames={COUNT} draws={} readbacks={} rejected={} median_us={} p95_us={}\0",
+        scene::TRIANGLES,
+        delta.valid,
+        delta.rejected,
+        stats.median_us,
+        stats.p95_us
+    );
+    unsafe { OutputDebugStringA(line.as_ptr()) };
+    let gpu = backend == Backend::Virgl;
+    if delta.rejected != 0
+        || !(if gpu { delta.virgl() } else { delta.software() })
+        || counts != [u64::from(gpu); COUNT]
+    {
+        return Err(delta.label());
+    }
+    Ok(())
+}
+
 pub(super) fn compare(backend: Backend) -> bool {
     if matches!(backend, Backend::Software | Backend::Virgl) {
         // Verify the image type without reading any desktop pixels.
@@ -125,6 +166,13 @@ pub(super) fn compare(backend: Backend) -> bool {
         if result.is_err() {
             return false;
         }
+    }
+    if matches!(backend, Backend::Virgl | Backend::Software)
+        && let Err(why) = split_draws(backend)
+    {
+        let line = format!("d3d11-split failed {why}\0");
+        unsafe { OutputDebugStringA(line.as_ptr()) };
+        return false;
     }
     true
 }

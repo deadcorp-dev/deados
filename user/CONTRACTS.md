@@ -4508,8 +4508,8 @@ The device does not implement a full feature level or run Microsoft WARP.
 The optional `reference-coverage` and `gen6-coverage` builds are for
 private test images.
 
-On VirGL the standard runtime can rasterize an opaque triangle list
-in one offscreen batch. The CPU runs the vertex shader, clips and snaps
+On VirGL the standard runtime can combine adjacent opaque triangle
+lists into one offscreen batch. The CPU runs the vertex shader, clips and snaps
 positions and evaluates affine pixel colors at the corners. Each
 triangle requires equal reciprocal W, normalized colors, alpha one
 and vertex depths that round-trip through signed clip space. The draw
@@ -4519,11 +4519,20 @@ LESS. The [triangle transport](../docs/audits/d3d11.md#shared-virgl-triangle-sub
 limits apply before and after clipping. Geometry shaders, stream output,
 stencil and active occlusion or visibility queries bypass this path.
 
-The immediate context owns the scratch buffers. The nearest returned
-sample replaces the previous color and depth only if it passes LESS.
-A rejected readback or a late incompatible triangle causes software
-replay of the buffered triangles in draw order. DXGI presentation
-continues to use the CPU image.
+The immediate context copies the transformed vertices at draw time.
+Vertex and index buffers can then change. The context resolves pending
+work before changing the bound outputs, viewport, graphics shaders,
+pixel constants or output state. Clears, copies, maps, texture updates,
+mip generation, compute dispatch, query boundaries, `ClearState`,
+`Flush` and `Present` also resolve the batch. If the next draw would
+exceed the input limit, the previous batch resolves first.
+
+Each submission reads color and depth once. The nearest returned sample
+replaces the previous color and depth only if it passes LESS. A rejected
+readback, excess vertices after clipping or a late incompatible triangle
+causes software replay of the buffered triangles in draw order. DXGI
+presentation continues to use the CPU image. GPU contents are private
+to one submission.
 
 The device also accepts native D3D10 and D3D10.1 WARP creation requests
 through `d3d10.dll` (SDK 29) and `d3d10_1.dll` (SDK 32). Both require
@@ -4543,7 +4552,7 @@ void commands latch a failure visible through GetDeviceRemovedReason.
 The device supports ordinary vertex, index and constant buffers,
 single-sample 2D RGBA8 and BGRA8 UNORM textures, initial data, staging
 maps, dynamic discard writes, copies, default-resource updates and 2D
-render-target clears. Operations complete synchronously. A windowed DXGI
+render-target clears. Resource transfers complete synchronously. A windowed DXGI
 discard chain owns one RGBA8 or BGRA8 render-target buffer. The base
 D3D10 creation path rejects a BGRA8 chain. `Present(0, 0)` copies
 it to the window through GDI. Resizing requires release of both the buffer
@@ -4621,9 +4630,9 @@ GetData. Timestamp and timestamp-disjoint queries return a tick
 count and a frequency with a discontinuity flag, respectively.
 Pipeline statistics and per-stream query types are unavailable.
 
-Direct3D 9 through 11 use the system performance counter for the
-synchronous renderer. Timestamps record command completion, including
-CPU execution and any wait for Intel readback. The renderer reports
+Direct3D 9 through 11 use the system performance counter for timestamps.
+They record command completion, including CPU execution and any wait
+for Intel or VirGL readback. The renderer reports
 a disjoint interval if the frequency changes or the clock goes
 backward. These timings do not isolate GPU execution time.
 

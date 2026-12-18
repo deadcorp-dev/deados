@@ -299,7 +299,15 @@ unsafe extern "system" fn reason(d: *mut Device) -> i32 {
 unsafe extern "system" fn zero(_: *mut c_void) -> u32 {
     0
 }
-unsafe extern "system" fn flush(_: *mut Immediate) {} // All commands execute synchronously.
+// The single-threaded context owns the binding pins until the pending
+// triangles are resolved. No view or resource data may be borrowed here.
+unsafe extern "system" fn flush(ctx: *mut Immediate) {
+    unsafe {
+        if (*ctx).batch.resolve(&(*ctx).state).is_none() {
+            fault(ctx);
+        }
+    }
+}
 
 // Void commands have no HRESULT channel. Latch an error and refuse
 // subsequent readback and presentation rather than displaying stale pixels.

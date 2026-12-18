@@ -1,5 +1,5 @@
-//! One synchronous offscreen submission per eligible draw. The context owns
-//! the scratch buffers. No resource views or caller pointers survive the draw.
+//! Accumulate adjacent opaque draws until a target is needed. Only copied
+//! vertices survive a draw. The context keeps its ordinary pipeline pins.
 use super::*;
 use crate::graphics_api::triangles;
 use alloc::vec::Vec;
@@ -22,7 +22,7 @@ impl Batch {
         }
     }
 
-    pub(super) fn begin(&mut self, r: &Raster<'_>, count: u32) -> bool {
+    pub(super) fn accepts(&self, r: &Raster<'_>, count: u32) -> bool {
         let w = r.desc.width as usize;
         let h = r.desc.height as usize;
         if !self.available
@@ -44,12 +44,80 @@ impl Batch {
                 .blend
                 .blend(0)
                 .is_some_and(|b| b.enable != 0 || b.mask != 15)
-            || r.ps.is_none()
         {
             return false;
         }
+        r.ps.is_some()
+    }
+
+    pub(super) fn fits(&self, count: u32) -> bool {
+        self.vertices.len() + count as usize <= TRIANGLE_VERTICES
+    }
+
+    // SAFETY: resolve before changing the pinned outputs, shaders, pixel
+    // constants, viewport or output state, and before borrowing any pixels.
+    // Earlier vertex inputs can already be gone. An affine PS has no SRVs.
+    pub(in crate::dxgi::d3d11) unsafe fn resolve(&mut self, s: &Pipeline) -> Option<()> {
+        if self.vertices.is_empty() {
+            return Some(());
+        }
+        let result = unsafe { self.render(s) };
+        // Even a broken binding must never route work to the next target.
         self.saved.clear();
         self.vertices.clear();
+        result
+    }
+
+    unsafe fn render(&mut self, s: &Pipeline) -> Option<()> {
+        unsafe {
+            let (desc, pixels) = s.targets[0].0.as_mut()?.target()?;
+            let (depth_desc, depth) = s.depth.0.as_mut()?.target()?;
+            if self.submit([desc.width as usize, desc.height as usize]) {
+                merge(desc.format, pixels, depth, &self.planes);
+                return Some(());
+            }
+            // No sample query can span the queued work. Reuse the normal
+            // rasterizer with software coverage and the original bindings.
+            let Payload::Code(ps) = &s.shaders[0].0.as_ref()?.payload else {
+                return None;
+            };
+            let Payload::Code(vs) = &s.shaders[1].0.as_ref()?.payload else {
+                return None;
+            };
+            Raster {
+                batch: None,
+                coverage: &mut deados_softgl::CoverageSource::default(),
+                samples: &mut 0,
+                ps: Some(ps),
+                pc: constants(&s.constants[0], ps)?,
+                desc,
+                targets: [Some((desc, pixels)), None, None, None],
+                viewport: s.viewport?,
+                position: vs.position,
+                textures: &[None; program::GRAPHICS_SLOTS],
+                samplers: &s.samplers[0],
+                depth: Some((depth_desc.format, depth)),
+                output: &s.output,
+            }
+            .replay(self);
+        }
+        Some(())
+    }
+
+    fn submit(&mut self, size: [usize; 2]) -> bool {
+        let words = 2 * size[0] * size[1];
+        if self
+            .planes
+            .try_reserve_exact(words.saturating_sub(self.planes.len()))
+            .is_err()
+        {
+            return false;
+        }
+        self.planes.resize(words, 0);
+        if !triangles::readback(&self.vertices, size, None, &[], None, &mut self.planes) {
+            self.available = triangles::available();
+            return false;
+        }
         true
     }
 
@@ -95,37 +163,10 @@ impl Batch {
 impl Raster<'_> {
     pub(super) fn replay(&mut self, batch: &mut Batch) {
         // Vertex execution, clipping and stream bookkeeping already happened.
+        batch.vertices.clear();
         for triangle in batch.saved.drain(..) {
             self.fill(triangle);
         }
-    }
-
-    pub(super) fn finish_batch(&mut self) {
-        let Some(batch) = self.batch.take() else {
-            return;
-        };
-        if batch.vertices.is_empty() {
-            return;
-        }
-        let size = [self.desc.width as usize, self.desc.height as usize];
-        let words = 2 * size[0] * size[1];
-        if batch
-            .planes
-            .try_reserve_exact(words.saturating_sub(batch.planes.len()))
-            .is_err()
-        {
-            self.replay(batch);
-            return;
-        }
-        batch.planes.resize(words, 0);
-        if !triangles::readback(&batch.vertices, size, None, &[], None, &mut batch.planes) {
-            batch.available = triangles::available();
-            self.replay(batch);
-            return;
-        }
-        let (target, pixels) = self.targets[0].as_mut().unwrap();
-        let (_, depth) = self.depth.as_mut().unwrap();
-        merge(target.format, pixels, depth, &batch.planes);
     }
 }
 

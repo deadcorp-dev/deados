@@ -196,6 +196,16 @@ impl Pipeline {
         size: [i32; 2],
         check_back: Option<bool>,
     ) -> TestResult<()> {
+        self.draw_lists(mesh, size, check_back, false)
+    }
+
+    pub(in crate::graphics) fn draw_lists(
+        &self,
+        mesh: &scene::Mesh,
+        size: [i32; 2],
+        check_back: Option<bool>,
+        separate_triangles: bool,
+    ) -> TestResult<()> {
         let gpu = &self.gpu;
         let c = gpu.ctx();
         let mut vertices = mesh.map(|v| {
@@ -227,7 +237,14 @@ impl Pipeline {
                 [r, g, b, 1.].as_ptr(),
             );
             method!(c,gpu.slot(36,53),(Handle,u32,f32,u8)->())(c.0, self.depth.0, 1, 1., 0);
-            method!(c,gpu.slot(9,13),(u32,u32)->())(c.0, vertices.len() as u32, 0);
+            let draw = method!(c,gpu.slot(9,13),(u32,u32)->());
+            if separate_triangles {
+                for start in (0..vertices.len()).step_by(3) {
+                    draw(c.0, 3, start as u32);
+                }
+            } else {
+                draw(c.0, vertices.len() as u32, 0);
+            }
         }
         gpu.status()?;
         if let Some(back) = check_back {

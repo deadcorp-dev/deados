@@ -57,6 +57,9 @@ pub(super) unsafe fn draw(
         return None;
     }
     unsafe {
+        if !batch.fits(count * instances) {
+            batch.resolve(s)?;
+        }
         let Payload::Code(vs) = &s.shaders[1].0.as_ref()?.payload else {
             return None;
         };
@@ -233,7 +236,7 @@ pub(super) unsafe fn draw(
             if counters.measuring == 0
                 && stream.is_none()
                 && gs.is_none()
-                && batch.begin(&r, count * instances)
+                && batch.accepts(&r, count * instances)
             {
                 r.batch = Some(batch);
             }
@@ -288,9 +291,6 @@ pub(super) unsafe fn draw(
                     emit(corners)?;
                 }
             }
-        }
-        if let Some(raster) = &mut raster {
-            raster.finish_batch();
         }
     }
     Some(())

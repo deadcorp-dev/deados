@@ -522,6 +522,7 @@ pub(super) unsafe extern "system" fn map(
         let Some((sub, base)) = (*r).desc.level(index) else {
             return ARG;
         };
+        flush(ctx);
         (*r).mapped_level = index;
         (*r).mapped = true;
         out.write(Data {
@@ -592,6 +593,11 @@ pub(super) unsafe extern "system" fn update(
         if desc.rows(h) > 1 && pitch < desc.row_bytes(w) {
             return fault(ctx);
         }
+        // Vertex and index data are already captured. Texture writes
+        // and changes to pixel constants can affect pending results.
+        if matches!((*r).desc, Desc::Texture(_)) || (*r).has_bind(4) {
+            flush(ctx);
+        }
         (*r).write_rows(index, a.left, a.top, w, h, src, pitch);
     }
 }
@@ -647,6 +653,7 @@ pub(super) unsafe extern "system" fn copy_region(
         {
             return fault(ctx);
         }
+        flush(ctx);
         let start = (*src).bytes.add(base + from.byte_offset(a.left, a.top));
         (*dst).write_rows(di, x, y, w, h, start, from.pitch());
     }
@@ -668,6 +675,7 @@ pub(super) unsafe extern "system" fn copy(
         if dst == src || (*dst).mapped || (*src).mapped || (*dst).desc.access().0 == IMMUTABLE {
             return fault(ctx);
         }
+        flush(ctx);
         // The raw layouts match even if only one allocation has a decoded chain.
         ptr::copy_nonoverlapping((*src).bytes, (*dst).bytes, (*src).desc.raw_bytes());
         if let Desc::Texture(t) = (*dst).desc

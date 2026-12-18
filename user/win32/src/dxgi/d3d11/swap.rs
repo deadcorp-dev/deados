@@ -236,6 +236,7 @@ pub(super) unsafe extern "system" fn present(c: *mut Chain, interval: u32, flags
     if interval != 0 || flags != 0 {
         return UNSUPPORTED;
     }
+    unsafe { flush(&raw mut (*(*c).device).context) };
     let hr = unsafe { reason((*c).device) };
     if hr != 0 {
         return hr;

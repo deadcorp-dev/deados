@@ -1,5 +1,5 @@
-//! D3D10/11 single-stream queries. Commands execute synchronously, so
-//! End can publish the result once the last command has returned.
+//! D3D10/11 single-stream queries. Both boundaries resolve queued draws
+//! so End can publish a complete result immediately.
 use super::*;
 use crate::graphics_api::timing;
 
@@ -216,6 +216,7 @@ pub(in super::super) unsafe extern "system" fn begin_query(
         {
             return fault(ctx);
         }
+        flush(ctx);
         (*q).status = if (*q).desc.kind == DISJOINT {
             let Some(range) = timing::Interval::begin() else {
                 return fault(ctx);
@@ -234,6 +235,7 @@ pub(in super::super) unsafe extern "system" fn end_query(ctx: *mut Immediate, q:
         if !belongs(ctx, q) || (*ctx).state.predication.object.0 == q {
             return fault(ctx);
         }
+        flush(ctx);
         let current = (*ctx).counters;
         (*q).status = match (*q).status {
             _ if (*q).desc.kind == EVENT => Status::Ready(Counters::default()),
