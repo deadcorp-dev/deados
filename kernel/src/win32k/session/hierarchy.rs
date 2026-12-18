@@ -58,8 +58,47 @@ impl Default for Publication {
 }
 
 impl Session<'_> {
-    pub(super) fn clean_frame(&self) -> bool {
+    pub fn clean_frame(&self) -> bool {
         self.publication.initialized && self.publication.pending.rectangles().is_empty()
+    }
+
+    /// The caller also checks the live stack and requires an idle compositor.
+    /// Pending GDI drawing elsewhere stays queued. present_desktop restores
+    /// the direct color before collecting or transferring any of that damage.
+    pub(super) fn check_swap_frame(&self, w: Window, client: Rect) -> Result<(), SwapBlock> {
+        let p = &self.publication;
+        if !p.initialized {
+            return Err(SwapBlock::Invalidated);
+        }
+        let pending = p.pending.rectangles();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let overlaps = |d: Rect| {
+            d.left < client.right && d.right > client.left
+                && d.top < client.bottom && d.bottom > client.top
+        };
+        if pending.iter().copied().any(overlaps) {
+            return Err(SwapBlock::ClientDamage);
+        }
+        // Stack changes are detected at scene collection, independently
+        // of pixel damage. Check the last published layers front to back.
+        for layer in p.previous[..usize::from(p.previous_count)].iter().rev().flatten() {
+            let r = layer.rect();
+            if layer.id == w.id {
+                if layer.origin == (w.x, w.y)
+                    && r.left <= client.left && r.right >= client.right
+                    && r.top <= client.top && r.bottom >= client.bottom
+                {
+                    return Ok(());
+                }
+                break;
+            }
+            if overlaps(r) {
+                break;
+            }
+        }
+        Err(SwapBlock::PreviousScene)
     }
 
     pub(super) fn damage_window(&mut self, w: Window) {

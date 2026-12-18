@@ -515,7 +515,8 @@ after confirmed reset. See the [guest checks](audits/graphics.md#virtio-gpu-2d-s
 x64 Direct3D 10, 10.1 and 11 draws. Eligible OpenGL display lists and
 windowed DXGI swaps share the direct scanout and cursor paths. Direct3D
 can retain color and depth across submissions and blit the fenced color
-to an unobstructed client. See the [guest checks](audits/d3d11.md#direct-dxgi-presentation).
+to an unobstructed client. DXGI can leave [unrelated desktop damage](audits/d3d11.md#disjoint-desktop-damage)
+queued while presenting. WGL still needs a clean desktop at `EndPaint`.
 Use QEMU's [GL backend](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)
 with matching SDL and OpenGL modules and virglrenderer. The following
 launches a live guest from the repo root in Linux or Debian WSL.
@@ -625,8 +626,9 @@ To check visible D3D11 presentation, run
 `sh scripts/virgl.sh --compare target/deados.iso --dxgi-benchmark`.
 The verifier runs three DxDiag trials and checks reports on a temporary
 disk against the driver's shutdown counts. A kernel with `virgl-profile`
-also reports separate blit and flush waits, fallback reasons and desktop
-calls that triggered color restoration.
+also reports separate blit and flush waits, direct presents with pending
+damage elsewhere, the first failed window check for each fallback
+and desktop calls that triggered color restoration.
 
 The miniport negotiates the VirGL feature and checks overlapping
 triangles, two transformed and lit groups, changed texture samples and

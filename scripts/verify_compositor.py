@@ -333,7 +333,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 raise RuntimeError(f"Unexpected D3D11 split draw results: {trials}")
             if b'debug A pid=' + pid.encode() + b' "d3d-retained flush and eviction passed"' not in events:
                 raise RuntimeError("Missing Direct3D target lifetime check")
-            if b'debug A pid=' + pid.encode() + b' "d3d-swap restored inline and flushed views and hidden fallback"' not in events:
+            if b'debug A pid=' + pid.encode() + b' "d3d-swap restored adjacent, inline and flushed views and hidden fallback"' not in events:
                 raise RuntimeError("Missing DXGI window restoration check")
             if (b"VirGL DXGI client=128x128 " in events) != virgl:
                 raise RuntimeError("Unexpected DXGI scanout path")

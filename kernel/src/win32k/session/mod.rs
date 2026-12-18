@@ -14,7 +14,7 @@ mod hierarchy;
 pub use hierarchy::{Fragment, Frame, Scene};
 mod placement;
 mod presentation;
-pub use presentation::DirectClient;
+pub use presentation::{DirectClient, SwapBlock};
 mod queue;
 mod pointer;
 mod shell;
@@ -570,15 +570,15 @@ mod tests {
             let w = window(gui, 1, 20);
             let mut display = RecordingScanout::new();
             let mut cursor = Cursor::new(320, 240).unwrap();
-            assert!(gui.swap_client(1, w, &cursor).is_none());
+            assert_eq!(gui.swap_client(1, w, &cursor).err(), Some(SwapBlock::Window));
             gui.show(1, w, 5).unwrap();
-            assert!(gui.swap_client(1, w, &cursor).is_none());
+            assert_eq!(gui.swap_client(1, w, &cursor).err(), Some(SwapBlock::Invalidated));
             gui.present(&mut display, &mut cursor);
-            assert!(gui.swap_client(2, w, &cursor).is_none());
+            assert_eq!(gui.swap_client(2, w, &cursor).err(), Some(SwapBlock::Window));
             let client = gui.swap_client(1, w, &cursor).unwrap();
             let n = (client.region.width * client.region.height * 4) as usize;
             let paint = gui.acquire_paint_dc(1, w).unwrap();
-            assert!(gui.swap_client(1, w, &cursor).is_none());
+            assert_eq!(gui.swap_client(1, w, &cursor).err(), Some(SwapBlock::Paint));
             gui.restore_client(client, &std::vec![0x37; n], true).unwrap();
             gui.invalidate_frame();
             gui.present(&mut display, &mut cursor);
@@ -587,10 +587,76 @@ mod tests {
             let other = window(gui, 2, 45);
             gui.show(2, other, 5).unwrap();
             gui.present(&mut display, &mut cursor);
-            assert!(gui.swap_client(1, w, &cursor).is_none());
+            assert_eq!(gui.swap_client(1, w, &cursor).err(), Some(SwapBlock::Covered));
             gui.destroy(2, other).unwrap();
             gui.present(&mut display, &mut cursor);
-            assert!(gui.swap_client(1, w, &cursor).is_some());
+            assert!(gui.swap_client(1, w, &cursor).is_ok());
+        });
+    }
+
+    #[test]
+    fn swap_preserves_unrelated_damage_until_desktop_publication() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            let other = window(gui, 2, 155);
+            gui.show(1, w, 5).unwrap();
+            gui.show(2, other, 5).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            let client = gui.swap_client(1, w, &cursor).unwrap();
+
+            let dc = gui.acquire_dc(2, other).unwrap();
+            let rect = Rect { left: 0, top: 0, right: 12, bottom: 12 };
+            gui.fill(2, dc, rect, 0x80000005).unwrap();
+            assert!(!gui.clean_frame());
+            assert!(gui.swap_client(1, w, &cursor) == Ok(client));
+            assert_eq!(gui.swap_client(2, other, &cursor).err(), Some(SwapBlock::ClientDamage));
+            assert!(!gui.clean_frame());
+
+            let n = (client.region.width * client.region.height * 4) as usize;
+            gui.restore_client(client, &std::vec![0x37; n], true).unwrap();
+            assert_eq!(gui.release_dc(2, dc), Ok(true));
+            gui.present(&mut display, &mut cursor);
+            assert!(gui.clean_frame());
+            assert_eq!(display.read(30, 50), Some(0x373737));
+            assert_eq!(display.read(165, 50), Some(0xffffff));
+        });
+    }
+
+    #[test]
+    fn swap_checks_both_stacks_when_damage_misses_the_client() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            let other = window(gui, 2, 45);
+            gui.show(1, w, 5).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            let client = gui.swap_client(1, w, &cursor).unwrap();
+            let slot = gui.index(1, w).unwrap();
+            let window = gui.windows[slot].unwrap();
+            let r = gui.client_bounds(window);
+            let edge = r.right - window.x;
+            let y = r.top - window.y;
+            // Damage touching the exclusive right edge can be retained.
+            let pixel = Rect { left: edge, top: y, right: edge + 1, bottom: y + 1 };
+            gui.damage_plane(window, 0, 0, pixel);
+            assert!(gui.swap_client(1, w, &cursor) == Ok(client));
+            let paint = gui.acquire_paint_dc(1, w).unwrap();
+            assert!(gui.direct_client(1, paint, &cursor).is_none());
+            gui.release_dc(1, paint).unwrap();
+            gui.present(&mut display, &mut cursor);
+
+            gui.show(2, other, 5).unwrap();
+            gui.damage_plane(window, 0, 0, pixel);
+            assert_eq!(gui.swap_client(1, w, &cursor).err(), Some(SwapBlock::Covered));
+            gui.present(&mut display, &mut cursor);
+            gui.show(2, other, 0).unwrap();
+            gui.damage_plane(window, 0, 0, pixel);
+            assert_eq!(gui.swap_client(1, w, &cursor).err(), Some(SwapBlock::PreviousScene));
+            gui.present(&mut display, &mut cursor);
+            assert!(gui.swap_client(1, w, &cursor) == Ok(client));
         });
     }
 

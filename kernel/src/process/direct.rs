@@ -3,8 +3,6 @@
 //! Restoration drains both frame slots before reading the latest color.
 use super::{Serial, World, abi};
 use core::fmt::Write;
-#[cfg(feature = "virgl-profile")]
-use deados_kernel::graphics::virtio::cadence::Mark;
 use deados_kernel::{
     drivers::input::Event,
     graphics::{
@@ -13,6 +11,8 @@ use deados_kernel::{
     },
     win32k::session::DirectClient,
 };
+#[cfg(feature = "virgl-profile")]
+use deados_kernel::{graphics::virtio::cadence::Mark, win32k::session::SwapBlock};
 
 #[derive(Default)]
 pub(super) struct Scanout {
@@ -31,6 +31,8 @@ pub(super) struct Scanout {
 #[derive(Default)]
 struct SwapProfile {
     window: u64,
+    reasons: [Option<(SwapBlock, u64)>; SwapBlock::Covered as usize + 1],
+    disjoint: u64,
     compositor: u64,
     busy: u64,
     restores: u64,
@@ -52,6 +54,17 @@ impl Scanout {
                 p.busy,
                 p.restores
             );
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: VirGL swap disjoint={}",
+                p.disjoint
+            );
+            for (reason, count) in p.reasons.iter().flatten() {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: VirGL swap blocked={reason:?} count={count}"
+                );
+            }
             for (op, n) in p.calls {
                 if n != 0 {
                     let _ = writeln!(
@@ -107,12 +120,18 @@ impl World {
             return Err(Error::InvalidParameter);
         };
         let owner = self.pids[slot];
-        let Some(client) = self.gui.swap_client(owner, window, &self.cursor) else {
-            #[cfg(feature = "virgl-profile")]
-            {
-                self.direct.swap.window += 1;
+        let client = match self.gui.swap_client(owner, window, &self.cursor) {
+            Ok(client) => client,
+            Err(_reason) => {
+                #[cfg(feature = "virgl-profile")]
+                {
+                    let p = &mut self.direct.swap;
+                    p.window += 1;
+                    let (_, count) = p.reasons[_reason as usize].get_or_insert((_reason, 0));
+                    *count += 1;
+                }
+                return Err(Error::Unsupported);
             }
-            return Err(Error::Unsupported);
         };
         let r = client.region;
         if (width, height) != (r.width, r.height)
@@ -153,6 +172,10 @@ impl World {
         if result.is_ok() {
             self.direct.front = Some(client);
             self.direct.swaps += 1;
+            #[cfg(feature = "virgl-profile")]
+            if !self.gui.clean_frame() {
+                self.direct.swap.disjoint += 1;
+            }
             if self.direct.swaps == 1 {
                 let _ = writeln!(
                     Serial::emergency(),

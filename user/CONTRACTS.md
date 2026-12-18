@@ -4568,8 +4568,14 @@ A windowed discard swap can present the bound back buffer directly
 from VirGL when it matches the full client, starts with uniform color
 and D32 depth one, and has pending eligible triangles. The window must
 be visible, top-level, wholly on screen, unobstructed and outside a
-paint transaction on a clean desktop. Other swaps resolve to the CPU
-image and use GDI. A direct present retains replay data and depth.
+paint transaction. The compositor must be idle. If any desktop drawing
+is pending, every damage rectangle must miss the client and the last
+published scene must also show the whole client at the same origin
+with no layer above it covering any part. Touching edges do not
+overlap. Pending drawing stays queued. Before the next desktop
+publication the kernel restores the direct color into the window
+and the display backing. Other swaps resolve to the CPU image and
+use GDI. A direct present retains replay data and depth.
 A subsequent matching color clear followed by a full depth clear can
 replace both planes without fetching them. A read or binding change
 between the clears resolves the previous draw before applying the color

@@ -87,6 +87,16 @@ def check_profile(log, direct, reads, restores):
     if n != direct or restored != restores or n + window + compositor + busy != 60 * TRIALS:
         raise RuntimeError(f"Invalid presentation counters: {swaps[0]}")
     print(swaps[0])
+    disjoint = re.search(r"VirGL swap disjoint=(\d+)", log)
+    if not disjoint or int(disjoint[1]) > direct:
+        raise RuntimeError("Invalid disjoint swap count")
+    print(disjoint[0])
+    blocked = 0
+    for event in re.finditer(r"VirGL swap blocked=(\w+) count=(\d+)", log):
+        blocked += int(event[2])
+        print(event[0])
+    if blocked != window:
+        raise RuntimeError(f"Expected {window} window fallbacks, accounted for {blocked}")
     for line in re.findall(r"VirGL swap barrier op=\d+ count=\d+", log):
         print(line)
     # Each timed frame submits its complete list with Present. Two warm-up

@@ -14,6 +14,10 @@ impl Drop for Target {
 }
 
 fn target(side: i32) -> TestResult<Target> {
+    target_at(0, side)
+}
+
+fn target_at(x: i32, side: i32) -> TestResult<Target> {
     // SAFETY: STATIC is a predefined class. Neither class nor title
     // needs to outlive the call. The popup belongs to this thread.
     let handle = unsafe {
@@ -22,7 +26,7 @@ fn target(side: i32) -> TestResult<Target> {
             runtime::wide("STATIC").as_ptr(),
             null(),
             WS_POPUP,
-            0,
+            x,
             0,
             side,
             side,
@@ -177,7 +181,10 @@ fn retained_draws(backend: Backend) -> TestResult<()> {
 // GetPixel forces the desktop to restore a directly presented client.
 fn swap_draws(backend: Backend) -> TestResult<()> {
     let target = target(128)?;
+    let neighbor = target_at(128, 32)?;
     unsafe {
+        ShowWindow(neighbor.0, 5);
+        UpdateWindow(neighbor.0);
         ShowWindow(target.0, 5);
         UpdateWindow(target.0);
     }
@@ -201,7 +208,22 @@ fn swap_draws(backend: Backend) -> TestResult<()> {
                 device.flush();
                 device.present()?;
             } else if back {
-                device.draw(&mesh, size, None)?;
+                device.draw_lists(&mesh, size, None, mesh.len(), None)?;
+                // Keep one changed pixel immediately beyond the right edge
+                // unpublished across Present. Neither window may lose data.
+                let dc = unsafe { GetDC(neighbor.0) };
+                if dc.is_null() {
+                    return Err("Missing adjacent DC".into());
+                }
+                let ink = 0x7f31af;
+                let set = unsafe { SetPixel(dc, 0, 0, ink) };
+                let result = device.present();
+                let read = unsafe { GetPixel(dc, 0, 0) };
+                unsafe { ReleaseDC(neighbor.0, dc) };
+                result?;
+                if set != ink || read != ink {
+                    return Err(format!("D3D{name} adjacent pixel {set:x} {read:x}"));
+                }
             } else {
                 device.draw_lists(&mesh, size, None, 33, Some(&mut || Ok(())))?;
                 device.present()?;
@@ -238,7 +260,7 @@ fn swap_draws(backend: Backend) -> TestResult<()> {
     }
     unsafe {
         OutputDebugStringA(
-            c"d3d-swap restored inline and flushed views and hidden fallback"
+            c"d3d-swap restored adjacent, inline and flushed views and hidden fallback"
                 .as_ptr()
                 .cast(),
         )
