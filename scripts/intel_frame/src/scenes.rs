@@ -251,7 +251,7 @@ fn render(draw: Draw, device: bool) -> Vec<u32> {
         c: &mut c,
         s: &mut s,
     });
-    s.present_device();
+    s.present_device(0);
     flush_device();
     s.pixels().to_vec()
 }
@@ -345,7 +345,7 @@ pub fn bench(frames: u32) -> bool {
                 gl.rect(x, y, 0.8, 0.8, z, [1., 1., 1., 1.]);
             }
         }
-        gl.s.present_device();
+        gl.s.present_device(0);
     }
     let elapsed = start.elapsed();
     println!(

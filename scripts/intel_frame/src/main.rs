@@ -129,8 +129,14 @@ fn header(op: u32, words: usize) -> u32 {
 }
 
 fn state(flags: u32, texture: u32, sampler: u32) -> Vec<u32> {
+    fogged(flags, texture, sampler, 0)
+}
+
+/// STATE with word 13, the RGB8 fog color (red in the low byte).
+fn fogged(flags: u32, texture: u32, sampler: u32, fog: u32) -> Vec<u32> {
     let mut w = vec![header(f::STATE, f::STATE_WORDS), flags, 0, 0, 0, 0, 0, 0];
-    w.extend_from_slice(&[texture, sampler, 0, 0, 0, 0]);
+    w.extend_from_slice(&[texture, sampler, 0, 0, 0, 0, fog]);
+    assert_eq!(w.len(), 1 + f::STATE_WORDS);
     w
 }
 
@@ -259,6 +265,191 @@ fn gradient(s: u32, w: u32, h: u32, texture: u32) -> bool {
     with(|d| d.submit(s, &words)) && w > 0 && h > 0
 }
 
+/// Clear a surface to black, then cover it with two triangles: texture
+/// coordinates 0..1 across it and `r` (the fog factor) at every vertex.
+fn cover(s: u32, state: Vec<u32>, rgba: u32, r: f32) -> bool {
+    let mut words = vec![header(f::CLEAR, 7), 3];
+    words.extend([0f32, 0., 0., 1.].map(f32::to_bits));
+    let depth = 1f64.to_bits();
+    words.extend([depth as u32, (depth >> 32) as u32]);
+    words.extend(state);
+    words.push(header(f::TRIANGLES, 54));
+    let corner = |x: f32, y: f32| {
+        let mut v = vertex(x, y, 0., rgba, (x + 1.) / 2., (y + 1.) / 2.);
+        v[7] = r.to_bits();
+        v
+    };
+    for (x, y) in [
+        (-1., -1.),
+        (1., -1.),
+        (-1., 1.),
+        (1., -1.),
+        (1., 1.),
+        (-1., 1.),
+    ] {
+        words.extend(corner(x, y));
+    }
+    with(|d| d.submit(s, &words))
+}
+
+fn close(a: &[u8], b: [u8; 4]) -> bool {
+    a.iter().zip(b).all(|(&x, y)| x.abs_diff(y) <= 1)
+}
+
+/// One level of the patterned texture: every texel differs, and the
+/// level shows in blue.
+fn level_texels(w: u32, h: u32, level: u32) -> Vec<[u8; 4]> {
+    let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
+    (0..lw * lh)
+        .map(|i| {
+            [
+                (i % lw * 24 + 8) as u8,
+                (i / lw * 24 + 8) as u8,
+                (level * 50 + 20) as u8,
+                255,
+            ]
+        })
+        .collect()
+}
+
+/// Compare a BGRA surface with texels (RGBA), scaled up by `zoom`. The
+/// image may come out either way up; report which.
+fn matches(plane: &[u8], w: u32, h: u32, texels: &[[u8; 4]], tw: u32, zoom: u32) -> &'static str {
+    let at = |x: u32, y: u32| {
+        let t = texels[((y / zoom) * tw + x / zoom) as usize];
+        [t[2], t[1], t[0], t[3]]
+    };
+    let mut up = 0;
+    let mut down = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let p = &plane[((y * w + x) * 4) as usize..][..4];
+            up += usize::from(p != at(x, y));
+            down += usize::from(p != at(x, h - 1 - y));
+        }
+    }
+    if up == 0 {
+        "exact"
+    } else if down == 0 {
+        "exact, flipped"
+    } else {
+        println!(
+            "    {up} / {down} pixels differ; first row {:?}",
+            &plane[..(w * 4).min(32) as usize]
+        );
+        "WRONG"
+    }
+}
+
+/// What Direct3D 9 adds on frames: fog, non-square mipmapped textures,
+/// mip selection and LOD bias. Every expectation is exact or within one
+/// unit of rounding.
+fn d3d9() -> bool {
+    let mut ok = true;
+    let (w, h) = (16u32, 8u32);
+    let s = with(|d| d.create_surface(w, h)).unwrap();
+    let mut plane = vec![0u8; (w * h * 4) as usize];
+    let mask = 15 << f::COLOR_MASK_SHIFT;
+    // Untextured: red, factor 0.5 toward blue fog.
+    let st = fogged(mask | f::FOG, 0, 0, 0x00ff_0000);
+    assert!(cover(s, st, 0xff00_00ff, 0.5));
+    with(|d| d.read(s, f::COLOR, &mut plane));
+    let pass = plane.chunks(4).all(|p| close(p, [128, 0, 128, 255]));
+    println!(
+        "fog, color: first pixel {:?}, want ~[128, 0, 128, 255]: {}",
+        &plane[..4],
+        if pass { "ok" } else { "FAILED" }
+    );
+    ok &= pass;
+    // Factor 1 keeps the color, 0 gives the fog color.
+    for (r, want) in [(1f32, [0u8, 0, 255, 255]), (0., [255, 0, 0, 255])] {
+        let st = fogged(mask | f::FOG, 0, 0, 0x00ff_0000);
+        assert!(cover(s, st, 0xff00_00ff, r));
+        with(|d| d.read(s, f::COLOR, &mut plane));
+        let pass = plane.chunks(4).all(|p| close(p, want));
+        println!(
+            "fog, factor {r}: first pixel {:?}, want {want:?}: {}",
+            &plane[..4],
+            if pass { "ok" } else { "FAILED" }
+        );
+        ok &= pass;
+    }
+    // Textured: white texture modulating green, factor 0.25 toward red.
+    let white = with(|d| d.create_texture(4, 4, 1)).unwrap();
+    assert!(with(|d| d.upload_texture(white, 0, &[[255; 4]; 16])));
+    let st = fogged(
+        mask | f::FOG | f::COMBINE_MODULATE << f::COMBINE_SHIFT,
+        white,
+        0,
+        0x0000_00ff,
+    );
+    assert!(cover(s, st, 0xff00_ff00, 0.25));
+    with(|d| d.read(s, f::COLOR, &mut plane));
+    let pass = plane.chunks(4).all(|p| close(p, [0, 64, 191, 255]));
+    println!(
+        "fog, modulate: first pixel {:?}, want ~[0, 64, 191, 255]: {}",
+        &plane[..4],
+        if pass { "ok" } else { "FAILED" }
+    );
+    ok &= pass;
+    // The same textured draw without fog.
+    let st = state(mask | f::COMBINE_MODULATE << f::COMBINE_SHIFT, white, 0);
+    assert!(cover(s, st, 0xff00_ff00, 0.25));
+    with(|d| d.read(s, f::COLOR, &mut plane));
+    let pass = plane.chunks(4).all(|p| close(p, [0, 255, 0, 255]));
+    println!(
+        "modulate, no fog: first pixel {:?}: {}",
+        &plane[..4],
+        if pass { "ok" } else { "FAILED" }
+    );
+    ok &= pass;
+    with(|d| {
+        d.release_texture(white);
+        d.release_surface(s);
+    });
+    // Non-square textures with full mip chains, drawn 1:1 at level 0,
+    // at half size (level 1), and 1:1 with a +1 LOD bias (level 1, 2x).
+    for (tw, th) in [(16u32, 8u32), (8, 16), (64, 4), (32, 32), (12, 6)] {
+        let levels = 32 - tw.max(th).leading_zeros();
+        let t = with(|d| d.create_texture(tw, th, levels)).unwrap();
+        for l in 0..levels {
+            assert!(with(|d| d.upload_texture(t, l, &level_texels(tw, th, l))));
+        }
+        let replace = mask | f::COMBINE_REPLACE << f::COMBINE_SHIFT;
+        let nearest = f::MIP_NEAREST << f::MIP_SHIFT;
+        let bias = |sixteenths: i32| ((sixteenths as i8 as u8) as u32) << f::LOD_BIAS_SHIFT;
+        for (label, sw, sh, sampler, level, zoom) in [
+            ("level 0", tw, th, nearest, 0, 1),
+            ("half size", (tw / 2).max(1), (th / 2).max(1), nearest, 1, 1),
+            ("bias +1", tw, th, nearest | bias(16), 1, 2),
+            // Factor 1 keeps the texel: the coordinates must survive fog.
+            ("fog factor 1", tw, th, nearest | 1 << 31, 0, 1),
+        ] {
+            let s = with(|d| d.create_surface(sw, sh)).unwrap();
+            let st = if sampler >> 31 != 0 {
+                fogged(replace | f::FOG, t, sampler & !(1 << 31), 0x00ff_00ff)
+            } else {
+                state(replace, t, sampler)
+            };
+            assert!(cover(
+                s,
+                st,
+                0xffff_ffff,
+                if sampler >> 31 != 0 { 1. } else { 0. }
+            ));
+            let mut plane = vec![0u8; (sw * sh * 4) as usize];
+            with(|d| d.read(s, f::COLOR, &mut plane));
+            let texels = level_texels(tw, th, level);
+            let result = matches(&plane, sw, sh, &texels, (tw >> level).max(1), zoom);
+            println!("texture {tw}x{th} ({levels} levels), {label}: {result}");
+            ok &= result != "WRONG";
+            with(|d| d.release_surface(s));
+        }
+        with(|d| d.release_texture(t));
+    }
+    ok
+}
+
 /// Present engine-rendered frames into a stand-in scanout and compare
 /// every byte, inside and outside the client, and the private copy.
 fn present(count: u32) -> bool {
@@ -378,11 +569,12 @@ fn main() {
     }
     let ok = match args.get(1).map(String::as_str) {
         Some("raw") => raw(),
+        Some("d3d9") => d3d9(),
         Some("scenes") => scenes::run(args.get(2).map_or("/tmp/intel-frame", String::as_str)),
         Some("bench") => scenes::bench(args.get(2).and_then(|n| n.parse().ok()).unwrap_or(100)),
         Some("present") => present(args.get(2).and_then(|n| n.parse().ok()).unwrap_or(100)),
         _ => {
-            eprintln!("usage: intel-frame raw | scenes DIR | bench N | present N");
+            eprintln!("usage: intel-frame raw | d3d9 | scenes DIR | bench N | present N");
             false
         }
     };

@@ -55,11 +55,16 @@ const CS_STALL: u32 = 1 << 20;
 // their setup one register later (Mesa elk_fs assign_urb_setup).
 const BARY: u32 = 2;
 const SETUP: u32 = 6;
+/// Interpolated S, T and Q and 1/Q, in register pairs. They start after
+/// the setup data, which ends at R10 when the fog color is pushed.
+const COORDS: u32 = 12;
 const TEXEL: u32 = 20;
 const COLOR: u32 = 30;
 const TEMP: u32 = 40;
 const RESULT: u32 = 50;
 const FOG: u32 = 60;
+// Color and STRQ setup take two registers each, after the fog color.
+const _: () = assert!(SETUP + 1 + 4 <= COORDS && COORDS + 8 <= TEXEL);
 
 /// Linear color rows. Render targets need 64-byte pitch alignment.
 pub fn color_pitch(width: u32) -> u32 {
@@ -201,12 +206,13 @@ fn fragment(a: &mut Asm<'_>, combine: u32, fog: bool) {
     let temp = g(TEMP);
     if combine != f::COMBINE_COLOR {
         // Perspective-correct S, T and Q, then TXP: U = S/Q, V = T/Q.
-        a.pln(false, g(10), texcoord(0), bary);
-        a.pln(false, g(12), texcoord(1), bary);
-        a.pln(false, g(14), texcoord(3), bary);
-        a.inv(16, 14);
-        a.mul(false, m(2), g(10), g(16));
-        a.mul(false, m(4), g(12), g(16));
+        let [s, t, q, inverse] = [0, 2, 4, 6].map(|n| COORDS + n);
+        a.pln(false, g(s), texcoord(0), bary);
+        a.pln(false, g(t), texcoord(1), bary);
+        a.pln(false, g(q), texcoord(3), bary);
+        a.inv(inverse, q);
+        a.mul(false, m(2), g(s), g(inverse));
+        a.mul(false, m(4), g(t), g(inverse));
         a.send(eu::SAMPLER, g(TEXEL), 2, eu::SAMPLE);
     }
     if combine != f::COMBINE_REPLACE {

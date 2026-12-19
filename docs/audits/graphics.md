@@ -1822,3 +1822,22 @@ four and a half minutes. Each append re-read the earlier part of the file
 menu, lacks the full install's Movies folder, so the copy is most likely
 the first-launch intro movie being extracted; this was not confirmed by
 a run without that folder.
+
+On the EliteBook (HD 3000) the fog build drew the Warcraft III menu with
+a pale cyan cast and sheared, scrambled textures, while VirGL drew it
+correctly. A new lab mode, `intel-frame-lab d3d9`, checks fog without and
+with a texture, non-square mipmapped textures (16x8, 8x16, 64x4, 32x32,
+12x6) at level 0, at half size and with a +1 LOD bias, and the same
+textures with fog at factor 1, all against exact values. Through i915 the
+untextured fog cases, every unfogged texture case and the pushed fog
+color were already exact; textured fog was not (modulate at factor 0.25
+gave `[0, 26, 229]` BGR for `[0, 64, 191]`, and all five textures were
+wrong with fog). Pushing the fog color moves the STRQ setup to R9 and
+R10, and the textured programs wrote interpolated S to R10-R11 before
+reading R and Q, so both the fog factor and the 1/Q divide read S. The
+coordinate temporaries now start at R12, after the setup data, with a
+compile-time check. With that change every `d3d9` lab case was exact
+through i915 and again with i915 unbound on the kernel backend
+(`--direct`, INSTPM 0), and `raw` still passed. The lab helper now
+emits the 14-word STATE, and the lab scenes use the current
+`present_device` signature.
