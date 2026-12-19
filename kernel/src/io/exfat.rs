@@ -1,7 +1,7 @@
 //! exFAT geometry and the bounded writable whole-device root-file owner.
 //! Read-only directory trees use the same checked metadata parser.
 //! Microsoft exFAT specification sections 3, 5, 6 and 7.
-mod readonly;
+mod tree;
 use super::{
     Basic,
     foreign::{Entry, FILES, Format, ID_BASE, Layout, Name},
@@ -9,7 +9,7 @@ use super::{
         Block, Error, ReplacementSource, SECTOR, StreamError, read_old_extent, stream_replacement,
     },
 };
-pub use readonly::{ExfatReadStorage, ReadOnlyExfat};
+pub use tree::{ExfatReadStorage, TreeExfat};
 
 const MAX_CLUSTER: usize = 4096;
 const DIR_ENTRY: usize = 32;
@@ -108,7 +108,8 @@ impl Geometry {
         if boot[3..106] != backup[3..106]
             || backup[510..] != [0x55, 0xaa]
             || w(&boot, 104) != 0x100
-            || w(&boot, 106) != 0
+            // A read-only mount accepts VolumeDirty: reading changes nothing.
+            || w(&boot, 106) & if read_only { !2 } else { !0 } != 0
             || boot[109] > if read_only { 8 } else { 3 }
             || boot[110] != 1
             || boot[108] != 9
@@ -127,7 +128,7 @@ impl Geometry {
         if geo.count == 0
             || geo.count > 0xffff_fff5
             || (!read_only && u64::from(geo.count).div_ceil(8) > geo.bytes() as u64)
-            || (read_only && readonly::claim_size(geo).is_err())
+            || (read_only && tree::claim_size(geo).is_err())
             || (u64::from(geo.count) + 2) * 4 > u64::from(d(&boot, 84)) * 512
         {
             return Err(Error::Unsupported);
@@ -852,6 +853,8 @@ mod tests {
     struct Memory {
         bytes: std::vec::Vec<[u8; SECTOR]>,
         fail: bool,
+        /// When present, every write and (as `None`) every flush.
+        log: Option<std::vec::Vec<Option<(u64, [u8; SECTOR])>>>,
     }
     impl Block for Memory {
         fn sectors(&self) -> u64 {
@@ -866,9 +869,15 @@ mod tests {
                 return Err(Error::Device);
             }
             *self.bytes.get_mut(sector as usize).ok_or(Error::Range)? = *b;
+            if let Some(log) = &mut self.log {
+                log.push(Some((sector, *b)));
+            }
             Ok(())
         }
         fn flush(&mut self) -> Result<(), Error> {
+            if let Some(log) = &mut self.log {
+                log.push(None);
+            }
             Ok(())
         }
     }
@@ -927,7 +936,11 @@ mod tests {
         put64(&mut bytes[32], 56, 260);
         bytes[40][0] = 7;
         bytes[48][..260].copy_from_slice(&upcase);
-        Memory { bytes, fail: false }
+        Memory {
+            bytes,
+            fail: false,
+            log: None,
+        }
     }
     fn name(n: &str) -> Name {
         Name::new(&n.encode_utf16().collect::<std::vec::Vec<_>>()).unwrap()
@@ -1168,11 +1181,10 @@ mod tests {
 
         let layout = super::super::foreign::probe(&mut disk).unwrap();
         let mut storage = ExfatReadStorage::new();
-        let bytes = ReadOnlyExfat::claim_bytes(&mut disk, layout).unwrap();
-        let mut volume =
-            ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut std::vec![0; bytes])
-                .map_err(|(_, e)| e)
-                .unwrap();
+        let bytes = TreeExfat::claim_bytes(&mut disk, layout).unwrap();
+        let mut volume = TreeExfat::mount(disk, layout, 71, &mut storage, &mut std::vec![0; bytes])
+            .map_err(|(_, e)| e)
+            .unwrap();
         let (entry, _) = volume
             .lookup(
                 &r"DOCS\BIG.BIN".encode_utf16().collect::<std::vec::Vec<_>>(),
@@ -1206,10 +1218,10 @@ mod tests {
             }
             let layout = super::super::foreign::probe(&mut disk).unwrap();
             assert!(Geometry::admit(&mut disk, layout, false).is_err());
-            let bytes = ReadOnlyExfat::claim_bytes(&mut disk, layout).unwrap();
+            let bytes = TreeExfat::claim_bytes(&mut disk, layout).unwrap();
             assert_eq!(bytes, (count as usize).div_ceil(8));
             let mut scratch = std::vec![0xa5; bytes];
-            let result = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut scratch);
+            let result = TreeExfat::mount(disk, layout, 71, &mut storage, &mut scratch);
             if bad {
                 assert!(matches!(result, Err((_, Error::Corrupt))));
                 continue;
@@ -1261,12 +1273,12 @@ mod tests {
         let sectors = f.metadata().unwrap().len() / SECTOR as u64;
         let mut disk = Image(f, sectors);
         let layout = super::super::foreign::probe(&mut disk).unwrap();
-        let bytes = ReadOnlyExfat::claim_bytes(&mut disk, layout).unwrap();
+        let bytes = TreeExfat::claim_bytes(&mut disk, layout).unwrap();
         assert!(bytes > MAX_CLUSTER);
         assert!(Geometry::admit(&mut disk, layout, false).is_err());
         let mut claims = std::vec![0xa5; bytes];
         let mut storage = ExfatReadStorage::new();
-        let mut volume = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut claims)
+        let mut volume = TreeExfat::mount(disk, layout, 71, &mut storage, &mut claims)
             .map_err(|(_, e)| e)
             .unwrap();
         assert_eq!(volume.count(), 3);
@@ -1296,7 +1308,7 @@ mod tests {
         };
         assert_eq!(error, Error::Unsupported);
         let mut storage = ExfatReadStorage::new();
-        let mut fs = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
+        let mut fs = TreeExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
             .map_err(|(_, e)| e)
             .unwrap();
         assert_eq!(fs.count(), 5);
@@ -1381,7 +1393,7 @@ mod tests {
         let mut disk = PayloadFailure(tree_image());
         let layout = super::super::foreign::probe(&mut disk).unwrap();
         let mut storage = ExfatReadStorage::new();
-        let mut fs = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
+        let mut fs = TreeExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
             .map_err(|(_, e)| e)
             .unwrap();
         let (entry, _) = fs
@@ -1432,12 +1444,12 @@ mod tests {
         let mut disk = large_root(false);
         let layout = super::super::foreign::probe(&mut disk).unwrap();
         let mut storage = ExfatReadStorage::new();
-        let mut fs = ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
+        let mut fs = TreeExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER])
             .map_err(|(_, e)| e)
             .unwrap();
         assert_eq!(fs.count(), 75);
         let mut path = [0; 512];
-        let lookup = |fs: &mut ReadOnlyExfat<'_, Memory>, name: &str, out: &mut [u16; 512]| {
+        let lookup = |fs: &mut TreeExfat<'_, Memory>, name: &str, out: &mut [u16; 512]| {
             fs.lookup(
                 &name.encode_utf16().collect::<std::vec::Vec<_>>(),
                 true,
@@ -1497,7 +1509,7 @@ mod tests {
         let mut duplicate = large_root(true);
         let layout = super::super::foreign::probe(&mut duplicate).unwrap();
         assert!(matches!(
-            ReadOnlyExfat::mount(duplicate, layout, 71, &mut storage, &mut [0; MAX_CLUSTER]),
+            TreeExfat::mount(duplicate, layout, 71, &mut storage, &mut [0; MAX_CLUSTER]),
             Err((_, Error::Corrupt))
         ));
     }
@@ -1522,7 +1534,7 @@ mod tests {
             let before = disk.bytes.clone();
             let layout = super::super::foreign::probe(&mut disk).unwrap();
             let (disk, err) =
-                match ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER]) {
+                match TreeExfat::mount(disk, layout, 71, &mut storage, &mut [0; MAX_CLUSTER]) {
                     Ok(_) => panic!("invalid tree {case}"),
                     Err(pair) => pair,
                 };
@@ -1650,5 +1662,338 @@ mod tests {
         assert!(!fs.healthy());
         assert_eq!(fs.replace_data(id, b"data", BASIC), Err(Error::Poisoned));
         assert_eq!(fs.load(id, &mut [0; 16]), Err(Error::Poisoned));
+    }
+
+    fn units(path: &str) -> std::vec::Vec<u16> {
+        path.encode_utf16().collect()
+    }
+    const DIRECTORY: Basic = Basic {
+        times: [134098848000000000; 4],
+        attributes: 16,
+    };
+    fn writable(mut disk: Memory) -> TreeExfat<'static, Memory> {
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let storage = std::boxed::Box::leak(std::boxed::Box::new(ExfatReadStorage::new()));
+        let bytes = TreeExfat::claim_bytes(&mut disk, layout).unwrap();
+        let map = std::boxed::Box::leak(std::vec![0u8; bytes].into_boxed_slice());
+        TreeExfat::mount_writable(disk, layout, 71, storage, map)
+            .map_err(|(_, e)| e)
+            .unwrap()
+    }
+    /// Let the volume settle clean, then remount read-only, which checks
+    /// every entry set, chain and bitmap bit.
+    fn checked(mut fs: TreeExfat<'static, Memory>) -> TreeExfat<'static, Memory> {
+        fs.settle(5000, 1000);
+        fs.settle(5999, 1000);
+        fs.settle(6000, 1000);
+        let mut disk = fs.into_device();
+        assert_eq!(w(&disk.bytes[0], 106), 0, "volume left dirty");
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let storage = std::boxed::Box::leak(std::boxed::Box::new(ExfatReadStorage::new()));
+        let bytes = TreeExfat::claim_bytes(&mut disk, layout).unwrap();
+        let claims = std::boxed::Box::leak(std::vec![0u8; bytes].into_boxed_slice());
+        TreeExfat::mount(disk, layout, 71, storage, claims)
+            .map_err(|(_, e)| e)
+            .unwrap()
+    }
+    fn find(fs: &mut TreeExfat<'static, Memory>, path: &str) -> Option<Entry> {
+        let mut canonical = [0; 512];
+        fs.lookup(&units(path), true, &mut canonical)
+            .ok()
+            .map(|(e, _)| e)
+    }
+    fn contents(fs: &mut TreeExfat<'static, Memory>, id: u64) -> std::vec::Vec<u8> {
+        let mut out = std::vec![0; 65536];
+        let n = fs.read_at(id, 0, &mut out).unwrap();
+        out.truncate(n);
+        out
+    }
+    #[test]
+    fn writable_tree_creates_writes_and_remounts_clean() {
+        let mut fs = writable(tree_image());
+        let free = fs.space().1;
+        fs.create(&units("Saves"), true, DIRECTORY).unwrap();
+        let file = fs
+            .create(&units("Saves\\Profile.ini"), false, BASIC)
+            .unwrap();
+        assert_eq!(
+            fs.create(&units("saves\\PROFILE.INI"), false, BASIC),
+            Err(Error::Duplicate)
+        );
+        assert_eq!(
+            fs.create(&units("Missing\\x"), false, BASIC),
+            Err(Error::Missing)
+        );
+        let data: std::vec::Vec<u8> = (0..9000u32).map(|i| (i * 7) as u8).collect();
+        fs.replace_from(file, data.len(), BASIC, &mut &data[..])
+            .unwrap();
+        assert_eq!(fs.space().1, free - 1 - 3);
+        assert_eq!(contents(&mut fs, file), data);
+        // The empty directory gets its first cluster.
+        let note = fs
+            .create(&units("Archive\\Note.txt"), false, BASIC)
+            .unwrap();
+        fs.replace_from(note, 3, BASIC, &mut &b"hey"[..]).unwrap();
+        // Shrinking frees clusters; attributes and times are kept.
+        let small = Basic {
+            attributes: 0x21,
+            ..BASIC
+        };
+        fs.replace_from(file, 5000, small, &mut &data[..5000])
+            .unwrap();
+        assert_eq!(fs.space().1, free - 1 - 2 - 1 - 1);
+        let mut fs = checked(fs);
+        let entry = find(&mut fs, "saves\\profile.ini").unwrap();
+        assert_eq!((entry.length, entry.basic.attributes), (5000, 0x21));
+        assert_eq!(entry.basic.times[2], BASIC.times[2]);
+        assert_eq!(contents(&mut fs, entry.id), &data[..5000]);
+        let note = find(&mut fs, "Archive\\Note.txt").unwrap();
+        assert_eq!(contents(&mut fs, note.id), b"hey");
+        assert_eq!(fs.count(), 8);
+    }
+    #[test]
+    fn writable_tree_stays_marked_until_quiet_and_dirty_volumes_mount_read_only() {
+        let mut fs = writable(tree_image());
+        let file = fs.create(&units("Log.txt"), false, BASIC).unwrap();
+        fs.settle(0, 1000);
+        fs.replace_from(file, 3, BASIC, &mut &b"one"[..]).unwrap();
+        // A later transaction restarts the quiet interval.
+        fs.settle(1500, 1000);
+        fs.settle(2400, 1000);
+        let mut disk = fs.into_device();
+        assert_eq!(
+            w(&disk.bytes[0], 106),
+            2,
+            "a recent write leaves the volume marked"
+        );
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let bytes = TreeExfat::claim_bytes(&mut disk, layout).unwrap();
+        let map = std::boxed::Box::leak(std::vec![0u8; bytes].into_boxed_slice());
+        let storage = std::boxed::Box::leak(std::boxed::Box::new(ExfatReadStorage::new()));
+        let (disk, error) = TreeExfat::mount_writable(disk, layout, 71, storage, map)
+            .err()
+            .unwrap();
+        assert_eq!(error, Error::Unsupported);
+        let storage = std::boxed::Box::leak(std::boxed::Box::new(ExfatReadStorage::new()));
+        let claims = std::boxed::Box::leak(std::vec![0u8; bytes].into_boxed_slice());
+        let mut fs = TreeExfat::mount(disk, layout, 71, storage, claims)
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let entry = find(&mut fs, "log.txt").unwrap();
+        assert_eq!(contents(&mut fs, entry.id), b"one");
+        // Flushing marks a writable volume clean at once.
+        let mut disk = fs.into_device();
+        put16(&mut disk.bytes[0], 106, 0);
+        let mut fs = writable(disk);
+        let file = fs.create(&units("Two.txt"), false, BASIC).unwrap();
+        fs.replace_from(file, 3, BASIC, &mut &b"two"[..]).unwrap();
+        fs.flush().unwrap();
+        assert_eq!(w(&fs.into_device().bytes[0], 106), 0);
+    }
+    #[test]
+    fn writable_data_and_fat_links_are_flushed_before_the_entry_refers_to_them() {
+        // Fragment the free space so the new stream needs FAT links.
+        let mut fs = writable(image());
+        let mut ids = std::vec::Vec::new();
+        for i in 0..20 {
+            let id = fs
+                .create(&units(&std::format!("f{i}")), false, BASIC)
+                .unwrap();
+            fs.replace_from(id, 1, BASIC, &mut &[i as u8][..]).unwrap();
+            ids.push(id);
+        }
+        let filler = fs.create(&units("filler"), false, BASIC).unwrap();
+        let rest = fs.space().1 as usize * MAX_CLUSTER - MAX_CLUSTER;
+        fs.replace_from(filler, rest, BASIC, &mut &std::vec![1; rest][..])
+            .unwrap();
+        fs.create(&units("Ordered.bin"), false, BASIC).unwrap();
+        for &id in ids.iter().step_by(2) {
+            fs.remove(id).unwrap();
+        }
+        let mut disk = checked(fs).into_device();
+        let fat = u64::from(d(&disk.bytes[0], 80))
+            ..u64::from(d(&disk.bytes[0], 80) + d(&disk.bytes[0], 84));
+        disk.log = Some(std::vec::Vec::new());
+        let mut fs = writable(disk);
+        let file = find(&mut fs, "ordered.bin").unwrap().id;
+        let data: std::vec::Vec<u8> = (0..3 * MAX_CLUSTER as u32 - 5)
+            .map(|i| (i * 3 + 1) as u8)
+            .collect();
+        fs.replace_from(file, data.len(), BASIC, &mut &data[..])
+            .unwrap();
+        let log = fs.into_device().log.unwrap();
+        let name: std::vec::Vec<u8> = "Ordered.bin"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let writes = |test: &dyn Fn(u64, &[u8; SECTOR]) -> bool| {
+            log.iter()
+                .enumerate()
+                .filter_map(|(i, op)| op.filter(|(n, b)| test(*n, b)).map(|_| i))
+                .collect::<std::vec::Vec<_>>()
+        };
+        let stored = writes(&|_, b| data.chunks(SECTOR).any(|c| b.starts_with(c)));
+        let links = writes(&|n, _| fat.contains(&n));
+        let entry = writes(&|_, b| b.windows(name.len()).any(|w| w == name))[0];
+        assert_eq!(stored.len(), data.len().div_ceil(SECTOR));
+        assert!(!links.is_empty(), "the stream is FAT-linked");
+        let last = stored.iter().chain(&links).copied().max().unwrap();
+        assert!(last < entry);
+        assert!(
+            log[last..entry].contains(&None),
+            "no flush before the entry"
+        );
+    }
+    #[test]
+    fn writable_tree_renames_moves_and_removes_with_stable_ids() {
+        let mut fs = writable(tree_image());
+        let file = fs.create(&units("a.tmp"), false, BASIC).unwrap();
+        fs.replace_from(file, 4, BASIC, &mut &b"new!"[..]).unwrap();
+        let old = fs.create(&units("a.dat"), false, BASIC).unwrap();
+        fs.replace_from(old, 3, BASIC, &mut &b"old"[..]).unwrap();
+        assert_eq!(
+            fs.rename(file, &units("a.dat"), None),
+            Err(Error::Duplicate)
+        );
+        fs.rename(file, &units("a.dat"), Some(old)).unwrap();
+        assert_eq!(contents(&mut fs, file), b"new!");
+        assert_eq!(find(&mut fs, "A.DAT").unwrap().id, file);
+        // A longer name in another directory moves the entry set.
+        let long = "Docs\\Reports\\A rather longer saved game name.dat";
+        fs.rename(file, &units(long), None).unwrap();
+        assert_eq!(contents(&mut fs, file), b"new!");
+        assert_eq!(find(&mut fs, long).unwrap().id, file);
+        assert!(find(&mut fs, "a.dat").is_none());
+        // A new entry in the vacated slot does not take the moved identity.
+        let other = fs.create(&units("b.dat"), false, BASIC).unwrap();
+        assert_ne!(other, file);
+        assert_eq!(contents(&mut fs, other), b"");
+        assert_eq!(contents(&mut fs, file), b"new!");
+        // A shorter name stays in place.
+        fs.rename(file, &units("Docs\\Reports\\B.dat"), None)
+            .unwrap();
+        assert_eq!(find(&mut fs, "docs\\reports\\b.dat").unwrap().id, file);
+        let docs = find(&mut fs, "Docs").unwrap().id;
+        assert_eq!(fs.directory_empty(docs), Ok(false));
+        assert_eq!(fs.remove(docs), Err(Error::Unsupported));
+        let reports = find(&mut fs, "Docs\\Reports").unwrap().id;
+        fs.rename(reports, &units("Moved"), None).unwrap();
+        let note = find(&mut fs, "Moved\\Read me.txt").unwrap();
+        assert_eq!(note.length, 8195);
+        assert_eq!(find(&mut fs, "moved").unwrap().basic.attributes, 0x12);
+        fs.set_basic(
+            file,
+            Basic {
+                attributes: 0x23,
+                ..BASIC
+            },
+        )
+        .unwrap();
+        let mut fs = checked(fs);
+        assert_eq!(
+            find(&mut fs, "Moved\\B.dat").unwrap().basic.attributes,
+            0x23
+        );
+        let mut fs = writable(fs.into_device());
+        let note = find(&mut fs, "Moved\\Read me.txt").unwrap().id;
+        let file = find(&mut fs, "Moved\\B.dat").unwrap().id;
+        let reports = find(&mut fs, "Moved").unwrap().id;
+        fs.remove(note).unwrap();
+        fs.remove(file).unwrap();
+        assert_eq!(fs.directory_empty(reports), Ok(true));
+        fs.remove(reports).unwrap();
+        let mut fs = checked(fs);
+        assert!(find(&mut fs, "Moved").is_none());
+        assert_eq!(fs.count(), 4);
+    }
+    #[test]
+    fn writable_directories_grow_and_keep_entry_ids() {
+        let mut fs = writable(image());
+        fs.create(&units("Many"), true, DIRECTORY).unwrap();
+        // A file right after the directory's cluster forces a FAT chain.
+        let blocker = fs.create(&units("blocker"), false, BASIC).unwrap();
+        fs.replace_from(blocker, 1, BASIC, &mut &b"x"[..]).unwrap();
+        let mut ids = std::vec::Vec::new();
+        for i in 0..100 {
+            let path = std::format!("Many\\file{i:03}.txt");
+            ids.push(fs.create(&units(&path), false, BASIC).unwrap());
+        }
+        // The root grows too: it holds 128 entries per cluster.
+        for i in 0..50 {
+            let path = std::format!("root{i:02}");
+            ids.push(fs.create(&units(&path), false, BASIC).unwrap());
+        }
+        for &id in &ids {
+            assert_eq!(fs.read_at(id, 0, &mut [0; 1]), Ok(0));
+        }
+        let last = *ids.last().unwrap();
+        fs.replace_from(last, 2, BASIC, &mut &b"ok"[..]).unwrap();
+        let mut fs = checked(fs);
+        let many = find(&mut fs, "Many").unwrap().id;
+        let mut cursor = 0;
+        let mut seen = 0;
+        while let Some((_, next, _)) = fs.directory_next(Some(many), cursor).unwrap() {
+            cursor = next;
+            seen += 1;
+        }
+        assert_eq!(seen, 100);
+        let entry = find(&mut fs, "root49").unwrap();
+        assert_eq!(contents(&mut fs, entry.id), b"ok");
+        let blocker = find(&mut fs, "blocker").unwrap().id;
+        assert_eq!(contents(&mut fs, blocker), b"x");
+    }
+    #[test]
+    fn writable_replacement_uses_fat_chains_and_refusal_changes_nothing() {
+        struct Refuse;
+        impl ReplacementSource for Refuse {
+            fn fill(
+                &mut self,
+                _: usize,
+                _: &mut [u8],
+                _: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+            ) -> Result<(), Error> {
+                Err(Error::Range)
+            }
+        }
+        let mut fs = writable(image());
+        let mut ids = std::vec::Vec::new();
+        for i in 0..20 {
+            let id = fs
+                .create(&units(&std::format!("f{i}")), false, BASIC)
+                .unwrap();
+            fs.replace_from(id, 1, BASIC, &mut &[i as u8][..]).unwrap();
+            ids.push(id);
+        }
+        let filler = fs.create(&units("filler"), false, BASIC).unwrap();
+        let rest = fs.space().1 as usize * MAX_CLUSTER;
+        fs.replace_from(filler, rest, BASIC, &mut &std::vec![1; rest][..])
+            .unwrap();
+        assert_eq!(fs.space().1, 0);
+        let full = fs.create(&units("full"), false, BASIC).unwrap();
+        assert_eq!(
+            fs.replace_from(full, 1, BASIC, &mut &b"x"[..]),
+            Err(Error::Full)
+        );
+        assert!(fs.healthy());
+        for &id in ids.iter().step_by(2) {
+            fs.remove(id).unwrap();
+        }
+        let data: std::vec::Vec<u8> = (0..3 * MAX_CLUSTER as u32 - 5).map(|i| i as u8).collect();
+        fs.replace_from(full, data.len(), BASIC, &mut &data[..])
+            .unwrap();
+        assert_eq!(contents(&mut fs, full), data);
+        let free = fs.space().1;
+        assert_eq!(
+            fs.replace_from(full, 5000, BASIC, &mut Refuse),
+            Err(Error::Range)
+        );
+        assert!(fs.healthy());
+        assert_eq!(fs.space().1, free);
+        assert_eq!(contents(&mut fs, full), data);
+        let mut fs = checked(fs);
+        let entry = find(&mut fs, "full").unwrap();
+        assert_eq!(contents(&mut fs, entry.id), data);
+        let kept = find(&mut fs, "f1").unwrap().id;
+        assert_eq!(contents(&mut fs, kept), [1]);
     }
 }
