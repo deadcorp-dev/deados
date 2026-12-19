@@ -4,9 +4,9 @@
 //! fixed combiner or pixel shader feeds the alpha test, the blender and the color write
 //! mask. Alpha rejection precedes depth and stencil writes.
 use super::declaration::{Attribute, Format};
-use alloc::vec::Vec;
 use super::device::Device;
 use super::resource::{Image, Level, Resource};
+use alloc::vec::Vec;
 mod color;
 pub(super) mod frames;
 mod sampler;
@@ -1642,8 +1642,9 @@ pub(super) unsafe fn draw(
         let drawn = clip[0] < clip[2] && clip[1] < clip[3];
         let mut first = 0;
         if drawn
-            && let Some(plan) = frames::plan(d, &pixel, format.pretransformed, kind, clip)
-            && frames::begin(&mut *this, &plan)
+            && let Some(mut plan) =
+                frames::plan(d, &pixel, format.pretransformed, kind, clip, bindings[0])
+            && frames::begin(&mut *this, &mut plan)
         {
             while first < instances {
                 source.instance = first;

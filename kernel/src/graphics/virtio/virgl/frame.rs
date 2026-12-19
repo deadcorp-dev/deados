@@ -49,29 +49,78 @@ fn view(slot: usize) -> u32 {
 
 const VERTEX: &[u8] = b"VERT\nDCL IN[0..2]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nDCL OUT[2], GENERIC[1]\nMOV OUT[0], IN[0]\nMOV OUT[1], IN[1]\nMOV OUT[2], IN[2]\nEND\n\0";
 
-macro_rules! textured {
-    ($body:literal) => {
-        concat!(
-            "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL IN[1], GENERIC[1], PERSPECTIVE\n",
-            "DCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL OUT[0], COLOR[0]\nDCL TEMP[0]\n",
-            "TXP TEMP[0], IN[1], SAMP[0], 2D\n",
-            $body,
-            "END\n\0"
-        )
-        .as_bytes()
+/// Combine bodies, indexed by the ABI combine mode. TEMP[0] holds the
+/// texel; fog programs write TEMP[1] in place of OUT[0].
+const COMBINE: [&str; f::COMBINES as usize] = [
+    "MOV OUT[0], IN[0]\n",
+    "MUL OUT[0], IN[0], TEMP[0]\n",
+    "MOV OUT[0], TEMP[0]\n",
+    "MOV OUT[0].xyz, TEMP[0]\nMOV OUT[0].w, IN[0]\n",
+    "MOV OUT[0].xyz, IN[0]\nMOV OUT[0].w, TEMP[0]\n",
+    "LRP OUT[0].xyz, TEMP[0].wwww, TEMP[0], IN[0]\nMOV OUT[0].w, IN[0]\n",
+    "MAD OUT[0].xyz, IN[0], -TEMP[0], IN[0]\nMUL OUT[0].w, IN[0], TEMP[0]\n",
+];
+
+/// Fragment programs: every combine mode, then each again with fog.
+const PROGRAMS: u32 = 2 * f::COMBINES;
+const _: () = assert!(FS + PROGRAMS <= VE);
+
+/// NUL-terminated TGSI text of fragment program `program`.
+fn fragment(program: u32, text: &mut [u8; 512]) -> &[u8] {
+    let combine = program % f::COMBINES;
+    let fog = program >= f::COMBINES;
+    let textured = combine != f::COMBINE_COLOR;
+    let mut len = 0;
+    let mut put = |part: &str| {
+        let part = part.as_bytes();
+        text[len..len + part.len()].copy_from_slice(part);
+        len += part.len();
     };
+    put("FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\n");
+    if textured || fog {
+        put("DCL IN[1], GENERIC[1], PERSPECTIVE\n");
+    }
+    if textured {
+        put("DCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n");
+    }
+    put("DCL OUT[0], COLOR[0]\n");
+    if fog {
+        put("DCL CONST[0]\n");
+    }
+    put("DCL TEMP[0..1]\n");
+    if textured {
+        put("TXP TEMP[0], IN[1], SAMP[0], 2D\n");
+    }
+    let body = COMBINE[combine as usize];
+    if fog {
+        for (i, part) in body.split("OUT[0]").enumerate() {
+            if i != 0 {
+                put("TEMP[1]");
+            }
+            put(part);
+        }
+        // Fog: factor * color + (1 - factor) * fog color, alpha kept.
+        put("MOV_SAT TEMP[0].x, IN[1].zzzz\n");
+        put("LRP OUT[0].xyz, TEMP[0].xxxx, TEMP[1], CONST[0]\n");
+        put("MOV OUT[0].w, TEMP[1]\n");
+    } else {
+        put(body);
+    }
+    put("END\n\0");
+    &text[..len]
 }
 
-/// Indexed by the ABI combine mode.
-const FRAGMENT: [&[u8]; f::COMBINES as usize] = [
-    b"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR[0]\nMOV OUT[0], IN[0]\nEND\n\0",
-    textured!("MUL OUT[0], IN[0], TEMP[0]\n"),
-    textured!("MOV OUT[0], TEMP[0]\n"),
-    textured!("MOV OUT[0].xyz, TEMP[0]\nMOV OUT[0].w, IN[0]\n"),
-    textured!("MOV OUT[0].xyz, IN[0]\nMOV OUT[0].w, TEMP[0]\n"),
-    textured!("LRP OUT[0].xyz, TEMP[0].wwww, TEMP[0], IN[0]\nMOV OUT[0].w, IN[0]\n"),
-    textured!("MAD OUT[0].xyz, IN[0], -TEMP[0], IN[0]\nMUL OUT[0].w, IN[0], TEMP[0]\n"),
-];
+/// Binary32 LOD bias for each signed sixteenths value, built without
+/// kernel FP state.
+const BIAS: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as u8 as i8 as f32 / 16.0).to_bits();
+        i += 1;
+    }
+    table
+};
 
 /// Command words for one SUBMIT_3D body. A failed command writes nothing,
 /// and the last words stay reserved for leaving the sub-context.
@@ -229,9 +278,10 @@ struct Bound {
     rs: Option<usize>,
     fs: Option<u32>,
     view: Option<usize>,
-    sampler: Option<u32>,
+    sampler: Option<usize>,
     scissor: Option<[u32; 4]>,
     blend_color: Option<[u32; 4]>,
+    fog: Option<u32>,
 }
 
 /// Mirrors the host bindings of the private sub-context. It stays valid
@@ -242,7 +292,7 @@ pub struct Encoder {
     blend: Cache,
     dsa: Cache,
     rs: Cache,
-    samplers: [u64; 4],
+    samplers: Cache,
     bound: Bound,
     vbo: u32,
     textured: bool,
@@ -268,8 +318,9 @@ impl Encoder {
         out.bind(5, VE)?;
         out.shader(VS, 0, VERTEX)?;
         out.packet(31, 0, &[VS, 0])?;
-        for (i, source) in FRAGMENT.iter().enumerate() {
-            out.shader(FS + i as u32, 1, source)?;
+        let mut text = [0; 512];
+        for program in 0..PROGRAMS {
+            out.shader(FS + program, 1, fragment(program, &mut text))?;
         }
         out.packet(28, 0, &[0])?;
         self.started = true;
@@ -494,7 +545,14 @@ impl Encoder {
             out.packet(14, 0, &s.blend_color)?;
             self.bound.blend_color = Some(s.blend_color);
         }
-        let fs = FS + s.combine();
+        let fog = s.flags & f::FOG != 0;
+        if fog && self.bound.fog != Some(s.fog) {
+            // SET_CONSTANT_BUFFER, fragment stage, slot zero.
+            let [r, g, b, a] = crate::graphics::frame::fog_color(s);
+            out.packet(12, 0, &[1, 0, r, g, b, a])?;
+            self.bound.fog = Some(s.fog);
+        }
+        let fs = FS + s.combine() + if fog { f::COMBINES } else { 0 };
         if self.bound.fs != Some(fs) {
             out.packet(31, 0, &[fs, 1])?;
             self.bound.fs = Some(fs);
@@ -506,24 +564,27 @@ impl Encoder {
                 out.packet(10, 0, &[1, 0, self::view(slot)])?;
                 self.bound.view = Some(slot);
             }
-            let sampler = SAMPLER + s.sampler;
-            let bit = (s.sampler & 63, s.sampler as usize >> 6);
-            if self.samplers[bit.1] >> bit.0 & 1 == 0 {
+            let (i, create) = self.samplers.lookup([s.sampler, 0, 0], self.bound.sampler);
+            let sampler = SAMPLER + i as u32;
+            if let Some(evict) = create {
+                if evict {
+                    out.destroy(7, sampler)?;
+                }
                 let wrap = |w: u32| [0, 2, 3][w as usize];
-                let mip = [2, 0, 1][(s.sampler >> f::MIP_SHIFT) as usize];
+                let mip = [2, 0, 1][(s.sampler >> f::MIP_SHIFT & 3) as usize];
                 let state = wrap(s.sampler & 3)
                     | wrap((s.sampler >> 2) & 3) << 3
                     | 2 << 6
                     | u32::from(s.sampler & f::MIN_LINEAR != 0) << 9
                     | mip << 11
                     | u32::from(s.sampler & f::MAG_LINEAR != 0) << 13;
-                // No LOD bias, levels 0 to 16, transparent black border.
-                out.create(7, &[sampler, state, 0, 0, 0x4180_0000, 0, 0, 0, 0])?;
-                self.samplers[bit.1] |= 1 << bit.0;
+                // LOD bias, levels 0 to 16, transparent black border.
+                let bias = BIAS[(s.sampler >> f::LOD_BIAS_SHIFT & 0xff) as usize];
+                out.create(7, &[sampler, state, bias, 0, 0x4180_0000, 0, 0, 0, 0])?;
             }
-            if self.bound.sampler != Some(sampler) {
+            if self.bound.sampler != Some(i) || create.is_some() {
                 out.packet(18, 0, &[1, 0, sampler])?;
-                self.bound.sampler = Some(sampler);
+                self.bound.sampler = Some(i);
             }
         }
         Some(())
@@ -733,6 +794,35 @@ mod tests {
         // A texture combine requires a resolved view.
         let t = state(flags | f::COMBINE_MODULATE << f::COMBINE_SHIFT, blend);
         assert!(e.command(&mut out, &Command::State(t), None).is_none());
+    }
+
+    #[test]
+    fn fog_binds_its_program_and_color_once() {
+        let mut e = Encoder::default();
+        let mut words = vec![0; 4096];
+        let mut out = Out::new(&mut words);
+        let mut s = state(f::FOG | 15 << f::COLOR_MASK_SHIFT, 0);
+        s.fog = 0x0000_80ff;
+        e.command(&mut out, &Command::State(s), None).unwrap();
+        let one = 1f32.to_bits();
+        let half = (128.0f32 / 255.0).to_bits();
+        assert_eq!(find(out.words(), 12).unwrap(), [1, 0, one, half, 0, one]);
+        assert_eq!(find(out.words(), 31).unwrap(), [FS + f::COMBINES, 1]);
+        let again = out.used();
+        e.command(&mut out, &Command::State(s), None).unwrap();
+        assert_eq!(out.used(), again);
+        let mut text = [0; 512];
+        let program = fragment(f::COMBINES + f::COMBINE_MODULATE, &mut text);
+        let program = core::str::from_utf8(program).unwrap();
+        assert!(program.contains("MUL TEMP[1], IN[0], TEMP[0]\n"));
+        assert!(program.contains("DCL CONST[0]\n") && !program.contains("MUL OUT"));
+        assert!(program.ends_with("MOV OUT[0].w, TEMP[1]\nEND\n\0"));
+        let plain = fragment(f::COMBINE_COLOR, &mut text);
+        assert_eq!(
+            plain,
+            b"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR[0]\nDCL TEMP[0..1]\nMOV OUT[0], IN[0]\nEND\n\0"
+        );
+        assert_eq!(BIAS[0xf8], (-0.5f32).to_bits());
     }
 
     #[test]

@@ -1679,13 +1679,15 @@ pub mod graphics {
         /// Payload: whole triangles of VERTEX_WORDS each. Position is clip
         /// XYZW for a viewport covering the surface with y = -1 at the top
         /// row and z = -1 at depth zero, then RGBA8 with red in the low
-        /// byte, then texture STRQ as binary32.
+        /// byte, then texture STRQ as binary32. Two-dimensional sampling
+        /// ignores R; with FOG it is the fog factor, clamped to [0, 1]
+        /// per fragment, where 1 keeps the color and 0 is the fog color.
         pub const TRIANGLES: u32 = 3;
         pub const VERTEX_WORDS: usize = 9;
         pub const MAX_PAYLOAD: usize = (1 << 24) - 1;
 
         /// STATE payload. Word 0 holds these flags.
-        pub const STATE_WORDS: usize = 13;
+        pub const STATE_WORDS: usize = 14;
         pub const DEPTH_TEST: u32 = 1;
         pub const DEPTH_WRITE: u32 = 2;
         /// NEVER, LESS, EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL, ALWAYS.
@@ -1698,7 +1700,9 @@ pub mod graphics {
         /// Red, green, blue and alpha write enables, low bit first.
         pub const COLOR_MASK_SHIFT: u32 = 12;
         pub const COMBINE_SHIFT: u32 = 16;
-        pub const FLAGS_MASK: u32 = (1 << 20) - 1;
+        /// Blend RGB toward the fog color after combining. Alpha is kept.
+        pub const FOG: u32 = 1 << 20;
+        pub const FLAGS_MASK: u32 = (1 << 21) - 1;
         /// Word 1: source and destination RGB, source and destination
         /// alpha factors in four bits each, then RGB and alpha equations
         /// in three bits each.
@@ -1737,9 +1741,11 @@ pub mod graphics {
         // Word 2 alpha reference, 3 scissor left | top << 16, 4 scissor
         // right | bottom << 16 (exclusive, top-down rows), 5 offset factor,
         // 6 offset units, 7 texture handle or zero, 8 sampler, 9..13 blend
-        // color. Every binary32 must be finite.
+        // color, 13 fog color as RGB8 with red in the low byte and the top
+        // byte zero. Every binary32 must be finite.
         /// Sampler word: wrap S and T in two bits each, then linear
-        /// minification, linear magnification and the mip mode.
+        /// minification, linear magnification, the mip mode and a signed
+        /// LOD bias in sixteenths.
         pub const WRAP_REPEAT: u32 = 0;
         pub const WRAP_EDGE: u32 = 1;
         /// Transparent black outside the image.
@@ -1750,7 +1756,13 @@ pub mod graphics {
         pub const MIP_NONE: u32 = 0;
         pub const MIP_NEAREST: u32 = 1;
         pub const MIP_LINEAR: u32 = 2;
-        pub const SAMPLER_MASK: u32 = (1 << 8) - 1;
+        pub const LOD_BIAS_SHIFT: u32 = 8;
+        pub const SAMPLER_MASK: u32 = (1 << 16) - 1;
+
+        /// LOD bias of a sampler word, in sixteenths.
+        pub const fn lod_bias(sampler: u32) -> i32 {
+            (sampler >> LOD_BIAS_SHIFT) as u8 as i8 as i32
+        }
     }
 }
 // Private PCM transport. Results are zero on refusal, otherwise 1 + padding.

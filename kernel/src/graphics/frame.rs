@@ -17,6 +17,8 @@ pub struct State {
     pub texture: u32,
     pub sampler: u32,
     pub blend_color: [u32; 4],
+    /// RGB8, red in the low byte; used with FOG.
+    pub fog: u32,
 }
 
 impl State {
@@ -85,6 +87,7 @@ pub fn decode_state(p: &[u32], width: u32, height: u32) -> Option<State> {
         g,
         b,
         a,
+        fog,
     ] = p
     else {
         return None;
@@ -98,6 +101,7 @@ pub fn decode_state(p: &[u32], width: u32, height: u32) -> Option<State> {
         texture,
         sampler,
         blend_color: [r, g, b, a],
+        fog,
     };
     let [sr, dr, sa, da, er, ea] = s.blend_terms();
     let [left, top, right, bottom] = s.scissor;
@@ -119,8 +123,9 @@ pub fn decode_state(p: &[u32], width: u32, height: u32) -> Option<State> {
         && sampler & !f::SAMPLER_MASK == 0
         && wrap_ok(sampler & 3)
         && wrap_ok((sampler >> 2) & 3)
-        && (sampler >> f::MIP_SHIFT) <= f::MIP_LINEAR
-        && s.blend_color.iter().all(|&c| unit(c));
+        && (sampler >> f::MIP_SHIFT) & 3 <= f::MIP_LINEAR
+        && s.blend_color.iter().all(|&c| unit(c))
+        && fog >> 24 == 0;
     valid.then_some(s)
 }
 
@@ -277,6 +282,23 @@ impl<T: Copy + Default, S: AsMut<[Slot<T>]> + AsRef<[Slot<T>]>> Table<T, S> {
     }
 }
 
+/// Binary32 encodings of n / 255, built without kernel FP state.
+pub const UNORM8: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as f32 / 255.0).to_bits();
+        i += 1;
+    }
+    table
+};
+
+/// Fog color of a STATE as binary32 RGBA with opaque alpha.
+pub fn fog_color(s: &State) -> [u32; 4] {
+    let channel = |shift: u32| UNORM8[(s.fog >> shift & 0xff) as usize];
+    [channel(0), channel(8), channel(16), UNORM8[255]]
+}
+
 /// Exact binary32 encoding of n / 2 for 1 <= n < 2^24, without the FPU.
 pub fn half_bits(n: u32) -> u32 {
     debug_assert!(n != 0 && n < 1 << 24);
@@ -302,7 +324,7 @@ mod tests {
             0,
             64 | 48 << 16,
         ];
-        words.extend_from_slice(&[0, 0, texture, 0, 0, 0, 0, 0]);
+        words.extend_from_slice(&[0, 0, texture, 0, 0, 0, 0, 0, 0]);
         words
     }
 
@@ -360,6 +382,29 @@ mod tests {
         }
         let mut textured = state(f::COMBINE_MODULATE << f::COMBINE_SHIFT, 7);
         assert!(Decoder::new(&textured, 64, 48).all(|c| c.is_ok()));
+        // A negative LOD bias is accepted; a fourth mip mode and bits
+        // above the bias are not.
+        textured[9] = f::MIP_LINEAR << f::MIP_SHIFT | 0xf8 << f::LOD_BIAS_SHIFT;
+        assert!(Decoder::new(&textured, 64, 48).all(|c| c.is_ok()));
+        assert_eq!(f::lod_bias(textured[9]), -8);
+        for sampler in [3 << f::MIP_SHIFT, 1 << 16] {
+            textured[9] = sampler;
+            assert!(Decoder::new(&textured, 64, 48).any(|c| c.is_err()));
+        }
+        textured[9] = 0;
+        // Fog takes an RGB8 color; the top byte stays zero.
+        textured[1] |= f::FOG;
+        textured[14] = 0x00ff_8040;
+        let commands: Vec<_> = Decoder::new(&textured, 64, 48)
+            .collect::<Result<_>>()
+            .unwrap();
+        assert!(matches!(commands[0], Command::State(s) if s.fog == 0x00ff_8040));
+        textured[14] = 0xff00_0000;
+        assert!(Decoder::new(&textured, 64, 48).any(|c| c.is_err()));
+        textured[14] = 0;
+        textured[1] = 1 << 21 | f::COMBINE_MODULATE << f::COMBINE_SHIFT;
+        assert!(Decoder::new(&textured, 64, 48).any(|c| c.is_err()));
+        textured[1] = f::COMBINE_MODULATE << f::COMBINE_SHIFT;
         textured[3] = 0x7fc0_0000; // NaN alpha reference
         assert!(Decoder::new(&textured, 64, 48).any(|c| c.is_err()));
     }

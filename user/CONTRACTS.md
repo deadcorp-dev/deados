@@ -3628,7 +3628,8 @@ reproduces depth tests and writes, alpha tests, separate blend factors
 and equations, blend color, RGB write masks, scissor and polygon
 offset. It samples one unit-zero 2D texture up to 2048 by 2048 with
 the CPU's environment and format rules, repeat, edge or GL_CLAMP border
-wrapping and nearest, linear or mip filtering. Window alpha stays one.
+wrapping, nearest, linear or mip filtering and a mip LOD bias in
+sixteenths. Window alpha stays one.
 Full clears use device clears. Scissored or masked clears draw a quad.
 On the EliteBook, `SwapBuffers` has the render engine copy color into
 the panel plane when the window is a top-level client of the drawable's
@@ -3649,9 +3650,18 @@ that can sample them. Every stream sets state before its first
 triangles, and the kernel rejects a malformed stream as a whole.
 
 In x64 and x86 processes, Direct3D 9 records the same frames for its
-back buffer. It does this for solid triangle lists, strips and fans with no
-shaders, no stage-zero texture read, no fog and no stencil, when the
-color and alpha stages select diffuse. A bound D16, D24S8 or D24X8
+back buffer. It does this for triangle lists, strips and fans with no
+shaders and no stencil whose color and alpha stages select or modulate
+diffuse and one stage-zero 2D texture. The texture's levels are copied
+to the device on first use and again after any write to it. Wrap and
+clamp addressing, point and linear filters, mip filtering and the mip
+LOD bias carry over; mirror and border addressing, sRGB reads, a
+maximum mip level, SetLOD and texture-coordinate transforms other than
+D3DTTFF_COUNT2 stay on the CPU. With linear vertex fog the CPU still
+computes each vertex's factor; the device blends RGB toward
+D3DRS_FOGCOLOR after the texture stages and keeps alpha. It interpolates
+the factor with perspective correction, where the CPU interpolates it
+linearly in screen space. A bound D16, D24S8 or D24X8
 surface of the back buffer's size keeps its depth on the device. The
 device reproduces culling, flat shading, the depth test and write,
 alpha test, D3DBLEND factors one through ten with all five blend

@@ -15,9 +15,12 @@ use crate::graphics::frame::{Command, State, half_bits};
 use deados_abi::graphics::frame as f;
 use eu::{Asm, g, m, null, scalar};
 
-/// Fragment program for combine mode i starts at i * PROGRAM_STRIDE.
+/// Fragment program i starts at i * PROGRAM_STRIDE: every combine mode,
+/// then each again with fog.
 pub const PROGRAM_STRIDE: u32 = 1024;
-pub const PROGRAM_BYTES: usize = 8 * PROGRAM_STRIDE as usize;
+const PROGRAMS: u32 = 2 * f::COMBINES;
+pub const PROGRAM_BYTES: usize = 16 * PROGRAM_STRIDE as usize;
+const _: () = assert!(PROGRAMS * PROGRAM_STRIDE <= PROGRAM_BYTES as u32);
 
 const B8G8R8A8_UNORM: u32 = 192;
 const R8G8B8A8_UNORM: u32 = 199;
@@ -25,7 +28,7 @@ const R32G32B32A32_FLOAT: u32 = 0;
 const VERTEX_BYTES: u32 = (f::VERTEX_WORDS * 4) as u32;
 const TRIANGLE_WORDS: usize = 3 * f::VERTEX_WORDS;
 /// Words any state change can take, commands and state together.
-const STATE_BUDGET: usize = 192;
+const STATE_BUDGET: usize = 224;
 /// Vertex buffer and primitive commands, plus vertex alignment.
 const DRAW_WORDS: usize = 11 + 16;
 
@@ -48,11 +51,15 @@ const CS_STALL: u32 = 1 << 20;
 
 // WM payload: R0 header, R1 subspan positions, R2:R5 perspective
 // barycentrics, then the plane setup for color (attribute 0) and STRQ.
+// Fog programs receive one pushed register, the fog color, at R6 and
+// their setup one register later (Mesa elk_fs assign_urb_setup).
 const BARY: u32 = 2;
 const SETUP: u32 = 6;
 const TEXEL: u32 = 20;
 const COLOR: u32 = 30;
 const TEMP: u32 = 40;
+const RESULT: u32 = 50;
+const FOG: u32 = 60;
 
 /// Linear color rows. Render targets need 64-byte pitch alignment.
 pub fn color_pitch(width: u32) -> u32 {
@@ -172,22 +179,25 @@ fn ratio(num: u32, den: u32) -> u32 {
     (top + 127 - 32) << 23 | (mantissa as u32 & 0x7f_ffff)
 }
 
-/// Write the fixed fragment program for every combine mode.
+/// Write every fixed fragment program.
 pub fn programs(out: &mut [u32]) {
     let stride = PROGRAM_STRIDE as usize / 4;
-    for combine in 0..f::COMBINES {
-        let start = combine as usize * stride;
-        fragment(&mut Asm::new(&mut out[start..start + stride]), combine);
+    for program in 0..PROGRAMS {
+        let start = program as usize * stride;
+        let a = &mut Asm::new(&mut out[start..start + stride]);
+        fragment(a, program % f::COMBINES, program >= f::COMBINES);
     }
 }
 
-fn fragment(a: &mut Asm<'_>, combine: u32) {
+fn fragment(a: &mut Asm<'_>, combine: u32, fog: bool) {
     let bary = g(BARY);
-    let color_setup = |c: u32| scalar(SETUP + c / 2, c % 2 * 4);
-    let texcoord = |c: u32| scalar(SETUP + 2 + c / 2, c % 2 * 4);
+    let setup = SETUP + u32::from(fog);
+    let color_setup = |c: u32| scalar(setup + c / 2, c % 2 * 4);
+    let texcoord = |c: u32| scalar(setup + 2 + c / 2, c % 2 * 4);
     let texel = |c: u32| g(TEXEL + 2 * c);
     let color = |c: u32| g(COLOR + 2 * c);
-    let out = |c: u32| m(2 + 2 * c);
+    // Message registers cannot be read back: fog starts from GRFs.
+    let out = |c: u32| if fog { g(RESULT + 2 * c) } else { m(2 + 2 * c) };
     let temp = g(TEMP);
     if combine != f::COMBINE_COLOR {
         // Perspective-correct S, T and Q, then TXP: U = S/Q, V = T/Q.
@@ -233,6 +243,17 @@ fn fragment(a: &mut Asm<'_>, combine: u32) {
             }
             a.mul(true, out(3), color(3), texel(3));
         }
+    }
+    if fog {
+        // Fog color + clamped factor (texture R) * (color - fog color).
+        a.pln(true, g(FOG), texcoord(2), bary);
+        for c in 0..3 {
+            let fog_color = scalar(SETUP, c);
+            a.add(false, temp, out(c), fog_color.neg());
+            a.mul(false, temp, temp, g(FOG));
+            a.add(true, m(2 + 2 * c), temp, fog_color);
+        }
+        a.mov(false, m(8), out(3));
     }
     a.sendc(eu::RENDER, null(), 2, eu::WRITE);
     a.pad();
@@ -280,6 +301,8 @@ struct Hardware {
     dsa: [u32; 3],
     cc: [u32; 6],
     combine: u32,
+    /// Binary32 RGBA fog color for the fog programs.
+    fog: Option<[u32; 4]>,
     /// The program may discard pixels (alpha test).
     kills: bool,
     sampler: Option<(Texture, [u32; 4])>,
@@ -297,6 +320,7 @@ impl Hardware {
             dsa: [0, 0, if depth { 1 << 31 | 1 << 26 } else { 0 }],
             cc: [1, 0, 0, 0, 0, 0],
             combine: f::COMBINE_COLOR,
+            fog: None,
             kills: false,
             sampler: None,
             scissor: None,
@@ -356,7 +380,7 @@ impl Hardware {
             let wrap = |w: u32| [0, 2, 4][w as usize];
             let min = s.sampler & f::MIN_LINEAR != 0;
             let mag = s.sampler & f::MAG_LINEAR != 0;
-            let mip = [0, 1, 3][(s.sampler >> f::MIP_SHIFT) as usize];
+            let mip = [0, 1, 3][(s.sampler >> f::MIP_SHIFT & 3) as usize];
             // Address rounding for linear filters: U, V and R min at
             // bits 17, 15 and 13, mag at 18, 16 and 14.
             let rounding =
@@ -365,7 +389,9 @@ impl Hardware {
                 | u32::from(min != mag) << 27
                 | mip << 20
                 | u32::from(mag) << 17
-                | u32::from(min) << 14;
+                | u32::from(min) << 14
+                // Texture LOD Bias, S4.6 at bits 13:3 (Mesa gen60.xml).
+                | ((f::lod_bias(s.sampler) * 4) as u32 & 0x7ff) << 3;
             let dw1 = (t.levels - 1) << 6 << 12
                 | wrap(s.sampler & 3) << 6
                 | wrap((s.sampler >> 2) & 3) << 3
@@ -377,6 +403,7 @@ impl Hardware {
             dsa: [0, 0, depth],
             cc: [1, s.alpha_ref, r, g, b, a],
             combine: s.combine(),
+            fog: (s.flags & f::FOG != 0).then(|| crate::graphics::frame::fog_color(s)),
             kills,
             sampler,
             scissor,
@@ -392,6 +419,8 @@ pub struct Encoder {
     target: Target,
     state: Option<(State, Option<Texture>)>,
     emitted: Option<Pipeline>,
+    /// The pixel shader push constant buffer is enabled.
+    pushed: bool,
     viewports: [u32; 3],
     surface: u32,
     border: u32,
@@ -415,6 +444,7 @@ impl Encoder {
             target,
             state: None,
             emitted: None,
+            pushed: false,
             viewports: [0; 3],
             surface: 0,
             border: 0,
@@ -462,6 +492,7 @@ impl Encoder {
         } = self.target;
         self.batches += 1;
         self.emitted = None;
+        self.pushed = false;
         self.border = b.state(&[0; 16], 64);
         self.surface = self.render_target(
             b,
@@ -702,10 +733,22 @@ impl Encoder {
             words[6] = factor;
         }
         b.cmd(&words);
+        if let Some(color) = h.fog {
+            let [r, g, bl, a] = color;
+            let constants = b.state(&[r, g, bl, a, 0, 0, 0, 0], 32);
+            // Buffer 0, one register (read length minus one), an offset
+            // from Dynamic State Base Address (Mesa gen60.xml, crocus).
+            b.cmd(&[0x7817_0003 | 1 << 12, constants, 0, 0, 0]);
+            self.pushed = true;
+        } else if self.pushed {
+            b.cmd(&[0x7817_0003, 0, 0, 0, 0]);
+            self.pushed = false;
+        }
         let textured = h.combine != f::COMBINE_COLOR;
+        let program = h.combine + if h.fog.is_some() { f::COMBINES } else { 0 };
         b.cmd(&[
             0x7814_0007,
-            h.combine * PROGRAM_STRIDE,
+            program * PROGRAM_STRIDE,
             u32::from(textured) << 27 | 2 << 18,
             0,
             SETUP << 16,
@@ -800,7 +843,9 @@ impl Encoder {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::vec::Vec;
 
     #[test]
     fn float_helpers_match_the_fpu() {
@@ -852,17 +897,72 @@ mod tests {
         assert_eq!(y_tiled(0, 32, 256), 8192);
     }
 
+    struct Flat;
+    impl Space for Flat {
+        fn address(&mut self, _: usize, _: Object, delta: u32, _: bool) -> u32 {
+            delta
+        }
+    }
+
+    #[test]
+    fn fog_pushes_its_color_and_selects_the_fog_program() {
+        let mut words = [0u32; 4096];
+        let mut space = Flat;
+        let mut b = Batch::new(&mut words, &mut space);
+        let mut e = Encoder::new(Target {
+            slot: 0,
+            width: 64,
+            height: 48,
+        });
+        e.begin(&mut b).unwrap();
+        let fogged = State {
+            flags: f::FOG | 15 << f::COLOR_MASK_SHIFT,
+            fog: 0x0000_80ff,
+            ..State::default()
+        };
+        let plain = State {
+            flags: 15 << f::COLOR_MASK_SHIFT,
+            ..State::default()
+        };
+        let triangle = [0; TRIANGLE_WORDS];
+        for s in [fogged, plain] {
+            e.set_state(s, None);
+            assert_eq!(e.command(&mut b, &Command::Triangles(&triangle)), Some(27));
+        }
+        let length = b.length() / 4;
+        let commands = &words[..length];
+        let pushes: Vec<usize> = (0..length)
+            .filter(|&i| commands[i] & 0xffff_0fff == 0x7817_0003)
+            .collect();
+        // Disabled at the start of the batch, enabled for fog, then
+        // disabled again before the plain program.
+        assert_eq!(pushes.len(), 3);
+        assert_eq!(commands[pushes[0]] & 1 << 12, 0);
+        assert_eq!(commands[pushes[2]] & 1 << 12, 0);
+        let at = pushes[1];
+        assert_eq!(commands[at], 0x7817_0003 | 1 << 12);
+        let offset = commands[at + 1] as usize;
+        assert_eq!(offset % 32, 0, "aligned, read length one register");
+        let color = &words[offset / 4..offset / 4 + 4];
+        assert_eq!(color, [ONE, crate::graphics::frame::UNORM8[128], 0, ONE]);
+        let programs: Vec<u32> = (0..length)
+            .filter(|&i| words[i] == 0x7814_0007)
+            .map(|i| words[i + 1])
+            .collect();
+        assert_eq!(programs, [f::COMBINES * PROGRAM_STRIDE, 0]);
+    }
+
     #[test]
     fn every_program_fits_and_ends_the_thread() {
         let mut out = [0u32; PROGRAM_BYTES / 4];
         programs(&mut out);
-        for combine in 0..f::COMBINES as usize {
-            let words = &out[combine * 256..(combine + 1) * 256];
+        for program in 0..PROGRAMS as usize {
+            let words = &out[program * 256..(program + 1) * 256];
             let sends = words
                 .chunks(4)
                 .filter(|i| i[0] & 0x7f == eu::SENDC && i[3] >> 31 != 0)
                 .count();
-            assert_eq!(sends, 1, "combine {combine}");
+            assert_eq!(sends, 1, "program {program}");
             assert!(words[240..].iter().all(|&w| w == 0));
         }
     }

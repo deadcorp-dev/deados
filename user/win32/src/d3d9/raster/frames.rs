@@ -4,7 +4,7 @@
 //! access to an image first calls Image::sync to bring its plane back.
 use super::super::depth::{maximum, quantize};
 use super::super::device::Device;
-use super::super::resource::{Image, Level};
+use super::super::resource::{Image, Level, Resource};
 use super::super::{FMT_A8R8G8B8, FMT_D16, FMT_D24S8, FMT_D24X8, FMT_X8R8G8B8};
 use super::{Pixel, Stage, Vertex};
 use alloc::vec::Vec;
@@ -76,6 +76,11 @@ impl Drop for Mirror {
 }
 
 impl Mirror {
+    /// Whether this device ever created device planes.
+    pub(in crate::d3d9) fn used(&self) -> bool {
+        self.handle != 0 || self.penalty != 0
+    }
+
     /// Drop the device planes. The caller discards or replaces every
     /// image that named them.
     pub(in crate::d3d9) fn release(&mut self) {
@@ -241,13 +246,49 @@ pub(super) unsafe fn demote(d: &mut Device) {
     }
 }
 
-/// SELECTARG of DIFFUSE or CURRENT, which is diffuse in stage 0.
-fn diffuse(s: &Stage) -> bool {
+/// Whether a stage-zero result multiplies the texel and the diffuse
+/// color: SELECTARG and MODULATE of DIFFUSE, CURRENT (diffuse in stage
+/// zero) and TEXTURE without modifiers.
+fn factors(s: &Stage) -> Option<(bool, bool)> {
+    let arg = |a: u32| match a {
+        0 | 1 => Some((false, true)),
+        2 => Some((true, false)),
+        _ => None,
+    };
     match s.op {
-        2 => s.a1 <= 1,
-        3 => s.a2 <= 1,
-        _ => false,
+        2 => arg(s.a1),
+        3 => arg(s.a2),
+        4 => {
+            let (t1, d1) = arg(s.a1)?;
+            let (t2, d2) = arg(s.a2)?;
+            ((t1 != t2) && (d1 != d2)).then_some((true, true))
+        }
+        _ => None,
     }
+}
+
+/// The frame combine whose color and alpha equal the stage results,
+/// given factors known to be one: white diffuse color, opaque diffuse
+/// alpha and opaque texels.
+fn combine(rgb: (bool, bool), alpha: (bool, bool), white: bool, opaque: [bool; 2]) -> Option<u32> {
+    let reduce = |rgb: (bool, bool), alpha: (bool, bool)| {
+        (
+            (rgb.0, rgb.1 && !white),
+            (alpha.0 && !opaque[1], alpha.1 && !opaque[0]),
+        )
+    };
+    let want = reduce(rgb, alpha);
+    let (t, d, both) = ((true, false), (false, true), (true, true));
+    [
+        (f::COMBINE_MODULATE, both, both),
+        (f::COMBINE_REPLACE, t, t),
+        (f::COMBINE_REPLACE_RGB, t, d),
+        (f::COMBINE_REPLACE_ALPHA, d, t),
+        (f::COMBINE_COLOR, d, d),
+    ]
+    .into_iter()
+    .find(|&(_, r, a)| reduce(r, a) == want)
+    .map(|(mode, _, _)| mode)
 }
 
 fn scissor(words: &mut StateWords, area: [i32; 4], size: [u32; 2]) -> u32 {
@@ -271,6 +312,14 @@ pub(super) struct Plan {
     b: [f32; 3],
     cull: u32,
     flat: bool,
+    /// Texel and diffuse factors of the color and alpha stages.
+    stages: [(bool, bool); 2],
+    /// The sampled texture, its sampler word and levels.
+    texture: Option<(*mut Resource, u32, u32)>,
+    /// Every texel is opaque.
+    opaque: bool,
+    /// Linear vertex fog: texture R carries each vertex's factor.
+    fog: bool,
 }
 
 /// The device plan for a draw, or None for the CPU.
@@ -280,18 +329,29 @@ pub(super) unsafe fn plan(
     pretransformed: bool,
     kind: u32,
     clip: [i32; 4],
+    bound: Option<*mut Resource>,
 ) -> Option<Plan> {
     let r = &d.state.render;
     unsafe { target(d) }?;
     let tested = r[7] != 0 && !d.depth.is_null();
+    let stages = [factors(&pixel.color)?, factors(&pixel.alpha)?];
+    let texture = if stages.iter().any(|s| s.0) {
+        let resource = bound.filter(|r| !r.is_null())?;
+        let res = unsafe { &*resource };
+        // D3DTTFF_COUNT2 transforms reach the vertices; others stay on the CPU.
+        if pixel.reads[0].is_none() || res.lod != 0 || !matches!(d.state.stage[0][24], 0 | 2) {
+            return None;
+        }
+        let (word, levels) = pixel.samplers[0].device(res.last())?;
+        Some((resource, word, levels))
+    } else {
+        None
+    };
     if !(4..=6).contains(&kind)
         || !d.vertex_shader.is_null()
         || !pixel.shader.is_null()
-        || pixel.reads.iter().any(Option::is_some)
+        || pixel.reads[1].is_some()
         || pixel.encode
-        || !diffuse(&pixel.color)
-        || !diffuse(&pixel.alpha)
-        || r[28] != 0
         || r[52] != 0
         || r[7] > 1
         || (tested && (!(1..=8).contains(&r[23]) || r[175] != 0 || r[195] != 0))
@@ -334,6 +394,12 @@ pub(super) unsafe fn plan(
             | (b.op_alpha - 1) << 19;
     }
     flags |= scissor(&mut state, clip, size);
+    // D3DRS_FOGCOLOR is X8R8G8B8; the frame word is RGB8, red low.
+    if r[28] != 0 {
+        flags |= f::FOG;
+        let c = r[34];
+        state[13] = (c >> 16 & 0xff) | (c & 0xff00) | (c & 0xff) << 16;
+    }
     state[0] = flags;
     let v = &d.state.viewport;
     let scale = [2.0 / size[0] as f32, 2.0 / size[1] as f32];
@@ -358,6 +424,10 @@ pub(super) unsafe fn plan(
         ],
         cull: r[22],
         flat: r[9] == 1,
+        stages,
+        texture,
+        opaque: false,
+        fog: r[28] != 0,
     })
 }
 
@@ -409,32 +479,73 @@ impl Plan {
                 *dst = x.to_bits();
             }
             words[4] = r | g << 8 | b << 16 | a << 24;
+            let [s, t] = v.t[0];
+            let fog = if self.fog { v.fog } else { 0.0 };
+            for (dst, x) in words[5..].iter_mut().zip([s, t, fog, 1.0]) {
+                *dst = x.to_bits();
+            }
         }
         Some(out)
     }
 }
 
-/// Promote for `plan`. False leaves the draw to the CPU.
-pub(super) unsafe fn begin(d: &mut Device, plan: &Plan) -> bool {
+/// Upload the sampled texture and promote for `plan`. False leaves the
+/// draw to the CPU.
+pub(super) unsafe fn begin(d: &mut Device, plan: &mut Plan) -> bool {
     let Some(api) = (unsafe { target(d) }) else {
         return false;
     };
+    if let Some((resource, word, levels)) = plan.texture {
+        let Some((handle, opaque)) = (unsafe { (*resource).frame_texture(levels) }) else {
+            return false;
+        };
+        plan.state[7] = handle;
+        plan.state[8] = word;
+        plan.opaque = opaque;
+    }
     unsafe { promote(d, api, plan.depth, [true; 2]) }
 }
 
 /// Record one primitive sequence. False before recording anything when a
-/// position is not finite, or after a transport failure.
+/// position, texture coordinate or fog factor is not finite, or after a
+/// transport failure.
 pub(super) fn draw(d: &mut Device, plan: &Plan, kind: u32, count: usize, v: &[Vertex]) -> bool {
     let mut positions = Vec::new();
     if positions.try_reserve_exact(v.len()).is_err() {
         return false;
     }
+    let (mut white, mut opaque) = (true, true);
     for vertex in v {
         match plan.position(vertex) {
             Some(p) => positions.push(p),
             None => return false,
         }
+        if plan.fog && !vertex.fog.is_finite() {
+            return false;
+        }
+        if !vertex.t[0].iter().all(|x| x.is_finite()) {
+            return false;
+        }
+        white &= vertex.c[..3].iter().all(|&c| c >= 254.5);
+        opaque &= vertex.c[3] >= 254.5;
     }
+    let textured = plan.texture.is_some();
+    let Some(mode) = combine(
+        plan.stages[0],
+        plan.stages[1],
+        white,
+        [opaque, plan.opaque && textured],
+    )
+    .filter(|&mode| textured || mode == f::COMBINE_COLOR) else {
+        return false;
+    };
+    let mut state = plan.state;
+    state[0] |= mode << f::COMBINE_SHIFT;
+    if mode == f::COMBINE_COLOR {
+        state[7] = 0;
+        state[8] = 0;
+    }
+    let state = &state;
     let handle = d.frames.handle;
     let mut batch: Vec<[u32; TRIANGLE]> = Vec::new();
     if batch.try_reserve_exact(BATCH.min(count)).is_err() {
@@ -446,7 +557,7 @@ pub(super) fn draw(d: &mut Device, plan: &Plan, kind: u32, count: usize, v: &[Ve
         if let Some(t) = plan.triangle(p, i.map(|i| &v[i]), &v[flat]) {
             batch.push(t);
             if batch.len() == BATCH {
-                ok &= frames::record(handle, &plan.state, batch);
+                ok &= frames::record(handle, state, batch);
                 batch.clear();
             }
         }
@@ -461,7 +572,7 @@ pub(super) fn draw(d: &mut Device, plan: &Plan, kind: u32, count: usize, v: &[Ve
         }
     }
     if !batch.is_empty() {
-        ok &= frames::record(handle, &plan.state, &batch);
+        ok &= frames::record(handle, state, &batch);
     }
     frames::count(|s| s.triangles += count as u64);
     if !ok {
@@ -578,5 +689,32 @@ pub(in crate::d3d9) fn present(d: &mut Device, window: u32) -> bool {
             false
         }
         Present::Busy => false,
+    }
+}
+
+/// Log the process frame counters, as WGL does when a drawable goes away.
+pub(in crate::d3d9) fn report() {
+    use core::fmt::Write;
+    let s = deados_softgl::frame_stats();
+    let mut line = alloc::string::String::new();
+    if line.try_reserve(256).is_ok()
+        && write!(
+            &mut line,
+            "Direct3D 9 frames presents={} direct={} submits={} triangles={} clears={} reads={} \
+             promotions={} demotions={} textures={} failed={}\0",
+            s.presents,
+            s.direct,
+            s.submits,
+            s.triangles,
+            s.clears,
+            s.reads,
+            s.promotions,
+            s.demotions,
+            s.textures,
+            s.failed
+        )
+        .is_ok()
+    {
+        unsafe { crate::OutputDebugStringA(line.as_ptr()) }
     }
 }

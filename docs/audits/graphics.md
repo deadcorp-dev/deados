@@ -1764,3 +1764,61 @@ type-check without errors.
 The EliteBook then booted the same image. The operator reported that
 `war3.exe -window -opengl`, which had run at under one frame per second
 with the CPU path, ran much faster. No frame rate was recorded.
+
+### Direct3D 9 textures on frames, 2026-12-19
+
+Textured Direct3D 9 draws can now use device frames, and the shared
+sampler word carries a mip LOD bias in sixteenths. Intel encodes it in
+SAMPLER_STATE DW0 bits 13:3 as S4.6, as Mesa's `gen60.xml` declares; VirGL
+passes it as the sampler object's float bias. VirGL sampler objects now
+use the same bounded cache as blend and depth state, because a 16-bit
+sampler word no longer fits a fixed bitset. The kernel decoder test
+accepts a negative bias and rejects a fourth mip mode and bits above the
+bias. All 178 kernel graphics tests passed.
+
+Under QEMU VirGL the dxdiag benchmark reported Direct3D 9 at 65.5 FPS and
+indexed Direct3D 9 at 71.4 FPS with `demotions=0`, matching the previous
+run. Those rows draw no textures. A temporary probe in Warcraft III's
+Direct3D 9 menu found two blockers in turn: a mip LOD bias of about −0.5,
+now supported, and vertex fog. With fog-free draws admitted, the first
+menu texture uploaded (`textures=1`), but its draw still fell back
+because its fog factors are below one. No textured draw has yet been
+seen on the device in a game, and frame fog remains unimplemented.
+
+### Direct3D 9 fog on frames, 2026-12-19
+
+The frame ABI gained a FOG state flag and a fourteenth STATE word, an RGB8
+fog color. With FOG, texture R carries the fog factor, which neither
+backend's 2D sampling reads. VirGL creates a fog variant of each
+fragment program that clamps the interpolated factor, blends RGB toward
+fragment constant 0 and keeps alpha; the color is set with
+SET_CONSTANT_BUFFER only when it changes. On Gen6 the fog kernels
+compute the combine result in GRFs, because message registers cannot be
+read back, and take the color as one pushed register:
+3DSTATE_CONSTANT_PS buffer 0 is an offset from Dynamic State Base
+Address with a length-minus-one read length (Mesa `gen60.xml`, crocus),
+and the payload holds pushed constants at the dispatch start register,
+before the setup data (Mesa `elk_fs` `assign_urb_setup`). The program
+area grew to 16 KiB for 14 kernels. Fog colors and the VirGL LOD bias now
+come from compile-time float tables rather than runtime kernel
+arithmetic. New tests check the decoder's fog word, the VirGL constant
+and program binding, and the Gen6 enable, disable and program
+selection; all 180 kernel graphics tests passed.
+
+In QEMU VirGL, Warcraft III 1.27b (`-window`, Direct3D 9) from the
+trimmed FAT32 games disk drew its main menu on the device:
+`submits=2636 triangles=44090501 textures=73 demotions=0`, with exit
+status 0. The build before fog showed `triangles=0 demotions=7` for the
+same menu. Screenshots of the two builds match in composition, fog color
+and density; remaining differences are animation timing and the
+device's perspective-correct factor. Frames are still read back for
+presentation on VirGL. The Intel kernels have not yet run on the
+EliteBook. Started from the full install on the laptop's exFAT copy,
+Warcraft III created and released one Direct3D 9 device, closed its
+window and then copied a file from D: to C: in 64 KiB reads and durable
+writes, with or without the fog change; it had not reached the menu after
+four and a half minutes. Each append re-read the earlier part of the file
+(`disk_read` grew with the file). The trimmed copy, which reaches the
+menu, lacks the full install's Movies folder, so the copy is most likely
+the first-launch intro movie being extracted; this was not confirmed by
+a run without that folder.

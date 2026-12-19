@@ -199,6 +199,9 @@ pub(crate) struct Resource {
     auto_filter: u32,
     pub(super) lod: u32,
     priority: u32,
+    /// Device copy of the first levels and whether every texel is opaque.
+    /// Every write to texel storage drops it.
+    pub(super) frame: Option<(deados_softgl::frames::DeviceTexture, bool)>,
 }
 
 impl Resource {
@@ -215,6 +218,7 @@ impl Resource {
         if self.image.locked {
             return false;
         }
+        self.frame = None;
         let filter = if self.auto_filter == 1 {
             MipFilter::Point
         } else {
@@ -241,6 +245,51 @@ impl Resource {
 
     pub(super) fn last(&self) -> u32 {
         self.mips.len() as u32
+    }
+
+    /// The device handle for the first `levels` levels of a 2D texture
+    /// and whether every texel is opaque, uploading after any change.
+    pub(super) fn frame_texture(&mut self, levels: u32) -> Option<(u32, bool)> {
+        use deados_softgl::frames::create_texture;
+        if let Some((t, opaque)) = &self.frame
+            && t.levels == levels
+        {
+            return Some((t.handle, *opaque));
+        }
+        self.frame = None;
+        let max = deados_abi::graphics::frame::MAX_SIDE;
+        if self.kind != RTYPE_TEXTURE
+            || levels == 0
+            || levels > self.last() + 1
+            || self.image.width > max
+            || self.image.height > max
+        {
+            return None;
+        }
+        let force = Image::fill(self.image.format);
+        let mut opaque = true;
+        let mut texels: Vec<Vec<[u8; 4]>> = Vec::new();
+        texels.try_reserve_exact(levels as usize).ok()?;
+        for i in 0..levels {
+            let image = self.image_at(i);
+            let mut level = Vec::new();
+            level.try_reserve_exact(image.pixels.len()).ok()?;
+            level.extend(image.pixels.iter().map(|&p| {
+                let [b, g, r, a] = (p | force).to_le_bytes();
+                opaque &= a == 255;
+                [r, g, b, a]
+            }));
+            texels.push(level);
+        }
+        let mut refs: [&[[u8; 4]]; 12] = [&[]; 12];
+        for (dst, level) in refs.iter_mut().zip(&texels) {
+            *dst = level;
+        }
+        let size = [self.image.width as usize, self.image.height as usize];
+        let texture = create_texture(size, &refs[..levels as usize])?;
+        let handle = texture.handle;
+        self.frame = Some((texture, opaque));
+        Some((handle, opaque))
     }
 
     pub(super) fn image_at(&self, index: u32) -> &Image {
@@ -371,6 +420,7 @@ unsafe fn make(
             auto_filter: 2,
             lod: 0,
             priority: 0,
+            frame: None,
         });
     }
     if charged(pool) {
@@ -683,6 +733,9 @@ unsafe fn lock_pixels(
             dirty(resource, area);
         }
         image.changed |= flags & LOCK_READONLY == 0;
+        if !resource.is_null() && flags & LOCK_READONLY == 0 {
+            (*resource).frame = None;
+        }
         image.locked = true;
         let (pitch, bits) = if let Some(fmt) = compression(image.format) {
             let pitch = blocks::pitch(image.width, fmt);
@@ -1328,6 +1381,7 @@ pub(super) unsafe extern "system" fn update_texture(
         }
     }
     let (s, t) = unsafe { (&mut *source, &mut *target) };
+    t.frame = None;
     if s.kind != RTYPE_TEXTURE
         || t.kind != RTYPE_TEXTURE
         || s.pool != POOL_SYSTEMMEM
@@ -1417,6 +1471,10 @@ pub(super) unsafe extern "system" fn update_surface(
             return INVALID;
         }
         t.sync();
+        let resource = Level::resource(target);
+        if !resource.is_null() {
+            (*resource).frame = None;
+        }
         copy(s, area, t, x as u32, y as u32);
     }
     OK
@@ -1443,6 +1501,10 @@ pub(super) unsafe extern "system" fn render_target_data(
             || t.locked
         {
             return INVALID;
+        }
+        let resource = Level::resource(target);
+        if !resource.is_null() {
+            (*resource).frame = None;
         }
         copy(s, s.whole(), t, 0, 0);
     }
@@ -1471,6 +1533,10 @@ pub(super) unsafe extern "system" fn color_fill(
             return INVALID;
         }
         image.sync();
+        let resource = Level::resource(target);
+        if !resource.is_null() {
+            (*resource).frame = None;
+        }
         raster::fill(image, area, color);
     }
     OK
@@ -1507,6 +1573,10 @@ pub(super) unsafe extern "system" fn stretch_rect(
         }
         (*Level::image(source)).sync();
         (*Level::image(target)).sync();
+        let resource = Level::resource(target);
+        if !resource.is_null() {
+            (*resource).frame = None;
+        }
         let (s, t) = (&*Level::image(source), &mut *Level::image(target));
         raster::stretch(s, from, t, to, filter == 2);
     }

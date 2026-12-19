@@ -377,6 +377,9 @@ pub(super) unsafe extern "system" fn release(this: *mut Device) -> u32 {
 /// resources remain; dropping the bindings frees them.
 unsafe fn destroy(this: *mut Device) {
     unsafe {
+        if (*this).frames.used() {
+            super::raster::frames::report();
+        }
         unbind_all(this);
         let d3d = (*this).d3d;
         ptr::drop_in_place(this);

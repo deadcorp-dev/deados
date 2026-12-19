@@ -254,7 +254,7 @@ pub fn count(f: impl FnOnce(&mut FrameStats)) {
 
 /// A texture's device copy. Dropping it releases the handle once no
 /// recorded command can still sample it.
-pub(crate) struct DeviceTexture {
+pub struct DeviceTexture {
     pub handle: u32,
     pub levels: u32,
 }
@@ -279,7 +279,7 @@ impl Drop for DeviceTexture {
 }
 
 /// Create and fill a device texture from complete levels, largest first.
-pub(crate) fn create_texture(size: [usize; 2], levels: &[&[[u8; 4]]]) -> Option<DeviceTexture> {
+pub fn create_texture(size: [usize; 2], levels: &[&[[u8; 4]]]) -> Option<DeviceTexture> {
     let api = with(|r| r.api.filter(|_| !r.failed))?;
     let [w, h] = size.map(|n| n as u32);
     let handle = (api.create_texture)(w, h, levels.len() as u32).filter(|&h| h != 0)?;

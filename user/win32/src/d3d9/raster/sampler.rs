@@ -40,6 +40,35 @@ impl Sampler {
         })
     }
 
+    /// The frame sampler word and level count for a texture whose last
+    /// level is `last`, or None when the device cannot reproduce this
+    /// sampler: mirror and border addressing, sRGB decoding or a maximum
+    /// mip level.
+    pub(super) fn device(&self, last: u32) -> Option<(u32, u32)> {
+        use deados_abi::graphics::frame as f;
+        let wrap = |a: u32| match a {
+            1 => Some(f::WRAP_REPEAT),
+            3 => Some(f::WRAP_EDGE),
+            _ => None,
+        };
+        let mip = if last == 0 { 0 } else { self.mip };
+        if self.decode || (last != 0 && self.first != 0) {
+            return None;
+        }
+        let bias = ((self.bias * 16.0) as i32).clamp(-128, 127);
+        let word = wrap(self.address[0])?
+            | wrap(self.address[1])? << 2
+            | if self.linear[0] { f::MIN_LINEAR } else { 0 }
+            | if self.linear[1] { f::MAG_LINEAR } else { 0 }
+            | match mip {
+                1 => f::MIP_NEAREST,
+                2 => f::MIP_LINEAR,
+                _ => f::MIP_NONE,
+            } << f::MIP_SHIFT
+            | (bias as u32 & 0xff) << f::LOD_BIAS_SHIFT;
+        Some((word, if mip == 0 { 1 } else { last + 1 }))
+    }
+
     pub(super) fn select(&self, texture: &Resource, rho2: f32) -> Selection {
         let last = texture.last();
         let mip = self.mip != 0 && last != 0;
