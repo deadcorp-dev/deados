@@ -434,11 +434,6 @@ pub(super) fn read_source_bytes(
                     .map_err(|_| SpaceError::PagingIo)?;
                 done += chunk;
             }
-            let _ = writeln!(
-                crate::drivers::serial::Serial::emergency(),
-                "deados: image source disk read file={:#x} rva={rva:#x} offset={start} bytes={count} published={published}",
-                node.identifier()
-            );
         }
     }
     output[count..].fill(0);

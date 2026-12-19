@@ -1123,3 +1123,19 @@ move in successive snapshots of at most 32 MiB. A scratch probe on a
 3 bytes, then 41,943,140 bytes in one `ReadFile` from a 48 MiB patterned
 file, and compared every byte. The previous build failed that read with
 Windows error 8; the new build returned the full count with no mismatch.
+
+On the EliteBook, ioquake3 from D: then barely started and Warcraft III
+reported an unhandled 0xC0000005. In QEMU (KVM, VirGL, the partition copy
+on an emulated ICH9 AHCI port) the same ioquake3 build made 16,582 `read`
+calls in its first 50 s from D: against 864 from the boot volume. The
+owned msvcrt kept its 8 KiB read window across `fseek` only for files with
+the read-only attribute, and exFAT files have none, so every pk3 seek
+re-read the window. The kernel page cache absorbed the repeats (2,537 disk
+commands either way), but each call, cache fill and executable page read
+from disk also wrote a serial line: 874,018 bytes in those 50 s. The
+EliteBook has a real COM1 at 115200 baud, about 11 KiB/s, so that output
+alone costs over a minute of CPU spinning. msvcrt now also keeps the window
+for files on a volume that reports FILE_READ_ONLY_VOLUME, and those three
+trace lines are gone (failed reads other than end of file are still logged).
+With the msvcrt change alone the game made 1,540 calls in that interval;
+the final build wrote 17,887 serial bytes and plays the intro from D:.

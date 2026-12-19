@@ -149,6 +149,31 @@ fn mode(s: &[u16]) -> Option<(u8, bool, bool, u32)> {
     }
     Some((access, text, append, disposition))
 }
+/// No writer can change a file on a volume that reports
+/// FILE_READ_ONLY_VOLUME, so its read window may survive seeks.
+unsafe fn read_only_volume(path: *const u16) -> bool {
+    let mut full = [0u16; 264];
+    let n = unsafe { GetFullPathNameW(path, full.len() as u32, full.as_mut_ptr(), ptr::null_mut()) }
+        as usize;
+    if n < 3 || n >= full.len() || full[1] != b':' as u16 || full[2] != b'\\' as u16 {
+        return false;
+    }
+    let root = [full[0], full[1], full[2], 0];
+    let mut flags = 0;
+    unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut flags,
+            ptr::null_mut(),
+            0,
+        ) != 0
+            && flags & 0x80000 != 0
+    }
+}
 unsafe fn open(path: *const u16, m: *const u16, slot: Option<usize>) -> *mut File {
     let bad = |e| {
         errno(e);
@@ -191,7 +216,7 @@ unsafe fn open(path: *const u16, m: *const u16, slot: Option<usize>) -> *mut Fil
         let readonly = disk
             && access == 1
             && GetFileInformationByHandle(h, &mut info) != 0
-            && info.attributes & 1 != 0;
+            && (info.attributes & 1 != 0 || read_only_volume(path));
         install(
             i,
             State {

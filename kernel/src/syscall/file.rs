@@ -938,13 +938,16 @@ fn read(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         .complete_read(&world.files, plan)
         .map_err(|e| e.status())?;
     io.publish(world, slot, completed.status, completed.bytes)?;
-    let _ = writeln!(
-        Serial::emergency(),
-        "deados: file read pid={} bytes={} status={:#x}",
-        world.pids[slot],
-        completed.bytes,
-        completed.status
-    );
+    // A real UART moves about 11 KiB/s, so log only failed reads.
+    if completed.status >> 30 == 3 && completed.status != 0xc000_0011 {
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: file read pid={} bytes={} status={:#x}",
+            world.pids[slot],
+            completed.bytes,
+            completed.status
+        );
+    }
     Ok(completed.status)
 }
 fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {

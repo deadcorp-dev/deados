@@ -619,7 +619,6 @@ impl Cache {
             return Err(Error::Corrupt);
         }
         let total_length = record.length;
-        let mut loaded = 0;
         let mut fill =
             |length: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>| {
                 if length != record.length {
@@ -655,7 +654,7 @@ impl Cache {
                         // All checksums have passed before installing any
                         // page. Exhausted cache frames remain a read-only fallback.
                         for (i, page) in group[..length].chunks(PAGE).enumerate() {
-                            loaded += usize::from(record.install(pool, index + i, page, memory));
+                            record.install(pool, index + i, page, memory);
                         }
                         done += count;
                     }
@@ -666,13 +665,6 @@ impl Cache {
             store.with_reader(node.identifier(), &mut fill)?;
         } else {
             fill(total_length, &mut |_, _| Err(Error::Missing))?;
-        }
-        if loaded != 0 {
-            let _ = writeln!(
-                crate::drivers::serial::Serial::emergency(),
-                "deados: volume cache filled id={:#x} pages={loaded} reason=read",
-                node.identifier()
-            );
         }
         Ok(())
     }
