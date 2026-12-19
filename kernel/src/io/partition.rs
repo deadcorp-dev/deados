@@ -718,6 +718,91 @@ impl<D: Block> Block for SharedReadOnly<'_, D> {
     } // no pending writes
 }
 
+/// A persistent partition range like `SharedReadOnly` that can also write.
+/// Every request is checked against the partition before it reaches the
+/// shared transport, so writes cannot touch the table or other partitions.
+pub struct SharedWritable<'a, D: Block> {
+    owner: &'a core::cell::RefCell<Option<D>>,
+    partition: Partition,
+}
+impl<'a, D: Block> SharedWritable<'a, D> {
+    pub fn new(
+        owner: &'a core::cell::RefCell<Option<D>>,
+        partition: Partition,
+    ) -> Result<Self, Error> {
+        SharedReadOnly::new(owner, partition)?;
+        Ok(Self { owner, partition })
+    }
+    fn with<T>(
+        &self,
+        sector: u64,
+        bytes: usize,
+        action: impl FnOnce(&mut D, u64) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        check_sectors(self.partition.sectors, sector, bytes)?;
+        let mut loan = self.owner.try_borrow_mut().map_err(|_| Error::Device)?;
+        let disk = loan.as_mut().ok_or(Error::Absent)?;
+        if self.partition.end().is_none_or(|end| end > disk.sectors()) {
+            return Err(Error::Range);
+        }
+        let at = self
+            .partition
+            .start
+            .checked_add(sector)
+            .ok_or(Error::Range)?;
+        action(disk, at)
+    }
+}
+impl<D: Block> Block for SharedWritable<'_, D> {
+    fn sectors(&self) -> u64 {
+        self.partition.sectors
+    }
+    fn media_offset(&self) -> u64 {
+        self.partition.start
+    }
+    fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+        self.read_sectors(sector, out)
+    }
+    fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), Error> {
+        self.with(sector, out.len(), |disk, at| disk.read_sectors(at, out))
+    }
+    fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
+        self.write_sectors(sector, input)
+    }
+    fn write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
+        self.with(sector, input.len(), |disk, at| {
+            disk.write_sectors(at, input)
+        })
+    }
+    fn replacement_pages(&self) -> usize {
+        self.owner
+            .try_borrow()
+            .ok()
+            .and_then(|loan| loan.as_ref().map(Block::replacement_pages))
+            .unwrap_or(1)
+    }
+    fn stage_write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
+        self.with(sector, input.len(), |disk, at| {
+            disk.stage_write_sectors(at, input)
+        })
+    }
+    fn complete_staged_writes(&mut self) -> Result<(), Error> {
+        let mut loan = self.owner.try_borrow_mut().map_err(|_| Error::Device)?;
+        loan.as_mut().ok_or(Error::Absent)?.complete_staged_writes()
+    }
+    fn abort_staged_writes(&mut self) {
+        if let Ok(mut loan) = self.owner.try_borrow_mut()
+            && let Some(disk) = loan.as_mut()
+        {
+            disk.abort_staged_writes();
+        }
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        let mut loan = self.owner.try_borrow_mut().map_err(|_| Error::Device)?;
+        loan.as_mut().ok_or(Error::Absent)?.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

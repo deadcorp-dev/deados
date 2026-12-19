@@ -392,6 +392,60 @@ fn lookup_expanded(
         Err(error) => Err(lookup_error(error)),
     }
 }
+/// On a writable on-demand volume, make the parent of `path` resident and
+/// spell `path` with the parent's canonical name. Other paths are copied.
+fn spell_new(
+    world: &mut World,
+    path: &[u16],
+    insensitive: bool,
+    out: &mut [u16; 1024],
+) -> Result<(usize, bool), u32> {
+    let lazy = world
+        .storage
+        .as_ref()
+        .and_then(|s| s.store.borrow().lazy_writable(path))
+        == Some(true);
+    let end = path.iter().rposition(|&u| u == 92);
+    let (Some(end), true) = (end, lazy) else {
+        out[..path.len()].copy_from_slice(path);
+        return Ok((path.len(), false));
+    };
+    let mut canonical = [0; 512];
+    let (parent, _) =
+        lookup_expanded(world, &path[..end], insensitive, &mut canonical).map_err(|status| {
+            if status == 0xc0000034 {
+                0xc000003a
+            } else {
+                status
+            }
+        })?;
+    if parent.kind() != deados_kernel::io::Kind::Directory {
+        return Err(0xc000003a);
+    }
+    let name = world.files.name(parent).map_err(lookup_error)?;
+    let leaf = &path[end..];
+    let len = name.len() + leaf.len();
+    if len > out.len() {
+        return Err(0xc0000106);
+    }
+    out[..name.len()].copy_from_slice(name);
+    out[name.len()..len].copy_from_slice(leaf);
+    Ok((len, true))
+}
+/// A directory on an on-demand volume must be empty on disk to be deleted.
+fn require_empty(world: &mut World, node: Node<'static>) -> Result<(), u32> {
+    if node.kind() != deados_kernel::io::Kind::Directory {
+        return Ok(());
+    }
+    let Some(storage) = world.storage.as_mut() else {
+        return Ok(());
+    };
+    match storage.store.get_mut().directory_empty(node.identifier()) {
+        Ok(Some(false)) => Err(0xc0000101),
+        Ok(_) => Ok(()),
+        Err(error) => Err(storage_error(error)),
+    }
+}
 fn name(
     world: &mut World,
     slot: usize,
@@ -662,10 +716,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let changing = existing.is_none() || matches!(disposition, 0 | 4 | 5);
     if changing
         && world.storage.as_ref().is_some_and(|s| {
-            s.store
-                .borrow()
-                .lazy_path(&name.path[..name.units])
-                .is_some()
+            s.store.borrow().lazy_writable(&name.path[..name.units]) == Some(false)
         })
     {
         return Err(0xc0000022);
@@ -726,6 +777,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         if changing && args[1] & 1 != 0 { return Err(0xc0000121); }
         if let Some(node) = existing {
             world.files.can_delete(node).map_err(lookup_error)?;
+            require_empty(world, node)?;
         }
     }
     if changing
@@ -811,10 +863,15 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             (node, if matches!(disposition, 4 | 5) { 3 } else { 1 })
         }
     } else {
-        world
-            .files
-            .can_create(&name.path[..name.units])
-            .map_err(lookup_error)?;
+        let mut spelled = [0; 1024];
+        let (len, lazy) = spell_new(
+            world,
+            &name.path[..name.units],
+            name.flags & 0x40 != 0,
+            &mut spelled,
+        )?;
+        let path = &spelled[..len];
+        world.files.can_create(path).map_err(lookup_error)?;
         let time = world.clock.file_time().ok_or(0xc0000185u32)?;
         let basic = Basic {
             times: [time; 4],
@@ -825,15 +882,17 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             },
         };
         let id = world
-            .create_persistent_file(&name.path[..name.units], kind, basic)
+            .create_persistent_file(path, kind, basic)
             .map_err(storage_error)?;
-        (
+        let node = if lazy {
+            world.install_created_file(path, kind, basic, id)?
+        } else {
             world
                 .files
-                .install_persistent(&name.path[..name.units], kind, basic, 0, capacity, id)
-                .expect("admitted durable File creation publication"),
-            2,
-        )
+                .install_persistent(path, kind, basic, 0, capacity, id)
+                .expect("admitted durable File creation publication")
+        };
+        (node, 2)
     };
     let handle = publish(
         world,
@@ -976,7 +1035,6 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     let node = description.node();
     let info = world.files.info(node).map_err(lookup_error)?;
     let persistent = world.files.persistent(node).map_err(lookup_error)?;
-    let durable = info.linked && persistent;
     let plan = description
         .prepare_write(
             &world.files,
@@ -1047,12 +1105,6 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         let resized = world.files.info(node).is_ok_and(|after| after.length != info.length);
         world.file_changed(node, 3, if resized { 0x18 } else { 0x10 });
     }
-    let _ = writeln!(
-        Serial::emergency(),
-        "deados: file written pid={} bytes={} durable={durable}",
-        world.pids[slot],
-        completed.bytes
-    );
     Ok(0)
 }
 fn flush(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
@@ -1286,15 +1338,27 @@ fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     {
         return Err(0xc00000d4);
     }
+    // On an on-demand volume the parent and a replaced file need not be
+    // resident yet.
+    let mut spelled = [0; 1024];
+    let (len, lazy) = spell_new(world, &name.path[..name.units], true, &mut spelled)?;
+    let destination = &spelled[..len];
+    if lazy {
+        let mut canonical = [0; 512];
+        match lookup_expanded(world, destination, true, &mut canonical) {
+            Ok(_) | Err(0xc0000034) => {}
+            Err(status) => return Err(status),
+        }
+    }
     if node.kind() == deados_kernel::io::Kind::Directory
         && world
             .files
-            .parent(&name.path[..name.units])
+            .parent(destination)
             .is_ok_and(|parent| parent.same_file(node))
     {
         return Err(INVALID);
     }
-    let target = match world.files.lookup(None, &name.path[..name.units], true) {
+    let target = match world.files.lookup(None, destination, true) {
         Ok(other) if other.same_file(node) => None,
         Ok(_) if header[0] == 0 => return Err(0xc0000035),
         Ok(other) => {
@@ -1309,7 +1373,7 @@ fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     };
     world
         .files
-        .can_rename_over(node, &name.path[..name.units], target)
+        .can_rename_over(node, destination, target)
         .map_err(lookup_error)?;
     // Renaming a file sets its archive attribute, as on Windows.
     let info = world.files.info(node).map_err(lookup_error)?;
@@ -1328,7 +1392,7 @@ fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         .get_mut()
         .rename_over(
             node.identifier(),
-            &name.path[..name.units],
+            destination,
             target.map(|n| n.identifier()),
             basic,
         )
@@ -1336,7 +1400,7 @@ fn rename(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     world.file_changed(node, 4, 0);
     world
         .files
-        .rename_over(node, &name.path[..name.units], target)
+        .rename_over(node, destination, target)
         .expect("admitted durable rename publication");
     world
         .files
@@ -1453,6 +1517,7 @@ fn disposition(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
     let node = file(world, slot, frame.r10, 0x10000)?.node();
     if deleting != 0 {
         if !world.files.info(node).map_err(lookup_error)?.deleted {
+            require_empty(world, node)?;
             world.files.delete(node).map_err(lookup_error)?;
             world.file_changed(node, 2, 0);
         }

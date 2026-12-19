@@ -6,7 +6,7 @@ use core::{cell::RefCell, fmt::Write};
 use deados_kernel::io::pnp::{DeviceId, Manager};
 use deados_kernel::io::{
     Basic, Buffers, Kind, Node,
-    exfat::{ExfatReadStorage, ExfatVolume, ReadOnlyExfat},
+    exfat::{ExfatReadStorage, ExfatVolume, TreeExfat},
     fat::{CatalogBlock, EXTRA_BLOCKS, FatStorage, FatVolume, ReadOnlyFat, Workspace},
     foreign::{
         self, Entry, Format, ID_BASE, Layout, LookupError, MOUNT_PREFIX, Name,
@@ -46,7 +46,7 @@ impl DataVolume {
         insensitive: bool,
         canonical: &mut [u16; 512],
     ) -> Result<Option<(Node<'static>, usize)>, u32> {
-        let Some((entry, len, allocation)) = self
+        let Some((entry, len, allocation, writable)) = self
             .store
             .get_mut()
             .lookup_lazy(path, insensitive, canonical)
@@ -90,13 +90,6 @@ impl DataVolume {
             }
             return Ok(Some((node, len)));
         }
-        if files.lazy_count() >= foreign::LAZY_NODES {
-            let idle = files.idle_lazy().ok_or(0xc000009au32)?;
-            files
-                .retire_lazy(idle)
-                .map_err(crate::syscall::file::lookup_error)?;
-            self.cache.retire_lazy(idle, memory);
-        }
         // exFAT directories record their stream length; a namespace
         // directory has none.
         let length = if kind == Kind::Directory {
@@ -104,18 +97,70 @@ impl DataVolume {
         } else {
             entry.length
         };
+        self.install_lazy(
+            files, memory, path, kind, entry, length, allocation, writable,
+        )
+        .map(|node| Some((node, len)))
+    }
+    /// Publish an on-demand node, retiring an idle one when all are in use.
+    /// A writable node's capacity is the writable file limit.
+    fn install_lazy(
+        &mut self,
+        files: &mut SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        path: &[u16],
+        kind: Kind,
+        entry: Entry,
+        length: usize,
+        allocation: usize,
+        writable: bool,
+    ) -> Result<Node<'static>, u32> {
+        if files.lazy_count() >= foreign::LAZY_NODES {
+            let idle = files.idle_lazy().ok_or(0xc000009au32)?;
+            files
+                .retire_lazy(idle)
+                .map_err(crate::syscall::file::lookup_error)?;
+            self.cache.retire_lazy(idle, memory);
+            self.store.get_mut().forget_lazy(idle.identifier());
+        }
+        let limit = if writable && kind == Kind::File {
+            allocation.max(foreign::MAX_FILE_BYTES)
+        } else {
+            allocation
+        };
         files
-            .install_lazy_read_only(
+            .install_lazy(
                 path,
                 kind,
                 entry.basic,
                 length,
-                allocation,
+                limit,
                 entry.id,
                 entry.links,
+                writable,
             )
-            .map(|node| Some((node, len)))
             .map_err(crate::syscall::file::lookup_error)
+    }
+    /// Publish a file or directory just created on a writable on-demand
+    /// volume under the canonical `path`.
+    pub(crate) fn install_created(
+        &mut self,
+        files: &mut SystemVolume,
+        memory: &mut PhysicalMemory<'_>,
+        path: &[u16],
+        kind: Kind,
+        basic: Basic,
+        id: u64,
+    ) -> Result<Node<'static>, u32> {
+        let leaf = path.rsplit(|&u| u == 92).next().unwrap_or(path);
+        let entry = Entry {
+            name: foreign::Name::new(leaf).map_err(crate::syscall::file::storage_error)?,
+            id,
+            links: 1,
+            length: 0,
+            basic,
+        };
+        self.install_lazy(files, memory, path, kind, entry, 0, 0, true)
     }
     pub(crate) fn ensure_lazy_file(
         &mut self,
@@ -418,7 +463,7 @@ enum Filesystem {
     Fat(FatVolume<'static, MountDisk>),
     FatReadOnly(ReadOnlyFat<'static, MountDisk>),
     Exfat(ExfatVolume<MountDisk>),
-    ExfatReadOnly(ReadOnlyExfat<'static, MountDisk>),
+    ExfatTree(TreeExfat<'static, MountDisk>),
     Ntfs(NtfsVolume<MountDisk>),
     NtfsReadOnly(ReadOnlyNtfs<'static, MountDisk>),
 }
@@ -428,7 +473,7 @@ macro_rules! backend {
             Filesystem::Fat($volume) => $call,
             Filesystem::FatReadOnly($volume) => $call,
             Filesystem::Exfat($volume) => $call,
-            Filesystem::ExfatReadOnly($volume) => $call,
+            Filesystem::ExfatTree($volume) => $call,
             Filesystem::Ntfs($volume) => $call,
             Filesystem::NtfsReadOnly($volume) => $call,
         }
@@ -440,7 +485,7 @@ macro_rules! mutable_backend {
             Filesystem::Fat($volume) => $call,
             Filesystem::FatReadOnly(_) => Err(Error::Unsupported),
             Filesystem::Exfat($volume) => $call,
-            Filesystem::ExfatReadOnly(_) => Err(Error::Unsupported),
+            Filesystem::ExfatTree(_) => Err(Error::Unsupported),
             Filesystem::Ntfs($volume) => $call,
             Filesystem::NtfsReadOnly(_) => Err(Error::Unsupported),
         }
@@ -470,7 +515,7 @@ impl Filesystem {
             Self::Fat(v) => v.count(),
             Self::FatReadOnly(_) => 0,
             Self::Exfat(v) => v.entries().count(),
-            Self::ExfatReadOnly(_) => 0,
+            Self::ExfatTree(_) => 0,
             Self::Ntfs(v) => v.entries().count(),
             Self::NtfsReadOnly(_) => 0,
         }
@@ -480,7 +525,7 @@ impl Filesystem {
             Self::Fat(v) => return v.record(index, path),
             Self::FatReadOnly(_) => return None,
             Self::Exfat(v) => v.entries().nth(index),
-            Self::ExfatReadOnly(_) => return None,
+            Self::ExfatTree(_) => return None,
             Self::Ntfs(v) => v.entries().nth(index),
             Self::NtfsReadOnly(_) => return None,
         }?;
@@ -507,6 +552,9 @@ impl Filesystem {
         if let Self::Fat(v) = self {
             return v.create_path(path, basic);
         }
+        if let Self::ExfatTree(v) = self {
+            return v.create(path, kind == Kind::Directory, basic);
+        }
         if kind != Kind::File {
             return Err(Error::Unsupported);
         }
@@ -519,14 +567,23 @@ impl Filesystem {
         basic: Basic,
         source: &mut impl ReplacementSource,
     ) -> Result<(), Error> {
+        if let Self::ExfatTree(v) = self {
+            return v.replace_from(id, length, basic, source);
+        }
         mutable_backend!(self, v => v.replace_from(id, length, basic, source))
     }
     fn remove(&mut self, id: u64) -> Result<(), Error> {
+        if let Self::ExfatTree(v) = self {
+            return v.remove(id);
+        }
         mutable_backend!(self, v => v.remove(id))
     }
     fn rename(&mut self, id: u64, path: &[u16]) -> Result<(), Error> {
         if let Self::Fat(v) = self {
             return v.rename_path(id, path);
+        }
+        if let Self::ExfatTree(v) = self {
+            return v.rename(id, path, None);
         }
         mutable_backend!(self, v => v.rename(id, Name::new(path)?))
     }
@@ -916,15 +973,48 @@ impl Stores {
                             letter,
                             memory,
                             scratch,
-                            ReadOnlyExfat::claim_bytes,
+                            TreeExfat::claim_bytes,
                             |disk, claims| {
-                                ReadOnlyExfat::mount(disk, layout, letter, buffer, claims)
-                                    .map(Filesystem::ExfatReadOnly)
+                                TreeExfat::mount(disk, layout, letter, buffer, claims)
+                                    .map(Filesystem::ExfatTree)
                             },
                             "exFAT",
                         )
                     };
-                    if writable {
+                    if writable && partition.is_some() {
+                        // The tree owner keeps its checked allocation bitmap.
+                        let map = TreeExfat::claim_bytes(&mut disk, layout).and_then(|bytes| {
+                            FatWorkspace {
+                                loans: &mut self.fat_loans[index],
+                                memory,
+                                letter,
+                            }
+                            .bitmap(bytes)
+                        });
+                        let result = match map {
+                            Ok(map) => {
+                                TreeExfat::mount_writable(disk, layout, letter, exfat_buffer, map)
+                                    .map(Filesystem::ExfatTree)
+                            }
+                            Err(error) => Err((disk, error)),
+                        };
+                        match result {
+                            Ok(fs) => Ok(fs),
+                            Err((disk, error)) => {
+                                let _ = writeln!(
+                                    crate::drivers::serial::Serial::emergency(),
+                                    "deados: exFAT {} stays read-only: {error:?}",
+                                    letter as u8 as char
+                                );
+                                self.release_fat_loan(index, memory);
+                                writable = false;
+                                // SAFETY: the failed mount returned its borrow of
+                                // this slot's storage; nothing else holds it.
+                                let buffer = unsafe { &mut *(&raw mut EXFAT_READ_STORAGE[index]) };
+                                read_only(disk, buffer, memory)
+                            }
+                        }
+                    } else if writable {
                         match ExfatVolume::mount(disk, layout, letter) {
                             Ok(fs) => Ok(Filesystem::Exfat(fs)),
                             Err((mut disk, Error::Unsupported | Error::Full)) => {
@@ -971,7 +1061,7 @@ impl Stores {
                                 v.count()
                             );
                         }
-                        if let Filesystem::ExfatReadOnly(v) = &fs {
+                        if let Filesystem::ExfatTree(v) = &fs {
                             let _ = writeln!(
                                 crate::drivers::serial::Serial::emergency(),
                                 "deados: exFAT lazy {} entries={} boot_file_stamps=0",
@@ -1299,7 +1389,7 @@ impl Stores {
             self.external.get(i)?.as_ref()?,
             External::Mounted {
                 fs: Filesystem::FatReadOnly(_)
-                    | Filesystem::ExfatReadOnly(_)
+                    | Filesystem::ExfatTree(_)
                     | Filesystem::NtfsReadOnly(_),
                 ..
             }
@@ -1320,7 +1410,7 @@ impl Stores {
         path: &[u16],
         insensitive: bool,
         canonical: &mut [u16; 512],
-    ) -> Result<Option<(Entry, usize, usize)>, LookupError> {
+    ) -> Result<Option<(Entry, usize, usize, bool)>, LookupError> {
         let Some((i, relative)) = self.lazy_path(path) else {
             return Ok(None);
         };
@@ -1331,20 +1421,50 @@ impl Stores {
         if !insensitive && path[..28] != ROOTS[i] {
             return Err(LookupError::MissingPath);
         }
-        let Some(External::Mounted { fs, .. }) = self.external[i].as_mut() else {
+        let Some(External::Mounted { fs, writable, .. }) = self.external[i].as_mut() else {
             unreachable!()
         };
+        let writable = *writable;
         match fs {
             Filesystem::FatReadOnly(v) => {
                 let (entry, len) = v.lookup(relative, insensitive, canonical)?;
-                Ok(Some((entry, len, v.allocation(entry))))
+                Ok(Some((entry, len, v.allocation(entry), false)))
             }
-            Filesystem::ExfatReadOnly(v) => {
+            Filesystem::ExfatTree(v) => {
                 let (entry, len) = v.lookup(relative, insensitive, canonical)?;
-                Ok(Some((entry, len, v.allocation(entry))))
+                Ok(Some((entry, len, v.allocation(entry), writable)))
             }
-            Filesystem::NtfsReadOnly(v) => v.lookup(relative, insensitive, canonical).map(Some),
+            Filesystem::NtfsReadOnly(v) => v
+                .lookup(relative, insensitive, canonical)
+                .map(|(entry, len, allocation)| Some((entry, len, allocation, false))),
             _ => unreachable!(),
+        }
+    }
+    /// Whether an on-demand volume path can be changed.
+    pub(crate) fn lazy_writable(&self, path: &[u16]) -> Option<bool> {
+        let (i, _) = self.lazy_path(path)?;
+        Some(matches!(
+            self.external[i],
+            Some(External::Mounted { writable: true, .. })
+        ))
+    }
+    /// The namespace retired the node with this identity.
+    pub(crate) fn forget_lazy(&mut self, id: u64) {
+        if let Some(i) = letter_from_id(id)
+            && let Some(External::Mounted {
+                fs: Filesystem::ExfatTree(v),
+                ..
+            }) = self.external[i].as_mut()
+        {
+            v.forget(id);
+        }
+    }
+    /// Whether a directory on an on-demand volume has no entries. Other
+    /// volumes keep every child in the namespace and answer `None`.
+    pub(crate) fn directory_empty(&mut self, id: u64) -> Result<Option<bool>, Error> {
+        match letter_from_id(id).map(|i| self.fat(i)) {
+            Some(Ok(Filesystem::ExfatTree(v))) if v.writable() => v.directory_empty(id).map(Some),
+            _ => Ok(None),
         }
     }
     pub(crate) fn lazy_directory_item(
@@ -1361,7 +1481,7 @@ impl Stores {
         let directory = (!relative.is_empty()).then_some(id);
         let result = match fs {
             Filesystem::FatReadOnly(v) => v.directory_next_with_short(directory, cursor),
-            Filesystem::ExfatReadOnly(v) => v.directory_next(directory, cursor).map(|item| {
+            Filesystem::ExfatTree(v) => v.directory_next(directory, cursor).map(|item| {
                 item.map(|(entry, next, allocation)| (entry, next, allocation, [0; 12]))
             }),
             Filesystem::NtfsReadOnly(v) => v.directory_next_with_short(directory, cursor),
@@ -1509,12 +1629,16 @@ impl Stores {
     }
     pub(crate) fn file_limit(&self, path: &[u16]) -> Result<usize, Error> {
         Ok(if let Some((index, _)) = volume_path(path)? {
-            self.external[index]
-                .as_ref()
-                .ok_or(Error::Absent)?
-                .layout()
-                .format
-                .file_limit()
+            let external = self.external[index].as_ref().ok_or(Error::Absent)?;
+            if let External::Mounted {
+                fs: Filesystem::ExfatTree(v),
+                ..
+            } = external
+                && v.writable()
+            {
+                return Ok(foreign::MAX_FILE_BYTES);
+            }
+            external.layout().format.file_limit()
         } else {
             fs::CAPACITY
         })
@@ -1554,6 +1678,9 @@ impl Stores {
                     (Filesystem::Fat(v), Some(dst)) if letter_from_id(dst) == Some(i) => {
                         v.rename_over_path(id, name, dst)
                     }
+                    (Filesystem::ExfatTree(v), Some(dst)) if letter_from_id(dst) == Some(i) => {
+                        v.rename(id, name, Some(dst))
+                    }
                     _ => Err(Error::Unsupported),
                 }
             }
@@ -1582,6 +1709,7 @@ impl Stores {
         if let Some(i) = letter_from_id(id) {
             return match self.writable_fs(i)? {
                 Filesystem::Fat(v) => v.set_basic(id, basic),
+                Filesystem::ExfatTree(v) => v.set_basic(id, basic),
                 _ => Err(Error::Unsupported),
             };
         }
@@ -1609,6 +1737,18 @@ impl Stores {
     pub(crate) fn flush_boot(&mut self) -> Result<(), Error> {
         self.boot()?.flush()
     }
+    /// Mark writable exFAT volumes clean after a second without changes.
+    pub(crate) fn settle(&mut self, now: u64) {
+        for slot in &mut self.external {
+            if let Some(External::Mounted {
+                fs: Filesystem::ExfatTree(fs),
+                ..
+            }) = slot
+            {
+                fs.settle(now, 1000);
+            }
+        }
+    }
     pub(crate) fn flush_id(&mut self, id: u64) -> Result<(), Error> {
         if let Some(i) = letter_from_id(id) {
             self.fat(i)?.flush()
@@ -1635,7 +1775,7 @@ impl Stores {
                 {
                     let _ = writeln!(
                         crate::drivers::serial::Serial::emergency(),
-                        "deados: USB partition shutdown flush failed {error:?}"
+                        "deados: partition shutdown flush failed {error:?}"
                     );
                 }
                 drop(slot.take());

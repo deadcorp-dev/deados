@@ -1,6 +1,8 @@
-//! Read-only exFAT directory and stream owner. Unlike the writable root
-//! profile, directory allocations and file data may be FAT-linked. Never
-//! consult FAT entries for a NoFatChain stream; its bitmap owns the extent.
+//! exFAT directory-tree and stream owner. It is read-only unless mounted
+//! with a writer (see `write`). Unlike the writable root profile, directory
+//! allocations and file data may be FAT-linked. Never consult FAT entries
+//! for a NoFatChain stream; its bitmap owns the extent.
+mod write;
 use super::super::{
     foreign::{self, Entry, ID_BASE, Layout, LookupError, MOUNT_PREFIX, lookup_path},
     storage::{self, Block, Error, SECTOR, read_bytes},
@@ -18,7 +20,7 @@ const DEPTH: usize = 64;
 /// Root streams have no Stream Extension. Their descriptor has the root
 /// cluster and a zero length, distinct from an empty child (cluster zero).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Directory {
+pub(super) struct Directory {
     first: u32,
     length: usize,
     contiguous: bool,
@@ -99,6 +101,8 @@ pub struct ExfatReadStorage {
     directory: [u8; DIRECTORY_BYTES],
     directory_key: Option<Directory>,
     directory_length: usize,
+    /// Clusters of the cached directory, for writing its entries back.
+    directory_chain: [u32; DIRECTORY_CHAIN],
     /// The keyed file's chain as runs (see `storage::push_run`).
     chain: [u32; FILE_CHAIN],
     runs: usize,
@@ -110,6 +114,7 @@ impl ExfatReadStorage {
             directory: [0; DIRECTORY_BYTES],
             directory_key: None,
             directory_length: 0,
+            directory_chain: [0; DIRECTORY_CHAIN],
             chain: [0; FILE_CHAIN],
             runs: 0,
             key: None,
@@ -117,7 +122,7 @@ impl ExfatReadStorage {
     }
 }
 
-pub struct ReadOnlyExfat<'a, D> {
+pub struct TreeExfat<'a, D> {
     free: u32,
     device: D,
     pub layout: Layout,
@@ -126,6 +131,9 @@ pub struct ReadOnlyExfat<'a, D> {
     count: usize,
     letter: u16,
     enumeration: Option<(Option<u64>, Directory)>,
+    /// First cluster of the FAT-linked allocation bitmap stream.
+    bitmap: u32,
+    writer: Option<write::Writer<'a>>,
 }
 
 // DataLength describes the complete allocation. FAT-linked streams must
@@ -416,8 +424,13 @@ fn load_directory(
         return Ok(());
     }
     storage.directory_key = None;
-    let mut chain = [0; DIRECTORY_CHAIN];
-    let (size, _) = read_directory(device, g, directory, &mut storage.directory, &mut chain)?;
+    let (size, _) = read_directory(
+        device,
+        g,
+        directory,
+        &mut storage.directory,
+        &mut storage.directory_chain,
+    )?;
     storage.directory_length = size;
     storage.directory_key = Some(directory);
     Ok(())
@@ -537,7 +550,7 @@ fn validate_tree(
     Ok(count)
 }
 
-impl<'a, D: Block> ReadOnlyExfat<'a, D> {
+impl<'a, D: Block> TreeExfat<'a, D> {
     pub fn claim_bytes(device: &mut D, layout: Layout) -> Result<usize, Error> {
         claim_size(Geometry::admit(device, layout, true)?)
     }
@@ -554,9 +567,13 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
         let result = (|| {
             let g = Geometry::admit(&mut device, layout, true)?;
             let root = Directory::root(g);
-            let mut chain = [0; DIRECTORY_CHAIN];
-            let (size, n) =
-                read_directory(&mut device, g, root, &mut storage.directory, &mut chain)?;
+            let (size, n) = read_directory(
+                &mut device,
+                g,
+                root,
+                &mut storage.directory,
+                &mut storage.directory_chain,
+            )?;
             let mut scan = Scan::new(0);
             while scan
                 .next(&storage.directory[..size], g, letter, root)?
@@ -570,7 +587,7 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
             owned.fill(0);
             let size_bytes = owned.len();
             let mut claim = |cluster| claim(g, owned, cluster);
-            for &cluster in &chain[..n] {
+            for &cluster in &storage.directory_chain[..n] {
                 claim(cluster)?;
             }
             walk_known(&mut device, g, bitmap, size_bytes, false, &mut claim)?;
@@ -584,10 +601,10 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
             storage.directory_length = size;
             let count = validate_tree(&mut device, g, storage, letter, owned)?;
             verify_bitmap(&mut device, g, bitmap, owned)?;
-            Ok((g, count, system.label.unwrap_or([0; 32])))
+            Ok((g, count, system.label.unwrap_or([0; 32]), bitmap))
         })();
         match result {
-            Ok((geometry, count, label)) => Ok(Self {
+            Ok((geometry, count, label, bitmap)) => Ok(Self {
                 free: geometry.count - foreign::used_clusters(claims, geometry.count),
                 device,
                 layout: Layout { label, ..layout },
@@ -596,26 +613,52 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
                 count,
                 letter,
                 enumeration: None,
+                bitmap,
+                writer: None,
             }),
             Err(error) => Err((device, error)),
         }
     }
+    /// Entries carry location identities derived from the directory's
+    /// descriptor when first seen; see `write::Writer::nominal`.
     fn next_in(&mut self, directory: Directory, cursor: usize) -> Result<Option<Parsed>, Error> {
         load_directory(&mut self.device, self.geometry, directory, self.storage)?;
+        let nominal = self
+            .writer
+            .as_ref()
+            .map_or(directory, |w| w.nominal(directory));
         Scan::new(cursor).next(
             &self.storage.directory[..self.storage.directory_length],
             self.geometry,
             self.letter,
-            directory,
+            nominal,
         )
     }
-    fn by_id(&mut self, id: u64) -> Result<Parsed, Error> {
-        let (directory, slot) = Directory::from_id(self.geometry, self.letter, id)?;
+    /// The entry at a location identity and its directory's descriptor.
+    fn at_location(&mut self, location: u64) -> Result<(Parsed, Directory), Error> {
+        let (nominal, slot) = Directory::from_id(self.geometry, self.letter, location)?;
+        let directory = self.writer.as_ref().map_or(nominal, |w| w.actual(nominal));
         let parsed = self.next_in(directory, slot)?.ok_or(Error::Missing)?;
-        if parsed.file.entry.id != id {
+        if parsed.file.entry.id != location {
             return Err(Error::Missing);
         }
+        Ok((parsed, directory))
+    }
+    fn by_id(&mut self, id: u64) -> Result<Parsed, Error> {
+        let location = match &self.writer {
+            Some(w) => w.location(id)?,
+            None => id,
+        };
+        let (mut parsed, _) = self.at_location(location)?;
+        parsed.file.entry.id = id;
         Ok(parsed)
+    }
+    /// The identity under which callers know the entry at `location`.
+    fn stable(&mut self, location: u64) -> Result<u64, Error> {
+        match &mut self.writer {
+            Some(w) => w.stable(location),
+            None => Ok(location),
+        }
     }
     pub fn lookup(
         &mut self,
@@ -631,13 +674,16 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
             canonical,
             foreign::Name::new,
             |directory, cursor| {
-                Ok(self.next_in(directory, cursor)?.map(|p| {
-                    (
-                        p.file.entry,
-                        p.file.start + p.file.slots,
-                        Directory::child(p),
-                    )
-                }))
+                let Some(p) = self.next_in(directory, cursor)? else {
+                    return Ok(None);
+                };
+                let mut entry = p.file.entry;
+                entry.id = self.stable(entry.id)?;
+                Ok(Some((
+                    entry,
+                    p.file.start + p.file.slots,
+                    Directory::child(p),
+                )))
             },
         )
     }
@@ -666,23 +712,33 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
         };
         let result = self.next_in(directory, cursor)?;
         self.enumeration = Some((id, directory));
-        Ok(result.map(|p| {
-            let mut entry = p.file.entry;
-            let allocation = self.allocation(entry);
-            if Directory::child(p).is_some() {
-                entry.length = 0;
-            }
-            (entry, p.file.start + p.file.slots, allocation as u64)
-        }))
+        let Some(p) = result else {
+            return Ok(None);
+        };
+        let mut entry = p.file.entry;
+        entry.id = self.stable(entry.id)?;
+        let allocation = self.allocation(entry);
+        if Directory::child(p).is_some() {
+            entry.length = 0;
+        }
+        Ok(Some((
+            entry,
+            p.file.start + p.file.slots,
+            allocation as u64,
+        )))
     }
     pub fn count(&self) -> usize {
         self.count
     }
     pub fn space(&self) -> (u32, u32, u32) {
-        (self.geometry.count, self.free, self.geometry.spc as u32)
+        let free = self
+            .writer
+            .as_ref()
+            .map_or(self.free, |w| w.free(self.geometry));
+        (self.geometry.count, free, self.geometry.spc as u32)
     }
     pub fn healthy(&self) -> bool {
-        true
+        self.writer.as_ref().is_none_or(|w| !w.poisoned)
     }
     pub fn into_device(self) -> D {
         self.device
@@ -756,7 +812,11 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
             Ok(count)
         })
     }
+    /// Make completed transactions durable and mark the volume clean.
     pub fn flush(&mut self) -> Result<(), Error> {
-        Ok(())
+        match &self.writer {
+            None => Ok(()),
+            Some(_) => self.clean(),
+        }
     }
 }

@@ -553,6 +553,21 @@ impl<'a, const N: usize> Volume<'a, N> {
         id: u64,
         links: u32,
     ) -> Result<Node<'a>, Error> {
+        self.install_lazy(path, kind, basic, length, limit, id, links, false)
+    }
+    /// Materialize on-demand metadata without requiring resident ancestors.
+    /// A writable node's bytes and name belong to its storage provider.
+    pub fn install_lazy(
+        &mut self,
+        path: &[u16],
+        kind: Kind,
+        basic: Basic,
+        length: usize,
+        limit: usize,
+        id: u64,
+        links: u32,
+        writable: bool,
+    ) -> Result<Node<'a>, Error> {
         if length > limit {
             return Err(Error::Capacity);
         }
@@ -560,7 +575,9 @@ impl<'a, const N: usize> Volume<'a, N> {
             return Err(Error::Name);
         }
         let node = self.install(path, kind, basic, &[], length, Some(limit), Some(id), true)?;
-        self.entry_mut(node)?.links = links;
+        let entry = self.entry_mut(node)?;
+        entry.links = links;
+        entry.media_read_only = !writable;
         Ok(node)
     }
     /// The namespace holds one resident owner for each read-only file
@@ -774,16 +791,18 @@ impl<'a, const N: usize> Volume<'a, N> {
         {
             busy |= child.descriptions != 0 || child.images != 0 || child.sections != 0;
             let owned = matches!(child.name, Path::Owned { .. });
-            let expected = if root.mount {
-                matches!(
-                    child.data,
-                    Data::Writable {
-                        persistent: true,
-                        ..
-                    } | Data::Directory(Some(_))
-                ) && !child.lazy
+            // Writable on-demand volumes have writable lazy children.
+            let expected = if child.lazy {
+                root.mount || child.media_read_only
             } else {
-                child.lazy && child.media_read_only
+                root.mount
+                    && matches!(
+                        child.data,
+                        Data::Writable {
+                            persistent: true,
+                            ..
+                        } | Data::Directory(Some(_))
+                    )
             };
             if !owned || !expected {
                 return Err(Error::Busy);

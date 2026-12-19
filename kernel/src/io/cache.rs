@@ -425,6 +425,10 @@ impl<P: PatchBytes + ?Sized> ReplacementSource for EditSource<'_, '_, P> {
                 if let Some(frame) = record.frame(self.pool, index) {
                     physical::read_cache(frame, 0, bytes);
                     Ok(())
+                } else if !record.checked {
+                    // Writable on-demand volumes keep no page stamps.
+                    *disk_bytes += bytes.len();
+                    old(at, bytes)
                 } else {
                     *disk_bytes += bytes.len();
                     deados_kernel::io::storage::read_checked_page(
@@ -931,7 +935,7 @@ impl Cache {
         record
             .reserve(size, foreign::MAX_FILE_BYTES, memory)
             .map_err(|_| NO_MEMORY)?;
-        let (stamps, changed, disk_bytes) = {
+        let (stamps, changed) = {
             let mut source = EditSource {
                 record,
                 pool,
@@ -964,15 +968,13 @@ impl Cache {
                         .expect("pinned orphan source");
                 }
             }
-            (source.stamps, source.changed, source.disk_bytes)
+            (source.stamps, source.changed)
         };
         // The commit is irrevocable. Refresh changed resident baselines from
         // their still-retained old bytes, dirty aliases and captured patch.
         // Cold pages requiring an old disk fragment stay cold; the new CRC
         // and new extent suffice to reload them. No fallible I/O follows.
         let mut page = [0; PAGE];
-        let mut refreshed = 0;
-        let mut loaded = 0;
         for at in (0..size).step_by(PAGE) {
             let index = at / PAGE;
             if !changed[index] {
@@ -1003,13 +1005,12 @@ impl Cache {
             if let Some(frame) = record.frame(pool, index) {
                 physical::write_cache(frame, 0, &page[..count]);
                 record.touched_mut()[index] = true;
-                refreshed += 1;
             } else {
                 assert!(info.linked, "unlinked publication reserved PFNs");
                 // Pure zero-extension pages have no consumer yet. Keep
                 // their published stamps but do not warm them in RAM.
                 if overlaid || at.max(offset) < (at + count).min(offset + patch.len()) {
-                    loaded += usize::from(record.install(pool, index, &page[..count], memory));
+                    record.install(pool, index, &page[..count], memory);
                 }
             }
         }
@@ -1020,13 +1021,7 @@ impl Cache {
         let pages = size.div_ceil(PAGE);
         record.stamps_mut()[..pages].copy_from_slice(&stamps[..pages]);
         record.trim(memory);
-        let _ = writeln!(
-            crate::drivers::serial::Serial::emergency(),
-            "deados: range publication id={:#x} old={old} size={size} patch={} disk_read={disk_bytes} refreshed={refreshed} loaded={loaded} linked={}",
-            node.identifier(),
-            patch.len(),
-            info.linked
-        );
+        // A real UART moves about 11 KiB/s, so only refusals are logged.
         Ok(())
     }
     /// Idle nodes retire immediately. Open linked files get a clock sweep;

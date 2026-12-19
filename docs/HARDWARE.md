@@ -1501,8 +1501,9 @@ queries report FILE_READ_ONLY_VOLUME. Reads, enumeration and read-only
 file-backed mappings use the existing persistent I/O path; create,
 overwrite, write, truncate, rename, delete, directory creation, metadata
 mutation and writable mappings are refused. The block view independently
-refuses writes. Whole-disk writable filesystems and the authored paging
-store remain unchanged. There is no general Windows mount-manager IOCTL
+refuses writes. exFAT partitions on internal disks are the exception; see
+[writable exFAT partitions](#writable-exfat-partitions). Whole-disk writable
+filesystems and the authored paging store remain unchanged. There is no general Windows mount-manager IOCTL
 interface.
 
 Drive space is measured in the data clusters of each mounted filesystem.
@@ -1631,15 +1632,51 @@ page in one contiguous physical run, so a very large file can fail to
 open when memory is fragmented. A read request larger than 32 MiB moves
 in successive snapshots of at most 32 MiB. Data sections of these files
 map at most 32 MiB.
-Read-only exFAT requires revision 1.00, clean single-FAT media, 512-byte
-sectors and clusters no larger than 128 KiB. The FAT-linked bitmap is
+Read-only exFAT requires revision 1.00, single-FAT media, 512-byte
+sectors and clusters no larger than 128 KiB. A set VolumeDirty flag is
+accepted because reading changes nothing. The FAT-linked bitmap is
 streamed, and directory identities accommodate high cluster numbers using
 a geometry-dependent parent descriptor layout. Admission bounds the payload
 encoding and temporary ownership storage at 64 MiB. The read-only owner withholds unknown allocation state rather than
 mounting a partial tree. The whole-device writable implementation
 continues to require clusters of at most 4 KiB, a single-cluster allocation
 bitmap and root, contiguous root regular files and fully initialized data.
-Unicode and partition writes remain unsupported.
+Unicode names remain unsupported.
+
+## Writable exFAT partitions
+
+An exFAT partition on an internal AHCI or VirtIO disk that reports itself
+writable mounts read-write through the same on-demand tree owner. Its
+partition view checks every request against the partition extent before
+it reaches the shared disk owner, so writes cannot touch the partition
+table or another partition. USB and ATA-PIO disks, FAT and NTFS
+partitions stay read-only. A volume whose VolumeDirty flag is set, or
+whose allocation bitmap cannot be loaded, mounts read-only instead.
+
+Files and directories can be created, written, truncated, renamed or moved
+(including replacing an existing file), deleted and given new attributes
+and times; only empty directories can be removed. A write replaces the
+whole file by copy-on-write, so files are limited to 32 MiB. New data
+takes one contiguous NoFatChain run where possible, otherwise up to 64
+runs linked in the FAT. A full directory takes the adjacent free cluster
+or is converted to a FAT chain, up to 128 KiB. Names and path limits match
+the read-only tree. File identities survive renames and directory growth
+through two 64-entry tables; the rename table is recycled as namespace
+nodes retire. A change that needs an entry in a full table is refused as
+disk full, as is one that needs more clusters than are free. Both are
+detected before anything is written.
+
+Each change is one transaction. The first transaction after a quiet period
+writes VolumeDirty and flushes it before any metadata changes. Every
+transaction ends with a device flush, so a completed write is on the
+medium when the call returns. VolumeDirty is cleared after one second
+without changes, on FlushFileBuffers and at shutdown. PercentInUse is
+written as unknown (0xFF). A device error during a transaction poisons the
+mount and leaves the volume marked dirty. There is no journal: after a power loss
+during a burst of changes, the next mount is read-only until a checker
+such as chkdsk or fsck.exfat clears the flag. These volumes do not report
+FILE_READ_ONLY_VOLUME, so the C runtime does not keep read buffers across
+seeks on them.
 
 ## Read-only NTFS directory hierarchies
 

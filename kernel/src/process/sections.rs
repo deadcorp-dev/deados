@@ -2324,6 +2324,7 @@ impl World {
 
     pub(super) fn maintain_volume_cache(&mut self) {
         if let Some(storage) = self.storage.as_mut() {
+            storage.store.get_mut().settle(self.clock.milliseconds());
             storage.cache.reclaim(
                 &self.files,
                 &mut self.memory,

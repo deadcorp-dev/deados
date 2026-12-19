@@ -1157,3 +1157,65 @@ and exits with status 0 after Alt+F4; the previous build showed the same
 (DSBCAPS_CTRL3D) is still refused, and playing the primary buffer still
 returns E_NOTIMPL, both without effect on startup. Neither game has been
 rerun on the EliteBook yet.
+
+## Writable exFAT partitions, 2026-12-19
+
+exFAT partitions on internal AHCI and VirtIO disks now mount read-write.
+Six kernel tests cover creation, writes, FAT-linked replacement, renames,
+moves, deletion, directory growth with stable identities, refusal without
+change, the VolumeDirty burst and read-only mounting of a dirty volume.
+One test records the device's writes and flushes: with the flush before
+the entry update removed it fails with "no flush before the entry"
+(the FAT links of a fragmented stream were not yet flushed), and it passes
+with the flush. All 696 kernel library tests and the workspace library
+tests passed.
+
+QEMU (KVM under WSL2, ICH9 AHCI) attached a 64 MiB MBR image with one
+type 07 exFAT partition (4 KiB clusters) made by exfatprogs 1.2.9. A
+scratch Win32 probe on the boot volume passed all 19 checks against D:.
+The checks were:
+
+- no FILE_READ_ONLY_VOLUME;
+- CreateDirectory, and error 183 for a duplicate;
+- two appends and readback;
+- a 100 KB overwrite in 4 KiB writes;
+- SetEndOfFile truncation;
+- rename to a long name, with error 2 for the old name;
+- MoveFileEx refusal (183) and REPLACE_EXISTING;
+- a move to the parent;
+- 60 files in a new directory, listed by FindFirstFile/FindNextFile;
+- RemoveDirectory of a non-empty directory (145);
+- deleting the 60 files and the directory;
+- DeleteFile refused (5) while the read-only attribute is set;
+- a 3 MB file;
+- reduced free space.
+
+After the VM was killed, `fsck.exfat -n` reported the image clean with 2
+directories and 2 files. A second boot read back both remaining files.
+
+The first ioquake3 run from a writable copy of the laptop partition (QEMU
+`snapshot=on`) started its intro about 30 s after the read-only HEAD
+build. Two causes were found:
+
+- Every change set VolumeDirty, flushed, and then cleared and flushed it
+  again. VolumeDirty is now written once per burst of changes and cleared
+  after a quiet second, on FlushFileBuffers and at shutdown. The 60-file
+  step went from 1,913 ms to 851 ms.
+- The owned msvcrt gave a stream a buffer only on its first read.
+  ioquake3 writes `q3config.cfg` with one fwrite per line, so each line
+  became its own WriteFile and durable transaction (about 280 at
+  startup). msvcrt now allocates the buffer on first write too, as
+  msvcrt's `_getbuf` does. 300 short fwrites plus a 100 KB fwrite then
+  took 34 ms with correct contents, and a stream left open at ExitProcess
+  was written by DLL detach.
+
+The final build issued 109 write commands and 18 flushes during ioquake3
+startup and showed the intro at the same point as the read-only build.
+
+Removing the per-transaction flush made no measurable difference, so
+every change still ends with a flush. On this nested-virtualization host
+each system call costs 20–40 µs, including VirtualQuery. Random
+seek-and-read loops were 1.5–1.8 times slower on the writable mount in
+three runs, but host variance between boots was similar in size. Files on
+a writable volume do not keep msvcrt read windows across seeks, which
+matches Windows. No hardware run has been made yet.

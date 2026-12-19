@@ -13,7 +13,9 @@ use deados_kernel::{
     io::{
         foreign::{self, Format, Layout},
         fs,
-        partition::{self, CAPACITY, Copies, Kind, ReadOnly, Scheme, SharedReadOnly, Table},
+        partition::{
+            self, CAPACITY, Copies, Kind, ReadOnly, Scheme, SharedReadOnly, SharedWritable, Table,
+        },
         pnp::{DeviceId, Identity, Manager, State},
         storage::{Block, Error, SECTOR},
     },
@@ -73,21 +75,51 @@ impl Block for PhysicalDisk {
             Self::External(d) => d.read_sectors(lba, out),
         }
     }
-    fn write(&mut self, _: u64, _: &[u8; SECTOR]) -> Result<(), Error> {
-        Err(Error::Unsupported)
+    // Only a `SharedWritable` partition view writes, after its range check.
+    fn write(&mut self, lba: u64, data: &[u8; SECTOR]) -> Result<(), Error> {
+        match self {
+            Self::Ata(_) => Err(Error::Unsupported),
+            Self::External(d) => d.write(lba, data),
+        }
     }
-    fn write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
-        Err(Error::Unsupported)
+    fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::Ata(_) => Err(Error::Unsupported),
+            Self::External(d) => d.write_sectors(lba, data),
+        }
     }
-    fn stage_write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
-        Err(Error::Unsupported)
+    fn replacement_pages(&self) -> usize {
+        match self {
+            Self::Ata(_) => 1,
+            Self::External(d) => d.replacement_pages(),
+        }
+    }
+    fn stage_write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::Ata(_) => Err(Error::Unsupported),
+            Self::External(d) => d.stage_write_sectors(lba, data),
+        }
+    }
+    fn complete_staged_writes(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Ata(_) => Ok(()),
+            Self::External(d) => d.complete_staged_writes(),
+        }
+    }
+    fn abort_staged_writes(&mut self) {
+        if let Self::External(d) = self {
+            d.abort_staged_writes();
+        }
     }
     fn flush(&mut self) -> Result<(), Error> {
-        Ok(())
+        match self {
+            Self::Ata(_) => Ok(()),
+            Self::External(d) => d.flush(),
+        }
     }
 }
 /// All logical volume I/O routes through this transport-independent owner.
-/// A partition cannot expose a writable physical transport to filesystem code.
+/// Partition views confine every request to their range.
 pub(crate) enum MountDisk {
     Whole(Disk),
     UsbPartition {
@@ -98,12 +130,17 @@ pub(crate) enum MountDisk {
         id: DeviceId,
         view: SharedReadOnly<'static, PhysicalDisk>,
     },
+    WritablePartition {
+        id: DeviceId,
+        view: SharedWritable<'static, PhysicalDisk>,
+    },
 }
 macro_rules! block {
     ($this:expr,$d:ident=>$call:expr) => {
         match $this {
             MountDisk::Whole($d) => $call,
             MountDisk::Partition { view: $d, .. } => $call,
+            MountDisk::WritablePartition { view: $d, .. } => $call,
             MountDisk::UsbPartition { view: $d, .. } => $call,
         }
     };
@@ -111,7 +148,9 @@ macro_rules! block {
 impl MountDisk {
     pub(crate) fn partition(&self) -> Option<DeviceId> {
         match self {
-            Self::Partition { id, .. } | Self::UsbPartition { id, .. } => Some(*id),
+            Self::Partition { id, .. }
+            | Self::WritablePartition { id, .. }
+            | Self::UsbPartition { id, .. } => Some(*id),
             _ => None,
         }
     }
@@ -119,13 +158,16 @@ impl MountDisk {
         match self {
             Self::Whole(d) => d.writable(),
             Self::UsbPartition { view, .. } => view.writable(),
+            Self::WritablePartition { .. } => true,
             Self::Partition { .. } => false,
         }
     }
     pub(crate) fn stop(&mut self) -> Result<(), Error> {
         match self {
             Self::Whole(d) => d.stop(),
-            Self::Partition { .. } | Self::UsbPartition { .. } => Err(Error::Unsupported),
+            Self::Partition { .. } | Self::WritablePartition { .. } | Self::UsbPartition { .. } => {
+                Err(Error::Unsupported)
+            }
         }
     }
 }
@@ -586,6 +628,27 @@ impl PartitionDisks {
                     if let Some(view) = usb.usb_partition(part) {
                         *slot = Some(MountDisk::UsbPartition { id: child.id, view });
                         continue;
+                    }
+                }
+                // exFAT partitions on internal SATA and VirtIO disks are
+                // writable; the filesystem still validates before writing.
+                let internal = matches!(
+                    self.bank[disk].try_borrow().as_deref(),
+                    Ok(Some(PhysicalDisk::External(d @ (Disk::Virtio(_) | Disk::Ahci(_)))))
+                        if d.writable()
+                );
+                if layout.format == Format::Exfat && internal {
+                    match SharedWritable::new(&self.bank[disk], part) {
+                        Ok(view) => {
+                            *slot = Some(MountDisk::WritablePartition { id: child.id, view });
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = writeln!(
+                                Serial::emergency(),
+                                "deados: writable partition range rejected {error:?}"
+                            );
+                        }
                     }
                 }
                 match SharedReadOnly::new(&self.bank[disk], part) {

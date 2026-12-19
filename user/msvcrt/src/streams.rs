@@ -211,7 +211,7 @@ unsafe fn open(path: *const u16, m: *const u16, slot: Option<usize>) -> *mut Fil
             CloseHandle(h);
             return ptr::null_mut();
         }
-        let disk = access & 1 != 0 && GetFileType(h) == 1;
+        let disk = GetFileType(h) == 1;
         let mut info = ByHandleFileInformation::default();
         let readonly = disk
             && access == 1
@@ -650,12 +650,27 @@ pub unsafe extern "C" fn fwrite(src: *const u8, size: usize, n: usize, p: *mut F
             (*p).flags |= ERROR;
             return 0;
         }
+        // Like msvcrt's _getbuf, a disk stream gets its buffer on first use.
+        if (*p).base.is_null() && (*s).disk && (*p).flags & UNBUFFERED == 0 {
+            let base = malloc(DEFAULT_READ_SIZE).cast::<u8>();
+            if !base.is_null() {
+                (*p).base = base;
+                (*p).ptr = base;
+                (*p).bufsiz = DEFAULT_READ_SIZE as i32;
+                (*p).flags |= 8;
+                (*s).buffer_owned = true;
+            }
+        }
         let mut done = 0;
         while done < len {
             let data = src.add(done);
             let cap = (*p).bufsiz as usize;
-            if cap == 0 {
-                let wrote = _write(i as i32, data, (len - done).min(i32::MAX as usize) as u32);
+            let rest = len - done;
+            if cap == 0 || ((*s).pending == 0 && rest >= cap && !(*s).line) {
+                // An empty buffer passes whole multiples of its size straight
+                // to the file, as msvcrt does.
+                let direct = if cap == 0 { rest } else { rest - rest % cap };
+                let wrote = _write(i as i32, data, direct.min(i32::MAX as usize) as u32);
                 if wrote <= 0 {
                     (*p).flags |= ERROR;
                     break;

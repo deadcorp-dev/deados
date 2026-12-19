@@ -3569,6 +3569,23 @@ impl World {
             .get_mut()
             .create(path, kind, basic, &mut self.memory)
     }
+    /// Publish a file just created on a writable on-demand volume.
+    pub(crate) fn install_created_file(
+        &mut self,
+        path: &[u16],
+        kind: deados_kernel::io::Kind,
+        basic: deados_kernel::io::Basic,
+        id: u64,
+    ) -> Result<deados_kernel::io::Node<'static>, u32> {
+        self.storage.as_mut().ok_or(0xc00000bbu32)?.install_created(
+            &mut self.files,
+            &mut self.memory,
+            path,
+            kind,
+            basic,
+            id,
+        )
+    }
     /// Materialize immutable on-disk metadata using the stopped BSP's
     /// namespace and cache owners.
     pub(crate) fn lookup_lazy_file(

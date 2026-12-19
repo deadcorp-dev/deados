@@ -1380,13 +1380,17 @@ uses the same parser with ANSI conversion and returns the initial environment.
 and allocation failure callbacks remain unsupported.
 
 The AMD64 CRT has 64 stream slots including three borrowed standard handles.
-CRT-opened files own their handles until close or detach. Disk streams use
-lazy 8 KiB read-ahead unless setvbuf supplies a different size, a caller
-buffer or unbuffered mode. Large binary reads can bypass the buffer. Raw
-bytes are buffered before CRLF and Ctrl-Z processing on text streams.
+CRT-opened files own their handles until close or detach. Disk streams
+allocate an 8 KiB buffer on their first read or write unless setvbuf
+supplies a different size, a caller buffer or unbuffered mode. Large binary
+reads can bypass the buffer, and a write into an empty buffer passes whole
+multiples of the buffer size straight to the file. Pending output is written
+by fflush, seeks, position queries, reads, close and detach at process exit.
+Raw bytes are buffered before CRLF and Ctrl-Z processing on text streams.
 Position queries and relative seeks account for unread bytes, text lookahead
-and one byte of pushback. Only read-only files opened for reading reuse a
-buffer across seeks. Borrowed standard handles and descriptor reads do not
+and one byte of pushback. Only files opened for reading that have the
+read-only attribute or lie on a volume reporting FILE_READ_ONLY_VOLUME reuse
+a buffer across seeks. Borrowed standard handles and descriptor reads do not
 initiate read-ahead. Stream close releases CRT allocations and leaves caller
 buffers alone. `_fdopen` accepts existing CRT slots only. File searches and
 metadata use the Win32 namespace.
