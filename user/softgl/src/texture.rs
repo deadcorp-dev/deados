@@ -138,6 +138,9 @@ struct Object {
     depth_mode: Format,
     compare: bool,
     compare_func: u32,
+    /// TEXTURE_BASE_LEVEL and TEXTURE_MAX_LEVEL.
+    base_level: u32,
+    max_level: u32,
     levels: Vec<Option<Image>>,
     /// Device copy of the sampled levels, if any.
     device: core::cell::Cell<Option<crate::frame::DeviceTexture>>,
@@ -155,6 +158,8 @@ impl Object {
             depth_mode: Format::Luminance,
             compare: false,
             compare_func: 0x203,
+            base_level: 0,
+            max_level: 1000,
             levels: Vec::new(),
             device: Default::default(),
         }
@@ -305,7 +310,7 @@ impl Textures {
         }
         let mut levels: [&[[u8; 4]]; 9] = [&[]; 9];
         for (i, dst) in levels.get_mut(..=s.last)?.iter_mut().enumerate() {
-            let im = s.obj.level(i)?;
+            let im = s.level(i)?;
             if im.color_alpha().is_none() || im.pixels.len() != im.size[0] * im.size[1] {
                 return None;
             }
@@ -329,7 +334,12 @@ impl Textures {
             .get(unit)?
             .map(|i| &self.objects[i])
             .unwrap_or(&self.default);
-        let base = obj.level(0)?;
+        // A base level above the maximum level leaves the texture incomplete.
+        if obj.base_level > obj.max_level {
+            return None;
+        }
+        let first = obj.base_level as usize;
+        let base = obj.level(first)?;
         // The current render target temporarily owns the attached pixels.
         // Never sample a feedback loop through an empty backing vector.
         if !base.resident() {
@@ -337,12 +347,12 @@ impl Textures {
         }
         let [w, h] = base.size;
         let last = if obj.min >= 0x2700 {
-            w.max(h).ilog2() as usize
+            (w.max(h).ilog2() as usize).min((obj.max_level - obj.base_level) as usize)
         } else {
             0
         };
         for n in 1..=last {
-            let im = obj.level(n)?;
+            let im = obj.level(first + n)?;
             if !im.resident()
                 || im.size != [(w >> n).max(1), (h >> n).max(1)]
                 || im.format != base.format
@@ -357,6 +367,7 @@ impl Textures {
             obj,
             env: self.env,
             base,
+            first,
             last,
         })
     }
@@ -507,6 +518,21 @@ impl Context {
         if target != TEXTURE_2D {
             return self.error(INVALID_ENUM);
         }
+        // The level range selects which images are sampled, so it is an
+        // edit of the sampled image rather than of the sampler alone.
+        if matches!(pname, 0x813c | 0x813d) {
+            if value as i32 >= 0 {
+                let t = self.textures.edit();
+                *if pname == 0x813c {
+                    &mut t.base_level
+                } else {
+                    &mut t.max_level
+                } = value;
+            } else {
+                self.error(INVALID_VALUE)
+            }
+            return;
+        }
         let t = self.textures.active_mut();
         match (pname, value) {
             (0x884c, 0 | 0x884e) => t.compare = value != 0,
@@ -548,6 +574,8 @@ impl Context {
                 }
             }
             0x884d => t.compare_func,
+            0x813c => t.base_level,
+            0x813d => t.max_level,
             _ => {
                 self.error(INVALID_ENUM);
                 return None;
@@ -652,25 +680,31 @@ impl Context {
             return self.error(INVALID_ENUM);
         }
         let object = self.textures.edit();
-        let Some(base) = object.level(0) else {
+        // Levels above the base level, up to the maximum level.
+        if object.base_level > object.max_level {
+            return;
+        }
+        let first = object.base_level as usize;
+        let Some(base) = object.level(first) else {
             return;
         };
         if !base.blocks.is_empty() {
             return self.error(INVALID_OPERATION);
         }
         let [w, h] = base.size;
-        let count = w.max(h).ilog2() as usize;
+        let count =
+            (w.max(h).ilog2() as usize).min((object.max_level - object.base_level) as usize);
         // Reserve all slots and replace the old chain only on success.
         let levels = &mut object.levels;
         let mut chain: Vec<Image> = Vec::new();
         if chain.try_reserve_exact(count).is_err()
             || levels
-                .try_reserve((count + 1).saturating_sub(levels.len()))
+                .try_reserve((first + count + 1).saturating_sub(levels.len()))
                 .is_err()
         {
             return self.error(OUT_OF_MEMORY);
         }
-        let Some(base) = levels[0].as_ref() else {
+        let Some(base) = levels[first].as_ref() else {
             return;
         };
         for _ in 0..count {
@@ -705,10 +739,10 @@ impl Context {
                 pixels,
             });
         }
-        if levels.len() <= count {
-            levels.resize_with(count + 1, || None);
+        if levels.len() <= first + count {
+            levels.resize_with(first + count + 1, || None);
         }
-        for (slot, image) in levels[1..].iter_mut().zip(chain) {
+        for (slot, image) in levels[first + 1..].iter_mut().zip(chain) {
             *slot = Some(image);
         }
     }
@@ -807,6 +841,8 @@ impl Context {
 pub(super) struct Sampler<'a> {
     obj: &'a Object,
     base: &'a Image,
+    /// The base level; `last` counts levels above it.
+    first: usize,
     last: usize,
     env: u32,
 }
@@ -957,7 +993,11 @@ impl Image {
         top.mix(bot, fy)
     }
 }
-impl Sampler<'_> {
+impl<'a> Sampler<'a> {
+    /// Level `i` above the base level.
+    fn level(&self, i: usize) -> Option<&'a Image> {
+        self.obj.level(self.first + i)
+    }
     pub fn device_tile(
         &self,
         coverage: &mut crate::CoverageSource,
@@ -1017,7 +1057,7 @@ impl Sampler<'_> {
         }
         let wrap = self.obj.wrap.map(|v| if v == CLAMP { EDGE } else { v });
         let mut sample = |i| {
-            let image = self.obj.level(i)?;
+            let image = self.level(i)?;
             let coords = scale(image.size.map(|v| v as f32));
             let sampled = coverage.mapped_level(screen, coords, inverse, linear, i != 0, |x, y| {
                 if depth {
@@ -1155,7 +1195,6 @@ impl Sampler<'_> {
                 && self.base.size[1].is_power_of_two()
             {
                 let first = self
-                    .obj
                     .level(base)
                     .unwrap_or(self.base)
                     .sample_bilinear_pot(uv);
@@ -1163,7 +1202,6 @@ impl Sampler<'_> {
                     first.array()
                 } else {
                     let second = self
-                        .obj
                         .level(base + 1)
                         .unwrap_or(self.base)
                         .sample_bilinear_pot(uv);
@@ -1171,7 +1209,6 @@ impl Sampler<'_> {
                 };
             }
             let first = self
-                .obj
                 .level(base)
                 .unwrap_or(self.base)
                 .sample(wrap, uv, linear, None);
@@ -1179,7 +1216,6 @@ impl Sampler<'_> {
                 first
             } else {
                 let second = self
-                    .obj
                     .level(base + 1)
                     .unwrap_or(self.base)
                     .sample(wrap, uv, linear, None);
@@ -1265,8 +1301,7 @@ impl Sampler<'_> {
             .then(|| (self.obj.compare_func, self.reference(reference)));
         let (linear, base, fraction) = self.selection(rho2);
         let sample = |i| {
-            self.obj
-                .level(i)
+            self.level(i)
                 .unwrap_or(self.base)
                 .sample(self.obj.wrap, uv, linear, compare)
         };

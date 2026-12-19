@@ -946,6 +946,28 @@ impl<'a> Parser<'a> {
     }
     fn builtin(&mut self, name: &str, args: &[Value]) -> Result<Value> {
         use self::Builtin::*;
+        if name == "transpose" && self.version >= 120 {
+            let [m] = args else {
+                return Err("wrong number of arguments");
+            };
+            if !(MAT2..=MAT4).contains(&m.ty) {
+                return Err("transpose requires a square matrix");
+            }
+            let n = cols(m.ty);
+            let d = self.alloc(m.ty, 0)?;
+            for i in 0..n {
+                let column = Value {
+                    at: m.at + i,
+                    ty: vector(n),
+                    array: 0,
+                };
+                for j in 0..n {
+                    let lane = self.shuffle(column, [j as u8; 4], 1)?;
+                    self.emit(Op::Insert(d.at + j, lane.at, [i as u8, 0, 0, 0], 1))?;
+                }
+            }
+            return Ok(d);
+        }
         let f = match name {
             "dot" => Dot,
             "cross" => Cross,

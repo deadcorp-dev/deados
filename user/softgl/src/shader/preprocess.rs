@@ -55,13 +55,15 @@ fn next<'a>(s: &mut &'a str) -> Option<&'a str> {
 fn lookup<'a>(defs: &[Def<'a>], key: &str) -> Option<&'a str> {
     defs.iter().rev().find(|def| def.0 == key).map(|d| d.1)
 }
+// GLSL preprocessor conditions are C integer constant expressions. An
+// undefined name is zero; a defined one is replaced by its value.
 fn condition(mut text: &str, defs: &[Def<'_>]) -> Result<bool> {
-    fn parse(s: &mut &str, defs: &[Def<'_>], min: u8, depth: u8) -> Result<bool> {
-        if depth > 40 {
-            return Err("macro condition too deep");
-        }
-        let mut a = match next(s).ok_or("missing condition")? {
-            "!" => !parse(s, defs, 3, depth + 1)?,
+    fn operand(s: &mut &str, defs: &[Def<'_>], depth: u8) -> Result<i32> {
+        Ok(match next(s).ok_or("missing condition")? {
+            "!" => i32::from(operand(s, defs, depth + 1)? == 0),
+            "-" => operand(s, defs, depth + 1)?.wrapping_neg(),
+            "+" => operand(s, defs, depth + 1)?,
+            "~" => !operand(s, defs, depth + 1)?,
             "(" => {
                 let v = parse(s, defs, 0, depth + 1)?;
                 if next(s) != Some(")") {
@@ -77,22 +79,61 @@ fn condition(mut text: &str, defs: &[Def<'_>]) -> Result<bool> {
                         return Err("expected )");
                     }
                 }
-                lookup(defs, key).is_some()
+                i32::from(lookup(defs, key).is_some())
             }
-            name => {
-                lookup(defs, name)
-                    .unwrap_or(name)
-                    .trim()
-                    .parse::<i32>()
-                    .unwrap_or(0)
-                    != 0
+            "0" if s.starts_with(['x', 'X']) => {
+                let digits = next(s).ok_or("missing digits")?;
+                u32::from_str_radix(&digits[1..], 16).map_err(|_| "invalid integer")? as i32
             }
-        };
+            word if word.as_bytes()[0].is_ascii_digit() => {
+                let radix = if word.len() > 1 && word.starts_with('0') {
+                    8
+                } else {
+                    10
+                };
+                u32::from_str_radix(word, radix).map_err(|_| "invalid integer")? as i32
+            }
+            name => match lookup(defs, name) {
+                Some(mut value) => {
+                    if depth > 40 {
+                        return Err("macro condition too deep");
+                    }
+                    let v = parse(&mut value, defs, 0, depth + 1)?;
+                    if !value.trim().is_empty() {
+                        return Err("unsupported conditional expression");
+                    }
+                    v
+                }
+                None if name.as_bytes()[0].is_ascii_alphabetic() || name.starts_with('_') => 0,
+                None => return Err("unsupported conditional expression"),
+            },
+        })
+    }
+    fn parse(s: &mut &str, defs: &[Def<'_>], min: u8, depth: u8) -> Result<i32> {
+        if depth > 40 {
+            return Err("macro condition too deep");
+        }
+        let mut a = operand(s, defs, depth)?;
         loop {
             let mut tail = *s;
-            let prec = match next(&mut tail) {
-                Some("||") => 1,
-                Some("&&") => 2,
+            let Some(mut op) = next(&mut tail) else {
+                break;
+            };
+            if matches!(op, "<" | ">") && tail.starts_with(op) {
+                op = if op == "<" { "<<" } else { ">>" };
+                tail = &tail[1..];
+            }
+            let prec = match op {
+                "||" => 1,
+                "&&" => 2,
+                "|" => 3,
+                "^" => 4,
+                "&" => 5,
+                "==" | "!=" => 6,
+                "<" | ">" | "<=" | ">=" => 7,
+                "<<" | ">>" => 8,
+                "+" | "-" => 9,
+                "*" | "/" | "%" => 10,
                 _ => break,
             };
             if prec < min {
@@ -100,7 +141,32 @@ fn condition(mut text: &str, defs: &[Def<'_>]) -> Result<bool> {
             }
             *s = tail;
             let b = parse(s, defs, prec + 1, depth + 1)?;
-            a = if prec == 1 { a || b } else { a && b };
+            let shift = || {
+                u32::try_from(b)
+                    .ok()
+                    .filter(|&b| b < 32)
+                    .ok_or("invalid shift")
+            };
+            a = match op {
+                "||" => i32::from(a != 0 || b != 0),
+                "&&" => i32::from(a != 0 && b != 0),
+                "|" => a | b,
+                "^" => a ^ b,
+                "&" => a & b,
+                "==" => i32::from(a == b),
+                "!=" => i32::from(a != b),
+                "<" => i32::from(a < b),
+                ">" => i32::from(a > b),
+                "<=" => i32::from(a <= b),
+                ">=" => i32::from(a >= b),
+                "<<" => a.wrapping_shl(shift()?),
+                ">>" => a.wrapping_shr(shift()?),
+                "+" => a.wrapping_add(b),
+                "-" => a.wrapping_sub(b),
+                "*" => a.wrapping_mul(b),
+                "/" => a.checked_div(b).ok_or("division by zero")?,
+                _ => a.checked_rem(b).ok_or("division by zero")?,
+            };
         }
         Ok(a)
     }
@@ -108,7 +174,7 @@ fn condition(mut text: &str, defs: &[Def<'_>]) -> Result<bool> {
     if !text.trim().is_empty() {
         return Err("unsupported conditional expression");
     }
-    Ok(value)
+    Ok(value != 0)
 }
 fn expand<'a>(word: &'a str, defs: &[Def<'a>], tokens: &mut Vec<&'a str>, depth: u8) -> Result<()> {
     if depth > 16 || tokens.len() >= 65536 {

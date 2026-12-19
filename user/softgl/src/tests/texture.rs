@@ -383,6 +383,42 @@ fn mip_completeness_wrap_and_update_errors() {
 }
 
 #[test]
+fn base_and_max_level_select_the_sampled_levels() {
+    let (mut c, mut s) = target();
+    c.image(TEX, 0, 4, [2, 2], 0, |_, _| [255, 0, 0, 255]);
+    c.image(TEX, 1, 4, [1, 1], 0, |_, _| [0, 0, 255, 255]);
+    c.submit(&mut s, Fixed(State::Parameter(TEX, 0x2801, 0x2700)));
+    let at = |c: &crate::Context, rho2| {
+        c.textures
+            .sampler()
+            .map(|t| t.apply([0.25, 0.5], rho2, [1.; 4], 0.))
+    };
+    assert_eq!(at(&c, 4.), Some([0., 0., 1., 1.]));
+    // The maximum level ends the chain; the base level starts it.
+    c.submit(&mut s, Fixed(State::Parameter(TEX, 0x813d, 0)));
+    assert_eq!(c.texture_parameter(TEX, 0x813d), Some(0));
+    assert_eq!(at(&c, 4.), Some([1., 0., 0., 1.]));
+    c.submit(&mut s, Fixed(State::Parameter(TEX, 0x813d, 1000)));
+    c.submit(&mut s, Fixed(State::Parameter(TEX, 0x813c, 1)));
+    assert_eq!(c.texture_parameter(TEX, 0x813c), Some(1));
+    assert_eq!(at(&c, 0.), Some([0., 0., 1., 1.]));
+    c.submit(&mut s, Fixed(State::Parameter(TEX, 0x813d, 0)));
+    assert!(c.textures.sampler().is_none());
+    c.submit(&mut s, Fixed(State::Parameter(TEX, 0x813c, -1i32 as u32)));
+    assert_eq!(c.take_error(), INVALID_VALUE);
+    assert_eq!(c.texture_parameter(TEX, 0x813c), Some(1));
+    // Generation stops at the maximum level.
+    c.submit(&mut s, Fixed(State::Parameter(TEX, 0x813c, 0)));
+    c.image(TEX, 0, 4, [4, 4], 0, |_, _| [0, 255, 0, 255]);
+    c.generate_mipmap(&mut s, TEX);
+    assert_eq!(at(&c, 64.), Some([0., 1., 0., 1.]));
+    c.submit(&mut s, Fixed(State::Parameter(TEX, 0x813d, 1000)));
+    assert!(c.textures.sampler().is_none());
+    c.generate_mipmap(&mut s, TEX);
+    assert_eq!(at(&c, 64.), Some([0., 1., 0., 1.]));
+}
+
+#[test]
 fn indexed_arrays_compile_owned_values_and_reject_bad_draws() {
     let (mut c, mut s) = target();
     c.client(0x8074, true);

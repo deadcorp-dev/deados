@@ -129,7 +129,7 @@ pub unsafe extern "system" fn glGetString(name: u32) -> *const u8 {
         match name {
             0x1f00 => c"DeadOS".as_ptr().cast(),
             0x1f01 => c"DeadOS software rasterizer".as_ptr().cast(),
-            0x1f02 => c"2.0 DeadOS experimental software subset (incomplete)"
+            0x1f02 => c"2.1 DeadOS experimental software subset (incomplete)"
                 .as_ptr()
                 .cast(),
             0x8b8c => c"1.20 DeadOS experimental subset".as_ptr().cast(),

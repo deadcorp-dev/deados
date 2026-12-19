@@ -4189,8 +4189,10 @@ ambient and color material controls. Fog is approximated at vertices.
 Layer buffer swaps support the main plane only.
 
 With a current context, `wglGetProcAddress` also resolves selected OpenGL
-2.0 commands and later buffer, vertex array and framebuffer commands. Both version
-strings label the implementation experimental. A context owns its shader
+2.0 commands and later buffer, vertex array and framebuffer commands. The
+version strings report OpenGL 2.1 and GLSL 1.20, both labelled experimental.
+Pixel buffer objects and non-square matrices are not implemented, and the
+extension string is empty. A context owns its shader
 and program objects, buffer storage and vertex array objects. A linked
 program retains its compiled stages across shader deletion. Deletion of
 a current program takes effect on unbind.
@@ -4267,8 +4269,10 @@ orders, minimum and maximum. The RGB drawable treats destination alpha
 as one and does not store the alpha result.
 
 The GLSL interpreter accepts a subset of 1.10 and 1.20 including numeric
-expressions, vectors, square matrices, constant-size arrays, functions,
-conditionals, counted loops, 2D sampling and fragment discard. Selected
+expressions, vectors, square matrices and, from 1.20, their transpose,
+constant-size arrays, functions, conditionals, counted loops, 2D sampling
+and fragment discard. Preprocessor conditions are 32-bit integer
+expressions with the C operators; an undefined name counts as zero. Selected
 1.30 and 1.40 syntax adds stage inputs and outputs, named vec4 fragment
 outputs, `texture` for sampler2D and sampler2DShadow, `gl_VertexID` and, from 1.40,
 `gl_InstanceID`. Enabling GL_ARB_draw_instanced also provides
@@ -4311,8 +4315,11 @@ Surfaces and 2D textures are limited to 4096 per dimension. The programmable
 path has 16 texture bindings. Fixed-function sampling uses unit zero.
 Color textures accept unsigned-byte uploads, partial updates, framebuffer
 copies, nearest and linear sampling and supplied mip levels.
+TEXTURE_BASE_LEVEL and TEXTURE_MAX_LEVEL select the sampled levels; a
+base level above the maximum level leaves the texture incomplete.
 For TEXTURE_2D, glGenerateMipmap and glGenerateMipmapEXT replace
-levels one through the 1 by 1 tail of the active texture. Generation
+the levels after the base level through the 1 by 1 tail of the active
+texture, stopping at the maximum level. Generation
 filters color from the previous level at normalized destination centers.
 Depth levels average the previous level's texels in each destination
 footprint, then round to the destination precision.

@@ -70,7 +70,7 @@ impl Sampler<'_> {
                 drop(stale);
                 let mut pixels: [&[[u8; 4]]; LEVELS] = [&[]; LEVELS];
                 for (n, dst) in pixels[..levels].iter_mut().enumerate() {
-                    *dst = &self.obj.level(n)?.pixels;
+                    *dst = &self.level(n)?.pixels;
                 }
                 frame::create_texture(base.size, &pixels[..levels])?
             }

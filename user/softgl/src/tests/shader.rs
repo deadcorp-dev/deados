@@ -176,6 +176,50 @@ fn failure_logs_and_program_lifetime() {
 }
 
 #[test]
+fn preprocessor_integer_conditions_and_transpose() {
+    let (c, _) = target();
+    let mut p = Programs::default();
+    let id = link(
+        &mut p,
+        "#version 120\nattribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}",
+        r#"#version 120
+        #define TWO 2
+        #if __VERSION__ == 120 && (1 << 3) == 8 && -TWO < 0 && 7 % 4 == 3 && (0x10 | 1) == 17 && UNDEFINED == 0
+        #define PASS 1
+        #elif 1
+        #define PASS 0
+        #endif
+        #if __VERSION__ >= 130
+        unknown
+        #elif PASS * TWO == 2
+        void main(){
+            mat2 t = transpose(mat2(0.25, 0.5, 0.75, 1.0));
+            mat3 u = transpose(mat3(1., 2., 3., 4., 5., 6., 7., 8., 9.));
+            if (u[2].x != 3. || u[0].z != 7. || u[1].y != 5.) discard;
+            gl_FragColor = vec4(t[0], t[1]);
+        }
+        #endif"#,
+    );
+    p.select(id).unwrap();
+    let value = p
+        .active()
+        .unwrap()
+        .fragment(&c.textures, [0.; 4], true, None, |_| Default::default());
+    assert_eq!(value, Some(([0.25, 0.75, 0.5, 1.], 0.)));
+    let shader = p.create(Some(0x8b30)).unwrap();
+    for src in [
+        "#if 1 / 0\n#endif\nvoid main(){}",
+        "#if 2 +\n#endif\nvoid main(){}",
+        "#if 1 << 32\n#endif\nvoid main(){}",
+        "#version 110\nvoid main(){gl_FragColor=vec4(transpose(mat2(1.))[0],0.,1.);}",
+    ] {
+        p.source(shader, src.into()).unwrap();
+        p.compile(shader).unwrap();
+        assert_eq!(p.query(shader, true, 0x8b81), Ok(0), "{src}");
+    }
+}
+
+#[test]
 fn program_draws_from_buffers_with_matrix_loop_and_two_samplers() {
     let (mut c, mut s) = target();
     let id = link(
