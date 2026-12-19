@@ -3646,6 +3646,23 @@ Retired texture copies are released after the last recorded stream
 that can sample them. Every stream sets state before its first
 triangles, and the kernel rejects a malformed stream as a whole.
 
+In x64 processes, Direct3D 9 records the same frames for its back
+buffer. It does this for solid triangle lists, strips and fans with no
+shaders, no stage-zero texture read, no fog and no stencil, when the
+color and alpha stages select diffuse. A bound D16, D24S8 or D24X8
+surface of the back buffer's size keeps its depth on the device. The
+device reproduces culling, flat shading, the depth test and write,
+alpha test, D3DBLEND factors one through ten with all five blend
+operations, write masks, and the viewport and scissor bounds. X8 alpha
+stays opaque. Clears without stencil and without sRGB conversion stay on
+the device. `Present` copies color directly as `SwapBuffers` does when
+the client has the back buffer's size. Lock, StretchRect, ColorFill,
+UpdateSurface, GetRenderTargetData and GDI presentation first bring
+back the plane they touch, and SetDepthStencilSurface brings back the
+depth of the surface it unbinds. Other draws and clears return both
+planes and stay on the CPU with the same backoff. An occlusion query
+keeps that device on the CPU, and Reset discards the device planes.
+
 WGL and the x64 Direct3D 10, 10.1 and 11 device share the synchronous
 VirGL triangle submission and readback checks. Both require the exact
 byte count and a complete depth plane with values in [0, 1] before

@@ -4,9 +4,11 @@
 //! fixed combiner or pixel shader feeds the alpha test, the blender and the color write
 //! mask. Alpha rejection precedes depth and stencil writes.
 use super::declaration::{Attribute, Format};
+use alloc::vec::Vec;
 use super::device::Device;
 use super::resource::{Image, Level, Resource};
 mod color;
+pub(super) mod frames;
 mod sampler;
 use super::shader::Semantic;
 use super::*;
@@ -1582,17 +1584,6 @@ pub(super) unsafe fn draw(
             multiply(&multiply(&t[256], &t[2]), &t[3])
         };
         let v = d.state.viewport;
-        // The depth attachment is a separate, non-texturable resource
-        // held by the device lock for the entire draw.
-        let depth = if d.depth.is_null() || (r[7] == 0 && r[52] == 0) {
-            None
-        } else {
-            let attachment = &mut *Level::image(d.depth);
-            match depth::Depth::new(attachment, r, (*image).width, (*image).height) {
-                Ok(z) => Some(z),
-                Err(e) => return e,
-            }
-        };
         let transform_uv = vertex.is_none()
             && !format.pretransformed
             && pixel.reads[0].is_some()
@@ -1601,6 +1592,93 @@ pub(super) unsafe fn draw(
             return INVALID;
         }
         let uv = &t[16].m;
+        let mut vertices = core::mem::take(&mut (*this).scratch);
+        vertices.clear();
+        if vertices.try_reserve(needed).is_err() {
+            (*this).scratch = vertices;
+            return MEMORY;
+        }
+        // Process a whole primitive sequence per instance, preserving
+        // draw order and limiting scratch storage to one sequence.
+        // Copies of the raw device pointer and the read-only inputs, so
+        // device and CPU rasterization can borrow the device meanwhile.
+        let gather = move |source: &Source, vertices: &mut Vec<Vertex>| -> bool {
+            vertices.clear();
+            for i in 0..needed {
+                let index = if source.indices.is_null() {
+                    i
+                } else if source.wide {
+                    source.indices.cast::<u32>().add(i).read_unaligned() as usize
+                } else {
+                    usize::from(source.indices.cast::<u16>().add(i).read_unaligned())
+                };
+                let index = index.wrapping_sub(source.minimum);
+                if index >= source.vertices {
+                    return false;
+                }
+                vertices.push(match vertex {
+                    Some(program) => programmable(
+                        source,
+                        format,
+                        index,
+                        program,
+                        &(*this).state.vertex_constants,
+                        sets,
+                    ),
+                    None => {
+                        let mut v = fetch(source, format, sets, index, &matrix, &(*this).state);
+                        if transform_uv {
+                            // Two-component input is extended to (u, v, 1, 0).
+                            let [u, t] = v.t[0];
+                            v.t[0] =
+                                core::array::from_fn(|j| u * uv[0][j] + t * uv[1][j] + uv[2][j]);
+                        }
+                        v
+                    }
+                });
+            }
+            true
+        };
+        let drawn = clip[0] < clip[2] && clip[1] < clip[3];
+        let mut first = 0;
+        if drawn
+            && let Some(plan) = frames::plan(d, &pixel, format.pretransformed, kind, clip)
+            && frames::begin(&mut *this, &plan)
+        {
+            while first < instances {
+                source.instance = first;
+                if !gather(&source, &mut vertices) {
+                    (*this).scratch = vertices;
+                    return INVALID;
+                }
+                if !frames::draw(&mut *this, &plan, kind, count as usize, &vertices) {
+                    break;
+                }
+                first += 1;
+            }
+            (*image).changed |= first != 0;
+        }
+        if first == instances {
+            (*this).scratch = vertices;
+            return OK;
+        }
+        if drawn {
+            frames::demote(&mut *this);
+        }
+        // The depth attachment is a separate, non-texturable resource
+        // held by the device lock for the entire draw.
+        let depth = if d.depth.is_null() || (r[7] == 0 && r[52] == 0) {
+            None
+        } else {
+            let attachment = &mut *Level::image(d.depth);
+            match depth::Depth::new(attachment, r, (*image).width, (*image).height) {
+                Ok(z) => Some(z),
+                Err(e) => {
+                    (*this).scratch = vertices;
+                    return e;
+                }
+            }
+        };
         let mut raster = Raster {
             constants: &raw const (*this).state.constants,
             depth,
@@ -1623,51 +1701,13 @@ pub(super) unsafe fn draw(
             pixel,
         };
 
-        let mut vertices = core::mem::take(&mut (*this).scratch);
-        vertices.clear();
-        if vertices.try_reserve(needed).is_err() {
-            return MEMORY;
-        }
-        // Process a whole primitive sequence per instance, preserving
-        // draw order and limiting scratch storage to one sequence.
-        for instance in 0..instances {
+        for instance in first..instances {
             source.instance = instance;
-            vertices.clear();
-            for i in 0..needed {
-                let index = if source.indices.is_null() {
-                    i
-                } else if source.wide {
-                    source.indices.cast::<u32>().add(i).read_unaligned() as usize
-                } else {
-                    usize::from(source.indices.cast::<u16>().add(i).read_unaligned())
-                };
-                let index = index.wrapping_sub(source.minimum);
-                if index >= source.vertices {
-                    (*this).scratch = vertices;
-                    return INVALID;
-                }
-                vertices.push(match vertex {
-                    Some(program) => programmable(
-                        &source,
-                        format,
-                        index,
-                        program,
-                        &(*this).state.vertex_constants,
-                        sets,
-                    ),
-                    None => {
-                        let mut v = fetch(&source, format, sets, index, &matrix, &(*this).state);
-                        if transform_uv {
-                            // Two-component input is extended to (u, v, 1, 0).
-                            let [u, t] = v.t[0];
-                            v.t[0] =
-                                core::array::from_fn(|j| u * uv[0][j] + t * uv[1][j] + uv[2][j]);
-                        }
-                        v
-                    }
-                });
+            if !gather(&source, &mut vertices) {
+                (*this).scratch = vertices;
+                return INVALID;
             }
-            if clip[0] < clip[2] && clip[1] < clip[3] {
+            if drawn {
                 (*image).changed = true;
                 raster.primitives(kind, count as usize, &vertices);
             }
@@ -1700,6 +1740,36 @@ pub(super) unsafe fn clear(
             return INVALID;
         }
         let clip = bounds(&*this, &*image);
+        let mut areas = Vec::new();
+        if areas.try_reserve(count.max(1) as usize).is_ok() {
+            let mut add = |r: [i32; 4]| {
+                let area = [
+                    r[0].max(clip[0]),
+                    r[1].max(clip[1]),
+                    r[2].min(clip[2]),
+                    r[3].min(clip[3]),
+                ];
+                if area[0] < area[2] && area[1] < area[3] {
+                    areas.push(area);
+                }
+            };
+            if rects.is_null() {
+                add(clip);
+            } else {
+                for i in 0..count as usize {
+                    let r = rects.add(i).read_unaligned();
+                    add([r.left, r.top, r.right, r.bottom]);
+                }
+            }
+            if areas.is_empty() {
+                return OK;
+            }
+            if frames::clear(&mut *this, &areas, flags, color, z) {
+                (*image).changed = true;
+                return OK;
+            }
+        }
+        frames::demote(&mut *this);
         let image = &mut *image;
         let mut attachment = if flags & 6 != 0 {
             if (*this).depth.is_null() {

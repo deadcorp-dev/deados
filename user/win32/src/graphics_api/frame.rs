@@ -3,7 +3,7 @@
 use deados_abi::graphics::frame as op;
 use deados_softgl::{FrameApi, Present};
 
-pub(super) fn available() -> bool {
+pub(crate) fn available() -> bool {
     !cfg!(any(
         feature = "reference-coverage",
         feature = "gen6-coverage"
@@ -27,7 +27,7 @@ fn plane(code: u64, surface: u32, plane: u32, at: *const u8, bytes: usize) -> bo
     crate::d3dkmt::call(code, &[surface, plane, lo, hi, n]) == Ok(n)
 }
 
-pub(super) static API: FrameApi = FrameApi {
+pub(crate) static API: FrameApi = FrameApi {
     create_surface: |w, h| handle(op::CREATE_SURFACE, &[w, h]),
     release_surface: |s| {
         let _ = crate::d3dkmt::call(op::RELEASE_SURFACE, &[s]);

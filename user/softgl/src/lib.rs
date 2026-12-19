@@ -10,6 +10,11 @@ mod coverage;
 mod display_list;
 mod frame;
 pub use frame::{FrameApi, FrameStats, Present, flush_device, frame_stats};
+/// The process-wide frame stream, for providers that rasterize outside
+/// a softgl drawable.
+pub mod frames {
+    pub use crate::frame::{StateWords, TRIANGLE, clear, count, discard, install, record};
+}
 mod framebuffer;
 pub use framebuffer::COLORS as DRAW_BUFFERS;
 mod query;

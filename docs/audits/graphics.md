@@ -1727,3 +1727,21 @@ ioquake3 command as above. The operator reported up to 100 frames per
 second facing some walls, against about 60 with readback presents, and
 about 25 in large open areas, unchanged from before. The boot log was
 not captured, so the share of frames the engine presented is unknown.
+
+### Direct3D 9 frames under VirGL, 2026-12-19
+
+A build of this tree booted under QEMU/KVM with VirtIO VGA GL, 3,072 MiB
+and two vCPUs. DxDiag's benchmark ran every row without an error, so the
+Direct3D 9 back-buffer lock checks passed after device draws. The
+process frame counters rose by 62 submits, 62 promotions and 62 color
+reads for each Direct3D 9 row, with no demotions and `failed=false`.
+VirGL reports PRESENT unsupported, so each present read color back. On
+this host Direct3D 9 measured 67.6 frames per second and D3D9 indexed
+71.9, against 66.7 for OpenGL in the same run. SoftGL ran 120 tests.
+
+The EliteBook then booted an ISO of this tree. The operator's DxDiag
+benchmark showed Direct3D 9 at 3,193.8 frames per second (median
+0.308 ms) and D3D9 indexed at 3,921.0, against 26.0 and 26.1 with the
+tile path, with no tile readbacks and no rejections. OpenGL measured
+2,064.4. Direct3D 10, 10.1 and 11 and the GL 2.0 and 3.0 rows stayed
+on the tile path at 20 to 27 frames per second.

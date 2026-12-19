@@ -103,6 +103,8 @@ unsafe extern "system" fn issue(q: *mut Query, flags: u32) -> i32 {
                 // On the tested Windows HAL, a second BEGIN resets the
                 // device sample count even for other open intervals.
                 (*d).samples = 0;
+                // Only the CPU rasterizer counts samples.
+                (*d).frames.counted = true;
                 Status::Counting
             }
             (DISJOINT, BEGIN) => match timing::Interval::begin() {

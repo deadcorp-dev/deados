@@ -56,8 +56,8 @@ pub struct FrameStats {
     pub failed: bool,
 }
 
-pub(crate) const TRIANGLE: usize = 3 * f::VERTEX_WORDS;
-pub(crate) type StateWords = [u32; f::STATE_WORDS];
+pub const TRIANGLE: usize = 3 * f::VERTEX_WORDS;
+pub type StateWords = [u32; f::STATE_WORDS];
 
 struct Recorder {
     api: Option<&'static FrameApi>,
@@ -192,14 +192,14 @@ impl Recorder {
     }
 }
 
-pub(crate) fn install(api: &'static FrameApi) {
+pub fn install(api: &'static FrameApi) {
     with(|r| {
         r.api.get_or_insert(api);
     })
 }
 
 /// Append one state and its triangles to target's stream.
-pub(crate) fn record(target: u32, state: &StateWords, triangles: &[[u32; TRIANGLE]]) -> bool {
+pub fn record(target: u32, state: &StateWords, triangles: &[[u32; TRIANGLE]]) -> bool {
     with(|r| {
         if !r.room(target, 2 + f::STATE_WORDS + TRIANGLE * triangles.len()) {
             return false;
@@ -213,7 +213,7 @@ pub(crate) fn record(target: u32, state: &StateWords, triangles: &[[u32; TRIANGL
 }
 
 /// Clear whole planes. Buffers: 1 color, 2 depth.
-pub(crate) fn clear(target: u32, buffers: u32, color: [f32; 4], depth: f64) -> bool {
+pub fn clear(target: u32, buffers: u32, color: [f32; 4], depth: f64) -> bool {
     with(|r| {
         if !r.room(target, 8) {
             return false;
@@ -235,7 +235,7 @@ pub fn flush_device() -> bool {
 }
 
 /// Drop commands for a surface that is about to be released.
-pub(crate) fn discard(target: u32) {
+pub fn discard(target: u32) {
     with(|r| {
         if r.target == target {
             r.reset();
@@ -248,7 +248,7 @@ pub fn frame_stats() -> FrameStats {
     with(|r| r.stats)
 }
 
-pub(crate) fn count(f: impl FnOnce(&mut FrameStats)) {
+pub fn count(f: impl FnOnce(&mut FrameStats)) {
     with(|r| f(&mut r.stats))
 }
 

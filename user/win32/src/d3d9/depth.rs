@@ -3,12 +3,12 @@
 use super::resource::Image;
 use super::{FMT_D16, FMT_D24S8, INVALID, raster::compare};
 
-fn quantize(z: f32, max: u32) -> u32 {
+pub(super) fn quantize(z: f32, max: u32) -> u32 {
     // Keep an extra bit for rounding near the top of the D24 range.
     (f64::from(z.clamp(0., 1.)) * f64::from(max) + 0.5) as u32
 }
 
-fn maximum(format: u32) -> u32 {
+pub(super) fn maximum(format: u32) -> u32 {
     if format == FMT_D16 { 0xffff } else { 0xff_ffff }
 }
 

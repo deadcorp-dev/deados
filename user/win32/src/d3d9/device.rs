@@ -92,6 +92,8 @@ pub(crate) struct Device {
     pub(super) scratch: Vec<Vertex>,
     pub(super) coverage: deados_softgl::CoverageSource,
     present: Vec<u32>,
+    /// Device frames for the back buffer and its bound depth.
+    pub(super) frames: super::raster::frames::Mirror,
 }
 
 fn float(value: f32) -> u32 {
@@ -340,6 +342,7 @@ pub(super) unsafe fn create(
                 { crate::graphics_api::coverage::D3D9 },
             >(),
             present: Vec::new(),
+            frames: Default::default(),
         });
         (*this).target = &raw mut (*this).back;
         add_d3d(d3d);
@@ -531,6 +534,11 @@ unsafe extern "system" fn reset(this: *mut Device, params: *mut PresentParameter
             Ok(depth) => depth,
             Err(e) => return e,
         };
+        // Reset leaves the back buffer and depth contents undefined.
+        (*this).frames.release();
+        if !(*this).depth.is_null() {
+            (*Level::image((*this).depth)).device = 0;
+        }
         unbind_all(this);
         let d = &mut *this;
         d.in_scene = false;
@@ -579,6 +587,9 @@ unsafe fn present_to(
         if d.params.presentation_interval != IMMEDIATE {
             pace(d);
         }
+        if super::raster::frames::present(d, window as u32) {
+            return OK;
+        }
         show(d, window)
     }
 }
@@ -621,6 +632,7 @@ unsafe fn show(d: &mut Device, window: Handle) -> i32 {
     if width == 0 || height == 0 {
         return OK; // Minimized or empty: nothing is visible.
     }
+    d.image.sync();
     let (w, h) = (d.image.width as usize, d.image.height as usize);
     // X8 stores keep alpha opaque; other back buffers need a forced copy.
     let opaque = d.image.format == FMT_X8R8G8B8 && d.params.flags & LOCKABLE_BACKBUFFER == 0;
@@ -756,6 +768,10 @@ unsafe extern "system" fn set_depth(this: *mut Device, surface: *mut Level) -> i
             }
             // Bind first so a self-assignment cannot retire the resource.
             resource::bind(Level::resource(surface));
+        }
+        // The unbound surface keeps its contents on the CPU.
+        if !(*this).depth.is_null() && (*this).depth != surface {
+            (*Level::image((*this).depth)).sync();
         }
         let old = core::mem::replace(&mut (*this).depth, surface);
         if !old.is_null() {

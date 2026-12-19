@@ -28,6 +28,8 @@ pub(super) struct Image {
     written: Option<[u32; 4]>,
     pub(super) locked: bool,
     pub(super) changed: bool,
+    /// The frame surface holding newer contents than `pixels`, or zero.
+    pub(super) device: u32,
 }
 
 impl Image {
@@ -41,6 +43,7 @@ impl Image {
             written: None,
             locked: false,
             changed: false,
+            device: 0,
         }
     }
     pub(super) fn new(width: u32, height: u32, format: u32) -> Result<Self, i32> {
@@ -66,7 +69,15 @@ impl Image {
             written: None,
             locked: false,
             changed: false,
+            device: 0,
         })
+    }
+    /// Bring back contents the frame device holds. Call before any CPU
+    /// access to the pixels.
+    pub(super) fn sync(&mut self) {
+        if self.device != 0 {
+            super::raster::frames::read(self);
+        }
     }
     /// Bits forced on every store. X8 surfaces keep an opaque alpha byte so
     /// presentation and copies never depend on the undefined channel.
@@ -663,6 +674,7 @@ unsafe fn lock_pixels(
         if image.locked || !Level::lockable(level) {
             return INVALID;
         }
+        image.sync();
         let resource = Level::resource(level);
         if !resource.is_null()
             && (*level).index == 0
@@ -1404,6 +1416,7 @@ pub(super) unsafe extern "system" fn update_surface(
         {
             return INVALID;
         }
+        t.sync();
         copy(s, area, t, x as u32, y as u32);
     }
     OK
@@ -1419,6 +1432,7 @@ pub(super) unsafe extern "system" fn render_target_data(
         if source.is_null() || target.is_null() || source == target {
             return INVALID;
         }
+        (*Level::image(source)).sync();
         let (s, t) = (&*Level::image(source), &mut *Level::image(target));
         if Level::usage(source) & USAGE_RENDERTARGET == 0
             || Level::pool(target) != POOL_SYSTEMMEM
@@ -1456,6 +1470,7 @@ pub(super) unsafe extern "system" fn color_fill(
         if image.locked || compression(image.format).is_some() || packed_color(image.format) {
             return INVALID;
         }
+        image.sync();
         raster::fill(image, area, color);
     }
     OK
@@ -1490,6 +1505,9 @@ pub(super) unsafe extern "system" fn stretch_rect(
         {
             return INVALID;
         }
+        (*Level::image(source)).sync();
+        (*Level::image(target)).sync();
+        let (s, t) = (&*Level::image(source), &mut *Level::image(target));
         raster::stretch(s, from, t, to, filter == 2);
     }
     OK
