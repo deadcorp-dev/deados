@@ -3617,7 +3617,9 @@ the matrices, material and light captured for each draw range.
 
 Filled fixed-function triangles that no list batch takes, including
 vertex arrays, use retained device frames on window drawables up to
-2048 by 2048. The device then keeps color and depth between swaps,
+2048 by 2048. VirGL and, on the EliteBook, the
+[Intel render engine](../docs/HARDWARE.md#gen6-retained-frames) serve
+these frames. The device then keeps color and depth between swaps,
 and its stream also takes later list draws and clears. SoftGL still
 transforms, lights, fogs, clips and culls each vertex. The device
 reproduces depth tests and writes, alpha tests, separate blend factors

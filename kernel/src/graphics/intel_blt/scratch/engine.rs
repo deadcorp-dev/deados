@@ -39,10 +39,12 @@ pub const RING_OFFSET: usize = LEAD * 4;
 pub const FENCE_OFFSET: usize = 3 * 4096;
 
 // The OS owns this GGTT namespace only on an explicit takeover boot.
-// Stay above the entire 256 MiB aperture and below the 512 MiB limit.
+// Stay above the entire 256 MiB aperture and below 384 MiB: the Intel
+// frame backend owns every translation from there to the 512 MiB limit.
 // The normal, read-only survey cannot authorize a takeover.
 const FIRST: u32 = (256 << 20) / PAGE;
-const LIMIT: u32 = super::LIMIT / PAGE;
+const LIMIT: u32 = crate::graphics::intel_frame::backend::GTT_FIRST;
+const _: () = assert!(LIMIT * PAGE == 384 << 20 && LIMIT * PAGE < super::LIMIT);
 fn pte(index: u32) -> u32 {
     GTT + index * 4
 }

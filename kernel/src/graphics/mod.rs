@@ -6,6 +6,7 @@ pub mod device;
 pub mod frame;
 pub mod intel_3d;
 pub mod intel_blt;
+pub mod intel_frame;
 pub mod memory;
 pub mod present;
 pub mod render;

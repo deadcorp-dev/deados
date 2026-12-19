@@ -1600,3 +1600,80 @@ two geometry and image handles, all released.
 No Windows reference was captured for this scene. Only the VirGL
 backend exists. Each swap still reads back the whole color plane and
 presents it through GDI. x86 WGL does not use device frames.
+
+### Intel retained frames in the Linux lab, 2026-12-19
+
+The Intel backend was developed on an HP EliteBook 8460p with Intel HD
+Graphics 3000 (8086:0126, revision 09, subsystem 103c:161c) under a
+Gentoo live system with Linux 7.2.5. The lab program in
+`scripts/intel_frame` compiles the kernel's frame decoder, Gen6 encoder
+and backend sources unchanged and compares each scene with SoftGL's CPU
+rasterizer. It runs either through i915 execbuffers or, with i915
+unbound, through the kernel backend itself on BAR0 and pinned pages.
+
+The first encoder wrote render targets with SEND. Overlapping triangles
+then showed 2×2 and 4×2 blocks of an earlier primitive's color, and the
+pattern changed between runs. Mesa crocus emitted `sendc` for the same
+message in a captured batch. With SENDC, 12 of 12 runs produced
+identical images with 80 pixel shader threads.
+
+| Scene | Pixels beyond tolerance | Tolerance | Worst |
+| --- | ---: | ---: | ---: |
+| Depth | 1 | 3 | 72 |
+| Textured | 109 (0.22%) | 32 | 39 |
+| Blending | 0 | 3 | 2 |
+| States | 0 | 3 | 1 |
+
+Both paths gave these results. The depth pixel lies on a triangle
+intersection. The textured differences follow the GPU's LOD choice per
+2×2 subspan.
+
+For the direct path, the display manager and user session were stopped,
+the framebuffer console was unbound and i915 was unbound. The device
+stayed in D0 with PCI command 0x0007. The backend put its ring at GGTT
+0x18002000 and its status page at 0x18001000. A per-pixel check compares
+the depth plane, read through the Y-tile and swizzle code, with the color
+plane after a diagonal triangle:
+
+| ARB_MODE bit 4 | TILECTL bit 0 | Swizzled reader | Unswizzled reader |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 0 | 64 |
+| 0 | 1 | 64 | 0 |
+| 0 | 0 | 64 | 0 |
+| 1 | 0 | 0 | 64 |
+
+Values are mismatched pixels of 3,072. i915 had left ARB_MODE 0x10 and
+TILECTL 0x1. Once the backend programmed ARB_MODE from its own setting,
+both settings gave no mismatches from either starting value.
+
+Before starting the backend, the lab planted a disabled ring with start
+0x10000000, head and tail 0x40 and status page 0x10001000, standing in
+for the tile renderer. After each of 200 frames it parked the ring and
+read the four registers back unchanged, with ring control zero.
+
+The benchmark drew 1,000 opaque and 1,000 blended textured quads per
+frame at 1024×768 and read color back each frame. Over 200 frames:
+
+| Path | Frames per second | Submit total | Read total | Park total |
+| --- | ---: | ---: | ---: | ---: |
+| i915 execbuffer | 50.6 | | | |
+| Direct | 71.5 | 12.4 ms | 1.96 s | |
+| Direct, parked each frame | 72.3 | 14.6 ms | 1.95 s | 1.96 ms |
+
+Submit covers decoding, encoding and queuing. Read includes the wait for
+the engine and the copy. Swizzled depth ran at 71.3 frames per second.
+The kernel library ran 683 tests with 15 ignored, including a register
+model for parking and resuming.
+
+On the same tree, `sh scripts/virgl.sh --verify` passed with BIOS and
+UEFI. Under VirGL, ioquake3 with the OpenGL 1 renderer made 961 frame
+presents with no demotions and exited with status 0.
+
+The EliteBook then booted a private ISO of this tree with ioquake3 at
+`C:\ioquake3` from a Ventoy USB stick. The game was started with
+`+set cl_renderer opengl1 +set r_fullscreen 0 +set cg_drawFPS 1 +map q3dm1`.
+The operator reported about 60 frames per second facing a wall and 20
+to 30 during play, and found the game playable. The tile path had run the same game at 1 to 2.
+The frame backend starts only after the copy probe passes, so the copy
+engine found its guarded regions below 384 MiB. Sound played but was
+distorted. The boot log was not captured.

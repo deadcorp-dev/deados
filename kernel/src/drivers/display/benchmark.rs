@@ -24,6 +24,7 @@ impl Display {
         if self.start.is_some() || frame.frequency == 0 {
             return None;
         }
+        self.park_frames();
         let blitter = self.blitter.as_mut()?;
         let start = stamp();
         match blitter.draw(pid, case, &mut frame.rgb)? {
@@ -69,6 +70,7 @@ impl Display {
             copy_height: h,
             ..LabDisplayCopy::default()
         };
+        self.park_frames();
         let cpu = |display: &Self, first: usize| {
             for row in first..end {
                 let i = row * width as usize + x as usize;

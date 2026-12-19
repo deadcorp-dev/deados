@@ -1,0 +1,246 @@
+//! Linux lab for the Intel frame backend. Runs the kernel's Gen6 encoder
+//! through i915 on a Sandy Bridge GPU and compares results with SoftGL's
+//! CPU rasterizer. Needs a render node; nothing here runs in DeadOS.
+//!
+//!   cargo run --release -- raw        stream checks with exact results
+//!   cargo run --release -- scenes DIR SoftGL CPU versus device, PNGs in DIR
+//!   cargo run --release -- bench N    N frames of a heavy scene
+//!
+//! With --direct first, i915 must be unbound: the kernel's own backend
+//! (GGTT range, render ring, sequence numbers) drives the GPU instead.
+#[path = "../../../kernel/src/graphics"]
+mod graphics {
+    pub mod frame;
+    pub mod intel_frame;
+    // Stand-ins for the kernel modules the frame code names.
+    pub mod device {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Error {
+            InvalidHandle,
+            Access,
+            InvalidParameter,
+            Unsupported,
+            NoMemory,
+            Busy,
+            Timeout,
+            Lost,
+        }
+        pub type Result<T> = core::result::Result<T, Error>;
+    }
+    pub mod memory {
+        pub trait Pool<B> {
+            fn reserve(&mut self, pages: usize) -> Option<B>;
+            fn release(&mut self, block: B);
+        }
+    }
+}
+mod device;
+mod direct;
+mod drm;
+mod png;
+mod scenes;
+
+use deados_abi::graphics::frame as f;
+use deados_softgl::FrameApi;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// i915 execbuffer, or the kernel backend on the bare GPU.
+enum Device {
+    Drm(device::Device),
+    Direct(direct::Device),
+}
+
+macro_rules! forward {
+    ($self:ident.$method:ident($($arg:expr),*)) => {
+        match $self {
+            Device::Drm(d) => d.$method($($arg),*),
+            Device::Direct(d) => d.$method($($arg),*),
+        }
+    };
+}
+
+impl Device {
+    fn create_surface(&mut self, w: u32, h: u32) -> Option<u32> {
+        forward!(self.create_surface(w, h))
+    }
+    fn release_surface(&mut self, s: u32) {
+        forward!(self.release_surface(s))
+    }
+    fn create_texture(&mut self, w: u32, h: u32, n: u32) -> Option<u32> {
+        forward!(self.create_texture(w, h, n))
+    }
+    fn upload_texture(&mut self, t: u32, level: u32, pixels: &[[u8; 4]]) -> bool {
+        forward!(self.upload_texture(t, level, pixels))
+    }
+    fn release_texture(&mut self, t: u32) {
+        forward!(self.release_texture(t))
+    }
+    fn submit(&mut self, s: u32, words: &[u32]) -> bool {
+        forward!(self.submit(s, words))
+    }
+    fn read(&mut self, s: u32, plane: u32, out: &mut [u8]) -> bool {
+        forward!(self.read(s, plane, out))
+    }
+    fn write(&mut self, s: u32, plane: u32, data: &[u8]) -> bool {
+        forward!(self.write(s, plane, data))
+    }
+    fn stats(&self) -> String {
+        match self {
+            Device::Drm(d) => format!("{:?}", d.stats),
+            Device::Direct(d) => format!("{:?}", d.stats),
+        }
+    }
+}
+
+struct Shared(Option<Device>);
+// The lab is single-threaded; the mapping pointers never leave it.
+unsafe impl Send for Shared {}
+
+static DEVICE: Mutex<Shared> = Mutex::new(Shared(None));
+static DIRECT: AtomicBool = AtomicBool::new(false);
+
+fn with<T>(f: impl FnOnce(&mut Device) -> T) -> T {
+    let mut guard = DEVICE.lock().unwrap();
+    f(guard.0.get_or_insert_with(|| {
+        if DIRECT.load(Ordering::Relaxed) {
+            Device::Direct(direct::Device::open())
+        } else {
+            Device::Drm(device::Device::open())
+        }
+    }))
+}
+
+pub static API: FrameApi = FrameApi {
+    create_surface: |w, h| with(|d| d.create_surface(w, h)),
+    release_surface: |s| with(|d| d.release_surface(s)),
+    create_texture: |w, h, n| with(|d| d.create_texture(w, h, n)),
+    upload_texture: |t, level, pixels| with(|d| d.upload_texture(t, level, pixels)),
+    release_texture: |t| with(|d| d.release_texture(t)),
+    submit: |s, words| with(|d| d.submit(s, words)),
+    read: |s, plane, bytes| with(|d| d.read(s, plane, bytes)),
+    write: |s, plane, bytes| with(|d| d.write(s, plane, bytes)),
+};
+
+fn header(op: u32, words: usize) -> u32 {
+    op | (words as u32) << 8
+}
+
+fn state(flags: u32, texture: u32, sampler: u32) -> Vec<u32> {
+    let mut w = vec![header(f::STATE, f::STATE_WORDS), flags, 0, 0, 0, 0, 0, 0];
+    w.extend_from_slice(&[texture, sampler, 0, 0, 0, 0]);
+    w
+}
+
+fn vertex(x: f32, y: f32, z: f32, rgba: u32, s: f32, t: f32) -> [u32; 9] {
+    [
+        x.to_bits(),
+        y.to_bits(),
+        z.to_bits(),
+        1f32.to_bits(),
+        rgba,
+        s.to_bits(),
+        t.to_bits(),
+        0,
+        1f32.to_bits(),
+    ]
+}
+
+fn raw() -> bool {
+    let (w, h) = (64u32, 48u32);
+    let s = with(|d| d.create_surface(w, h)).unwrap();
+    let mut words = vec![header(f::CLEAR, 7), 3];
+    words.extend([0.2f32, 0.4, 0.6, 1.0].map(f32::to_bits));
+    let depth = 0.25f64.to_bits();
+    words.extend([depth as u32, (depth >> 32) as u32]);
+    assert!(with(|d| d.submit(s, &words)), "clear submit");
+    let mut color = vec![0u8; (w * h * 4) as usize];
+    let mut z = vec![0u8; (w * h * 4) as usize];
+    with(|d| d.read(s, f::COLOR, &mut color));
+    with(|d| d.read(s, f::DEPTH, &mut z));
+    let bad_color = color
+        .chunks(4)
+        .filter(|p| p != &[153, 102, 51, 255])
+        .count();
+    let bad_depth = z
+        .chunks(4)
+        .filter(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]]) != 0.25)
+        .count();
+    println!(
+        "clear: {bad_color} wrong colors, {bad_depth} wrong depths; first {:?}",
+        &color[..4]
+    );
+    // Red triangle over the left half, depth test LESS at z = -0.8 (0.1).
+    let mut words = state(
+        15 << f::COLOR_MASK_SHIFT | f::DEPTH_TEST | f::DEPTH_WRITE | 1 << f::DEPTH_FUNC_SHIFT,
+        0,
+        0,
+    );
+    words.push(header(f::TRIANGLES, 27));
+    for v in [
+        vertex(-1., -1., -0.8, 0xff00_00ff, 0., 0.),
+        vertex(0., -1., -0.8, 0xff00_00ff, 0., 0.),
+        vertex(-1., 1., -0.8, 0xff00_00ff, 0., 0.),
+    ] {
+        words.extend(v);
+    }
+    assert!(with(|d| d.submit(s, &words)), "triangle submit");
+    with(|d| d.read(s, f::COLOR, &mut color));
+    with(|d| d.read(s, f::DEPTH, &mut z));
+    let px = |x: u32, y: u32| &color[((y * w + x) * 4) as usize..][..4];
+    let zd = |x: u32, y: u32| {
+        let p = &z[((y * w + x) * 4) as usize..][..4];
+        f32::from_le_bytes([p[0], p[1], p[2], p[3]])
+    };
+    println!(
+        "triangle: inside {:?} z {} / outside {:?} z {}",
+        px(4, 4),
+        zd(4, 4),
+        px(60, 40),
+        zd(60, 40)
+    );
+    // Color is linear and depth Y-tiled: a wrong tile or bit-6 swizzle
+    // moves the depth edge away from the color edge.
+    let mut mismatched = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let red = px(x, y) == [0, 0, 255, 255];
+            let near = (zd(x, y) - 0.1).abs() < 1e-6;
+            mismatched += usize::from(red != near);
+        }
+    }
+    println!("triangle: {mismatched} pixels where depth disagrees with color");
+    let ok = bad_color == 0
+        && bad_depth == 0
+        && mismatched == 0
+        && px(4, 4) == [0, 0, 255, 255]
+        && (zd(4, 4) - 0.1).abs() < 1e-6
+        && px(60, 40) == [153, 102, 51, 255]
+        && zd(60, 40) == 0.25;
+    with(|d| d.release_surface(s));
+    ok
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--direct") {
+        DIRECT.store(true, Ordering::Relaxed);
+        args.remove(1);
+    }
+    let ok = match args.get(1).map(String::as_str) {
+        Some("raw") => raw(),
+        Some("scenes") => scenes::run(args.get(2).map_or("/tmp/intel-frame", String::as_str)),
+        Some("bench") => scenes::bench(args.get(2).and_then(|n| n.parse().ok()).unwrap_or(100)),
+        _ => {
+            eprintln!("usage: intel-frame raw | scenes DIR | bench N");
+            false
+        }
+    };
+    let stats = with(|d| d.stats());
+    println!("{stats}");
+    let mut guard = DEVICE.lock().unwrap();
+    if let Some(Device::Direct(d)) = guard.0.as_mut() {
+        d.close();
+    }
+    std::process::exit(if ok { 0 } else { 1 });
+}

@@ -28,13 +28,16 @@ impl Sampler<'_> {
     }
 
     fn device_sampler(&self) -> u32 {
+        let o = self.obj;
+        // GL_CLAMP clamps coordinates to [0, 1]: nearest filtering reads
+        // the edge texel and only a linear footprint reaches the border
+        // (Mesa makes the same choice for Intel).
+        let nearest = o.min & 1 == 0 && o.mag != LINEAR;
         let wrap = |w: u32| match w {
             REPEAT => f::WRAP_REPEAT,
-            // The CPU samples transparent black outside a GL_CLAMP image.
-            CLAMP => f::WRAP_BORDER,
+            CLAMP if !nearest => f::WRAP_BORDER,
             _ => f::WRAP_EDGE,
         };
-        let o = self.obj;
         let mip = match o.min {
             0x2700 | 0x2701 => f::MIP_NEAREST,
             0x2702 | 0x2703 => f::MIP_LINEAR,

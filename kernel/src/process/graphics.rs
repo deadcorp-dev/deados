@@ -17,6 +17,88 @@ use deados_kernel::graphics::{
 pub(super) type Engine = Graphics<Pages>;
 pub(super) type Resources = gpu::Resources<Pages>;
 
+/// One retained-frame device (deados_abi::graphics::frame). Client bytes
+/// pass through the device's private staging or a plane's linear copy.
+trait FrameDevice {
+    fn create_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, w: u32, h: u32) -> Result<u32>;
+    fn release_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()>;
+    fn create_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, size: [u32; 3]) -> Result<u32>;
+    /// Width, height and staged rows per chunk of one level.
+    fn texture_level(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32) -> Result<(u32, u32, u32)>;
+    fn staging(&mut self, memory: &mut PhysicalMemory<'_>) -> Result<&mut [u8]>;
+    fn upload_rows(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32, rows: [u32; 2]) -> Result<()>;
+    fn release_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()>;
+    fn submit(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, count: usize) -> Result<()>;
+    fn plane(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32) -> Result<&mut [u8]>;
+    fn transfer(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32, to_device: bool) -> Result<()>;
+}
+
+impl FrameDevice for crate::drivers::virtgpu::Gpu {
+    fn create_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, w: u32, h: u32) -> Result<u32> {
+        self.frame_create_surface(memory, owner, w, h)
+    }
+    fn release_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()> {
+        self.frame_release_surface(memory, owner, id)
+    }
+    fn create_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, size: [u32; 3]) -> Result<u32> {
+        self.frame_create_texture(memory, owner, size)
+    }
+    fn texture_level(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32) -> Result<(u32, u32, u32)> {
+        self.frame_texture_level(memory, owner, id, level)
+    }
+    fn staging(&mut self, memory: &mut PhysicalMemory<'_>) -> Result<&mut [u8]> {
+        self.frame_staging(memory)
+    }
+    fn upload_rows(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32, rows: [u32; 2]) -> Result<()> {
+        self.frame_upload_rows(memory, owner, id, level, rows)
+    }
+    fn release_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()> {
+        self.frame_release_texture(memory, owner, id)
+    }
+    fn submit(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, count: usize) -> Result<()> {
+        self.frame_submit(memory, owner, surface, count)
+    }
+    fn plane(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32) -> Result<&mut [u8]> {
+        self.frame_plane(memory, owner, surface, plane)
+    }
+    fn transfer(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32, to_device: bool) -> Result<()> {
+        self.frame_transfer(memory, owner, surface, plane, to_device)
+    }
+}
+
+impl FrameDevice for crate::drivers::intel_bcs::Frames {
+    fn create_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, w: u32, h: u32) -> Result<u32> {
+        Self::create_surface(self, memory, owner, w, h)
+    }
+    fn release_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()> {
+        Self::release_surface(self, memory, owner, id)
+    }
+    fn create_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, size: [u32; 3]) -> Result<u32> {
+        Self::create_texture(self, memory, owner, size)
+    }
+    fn texture_level(&mut self, _: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32) -> Result<(u32, u32, u32)> {
+        Self::texture_level(self, owner, id, level)
+    }
+    fn staging(&mut self, _: &mut PhysicalMemory<'_>) -> Result<&mut [u8]> {
+        Ok(Self::staging(self))
+    }
+    fn upload_rows(&mut self, _: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32, rows: [u32; 2]) -> Result<()> {
+        Self::upload_rows(self, owner, id, level, rows)
+    }
+    fn release_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()> {
+        Self::release_texture(self, memory, owner, id)
+    }
+    fn submit(&mut self, _: &mut PhysicalMemory<'_>, owner: u32, surface: u32, count: usize) -> Result<()> {
+        Self::submit(self, owner, surface, count)
+    }
+    fn plane(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32) -> Result<&mut [u8]> {
+        Self::plane(self, memory, owner, surface, plane)
+    }
+    fn transfer(&mut self, _: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32, to_device: bool) -> Result<()> {
+        Self::transfer(self, owner, surface, plane, to_device)
+    }
+}
+
 /// Checkpoint only. Exercise the real frame allocator without giving the
 /// device a table, a user pointer or any of the test pages.
 pub(crate) fn check_gpu_memory(memory: &mut PhysicalMemory<'_>) -> Result<()> {
@@ -145,6 +227,9 @@ impl World {
             gpu.release_geometry(owner, None);
             gpu.release_image(owner, None);
             gpu.retire_frames(&mut self.memory, owner);
+        }
+        if let Some(frames) = self.display.intel_frames.as_mut() {
+            frames.retire(&mut self.memory, owner);
         }
         self.gpu.terminate(&mut self.memory, owner);
         let count = self.graphics.handle_count(owner);
@@ -490,13 +575,19 @@ impl World {
                 .display
                 .gpu
                 .as_ref()
-                .is_some_and(|gpu| gpu.supports_triangles());
+                .is_some_and(|gpu| gpu.supports_triangles())
+                || self.display.intel_frames.is_some();
             return Ok(if ready { f::MAX_SIDE } else { 0 });
         }
         // The BSP owns the display until this synchronous dispatch returns.
-        let mut gpu = self.display.gpu.take().ok_or(Error::Unsupported)?;
-        let result = self.frame_request(slot, code, words, &mut gpu);
-        self.display.gpu = Some(gpu);
+        if let Some(mut gpu) = self.display.gpu.take() {
+            let result = self.frame_request(slot, code, words, &mut gpu);
+            self.display.gpu = Some(gpu);
+            return result;
+        }
+        let mut frames = self.display.intel_frames.take().ok_or(Error::Unsupported)?;
+        let result = self.frame_request(slot, code, words, &mut frames);
+        self.display.intel_frames = Some(frames);
         result
     }
 
@@ -505,70 +596,70 @@ impl World {
         slot: usize,
         code: u64,
         words: &[u32],
-        gpu: &mut crate::drivers::virtgpu::Gpu,
+        gpu: &mut impl FrameDevice,
     ) -> Result<u32> {
         use op::frame as f;
         let owner = self.pids[slot];
         match (code, words) {
-            (f::CREATE_SURFACE, &[w, h]) => gpu.frame_create_surface(&mut self.memory, owner, w, h),
+            (f::CREATE_SURFACE, &[w, h]) => gpu.create_surface(&mut self.memory, owner, w, h),
             (f::RELEASE_SURFACE, &[id]) => gpu
-                .frame_release_surface(&mut self.memory, owner, id)
+                .release_surface(&mut self.memory, owner, id)
                 .map(|()| 0),
             (f::CREATE_TEXTURE, &[w, h, levels]) => {
-                gpu.frame_create_texture(&mut self.memory, owner, [w, h, levels])
+                gpu.create_texture(&mut self.memory, owner, [w, h, levels])
             }
             (f::UPLOAD_TEXTURE, &[id, level, lo, hi]) => {
-                let (w, h, rows) = gpu.frame_texture_level(&mut self.memory, owner, id, level)?;
+                let (w, h, rows) = gpu.texture_level(&mut self.memory, owner, id, level)?;
                 let address = pair(lo, hi);
                 let mut y = 0;
                 while y < h {
                     let n = rows.min(h - y);
                     let bytes = (w * n * 4) as usize;
-                    let staging = gpu.frame_staging(&mut self.memory)?;
+                    let staging = gpu.staging(&mut self.memory)?;
                     let offset = u64::from(y) * u64::from(w) * 4;
                     self.capture_user(slot, address + offset, &mut staging[..bytes])
                         .map_err(|_| Error::Access)?;
-                    gpu.frame_upload_rows(&mut self.memory, owner, id, level, [y, n])?;
+                    gpu.upload_rows(&mut self.memory, owner, id, level, [y, n])?;
                     y += n;
                 }
                 Ok(0)
             }
             (f::RELEASE_TEXTURE, &[id]) => gpu
-                .frame_release_texture(&mut self.memory, owner, id)
+                .release_texture(&mut self.memory, owner, id)
                 .map(|()| 0),
             (f::SUBMIT, &[surface, lo, hi, count]) => {
                 let count = count as usize;
                 if !(1..=f::MAX_WORDS).contains(&count) {
                     return Err(Error::InvalidParameter);
                 }
-                let staging = gpu.frame_staging(&mut self.memory)?;
+                let staging = gpu.staging(&mut self.memory)?;
                 self.capture_user(slot, pair(lo, hi), &mut staging[..count * 4])
                     .map_err(|_| Error::Access)?;
-                gpu.frame_submit(&mut self.memory, owner, surface, count)
+                gpu.submit(&mut self.memory, owner, surface, count)
                     .map(|()| 0)
             }
             (f::READ, &[surface, plane, lo, hi, bytes]) => {
                 let address = pair(lo, hi);
-                if gpu.frame_plane(&mut self.memory, owner, surface, plane)?.len() != bytes as usize {
+                if gpu.plane(&mut self.memory, owner, surface, plane)?.len() != bytes as usize {
                     return Err(Error::InvalidParameter);
                 }
                 self.prepare_user_write(slot, address, bytes.into())
                     .map_err(|_| Error::Access)?;
-                gpu.frame_transfer(&mut self.memory, owner, surface, plane, false)?;
-                let data = gpu.frame_plane(&mut self.memory, owner, surface, plane)?;
+                gpu.transfer(&mut self.memory, owner, surface, plane, false)?;
+                let data = gpu.plane(&mut self.memory, owner, surface, plane)?;
                 let space = self.task(slot).space.as_ref().unwrap();
                 crate::arch::physical::write_user(space, address, data)
                     .map_err(|_| Error::Access)?;
                 Ok(bytes)
             }
             (f::WRITE, &[surface, plane, lo, hi, bytes]) => {
-                let target = gpu.frame_plane(&mut self.memory, owner, surface, plane)?;
+                let target = gpu.plane(&mut self.memory, owner, surface, plane)?;
                 if target.len() != bytes as usize {
                     return Err(Error::InvalidParameter);
                 }
                 self.capture_user(slot, pair(lo, hi), target)
                     .map_err(|_| Error::Access)?;
-                gpu.frame_transfer(&mut self.memory, owner, surface, plane, true)
+                gpu.transfer(&mut self.memory, owner, surface, plane, true)
                     .map(|()| bytes)
             }
             // Direct presentation is not implemented. Callers read and blit.

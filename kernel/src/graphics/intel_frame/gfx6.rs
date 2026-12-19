@@ -1,0 +1,790 @@
+//! Sandy Bridge (graphics version 6) render-engine encoder for device
+//! frames. SNB PRM vol. 2 part 1 (3D pipeline), vol. 4 part 1 (shared
+//! functions). Layouts are cross-checked against Mesa's gen60.xml and the
+//! crocus driver (MIT), including its Sandy Bridge flush workarounds.
+//!
+//! The vertex shader is disabled: vertex fetch writes a VUE of header,
+//! clip position, color and STRQ, and the clipper, viewport transform and
+//! rasterizer run as fixed functions. One fixed SIMD16 fragment program per
+//! combine mode interpolates with the payload barycentrics.
+mod eu;
+pub mod ring;
+
+use super::{Batch, Object, Space};
+use crate::graphics::frame::{Command, State, half_bits};
+use deados_abi::graphics::frame as f;
+use eu::{Asm, g, m, null, scalar};
+
+/// Fragment program for combine mode i starts at i * PROGRAM_STRIDE.
+pub const PROGRAM_STRIDE: u32 = 1024;
+pub const PROGRAM_BYTES: usize = 8 * PROGRAM_STRIDE as usize;
+
+const B8G8R8A8_UNORM: u32 = 192;
+const R8G8B8A8_UNORM: u32 = 199;
+const R32G32B32A32_FLOAT: u32 = 0;
+const VERTEX_BYTES: u32 = (f::VERTEX_WORDS * 4) as u32;
+const TRIANGLE_WORDS: usize = 3 * f::VERTEX_WORDS;
+/// Words any state change can take, commands and state together.
+const STATE_BUDGET: usize = 192;
+/// Vertex buffer and primitive commands, plus vertex alignment.
+const DRAW_WORDS: usize = 11 + 16;
+
+const ONE: u32 = 0x3f80_0000;
+const HALF: u32 = 0x3f00_0000;
+
+// PIPE_CONTROL DW1 flags (SNB PRM vol. 2 part 1, 1.7.4).
+const DEPTH_FLUSH: u32 = 1;
+const SCOREBOARD: u32 = 1 << 1;
+const STATE_INVALIDATE: u32 = 1 << 2;
+const CONSTANT_INVALIDATE: u32 = 1 << 3;
+const VF_INVALIDATE: u32 = 1 << 4;
+const TEXTURE_INVALIDATE: u32 = 1 << 10;
+const INSTRUCTION_INVALIDATE: u32 = 1 << 11;
+const RT_FLUSH: u32 = 1 << 12;
+const DEPTH_STALL: u32 = 1 << 13;
+const WRITE_IMMEDIATE: u32 = 1 << 14;
+const TLB_INVALIDATE: u32 = 1 << 18;
+const CS_STALL: u32 = 1 << 20;
+
+// WM payload: R0 header, R1 subspan positions, R2:R5 perspective
+// barycentrics, then the plane setup for color (attribute 0) and STRQ.
+const BARY: u32 = 2;
+const SETUP: u32 = 6;
+const TEXEL: u32 = 20;
+const COLOR: u32 = 30;
+const TEMP: u32 = 40;
+
+/// Linear color rows. Render targets need 64-byte pitch alignment.
+pub fn color_pitch(width: u32) -> u32 {
+    (width * 4).next_multiple_of(64)
+}
+
+/// Y-major tiled D32_FLOAT: 128-byte by 32-row tiles.
+pub fn depth_pitch(width: u32) -> u32 {
+    (width * 4).next_multiple_of(128)
+}
+
+pub fn depth_rows(height: u32) -> u32 {
+    height.next_multiple_of(32)
+}
+
+/// Byte offset of byte `x` in row `y` of a Y-major tiled surface,
+/// before any bit-6 address swizzling.
+pub fn y_tiled(x: u32, y: u32, pitch: u32) -> u32 {
+    let tile = (y / 32) * (pitch / 128) + x / 128;
+    tile * 4096 + (x % 128 / 16) * 512 + (y % 32) * 16 + x % 16
+}
+
+/// Linear texture with every level in the MIPLAYOUT_BELOW arrangement,
+/// horizontal alignment 4 and vertical alignment 2 (SNB PRM vol. 1
+/// part 1, 2D surfaces; Mesa ISL's gfx4 2D layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub pitch: u32,
+    pub rows: u32,
+    pub origins: [[u32; 2]; f::MAX_LEVELS as usize],
+}
+
+impl Layout {
+    pub fn new(width: u32, height: u32, levels: u32) -> Self {
+        let size = |n: u32, l: u32| (n >> l).max(1);
+        let wa = |l| size(width, l).next_multiple_of(4);
+        let ha = |l| size(height, l).next_multiple_of(2);
+        let mut origins = [[0; 2]; f::MAX_LEVELS as usize];
+        let (mut x, mut y) = (0, 0);
+        let mut right = wa(0);
+        let mut bottom = ha(0);
+        for l in 1..levels {
+            if l - 1 == 1 {
+                x += wa(1);
+            } else {
+                y += ha(l - 1);
+            }
+            origins[l as usize] = [x, y];
+            right = right.max(x + wa(l));
+            bottom = bottom.max(y + ha(l));
+        }
+        Self {
+            pitch: (right * 4).next_multiple_of(64),
+            rows: bottom,
+            origins,
+        }
+    }
+
+    /// Byte offset of a level's first texel.
+    pub fn offset(&self, level: u32) -> u32 {
+        let [x, y] = self.origins[level as usize];
+        y * self.pitch + x * 4
+    }
+
+    pub fn bytes(&self) -> u32 {
+        self.pitch * self.rows
+    }
+}
+
+/// round(v * 255) for binary32 v in [0, 1], without the FPU.
+fn unorm8(bits: u32) -> u32 {
+    let e = (bits >> 23) & 255;
+    let shift = 150u32.saturating_sub(e);
+    if e == 0 || shift > 40 {
+        return 0;
+    }
+    let v = u64::from((bits & 0x7f_ffff) | 0x80_0000) * 255;
+    ((v + (1 << (shift - 1))) >> shift) as u32
+}
+
+/// Nearest binary32 for a binary64 in [0, 1]. Values below the binary32
+/// normal range become zero.
+fn narrow(lo: u32, hi: u32) -> u32 {
+    let bits = u64::from(hi) << 32 | u64::from(lo);
+    let e = ((bits >> 52) & 0x7ff) as i32 - 1023 + 127;
+    if e <= 0 {
+        return 0;
+    }
+    let mantissa = bits & ((1 << 52) - 1);
+    let mut r = (e as u64) << 23 | mantissa >> 29;
+    let rest = mantissa & ((1 << 29) - 1);
+    if rest > 1 << 28 || (rest == 1 << 28 && r & 1 != 0) {
+        r += 1;
+    }
+    r as u32
+}
+
+/// 2v for a finite binary32, saturating at the largest finite value.
+fn twice(bits: u32) -> u32 {
+    let sign = bits & 0x8000_0000;
+    match (bits >> 23) & 255 {
+        0 => sign | (bits & 0x7f_ffff) << 1,
+        254.. => sign | 0x7f7f_ffff,
+        _ => bits + (1 << 23),
+    }
+}
+
+/// num / den as binary32, rounded toward zero. Both are nonzero.
+fn ratio(num: u32, den: u32) -> u32 {
+    let q = (u64::from(num) << 32) / u64::from(den);
+    let top = 63 - q.leading_zeros();
+    let mantissa = if top >= 23 {
+        q >> (top - 23)
+    } else {
+        q << (23 - top)
+    };
+    (top + 127 - 32) << 23 | (mantissa as u32 & 0x7f_ffff)
+}
+
+/// Write the fixed fragment program for every combine mode.
+pub fn programs(out: &mut [u32]) {
+    let stride = PROGRAM_STRIDE as usize / 4;
+    for combine in 0..f::COMBINES {
+        let start = combine as usize * stride;
+        fragment(&mut Asm::new(&mut out[start..start + stride]), combine);
+    }
+}
+
+fn fragment(a: &mut Asm<'_>, combine: u32) {
+    let bary = g(BARY);
+    let color_setup = |c: u32| scalar(SETUP + c / 2, c % 2 * 4);
+    let texcoord = |c: u32| scalar(SETUP + 2 + c / 2, c % 2 * 4);
+    let texel = |c: u32| g(TEXEL + 2 * c);
+    let color = |c: u32| g(COLOR + 2 * c);
+    let out = |c: u32| m(2 + 2 * c);
+    let temp = g(TEMP);
+    if combine != f::COMBINE_COLOR {
+        // Perspective-correct S, T and Q, then TXP: U = S/Q, V = T/Q.
+        a.pln(false, g(10), texcoord(0), bary);
+        a.pln(false, g(12), texcoord(1), bary);
+        a.pln(false, g(14), texcoord(3), bary);
+        a.inv(16, 14);
+        a.mul(false, m(2), g(10), g(16));
+        a.mul(false, m(4), g(12), g(16));
+        a.send(eu::SAMPLER, g(TEXEL), 2, eu::SAMPLE);
+    }
+    if combine != f::COMBINE_REPLACE {
+        for c in 0..4 {
+            a.pln(true, color(c), color_setup(c), bary);
+        }
+    }
+    match combine {
+        f::COMBINE_COLOR => (0..4).for_each(|c| a.mov(false, out(c), color(c))),
+        f::COMBINE_MODULATE => (0..4).for_each(|c| a.mul(true, out(c), color(c), texel(c))),
+        f::COMBINE_REPLACE => (0..4).for_each(|c| a.mov(true, out(c), texel(c))),
+        f::COMBINE_REPLACE_RGB => {
+            (0..3).for_each(|c| a.mov(true, out(c), texel(c)));
+            a.mov(false, out(3), color(3));
+        }
+        f::COMBINE_REPLACE_ALPHA => {
+            (0..3).for_each(|c| a.mov(false, out(c), color(c)));
+            a.mov(true, out(3), texel(3));
+        }
+        f::COMBINE_DECAL => {
+            // Fragment + texel alpha * (texel - fragment).
+            for c in 0..3 {
+                a.add(false, temp, texel(c), color(c).neg());
+                a.mul(false, temp, temp, texel(3));
+                a.add(true, out(c), temp, color(c));
+            }
+            a.mov(false, out(3), color(3));
+        }
+        _ => {
+            // BLEND with a zero environment color: fragment * (1 - texel).
+            for c in 0..3 {
+                a.mul(false, temp, color(c), texel(c));
+                a.add(true, out(c), color(c), temp.neg());
+            }
+            a.mul(true, out(3), color(3), texel(3));
+        }
+    }
+    a.sendc(eu::RENDER, null(), 2, eu::WRITE);
+    a.pad();
+}
+
+/// The surface a submission renders to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub slot: u16,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A texture a STATE command names, resolved by the platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Texture {
+    pub slot: u16,
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+}
+
+/// Everything that selects the hardware pipeline for a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pipeline {
+    Draw(State, Option<Texture>),
+    /// Color and depth enables and the depth value for a full clear.
+    Clear(bool, bool, u32),
+}
+
+/// Packed state for one pipeline.
+struct Hardware {
+    blend: [u32; 2],
+    dsa: [u32; 3],
+    cc: [u32; 6],
+    combine: u32,
+    /// The program may discard pixels (alpha test).
+    kills: bool,
+    sampler: Option<(Texture, [u32; 4])>,
+    scissor: Option<[u32; 2]>,
+    /// Depth offset constant and scale.
+    offset: Option<[u32; 2]>,
+    /// The depth a full clear stores.
+    depth: Option<u32>,
+}
+
+impl Hardware {
+    fn clear(color: bool, depth: bool, value: u32) -> Self {
+        Self {
+            blend: [0, if color { 0 } else { 15 << 24 } | 3],
+            dsa: [0, 0, if depth { 1 << 31 | 1 << 26 } else { 0 }],
+            cc: [1, 0, 0, 0, 0, 0],
+            combine: f::COMBINE_COLOR,
+            kills: false,
+            sampler: None,
+            scissor: None,
+            offset: None,
+            depth: Some(value),
+        }
+    }
+
+    fn draw(s: &State, texture: Option<Texture>) -> Self {
+        let [sr, dr, sa, da, er, ea] = s.blend_terms();
+        let mut blend0 = 0;
+        if s.flags & f::BLEND != 0 {
+            // Mesa: MIN and MAX ignore the factors; program ONE.
+            let factor = |k: u32, e: u32| {
+                if e >= f::MIN {
+                    1
+                } else {
+                    BLEND_FACTOR[k as usize]
+                }
+            };
+            blend0 = 1 << 31
+                | 1 << 30
+                | er << 11
+                | factor(sr, er) << 5
+                | factor(dr, er)
+                | ea << 26
+                | factor(sa, ea) << 20
+                | factor(da, ea) << 15;
+        }
+        // Pre- and post-blend clamping to UNORM, then write disables.
+        let mask = s.color_mask();
+        let mut blend1 = 3
+            | u32::from(mask & 1 == 0) << 26
+            | u32::from(mask & 2 == 0) << 25
+            | u32::from(mask & 4 == 0) << 24
+            | u32::from(mask & 8 == 0) << 27;
+        let kills = s.flags & f::ALPHA_TEST != 0;
+        if kills {
+            blend1 |= 1 << 16 | intel_compare(s.alpha_func()) << 13;
+        }
+        let depth = if s.flags & f::DEPTH_TEST != 0 {
+            1 << 31
+                | intel_compare(s.depth_func()) << 27
+                | u32::from(s.flags & f::DEPTH_WRITE != 0) << 26
+        } else {
+            0
+        };
+        let [r, g, b, a] = s.blend_color;
+        let scissor = (s.flags & f::SCISSOR != 0).then(|| {
+            let [l, t, r, b] = s.scissor;
+            [l | t << 16, (r - 1) | (b - 1) << 16]
+        });
+        // GL polygon offset units are in minimum resolvable differences;
+        // crocus programs twice the units for SNB.
+        let offset = (s.flags & f::OFFSET != 0).then(|| [twice(s.offset[1]), s.offset[0]]);
+        let sampler = texture.map(|t| {
+            let wrap = |w: u32| [0, 2, 4][w as usize];
+            let min = s.sampler & f::MIN_LINEAR != 0;
+            let mag = s.sampler & f::MAG_LINEAR != 0;
+            let mip = [0, 1, 3][(s.sampler >> f::MIP_SHIFT) as usize];
+            // Address rounding for linear filters: U, V and R min at
+            // bits 17, 15 and 13, mag at 18, 16 and 14.
+            let rounding =
+                if min { 0b1_0101 << 13 } else { 0 } | if mag { 0b10_1010 << 13 } else { 0 };
+            let dw0 = 1 << 28
+                | u32::from(min != mag) << 27
+                | mip << 20
+                | u32::from(mag) << 17
+                | u32::from(min) << 14;
+            let dw1 = (t.levels - 1) << 6 << 12
+                | wrap(s.sampler & 3) << 6
+                | wrap((s.sampler >> 2) & 3) << 3
+                | 2;
+            (t, [dw0, dw1, 0, rounding])
+        });
+        Self {
+            blend: [blend0, blend1],
+            dsa: [0, 0, depth],
+            cc: [1, s.alpha_ref, r, g, b, a],
+            combine: s.combine(),
+            kills,
+            sampler,
+            scissor,
+            offset,
+            depth: None,
+        }
+    }
+}
+
+/// Translates one submission into batches. Hardware state is emitted
+/// lazily before each draw and again at the start of every batch.
+pub struct Encoder {
+    target: Target,
+    state: Option<(State, Option<Texture>)>,
+    emitted: Option<Pipeline>,
+    viewports: [u32; 3],
+    surface: u32,
+    border: u32,
+    pub batches: u32,
+    pub draws: u32,
+    pub vertices: u32,
+}
+
+const fn intel_compare(gl: u32) -> u32 {
+    // NEVER..ALWAYS in GL order to Intel's ALWAYS = 0, NEVER = 1, ...
+    (gl + 1) & 7
+}
+
+const BLEND_FACTOR: [u32; 15] = [
+    0x11, 1, 2, 0x12, 3, 0x13, 4, 0x14, 5, 0x15, 6, 7, 0x17, 8, 0x18,
+];
+
+impl Encoder {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            state: None,
+            emitted: None,
+            viewports: [0; 3],
+            surface: 0,
+            border: 0,
+            batches: 0,
+            draws: 0,
+            vertices: 0,
+        }
+    }
+
+    /// Select state for following triangles. The platform has resolved
+    /// the texture handle, if the combine mode samples one.
+    pub fn set_state(&mut self, state: State, texture: Option<Texture>) {
+        self.state = Some((state, texture));
+    }
+
+    fn pipe<S: Space>(&self, b: &mut Batch<'_, S>, flags: u32) {
+        b.cmd(&[0x7a00_0003, flags, 0, 0, 0]);
+    }
+
+    /// SNB: a PIPE_CONTROL with a nonzero post-sync operation must precede
+    /// any render-target flush, after a CS stall at the pixel scoreboard.
+    fn post_sync<S: Space>(&self, b: &mut Batch<'_, S>) {
+        self.pipe(b, CS_STALL | SCOREBOARD);
+        let at = b.cmd(&[0x7a00_0003, WRITE_IMMEDIATE, 0, 0, 0]);
+        b.reloc(at + 2, Object::Scratch, 0, true);
+        b.words[at + 2] |= 1 << 2; // DAT_GGTT
+    }
+
+    fn depth_stalls<S: Space>(&self, b: &mut Batch<'_, S>) {
+        self.pipe(b, DEPTH_STALL);
+        self.pipe(b, DEPTH_FLUSH);
+        self.pipe(b, DEPTH_STALL);
+    }
+
+    /// Start a batch: invalidate read caches, then program everything that
+    /// stays fixed for this target. None if the batch is too small.
+    pub fn begin<S: Space>(&mut self, b: &mut Batch<'_, S>) -> Option<()> {
+        if b.room() < 512 {
+            return None;
+        }
+        let Target {
+            slot,
+            width,
+            height,
+        } = self.target;
+        self.batches += 1;
+        self.emitted = None;
+        self.border = b.state(&[0; 16], 64);
+        // RENDER_SURFACE_STATE: 2D linear B8G8R8A8_UNORM.
+        let surface = b.alloc(6, 32);
+        b.words[surface] = 1 << 29 | B8G8R8A8_UNORM << 18;
+        b.reloc(surface + 1, Object::Color(slot), 0, true);
+        b.words[surface + 2] = (height - 1) << 19 | (width - 1) << 6;
+        b.words[surface + 3] = (color_pitch(width) - 1) << 3;
+        self.surface = (surface * 4) as u32;
+        // Viewport transform: y = -1 is the top row, z = -1 depth zero.
+        let (x, y) = (half_bits(width), half_bits(height));
+        let sf = b.state(&[x, y, HALF, x, y, HALF, 0, 0], 32);
+        // Mesa: no guard band on SNB with odd dimensions (GPU hangs).
+        let guard = if width % 2 != 0 || height % 2 != 0 {
+            [ONE, ONE]
+        } else {
+            [ratio(16384, width), ratio(16384, height)]
+        };
+        let neg = |v: u32| v | 0x8000_0000;
+        let clip = b.state(&[neg(guard[0]), guard[0], neg(guard[1]), guard[1]], 32);
+        let cc = b.state(&[0, ONE], 32);
+        self.viewports = [clip, sf, cc];
+
+        self.post_sync(b);
+        self.pipe(b, CS_STALL | RT_FLUSH | DEPTH_FLUSH);
+        // Translations may have changed since the last batch. As i915's
+        // gen6 invalidate: TLB and read caches with a stalled post-sync write.
+        let at = b.cmd(&[
+            0x7a00_0003,
+            CS_STALL
+                | WRITE_IMMEDIATE
+                | TLB_INVALIDATE
+                | STATE_INVALIDATE
+                | CONSTANT_INVALIDATE
+                | VF_INVALIDATE
+                | TEXTURE_INVALIDATE
+                | INSTRUCTION_INVALIDATE,
+            0,
+            0,
+            0,
+        ]);
+        b.reloc(at + 2, Object::Scratch, 0, true);
+        b.words[at + 2] |= 1 << 2; // DAT_GGTT
+        b.cmd(&[0x6904_0000]); // PIPELINE_SELECT 3D
+        let base = b.cmd(&[
+            0x6101_0008,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0xffff_f001,
+            0xffff_f001,
+            0xffff_f001,
+            0xffff_f001,
+        ]);
+        b.reloc(base + 2, Object::Batch, 1, false);
+        b.reloc(base + 3, Object::Batch, 1, false);
+        b.reloc(base + 5, Object::Programs, 1, false);
+        b.cmd(&[0x6102_0000, 0]); // STATE_SIP
+        b.cmd(&[0x790d_0001, 0, 0]); // MULTISAMPLE: one sample at the center
+        b.cmd(&[0x7818_0000, 1]); // SAMPLE_MASK
+        // 256 VS entries of 1024 bits: header, position, color, STRQ.
+        b.cmd(&[0x7805_0001, 256, 0]);
+        b.cmd(&[0x780d_1c02, clip, sf, cc]);
+        for header in [0x7815_0003, 0x7816_0003, 0x7817_0003] {
+            b.cmd(&[header, 0, 0, 0, 0]); // no push constants
+        }
+        b.cmd(&[0x7810_0004, 0, 0, 0, 0, 0]); // VS disabled
+        self.pipe(b, DEPTH_STALL | INSTRUCTION_INVALIDATE | STATE_INVALIDATE);
+        b.cmd(&[0x7811_0005, 0, 0, 0, 0, 0, 0]); // GS disabled
+        // Clip enabled with the OpenGL z range, guard band and viewport
+        // trivial rejection. Provoking vertices do not matter: color is
+        // always interpolated.
+        b.cmd(&[
+            0x7812_0002,
+            0,
+            1 << 31 | 1 << 28 | 1 << 27 | 1 << 26,
+            1 << 17 | 0x7ff << 6 | 1 << 5,
+        ]);
+        self.depth_stalls(b);
+        let depth = b.cmd(&[
+            0x7905_0005,
+            1 << 29 | 1 << 27 | 1 << 26 | 1 << 18 | (depth_pitch(width) - 1),
+            0,
+            (height - 1) << 19 | (width - 1) << 6,
+            0,
+            0,
+            0,
+        ]);
+        b.reloc(depth + 2, Object::Depth(slot), 0, true);
+        b.cmd(&[0x7910_0000, 0]); // CLEAR_PARAMS
+        b.cmd(&[0x7900_0002, 0, (height - 1) << 16 | (width - 1), 0]);
+        // VUE header zeros, then position, R8G8B8A8 color and STRQ.
+        let source = 0x1111_0000;
+        b.cmd(&[
+            0x7809_0007,
+            1 << 25 | R32G32B32A32_FLOAT << 16,
+            0x2222_0000,
+            1 << 25 | R32G32B32A32_FLOAT << 16,
+            source,
+            1 << 25 | R8G8B8A8_UNORM << 16 | 16,
+            source,
+            1 << 25 | R32G32B32A32_FLOAT << 16 | 20,
+            source,
+        ]);
+        Some(())
+    }
+
+    /// Flush render caches and terminate the batch.
+    pub fn end<S: Space>(&mut self, b: &mut Batch<'_, S>) {
+        self.post_sync(b);
+        self.pipe(b, CS_STALL | RT_FLUSH | DEPTH_FLUSH);
+        b.cmd(&[0x0500_0000]);
+        if b.head % 2 != 0 {
+            b.cmd(&[0]);
+        }
+    }
+
+    fn emit<S: Space>(&mut self, b: &mut Batch<'_, S>, pipeline: Pipeline) {
+        if self.emitted == Some(pipeline) {
+            return;
+        }
+        let h = match pipeline {
+            Pipeline::Draw(s, texture) => Hardware::draw(&s, texture),
+            Pipeline::Clear(color, depth, value) => Hardware::clear(color, depth, value),
+        };
+        let blend = b.state(&h.blend, 64);
+        let dsa = b.state(&h.dsa, 64);
+        let cc = b.state(&h.cc, 64);
+        b.cmd(&[0x780e_0002, blend | 1, dsa | 1, cc | 1]);
+        let mut table = [self.surface, 0];
+        if let Some((texture, mut sampler)) = h.sampler {
+            sampler[2] = self.border;
+            let sampler = b.state(&sampler, 32);
+            b.cmd(&[0x7802_1002, 0, 0, sampler]);
+            let layout = Layout::new(texture.width, texture.height, texture.levels);
+            let at = b.alloc(6, 32);
+            b.words[at] = 1 << 29 | R8G8B8A8_UNORM << 18;
+            b.reloc(at + 1, Object::Texture(texture.slot), 0, false);
+            b.words[at + 2] =
+                (texture.height - 1) << 19 | (texture.width - 1) << 6 | (texture.levels - 1) << 2;
+            b.words[at + 3] = (layout.pitch - 1) << 3;
+            table[1] = (at * 4) as u32;
+        }
+        let table = b.state(&table, 32);
+        b.cmd(&[0x7801_1002, 0, 0, table]);
+        if let Some(rect) = h.scissor {
+            let rect = b.state(&rect, 32);
+            b.cmd(&[0x780f_0000, rect]);
+        }
+        // A full clear stores one depth: m22 = 0 and m32 = value.
+        let sf_viewport = match h.depth {
+            Some(value) => {
+                let (x, y) = (half_bits(self.target.width), half_bits(self.target.height));
+                b.state(&[x, y, 0, x, y, value, 0, 0], 32)
+            }
+            None => self.viewports[1],
+        };
+        b.cmd(&[0x780d_0802, 0, sf_viewport, 0]);
+        let mut words = [0; 20];
+        words[0] = 0x7813_0012;
+        // Two smooth attributes after the VUE header and position.
+        words[1] = 2 << 22 | 1 << 11 | 1 << 4;
+        // Viewport transform, solid fill, no culling.
+        words[2] = 1 << 1 | u32::from(h.offset.is_some()) << 9;
+        words[3] = 1 << 29 | u32::from(h.scissor.is_some()) << 11;
+        words[4] = 2 << 29 | 1 << 27 | 2 << 25;
+        if let Some([units, factor]) = h.offset {
+            words[5] = units;
+            words[6] = factor;
+        }
+        b.cmd(&words);
+        let textured = h.combine != f::COMBINE_COLOR;
+        b.cmd(&[
+            0x7814_0007,
+            h.combine * PROGRAM_STRIDE,
+            u32::from(textured) << 27 | 2 << 18,
+            0,
+            SETUP << 16,
+            79 << 25 | u32::from(h.kills) << 22 | 1 << 19 | 1 << 1,
+            2 << 20 | 1 << 10,
+            0,
+            0,
+        ]);
+        self.emitted = Some(pipeline);
+    }
+
+    /// Copy vertices into the batch and draw them.
+    fn draw<S: Space>(&mut self, b: &mut Batch<'_, S>, data: &[u32]) {
+        let at = b.alloc(data.len(), 64);
+        b.words[at..at + data.len()].copy_from_slice(data);
+        let start = (at * 4) as u32;
+        let bytes = (data.len() * 4) as u32;
+        let vb = b.cmd(&[0x7808_0003, VERTEX_BYTES, 0, 0, 0]);
+        b.reloc(vb + 2, Object::Batch, start, false);
+        b.reloc(vb + 3, Object::Batch, start + bytes - 1, false);
+        let count = (data.len() / f::VERTEX_WORDS) as u32;
+        b.cmd(&[0x7b00_1004, count, 0, 1, 0, 0]);
+        self.draws += 1;
+        self.vertices += count;
+    }
+
+    /// Encode one command. Triangles take as many whole triangles as fit
+    /// and return the words used; None asks for a new batch first.
+    pub fn command<S: Space>(
+        &mut self,
+        b: &mut Batch<'_, S>,
+        command: &Command<'_>,
+    ) -> Option<usize> {
+        match *command {
+            Command::State(_) => Some(0),
+            Command::Clear {
+                buffers,
+                color,
+                depth,
+            } => {
+                if b.room() < STATE_BUDGET + DRAW_WORDS + TRIANGLE_WORDS {
+                    return None;
+                }
+                let value = narrow(depth[0], depth[1]);
+                self.emit(
+                    b,
+                    Pipeline::Clear(buffers & 1 != 0, buffers & 2 != 0, value),
+                );
+                let [r, g, bl, a] = color.map(unorm8);
+                let rgba = r | g << 8 | bl << 16 | a << 24;
+                // One triangle covering the viewport. Depth comes from m32.
+                let corner = |x: u32, y: u32| [x, y, 0, ONE, rgba, 0, 0, 0, 0];
+                let three = 0x4040_0000;
+                let minus = 0xbf80_0000;
+                let mut words = [0; TRIANGLE_WORDS];
+                for (i, v) in [
+                    corner(minus, minus),
+                    corner(three, minus),
+                    corner(minus, three),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    words[i * 9..i * 9 + 9].copy_from_slice(v);
+                }
+                self.draw(b, &words);
+                Some(0)
+            }
+            Command::Triangles(data) => {
+                // The decoder admits no triangles before a state.
+                let Some((state, texture)) = self.state else {
+                    return Some(data.len());
+                };
+                if state.flags & f::SCISSOR != 0 {
+                    let [l, t, r, bottom] = state.scissor;
+                    if l == r || t == bottom {
+                        return Some(data.len());
+                    }
+                }
+                let room = b.room().checked_sub(STATE_BUDGET + DRAW_WORDS)?;
+                let n = data.len().min(room / TRIANGLE_WORDS * TRIANGLE_WORDS);
+                if n == 0 {
+                    return None;
+                }
+                self.emit(b, Pipeline::Draw(state, texture));
+                self.draw(b, &data[..n]);
+                Some(n)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_helpers_match_the_fpu() {
+        for k in 0..=255u32 {
+            let v = k as f32 / 255.;
+            assert_eq!(unorm8(v.to_bits()), k, "{k}");
+        }
+        assert_eq!(unorm8(0.5f32.to_bits()), 128);
+        for d in [0.0f64, 1.0, 0.5, 0.25, 0.1, 0.999_999_9, 1e-30, 1. / 3.] {
+            let bits = d.to_bits();
+            assert_eq!(
+                narrow(bits as u32, (bits >> 32) as u32),
+                if d < f32::MIN_POSITIVE as f64 {
+                    0
+                } else {
+                    (d as f32).to_bits()
+                },
+                "{d}"
+            );
+        }
+        for v in [0.0f32, -1.0, 2.5, -0.001, 1e30] {
+            assert_eq!(twice(v.to_bits()), (2. * v).to_bits());
+        }
+        for (n, d) in [(16384, 1024), (16384, 768), (16384, 3), (16384, 2048)] {
+            let exact = n as f32 / d as f32;
+            let r = f32::from_bits(ratio(n, d));
+            assert!(r <= exact && exact - r <= exact * 1.2e-7, "{n}/{d}");
+        }
+    }
+
+    #[test]
+    fn mip_layout_follows_miplayout_below() {
+        let l = Layout::new(16, 8, 5);
+        assert_eq!(l.origins[..5], [[0, 0], [0, 8], [8, 8], [8, 10], [8, 12]]);
+        assert_eq!(l.rows, 14);
+        assert_eq!(l.pitch, 64);
+        let l = Layout::new(5, 3, 3);
+        // Level 1 is 2x1 (aligned 4x2), level 2 is 1x1.
+        assert_eq!(l.origins[..3], [[0, 0], [0, 4], [4, 4]]);
+        assert_eq!(l.rows, 6);
+    }
+
+    #[test]
+    fn y_tiles_are_column_major_oword_columns() {
+        assert_eq!(y_tiled(0, 0, 256), 0);
+        assert_eq!(y_tiled(16, 0, 256), 512);
+        assert_eq!(y_tiled(0, 1, 256), 16);
+        assert_eq!(y_tiled(128, 0, 256), 4096);
+        assert_eq!(y_tiled(0, 32, 256), 8192);
+    }
+
+    #[test]
+    fn every_program_fits_and_ends_the_thread() {
+        let mut out = [0u32; PROGRAM_BYTES / 4];
+        programs(&mut out);
+        for combine in 0..f::COMBINES as usize {
+            let words = &out[combine * 256..(combine + 1) * 256];
+            let sends = words
+                .chunks(4)
+                .filter(|i| i[0] & 0x7f == eu::SENDC && i[3] >> 31 != 0)
+                .count();
+            assert_eq!(sends, 1, "combine {combine}");
+            assert!(words[240..].iter().all(|&w| w == 0));
+        }
+    }
+}

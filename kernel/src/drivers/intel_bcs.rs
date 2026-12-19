@@ -16,7 +16,10 @@ use deados_kernel::{
     memory::PhysicalMemory,
 };
 
+mod frames;
 mod render;
+
+pub(crate) use frames::Frames;
 
 struct Port {
     registers: u64,
@@ -147,10 +150,11 @@ impl Bus for Port {
                     | 0x2209c
                     | 0x220c0
                     | 0x24080
-            ) || (reg % 4 == 0 && (0x240000..0x280000).contains(&reg))
+            ) || (reg % 4 == 0 && (0x240000..0x260000).contains(&reg))
         );
         // SAFETY: this write set excludes display registers, scanout
-        // PTEs and the entire CPU graphics aperture.
+        // PTEs, the entire CPU graphics aperture and the frame backend's
+        // translations from 384 MiB.
         unsafe { ((self.registers + u64::from(reg)) as *mut u32).write_volatile(value) }
     }
     fn ticks(&self) -> u64 {

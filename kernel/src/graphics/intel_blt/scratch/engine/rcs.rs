@@ -402,7 +402,7 @@ impl<B: Bus, M: Memory, const P: usize> Port<P> for Device<'_, B, M, P> {
         // boot path only, tolerate a stable out-of-range value on the
         // disabled empty ring. Never translate or restore that address.
         let initial = self.initial_status;
-        (initial == 0 || (initial >= LIMIT * PAGE && initial % PAGE == 0))
+        (initial == 0 || (initial >= super::super::LIMIT && initial % PAGE == 0))
             && self.read(Reg::Status) == initial
     }
 

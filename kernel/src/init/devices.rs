@@ -190,6 +190,12 @@ impl Devices {
                 base, inventory.function(video.pci), video.stolen, &mut dma, memory,
             ) };
             display_owner.install_blitter(result);
+            if display_owner.blitter_ready() {
+                // SAFETY: the same permanent BAR; the copy engine and the
+                // RCS checkpoint searched GGTT only below 384 MiB.
+                let frames = unsafe { crate::drivers::intel_bcs::Frames::start(base, memory) };
+                display_owner.install_frames(frames);
+            }
         } else {
             bootlog::line(format_args!("deados: Gen6 BLT skipped (no Intel panel owner)"));
             bootlog::line(format_args!("deados: Gen6 RCS skipped (no Intel panel owner)"));

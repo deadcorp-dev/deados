@@ -520,8 +520,9 @@ queued while presenting. WGL still needs a clean desktop at `EndPaint`.
 Other fixed-function OpenGL triangles, such as vertex arrays in games,
 use [retained device frames](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks):
 the host keeps color and depth between swaps, and each swap reads
-color back once. The frame interface is device independent, so another
-GPU driver can serve the same streams.
+color back once. The frame interface is device independent: the
+EliteBook's [Intel render engine](#gen6-retained-frames) serves the
+same streams.
 Use QEMU's [GL backend](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)
 with matching SDL and OpenGL modules and virglrenderer. The following
 launches a live guest from the repo root in Linux or Debian WSL.
@@ -752,8 +753,9 @@ PCI memory and bus mastering already enabled, direct DMA, an unused
 blitter and disabled render and video rings. It requests GT wake and
 checks the acknowledgment, thread state and register FIFO. The driver
 assumes exclusive ownership of the upper global GTT after firmware
-handoff. Between 256 and 512 MiB, beyond this board's graphics aperture,
-it looks for up to 1033 consecutive non-present entries. Six setup pages
+handoff. Between 256 and 384 MiB, beyond this board's graphics aperture,
+it looks for up to 1033 consecutive non-present entries. The range from
+384 to 512 MiB belongs to the [frame backend](#gen6-retained-frames). Six setup pages
 normally share a region between two untouched guards. If there is no
 eight-slot run, three separate four-slot runs can each hold two pages
 with their own guards. The pairs hold the ring and batch, the status
@@ -797,6 +799,38 @@ stay on the CPU. The first failed submission disables further attempts
 for the boot. There is no GPU reset or recovery from a hardware hang.
 See [verification notes](audits/gears.md).
 
+### Gen6 retained frames
+
+After the desktop copy probe and the render checkpoint pass, the kernel
+starts a third client of the GT for
+[retained device frames](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks).
+It owns the global GTT from 384 to 512 MiB for the rest of the boot.
+Every entry there maps a live frame object or a private scratch page.
+Firmware entries in that range are overwritten. The frame backend pins
+about 4.6 MiB at boot for its ring, status and scratch pages, shader
+programs, three 1 MiB batches and a 1 MiB staging buffer. Each surface
+adds a linear BGRA color plane and a Y-tiled 32-bit float depth plane,
+and each texture adds its mip chain. Reads and writes of a plane go
+through a linear copy sized for the largest plane used so far. The
+backend clears the ARB_MODE swizzle bit, so the render engine does not
+swizzle bit 6 of Y-tiled addresses.
+
+The render ring stays enabled only while frames use it. A submission
+takes the ring. Before any desktop copy or tile render, the display
+waits for the submitted frames, stops the ring and restores the ring
+start, head, tail and status page registers that the other render user
+left. Each call holds forcewake only while it runs. A timeout or page
+fault disables frames for the boot, and clients return to the CPU.
+There is no GPU reset.
+
+The pixel shader writes render targets with SENDC, which waits for the
+pixel scoreboard. With SEND, later threads could overwrite pixels before
+earlier overlapping primitives on the HD 3000.
+Search the kernel log for `Intel frames`. The backend passed
+[with i915 unbound under Linux](audits/graphics.md#intel-retained-frames-in-the-linux-lab-2026-12-19)
+on the EliteBook, and ioquake3's OpenGL 1 renderer ran on it under
+DeadOS there.
+
 ### Gen6 3D boot diagnostic
 
 **Stop at boot checkpoint** runs the [offscreen render test](audits/gears.md#render-ring-checkpoint-2026-12-16)
@@ -827,7 +861,7 @@ the private status page, ownership checks require its exact address.
 Both the original ten-page layout and the
 [sixteen-page layout](audits/gears.md#physical-single-submission-mesh-2026-12-16)
 passed on the EliteBook. The driver searches
-for two five-page ranges and three pairs in the upper GGTT. Each range
+for two five-page ranges and three pairs between 256 and 384 MiB. Each range
 also requires a non-present page on each side. The two large ranges
 hold color and depth with one mapped guard page each. The driver checks
 the unused three pages of each surface for stray writes on smaller draws.

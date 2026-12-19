@@ -75,6 +75,8 @@ pub(crate) struct Display {
     head: Head<Port>,
     pub(crate) gpu: Option<super::virtgpu::Gpu>,
     blitter: Option<super::intel_bcs::Blitter>,
+    /// Retained frames on the render engine, parked before the blitter runs.
+    pub(crate) intel_frames: Option<super::intel_bcs::Frames>,
     blt_status: Option<&'static str>,
     blt_frames: u64,
     blt_full: Option<(u32, u32)>,
@@ -115,6 +117,7 @@ impl Display {
             head,
             gpu,
             blitter: None,
+            intel_frames: None,
             blt_status: None,
             blt_frames: 0,
             blt_full: None,
@@ -141,6 +144,29 @@ impl Display {
         };
         super::bootlog::line(format_args!("deados: Gen6 BLT {status}"));
         self.blt_status = Some(status);
+    }
+
+    pub(crate) fn blitter_ready(&self) -> bool {
+        self.blitter.is_some()
+    }
+
+    pub(crate) fn install_frames(&mut self, result: Result<super::intel_bcs::Frames, &'static str>) {
+        match result {
+            Ok(frames) => {
+                self.intel_frames = Some(frames);
+                super::bootlog::line(format_args!("deados: Intel frames ready (GGTT 384-512 MiB, render ring parked)"));
+            }
+            Err(reason) => super::bootlog::line(format_args!("deados: Intel frames unavailable: {reason}")),
+        }
+    }
+
+    /// Give the render engine back before the copy engine or the tile
+    /// renderer runs. A ring that does not park keeps the blitter from
+    /// starting and is reported once by the blitter's ownership checks.
+    pub(super) fn park_frames(&mut self) {
+        if let Some(frames) = self.intel_frames.as_mut() {
+            let _ = frames.park();
+        }
     }
 
     fn retire_blitter(&mut self, reason: &'static str) {
@@ -530,6 +556,7 @@ impl Display {
     pub(crate) fn shutdown(&mut self, memory: &mut deados_kernel::memory::PhysicalMemory<'_>) -> bool {
         use core::fmt::Write;
         self.clear(0);
+        self.park_frames();
         let stopped = self.gpu.take().is_none_or(|gpu| gpu.stop(memory));
         let restored = self.head.stop();
         let stats = &self.stats;
@@ -590,6 +617,9 @@ impl Pixels for Display {
         }
         if self.buffered() {
             let (w, h) = self.dimensions();
+            if self.viewport.is_none() && self.blitter.is_some() {
+                self.park_frames();
+            }
             if self.viewport.is_none() && let Some(blitter) = self.blitter.as_mut() {
                 let rows = &mut self.rows[..h as usize];
                 match blitter.present(self.head.target(), self.back, rows) {

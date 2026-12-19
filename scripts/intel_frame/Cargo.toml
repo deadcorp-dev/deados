@@ -1,0 +1,16 @@
+[package]
+name = "intel-frame-lab"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Linux-only hardware lab, outside the kernel and user workspaces.
+[workspace]
+
+[dependencies]
+deados-abi = { path = "../../crates/abi" }
+deados-softgl = { path = "../../user/softgl" }
+
+[profile.release]
+debug = 1
