@@ -972,6 +972,54 @@ impl<'a, D: Block> TreeExfat<'a, D> {
         Ok(())
     }
 
+    /// ReplaceFile within one directory: `destination` takes the `backup`
+    /// name or is removed, `source` takes the destination's name and keeps
+    /// its creation time. Returns the source's new basic information.
+    pub fn replace_file(
+        &mut self,
+        source: u64,
+        destination: u64,
+        path: &[u16],
+        backup: Option<&[u16]>,
+    ) -> Result<Basic, Error> {
+        let (src, from, _) = self.location_of(source)?;
+        let (dst, to, _) = self.location_of(destination)?;
+        if from != to || Directory::child(src).is_some() || Directory::child(dst).is_some() {
+            return Err(Error::Unsupported);
+        }
+        let mut basic = src.file.entry.basic;
+        basic.times[0] = dst.file.entry.basic.times[0];
+        let Some(backup) = backup else {
+            self.rename(source, path, Some(destination))?;
+            self.set_basic(source, basic)?;
+            return Ok(basic);
+        };
+        let (parent, leaf) = split(backup);
+        let name = Name::new(leaf)?;
+        if self.resolve_directory(parent)?.directory != to {
+            return Err(Error::Unsupported);
+        }
+        if self.find_name(to, name)?.is_some() {
+            return Err(Error::Duplicate);
+        }
+        if !self.writer()?.room(4, 2) {
+            return Err(Error::Full);
+        }
+        self.rename(destination, backup, None)?;
+        if let Err(error) = self.rename(source, path, None) {
+            // Restore the destination's name; if even that fails, the
+            // namespace no longer matches the medium.
+            if self.rename(destination, path, None).is_err()
+                && let Some(w) = &mut self.writer
+            {
+                w.poisoned = true;
+            }
+            return Err(error);
+        }
+        self.set_basic(source, basic)?;
+        Ok(basic)
+    }
+
     pub fn set_basic(&mut self, id: u64, basic: Basic) -> Result<(), Error> {
         let (p, directory, _) = self.location_of(id)?;
         let g = self.geometry;

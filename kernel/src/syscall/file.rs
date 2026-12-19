@@ -370,6 +370,7 @@ fn lookup_expanded(
     }
     match world.files.lookup(None, path, insensitive) {
         Ok(node) => {
+            world.files.touch(node);
             // The resident node owns a single canonical spelling. For
             // hard links preserve which link was used by this open.
             if world.files.info(node).map_err(lookup_error)?.links > 1 {
@@ -431,6 +432,15 @@ fn spell_new(
     out[..name.len()].copy_from_slice(name);
     out[name.len()..len].copy_from_slice(leaf);
     Ok((len, true))
+}
+/// `spell_new` in place: on a writable on-demand volume, make the parent
+/// resident and use its canonical spelling. Returns whether it applied.
+fn respell(world: &mut World, name: &mut CapturedName) -> Result<bool, u32> {
+    let mut spelled = [0; 1024];
+    let (len, lazy) = spell_new(world, &name.path[..name.units], true, &mut spelled)?;
+    name.path[..len].copy_from_slice(&spelled[..len]);
+    name.units = len;
+    Ok(lazy)
 }
 /// A directory on an on-demand volume must be empty on disk to be deleted.
 fn require_empty(world: &mut World, node: Node<'static>) -> Result<(), u32> {
@@ -1549,15 +1559,34 @@ fn replace(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> 
             .map_err(|_| FAULT)?;
         resolve_name(world, slot, 0, 0x40, &text[..path.units as usize])
     };
-    let dest_name = capture(request.destination)?;
-    let src_name = capture(request.source)?;
-    let backup =
+    let mut dest_name = capture(request.destination)?;
+    let mut src_name = capture(request.source)?;
+    let mut backup =
         if request.backup.address == 0 && request.backup.units == 0 && request.backup.reserved == 0
         {
             None
         } else {
             Some(capture(request.backup)?)
         };
+    // On an on-demand volume the files and the backup's directory need not
+    // be resident yet.
+    let lazy = respell(world, &mut dest_name)?;
+    respell(world, &mut src_name)?;
+    if let Some(backup) = &mut backup {
+        respell(world, backup)?;
+    }
+    if lazy {
+        let mut canonical = [0; 512];
+        for name in [&dest_name, &src_name] {
+            lookup_expanded(world, &name.path[..name.units], true, &mut canonical)?;
+        }
+        if let Some(backup) = &backup {
+            match lookup_expanded(world, &backup.path[..backup.units], true, &mut canonical) {
+                Ok(_) | Err(0xc0000034) => {}
+                Err(status) => return Err(status),
+            }
+        }
+    }
     let destination = world
         .files
         .lookup(None, &dest_name.path[..dest_name.units], true)
@@ -1635,6 +1664,7 @@ fn replace(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> 
         .replace_file(
             source.identifier(),
             destination.identifier(),
+            &dest_name.path[..dest_name.units],
             backup.as_ref().map(|b| &b.path[..b.units]),
             old_backup.map(|n| n.identifier()),
         )

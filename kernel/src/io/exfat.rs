@@ -1845,6 +1845,62 @@ mod tests {
         );
     }
     #[test]
+    fn writable_tree_replaces_files_with_and_without_backup() {
+        let mut fs = writable(tree_image());
+        fs.create(&units("Prefs"), true, DIRECTORY).unwrap();
+        let old_basic = Basic {
+            times: [133_000_000_000_000_000; 4],
+            attributes: 0x20,
+        };
+        let target = fs
+            .create(&units("Prefs\\notes.ini"), false, old_basic)
+            .unwrap();
+        fs.replace_from(target, 3, old_basic, &mut &b"old"[..])
+            .unwrap();
+        let temp = fs
+            .create(&units("Prefs\\.deados-36-12345.tmp"), false, BASIC)
+            .unwrap();
+        fs.replace_from(temp, 3, BASIC, &mut &b"new"[..]).unwrap();
+        // An existing backup name refuses the replacement and changes nothing.
+        let taken = fs.create(&units("Prefs\\taken.bak"), false, BASIC).unwrap();
+        assert_eq!(
+            fs.replace_file(
+                temp,
+                target,
+                &units("Prefs\\notes.ini"),
+                Some(&units("Prefs\\taken.bak"))
+            ),
+            Err(Error::Duplicate)
+        );
+        let basic = fs
+            .replace_file(
+                temp,
+                target,
+                &units("Prefs\\notes.ini"),
+                Some(&units("Prefs\\.deados-36-12345.tmp.bak")),
+            )
+            .unwrap();
+        assert_eq!(basic.times[0], 133_000_000_000_000_000);
+        assert_eq!(basic.times[2], BASIC.times[2]);
+        // Without a backup the destination is removed.
+        let second = fs
+            .create(&units("Prefs\\second.tmp"), false, BASIC)
+            .unwrap();
+        fs.replace_from(second, 6, BASIC, &mut &b"newest"[..])
+            .unwrap();
+        fs.replace_file(second, temp, &units("Prefs\\notes.ini"), None)
+            .unwrap();
+        fs.remove(taken).unwrap();
+        let mut fs = checked(fs);
+        let notes = find(&mut fs, "prefs\\notes.ini").unwrap();
+        assert_eq!(contents(&mut fs, notes.id), b"newest");
+        assert_eq!(notes.basic.times[0], 133_000_000_000_000_000);
+        let backup = find(&mut fs, "prefs\\.deados-36-12345.tmp.bak").unwrap();
+        assert_eq!(contents(&mut fs, backup.id), b"old");
+        assert!(find(&mut fs, "prefs\\.deados-36-12345.tmp").is_none());
+        assert!(find(&mut fs, "prefs\\second.tmp").is_none());
+    }
+    #[test]
     fn writable_tree_renames_moves_and_removes_with_stable_ids() {
         let mut fs = writable(tree_image());
         let file = fs.create(&units("a.tmp"), false, BASIC).unwrap();

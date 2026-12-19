@@ -171,6 +171,10 @@ pub struct Volume<'a, const N: usize> {
     entries: [Option<Entry<'a>>; N],
     generations: [u64; N],
     free: [Option<Buffers<'a>>; N],
+    /// When each on-demand entry was last installed or found, so the
+    /// least recently used one is retired first.
+    used: [u64; N],
+    clock: u64,
 }
 // DOSFS and the boot namespace retain their ASCII contract. External
 // providers validate each component against their own disk format.
@@ -252,6 +256,8 @@ impl<'a, const N: usize> Volume<'a, N> {
             entries,
             generations: [1; N],
             free: core::array::from_fn(|_| None),
+            used: [0; N],
+            clock: 0,
         })
     }
     fn node(&self, index: usize) -> Node<'a> {
@@ -598,15 +604,25 @@ impl<'a, const N: usize> Volume<'a, N> {
     pub fn lazy_count(&self) -> usize {
         self.entries.iter().flatten().filter(|e| e.lazy).count()
     }
+    /// The least recently used on-demand entry that nothing holds open.
+    /// An operation that has just made a directory resident keeps it
+    /// while it installs the entries it needs below it.
     pub fn idle_lazy(&self) -> Option<Node<'a>> {
-        self.entries
-            .iter()
-            .position(|e| {
-                e.as_ref().is_some_and(|e| {
+        (0..N)
+            .filter(|&i| {
+                self.entries[i].as_ref().is_some_and(|e| {
                     e.lazy && e.descriptions == 0 && e.images == 0 && e.sections == 0
                 })
             })
+            .min_by_key(|&i| self.used[i])
             .map(|i| self.node(i))
+    }
+    /// Mark an on-demand entry as just used.
+    pub fn touch(&mut self, node: Node<'a>) {
+        if self.entry(node).is_ok_and(|e| e.lazy) {
+            self.clock += 1;
+            self.used[node.index] = self.clock;
+        }
     }
     pub fn retire_lazy(&mut self, node: Node<'a>) -> Result<(), Error> {
         if !self.is_lazy(node)? {
@@ -704,7 +720,9 @@ impl<'a, const N: usize> Volume<'a, N> {
             links: 1,
             id,
         });
-        Ok(self.node(index))
+        let node = self.node(index);
+        self.touch(node);
+        Ok(node)
     }
     /// Persistent entries are metadata only; their byte owner is the
     /// mounted-volume page cache. In-memory donations remain independent.
@@ -2136,6 +2154,41 @@ mod tests {
         volume.retire_lazy(first).unwrap();
         assert!(volume.lazy_node_by_id(17).is_none());
         assert!(volume.info(other).is_err());
+    }
+    #[test]
+    fn idle_lazy_retires_the_least_recently_used_entry() {
+        let root = [92, 82];
+        let (dir, file) = ([92, 82, 92, 68], [92, 82, 92, 65]);
+        let mut names = [[0; 8]; 3];
+        let mut volume = Volume::<4>::new(&root).unwrap();
+        for name in &mut names {
+            volume
+                .donate(Buffers {
+                    name,
+                    data: &mut [],
+                })
+                .unwrap();
+        }
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 32,
+        };
+        let d = volume
+            .install_lazy_read_only(&dir, Kind::Directory, basic, 0, 0, 17, 1)
+            .unwrap();
+        let f = volume
+            .install_lazy_read_only(&file, Kind::File, basic, 0, 8, 18, 1)
+            .unwrap();
+        assert!(volume.idle_lazy().unwrap().same_file(d));
+        volume.retire_lazy(d).unwrap();
+        // The directory made resident again takes the lowest free slot but
+        // is the most recently used entry.
+        let d = volume
+            .install_lazy_read_only(&dir, Kind::Directory, basic, 0, 0, 17, 1)
+            .unwrap();
+        assert!(volume.idle_lazy().unwrap().same_file(f));
+        volume.touch(f);
+        assert!(volume.idle_lazy().unwrap().same_file(d));
     }
 
     #[test]

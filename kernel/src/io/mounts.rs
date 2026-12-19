@@ -70,6 +70,7 @@ impl DataVolume {
             if node.identifier() != entry.id {
                 return Err(0xc0000185);
             }
+            files.touch(node);
             return Ok(Some((node, len)));
         }
         if let Some(node) = files.lazy_node_by_id(entry.id) {
@@ -88,6 +89,7 @@ impl DataVolume {
             {
                 return Err(0xc0000185);
             }
+            files.touch(node);
             return Ok(Some((node, len)));
         }
         // exFAT directories record their stream length; a namespace
@@ -1719,11 +1721,27 @@ impl Stores {
         &mut self,
         source: u64,
         destination: u64,
+        path: &[u16],
         backup: Option<&[u16]>,
         old: Option<u64>,
     ) -> Result<Basic, Error> {
         let (src, dst) = (letter_from_id(source), letter_from_id(destination));
         let backup_path = backup.map(volume_path).transpose()?.flatten();
+        if let (Some(i), Some(j)) = (src, dst)
+            && i == j
+            && old.is_none()
+            && let Filesystem::ExfatTree(v) = self.writable_fs(i)?
+        {
+            fn within(i: usize, p: &[u16]) -> Result<&[u16], Error> {
+                match volume_path(p)? {
+                    Some((k, name)) if k == i => Ok(name),
+                    _ => Err(Error::Unsupported),
+                }
+            }
+            let path = within(i, path)?;
+            let backup = backup.map(|b| within(i, b)).transpose()?;
+            return v.replace_file(source, destination, path, backup);
+        }
         match (src, dst, backup_path) {
             (Some(i), Some(j), Some((k, name))) if i == j && j == k && old.is_none() => {
                 self.writable_fs(i)?.replace_file(source, destination, name)

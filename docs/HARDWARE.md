@@ -1655,7 +1655,9 @@ whose allocation bitmap cannot be loaded, mounts read-only instead.
 
 Files and directories can be created, written, truncated, renamed or moved
 (including replacing an existing file), deleted and given new attributes
-and times; only empty directories can be removed. A write replaces the
+and times; only empty directories can be removed. ReplaceFileW works when
+the replacement, the replaced file and the backup name are in one
+directory, with or without a backup; an existing backup file is refused. A write replaces the
 whole file by copy-on-write, so files are limited to 32 MiB. New data
 takes one contiguous NoFatChain run where possible, otherwise up to 64
 runs linked in the FAT. A full directory takes the adjacent free cluster

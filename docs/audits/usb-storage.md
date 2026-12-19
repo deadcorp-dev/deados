@@ -1219,3 +1219,16 @@ seek-and-read loops were 1.5–1.8 times slower on the writable mount in
 three runs, but host variance between boots was similar in size. Files on
 a writable volume do not keep msvcrt read windows across seeks, which
 matches Windows. No hardware run has been made yet.
+
+Saving `D:\DeadSync\deadsync.ini` in Notepad then failed with error 3.
+Notepad writes a sibling temporary file and calls ReplaceFileW, which the
+exFAT tree did not support. It now renames the replaced file to the backup
+name, or removes it, and gives the replacement the old name and creation
+time. That alone did not fix the save. After DeadSync had scanned its
+folders, all 16 on-demand namespace nodes were in use. Eviction took the
+lowest idle slot, which was usually the directory the same call had just
+made resident, so the parent lookup failed with "path not found". Eviction
+now retires the least recently used idle node. A unit test fails with
+lowest-slot eviction and passes with the fix. A probe that repeats
+Notepad's save sequence after running DeadSync passed with and without a
+backup, and Notepad saved the file in QEMU.
