@@ -976,8 +976,8 @@ impl World {
         if !self.image_sources.has_slot() {
             return Err(8);
         }
-        let mut bitmap = [0u8; 256];
-        // Disk executable metadata discovery retains an 8 MiB input limit.
+        let mut bitmap = [0u8; 2048];
+        // Disk executable metadata discovery retains a 64 MiB input limit.
         // The normal 1 MiB arena is reused;
         // larger inputs borrow and return a temporary physical run.
         if info.linked && self.files.data(node).is_err() {

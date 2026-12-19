@@ -1742,6 +1742,60 @@ fn large_readonly_geometry_reconciles_mirrors_without_retaining_bitmap_or_readin
 }
 
 #[test]
+fn readonly_fat32_reads_fragmented_file_beyond_the_writable_limit() {
+    use crate::io::foreign::MAX_FILE_BYTES;
+    let (mut disk, layout, g, first, tail) = sparse_fat32(90_000);
+    g.write_fat(&mut disk, first, 0).unwrap();
+    g.write_fat(&mut disk, tail, 0).unwrap();
+    // Three runs: two long ones and a single cluster below them.
+    let length = MAX_FILE_BYTES + 1000;
+    let chain: Vec<u32> = (10..30_010).chain(50_000..85_537).chain([5]).collect();
+    assert_eq!(chain.len(), length.div_ceil(SECTOR));
+    for pair in chain.windows(2) {
+        g.write_fat(&mut disk, pair[0], pair[1]).unwrap();
+    }
+    g.write_fat(&mut disk, 5, g.mask()).unwrap();
+    for (logical, fill) in [(29_999, 1), (30_000, 2), (65_536, 3), (65_537, 4)] {
+        let at = g.sector(chain[logical]).unwrap();
+        disk.write(at, &[fill; SECTOR]).unwrap();
+    }
+    let mut dir = [0; SECTOR];
+    disk.read(g.sector(g.root_cluster).unwrap(), &mut dir)
+        .unwrap();
+    pw(&mut dir, 20, 0);
+    pw(&mut dir, 26, 10);
+    pd(&mut dir, 28, length as u32);
+    disk.write(g.sector(g.root_cluster).unwrap(), &dir).unwrap();
+
+    let mut storage = FatStorage::new();
+    let mut claims = std::vec![0; g.claim_bytes()];
+    let mut volume = ReadOnlyFat::mount(disk, layout, 68, &mut storage, &mut claims)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    let (entry, _) = volume
+        .lookup(
+            &"note.txt".encode_utf16().collect::<Vec<_>>(),
+            true,
+            &mut [0; 512],
+        )
+        .unwrap();
+    assert_eq!(entry.length, length);
+    let mut out = std::vec![0; 1000];
+    assert_eq!(
+        volume.read_at(entry.id, 29_999 * SECTOR + 500, &mut out),
+        Ok(1000)
+    );
+    assert_eq!(&out[..12], &[1; 12]);
+    assert_eq!(&out[12..524], &[2; 512]);
+    assert_eq!(&out[524..], &[0; 476]);
+    let end = 65_536 * SECTOR + 10;
+    assert_eq!(volume.read_at(entry.id, end, &mut out), Ok(length - end));
+    assert_eq!(&out[..502], &[3; 502]);
+    assert_eq!(&out[502..990], &[4; 488]);
+    assert_eq!(volume.read_at(entry.id, length, &mut out), Ok(0));
+}
+
+#[test]
 fn readonly_tree_reads_fragmented_nested_file_and_preserves_attributes() {
     let (disk, layout, _) = tree_fixture();
     let before = disk.0.clone();

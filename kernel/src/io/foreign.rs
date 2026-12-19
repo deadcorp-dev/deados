@@ -216,6 +216,9 @@ pub const CAPACITY: usize = 8 * 1024 * 1024;
 /// Upper bound for transfer snapshots and cache metadata. Only FAT32
 /// currently admits a file larger than the other foreign formats.
 pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound for a file on a read-only volume. Its cache index takes
+/// seven bytes per page in one physical run.
+pub const READ_ONLY_FILE_BYTES: usize = 16 << 30;
 pub const ID_BASE: u64 = 0xf000_0000_0000_0000;
 pub const MOUNT_PREFIX: [u16; 26] = deados_abi::ascii_wide("\\Device\\BootVolume\\Volumes");
 

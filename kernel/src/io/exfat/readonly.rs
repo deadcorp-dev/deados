@@ -3,12 +3,13 @@
 //! consult FAT entries for a NoFatChain stream; its bitmap owns the extent.
 use super::super::{
     foreign::{self, Entry, ID_BASE, Layout, LookupError, MOUNT_PREFIX, lookup_path},
-    storage::{Block, Error, SECTOR, read_bytes},
+    storage::{self, Block, Error, SECTOR, read_bytes},
 };
 use super::{DIR_ENTRY, Geometry, Parsed, bit, d, hash, parse_file, q, set_bit, verify_upcase, w};
 
 const DIRECTORY_BYTES: usize = 128 * 1024;
 const DIRECTORY_CHAIN: usize = DIRECTORY_BYTES / SECTOR;
+// Room for 8192 runs of one file stream.
 const FILE_CHAIN: usize = foreign::CAPACITY / SECTOR;
 
 const DIRECTORY_SLOTS: usize = DIRECTORY_BYTES / DIR_ENTRY;
@@ -98,7 +99,9 @@ pub struct ExfatReadStorage {
     directory: [u8; DIRECTORY_BYTES],
     directory_key: Option<Directory>,
     directory_length: usize,
+    /// The keyed file's chain as runs (see `storage::push_run`).
     chain: [u32; FILE_CHAIN],
+    runs: usize,
     key: Option<u64>,
 }
 impl ExfatReadStorage {
@@ -108,6 +111,7 @@ impl ExfatReadStorage {
             directory_key: None,
             directory_length: 0,
             chain: [0; FILE_CHAIN],
+            runs: 0,
             key: None,
         }
     }
@@ -697,10 +701,10 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
         }
         let length = f.file.entry.length;
         let g = self.geometry;
-        let count = length.div_ceil(g.bytes());
         if self.storage.key != Some(id) {
             self.storage.key = None;
-            let mut n = 0;
+            let (mut n, mut runs) = (0, 0);
+            let chain = &mut self.storage.chain;
             walk_known(
                 &mut self.device,
                 g,
@@ -708,11 +712,12 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
                 length,
                 f.contiguous,
                 |cluster| {
-                    *self.storage.chain.get_mut(n).ok_or(Error::Full)? = cluster;
+                    storage::push_run(chain, &mut runs, n, cluster)?;
                     n += 1;
                     Ok(())
                 },
             )?;
+            self.storage.runs = runs;
             self.storage.key = Some(id);
         }
         let result = action(length, &mut |offset, output| {
@@ -724,10 +729,11 @@ impl<'a, D: Block> ReadOnlyExfat<'a, D> {
             }
             let valid = f.valid.saturating_sub(offset).min(output.len());
             if valid != 0 {
-                read_chain(
+                storage::read_runs(
                     &mut self.device,
-                    g,
-                    &self.storage.chain[..count],
+                    &self.storage.chain[..2 * self.storage.runs],
+                    g.bytes(),
+                    |cluster| g.lba(cluster),
                     offset,
                     &mut output[..valid],
                 )?;

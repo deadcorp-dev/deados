@@ -1071,3 +1071,55 @@ ignored. The release reused unchanged resource objects. Coverage was
 limited to QEMU/KVM xHCI and disposable disks. No physical device or
 removal during a drag was tested. The drag test ISO SHA-256 was
 `694E206B3EC39F4D8656BB63DB987C67211496EA9FFDACC766EC47FD3FA9A9AD`.
+
+## Large files on read-only volumes, 2026-12-19
+
+Read-only FAT and exFAT volumes now admit regular files beyond the
+writable limits. Two new kernel tests read across run boundaries and up
+to the end of a fragmented 32 MiB + 1000-byte FAT32 file and a FAT-linked
+9 MiB exFAT stream; all 687 kernel library tests passed.
+
+QEMU (KVM, VirtIO block) attached a 2.5 GiB whole-device FAT32 image
+holding Warcraft III and ioquake3. Before the change the log showed
+`disk D: format=Fat32 ... mounted=false`; afterwards the writable mount
+refused the large files and the volume mounted read-only
+(`mounted=true writable=false`). From D:, Warcraft III loaded its 14.8 MB
+`game.dll` through large-image staging and reached the main menu, and
+ioquake3 entered q3dm1, after several minutes of small reads. Warcraft III
+reported "Unable to initialize base sound services" twice from this
+image but not from the boot volume with the same build; the cause is
+unknown.
+
+A 1.6 GB MBR image with one type 07 exFAT partition, made on Linux with
+exfat-utils 1.4.0 and 128 KiB clusters, mounted as a read-only partition
+D:. Warcraft III reached its main menu from it without the sound
+message. DeadSync v0.6.1743 (54.4 MB executable) loaded from the FAT32
+image once the disk executable limit was raised to 64 MiB, created its
+windows and exited with status 0 without showing them; that was not
+investigated further.
+
+On the EliteBook's 60 GiB exFAT partition (also 128 KiB clusters) D:
+first did not appear: the boot sector's VolumeFlags still had
+VolumeDirty set from a Linux FUSE mount that was not unmounted, and
+admission refuses a dirty volume. A clean Linux mount and unmount cleared
+the flag. D: then mounted, but every folder open failed with Windows
+error 8, and ioquake3 reported missing paks. exFAT records a directory's
+stream length (one cluster here), and the namespace refused a lazy
+directory node with a nonzero length and no allocation as
+STATUS_INSUFFICIENT_RESOURCES. Direct file paths still worked, which is
+why the earlier Warcraft III run passed. Lazy directories now enter the
+namespace with length zero. In QEMU with a byte-identical copy of that
+partition, the previous build showed the same ioquake3 failure and
+`Could not open d:\War3. (Windows error 8)`; with the fix, `dir d:\War3`
+and `dir d:\ioquake3\baseq3` list their contents, and ioquake3 starts
+from D: and plays its intro. The Run box still cannot open a folder on
+any drive (error 1155), because the shipped registry has no
+`Folder\shell\open\command` association.
+
+A single read request was still limited to one 32 MiB snapshot and
+failed with STATUS_INSUFFICIENT_RESOURCES above that. Larger reads now
+move in successive snapshots of at most 32 MiB. A scratch probe on a
+96 MiB whole-device FAT32 image (read-only through the fallback) read
+3 bytes, then 41,943,140 bytes in one `ReadFile` from a 48 MiB patterned
+file, and compared every byte. The previous build failed that read with
+Windows error 8; the new build returned the full count with no mismatch.

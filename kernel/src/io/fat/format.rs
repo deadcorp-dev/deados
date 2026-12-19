@@ -449,23 +449,50 @@ impl<'a, D: Block> Reader<'a, D> {
         output: &mut [u32],
         mut visit: impl FnMut(u32) -> Result<(), Error>,
     ) -> Result<usize, Error> {
+        self.walk(start, output.len(), |i, cluster| {
+            visit(cluster)?;
+            output[i] = cluster;
+            Ok(())
+        })?
+        .ok_or(Error::Unsupported)
+    }
+    /// Visit at most `bound` clusters of a chain in order. None when the
+    /// chain continues past the bound.
+    pub fn walk(
+        &mut self,
+        start: u32,
+        bound: usize,
+        mut visit: impl FnMut(usize, u32) -> Result<(), Error>,
+    ) -> Result<Option<usize>, Error> {
         if start == 0 {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let mut current = start;
-        for (i, slot) in output.iter_mut().enumerate() {
+        for i in 0..bound {
             if !self.geometry.cluster(current) {
                 return Err(Error::Corrupt);
             }
-            visit(current)?;
-            *slot = current;
+            visit(i, current)?;
             let next = self.entry(current)?;
             if self.geometry.end(next) {
-                return Ok(i + 1);
+                return Ok(Some(i + 1));
             }
             current = next;
         }
-        Err(Error::Unsupported)
+        Ok(None)
+    }
+    /// Store a chain of exactly `count` clusters as physically contiguous
+    /// runs: pairs of the logical cluster count at each run's end and the
+    /// run's first cluster. Returns the number of runs.
+    pub fn runs(&mut self, start: u32, count: usize, output: &mut [u32]) -> Result<usize, Error> {
+        let mut runs = 0;
+        let walked = self.walk(start, count, |i, cluster| {
+            super::super::storage::push_run(output, &mut runs, i, cluster)
+        })?;
+        if walked != Some(count) {
+            return Err(Error::Corrupt);
+        }
+        Ok(runs)
     }
 }
 

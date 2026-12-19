@@ -313,6 +313,78 @@ pub fn read_old_extent(
     )
 }
 
+/// Append cluster `index` of a chain to runs of physically contiguous
+/// clusters. Runs are pairs of the logical cluster count at the run's end
+/// and its first cluster; `used` counts runs. Unsupported when full.
+pub fn push_run(
+    runs: &mut [u32],
+    used: &mut usize,
+    index: usize,
+    cluster: u32,
+) -> Result<(), Error> {
+    let end = u32::try_from(index + 1).map_err(|_| Error::Unsupported)?;
+    if let Some(r) = used.checked_sub(1) {
+        let (last, first) = (runs[2 * r], runs[2 * r + 1]);
+        if last + 1 == end && first.checked_add(last - prior_end(runs, r)) == Some(cluster) {
+            runs[2 * r] = end;
+            return Ok(());
+        }
+    }
+    let pair = runs
+        .get_mut(2 * *used..2 * *used + 2)
+        .ok_or(Error::Unsupported)?;
+    pair.copy_from_slice(&[end, cluster]);
+    *used += 1;
+    Ok(())
+}
+
+fn prior_end(runs: &[u32], run: usize) -> u32 {
+    if run == 0 { 0 } else { runs[2 * run - 2] }
+}
+
+/// Read `output.len()` bytes at `offset` of a chain stored by `push_run`.
+/// `lba` maps and checks a cluster; each piece of a run is one read.
+pub fn read_runs(
+    device: &mut impl Block,
+    runs: &[u32],
+    cluster_bytes: usize,
+    lba: impl Fn(u32) -> Result<u64, Error>,
+    offset: usize,
+    output: &mut [u8],
+) -> Result<(), Error> {
+    let total = runs.len().checked_sub(2).map_or(0, |i| runs[i] as usize);
+    if offset
+        .checked_add(output.len())
+        .is_none_or(|end| end > total * cluster_bytes)
+    {
+        return Err(Error::Range);
+    }
+    let mut done = 0;
+    while done < output.len() {
+        let position = offset + done;
+        let (cluster, within) = (position / cluster_bytes, position % cluster_bytes);
+        // The first run whose end lies past the cluster.
+        let (mut run, mut high) = (0, runs.len() / 2);
+        while run < high {
+            let middle = (run + high) / 2;
+            if runs[2 * middle] as usize <= cluster {
+                run = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let first = runs[2 * run + 1] + (cluster - prior_end(runs, run) as usize) as u32;
+        let available = (runs[2 * run] as usize - cluster) * cluster_bytes - within;
+        let chunk = available.min(output.len() - done);
+        // The piece's last cluster must lie on the volume as well.
+        lba(first + ((within + chunk - 1) / cluster_bytes) as u32)?;
+        let at = lba(first)? * SECTOR as u64 + within as u64;
+        read_bytes(device, at, &mut output[done..done + chunk])?;
+        done += chunk;
+    }
+    Ok(())
+}
+
 /// Read an exact byte range from the transport, including unaligned first
 /// and final sectors. Filesystem owners must first admit the file extent.
 /// A failed transport read never reports a successful short transfer.

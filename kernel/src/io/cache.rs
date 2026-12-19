@@ -87,8 +87,12 @@ struct Index<const N: usize> {
     frames: [u16; N],
     touched: [bool; N],
 }
+/// A file-sized index in one physical run: stamps, then frames, then
+/// touched bits. Writable files keep room for the writable limit.
 struct Extended {
-    index: &'static mut Index<PAGES>,
+    stamps: &'static mut [u32],
+    frames: &'static mut [u16],
+    touched: &'static mut [bool],
     run: FrameRun,
 }
 struct Record {
@@ -97,6 +101,10 @@ struct Record {
     small: Index<SMALL>,
     large: Option<Extended>,
     resident: usize,
+    /// Pages carry stamps from registration. Read-only volume files skip
+    /// them: the kernel owns that media exclusively and never writes it,
+    /// so registration need not read the whole file first.
+    checked: bool,
 }
 impl Record {
     const fn new() -> Self {
@@ -110,30 +118,48 @@ impl Record {
             },
             large: None,
             resident: 0,
+            checked: true,
         }
     }
 
-    fn reserve(&mut self, length: usize, memory: &mut PhysicalMemory<'_>) -> Result<(), Error> {
-        if length > foreign::MAX_FILE_BYTES {
+    fn reserve(
+        &mut self,
+        length: usize,
+        limit: usize,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> Result<(), Error> {
+        let needed = length.div_ceil(PAGE);
+        if length > limit || self.large.as_ref().is_some_and(|l| l.frames.len() < needed) {
             return Err(Error::Range);
         }
         if length <= fs::CAPACITY || self.large.is_some() {
             return Ok(());
         }
-        let pages = core::mem::size_of::<Index<PAGES>>().div_ceil(PAGE);
+        let n = PAGES.max(needed);
+        let pages = (7 * n).div_ceil(PAGE);
         let run = memory.allocate_run(pages).map_err(|_| Error::Full)?;
-        // SAFETY: this exclusive page-aligned RAM run covers one Index.
-        // Zero initializes all integer and bool elements. The reference
-        // is private to the record and ends before returning the run.
-        let index = unsafe {
-            let ptr = physical::window::<Index<PAGES>>(run.address());
-            core::ptr::write_bytes(ptr, 0, 1);
-            &mut *ptr
+        // SAFETY: this exclusive page-aligned RAM run holds 4n stamp bytes,
+        // 2n frame bytes and n touched bytes, each suitably aligned. Zero
+        // initializes every element. The slices are private to the record
+        // and end before `trim` returns the run.
+        let (stamps, frames, touched) = unsafe {
+            let base = physical::window::<u8>(run.address());
+            core::ptr::write_bytes(base, 0, pages * PAGE);
+            (
+                core::slice::from_raw_parts_mut(base.cast::<u32>(), n),
+                core::slice::from_raw_parts_mut(base.add(4 * n).cast::<u16>(), n),
+                core::slice::from_raw_parts_mut(base.add(6 * n).cast::<bool>(), n),
+            )
         };
-        index.stamps[..SMALL].copy_from_slice(&self.small.stamps);
-        index.frames[..SMALL].copy_from_slice(&self.small.frames);
-        index.touched[..SMALL].copy_from_slice(&self.small.touched);
-        self.large = Some(Extended { index, run });
+        stamps[..SMALL].copy_from_slice(&self.small.stamps);
+        frames[..SMALL].copy_from_slice(&self.small.frames);
+        touched[..SMALL].copy_from_slice(&self.small.touched);
+        self.large = Some(Extended {
+            stamps,
+            frames,
+            touched,
+            run,
+        });
         Ok(())
     }
 
@@ -141,12 +167,17 @@ impl Record {
     // all resident pages outside the retained range.
     fn trim(&mut self, memory: &mut PhysicalMemory<'_>) {
         if self.length <= fs::CAPACITY
-            && let Some(Extended { index, run }) = self.large.take()
+            && let Some(Extended {
+                stamps,
+                frames,
+                touched,
+                run,
+            }) = self.large.take()
         {
-            assert!(index.frames[SMALL..].iter().all(|&slot| slot == 0));
-            self.small.stamps.copy_from_slice(&index.stamps[..SMALL]);
-            self.small.frames.copy_from_slice(&index.frames[..SMALL]);
-            self.small.touched.copy_from_slice(&index.touched[..SMALL]);
+            assert!(frames[SMALL..].iter().all(|&slot| slot == 0));
+            self.small.stamps.copy_from_slice(&stamps[..SMALL]);
+            self.small.frames.copy_from_slice(&frames[..SMALL]);
+            self.small.touched.copy_from_slice(&touched[..SMALL]);
             memory.release_run(run).expect("retire file cache index");
         }
     }
@@ -155,40 +186,41 @@ impl Record {
         assert_eq!(self.resident, 0);
         self.node = None;
         self.length = 0;
+        self.checked = true;
         self.trim(memory);
     }
 
     fn frames(&self) -> &[u16] {
         match &self.large {
-            Some(large) => &large.index.frames,
+            Some(large) => &large.frames[..],
             None => &self.small.frames,
         }
     }
 
     fn frames_mut(&mut self) -> &mut [u16] {
         match &mut self.large {
-            Some(large) => &mut large.index.frames,
+            Some(large) => &mut large.frames[..],
             None => &mut self.small.frames,
         }
     }
 
     fn touched_mut(&mut self) -> &mut [bool] {
         match &mut self.large {
-            Some(large) => &mut large.index.touched,
+            Some(large) => &mut large.touched[..],
             None => &mut self.small.touched,
         }
     }
 
     fn stamps(&self) -> &[u32] {
         match &self.large {
-            Some(large) => &large.index.stamps,
+            Some(large) => &large.stamps[..],
             None => &self.small.stamps,
         }
     }
 
     fn stamps_mut(&mut self) -> &mut [u32] {
         match &mut self.large {
-            Some(large) => &mut large.index.stamps,
+            Some(large) => &mut large.stamps[..],
             None => &mut self.small.stamps,
         }
     }
@@ -260,15 +292,35 @@ impl Record {
         if count == 0 {
             return Err(Error::Range);
         }
-        deados_kernel::io::storage::read_checked_page(
-            self.stamps()[page],
-            &mut output[..count],
-            |out| {
-                read(page * PAGE, out)?;
-                Ok(out.len())
-            },
-        )?;
+        self.read_pages(page, &mut output[..count], |out| {
+            read(page * PAGE, out)?;
+            Ok(out.len())
+        })?;
         Ok(count)
+    }
+    /// Read whole pages from disk, checking their stamps when the record
+    /// has them.
+    fn read_pages(
+        &self,
+        first: usize,
+        output: &mut [u8],
+        fetch: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<(), Error> {
+        let pages = output.len().div_ceil(PAGE);
+        if self.checked {
+            let stamps = self
+                .stamps()
+                .get(first..first + pages)
+                .ok_or(Error::Range)?;
+            return read_checked_pages(stamps, output, fetch);
+        }
+        if output.is_empty() || pages > READ_GROUP_PAGES {
+            return Err(Error::Range);
+        }
+        if fetch(output)? != output.len() {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
     }
     fn cold_run(&self, first: usize, end: usize) -> usize {
         self.frames()[first..end.min(first + READ_GROUP_PAGES)]
@@ -293,7 +345,7 @@ impl Record {
         let offset = first * PAGE;
         let count = (self.length - offset).min(pages * PAGE);
         let out = output.get_mut(..count).ok_or(Error::Range)?;
-        read_checked_pages(&self.stamps()[first..first + pages], out, |out| {
+        self.read_pages(first, out, |out| {
             read(offset, out)?;
             Ok(out.len())
         })?;
@@ -310,11 +362,9 @@ impl Record {
             return Err(Error::Range);
         }
         let node = self.node.ok_or(Error::Missing)?;
-        deados_kernel::io::storage::read_checked_page(
-            self.stamps()[page],
-            &mut output[..count],
-            |out| store.read_file_at(node.identifier(), page * PAGE, out),
-        )?;
+        self.read_pages(page, &mut output[..count], |out| {
+            store.read_file_at(node.identifier(), page * PAGE, out)
+        })?;
         Ok(count)
     }
     fn disk_range(
@@ -442,7 +492,7 @@ impl Cache {
             .iter_mut()
             .find(|r| r.node.is_none())
             .ok_or(Error::Full)?;
-        record.reserve(length, memory)?;
+        record.reserve(length, foreign::MAX_FILE_BYTES, memory)?;
         let mut group = [0; GROUP];
         for at in (0..length).step_by(GROUP) {
             let count = (length - at).min(GROUP);
@@ -456,6 +506,28 @@ impl Cache {
         }
         record.length = length;
         record.node = Some(node);
+        Ok(())
+    }
+    /// Register a file of a read-only volume. Its pages are read on demand
+    /// and carry no stamps, so registration reads no file data.
+    pub(crate) fn register_read_only(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        node: Node<'static>,
+        length: usize,
+    ) -> Result<(), Error> {
+        if length > foreign::READ_ONLY_FILE_BYTES {
+            return Err(Error::Full);
+        }
+        let record = self
+            .records
+            .iter_mut()
+            .find(|r| r.node.is_none())
+            .ok_or(Error::Full)?;
+        record.reserve(length, foreign::READ_ONLY_FILE_BYTES, memory)?;
+        record.length = length;
+        record.node = Some(node);
+        record.checked = false;
         Ok(())
     }
     pub(crate) fn registered(&self, node: Node<'static>) -> bool {
@@ -791,7 +863,8 @@ impl Cache {
         if cold && !linked {
             return Err(0xc0000185);
         }
-        rec.reserve(size, memory).map_err(|_| NO_MEMORY)?;
+        rec.reserve(size, foreign::MAX_FILE_BYTES, memory)
+            .map_err(|_| NO_MEMORY)?;
         let length = rec.length;
         let mut fill =
             |actual: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>| {
@@ -863,7 +936,9 @@ impl Cache {
         let index = self.record_index(node).expect("prepared cache record");
         let record = &mut self.records[index];
         let pool = &mut *self.pool;
-        record.reserve(size, memory).map_err(|_| NO_MEMORY)?;
+        record
+            .reserve(size, foreign::MAX_FILE_BYTES, memory)
+            .map_err(|_| NO_MEMORY)?;
         let (stamps, changed, disk_bytes) = {
             let mut source = EditSource {
                 record,

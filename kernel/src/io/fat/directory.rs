@@ -567,7 +567,8 @@ impl Root {
             let first = first_cluster(raw, g)?;
             let length = d(raw, 28) as usize;
             let directory = raw[11] & 16 != 0;
-            if length > g.format.file_limit()
+            // Read-only volumes admit any length the entry can express.
+            if (!read_only && length > g.format.file_limit())
                 || (if directory {
                     length != 0 || first == 0
                 } else {

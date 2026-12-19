@@ -2313,7 +2313,9 @@ temporary, independently owned physical-frame snapshots, released on
 success or failure. Source capture completes before publication; reads
 stage every byte and admit the destination before copying. These are
 bounded by available physical memory and process address space. A
-single transfer can be at most 32 MiB. Large ordinary transfers also
+single write can be at most 32 MiB. A larger read moves in successive
+snapshots of at most 32 MiB, each captured before its part of the
+destination is written. Large ordinary transfers also
 work against live mapped files: resident shared data takes precedence over
 published bytes, cold runs use scoped readers, and post-commit alias refresh
 uses the retained patch snapshot rather than allocating new shared PFNs.
@@ -2678,7 +2680,7 @@ drive-qualified image/module path instead of exposing the internal mount
 point as a C: path. On-demand read-only filesystem nodes receive their
 ordinary cache admission and image lease before bytes are captured. The
 existing ASCII module-name, path length and module count limits still apply.
-Disk PE discovery supports up to 8 MiB of admitted foreign-file bytes.
+Disk PE discovery supports up to 64 MiB of admitted foreign-file bytes.
 Files exceeding the normal 1 MiB I/O scratch use a temporary contiguous
 physical run, returned on success or failure; only selected raw metadata pages
 remain retained. The C: DOSFS file-length bound is unchanged. Fragmented or

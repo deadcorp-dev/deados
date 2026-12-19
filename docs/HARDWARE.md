@@ -1409,7 +1409,9 @@ C: store. Existing VirtIO slots keep their drive assignments; other
 admitted SATA disks fill remaining slots in BDF/port order, up to D:-G:
 and the reserved fifth paging slot. Recognized whole-device filesystem
 images may be mounted writable; unrecognized formats are not formatted
-or mounted for writing. The paging slot still requires the authored
+or mounted for writing. A whole-device FAT or exFAT volume that the
+writable profile refuses, for example for a file beyond its size limit,
+mounts read-only instead. The paging slot still requires the authored
 paging header. Up to two AHCI controllers are admitted, within the shared
 MMIO, DMA and disk capacity limits. Only already-active direct SATA links
 and 512-byte logical sectors are admitted; no link reset/spin-up recovery,
@@ -1557,8 +1559,10 @@ cache rather than preloading a catalog.
 There is no longer a 32-record total limit for read-only FAT volumes.
 Native paths are bounded to 512 UTF-16 units (ASCII subset for FAT12/16 and exFAT)
 and directory depth to 64 levels. Each directory can occupy up to 128 KiB
-on FAT32 and 32 KiB on FAT12/16. Regular files can contain up to 32 MiB
-on FAT32 and 8 MiB on FAT12/16.
+on FAT32 and 32 KiB on FAT12/16. A regular file can have any length its
+directory entry expresses, up to 4 GiB minus one byte on FAT32. Its chain
+is kept as runs of physically consecutive clusters; a file with more than
+32,768 runs cannot be read.
 The BPB, actual partition length, reserved cluster values and FAT capacity
 constrain the volume size. Sectors are 512 bytes and clusters are at most
 32 KiB. At read-only admission a temporary ownership bitmap covers the
@@ -1616,8 +1620,17 @@ attributes apply to nested files and directories.
 The total 32-record limit no longer applies to read-only exFAT. FAT, exFAT
 and NTFS share sixteen evictable namespace slots; any description, image
 or section pins the corresponding node. Limits remain ASCII names,
-512-unit native paths, 64 directory levels, 128 KiB per directory and
-8 MiB regular files.
+512-unit native paths, 64 directory levels and 128 KiB per directory.
+Regular files can reach 16 GiB; a FAT-linked stream with more than 8,192
+runs of consecutive clusters cannot be read.
+
+Files on read-only FAT and exFAT volumes are read on demand. Opening one
+reads no file data, and its cached pages carry no checksums because the
+kernel never writes that media. The cache index takes seven bytes per
+page in one contiguous physical run, so a very large file can fail to
+open when memory is fragmented. A read request larger than 32 MiB moves
+in successive snapshots of at most 32 MiB. Data sections of these files
+map at most 32 MiB.
 Read-only exFAT requires revision 1.00, clean single-FAT media, 512-byte
 sectors and clusters no larger than 128 KiB. The FAT-linked bitmap is
 streamed, and directory identities accommodate high cluster numbers using

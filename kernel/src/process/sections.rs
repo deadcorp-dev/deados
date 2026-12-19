@@ -928,7 +928,25 @@ impl World {
         result
     }
 
+    /// Larger requests move in successive snapshots, so a read that spans
+    /// a 32 MiB boundary is copied in file order, like a buffered read.
     fn read_large_file(
+        &mut self,
+        slot: usize,
+        node: Node<'static>,
+        offset: usize,
+        bytes: usize,
+        destination: u64,
+    ) -> Result<(), u32> {
+        let mut at = 0;
+        while at < bytes {
+            let count = (bytes - at).min(foreign::MAX_FILE_BYTES);
+            self.read_large_piece(slot, node, offset + at, count, destination + at as u64)?;
+            at += count;
+        }
+        Ok(())
+    }
+    fn read_large_piece(
         &mut self,
         slot: usize,
         node: Node<'static>,

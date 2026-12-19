@@ -256,7 +256,8 @@ fn parse_file(
     }
     if attributes & !(if read_only { 0x37 } else { 0x20 }) != 0
         || valid > length
-        || length > super::foreign::CAPACITY as u64
+        // Read-only volumes admit any length; mount checks its clusters.
+        || (!read_only && length > super::foreign::CAPACITY as u64)
         || (length == 0 && (cluster != 0 || stream[1] != 1))
         || (length != 0 && (cluster < 2 || !matches!(stream[1], 1 | 3)))
         || (!read_only && (valid != length || length != 0 && stream[1] != 3))
@@ -1124,6 +1125,71 @@ mod tests {
         fn flush(&mut self) -> Result<(), Error> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn readonly_reads_fat_linked_stream_beyond_the_writable_limit() {
+        let (mut disk, _, tail) = large_image();
+        let heap = tail - (68_000 - 2) * 8;
+        let lba = |c: u32| heap + u64::from(c - 2) * 8;
+        // Two FAT-linked runs of 4 KiB clusters past the 8 MiB writable cap.
+        let length = super::super::foreign::CAPACITY as u64 + 1024 * 1024 + 100;
+        let chain: std::vec::Vec<u32> = (10..1210).chain(2000..3105).collect();
+        assert_eq!(chain.len() as u64, length.div_ceil(4096));
+        let last = *chain.last().unwrap();
+        for (i, &c) in chain.iter().enumerate() {
+            let next = chain.get(i + 1).copied().unwrap_or(u32::MAX);
+            let sector = disk
+                .data
+                .entry(24 + u64::from(c / 128))
+                .or_insert([0; SECTOR]);
+            put32(sector, (c % 128) as usize * 4, next);
+        }
+        let mut bitmap = std::vec![0; MAX_CLUSTER];
+        for n in 0..8 {
+            let sector = disk.data.get(&(lba(3) + n)).copied().unwrap_or([0; SECTOR]);
+            bitmap[n as usize * SECTOR..][..SECTOR].copy_from_slice(&sector);
+        }
+        for &c in &chain {
+            set_bit(&mut bitmap, c, true);
+        }
+        for (n, sector) in bitmap.chunks_exact(SECTOR).enumerate() {
+            disk.data
+                .insert(lba(3) + n as u64, sector.try_into().unwrap());
+        }
+        for (logical, fill) in [(1199, 1u8), (1200, 2), (2304, 3)] {
+            for n in 0..8 {
+                disk.data.insert(lba(chain[logical]) + n, [fill; SECTOR]);
+            }
+        }
+        let big = file_set("Big.bin", 32, 1, 10, length, length);
+        let directory = disk.data.get_mut(&lba(69_000)).unwrap();
+        directory[96..96 + big.len()].copy_from_slice(&big);
+
+        let layout = super::super::foreign::probe(&mut disk).unwrap();
+        let mut storage = ExfatReadStorage::new();
+        let bytes = ReadOnlyExfat::claim_bytes(&mut disk, layout).unwrap();
+        let mut volume =
+            ReadOnlyExfat::mount(disk, layout, 71, &mut storage, &mut std::vec![0; bytes])
+                .map_err(|(_, e)| e)
+                .unwrap();
+        let (entry, _) = volume
+            .lookup(
+                &r"DOCS\BIG.BIN".encode_utf16().collect::<std::vec::Vec<_>>(),
+                true,
+                &mut [0; 512],
+            )
+            .unwrap();
+        assert_eq!(entry.length as u64, length);
+        assert_eq!(last, 3104);
+        let mut out = std::vec![0; 300];
+        let at = 1199 * 4096 + 4000;
+        assert_eq!(volume.read_at(entry.id, at, &mut out), Ok(300));
+        assert_eq!(&out[..96], &[1; 96]);
+        assert_eq!(&out[96..], &[2; 204]);
+        let end = 2304 * 4096;
+        assert_eq!(volume.read_at(entry.id, end, &mut out), Ok(100));
+        assert_eq!(&out[..100], &[3; 100]);
     }
 
     #[test]

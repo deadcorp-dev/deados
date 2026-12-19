@@ -3,10 +3,10 @@
 //! and one directory/chain working set; the mount claim bitmap is temporary.
 use super::super::{
     foreign::{Entry, ID_BASE, Layout, LookupError, MOUNT_PREFIX, Name, resolve_path},
-    storage::{Block, Error, SECTOR},
+    storage::{Block, Error, SECTOR, read_runs},
 };
 use super::{
-    FatBuffers, FatStorage, FatVolume, File,
+    FatBuffers, FatStorage, File,
     directory::{self, Root},
     format::*,
 };
@@ -48,7 +48,6 @@ fn validate_directory(
     child: Option<(u32, u32)>,
     path_len: usize,
     claimed: &mut [u8],
-    chain: &mut [u32; MAX_CHAIN],
 ) -> Result<usize, Error> {
     let mut seen = [Seen {
         names: [0; 2],
@@ -80,8 +79,11 @@ fn validate_directory(
         };
         count += 1;
         if !is_directory(file) {
-            let n = Reader::new(device, g).chain(file.first, chain, claimed)?;
-            if n != file.entry.length.div_ceil(g.bytes()) {
+            // Claims reject a cycle; the length bounds the walk.
+            let count = file.entry.length.div_ceil(g.bytes());
+            let walked = Reader::new(device, g)
+                .walk(file.first, count, |_, cluster| claim(claimed, cluster))?;
+            if walked != Some(count) {
                 return Err(Error::Corrupt);
             }
         }
@@ -141,7 +143,6 @@ fn validate_tree(
                     frame.child,
                     frame.path_len,
                     claimed,
-                    &mut storage.buffers.read_chain,
                 )?)
                 .ok_or(Error::Full)?;
             frame.entered = true;
@@ -197,6 +198,8 @@ pub struct ReadOnlyFat<'a, D> {
     letter: u16,
     cached: Option<u32>,
     enumeration: Option<(Option<u64>, u32)>,
+    /// Runs of the chain named by the storage's read key.
+    runs: usize,
 }
 impl<'a, D: Block> ReadOnlyFat<'a, D> {
     /// Size the temporary ownership bitmap before borrowing storage.
@@ -230,6 +233,7 @@ impl<'a, D: Block> ReadOnlyFat<'a, D> {
                 letter,
                 cached: None,
                 enumeration: None,
+                runs: 0,
             }),
             Err(error) => Err((device, error)),
         }
@@ -385,27 +389,23 @@ impl<'a, D: Block> ReadOnlyFat<'a, D> {
         let count = length.div_ceil(g.bytes());
         if self.storage.read_key != Some(key) {
             self.storage.read_key = None;
-            let output = self
-                .storage
-                .read_chain
-                .get_mut(..count)
-                .ok_or(Error::Unsupported)?;
-            let actual =
-                Reader::new(&mut self.device, g).chain_with(file.first, output, |_| Ok(()))?;
-            if actual != count {
-                return Err(Error::Corrupt);
-            }
+            self.runs = Reader::new(&mut self.device, g).runs(
+                file.first,
+                count,
+                &mut self.storage.read_chain,
+            )?;
             self.storage.read_key = Some(key);
         }
+        let runs = &self.storage.read_chain[..2 * self.runs];
         let result = action(length, &mut |offset, output| {
-            FatVolume::<D>::read_chain(
-                &mut self.device,
-                g,
-                &self.storage.read_chain[..count],
-                length,
-                offset,
-                output,
-            )
+            if offset
+                .checked_add(output.len())
+                .is_none_or(|end| end > length)
+            {
+                return Err(Error::Range);
+            }
+            let lba = |cluster| g.sector(cluster);
+            read_runs(&mut self.device, runs, g.bytes(), lba, offset, output)
         });
         if result.is_err() {
             self.storage.read_key = None;

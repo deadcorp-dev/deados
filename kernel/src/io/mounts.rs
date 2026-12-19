@@ -97,12 +97,19 @@ impl DataVolume {
                 .map_err(crate::syscall::file::lookup_error)?;
             self.cache.retire_lazy(idle, memory);
         }
+        // exFAT directories record their stream length; a namespace
+        // directory has none.
+        let length = if kind == Kind::Directory {
+            0
+        } else {
+            entry.length
+        };
         files
             .install_lazy_read_only(
                 path,
                 kind,
                 entry.basic,
-                entry.length,
+                length,
                 allocation,
                 entry.id,
                 entry.links,
@@ -131,11 +138,11 @@ impl DataVolume {
         self.cache.forget_stale(files, memory);
         self.store
             .get_mut()
-            .with_reader(node.identifier(), |bytes, read| {
+            .with_reader(node.identifier(), |bytes, _| {
                 if length != Some(bytes as u64) {
                     return Err(Error::Corrupt);
                 }
-                self.cache.register_from(memory, node, bytes, read)
+                self.cache.register_read_only(memory, node, bytes)
             })
             .map_err(crate::syscall::file::storage_error)
     }
@@ -880,9 +887,12 @@ impl Stores {
                             },
                         ) {
                             Ok(fs) => Ok(Filesystem::Fat(fs)),
-                            Err((mut disk, Error::Unsupported | Error::Full, buffer)) if usb => {
-                                if let MountDisk::Whole(d)
-                                | MountDisk::UsbPartition { view: d, .. } = &mut disk
+                            // Files beyond the writable profile, such as
+                            // large ones, can still be read.
+                            Err((mut disk, Error::Unsupported | Error::Full, buffer)) => {
+                                if usb
+                                    && let MountDisk::Whole(d)
+                                    | MountDisk::UsbPartition { view: d, .. } = &mut disk
                                 {
                                     d.restrict_usb();
                                 }
@@ -899,9 +909,7 @@ impl Stores {
                         read_only(disk, fat_buffer, memory)
                     }
                 } else if layout.format == Format::Exfat {
-                    if writable {
-                        ExfatVolume::mount(disk, layout, letter).map(Filesystem::Exfat)
-                    } else {
+                    let mut read_only = |disk, buffer, memory: &mut PhysicalMemory<'_>| {
                         mount_with_claims(
                             disk,
                             layout,
@@ -910,11 +918,29 @@ impl Stores {
                             scratch,
                             ReadOnlyExfat::claim_bytes,
                             |disk, claims| {
-                                ReadOnlyExfat::mount(disk, layout, letter, exfat_buffer, claims)
+                                ReadOnlyExfat::mount(disk, layout, letter, buffer, claims)
                                     .map(Filesystem::ExfatReadOnly)
                             },
                             "exFAT",
                         )
+                    };
+                    if writable {
+                        match ExfatVolume::mount(disk, layout, letter) {
+                            Ok(fs) => Ok(Filesystem::Exfat(fs)),
+                            Err((mut disk, Error::Unsupported | Error::Full)) => {
+                                if usb
+                                    && let MountDisk::Whole(d)
+                                    | MountDisk::UsbPartition { view: d, .. } = &mut disk
+                                {
+                                    d.restrict_usb();
+                                }
+                                writable = false;
+                                read_only(disk, exfat_buffer, memory)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        read_only(disk, exfat_buffer, memory)
                     }
                 } else {
                     if writable {
