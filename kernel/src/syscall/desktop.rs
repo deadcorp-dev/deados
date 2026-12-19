@@ -474,7 +474,12 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             }
             required as u64
         }
-        abi::KILL_TIMER => u64::from(world.gui.kill_timer(owner, a as u32, b).map_err(|_| ())?),
+        abi::KILL_TIMER => u64::from(
+            world
+                .gui
+                .kill_timer(owner, route, a as u32, b)
+                .map_err(|_| ())?,
+        ),
         abi::IS_VISIBLE => u64::from(world.gui.is_visible(owner, a as u32).map_err(|_| ())?),
         abi::TEXT_CLIPPED => {
             let packet: abi::ClippedText = world.read(slot, b)?;
@@ -1256,7 +1261,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::TIMER => world
             .gui
-            .timer(owner, a as u32, b, c, world.clock.milliseconds())
+            .timer(owner, route, a as u32, b, c, world.clock.milliseconds())
             .map_err(|_| ())?,
         abi::CLOCK => {
             world.write(slot, a, &world.clock.local_time())?;

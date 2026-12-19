@@ -12,6 +12,7 @@ mod subclass;
 mod caret;
 mod property_sheet;
 mod dsound;
+mod timer_procs;
 mod color;
 mod dinput;
 mod dxgi;
@@ -1412,7 +1413,7 @@ pub unsafe extern "system" fn GetMessageW(
     unsafe { queue::retrieve(message, window, first, last, None) }
 }
 unsafe fn publish_message(message: *mut Message, packet: abi::Message) {
-    let value = Message {
+    let mut value = Message {
         window: packet.window as _,
         message: packet.message,
         wparam: packet.wparam as usize,
@@ -1420,6 +1421,9 @@ unsafe fn publish_message(message: *mut Message, packet: abi::Message) {
         time: packet.time,
         point: deados_bindings::Point { x: packet.point.x, y: packet.point.y },
     };
+    if value.message == WM_TIMER && value.lparam == 0 {
+        value.lparam = timer_procs::get(value.window as usize, value.wparam) as isize;
+    }
     if matches!(value.message, WM_KEYDOWN | 0x104) {
         let translation = (packet.private & 0x80000000 != 0).then_some(KeyTranslation {
             message: value.message,
@@ -1459,6 +1463,15 @@ pub unsafe extern "system" fn TranslateMessage(message: *const Message) -> i32 {
 pub unsafe extern "system" fn DispatchMessageW(message: *const Message) -> isize {
     let message = unsafe { &*message };
     if unsafe { menu::bar::key(message) } {
+        return 0;
+    }
+    // A WM_TIMER callback runs instead of the window procedure.
+    if message.message == WM_TIMER && message.lparam != 0 {
+        if timer_procs::registered(message.lparam as usize) {
+            let callback: unsafe extern "system" fn(Handle, u32, usize, u32) =
+                unsafe { core::mem::transmute(message.lparam) };
+            unsafe { callback(message.window as Handle, WM_TIMER, message.wparam, GetTickCount()) };
+        }
         return 0;
     }
     if let Some(proc) = unsafe { procedure(message.window as Handle) } {
@@ -1960,12 +1973,6 @@ pub unsafe extern "system" fn SetTimer(
     milliseconds: u32,
     callback: Option<unsafe extern "system" fn(Handle, u32, usize, u32)>,
 ) -> usize {
-    if callback.is_some() {
-        unsafe {
-            SetLastError(50);
-        }
-        return 0;
-    }
     let result = native(
         abi::TIMER,
         window as u64,
@@ -1973,10 +1980,16 @@ pub unsafe extern "system" fn SetTimer(
         u64::from(milliseconds.clamp(10, 0x7fffffff)),
     );
     if result == u64::MAX {
-        0
-    } else {
-        result as usize
+        return 0;
     }
+    // A timer without a window gets its ID from the session.
+    let key = if window == 0 { result as usize } else { id };
+    if !timer_procs::set(window as usize, key, callback.map_or(0, |f| f as usize)) {
+        native(abi::KILL_TIMER, window as u64, key as u64, 0);
+        unsafe { SetLastError(8) };
+        return 0;
+    }
+    result as usize
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn KillTimer(window: Handle, id: usize) -> i32 {
@@ -1985,6 +1998,9 @@ pub unsafe extern "system" fn KillTimer(window: Handle, id: usize) -> i32 {
         unsafe { SetLastError(1400) };
         0
     } else {
+        if value != 0 {
+            timer_procs::set(window as usize, id, 0);
+        }
         value as i32
     }
 }

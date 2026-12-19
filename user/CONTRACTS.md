@@ -1329,10 +1329,14 @@ automation numeric parser uses English decimal conventions and rounds ties
 to even. AcceptEx and GetAcceptExSockaddrs use the provider's local IPv4 TCP
 transport and event-based overlapped I/O.
 
-DirectSoundCreate8 exposes a software playback ring for 16-bit stereo PCM on
-the HDA output. Lock and Unlock support wrapping writes. Frequency conversion
-uses nearest samples. Simultaneous mixing, 3D audio, effects and position
-notifications are unsupported. SoftGL shares one color plane across supported
+DirectSoundCreate and DirectSoundCreate8 expose a software playback ring for
+16-bit stereo PCM on the HDA output. A DirectSoundCreate device exposes
+IDirectSound only and also accepts the DirectX 6 DSBUFFERDESC1.
+DirectSoundEnumerateA and DirectSoundEnumerateW report the HDA output as the
+primary sound driver (NULL GUID), the only device. Lock and Unlock support
+wrapping writes. Buffers support volume and pan control. Frequency conversion
+uses nearest samples. Simultaneous mixing, playing the primary buffer, 3D
+audio, effects and position notifications are unsupported. SoftGL shares one color plane across supported
 read buffers. glGetFloatv includes fixed-function matrices and current state.
 
 ## Stack growth and selected C runtime contracts
@@ -3269,7 +3273,13 @@ without advancing delivered keyboard state. PostThreadMessageW targets
 the calling thread. MsgWaitForMultipleObjectsEx admits up to 63
 dispatcher objects plus the queue and supports alertable and wait-all
 modes. Queue masks cover posted messages, keyboard, mouse, paint, timers
-and hotkeys. Worker queues support posted messages and HWND timers. Synchronous
+and hotkeys. Worker queues support posted messages and timers. SetTimer
+accepts a TIMERPROC; retrieval puts it in WM_TIMER's lParam and
+DispatchMessageW calls it instead of the window procedure, but only when a
+timer of the process registered that callback. A timer without a window
+belongs to the calling thread's queue. A matching ID of that thread's
+timers is replaced; otherwise the timer gets a new ID counting down from
+0x7fff. Synchronous
 foreign sends are unsupported. Hooks are limited to 32 GUI-thread WH_GETMESSAGE and
 WH_MSGFILTER callbacks. ShowWindowAsync queues local show requests.
 SetActiveWindow and BringWindowToTop use the foreground activation rules.

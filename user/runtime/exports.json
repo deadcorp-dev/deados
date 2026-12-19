@@ -2999,7 +2999,10 @@
     "GetAcceptExSockaddrs"
   ],
   "dsound.dll": [
-    "DirectSoundCreate8"
+    "DirectSoundCreate",
+    "DirectSoundCreate8",
+    "DirectSoundEnumerateA",
+    "DirectSoundEnumerateW"
   ],
   "mpr.dll": [
     "WNetGetUniversalNameW",

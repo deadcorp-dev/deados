@@ -1,4 +1,4 @@
-//! DirectSound 8 software playback over the existing stereo HDA stream.
+//! DirectSound software playback over the existing stereo HDA stream.
 //! Lock returns stable ring addresses. The render worker never samples
 //! client memory while a write reservation is outstanding.
 use crate::{audio, guid, *};
@@ -50,7 +50,7 @@ static SOUND: [Method; 24] = table![
     position,
     format,
     volume,
-    no2,
+    pan,
     frequency,
     status,
     no3,
@@ -59,7 +59,7 @@ static SOUND: [Method; 24] = table![
     seek,
     set_format,
     set_volume,
-    no2,
+    set_pan,
     set_frequency,
     stop,
     unlock,
@@ -98,6 +98,8 @@ struct Description {
 const _: () = {
     assert!(size_of::<Description>() == 32 + size_of::<usize>());
     assert!(core::mem::offset_of!(Description, format) == 16);
+    // DSBUFFERDESC1 is 20 bytes on I386 and 24 on AMD64.
+    assert!(core::mem::offset_of!(Description, algorithm) == 16 + size_of::<usize>());
 };
 type Obj = *mut Object;
 #[repr(C)]
@@ -118,6 +120,9 @@ struct State {
     freq: u32,
     volume: i32,
     gain: i32,
+    pan: i32,
+    /// Left and right gains from the pan, 32768 at full volume.
+    sides: [i32; 2],
     reservation: Option<(usize, u32, usize, u32)>,
     playing: bool,
     repeat: bool,
@@ -168,6 +173,7 @@ unsafe fn make(parent: Obj, flags: u32, length: u32, rate: u32, out: *mut Obj) -
                 rate,
                 freq: rate,
                 gain: 32768,
+                sides: [32768; 2],
                 ..State::default()
             }),
         });
@@ -175,12 +181,63 @@ unsafe fn make(parent: Obj, flags: u32, length: u32, rate: u32, out: *mut Obj) -
         0
     }
 }
+/// Private device state: created by DirectSoundCreate, so the device
+/// exposes IDirectSound only.
+const LEGACY: u32 = 1 << 31;
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DirectSoundCreate(
+    device: *const [u8; 16],
+    out: *mut Obj,
+    outer: usize,
+) -> i32 {
+    unsafe { open(device, out, outer, LEGACY) }
+}
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DirectSoundCreate8(
     device: *const [u8; 16],
     out: *mut Obj,
     outer: usize,
 ) -> i32 {
+    unsafe { open(device, out, outer, 0) }
+}
+type Enumerate<T> = unsafe extern "system" fn(*const [u8; 16], *const T, *const T, usize) -> i32;
+/// The HDA output is the primary sound driver, the only device here.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DirectSoundEnumerateA(
+    callback: Option<Enumerate<u8>>,
+    context: usize,
+) -> i32 {
+    let Some(callback) = callback else {
+        return INVALID;
+    };
+    if audio::command(abi::AUDIO_PRESENT).is_ok() {
+        let (name, module) = (c"Primary Sound Driver", c"");
+        unsafe {
+            callback(
+                ptr::null(),
+                name.as_ptr().cast(),
+                module.as_ptr().cast(),
+                context,
+            )
+        };
+    }
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DirectSoundEnumerateW(
+    callback: Option<Enumerate<u16>>,
+    context: usize,
+) -> i32 {
+    let Some(callback) = callback else {
+        return INVALID;
+    };
+    if audio::command(abi::AUDIO_PRESENT).is_ok() {
+        let name = crate::text::wide::<21>("Primary Sound Driver\0");
+        unsafe { callback(ptr::null(), name.as_ptr(), [0u16].as_ptr(), context) };
+    }
+    0
+}
+unsafe fn open(device: *const [u8; 16], out: *mut Obj, outer: usize, flags: u32) -> i32 {
     if out.is_null() {
         return INVALID;
     }
@@ -200,7 +257,7 @@ pub unsafe extern "system" fn DirectSoundCreate8(
         if audio::command(abi::AUDIO_PRESENT).is_err() {
             return NO_DRIVER;
         }
-        make(ptr::null_mut(), 0, 0, 48000, out)
+        make(ptr::null_mut(), flags, 0, 48000, out)
     }
 }
 unsafe extern "system" fn query(p: Obj, iid: *const [u8; 16], out: *mut Obj) -> i32 {
@@ -210,7 +267,7 @@ unsafe extern "system" fn query(p: Obj, iid: *const [u8; 16], out: *mut Obj) -> 
     unsafe {
         let id = iid.read();
         let ok = if (*p).parent.is_null() {
-            id == DS || id == DS8
+            id == DS || id == DS8 && (*p).flags & LEGACY == 0
         } else {
             id == BUFFER || id == BUFFER8 && (*p).flags & 1 == 0
         };
@@ -264,14 +321,22 @@ unsafe extern "system" fn create(
         if outer != 0 {
             return OUTER;
         }
-        if desc.is_null() || (*desc).size as usize != size_of::<Description>() {
+        if desc.is_null() {
             return INVALID;
         }
-        let d = &*desc;
+        // IDirectSound also takes the DirectX 6 DSBUFFERDESC1, which ends
+        // before guid3DAlgorithm.
+        let size = (*desc).size as usize;
+        let short = core::mem::offset_of!(Description, algorithm);
+        if size != size_of::<Description>() && (size != short || (*p).flags & LEGACY == 0) {
+            return INVALID;
+        }
+        let mut d = core::mem::zeroed::<Description>();
+        ptr::copy_nonoverlapping(desc.cast::<u8>(), (&raw mut d).cast::<u8>(), size);
         if d.reserved != 0 {
             return INVALID;
         }
-        if d.flags & (4 | 0x10 | 0x200 | 0x100 | 0x40) != 0 {
+        if d.flags & (4 | 0x10 | 0x200 | 0x100) != 0 {
             return CONTROL;
         }
         if d.flags & 1 != 0 {
@@ -368,10 +433,17 @@ unsafe extern "system" fn set_volume(p: Obj, level: i32) -> i32 {
     if !(-10000..=0).contains(&level) {
         return INVALID;
     }
+    locked(p, |s| {
+        s.volume = level;
+        s.gain = attenuation(-level);
+    });
+    0
+}
+/// Amplitude scaled to 32768 after attenuating by hundredths of a dB.
+fn attenuation(mut n: i32) -> i32 {
     // One hundredth of a dB per step, amplitude ratio 10^(-1/2000).
     let mut gain = 1f64;
     let mut scale = 0.9988493699365052;
-    let mut n = -level;
     while n != 0 {
         if n & 1 != 0 {
             gain *= scale
@@ -379,9 +451,25 @@ unsafe extern "system" fn set_volume(p: Obj, level: i32) -> i32 {
         scale *= scale;
         n >>= 1;
     }
+    (gain * 32768. + 0.5) as i32
+}
+unsafe extern "system" fn pan(p: Obj, out: *mut u32) -> i32 {
+    if unsafe { (*p).flags } & 64 == 0 {
+        return CONTROL;
+    }
+    value(out, locked(p, |s| s.pan as u32))
+}
+/// A positive pan attenuates the left channel, a negative pan the right.
+unsafe extern "system" fn set_pan(p: Obj, level: i32) -> i32 {
+    if unsafe { (*p).flags } & 64 == 0 {
+        return CONTROL;
+    }
+    if !(-10000..=10000).contains(&level) {
+        return INVALID;
+    }
     locked(p, |s| {
-        s.volume = level;
-        s.gain = (gain * 32768. + 0.5) as i32;
+        s.pan = level;
+        s.sides = [attenuation(level.max(0)), attenuation((-level).max(0))];
     });
     0
 }
@@ -594,7 +682,9 @@ fn render(p: Obj, s: &mut State) -> Result<(), i32> {
                 .cast::<[i16; 2]>()
                 .read_unaligned()
         };
-        *frame = src.map(|v| (i32::from(v) * s.gain / 32768) as i16);
+        *frame = [0, 1].map(|c| {
+            (i64::from(src[c]) * i64::from(s.gain) * i64::from(s.sides[c]) / (1 << 30)) as i16
+        });
         count += 1;
         s.phase += u64::from(s.freq);
     }

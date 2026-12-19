@@ -83,9 +83,16 @@ struct Window {
 struct Timer {
     owner: u32,
     window: u32,
+    /// The queue thread of a timer without a window.
+    thread: u32,
     id: u64,
     milliseconds: u64,
     due: u64,
+}
+impl Timer {
+    fn is(&self, owner: u32, window: u32, thread: u32, id: u64) -> bool {
+        self.owner == owner && self.window == window && self.thread == thread && self.id == id
+    }
 }
 #[derive(Clone, Copy)]
 struct Hotkey {
@@ -141,6 +148,8 @@ pub struct Session<'a> {
     windows: [Option<Window>; WINDOWS],
     caption_icons: [Option<deados_abi::CaptionIcon>; 16],
     timers: [Option<Timer>; 128],
+    /// Next ID for a timer without a window, counting down like Wine.
+    next_timer: u64,
     hotkeys: [Option<Hotkey>; 32],
     objects: [Option<GdiObject>; GDI_OBJECTS],
     contexts: [Option<DeviceContext>; 64],
@@ -2400,12 +2409,12 @@ mod tests {
             let id = window(gui, 1, 10);
             gui.show(1, id, 5).unwrap();
             while gui.receive(1).is_some() {}
-            gui.timer(1, id, 7, 50, 100).unwrap();
+            gui.timer(1, 0, id, 7, 50, 100).unwrap();
             gui.tick(149);
             assert!(gui.receive(1).is_none());
             gui.tick(150);
             gui.tick(200);
-            assert!(gui.kill_timer(1, id, 7).unwrap());
+            assert!(gui.kill_timer(1, 0, id, 7).unwrap());
             gui.tick(250);
             let message = gui.receive(1).unwrap();
             assert_eq!(
@@ -2416,20 +2425,43 @@ mod tests {
         });
     }
     #[test]
+    fn thread_timers_take_new_ids_post_without_a_window_and_end_with_their_queue() {
+        session(|gui| {
+            let first = gui.timer(1, 0, 0, 0, 20, 0).unwrap();
+            let second = gui.timer(1, 0, 0, 0, 30, 0).unwrap();
+            assert!(first != second && first >= 0x100 && second >= 0x100);
+            assert_eq!(gui.timer(1, 0, 0, first, 40, 0).unwrap(), first);
+            gui.tick(30);
+            let message = gui.receive(1).unwrap();
+            assert_eq!(
+                (message.window, message.message, message.wparam),
+                (0, 0x113, second)
+            );
+            assert!(gui.receive(1).is_none());
+            assert!(gui.kill_timer(1, 0, 0, second).unwrap());
+            assert!(!gui.kill_timer(1, 5, 0, first).unwrap());
+            gui.timer(1, 5, 0, 0, 20, 0).unwrap();
+            gui.retire_queue(1, 5);
+            assert_eq!(gui.timers.iter().flatten().count(), 1);
+            assert!(gui.kill_timer(1, 0, 0, first).unwrap());
+            assert!(gui.timers.iter().all(Option::is_none));
+        });
+    }
+    #[test]
     fn hidden_disabled_windows_keep_independent_timers_replace_by_id_and_destroy_cleans_up() {
         session(|gui| {
             let id = window(gui, 1, 10);
             gui.enable(1, id, false).unwrap();
             while gui.receive(1).is_some() {}
-            gui.timer(1, id, 1, 20, 0).unwrap();
-            gui.timer(1, id, 2, 30, 0).unwrap();
-            gui.timer(1, id, 1, 40, 0).unwrap();
+            gui.timer(1, 0, id, 1, 20, 0).unwrap();
+            gui.timer(1, 0, id, 2, 30, 0).unwrap();
+            gui.timer(1, 0, id, 1, 40, 0).unwrap();
             gui.tick(20);
             assert!(gui.receive(1).is_none());
             gui.tick(30);
             let message = gui.receive(1).unwrap();
             assert_eq!((message.message, message.wparam), (0x113, 2));
-            assert!(gui.kill_timer(1, id, 2).unwrap());
+            assert!(gui.kill_timer(1, 0, id, 2).unwrap());
             gui.tick(40);
             let message = gui.receive(1).unwrap();
             assert_eq!((message.message, message.wparam), (0x113, 1));
@@ -3060,6 +3092,7 @@ impl<'a> Session<'a> {
             windows: [None; WINDOWS],
             caption_icons: [None; 16],
             timers: [None; 128],
+            next_timer: 0x7fff,
             hotkeys: [None; 32],
             objects: [None; GDI_OBJECTS],
             contexts: [None; 64],
@@ -3998,6 +4031,11 @@ impl<'a> Session<'a> {
         Ok(())
     }
     pub fn retire_queue(&mut self, owner: u32, thread: u32) {
+        for timer in &mut self.timers {
+            if timer.is_some_and(|t| t.owner == owner && t.window == 0 && t.thread == thread) {
+                *timer = None;
+            }
+        }
         while let Some(id) = self.windows.iter().flatten()
             .find(|w| w.owner == owner && w.queue_thread == thread).map(|w| w.id)
         {
@@ -4016,6 +4054,11 @@ impl<'a> Session<'a> {
         self.queued = write;
     }
     pub fn remove_owner(&mut self, owner: u32) {
+        for timer in &mut self.timers {
+            if timer.is_some_and(|t| t.owner == owner) {
+                *timer = None;
+            }
+        }
         self.font.release_files(owner);
         self.clipboard.remove_owner(owner);
         self.pointers.remove_owner(owner);
@@ -4821,9 +4864,12 @@ impl<'a> Session<'a> {
         let w = self.windows[self.index(owner, id)?].unwrap();
         self.send(w, 15, 0, 0, 0)
     }
+    /// A timer without a window belongs to the calling thread's queue. It
+    /// keeps a matching ID of that thread and otherwise gets a new one.
     pub fn timer(
         &mut self,
         owner: u32,
+        thread: u32,
         id: u32,
         timer: u64,
         milliseconds: u64,
@@ -4832,21 +4878,38 @@ impl<'a> Session<'a> {
         if !(10..=0x7fffffff).contains(&milliseconds) {
             return Err(Error::Geometry);
         }
-        self.index(owner, id)?;
-        let index = self
-            .timers
-            .iter()
-            .position(|t| t.is_some_and(|t| t.owner == owner && t.window == id && t.id == timer))
+        if id != 0 {
+            self.index(owner, id)?;
+        }
+        let thread = if id == 0 { thread } else { 0 };
+        let existing =
+            (self.timers.iter()).position(|t| t.is_some_and(|t| t.is(owner, id, thread, timer)));
+        let index = existing
             .or_else(|| self.timers.iter().position(Option::is_none))
             .ok_or(Error::Capacity)?;
+        let timer = if id == 0 && existing.is_none() {
+            self.fresh_timer(owner)
+        } else {
+            timer
+        };
         self.timers[index] = Some(Timer {
             owner,
             window: id,
+            thread,
             id: timer,
             milliseconds,
             due: now.saturating_add(milliseconds),
         });
-        Ok(timer.max(1))
+        Ok(if id == 0 { timer } else { timer.max(1) })
+    }
+    fn fresh_timer(&mut self, owner: u32) -> u64 {
+        loop {
+            let id = self.next_timer;
+            self.next_timer = if id <= 0x100 { 0x7fff } else { id - 1 };
+            if !(self.timers.iter().flatten()).any(|t| t.is(owner, 0, t.thread, id)) {
+                return id;
+            }
+        }
     }
     pub fn tick(&mut self, now: u64) -> bool {
         self.input_time = now as u32;
@@ -4856,16 +4919,21 @@ impl<'a> Session<'a> {
                     let pending = self.queue[..self.queued].iter().flatten().any(|q| {
                         q.owner == timer.owner
                             && q.message.window == u64::from(timer.window)
+                            && (timer.window != 0 || q.thread == timer.thread)
                             && q.message.message == 0x113
                             && q.message.wparam == timer.id
                     });
-                    let window = self
-                        .index(timer.owner, timer.window)
-                        .ok()
-                        .and_then(|i| self.windows[i]);
-                    if pending
-                        || window.is_some_and(|w| self.send(w, 0x113, timer.id, 0, 0).is_ok())
-                    {
+                    let delivered = pending
+                        || if timer.window == 0 {
+                            self.post_thread_timer(timer).is_ok()
+                        } else {
+                            let window = self
+                                .index(timer.owner, timer.window)
+                                .ok()
+                                .and_then(|i| self.windows[i]);
+                            window.is_some_and(|w| self.send(w, 0x113, timer.id, 0, 0).is_ok())
+                        };
+                    if delivered {
                         self.timers[index].as_mut().unwrap().due =
                             now.saturating_add(timer.milliseconds);
                     }
@@ -4875,13 +4943,36 @@ impl<'a> Session<'a> {
         self.track_pointer(now);
         self.flash_tick(now)
     }
-    pub fn kill_timer(&mut self, owner: u32, id: u32, timer: u64) -> Result<bool, Error> {
-        self.index(owner, id)?;
-        match self
-            .timers
-            .iter()
-            .position(|t| t.is_some_and(|t| t.owner == owner && t.window == id && t.id == timer))
-        {
+    fn post_thread_timer(&mut self, timer: Timer) -> Result<(), Error> {
+        let before = self.queued;
+        self.enqueue(
+            timer.owner,
+            Message {
+                message: 0x113,
+                wparam: timer.id,
+                time: self.input_time,
+                point: deados_abi::Point {
+                    x: self.pointer.0,
+                    y: self.pointer.1,
+                },
+                ..Message::default()
+            },
+        )?;
+        self.queue[before].as_mut().unwrap().thread = timer.thread;
+        Ok(())
+    }
+    pub fn kill_timer(
+        &mut self,
+        owner: u32,
+        thread: u32,
+        id: u32,
+        timer: u64,
+    ) -> Result<bool, Error> {
+        if id != 0 {
+            self.index(owner, id)?;
+        }
+        let thread = if id == 0 { thread } else { 0 };
+        match (self.timers.iter()).position(|t| t.is_some_and(|t| t.is(owner, id, thread, timer))) {
             Some(index) => {
                 self.timers[index] = None;
                 Ok(true)

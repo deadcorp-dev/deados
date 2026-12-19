@@ -1139,3 +1139,21 @@ for files on a volume that reports FILE_READ_ONLY_VOLUME, and those three
 trace lines are gone (failed reads other than end of file are still logged).
 With the msvcrt change alone the game made 1,540 calls in that interval;
 the final build wrote 17,887 serial bytes and plays the intro from D:.
+
+Warcraft III failed only with the full install: every earlier run used a
+copy without `redist\miles`. A temporary unhandled-exception trace put
+the fault in Mss32.dll at RVA 0x1c04, a write to address 0 by
+`AIL_release_timer_handle(0)` before any timer existed. Opening the first
+digital driver calls `SetTimer(NULL, 0, 50, proc)`, and DeadOS refused every
+TIMERPROC with ERROR_NOT_SUPPORTED; the failure path then crashes inside
+Miles. On the way there Miles also needed `DirectSoundCreate` and
+`DirectSoundEnumerateA` (it unloads DSOUND.DLL if either is missing), a
+DSBUFFERDESC1 primary buffer and pan control. With thread timers, TIMERPROC
+dispatch and those DirectSound pieces, QEMU with a copy of the laptop
+partition (Movies renamed as on the laptop) reaches the Frozen Throne menu
+from `d:\War3\war3.exe -window` (1,564 Direct3D 9 submits, no demotions)
+and exits with status 0 after Alt+F4; the previous build showed the same
+0xC0000005 dialog as the laptop. Miles' 3D primary buffer request
+(DSBCAPS_CTRL3D) is still refused, and playing the primary buffer still
+returns E_NOTIMPL, both without effect on startup. Neither game has been
+rerun on the EliteBook yet.
