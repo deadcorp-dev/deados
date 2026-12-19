@@ -434,6 +434,12 @@ impl World {
                     self.direct.resources += 1;
                     return;
                 }
+                // Frame surfaces and textures never alias the shared color.
+                frame::LIMITS..=frame::WRITE if self.direct.staged.is_none() =>
+                {
+                    self.direct.resources += 1;
+                    return;
+                }
                 _ => {}
             }
         }

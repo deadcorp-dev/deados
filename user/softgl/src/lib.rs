@@ -8,6 +8,8 @@ mod block;
 pub use block::BlockFormat;
 mod coverage;
 mod display_list;
+mod frame;
+pub use frame::{FrameApi, FrameStats, flush_device, frame_stats};
 mod framebuffer;
 pub use framebuffer::COLORS as DRAW_BUFFERS;
 mod query;

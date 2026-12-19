@@ -1555,3 +1555,48 @@ slot for continuous frame overlap. The next measurement should
 separate the work after returning from `EndPaint` from host scheduling
 delays, and break down desktop device service during message dispatch.
 Deeper frame queues would not have filled the measured gaps.
+
+### Retained device frames
+
+`deados_abi::graphics::frame` gives each process device surfaces with
+color and depth, texture handles and command streams of state, clear
+and triangle commands. The kernel decodes and validates a whole stream
+before the backend sees it. A stream must set state before its first
+triangles, because the shared device state can belong to another
+process. The VirGL backend keeps every frame object in sub-context one
+and leaves the fixed triangle pipeline in sub-context zero untouched.
+SoftGL records filled fixed-function triangles that no list batch
+takes into one process stream and releases retired texture copies
+after the stream that can sample them.
+
+Unit checks cover stream decoding and rejection, handle ownership,
+VirGL state, cache and packet encoding, and in SoftGL the recorded
+stream, state translation, promotion and demotion, texture retirement
+order, transport failure and coexistence with list batches. The kernel
+library ran 671 tests and SoftGL 119. The user workspace `win32` and
+`startup` library tests did not compile, for reasons outside this change.
+
+The guest ran the working tree on build 0.1.626 under QEMU with KVM,
+the `pc` machine, BIOS and `virtio-vga-gl` at 1024 by 768. SDL used a
+private Xvfb display and Mesa D3D12 on WSL. ioquake3 1.36 started with
+`+set cl_renderer opengl1 +set r_fullscreen 0 +set cg_drawFPS 1 +map q3dm1`.
+The map, sky, lightmaps, translucent console, weapon and HUD rendered
+correctly. Walking, turning and firing changed the view and ammunition.
+The counter showed 30 to 40 frames per second. The earlier software
+check used the OpenGL 2 renderer, so it is not a direct comparison.
+`/quit` exited with status 0 and this summary:
+
+```text
+Device frames presents=1229 submits=1229 triangles=5240110 clears=1208
+reads=1229 promotions=1 demotions=0 textures=326 failed=false
+```
+
+Each present submitted one stream and read color back once. The
+kernel reported no frame resources left at process exit. On the same
+ISO, `sh scripts/virgl.sh --verify` passed with BIOS and UEFI. Gears kept
+the list transport: 167 and 160 direct presents, no buffered draws and
+two geometry and image handles, all released.
+
+No Windows reference was captured for this scene. Only the VirGL
+backend exists. Each swap still reads back the whole color plane and
+presents it through GDI. x86 WGL does not use device frames.

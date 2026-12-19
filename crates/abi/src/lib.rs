@@ -1635,6 +1635,121 @@ pub mod graphics {
     pub const TEXTURE_WIDTH_256: u32 = 1 << 22;
     pub const TEXTURE_HEIGHT_256: u32 = 1 << 23;
     pub const TEXTURE_HANDLE: u32 = 1 << 24;
+
+    /// Device-independent retained rendering. A surface keeps color and
+    /// depth on the device between submissions. Handles belong to the
+    /// calling process. Each call returns an NTSTATUS on failure.
+    pub mod frame {
+        /// No words. Returns the largest surface and texture side, or zero.
+        pub const LIMITS: u64 = 39;
+        /// [width, height] -> surface handle. Contents start undefined.
+        pub const CREATE_SURFACE: u64 = 40;
+        pub const RELEASE_SURFACE: u64 = 41;
+        /// [width, height, levels] -> texture handle. RGBA8, GL row order.
+        pub const CREATE_TEXTURE: u64 = 42;
+        /// [handle, level, lo, hi]. One complete level of tightly packed rows.
+        pub const UPLOAD_TEXTURE: u64 = 43;
+        pub const RELEASE_TEXTURE: u64 = 44;
+        /// [surface, lo, hi, words]. Executes one stream of commands. A
+        /// stream must set STATE before its first TRIANGLES, and the whole
+        /// stream is rejected before any command reaches the device.
+        pub const SUBMIT: u64 = 45;
+        /// [surface, plane, lo, hi, bytes]. Whole plane, top row first.
+        /// Color is BGRA8 with opaque alpha, depth is binary32.
+        pub const READ: u64 = 46;
+        pub const WRITE: u64 = 47;
+        /// [surface, window]. Copies color to an unobstructed client area.
+        /// Busy or unsupported leaves the caller to read and present it.
+        pub const PRESENT: u64 = 48;
+
+        pub const COLOR: u32 = 0;
+        pub const DEPTH: u32 = 1;
+        pub const MAX_SIDE: u32 = 2048;
+        pub const MAX_WORDS: usize = 256 * 1024;
+        pub const MAX_LEVELS: u32 = MAX_SIDE.ilog2() + 1;
+
+        /// Each command is one header word, `op | payload_words << 8`,
+        /// followed by its payload.
+        pub const STATE: u32 = 1;
+        /// Payload: buffers (1 color, 2 depth), RGBA binary32, depth
+        /// binary64 low and high word. Clears the whole surface.
+        pub const CLEAR: u32 = 2;
+        /// Payload: whole triangles of VERTEX_WORDS each. Position is clip
+        /// XYZW for a viewport covering the surface with y = -1 at the top
+        /// row and z = -1 at depth zero, then RGBA8 with red in the low
+        /// byte, then texture STRQ as binary32.
+        pub const TRIANGLES: u32 = 3;
+        pub const VERTEX_WORDS: usize = 9;
+        pub const MAX_PAYLOAD: usize = (1 << 24) - 1;
+
+        /// STATE payload. Word 0 holds these flags.
+        pub const STATE_WORDS: usize = 13;
+        pub const DEPTH_TEST: u32 = 1;
+        pub const DEPTH_WRITE: u32 = 2;
+        /// NEVER, LESS, EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL, ALWAYS.
+        pub const DEPTH_FUNC_SHIFT: u32 = 2;
+        pub const BLEND: u32 = 1 << 5;
+        pub const ALPHA_TEST: u32 = 1 << 6;
+        pub const ALPHA_FUNC_SHIFT: u32 = 7;
+        pub const SCISSOR: u32 = 1 << 10;
+        pub const OFFSET: u32 = 1 << 11;
+        /// Red, green, blue and alpha write enables, low bit first.
+        pub const COLOR_MASK_SHIFT: u32 = 12;
+        pub const COMBINE_SHIFT: u32 = 16;
+        pub const FLAGS_MASK: u32 = (1 << 20) - 1;
+        /// Word 1: source and destination RGB, source and destination
+        /// alpha factors in four bits each, then RGB and alpha equations
+        /// in three bits each.
+        pub const ZERO: u32 = 0;
+        pub const ONE: u32 = 1;
+        pub const SRC_COLOR: u32 = 2;
+        pub const INV_SRC_COLOR: u32 = 3;
+        pub const SRC_ALPHA: u32 = 4;
+        pub const INV_SRC_ALPHA: u32 = 5;
+        pub const DST_ALPHA: u32 = 6;
+        pub const INV_DST_ALPHA: u32 = 7;
+        pub const DST_COLOR: u32 = 8;
+        pub const INV_DST_COLOR: u32 = 9;
+        pub const SRC_ALPHA_SATURATE: u32 = 10;
+        pub const CONST_COLOR: u32 = 11;
+        pub const INV_CONST_COLOR: u32 = 12;
+        pub const CONST_ALPHA: u32 = 13;
+        pub const INV_CONST_ALPHA: u32 = 14;
+        pub const ADD: u32 = 0;
+        pub const SUBTRACT: u32 = 1;
+        pub const REVERSE_SUBTRACT: u32 = 2;
+        pub const MIN: u32 = 3;
+        pub const MAX: u32 = 4;
+        /// Fragment color: vertex color only, or combined with texel T.
+        pub const COMBINE_COLOR: u32 = 0;
+        pub const COMBINE_MODULATE: u32 = 1;
+        pub const COMBINE_REPLACE: u32 = 2;
+        /// Texel RGB with fragment alpha, or fragment RGB with texel alpha.
+        pub const COMBINE_REPLACE_RGB: u32 = 3;
+        pub const COMBINE_REPLACE_ALPHA: u32 = 4;
+        /// RGB mixes fragment and texel by texel alpha, alpha unchanged.
+        pub const COMBINE_DECAL: u32 = 5;
+        /// RGB is fragment * (1 - texel), alpha is multiplied.
+        pub const COMBINE_BLEND: u32 = 6;
+        pub const COMBINES: u32 = 7;
+        // Word 2 alpha reference, 3 scissor left | top << 16, 4 scissor
+        // right | bottom << 16 (exclusive, top-down rows), 5 offset factor,
+        // 6 offset units, 7 texture handle or zero, 8 sampler, 9..13 blend
+        // color. Every binary32 must be finite.
+        /// Sampler word: wrap S and T in two bits each, then linear
+        /// minification, linear magnification and the mip mode.
+        pub const WRAP_REPEAT: u32 = 0;
+        pub const WRAP_EDGE: u32 = 1;
+        /// Transparent black outside the image.
+        pub const WRAP_BORDER: u32 = 2;
+        pub const MIN_LINEAR: u32 = 1 << 4;
+        pub const MAG_LINEAR: u32 = 1 << 5;
+        pub const MIP_SHIFT: u32 = 6;
+        pub const MIP_NONE: u32 = 0;
+        pub const MIP_NEAREST: u32 = 1;
+        pub const MIP_LINEAR: u32 = 2;
+        pub const SAMPLER_MASK: u32 = (1 << 8) - 1;
+    }
 }
 // Private PCM transport. Results are zero on refusal, otherwise 1 + padding.
 pub const AUDIO_RENDER: u64 = 95;

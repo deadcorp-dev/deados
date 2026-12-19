@@ -144,6 +144,7 @@ impl World {
             gpu.retire_target(owner);
             gpu.release_geometry(owner, None);
             gpu.release_image(owner, None);
+            gpu.retire_frames(&mut self.memory, owner);
         }
         self.gpu.terminate(&mut self.memory, owner);
         let count = self.graphics.handle_count(owner);
@@ -197,6 +198,7 @@ impl World {
                 self.draw_triangles(slot, words, code)
             }
             op::RENDER_TILE => self.render_tile(slot, words),
+            op::frame::LIMITS..=op::frame::PRESENT => self.frame_call(slot, code, words),
             op::CREATE_TEXTURE_WINDOW | op::RELEASE_TEXTURE_WINDOW | op::RENDER_TEXTURE_WINDOW => {
                 self.texture_window(slot, code, words)
             }
@@ -479,6 +481,100 @@ impl World {
         })();
         self.display.gpu = Some(gpu);
         result
+    }
+
+    fn frame_call(&mut self, slot: usize, code: u64, words: &[u32]) -> Result<u32> {
+        use op::frame as f;
+        if code == f::LIMITS {
+            let ready = self
+                .display
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.supports_triangles());
+            return Ok(if ready { f::MAX_SIDE } else { 0 });
+        }
+        // The BSP owns the display until this synchronous dispatch returns.
+        let mut gpu = self.display.gpu.take().ok_or(Error::Unsupported)?;
+        let result = self.frame_request(slot, code, words, &mut gpu);
+        self.display.gpu = Some(gpu);
+        result
+    }
+
+    fn frame_request(
+        &mut self,
+        slot: usize,
+        code: u64,
+        words: &[u32],
+        gpu: &mut crate::drivers::virtgpu::Gpu,
+    ) -> Result<u32> {
+        use op::frame as f;
+        let owner = self.pids[slot];
+        match (code, words) {
+            (f::CREATE_SURFACE, &[w, h]) => gpu.frame_create_surface(&mut self.memory, owner, w, h),
+            (f::RELEASE_SURFACE, &[id]) => gpu
+                .frame_release_surface(&mut self.memory, owner, id)
+                .map(|()| 0),
+            (f::CREATE_TEXTURE, &[w, h, levels]) => {
+                gpu.frame_create_texture(&mut self.memory, owner, [w, h, levels])
+            }
+            (f::UPLOAD_TEXTURE, &[id, level, lo, hi]) => {
+                let (w, h, rows) = gpu.frame_texture_level(&mut self.memory, owner, id, level)?;
+                let address = pair(lo, hi);
+                let mut y = 0;
+                while y < h {
+                    let n = rows.min(h - y);
+                    let bytes = (w * n * 4) as usize;
+                    let staging = gpu.frame_staging(&mut self.memory)?;
+                    let offset = u64::from(y) * u64::from(w) * 4;
+                    self.capture_user(slot, address + offset, &mut staging[..bytes])
+                        .map_err(|_| Error::Access)?;
+                    gpu.frame_upload_rows(&mut self.memory, owner, id, level, [y, n])?;
+                    y += n;
+                }
+                Ok(0)
+            }
+            (f::RELEASE_TEXTURE, &[id]) => gpu
+                .frame_release_texture(&mut self.memory, owner, id)
+                .map(|()| 0),
+            (f::SUBMIT, &[surface, lo, hi, count]) => {
+                let count = count as usize;
+                if !(1..=f::MAX_WORDS).contains(&count) {
+                    return Err(Error::InvalidParameter);
+                }
+                let staging = gpu.frame_staging(&mut self.memory)?;
+                self.capture_user(slot, pair(lo, hi), &mut staging[..count * 4])
+                    .map_err(|_| Error::Access)?;
+                gpu.frame_submit(&mut self.memory, owner, surface, count)
+                    .map(|()| 0)
+            }
+            (f::READ, &[surface, plane, lo, hi, bytes]) => {
+                let address = pair(lo, hi);
+                if gpu.frame_plane(&mut self.memory, owner, surface, plane)?.len() != bytes as usize {
+                    return Err(Error::InvalidParameter);
+                }
+                self.prepare_user_write(slot, address, bytes.into())
+                    .map_err(|_| Error::Access)?;
+                gpu.frame_transfer(&mut self.memory, owner, surface, plane, false)?;
+                let data = gpu.frame_plane(&mut self.memory, owner, surface, plane)?;
+                let space = self.task(slot).space.as_ref().unwrap();
+                crate::arch::physical::write_user(space, address, data)
+                    .map_err(|_| Error::Access)?;
+                Ok(bytes)
+            }
+            (f::WRITE, &[surface, plane, lo, hi, bytes]) => {
+                let target = gpu.frame_plane(&mut self.memory, owner, surface, plane)?;
+                if target.len() != bytes as usize {
+                    return Err(Error::InvalidParameter);
+                }
+                self.capture_user(slot, pair(lo, hi), target)
+                    .map_err(|_| Error::Access)?;
+                gpu.frame_transfer(&mut self.memory, owner, surface, plane, true)
+                    .map(|()| bytes)
+            }
+            // Direct presentation is not implemented. Callers read and blit.
+            (f::PRESENT, &[_, _]) => Err(Error::Unsupported),
+            _ => Err(Error::InvalidParameter),
+        }
     }
 
     fn texture_window(&mut self, slot: usize, code: u64, words: &[u32]) -> Result<u32> {

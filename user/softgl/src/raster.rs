@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::CoverageSource;
 use crate::texture::SampleUse;
+mod device;
 mod lists;
 
 #[derive(Default)]
@@ -18,6 +19,7 @@ pub struct Surface {
     stencil_stride: usize,
     pub(super) coverage: CoverageSource,
     batch: lists::Batch,
+    device: device::Device,
 }
 
 // Texture and renderbuffer rows start at the lower left, whereas
@@ -340,6 +342,7 @@ impl Surface {
         {
             return false;
         }
+        self.device_resize();
         self.pixels.resize(n, 0);
         self.depth.resize(n, 1.);
         self.width = w;
@@ -404,6 +407,9 @@ impl Surface {
         stencil: i32,
     ) {
         if c.flags & DISCARD != 0 {
+            return;
+        }
+        if !self.offscreen() && self.device_clear(c, mask, only, color, depth) {
             return;
         }
         let [l, t, r, b] = self.bounds(c);
@@ -520,6 +526,8 @@ impl Surface {
         }
     }
     fn line(&mut self, c: &Context, a: Vertex, b: Vertex) {
+        // The frame stream carries filled triangles only.
+        self.device_demote();
         let [l, top, r, bottom] = self.bounds(c);
         let dx = b.p[0] - a.p[0];
         let dy = b.p[1] - a.p[1];
@@ -684,6 +692,9 @@ impl Surface {
     fn triangle(&mut self, mut tri: [Vertex; 3], ctx: &Context, source: Vertex) {
         if self.batch.collecting {
             self.batch.push(tri, ctx.flat, source);
+            return;
+        }
+        if self.device_triangle(&tri, ctx, source) {
             return;
         }
         // RGB storage is top down, reversing the sign of front faces.

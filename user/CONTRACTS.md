@@ -3615,6 +3615,29 @@ queries and framebuffer objects use software. Rejected batches replay
 on the CPU from saved projected vertices or from object vertices and
 the matrices, material and light captured for each draw range.
 
+Filled fixed-function triangles that no list batch takes, including
+vertex arrays, use retained device frames on window drawables up to
+2048 by 2048. The device then keeps color and depth between swaps,
+and its stream also takes later list draws and clears. SoftGL still
+transforms, lights, fogs, clips and culls each vertex. The device
+reproduces depth tests and writes, alpha tests, separate blend factors
+and equations, blend color, RGB write masks, scissor and polygon
+offset. It samples one unit-zero 2D texture up to 2048 by 2048 with
+the CPU's environment and format rules, repeat, edge or GL_CLAMP border
+wrapping and nearest, linear or mip filtering. Window alpha stays one.
+Full clears use device clears. Scissored or masked clears draw a quad.
+`SwapBuffers` reads color back once and presents it through GDI.
+Window reads, copies and blits first bring back the planes they use.
+Lines, points, line or point polygon modes, GLSL programs, sample
+queries, depth or sRGB textures, `GL_BLEND` with alpha textures and
+unknown enums return both planes to the CPU. The CPU then keeps the
+drawable for 1, 2, 4 and up to 256 swaps after successive demotions.
+A failed transfer or submission returns every drawable in the process
+to the CPU for good; frames drawn since the last readback are lost.
+Retired texture copies are released after the last recorded stream
+that can sample them. Every stream sets state before its first
+triangles, and the kernel rejects a malformed stream as a whole.
+
 WGL and the x64 Direct3D 10, 10.1 and 11 device share the synchronous
 VirGL triangle submission and readback checks. Both require the exact
 byte count and a complete depth plane with values in [0, 1] before

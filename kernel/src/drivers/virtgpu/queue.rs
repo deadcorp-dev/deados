@@ -238,6 +238,27 @@ impl Queue {
         Ok(())
     }
 
+    /// Encode one request into a private packet, then wait for it. The
+    /// closure receives the fence ticket and returns the word count.
+    pub(super) fn render_words(
+        &mut self,
+        packet: &mut Pages,
+        encode: impl FnOnce(u64, &mut [u32]) -> Option<usize>,
+    ) -> Result<(), &'static str> {
+        if self.control.available() != self.control.used() {
+            return Err("synchronous request during presentation");
+        }
+        let ticket = self.control.ticket(0)?;
+        let bytes = packet.as_mut();
+        // SAFETY: the idle packet is page aligned and holds whole words.
+        let words = unsafe {
+            core::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<u32>(), bytes.len() / 4)
+        };
+        let n = encode(ticket, words).ok_or("frame command bounds")?;
+        self.publish(0, packet.physical(), n, None)?;
+        self.finish().map(|_| ())
+    }
+
     /// On any error the caller must reset before reusing queue or backing.
     pub(super) fn send(
         &mut self,

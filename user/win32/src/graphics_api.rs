@@ -7,6 +7,8 @@ mod gl;
 mod programmable;
 mod wgl;
 #[cfg(target_arch = "x86_64")]
+mod frame;
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod triangles;
 use crate::{Handle, SetLastError};
 pub(crate) use wgl::{detach_thread, remove_window};

@@ -1,5 +1,6 @@
 //! QEMU virtio-vga. Keep the firmware VGA plane until the first desktop
 //! clear, then drive a persistent host 2D resource backed by guest RAM.
+mod frame;
 pub(crate) mod profile;
 mod queue;
 mod render;
@@ -112,6 +113,7 @@ impl Candidate {
             bound: false,
             partial: false,
             failed: false,
+            frames: None,
         };
         let result = gpu.queue.start(true).and_then(|virgl| {
             let setup_screen = |gpu: &mut Gpu| {
@@ -179,6 +181,7 @@ pub(crate) struct Gpu {
     bound: bool,
     partial: bool,
     failed: bool,
+    frames: Option<frame::Frames>,
 }
 
 impl Gpu {
@@ -510,6 +513,191 @@ impl Gpu {
         }
     }
 
+    fn frames_ready(&mut self, memory: &mut PhysicalMemory<'_>) -> Result<(), Error> {
+        if !self.supports_triangles() || !self.service_present(true) {
+            return Err(Error::Unsupported);
+        }
+        if self.frames.is_none() {
+            self.frames = Some(frame::Frames::allocate(memory).ok_or(Error::NoMemory)?);
+        }
+        Ok(())
+    }
+
+    /// A device fault resets the device. Every frame handle then fails.
+    fn run_frame<T>(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        request: impl FnOnce(
+            &mut frame::Frames,
+            &mut Queue,
+            &mut PhysicalMemory<'_>,
+        ) -> Result<T, frame::Fault>,
+    ) -> Result<T, Error> {
+        self.frames_ready(memory)?;
+        let frames = self.frames.as_mut().unwrap();
+        match request(frames, &mut self.queue, memory) {
+            Ok(value) => Ok(value),
+            Err(frame::Fault::Request(error)) => Err(error),
+            Err(frame::Fault::Device(reason)) => {
+                self.failed = true;
+                let reset = self.queue.reset();
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: VirGL frame failed: {reason}, reset={reset}"
+                );
+                Err(Error::Lost)
+            }
+        }
+    }
+
+    pub(crate) fn frame_staging(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> Result<&mut [u8], Error> {
+        self.frames_ready(memory)?;
+        Ok(self.frames.as_mut().unwrap().staging())
+    }
+
+    pub(crate) fn frame_create_surface(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<u32, Error> {
+        self.run_frame(memory, |f, q, m| f.create_surface(q, m, owner, width, height))
+    }
+
+    pub(crate) fn frame_release_surface(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+    ) -> Result<(), Error> {
+        self.run_frame(memory, |f, q, m| f.release_surface(Some(q), m, owner, id))
+    }
+
+    pub(crate) fn frame_create_texture(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        size: [u32; 3],
+    ) -> Result<u32, Error> {
+        let [w, h, levels] = size;
+        self.run_frame(memory, |f, q, _| f.create_texture(q, owner, w, h, levels))
+    }
+
+    /// Width, height and staged rows per chunk of one level.
+    pub(crate) fn frame_texture_level(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+        level: u32,
+    ) -> Result<(u32, u32, u32), Error> {
+        self.run_frame(memory, |f, _, _| f.texture_level(owner, id, level))
+    }
+
+    pub(crate) fn frame_upload_rows(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+        level: u32,
+        rows: [u32; 2],
+    ) -> Result<(), Error> {
+        let [y, n] = rows;
+        self.run_frame(memory, |f, q, _| f.upload_rows(q, owner, id, level, y, n))
+    }
+
+    pub(crate) fn frame_release_texture(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+    ) -> Result<(), Error> {
+        self.run_frame(memory, |f, q, _| f.release_texture(Some(q), owner, id))
+    }
+
+    pub(crate) fn frame_submit(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        count: usize,
+    ) -> Result<(), Error> {
+        self.run_frame(memory, |f, q, _| f.submit(q, owner, surface, count))
+    }
+
+    /// The plane's private backing, without device access.
+    pub(crate) fn frame_plane(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        plane: u32,
+    ) -> Result<&mut [u8], Error> {
+        self.frames_ready(memory)?;
+        match self.frames.as_mut().unwrap().write_target(owner, surface, plane) {
+            Ok(bytes) => Ok(bytes),
+            Err(frame::Fault::Request(error)) => Err(error),
+            Err(frame::Fault::Device(_)) => Err(Error::Lost),
+        }
+    }
+
+    /// Transfer between the device and the plane's private backing.
+    pub(crate) fn frame_transfer(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        plane: u32,
+        to_device: bool,
+    ) -> Result<(), Error> {
+        self.run_frame(memory, |f, q, _| {
+            if to_device {
+                f.commit_write(q, owner, surface, plane)
+            } else {
+                f.read(q, owner, surface, plane)
+            }
+        })
+    }
+
+    pub(crate) fn retire_frames(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32) {
+        if self.frames.is_none() {
+            return;
+        }
+        let live = self.service_present(true);
+        let frames = self.frames.as_mut().unwrap();
+        let result = frames.retire(live.then_some(&mut self.queue), memory, owner);
+        let count = match result {
+            Ok(count) => count,
+            Err(reason) => {
+                self.failed = true;
+                let reset = self.queue.reset();
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: VirGL frame retire failed: {reason}, reset={reset}"
+                );
+                let frames = self.frames.as_mut().unwrap();
+                let _ = frames.retire(None, memory, owner);
+                frames.sweep(memory);
+                return;
+            }
+        };
+        if count != 0 {
+            let f = self.frames.as_ref().unwrap();
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: VirGL frame exit pid={owner} released={count} submits={} packets={} reads={} uploads={}",
+                f.submits,
+                f.packets,
+                f.reads,
+                f.uploads
+            );
+        }
+    }
+
     fn send(&mut self, command: Command) -> Result<(), &'static str> {
         self.queue.send(command, self.full.width, self.full.height)
     }
@@ -568,6 +756,9 @@ impl Gpu {
     fn release(self, memory: &mut PhysicalMemory<'_>) {
         if let Some(renderer) = self.renderer {
             renderer.release(memory);
+        }
+        if let Some(frames) = self.frames {
+            frames.release(memory);
         }
         let mut resources = self.resources;
         let before = memory.statistics().free_pages;

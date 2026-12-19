@@ -354,8 +354,11 @@ impl Surface {
         plan: Option<Plan>,
     ) -> bool {
         use Command::*;
+        // An active device owns the planes. Its stream takes the draws.
+        let device = self.device_active();
         let b = &mut self.batch;
-        if b.presented.is_some()
+        if device
+            || b.presented.is_some()
             || b.submit.is_none()
             || self.attachment.is_some()
             || c.targets.draw != 0
@@ -439,6 +442,10 @@ impl Surface {
         b.samples.resize(n, 0);
         b.collecting = true;
         true
+    }
+
+    pub(super) fn has_list_renderer(&self) -> bool {
+        self.batch.submit.is_some()
     }
 
     pub(crate) fn object_pending(&self) -> bool {

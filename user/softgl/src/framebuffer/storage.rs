@@ -330,6 +330,12 @@ impl Context {
             if access == Access::ReadColor && self.state.read == 0 {
                 return self.error(INVALID_OPERATION);
             }
+            // Device planes return to the CPU before anyone observes them.
+            match access {
+                Access::Draw => window.device_demote(),
+                Access::ReadDepth => window.device_read([false, true]),
+                _ => window.device_read([true, false]),
+            }
             return op(self, window);
         }
         let f = self.targets.frames.iter().find(|f| f.name == name).unwrap();

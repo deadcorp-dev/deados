@@ -3,6 +3,7 @@
 use super::{Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, OUT_OF_MEMORY, Surface};
 use crate::simd::F4;
 mod compressed;
+mod device;
 pub(super) mod images;
 mod transfer;
 use alloc::vec::Vec;
@@ -138,6 +139,8 @@ struct Object {
     compare: bool,
     compare_func: u32,
     levels: Vec<Option<Image>>,
+    /// Device copy of the sampled levels, if any.
+    device: core::cell::Cell<Option<crate::frame::DeviceTexture>>,
 }
 impl Object {
     fn new(id: u32) -> Self {
@@ -153,6 +156,7 @@ impl Object {
             compare: false,
             compare_func: 0x203,
             levels: Vec::new(),
+            device: Default::default(),
         }
     }
     fn level(&self, n: usize) -> Option<&Image> {
@@ -212,7 +216,9 @@ impl Textures {
     fn edit(&mut self) -> &mut Object {
         let serial = self.active().serial;
         self.images.invalidate(serial);
-        self.active_mut()
+        let object = self.active_mut();
+        object.device.set(None);
+        object
     }
 
     pub fn binding(&self) -> u32 {
@@ -236,9 +242,9 @@ impl Textures {
     }
     pub(super) fn attached_mut(&mut self, serial: u64, level: usize) -> Option<&mut Image> {
         self.images.invalidate(serial);
-        self.objects
-            .iter_mut()
-            .find(|o| o.serial == serial)?
+        let object = self.objects.iter_mut().find(|o| o.serial == serial)?;
+        object.device.set(None);
+        object
             .levels
             .get_mut(level)?
             .as_mut()

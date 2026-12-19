@@ -55,6 +55,9 @@ dependencies = [
 [[package]]
 name = "deados-softgl"
 version = "0.1.626"
+dependencies = [
+ "deados-abi",
+]
 
 [[package]]
 name = "deados-time"

@@ -141,6 +141,33 @@ pub(crate) fn remove_window(window: Handle) {
         s.draw.retain(|d| d.window != window);
         stats
     });
+    let frames = deados_softgl::frame_stats();
+    if stats.is_some() && frames.presents != 0 {
+        use core::fmt::Write;
+        let mut line = alloc::string::String::new();
+        let deados_softgl::FrameStats {
+            presents,
+            submits,
+            triangles,
+            clears,
+            reads,
+            promotions,
+            demotions,
+            textures,
+            failed,
+        } = frames;
+        if line.try_reserve(256).is_ok()
+            && write!(
+                &mut line,
+                "Device frames presents={presents} submits={submits} triangles={triangles} \
+                 clears={clears} reads={reads} promotions={promotions} demotions={demotions} \
+                 textures={textures} failed={failed}\0"
+            )
+            .is_ok()
+        {
+            unsafe { crate::OutputDebugStringA(line.as_ptr()) }
+        }
+    }
     if let Some((assembled, reused, vertices)) = stats
         && assembled + reused != 0
     {
@@ -321,11 +348,18 @@ pub unsafe extern "system" fn SetPixelFormat(dc: Handle, index: i32, _: *const P
         }
         let mut surface = Surface::default();
         surface.set_coverage_provider(super::coverage::provider::<{ super::coverage::GL }>());
+        // Batched display lists keep their transport. Retained device
+        // frames take the triangles that would otherwise need the CPU.
         #[cfg(all(
             target_arch = "x86_64",
             not(any(feature = "reference-coverage", feature = "gen6-coverage"))
         ))]
-        super::triangles::install(&mut surface);
+        {
+            super::triangles::install(&mut surface);
+            if super::frame::available() {
+                surface.enable_device(&super::frame::API);
+            }
+        }
         s.draw.push(Drawable { window: w, surface });
         1
     })
@@ -351,9 +385,10 @@ pub unsafe extern "system" fn SwapBuffers(dc: Handle) -> i32 {
             return 1;
         }
         s.resolve();
-        let Some(d) = s.draw.iter().find(|d| d.window == w) else {
+        let Some(d) = s.draw.iter_mut().find(|d| d.window == w) else {
             return fail(2000);
         };
+        d.surface.present_device();
         let (width, height) = d.surface.size();
         if width == 0 || unsafe { crate::dib(dc, 0, 0, width, height, d.surface.pixels()) } <= 0 {
             return fail(31);
@@ -442,6 +477,8 @@ pub unsafe extern "system" fn wglDeleteContext(id: Handle) -> i32 {
         }
         s.unbind();
         s.contexts.swap_remove(i);
+        // Release the device copies of the context's textures.
+        deados_softgl::flush_device();
         1
     })
 }

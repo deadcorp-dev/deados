@@ -11,6 +11,7 @@ pub const PLANE: usize = TRIANGLE_SIDE * TRIANGLE_SIDE * 4;
 pub const PACKET: usize = 128 * 1024;
 mod cursor;
 pub use cursor::{CursorCache, CursorMove};
+pub mod frame;
 mod geometry;
 mod lighting;
 mod motion;

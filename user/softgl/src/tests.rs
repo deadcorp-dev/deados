@@ -1,4 +1,5 @@
 use super::{Command::*, Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Surface};
+mod device;
 mod display_list;
 mod feedback;
 mod mapping;

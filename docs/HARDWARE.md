@@ -517,6 +517,11 @@ windowed DXGI swaps share the direct scanout and cursor paths. Direct3D
 can retain color and depth across submissions and blit the fenced color
 to an unobstructed client. DXGI can leave [unrelated desktop damage](audits/d3d11.md#disjoint-desktop-damage)
 queued while presenting. WGL still needs a clean desktop at `EndPaint`.
+Other fixed-function OpenGL triangles, such as vertex arrays in games,
+use [retained device frames](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks):
+the host keeps color and depth between swaps, and each swap reads
+color back once. The frame interface is device independent, so another
+GPU driver can serve the same streams.
 Use QEMU's [GL backend](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)
 with matching SDL and OpenGL modules and virglrenderer. The following
 launches a live guest from the repo root in Linux or Debian WSL.

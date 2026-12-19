@@ -203,6 +203,12 @@ impl Context {
             if depth && read.depth_format != draw.depth_format {
                 return Err(INVALID_OPERATION);
             }
+            if read.window {
+                window.device_read([color, depth]);
+            }
+            if draw.window {
+                window.device_demote();
+            }
             let decode = color
                 && c.flags & crate::state::FRAMEBUFFER_SRGB != 0
                 && c.srgb_attachment(read.colors[0]);
