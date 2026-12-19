@@ -22,6 +22,11 @@ pub enum Object {
     Color(u16),
     Depth(u16),
     Texture(u16),
+    /// The platform's linear scanout, named by its GTT address as the
+    /// delta. Only a present writes it.
+    Scanout,
+    /// The backend's copy of the last present.
+    Shadow,
 }
 
 /// Address resolution for one batch.

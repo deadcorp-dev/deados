@@ -271,6 +271,44 @@ impl Display {
             && self.gpu.as_ref().is_some_and(|gpu| gpu.direct_ready())
     }
 
+    /// The Intel frame engine can present into the panel plane: the
+    /// desktop is retained 1:1 and the copy engine has verified, and still
+    /// owns, a BGRX plane at GTT 0.
+    pub(crate) fn frames_ready(&self) -> bool {
+        self.valid && self.buffered() && self.viewport.is_none() && self.start.is_none()
+            && self.gpu.is_none() && self.intel_frames.is_some() && self.blitter.is_some()
+            && self.blt_frames != 0 && self.head.target().format() == Format::Bgrx
+    }
+
+    pub(crate) fn frame_size(&self, owner: u32, surface: u32)
+        -> Result<(u32, u32), deados_kernel::graphics::device::Error> {
+        use deados_kernel::graphics::device::Error;
+        self.intel_frames.as_ref().ok_or(Error::Unsupported)?.surface_size(owner, surface)
+    }
+
+    /// Queue a frame's color for the client at `region` of the panel plane.
+    pub(crate) fn present_frame(
+        &mut self,
+        memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        region: deados_kernel::graphics::virtio::Region,
+    ) -> Result<(), deados_kernel::graphics::device::Error> {
+        use deados_kernel::graphics::device::Error;
+        let (width, height) = self.dimensions();
+        if !self.frames_ready()
+            || region.x.checked_add(region.width).is_none_or(|r| r > width)
+            || region.y.checked_add(region.height).is_none_or(|b| b > height)
+        {
+            return Err(Error::Busy);
+        }
+        // The copy engine's plane starts at GTT 0 with the target pitch.
+        let pitch = self.head.target().pitch() as u32;
+        let address = region.y * pitch + region.x * 4;
+        let frames = self.intel_frames.as_mut().ok_or(Error::Unsupported)?;
+        frames.present(memory, owner, surface, address, pitch)
+    }
+
     pub(crate) fn restore_client(
         &mut self,
         region: deados_kernel::graphics::virtio::Region,
@@ -278,8 +316,27 @@ impl Display {
         cursor: &mut deados_kernel::win32k::user::Cursor,
     ) -> Option<(&[u8], super::virtgpu::profile::Start)> {
         let (width, height) = self.dimensions();
-        if region.x.checked_add(region.width)? > width || region.y.checked_add(region.height)? > height
-            || !self.direct_ready() {
+        if region.x.checked_add(region.width)? > width || region.y.checked_add(region.height)? > height {
+            return None;
+        }
+        if self.gpu.is_none() && staged.is_none() && self.frames_ready() {
+            // The panel already shows the engine's copy. Only the desktop's
+            // RAM image lags; the cursor's ink never covered the client.
+            let start = super::virtgpu::profile::Start::now();
+            let (w, h, data) = self.intel_frames.as_mut()?.presented().ok()?;
+            if (w, h) != (region.width, region.height) {
+                return None;
+            }
+            for (y, row) in data.chunks_exact(w as usize * 4).enumerate() {
+                let at = (region.y as usize + y) * width as usize + region.x as usize;
+                let back = &mut self.back[at..at + w as usize];
+                for (pixel, p) in back.iter_mut().zip(row.chunks_exact(4)) {
+                    *pixel = u32::from_le_bytes(p.try_into().unwrap()) & 0x00ff_ffff;
+                }
+            }
+            return Some((data, start));
+        }
+        if !self.direct_ready() {
             return None;
         }
         let gpu = self.gpu.as_mut()?;

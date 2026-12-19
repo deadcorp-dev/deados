@@ -147,6 +147,7 @@ pub(crate) fn remove_window(window: Handle) {
         let mut line = alloc::string::String::new();
         let deados_softgl::FrameStats {
             presents,
+            direct,
             submits,
             triangles,
             clears,
@@ -159,7 +160,7 @@ pub(crate) fn remove_window(window: Handle) {
         if line.try_reserve(256).is_ok()
             && write!(
                 &mut line,
-                "Device frames presents={presents} submits={submits} triangles={triangles} \
+                "Device frames presents={presents} direct={direct} submits={submits} triangles={triangles} \
                  clears={clears} reads={reads} promotions={promotions} demotions={demotions} \
                  textures={textures} failed={failed}\0"
             )
@@ -388,7 +389,9 @@ pub unsafe extern "system" fn SwapBuffers(dc: Handle) -> i32 {
         let Some(d) = s.draw.iter_mut().find(|d| d.window == w) else {
             return fail(2000);
         };
-        d.surface.present_device();
+        if d.surface.present_device(w as u32) {
+            return 1;
+        }
         let (width, height) = d.surface.size();
         if width == 0 || unsafe { crate::dib(dc, 0, 0, width, height, d.surface.pixels()) } <= 0 {
             return fail(31);

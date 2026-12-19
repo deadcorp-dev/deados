@@ -253,6 +253,17 @@ pub struct Texture {
     pub width: u32,
     pub height: u32,
     pub levels: u32,
+    /// Sample the color plane of surface `slot` instead of texture `slot`.
+    pub plane: bool,
+}
+
+/// A linear B8G8R8A8 destination of a present: `offset` is the byte
+/// address of its top-left pixel within `object`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub object: Object,
+    pub offset: u32,
+    pub pitch: u32,
 }
 
 /// Everything that selects the hardware pipeline for a draw.
@@ -452,13 +463,14 @@ impl Encoder {
         self.batches += 1;
         self.emitted = None;
         self.border = b.state(&[0; 16], 64);
-        // RENDER_SURFACE_STATE: 2D linear B8G8R8A8_UNORM.
-        let surface = b.alloc(6, 32);
-        b.words[surface] = 1 << 29 | B8G8R8A8_UNORM << 18;
-        b.reloc(surface + 1, Object::Color(slot), 0, true);
-        b.words[surface + 2] = (height - 1) << 19 | (width - 1) << 6;
-        b.words[surface + 3] = (color_pitch(width) - 1) << 3;
-        self.surface = (surface * 4) as u32;
+        self.surface = self.render_target(
+            b,
+            Output {
+                object: Object::Color(slot),
+                offset: 0,
+                pitch: color_pitch(width),
+            },
+        );
         // Viewport transform: y = -1 is the top row, z = -1 depth zero.
         let (x, y) = (half_bits(width), half_bits(height));
         let sf = b.state(&[x, y, HALF, x, y, HALF, 0, 0], 32);
@@ -559,6 +571,64 @@ impl Encoder {
         Some(())
     }
 
+    /// RENDER_SURFACE_STATE: 2D linear B8G8R8A8_UNORM of the target size.
+    fn render_target<S: Space>(&self, b: &mut Batch<'_, S>, output: Output) -> u32 {
+        let Target { width, height, .. } = self.target;
+        let surface = b.alloc(6, 32);
+        b.words[surface] = 1 << 29 | B8G8R8A8_UNORM << 18;
+        b.reloc(surface + 1, output.object, output.offset, true);
+        b.words[surface + 2] = (height - 1) << 19 | (width - 1) << 6;
+        b.words[surface + 3] = (output.pitch - 1) << 3;
+        (surface * 4) as u32
+    }
+
+    /// Copy the target's color plane to each output, pixel for pixel: one
+    /// nearest-sampled triangle per output, clipped to the target size.
+    /// The batch must have begun. None if it is too small.
+    pub fn present<S: Space>(&mut self, b: &mut Batch<'_, S>, outputs: &[Output]) -> Option<()> {
+        if b.room() < outputs.len() * (STATE_BUDGET + DRAW_WORDS + TRIANGLE_WORDS) {
+            return None;
+        }
+        let Target {
+            slot,
+            width,
+            height,
+        } = self.target;
+        let color = Texture {
+            slot,
+            width,
+            height,
+            levels: 1,
+            plane: true,
+        };
+        let state = State {
+            flags: 15 << f::COLOR_MASK_SHIFT | f::COMBINE_REPLACE << f::COMBINE_SHIFT,
+            sampler: f::WRAP_EDGE | f::WRAP_EDGE << 2,
+            ..State::default()
+        };
+        // Clip (-1, -1) is the top-left pixel and STRQ (0, 0) its texel.
+        let (minus, three, two) = (0xbf80_0000, 0x4040_0000, 0x4000_0000);
+        let corner = |x: u32, y: u32, s: u32, t: u32| [x, y, 0, ONE, 0, s, t, 0, ONE];
+        let mut words = [0; TRIANGLE_WORDS];
+        for (i, v) in [
+            corner(minus, minus, 0, 0),
+            corner(three, minus, two, 0),
+            corner(minus, three, 0, two),
+        ]
+        .iter()
+        .enumerate()
+        {
+            words[i * 9..i * 9 + 9].copy_from_slice(v);
+        }
+        for &output in outputs {
+            self.surface = self.render_target(b, output);
+            self.emitted = None;
+            self.emit(b, Pipeline::Draw(state, Some(color)));
+            self.draw(b, &words);
+        }
+        Some(())
+    }
+
     /// Flush render caches and terminate the batch.
     pub fn end<S: Space>(&mut self, b: &mut Batch<'_, S>) {
         self.post_sync(b);
@@ -586,13 +656,22 @@ impl Encoder {
             sampler[2] = self.border;
             let sampler = b.state(&sampler, 32);
             b.cmd(&[0x7802_1002, 0, 0, sampler]);
-            let layout = Layout::new(texture.width, texture.height, texture.levels);
+            let (object, format, pitch) = if texture.plane {
+                (
+                    Object::Color(texture.slot),
+                    B8G8R8A8_UNORM,
+                    color_pitch(texture.width),
+                )
+            } else {
+                let layout = Layout::new(texture.width, texture.height, texture.levels);
+                (Object::Texture(texture.slot), R8G8B8A8_UNORM, layout.pitch)
+            };
             let at = b.alloc(6, 32);
-            b.words[at] = 1 << 29 | R8G8B8A8_UNORM << 18;
-            b.reloc(at + 1, Object::Texture(texture.slot), 0, false);
+            b.words[at] = 1 << 29 | format << 18;
+            b.reloc(at + 1, object, 0, false);
             b.words[at + 2] =
                 (texture.height - 1) << 19 | (texture.width - 1) << 6 | (texture.levels - 1) << 2;
-            b.words[at + 3] = (layout.pitch - 1) << 3;
+            b.words[at + 3] = (pitch - 1) << 3;
             table[1] = (at * 4) as u32;
         }
         let table = b.state(&table, 32);

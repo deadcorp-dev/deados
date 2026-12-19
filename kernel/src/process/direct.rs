@@ -1,6 +1,8 @@
 //! One private VirGL input loan and one direct client. WGL paints queue
 //! at EndPaint. DXGI presents publish synchronously outside a paint.
 //! Restoration drains both frame slots before reading the latest color.
+//! On Intel, retained frames present into the panel plane instead: the
+//! engine never draws the cursor, so its ink must stay off the client.
 use super::{Serial, World, abi};
 use core::fmt::Write;
 use deados_kernel::{
@@ -301,6 +303,81 @@ impl World {
         }
     }
 
+    /// Copy a retained frame into an unobstructed client on the Intel
+    /// panel plane, outside any paint. Busy leaves the caller to read and
+    /// present it; Unsupported means this display never presents frames.
+    pub(super) fn present_frame(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+        let &[surface, window] = words else {
+            return Err(Error::InvalidParameter);
+        };
+        if self.display.gpu.is_some() || self.display.intel_frames.is_none() {
+            return Err(Error::Unsupported);
+        }
+        let owner = self.pids[slot];
+        let size = self.display.frame_size(owner, surface)?;
+        let client = self
+            .gui
+            .swap_client(owner, window, &self.cursor)
+            .map_err(|_| Error::Busy)?;
+        let r = client.region;
+        if size != (r.width, r.height)
+            || !self.compositor.channel.idle()
+            || !self.display.frames_ready()
+            || self.graphics.usage().pins != 0
+            || self.direct.front.is_some_and(|old| old != client)
+            || self.cursor.inks((r.x, r.y, r.width, r.height), self.cursor.position())
+        {
+            return Err(Error::Busy);
+        }
+        match self.display.present_frame(&mut self.memory, owner, surface, r) {
+            Ok(()) => {
+                self.direct.front = Some(client);
+                self.direct.swaps += 1;
+                if self.direct.swaps == 1 {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: Intel frame client={}x{} at {},{} presented by the engine",
+                        r.width,
+                        r.height,
+                        r.x,
+                        r.y
+                    );
+                }
+                Ok(0)
+            }
+            Err(Error::Lost) => {
+                // The panel may show a frame the desktop cannot restore.
+                if self.direct.front.take().is_some() {
+                    self.gui.invalidate_frame();
+                }
+                Err(Error::Lost)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// SetCursorPos is synthesized device motion: keep a direct client
+    /// and present the desktop exactly as poll_input would.
+    pub(crate) fn warp_pointer(&mut self, x: i32, y: i32) -> core::result::Result<(), ()> {
+        let event = self.gui.warp_event(x, y);
+        self.prepare_scanout_input(event);
+        let changed = self.gui.input_at(event, self.clock.milliseconds());
+        let point = self.gui.cursor_position();
+        let old = self.cursor.position();
+        self.move_input_cursor(point.x - old.0 as i32, point.y - old.1 as i32);
+        match changed {
+            Ok(true) => self.present_desktop(),
+            Ok(false) => {
+                let _ = self.sync_cursor_shape();
+            }
+            Err(_) => {
+                self.restore_scanout();
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
     /// Keep a published image across queue-only input. A staged paint
     /// shares its region, but must remain separate from the published
     /// snapshot if a cursor or desktop update needs CPU access.
@@ -312,6 +389,16 @@ impl World {
         else {
             return;
         };
+        if self.display.gpu.is_none() {
+            // Intel: input changes no pixels by itself. Cursor motion
+            // restores in move_input_cursor and shape changes in
+            // sync_cursor_shape; desktop changes restore in present_desktop.
+            if !self.display.frames_ready() || !self.compositor.channel.idle() {
+                self.direct.barriers += 1;
+                self.restore_scanout();
+            }
+            return;
+        }
         if !self.display.direct_ready()
             || !self.compositor.channel.idle()
             || !self.gui.retain_direct_input(
@@ -332,6 +419,16 @@ impl World {
             return;
         };
         let r = client.region;
+        if self.display.gpu.is_none() {
+            // Intel: put the client back on the desktop before the CPU
+            // draws ink over it. A hidden cursor never touches it.
+            let rect = (r.x, r.y, r.width, r.height);
+            if self.cursor.inks(rect, self.cursor.relative_position(dx, dy)) {
+                self.restore_scanout();
+            }
+            let _ = self.cursor.move_relative(&mut self.display, dx, dy);
+            return;
+        }
         let Ok((old, new)) = self.cursor.move_direct(&mut self.display, r, dx, dy) else {
             self.restore_scanout();
             return;
@@ -399,6 +496,8 @@ impl World {
                 | abi::FOREGROUND_WINDOW
                 | abi::KEY_STATE
                 | abi::CURSOR_POSITION
+                // Synthesized pointer motion, handled as input by warp_pointer.
+                | abi::CURSOR_MOVE
                 // Shape changes pass through sync_cursor_shape.
                 | abi::CURSOR_SHAPE
                 | abi::CURSOR_COUNT
@@ -435,7 +534,8 @@ impl World {
                     return;
                 }
                 // Frame surfaces and textures never alias the shared color.
-                frame::LIMITS..=frame::WRITE if self.direct.staged.is_none() =>
+                // A frame present checks its own client.
+                frame::LIMITS..=frame::PRESENT if self.direct.staged.is_none() =>
                 {
                     self.direct.resources += 1;
                     return;

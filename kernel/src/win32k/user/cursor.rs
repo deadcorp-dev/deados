@@ -292,6 +292,25 @@ impl Cursor {
         mask.rows.iter().any(|&r| r != 0).then_some(mask)
     }
 
+    /// Whether the visible glyph, with its hotspot at `at`, has ink in the
+    /// rectangle at (x, y). A hidden cursor or Hidden shape has none.
+    pub fn inks(&self, (x, y, width, height): (u32, u32, u32, u32), at: (u32, u32)) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let (w, h, hx, hy) = self.shape.geometry();
+        let left = i64::from(at.0) - i64::from(hx) - i64::from(x);
+        let top = i64::from(at.1) - i64::from(hy) - i64::from(y);
+        (0..h).any(|row| {
+            let py = top + row as i64;
+            (0..i64::from(height)).contains(&py)
+                && (0..w).any(|col| {
+                    let px = left + col as i64;
+                    (0..i64::from(width)).contains(&px) && self.shape.ink(col, row) != b' '
+                })
+        })
+    }
+
     /// Keep the saved pixels outside the damage when updating only part
     /// of the cursor. A complete present rebuilds the entire underlay.
     pub(crate) fn begin_composite(
@@ -337,7 +356,7 @@ impl Cursor {
     }
     /// The direct client must check the same clipped destination that
     /// show() will use when it saves the new cursor underlay.
-    pub(crate) fn relative_position(&self, dx: i32, dy: i32) -> (u32, u32) {
+    pub fn relative_position(&self, dx: i32, dy: i32) -> (u32, u32) {
         let clip = |p, delta, size: u32| {
             (i64::from(p) + i64::from(delta)).clamp(0, i64::from(size - 1)) as u32
         };
@@ -364,6 +383,25 @@ impl Cursor {
 mod tests {
     use super::*;
     use crate::win32k::gdi::{Rect, Surface, fill_rect};
+    #[test]
+    fn ink_tests_follow_the_glyph_and_ignore_hidden_cursors() {
+        let mut bytes = [0; 32 * 32 * 4];
+        let mut surface = Surface::new(&mut bytes, 32, 32, 128).unwrap();
+        let mut cursor = Cursor::new(32, 32).unwrap();
+        let rect = (14, 14, 5, 5);
+        assert!(!cursor.inks(rect, (16, 16)));
+        cursor.show(&mut surface).unwrap();
+        cursor.set_shape(&mut surface, Shape::Cross).unwrap();
+        // The cross spans its hotspot +-8 with ink on both center lines.
+        assert!(cursor.inks(rect, (16, 16)));
+        assert!(cursor.inks(rect, (16, 6)));
+        assert!(!cursor.inks(rect, (16, 5)));
+        // Only blank corners of the glyph cover the rectangle.
+        assert!(!cursor.inks(rect, (25, 25)));
+        cursor.set_shape(&mut surface, Shape::Hidden).unwrap();
+        assert!(!cursor.inks(rect, (16, 16)));
+    }
+
     #[test]
     fn clipped_mask_and_restored_underlay_follow_visible_ink() {
         let mut bytes = [0; 32 * 32 * 4];

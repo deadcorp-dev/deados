@@ -8,6 +8,7 @@ use crate::graphics::intel_frame::backend::{
     self, Backend, Config, Fault, Memory, Resident, TextureInfo,
 };
 use crate::graphics::intel_frame::gfx6::ring::{self, Registers};
+use crate::graphics::intel_frame::gtt;
 use crate::graphics::memory::Pool;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -181,11 +182,31 @@ pub struct Timed {
     pub backend: backend::Stats,
     pub submit: Duration,
     pub read: Duration,
+    pub present: Duration,
     pub park: Duration,
     pub parks: u64,
 }
 
 const OWNER: u32 = 1;
+/// Where the lab maps its stand-in scanout: below the backend's range,
+/// like the panel plane DeadOS presents to at GTT 0.
+const SCANOUT: u32 = 256 << 20;
+
+/// Linear pages in the GTT at SCANOUT, for presents to land in.
+pub struct Scanout {
+    pub address: u32,
+    pub pitch: u32,
+    chunk: Chunk,
+}
+
+impl Scanout {
+    pub fn bytes(&self) -> &[u8] {
+        self.chunk.bytes()
+    }
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        self.chunk.bytes_mut()
+    }
+}
 const PREVIOUS: [u32; 4] = [0x1000_0000, 0x40, 0x40, 0x1000_1000];
 
 fn report(fault: Fault) -> bool {
@@ -370,6 +391,53 @@ impl Device {
         let mmio = &self.mmio;
         let b = self.backend.as_mut().unwrap();
         b.write(mmio, OWNER, s, plane, data).map_err(report).is_ok()
+    }
+
+    /// Map a 64-byte aligned linear plane of `width` by `height` pixels.
+    pub fn scanout(&mut self, width: u32, height: u32) -> Scanout {
+        let pitch = (width * 4).next_multiple_of(64);
+        let pages = (pitch * height).div_ceil(4096) as usize;
+        let chunk = self.arena.reserve(pages).expect("scanout pages");
+        for page in 0..pages {
+            let pte = gtt::entry(chunk.page(page)).unwrap();
+            self.mmio
+                .write(0x20_0000 + (SCANOUT / 4096 + page as u32) * 4, pte);
+        }
+        self.mmio.write(0x10_1008, 1);
+        let _ = self.mmio.read(0x10_1008);
+        Scanout {
+            address: SCANOUT,
+            pitch,
+            chunk,
+        }
+    }
+
+    /// Queue a copy of surface `s` with its top-left pixel at (x, y).
+    pub fn present(&mut self, s: u32, scanout: &Scanout, x: u32, y: u32) -> bool {
+        let (mmio, arena) = (&mut self.mmio, &mut self.arena);
+        let b = self.backend.as_mut().unwrap();
+        let address = scanout.address + y * scanout.pitch + x * 4;
+        let start = Instant::now();
+        let ok = b
+            .present(mmio, arena, OWNER, s, address, scanout.pitch)
+            .map_err(report)
+            .is_ok();
+        self.stats.present += start.elapsed();
+        self.stats.backend = b.stats;
+        ok
+    }
+
+    /// The backend's copy of the last present, after the engine wrote it.
+    pub fn presented(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        let b = self.backend.as_mut().unwrap();
+        let start = Instant::now();
+        let copy = b
+            .presented(&self.mmio)
+            .map(|(w, h, bytes)| (w, h, bytes.to_vec()))
+            .map_err(report)
+            .ok();
+        self.stats.read += start.elapsed();
+        copy
     }
 
     /// Stop the ring and release forcewake.

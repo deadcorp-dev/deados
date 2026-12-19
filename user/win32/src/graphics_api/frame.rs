@@ -1,7 +1,7 @@
 //! Kernel transport for softgl's retained device frames. The kernel owns
 //! the device objects and validates every handle and stream.
 use deados_abi::graphics::frame as op;
-use deados_softgl::FrameApi;
+use deados_softgl::{FrameApi, Present};
 
 pub(super) fn available() -> bool {
     !cfg!(any(
@@ -46,4 +46,10 @@ pub(super) static API: FrameApi = FrameApi {
     },
     read: |s, p, bytes| plane(op::READ, s, p, bytes.as_ptr(), bytes.len()),
     write: |s, p, bytes| plane(op::WRITE, s, p, bytes.as_ptr(), bytes.len()),
+    present: |s, window| match crate::d3dkmt::call(op::PRESENT, &[s, window]) {
+        Ok(_) => Present::Shown,
+        // STATUS_NOT_SUPPORTED: this display never presents frames.
+        Err(status) if status as u32 == 0xc000_00bb => Present::Unsupported,
+        Err(_) => Present::Busy,
+    },
 };

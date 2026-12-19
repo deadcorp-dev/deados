@@ -306,6 +306,31 @@ impl Frames {
         }))
     }
 
+    pub(crate) fn surface_size(&self, owner: u32, surface: u32) -> Result<(u32, u32)> {
+        outcome(Ok(self.backend.surface_size(owner, surface)))
+    }
+
+    /// Queue a copy of the color plane to the panel plane, top-left pixel
+    /// at GTT byte `address` with `pitch` bytes a row, and to the copy
+    /// `presented` returns. The caller owns that part of the panel plane.
+    pub(crate) fn present(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        address: u32,
+        pitch: u32,
+    ) -> Result<()> {
+        self.run(|m, b| b.present(m, memory, owner, surface, address, pitch))
+    }
+
+    /// Width, height and pixels of the last present once the engine has
+    /// written them, `width * 4` bytes a row.
+    pub(crate) fn presented(&mut self) -> Result<(u32, u32, &[u8])> {
+        let backend = &mut self.backend;
+        outcome(awake(&mut self.mmio, self.timeout, move |m| backend.presented(&*m)))
+    }
+
     /// The linear copy of one plane, without device access.
     pub(crate) fn plane(
         &mut self,

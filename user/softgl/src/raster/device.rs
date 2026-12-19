@@ -3,7 +3,7 @@
 //! newest color and depth. Everything else first brings both planes back
 //! to the CPU, then waits a growing number of presents before promoting.
 use super::{Surface, Vertex, pack_rgba};
-use crate::frame::{self, FrameApi, StateWords, TRIANGLE, bytes, bytes_mut};
+use crate::frame::{self, FrameApi, Present, StateWords, TRIANGLE, bytes, bytes_mut};
 use crate::{Context, DEPTH, state::*, texture::Rgba};
 use deados_abi::graphics::frame as f;
 
@@ -21,6 +21,8 @@ pub(super) struct Device {
     lost: bool,
     /// CPU color and depth lag behind the device.
     stale: [bool; 2],
+    /// The platform cannot present the device color itself.
+    indirect: bool,
     backoff: u32,
     penalty: u32,
 }
@@ -239,13 +241,34 @@ impl Surface {
         }
     }
 
-    /// Bring the color plane back for presentation. Call once per swap.
-    pub fn present_device(&mut self) {
+    /// Present the device color to `window` when the platform can, or
+    /// bring it back for the caller to present. Call once per swap; true
+    /// when the window already shows the frame.
+    pub fn present_device(&mut self, window: u32) -> bool {
+        let mut shown = false;
         if self.device.active {
-            self.device_read([true, false]);
-            frame::count(|s| s.presents += 1);
+            let d = &self.device;
+            if let Some(api) = d.api.filter(|_| window != 0 && !d.indirect) {
+                if !frame::flush_device() {
+                    self.device_lost();
+                } else {
+                    match (api.present)(d.handle, window) {
+                        Present::Shown => shown = true,
+                        Present::Busy => {}
+                        Present::Unsupported => self.device.indirect = true,
+                    }
+                }
+            }
+            if !shown {
+                self.device_read([true, false]);
+            }
+            frame::count(|s| {
+                s.presents += 1;
+                s.direct += u64::from(shown);
+            });
         }
         self.device.backoff = self.device.backoff.saturating_sub(1);
+        shown
     }
 
     /// Flags, blend, alpha test, scissor and offset for a fixed-function

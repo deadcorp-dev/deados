@@ -570,6 +570,9 @@ impl World {
 
     fn frame_call(&mut self, slot: usize, code: u64, words: &[u32]) -> Result<u32> {
         use op::frame as f;
+        if code == f::PRESENT {
+            return self.present_frame(slot, words);
+        }
         if code == f::LIMITS {
             let ready = self
                 .display
@@ -662,8 +665,6 @@ impl World {
                 gpu.transfer(&mut self.memory, owner, surface, plane, true)
                     .map(|()| bytes)
             }
-            // Direct presentation is not implemented. Callers read and blit.
-            (f::PRESENT, &[_, _]) => Err(Error::Unsupported),
             _ => Err(Error::InvalidParameter),
         }
     }

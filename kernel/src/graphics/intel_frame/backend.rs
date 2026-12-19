@@ -4,7 +4,7 @@
 //! every translation in that range: each page maps a live object or the
 //! scratch page. Client values reach the engine only through the frame
 //! decoder and the generation's encoder.
-use super::gfx6::{self, Encoder, Layout, Target, ring};
+use super::gfx6::{self, Encoder, Layout, Output, Target, ring};
 use super::gtt::{Heap, entry};
 use super::{Batch, Object, Space};
 use crate::graphics::device::Error;
@@ -134,6 +134,9 @@ pub struct Backend<'a, B> {
     failed: bool,
     /// While the ring is ours: the registers to restore when parking.
     resumed: Option<[u32; 4]>,
+    /// A copy of the last present, `width * 4` bytes a row, and its size.
+    shadow: Option<Resident<B>>,
+    presented: Option<(u32, u32)>,
     pub stats: Stats,
 }
 
@@ -144,6 +147,7 @@ struct Book<'b, B> {
     scratch: u32,
     planes: &'b mut [Option<[Resident<B>; 2]>],
     texels: &'b mut [Option<Resident<B>>],
+    shadow: Option<&'b mut Resident<B>>,
     seqno: u32,
 }
 
@@ -163,6 +167,13 @@ impl<B> Space for Book<'_, B> {
                 let texture = self.texels[i as usize].as_mut().expect("resolved texture");
                 texture.used = self.seqno;
                 texture.address()
+            }
+            // The platform names the scanout by its GTT address.
+            Object::Scanout => 0,
+            Object::Shadow => {
+                let shadow = self.shadow.as_mut().expect("placed shadow");
+                shadow.used = self.seqno;
+                shadow.address()
             }
         };
         base + delta
@@ -266,6 +277,8 @@ impl<'a, B: Memory> Backend<'a, B> {
             swizzle: config.swizzle,
             failed: false,
             resumed: None,
+            shadow: None,
+            presented: None,
             stats: Stats::default(),
         };
         let fixed = [
@@ -349,6 +362,9 @@ impl<'a, B: Memory> Backend<'a, B> {
         }
         for t in self.texels.iter_mut().filter_map(Option::take) {
             pool.release(t.memory);
+        }
+        if let Some(shadow) = self.shadow.take() {
+            pool.release(shadow.memory);
         }
         for b in self.batches.into_iter().flatten() {
             pool.release(b.memory);
@@ -611,6 +627,7 @@ impl<'a, B: Memory> Backend<'a, B> {
             width: u32::from(t.width),
             height: u32::from(t.height),
             levels: t.levels,
+            plane: false,
         })
     }
 
@@ -647,17 +664,14 @@ impl<'a, B: Memory> Backend<'a, B> {
         // A command the previous batch could not finish.
         let mut current: Option<Command<'_>> = None;
         loop {
-            let index = self.next;
-            let used = self.batches[index].as_ref().expect("idle batch").used;
-            self.wait(hw, used)?;
-            let mut batch = self.batches[index].take().expect("idle batch");
-            let seqno = self.ring.seqno().wrapping_add(1);
+            let (index, mut batch, seqno) = self.next_batch(hw)?;
             let mut book = Book {
                 batch: batch.address(),
                 programs: self.programs.address(),
                 scratch: self.scratch.address(),
                 planes: &mut self.planes,
                 texels: &mut *self.texels,
+                shadow: None,
                 seqno,
             };
             let (length, full) = {
@@ -683,6 +697,7 @@ impl<'a, B: Memory> Backend<'a, B> {
                                 width: u32::from(t.width),
                                 height: u32::from(t.height),
                                 levels: t.levels,
+                                plane: false,
                             })
                         };
                         encoder.set_state(state, texture);
@@ -706,21 +721,7 @@ impl<'a, B: Memory> Backend<'a, B> {
                 (out.length(), full)
             };
             debug_assert!(length > 0);
-            fence(Ordering::SeqCst);
-            let submitted =
-                self.ring
-                    .submit(hw, self.ring_memory.memory.words_mut(), batch.address());
-            batch.used = seqno;
-            self.batches[index] = Some(batch);
-            self.next = (index + 1) % BATCHES;
-            match submitted {
-                Ok(s) => debug_assert_eq!(s, seqno),
-                Err(reason) => {
-                    self.failed = true;
-                    return Err(Fault::Device(reason));
-                }
-            }
-            self.stats.batches += 1;
+            self.queue(hw, index, batch, seqno)?;
             if !full {
                 break;
             }
@@ -728,6 +729,134 @@ impl<'a, B: Memory> Backend<'a, B> {
         self.stats.draws += u64::from(encoder.draws);
         self.stats.vertices += u64::from(encoder.vertices);
         Ok(())
+    }
+
+    /// Wait for the next batch object. Returns its index, the object and
+    /// the sequence number its submission will complete.
+    fn next_batch(&mut self, hw: &impl Registers) -> Outcome<(usize, Resident<B>, u32)> {
+        let index = self.next;
+        let used = self.batches[index].as_ref().expect("idle batch").used;
+        self.wait(hw, used)?;
+        let batch = self.batches[index].take().expect("idle batch");
+        Ok((index, batch, self.ring.seqno().wrapping_add(1)))
+    }
+
+    /// Execute an encoded batch from `next_batch` after everything queued.
+    fn queue(
+        &mut self,
+        hw: &mut impl Registers,
+        index: usize,
+        mut batch: Resident<B>,
+        seqno: u32,
+    ) -> Outcome<()> {
+        fence(Ordering::SeqCst);
+        let submitted = self
+            .ring
+            .submit(hw, self.ring_memory.memory.words_mut(), batch.address());
+        batch.used = seqno;
+        self.batches[index] = Some(batch);
+        self.next = (index + 1) % BATCHES;
+        match submitted {
+            Ok(s) => debug_assert_eq!(s, seqno),
+            Err(reason) => {
+                self.failed = true;
+                return Err(Fault::Device(reason));
+            }
+        }
+        self.stats.batches += 1;
+        Ok(())
+    }
+
+    /// Queue a copy of the color plane to the platform's linear B8G8R8X8
+    /// scanout, top-left pixel at GTT byte `address` with `pitch`, and to
+    /// the private copy `presented` returns. The caller keeps every byte
+    /// from `address` to the end of the last row mapped as scanout.
+    pub fn present(
+        &mut self,
+        hw: &mut impl Registers,
+        pool: &mut impl Pool<B>,
+        owner: u32,
+        surface: u32,
+        address: u32,
+        pitch: u32,
+    ) -> Outcome<()> {
+        self.live()?;
+        let (slot, info) = self
+            .surfaces
+            .find(owner, surface)
+            .ok_or(Error::InvalidHandle)?;
+        let (width, height) = (info.width, info.height);
+        let end = u64::from(address)
+            + u64::from(height - 1) * u64::from(pitch)
+            + u64::from(width) * 4;
+        // RENDER_SURFACE_STATE holds a pitch below 128 KiB.
+        if address % 4 != 0
+            || pitch % 4 != 0
+            || pitch < width * 4
+            || pitch > 1 << 17
+            || end > u64::from(GTT_FIRST) * 4096
+        {
+            return Err(Error::InvalidParameter.into());
+        }
+        let bytes = (width * height * 4) as usize;
+        if self
+            .shadow
+            .as_ref()
+            .is_none_or(|r| r.memory.bytes().len() < bytes)
+        {
+            self.presented = None;
+            if let Some(old) = self.shadow.take() {
+                self.evict(hw, pool, old)?;
+            }
+            self.shadow = Some(self.place(hw, pool, bytes)?);
+        }
+        self.resume(hw)?;
+        let (index, mut batch, seqno) = self.next_batch(hw)?;
+        let mut book = Book {
+            batch: batch.address(),
+            programs: self.programs.address(),
+            scratch: self.scratch.address(),
+            planes: &mut self.planes,
+            texels: &mut *self.texels,
+            shadow: self.shadow.as_mut(),
+            seqno,
+        };
+        let mut encoder = Encoder::new(Target {
+            slot: slot as u16,
+            width,
+            height,
+        });
+        let outputs = [
+            Output {
+                object: Object::Scanout,
+                offset: address,
+                pitch,
+            },
+            Output {
+                object: Object::Shadow,
+                offset: 0,
+                pitch: width * 4,
+            },
+        ];
+        let mut out = Batch::new(batch.memory.words_mut(), &mut book);
+        encoder.begin(&mut out).expect("batch fits a start");
+        encoder.present(&mut out, &outputs).expect("batch fits a present");
+        encoder.end(&mut out);
+        self.queue(hw, index, batch, seqno)?;
+        self.presented = Some((width, height));
+        self.stats.draws += u64::from(encoder.draws);
+        Ok(())
+    }
+
+    /// The color of the last present, `width * 4` bytes a row, once the
+    /// engine has written it.
+    pub fn presented(&mut self, hw: &impl Registers) -> Outcome<(u32, u32, &[u8])> {
+        self.live()?;
+        let (width, height) = self.presented.ok_or(Error::InvalidParameter)?;
+        let used = self.shadow.as_ref().expect("placed shadow").used;
+        self.wait(hw, used)?;
+        let bytes = self.shadow.as_ref().unwrap().memory.bytes();
+        Ok((width, height, &bytes[..(width * height * 4) as usize]))
     }
 
     /// Width and height of a surface; each plane holds 4 bytes a pixel.
@@ -1002,6 +1131,57 @@ mod tests {
         assert!(backend.resume(&mut gt).is_ok());
         assert!(backend.shutdown(&mut gt, &mut pool).is_ok());
         assert_eq!(Ring::snapshot(&gt), previous);
+        assert_eq!(pool.loans, 0);
+    }
+
+    #[test]
+    fn presents_refuse_destinations_before_touching_the_engine() {
+        let mut gt = Gt::default();
+        let mut pool = Machine {
+            next: 1 << 20,
+            loans: 0,
+        };
+        let mut slots = vec![Slot::default(); TEXTURES];
+        let mut texels: Vec<Option<Resident<Ram>>> = (0..TEXTURES).map(|_| None).collect();
+        let config = Config {
+            swizzle: false,
+            timeout: 1000,
+        };
+        let Ok(mut backend) = Backend::start(&mut gt, &mut pool, config, &mut slots, &mut texels)
+        else {
+            panic!("start");
+        };
+        let surface = backend
+            .create_surface(&mut gt, &mut pool, 7, 64, 48)
+            .unwrap_or_else(|_| panic!("surface"));
+        let loans = pool.loans;
+        let refused = |r: Outcome<()>, e: Error| matches!(r, Err(Fault::Request(x)) if x == e);
+        let pitch = 5504;
+        let limit = GTT_FIRST * 4096;
+        // The last pixel of the last row may end exactly at the range.
+        let last = limit - 47 * pitch - 64 * 4;
+        for (owner, id, address, pitch, error) in [
+            (8, surface, 0, pitch, Error::InvalidHandle),
+            (7, surface + 1, 0, pitch, Error::InvalidHandle),
+            (7, surface, 2, pitch, Error::InvalidParameter),
+            (7, surface, 0, 64 * 4 - 4, Error::InvalidParameter),
+            (7, surface, 0, 6 + pitch, Error::InvalidParameter),
+            (7, surface, 0, (1 << 17) + 4, Error::InvalidParameter),
+            (7, surface, last + 4, pitch, Error::InvalidParameter),
+            (7, surface, limit, pitch, Error::InvalidParameter),
+            (7, surface, u32::MAX - 3, pitch, Error::InvalidParameter),
+        ] {
+            let r = backend.present(&mut gt, &mut pool, owner, id, address, pitch);
+            assert!(refused(r, error), "{address:#x} {pitch}");
+        }
+        // Nothing was placed, queued or resumed, and nothing was shown.
+        assert_eq!(pool.loans, loans);
+        assert!(!backend.active());
+        assert!(matches!(
+            backend.presented(&gt),
+            Err(Fault::Request(Error::InvalidParameter))
+        ));
+        assert!(backend.shutdown(&mut gt, &mut pool).is_ok());
         assert_eq!(pool.loans, 0);
     }
 }

@@ -70,6 +70,7 @@ impl Lab<'_> {
             Object::Color(i) => &d.surfaces[i as usize].as_ref().unwrap().color,
             Object::Depth(i) => &d.surfaces[i as usize].as_ref().unwrap().depth,
             Object::Texture(i) => &d.textures[i as usize].as_ref().unwrap().bo,
+            Object::Scanout | Object::Shadow => unreachable!("present runs only with --direct"),
         }
     }
 }
@@ -242,6 +243,7 @@ impl Device {
             width: t.width,
             height: t.height,
             levels: t.levels,
+            plane: false,
         })
     }
 

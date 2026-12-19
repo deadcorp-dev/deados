@@ -3628,7 +3628,13 @@ offset. It samples one unit-zero 2D texture up to 2048 by 2048 with
 the CPU's environment and format rules, repeat, edge or GL_CLAMP border
 wrapping and nearest, linear or mip filtering. Window alpha stays one.
 Full clears use device clears. Scissored or masked clears draw a quad.
-`SwapBuffers` reads color back once and presents it through GDI.
+On the EliteBook, `SwapBuffers` has the render engine copy color into
+the panel plane when the window is a top-level client of the drawable's
+size with no paint in progress, nothing covers it, no cursor ink touches
+it and the desktop has no pending composition. Otherwise, and always on
+VirGL, it reads color back once and presents it through GDI. The desktop
+gets the presented pixels back before it composes, reads or covers the
+client; `SetCursorPos` counts as pointer motion for this.
 Window reads, copies and blits first bring back the planes they use.
 Lines, points, line or point polygon modes, GLSL programs, sample
 queries, depth or sRGB textures, `GL_BLEND` with alpha textures and

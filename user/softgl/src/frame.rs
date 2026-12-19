@@ -27,12 +27,25 @@ pub struct FrameApi {
     /// Surface, plane and the whole plane, top row first.
     pub read: fn(u32, u32, &mut [u8]) -> bool,
     pub write: fn(u32, u32, &[u8]) -> bool,
+    /// Surface and window: copy the color straight to the window's client.
+    pub present: fn(u32, u32) -> Present,
+}
+
+/// What a direct present did. After Busy the caller reads the color and
+/// presents it itself; Unsupported will not change for this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Present {
+    Shown,
+    Busy,
+    Unsupported,
 }
 
 /// Process totals since start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameStats {
     pub presents: u64,
+    /// Presents the device showed without a read.
+    pub direct: u64,
     pub submits: u64,
     pub triangles: u64,
     pub clears: u64,
@@ -77,6 +90,7 @@ static RECORDER: Global = Global(
         retired: Vec::new(),
         stats: FrameStats {
             presents: 0,
+            direct: 0,
             submits: 0,
             triangles: 0,
             clears: 0,

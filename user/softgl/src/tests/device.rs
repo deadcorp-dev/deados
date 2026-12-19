@@ -2,7 +2,7 @@
 //! the frame stream is process-wide.
 extern crate std;
 use super::{target, triangle};
-use crate::frame::{self, FrameApi};
+use crate::frame::{self, FrameApi, Present};
 use crate::{Command::*, Fixed};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use deados_abi::graphics::frame as f;
@@ -19,12 +19,15 @@ enum Call {
     Submit(u32, Vec<u32>),
     Read(u32, u32),
     Write(u32, u32, usize),
+    Present(u32, u32),
 }
 
 static SERIAL: Mutex<()> = Mutex::new(());
 static LOG: Mutex<Vec<Call>> = Mutex::new(Vec::new());
 static NEXT: AtomicU32 = AtomicU32::new(1);
 static FAIL: AtomicBool = AtomicBool::new(false);
+/// 0 shows the frame, 1 is busy, anything else is unsupported.
+static PRESENT: AtomicU32 = AtomicU32::new(0);
 
 fn log(call: Call) {
     LOG.lock().unwrap().push(call);
@@ -68,12 +71,21 @@ static API: FrameApi = FrameApi {
         log(Call::Write(s, plane, bytes.len()));
         true
     },
+    present: |s, window| {
+        log(Call::Present(s, window));
+        match PRESENT.load(Relaxed) {
+            0 => Present::Shown,
+            1 => Present::Busy,
+            _ => Present::Unsupported,
+        }
+    },
 };
 
 fn begin() -> MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     frame::reset();
     FAIL.store(false, Relaxed);
+    PRESENT.store(0, Relaxed);
     LOG.lock().unwrap().clear();
     guard
 }
@@ -104,7 +116,7 @@ fn full_clear_promotes_without_upload_and_present_reads_color() {
     assert!(s.device_active());
     // Nothing reaches the CPU planes before a present.
     assert!(s.pixels().iter().all(|&p| p == 0));
-    s.present_device();
+    s.present_device(0);
     let calls = take();
     let surface = match calls[..] {
         [
@@ -133,7 +145,7 @@ fn full_clear_promotes_without_upload_and_present_reads_color() {
     assert_eq!(s.rgba(0, 0), [0x30, 0x20, 0x10, 255]);
     assert!(s.pixels().iter().all(|&p| p == 0x302010));
     // A present without new draws reads nothing.
-    s.present_device();
+    s.present_device(0);
     assert_eq!(take(), []);
     drop(s);
     assert_eq!(take(), [Call::ReleaseSurface(surface)]);
@@ -212,7 +224,7 @@ fn lines_demote_and_promotion_waits_for_a_present() {
     assert!(s.pixels().contains(&0x302010));
     triangle(&mut c, &mut s, -0.5, [0., 1., 0.]);
     assert!(!s.device_active());
-    s.present_device();
+    s.present_device(0);
     assert_eq!(take(), []);
     triangle(&mut c, &mut s, -0.5, [0., 1., 0.]);
     assert!(s.device_active());
@@ -283,7 +295,7 @@ fn a_failed_submit_returns_the_drawable_to_the_cpu() {
     c.submit(&mut s, Clear(0x4100));
     triangle(&mut c, &mut s, 0., [1., 0., 0.]);
     FAIL.store(true, Relaxed);
-    s.present_device();
+    s.present_device(0);
     assert!(!s.device_active());
     assert!(crate::frame_stats().failed);
     let surface = match take()[..] {
@@ -292,7 +304,7 @@ fn a_failed_submit_returns_the_drawable_to_the_cpu() {
     };
     // Later work stays on the CPU and never touches the transport.
     triangle(&mut c, &mut s, 0., [0., 0., 1.]);
-    s.present_device();
+    s.present_device(0);
     assert_eq!(s.rgba(8, 4), [0, 0, 255, 255]);
     assert_eq!(take(), []);
     drop(s);
@@ -358,4 +370,46 @@ fn list_batches_keep_their_transport_until_the_device_is_active() {
         .map(|(_, payload)| payload.len() / 27)
         .sum();
     assert_eq!(triangles, 3);
+}
+
+#[test]
+fn direct_presents_skip_the_read_until_busy_or_unsupported() {
+    let _serial = begin();
+    let (mut c, mut s) = target();
+    s.enable_device(&API);
+    c.submit(&mut s, Clear(0x4100));
+    triangle(&mut c, &mut s, 0., [1., 0., 0.]);
+    // Shown: the stream reaches the device first, and nothing is read.
+    assert!(s.present_device(7));
+    let surface = match take()[..] {
+        [
+            Call::CreateSurface(16, 16),
+            Call::Submit(h, _),
+            Call::Present(p, 7),
+        ] if h == p => h,
+        ref calls => panic!("{calls:?}"),
+    };
+    assert!(s.pixels().iter().all(|&p| p == 0));
+    // Busy: the caller presents the color it reads back.
+    PRESENT.store(1, Relaxed);
+    triangle(&mut c, &mut s, 0., [0., 1., 0.]);
+    assert!(!s.present_device(7));
+    assert!(matches!(
+        take()[..],
+        [Call::Submit(..), Call::Present(_, 7), Call::Read(r, f::COLOR)] if r == surface
+    ));
+    // Unsupported: read now and never ask again.
+    PRESENT.store(2, Relaxed);
+    triangle(&mut c, &mut s, 0., [0., 0., 1.]);
+    assert!(!s.present_device(7));
+    assert!(matches!(
+        take()[..],
+        [Call::Submit(..), Call::Present(_, 7), Call::Read(..)]
+    ));
+    PRESENT.store(0, Relaxed);
+    triangle(&mut c, &mut s, 0., [1., 1., 1.]);
+    assert!(!s.present_device(7));
+    assert!(matches!(take()[..], [Call::Submit(..), Call::Read(..)]));
+    let stats = crate::frame_stats();
+    assert_eq!((stats.presents, stats.direct), (4, 1));
 }

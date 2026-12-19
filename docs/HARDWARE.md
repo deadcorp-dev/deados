@@ -823,6 +823,17 @@ left. Each call holds forcewake only while it runs. A timeout or page
 fault disables frames for the boot, and clients return to the CPU.
 There is no GPU reset.
 
+A present copies a surface's color plane into the panel plane at GTT 0
+and into a private linear copy, with one nearest-sampled triangle each,
+queued behind the frame's draws without waiting. The panel plane must
+be the copy engine's verified BGRX plane with an unscaled desktop. The
+desktop reads the private copy when it needs the client's pixels back,
+because reading the aperture would be uncached. The copy grows to the
+largest presented size and stays pinned for the boot. At 1366 by 768 the
+two copies took about 6 ms of render-engine time in the Linux lab, where
+the GT ran at 650 MHz of its 1300 MHz limit. DeadOS does not program the
+GT frequency.
+
 The pixel shader writes render targets with SENDC, which waits for the
 pixel scoreboard. With SEND, later threads could overwrite pixels before
 earlier overlapping primitives on the HD 3000.

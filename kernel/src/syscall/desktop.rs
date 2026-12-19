@@ -235,14 +235,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             1
         }
         abi::CURSOR_MOVE => {
-            let now = world.clock.milliseconds();
-            let moved = world.gui.warp(a as i32, b as i32, now);
-            let point = world.gui.cursor_position();
-            let old = world.cursor.position();
-            world.cursor.move_relative(&mut world.display, point.x - old.0 as i32, point.y - old.1 as i32)
-                .map_err(|_| ())?;
-            world.present_desktop();
-            moved.map_err(|_| ())?;
+            world.warp_pointer(a as i32, b as i32)?;
             1
         }
         abi::CURSOR_SHAPE | abi::CURSOR_COUNT => {

@@ -1658,8 +1658,10 @@ pub mod graphics {
         /// Color is BGRA8 with opaque alpha, depth is binary32.
         pub const READ: u64 = 46;
         pub const WRITE: u64 = 47;
-        /// [surface, window]. Copies color to an unobstructed client area.
-        /// Busy or unsupported leaves the caller to read and present it.
+        /// [surface, window]. Copies color to the window's unobstructed
+        /// client area, which must have the surface's size. Busy leaves
+        /// the caller to read and present this frame; Unsupported means
+        /// the display never presents frames.
         pub const PRESENT: u64 = 48;
 
         pub const COLOR: u32 = 0;

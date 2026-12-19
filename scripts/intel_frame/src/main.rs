@@ -5,6 +5,7 @@
 //!   cargo run --release -- raw        stream checks with exact results
 //!   cargo run --release -- scenes DIR SoftGL CPU versus device, PNGs in DIR
 //!   cargo run --release -- bench N    N frames of a heavy scene
+//!   cargo run --release -- --direct present N   GPU presents, N timed
 //!
 //! With --direct first, i915 must be unbound: the kernel's own backend
 //! (GGTT range, render ring, sequence numbers) drives the GPU instead.
@@ -120,6 +121,7 @@ pub static API: FrameApi = FrameApi {
     submit: |s, words| with(|d| d.submit(s, words)),
     read: |s, plane, bytes| with(|d| d.read(s, plane, bytes)),
     write: |s, plane, bytes| with(|d| d.write(s, plane, bytes)),
+    present: |_, _| deados_softgl::Present::Unsupported,
 };
 
 fn header(op: u32, words: usize) -> u32 {
@@ -221,6 +223,153 @@ fn raw() -> bool {
     ok
 }
 
+/// Two triangles with a different color at each corner, then one
+/// textured triangle on top: many distinct pixels, written by the engine.
+fn gradient(s: u32, w: u32, h: u32, texture: u32) -> bool {
+    let mut words = vec![header(f::CLEAR, 7), 3];
+    words.extend([0.1f32, 0.2, 0.3, 1.0].map(f32::to_bits));
+    let depth = 1f64.to_bits();
+    words.extend([depth as u32, (depth >> 32) as u32]);
+    words.extend(state(15 << f::COLOR_MASK_SHIFT, 0, 0));
+    let [a, b, c, d] = [0xff00_00ffu32, 0xff00_ff00, 0xffff_0000, 0xffff_ffff];
+    words.push(header(f::TRIANGLES, 54));
+    for v in [
+        vertex(-1., -1., 0., a, 0., 0.),
+        vertex(1., -1., 0., b, 0., 0.),
+        vertex(-1., 1., 0., c, 0., 0.),
+        vertex(1., -1., 0., b, 0., 0.),
+        vertex(1., 1., 0., d, 0., 0.),
+        vertex(-1., 1., 0., c, 0., 0.),
+    ] {
+        words.extend(v);
+    }
+    words.extend(state(
+        15 << f::COLOR_MASK_SHIFT | f::COMBINE_MODULATE << f::COMBINE_SHIFT,
+        texture,
+        f::MIN_LINEAR | f::MAG_LINEAR,
+    ));
+    words.push(header(f::TRIANGLES, 27));
+    for v in [
+        vertex(-0.5, -0.5, 0., 0xffff_ffff, 0., 0.),
+        vertex(0.9, -0.3, 0., 0xffff_ffff, 3., 0.),
+        vertex(-0.2, 0.8, 0., 0xffff_ffff, 0., 3.),
+    ] {
+        words.extend(v);
+    }
+    with(|d| d.submit(s, &words)) && w > 0 && h > 0
+}
+
+/// Present engine-rendered frames into a stand-in scanout and compare
+/// every byte, inside and outside the client, and the private copy.
+fn present(count: u32) -> bool {
+    const FILL: u8 = 0x5a;
+    let mut guard = DEVICE.lock().unwrap();
+    let device = guard.0.get_or_insert_with(|| Device::Direct(direct::Device::open()));
+    let Device::Direct(d) = device else {
+        panic!("present needs --direct");
+    };
+    let mut scanout = d.scanout(1366, 768);
+    scanout.bytes_mut().fill(FILL);
+    let pitch = scanout.pitch as usize;
+    let checker: Vec<[u8; 4]> = (0..64 * 64)
+        .map(|i| {
+            let (x, y) = (i % 64, i / 64);
+            let v = if (x / 8 + y / 8) % 2 == 0 { 255 } else { 40 };
+            [v, (x * 4) as u8, (y * 4) as u8, 255]
+        })
+        .collect();
+    let texture = d.create_texture(64, 64, 1).unwrap();
+    assert!(d.upload_texture(texture, 0, &checker));
+    drop(guard);
+    let mut ok = true;
+    for (w, h, x, y) in [
+        (640u32, 480u32, 13u32, 7u32),
+        (333, 251, 1, 1),
+        (64, 48, 1302, 720),
+        (1366, 768, 0, 0),
+    ] {
+        let s = with(|d| d.create_surface(w, h)).unwrap();
+        assert!(gradient(s, w, h, texture), "gradient submit");
+        let mut guard = DEVICE.lock().unwrap();
+        let Some(Device::Direct(d)) = guard.0.as_mut() else {
+            unreachable!()
+        };
+        // No wait between the draws and the present.
+        assert!(d.present(s, &scanout, x, y), "present");
+        let (pw, ph, copy) = d.presented().expect("presented");
+        let mut plane = vec![0u8; (w * h * 4) as usize];
+        assert!(d.read(s, f::COLOR, &mut plane));
+        let row = (w * 4) as usize;
+        let mut client = 0;
+        for r in 0..h as usize {
+            let at = (y as usize + r) * pitch + x as usize * 4;
+            let got = &scanout.bytes()[at..at + row];
+            let want = &plane[r * row..(r + 1) * row];
+            client += got.chunks(4).zip(want.chunks(4)).filter(|(a, b)| a != b).count();
+        }
+        let shadow = copy.chunks(4).zip(plane.chunks(4)).filter(|(a, b)| a != b).count();
+        // Everything else keeps the fill, then the client is refilled.
+        let mut outside = 0;
+        for (i, &byte) in scanout.bytes()[..pitch * 768].iter().enumerate() {
+            let (py, px) = (i / pitch, (i % pitch) / 4);
+            let inside = (y as usize..(y + h) as usize).contains(&py)
+                && (x as usize..(x + w) as usize).contains(&px);
+            outside += usize::from(!inside && byte != FILL);
+        }
+        let distinct = {
+            let mut v: Vec<&[u8]> = plane.chunks(4).collect();
+            v.sort();
+            v.dedup();
+            v.len()
+        };
+        let pass = client == 0 && shadow == 0 && outside == 0 && (pw, ph) == (w, h);
+        println!(
+            "present {w}x{h} at {x},{y}: {client} client and {shadow} copy pixels differ, \
+             {outside} bytes outside changed, {distinct} distinct colors: {}",
+            if pass { "ok" } else { "FAILED" }
+        );
+        ok &= pass;
+        scanout.bytes_mut().fill(FILL);
+        d.release_surface(s);
+    }
+    // Timed: full-panel frames without and with their presents, and
+    // the read-back a present replaces. Nothing waits inside a loop
+    // except for a free batch.
+    let (w, h) = (1366, 768);
+    let s = with(|d| d.create_surface(w, h)).unwrap();
+    let mut plane = vec![0u8; (w * h * 4) as usize];
+    for mode in ["draw only", "draw + present", "draw + read"] {
+        let start = std::time::Instant::now();
+        for _ in 0..count {
+            assert!(gradient(s, w, h, texture));
+            let mut guard = DEVICE.lock().unwrap();
+            let Some(Device::Direct(d)) = guard.0.as_mut() else {
+                unreachable!()
+            };
+            match mode {
+                "draw + present" => assert!(d.present(s, &scanout, 0, 0)),
+                "draw + read" => assert!(d.read(s, f::COLOR, &mut plane)),
+                _ => {}
+            }
+        }
+        let mut guard = DEVICE.lock().unwrap();
+        let Some(Device::Direct(d)) = guard.0.as_mut() else {
+            unreachable!()
+        };
+        assert!(d.read(s, f::COLOR, &mut plane));
+        let total = start.elapsed();
+        println!(
+            "{count} frames of {w}x{h}, {mode}: {:.2} ms each",
+            total.as_secs_f64() * 1000. / f64::from(count.max(1))
+        );
+    }
+    with(|d| {
+        d.release_surface(s);
+        d.release_texture(texture);
+    });
+    ok
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--direct") {
@@ -231,8 +380,9 @@ fn main() {
         Some("raw") => raw(),
         Some("scenes") => scenes::run(args.get(2).map_or("/tmp/intel-frame", String::as_str)),
         Some("bench") => scenes::bench(args.get(2).and_then(|n| n.parse().ok()).unwrap_or(100)),
+        Some("present") => present(args.get(2).and_then(|n| n.parse().ok()).unwrap_or(100)),
         _ => {
-            eprintln!("usage: intel-frame raw | scenes DIR | bench N");
+            eprintln!("usage: intel-frame raw | scenes DIR | bench N | present N");
             false
         }
     };

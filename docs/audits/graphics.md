@@ -1677,3 +1677,53 @@ to 30 during play, and found the game playable. The tile path had run the same g
 The frame backend starts only after the copy probe passes, so the copy
 engine found its guarded regions below 384 MiB. Sound played but was
 distorted. The boot log was not captured.
+
+### Intel frame presents in the Linux lab, 2026-12-19
+
+The same EliteBook ran `intel-frame-lab --direct present 200` with i915
+unbound. The lab mapped a 1366×768 linear plane with a 5,504-byte pitch
+at GTT 256 MiB, standing in for the panel plane below the backend's
+range, and filled it with 0x5a. Each case cleared a surface, drew a
+vertex-color gradient and a linearly filtered, repeating textured
+triangle, presented it with no wait between the draws and the present,
+then compared bytes with the color plane read back afterwards:
+
+| Surface | Position | Distinct colors | Client pixels differing | Copy pixels differing | Bytes changed outside |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 640×480 | 13, 7 | 138,145 | 0 | 0 | 0 |
+| 333×251 | 1, 1 | 75,626 | 0 | 0 | 0 |
+| 64×48 | 1302, 720 | 3,072 | 0 | 0 | 0 |
+| 1366×768 | 0, 0 | 253,968 | 0 | 0 | 0 |
+
+The outside count covers every byte of the plane, including the row
+padding past 1366 pixels. The same run drew 200 frames of that scene at
+1366×768 per mode; each loop waited only for a free batch:
+
+| Mode | Milliseconds per frame |
+| --- | ---: |
+| Draws only | 6.75 |
+| Draws and a present (panel and private copy) | 12.84 |
+| Draws and a color read | 7.67 |
+
+The engine was the bottleneck: each full-panel copy cost about 3 ms. The
+GT ran at 650 MHz: RPSTAT1 reported 13 × 50 MHz, and RP_STATE_CAP
+0x000d0d1a gave a 1300 MHz limit with 650 MHz as both RP1 and RPn.
+Writing 26 × 50 MHz to RPNSWREQ alone, with RP control zero, left the
+frequency at 650 MHz and the timings unchanged.
+
+The kernel library ran 684 tests with 15 ignored, among them a register
+model check that invalid presents are refused before anything is placed
+or queued. SoftGL ran 120 tests, among them direct, busy and unsupported
+presents against a recording transport.
+
+On the same tree, `sh scripts/virgl.sh --verify` passed with BIOS and
+UEFI. Under VirGL, ioquake3 with the OpenGL 1 renderer turned mouse
+look through SetCursorPos, made 634 frame presents, all read back after
+the first refused present (`direct=0`), with no demotions, and exited
+with status 0.
+
+The EliteBook then booted a private ISO of this tree with the same
+ioquake3 command as above. The operator reported up to 100 frames per
+second facing some walls, against about 60 with readback presents, and
+about 25 in large open areas, unchanged from before. The boot log was
+not captured, so the share of frames the engine presented is unknown.

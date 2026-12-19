@@ -127,21 +127,23 @@ impl Session<'_> {
         state.count = state.count.saturating_add(if show { 1 } else { -1 });
         Ok(state.count)
     }
-    pub fn warp(&mut self, x: i32, y: i32, now: u64) -> Result<(), Error> {
+    /// The device motion that moves the pointer to (x, y) on the screen.
+    pub fn warp_event(&self, x: i32, y: i32) -> Event {
         let dx = x.clamp(0, self.width as i32 - 1) - self.pointer.0;
         let dy = self.pointer.1 - y.clamp(0, self.height as i32 - 1);
-        self.input_at(
-            Event::Pointer(PointerEvent {
-                dx: dx as i16,
-                dy: dy as i16,
-                buttons: self.buttons,
-                wheel: 0,
-                x_overflow: false,
-                y_overflow: false,
-            }),
-            now,
-        )?;
-        Ok(())
+        Event::Pointer(PointerEvent {
+            dx: dx as i16,
+            dy: dy as i16,
+            buttons: self.buttons,
+            wheel: 0,
+            x_overflow: false,
+            y_overflow: false,
+        })
+    }
+    /// Move the pointer as device motion would. True when the desktop
+    /// must be presented, as for input_at.
+    pub fn warp(&mut self, x: i32, y: i32, now: u64) -> Result<bool, Error> {
+        self.input_at(self.warp_event(x, y), now)
     }
     pub fn track(
         &mut self,
