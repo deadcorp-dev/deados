@@ -24,10 +24,7 @@ static AVAILABLE: AtomicU8 = AtomicU8::new(0);
 static LOST: AtomicBool = AtomicBool::new(false);
 
 fn transport() -> Option<&'static FrameApi> {
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(any(feature = "reference-coverage", feature = "gen6-coverage"))
-    ))]
+    #[cfg(not(any(feature = "reference-coverage", feature = "gen6-coverage")))]
     {
         let state = match AVAILABLE.load(Relaxed) {
             0 => {

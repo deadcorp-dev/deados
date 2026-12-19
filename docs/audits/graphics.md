@@ -1745,3 +1745,22 @@ benchmark showed Direct3D 9 at 3,193.8 frames per second (median
 tile path, with no tile readbacks and no rejections. OpenGL measured
 2,064.4. Direct3D 10, 10.1 and 11 and the GL 2.0 and 3.0 rows stayed
 on the tile path at 20 to 27 frames per second.
+
+### Frames in x86 processes, 2026-12-19
+
+The x86 runtime now installs the same frame transport for WGL drawables
+and Direct3D 9 back buffers. A private image of this tree with Warcraft
+III 1.27b booted under QEMU/KVM with VirtIO VGA GL, 3,072 MiB and two
+vCPUs. `war3.exe -window -opengl` reached the main menu. When Alt+F4
+closed it, the process reported `presents=143 direct=0 submits=285
+triangles=1661085 textures=72 demotions=0 failed=false` and exited with
+status 0. No x86 process had reported frame statistics before, because
+none had a device. The menu buttons still draw black without labels, as
+the December 17 audit recorded before frames existed. In the same guest,
+`war3.exe -window` drew the Direct3D 9 menu with its labeled buttons and
+exited with status 0. Both the x64 and x86 builds of the Win32 provider
+type-check without errors.
+
+The EliteBook then booted the same image. The operator reported that
+`war3.exe -window -opengl`, which had run at under one frame per second
+with the CPU path, ran much faster. No frame rate was recorded.

@@ -355,11 +355,10 @@ pub unsafe extern "system" fn SetPixelFormat(dc: Handle, index: i32, _: *const P
             target_arch = "x86_64",
             not(any(feature = "reference-coverage", feature = "gen6-coverage"))
         ))]
-        {
-            super::triangles::install(&mut surface);
-            if super::frame::available() {
-                surface.enable_device(&super::frame::API);
-            }
+        super::triangles::install(&mut surface);
+        #[cfg(not(any(feature = "reference-coverage", feature = "gen6-coverage")))]
+        if super::frame::available() {
+            surface.enable_device(&super::frame::API);
         }
         s.draw.push(Drawable { window: w, surface });
         1

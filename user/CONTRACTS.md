@@ -3617,7 +3617,7 @@ the matrices, material and light captured for each draw range.
 
 Filled fixed-function triangles that no list batch takes, including
 vertex arrays, use retained device frames on window drawables up to
-2048 by 2048. VirGL and, on the EliteBook, the
+2048 by 2048, in x64 and x86 processes. VirGL and, on the EliteBook, the
 [Intel render engine](../docs/HARDWARE.md#gen6-retained-frames) serve
 these frames. The device then keeps color and depth between swaps,
 and its stream also takes later list draws and clears. SoftGL still
@@ -3646,8 +3646,8 @@ Retired texture copies are released after the last recorded stream
 that can sample them. Every stream sets state before its first
 triangles, and the kernel rejects a malformed stream as a whole.
 
-In x64 processes, Direct3D 9 records the same frames for its back
-buffer. It does this for solid triangle lists, strips and fans with no
+In x64 and x86 processes, Direct3D 9 records the same frames for its
+back buffer. It does this for solid triangle lists, strips and fans with no
 shaders, no stage-zero texture read, no fog and no stencil, when the
 color and alpha stages select diffuse. A bound D16, D24S8 or D24X8
 surface of the back buffer's size keeps its depth on the device. The

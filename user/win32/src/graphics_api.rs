@@ -6,7 +6,6 @@ mod fixed;
 mod gl;
 mod programmable;
 mod wgl;
-#[cfg(target_arch = "x86_64")]
 pub(crate) mod frame;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod triangles;
