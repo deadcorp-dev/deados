@@ -1,8 +1,14 @@
 //! Heap handles identify stable slots. Only a slot's owner can follow or
 //! mutate its segment list. The public lock participates in the same recursion
-//! count as HeapAlloc and the inspection APIs.
+//! count as HeapAlloc and the inspection APIs. A contended lock spins briefly,
+//! then waits on its owner word, so a waiting thread never holds the CPU that
+//! the owner needs to finish.
 use super::*;
 use core::sync::atomic::AtomicUsize;
+use deados_abi as abi;
+
+/// Brief contention resolves while spinning; longer holds wait.
+const SPINS: usize = 64;
 
 #[repr(align(16))]
 pub(super) struct Heap {
@@ -13,6 +19,7 @@ pub(super) struct Heap {
     live: AtomicBool,
     owner: AtomicUsize,
     depth: AtomicUsize,
+    waiters: AtomicUsize,
 }
 impl Heap {
     const fn new(live: bool) -> Self {
@@ -24,6 +31,7 @@ impl Heap {
             live: AtomicBool::new(live),
             owner: AtomicUsize::new(0),
             depth: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
         }
     }
     fn id(&self) -> Handle {
@@ -51,9 +59,37 @@ impl Heap {
             return false;
         }
         if self.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.owner.store(0, Ordering::Release);
+            self.owner.store(0, Ordering::SeqCst);
+            if self.waiters.load(Ordering::SeqCst) != 0 {
+                let owner = (&raw const self.owner) as u64;
+                unsafe { ntdll::invoke(abi::ADDRESS_WAKE_SERVICE, owner, 0, 0, 0, 0, 0) };
+            }
         }
         true
+    }
+    /// Sleep until the owner word may have changed from a nonzero owner.
+    /// The wait service compares the word itself, so a release between the
+    /// load and the wait returns at once. Last error is left untouched.
+    fn wait(&self) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let owner = self.owner.load(Ordering::SeqCst);
+        if owner != 0 {
+            let address = (&raw const self.owner) as u64;
+            let compare = (&raw const owner) as u64;
+            let size = size_of::<usize>() as u64;
+            unsafe {
+                ntdll::invoke(
+                    abi::ADDRESS_WAIT_SERVICE,
+                    address,
+                    compare,
+                    size,
+                    u64::from(u32::MAX),
+                    0,
+                    0,
+                )
+            };
+        }
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 pub(super) static HEAP: Heap = Heap::new(true);
@@ -76,11 +112,17 @@ pub(super) struct Guard(pub(super) &'static Heap);
 impl Guard {
     pub(super) fn lock(h: Handle) -> Option<Self> {
         let p = slot(h)?;
+        let mut spins = 0;
         while p.live.load(Ordering::Acquire) {
             if let Some(guard) = p.try_enter() {
                 return p.live.load(Ordering::Acquire).then_some(guard);
             }
-            core::hint::spin_loop();
+            if spins < SPINS {
+                spins += 1;
+                core::hint::spin_loop();
+            } else {
+                p.wait();
+            }
         }
         None
     }

@@ -2352,7 +2352,8 @@ HeapCreate, HeapAlloc and HeapReAlloc support HEAP_GENERATE_EXCEPTIONS.
 On allocation failure the provider releases its heap guard before raising
 STATUS_NO_MEMORY. Executable heaps remain unsupported. The provider
 retains internal serialization even when a caller supplies HEAP_NO_SERIALIZE.
-HeapLock is recursive per thread and per heap. HeapDestroy rejects the
+HeapLock is recursive per thread and per heap. A contended heap lock spins
+briefly, then waits until its owner releases it. HeapDestroy rejects the
 default heap and releases all segments of a private heap.
 
 HeapSetInformation supports irreversible HeapEnableTerminationOnCorruption for
