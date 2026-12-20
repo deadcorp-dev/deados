@@ -753,7 +753,7 @@ pub(crate) unsafe fn run(
     };
     unsafe {
         crate::syscall::install(dispatch);
-        arch::user::install_timer(timer_dispatch);
+        arch::user::install_timer(timer_dispatch, work_dispatch);
         arch::faults::install_recovery(stack_growth::recover_page_fault);
         arch::faults::install_disposition(faults::dispose);
         arch::user::enter(root, context, teb)
@@ -900,6 +900,27 @@ impl World {
                     action(editor, paging)
                 });
         let (resident, private) = task.space.as_mut().unwrap().accounting_pages();
+        self.processes
+            .inspect_mut(self.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .accounting
+            .mapped(resident, private);
+        self.update_job_memory(slot);
+        result
+    }
+    /// Materialize a demand-zero page while AP slices of the process keep
+    /// running. `Ok(false)`: another backing; use a stopped edit instead.
+    pub(crate) fn materialize_demand(
+        &mut self,
+        slot: usize,
+        address: u64,
+        access: deados_kernel::memory::Access,
+    ) -> Result<bool, SpaceError> {
+        let task = self.runtimes[slot].as_mut().expect("live process runtime");
+        let space = task.space.as_mut().unwrap();
+        let result =
+            space.materialize_demand_live(&mut self.memory, address, access, &mut Physical);
+        let (resident, private) = space.accounting_pages();
         self.processes
             .inspect_mut(self.process_refs[slot].as_ref().unwrap())
             .unwrap()
@@ -2849,6 +2870,8 @@ impl World {
         Ok(())
     }
     pub(crate) fn exit(&mut self, slot: usize, status: i32) {
+        // Any thread of the process may still run on an AP.
+        self.stop_users();
         self.restore_scanout();
         self.account_cpu(1);
         if self.cpu_slot == Some(slot) {
@@ -3290,7 +3313,8 @@ impl World {
         }
     }
     /// All process/device/memory owners are serialized on CPU 0. Before
-    /// entering them, request a stop on every AP and acquire the completed
+    /// inspecting or changing state that a live AP slice owns, such as its
+    /// thread context, request a stop on every AP and acquire the completed
     /// contexts. No user root is then active on an AP.
     pub(crate) fn stop_users(&mut self) {
         #[cfg(feature = "virgl-profile")]
@@ -3300,8 +3324,47 @@ impl World {
                 arch::smp::request_stop(cpu);
             }
         }
+        self.join_users(|_| true);
+        assert!(!arch::smp::user_roots_live());
+        #[cfg(feature = "virgl-profile")]
+        if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.cadence().stopped(entered, crate::drivers::clock::stamp);
+        }
+    }
+    /// Acquire only the slices that already returned. Live slices keep their
+    /// threads; a service that runs beside them parks a slice before it
+    /// edits that slice's address space.
+    pub(crate) fn reap_users(&mut self) {
+        self.join_users(arch::smp::user_done);
+    }
+    /// A slice keeps its AP across BSP ticks until it has run for a quantum
+    /// while other work that may use that AP is ready.
+    fn preempt_users(&mut self) {
+        const QUANTUM_US: u64 = 20_000;
+        let mask = arch::smp::online_mask();
+        let mut stopped = 0u32;
         for cpu in 1..arch::smp::MAX_CPUS {
-            if self.scheduler.current_on(cpu).unwrap().is_none() {
+            if self.scheduler.current_on(cpu).unwrap().is_none()
+                || !arch::smp::user_slice_exceeds(cpu, QUANTUM_US)
+            {
+                continue;
+            }
+            let bit = 1u64 << (mask & ((1 << cpu) - 1)).count_ones();
+            if self
+                .scheduler
+                .has_ready_where(|task| task.deferred.is_none() && task.affinity & bit != 0)
+            {
+                arch::smp::request_stop(cpu);
+                stopped |= 1 << cpu;
+            }
+        }
+        if stopped != 0 {
+            self.join_users(|cpu| stopped & (1 << cpu) != 0);
+        }
+    }
+    fn join_users(&mut self, ready: impl Fn(usize) -> bool) {
+        for cpu in 1..arch::smp::MAX_CPUS {
+            if self.scheduler.current_on(cpu).unwrap().is_none() || !ready(cpu) {
                 continue;
             }
             let result = arch::smp::join_user(cpu);
@@ -3328,11 +3391,6 @@ impl World {
                 .accounting;
             accounting.user_ticks = accounting.user_ticks.saturating_add(result.elapsed);
         }
-        assert!(!arch::smp::user_roots_live());
-        #[cfg(feature = "virgl-profile")]
-        if let Some(gpu) = self.display.gpu.as_mut() {
-            gpu.cadence().stopped(entered, crate::drivers::clock::stamp);
-        }
     }
 
     /// Execute captured services under the BSP owner without executing user
@@ -3350,10 +3408,19 @@ impl World {
             let deferred = task.deferred.take().unwrap();
             self.account_cpu(1);
             self.cpu_slot = Some(slot);
+            // Thread control and exception dispatch may inspect any thread.
+            if match deferred {
+                Deferred::Syscall => !crate::syscall::session::runs_beside_users(&frame),
+                Deferred::PageFault(_) => false,
+                Deferred::Exception(_) => true,
+            } {
+                self.stop_users();
+            }
             match deferred {
                 Deferred::Syscall => crate::syscall::session::service(self, frame),
                 Deferred::PageFault(fault) => {
                     if !self.recover_user_fault(fault) {
+                        self.stop_users();
                         let fault = arch::faults::UserFault {
                             vector: 14,
                             error: fault.error,
@@ -3394,11 +3461,12 @@ impl World {
     }
 
     /// Publish only admitted user contexts after all owner-side work completes.
+    /// An AP whose slice is still live keeps it.
     pub(crate) fn launch_users(&mut self) {
-        assert!(!arch::smp::user_roots_live());
+        self.reap_users();
         let mask = arch::smp::online_mask();
         for cpu in 1..arch::smp::MAX_CPUS {
-            if mask & (1 << cpu) == 0 {
+            if mask & (1 << cpu) == 0 || self.scheduler.current_on(cpu).unwrap().is_some() {
                 continue;
             }
             let Some(dispatch) = self
@@ -3520,7 +3588,8 @@ impl World {
             self.launch_users();
             self.account_cpu(0);
             arch::idle();
-            self.stop_users();
+            self.reap_users();
+            self.preempt_users();
             self.account_cpu(1);
         }
     }
@@ -3744,18 +3813,41 @@ impl World {
 /// IRQ0 arrives only from user mode or the architecture's idle loop. At
 /// this boundary the BSP has stopped the user thread and holds no Rust loans.
 unsafe fn timer_dispatch(frame: Context) -> *const Context {
-    use deados_kernel::memory::RootRetirement;
     let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
-    world.stop_users();
+    world.reap_users();
+    world.preempt_users();
     world.account_cpu(1);
     let slot = world.scheduler.current_context_mut().unwrap().slot;
     let root = world.task(slot).space.as_ref().unwrap().root();
-    assert_eq!(physical::current_root(), root);
-    Physical.retire(root).expect("timer kernel root");
+    physical::leave_user_root(root);
     world.scheduler.current_context_mut().unwrap().registers = frame;
     if world.scheduler.current().is_some() {
         world.scheduler.yield_current().expect("timer quantum");
     }
+    let (root, context, teb) = world.next();
+    arch::user::select_user_base(teb);
+    unsafe { physical::activate(root) };
+    context
+}
+
+/// An AP returned a service request or fault while the BSP ran user code.
+/// Service it now rather than at the next BSP tick or system call. A late
+/// wake for a request that is already done resumes the BSP thread.
+unsafe fn work_dispatch(frame: Context) -> *const Context {
+    let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
+    world.account_cpu(1);
+    world.reap_users();
+    let slot = world.scheduler.current_context_mut().unwrap().slot;
+    let root = world.task(slot).space.as_ref().unwrap().root();
+    physical::leave_user_root(root);
+    world.scheduler.current_context_mut().unwrap().registers = frame;
+    if world.can_resume_bsp() {
+        world.launch_users();
+        world.account_cpu(2);
+        unsafe { physical::activate(root) };
+        return &raw const world.scheduler.current_context_mut().unwrap().registers;
+    }
+    world.scheduler.yield_current().expect("BSP work handoff");
     let (root, context, teb) = world.next();
     arch::user::select_user_base(teb);
     unsafe { physical::activate(root) };

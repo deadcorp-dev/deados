@@ -134,14 +134,17 @@ const _: () = {
 };
 type TimerDispatch = unsafe fn(Context) -> *const Context;
 static mut TIMER: Option<TimerDispatch> = None;
+static mut WORK: Option<TimerDispatch> = None;
 #[unsafe(no_mangle)]
 static mut user_timer_enabled: u8 = 0;
 
 /// Enable the user-mode scheduling tick on the BSP only. Kernel execution
 /// is non-preemptible; its idle IRQ path never invokes the callback.
-pub(crate) unsafe fn install_timer(callback: TimerDispatch) {
+/// `work` runs when an AP returns a service request during BSP user mode.
+pub(crate) unsafe fn install_timer(callback: TimerDispatch, work: TimerDispatch) {
     unsafe {
         (&raw mut TIMER).write(Some(callback));
+        (&raw mut WORK).write(Some(work));
         (&raw mut user_timer_enabled).write(1);
     }
 }
@@ -149,6 +152,13 @@ pub(crate) unsafe fn install_timer(callback: TimerDispatch) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn user_timer_dispatch(context: *const Context) -> *const Context {
     let dispatch = unsafe { (&raw const TIMER).read() }.expect("user scheduling timer");
+    unsafe { dispatch(context.read()) }
+}
+
+/// AP user slices exist only after the dispatcher installed both callbacks.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn user_work_dispatch(context: *const Context) -> *const Context {
+    let dispatch = unsafe { (&raw const WORK).read() }.expect("user work dispatch");
     unsafe { dispatch(context.read()) }
 }
 

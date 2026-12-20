@@ -8,18 +8,18 @@ use crate::{
     drivers::serial::Serial,
 };
 use core::fmt::Write;
-use deados_kernel::memory::{Access, Protection, RootRetirement};
+use deados_kernel::memory::{Access, Protection};
 
 pub(super) unsafe fn recover_page_fault(fault: arch::faults::PageFault) -> bool {
     // BSP CPL3 entry proves no kernel Rust borrower is live; IF stays clear.
-    // Join AP user slices before inspecting or changing their shared mappings.
+    // Recovery changes only this thread and its mappings; each edit parks
+    // the AP slices that share the root. Disposition stops every AP.
     let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
-    world.stop_users();
+    world.reap_users();
     world.account_cpu(1);
     let slot = world.scheduler.current_context_mut().unwrap().slot;
     let root = world.task(slot).space.as_ref().unwrap().root();
-    assert_eq!(physical::current_root(), root);
-    Physical.retire(root).expect("fault owner root");
+    physical::leave_user_root(root);
     let recovered = world.recover_user_fault(fault);
     if recovered {
         world.account_cpu(2);
@@ -115,6 +115,14 @@ impl World {
                     && !(access == Access::Write && space.is_copy_view(fault.address))
                 {
                     return space.translate(fault.address, access).is_some();
+                }
+                // A demand-zero leaf only becomes present, so AP slices of
+                // this process keep running. Other backings take the
+                // general path, which parks them first.
+                match world.materialize_demand(slot, fault.address, access) {
+                    Ok(true) => return true,
+                    Ok(false) => {}
+                    Err(_) => return false,
                 }
                 return world
                     .edit_space(slot, |editor| {

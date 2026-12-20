@@ -184,22 +184,10 @@ exception_47:
     push 0
     push 47
     jmp exception_common
-exception_48:
-    /* Kernel idle wake never enters the scheduler. A CPL3 IRQ owns the
-       stopped user frame, and can safely call the BSP's dispatch policy. */
-    test byte ptr [rsp+8], 3
-    jnz user_timer_entry
-    push rax
-    mov al, 0x20
-    out 0x20, al
-    pop rax
-    iretq
-user_timer_entry:
-    swapgs
-    /* PIC and APIC entry share the complete hardware-frame capture.
-       The CPU slot selects the proper acknowledgement and dispatch lane. */
-    /* The aligned RSP0 hardware frame is five qwords. The extra eight
-       bytes align the saved FXSAVE area and the SysV call boundary. */
+/* PIC, APIC stop and APIC work entry share the complete hardware-frame
+   capture after SWAPGS. The aligned RSP0 hardware frame is five qwords.
+   The extra eight bytes align the saved FXSAVE area and the SysV call. */
+.macro USER_INTERRUPT_FRAME
     sub rsp, 680
     mov [rsp+0], r15
     mov [rsp+8], r14
@@ -228,6 +216,21 @@ user_timer_entry:
     mov [rsp+664], rax
     fxsave64 [rsp+144]
     cld
+.endm
+exception_48:
+    /* Kernel idle wake never enters the scheduler. A CPL3 IRQ owns the
+       stopped user frame, and can safely call the BSP's dispatch policy. */
+    test byte ptr [rsp+8], 3
+    jnz user_timer_entry
+    push rax
+    mov al, 0x20
+    out 0x20, al
+    pop rax
+    iretq
+user_timer_entry:
+    swapgs
+    /* The CPU slot selects the proper acknowledgement and dispatch lane. */
+    USER_INTERRUPT_FRAME
     cmp qword ptr gs:[24], 0
     jne user_ap_stop
     mov al, 0x20
@@ -964,8 +967,25 @@ exception_240:
     jmp exception_common
 exception_241:
     /* Fixed APIC work-wake IPI. The mailbox is consumed outside the ISR.
-       The vector is enabled only with a published xAPIC EOI address. */
-    push rax
+       The vector is enabled only with a published xAPIC EOI address.
+       An AP's returned service request interrupts BSP user mode and enters
+       the dispatcher at once. An AP in user mode only acknowledges a late
+       launch wake; kernel mode only wakes from HLT. */
+    test byte ptr [rsp+8], 3
+    jz 2f
+    swapgs
+    cmp qword ptr gs:[24], 0
+    swapgs
+    jne 2f
+    swapgs
+    USER_INTERRUPT_FRAME
+    mov rax, [rip + apic_eoi_address]
+    mov dword ptr [rax], 0
+    mov rdi, rsp
+    call user_work_dispatch
+    mov rdi, rax
+    jmp user_restore
+2:  push rax
     mov rax, [rip + apic_eoi_address]
     test rax, rax
     jz 1f

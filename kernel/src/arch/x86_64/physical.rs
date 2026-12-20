@@ -228,11 +228,9 @@ pub(crate) fn kernel_links() -> deados_kernel::memory::KernelLinks {
     }
     deados_kernel::memory::KernelLinks { upper }
 }
+/// Live AP slices may read the page concurrently. Each call stores one
+/// aligned word, so callers order multiword values for their readers.
 pub(crate) fn update_system_data(frame: &SharedFrame, offset: usize, value: &[u8]) {
-    assert!(
-        !super::smp::user_roots_live(),
-        "shared-data write with active AP slice"
-    );
     assert!(
         offset
             .checked_add(value.len())
@@ -250,10 +248,14 @@ pub(crate) fn update_system_data(frame: &SharedFrame, offset: usize, value: &[u8
     }
 }
 /// Section access uses the permanent supervisor alias of a counted frame.
-/// All processors have retired user page-table roots before this dispatcher
-/// borrows the backing, including during ordinary file I/O.
+/// Every AP user slice is parked first: a section page can be mapped in any
+/// live root, and writeback must not race user stores to it.
 fn stopped_alias(address: u64, offset: usize, len: usize) -> u64 {
-    assert!(!super::smp::user_roots_live());
+    super::smp::park_users(None);
+    kernel_alias(address, offset, len)
+}
+/// The supervisor alias of a page that no user root maps.
+fn kernel_alias(address: u64, offset: usize, len: usize) -> u64 {
     assert_eq!(current_root(), boot_root());
     assert!(offset.checked_add(len).is_some_and(|end| end <= 4096));
     assert!(address >= 0x100000 && address <= MANAGED_BYTES - 4096);
@@ -262,16 +264,17 @@ fn stopped_alias(address: u64, offset: usize, len: usize) -> u64 {
 fn shared_alias(frame: &SharedFrame, offset: usize, len: usize) -> u64 {
     stopped_alias(frame.address(), offset, len)
 }
-/// Read/write an exclusive kernel cache page under the stopped BSP root.
+/// Read/write an exclusive kernel cache page under the BSP kernel root.
+/// No user root maps a cache page, so AP user slices may keep running.
 /// No borrowed slice outlives the frame capability or publication.
 pub(crate) fn read_cache(frame: &Frame, offset: usize, output: &mut [u8]) {
-    let source = stopped_alias(frame.address(), offset, output.len());
+    let source = kernel_alias(frame.address(), offset, output.len());
     unsafe {
         core::ptr::copy_nonoverlapping(source as *const u8, output.as_mut_ptr(), output.len())
     }
 }
 pub(crate) fn write_cache(frame: &Frame, offset: usize, input: &[u8]) {
-    let target = stopped_alias(frame.address(), offset, input.len());
+    let target = kernel_alias(frame.address(), offset, input.len());
     unsafe { core::ptr::copy_nonoverlapping(input.as_ptr(), target as *mut u8, input.len()) }
 }
 pub(crate) fn read_private_page(frame: &Frame, output: &mut [u8; 4096]) {
@@ -314,11 +317,14 @@ impl RootRetirement for Physical {
         unsafe {
             asm!("mov {}, cr4",out(reg)control,options(nomem,nostack,preserves_flags));
         }
-        if control & (1 << 17) != 0 || super::smp::user_roots_live() {
+        if control & (1 << 17) != 0 {
             return Err(SpaceError::Active);
         }
+        // Only slices on this root can hold its translations. Slices on
+        // other roots keep running; no table page is shared between roots.
+        super::smp::park_users(Some(root));
         if current_root() == root {
-            // SAFETY: the rendezvous has returned every AP to boot_root.
+            // SAFETY: every AP using the root has returned to boot_root.
             // Without PCID, every user leaf is non-global. The
             // permanent boot root maps this exact kernel code and current stack.
             unsafe {
@@ -328,6 +334,16 @@ impl RootRetirement for Physical {
         Ok(())
     }
 }
+/// Move the BSP from a user root to the kernel root at a kernel entry. AP
+/// slices on the same root keep running: the BSP only reads its tables.
+pub(crate) fn leave_user_root(root: u64) {
+    assert_eq!(current_root(), root);
+    // SAFETY: the permanent boot root maps this kernel code and stack.
+    unsafe { activate(boot_root()) };
+}
+/// AP slices may run while these copies translate user addresses. Only the
+/// BSP edits tables, and every edit parks the slices on its root first.
+/// Concurrent user stores race like those of any other user thread.
 pub(crate) fn read_user<const N: usize>(
     space: &AddressSpace<N>,
     source: u64,
@@ -345,9 +361,7 @@ pub(crate) fn read_user_with<const N: usize>(
     destination: &mut [u8],
     pending: impl Fn(u64, &mut [u8]) -> Result<(), SpaceError>,
 ) -> Result<(), SpaceError> {
-    if super::smp::user_roots_live()
-        || !space.permits(source, destination.len() as u64, Access::Read)
-    {
+    if !space.permits(source, destination.len() as u64, Access::Read) {
         return Err(SpaceError::Initialization);
     }
     let mut offset = 0;
@@ -382,9 +396,7 @@ pub(crate) fn write_user<const N: usize>(
     destination: u64,
     source: &[u8],
 ) -> Result<(), SpaceError> {
-    if super::smp::user_roots_live()
-        || !space.permits(destination, source.len() as u64, Access::Write)
-    {
+    if !space.permits(destination, source.len() as u64, Access::Write) {
         return Err(SpaceError::Initialization);
     }
     let mut offset = 0;
@@ -414,10 +426,6 @@ pub(crate) fn user_aliases<const N: usize>(
     bn: usize,
     pending_aliases: impl Fn(u64, usize, u64, usize) -> bool,
 ) -> Result<bool, SpaceError> {
-    assert!(
-        !super::smp::user_roots_live(),
-        "user alias check with active AP slice"
-    );
     if an == 0 || bn == 0 {
         return Ok(false);
     }

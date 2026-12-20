@@ -1639,6 +1639,9 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             }
         };
         if let Err(error) = writer.initialize(frame.address(), prefix).and_then(|()| {
+            // Order the initialized contents before the present leaf. A
+            // processor running this root may use the leaf at once.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.tables
                 .materialize(page, frame.address(), resident_protection)
                 .map_err(SpaceError::Paging)
@@ -1667,6 +1670,29 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
             staged: false,
         });
         Ok(true)
+    }
+
+    /// Only a demand-zero leaf; see `AddressSpace::materialize_demand_live`.
+    /// Any other backing returns `Ok(false)` unchanged.
+    fn materialize_demand_zero(
+        &mut self,
+        address: u64,
+        access: Access,
+        writer: &mut impl PageInitializer,
+    ) -> Result<bool, SpaceError> {
+        let index = self
+            .pages
+            .find_index(address & !4095)
+            .ok_or(SpaceError::NotCommitted)?;
+        let mapping = self.pages[index].as_ref().unwrap();
+        if !matches!(mapping.frame, Backing::DemandZero(_)) {
+            return Ok(false);
+        }
+        if !allows(mapping.protection, access) {
+            return Err(SpaceError::Initialization);
+        }
+        self.validate_mapping(mapping)?;
+        self.materialize_ram_demand(index, &[], access, writer)
     }
 
     /// Convert an already charged read-only shared alias into a private
@@ -2463,6 +2489,39 @@ impl<const N: usize> AddressSpace<N> {
             })
             .map_err(SpaceError::Paging)?
     }
+    /// Publish one demand-zero page while other processors may run with
+    /// this root. Only its leaf changes, from the nonpresent marker to
+    /// present: no processor caches a nonpresent translation, and no table
+    /// is linked, unlinked or released. Any other backing returns `Ok(false)`
+    /// unchanged; the caller then uses a stopped edit.
+    pub fn materialize_demand_live(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        address: u64,
+        access: Access,
+        writer: &mut impl PageInitializer,
+    ) -> Result<bool, SpaceError> {
+        if self.pages.owner() != memory.identity() {
+            return Err(SpaceError::ForeignMemory);
+        }
+        let pages = &mut self.pages;
+        let private_cursor = &mut self.private_cursor;
+        let image_cursor = &mut self.image_cursor;
+        self.root
+            .edit_dynamic(|tables| {
+                let result = SpaceEditor {
+                    tables,
+                    pages,
+                    memory,
+                    private_cursor,
+                    image_cursor,
+                }
+                .materialize_demand_zero(address, access, writer);
+                pages.prune_empty(memory);
+                result
+            })
+            .map_err(SpaceError::Paging)?
+    }
     /// Preflight changes to writable image data, including previously
     /// sealed private pages. Read-only data loans require detachment.
     /// Reject executable leaves and section views. Caller checks the image reservation.
@@ -2860,6 +2919,78 @@ mod tests {
         assert_eq!(memory.pending_commit_pages(), 0);
         assert_eq!(space.page_count(), 1);
         assert_eq!(space.translate(deados_paging::SYSTEM_DATA, Access::Read), Some(address));
+        memory.release_shared(shared).unwrap();
+        space.retire(&mut memory, &mut cpu).unwrap();
+        assert_eq!(memory.statistics().free_pages, before.free_pages);
+        assert_eq!(memory.statistics().allocated_pages, before.allocated_pages);
+    }
+
+    #[test]
+    fn live_demand_materialization_publishes_only_demand_zero_leaves() {
+        let mut bytes = information();
+        bytes[32..40].copy_from_slice(&(32u64 * 1024 * 1024).to_le_bytes());
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 1024];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let before = memory.statistics();
+        let layout = UserLayout::Compat32;
+        let base = layout.start();
+        let kernel = KernelLinks {
+            upper: [0x80004000, 0x80005000, 0x80006000],
+        };
+        let frame = memory.allocate().unwrap();
+        let shared = memory.share(frame).unwrap();
+        let mut writer = Writer { initialized: 0 };
+        let mut builder = SpaceBuilder::<0>::new_dynamic_for(
+            layout,
+            kernel,
+            &mut memory,
+            host_metadata,
+            host_table_io(),
+        )
+        .unwrap();
+        builder.system_data(&shared).unwrap();
+        let mut space = builder.seal();
+        let mut cpu = DynamicCpu {
+            root: space.root(),
+            refuse: false,
+        };
+        space
+            .edit_dynamic(&mut memory, &mut cpu, |e| {
+                e.commit_zeroed(base, 8192, Protection::ReadWrite)?;
+                e.protect_range(base + 4096, 4096, Protection::Read)?;
+                Ok(())
+            })
+            .unwrap();
+        let tables = space.table_pages();
+        assert_eq!(
+            space.materialize_demand_live(&mut memory, base + 4096, Access::Write, &mut writer),
+            Err(SpaceError::Initialization)
+        );
+        assert!(space.is_demand(base + 4096));
+        assert_eq!(
+            space.materialize_demand_live(&mut memory, base + 8192, Access::Read, &mut writer),
+            Err(SpaceError::NotCommitted)
+        );
+        assert_eq!(writer.initialized, 0);
+        assert_eq!(
+            space.materialize_demand_live(&mut memory, base + 12, Access::Write, &mut writer),
+            Ok(true)
+        );
+        assert_eq!(writer.initialized, 1);
+        assert_eq!(memory.pending_commit_pages(), 1);
+        assert!(space.translate(base, Access::Write).is_some());
+        assert_eq!(space.table_pages(), tables);
+        // A resident page is not a demand leaf; the caller edits it stopped.
+        assert_eq!(
+            space.materialize_demand_live(&mut memory, base, Access::Write, &mut writer),
+            Ok(false)
+        );
+        assert_eq!(writer.initialized, 1);
+        space
+            .edit_dynamic(&mut memory, &mut cpu, |e| e.unmap_range(base, 8192))
+            .unwrap();
+        assert_eq!(memory.pending_commit_pages(), 0);
         memory.release_shared(shared).unwrap();
         space.retire(&mut memory, &mut cpu).unwrap();
         assert_eq!(memory.statistics().free_pages, before.free_pages);

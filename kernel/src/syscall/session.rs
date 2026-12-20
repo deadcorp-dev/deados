@@ -6,7 +6,7 @@ use crate::{
 };
 use core::fmt::Write;
 use deados_abi as abi;
-use deados_kernel::memory::{Access, RootRetirement};
+use deados_kernel::memory::Access;
 
 fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u32> {
     let owner = world.pids[slot];
@@ -125,17 +125,62 @@ fn query_processor_times(
     }
     status
 }
+/// Services that change no other thread's context or scheduling state run
+/// while AP slices continue. They see user memory as any other thread does,
+/// and each page-table edit parks the slices on the edited root first.
+/// Process exit stops every AP itself. Thread control, exception dispatch,
+/// module loading and unlisted services stop every AP on entry.
+pub(crate) fn runs_beside_users(frame: &Context) -> bool {
+    matches!(
+        frame.rax,
+        abi::FILE_REPLACE_SERVICE
+            | 0x06
+            | 0x08
+            | 0x4b
+            | 0x55
+            | 0x11
+            | 0x27
+            | 0x33
+            | 0x3d
+            | 0x151
+            | 0x14d
+            | 0x04
+            | 0x46
+            | 0x0f
+            | 0x12
+            | 0x12b
+            | 0x16
+            | 0x17
+            | 0x18
+            | 0x1e
+            | abi::MEMORY_PROTECT_SERVICE
+            | abi::MEMORY_QUERY_SERVICE
+            | abi::SYNC_SERVICE
+            | abi::WAIT_MANY_SERVICE
+            | abi::ADDRESS_WAIT_SERVICE
+            | abi::ADDRESS_WAKE_SERVICE
+            | abi::TICK_SERVICE
+            | abi::CLOCK_SERVICE
+            | abi::HANDLE_SERVICE
+            | abi::SECTION_SERVICE
+            | abi::STREAM_SERVICE
+            | abi::DEBUG_STRING_SERVICE
+            | abi::CHANNEL_SERVICE
+            | abi::COMPLETION_SERVICE
+            | abi::GUI_SERVICE
+    )
+}
 pub(crate) unsafe fn dispatch(world: &mut World, frame: Context) -> *const Context {
-    world.stop_users();
+    if runs_beside_users(&frame) {
+        world.reap_users();
+    } else {
+        world.stop_users();
+    }
     world.account_cpu(1);
     let slot = world.scheduler.current_context_mut().unwrap().slot;
-    let space = world.task(slot).space.as_ref().unwrap();
-    assert_eq!(physical::current_root(), space.root());
     // Kernel services run on the boot root while they edit or alias user
     // memory; user roots share only the supervisor upper-half slots.
-    physical::Physical
-        .retire(space.root())
-        .expect("native kernel root");
+    physical::leave_user_root(world.task(slot).space.as_ref().unwrap().root());
     if world.scheduler.current().is_none() {
         return resume_next(world);
     }

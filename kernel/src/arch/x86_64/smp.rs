@@ -20,8 +20,8 @@ use core::{
     cell::UnsafeCell,
     fmt::Write,
     sync::atomic::{
-        AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
-        Ordering::{AcqRel, Acquire, Relaxed, Release},
+        AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+        Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
     },
 };
 use deados_bootinfo::BootInfo;
@@ -101,6 +101,11 @@ struct Cpu {
     user_page_faults: AtomicU64,
     user_syscalls: AtomicU64,
     user_started: AtomicU64,
+    // Published with USER_READY; valid while the slice is live.
+    user_root: AtomicU64,
+    user_launched: AtomicU64,
+    // The idle AP checks its mailbox before HLT while this is set.
+    polling: AtomicBool,
     user: UnsafeCell<UserSlice>,
 }
 impl Cpu {
@@ -118,6 +123,9 @@ impl Cpu {
             user_page_faults: AtomicU64::new(0),
             user_syscalls: AtomicU64::new(0),
             user_started: AtomicU64::new(0),
+            user_root: AtomicU64::new(0),
+            user_launched: AtomicU64::new(0),
+            polling: AtomicBool::new(false),
             user: UnsafeCell::new(UserSlice::empty()),
         }
     }
@@ -195,6 +203,43 @@ pub(crate) fn user_roots_live() -> bool {
         .iter()
         .any(|cpu| matches!(cpu.state.load(Acquire), USER_READY | USER_RUNNING))
 }
+/// The slice has returned and waits for the owner to join it.
+pub(crate) fn user_done(slot: usize) -> bool {
+    CPUS[slot].state.load(Acquire) == USER_DONE
+}
+/// The live slice has run for at least `us` microseconds since launch.
+pub(crate) fn user_slice_exceeds(slot: usize, us: u64) -> bool {
+    let cpu = &CPUS[slot];
+    matches!(cpu.state.load(Acquire), USER_READY | USER_RUNNING)
+        && ticks().wrapping_sub(cpu.user_launched.load(Relaxed)) >= interval(us)
+}
+/// Stop every live slice that uses `root` (every live slice for `None`) and
+/// wait until each has returned to the kernel root. The results stay in the
+/// mailboxes for `join_user`; no slice is relaunched by this call.
+pub(crate) fn park_users(root: Option<u64>) {
+    assert_eq!(current_slot(), 0);
+    let mut pending = 0u32;
+    for (slot, cpu) in CPUS.iter().enumerate().skip(1) {
+        // USER_READY/USER_RUNNING acquire the root published before them.
+        if matches!(cpu.state.load(Acquire), USER_READY | USER_RUNNING)
+            && root.is_none_or(|root| cpu.user_root.load(Relaxed) == root)
+        {
+            request_stop(slot);
+            pending |= 1 << slot;
+        }
+    }
+    for slot in 1..MAX_CPUS {
+        if pending & (1 << slot) != 0
+            && !wait(2_000_000, || CPUS[slot].state.load(Acquire) == USER_DONE)
+        {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: cpu {slot} user root not parked"
+            );
+            super::stop(0x11);
+        }
+    }
+}
 fn current_apic_id() -> u8 {
     (__cpuid(1).ebx >> 24) as u8
 }
@@ -245,6 +290,14 @@ fn delay(us: u64) {
     let _ = wait(us, || false);
 }
 fn ipi(id: u8, command: u32) -> bool {
+    post_ipi(id, command)
+        && wait(100_000, || {
+            read_apic(APIC_REGISTERS.load(Acquire), ICR_LOW) & PENDING == 0
+        })
+}
+/// Send without waiting for delivery. Every send first waits until the
+/// previous one has left the ICR. Each APIC access can be a VM exit.
+fn post_ipi(id: u8, command: u32) -> bool {
     let base = APIC_REGISTERS.load(Acquire);
     if base == 0 || !wait(100_000, || read_apic(base, ICR_LOW) & PENDING == 0) {
         return false;
@@ -253,7 +306,7 @@ fn ipi(id: u8, command: u32) -> bool {
     // the two-register transaction on that CPU.
     write_apic(base, ICR_HIGH, u32::from(id) << 24);
     write_apic(base, ICR_LOW, command);
-    wait(100_000, || read_apic(base, ICR_LOW) & PENDING == 0)
+    true
 }
 fn start_ipi(id: u8, page: u64) -> bool {
     if !ipi(id, 0x0000_c500) {
@@ -559,7 +612,12 @@ unsafe extern "C" fn ap_main(slot: u32) -> ! {
 }
 #[unsafe(no_mangle)]
 extern "C" fn ap_idle(slot: usize) -> ! {
+    // The owner usually publishes the next slice right after it services the
+    // request that ended the previous one. A polling AP needs no wake IPI.
+    const POLL_US: u64 = 1_000;
     let cpu = &CPUS[slot];
+    let poll = interval(POLL_US);
+    let mut polled: Option<u64> = None;
     loop {
         match cpu.state.load(Acquire) {
             USER_READY => {
@@ -591,6 +649,7 @@ extern "C" fn ap_idle(slot: usize) -> ! {
                 {
                     continue;
                 }
+                polled = None;
                 let at = cpu.address.load(Relaxed);
                 let len = cpu.length.load(Relaxed);
                 let value = cpu.value.load(Relaxed);
@@ -611,11 +670,26 @@ extern "C" fn ap_idle(slot: usize) -> ! {
                 halt_forever();
             }
             _ => {
+                let since = *polled.get_or_insert_with(|| {
+                    cpu.polling.store(true, SeqCst);
+                    ticks()
+                });
+                if ticks().wrapping_sub(since) < poll {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                // Pairs with launch_user: either the publisher sees polling
+                // clear and sends a wake, or this check sees its slice.
+                cpu.polling.store(false, SeqCst);
+                if matches!(cpu.state.load(SeqCst), USER_READY | READY | STOPPING) {
+                    continue;
+                }
                 // IF is clear during the state check. A pending work IPI is
                 // delivered across STI's interrupt shadow, waking HLT.
                 unsafe {
                     asm!("sti", "hlt", "cli", options(nostack));
                 }
+                polled = None;
             }
         }
     }
@@ -628,6 +702,8 @@ pub(crate) fn launch_user(slot: usize, root: u64, teb: u64, context: Context) {
     assert!(slot > 0 && online_mask() & (1 << slot) != 0);
     let cpu = &CPUS[slot];
     assert_eq!(cpu.state.load(Acquire), IDLE);
+    cpu.user_root.store(root, Relaxed);
+    cpu.user_launched.store(ticks(), Relaxed);
     unsafe {
         cpu.user.get().write(UserSlice {
             root,
@@ -637,9 +713,12 @@ pub(crate) fn launch_user(slot: usize, root: u64, teb: u64, context: Context) {
             elapsed: 0,
         })
     };
-    cpu.state.store(USER_READY, Release);
-    // An undelivered start can still be safely cancelled by request_stop.
-    let _ = ipi(cpu.apic_id.load(Relaxed), WORK_VECTOR);
+    cpu.state.store(USER_READY, SeqCst);
+    // A polling AP claims the slice without a wake. An undelivered start
+    // can still be safely cancelled by request_stop.
+    if !cpu.polling.load(SeqCst) {
+        let _ = post_ipi(cpu.apic_id.load(Relaxed), WORK_VECTOR);
+    }
 }
 
 /// Stop before any user buffer, page table, or device owner is touched.
@@ -656,7 +735,7 @@ pub(crate) fn request_stop(slot: usize) {
     }
     match cpu.state.load(Acquire) {
         USER_RUNNING => {
-            let _ = ipi(cpu.apic_id.load(Relaxed), STOP_VECTOR);
+            let _ = post_ipi(cpu.apic_id.load(Relaxed), STOP_VECTOR);
         }
         USER_DONE => {}
         other => panic!("unexpected user slice state {other}"),
@@ -721,7 +800,7 @@ pub(crate) fn finish_user(cause: UserReturn, context: Option<Context>) -> ! {
     // Wake an idle BSP immediately instead of waiting for a full PIT tick.
     // The work vector merely acknowledges in the ISR; it never borrows World.
     if !matches!(cause, UserReturn::Preempted) {
-        let _ = ipi(CPUS[0].apic_id.load(Relaxed), WORK_VECTOR);
+        let _ = post_ipi(CPUS[0].apic_id.load(Relaxed), WORK_VECTOR);
     }
     // Abandon the short-lived syscall/trap frames. No destructor or borrow
     // survives the publication. Re-enter the permanent AP idle stack.

@@ -2826,9 +2826,10 @@ Win32 provider profile.
 
 ## Thread synchronization
 
-The BSP owns the dispatcher stores; AP user slices are joined before wait
-state, handles or mappings are modified. Events (manual and auto reset),
-recursive owner-tracked mutexes and counting semaphores have real
+The BSP owns the dispatcher stores and services waits and signals while
+AP user slices continue. Slices using an address space are parked before
+its mappings change. Events (manual and auto reset), recursive
+owner-tracked mutexes and counting semaphores have real
 signal/acquisition state. Create/Open named objects use the case-sensitive
 desktop namespace (Local and unprefixed aliases, separate Global names).
 Name collisions between object kinds report ERROR_INVALID_HANDLE. Handles
@@ -5364,20 +5365,26 @@ multiple CPUs and synchronously join them before publication. User address
 spaces, syscall dispatch, device I/O and the GUI retain a single BSP owner.
 APs can independently execute admitted CPL3 contexts with per-CPU syscall
 stacks, GS and trap state. The scheduler prefers primary GUI threads on CPU 0
-when permitted and workers on APs. Before a BSP kernel entry accesses user
-buffers, edits any address space or retires objects, a fixed-vector IPI
-rendezvous joins all AP slices and reloads their boot CR3. With PCID disabled
-and non-global user mappings, this retires cached user translations before
-a page can be unmapped or reused. An AP entering a general syscall saves
-the unexecuted service context for BSP owner-side dispatch without replaying
-the user instruction. Stack faults are resolved by the owner before the exact
-faulting context retries on an eligible CPU; terminal exceptions are disposed
-of by the owner. A CPU-local processor
-number query needs no shared kernel owner. This deliberately serializes
-general kernel services and stops APs during those services; it is not a
-fine-grained SMP kernel or asynchronous shootdown implementation.
-The PIT tick preempts CPL3 approximately every 10 ms. AP workers may execute
-concurrently with each other and the BSP between rendezvous boundaries.
+when permitted and workers on APs. File, wait, synchronization, virtual
+memory, section, registry, handle and GUI services run on the BSP while AP
+slices continue; they read and write user buffers as another thread would.
+Before the BSP edits an address space, a fixed-vector IPI parks the AP
+slices using that root and reloads their boot CR3. With PCID disabled and
+non-global user mappings, this retires cached user translations before a
+page can be unmapped or reused. A first touch of a demand-zero page only
+makes its nonpresent leaf present and parks no slice. Section writeback,
+paging and other access to pages that user roots may map park every AP
+slice. Thread control, exception dispatch, module loading, process exit and
+other services join every AP slice first. An AP entering a general syscall saves the unexecuted
+service context and interrupts the BSP, which dispatches it at once, even
+from user mode, without replaying the user instruction. Stack faults are
+resolved by the owner before the exact faulting context retries on an
+eligible CPU; terminal exceptions are disposed of by the owner. A CPU-local
+processor number query needs no shared kernel owner. This deliberately
+serializes general kernel services on the BSP; it is not a fine-grained SMP
+kernel or asynchronous shootdown implementation. The PIT tick preempts BSP
+CPL3 approximately every 10 ms. An AP slice runs until it enters the kernel,
+is parked, or has run 20 ms while other work eligible for that AP is ready.
 
 PEB NumberOfProcessors and KUSER_SHARED_DATA ActiveProcessorCount describe
 successfully started processors. KERNEL32 GetActiveProcessorCount and

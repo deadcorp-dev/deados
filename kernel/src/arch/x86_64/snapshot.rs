@@ -26,10 +26,7 @@ const _: () = assert!((BASE >> 39) & 511 == ROOT_INDEX as u64);
 fn stopped_root() -> u64 {
     let root = physical::boot_root();
     assert_eq!(smp::current_slot(), 0, "snapshot BSP ownership");
-    assert!(
-        !smp::user_roots_live(),
-        "snapshot edit with active user roots"
-    );
+    smp::park_users(None);
     assert_eq!(physical::current_root(), root, "snapshot kernel root");
     root
 }
