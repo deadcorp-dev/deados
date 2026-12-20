@@ -311,6 +311,7 @@ impl World {
 pub(crate) struct World {
     audio_event: Option<AudioEvent>,
     last_input_poll: Option<u64>,
+    last_audio_service: Option<u64>,
     memory: PhysicalMemory<'static>,
     shared_data: Option<SharedFrame>,
     image_pool: image_pool::ImagePool,
@@ -567,6 +568,7 @@ pub(crate) unsafe fn run(
     let world = World {
         audio_event: None,
         last_input_poll: None,
+        last_audio_service: None,
         graphics: graphics::Engine::new(Default::default()),
         // The current private service admits one page per texture window.
         gpu: graphics::Resources::new(64 * 4096, 32 * 4096),
@@ -3164,8 +3166,14 @@ impl World {
         if self.graphics.pending() != 0 {
             self.service_graphics();
         }
-        if let Some((_, audio)) = &mut self.devices.audio {
+        // Each position read can be a VM exit or an uncached MMIO read. A
+        // millisecond is a tenth of the shortest render period.
+        let now = self.clock.milliseconds();
+        if self.last_audio_service != Some(now)
+            && let Some((_, audio)) = &mut self.devices.audio
+        {
             audio.service();
+            self.last_audio_service = Some(now);
         }
         self.notify_audio();
         self.maintain_volume_cache();
