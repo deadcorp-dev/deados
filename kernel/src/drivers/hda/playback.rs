@@ -48,6 +48,11 @@ impl Controller {
             return Ok(());
         }
         let now = ticks();
+        // Each stream register read is a bus transaction. A client polling
+        // its padding sees the cursor at most one millisecond old.
+        if now.wrapping_sub(s.checked) < self.hz / 1000 {
+            return Ok(());
+        }
         let pos = self.regs.read(self.stream + 4);
         if self.regs.byte(self.stream + 3) & 0x18 != 0 || now.wrapping_sub(s.checked) >= self.hz {
             return Err("PCM stalled or missed revolution");
