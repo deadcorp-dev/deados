@@ -2384,8 +2384,10 @@ Replacing a value neither duplicates nor closes a handle. File APIs still
 validate the selected handle; custom child handle inheritance is not implied.
 
 FindFirstFileExW supports standard and basic name searches. Basic searches
-suppress alternate names. The handle metadata service reads basic, standard
-and file ID information and sets basic, disposition and end-of-file data.
+suppress alternate names. A process holds up to 16 open searches; any of
+its threads may continue or close one. The handle metadata service reads
+basic, standard and file ID information and sets basic, disposition and
+end-of-file data.
 Boot drive space queries count 512-byte allocation units and available
 DOSFS slots. On mounted FAT, exFAT and NTFS volumes, GetDiskFreeSpaceW
 reports data clusters and sectors per cluster. GetDiskFreeSpaceExW

@@ -5,6 +5,7 @@ use crate::{
     ntdll::{NtClose, ObjectAttributes, UnicodeString},
 };
 use core::{ffi::c_void, ptr};
+use deados_bindings::SrwLock;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FileTime {
@@ -52,8 +53,20 @@ struct Search {
     file: Handle,
     basic: bool,
 }
+static mut LOCK: SrwLock = SrwLock { ptr: 0 };
 static mut SEARCHES: [Search; 16] = [Search { id: 0, file: 0, basic: false }; 16];
 static mut NEXT: Handle = 0x40000000;
+/// Every thread of the process shares the search table. Opening and the
+/// first query run outside the lock; a slot is claimed only for a search
+/// that has already succeeded.
+fn locked<T>(f: impl FnOnce(&mut [Search; 16], &mut Handle) -> T) -> T {
+    unsafe {
+        crate::AcquireSRWLockExclusive(&raw mut LOCK);
+        let result = f(&mut *(&raw mut SEARCHES), &mut *(&raw mut NEXT));
+        crate::ReleaseSRWLockExclusive(&raw mut LOCK);
+        result
+    }
+}
 fn failure(error: u32) -> i32 {
     unsafe {
         SetLastError(error);
@@ -184,17 +197,6 @@ pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut Fin
             failure(206);
             return usize::MAX;
         };
-        let Some(index) =
-            (0..16).find(|index| (&raw const SEARCHES).cast::<Search>().add(*index).read().id == 0)
-        else {
-            failure(8);
-            return usize::MAX;
-        };
-        let id = NEXT;
-        let Some(next) = id.checked_add(1) else {
-            failure(8);
-            return usize::MAX;
-        };
         let split = input.iter().rposition(|u| matches!(*u, 92 | 47));
         let (directory, mask) = match split {
             Some(at) => (&input[..=at], &input[at + 1..]),
@@ -263,47 +265,55 @@ pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut Fin
             NtClose(file);
             return usize::MAX;
         }
-        (&raw mut SEARCHES)
-            .cast::<Search>()
-            .add(index)
-            .write(Search { id, file, basic: false });
-        NEXT = next;
+        let claimed = locked(|searches, next| {
+            let slot = searches.iter_mut().find(|search| search.id == 0)?;
+            let id = *next;
+            *next = id.checked_add(1)?;
+            *slot = Search { id, file, basic: false };
+            Some(id)
+        });
+        let Some(id) = claimed else {
+            NtClose(file);
+            failure(8);
+            return usize::MAX;
+        };
         id
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FindNextFileW(search: Handle, data: *mut FindDataW) -> i32 {
+    let Some(entry) = locked(|searches, _| {
+        searches
+            .iter()
+            .find(|entry| entry.id == search && search != 0)
+            .copied()
+    }) else {
+        return failure(6);
+    };
     unsafe {
-        for index in 0..16 {
-            let entry = (&raw const SEARCHES).cast::<Search>().add(index).read();
-            if entry.id == search && search != 0 {
-                let found = query(entry.file, None, data);
-                if found != 0 && entry.basic {
-                    (*data).alternate = [0; 14];
-                }
-                return found;
-            }
+        let found = query(entry.file, None, data);
+        if found != 0 && entry.basic {
+            (*data).alternate = [0; 14];
         }
-        failure(6)
+        found
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FindClose(search: Handle) -> i32 {
-    unsafe {
-        for index in 0..16 {
-            let entry = (&raw mut SEARCHES).cast::<Search>().add(index);
-            let value = entry.read();
-            if value.id == search && search != 0 {
-                let status = NtClose(value.file);
-                if status < 0 {
-                    return failure(files::status_error(status));
-                }
-                entry.write(Search { id: 0, file: 0, basic: false });
-                return 1;
-            }
+    locked(|searches, _| {
+        let Some(entry) = searches
+            .iter_mut()
+            .find(|entry| entry.id == search && search != 0)
+        else {
+            return failure(6);
+        };
+        let status = unsafe { NtClose(entry.file) };
+        if status < 0 {
+            return failure(files::status_error(status));
         }
-        failure(6)
-    }
+        *entry = Search { id: 0, file: 0, basic: false };
+        1
+    })
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -325,16 +335,12 @@ pub unsafe extern "system" fn FindFirstFileExW(
     }
     let handle = unsafe { FindFirstFileW(pattern, data.cast()) };
     if handle != usize::MAX && level == 1 {
-        unsafe {
-            (*data.cast::<FindDataW>()).alternate = [0; 14];
-            for i in 0..16 {
-                let entry = (&raw mut SEARCHES).cast::<Search>().add(i);
-                if (*entry).id == handle {
-                    (*entry).basic = true;
-                    break;
-                }
+        unsafe { (*data.cast::<FindDataW>()).alternate = [0; 14] };
+        locked(|searches, _| {
+            if let Some(entry) = searches.iter_mut().find(|entry| entry.id == handle) {
+                entry.basic = true;
             }
-        }
+        });
     }
     handle
 }
