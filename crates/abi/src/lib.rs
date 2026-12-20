@@ -1549,6 +1549,53 @@ pub const FONT_MASK: u64 = 107;
 pub const MASK_WIDTH: usize = 128;
 pub const MASK_HEIGHT: usize = 32;
 pub type FontMask = [u8; MASK_WIDTH * MASK_HEIGHT];
+/// Register one raw input collection for the caller: a = usage page |
+/// usage << 16 | RIDEV flags << 32, b = target window. Returns a Win32 error
+/// code, or zero.
+pub const RAW_INPUT: u64 = 108;
+/// The HRAWINPUT that WM_INPUT carries for one keyboard packet. It holds the
+/// whole packet below bit 31, so a 32-bit LPARAM carries it unchanged.
+pub mod raw_input {
+    const TAG: u32 = 0x52 << 24;
+    const SPARE: u32 = 0x7ff << 21;
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct Keyboard {
+        pub scan: u8,
+        /// RI_KEY_BREAK, RI_KEY_E0 and RI_KEY_E1.
+        pub flags: u8,
+        pub virtual_key: u8,
+        /// WM_SYSKEYDOWN or WM_SYSKEYUP rather than WM_KEYDOWN or WM_KEYUP.
+        pub system: bool,
+        /// Delivered with RIM_INPUTSINK while another process is foreground.
+        pub sink: bool,
+    }
+    impl Keyboard {
+        pub const fn handle(self) -> u32 {
+            TAG | self.scan as u32
+                | ((self.flags & 7) as u32) << 8
+                | (self.virtual_key as u32) << 11
+                | (self.system as u32) << 19
+                | (self.sink as u32) << 20
+        }
+        pub const fn from_handle(handle: u64) -> Option<Self> {
+            if handle > u32::MAX as u64 || handle as u32 & SPARE != TAG {
+                return None;
+            }
+            let h = handle as u32;
+            Some(Self {
+                scan: h as u8,
+                flags: (h >> 8) as u8 & 7,
+                virtual_key: (h >> 11) as u8,
+                system: h & 1 << 19 != 0,
+                sink: h & 1 << 20 != 0,
+            })
+        }
+        /// The legacy message this packet stands for.
+        pub const fn message(self) -> u32 {
+            0x100 + 4 * self.system as u32 + (self.flags & 1) as u32
+        }
+    }
+}
 /// Fixed session defaults shared by physical input and USER32 queries.
 pub const MOUSE_PARAMETERS: [i32; 3] = [6, 10, 1];
 pub const MOUSE_SPEED: i32 = 10;

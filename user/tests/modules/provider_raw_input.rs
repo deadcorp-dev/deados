@@ -38,6 +38,14 @@ pub unsafe fn test() -> u32 {
             "raw.register",
             RegisterRawInputDevices(0, 0, 16) == 0 && GetLastError() == 87
         );
+        // RAWINPUTDEVICE: usage page, usage, RIDEV flags, target window.
+        let device = |flags: u32| [1u16 as usize | 6 << 16 | (flags as usize) << 32, 0usize];
+        let register = |flags| {
+            let devices = device(flags);
+            RegisterRawInputDevices(devices.as_ptr() as H, 1, 16)
+        };
+        check!("raw.sink", register(0x100) == 0 && GetLastError() == 87);
+        check!("raw.keyboard", register(0) == 1 && register(1) == 1);
         check!(
             "raw.proc",
             DefRawInputProc(0, 0, 24) == 0 && DefRawInputProc(0, 0, 0) == -1

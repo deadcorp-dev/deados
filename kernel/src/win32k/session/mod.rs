@@ -16,6 +16,7 @@ mod placement;
 mod presentation;
 pub use presentation::{DirectClient, SwapBlock};
 mod queue;
+mod raw_input;
 mod pointer;
 mod shell;
 use drawing::DeviceContext;
@@ -151,6 +152,7 @@ pub struct Session<'a> {
     /// Next ID for a timer without a window, counting down like Wine.
     next_timer: u64,
     hotkeys: [Option<Hotkey>; 32],
+    raw_inputs: [Option<raw_input::Registration>; 32],
     objects: [Option<GdiObject>; GDI_OBJECTS],
     contexts: [Option<DeviceContext>; 64],
     queue: [Option<Queued>; 128],
@@ -3094,6 +3096,7 @@ impl<'a> Session<'a> {
             timers: [None; 128],
             next_timer: 0x7fff,
             hotkeys: [None; 32],
+            raw_inputs: [None; 32],
             objects: [None; GDI_OBJECTS],
             contexts: [None; 64],
             queue: [None; 128],
@@ -3987,6 +3990,7 @@ impl<'a> Session<'a> {
                 *hotkey = None;
             }
         }
+        self.retire_raw_input(owner, Some(id));
         for timer in &mut self.timers {
             if timer.is_some_and(|t| t.owner == owner && t.window == id) {
                 *timer = None;
@@ -4061,6 +4065,7 @@ impl<'a> Session<'a> {
         }
         self.font.release_files(owner);
         self.clipboard.remove_owner(owner);
+        self.retire_raw_input(owner, None);
         self.pointers.remove_owner(owner);
         if let Some(peer) = self.input_peer(owner) {
             let _ = self.link_input(owner, peer, false);

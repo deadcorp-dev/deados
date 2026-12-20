@@ -841,10 +841,23 @@ The string contract supports copied HSTRINGs and caller-owned references
 through deletion. The reference buffer and header must remain live.
 No activatable WinRT classes are installed.
 
-The desktop delivers legacy keyboard and mouse messages. It publishes
-no raw input collections, digitizers, WM_INPUT packets or WM_TOUCH
-handles. Pointer and raw input enumeration return empty lists.
-Registration for raw input or pointer device changes is unsupported.
+The desktop delivers legacy keyboard and mouse messages and keyboard
+WM_INPUT packets. A process registers the keyboard with
+RegisterRawInputDevices, either for its focus window or for a target
+window. A target window with RIDEV_INPUTSINK also receives keys while
+another process has focus, with RIM_INPUTSINK. RIDEV_EXINPUTSINK does the
+same only while the focus process registers no keyboard.
+RIDEV_NOLEGACY withholds legacy key messages from the focus process, and
+RIDEV_NOHOTKEYS withholds its RegisterHotKey chords.
+GetRawInputData returns RAWINPUTHEADER and RAWKEYBOARD with a null
+hDevice, as for injected input, because no device is enumerable.
+Registration for the mouse fails with ERROR_NOT_SUPPORTED, as does
+page-only registration for generic desktop controls. Registrations for
+other HID collections succeed but deliver nothing, because no HID input
+device is enumerable. Destroying a target window removes its
+registrations. The desktop publishes no digitizers or WM_TOUCH handles.
+Pointer and raw input enumeration return empty lists.
+Registration for pointer device changes is unsupported.
 The desktop also lacks device broadcast and power setting subscriptions.
 Registration for either fails with ERROR_NOT_SUPPORTED for valid requests.
 

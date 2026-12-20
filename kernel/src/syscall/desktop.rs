@@ -24,6 +24,7 @@ pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
             | abi::WINDOW_REGION | abi::FONT_SOURCE | abi::FONT_DETAILS | abi::FONT_MASK | abi::CURRENT_OBJECT
             | abi::SCREEN_DC | abi::DELETE_DISPLAY_DC | abi::TEXT_EXTENT
             | abi::ADD_FONT_FILE | abi::CREATE_FONT | abi::SELECT_FONT | abi::DELETE_OBJECT | abi::STOCK_OBJECT
+            | abi::RAW_INPUT
     ) {
         return true;
     }
@@ -149,6 +150,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         return Err(());
     }
     let value = match op {
+        abi::RAW_INPUT => match u32::try_from(b) {
+            Ok(window) => world
+                .gui
+                .register_raw_input(owner, a as u16, (a >> 16) as u16, (a >> 32) as u32, window)
+                .err()
+                .map_or(0, u64::from),
+            Err(_) => 1400,
+        },
         abi::REGISTER_HOTKEY => {
             if b > u64::from(u32::MAX) {
                 return Err(());

@@ -11,6 +11,7 @@ pub(super) fn category(message: u32) -> u32 {
         0x113 => 0x10,
         15 => 0x20,
         0x312 => 0x80,
+        0xff => 0x400,
         _ => POSTED,
     }
 }

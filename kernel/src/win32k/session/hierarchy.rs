@@ -1472,22 +1472,37 @@ impl Session<'_> {
                 } else if vk < 256 {
                     self.set_physical_key(vk, key.pressed);
                 }
-                if key.pressed && self.hotkey(key.virtual_key, previous)? {
-                    return Ok(true);
-                }
-                if let Some(window) = self
+                let focus = self
                     .windows
                     .iter()
                     .flatten()
                     .find(|w| w.id == self.focus && self.visible(**w) && self.input_enabled(**w))
-                    .copied()
+                    .copied();
+                if key.pressed
+                    && focus.is_none_or(|w| self.application_hotkeys(w.owner))
+                    && self.hotkey(key.virtual_key, previous)?
                 {
-                    if key.pressed {
-                        self.last_input_owner = window.owner;
-                        changed |= self.grant_foreground(self.root_window(window))?;
-                    }
-                    let alt = self.keys[18] || key.virtual_key == 18 && alt_before;
-                    let system = alt || key.virtual_key == 121;
+                    return Ok(true);
+                }
+                if let Some(window) = focus
+                    && key.pressed
+                {
+                    self.last_input_owner = window.owner;
+                    changed |= self.grant_foreground(self.root_window(window))?;
+                }
+                let alt = self.keys[18] || key.virtual_key == 18 && alt_before;
+                let system = alt || key.virtual_key == 121;
+                let packet = deados_abi::raw_input::Keyboard {
+                    scan: key.scan,
+                    flags: u8::from(!key.pressed) | u8::from(key.extended) << 1,
+                    virtual_key: key.virtual_key as u8,
+                    system,
+                    sink: false,
+                };
+                self.raw_keyboard(packet, focus)?;
+                if let Some(window) = focus
+                    && self.legacy_keys(window.owner)
+                {
                     let lparam = 1
                         | (i64::from(key.scan) << 16)
                         | (i64::from(key.extended) << 24)
