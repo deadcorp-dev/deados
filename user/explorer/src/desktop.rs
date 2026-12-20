@@ -13,7 +13,7 @@ const ITEMS: [(Icon, &str); 5] = [
     (Icon::Network, "My Network Places"),
     (Icon::RecycleBin, "Recycle Bin"),
     (Icon::CommandPrompt, "Command Prompt"),
-    (Icon::Install, "Install"),
+    (Icon::Install, "Install DeadOS"),
 ];
 static mut COUNT: usize = ITEMS.len() - 1;
 
