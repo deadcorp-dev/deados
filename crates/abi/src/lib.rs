@@ -1737,7 +1737,9 @@ pub mod graphics {
         pub const COMBINE_DECAL: u32 = 5;
         /// RGB is fragment * (1 - texel), alpha is multiplied.
         pub const COMBINE_BLEND: u32 = 6;
-        pub const COMBINES: u32 = 7;
+        /// Fragment RGB with fragment alpha * texel alpha.
+        pub const COMBINE_MODULATE_ALPHA: u32 = 7;
+        pub const COMBINES: u32 = 8;
         // Word 2 alpha reference, 3 scissor left | top << 16, 4 scissor
         // right | bottom << 16 (exclusive, top-down rows), 5 offset factor,
         // 6 offset units, 7 texture handle or zero, 8 sampler, 9..13 blend

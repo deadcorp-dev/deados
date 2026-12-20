@@ -124,6 +124,121 @@ fn sin(x: f32) -> f32 {
     let v = x / core::f32::consts::TAU;
     crate::math::sin((v - floor(v + 0.5)) * core::f32::consts::TAU)
 }
+/// Builtins that read neither textures nor screen gradients. The VM
+/// and the device specializer share these exact results.
+#[inline(always)]
+pub(super) fn math(op: Builtin, a: V, b: V, c: V, n: usize) -> V {
+    use self::Builtin::*;
+    use crate::simd::F4;
+    let yes = |v: bool| if v { 1. } else { 0. };
+    let scalar = |v: bool| [yes(v); 4];
+    match op {
+        Add => (F4::from(a) + F4::from(b)).array(),
+        Sub => (F4::from(a) - F4::from(b)).array(),
+        Mul => (F4::from(a) * F4::from(b)).array(),
+        Div => (F4::from(a) / F4::from(b)).array(),
+        Neg => F4::from(a).neg().array(),
+        Not => scalar(a[0] == 0.),
+        And => scalar(a[0] != 0. && b[0] != 0.),
+        Or => scalar(a[0] != 0. || b[0] != 0.),
+        Eq => scalar(a[..n] == b[..n]),
+        Ne => scalar(a[..n] != b[..n]),
+        Lt => scalar(a[0] < b[0]),
+        Le => scalar(a[0] <= b[0]),
+        Gt => scalar(a[0] > b[0]),
+        Ge => scalar(a[0] >= b[0]),
+        Less => F4::from(a).cmp_lt(F4::from(b)).array(),
+        Greater => F4::from(a).cmp_gt(F4::from(b)).array(),
+        Any => scalar(a[..n].iter().any(|&v| v != 0.)),
+        All => scalar(a[..n].iter().all(|&v| v != 0.)),
+        Int => a.map(|x| x as i32 as f32),
+        Abs => F4::from(a).abs().array(),
+        Sign => a.map(|x| yes(x > 0.) - yes(x < 0.)),
+        Min => F4::from(a).min(F4::from(b)).array(),
+        Max => F4::from(a).max(F4::from(b)).array(),
+        Clamp => F4::from(a).clamp(F4::from(b), F4::from(c)).array(),
+        Mix => F4::from(a).mix(F4::from(b), F4::from(c)).array(),
+        Step => F4::step(F4::from(a), F4::from(b)).array(),
+        Mod => core::array::from_fn(|i| a[i] - b[i] * floor(a[i] / b[i])),
+        Floor => a.map(floor),
+        Fract => a.map(|x| x - floor(x)),
+        Sin => {
+            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
+                [sin(a[0]); 4]
+            } else {
+                a.map(sin)
+            }
+        }
+        Cos => {
+            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
+                [sin(a[0] + core::f32::consts::FRAC_PI_2); 4]
+            } else {
+                a.map(|x| sin(x + core::f32::consts::FRAC_PI_2))
+            }
+        }
+        Sqrt => F4::from(a).sqrt().array(),
+        Rsqrt => (F4::splat(1.) / F4::from(a).sqrt()).array(),
+        Log2 => {
+            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
+                [log2(a[0]); 4]
+            } else {
+                a.map(log2)
+            }
+        }
+        Exp2 => {
+            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
+                [exp2(a[0]); 4]
+            } else {
+                a.map(exp2)
+            }
+        }
+        Pow => {
+            if n == 1
+                && a[1] == a[0]
+                && a[2] == a[0]
+                && a[3] == a[0]
+                && b[1] == b[0]
+                && b[2] == b[0]
+                && b[3] == b[0]
+            {
+                [if b[0] == 0. {
+                    1.
+                } else {
+                    exp2(log2(a[0]) * b[0])
+                }; 4]
+            } else {
+                core::array::from_fn(|i| {
+                    if b[i] == 0. {
+                        1.
+                    } else {
+                        exp2(log2(a[i]) * b[i])
+                    }
+                })
+            }
+        }
+        Length => [sqrt(dot(a, a, n)); 4],
+        Dot => [dot(a, b, n); 4],
+        Cross => [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+            0.,
+        ],
+        Reflect => {
+            let k = 2. * dot(a, b, n);
+            (F4::from(a) - F4::splat(k) * F4::from(b)).array()
+        }
+        Normalize => {
+            let len = sqrt(dot(a, a, n));
+            if len > 0. {
+                (F4::from(a) / F4::splat(len)).array()
+            } else {
+                [0.; 4]
+            }
+        }
+        Dx | Dy | Tex | Shadow { .. } => unreachable!("the caller reads textures and gradients"),
+    }
+}
 #[derive(Clone, Copy, Default)]
 pub(super) struct Grad {
     pub x: V,
@@ -297,8 +412,6 @@ impl Machine {
                 Op::Math(op, d, [ia, ib, ic], n) => {
                     use self::Builtin::*;
                     let (a, b, c) = (r[ia], r[ib], r[ic]);
-                    let yes = |v: bool| if v { 1. } else { 0. };
-                    let scalar = |v: bool| [yes(v); 4];
                     // Carry screen gradients through affine coordinate math.
                     if GRADIENTS && matches!(op, Add | Sub | Mul | Div | Neg) {
                         let fa = F4::from(a);
@@ -332,109 +445,6 @@ impl Machine {
                         };
                     }
                     r[d] = match op {
-                        Add => (F4::from(a) + F4::from(b)).array(),
-                        Sub => (F4::from(a) - F4::from(b)).array(),
-                        Mul => (F4::from(a) * F4::from(b)).array(),
-                        Div => (F4::from(a) / F4::from(b)).array(),
-                        Neg => F4::from(a).neg().array(),
-                        Not => scalar(a[0] == 0.),
-                        And => scalar(a[0] != 0. && b[0] != 0.),
-                        Or => scalar(a[0] != 0. || b[0] != 0.),
-                        Eq => scalar(a[..n] == b[..n]),
-                        Ne => scalar(a[..n] != b[..n]),
-                        Lt => scalar(a[0] < b[0]),
-                        Le => scalar(a[0] <= b[0]),
-                        Gt => scalar(a[0] > b[0]),
-                        Ge => scalar(a[0] >= b[0]),
-                        Less => F4::from(a).cmp_lt(F4::from(b)).array(),
-                        Greater => F4::from(a).cmp_gt(F4::from(b)).array(),
-                        Any => scalar(a[..n].iter().any(|&v| v != 0.)),
-                        All => scalar(a[..n].iter().all(|&v| v != 0.)),
-                        Int => a.map(|x| x as i32 as f32),
-                        Abs => F4::from(a).abs().array(),
-                        Sign => a.map(|x| yes(x > 0.) - yes(x < 0.)),
-                        Min => F4::from(a).min(F4::from(b)).array(),
-                        Max => F4::from(a).max(F4::from(b)).array(),
-                        Clamp => F4::from(a).clamp(F4::from(b), F4::from(c)).array(),
-                        Mix => F4::from(a).mix(F4::from(b), F4::from(c)).array(),
-                        Step => F4::step(F4::from(a), F4::from(b)).array(),
-                        Mod => core::array::from_fn(|i| a[i] - b[i] * floor(a[i] / b[i])),
-                        Floor => a.map(floor),
-                        Fract => a.map(|x| x - floor(x)),
-                        Sin => {
-                            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
-                                [sin(a[0]); 4]
-                            } else {
-                                a.map(sin)
-                            }
-                        }
-                        Cos => {
-                            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
-                                [sin(a[0] + core::f32::consts::FRAC_PI_2); 4]
-                            } else {
-                                a.map(|x| sin(x + core::f32::consts::FRAC_PI_2))
-                            }
-                        }
-                        Sqrt => F4::from(a).sqrt().array(),
-                        Rsqrt => (F4::splat(1.) / F4::from(a).sqrt()).array(),
-                        Log2 => {
-                            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
-                                [log2(a[0]); 4]
-                            } else {
-                                a.map(log2)
-                            }
-                        }
-                        Exp2 => {
-                            if n == 1 && a[1] == a[0] && a[2] == a[0] && a[3] == a[0] {
-                                [exp2(a[0]); 4]
-                            } else {
-                                a.map(exp2)
-                            }
-                        }
-                        Pow => {
-                            if n == 1
-                                && a[1] == a[0]
-                                && a[2] == a[0]
-                                && a[3] == a[0]
-                                && b[1] == b[0]
-                                && b[2] == b[0]
-                                && b[3] == b[0]
-                            {
-                                [if b[0] == 0. {
-                                    1.
-                                } else {
-                                    exp2(log2(a[0]) * b[0])
-                                }; 4]
-                            } else {
-                                core::array::from_fn(|i| {
-                                    if b[i] == 0. {
-                                        1.
-                                    } else {
-                                        exp2(log2(a[i]) * b[i])
-                                    }
-                                })
-                            }
-                        }
-                        Length => [sqrt(dot(a, a, n)); 4],
-                        Dot => [dot(a, b, n); 4],
-                        Cross => [
-                            a[1] * b[2] - a[2] * b[1],
-                            a[2] * b[0] - a[0] * b[2],
-                            a[0] * b[1] - a[1] * b[0],
-                            0.,
-                        ],
-                        Reflect => {
-                            let k = 2. * dot(a, b, n);
-                            (F4::from(a) - F4::splat(k) * F4::from(b)).array()
-                        }
-                        Normalize => {
-                            let len = sqrt(dot(a, a, n));
-                            if len > 0. {
-                                (F4::from(a) / F4::splat(len)).array()
-                            } else {
-                                [0.; 4]
-                            }
-                        }
                         Dx => g[ia].x,
                         Dy => g[ia].y,
                         Tex | Shadow { .. } => {
@@ -483,6 +493,7 @@ impl Machine {
                                 tex.lookup(uv, rho)
                             }
                         }
+                        _ => math(op, a, b, c, n),
                     }
                 }
             }

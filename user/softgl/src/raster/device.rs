@@ -1,9 +1,11 @@
 //! Device rendering for one window drawable. Filled fixed-function
-//! triangles and clears go to the frame stream once the device holds the
+//! triangles, program triangles the specializer reduces to a fixed
+//! combine, and clears go to the frame stream once the device holds the
 //! newest color and depth. Everything else first brings both planes back
 //! to the CPU, then waits a growing number of presents before promoting.
 use super::{Surface, Vertex, pack_rgba};
 use crate::frame::{self, FrameApi, Present, StateWords, TRIANGLE, bytes, bytes_mut};
+use crate::shader::{Shaded, Special};
 use crate::{Context, DEPTH, state::*, texture::Rgba};
 use deados_abi::graphics::frame as f;
 
@@ -272,9 +274,10 @@ impl Surface {
     }
 
     /// Flags, blend, alpha test, scissor and offset for a fixed-function
-    /// draw, or None when the device cannot reproduce the CPU result.
-    fn device_state(&self, c: &Context) -> Option<StateWords> {
-        if c.programs.active().is_some() || c.queries.samples_active() {
+    /// draw or a specialized program, or None when the device cannot
+    /// reproduce the CPU result.
+    fn device_state(&self, c: &Context, shaded: Option<&Shaded>) -> Option<StateWords> {
+        if c.programs.active().is_some() != shaded.is_some() || c.queries.samples_active() {
             return None;
         }
         let s = &c.state;
@@ -290,6 +293,14 @@ impl Surface {
         if c.flags & ALPHA != 0 {
             flags |= f::ALPHA_TEST | depth_func(s.alpha.0)? << f::ALPHA_FUNC_SHIFT;
             words[2] = unit(s.alpha.1).to_bits();
+        }
+        if let Some((func, reference)) = shaded.and_then(|s| s.keep) {
+            // The fixed alpha test still applies to program output.
+            if c.flags & ALPHA != 0 {
+                return None;
+            }
+            flags |= f::ALPHA_TEST | func << f::ALPHA_FUNC_SHIFT;
+            words[2] = reference.to_bits();
         }
         if slot.is_some_and(|i| s.blend_enabled[i]) {
             flags |= f::BLEND;
@@ -324,7 +335,14 @@ impl Surface {
             words[5] = factor.to_bits();
             words[6] = units.to_bits();
         }
-        if c.flags & TEXTURE != 0
+        if let Some(shaded) = shaded {
+            if let Some((unit, _)) = shaded.texture {
+                let (handle, word) = c.textures.sampler_at(unit)?.device_texture()?;
+                flags |= shaded.combine << f::COMBINE_SHIFT;
+                words[7] = handle;
+                words[8] = word;
+            }
+        } else if c.flags & TEXTURE != 0
             && let Some(sampler) = c.textures.sampler()
         {
             let (handle, word, combine) = sampler.device_binding()?;
@@ -342,10 +360,15 @@ impl Surface {
         tri: &[Vertex; 3],
         flat: bool,
         source: Vertex,
+        shaded: Option<&Shaded>,
     ) -> Option<[u32; TRIANGLE]> {
         let (sx, sy) = (2. / self.width as f32, 2. / self.height as f32);
         let mut out = [0; TRIANGLE];
-        for (v, words) in tri.iter().zip(out.chunks_exact_mut(f::VERTEX_WORDS)) {
+        for (i, (v, words)) in tri
+            .iter()
+            .zip(out.chunks_exact_mut(f::VERTEX_WORDS))
+            .enumerate()
+        {
             let w = 1. / v.p[3];
             let position = [
                 (v.p[0] * sx - 1.) * w,
@@ -353,15 +376,25 @@ impl Surface {
                 (v.p[2] * 2. - 1.) * w,
                 w,
             ];
-            if !position.iter().chain(&v.uv).all(|x| x.is_finite()) {
+            let (color, strq) = match shaded {
+                Some(s) => (
+                    s.colors[i],
+                    s.texture
+                        .map_or([0., 0., 0., 1.], |(_, st)| [st[i][0], st[i][1], 0., 1.]),
+                ),
+                None => {
+                    let c = if flat { source } else { *v };
+                    ([c.rgb[0], c.rgb[1], c.rgb[2], c.alpha], v.uv)
+                }
+            };
+            if !position.iter().chain(&strq).all(|x| x.is_finite()) {
                 return None;
             }
-            let c = if flat { source } else { *v };
             for (dst, x) in words.iter_mut().zip(position) {
                 *dst = x.to_bits();
             }
-            words[4] = color_word([c.rgb[0], c.rgb[1], c.rgb[2], c.alpha]);
-            for (dst, x) in words[5..].iter_mut().zip(v.uv) {
+            words[4] = color_word(color);
+            for (dst, x) in words[5..].iter_mut().zip(strq) {
                 *dst = x.to_bits();
             }
         }
@@ -378,7 +411,25 @@ impl Surface {
         if !self.device.ready() {
             return false;
         }
-        let Some(state) = self.device_state(c) else {
+        let shaded = match c.programs.active() {
+            // Flat shading would select the provoking vertex's varyings.
+            Some(exe) if !c.flat => {
+                // RGB storage is top down, reversing the sign of front faces.
+                let [a, b, d] = tri.map(|v| v.p);
+                let area = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]);
+                let front = (area < 0.) == (c.state.front == 0x901);
+                match exe.specialize(tri, front) {
+                    Some(Special::Discard) => return true,
+                    Some(Special::Draw(shaded)) => Some(shaded),
+                    None => {
+                        self.device_demote();
+                        return false;
+                    }
+                }
+            }
+            _ => None,
+        };
+        let Some(state) = self.device_state(c, shaded.as_ref()) else {
             self.device_demote();
             return false;
         };
@@ -386,7 +437,7 @@ impl Surface {
             return false;
         }
         // The CPU path also drops triangles without a finite area.
-        let Some(words) = self.device_vertices(tri, c.flat, source) else {
+        let Some(words) = self.device_vertices(tri, c.flat, source, shaded.as_ref()) else {
             return true;
         };
         if !frame::record(self.device.handle, &state, &[words]) {

@@ -7,7 +7,9 @@ pub(super) const BLOCK_BYTES: usize = 16384;
 mod compile;
 pub(crate) mod feedback;
 mod preprocess;
+mod specialize;
 mod vm;
+pub(crate) use specialize::{Shaded, Special};
 
 /// Isotropic mip level from the larger squared texel gradient.
 #[inline]
@@ -178,6 +180,7 @@ pub(super) struct Executable {
     uniforms: Vec<Uniform>,
     attributes: Vec<(usize, usize)>,
     vary: Vec<(usize, usize)>,
+    special: specialize::Scratch,
 }
 impl Executable {
     fn new(
@@ -308,6 +311,7 @@ impl Executable {
             feedback,
             vertex_only,
             frag_gradients,
+            special: specialize::Scratch::new(&f)?,
             stages: [Stage::new(v)?, Stage::new(f)?],
             uniforms,
             attributes,

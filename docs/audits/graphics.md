@@ -1841,3 +1841,36 @@ through i915 and again with i915 unbound on the kernel backend
 (`--direct`, INSTPM 0), and `raw` still passed. The lab helper now
 emits the 14-word STATE, and the lab scenes use the current
 `present_device` signature.
+
+### GLSL triangles on frames, 2026-12-20
+
+SoftGL now specializes the fragment program for each GLSL triangle
+before recording it. A symbolic run of the program's bytecode treats
+never-written registers (uniforms and literals) and varyings equal at
+the three vertices as constants, folds branches, calls and array
+indices on them, and tracks other values as interpolated vertex values
+or as a texel channel times one. Vertex value bounds decide min, max,
+clamp and comparisons. A residual of interpolated color, a texture read
+times color, or color RGB with texel alpha times color alpha maps to
+the COLOR, MODULATE, REPLACE_RGB or new MODULATE_ALPHA combine, and
+`if (a <= k) discard;` on the result alpha maps to the alpha test.
+Constant folding shares one builtin implementation with the VM. Any
+other result demotes the drawable as before.
+
+The frame ABI gained COMBINE_MODULATE_ALPHA (fragment RGB, fragment
+alpha times texel alpha). On HD 3000 through i915 the new
+`intel-frame-lab d3d9` case drew `[192, 128, 64, 64]` BGRA for color
+`[64, 128, 192, 128]` and texel alpha 128, the expected result; the fog
+and texture cases stayed exact after the fog programs moved to indexes
+8-15, and `raw` passed. The 698 kernel tests and 123 SoftGL tests
+passed; a new device test checks the modulate, mask and full-discard
+paths and the CPU fallback for a tint above one, a partial edge fade
+and a read reused through another channel.
+
+In QEMU VirGL, DeadSync 0.6.1743 with its OpenGL 2.1 renderer drew the
+loading screen entirely on the device:
+`presents=190 submits=190 triangles=80028 textures=6 demotions=0`. The
+progress text, missing when SoftGL drew the same screen on the CPU, now
+shows. Song loading still stayed at 0 of 30 for two minutes, as it did
+with the software renderer, and each VirGL present still reads color
+back. The EliteBook has not run this build.

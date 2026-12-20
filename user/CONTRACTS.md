@@ -3644,6 +3644,17 @@ offset. It samples one unit-zero 2D texture up to 2048 by 2048 with
 the CPU's environment and format rules, repeat, edge or GL_CLAMP border
 wrapping, nearest, linear or mip filtering and a mip LOD bias in
 sixteenths. Window alpha stays one.
+GLSL triangles use device frames when their fragment program reduces
+to a fixed combine for that triangle. Uniforms, and varyings equal at
+the three vertices, act as constants, so branches on them fold. The
+program must not write depth or several outputs. The result must be
+interpolated color, or one 2D read at interpolated coordinates times
+interpolated color in every channel or only in alpha, or its RGB with
+interpolated alpha. Colors must stay in [0, 1]. A discard that compares
+the result alpha with a constant in [0, 1] becomes the alpha test unless
+fixed alpha testing is also on. A triangle that discards on every path
+draws nothing. Flat shading, gl_FragCoord, derivatives, nonlinear
+functions of varying values and other texture uses stay on the CPU.
 Full clears use device clears. Scissored or masked clears draw a quad.
 On the EliteBook, `SwapBuffers` has the render engine copy color into
 the panel plane when the window is a top-level client of the drawable's
@@ -3653,7 +3664,7 @@ VirGL, it reads color back once and presents it through GDI. The desktop
 gets the presented pixels back before it composes, reads or covers the
 client; `SetCursorPos` counts as pointer motion for this.
 Window reads, copies and blits first bring back the planes they use.
-Lines, points, line or point polygon modes, GLSL programs, sample
+Lines, points, line or point polygon modes, other GLSL programs, sample
 queries, depth or sRGB textures, `GL_BLEND` with alpha textures and
 unknown enums return both planes to the CPU. The CPU then keeps the
 drawable for 1, 2, 4 and up to 256 swaps after successive demotions.

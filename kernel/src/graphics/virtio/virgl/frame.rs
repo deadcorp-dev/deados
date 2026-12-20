@@ -32,7 +32,7 @@ pub fn texture_resource(slot: usize) -> u32 {
 // Sub-context object names.
 const VS: u32 = 1;
 const FS: u32 = 2;
-const VE: u32 = 16;
+const VE: u32 = 0x20;
 const SAMPLER: u32 = 0x100;
 const BLEND: u32 = 0x400;
 const DSA: u32 = 0x500;
@@ -59,6 +59,7 @@ const COMBINE: [&str; f::COMBINES as usize] = [
     "MOV OUT[0].xyz, IN[0]\nMOV OUT[0].w, TEMP[0]\n",
     "LRP OUT[0].xyz, TEMP[0].wwww, TEMP[0], IN[0]\nMOV OUT[0].w, IN[0]\n",
     "MAD OUT[0].xyz, IN[0], -TEMP[0], IN[0]\nMUL OUT[0].w, IN[0], TEMP[0]\n",
+    "MOV OUT[0].xyz, IN[0]\nMUL OUT[0].w, IN[0], TEMP[0]\n",
 ];
 
 /// Fragment programs: every combine mode, then each again with fog.

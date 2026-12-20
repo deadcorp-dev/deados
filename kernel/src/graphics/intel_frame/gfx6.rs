@@ -232,6 +232,10 @@ fn fragment(a: &mut Asm<'_>, combine: u32, fog: bool) {
             (0..3).for_each(|c| a.mov(false, out(c), color(c)));
             a.mov(true, out(3), texel(3));
         }
+        f::COMBINE_MODULATE_ALPHA => {
+            (0..3).for_each(|c| a.mov(false, out(c), color(c)));
+            a.mul(true, out(3), color(3), texel(3));
+        }
         f::COMBINE_DECAL => {
             // Fragment + texel alpha * (texel - fragment).
             for c in 0..3 {

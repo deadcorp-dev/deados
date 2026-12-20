@@ -57,7 +57,17 @@ impl Sampler<'_> {
         if combine == f::COMBINE_COLOR {
             return Some((0, 0, combine));
         }
+        let (handle, sampler) = self.device_texture()?;
+        Some((handle, sampler, combine))
+    }
+
+    /// Device handle and sampler word for a shader read, which sees the
+    /// same expanded texels. None when the device cannot sample it.
+    pub(crate) fn device_texture(&self) -> Option<(u32, u32)> {
         let base = self.base;
+        if matches!(base.format, Format::Depth(_) | Format::Red) {
+            return None;
+        }
         let max = f::MAX_SIDE as usize;
         if base.srgb() || base.size.iter().any(|&n| n == 0 || n > max) || self.last >= LEVELS {
             return None;
@@ -77,6 +87,6 @@ impl Sampler<'_> {
         };
         let handle = texture.handle;
         self.obj.device.set(Some(texture));
-        Some((handle, self.device_sampler(), combine))
+        Some((handle, self.device_sampler()))
     }
 }

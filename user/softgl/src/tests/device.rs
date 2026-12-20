@@ -413,3 +413,150 @@ fn direct_presents_skip_the_read_until_busy_or_unsupported() {
     let stats = crate::frame_stats();
     assert_eq!((stats.presents, stats.direct), (4, 1));
 }
+
+const SPRITE_VERTEX: &str = r#"#version 120
+attribute vec4 pos;
+uniform vec4 tint;
+uniform vec2 shape;
+varying vec2 uv;
+varying vec4 color;
+varying vec2 flags;
+void main() {
+    gl_Position = pos;
+    uv = pos.xy * 0.5 + 0.5;
+    color = tint;
+    flags = shape;
+}"#;
+
+/// A texture read behind a uniform switch, an optional alpha mask, a
+/// fade that is nonlinear unless its width is zero, and a discard.
+const SPRITE_FRAGMENT: &str = r#"#version 120
+uniform sampler2D image;
+uniform int planar;
+varying vec2 uv;
+varying vec4 color;
+varying vec2 flags;
+vec4 fetch(vec2 at) {
+    if (planar == 0) return texture2D(image, at);
+    return vec4(texture2D(image, at).r);
+}
+float fade(float x, float width) {
+    float f = 1.0;
+    if (width > 0.0) f = min(f, clamp(x / width, 0.0, 1.0));
+    return f;
+}
+void main() {
+    vec4 t = fetch(uv);
+    vec4 c = t * color;
+    if (flags.x > 0.5) c = vec4(color.rgb, t.a * color.a);
+    c.a *= fade(uv.x, flags.y);
+    if (c.a <= 1.0 / 256.0) discard;
+    gl_FragColor = c;
+}"#;
+
+fn sprite_program(c: &mut crate::Context) -> u32 {
+    let p = &mut c.programs;
+    let id = p.create(None).unwrap();
+    for (t, src) in [(0x8b31, SPRITE_VERTEX), (0x8b30, SPRITE_FRAGMENT)] {
+        let shader = p.create(Some(t)).unwrap();
+        p.source(shader, src.into()).unwrap();
+        p.compile(shader).unwrap();
+        assert_eq!(p.query(shader, true, 0x8b81), Ok(1));
+        p.attach(id, shader, true).unwrap();
+    }
+    p.bind_attrib(id, 0, "pos").unwrap();
+    p.link(id).unwrap();
+    p.select(id).unwrap();
+    id
+}
+
+fn sprite(c: &mut crate::Context, s: &mut crate::Surface, tint: [f32; 4], shape: [f32; 2]) {
+    let id = c.programs.current_id();
+    let at = |c: &mut crate::Context, name| c.programs.location(id, name, true).unwrap();
+    let (t, k) = (at(c, "tint"), at(c, "shape"));
+    c.programs
+        .uniform(t, 1, 0x8b52, false, |i| tint[i])
+        .unwrap();
+    c.programs
+        .uniform(k, 1, 0x8b50, false, |i| shape[i])
+        .unwrap();
+    for cmd in [
+        Begin(4),
+        Vertex([-1., -1., 0.]),
+        Vertex([1., -1., 0.]),
+        Vertex([-1., 1., 0.]),
+        End,
+    ] {
+        c.submit(s, cmd)
+    }
+}
+
+/// The STATE and TRIANGLES payloads of the only submitted stream.
+fn submitted() -> (Vec<u32>, Vec<u32>) {
+    assert!(crate::flush_device());
+    let calls = take();
+    let Some(Call::Submit(_, words)) = calls.iter().find(|c| matches!(c, Call::Submit(..))) else {
+        panic!("{calls:?}");
+    };
+    let parts = commands(words);
+    let state = parts.iter().rev().find(|p| p.0 == f::STATE).unwrap();
+    let tris = parts.iter().rev().find(|p| p.0 == f::TRIANGLES).unwrap();
+    (state.1.to_vec(), tris.1.to_vec())
+}
+
+#[test]
+fn program_triangles_specialize_to_device_combines() {
+    let _serial = begin();
+    let (mut c, mut s) = target();
+    s.enable_device(&API);
+    sprite_program(&mut c);
+    c.bind_texture(0xde1, 5);
+    c.parameter(0xde1, 0x2801, 0x2600);
+    c.image(0xde1, 0, 4, [2, 2], 0, |_, _| [255, 128, 0, 200]);
+    // A zero tint alpha discards every fragment without a device draw.
+    sprite(&mut c, &mut s, [1., 1., 1., 0.], [0., 0.]);
+    assert_eq!(take(), []);
+    assert!(!s.device_active());
+    let base = f::ALPHA_TEST | 4 << f::ALPHA_FUNC_SHIFT | 7 << f::COLOR_MASK_SHIFT;
+    let tint = [0.5, 1., 0.25, 0.75];
+    sprite(&mut c, &mut s, tint, [0., 0.]);
+    assert!(s.device_active());
+    let (state, tris) = submitted();
+    assert_eq!(state[0], base | f::COMBINE_MODULATE << f::COMBINE_SHIFT);
+    assert_eq!(state[2], (1f32 / 256.).to_bits());
+    assert_ne!(state[7], 0);
+    let rgba = u32::from_le_bytes([128, 255, 64, 191]);
+    let strq = |s: f32, t: f32| [s, t, 0., 1.].map(f32::to_bits);
+    for (v, st) in tris
+        .chunks_exact(f::VERTEX_WORDS)
+        .zip([[0., 0.], [1., 0.], [0., 1.]])
+    {
+        assert_eq!(v[4], rgba);
+        assert_eq!(v[5..], strq(st[0], st[1]));
+    }
+    // The mask keeps tint RGB and multiplies texel alpha.
+    sprite(&mut c, &mut s, tint, [1., 0.]);
+    let (state, _) = submitted();
+    assert_eq!(
+        state[0],
+        base | f::COMBINE_MODULATE_ALPHA << f::COMBINE_SHIFT
+    );
+    // A tint outside [0, 1] or a partial fade needs the CPU.
+    for (tint, shape) in [([2., 1., 1., 1.], [0., 0.]), (tint, [0., 0.25])] {
+        sprite(&mut c, &mut s, tint, shape);
+        assert!(!s.device_active());
+        s.present_device(0);
+        s.present_device(0);
+        take();
+    }
+    // The planar branch reads lane R into every channel.
+    let planar = c
+        .programs
+        .location(c.programs.current_id(), "planar", true)
+        .unwrap();
+    c.programs
+        .uniform(planar, 1, 0x1404, false, |_| 1.)
+        .unwrap();
+    sprite(&mut c, &mut s, [1.; 4], [0., 0.]);
+    assert!(!s.device_active());
+}

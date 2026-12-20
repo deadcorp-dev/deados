@@ -403,7 +403,27 @@ fn d3d9() -> bool {
         if pass { "ok" } else { "FAILED" }
     );
     ok &= pass;
+    // Fragment RGB with texel alpha times fragment alpha, as specialized
+    // shader masks use it.
+    let tinted = with(|d| d.create_texture(4, 4, 1)).unwrap();
+    let texels = [[200, 100, 50, 128]; 16];
+    assert!(with(|d| d.upload_texture(tinted, 0, &texels)));
+    let st = state(
+        mask | f::COMBINE_MODULATE_ALPHA << f::COMBINE_SHIFT,
+        tinted,
+        0,
+    );
+    assert!(cover(s, st, 0x80c0_8040, 0.));
+    with(|d| d.read(s, f::COLOR, &mut plane));
+    let pass = plane.chunks(4).all(|p| close(p, [0xc0, 0x80, 0x40, 64]));
+    println!(
+        "modulate alpha: first pixel {:?}, want ~[192, 128, 64, 64]: {}",
+        &plane[..4],
+        if pass { "ok" } else { "FAILED" }
+    );
+    ok &= pass;
     with(|d| {
+        d.release_texture(tinted);
         d.release_texture(white);
         d.release_surface(s);
     });
