@@ -22,6 +22,13 @@ pub struct Decoder {
     mouse: mouse::Decoder,
 }
 impl Decoder {
+    pub fn new(format: ps2::MouseFormat) -> Self {
+        Self {
+            keyboard: keyboard::Decoder::default(),
+            mouse: mouse::Decoder::new(format),
+        }
+    }
+
     pub fn feed(&mut self, status: u8, byte: u8) -> Option<Event> {
         if status & 1 == 0 {
             return None;
@@ -29,7 +36,7 @@ impl Decoder {
         let auxiliary = status & 0x20 != 0;
         if status & 0xc0 != 0 {
             if auxiliary {
-                self.mouse = mouse::Decoder::default();
+                self.mouse.reset_packet();
             } else {
                 self.keyboard = keyboard::Decoder::default();
             }
@@ -68,6 +75,23 @@ mod tests {
             panic!()
         };
         assert_eq!(key.character, Some(b'a' as u16));
+    }
+    #[test]
+    fn wheel_packets_keep_their_format_after_transport_loss() {
+        let mut decoder = Decoder::new(ps2::MouseFormat::Wheel);
+        for byte in [0x08, 1, 2] {
+            assert_eq!(decoder.feed(0x21, byte), None);
+        }
+        assert_eq!(decoder.feed(0xe1, 0), Some(Event::Lost(Channel::Mouse)));
+        for (z, wheel) in [(1, -1), (0xff, 1), (0x10, -16), (0x80, 127), (0, 0)] {
+            for byte in [0x29, 8, 0xfe] {
+                assert_eq!(decoder.feed(0x21, byte), None);
+            }
+            let Some(Event::Pointer(p)) = decoder.feed(0x21, z) else {
+                panic!()
+            };
+            assert_eq!((p.dx, p.dy, p.buttons, p.wheel), (8, -2, 1, wheel));
+        }
     }
     #[test]
     fn transport_error_cancels_only_its_partial_channel() {

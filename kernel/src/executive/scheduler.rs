@@ -268,10 +268,12 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         }
         // A low-priority owner can otherwise stall every waiter while
         // normal-priority threads repeatedly yield. Give a long-waiting
-        // variable-priority thread one turn at level 15. This bound is a
-        // local scheduling policy, independent of the reported base level.
+        // variable-priority thread one turn at level 15. Scale the bound
+        // with ready work, so neither unused slots nor blocked workers
+        // extend the delay. The reported base priority stays unchanged.
+        let age_limit = 4 * self.ready.iter().filter(|&&ready| ready).count() as u64;
         let rank = |t: &Thread<C>| {
-            let aged = t.priority < 16 && self.order - t.order > 4 * N as u64;
+            let aged = t.priority < 16 && self.order - t.order > age_limit;
             let priority = if aged { 15 } else { t.priority };
             (priority, aged, !aged && prefer(&t.context))
         };
@@ -587,7 +589,10 @@ mod tests {
         let process = Process::<4>::new(image, Token::new(Sid::LOCAL_SYSTEM, 0, 1), None).unwrap();
         let mut processes = ObjectStore::<_, 2>::new().unwrap();
         let owner = processes.create(process).unwrap();
-        let mut s = Scheduler::<u64, 4>::new();
+        // The desktop reserves 512 slots. Only two threads compete here.
+        let mut s = Scheduler::<u64, 512>::new();
+        let suspended = s.spawn(&mut processes, &owner, 3, 8).unwrap();
+        s.suspend(suspended).unwrap();
         let low = s.spawn(&mut processes, &owner, 1, 4).unwrap();
         let high = s.spawn(&mut processes, &owner, 2, 16).unwrap();
         for _ in 0..32 {
@@ -595,20 +600,21 @@ mod tests {
             s.yield_current().unwrap();
         }
         s.set_priority(high, 8).unwrap();
-        let mut ran = false;
-        for _ in 0..32 {
-            let next = s.dispatch_preferred(0, |_| true, |c| *c == 2).unwrap().unwrap();
-            ran = next.thread == low;
-            s.yield_current().unwrap();
-            if ran {
-                break;
-            }
-        }
-        assert!(ran);
+        // The aged owner gets one turn, even against a placement preference.
+        let next = s
+            .dispatch_preferred(0, |_| true, |c| *c == 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.thread, low);
+        s.yield_current().unwrap();
         assert_eq!(s.priority(low).unwrap(), 4);
-        assert_eq!(s.dispatch().unwrap().unwrap().thread, high);
+        for _ in 0..8 {
+            assert_eq!(s.dispatch().unwrap().unwrap().thread, high);
+            s.yield_current().unwrap();
+        }
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, low);
         processes.release(owner).unwrap();
-        for tid in [high, low] {
+        for tid in [high, low, suspended] {
             s.terminate(&mut processes, tid, 0).unwrap();
             s.reap(&mut processes, tid).unwrap();
         }

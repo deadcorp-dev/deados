@@ -2928,8 +2928,9 @@ SetThreadPriority use relative levels. Changing the class recalculates
 each live thread's scheduling level, including suspended and waiting
 threads, without changing its relative priority. At dispatch, priority
 takes precedence over placement preferences. A thread below priority 16
-that remains ready for more than four times the thread capacity in queue
-insertions gets one dispatch at rank 15, oldest first. This DeadOS fairness
+that remains ready for more than four times the current ready-thread count
+in queue insertions gets one dispatch at rank 15, oldest first. Blocked,
+suspended and unused slots do not increase that count. This DeadOS fairness
 policy leaves reported priorities unchanged. The current token profile lacks
 SeIncreaseBasePriorityPrivilege, so real-time requests resolve to high as
 observed on Windows build 26100. Privileged real-time scheduling, dynamic
@@ -3340,7 +3341,7 @@ returns 10 and SPI_GETWHEELSCROLLLINES returns 3. See the
 GetSystemMetrics and GetSystemMetricsForDpi report live mouse and vertical
 wheel availability through SM_MOUSEPRESENT and SM_MOUSEWHEELPRESENT.
 
-For a supported USB wheel, WM_MOUSEWHEEL goes to the focused window with
+For a supported PS/2 or USB wheel, WM_MOUSEWHEEL goes to the focused window with
 screen coordinates, button and modifier flags, and a signed delta of 120
 per detent. DefWindowProc forwards unhandled wheel messages to a child
 window's parent. Multiline edit, list box, list view and tree view controls

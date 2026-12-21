@@ -3513,11 +3513,13 @@ impl World {
     }
 
     pub(crate) fn pointer_caps(&self) -> u64 {
-        let ps2 = self.input.as_ref().is_some_and(|c| c.channels().1);
+        let ps2 = self.input.as_ref();
         let usb = self.devices.usb.as_ref().map(|(_, c)| c.controller());
-        let mouse = ps2 || usb.as_ref().is_some_and(|c| c.channels().1)
+        let mouse = ps2.is_some_and(|c| c.channels().1)
+            || usb.as_ref().is_some_and(|c| c.channels().1)
             || self.devices.ehci.iter().flatten().any(|(_, hc)| hc.controller().channels().1);
-        u64::from(mouse) | (u64::from(usb.is_some_and(|c| c.has_wheel())) << 1)
+        let wheel = ps2.is_some_and(|c| c.has_wheel()) || usb.is_some_and(|c| c.has_wheel());
+        u64::from(mouse) | (u64::from(wheel) << 1)
     }
 
     fn timer_period(&self) -> u32 {

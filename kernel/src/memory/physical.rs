@@ -118,12 +118,17 @@ pub struct SharedCommitment {
 #[derive(Debug)]
 #[must_use = "release this shared-frame reference through its memory owner"]
 pub struct SharedFrame {
-    address: u64,
+    // The slot stays fixed until the last reference is released. Keep
+    // the PFN too, both to check the slot and to retain the mapping layout.
+    pfn: u32,
+    slot: u32,
     owner: u64,
 }
+const _: () = assert!(SHARED_CAPACITY <= u32::MAX as usize);
+const _: () = assert!(core::mem::size_of::<SharedFrame>() == 16);
 impl SharedFrame {
     pub fn address(&self) -> u64 {
-        self.address
+        u64::from(self.pfn) * PAGE_BYTES
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -134,11 +139,6 @@ struct SharedRecord {
     references: NonZeroU32,
 }
 const _: () = assert!(core::mem::size_of::<Option<SharedRecord>>() == 8);
-impl SharedRecord {
-    fn address(self) -> u64 {
-        u64::from(self.pfn) * PAGE_BYTES
-    }
-}
 
 #[derive(Debug)]
 pub struct PhysicalMemory<'a> {
@@ -161,7 +161,6 @@ pub struct PhysicalMemory<'a> {
     shared: [Option<SharedRecord>; SHARED_CAPACITY],
     shared_resident: usize,
     shared_hint: usize,
-    shared_limit: usize,
 }
 impl<'a> PhysicalMemory<'a> {
     /// PC handoff adapter. Boot modules, display memory and low firmware
@@ -284,7 +283,6 @@ impl<'a> PhysicalMemory<'a> {
             shared: [None; SHARED_CAPACITY],
             shared_resident: 0,
             shared_hint: 0,
-            shared_limit: 0,
         };
         for region in regions().filter(|r| r.usable()) {
             let first = region.base.div_ceil(PAGE_BYTES);
@@ -621,13 +619,8 @@ impl<'a> PhysicalMemory<'a> {
         if frame.owner != self.owner {
             return Err((Error::ForeignFrame, frame));
         }
-        if self.shared[..self.shared_limit]
-            .iter()
-            .flatten()
-            .any(|r| r.address() == frame.address)
-        {
-            return Err((Error::AllocationState, frame));
-        }
+        // A private Frame cannot coexist with a shared loan. share consumes
+        // it, and only release_shared can recreate it after clearing the slot.
         let index = (frame.address / PAGE_BYTES) as usize;
         let word = index / 64;
         let bit = index % 64;
@@ -706,14 +699,7 @@ impl<'a> PhysicalMemory<'a> {
         if frame.owner != self.owner {
             return Err((Error::ForeignFrame, frame));
         }
-        let Some(record) = self.shared[..self.shared_limit]
-            .iter()
-            .flatten()
-            .find(|r| r.address() == frame.address)
-        else {
-            return Err((Error::AllocationState, frame));
-        };
-        if record.references.get() != 1 {
+        if self.shared_reference_count(&frame) != Some(1) {
             return Err((Error::AllocationState, frame));
         }
         self.release_shared(frame).expect("exclusive shared owner");
@@ -735,30 +721,36 @@ impl<'a> PhysicalMemory<'a> {
         else {
             return Err((Error::Exhausted, frame));
         };
-        self.shared_limit = self.shared_limit.max(index + 1);
+        let pfn = u32::try_from(frame.address / PAGE_BYTES).expect("managed page number");
         self.shared[index] = Some(SharedRecord {
-            pfn: u32::try_from(frame.address / PAGE_BYTES).expect("managed page number"),
+            pfn,
             references: NonZeroU32::MIN,
         });
         self.shared_resident += 1;
         self.shared_hint = (index + 1) % SHARED_CAPACITY;
         Ok(SharedFrame {
-            address: frame.address,
+            pfn,
+            slot: index as u32,
             owner: frame.owner,
         })
     }
-    pub fn retain_shared(&mut self, frame: &SharedFrame) -> Result<SharedFrame, Error> {
+    fn shared_index(&self, frame: &SharedFrame) -> Result<usize, Error> {
         if frame.owner != self.owner {
             return Err(Error::ForeignFrame);
         }
-        let record = self.shared[..self.shared_limit]
-            .iter_mut()
-            .flatten()
-            .find(|r| r.address() == frame.address)
-            .ok_or(Error::AllocationState)?;
+        let index = frame.slot as usize;
+        match self.shared.get(index) {
+            Some(Some(record)) if record.pfn == frame.pfn => Ok(index),
+            _ => Err(Error::AllocationState),
+        }
+    }
+    pub fn retain_shared(&mut self, frame: &SharedFrame) -> Result<SharedFrame, Error> {
+        let index = self.shared_index(frame)?;
+        let record = self.shared[index].as_mut().unwrap();
         record.references = record.references.checked_add(1).ok_or(Error::Exhausted)?;
         Ok(SharedFrame {
-            address: frame.address,
+            pfn: frame.pfn,
+            slot: frame.slot,
             owner: frame.owner,
         })
     }
@@ -766,24 +758,13 @@ impl<'a> PhysicalMemory<'a> {
     /// alias retains this capability. This is not a physical-address lookup
     /// for callers without a counted frame.
     pub fn shared_reference_count(&self, frame: &SharedFrame) -> Option<u32> {
-        if frame.owner != self.owner {
-            return None;
-        }
-        self.shared[..self.shared_limit]
-            .iter()
-            .flatten()
-            .find(|r| r.address() == frame.address)
-            .map(|r| r.references.get())
+        let index = self.shared_index(frame).ok()?;
+        Some(self.shared[index]?.references.get())
     }
     pub fn release_shared(&mut self, frame: SharedFrame) -> Result<(), (Error, SharedFrame)> {
-        if frame.owner != self.owner {
-            return Err((Error::ForeignFrame, frame));
-        }
-        let Some(index) = self.shared[..self.shared_limit]
-            .iter()
-            .position(|r| r.is_some_and(|r| r.address() == frame.address))
-        else {
-            return Err((Error::AllocationState, frame));
+        let index = match self.shared_index(&frame) {
+            Ok(index) => index,
+            Err(error) => return Err((error, frame)),
         };
         let record = self.shared[index].as_mut().unwrap();
         if record.references.get() > 1 {
@@ -793,33 +774,19 @@ impl<'a> PhysicalMemory<'a> {
         self.shared[index] = None;
         self.shared_resident -= 1;
         self.shared_hint = index;
-        if index + 1 == self.shared_limit {
-            self.shared_limit = self.shared[..index]
-                .iter()
-                .rposition(Option::is_some)
-                .map_or(0, |i| i + 1);
-        }
         self.release(Frame {
-            address: frame.address,
+            address: frame.address(),
             owner: frame.owner,
         })
         .expect("last shared reference owns allocated frame");
         Ok(())
     }
     pub(super) fn owns_shared(&self, frame: &SharedFrame) -> bool {
-        frame.owner == self.owner
-            && self.shared[..self.shared_limit]
-                .iter()
-                .flatten()
-                .any(|r| r.address() == frame.address)
+        self.shared_index(frame).is_ok()
     }
     pub(super) fn owns(&self, frame: &Frame) -> bool {
         let index = (frame.address / PAGE_BYTES) as usize;
         frame.owner == self.owner
-            && !self.shared[..self.shared_limit]
-                .iter()
-                .flatten()
-                .any(|r| r.address() == frame.address)
             && self
                 .bits
                 .get(index / 64)
@@ -1171,6 +1138,46 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn shared_slot_reuse_keeps_live_aliases_and_checks_the_pfn() {
+        let bytes = boot_map();
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 8];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        let first = memory.allocate().unwrap();
+        let second = memory.allocate().unwrap();
+        let third = memory.allocate().unwrap();
+        let first = memory.share(first).unwrap();
+        let second = memory.share(second).unwrap();
+        let alias = memory.retain_shared(&second).unwrap();
+        let slot = first.slot;
+        memory.release_shared(first).unwrap();
+        let third = memory.share(third).unwrap();
+        assert_eq!(third.slot, slot);
+        assert_ne!(third.pfn, alias.pfn);
+        let wrong = SharedFrame { slot, ..alias };
+        assert_eq!(memory.shared_reference_count(&wrong), None);
+        assert!(matches!(
+            memory.retain_shared(&wrong),
+            Err(Error::AllocationState)
+        ));
+        assert!(matches!(
+            memory.release_shared(wrong),
+            Err((Error::AllocationState, _))
+        ));
+        assert_eq!(memory.shared_reference_count(&third), Some(1));
+        assert_eq!(memory.shared_reference_count(&second), Some(2));
+        let (error, second) = memory.dematerialize_shared(second).unwrap_err();
+        assert_eq!(error, Error::AllocationState);
+        memory.release_shared(alias).unwrap();
+        let charge = memory.dematerialize_shared(second).unwrap();
+        memory.release_shared_commit(charge).unwrap();
+        memory.release_shared(third).unwrap();
+        assert_eq!(memory.statistics().free_pages, free);
+        assert_eq!(memory.committed_pages(), 0);
+    }
+
     #[test]
     fn full_expanded_paging_bitmap_never_wraps_and_recycles_high_slots() {
         let mut bytes = boot_map();

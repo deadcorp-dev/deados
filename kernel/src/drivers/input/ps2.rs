@@ -38,7 +38,14 @@ pub struct Failure {
 pub struct Start {
     pub config: u8,
     pub keyboard: Result<(), Failure>,
-    pub mouse: Result<(), Failure>,
+    pub mouse: Result<MouseFormat, Failure>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MouseFormat {
+    #[default]
+    Standard,
+    Wheel,
 }
 
 fn stage<T>(
@@ -192,7 +199,7 @@ fn keyboard(bus: &mut impl Bus, config: u8) -> Result<(), Failure> {
     )
 }
 
-fn mouse(bus: &mut impl Bus) -> Result<(), Failure> {
+fn mouse(bus: &mut impl Bus) -> Result<MouseFormat, Failure> {
     let channel = Channel::Mouse;
     stage(gate(bus, channel, true), Some(channel), "enable port")?;
     stage(
@@ -205,25 +212,39 @@ fn mouse(bus: &mut impl Bus) -> Result<(), Failure> {
         Some(channel),
         "set defaults (F6)",
     )?;
+    // Microsoft, "Activating buttons 4-5 and wheel on PS/2 mice".
+    // Request just the three-button wheel mode while reporting is off.
+    // Standard mice accept the rates but continue to identify as ID 0.
+    for rate in [200, 100, 80] {
+        match device(bus, channel, 0xf3) {
+            Err(Error::Rejected(_) | Error::ResendLimit) => break,
+            result => stage(result, Some(channel), "set sample rate (F3)")?,
+        }
+        stage(device(bus, channel, rate), Some(channel), "sample rate")?;
+    }
     stage(
         device(bus, channel, 0xf2),
         Some(channel),
         "identify mouse (F2)",
     )?;
     let id = stage(receive(bus, true, |_| true), Some(channel), "mouse ID")?;
-    // The existing decoder only accepts conventional three-byte packets.
-    if id != 0 {
-        return stage(
-            Err(Error::MouseId(id)),
-            Some(channel),
-            "unsupported packet format",
-        );
-    }
+    let format = match id {
+        0 => MouseFormat::Standard,
+        3 => MouseFormat::Wheel,
+        _ => {
+            return stage(
+                Err(Error::MouseId(id)),
+                Some(channel),
+                "unsupported packet format",
+            );
+        }
+    };
     stage(
         device(bus, channel, 0xf4),
         Some(channel),
         "enable reporting (F4)",
-    )
+    )?;
+    Ok(format)
 }
 
 pub fn start(bus: &mut impl Bus) -> Result<Start, Failure> {
@@ -293,6 +314,7 @@ mod tests {
         missing: Option<Channel>,
         reject_keyboard: bool,
         resend_keyboard: bool,
+        reject_rate: bool,
         mouse_id: u8,
         absent: bool,
         stuck_irq: bool,
@@ -312,6 +334,7 @@ mod tests {
                 missing: None,
                 reject_keyboard: false,
                 resend_keyboard: false,
+                reject_rate: false,
                 mouse_id: 0,
                 absent: false,
                 stuck_irq: false,
@@ -378,6 +401,10 @@ mod tests {
             if self.missing == Some(channel) {
                 return;
             }
+            if channel == Channel::Mouse && value == 0xf3 && self.reject_rate {
+                self.queue(channel, 0xfc);
+                return;
+            }
             if channel == Channel::Keyboard && value == 0xf5 {
                 if self.reject_keyboard {
                     self.queue(channel, 0xfc);
@@ -415,7 +442,7 @@ mod tests {
         let result = start(&mut bus).unwrap();
         assert_eq!(result.config & 0x73, 0x70);
         assert_eq!(result.keyboard, Ok(()));
-        assert_eq!(result.mouse, Ok(()));
+        assert_eq!(result.mouse, Ok(MouseFormat::Standard));
         assert_eq!(
             bus.writes,
             [
@@ -425,6 +452,12 @@ mod tests {
                 (Channel::Keyboard, 0xf4),
                 (Channel::Mouse, 0xf5),
                 (Channel::Mouse, 0xf6),
+                (Channel::Mouse, 0xf3),
+                (Channel::Mouse, 200),
+                (Channel::Mouse, 0xf3),
+                (Channel::Mouse, 100),
+                (Channel::Mouse, 0xf3),
+                (Channel::Mouse, 80),
                 (Channel::Mouse, 0xf2),
                 (Channel::Mouse, 0xf4),
             ]
@@ -442,7 +475,7 @@ mod tests {
         let result = start(&mut bus).unwrap();
         assert_eq!(result.config & 0x40, 0);
         assert_eq!(result.keyboard, Ok(()));
-        assert_eq!(result.mouse, Ok(()));
+        assert_eq!(result.mouse, Ok(MouseFormat::Standard));
         assert_eq!(
             &bus.writes[..4],
             &[
@@ -481,7 +514,7 @@ mod tests {
         bus.reject_keyboard = true;
         let result = start(&mut bus).unwrap();
         assert_eq!(result.keyboard.unwrap_err().error, Error::Rejected(0xfc));
-        assert_eq!(result.mouse, Ok(()));
+        assert_eq!(result.mouse, Ok(MouseFormat::Standard));
         assert_eq!(bus.config & 0x33, 0x10);
     }
 
@@ -491,7 +524,7 @@ mod tests {
         bus.resend_keyboard = true;
         let result = start(&mut bus).unwrap();
         assert_eq!(result.keyboard, Ok(()));
-        assert_eq!(result.mouse, Ok(()));
+        assert_eq!(result.mouse, Ok(MouseFormat::Standard));
         assert_eq!(
             bus.writes
                 .iter()
@@ -502,11 +535,33 @@ mod tests {
     }
 
     #[test]
-    fn refuses_unknown_mouse_packet_format_and_disables_failed_port() {
+    fn refused_rate_command_keeps_standard_mouse() {
+        let mut bus = Fake::new();
+        bus.reject_rate = true;
+        let result = start(&mut bus).unwrap();
+        assert_eq!(result.mouse, Ok(MouseFormat::Standard));
+        assert!(bus.writes.ends_with(&[
+            (Channel::Mouse, 0xf3),
+            (Channel::Mouse, 0xf2),
+            (Channel::Mouse, 0xf4),
+        ]));
+    }
+
+    #[test]
+    fn admits_three_button_wheel_format() {
         let mut bus = Fake::new();
         bus.mouse_id = 3;
         let result = start(&mut bus).unwrap();
-        assert_eq!(result.mouse.unwrap_err().error, Error::MouseId(3));
+        assert_eq!(result.mouse, Ok(MouseFormat::Wheel));
+        assert_eq!(bus.writes.last(), Some(&(Channel::Mouse, 0xf4)));
+    }
+
+    #[test]
+    fn refuses_unknown_mouse_packet_format_and_disables_failed_port() {
+        let mut bus = Fake::new();
+        bus.mouse_id = 4;
+        let result = start(&mut bus).unwrap();
+        assert_eq!(result.mouse.unwrap_err().error, Error::MouseId(4));
         assert_eq!(result.keyboard, Ok(()));
         assert_eq!(bus.config & 0x30, 0x20);
         assert!(!bus.writes.contains(&(Channel::Mouse, 0xf4)));

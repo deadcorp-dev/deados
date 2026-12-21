@@ -1337,6 +1337,53 @@ objects and 131,072 shared records. Repeated with these limits, the stress
 run peaked at 260 live sections and about 206 MiB of shared commitments,
 and no allocation failed.
 
+### Scrolling during background process startup
+
+With Chrome 159.0.8154.110 and the two-vCPU HTTPS configuration above,
+starting PageDown and PageUp at 210 s caught a stall that a later start
+missed. On the existing local build the scrollbar stopped moving at 275 s.
+Chrome displayed "Page Unresponsive" at 295 s and the page moved again
+at 321 s. Several short-lived child processes loaded and retired during
+the pause. A separate wheel test on the default QEMU PS/2 mouse produced
+no movement in either Chrome or a focused Notepad document.
+
+After enabling four-byte wheel packets, two detents down and two up
+moved the Chrome scrollbar from 1 to 15 to 30 and back. Notepad moved
+three rows down and back on one detent each way. The keyboard stall
+still reproduced. From 270 to 310 s, 20.6% of 1,357 CPU 0 samples were
+in the ATA data write, 4.5% in backing release and 4.1% in backing
+ownership checks. DOSFS wrote all 128 root sectors on every metadata
+commit. Page teardown repeatedly scanned the shared frame table.
+
+DOSFS now writes root sectors that changed in the current transaction
+or differ between the two on-disk generations. A shared frame carries
+its stable table index and page number. With those changes, ATA writes
+accounted for 0.4% of 1,903 samples during the next burst of child
+processes (190 to 245 s). Neither backing routine appeared. The page
+still paused for several inputs. Separately, with two ready threads,
+the desktop's 512 slots allowed a lower-priority owner to wait over
+2,048 queue insertions. Aging now scales with the number ready to run.
+
+To repeat the check, use the same Chrome arguments with
+`--https-check --scroll-check --interact-delay 170 --seconds 460 --until-exit`,
+two KVM vCPUs, 4096 MiB, a SCSI CD and a fresh FAT32 profile. The delay
+starts at the first window show. The test samples the vertical scrollbar
+before and after two wheel steps in each direction, four rounds of five
+PageDown and five PageUp presses, and Home. Inputs are about five seconds
+apart. The thumb check assumes the Chrome 159 layout at 1024 by 768.
+Inspect the numbered captures if the layout or the live page changes.
+
+With the wheel and scheduler changes alone, position 217 persisted
+from 271.4 to 307.6 s, including all five PageUp presses in round two.
+The check failed even though Home worked later. With the DOSFS and
+frame changes as well, both boots showed 362, 290, 217, 145, 73 and 1
+at the same reversal. Both completed all four rounds and ended at the
+top without an observed unresponsive page dialog. During initial page
+activity some inputs took more than one sample to show movement. The check requires
+progress in each direction and does not measure individual key latency.
+The original log and both combined runs each recorded three failed
+child process launches (error 8) during startup.
+
 ## Windows reference
 
 The reference is Windows AMD64 10.0.26100.8457, non-elevated. The provider

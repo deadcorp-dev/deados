@@ -10,6 +10,7 @@ use super::{
 const FILES: usize = 16;
 pub const CAPACITY: usize = 1 << 20;
 pub const ROOT_BYTES: usize = 65536;
+const ROOT_SECTORS: usize = ROOT_BYTES / SECTOR;
 pub const RECORD_BYTES: usize = 2112;
 // Preserve the original geometry. A larger image can use the unused
 // record space in the same 64 KiB root without moving either root bank.
@@ -37,6 +38,9 @@ pub struct Record {
 pub struct Store<'a, D> {
     device: D,
     roots: &'a mut [[u8; ROOT_BYTES]; 2],
+    // Differences between the two roots on disk, independent of any
+    // uncommitted changes to the staging buffer.
+    different: [bool; ROOT_SECTORS],
     slots: usize,
     active: usize,
     poisoned: bool,
@@ -180,9 +184,14 @@ impl<'a, D: Block> Store<'a, D> {
                 )?;
             }
         }
+        let different = core::array::from_fn(|i| {
+            let range = i * SECTOR..(i + 1) * SECTOR;
+            roots[0][range.clone()] != roots[1][range]
+        });
         let mut mounted = Self {
             device,
             roots,
+            different,
             slots,
             active: 0,
             poisoned: false,
@@ -364,10 +373,14 @@ impl<'a, D: Block> Store<'a, D> {
         self.roots[next][ROOT_BYTES - 4..].copy_from_slice(&crc.to_le_bytes());
         self.poisoned = true;
         for (i, chunk) in self.roots[next].chunks_exact(SECTOR).enumerate() {
-            self.device.write(
-                (next * ROOT_BYTES / SECTOR + i) as u64,
-                chunk.try_into().unwrap(),
-            )?;
+            // The inactive bank may be a generation behind, or invalid at
+            // mount. Skip only sectors known equal across all three images.
+            let changed = chunk != &self.roots[self.active][i * SECTOR..(i + 1) * SECTOR];
+            if changed || self.different[i] {
+                self.device
+                    .write((next * ROOT_SECTORS + i) as u64, chunk.try_into().unwrap())?;
+            }
+            self.different[i] = changed;
         }
         self.device.flush()?;
         self.active = next;
@@ -752,6 +765,33 @@ mod tests {
         store.remove(last.id).unwrap();
         assert_eq!(store.free_slots(), Ok(1));
     }
+
+    #[test]
+    fn root_writes_cover_both_generations_after_an_abandoned_edit() {
+        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut disk = Disk::empty();
+        // Even a corrupt, unused sector of the inactive bank needs repair.
+        disk.stable.insert(150, [0xff; SECTOR]);
+        let mut fs = Store::mount(disk, &mut roots).unwrap();
+        let a = fs.create(&PATH, Kind::File, basic()).unwrap();
+        assert_eq!(fs.device.writes, 3); // header + first record, repair, CRC
+        let mut name = PATH;
+        *name.last_mut().unwrap() = b'b' as u16;
+        let b = fs.create(&name, Kind::File, basic()).unwrap();
+        assert_eq!(fs.device.writes, 6);
+        // Staging copies b into RAM but hasn't updated its on-disk bank yet.
+        let _ = fs.stage().unwrap();
+        let mut changed = basic();
+        changed.times[1] += 1;
+        fs.set_basic(a, changed).unwrap();
+        assert_eq!(fs.device.writes, 9);
+        assert_eq!(fs.device.flushes, 3);
+        let disk = fs.into_device().power_loss(false);
+        let fs = Store::mount(disk, &mut roots).unwrap();
+        assert_eq!(fs.entry(0).unwrap().unwrap().basic, changed);
+        assert_eq!(fs.entry(1).unwrap().unwrap().id, b);
+    }
+
     #[test]
     fn available_slots_follow_creation_and_deletion() {
         let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
@@ -813,7 +853,8 @@ mod tests {
 
         let renamed = deados_abi::ascii_wide::<23>("\\Device\\BootVolume\\long");
         let moved = deados_abi::ascii_wide::<25>("\\Device\\BootVolume\\long\\x");
-        fs.device.fail = Some(fs.device.writes + 3);
+        // Fail the checksum sector after both renamed records.
+        fs.device.fail = Some(fs.device.writes + 2);
         assert_eq!(fs.rename(dir, &renamed), Err(Error::Device));
         let disk = fs.into_device().power_loss(true);
         let mut fs = Store::mount(disk, &mut roots).unwrap();
@@ -883,7 +924,8 @@ mod tests {
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let id = fs.create(&PATH, Kind::File, basic()).unwrap();
         fs.replace_data(id, b"old", basic()).unwrap();
-        fs.device.fail = Some(fs.device.writes + 5);
+        // One data sector and the root header precede the checksum.
+        fs.device.fail = Some(fs.device.writes + 2);
         assert_eq!(
             fs.replace_data(id, b"new data", basic()),
             Err(Error::Device)

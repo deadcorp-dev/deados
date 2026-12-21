@@ -83,7 +83,7 @@ impl Bus for Ports {
 pub(crate) struct Controller {
     ports: Ports,
     keyboard: bool,
-    mouse: bool,
+    mouse: Option<ps2::MouseFormat>,
     decoder: Decoder,
 }
 impl Controller {
@@ -96,32 +96,39 @@ impl Controller {
             0xc0000185u32
         })?;
         bootlog::line(format_args!("deados: i8042 config={:#04x}", result.config));
-        for (name, channel) in [("keyboard", result.keyboard), ("mouse", result.mouse)] {
+        for (name, channel) in [
+            ("keyboard", result.keyboard),
+            ("mouse", result.mouse.map(|_| ())),
+        ] {
             match channel {
                 Ok(()) => bootlog::line(format_args!("deados: i8042 {name} started")),
                 Err(error) => bootlog::line(format_args!("deados: i8042 {name} failed: {error:?}")),
             }
         }
         let keyboard = result.keyboard.is_ok();
-        let mouse = result.mouse.is_ok();
-        if !keyboard && !mouse {
+        let mouse = result.mouse.ok();
+        if !keyboard && mouse.is_none() {
             return Err(0xc0000185);
         }
         Ok(Self {
             ports,
             keyboard,
             mouse,
-            decoder: Decoder::default(),
+            decoder: Decoder::new(mouse.unwrap_or_default()),
         })
     }
 
     pub(crate) fn channels(&self) -> (bool, bool) {
-        (self.keyboard, self.mouse)
+        (self.keyboard, self.mouse.is_some())
+    }
+
+    pub(crate) fn has_wheel(&self) -> bool {
+        self.mouse == Some(ps2::MouseFormat::Wheel)
     }
 
     pub(crate) fn stop(&mut self) -> Result<(), ps2::Failure> {
         self.keyboard = false;
-        self.mouse = false;
+        self.mouse = None;
         ps2::stop(&mut self.ports)
     }
 
@@ -134,7 +141,7 @@ impl Controller {
             self.ports.settle();
             let byte = self.ports.read_data();
             if if status & 0x20 != 0 {
-                !self.mouse
+                self.mouse.is_none()
             } else {
                 !self.keyboard
             } {

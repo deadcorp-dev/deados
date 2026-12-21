@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from storage_image import FILES, create
-from verify_compositor import request
+from verify_compositor import desktop_rgb, request
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +98,15 @@ def web_visible(path, stage):
     return stage == "project" and lower.count(links) > 100
 
 
+def scroll_position(path):
+    """Top of Chrome 159's vertical thumb in the 1024x768 HTTPS guest."""
+    pixels = desktop_rgb(path)
+    # Ignore the arrows and antialiased ends. A dimmed track (e.g. the
+    # unresponsive page dialog) must not be mistaken for a stationary thumb.
+    column = pixels[(193 * 1024 + 1003) * 3:711 * 1024 * 3:1024 * 3]
+    return column.find(bytes([139]) * 12)
+
+
 def exercise(vm, stream, run, args, serial):
 
     def wait(marker):
@@ -166,6 +175,8 @@ def exercise(vm, stream, run, args, serial):
         page_stage = None
         web_stage = "prompt"
         next_capture = 0
+        scroll = [-1, -1, 1, 1] + (["pgdn"] * 5 + ["pgup"] * 5) * 4 + ["home"]
+        positions = []
         delay = args.interact_delay
         while time.monotonic() < deadline:
             captured = serial.read_bytes()[offset:]
@@ -178,7 +189,28 @@ def exercise(vm, stream, run, args, serial):
                 shown = time.monotonic()
                 shot("shown")
             ready = shown is not None and not interacted and time.monotonic() - shown >= delay
-            if args.https_check and shown is not None and time.monotonic() >= next_capture:
+            if args.scroll_check and ready and time.monotonic() >= next_capture:
+                # Keep the raw scanout on the VM host. Retain one labelled
+                # screenshot per input so a late recovery can't mask a stall.
+                step = len(positions)
+                shot(f"scroll{step:02d}")
+                path = serial.parent / "thumb.ppm"
+                request(stream, "screendump", filename=str(path), format="ppm")
+                positions.append(scroll_position(path))
+                print(f"Scroll {step} at {args.seconds - (deadline - time.monotonic()):.1f}s, "
+                      f"thumb {positions[-1]}", flush=True)
+                if step == len(scroll):
+                    break
+                action = scroll[step]
+                if isinstance(action, int):
+                    err = request(stream, "human-monitor-command",
+                                  **{"command-line": f"mouse_move 0 0 {action}"})
+                    if err:
+                        raise RuntimeError(err)
+                else:
+                    key(action)
+                next_capture = time.monotonic() + 5
+            elif args.https_check and shown is not None and time.monotonic() >= next_capture:
                 shot("https")
                 next_capture = time.monotonic() + 10
             if args.https_check and args.interact and ready:
@@ -275,6 +307,17 @@ def exercise(vm, stream, run, args, serial):
         tail = serial.read_bytes()[offset:]
         (run / "launch.log").write_bytes(tail)
         print(tail.decode(errors="replace")[-1400:])
+        if args.scroll_check:
+            if len(positions) != len(scroll) + 1 or -1 in positions:
+                raise RuntimeError("Incomplete scroll sequence or missing scrollbar. Inspect scroll captures.")
+            if not (positions[0] < positions[1] < positions[2] > positions[3] > positions[4]):
+                raise RuntimeError("Wheel did not move the page down twice and back up twice.")
+            # Individual inputs can coalesce. Require progress on every leg.
+            for i in range(4, len(scroll) - 1, 10):
+                if not positions[i] < positions[i + 5] > positions[i + 10]:
+                    raise RuntimeError(f"Page stopped responding during scroll steps {i} to {i + 10}")
+            if positions[-1] != positions[0]:
+                raise RuntimeError("Home did not restore the initial scroll position.")
     except Exception:
         if vm.poll() is None:
             shot("error")
@@ -324,6 +367,9 @@ def main():
     parser.add_argument("--https-check", action="store_true",
                         help="Open the live US Microsoft homepage through two fixed TCP forwards. "
                              "Use --interact to reload once after --interact-delay seconds.")
+    parser.add_argument("--scroll-check", action="store_true",
+                        help="After --interact-delay, exercise the wheel, PageDown, PageUp and Home "
+                             "on the HTTPS page for about four minutes")
     parser.add_argument("--web-check", action="store_true",
                         help="Allow the isolated guest to fetch two reviewed public CERN pages live")
     parser.add_argument("--page-check", action="store_true",
@@ -343,6 +389,8 @@ def main():
     parser.add_argument("--until-exit", action="store_true",
                         help="End the observation early if the initial process exits")
     args = parser.parse_args()
+    if args.scroll_check and (not args.https_check or args.interact):
+        parser.error("--scroll-check requires --https-check without --interact")
     if args.https_check:
         if args.bootstrap or args.tab_check or args.page_check or args.app_window or args.web_check:
             parser.error("--https-check requires a separate regular browser launch")

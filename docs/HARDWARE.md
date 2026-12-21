@@ -40,7 +40,10 @@ COM1 (115200 baud) for kernel messages. See the [DeadBoot guide](audits/deadboot
 for the image layout, troubleshooting and verification steps.
 
 PS/2 keyboard and mouse are admitted independently. The desktop can start
-without either. The USB profile below supports a boot keyboard and mouse
+without either. The i8042 driver negotiates the
+[three-button IntelliMouse mode](https://learn.microsoft.com/windows-hardware/drivers/hid/keyboard-and-mouse-hid-client-drivers#activating-buttons-4-5-and-wheel-on-ps2-mice)
+for a vertical wheel (ID 3). Standard mice (ID 0) retain three-byte packets.
+The USB profile below supports a boot keyboard and mouse
 independently of PS/2. Advanced touchpad modes
 and general PCI INTx routing are outside this profile. Analog playback is
 limited to the HD Audio profiles below.
