@@ -188,6 +188,9 @@ const GJ_FACE: &[u8] = include_bytes!(env!("DEADOS_GJ_FACE"));
 const GJ_ID: &[u8] = include_bytes!(env!("DEADOS_GJ_ID"));
 const VF_VERTEX: &[u8] = include_bytes!(env!("DEADOS_VF_VERTEX"));
 const VF_SHORT: &[u8] = include_bytes!(env!("DEADOS_VF_SHORT"));
+const VI_UINT: &[u8] = include_bytes!(env!("DEADOS_VI_UINT"));
+const VI_SINT: &[u8] = include_bytes!(env!("DEADOS_VI_SINT"));
+const VI_MIXED: &[u8] = include_bytes!(env!("DEADOS_VI_MIXED"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -481,6 +484,9 @@ fn validate_container_and_stage() {
         (GJ_ID, 2),
         (VF_VERTEX, 1),
         (VF_SHORT, 1),
+        (VI_UINT, 1),
+        (VI_SINT, 1),
+        (VI_MIXED, 1),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -503,6 +509,43 @@ fn validate_container_and_stage() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn integer_vertex_inputs_keep_register_bits_until_the_shader_converts_them() {
+    let words = [0xff7f0180, 0x7fff8000, 0x7f800123, u32::MAX];
+    let mut input = ZERO;
+    input[0] = words.map(f32::from_bits);
+    for code in [VI_UINT, VI_SINT] {
+        let vs = Program::parse_for_level(code, 1, 0xa000).unwrap();
+        let out = vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!());
+        assert_eq!(out[1].map(f32::to_bits), words);
+    }
+
+    let mixed = Program::parse_for_level(VI_MIXED, 1, 0xa000).unwrap();
+    input[0] = [(-16i32) as u32, 16, 0, 1].map(f32::from_bits);
+    input[1] = [2, (-2i32) as u32, 0, 1].map(f32::from_bits);
+    input[2] = [1, 0, 0, 1].map(f32::from_bits);
+    input[3] = [255, 0, 0, 255].map(f32::from_bits);
+    let out = mixed.run_vertex(&input, &ZERO, &[], |_, _| unreachable!());
+    assert_eq!(out[0], [-0.875, 0.875, 1., 1.]);
+    assert_eq!(out[1], [1., 0., 0., 1.]);
+}
+
+#[test]
+fn integer_signatures_validate_component_types_and_register_masks() {
+    let sint2 = &[0x68, 0, 0, 2, 0, 0x303];
+    let uint = &[0x78, 0, 0, 1, 2, 0x101];
+    for invalid in [
+        change_word(VI_MIXED, sint2, 3, 0),
+        change_word(VI_MIXED, uint, 3, 4),
+        change_word(VI_MIXED, sint2, 5, 0x305),
+        change_word(VI_MIXED, uint, 4, 1),
+        change_word(VI_MIXED, &[0x0300005f, 0x101032, 0], 1, 0x101072),
+        change_word(VI_MIXED, &[0x0300005f, 0x101012, 2], 1, 0x101032),
+    ] {
+        assert!(Program::parse(&invalid, 1).is_none());
     }
 }
 

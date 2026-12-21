@@ -30,6 +30,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     }
     const BUFFER: u32 = 1;
     const IA_VERTEX_BUFFER: u32 = 2;
+    const IA_INDEX_BUFFER: u32 = 4;
     const TEXTURE2D: u32 = 0x20;
     const LOAD: u32 = 0x100;
     const SAMPLE: u32 = 0x200;
@@ -43,11 +44,13 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     const MULTISAMPLE_TARGET: u32 = 0x200000;
     const MULTISAMPLE_LOAD: u32 = 0x400000;
     let texture = TEXTURE2D | LOAD | SAMPLE | MIP | LOCK;
-    let vertex = if supports_vertex_format(format) {
-        BUFFER | IA_VERTEX_BUFFER
-    } else {
-        0
-    };
+    let mut buffer = 0;
+    if supports_vertex_format(format) {
+        buffer |= BUFFER | IA_VERTEX_BUFFER;
+    }
+    if supports_index_format(format) {
+        buffer |= BUFFER | IA_INDEX_BUFFER;
+    }
     let flags = match format {
         _ if typeless(format) => TEXTURE2D | MIP | LOCK,
         28 | 29 | BGRA | 91 => {
@@ -56,10 +59,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
         D32 | D24S8 => TEXTURE2D | DEPTH | MULTISAMPLE_TARGET,
         R32_FLOAT | R24_UNORM_X8_TYPELESS => texture | COMPARE | MULTISAMPLE_LOAD,
         _ if compression(format).is_some() => texture,
-        _ if vertex != 0 => 0,
+        _ if buffer != 0 => 0,
         _ => return UNSUPPORTED,
     };
-    unsafe { out.write(flags | vertex) }
+    unsafe { out.write(flags | buffer) }
     0
 }
 

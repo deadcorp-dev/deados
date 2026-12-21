@@ -273,6 +273,10 @@ pub(super) fn supports_vertex_format(format: u32) -> bool {
     vertex::Format::from_dxgi(format).is_some()
 }
 
+pub(super) fn supports_index_format(format: u32) -> bool {
+    matches!(format, 42 | 57)
+}
+
 pub(super) fn legacy_bgr(api: Api, format: u32) -> bool {
     api == Api::Ten && matches!(format, BGRA | 88)
 }
@@ -581,7 +585,7 @@ pub(super) unsafe extern "system" fn set_indices(
     offset: u32,
 ) {
     unsafe {
-        if !valid_buffer(ctx, b, 2) || !b.is_null() && !matches!(format, 42 | 57) {
+        if !valid_buffer(ctx, b, 2) || !b.is_null() && !supports_index_format(format) {
             return fault(ctx);
         }
         let s = &mut (*ctx).state;

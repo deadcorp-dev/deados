@@ -1,10 +1,16 @@
-//! Float and normalized vertex-buffer formats. The IA supplies one
-//! float4 register per element regardless of the stored element width.
+//! The IA supplies one four-lane register per element. The stored format
+//! determines expansion and defaults independently of the shader signature.
 
 #[derive(Clone, Copy)]
 enum Encoding {
     Float,
     Half,
+    Int32,
+    Uint16,
+    Sint16,
+    Uint8,
+    Sint8,
+    Rgb10A2Uint,
     Unorm8,
     Snorm8,
     Unorm16,
@@ -29,6 +35,24 @@ impl Format {
             6 => (Float, 12),
             16 => (Float, 8),
             41 => (Float, 4),
+            // Full-width UINT and SINT already contain the register bits.
+            3 | 4 => (Int32, 16),
+            7 | 8 => (Int32, 12),
+            17 | 18 => (Int32, 8),
+            42 | 43 => (Int32, 4),
+            12 => (Uint16, 8),
+            36 => (Uint16, 4),
+            57 => (Uint16, 2),
+            14 => (Sint16, 8),
+            38 => (Sint16, 4),
+            59 => (Sint16, 2),
+            30 => (Uint8, 4),
+            50 => (Uint8, 2),
+            62 => (Uint8, 1),
+            32 => (Sint8, 4),
+            52 => (Sint8, 2),
+            64 => (Sint8, 1),
+            25 => (Rgb10A2Uint, 4),
             10 => (Half, 8),
             34 => (Half, 4),
             54 => (Half, 2),
@@ -62,29 +86,38 @@ impl Format {
             .get(offset..)
             .and_then(|b| b.get(..width))
             .unwrap_or(&[0; 16][..width]);
-        let mut v = [0., 0., 0., 1.];
+        // Registers use f32 storage. Integer inputs retain the bit pattern
+        // through MOV until the shader explicitly converts them.
+        let w = match self.encoding {
+            Int32 | Uint16 | Sint16 | Uint8 | Sint8 | Rgb10A2Uint => f32::from_bits(1),
+            _ => 1.,
+        };
+        let mut v = [0., 0., 0., w];
         match self.encoding {
-            Float => {
+            Float | Int32 => {
                 for (lane, word) in v.iter_mut().zip(data.chunks_exact(4)) {
                     *lane = f32::from_le_bytes(word.try_into().unwrap());
                 }
             }
-            Half | Unorm16 | Snorm16 => {
+            Half | Unorm16 | Snorm16 | Uint16 | Sint16 => {
                 for (lane, pair) in v.iter_mut().zip(data.chunks_exact(2)) {
                     let bits = u16::from_le_bytes([pair[0], pair[1]]);
                     *lane = match self.encoding {
                         Half => half(bits),
+                        Uint16 => f32::from_bits(bits as u32),
+                        Sint16 => f32::from_bits(bits as i16 as u32),
                         Unorm16 => bits as f32 / 65535.,
                         _ => (bits as i16 as f32 / 32767.).max(-1.),
                     };
                 }
             }
-            Unorm8 | Snorm8 | Bgra | Bgrx => {
+            Unorm8 | Snorm8 | Uint8 | Sint8 | Bgra | Bgrx => {
                 for (lane, &byte) in v.iter_mut().zip(data) {
-                    *lane = if matches!(self.encoding, Snorm8) {
-                        (byte as i8 as f32 / 127.).max(-1.)
-                    } else {
-                        byte as f32 / 255.
+                    *lane = match self.encoding {
+                        Uint8 => f32::from_bits(byte as u32),
+                        Sint8 => f32::from_bits(byte as i8 as u32),
+                        Snorm8 => (byte as i8 as f32 / 127.).max(-1.),
+                        _ => byte as f32 / 255.,
                     };
                 }
                 if matches!(self.encoding, Bgra | Bgrx) {
@@ -94,14 +127,20 @@ impl Format {
                     v[3] = 1.;
                 }
             }
-            Rgb10A2 => {
+            Rgb10A2 | Rgb10A2Uint => {
                 let word = u32::from_le_bytes(data.try_into().unwrap());
-                v = [
-                    (word & 1023) as f32 / 1023.,
-                    ((word >> 10) & 1023) as f32 / 1023.,
-                    ((word >> 20) & 1023) as f32 / 1023.,
-                    (word >> 30) as f32 / 3.,
+                let channels = [
+                    word & 1023,
+                    (word >> 10) & 1023,
+                    (word >> 20) & 1023,
+                    word >> 30,
                 ];
+                v = if matches!(self.encoding, Rgb10A2Uint) {
+                    channels.map(f32::from_bits)
+                } else {
+                    let [r, g, b, a] = channels.map(|n| n as f32);
+                    [r / 1023., g / 1023., b / 1023., a / 3.]
+                };
             }
             Rg11B10 => {
                 // Both unsigned encodings share the binary16 exponent.
@@ -171,8 +210,67 @@ mod tests {
                 assert_eq!(f.fetch(&data, offset), [0., 0., 0., alpha]);
             }
         }
-        for dxgi in [0, 1, 3, 29, 42, 71, 85, 86, 91, 115, u32::MAX] {
+        for dxgi in [0, 1, 5, 23, 29, 39, 71, 85, 86, 91, 115, u32::MAX] {
             assert!(Format::from_dxgi(dxgi).is_none());
+        }
+    }
+
+    #[test]
+    fn integer_fetch_extends_bytes_and_shorts_without_float_rounding() {
+        let fetch = |format, data: &[u8]| {
+            Format::from_dxgi(format)
+                .unwrap()
+                .fetch(data, 0)
+                .map(f32::to_bits)
+        };
+        for n in 0..=u8::MAX {
+            assert_eq!(fetch(62, &[n]), [n as u32, 0, 0, 1]);
+            assert_eq!(
+                fetch(64, &[n]),
+                [(n as i32 - if n >= 128 { 256 } else { 0 }) as u32, 0, 0, 1]
+            );
+        }
+        for n in 0..=u16::MAX {
+            let bytes = n.to_le_bytes();
+            let signed = n as i32 - if n >= 32768 { 65536 } else { 0 };
+            assert_eq!(fetch(57, &bytes), [n as u32, 0, 0, 1]);
+            assert_eq!(fetch(59, &bytes), [signed as u32, 0, 0, 1]);
+        }
+    }
+
+    #[test]
+    fn integer_fetch_respects_element_bounds_and_component_defaults() {
+        let bytes = [0xff; 17];
+        for (dxgi, width, w) in [
+            (3, 16, 0),
+            (4, 16, 0),
+            (7, 12, 1),
+            (8, 12, 1),
+            (17, 8, 1),
+            (18, 8, 1),
+            (42, 4, 1),
+            (43, 4, 1),
+            (12, 8, 0),
+            (14, 8, 0),
+            (36, 4, 1),
+            (38, 4, 1),
+            (57, 2, 1),
+            (59, 2, 1),
+            (30, 4, 0),
+            (32, 4, 0),
+            (50, 2, 1),
+            (52, 2, 1),
+            (62, 1, 1),
+            (64, 1, 1),
+            (25, 4, 0),
+        ] {
+            let f = Format::from_dxgi(dxgi).unwrap();
+            assert_eq!(f.bytes, width);
+            let start = bytes.len() - width as usize;
+            assert_ne!(f.fetch(&bytes, start)[0].to_bits(), 0);
+            for offset in [start + 1, usize::MAX] {
+                assert_eq!(f.fetch(&bytes, offset).map(f32::to_bits), [0, 0, 0, w]);
+            }
         }
     }
 
@@ -190,6 +288,13 @@ mod tests {
         );
         for a in 0..4u32 {
             let pixel = ((a << 30) | 1023).to_le_bytes();
+            assert_eq!(
+                Format::from_dxgi(25)
+                    .unwrap()
+                    .fetch(&pixel, 0)
+                    .map(f32::to_bits),
+                [1023, 0, 0, a]
+            );
             assert_eq!(
                 Format::from_dxgi(24).unwrap().fetch(&pixel, 0),
                 [1., 0., 0., a as f32 / 3.]

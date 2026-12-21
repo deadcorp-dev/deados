@@ -37,6 +37,7 @@ static const Sample samples[]={
 #undef VF
 
 static void ten(ID3D10Device *d,bool newer) {
+    integer_inputs::ten(d);
     for (const auto &s:samples) {
         D3D10_INPUT_ELEMENT_DESC e={"DATA",0,s.format,0,0,D3D10_INPUT_PER_VERTEX_DATA,0};
         UINT flags=~0u;
@@ -173,6 +174,7 @@ static void draws(ID3D11Device *d,ID3D11DeviceContext *c,Begin begin,Pixels pixe
             return x>=2 && x<10 && y>=2 && y<10 ? 255 : -1;
         });
     }
+    integer_inputs::draws(d,c,begin,pixels);
     c->IASetVertexBuffers(0,1,&buffer,&stride,&offset);
     c->VSSetShader(shader,nullptr,0);
     c->IASetInputLayout(previous);

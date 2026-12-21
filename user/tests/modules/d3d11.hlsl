@@ -1536,3 +1536,25 @@ Varyings vfVertexShort(float3 p : POSITION, float2 shift : TEXCOORD,
     o.color=color;
     return o;
 }
+
+Varyings viVertexUint(uint4 value : DATA0) {
+    Varyings o;
+    o.position=float4(0,0,0,1);
+    o.color=asfloat(value);
+    return o;
+}
+
+Varyings viVertexSint(int4 value : DATA0) {
+    Varyings o;
+    o.position=float4(0,0,0,1);
+    o.color=asfloat(value);
+    return o;
+}
+
+Varyings viVertexMixed(int2 corner : POSITION, int2 shift : OFFSET,
+                       uint depth : DEPTH, uint4 color : COLOR0) {
+    Varyings o;
+    o.position=float4(float2(corner+shift)/16,float(depth),1);
+    o.color=float4(color)/255;
+    return o;
+}

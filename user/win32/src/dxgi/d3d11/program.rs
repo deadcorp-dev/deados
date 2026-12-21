@@ -600,9 +600,9 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
                 return None;
             }
         } else if stage == 1 && input {
-            // Each user vertex attribute occupies the low components
-            // of a separate float register, independent of its DXGI format.
-            if component != 3 || sem.system != 0 || !matches!(mask, 1 | 3 | 7 | 15) {
+            // UINT32, SINT32 and FLOAT32 vertex inputs occupy the low
+            // lanes of separate registers. The IA format supplies the bits.
+            if !matches!(component, 1..=3) || sem.system != 0 || !matches!(mask, 1 | 3 | 7 | 15) {
                 return None;
             }
         } else if component != 3 || mask != 15 {

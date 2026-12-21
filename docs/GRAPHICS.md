@@ -125,6 +125,8 @@ Gen6 tiles.
    neighbor order, strip boundaries and draws without a geometry shader.
    [Vertex format checks](audits/d3d11.md#compact-vertex-inputs) cover float
    and normalized attributes, mixed widths and missing buffer data.
+   [Integer vertex checks](audits/d3d11.md#integer-vertex-inputs) cover
+   signed and unsigned attributes, bit reinterpretation and instanced draws.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
