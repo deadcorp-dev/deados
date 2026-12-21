@@ -1857,6 +1857,8 @@ pub const SHELL_AUDIO: u64 = 9;
 pub const SHELL_TASK_ICON: u64 = 10;
 pub const SHELL_DESKTOP: u64 = 11;
 pub const SHELL_INSTALL: u64 = 12;
+/// Registered taskbar only. Mounted USB volume mask, bit zero is A:.
+pub const SHELL_USB_DRIVES: u64 = 13;
 pub const INSTALL_TARGETS: usize = 5;
 pub const INSTALL_ATA: u32 = 1;
 pub const INSTALL_AHCI: u32 = 2;

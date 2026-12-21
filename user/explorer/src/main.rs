@@ -55,12 +55,15 @@ enum Press {
     Start,
     Task(Handle),
     Desktop,
+    UsbStorage,
     Network,
     Speaker,
 }
 static mut PRESSED: Press = Press::None;
 static mut INSIDE: bool = false;
 static mut START_TRACKING: bool = false;
+// Shell GUI thread only. Refresh on device broadcasts, never during layout.
+static mut USB_DRIVES: u32 = 0;
 static mut DESKTOP: Option<alloc::vec::Vec<(Handle, bool)>> = None;
 static mut DESKTOP_FOREGROUND: Handle = core::ptr::null_mut();
 /// Checks the clock once a second and repaints it when the minute changes.
@@ -129,15 +132,21 @@ pub fn open_start(owner: Handle) {
     }
     menu::invoke(command);
 }
+fn refresh_usb(window: Handle) {
+    unsafe {
+        let drives = shell32::SHDesktopService(shell32::HOST_USB_DRIVES, 0, 0) as u32;
+        if USB_DRIVES != drives {
+            USB_DRIVES = drives;
+            InvalidateRect(window, core::ptr::null(), 0);
+        }
+    }
+}
+
 fn hit(window: Handle, x: i32, y: i32) -> Press {
     if paint::contains(paint::START, x, y) {
         Press::Start
-    } else if paint::contains(paint::network(window), x, y) {
-        Press::Network
-    } else if paint::contains(paint::speaker(window), x, y) {
-        Press::Speaker
-    } else if paint::contains(paint::desktop(window), x, y) {
-        Press::Desktop
+    } else if let Some(button) = paint::tray_hit(window, x, y) {
+        button
     } else if let Some(task) = paint::task_at(window, x, y) {
         Press::Task(task)
     } else {
@@ -154,6 +163,11 @@ unsafe extern "system" fn taskbar(
         match message {
             TRAY_CHANGED => {
                 InvalidateRect(window, core::ptr::null(), 0);
+                0
+            }
+            // WM_DEVICECHANGE / DBT_DEVNODES_CHANGED
+            0x219 if wparam == 7 => {
+                refresh_usb(window);
                 0
             }
             SELECT_FILE => {
@@ -226,6 +240,7 @@ unsafe extern "system" fn taskbar(
                             core::ptr::null_mut()
                         },
                         pressed == Press::Desktop,
+                        pressed == Press::UsbStorage,
                         pressed == Press::Network || network::visible(),
                         pressed == Press::Speaker || speaker::panel::visible(),
                     );
@@ -275,6 +290,7 @@ unsafe extern "system" fn taskbar(
                             }
                         }
                         Press::Desktop => toggle_desktop(window),
+                        Press::UsbStorage => computer::show_usb(USB_DRIVES),
                         Press::Network => network::toggle(window, false),
                         Press::Speaker => speaker::panel::open(window),
                         Press::None => {}
@@ -431,6 +447,7 @@ pub extern "system" fn start() -> ! {
         if shell32::SHDesktopService(shell32::HOST_DESKTOP, desktop::window() as usize, 0) == 0 {
             ExitProcess(3)
         }
+        refresh_usb(window);
         desktop::show_installer();
         // Hardware shortcuts use ordinary window-bound WM_HOTKEY dispatch.
         // No executable-name or taskbar-specific condition lives in USER.

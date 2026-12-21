@@ -83,7 +83,6 @@ pub(crate) struct Removable {
     bindings: [Option<Binding>; TOTAL],
     pub(crate) notify: bool,
     pub(crate) fat32_writes: bool,
-    pub(crate) lab_ehci_writes: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +97,26 @@ struct Binding {
 }
 
 impl Devices {
+    pub(crate) fn mounted_usb_drives(&self, storage: &DataVolume) -> u32 {
+        // A binding can own unrecognized media or a disconnected volume
+        // retained by an open mapping. Only advertise live mounts.
+        let slots = self
+            .removable
+            .bindings
+            .iter()
+            .flatten()
+            .filter(|binding| binding.retry_at.is_none())
+            .fold(0u8, |mask, binding| mask | binding.letters);
+        let store = storage.store.borrow();
+        let mut drives = 0;
+        for i in 0..VOLUME_SLOTS {
+            if slots & (1 << i) != 0 && store.mounted(u16::from(b'D') + i as u16) {
+                drives |= 1 << (usize::from(b'D' - b'A') + i);
+            }
+        }
+        drives
+    }
+
     pub(crate) fn eject_storage(
         &mut self,
         storage: &mut DataVolume,
@@ -202,10 +221,7 @@ impl Devices {
                 .expect("reserved USB disk node");
             let result = self.manager.start(id, registry, "usbstor", || {
                 source
-                    .open(connection, match source {
-                        Source::Ehci(..) => self.removable.lab_ehci_writes,
-                        Source::Xhci(..) => self.removable.fat32_writes,
-                    })
+                    .open(connection, self.removable.fat32_writes)
                     .map(Some)
                     .map_err(|reason| {
                         let _ = writeln!(

@@ -28,10 +28,19 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").digest()
 
 
-def desktop(folder, iso, kvm, opt_in, devices, action):
+def open_run(send, wait, start):
+    send("sendkey meta_l-r 85", 1.2)
+    run = wait("desktop PE role=1 ", start)
+    window = wait(r"window geometry hwnd=(\d+) rect=[^ ]+ parent=0 ", run.end())
+    wait(f"window show role=1 hwnd={window.group(1)} ", window.end())
+    time.sleep(0.4)
+
+
+def desktop(folder, iso, kvm, opt_in, devices, action, ehci=False):
     log = folder / "desktop.log"
     command = guest(iso, log, kvm, desktop=True) + [
-        "-device", "qemu-xhci,id=hc", "-device", "usb-kbd,bus=hc.0,port=1",
+        "-device", "usb-ehci,id=hc" if ehci else "qemu-xhci,id=hc",
+        "-device", "usb-kbd,bus=hc.0,port=1",
         "-device", "usb-mouse,bus=hc.0,port=2",
     ] + devices
     with subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
@@ -44,7 +53,8 @@ def desktop(folder, iso, kvm, opt_in, devices, action):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 text = log.read_text(errors="replace") if log.exists() else ""
-                if vm.poll() is not None or "panic" in text or "USB hotplug stopped" in text:
+                if (vm.poll() is not None or "panic" in text or "USB hotplug stopped" in text
+                        or "EHCI hotplug stopped" in text):
                     break
                 match = re.compile(pattern).search(text, start)
                 if match:
@@ -54,13 +64,16 @@ def desktop(folder, iso, kvm, opt_in, devices, action):
 
         def edit(name, text, command=r"notepad.exe d:\note.txt"):
             start = len(log.read_text(errors="replace"))
-            send("sendkey meta_l-r 85", 1.2)
+            open_run(send, wait, start)
             keys = {":": "shift-semicolon", "\\": "backslash", ".": "dot", " ": "spc"}
             keys['"'] = "shift-apostrophe"
             for c in command:
                 send(f"sendkey {keys.get(c, c)} 60")
             send("sendkey ret 80", 1.5)
-            pid = wait(r"desktop PE role=4 pid=(\d+) ", start).group(1)
+            editor = wait(r"desktop PE role=4 pid=(\d+) ", start)
+            pid = editor.group(1)
+            window = wait(r"window geometry hwnd=(\d+) rect=[^ ]+ parent=0 ", editor.end())
+            wait(f"window show role=4 hwnd={window.group(1)} ", window.end())
             send(f"screendump {name}-opened.ppm", 0.3)
             send("sendkey ctrl-a 80" if name == "first" else "sendkey ctrl-home 80")
             for c in text:
@@ -113,7 +126,7 @@ def check_fill(folder, path, count, directory=""):
             raise RuntimeError(f"Unrelated file changed in {dest} at {i}")
 
 
-def exercise(folder, iso, kvm, opt_in):
+def exercise(folder, iso, kvm, opt_in, ehci=False):
     folder.mkdir()
     log = folder / "desktop.log"
     command = []
@@ -186,7 +199,7 @@ def exercise(folder, iso, kvm, opt_in):
                     or len(re.findall(r"device stopped instance=USBSTOR.*state=Stopped", text)) < 2):
                 raise RuntimeError(f"USB shutdown failed in {log}")
 
-    desktop(folder, iso, kvm, opt_in, command, action)
+    desktop(folder, iso, kvm, opt_in, command, action, ehci)
     # No image is inspected or opened by host tools while QEMU owns it.
     for name, path in disks.items():
         subprocess.run(["fsck.fat", "-n", str(path)], check=True)
@@ -1389,7 +1402,63 @@ def click(send):
     send("mouse_button 0", 0.7)
 
 
-def exercise_partitions(folder, iso, kvm, scheme, opt_in=True):
+def exercise_tray(folder, iso, kvm, ehci):
+    folder.mkdir()
+    devices = []
+    for name in ("first", "second", "third", "blank"):
+        if name == "blank":
+            path = folder / "blank.raw"
+            with path.open("xb") as disk:
+                disk.truncate(8 << 20)
+        else:
+            path = fixture(folder, name, b"example")
+        devices += ["-drive", f"if=none,id={name},file={path},format=raw,readonly=on"]
+    devices += ["-device", "usb-storage,id=a,bus=hc.0,port=3,drive=first"]
+
+    def action(send, wait, edit):
+        def check(name, present):
+            time.sleep(0.7)
+            send(f"screendump {name}.ppm", 0.4)
+            pixels = (folder / f"{name}.ppm").read_bytes().split(b"\n", 3)[3]
+            # One green LED per flash drive glyph, regardless of volume count.
+            bar = pixels[-28 * 1024 * 3:]
+            led = bytes([127, 255, 97]) * 3
+            if bar.count(led) != int(present):
+                raise RuntimeError(f"Incorrect USB tray icon count in {name}")
+            return bar.find(led) // 3 % 1024
+
+        mounted = wait("disk D: format=Fat32 sectors=131072 mounted=true")
+        x = check("startup", True)
+        point_at(send, x + 4, 752)
+        click(send)
+        point_at_eject(send)
+        send("screendump selected.ppm", 0.4)
+        click(send)
+        ejected = wait("USB eject letter=68 status=0", mounted.end())
+        check("ejected", False)
+        send("sendkey ret 80", 0.5)
+        send("device_del a", 0.7)
+        send("device_add usb-storage,id=b,bus=hc.0,port=3,drive=second")
+        wait("disk D: format=Fat32 sectors=131072 mounted=true", ejected.end())
+        check("replug", True)
+        send("device_add usb-storage,id=c,bus=hc.0,port=4,drive=third")
+        both = wait("disk E: format=Fat32 sectors=131072 mounted=true")
+        check("two", True)
+        send("device_del b")
+        removed = wait("USB storage removed", both.end())
+        check("one-left", True)
+        send("device_del c")
+        wait("USB storage removed", removed.end())
+        check("unplugged", False)
+        send("device_add usb-storage,id=d,bus=hc.0,port=3,drive=blank")
+        wait("disk D: format=Unknown sectors=16384 mounted=false")
+        check("unmounted", False)
+
+    desktop(folder, iso, kvm, False, devices, action, ehci)
+    print("USB tray: startup, click, eject, hotplug and unmounted media passed", flush=True)
+
+
+def exercise_partitions(folder, iso, kvm, scheme, opt_in=True, ehci=False):
     folder.mkdir()
     log = folder / "desktop.log"
     path = folder / "partitions.raw"
@@ -1442,7 +1511,7 @@ def exercise_partitions(folder, iso, kvm, scheme, opt_in=True):
         if opt_in:
             edit("first", "saved")
         start_log = len(log.read_text(errors="replace"))
-        send("sendkey meta_l-r 85", 1.2)
+        open_run(send, wait, start_log)
         keys = {":": "shift-semicolon", "\\": "backslash", ".": "dot"}
         for c in r"e:\usbtest.exe":
             send(f"sendkey {keys.get(c, c)} 60", 0.17)
@@ -1484,7 +1553,7 @@ def exercise_partitions(folder, iso, kvm, scheme, opt_in=True):
         send("device_add usb-storage,id=b,bus=hc.0,port=3,drive=another")
         wait(f"disk D: format=Fat32 sectors={size} mounted=true writable={rw} partition=false", retired.end())
 
-    desktop(folder, iso, kvm, opt_in, devices, action)
+    desktop(folder, iso, kvm, opt_in, devices, action, ehci)
     if outside() != original:
         raise RuntimeError("Changes outside the FAT32 extent")
     with path.open("rb") as disk:
@@ -1502,15 +1571,16 @@ def exercise_partitions(folder, iso, kvm, scheme, opt_in=True):
 
 class WritePeer(Storage):
     """Only modify an in-memory copy, including when a write loses its status."""
-    def __init__(self, stream, image, failure):
+    def __init__(self, stream, image, failure, batch_size):
         super().__init__(stream, image, None)
+        self.batch_size = batch_size
         self.faults = {}
         self.inject = failure
         self.writes = self.flushes = 0
         self.injected = False
 
     def bulk(self, ep, length, payload):
-        if self.injected:
+        if self.injected and self.inject != "probe":
             raise RuntimeError("Additional bulk traffic after ambiguous write or flush")
         if self.phase == "write":
             if ep != 2 or length != self.count or len(payload) != length:
@@ -1518,7 +1588,7 @@ class WritePeer(Storage):
             self.image[self.offset:self.offset+length] = payload
             self.writes += 1
             self.phase = "status"
-            if self.inject == "write" or (self.inject == "batch" and length == 32768):
+            if self.inject == "write" or (self.inject == "batch" and length == self.batch_size):
                 self.fault = "bad tag"
             return 0, b""
         if self.phase == "command" and len(payload) == 31 and payload[15] in (0x1a, 0x2a, 0x35):
@@ -1537,24 +1607,24 @@ class WritePeer(Storage):
                     raise RuntimeError("Bad SYNCHRONIZE CACHE")
                 self.phase = "status"
                 self.flushes += 1
-                if ((self.writes and self.inject == "flush")
+                if (self.inject == "probe" or (self.writes and self.inject == "flush")
                         or (self.flushes > 1 and self.inject == "eject")):
                     self.fault = "command failed"
             else:
                 self.phase = "write"
                 self.offset = int.from_bytes(payload[17:21], "big") * 512
                 self.count = int.from_bytes(payload[22:24], "big") * 512
-                if (not self.flushes or payload[12] or count != self.count or not 0 < count <= 32768
+                if (not self.flushes or payload[12] or count != self.count or not 0 < count <= self.batch_size
                         or self.offset + count > len(self.image)):
                     raise RuntimeError("Bad WRITE(10)")
             return 0, b""
         failing = self.phase == "status" and self.fault is not None
         response = super().bulk(ep, length, payload)
-        self.injected = failing
+        self.injected |= failing
         return response
 
 
-def exercise_failure(folder, iso, kvm, failure):
+def exercise_failure(folder, iso, kvm, failure, ehci=False):
     folder.mkdir()
     log = folder / "desktop.log"
     # Lose the status of a full batch before the final short write.
@@ -1562,7 +1632,8 @@ def exercise_failure(folder, iso, kvm, failure):
     path = fixture(folder, "failure", content)
     image = bytearray(path.read_bytes())
     command = guest(iso, log, kvm, desktop=True) + [
-        "-device", "qemu-xhci,id=hc", "-device", "usb-kbd,bus=hc.0,port=1",
+        "-device", "usb-ehci,id=hc" if ehci else "qemu-xhci,id=hc",
+        "-device", "usb-kbd,bus=hc.0,port=1",
         "-device", "usb-mouse,bus=hc.0,port=3",
         "-chardev", "socket,id=redir,path=storage.sock",
         "-device", "usb-redir,chardev=redir,bus=hc.0,port=2",
@@ -1575,7 +1646,7 @@ def exercise_failure(folder, iso, kvm, failure):
             try:
                 with listener.accept()[0] as stream:
                     stream.settimeout(5)
-                    disk = WritePeer(stream, image, failure)
+                    disk = WritePeer(stream, image, failure, 16384 if ehci else 32768)
 
                     def serve(seconds, marker=None):
                         deadline = time.monotonic() + seconds
@@ -1596,6 +1667,14 @@ def exercise_failure(folder, iso, kvm, failure):
                     key("w")
                     serve(120, "compositor present pid=")
                     serve(1)
+                    if failure == "probe":
+                        text = log.read_text(errors="replace")
+                        if (not disk.injected or disk.flushes != 1 or disk.writes or image != path.read_bytes()
+                                or "disk D: format=Fat32 sectors=131072 mounted=true writable=false" not in text
+                                or "USB storage removed" in text or "panic" in text):
+                            raise RuntimeError("Expected read-only fallback after refused cache probe")
+                        print("USB FAT32 cache probe refused: mounted read-only without writes", flush=True)
+                        return
                     if failure == "eject":
                         def send(command, pause=0.16):
                             vm.stdin.write((command + "\n").encode())
@@ -1640,8 +1719,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--ehci", action="store_true", help="use USB 2.0 for whole-disk, fault and partition checks")
+    parser.add_argument("--work-dir", type=Path, help="directory for disposable images and logs")
     parser.add_argument("--faults", action="store_true", help="inject write and flush failures via usb-redir")
     parser.add_argument("--partitions", action="store_true", help="test ejection and partition writes with sfdisk")
+    parser.add_argument("--tray", action="store_true", help="check the USB tray icon and click through to Eject")
     parser.add_argument("--tree", action="store_true", help="test writable nested FAT32 directories")
     parser.add_argument("--explorer-progress", action="store_true", help="complete and cancel Explorer copies")
     parser.add_argument("--copy-progress", type=Path, help="path to the x64 copy_progress.rs probe")
@@ -1661,8 +1743,14 @@ def main():
     parser.add_argument("--capacity", type=int, choices=[16, 32, 64, 128], help="sparse FAT32 size in GiB")
     parser.add_argument("--throughput", type=Path, help="path to the x64 usb_throughput.rs probe")
     args = parser.parse_args()
-    folder = Path(tempfile.mkdtemp(prefix="usb-write-", dir=ROOT / "target"))
+    if args.ehci and any(v for k, v in vars(args).items()
+                         if k not in ("iso", "kvm", "ehci", "faults", "partitions", "tray", "work_dir")):
+        parser.error("--ehci supports the default, --faults, --tray and --partitions checks")
+    folder = Path(tempfile.mkdtemp(prefix="usb-write-", dir=args.work_dir or ROOT / "target")).resolve()
     print(folder, flush=True)
+    if args.tray:
+        exercise_tray(folder / "tray", args.iso.resolve(), args.kvm, args.ehci)
+        return
     if args.throughput:
         exercise_throughput(folder / "throughput", args.iso.resolve(), args.kvm, args.throughput.resolve())
         return
@@ -1722,14 +1810,14 @@ def main():
         return
     if args.partitions:
         for scheme in ("dos", "gpt"):
-            exercise_partitions(folder / scheme, args.iso.resolve(), args.kvm, scheme)
-        exercise_partitions(folder / "default", args.iso.resolve(), args.kvm, "dos", False)
+            exercise_partitions(folder / scheme, args.iso.resolve(), args.kvm, scheme, ehci=args.ehci)
+        exercise_partitions(folder / "default", args.iso.resolve(), args.kvm, "dos", False, args.ehci)
         return
-    exercise(folder / "opt-in", args.iso.resolve(), args.kvm, True)
-    exercise(folder / "default", args.iso.resolve(), args.kvm, False)
+    exercise(folder / "opt-in", args.iso.resolve(), args.kvm, True, args.ehci)
+    exercise(folder / "default", args.iso.resolve(), args.kvm, False, args.ehci)
     if args.faults:
-        for failure in ("write", "batch", "flush", "eject"):
-            exercise_failure(folder / failure, args.iso.resolve(), args.kvm, failure)
+        for failure in ("probe", "write", "batch", "flush", "eject"):
+            exercise_failure(folder / failure, args.iso.resolve(), args.kvm, failure, args.ehci)
 
 
 if __name__ == "__main__":

@@ -47,6 +47,7 @@ pub fn destroy() {
 struct Tray {
     icons: i32,
     outer: Rect,
+    usb: Rect,
     network: Rect,
     speaker: Rect,
     clock: Rect,
@@ -60,8 +61,13 @@ fn tray(window: Handle) -> Tray {
     let right = client.right - TRAY_INSET;
     let clock_width = unsafe { CLOCK_WIDTH };
     let icons = unsafe { shell32::SHDesktopService(shell32::HOST_COUNT, 0, 0) } as i32;
-    let left =
-        (right - DESKTOP_WIDTH - CLOCK_GAP - clock_width - 2 - (icons + 2) * 20).max(START.right);
+    let usb_width = if unsafe { crate::USB_DRIVES } != 0 {
+        20
+    } else {
+        0
+    };
+    let width = DESKTOP_WIDTH + CLOCK_GAP + clock_width + 2 + (icons + 2) * 20 + usb_width;
+    let left = (right - width).max(START.right);
     let outer = Rect {
         left,
         top: 4,
@@ -74,21 +80,27 @@ fn tray(window: Handle) -> Tray {
         right: right - 1,
         bottom: outer.bottom - 1,
     };
+    let usb = Rect {
+        left: outer.left + 1 + icons * 20,
+        right: outer.left + 1 + icons * 20 + usb_width,
+        ..desktop
+    };
     Tray {
         icons,
         outer,
+        usb,
         network: Rect {
-            left: outer.left + 1 + icons * 20,
-            right: outer.left + 1 + (icons + 1) * 20,
+            left: usb.right,
+            right: usb.right + 20,
             ..desktop
         },
         speaker: Rect {
-            left: outer.left + 1 + (icons + 1) * 20,
-            right: outer.left + 1 + (icons + 2) * 20,
+            left: usb.right + 20,
+            right: usb.right + 40,
             ..desktop
         },
         clock: Rect {
-            left: outer.left + 1 + (icons + 2) * 20,
+            left: usb.right + 40,
             right: desktop.left - CLOCK_GAP,
             ..desktop
         },
@@ -98,7 +110,7 @@ fn tray(window: Handle) -> Tray {
 pub fn notify(window: Handle, message: u32, lparam: isize) -> bool {
     let (x, y) = win32::gui::coordinates(lparam);
     let tray = tray(window);
-    if !contains(tray.outer, x, y) || x >= tray.network.left || x <= tray.outer.left {
+    if !contains(tray.outer, x, y) || x >= tray.usb.left || x <= tray.outer.left {
         return false;
     }
     let index = (x - tray.outer.left - 1) / 20;
@@ -108,17 +120,23 @@ pub fn notify(window: Handle, message: u32, lparam: isize) -> bool {
     true
 }
 
-pub fn network(window: Handle) -> Rect {
-    tray(window).network
+pub(super) fn tray_hit(window: Handle, x: i32, y: i32) -> Option<crate::Press> {
+    use crate::Press;
+    let tray = tray(window);
+    [
+        (tray.usb, Press::UsbStorage),
+        (tray.network, Press::Network),
+        (tray.speaker, Press::Speaker),
+        (tray.desktop, Press::Desktop),
+    ]
+    .into_iter()
+    .find_map(|(rect, button)| contains(rect, x, y).then_some(button))
 }
 
 pub fn speaker(window: Handle) -> Rect {
     tray(window).speaker
 }
 
-pub fn desktop(window: Handle) -> Rect {
-    tray(window).desktop
-}
 pub unsafe fn icon(
     dc: Handle,
     icon: Icon,
@@ -265,6 +283,7 @@ pub fn paint(
     pressed: bool,
     task_pressed: Handle,
     desktop_pressed: bool,
+    usb_pressed: bool,
     network_pressed: bool,
     speaker_pressed: bool,
 ) {
@@ -430,6 +449,20 @@ pub fn paint(
         for index in 0..tray.icons {
             let item = [index, tray.outer.left + 3 + index * 20, (HEIGHT - 16) / 2];
             shell32::SHDesktopService(shell32::HOST_DRAW, dc as usize, item.as_ptr() as isize);
+        }
+        if tray.usb.right > tray.usb.left {
+            if usb_pressed {
+                edge(dc, tray.usb, 16, 20);
+            }
+            icon(
+                dc,
+                Icon::UsbStorage,
+                tray.usb.left + 2,
+                (HEIGHT - 16) / 2,
+                16,
+                background,
+                true,
+            );
         }
         if network_pressed {
             edge(dc, tray.network, 16, 20);

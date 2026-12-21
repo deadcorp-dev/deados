@@ -45,7 +45,7 @@ for a fresh one. Start the guest agent once per boot. Jobs are never
 replayed. An explicit `.\deadctl.cmd stop` ends the listener too.
 
 For a USB work drive, **press W in the private image's boot menu**.
-This enables experimental EHCI and USB FAT32 writes for all eligible
+This enables experimental FAT32 writes on all eligible EHCI and xHCI
 disks in that session. Disconnect other writable USB disks first.
 Only use disposable work media. See the [USB filesystem and partition
 requirements](HARDWARE.md#experimental-usb-fat32-writes). A default

@@ -155,6 +155,16 @@ pub fn unprotected(header: [u8; 4]) -> bool {
     header[0] >= 3 && header[1] == 0 && header[2] & 0x80 == 0 && header[3] == 0
 }
 
+/// Probe once per opted-in disk. A valid command refusal leaves read-only
+/// access available. A transport error must retire the connection instead.
+pub fn probe_writes(mut execute: impl FnMut(Command, &mut [u8]) -> Result<bool>) -> Result<bool> {
+    let mut header = [0; 4];
+    if !execute(Command::ModeSense, &mut header)? || !unprotected(header) {
+        return Ok(false);
+    }
+    execute(Command::Synchronize, &mut [])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Passed,
@@ -365,6 +375,42 @@ mod tests {
             &[0, 0, 10, 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert!(Command::Synchronize.wrapper(1, 512).is_err());
+    }
+
+    #[test]
+    fn write_probe_requires_protection_check_and_a_completed_barrier() {
+        for (header, sense) in [
+            ([3, 0, 0x80, 0], Ok(true)),
+            ([2, 0, 0, 0], Ok(true)),
+            ([3, 0, 0, 0], Ok(false)),
+            ([3, 0, 0, 0], Err("disconnected")),
+        ] {
+            let mut calls = 0;
+            let result = probe_writes(|cmd, bytes| {
+                calls += 1;
+                assert!(matches!(cmd, Command::ModeSense));
+                bytes.copy_from_slice(&header);
+                sense
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(result, sense.map(|_| false));
+        }
+        for barrier in [Ok(true), Ok(false), Err("lost status")] {
+            let mut calls = 0;
+            let result = probe_writes(|cmd, bytes| {
+                calls += 1;
+                match (calls, cmd) {
+                    (1, Command::ModeSense) => {
+                        bytes.copy_from_slice(&[3, 0, 0, 0]);
+                        Ok(true)
+                    }
+                    (2, Command::Synchronize) if bytes.is_empty() => barrier,
+                    _ => panic!("unexpected write probe or retry"),
+                }
+            });
+            assert_eq!(calls, 2);
+            assert_eq!(result, barrier);
+        }
     }
 
     #[test]

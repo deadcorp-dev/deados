@@ -258,8 +258,6 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         .command()
         .split_ascii_whitespace()
         .any(|option| option == "usb-fat32-write");
-    devices.removable.lab_ehci_writes = devices.removable.fat32_writes
-        && boot.command().split_ascii_whitespace().any(|arg| arg == "dev-lab");
     if boot.command().split_ascii_whitespace().any(|v| v == "verify-ehci") {
         let result = devices.ehci.iter().flatten().try_fold(0, |total, (_, host)| {
             host.verify_storage().map(|n| total + n)

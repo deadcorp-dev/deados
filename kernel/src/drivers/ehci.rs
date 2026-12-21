@@ -1,4 +1,4 @@
-//! Polled EHCI input and read-only storage. The BSP serializes control
+//! Polled EHCI input and storage. The BSP serializes control
 //! and bulk submissions while interrupt IN remains on the periodic list.
 mod enumerate;
 mod hotplug;

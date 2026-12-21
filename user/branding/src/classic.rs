@@ -14,6 +14,7 @@ pub enum Icon {
     Shutdown,
     Window,
     Desktop,
+    UsbStorage,
     Ethernet,
     EthernetOffline,
     WirelessOffline,
@@ -147,6 +148,19 @@ fn artwork(icon: Icon) -> Pixels {
             rect(&mut p, 7, 3, 1, 4, DARK);
         }
         Icon::Window => window(&mut p, 0, 1, 16, 14),
+        Icon::UsbStorage => {
+            // Metal plug, blue casing and a green activity light.
+            frame(&mut p, 4, 0, 8, 7, LIGHT);
+            for x in [6, 9] {
+                rect(&mut p, x, 2, 1, 2, DARK);
+            }
+            frame(&mut p, 3, 5, 10, 10, BLUE);
+            rect(&mut p, 4, 7, 2, 6, PALE);
+            rect(&mut p, 4, 14, 8, 2, DARK);
+            rect(&mut p, 5, 14, 6, 1, BLUE);
+            rect(&mut p, 6, 10, 5, 3, DARK);
+            rect(&mut p, 7, 11, 3, 1, colorref(127, 255, 97));
+        }
         Icon::Ethernet | Icon::EthernetOffline | Icon::WirelessOffline => {
             if matches!(icon, Icon::WirelessOffline) {
                 for bar in 0..5 {

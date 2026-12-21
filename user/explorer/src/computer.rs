@@ -969,6 +969,20 @@ pub(crate) fn standalone() -> bool {
     }
 }
 
+pub(crate) fn show_usb(drives: u32) {
+    ensure_window();
+    unsafe {
+        if !WINDOW.is_null() {
+            navigate(WINDOW, None);
+            let paths: Vec<_> = (b'A'..=b'Z')
+                .filter(|letter| drives & (1 << (letter - b'A')) != 0)
+                .map(|letter| format!("{}:\\", char::from(letter)))
+                .collect();
+            highlight(WINDOW, &paths);
+        }
+    }
+}
+
 pub(crate) fn open() {
     ensure_window();
     unsafe {

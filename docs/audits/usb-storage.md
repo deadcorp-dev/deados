@@ -1,10 +1,63 @@
 # USB mass storage verification
 
-These checks cover the first P2 implementation on top of the uncommitted
-[USB input work](usb-input.md) at `9fef138`. The [hardware profile](../HARDWARE.md#usb-mass-storage)
-describes the admission rules and current limits.
+The [hardware profile](../HARDWARE.md#usb-mass-storage) describes the
+admission rules and current limits.
+
+## Standard EHCI and xHCI write checks
+
+The standard BIOS image before this change booted with
+`command=usb-fat32-write` but mounted an eligible 64 MiB EHCI disk
+read-only. The updated image passed the following QEMU/KVM checks with
+disposable images. Run each command again without `--ehci` for xHCI.
+Use a Linux host with usb-redir, dosfstools, mtools, sfdisk and the
+build's `target/user/winver.exe`.
+
+```sh
+python3 scripts/verify_usb_write.py path/to/boot.iso --kvm --ehci --faults --work-dir /var/tmp
+python3 scripts/verify_usb_write.py path/to/boot.iso --kvm --ehci --partitions --work-dir /var/tmp
+```
+
+* Default boots preserved the disk images. With **W**, Notepad saved
+  changes on the original and replacement disks. Offline checks confirmed
+  file contents and unrelated files. The protected disk and the volume
+  with 2,049 entries retained their hashes. All whole-disk images and
+  extracted target partitions passed `fsck.fat -n`.
+* MBR and GPT saves preserved every byte outside the selected partition.
+  Active MBR, read-only GPT and mismatched hidden-sector siblings mounted
+  read-only. Running a program from a sibling blocked eject until the
+  process exited. Successful eject removed all views until reconnection.
+* Refusing the initial cache synchronization left the disk mounted
+  read-only with no writes. Invalid status tags after a write or full
+  batch (16 KiB EHCI, 32 KiB xHCI) and a failed flush after a write
+  each withdrew the disk without replay. A rejected eject flush returned
+  error 1117 and withdrew the disk without reporting successful ejection.
+
+The Windows x64 workspace library suite passed 826 tests with 15 ignored.
+The guest checks used ISO SHA-256
+`6925CAFA2F12560EAE7237369815A23043C2F3D96823A92FC665BED753C54E42`.
+Physical devices and abrupt power loss remain untested.
+
+## USB taskbar indicator
+
+Run `python3 scripts/verify_usb_write.py path/to/boot.iso --kvm --tray`
+for xHCI and repeat with `--ehci` for EHCI. The preceding image failed the
+startup icon check with a mounted EHCI disk. Both controllers passed on
+the updated BIOS image. Clicking the icon selected the drive in My Computer
+and Eject succeeded without a separate selection. The icon disappeared
+after eject, returned on hotplug, stayed visible with two drives and
+after removal of one, then disappeared after the final unplug. Attaching
+an unformatted disk left it hidden.
+
+A separate EHCI run with **W** and two writable FAT32 disks showed both
+USB drives selected and the system disk unselected. The network panel
+and audio menu opened independently and closed with Escape. Selecting
+one drive with the keyboard and clicking Eject left the second drive
+and the icon visible.
 
 ## Reproduce
+
+The original checks below cover the first P2 implementation on top of
+the uncommitted [USB input work](usb-input.md) at `9fef138`.
 
 Run `cargo test --workspace --lib --locked --offline --target x86_64-pc-windows-msvc`
 on the build host. There were 463 passes, 15 ignored tests and no failures.

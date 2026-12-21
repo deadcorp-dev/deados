@@ -176,6 +176,7 @@ impl UsbDisk {
 
     pub(crate) fn enable_writes(&mut self) {
         if self.allow_writes {
+            self.allow_writes = false;
             self.writable = self.access(|disk| disk.probe_writes()).unwrap_or(false);
         }
     }
@@ -329,15 +330,8 @@ impl Disk<'_> {
     }
 
     fn probe_writes(&mut self) -> core::result::Result<bool, Error> {
-        let mut header = [0; 4];
-        let allowed = (|| {
-            Ok::<_, &'static str>(
-                self.execute(Command::ModeSense, &mut header)?
-                    && bot::unprotected(header)
-                    && self.execute(Command::Synchronize, &mut [])?,
-            )
-        })()
-        .map_err(|_| self.retire())?;
+        let allowed =
+            bot::probe_writes(|cmd, bytes| self.execute(cmd, bytes)).map_err(|_| self.retire())?;
         self.drive.writable = allowed;
         let _ = writeln!(
             Serial::emergency(),
@@ -591,6 +585,11 @@ impl Disk<'_> {
         }
         if status != Transfer::Complete {
             return Ok(Outcome::Reset);
+        }
+        // A port change while the command was in flight invalidates the
+        // connection even if the status buffer contains a matching tag.
+        if matches!(command, Command::Write(_) | Command::Synchronize) {
+            self.connected()?;
         }
         let mut csw = [0; bot::CSW];
         self.copy_in(status_at, &mut csw);

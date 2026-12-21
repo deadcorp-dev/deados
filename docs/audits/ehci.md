@@ -1,6 +1,7 @@
 # EHCI input and read-only storage verification
 
-See [hardware limits](../HARDWARE.md#ehci-usb) and the
+See [hardware limits](../HARDWARE.md#ehci-usb),
+[FAT32 write checks](usb-storage.md#standard-ehci-and-xhci-write-checks) and the
 [DeadBoot test prerequisites](deadboot.md#verification).
 
 ## Guest checks

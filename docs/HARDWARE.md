@@ -105,7 +105,7 @@ controller. An unsuccessful handoff or a failed control transfer stops
 startup on that controller. The serial log identifies each addressed device
 and reports the resulting keyboard and mouse channels.
 
-Keyboard, mouse and [read-only storage](#ehci-storage) can connect at boot
+Keyboard, mouse and [USB storage](#ehci-storage) can connect at boot
 or on the desktop. The driver checks root changes and polls one downstream
 port per 20 ms interval. It debounces connections for 100 ms and resets
 one port at a time. Unplugging a hub retires its children. The driver
@@ -273,12 +273,10 @@ supported high-speed hubs. Each EHCI controller can address two storage
 devices. The driver accepts one default SCSI transparent Bulk-Only Transport
 interface (08/06/50), with one 512-byte bulk endpoint in each direction.
 Only LUN 0, 512-byte logical sectors and READ CAPACITY(10) are supported.
-Ordinary images keep EHCI storage read-only. On private dev-lab images
-the experimental W boot entry permits FAT32 writes on
-eligible test disks. It applies the same write protection, sync probe
-and partition limits as xHCI. EHCI transfers at most 32 sectors in a
-single WRITE(10), checks command status and never retries a failed write.
-A transport failure retires the disk and all of its partition views.
+Normal startup keeps EHCI storage read-only. The **W** boot entry permits
+[experimental FAT32 writes](#experimental-usb-fat32-writes) on eligible
+test disks under the same conditions as xHCI. A transport failure or loss
+of reliable port tracking invalidates access to the disk and all its partitions.
 
 The controller transfers up to 32 sectors per READ(10) into a pinned 16 KiB
 buffer. Keyboard and mouse polling remains scheduled during bulk transfers.
@@ -344,6 +342,11 @@ An open My Computer window refreshes on insertion and removal.
 
 ### Ejecting USB storage
 
+While any USB volume is mounted, the taskbar shows one flash drive icon
+beside the network and sound icons. Click it to open My Computer with the
+mounted USB volumes highlighted. If several are highlighted, select one
+on the device you want to eject.
+
 In My Computer select a USB drive or open a folder on it, then choose
 **Eject**. This affects every drive letter on the same USB device. If a
 file, running program or mapped section is still in use, close it and try
@@ -358,11 +361,12 @@ using it again.
 
 ### Experimental USB FAT32 writes
 
-Use disposable test disks only. Select the experimental USB FAT32 entry
-in the boot menu (shortcut W, kernel argument `usb-fat32-write`).
-This setting applies to **all eligible drives** connected at boot or
-inserted during that session. The next normal boot returns to read-only
-USB access. The driver never formats a disk.
+Use disposable test disks only. Disconnect other USB disks before
+pressing **W** in the boot menu (kernel argument `usb-fat32-write`).
+On standard and development images this enables writes to **all eligible
+EHCI and xHCI drives** connected at boot or inserted during that session.
+The next normal boot returns to read-only USB access. The driver never
+formats a disk.
 
 FAT32 can occupy the whole device or a validated data partition.
 Eligible partitions are inactive primary MBR types 0x0B and 0x0C or
@@ -372,7 +376,9 @@ Each transfer is checked against that partition before translation to a
 physical sector. Partition tables are never modified.
 
 MODE SENSE(6) must return a valid unprotected header and SYNCHRONIZE
-CACHE(10) must succeed. The [writable FAT limits](#writable-foreign-volumes-and-paging)
+CACHE(10) must succeed. A drive that refuses either probe can still mount
+read-only. A transport error during the probe retires the connection.
+The [writable FAT limits](#writable-foreign-volumes-and-paging)
 allow up to 2,048 entries per FAT32 volume, counting files and folders
 across the entire tree. Mounted FAT32 volumes share the extra capacity.
 Unicode long names and nested folders are supported. Each FAT32 file
@@ -388,11 +394,10 @@ outside the writable profile.
 A disk outside that profile can still mount if it passes read-only
 validation. FAT12/16, exFAT and NTFS remain read-only on USB.
 
-WRITE(10) transfers up to 64 sectors at once. Replacement writes group
-up to eight 4 KiB pages and split at gaps in the destination allocation.
-The FAT owner flushes
-the dirty marker before changes and flushes data and metadata before
-marking the volume clean. The driver never reissues a write or flush
+WRITE(10) transfers up to 32 sectors on EHCI or 64 sectors on xHCI.
+Replacement writes split at gaps in the destination allocation.
+The FAT owner flushes the dirty marker before changes and flushes data
+and metadata before marking the volume clean. The driver never reissues a write or flush
 after an ambiguous result. A failed write or flush retires the disk.
 Use Eject or shut down DeadOS with the disk attached before removal.
 Unplugging during a save can leave the filesystem dirty or incomplete.

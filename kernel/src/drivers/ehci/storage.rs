@@ -45,7 +45,8 @@ impl Drive {
     }
 
     fn connected(&self, hc: &Controller) -> bool {
-        !hc.async_failed.get()
+        !hc.hot.failed
+            && !hc.async_failed.get()
             && hc.read(4) & (HALT | HSE) == 0
             && hc.read(self.dev.root) & 0x2017 == 5
     }
@@ -282,12 +283,7 @@ impl UsbDisk {
         }
         self.allow_writes = false;
         self.writable = self
-            .access(|drive, hc| {
-                let mut header = [0; 4];
-                Ok(drive.execute(hc, Command::ModeSense, &mut header)?
-                    && bot::unprotected(header)
-                    && drive.execute(hc, Command::Synchronize, &mut [])?)
-            })
+            .access(|drive, hc| bot::probe_writes(|cmd, bytes| drive.execute(hc, cmd, bytes)))
             .unwrap_or(false);
         let _ = writeln!(
             Serial::emergency(),
@@ -377,7 +373,12 @@ impl Block for UsbDisk {
         self.access(|drive, hc| {
             for (i, chunk) in input.chunks(CHUNK).enumerate() {
                 let lba = sector + i as u64 * (CHUNK / SECTOR) as u64;
-                if !drive.command(hc, Command::Write(lba as u32), &mut [], chunk)? {
+                if drive.command(hc, Command::Write(lba as u32), &mut [], chunk) != Ok(true) {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: USB write failed EHCI addr={} lba={lba}",
+                        drive.dev.address
+                    );
                     return Err("EHCI write failed");
                 }
             }
@@ -389,7 +390,12 @@ impl Block for UsbDisk {
             return Ok(());
         }
         self.access(|drive, hc| {
-            if !drive.execute(hc, Command::Synchronize, &mut [])? {
+            if drive.execute(hc, Command::Synchronize, &mut []) != Ok(true) {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: USB flush failed EHCI addr={}",
+                    drive.dev.address
+                );
                 return Err("EHCI flush failed");
             }
             Ok(())
