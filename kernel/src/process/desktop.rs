@@ -435,7 +435,7 @@ pub(crate) struct World {
     address_wait_order: u64,
     power: Manager,
     power_controls: arch::power::Controls,
-    deep: Option<arch::power::s3::Resume>,
+    deep: Option<(arch::power::s3::Resume, deados_kernel::power::aml::Namespace<'static>)>,
     sleep: Option<SleepState>,
 }
 static mut WORLD: MaybeUninit<World> = MaybeUninit::uninit();
@@ -562,13 +562,36 @@ pub(crate) unsafe fn run(
     static mut TABLES: arch::power::Tables = arch::power::Tables::new();
     // Single boot owner. The session only borrows immutable captured data.
     let firmware = unsafe { &mut *(&raw mut TABLES) };
-    let discovered = arch::power::discover(boot, firmware);
-    let _ = writeln!(Serial::emergency(), "deados: firmware sleep={discovered:?}");
-    let sleep = discovered.ok();
+    static mut BLOCKS: arch::power::Blocks = arch::power::Blocks::new();
+    // SAFETY: sole boot owner. The captured definition blocks stay
+    // immutable for the lifetime of every borrowed AML method.
+    let blocks = unsafe { &mut *(&raw mut BLOCKS) };
+    let discovered = arch::power::discover(boot, firmware, blocks, deep.is_some());
+    let _ = writeln!(
+        Serial::emergency(),
+        "deados: firmware sleep={:?}",
+        discovered.as_ref().map(|(sleep, _)| sleep)
+    );
+    let (sleep, hooks) = match discovered {
+        Ok((sleep, hooks)) => (Some(sleep), hooks),
+        Err(_) => (None, None),
+    };
+    let deep = deep.zip(hooks);
+    if boot
+        .command()
+        .split_ascii_whitespace()
+        .any(|v| v == "qemu-s3")
+    {
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: S3 profile admitted={}",
+            deep.is_some()
+        );
+    }
     let battery = crate::drivers::elitebook::Monitor::start(devices.elitebook_lpc, firmware, boot);
     bootlog::line(format_args!("deados: boot: calibrating platform clock"));
     let clock = Clock::new().expect("platform time owner");
-    let power_controls = arch::power::Controls::start(firmware, boot, battery.is_some(), sleep, &clock);
+    let power_controls = arch::power::Controls::start(firmware, battery.is_some(), sleep, &clock);
     let boot_version = crate::init::environment::version(&registry);
     let physical_pages = memory.ram_pages() as u64;
     let cpu = core::arch::x86_64::__cpuid(1);

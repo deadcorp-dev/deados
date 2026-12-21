@@ -9,16 +9,33 @@ import time
 from verify_xhci import guest
 
 
-def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False):
+def sleep_methods(blocked):
+    # AML for two root methods. _PTS stores Arg0 into FLAG. _WAK checks
+    # the stored value before returning Package (0, 0) or failure (1, 0).
+    # In the negative case replace the Store target with an unbound name.
+    def method(name, body):
+        assert len(body) + 6 < 64
+        return bytes((0x14, len(body) + 6)) + name + b"\x01" + body
+
+    target = b"SLPT" if blocked else b"FLAG"
+    return (b"\x08FLAG\x00" + method(b"_PTS", b"\x70\x68" + target)
+            + method(b"_WAK", b"\xa0\x0e\x93FLAG\x0a\x03\xa4\x12\x04\x02\x00\x00"
+                              b"\xa4\x12\x04\x02\x01\x00"))
+
+
+def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
     log = folder / "guest.log"
     command = guest(iso, log, kvm, desktop=True)
     command[command.index("pc,i8042=off")] = "pc"
     mode = "S3" if s3 else "S0 idle"
     command[command.index("-smp") + 1] = str(cpus)
-    if s3 or disable_s3:
+    if s3 or disable_s3 or aml:
         # No additional PCI, DMA or persistent storage drivers on this profile.
         command = command[:command.index("virtio-scsi-pci,id=scsi0") - 1]
         command += ["-cdrom", str(iso)]
+        if aml:
+            (folder / "hooks.aml").write_bytes(sleep_methods(aml == "blocked"))
+            command += ["-acpitable", "sig=SSDT,rev=2,data=hooks.aml"]
         if disable_s3:
             command += ["-global", "PIIX4_PM.disable_s3=1"]
     else:
@@ -91,6 +108,9 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False):
             time.sleep(1)
             if s3:
                 wait("S3 profile admitted=true", timeout=1)
+            elif aml == "blocked":
+                wait("S3 AML refused Unbound", timeout=1)
+                wait("S3 profile admitted=false", timeout=1)
             elif disable_s3:
                 wait("S3 profile admitted=false", timeout=1)
             existing = log.read_text(errors="replace").count("desktop PE role=4 ")
@@ -150,6 +170,8 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False):
         statuses = re.findall(r"S3 firmware return PM1_STS=(0x[0-9a-f]+)", text)
         assert len(statuses) == 2 and all(int(s, 16) & 0x8000 for s in statuses)
         assert text.count("S3 profile admitted=true") == 1
+        if aml:
+            assert text.count("S3 AML PTS/WAK=(true, true)") == 2
         for slot in range(1, cpus):
             # Two suspends, then a final park after a successful restart.
             assert text.count(f"cpu {slot} parked ") == 3
@@ -166,7 +188,9 @@ if __name__ == "__main__":
     mode.add_argument("--s3", action="store_true", help="Require a --qemu-s3 image and genuine firmware resume")
     mode.add_argument("--disable-s3", action="store_true",
                       help="Hide S3 in QEMU and require a --qemu-s3 image to fall back to S0")
+    mode.add_argument("--aml", choices=("methods", "blocked"),
+                      help="Inject SSDT sleep methods or require fallback on an unbound write")
     args = parser.parse_args()
     folder = Path(tempfile.mkdtemp(prefix="deados-sleep-"))
     print(folder, flush=True)
-    exercise(args.iso.resolve(), folder, args.kvm, args.s3, args.cpus, args.disable_s3)
+    exercise(args.iso.resolve(), folder, args.kvm, args.s3 or args.aml == "methods", args.cpus, args.disable_s3, args.aml)

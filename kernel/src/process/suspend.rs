@@ -114,10 +114,19 @@ impl World {
         self.display.clear(0);
         let start = self.clock.milliseconds();
         self.account_cpu(0);
-        let (mode, reason, slept) = if let Some(deep) = self.deep.as_mut() {
+        let (mode, reason, slept) = if let Some((deep, hooks)) = self.deep.as_mut() {
             let _ = writeln!(Serial::emergency(), "deados: entering S3");
             let before = self.clock.performance_count();
-            if deep.enter() {
+            let resumed = hooks.suspend(|| deep.enter());
+            if let Err(error) = resumed {
+                let _ = writeln!(Serial::emergency(), "deados: S3 AML cancelled {error:?}");
+            }
+            if resumed == Ok(true) {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: S3 AML PTS/WAK={:?}",
+                    hooks.methods()
+                );
                 self.clock.resume(before);
                 assert!(self.display.resume_vga(), "S3 VGA restore");
                 // The old decoder may contain half a packet or a modifier.

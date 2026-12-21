@@ -69,9 +69,7 @@ pub(crate) fn prepare(
     let mut catalog = Catalog::empty();
     catalog.load(&firmware, boot.acpi_rsdp()?).ok()?;
     let topology = Topology::discover(&catalog, &firmware, 0).ok()?;
-    if topology.processors().len() != smp::online_count() as usize
-        || catalog.tables().iter().any(|t| t.signature == *b"SSDT")
-    {
+    if topology.processors().len() != smp::online_count() as usize {
         return None;
     }
     let table = catalog.tables().iter().find(|t| t.signature == *b"FACP")?;

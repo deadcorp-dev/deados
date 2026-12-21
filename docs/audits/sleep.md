@@ -6,7 +6,9 @@ On 2026-12-21 the EliteBook 8460p Gentoo LiveCD reported
 `freeze mem disk` and `s2idle [deep]`. Those are Linux capabilities.
 On this laptop DeadOS keeps the platform in S0. It uses the
 [fixed power button and lid profiles](power-controls.md) and never writes
-a sleep type, changes the firmware waking vector or invokes AML.
+an S3 sleep type or changes the firmware waking vector on this machine.
+The [power method interpreter](#power-method-interpreter) can evaluate
+read-only data and check methods in private memory.
 See the [sleep state definitions](https://docs.kernel.org/admin-guide/pm/sleep-states.html).
 
 The registered taskbar queries a private shell operation. Manual entry
@@ -74,8 +76,9 @@ python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm
 The default boot entry gets `qemu-s3`. COM1 reports `S3 profile admitted=true`
 when the firmware, processor and device checks pass. Only the legacy
 SeaBIOS PC with the checked BOCHS/BXPC FADT, version-zero FACS and literal
-DSDT S3 package qualifies. The driver rejects additional SSDTs and known
-sleep hooks. This is a fixed profile without an AML interpreter. The F.22
+DSDT S3 package qualifies. The hardware profile still rejects sleep hooks
+in the base SeaBIOS DSDT. Supplemental SSDT methods must pass the
+[power method checks](#power-method-interpreter) below. The F.22
 EliteBook's `_PTS` and `_WAK` call platform methods including `HPTS` and
 `HWAK`. They involve SMI, embedded controller and thermal operations.
 The laptop also needs coordinated graphics, storage and other driver
@@ -108,6 +111,76 @@ passed both sleep and wake cycles.
 References include [ACPI 6.6, FACS and fixed registers](https://uefi.org/specs/ACPI/6.6/05_ACPI_Software_Programming_Model.html),
 [ACPI 6.6, section 16](https://uefi.org/sites/default/files/resources/ACPI_Spec_6.6.pdf)
 and [QEMU machine states and wakeup](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html).
+
+## Power method interpreter
+
+The kernel copies a checksummed DSDT of at most 1 MiB. It walks root
+declarations and root scopes, respecting AML package boundaries. Only a
+root sleep package supplies PM1 types. A byte sequence in an unrelated
+buffer, nested scope or method cannot select the power-off command.
+Unsupported root syntax or invalid tables can prevent ACPI shutdown.
+There is no general AML namespace, resource enumerator or region I/O.
+
+For the opt-in SeaBIOS S3 profile the kernel can load up to 16 KiB of
+supplemental SSDTs with root integers and methods. The namespace holds
+64 root entries and 16 field lists. Method execution supports integer
+locals and arguments, named stores, arithmetic and logical expressions,
+conditionals, nested calls and literal wake status packages. DSDT revision
+sets the integer width. Each hook has a 4096-step budget and a nesting
+limit of 24. Firmware cannot choose ports or memory addresses for I/O.
+
+At boot and before every entry the interpreter evaluates `_PTS(3)` and
+`_WAK(3)` on a private copy. Missing hooks are optional. A supplied
+`_WAK` must return success with an effective state of zero or three.
+Boot rejection keeps suspend-to-idle available. If a later check fails
+the attempt is cancelled. Only a successful handoff through the firmware
+waking vector commits the method stores. Unsupported hardware requests,
+notifications and mutex operations fail without side effects.
+
+The following focused check uses a local copy of the binary F.22 DSDT.
+No HP firmware is distributed with the test.
+
+```powershell
+$env:DEADOS_HP_DSDT = (Resolve-Path target/power/DSDT).Path
+cargo test --lib --locked --offline --target x86_64-pc-windows-msvc -p deados-kernel power::aml -- --include-ignored
+```
+
+The captured table returned S3 types 5/5, S5 types 7/7 and both lid
+states. Both HP hooks stopped on a write to `SLPT` without bindings.
+The field occupies bits 0 through 3 in the HPDF SystemMemory region
+and requests the global lock with preservation of other bits. A host
+model supplied a cached OS selection, two CPUs, fixed AC and lid state,
+and simulated scoped services. The actual root methods completed both
+paths. Checks covered POST values, SMI arguments, traps, notifications
+and mutex release. The model performs no physical I/O. It does not test
+HP firmware side effects, thermal recovery or device power transitions.
+
+For QEMU, build the opt-in image above and run
+
+```sh
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml methods
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml blocked
+```
+
+The first test injects an SSDT where wake success depends on a value
+stored by `_PTS`. The second substitutes an unbound store and requires
+S0 fallback.
+
+The isolated release build passed PE checks and excluded concurrent
+D3D11 changes. The tested `DeadOS-AML.iso` SHA-256 was
+`B2F1A5FA09DBB9A213D61347196A4E4210EED2275B6474CEB9295ED7AB810A8B`.
+The Windows x64 workspace suite passed 892 tests with 16 ignored.
+The focused run including the local F.22 table passed all 10 AML tests.
+
+Each two-CPU KVM guest completed two cycles and a clean shutdown.
+The injected method pair and the unchanged SeaBIOS profile reached
+QEMU's suspended state and returned through the waking vector. Both
+restored two CPUs, the unsaved document, keyboard editing and pointer
+movement. The unbound write and the HDA plus virtio SCSI configuration
+each used S0 idle and woke on the power button.
+
+See [ACPI 6.6 chapters 7, 19 and 20](https://uefi.org/sites/default/files/resources/ACPI_Spec_6.6.pdf)
+for the system methods, ASL semantics and AML encodings.
 
 ## Remaining physical checks
 

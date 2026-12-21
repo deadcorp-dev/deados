@@ -107,8 +107,11 @@ a complete set of online CPUs, and no active storage or extra PCI devices.
 Boot the ISO as an IDE CD with networking disabled. Use `system_wakeup`
 in the QEMU monitor to wake. See the [S3 profile and commands](audits/sleep.md#qemu-acpi-s3).
 Unmatched configurations, including the EliteBook, retain suspend-to-idle.
-The HP firmware sleep methods and physical device power transitions are
-not implemented.
+The [power AML interpreter](audits/sleep.md#power-method-interpreter) reads
+root sleep packages and evaluates the EliteBook lid method with a read-only
+input. On the supported QEMU configuration, supplemental tables can supply
+integer-only `_PTS` and `_WAK` methods. Hardware writes from AML remain
+blocked. HP sleep still requires firmware I/O and device restoration.
 
 The kernel flushes mapped files and writable volumes before sleep.
 A failed flush cancels sleep. Leave mounted disks connected. The Wi-Fi

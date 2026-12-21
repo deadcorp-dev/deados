@@ -50,26 +50,6 @@ pub fn fixed_button(fadt: &[u8], elitebook: bool) -> Option<u16> {
     Some(base as u16)
 }
 
-/// The EC layout check covers the indexed ports. Independently require
-/// the exact F.22 PNP0C0D object, whose _LID returns EC0.CLID directly.
-pub fn elitebook_lid(fadt: &[u8], memory: &impl crate::drivers::acpi::Physical) -> bool {
-    const DEVICE: &[u8] =
-        b"[\x821LID_\x08_HID\x0cA\xd0\x0c\r\x14!_LID\x00p\\/\x05_SB_PCI0LPCBEC0_CLID\x60\xa4\x60";
-    const AT: u64 = 0xc1ae;
-    let Some(address) = super::battery::dsdt_address(fadt) else {
-        return false;
-    };
-    let mut device = [0; DEVICE.len()];
-    let mut header = [0; 8];
-    memory.read(address, &mut header).is_ok()
-        && u64::from(u32::from_le_bytes(header[4..].try_into().unwrap()))
-            >= AT + DEVICE.len() as u64
-        && address
-            .checked_add(AT)
-            .is_some_and(|at| memory.read(at, &mut device).is_ok())
-        && device == DEVICE
-}
-
 #[derive(Default)]
 pub struct Buttons {
     lid_armed: bool,

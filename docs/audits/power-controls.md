@@ -9,6 +9,10 @@ offset 0xc1ae returns EC0.CLID. This is bit 7 of indexed byte 0x8c,
 accessed through the MAIO selector at 0x200 and data at 0x201. Reading it
 requires a selector write. The data port is read only. The driver checks
 both the EC0 fingerprint and the lid object before using those ports.
+The [power AML interpreter](sleep.md#power-method-interpreter) finds the
+direct LID device under the system bus, checks PNP0C0D and evaluates
+`_LID` against both possible CLID samples at boot. Polling uses the
+verified results. The offset above identifies the capture only.
 A host check accepted the captured tables and rejected a changed CLID
 path. See [ACPI lid status](https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/09_ACPI-Defined_Devices_and_Device-Specific_Objects/ACPIdefined_Devices_and_DeviceSpecificObjects.html#lid-device).
 
@@ -18,7 +22,8 @@ requests ACPI ownership if necessary and verifies SCI_EN. It polls the
 fixed button every 100 ms. It changes only PWRBTN_EN in the enable word
 and acknowledges only PWRBTN_STS in the status word. The SCI route stays
 masked. Shutdown clears the enable bit if this session set it.
-No AML or general-purpose event handler is installed.
+The fixed-button path does not install an AML event handler or enable
+general-purpose events.
 
 [ACPI tables 4-16 and 4-17](https://uefi.org/sites/default/files/resources/ACPI%206_2_A_Sept29.pdf#page=138)
 specify that the button status can latch independently of its enable.

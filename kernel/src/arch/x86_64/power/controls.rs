@@ -1,9 +1,8 @@
 //! Desktop BSP only. Poll fixed events without unmasking the SCI route.
-use super::{Firmware, SleepState, Tables, read, write};
+use super::{SleepState, Tables, read, write};
 use crate::arch::{in8, out8};
 use crate::drivers::{clock::Clock, display::Display, serial::Serial};
 use core::fmt::Write;
-use deados_bootinfo::BootInfo;
 use deados_kernel::power::{
     Manager,
     buttons::{self, Buttons, PWRBTN_EN, PWRBTN_STS},
@@ -11,7 +10,7 @@ use deados_kernel::power::{
 
 #[derive(Default)]
 pub(crate) struct Controls {
-    lid: bool,
+    lid: Option<deados_kernel::power::aml::Lid>,
     status: Option<u16>,
     armed: Option<u16>,
     last: Option<u64>,
@@ -24,7 +23,6 @@ pub(crate) struct Controls {
 impl Controls {
     pub(crate) fn start(
         tables: &Tables,
-        boot: &BootInfo<'_>,
         ec: bool,
         sleep: Option<SleepState>,
         clock: &Clock,
@@ -33,8 +31,8 @@ impl Controls {
         let Some(fadt) = tables.find(u32::from_le_bytes(*b"FACP")) else {
             return controls;
         };
-        controls.lid = ec && buttons::elitebook_lid(fadt, &Firmware(boot));
-        if controls.lid {
+        controls.lid = tables.lid.filter(|_| ec);
+        if controls.lid.is_some() {
             let _ = writeln!(Serial::emergency(), "deados: EliteBook lid CLID");
         }
         let (Some(status), Some(sleep)) = (buttons::fixed_button(fadt, ec), sleep) else {
@@ -119,16 +117,17 @@ impl Controls {
     }
 
     fn lid_open(&self) -> Option<bool> {
-        if !self.lid {
-            return None;
-        }
+        let lid = self.lid.as_ref()?;
         // SAFETY: the matched F.22 EC0 declares MAIO as a dedicated
         // ByteAcc IndexField. Write only the selector, never the data port.
         let sample = unsafe {
             out8(0x200, 0x8c);
             in8(0x201)
         };
-        (sample != 0xff).then_some(sample & 0x80 != 0)
+        if sample == 0xff {
+            return None;
+        }
+        Some(lid.open(sample & 0x80 != 0))
     }
 
     pub(crate) fn poll(&mut self, now: u64, power: &mut Manager, display: &mut Display) -> bool {

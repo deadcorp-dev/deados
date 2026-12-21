@@ -566,7 +566,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
             .split_ascii_whitespace()
             .any(|v| v == "qemu-s3")
         {
-            let profile = wake_pages.and_then(|pages| {
+            wake_pages.and_then(|pages| {
                 arch::power::s3::prepare(
                     pages,
                     &boot,
@@ -577,12 +577,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
                     &display,
                     keyboard && mouse && disk.is_none(),
                 )
-            });
-            bootlog::line(format_args!(
-                "deados: S3 profile admitted={}",
-                profile.is_some()
-            ));
-            profile
+            })
         } else {
             None
         };
