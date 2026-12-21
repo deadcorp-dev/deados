@@ -4909,6 +4909,19 @@ unadjusted index for an indexed draw. SV_InstanceID starts at zero for
 each draw. StartVertexLocation, BaseVertexLocation and StartInstanceLocation
 affect buffer addressing separately from these IDs.
 
+The assembler supplies a 32-bit unsigned
+[SV_PrimitiveID](../docs/audits/d3d11.md#primitive-ids) starting at zero
+for each draw and each instance. Every complete primitive advances the
+counter, including degenerate and culled triangles. Strip cuts preserve
+the counter. Without a geometry shader the pixel shader receives this
+ID unchanged across clipping, wireframe edges and samples.
+
+A triangle geometry shader can copy the generated ID from its dedicated
+`vPrim` input with MOV. When a geometry shader is active, a pixel shader
+reading SV_PrimitiveID requires a matching scalar output. It receives
+the leading vertex's value for each emitted triangle. Stream output
+captures the separate values written for all vertices.
+
 The vertex stage accepts explicit R32G32B32A32_FLOAT buffer views on
 ordinary and raw-capable shader resource buffers. VSSetShaderResources
 and VSGetShaderResources operate on ranges of t0 through t127. Each

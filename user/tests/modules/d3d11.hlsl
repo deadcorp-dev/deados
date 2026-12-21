@@ -156,6 +156,42 @@ float4 faceMask(bool front : SV_IsFrontFace, out uint mask : SV_Coverage) : SV_T
     return float4(1,1,0,1);
 }
 
+float4 primitiveColor(uint id : SV_PrimitiveID) : SV_Target {
+    return float4(float(id), 0, 0, 16) / 16;
+}
+
+float4 primitiveSample(uint id : SV_PrimitiveID, uint sampleID : SV_SampleIndex,
+                       bool front : SV_IsFrontFace) : SV_Target {
+    return float4(float(id) * 0.0625, float(sampleID) * 0.25, float(front), 1);
+}
+
+struct PrimitiveVertex {
+    float4 position : SV_Position;
+    uint id : SV_PrimitiveID;
+};
+
+[maxvertexcount(4)]
+void primitiveStrip(triangle Varyings v[3], uint id : SV_PrimitiveID,
+                    inout TriangleStream<PrimitiveVertex> stream) {
+    PrimitiveVertex o;
+    o.position = v[0].position;
+    o.id = id;
+    stream.Append(o);
+    o.position = v[1].position;
+    o.id = 7;
+    stream.Append(o);
+    o.position = v[2].position;
+    o.id = 11;
+    stream.Append(o);
+    o.position = v[1].position + offset;
+    o.id = 13;
+    stream.Append(o);
+}
+
+float4 primitiveOutput(PrimitiveVertex v) : SV_Target {
+    return float4(float(v.id), 0, 0, 16) / 16;
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

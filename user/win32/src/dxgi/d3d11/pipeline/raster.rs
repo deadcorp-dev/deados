@@ -85,14 +85,15 @@ pub(super) unsafe fn draw(
             None if vs.inputs.values.iter().flatten().all(|s| s.system != 0) => &[None; 4],
             _ => return None,
         };
-        let links = |a: &Program, b: &Program| b.inputs.links(&a.outputs);
         let (gs, stream) = match s.shaders[2].0.as_ref().map(|shader| &shader.payload) {
             None => (None, None),
-            Some(Payload::Code(g)) if links(vs, g) => (Some(g), None),
+            Some(Payload::Code(g)) if g.inputs.links(&vs.outputs, false) => (Some(g), None),
             Some(Payload::Stream(g, decl)) if decl.passthrough && g.outputs == vs.outputs => {
                 (None, Some(decl))
             }
-            Some(Payload::Stream(g, decl)) if !decl.passthrough && links(vs, g) => {
+            Some(Payload::Stream(g, decl))
+                if !decl.passthrough && g.inputs.links(&vs.outputs, false) =>
+            {
                 (Some(g), Some(decl))
             }
             _ => return None,
@@ -211,7 +212,7 @@ pub(super) unsafe fn draw(
         } else {
             let (ps, pc) = match s.shaders[0].0.as_ref().map(|shader| &shader.payload) {
                 None => (None, ZERO),
-                Some(Payload::Code(ps)) if links(last, ps) => {
+                Some(Payload::Code(ps)) if ps.inputs.links(&last.outputs, gs.is_some()) => {
                     check_samplers(&s.samplers[0], ps.samplers, ps.comparison_samplers)?;
                     (Some(ps), constants(&s.constants[0], ps)?)
                 }
@@ -274,6 +275,7 @@ pub(super) unsafe fn draw(
                 position: last.position,
                 layer: 0,
                 viewport_index: 0,
+                primitive_id: 0,
                 textures: &textures,
                 samplers: &s.samplers[0],
                 depth,
@@ -297,13 +299,19 @@ pub(super) unsafe fn draw(
             Some(decl) => Some(stream::Writer::new(s, decl)?),
             None => None,
         };
-        let mut emit = |vertices: [Registers; 3]| {
+        let mut emit = |vertices: [Registers; 3], primitive_id: u32| {
             if let Some(writer) = &mut writer {
                 counters
                     .stream
                     .emitted(writer.primitive(&vertices[..arity]));
             }
             if let Some(raster) = &mut raster {
+                // A geometry shader supplies its own ID from the leading
+                // vertex. Keep it flat across clipping and wireframe edges.
+                raster.primitive_id = last
+                    .outputs
+                    .primitive
+                    .map_or(primitive_id, |c| c.read(&vertices[0]));
                 if let Some(channel) = last.outputs.viewport {
                     // Stream output has already captured this primitive.
                     // An unbound viewport suppresses only rasterization.
@@ -346,6 +354,7 @@ pub(super) unsafe fn draw(
             count - count % arity as u32
         };
         for instance in 0..instances {
+            let mut primitive_id = 0u32;
             let mut corners = [ZERO; 3];
             let mut used = 0;
             let mut odd = false;
@@ -389,10 +398,15 @@ pub(super) unsafe fn draw(
                     primitive.swap(1, 2);
                 }
                 if let Some((g, cb)) = &gs {
-                    g.triangles(&primitive, cb, &mut emit)?;
+                    g.triangles(&primitive, primitive_id, cb, |vertices| {
+                        emit(vertices, primitive_id)
+                    })?;
                 } else {
-                    emit(primitive)?;
+                    emit(primitive, primitive_id)?;
                 }
+                // Count assembled primitives even when degenerate or culled.
+                // Strip cuts reset assembly only. Each instance starts at zero.
+                primitive_id = primitive_id.wrapping_add(1);
                 if strip {
                     corners.copy_within(1..arity, 0);
                     used = arity - 1;
@@ -424,6 +438,7 @@ struct Raster<'a> {
     position: usize,
     layer: u32,
     viewport_index: u32,
+    primitive_id: u32,
     textures: &'a [Option<TextureSource<'a>>; program::GRAPHICS_SLOTS],
     samplers: &'a [Slot<State>; program::SAMPLERS],
     depth: Option<(u32, &'a mut [u32])>,
@@ -855,6 +870,9 @@ impl Raster<'_> {
         }
         if let Some(channel) = ps.inputs.viewport {
             channel.broadcast(input, self.viewport_index);
+        }
+        if let Some(channel) = ps.inputs.primitive {
+            channel.broadcast(input, self.primitive_id);
         }
         if let Some(channel) = ps.inputs.front {
             channel.broadcast(input, if front { u32::MAX } else { 0 });

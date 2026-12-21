@@ -45,6 +45,10 @@ const FACE_TINT: &[u8] = include_bytes!(env!("DEADOS_FACE_TINT"));
 const FACE_BITS: &[u8] = include_bytes!(env!("DEADOS_FACE_BITS"));
 const FACE_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_FACE_SAMPLE"));
 const FACE_MASK: &[u8] = include_bytes!(env!("DEADOS_FACE_MASK"));
+const PRIMITIVE_COLOR: &[u8] = include_bytes!(env!("DEADOS_PRIMITIVE_COLOR"));
+const PRIMITIVE_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_PRIMITIVE_SAMPLE"));
+const PRIMITIVE_STRIP: &[u8] = include_bytes!(env!("DEADOS_PRIMITIVE_STRIP"));
+const PRIMITIVE_OUTPUT: &[u8] = include_bytes!(env!("DEADOS_PRIMITIVE_OUTPUT"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -196,6 +200,10 @@ fn validate_container_and_stage() {
         (FACE_BITS, 0),
         (FACE_SAMPLE, 0),
         (FACE_MASK, 0),
+        (PRIMITIVE_COLOR, 0),
+        (PRIMITIVE_SAMPLE, 0),
+        (PRIMITIVE_STRIP, 2),
+        (PRIMITIVE_OUTPUT, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -870,7 +878,7 @@ fn pixel_position_tracks_declaration_location_and_frequency() {
             model_41
         );
         let ps = Program::parse_for_level(blob, 0, 0xa100).unwrap();
-        assert!(ps.inputs.links(&vs.outputs));
+        assert!(ps.inputs.links(&vs.outputs, false));
         assert_eq!(ps.pixel_position, Some(0));
         assert_eq!(ps.screen_linear, 1);
         assert_eq!(ps.interpolation_point(0, 0, 1, 2), location);
@@ -909,7 +917,7 @@ fn centroid_location_and_perspective_are_independent() {
         (PIXEL_LINEAR, 0, true),
     ] {
         let ps = Program::parse_for_level(blob, 0, 0xa000).unwrap();
-        assert!(ps.inputs.links(&vs.outputs));
+        assert!(ps.inputs.links(&vs.outputs, false));
         assert!(!ps.sample_frequency());
         assert_eq!(ps.interpolation_point(0, 0, 1, 2), 0);
         assert_eq!(ps.interpolation_point(1, 0, 1, 2), location);
@@ -955,7 +963,7 @@ fn facing_is_flat_and_independent_of_sample_index() {
             model_41
         );
         let ps = Program::parse_for_level(blob, 0, 0xa100).unwrap();
-        assert!(ps.inputs.links(&vs.outputs));
+        assert!(ps.inputs.links(&vs.outputs, false));
         assert!(!ps.perspective_inputs_only());
         assert_eq!(ps.sample_frequency(), blob == FACE_SAMPLE);
         let front = ps.inputs.front.unwrap();
@@ -1044,7 +1052,7 @@ fn sample_frequency_is_selected_by_index_or_interpolation() {
     ] {
         assert!(Program::parse_for_level(blob, 0, 0xa000).is_none());
         let ps = Program::parse_for_level(blob, 0, 0xa100).unwrap();
-        assert!(ps.sample_frequency() && ps.inputs.links(&vs.outputs));
+        assert!(ps.sample_frequency() && ps.inputs.links(&vs.outputs, false));
         assert_eq!(ps.inputs.sample.map(|c| c.reg), reg);
         assert_eq!((ps.sample_varyings, ps.screen_linear), (varying, linear));
     }
@@ -1721,6 +1729,106 @@ fn validate_vertex_buffer_declarations_and_loads() {
 }
 
 #[test]
+fn primitive_id_is_generated_only_without_a_geometry_shader() {
+    let vs = Program::parse(VS, 1).unwrap();
+    let ps = Program::parse_for_level(PRIMITIVE_COLOR, 0, 0xa000).unwrap();
+    assert!(ps.inputs.links(&vs.outputs, false));
+    assert!(
+        !ps.inputs
+            .links(&Program::parse(GS, 2).unwrap().outputs, true)
+    );
+    assert!(!ps.sample_frequency() && !ps.perspective_inputs_only());
+    let channel = ps.inputs.primitive.unwrap();
+    assert_eq!((channel.reg, channel.lane), (0, 0));
+    let mut input = [ZERO; 4];
+    for id in [0, 5, 0x80000000, u32::MAX] {
+        channel.broadcast(&mut input, id);
+        for pixel in ps.run_quad(&input, &ZERO, |_, _| unreachable!()) {
+            assert_eq!(pixel[0], [id as f32 / 16., 0., 0., 1.]);
+        }
+    }
+    assert!(Program::parse_for_level(PRIMITIVE_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(PRIMITIVE_SAMPLE, 0).unwrap();
+    assert!(ps.inputs.links(&vs.outputs, false) && ps.sample_frequency());
+    ps.inputs.primitive.unwrap().broadcast(&mut input, 6);
+    ps.inputs.sample.unwrap().broadcast(&mut input, 3);
+    ps.inputs.front.unwrap().broadcast(&mut input, u32::MAX);
+    for pixel in ps.run_quad(&input, &ZERO, |_, _| unreachable!()) {
+        assert_eq!(pixel[0], [0.375, 0.75, 1., 1.]);
+    }
+}
+
+#[test]
+fn geometry_reads_vprim_and_exports_per_vertex_ids() {
+    let gs = Program::parse_for_level(PRIMITIVE_STRIP, 2, 0xa000).unwrap();
+    let ps = Program::parse_for_level(PRIMITIVE_OUTPUT, 0, 0xa000).unwrap();
+    assert!(gs.inputs.vprim && gs.inputs.primitive.is_none());
+    assert!(
+        gs.inputs
+            .links(&Program::parse(VS, 1).unwrap().outputs, false)
+    );
+    assert!(ps.inputs.links(&gs.outputs, true));
+    // The stand-alone shader expects the ID in v0.x, not v1.x.
+    assert!(
+        !Program::parse(PRIMITIVE_COLOR, 0)
+            .unwrap()
+            .inputs
+            .links(&gs.outputs, true)
+    );
+    let channel = gs.outputs.primitive.unwrap();
+    assert_eq!((channel.reg, channel.lane), (1, 0));
+    let mut name = [0; 32];
+    let field = b"SV_PRIMITIVEID";
+    name[..field.len()].copy_from_slice(field);
+    assert_eq!(gs.outputs.stream_field(name, 0), Some((1, 0, 1)));
+    assert_eq!(gs.outputs.stream_field(name, 1), None);
+    let mut input = [ZERO; 3];
+    input[0][1] = [1.; 4];
+    for id in [0, 9, u32::MAX] {
+        let mut ids = vec![];
+        gs.triangles(&input, id, &ZERO, |v| {
+            ids.push(v.map(|r| channel.read(&r)));
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(ids, [[id, 7, 11], [7, 13, 11]]);
+    }
+}
+
+#[test]
+fn reject_inconsistent_primitive_id_declarations() {
+    let signature = &[7, 1, u32::MAX, 0x101];
+    let output = &[0x04000066, 0x102012, 1, 7];
+    for changed in [
+        change_word(PRIMITIVE_STRIP, signature, 0, 0),
+        change_word(PRIMITIVE_STRIP, signature, 1, 3),
+        change_word(PRIMITIVE_STRIP, signature, 2, 2),
+        change_word(PRIMITIVE_STRIP, signature, 3, 0x303),
+        change_word(PRIMITIVE_STRIP, &[0x0200005f, 0xb000], 1, 0xb001),
+        change_word(PRIMITIVE_STRIP, &[0x102012, 1, 0xb001], 2, 0xb000),
+        change_word(PRIMITIVE_STRIP, output, 0, 0x04000067),
+        change_word(PRIMITIVE_STRIP, output, 1, 0x102022),
+        change_word(PRIMITIVE_STRIP, output, 2, 0),
+        change_word(PRIMITIVE_STRIP, output, 3, 5),
+    ] {
+        assert!(Program::parse(&changed, 2).is_none());
+    }
+    let decl = &[0x04000863, 0x101012, 0, 7];
+    for changed in [
+        change_word(PRIMITIVE_COLOR, &[0, 7, 1, 0, 0x101], 0, 1),
+        change_word(PRIMITIVE_COLOR, &[0, 7, 1, 0, 0x101], 2, 3),
+        change_word(PRIMITIVE_COLOR, decl, 0, 0x04000864),
+        change_word(PRIMITIVE_COLOR, decl, 0, 0x04001063),
+        change_word(PRIMITIVE_COLOR, decl, 1, 0x101022),
+        change_word(PRIMITIVE_COLOR, decl, 2, 1),
+        change_word(PRIMITIVE_COLOR, decl, 3, 9),
+        change_word(PRIMITIVE_COLOR, &[0x10100a, 0], 0, 0x10101a),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
+}
+
+#[test]
 fn geometry_emit_cut_and_winding() {
     let mut input = [ZERO; 3];
     for (i, v) in input.iter_mut().enumerate() {
@@ -1733,7 +1841,7 @@ fn geometry_emit_cut_and_winding() {
     let mut out = vec![];
     Program::parse(GS, 2)
         .unwrap()
-        .triangles(&input, &cb, |v| {
+        .triangles(&input, 0, &cb, |v| {
             out.push(v);
             Some(())
         })
@@ -1759,7 +1867,7 @@ fn geometry_emit_cut_and_winding() {
     let mut order = vec![];
     Program::parse(&strip, 2)
         .unwrap()
-        .triangles(&input, &cb, |t| {
+        .triangles(&input, 0, &cb, |t| {
             order.push(t.map(|v| v[1][0]));
             Some(())
         })
@@ -1782,11 +1890,11 @@ fn layer_indices_come_from_strip_leading_vertices() {
     let gs = Program::parse_for_level(LAYER_STRIP, 2, 0xa000).unwrap();
     let ps = Program::parse_for_level(LAYER_COLOR, 0, 0xa000).unwrap();
     assert_eq!(gs.outputs.layer, Some(program::Channel { reg: 2, lane: 0 }));
-    assert!(ps.inputs.links(&gs.outputs));
+    assert!(ps.inputs.links(&gs.outputs, true));
     let mut cb = ZERO;
     cb[0] = [7, u32::MAX, 0, 0].map(f32::from_bits);
     let mut layers = vec![];
-    gs.triangles(&[ZERO; 3], &cb, |v| {
+    gs.triangles(&[ZERO; 3], 0, &cb, |v| {
         layers.push(v.map(|r| r[2][0].to_bits()));
         Some(())
     })
@@ -1803,10 +1911,10 @@ fn layer_indices_come_from_strip_leading_vertices() {
 fn viewport_and_layer_share_a_register_without_aliasing() {
     let gs = Program::parse(VP_STRIP, 2).unwrap();
     let ps = Program::parse(VP_MULTI, 0).unwrap();
-    assert!(ps.inputs.links(&gs.outputs));
+    assert!(ps.inputs.links(&gs.outputs, true));
     assert!(
         !ps.inputs
-            .links(&Program::parse(LAYER_STRIP, 2).unwrap().outputs)
+            .links(&Program::parse(LAYER_STRIP, 2).unwrap().outputs, true)
     );
     let layer = gs.outputs.layer.unwrap();
     let viewport = gs.outputs.viewport.unwrap();
@@ -1819,7 +1927,7 @@ fn viewport_and_layer_share_a_register_without_aliasing() {
     let mut cb = ZERO;
     cb[0] = [16, 1, 2, 3].map(f32::from_bits);
     let mut indices = vec![];
-    gs.triangles(&[ZERO; 3], &cb, |v| {
+    gs.triangles(&[ZERO; 3], 0, &cb, |v| {
         indices.push((viewport.read(&v[0]), layer.read(&v[0])));
         Some(())
     })
@@ -1834,7 +1942,7 @@ fn viewport_and_layer_share_a_register_without_aliasing() {
 
     let gs = Program::parse_for_level(VP_TRIANGLE, 2, 0xa000).unwrap();
     let ps = Program::parse_for_level(VP_COLOR, 0, 0xa000).unwrap();
-    assert!(ps.inputs.links(&gs.outputs));
+    assert!(ps.inputs.links(&gs.outputs, true));
     assert!(gs.outputs.layer.is_none());
     assert_eq!(
         gs.outputs.viewport,

@@ -85,6 +85,8 @@ Gen6 tiles.
    cover screen coordinates, depth, W and position derivatives.
    [Facing checks](audits/d3d11.md#pixel-shader-facing) cover two-sided
    shading, wireframes and per-face sample masks.
+   [Primitive ID checks](audits/d3d11.md#primitive-ids) cover strip cuts,
+   instance resets, geometry shader outputs and per-sample reads.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

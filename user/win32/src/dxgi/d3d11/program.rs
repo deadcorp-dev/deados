@@ -209,11 +209,13 @@ pub(super) struct Semantic {
 const TARGET_INDEX: u32 = 4;
 const VIEWPORT_INDEX: u32 = 5;
 const VERTEX_ID: u32 = 6;
+const PRIMITIVE_ID: u32 = 7;
 const INSTANCE_ID: u32 = 8;
 const FRONT_FACE: u32 = 9;
 const SAMPLE_INDEX: u32 = 10;
 const TARGET_NAME: &[u8] = b"SV_RENDERTARGETARRAYINDEX";
 const VIEWPORT_NAME: &[u8] = b"SV_VIEWPORTARRAYINDEX";
+const PRIMITIVE_NAME: &[u8] = b"SV_PRIMITIVEID";
 
 // FXC can pack scalar system values in one register. Their
 // components stay independent for linkage, declarations and stream output.
@@ -244,6 +246,10 @@ pub(super) struct Signature {
     pub values: [Option<Semantic>; 4],
     pub layer: Option<Channel>,
     pub viewport: Option<Channel>,
+    // The GS reads a dedicated vPrim register. Its output and the PS
+    // input instead use one component of an ordinary register.
+    pub primitive: Option<Channel>,
+    pub vprim: bool,
     // Rasterizer-generated inputs do not require a matching output in
     // the preceding stage, even when it uses the same register number.
     pub front: Option<Channel>,
@@ -253,9 +259,10 @@ pub(super) struct Signature {
 }
 
 impl Signature {
-    pub(super) fn links(&self, outputs: &Self) -> bool {
+    pub(super) fn links(&self, outputs: &Self, from_geometry: bool) -> bool {
         (self.layer.is_none() || self.layer == outputs.layer)
             && (self.viewport.is_none() || self.viewport == outputs.viewport)
+            && (!from_geometry || self.primitive.is_none() || self.primitive == outputs.primitive)
             && self
                 .values
                 .iter()
@@ -265,7 +272,10 @@ impl Signature {
 
     fn masks(&self) -> [u8; 4] {
         let mut masks = self.values.map(|s| if s.is_some() { 15 } else { 0 });
-        for c in [self.layer, self.viewport].into_iter().flatten() {
+        for c in [self.layer, self.viewport, self.primitive]
+            .into_iter()
+            .flatten()
+        {
             masks[c.reg as usize] |= c.mask();
         }
         masks
@@ -286,6 +296,7 @@ impl Signature {
             let channel = match name.split(|b| *b == 0).next()? {
                 TARGET_NAME => self.layer,
                 VIEWPORT_NAME => self.viewport,
+                PRIMITIVE_NAME => self.primitive,
                 _ => None,
             };
             if let Some(c) = channel {
@@ -378,7 +389,7 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
     let mut result = Signature::default();
     let mut occupied = [0u8; 4];
     let count = word(data, 0)? as usize;
-    // Layer, viewport, facing and sample may share one register.
+    // Five flat scalars can occupy two registers beside two full vectors.
     if count > occupied.len() + 3 || word(data, 4)? != 8 {
         return None;
     }
@@ -404,6 +415,23 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
         let component = word(data, start + 12)?;
         let reg = word(data, start + 16)? as usize;
         let mask = (word(data, start + 20)? & 255) as u8;
+        if &name[..len] == PRIMITIVE_NAME && sem.system != PRIMITIVE_ID {
+            return None;
+        }
+        // The GS signature assigns vPrim no per-vertex register.
+        if stage == 2 && input && sem.system == PRIMITIVE_ID {
+            if &name[..len] != PRIMITIVE_NAME
+                || sem.index != 0
+                || component != 1
+                || reg != u32::MAX as usize
+                || mask != 1
+                || result.vprim
+            {
+                return None;
+            }
+            result.vprim = true;
+            continue;
+        }
         // FXC writes SV_Coverage into OSGN with register UINT_MAX.
         // The metadata describes an unsigned scalar, even with no RTV.
         if &name[..len] == b"SV_COVERAGE" {
@@ -427,12 +455,14 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             (1, true, INSTANCE_ID) => Some(b"SV_INSTANCEID"),
             (2, false, TARGET_INDEX) | (0, true, TARGET_INDEX) => Some(TARGET_NAME),
             (2, false, VIEWPORT_INDEX) | (0, true, VIEWPORT_INDEX) => Some(VIEWPORT_NAME),
+            (2, false, PRIMITIVE_ID) | (0, true, PRIMITIVE_ID) => Some(PRIMITIVE_NAME),
             (0, true, FRONT_FACE) => Some(b"SV_ISFRONTFACE"),
             (0, true, SAMPLE_INDEX) => Some(b"SV_SAMPLEINDEX"),
             (
                 _,
                 _,
-                TARGET_INDEX | VIEWPORT_INDEX | VERTEX_ID | INSTANCE_ID | FRONT_FACE | SAMPLE_INDEX,
+                TARGET_INDEX | VIEWPORT_INDEX | VERTEX_ID | PRIMITIVE_ID | INSTANCE_ID | FRONT_FACE
+                | SAMPLE_INDEX,
             ) => {
                 return None;
             }
@@ -456,7 +486,7 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
         *used |= mask;
         if matches!(
             sem.system,
-            TARGET_INDEX | VIEWPORT_INDEX | FRONT_FACE | SAMPLE_INDEX
+            TARGET_INDEX | VIEWPORT_INDEX | PRIMITIVE_ID | FRONT_FACE | SAMPLE_INDEX
         ) {
             let c = Channel {
                 reg: reg as u8,
@@ -465,6 +495,7 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             let index = match sem.system {
                 TARGET_INDEX => &mut result.layer,
                 VIEWPORT_INDEX => &mut result.viewport,
+                PRIMITIVE_ID => &mut result.primitive,
                 FRONT_FACE => &mut result.front,
                 _ => &mut result.sample,
             };
@@ -577,6 +608,7 @@ impl Program {
     pub fn perspective_inputs_only(&self) -> bool {
         self.inputs.layer.is_none()
             && self.inputs.viewport.is_none()
+            && self.inputs.primitive.is_none()
             && self.inputs.front.is_none()
             && !self.sample_frequency()
             && self.screen_linear == 0
@@ -665,6 +697,7 @@ impl Program {
         let mut output = [0u8; 4];
         let mut written = [0u8; 4];
         let mut coverage_declared = false;
+        let mut vprim_declared = false;
         let mut coverage_written = false;
         let required = program.outputs.masks();
         let mut temps = 0;
@@ -767,6 +800,12 @@ impl Program {
                         return None;
                     }
                 }
+                95 if geometry && args.0.len() == 4 => {
+                    if args.next()? != 0xb000 || !inputs.vprim || vprim_declared {
+                        return None;
+                    }
+                    vprim_declared = true;
+                }
                 95 | 97 if geometry => {
                     if args.next()? != 0x2010f2 || args.next()? != 3 {
                         return None;
@@ -832,6 +871,7 @@ impl Program {
                     let operand = args.next()?;
                     let r = args.register()?;
                     let c = match args.next()? {
+                        PRIMITIVE_ID => program.inputs.primitive?,
                         FRONT_FACE => program.inputs.front?,
                         SAMPLE_INDEX if model == 0x41 => program.inputs.sample?,
                         _ => return None,
@@ -883,6 +923,20 @@ impl Program {
                     }
                     coverage_declared = true;
                 }
+                102 if geometry => {
+                    // dcl_output_sgv oN.component, primitiveID
+                    let c = program.outputs.primitive?;
+                    let operand = args.next()?;
+                    let r = args.register()?;
+                    if args.next()? != PRIMITIVE_ID
+                        || r != c.reg as usize
+                        || operand != (0x102002 | (u32::from(c.mask()) << 4))
+                        || output[r] & c.mask() != 0
+                    {
+                        return None;
+                    }
+                    output[r] |= c.mask();
+                }
                 101 | 103 => {
                     let operand = args.next()?;
                     let r = args.register()?;
@@ -920,6 +974,7 @@ impl Program {
                     // FXC can retain unused semantics in ISGN. Generate
                     // only inputs declared in the instruction stream.
                     let declared = |c: &Channel| input[c.reg as usize] & c.mask() != 0;
+                    program.inputs.primitive = program.inputs.primitive.filter(declared);
                     program.inputs.front = program.inputs.front.filter(declared);
                     program.inputs.sample = program.inputs.sample.filter(declared);
                     return Some(program);
@@ -1067,7 +1122,10 @@ impl Program {
                         {
                             return None;
                         }
-                        if (vertex
+                        if operand == 0xb001 && vprim_declared && opcode == 54 {
+                            // MOV can copy vPrim directly to an output or temporary.
+                            s.kind = 7;
+                        } else if (vertex
                             || geometry && opcode == 54
                             || matches!(opcode, 14 | 46 | 61)
                             || stage == 0
@@ -1263,6 +1321,7 @@ impl Program {
     ) -> Registers {
         self.execute(
             [[input; 3]],
+            0,
             constants,
             buffers,
             texture,
@@ -1465,6 +1524,7 @@ impl Program {
     ) -> ShaderOutputs<4> {
         self.execute(
             input.each_ref().map(|pixel| [pixel; 3]),
+            0,
             constants,
             &[],
             texture,
@@ -1476,6 +1536,7 @@ impl Program {
     pub fn triangles(
         &self,
         input: &[Registers; 3],
+        primitive_id: u32,
         constants: &Registers,
         mut draw: impl FnMut([Registers; 3]) -> Option<()>,
     ) -> Option<()> {
@@ -1484,6 +1545,7 @@ impl Program {
         let mut result = Some(());
         self.execute(
             [input.each_ref()],
+            primitive_id,
             constants,
             &[],
             |_, _| [0.; 4],
@@ -1515,6 +1577,7 @@ impl Program {
     fn execute<const N: usize>(
         &self,
         input: [[&Registers; 3]; N],
+        primitive_id: u32,
         constants: &Registers,
         buffers: &[&[Vector]],
         texture: impl Fn(usize, TextureRead) -> Vector,
@@ -1546,6 +1609,7 @@ impl Program {
                 let const_a = match a.kind {
                     2 => Some(apply_source(constants[a.index as usize], a)),
                     6 => Some(apply_source(self.literals[a.index as usize], a)),
+                    7 => Some([f32::from_bits(primitive_id); 4]),
                     _ => None,
                 };
                 let const_b = match b.kind {

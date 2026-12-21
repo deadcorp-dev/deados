@@ -231,6 +231,7 @@ impl Batch {
                 position: vs.position,
                 layer: 0,
                 viewport_index: 0,
+                primitive_id: 0,
                 textures: &[None; program::GRAPHICS_SLOTS],
                 samplers: &s.samplers[0],
                 depth: Some((depth_desc.format, depth)),

@@ -155,6 +155,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_centroid.h"
 #include "d3d11_position.h"
 #include "d3d11_facing.h"
+#include "d3d11_primitive_id.h"
 #include "d3d11_frequency.h"
 #include "d3d11_shadow.h"
 #include "d3d11_cascades.h"

@@ -5,6 +5,7 @@ static void ten(ID3D10Device *d,bool newer) {
     centroid::ten(d);
     position_input::ten(d,newer);
     facing::ten(d,newer);
+    primitive_id::ten(d);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
@@ -44,7 +45,10 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         {{10.f/32,2.f/32,.25f,1},{1,0,0,1}},
         // Align the strip's perimeter with pixel centers for wireframe.
         {{2.5f/32,2.5f/32,.25f,1},{}}, {{10.5f/32,2.5f/32,.25f,1},{}},
-        {{2.5f/32,10.5f/32,.25f,1},{}}, {{10.5f/32,10.5f/32,.25f,1},{}}
+        {{2.5f/32,10.5f/32,.25f,1},{}}, {{10.5f/32,10.5f/32,.25f,1},{}},
+        // A second strip twelve pixels to the right of the first.
+        {{14.5f/32,2.5f/32,.25f,1},{}}, {{22.5f/32,2.5f/32,.25f,1},{}},
+        {{14.5f/32,10.5f/32,.25f,1},{}}, {{22.5f/32,10.5f/32,.25f,1},{}}
     };
     auto vb=make_buffer(d,vertices,sizeof(vertices),D3D11_BIND_VERTEX_BUFFER);
     UINT args[4]={};
@@ -80,11 +84,14 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
     bool testPosition=positions.init(shader);
     facing::Shaders faces;
     bool testFace=faces.init(shader);
+    ID3D11PixelShader *primitiveSample=nullptr;
+    check("primid_sample",shader(primitiveSample_code,sizeof(primitiveSample_code),&primitiveSample));
     if (ok) {
         c->IASetVertexBuffers(0,1,&vb,&sz,&zero);
         c->PSSetConstantBuffers(0,1,&cb);
         if (testPosition) positions.single(c,view,dst,back);
         if (testFace) faces.single(d,c,view,dst,back);
+        primitive_id::single(d,c,view,dst,back);
         c->PSSetShader(id,nullptr,0);
         c->ClearRenderTargetView(view,samples::black);
         c->Draw(3,0);
@@ -162,6 +169,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                 }
                 if (sample.Count==4 && !sample.Quality) {
                     if (testFace) faces.multisample(d,c,draw,read);
+                    if (primitiveSample) primitive_id::multisample(c,primitiveSample,draw,read);
                     if (mask) {
                         setMask(14);
                         draw(mask,0,7);
@@ -335,6 +343,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         c->ClearRenderTargetView(view,orange);
     }
     if (mask) mask->Release();
+    if (primitiveSample) primitiveSample->Release();
     if (perSample) perSample->Release();
     if (depthOnly) depthOnly->Release();
     if (selected) selected->Release();
