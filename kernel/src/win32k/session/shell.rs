@@ -58,7 +58,20 @@ impl Session<'_> {
         let w = self.host(None)?;
         self.window_rect(w.owner, w.id)
     }
-    /// The shell refresh message reserves a nonzero wParam for a
+    /// wParam 0x100 asks the registered shell for confirmation. No
+    /// shutdown privilege or power action is granted by this message.
+    pub fn power_button(&mut self) -> Result<(), Error> {
+        let w = self.host(None)?;
+        if self.queue[..self.queued].iter().flatten().any(|q| {
+            q.message.window == u64::from(w.id)
+                && q.message.message == self.shell.message
+                && q.message.wparam == 0x100
+        }) {
+            return Ok(());
+        }
+        self.send(w, self.shell.message, 0x100, 0, 0)
+    }
+    /// The shell refresh message reserves wParam 1 through 101 for a
     /// hardware brightness change (confirmed percentage plus one).
     pub fn brightness_changed(&mut self, level: u8) {
         if let Ok(host) = self.host(None) {
@@ -226,6 +239,10 @@ mod tests {
                 .unwrap();
             let client = super::super::tests::window(gui, 2, 20);
             gui.register_shell(1, bar, 0x8100).unwrap();
+            gui.power_button().unwrap();
+            gui.power_button().unwrap();
+            let m = gui.receive(1).unwrap();
+            assert_eq!((m.message, m.wparam, m.window), (0x8100, 0x100, u64::from(bar)));
             let image = [0x00445566; 256];
             assert_eq!(gui.task_icon(1, client), Ok(None));
             gui.set_caption_icon(2, client, Some(image)).unwrap();
@@ -259,6 +276,7 @@ mod tests {
             assert_eq!(gui.shell_selection(1).unwrap(), path);
             gui.destroy(1, bar).unwrap();
             assert!(gui.shell_selection(1).is_err());
+            assert!(gui.power_button().is_err());
         });
     }
 }

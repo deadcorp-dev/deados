@@ -62,6 +62,17 @@ impl Reading {
     }
 }
 
+pub(super) fn dsdt_address(fadt: &[u8]) -> Option<u64> {
+    if fadt.len() < 148 {
+        return None;
+    }
+    let mut address = u64::from_le_bytes(fadt[140..148].try_into().unwrap());
+    if address == 0 {
+        address = u64::from(u32::from_le_bytes(fadt[40..44].try_into().unwrap()));
+    }
+    (address != 0).then_some(address)
+}
+
 /// HP 161C, 68SCF F.22. Check the entire EC0 Device object (including
 /// PNP0C09, _CRS, ECRM and the field declarations). The rest of the DSDT
 /// contains boot-specific addresses. No AML methods are executed.
@@ -71,13 +82,11 @@ pub fn elitebook(fadt: &[u8], memory: &impl crate::drivers::acpi::Physical) -> b
     if fadt.len() < 148 || &fadt[..4] != b"FACP" || &fadt[10..24] != OEM {
         return false;
     }
-    let mut address = u64::from_le_bytes(fadt[140..148].try_into().unwrap());
-    if address == 0 {
-        address = u64::from(u32::from_le_bytes(fadt[40..44].try_into().unwrap()));
-    }
+    let Some(address) = dsdt_address(fadt) else {
+        return false;
+    };
     let mut bytes = [0; 256];
-    if address == 0
-        || memory.read(address, &mut bytes[..36]).is_err()
+    if memory.read(address, &mut bytes[..36]).is_err()
         || &bytes[..4] != b"DSDT"
         || &bytes[10..24] != OEM
     {

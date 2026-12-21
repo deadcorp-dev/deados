@@ -2705,8 +2705,10 @@ levels are unsupported.
 
 SetThreadExecutionState tracks continuous system and display requests per
 thread. One-shot requests reset idle timers. Exit releases outstanding
-requests, and explicit shutdown remains independent. This profile has no
-automatic suspend or display blanking policy. Away mode is unsupported.
+requests, and explicit shutdown remains independent. Display holds
+prevent idle blanking on the [supported Intel panel](../docs/HARDWARE.md#lid-screen-blanking-and-power-button).
+Closing the lid still blanks the panel. Automatic suspend and away
+mode are unsupported.
 InitializeSListHead initializes aligned 8-byte I386 and 16-byte AMD64
 headers. Push, pop and flush operate on the full header. Pop and flush
 serialize removals within a process to protect the next pointer during

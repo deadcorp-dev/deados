@@ -70,6 +70,28 @@ the focused window. Wide contacts are filtered as possible palms.
 Horizontal scrolling, pinch zoom and per-finger touch input are unsupported.
 See the [hardware observations and verification](audits/elitebook-touchpad.md).
 
+## Lid, screen blanking and power button
+
+On the HP EliteBook 8460p with BIOS 68SCF F.22, closing the lid
+turns off the native Intel panel backlight after two consecutive
+closed readings. Reopening restores the previous duty setting.
+The desktop keeps running. Closing the lid neither suspends nor
+locks the session. Basic display and external displays have no
+backlight control.
+
+The same panel blanks after ten minutes of display inactivity. Keyboard
+or pointer input wakes it while the lid is open. An application display
+request prevents idle blanking. Closing the lid takes precedence.
+
+A short power-button press opens **Shut Down DeadOS**. Choose **Cancel**
+to keep working or confirm the selected power action. Repeated presses
+do not confirm the action. The supported fixed-button profiles are the
+EliteBook and QEMU PC with matching firmware tables and ACPI handoff.
+Firmware retains control of the long-press override.
+
+See the [power controls verification](audits/power-controls.md) for
+the hardware checks and remaining physical tests.
+
 ## EliteBook battery and AC power
 
 The EliteBook 8460p power monitor is experimental. It requires the
@@ -86,7 +108,8 @@ a recognized battery provider the icon stays hidden.
 The monitor reads the adapter and presence bits directly. It can read
 capacity and charging state for one installed pack when the controller
 already selects it. It never writes the pack selector, runs AML methods,
-programs charge limits or changes ACPI mode. Two packs or a mismatched
+programs charge limits or changes ACPI mode. The fixed-button driver
+separately requests ACPI mode on supported systems. Two packs or a mismatched
 selector leave battery status unknown. Time estimates, dock power
 overrides and automated low-battery actions are unsupported.
 

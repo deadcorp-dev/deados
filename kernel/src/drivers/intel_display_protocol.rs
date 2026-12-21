@@ -125,6 +125,8 @@ pub struct Panel<R> {
     stolen: u32,
     timeout: u64,
     confirmed: Option<Image>,
+    // Register, original full dword and period, only for our own blank.
+    dimmed: Option<(u32, u32, u32)>,
 }
 
 impl<R: Registers> Panel<R> {
@@ -165,6 +167,7 @@ impl<R: Registers> Panel<R> {
             stolen,
             timeout: hz / 20,
             confirmed: Some(saved),
+            dimmed: None,
         };
         panel.validate()?;
         if panel.fault() || !panel.wait(400..750) || !panel.wait(1..160) {
@@ -248,9 +251,7 @@ impl<R: Registers> Panel<R> {
             }
             (CPU_DUTY, self.regs.read(CPU_DUTY))
         };
-        (1..=period)
-            .contains(&(value & 0xffff))
-            .then_some((register, value, period))
+        ((value & 0xffff) <= period).then_some((register, value, period))
     }
 
     fn wait(&self, lines: core::ops::Range<u32>) -> bool {
@@ -310,8 +311,51 @@ impl<R: Registers> Panel<R> {
 }
 
 impl<R: Registers> Miniport for Panel<R> {
+    fn set_blank(&mut self, blank: bool) -> Option<bool> {
+        if !blank && self.dimmed.is_none() {
+            return Some(true);
+        }
+        let Some(current @ (reg, value, period)) = self.backlight() else {
+            return Some(false);
+        };
+        let next = if blank {
+            if value & 0xffff == 0 {
+                // A zero inherited from firmware is never ours to restore.
+                return Some(self.dimmed.is_some());
+            }
+            value & 0xffff_0000
+        } else {
+            let (original, saved, frequency) = self.dimmed?;
+            if value & 0xffff != 0 {
+                // Firmware has already relit the panel. Keep its new level.
+                self.dimmed = None;
+                return Some(true);
+            }
+            if original != reg || period != frequency || value != saved & 0xffff_0000 {
+                return Some(false);
+            }
+            saved
+        };
+        if self.backlight() != Some(current) {
+            return Some(false);
+        }
+        if blank {
+            // Retain recovery state even if the first readback fails.
+            self.dimmed = Some(current);
+        }
+        self.regs.write(reg, next);
+        let confirmed = self.backlight() == Some((reg, next, period));
+        if confirmed && !blank {
+            self.dimmed = None;
+        }
+        Some(confirmed)
+    }
+
     fn brightness(&mut self, brighter: Option<bool>) -> Option<u8> {
         let (reg, before, period) = self.backlight()?;
+        if self.dimmed.is_some() || before & 0xffff == 0 {
+            return None;
+        }
         let percent = |value: u32| (((value & 0xffff) * 100 + period / 2) / period) as u8;
         let old = percent(before);
         let next = match brighter {

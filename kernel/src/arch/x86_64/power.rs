@@ -1,5 +1,7 @@
-//! Firmware reads at boot and final hardware writes after all native processes
-//! have been retired. No fixed emulator ACPI port is assumed.
+//! Firmware capture, fixed power events and final shutdown writes.
+//! No fixed emulator ACPI port is assumed.
+mod controls;
+pub(crate) use controls::Controls;
 use core::arch::asm;
 use deados_bootinfo::BootInfo;
 use deados_kernel::{

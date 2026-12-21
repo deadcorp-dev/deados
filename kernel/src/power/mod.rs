@@ -29,6 +29,7 @@ pub enum Error {
     Unsupported,
 }
 pub mod battery;
+pub mod buttons;
 mod execution;
 pub use execution::ExecutionState;
 

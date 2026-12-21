@@ -248,6 +248,59 @@ fn brightness_changes_only_the_active_duty_and_stops_with_the_head() {
 }
 
 #[test]
+fn blank_restores_exact_duty_across_mode_switches_and_shutdown() {
+    for override_pwm in [false, true] {
+        let m = Model::new(0);
+        let (duty, upper) = if override_pwm {
+            m.pwm.set(ENABLE | 1 << 30);
+            (&m.period, 648 << 16)
+        } else {
+            (&m.duty, 0)
+        };
+        duty.set(upper | 0x22a);
+        let mut h = Head::start(m.probe().unwrap(), firmware()).unwrap();
+        assert_eq!(h.set_blank(true), Some(true));
+        assert_eq!(duty.get(), upper);
+        assert_eq!(h.brightness(Some(true)), None);
+        assert_eq!(h.set_blank(true), Some(true));
+        assert_eq!(m.writes.get(), 1);
+        assert!(h.switch(PANEL));
+        assert_eq!(h.set_blank(false), Some(true));
+        assert_eq!(duty.get(), upper | 0x22a);
+        assert_eq!(h.set_blank(true), Some(true));
+        assert!(h.stop());
+        assert_eq!(duty.get(), upper | 0x22a);
+        assert_eq!(h.set_blank(true), None);
+    }
+}
+
+#[test]
+fn blank_retries_failed_writes_without_overwriting_firmware_changes() {
+    let m = Model::new(0);
+    let mut panel = m.probe().unwrap();
+    m.duty.set(0);
+    assert_eq!(panel.set_blank(true), Some(false));
+    assert_eq!(panel.set_blank(false), Some(true));
+    assert_eq!(m.writes.get(), 0);
+    m.duty.set(239);
+    m.discard.set(true);
+    assert_eq!(panel.set_blank(true), Some(false));
+    assert_eq!(panel.set_blank(true), Some(true));
+    m.period.set(600 << 16);
+    assert_eq!(panel.set_blank(false), Some(false));
+    assert_eq!(m.writes.get(), 2);
+    m.period.set(648 << 16);
+    m.discard.set(true);
+    assert_eq!(panel.set_blank(false), Some(false));
+    assert_eq!(panel.set_blank(false), Some(true));
+    assert_eq!(m.duty.get(), 239);
+    assert_eq!(panel.set_blank(true), Some(true));
+    m.duty.set(520);
+    assert_eq!(panel.set_blank(false), Some(true));
+    assert_eq!(m.duty.get(), 520);
+}
+
+#[test]
 fn brightness_refuses_invalid_or_inactive_pwm() {
     for bad in [
         (PCH_PWM, 0),

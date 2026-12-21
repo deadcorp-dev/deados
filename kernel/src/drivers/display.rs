@@ -28,6 +28,12 @@ impl Miniport for Port {
             _ => None,
         }
     }
+    fn set_blank(&mut self, blank: bool) -> Option<bool> {
+        match self {
+            Self::Intel(panel) => panel.set_blank(blank),
+            _ => None,
+        }
+    }
     fn adapter(&self) -> Adapter {
         match self {
             Self::Virtio(port) => Adapter {
@@ -102,6 +108,10 @@ pub(crate) struct Display {
 }
 
 impl Display {
+    pub(crate) fn set_blank(&mut self, blank: bool) -> Option<bool> {
+        self.head.set_blank(blank)
+    }
+
     pub(crate) fn brightness(&mut self, brighter: Option<bool>) -> Option<u8> {
         self.head.brightness(brighter)
     }

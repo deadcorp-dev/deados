@@ -175,6 +175,17 @@ unsafe extern "system" fn dialog(
 
 /// Ask for a choice, then perform it only after explicit confirmation.
 pub fn ask() {
+    // The modal message loop can dispatch another hardware press or Start
+    // menu command. Keep only one confirmation dialog alive.
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if !ACTIVE.swap(true, Ordering::Relaxed) {
+        confirm();
+        ACTIVE.store(false, Ordering::Relaxed);
+    }
+}
+
+fn confirm() {
     use win32::text::wide;
     const TITLE: [u16; 16] = wide("Shut Down DeadOS");
     const QUESTION: [u16; 37] = wide("&What do you want the computer to do?");

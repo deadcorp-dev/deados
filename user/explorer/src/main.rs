@@ -174,6 +174,12 @@ unsafe extern "system" fn taskbar(
 ) -> isize {
     unsafe {
         match message {
+            TRAY_CHANGED if wparam == 0x100 => {
+                network::close();
+                speaker::panel::close();
+                shutdown::ask();
+                0
+            }
             TRAY_CHANGED => {
                 if (1..=101).contains(&wparam) {
                     show_level(window, "Brightness", Some((wparam - 1) as u8));

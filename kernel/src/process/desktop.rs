@@ -410,6 +410,7 @@ pub(crate) struct World {
     prefer_primary: bool,
     address_wait_order: u64,
     power: Manager,
+    power_controls: arch::power::Controls,
     sleep: Option<SleepState>,
 }
 static mut WORLD: MaybeUninit<World> = MaybeUninit::uninit();
@@ -541,6 +542,7 @@ pub(crate) unsafe fn run(
     let battery = crate::drivers::elitebook::Monitor::start(devices.elitebook_lpc, firmware, boot);
     bootlog::line(format_args!("deados: boot: calibrating platform clock"));
     let clock = Clock::new().expect("platform time owner");
+    let power_controls = arch::power::Controls::start(firmware, boot, battery.is_some(), sleep, &clock);
     let boot_version = crate::init::environment::version(&registry);
     let physical_pages = memory.ram_pages() as u64;
     let cpu = core::arch::x86_64::__cpuid(1);
@@ -718,6 +720,7 @@ pub(crate) unsafe fn run(
         prefer_primary: true,
         address_wait_order: 0,
         power: Manager::default(),
+        power_controls,
         sleep,
     };
     let pointer = (&raw mut WORLD).cast::<World>();
@@ -3032,6 +3035,7 @@ impl World {
         if self.power.begin(&token, action).is_err() {
             return 0xc0000061;
         }
+        self.power_controls.stop();
         let _ = writeln!(
             Serial::emergency(),
             "deados: shutdown authorized action={raw}"
@@ -3234,6 +3238,9 @@ impl World {
         let now = self.clock.milliseconds();
         if self.last_input_poll != Some(now) {
             self.last_input_poll = self.poll_input().then_some(now);
+        }
+        if self.power_controls.poll(now, &mut self.power, &mut self.display) {
+            let _ = self.gui.power_button();
         }
         self.pump_storage_and_waits();
         #[cfg(feature = "virgl-profile")]

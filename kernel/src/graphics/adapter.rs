@@ -80,6 +80,10 @@ pub trait Miniport {
     fn brightness(&mut self, _step: Option<bool>) -> Option<u8> {
         None
     }
+    /// None means no controllable panel. Some(false) requests a retry.
+    fn set_blank(&mut self, _blank: bool) -> Option<bool> {
+        None
+    }
     fn mode(&self, index: usize) -> Option<Layout>;
     /// The desktop can live in RAM at a different size from scanout.
     fn target(&self, source: Layout) -> Layout {
@@ -343,6 +347,11 @@ impl<M: Miniport> Head<M> {
         self.port.brightness(brighter)
     }
 
+    pub fn set_blank(&mut self, blank: bool) -> Option<bool> {
+        self.registry.path?;
+        self.port.set_blank(blank)
+    }
+
     pub fn current(&self) -> Layout {
         self.current
     }
@@ -404,9 +413,10 @@ impl<M: Miniport> Head<M> {
     }
 
     pub fn stop(&mut self) -> bool {
+        let visible = self.set_blank(false) != Some(false);
         let restored = self.switch(self.boot.dimensions());
         self.registry.shutdown();
-        restored
+        restored && visible
     }
 }
 
