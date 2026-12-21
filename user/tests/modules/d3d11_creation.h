@@ -83,7 +83,115 @@ static void grid(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *chain)
     if (ps) ps->Release();
 }
 
+static IDXGIAdapter1 *software_adapter(IDXGIFactory1 *factory) {
+    IDXGIAdapter1 *a = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i,&a) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 desc;
+        if (a->GetDesc1(&desc) == S_OK && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) return a;
+        a->Release();
+    }
+    return nullptr;
+}
+
+static void negotiation(DXGI_SWAP_CHAIN_DESC sd, UINT flags) {
+    const auto warp = D3D_DRIVER_TYPE_WARP;
+    const auto selected = D3D_DRIVER_TYPE_UNKNOWN;
+    const UINT sdk = D3D11_SDK_VERSION;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,D3D_FEATURE_LEVEL_9_3,D3D_FEATURE_LEVEL_9_2,D3D_FEATURE_LEVEL_9_1};
+    D3D_FEATURE_LEVEL best = {}, got = {};
+    HRESULT hr = D3D11CreateDevice(nullptr,warp,nullptr,flags,levels,6,sdk,nullptr,&best,nullptr);
+    check("default_explicit", hr == S_FALSE && (best == levels[0] || best == levels[1]));
+    hr = D3D11CreateDevice(nullptr,warp,nullptr,flags,nullptr,0,sdk,nullptr,&got,nullptr);
+    check("default_query", hr == S_FALSE && got == best);
+    ID3D11Device *d = nullptr;
+    hr = D3D11CreateDevice(nullptr,warp,nullptr,flags,nullptr,0,sdk,&d,&got,nullptr);
+    if (check("default_device", hr == S_OK && d && got == best && d->GetFeatureLevel() == best)) {
+        IDXGIDevice *dx = nullptr;
+        IDXGIAdapter *adapter = nullptr;
+        IDXGIAdapter1 *a = nullptr;
+        DXGI_ADAPTER_DESC1 desc;
+        check("default_render_adapter", d->QueryInterface(IID_PPV_ARGS(&dx)) == S_OK && dx
+            && dx->GetAdapter(&adapter) == S_OK && adapter
+            && adapter->QueryInterface(IID_PPV_ARGS(&a)) == S_OK && a
+            && a->GetDesc1(&desc) == S_OK && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE));
+        if (a) a->Release();
+        if (adapter) adapter->Release();
+        if (dx) dx->Release();
+    }
+    if (d) check("default_release", d->Release() == 0);
+    d = nullptr;
+    got = levels[1];
+    hr = D3D11CreateDevice(nullptr,warp,nullptr,flags,levels,0,sdk,&d,&got,nullptr);
+    check("default_empty", hr == DXGI_ERROR_UNSUPPORTED && !d && !got);
+    got = levels[1];
+    hr = D3D11CreateDevice(nullptr,warp,nullptr,flags,nullptr,1,sdk,&d,&got,nullptr);
+    check("default_bad_count", hr == E_INVALIDARG && !d && !got);
+    const D3D_FEATURE_LEVEL bad[] = {levels[1],(D3D_FEATURE_LEVEL)0xdead};
+    hr = D3D11CreateDevice(nullptr,warp,nullptr,flags,bad,2,sdk,&d,&got,nullptr);
+    check("default_bad_level", hr == E_INVALIDARG && !d && !got);
+    if (d) d->Release();
+    d = nullptr;
+    hr = D3D11CreateDevice(nullptr,selected,nullptr,flags,levels+1,1,sdk,&d,&got,nullptr);
+    check("adapter_required", hr == E_INVALIDARG && !d && !got);
+    if (d) d->Release();
+    d = nullptr;
+
+    IDXGIFactory1 *factory = nullptr;
+    if (!check("adapter_factory", CreateDXGIFactory1(IID_PPV_ARGS(&factory)) == S_OK && factory)) return;
+    IDXGIAdapter1 *a = software_adapter(factory);
+    if (!check("adapter_software", a != nullptr)) {
+        factory->Release();
+        return;
+    }
+    hr = D3D11CreateDevice(a,warp,nullptr,flags,levels+1,1,sdk,&d,&got,nullptr);
+    check("adapter_bad_driver", hr == E_INVALIDARG && !d && !got);
+    hr = D3D11CreateDevice(a,selected,nullptr,flags,levels+2,1,sdk,nullptr,&got,nullptr);
+    check("adapter_query", hr == S_FALSE && got == levels[2]);
+    IDXGISwapChain *chain = nullptr;
+    DXGI_SWAP_CHAIN_DESC invalid = sd;
+    invalid.BufferCount = 0;
+    hr = D3D11CreateDeviceAndSwapChain(a,selected,nullptr,flags,levels+1,1,sdk,
+                                       &invalid,&chain,&d,&got,nullptr);
+    check("adapter_rollback", hr == DXGI_ERROR_INVALID_CALL && !chain && !d);
+    hr = D3D11CreateDeviceAndSwapChain(a,selected,nullptr,flags,nullptr,0,sdk,
+                                       &sd,&chain,&d,&got,nullptr);
+    if (check("adapter_create", hr == S_OK && d && chain && got == best && d->GetFeatureLevel() == best)) {
+        IDXGIFactory1 *parent = nullptr;
+        check("adapter_chain_factory", chain->GetParent(IID_PPV_ARGS(&parent)) == S_OK && parent == factory);
+        if (parent) parent->Release();
+        IDXGIDevice *dx = nullptr;
+        if (check("adapter_dxgi", chain->GetDevice(IID_PPV_ARGS(&dx)) == S_OK && dx)) {
+            chain->Release();
+            chain = nullptr;
+            d->Release();
+            ID3D11Device *back = nullptr;
+            check("adapter_device", dx->QueryInterface(IID_PPV_ARGS(&back)) == S_OK && back == d);
+            d = nullptr;
+            IUnknown *u = nullptr, *v = nullptr;
+            check("adapter_identity", back && back->QueryInterface(IID_PPV_ARGS(&u)) == S_OK && u
+                && dx->QueryInterface(IID_PPV_ARGS(&v)) == S_OK && v == u);
+            if (v) v->Release();
+            if (u) u->Release();
+            if (back) back->Release();
+            IDXGIAdapter *same = nullptr, *owner = nullptr;
+            check("adapter_retained", dx->GetAdapter(&same) == S_OK && same == a);
+            a->Release();
+            a = nullptr;
+            check("adapter_parent", dx->GetParent(IID_PPV_ARGS(&owner)) == S_OK && owner == same);
+            check("adapter_release", dx->Release() == 0);
+            if (owner) owner->Release();
+            if (same) same->Release();
+        }
+    }
+    if (chain) chain->Release();
+    if (d) d->Release();
+    if (a) a->Release();
+    factory->Release();
+}
+
 static void run(DXGI_SWAP_CHAIN_DESC sd, UINT flags) {
+    negotiation(sd,flags);
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_0,D3D_FEATURE_LEVEL_10_1};
     D3D_FEATURE_LEVEL got = {};
     auto warp = D3D_DRIVER_TYPE_WARP;

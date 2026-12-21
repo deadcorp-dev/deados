@@ -38,16 +38,21 @@ def d3d9_shaders(work, fxc):
             data = blob.read_bytes()
             words = ", ".join(hex(int.from_bytes(data[i:i+4], "little")) for i in range(0, len(data), 4))
             header.write(f"static const DWORD {entry}_code[] = {{{words}}};\n")
+    abi = work / "libdeados_abi.rlib"
+    subprocess.run(["rustc", "--edition", "2024", "--crate-name", "deados_abi",
+                    "--crate-type=rlib", "-O", "crates/abi/src/lib.rs", "-o", abi],
+                   cwd=ROOT, check=True)
     softgl = work / "libdeados_softgl.rlib"
     subprocess.run(["rustc", "--edition", "2024", "--crate-name", "deados_softgl",
-                    "--crate-type=rlib", "-O", "user/softgl/src/lib.rs", "-o", softgl],
+                    "--crate-type=rlib", "-O", "user/softgl/src/lib.rs", "-o", softgl,
+                    "--extern", f"deados_abi={abi}"],
                    cwd=ROOT, check=True)
     checks = work / "d3d9-program-tests.exe"
     env = dict(os.environ, DEADOS_DUAL=str(work / "dual.bin"), DEADOS_PAIRED=str(work / "paired.bin"),
                DEADOS_TINTED=str(work / "tinted.bin"), DEADOS_PROJECTED=str(work / "projected.bin"),
                DEADOS_POSITION=str(work / "position.bin"), DEADOS_INSTANCED=str(work / "instanced.bin"))
     subprocess.run(["rustc", "--edition", "2024", "--test", "user/tests/modules/d3d9_program.rs",
-                    "--extern", f"deados_softgl={softgl}",
+                    "--extern", f"deados_softgl={softgl}", "-L", f"dependency={work}",
                     "-o", checks], env=env, cwd=ROOT, check=True)
     subprocess.run([checks], cwd=ROOT, check=True)
     return softgl
@@ -143,7 +148,8 @@ def compile_probe(tree, *, modern_only=False):
                DEADOS_CONVERT=str(tree.parent / "convert.dxbc"), DEADOS_PROJECT=str(tree.parent / "project.dxbc"),
                DEADOS_ROUNDING=str(tree.parent / "rounding.dxbc"), DEADOS_BARS=str(tree.parent / "bars.dxbc"))
     subprocess.run(["rustc", "--edition", "2024", "--test", "user/tests/modules/d3d11_program.rs",
-                    "--extern", f"deados_softgl={softgl}", "-o", checks], env=env, cwd=ROOT, check=True)
+                    "--extern", f"deados_softgl={softgl}", "-L", f"dependency={tree.parent}",
+                    "-o", checks], env=env, cwd=ROOT, check=True)
     subprocess.run([checks], cwd=ROOT, check=True)
     exe = tree / "d3d.exe"
     subprocess.run([

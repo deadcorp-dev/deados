@@ -4649,15 +4649,23 @@ and 11 device requests return `DXGI_ERROR_UNSUPPORTED`. See the
 #### Direct3D 10 and 11 devices
 
 The standard x64 runtime includes a single-threaded CPU test device.
-For `D3D11CreateDevice` and `D3D11CreateDeviceAndSwapChain`, pass a null
-adapter and software module, the WARP driver type, SDK 7,
-`D3D11_CREATE_DEVICE_SINGLETHREADED` and an explicit feature-level list.
-Both functions select the first supported test profile (10_0 or 10_1).
-The 10_0 profile accepts
-Shader Model 4.0 bytecode and rejects 4.1. BGRA support is the only
-optional creation flag. The combined entry point can return a context
-alone or create a device and its windowed chain together. A failed
-chain creation leaves the object outputs null.
+For `D3D11CreateDevice` and `D3D11CreateDeviceAndSwapChain`, pass SDK 7,
+a null software module and `D3D11_CREATE_DEVICE_SINGLETHREADED`. BGRA support
+is the only optional creation flag. Select the CPU device with either
+a null adapter and `D3D_DRIVER_TYPE_WARP` or the enumerated software
+adapter and `D3D_DRIVER_TYPE_UNKNOWN`. Display-only adapters remain unsupported.
+
+A null level list with count zero selects 10_1. Explicit lists select
+the first supported test profile in caller order (10_0 or 10_1).
+The 10_0 profile accepts Shader Model 4.0 bytecode and rejects 4.1.
+The combined entry point can return a context alone or create a device
+and its windowed chain together. A failed chain creation leaves the
+object outputs null.
+
+The D3D11 device exposes `IDXGIDevice` for `GetAdapter` and `GetParent`.
+The combined entry point uses the selected adapter's factory for the chain.
+DXGI surface creation, residency queries, GPU thread priorities, private
+data storage and later DXGI device interfaces remain unsupported.
 The device does not implement a full feature level or run Microsoft WARP.
 The optional `reference-coverage` and `gen6-coverage` builds are for
 private test images.

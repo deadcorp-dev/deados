@@ -23,8 +23,10 @@ Gen6 tiles.
    covers immediate-context ownership, buffers and textures, readback,
    render-target views and clears, presentation and resize. The
    [combined creation probe](audits/d3d11.md#device-and-swap-chain-creation)
-   tests D3D11 profile selection, 10_0 rendering and compute. Extend it to
-   explicit adapter selection, additional views, subresources and formats.
+   tests D3D11 profile selection, 10_0 rendering and compute. The
+   [adapter checks](audits/d3d11.md#d3d11-software-adapter-selection) cover
+   the default feature list and explicit software adapter selection.
+   Extend the probes to additional views, subresources and formats.
    The standard x64 runtime includes the CPU test device. Keep its
    documented subset explicit until it supports a complete feature level.
    The [D3D9 checks](audits/d3d11.md#direct3d-9-depth-and-indexed-draws)

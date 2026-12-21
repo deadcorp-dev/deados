@@ -171,7 +171,7 @@ pub(super) unsafe extern "system" fn swap_device(
     id: *const Guid,
     out: *mut *mut Device,
 ) -> i32 {
-    unsafe { query((*c).device, id, out) }
+    unsafe { device_query((*c).device, id, out) }
 }
 pub(super) unsafe extern "system" fn get_buffer(
     c: *mut Chain,

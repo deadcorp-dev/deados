@@ -1,5 +1,5 @@
 //! DXGI 1.1 adapter discovery. The boot graphics registry has stable LUIDs
-//! and no hotplug. Device creation remains separate from adapter enumeration.
+//! and no hotplug. D3D11 can bind the software render adapter on x64.
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod d3d11;
 use crate::{d3dkmt::call, guid};

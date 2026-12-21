@@ -121,6 +121,7 @@ unsafe fn create(
             return unsafe {
                 create_device(
                     api,
+                    adapter,
                     flags,
                     level,
                     desc,

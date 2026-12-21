@@ -97,13 +97,13 @@ unsafe extern "system" fn reject5(
     }
     UNSUPPORTED
 }
-unsafe extern "system" fn unsupported2(_: usize, _: usize) -> i32 {
+pub(super) unsafe extern "system" fn unsupported2(_: usize, _: usize) -> i32 {
     UNSUPPORTED
 }
 unsafe extern "system" fn unsupported3(_: usize, _: usize, _: usize) -> i32 {
     UNSUPPORTED
 }
-unsafe extern "system" fn unsupported4(_: usize, _: usize, _: usize, _: usize) -> i32 {
+pub(super) unsafe extern "system" fn unsupported4(_: usize, _: usize, _: usize, _: usize) -> i32 {
     UNSUPPORTED
 }
 unsafe extern "system" fn unsupported10(
@@ -122,7 +122,7 @@ unsafe extern "system" fn unsupported10(
 }
 
 pub(super) static DEVICE_TABLE: [Method; 43] = [
-    Method(query::<Device> as _),       // QueryInterface
+    Method(device_query as _),          // QueryInterface
     Method(add::<Device> as _),         // AddRef
     Method(release::<Device> as _),     // Release
     Method(buffer as _),                // CreateBuffer

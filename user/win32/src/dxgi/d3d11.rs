@@ -9,6 +9,8 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+mod adapter;
+use adapter::{DxgiDevice, device_query};
 mod pipeline;
 mod program;
 use pipeline::*;
@@ -117,6 +119,7 @@ const TEN_DEVICE1: Guid = guid(0x9b7e4c8f_342c_4106_a19f_4f2704f689f0);
 struct Device {
     table: *const Method,
     refs: AtomicU32,
+    dxgi: DxgiDevice,
     flags: u32,
     api: Api,
     level: u32,
@@ -182,6 +185,7 @@ impl Interface for Immediate {
 
 pub(crate) unsafe fn create_device(
     api: Api,
+    adapter: Handle,
     flags: u32,
     selected: u32,
     desc: *const c_void,
@@ -196,6 +200,10 @@ pub(crate) unsafe fn create_device(
     if !swap.is_null() && desc.is_null() {
         return ARG;
     }
+    let dxgi = match unsafe { DxgiDevice::new(api, adapter) } {
+        Ok(dxgi) => dxgi,
+        Err(hr) => return hr,
+    };
     if device.is_null() && context.is_null() && swap.is_null() {
         if !level.is_null() {
             unsafe { level.write(selected) };
@@ -204,6 +212,7 @@ pub(crate) unsafe fn create_device(
     }
     let d = allocate(Device {
         api,
+        dxgi,
         table: if api == Api::Eleven {
             DEVICE_TABLE.as_ptr()
         } else {
@@ -235,11 +244,12 @@ pub(crate) unsafe fn create_device(
     }
     unsafe {
         (*d).context.device = d;
+        (*d).dxgi.device = d;
         // Hold the only external device reference until the chain and its
         // back buffer have been created. Publish no partial result on failure.
         if !swap.is_null() {
             let mut factory = ptr::null_mut();
-            let mut hr = super::CreateDXGIFactory1(&super::FACTORY1, &mut factory);
+            let mut hr = (*d).dxgi.factory(&mut factory);
             if hr == 0 {
                 hr = create_swap(factory, d.cast(), desc.cast(), swap.cast());
                 super::release(factory);
