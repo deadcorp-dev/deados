@@ -7,7 +7,10 @@ mod arithmetic;
 mod compute;
 #[path = "program/loops.rs"]
 mod loops;
-use arithmetic::{Modifier, compare, dot, dot_mask, integer, min_max, root, rounding, saturate};
+use arithmetic::{
+    Modifier, compare, dot, dot_mask, integer, integer_mad, integer_pair, min_max, root, rounding,
+    saturate,
+};
 pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -352,6 +355,10 @@ struct Instruction {
     destination: Destination,
     mask: u8,
     index: u8,
+    // IMUL, UMUL and UDIV keep the first live destination above. If both
+    // are live they share the write mask and must name distinct registers.
+    second: Option<(Destination, u8)>,
+    discard_first: bool,
     src: [Source; 3],
     // Relative first index of a geometry shader MOV source.
     vertex_index: Option<Channel>,
@@ -362,6 +369,14 @@ struct Instruction {
     resource_swizzle: u8,
     resinfo_mode: u8,
     offset: [i8; 2],
+}
+
+impl Instruction {
+    fn targets(&self) -> impl Iterator<Item = (Destination, usize)> {
+        core::iter::once((self.destination, self.index))
+            .chain(self.second)
+            .map(|(kind, index)| (kind, usize::from(index)))
+    }
 }
 
 const CODE_LIMIT: usize = 32;
@@ -882,6 +897,7 @@ impl Program {
             let float_comparison = matches!(opcode, 24 | 29 | 49 | 57);
             let comparison = float_comparison || matches!(opcode, 32..=34 | 39 | 79 | 80);
             let bitwise = matches!(opcode, 1 | 41 | 42 | 59 | 60 | 85 | 87);
+            let arithmetic = matches!(opcode, 30 | 35..=38 | 40 | 78 | 81..=84);
             let saturatable = matches!(opcode, 15..=17 | 26 | 51 | 52 | 64..=68 | 75);
             if flags != 0
                 && !(saturatable && flags == 4)
@@ -1181,8 +1197,10 @@ impl Program {
                     });
                     // Even an exit at the top can see writes from a previous pass.
                     for ins in &program.code[body..program.length] {
-                        if ins.destination == Destination::Temp {
-                            writes.varying[ins.index as usize] |= ins.mask;
+                        for (kind, reg) in ins.targets() {
+                            if kind == Destination::Temp {
+                                writes.varying[reg] |= ins.mask;
+                            }
                         }
                     }
                     varying_flow = block.outer_varying || varying_return;
@@ -1373,11 +1391,7 @@ impl Program {
                 | 28
                 | 29
                 | 30
-                | 32..=34
-                | 39
-                | 41
-                | 42
-                | 43
+                | 32..=43
                 | 45
                 | 46
                 | 49
@@ -1392,11 +1406,7 @@ impl Program {
                 | 60
                 | 61
                 | 64..=75
-                | 79
-                | 80
-                | 85
-                | 86
-                | 87
+                | 78..=87
                 | 111 => {
                     if stage != 0 && matches!(opcode, 11 | 12 | 69 | 70 | 73 | 74) {
                         return None;
@@ -1406,22 +1416,25 @@ impl Program {
                     {
                         return None;
                     }
-                    let dest = args.next()?;
-                    let (destination, r, mask) = if dest == 0xf001 {
-                        if !coverage_declared
-                            || !(comparison || bitwise || matches!(opcode, 54 | 55))
-                        {
-                            return None;
+                    let target = |dest: u32, args: &mut Tokens<'_>| {
+                        if dest == 0xf001 {
+                            return (coverage_declared
+                                && (comparison
+                                    || bitwise
+                                    || arithmetic
+                                    || matches!(opcode, 54 | 55)))
+                            .then_some((Destination::Coverage, 0, 1));
                         }
-                        (Destination::Coverage, 0, 1)
-                    } else if dest == 0xc001 {
-                        if !depth_declared
-                            || !matches!(opcode, 0 | 14..=17 | 26 | 43 | 50..=52 | 54..=56 | 64..=68 | 75 | 86)
-                        {
-                            return None;
+                        if dest == 0xc001 {
+                            let allowed = matches!(opcode,
+                                0 | 14..=17 | 26 | 43 | 50..=52 | 54..=56 | 64..=68 | 75 | 86
+                            );
+                            return (depth_declared && allowed).then_some((
+                                Destination::Depth,
+                                0,
+                                1,
+                            ));
                         }
-                        (Destination::Depth, 0, 1)
-                    } else {
                         let r = args.register()?;
                         let mask = ((dest >> 4) & 15) as u8;
                         if mask == 0 {
@@ -1432,12 +1445,30 @@ impl Program {
                             0x100002 if r < temps => Destination::Temp,
                             _ => return None,
                         };
-                        (destination, r, mask)
+                        Some((destination, r, mask))
                     };
+                    let dual = matches!(opcode, 38 | 78 | 81);
+                    let mut dest = args.next()?;
+                    let discard_first = dual && dest == 0xd000;
+                    if discard_first {
+                        dest = args.next()?;
+                    }
+                    let (destination, r, mask) = target(dest, &mut args)?;
+                    let mut second = None;
+                    if dual && !discard_first {
+                        let other = args.next()?;
+                        if other != 0xd000 {
+                            let (kind, reg, other_mask) = target(other, &mut args)?;
+                            if mask != other_mask || (kind, reg) == (destination, r) {
+                                return None;
+                            }
+                            second = Some((kind, reg as u8));
+                        }
+                    }
                     if geometry
                         && destination == Destination::Output
                         && mask != 15
-                        && !(saturatable || comparison || bitwise || opcode == 55)
+                        && !(saturatable || comparison || bitwise || arithmetic || opcode == 55)
                         && program.outputs.values[r].is_some()
                     {
                         return None;
@@ -1446,13 +1477,27 @@ impl Program {
                     instr.op = opcode as u8;
                     instr.index = r as u8;
                     instr.destination = destination;
+                    instr.second = second;
+                    instr.discard_first = discard_first;
                     instr.mask = mask;
                     instr.saturate = saturatable && flags == 4;
                     instr.offset = offset;
                     let sources = match opcode {
                         111 => 0,
-                        11 | 12 | 26..=28 | 43 | 45 | 54 | 59 | 61 | 64..=72 | 74 | 75 | 86 => 1,
-                        50 | 55 | 73 => 3,
+                        11
+                        | 12
+                        | 26..=28
+                        | 40
+                        | 43
+                        | 45
+                        | 54
+                        | 59
+                        | 61
+                        | 64..=72
+                        | 74
+                        | 75
+                        | 86 => 1,
+                        35 | 50 | 55 | 73 | 82 => 3,
                         _ => 2,
                     };
                     let read_mask = match opcode {
@@ -1508,7 +1553,8 @@ impl Program {
                     };
                     for (i, s) in instr.src[..sources].iter_mut().enumerate() {
                         let mut operand = args.next()?;
-                        if matches!(destination, Destination::Coverage | Destination::Depth)
+                        if (matches!(destination, Destination::Coverage | Destination::Depth)
+                            || matches!(second, Some((Destination::Coverage, _))))
                             && !matches!(opcode, 15..=17)
                             && operand != 0x4001
                             && operand & 15 != 10
@@ -1516,15 +1562,20 @@ impl Program {
                             return None;
                         }
                         if operand & 0x80000000 != 0 {
-                            s.modifier = Modifier::float(args.next()?)?;
-                            // MOVC tests the unmodified bits of its first source.
-                            let allowed = match opcode {
-                                55 => i != 0,
-                                0 | 50 | 54 | 56 => !geometry && s.modifier == Modifier::Neg,
-                                _ => saturatable || float_comparison,
-                            };
-                            if !allowed {
-                                return None;
+                            let modifier = args.next()?;
+                            if matches!(opcode, 30 | 35..=38) && modifier == 0x41 {
+                                s.modifier = Modifier::IntegerNeg;
+                            } else {
+                                s.modifier = Modifier::float(modifier)?;
+                                // MOVC tests the unmodified bits of its first source.
+                                let allowed = match opcode {
+                                    55 => i != 0,
+                                    0 | 50 | 54 | 56 => !geometry && s.modifier == Modifier::Neg,
+                                    _ => saturatable || float_comparison,
+                                };
+                                if !allowed {
+                                    return None;
+                                }
                             }
                             operand &= 0x7fffffff;
                         }
@@ -1542,7 +1593,8 @@ impl Program {
                             s.kind = 7;
                         } else if (vertex
                             || geometry && matches!(opcode, 54 | 55)
-                            || matches!(opcode, 27 | 28 | 30)
+                            || matches!(opcode, 27 | 28)
+                            || arithmetic
                             || destination == Destination::Depth
                             || saturatable
                             || comparison
@@ -1704,25 +1756,27 @@ impl Program {
                     {
                         return None;
                     }
-                    match destination {
-                        Destination::Coverage => writes.coverage = true,
-                        Destination::Depth => writes.depth = true,
-                        Destination::Output => writes.outputs[r] |= mask,
-                        Destination::Temp => {
-                            if stage == 0 {
-                                let varying = varying_flow
-                                    || instr.src[..sources]
-                                        .iter()
-                                        .any(|&s| writes.varies(s, read_mask, &program.inputs))
-                                    || matches!(opcode, 70..=72 | 74)
-                                        && writes.varies(instr.src[1], 1, &program.inputs)
-                                    || matches!(opcode, 46 | 69..=74)
-                                        && program.arrays & (1u128 << instr.resource) != 0
-                                        && writes.varies(instr.src[0], 4, &program.inputs);
+                    // Both results depend on the same pre-write source registers.
+                    let varying = stage == 0
+                        && (varying_flow
+                            || instr.src[..sources]
+                                .iter()
+                                .any(|&s| writes.varies(s, read_mask, &program.inputs))
+                            || matches!(opcode, 70..=72 | 74)
+                                && writes.varies(instr.src[1], 1, &program.inputs)
+                            || matches!(opcode, 46 | 69..=74)
+                                && program.arrays & (1u128 << instr.resource) != 0
+                                && writes.varies(instr.src[0], 4, &program.inputs));
+                    for (kind, r) in instr.targets() {
+                        match kind {
+                            Destination::Coverage => writes.coverage = true,
+                            Destination::Depth => writes.depth = true,
+                            Destination::Output => writes.outputs[r] |= mask,
+                            Destination::Temp => {
                                 writes.varying[r] =
                                     (writes.varying[r] & !mask) | if varying { mask } else { 0 };
+                                writes.temps[r] |= mask;
                             }
-                            writes.temps[r] |= mask;
                         }
                     }
                     program.length += 1;
@@ -2129,8 +2183,8 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14..=17 | 24 | 26..=30 | 32..=34 | 39 | 41..=43 | 49..=52 | 54..=57
-                    | 59 | 60 | 64..=68 | 75 | 79 | 80 | 85..=87
+                0 | 1 | 14..=17 | 24 | 26..=30 | 32..=43 | 49..=52 | 54..=57
+                    | 59 | 60 | 64..=68 | 75 | 78..=87
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
                     (2, _) => Some(apply_source(constants[a.index as usize], a)),
@@ -2179,6 +2233,7 @@ impl Program {
                             v
                         }
                     };
+                    let mut second = [0.; 4];
                     let value = match op {
                         54 => load(a, const_a),
                         55 => {
@@ -2227,7 +2282,37 @@ impl Program {
                             load(a, const_a).map(|v| finish(root(u32::from(op), v.to_bits())))
                         }
                         1 => vand(load(a, const_a), load(b, const_b)),
-                        30 | 32..=34 | 39 | 41 | 42 | 60 | 79 | 80 | 85 | 87 => {
+                        35 | 82 => {
+                            let left = load(a, const_a);
+                            let right = load(b, const_b);
+                            let add = load(c, const_c);
+                            core::array::from_fn(|i| {
+                                f32::from_bits(integer_mad(
+                                    left[i].to_bits(),
+                                    right[i].to_bits(),
+                                    add[i].to_bits(),
+                                ))
+                            })
+                        }
+                        38 | 78 | 81 => {
+                            let left = load(a, const_a);
+                            let right = load(b, const_b);
+                            core::array::from_fn(|i| {
+                                let (first, other) = integer_pair(
+                                    u32::from(op),
+                                    left[i].to_bits(),
+                                    right[i].to_bits(),
+                                );
+                                second[i] = f32::from_bits(other);
+                                if instr.discard_first {
+                                    second[i]
+                                } else {
+                                    f32::from_bits(first)
+                                }
+                            })
+                        }
+                        40 => load(a, const_a).map(|v| f32::from_bits(v.to_bits().wrapping_neg())),
+                        30 | 32..=34 | 36 | 37 | 39 | 41 | 42 | 60 | 79 | 80 | 83..=85 | 87 => {
                             let left = load(a, const_a);
                             let right = load(b, const_b);
                             core::array::from_fn(|i| {
@@ -2260,19 +2345,17 @@ impl Program {
                             ]
                         }
                     };
-                    let dst = match instr.destination {
-                        Destination::Coverage => {
-                            coverage[pixel] = value[0].to_bits();
-                            continue;
-                        }
-                        Destination::Depth => {
-                            depth[pixel] = value[0];
-                            continue;
-                        }
-                        Destination::Output => &mut outputs[pixel][dst_idx],
-                        Destination::Temp => &mut temps[pixel][dst_idx],
+                    // Do not write either result until both source vectors have been read.
+                    let mut store = |kind, reg: usize, v: Vector| match kind {
+                        Destination::Coverage => coverage[pixel] = v[0].to_bits(),
+                        Destination::Depth => depth[pixel] = v[0],
+                        Destination::Output => write_masked(&mut outputs[pixel][reg], v, mask),
+                        Destination::Temp => write_masked(&mut temps[pixel][reg], v, mask),
                     };
-                    write_masked(dst, value, mask);
+                    store(instr.destination, dst_idx, value);
+                    if let Some((kind, reg)) = instr.second {
+                        store(kind, usize::from(reg), second);
+                    }
                 }
                 continue;
             }

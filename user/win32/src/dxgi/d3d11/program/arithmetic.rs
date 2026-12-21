@@ -54,17 +54,38 @@ pub(super) fn integer(op: u32, a: u32, b: u32) -> u32 {
         32 => a == b,
         33 => a as i32 >= b as i32,
         34 => (a as i32) < b as i32,
+        36 => return (a as i32).max(b as i32) as u32,
+        37 => return (a as i32).min(b as i32) as u32,
         39 => a != b,
         41 => return a.wrapping_shl(b),
         42 => return (a as i32).wrapping_shr(b) as u32,
         60 => return a | b,
         79 => a < b,
         80 => a >= b,
+        83 => return a.max(b),
+        84 => return a.min(b),
         85 => return a.wrapping_shr(b),
         87 => return a ^ b,
         _ => unreachable!(),
     };
     u32::from(pass).wrapping_neg()
+}
+
+// IMAD and UMAD retain the same low word regardless of signedness.
+pub(super) fn integer_mad(a: u32, b: u32, c: u32) -> u32 {
+    a.wrapping_mul(b).wrapping_add(c)
+}
+
+// DXBC orders products high then low, division quotient then remainder.
+pub(super) fn integer_pair(op: u32, a: u32, b: u32) -> (u32, u32) {
+    let product = match op {
+        38 => (i64::from(a as i32) * i64::from(b as i32)) as u64,
+        81 => u64::from(a) * u64::from(b),
+        78 if b == 0 => return (u32::MAX, u32::MAX),
+        78 => return (a / b, a % b),
+        _ => unreachable!(),
+    };
+    ((product >> 32) as u32, product as u32)
 }
 
 // Comparisons produce register masks, including when written to oMask.

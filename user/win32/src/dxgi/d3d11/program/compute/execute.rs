@@ -1,7 +1,9 @@
 //! Immediate CPU dispatch. Each lane follows its own path through a phase.
 //! Only unconditional barriers divide phases, so branch targets cannot
 //! cross a rendezvous.
-use super::super::arithmetic::{compare, dot, flush, integer, min_max, root, rounding, saturate};
+use super::super::arithmetic::{
+    compare, dot, flush, integer, integer_mad, integer_pair, min_max, root, rounding, saturate,
+};
 use super::super::{Lod, TextureRead, Vector};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
@@ -159,12 +161,10 @@ impl Lane {
                 } else {
                     let [a, b, d] = step.args.map(|src| self.read(src, c, work.constants));
                     *value = match step.opcode {
-                        1 | 30 | 32..=34 | 39 | 41 | 42 | 60 | 79 | 80 | 85 | 87 => {
+                        1 | 30 | 32..=34 | 36 | 37 | 39 | 41 | 42 | 60 | 79 | 80 | 83..=85 | 87 => {
                             integer(step.opcode, a, b)
                         }
-                        35 | 82 => a.wrapping_mul(b).wrapping_add(d),
-                        36 => (a as i32).max(b as i32) as u32,
-                        37 => (a as i32).min(b as i32) as u32,
+                        35 | 82 => integer_mad(a, b, d),
                         38 | 78 | 81 => {
                             let (first, other) = integer_pair(step.opcode, a, b);
                             second[c] = other;
@@ -180,8 +180,6 @@ impl Lane {
                             }
                         }
                         59 => !a,
-                        83 => a.max(b),
-                        84 => a.min(b),
                         op => float_op(op, a, b, d)?,
                     };
                 }
@@ -200,18 +198,6 @@ impl Lane {
         }
         Some(())
     }
-}
-
-// DXBC orders products high then low, division quotient then remainder.
-fn integer_pair(op: u32, a: u32, b: u32) -> (u32, u32) {
-    let product = match op {
-        38 => (i64::from(a as i32) * i64::from(b as i32)) as u64,
-        81 => u64::from(a) * u64::from(b),
-        78 if b == 0 => return (u32::MAX, u32::MAX),
-        78 => return (a / b, a % b),
-        _ => unreachable!(),
-    };
-    ((product >> 32) as u32, product as u32)
 }
 
 fn float_op(op: u32, a: u32, b: u32, c: u32) -> Option<u32> {

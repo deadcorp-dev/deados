@@ -4880,8 +4880,8 @@ The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
 up to four registers per file, one constant buffer at b0 per stage and
 32 instructions. All three stages support MOV, ADD, MUL and MAD.
-IADD wraps at 32 bits. FTOI and FTOU truncate toward zero, clamp to
-the destination range and convert NaNs to zero.
+FTOI and FTOU truncate toward zero, clamp to the destination range
+and convert NaNs to zero.
 Vertex and pixel shaders also accept DIV, ITOF and UTOF.
 Both stages support source negation on MOV, ADD, MUL and MAD
 and allow masked temporary and output writes. They also support
@@ -4896,6 +4896,17 @@ scalar and vector literals. A geometry MOV inside a loop can read
 index is zero, one or two. Other indices must be immediate. Validation
 checks container bounds, declarations and operands. It does not check
 the DXBC checksum.
+
+All three stages support [integer arithmetic](../docs/audits/d3d11.md#integer-shader-arithmetic).
+IADD, INEG, IMAD and UMAD wrap at 32 bits. IMIN and IMAX compare
+signed values. UMIN and UMAX compare unsigned values. IADD, IMAD,
+IMIN, IMAX and IMUL accept two's-complement source negation.
+IMUL and UMUL write the high and low words of signed and unsigned
+64-bit products respectively. UDIV writes the quotient and remainder.
+Both are `0xffffffff` for a zero divisor. Either result of a two-output
+instruction may be null. The decoder requires distinct destinations
+with matching masks when both are live. All components read their
+original source values before either write.
 
 All three stages support [bitwise instructions](../docs/audits/d3d11.md#bitwise-shader-instructions).
 AND, OR, XOR and NOT operate on raw 32-bit components. ISHL shifts
@@ -4967,7 +4978,7 @@ have a known difference from the tested Windows WARP build.
 use LOOP and ENDLOOP. BREAK exits the innermost switch or loop.
 CONTINUE targets the innermost loop. BREAKC and CONTINUEC use the
 same zero and nonzero tests as IF.
-The decoder tracks exact integer values through MOV, IADD, integer
+The decoder tracks exact integer values through MOV, integer arithmetic,
 comparisons, bitwise logic and shifts. It rejects loops unless it can
 bound the program to 4,096 instruction steps, including repeated loop
 tests. Inputs and constants from buffers may cause earlier exits.
@@ -5245,8 +5256,9 @@ This covers triangles, points and quadrilateral lines.
 A Shader Model 4.1 pixel shader can write an unsigned
 [SV_Coverage mask](../docs/audits/d3d11.md#pixel-shader-coverage-output)
 alone or alongside color outputs. The scalar output accepts MOV, MOVC,
-AND, OR, XOR, NOT, ISHL, ISHR, USHR, EQ, NE, LT, GE, IEQ, INE, ILT,
-IGE, ULT and UGE.
+integer arithmetic, bitwise instructions, integer comparisons and
+floating-point comparisons. These instructions require scalar sources
+when writing coverage. Either result of IMUL, UMUL or UDIV can supply the mask.
 Its bits intersect primitive coverage and the sample mask before depth,
 stencil and occlusion tests. All color targets share the result.
 At sample frequency only the bit for the current index applies.

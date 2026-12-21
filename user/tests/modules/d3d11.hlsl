@@ -844,6 +844,56 @@ float4 bwSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Targe
     return float4(i==0,1,i==2,1);
 }
 
+float4 imProducts() : SV_Target {
+    uint x=asuint(scale.x),y=asuint(scale.y),z=asuint(scale.z);
+    uint4 words=uint4(x*y,x*z+y,asint(x)*-asint(y)+asint(z),-asint(x));
+    return ((words>>asuint(scale.w))&255u)*(1.0/255);
+}
+
+float4 imBounds() : SV_Target {
+    uint x=asuint(scale.x),y=asuint(scale.y);
+    uint4 words=uint4(min(asint(x),asint(y)),max(asint(x),asint(y)),min(x,y),max(x,y));
+    return ((words>>asuint(scale.w))&255u)*(1.0/255);
+}
+
+float4 imDivide() : SV_Target {
+    uint x=asuint(scale.x),y=asuint(scale.y);
+    uint4 words=uint4(x/y,x%y,y/x,y%x);
+    return ((words>>asuint(scale.w))&255u)*(1.0/255);
+}
+
+float4 imVector() : SV_Target {
+    return asfloat(asint(scale.wzyx)*asint(scale));
+}
+
+float4 imLoop(Varyings v) : SV_Target {
+    float4 color=v.color;
+    [loop] for (int n=1;n<81;n*=3) color.xy+=.125;
+    return color;
+}
+
+Varyings imVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    int4 bits=asint(v.color);
+    o.color=asfloat(max(-bits,-1065353216));
+    return o;
+}
+
+[maxvertexcount(3)]
+void imGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=asfloat(min(-asint(o.color.yxzw),1065353216));
+        stream.Append(o);
+    }
+}
+
+float4 imSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Target {
+    mask=i*3+1;
+    return float4(i==0,1,i==2,1);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

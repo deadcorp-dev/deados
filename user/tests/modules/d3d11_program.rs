@@ -142,6 +142,14 @@ const BW_LOOP: &[u8] = include_bytes!(env!("DEADOS_BW_LOOP"));
 const BW_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_BW_SAMPLE"));
 const BW_VERTEX: &[u8] = include_bytes!(env!("DEADOS_BW_VERTEX"));
 const BW_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_BW_GEOMETRY"));
+const IM_PRODUCTS: &[u8] = include_bytes!(env!("DEADOS_IM_PRODUCTS"));
+const IM_BOUNDS: &[u8] = include_bytes!(env!("DEADOS_IM_BOUNDS"));
+const IM_DIVIDE: &[u8] = include_bytes!(env!("DEADOS_IM_DIVIDE"));
+const IM_VECTOR: &[u8] = include_bytes!(env!("DEADOS_IM_VECTOR"));
+const IM_LOOP: &[u8] = include_bytes!(env!("DEADOS_IM_LOOP"));
+const IM_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_IM_SAMPLE"));
+const IM_VERTEX: &[u8] = include_bytes!(env!("DEADOS_IM_VERTEX"));
+const IM_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IM_GEOMETRY"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
@@ -390,6 +398,14 @@ fn validate_container_and_stage() {
         (BW_SAMPLE, 0),
         (BW_VERTEX, 1),
         (BW_GEOMETRY, 2),
+        (IM_PRODUCTS, 0),
+        (IM_BOUNDS, 0),
+        (IM_DIVIDE, 0),
+        (IM_VECTOR, 0),
+        (IM_LOOP, 0),
+        (IM_SAMPLE, 0),
+        (IM_VERTEX, 1),
+        (IM_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1739,6 +1755,242 @@ fn bitwise_coverage_outputs_are_scalar() {
         change_word(BW_SAMPLE, write, 0, 0x05000057),
         change_word(BW_VECTOR, &[0x0900002a], 0, 0x0900202a),
         change_word(BW_LOGIC, &[0x0600003b], 0, 0x0600203b),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+}
+
+// The probe converts one byte at a time to UNORM. Read the underlying
+// registers in the host tests, including any overwritten source lanes.
+fn integer_words(blob: &[u8]) -> Program {
+    let code = edit_shader(blob, |code| {
+        let at = code.iter().position(|&w| w == 0x08000055).unwrap();
+        code.splice(at..code.len() - 1, [0x05000036, 0x1020f2, 0, 0x100e46, 0]);
+    });
+    Program::parse_for_level(&code, 0, 0xa000).unwrap()
+}
+
+#[test]
+fn integer_arithmetic_wraps_and_compares_raw_words() {
+    let products = integer_words(IM_PRODUCTS);
+    let bounds = integer_words(IM_BOUNDS);
+    let divide = integer_words(IM_DIVIDE);
+    let values = [0u32, 1, 3, 0x7fc00001, 0x7fffffff, 0x80000000, 0xffffffff];
+    for x in values {
+        for y in values {
+            let z = 0xfc001234;
+            let mut cb = ZERO;
+            cb[0] = [x, y, z, 0].map(f32::from_bits);
+            let run = |ps: &Program| ps.run(&ZERO, &cb)[0].map(f32::to_bits);
+            let xy = x.wrapping_mul(y);
+            assert_eq!(
+                run(&products),
+                [
+                    xy,
+                    x.wrapping_mul(z).wrapping_add(y),
+                    z.wrapping_sub(xy),
+                    x.wrapping_neg()
+                ]
+            );
+            let (a, b) = (x as i32, y as i32);
+            assert_eq!(
+                run(&bounds),
+                [a.min(b) as u32, a.max(b) as u32, x.min(y), x.max(y)]
+            );
+            assert_eq!(
+                run(&divide),
+                [
+                    x.checked_div(y).unwrap_or(u32::MAX),
+                    x.checked_rem(y).unwrap_or(u32::MAX),
+                    y.checked_div(x).unwrap_or(u32::MAX),
+                    y.checked_rem(x).unwrap_or(u32::MAX)
+                ]
+            );
+        }
+    }
+}
+
+fn graphics_pair(op: u32, discard: Option<usize>) -> Vec<u8> {
+    edit_shader(IM_DIVIDE, |code| {
+        // Load both source registers and write the results back over them.
+        // The reversed swizzles must see the original values in both lanes.
+        let at = code.iter().position(|&w| w == 0x0b00004e).unwrap();
+        let length = if discard.is_some() { 8 } else { 9 };
+        let mut body = vec![
+            0x06000036,
+            0x100032,
+            0,
+            0x208046,
+            0,
+            0,
+            0x06000036,
+            0x100032,
+            1,
+            0x2080e6,
+            0,
+            0,
+            (length << 24) | op,
+        ];
+        for i in 0..2 {
+            if Some(i) == discard {
+                body.push(0xd000);
+            } else {
+                body.extend([0x100032, i as u32]);
+            }
+        }
+        body.extend([
+            0x100016, 0, 0x100016, 1, 0x05000036, 0x102032, 0, 0x100046, 0, 0x05000036, 0x1020c2,
+            0, 0x100406, 1,
+        ]);
+        code.splice(at..code.len() - 1, body);
+    })
+}
+
+#[test]
+fn graphics_pairs_preserve_both_sources_and_null_results() {
+    for op in [38, 81, 78] {
+        for discard in [None, Some(0), Some(1)] {
+            let code = graphics_pair(op, discard);
+            let ps = Program::parse(&code, 0).unwrap();
+            for [x, y, z, w] in [
+                [0x80000000u32, 0xffffffff, 0xffffffff, 0xffffffff],
+                [23, 0xfffffff9, 0, 7],
+                [0x7fffffff, 0x10001, 0x80000000, 0x10001],
+            ] {
+                let mut cb = ZERO;
+                cb[0] = [x, y, z, w].map(f32::from_bits);
+                let mut expected = [x, y, z, w];
+                for (i, (a, b)) in [(y, w), (x, z)].into_iter().enumerate() {
+                    let product = if op == 38 {
+                        (a as i32 as i128) * (b as i32 as i128)
+                    } else {
+                        i128::from(a) * i128::from(b)
+                    };
+                    let (first, second) = if op == 78 {
+                        (
+                            a.checked_div(b).unwrap_or(u32::MAX),
+                            a.checked_rem(b).unwrap_or(u32::MAX),
+                        )
+                    } else {
+                        ((product >> 32) as u32, product as u32)
+                    };
+                    if discard != Some(0) {
+                        expected[i] = first;
+                    }
+                    if discard != Some(1) {
+                        expected[i + 2] = second;
+                    }
+                }
+                assert_eq!(
+                    ps.run(&ZERO, &cb)[0].map(f32::to_bits),
+                    expected,
+                    "{op} {discard:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_mad_negates_before_wrapping_and_controls_coverage() {
+    let mut cb = ZERO;
+    cb[0] = [3, 5, 7, 0].map(f32::from_bits);
+    let mad = |op, modifier| {
+        edit_shader(IM_PRODUCTS, |code| {
+            let at = code.iter().position(|&w| w == 0x0c000023).unwrap();
+            code[at] = 0x0c000000u32 | op;
+            if let Some(token) = modifier {
+                code[at] += 0x03000000;
+                for i in [9, 6, 3] {
+                    code[at + i] |= 0x80000000;
+                    code.insert(at + i + 1, token);
+                }
+            }
+        })
+    };
+    let signed = integer_words(&mad(35, Some(0x41)));
+    let unsigned = integer_words(&mad(82, None));
+    assert_eq!(signed.run(&ZERO, &cb)[0][1].to_bits(), 16);
+    assert_eq!(unsigned.run(&ZERO, &cb)[0][1].to_bits(), 26);
+    for invalid in [mad(35, Some(0x81)), mad(82, Some(0x41))] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    assert!(Program::parse_for_level(IM_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(IM_SAMPLE, 0).unwrap();
+    let mut input = [ZERO; 4];
+    for i in 0..4 {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(out.coverage, [3 * i + 1; 4]);
+    }
+}
+
+#[test]
+fn division_can_write_coverage_in_either_slot() {
+    for remainder in [false, true] {
+        let code = edit_shader(IM_SAMPLE, |code| {
+            let at = code.iter().position(|&w| w == 0x08000023).unwrap();
+            let targets = if remainder {
+                [0x100012, 0, 0xf001]
+            } else {
+                [0xf001, 0x100012, 0]
+            };
+            code[at] = 0x0800004e;
+            code.splice(
+                at + 1..at + 8,
+                targets.into_iter().chain([0x10100a, 0, 0x4001, 3]),
+            );
+        });
+        let ps = Program::parse(&code, 0).unwrap();
+        let mut input = [ZERO; 4];
+        for i in [0, 2, 3, 7] {
+            ps.inputs.sample.unwrap().broadcast(&mut input, i);
+            let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+            assert_eq!(out.coverage, [if remainder { i % 3 } else { i / 3 }; 4]);
+        }
+    }
+}
+
+#[test]
+fn second_integer_result_can_bound_a_loop() {
+    let ps = Program::parse(IM_LOOP, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &ZERO)[0], [0.5, 0.5, 0., 0.]);
+    // Start at 10 and stop when the remainder is 1. Division by three
+    // terminates on the first update, division by two gets stuck at zero.
+    let remainder = |d| {
+        edit_shader(IM_LOOP, |code| {
+            let temps = code.iter().position(|&w| w == 0x02000068).unwrap();
+            code[temps + 1] = 2;
+            let at = code.iter().position(|&w| w == 0x07000021).unwrap();
+            code[at - 2] = 10;
+            code[at] = 0x07000020;
+            code[at + 6] = 1;
+            let at = code.iter().position(|&w| w == 0x08000026).unwrap();
+            code[at + 7] = d;
+            code.splice(at..at + 2, [0x0900004e, 0x100042, 1]); // UDIV r1.z, r0.z
+        })
+    };
+    let ps = Program::parse(&remainder(3), 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &ZERO)[0], [0.125, 0.125, 0., 0.]);
+    assert!(Program::parse(&remainder(2), 0).is_none());
+}
+
+#[test]
+fn graphics_pairs_validate_destinations_and_masks() {
+    let pair = &[0x0b00004e, 0x100032, 0, 0x100032, 1];
+    let both_null = edit_shader(IM_DIVIDE, |code| {
+        let at = code.iter().position(|&w| w == pair[0]).unwrap();
+        code.splice(at..at + 5, [0x0900004e, 0xd000, 0xd000]);
+    });
+    for invalid in [
+        both_null,
+        change_word(IM_DIVIDE, pair, 4, 0), // duplicate destination
+        change_word(IM_DIVIDE, pair, 4, 2), // undeclared temporary
+        change_word(IM_DIVIDE, pair, 3, 0x100072), // different masks
+        change_word(IM_DIVIDE, pair, 3, 0x100002), // empty mask
+        change_word(IM_DIVIDE, pair, 0, 0x0b00204e), // saturation
+        change_word(IM_VECTOR, &[0x0a000026], 0, 0x09000026),
+        change_word(IM_SAMPLE, &[0x08000023, 0xf001, 0x10100a], 2, 0x101006),
     ] {
         assert!(Program::parse(&invalid, 0).is_none());
     }

@@ -1,7 +1,7 @@
 //! Prove a finite execution bound before accepting graphics loops.
 //! Track only exact 32-bit words. Draw inputs and floating-point results
 //! are unknown, so a varying exit can shorten a loop but cannot bound it.
-use super::arithmetic::integer;
+use super::arithmetic::{integer, integer_mad, integer_pair};
 use super::{BRANCH_LIMIT, BlockKind, Destination, Instruction, Modifier, Program, Source};
 
 const STEP_LIMIT: usize = 4096;
@@ -35,36 +35,57 @@ fn merge(dst: &mut Option<State>, src: Option<State>) {
 
 impl State {
     fn read(&self, p: &Program, src: Source, lane: usize) -> Option<u32> {
-        if src.modifier != Modifier::None {
+        if !matches!(src.modifier, Modifier::None | Modifier::IntegerNeg) {
             return None;
         }
         let reg = src.index as usize;
         let component = ((src.swizzle >> (2 * lane)) & 3) as usize;
-        match src.kind {
+        let bits = match src.kind {
             0 => self.temps[reg][component],
             6 => Some(p.literals[reg][component].to_bits()),
             _ => None,
-        }
+        }?;
+        Some(src.modifier.apply(bits))
     }
 
     fn write(&mut self, p: &Program, ins: &Instruction) {
-        let reg = ins.index as usize;
-        let mut next = self.temps[reg];
-        for (i, dst) in next.iter_mut().enumerate() {
-            if ins.mask & (1 << i) == 0 {
+        // A swizzled read can alias either destination. Use the same
+        // snapshot for every component of both results.
+        let before = *self;
+        for (slot, (kind, reg)) in ins.targets().enumerate() {
+            if kind != Destination::Temp {
                 continue;
             }
-            let read = |s| self.read(p, s, i);
-            *dst = match ins.op {
-                54 => read(ins.src[0]),
-                59 => read(ins.src[0]).map(|a| !a),
-                1 | 30 | 32..=34 | 39 | 41 | 42 | 60 | 79 | 80 | 85 | 87 => read(ins.src[0])
-                    .zip(read(ins.src[1]))
-                    .map(|(a, b)| integer(u32::from(ins.op), a, b)),
-                _ => None,
-            };
+            for (i, dst) in self.temps[reg].iter_mut().enumerate() {
+                if ins.mask & (1 << i) == 0 {
+                    continue;
+                }
+                let read = |s| before.read(p, s, i);
+                *dst = match ins.op {
+                    35 | 82 => read(ins.src[0])
+                        .zip(read(ins.src[1]))
+                        .zip(read(ins.src[2]))
+                        .map(|((a, b), c)| integer_mad(a, b, c)),
+                    38 | 78 | 81 => read(ins.src[0]).zip(read(ins.src[1])).map(|(a, b)| {
+                        let (first, second) = integer_pair(u32::from(ins.op), a, b);
+                        if slot == 1 || ins.discard_first {
+                            second
+                        } else {
+                            first
+                        }
+                    }),
+                    40 => read(ins.src[0]).map(u32::wrapping_neg),
+                    54 => read(ins.src[0]),
+                    59 => read(ins.src[0]).map(|a| !a),
+                    1 | 30 | 32..=34 | 36 | 37 | 39 | 41 | 42 | 60 | 79 | 80 | 83..=85 | 87 => {
+                        read(ins.src[0])
+                            .zip(read(ins.src[1]))
+                            .map(|(a, b)| integer(u32::from(ins.op), a, b))
+                    }
+                    _ => None,
+                };
+            }
         }
-        self.temps[reg] = next;
     }
 }
 
@@ -200,7 +221,7 @@ pub(super) fn validate(p: &Program, vertex_limit: u32) -> Option<()> {
                         return None;
                     }
                 }
-                if ins.destination == Destination::Temp && ins.mask != 0 {
+                if ins.mask != 0 {
                     state.write(p, ins);
                 }
             }
