@@ -64,7 +64,10 @@ context!(region(dst:*mut Resource,di:u32,x:u32,y:u32,z:u32,src:*mut Resource,si:
 context!(upload(r:*mut Resource,index:u32,area:*const Region,src:*const u8,pitch:u32,slice:u32)=>update);
 context!(reset()=>clear_state);
 context!(flush10()=>flush_commands);
-context!(invalid2(a:usize)=>bad2);
+context!(set_rasterizer10(state:*mut State)=>set_rasterizer);
+context!(get_rasterizer10(state:*mut *mut State)=>get_rasterizer);
+context!(set_scissors10(count:u32,rects:*const crate::Rect)=>set_scissors);
+context!(get_scissors10(count:*mut u32,rects:*mut crate::Rect)=>get_scissors);
 context!(invalid3(a:usize,b:usize)=>bad3);
 context!(invalid4(a:usize,b:usize,c:usize)=>bad4);
 context!(invalid6(a:usize,b:usize,c:usize,dst:usize,e:usize)=>bad6);
@@ -143,9 +146,9 @@ pub(in crate::dxgi::d3d11) static TEN_TABLE: [Method; 101] = [
     Method(depth_state as _),           // OMSetDepthStencilState
     Method(bind_outputs as _),          // SOSetTargets
     Method(auto10 as _),                // DrawAuto
-    Method(invalid2 as _),              // RSSetState
+    Method(set_rasterizer10 as _),      // RSSetState
     Method(set_viewport10 as _),        // RSSetViewports
-    Method(invalid3 as _),              // RSSetScissorRects
+    Method(set_scissors10 as _),        // RSSetScissorRects
     Method(region as _),                // CopySubresourceRegion
     Method(copy10 as _),                // CopyResource
     Method(upload as _),                // UpdateSubresource
@@ -174,9 +177,9 @@ pub(in crate::dxgi::d3d11) static TEN_TABLE: [Method; 101] = [
     Method(read_blend as _),            // OMGetBlendState
     Method(read_depth as _),            // OMGetDepthStencilState
     Method(read_outputs as _),          // SOGetTargets
-    Method(invalid2 as _),              // RSGetState
+    Method(get_rasterizer10 as _),      // RSGetState
     Method(get_viewport10 as _),        // RSGetViewports
-    Method(invalid3 as _),              // RSGetScissorRects
+    Method(get_scissors10 as _),        // RSGetScissorRects
     Method(reason as _),                // GetDeviceRemovedReason
     Method(unsupported2 as _),          // SetExceptionMode
     Method(zero as _),                  // GetExceptionMode
@@ -199,7 +202,7 @@ pub(in crate::dxgi::d3d11) static TEN_TABLE: [Method; 101] = [
     Method(create_shader::<0> as _),    // CreatePixelShader
     Method(create_blend10 as _),        // CreateBlendState
     Method(create_depth_state as _),    // CreateDepthStencilState
-    Method(reject3 as _),               // CreateRasterizerState
+    Method(create_rasterizer as _),     // CreateRasterizerState
     Method(create_sampler as _),        // CreateSamplerState
     Method(create_query::<false> as _), // CreateQuery
     Method(create_query::<true> as _),  // CreatePredicate

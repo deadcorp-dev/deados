@@ -443,6 +443,7 @@ static void run(DXGI_SWAP_CHAIN_DESC sd) {
     ID3D10Device1 *d1 = nullptr;
     HRESULT hr = D3D10CreateDevice(nullptr,warp,nullptr,flags,D3D10_SDK_VERSION,&d);
     if (check("ten_device",hr == S_OK && d)) {
+        raster::ten(d);
         check("ten_flags",d->GetCreationFlags()==D3D10_CREATE_DEVICE_SINGLETHREADED);
         ID3D10Device1 *extended = nullptr;
         check("ten_extended",d->QueryInterface(IID_PPV_ARGS(&extended))==S_OK && extended==d &&

@@ -10,7 +10,9 @@ mod input;
 mod queries;
 pub(super) use queries::*;
 mod raster;
+mod raster_state;
 pub(super) use raster::Batch;
+pub(super) use raster_state::*;
 mod state;
 mod stream;
 pub(super) use state::*;
@@ -133,7 +135,9 @@ pub(super) struct Pipeline {
     index_offset: u32,
     index_format: u32,
     topology: u32,
-    viewport: Option<Viewport>,
+    rasterizer: Slot<State>,
+    viewports: Bindings<Viewport>,
+    scissors: Bindings<crate::Rect>,
     targets: [Slot<View>; 4],
     depth: Slot<View>,
     ps_srv: GraphicsViews,
@@ -589,96 +593,6 @@ pub(super) unsafe extern "system" fn get_topology(ctx: *mut Immediate, out: *mut
         unsafe {
             out.write((*ctx).state.topology);
         }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct Viewport10 {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    min: f32,
-    max: f32,
-}
-const _: () =
-    assert!(size_of::<Viewport10>() == 24 && core::mem::offset_of!(Viewport10, min) == 16);
-
-pub(super) unsafe extern "system" fn set_viewport10(
-    d: *mut Device,
-    count: u32,
-    input: *const Viewport10,
-) {
-    unsafe {
-        let c = &raw mut (*d).context;
-        if count == 0 || input.is_null() {
-            return set_viewport(c, count, ptr::null());
-        }
-        let v = input.read();
-        let converted = Viewport {
-            x: v.x as f32,
-            y: v.y as f32,
-            width: v.width as f32,
-            height: v.height as f32,
-            min: v.min,
-            max: v.max,
-        };
-        set_viewport(c, count, &converted);
-    }
-}
-
-pub(super) unsafe extern "system" fn get_viewport10(
-    d: *mut Device,
-    count: *mut u32,
-    out: *mut Viewport10,
-) {
-    unsafe {
-        let Some(count) = count.as_mut() else {
-            return fault(&raw mut (*d).context);
-        };
-        let vp = (*d).context.state.viewport;
-        if !out.is_null()
-            && *count > 0
-            && let Some(v) = vp
-        {
-            out.write(Viewport10 {
-                x: v.x as i32,
-                y: v.y as i32,
-                width: v.width as u32,
-                height: v.height as u32,
-                min: v.min,
-                max: v.max,
-            });
-        }
-        *count = u32::from(vp.is_some());
-    }
-}
-
-pub(super) unsafe extern "system" fn set_viewport(
-    ctx: *mut Immediate,
-    count: u32,
-    v: *const Viewport,
-) {
-    unsafe {
-        resolve_draws(ctx);
-        if count == 0 {
-            (*ctx).state.viewport = None;
-            return;
-        }
-        if count != 1 || v.is_null() {
-            return fault(ctx);
-        }
-        let v = *v;
-        if !(0.0..=16384.).contains(&v.width)
-            || !(0.0..=16384.).contains(&v.height)
-            || !(0.0..=16384.).contains(&v.x)
-            || !(0.0..=16384.).contains(&v.y)
-            || !(0.0..=1.).contains(&v.min)
-            || !(0.0..=1.).contains(&v.max)
-        {
-            return fault(ctx);
-        }
-        (*ctx).state.viewport = Some(v);
     }
 }
 unsafe fn valid_view(ctx: *mut Immediate, v: *mut View, kind: u32) -> bool {

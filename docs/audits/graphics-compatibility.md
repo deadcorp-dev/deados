@@ -7,10 +7,11 @@ D3D11 at feature level 10_1. Treat SM4.1 compute as a separate goal.
 The [name index](graphics-name-index.md) lists missing imports by DLL,
 methods on absent interfaces and unresolved commands by GL and WGL extension.
 
-The [software adapter checks](d3d11.md#d3d11-software-adapter-selection)
-and [D3D11 threading checks](d3d11.md#concurrent-d3d11-device-use) cover
-subsequent changes to device creation and `IDXGIDevice`. The counts below
-retain the original snapshot.
+The [software adapter checks](d3d11.md#d3d11-software-adapter-selection),
+[D3D11 threading checks](d3d11.md#concurrent-d3d11-device-use) and
+[rasterizer checks](d3d11.md#d3d10-and-d3d11-rasterizer-state) cover
+subsequent changes to device creation, `IDXGIDevice` and rendering.
+The counts below retain the original snapshot.
 
 ## Where applications first fail
 
@@ -379,7 +380,7 @@ The retained-mode and D3D8 rows are historical supplements.
 | **Format families** | CheckFormatSupport accepts 17 formats across RGBA8, BGRA8, BC1–3, D32_FLOAT and D24_UNORM_S8_UINT. No general float, integer, RGB10A2, packed, BC4–7, planar or video textures. The query also rejects some input and index formats actually usable in buffers. | [blocks.rs](../../user/win32/src/dxgi/d3d11/resource/blocks.rs) |
 | **Views and transfers** | Typeless storage needs a compatible typed view. No general format reinterpretation or depth SRVs. Compressed top levels need four-texel alignment, cannot render or autogenerate. Mip generation requires eligible power-of-two color targets. Synchronous transfers, limited staging and discard maps, one mapped subresource per resource. | [resource.rs](../../user/win32/src/dxgi/d3d11/resource.rs) |
 | **Input assembler** | Only triangle lists render. No line, point, strip, adjacency or patch draws. Up to four float4 elements across 32 slots, R16_UINT or R32_UINT indices and 1,048,576 aggregate vertices or indices. R32G32B32A32_FLOAT is the vertex stage typed buffer read path. | [pipeline.rs](../../user/win32/src/dxgi/d3d11/pipeline.rs) |
-| **Rasterizer** | No rasterizer state creation or binding. One viewport, clockwise front faces, no back-face rendering, wireframe, configurable culling, bias, scissor rectangles, multisample quality query or resolve. D3D11 RSGetViewports faults even though RSSetViewports has a handler. D3D10 has a getter. | [tables.rs](../../user/win32/src/dxgi/d3d11/tables.rs) |
+| **Rasterizer** | At the snapshot there was one viewport, clockwise fronts and no rasterizer objects. [Subsequent checks](d3d11.md#d3d10-and-d3d11-rasterizer-state) cover solid fill, culling, bias, viewport and scissor arrays. Wireframe, shader-selected viewport indices, multisample quality queries and resolves remain open. | [tables.rs](../../user/win32/src/dxgi/d3d11/tables.rs) |
 | **Output merger** | Four matching color slots in the current pipeline and one depth target. Draws to array views select the first visible slice. No SV_RenderTargetArrayIndex, back-face stencil rendering, alpha-to-coverage, dual-source blending or output-merger UAVs. Additive blends only, with restricted factors. Independent blends require 10.1 or 11. | [state.rs](../../user/win32/src/dxgi/d3d11/pipeline/state.rs) |
 | **Sampling** | Point or linear minification, magnification and mip filters. No anisotropic, comparison, minimum or maximum filtering. No general texture gathers, per-resource minimum LOD or geometry-stage texture/sampler binding. No unrestricted sampling across dimensions and formats. | [filter.rs](../../user/win32/src/dxgi/d3d11/pipeline/filter.rs) |
 | **Graphics bytecode** | SM 4.0 and 4.1 DXBC subset. The 10_0 profile rejects 4.1. SHDR graphics, ISGN and OSGN signatures, limited auxiliary chunks. Four registers per file, b0 only, 32 straight-line instructions, immediate indices and limited system values. No full control flow, arbitrary DXBC containers, SM5 graphics, DXIL or checksum validation. | [program.rs](../../user/win32/src/dxgi/d3d11/program.rs) |

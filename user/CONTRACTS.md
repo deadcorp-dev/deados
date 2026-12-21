@@ -4692,17 +4692,20 @@ positions and evaluates affine pixel colors at the corners. Each
 triangle requires equal reciprocal W, normalized colors, alpha one
 and vertex depths that round-trip through signed clip space. The draw
 requires a single linear RGBA8 or BGRA8 target, full unblended writes,
-the default viewport depth range and writable D32 depth with strict
-LESS. Geometry shaders, stream output,
-stencil and active occlusion or visibility queries bypass this path.
+default rasterizer settings, a viewport inside the target with the
+default depth range and writable D32 depth with strict LESS. Geometry
+shaders, stream output, stencil and active occlusion or visibility
+queries bypass this path. The plain VirGL fragment shader rounds each
+interpolated channel to an 8-bit value before the UNORM store.
 
 The immediate context copies the transformed vertices at draw time.
 Vertex and index buffers can then change. The context resolves pending
-work before changing the bound outputs, viewport, graphics shaders,
-pixel constants or output state. Copies, maps, texture updates,
-mip generation, compute dispatch, query boundaries, `ClearState` and
-ordinary composition also resolve the batch. Clears resolve it except
-for the paired clears after a direct present described below.
+work before changing the bound outputs, rasterizer state, viewports,
+scissors, graphics shaders, pixel constants or output state. Copies,
+maps, texture updates, mip generation, compute dispatch, query
+boundaries, `ClearState` and ordinary composition also resolve the
+batch. Clears resolve it except for the paired clears after a direct
+present described below.
 
 `Flush` submits queued triangles and leaves both planes on the GPU.
 Each packet holds up to 3,072 vertices. Additional triangles continue
@@ -4738,7 +4741,8 @@ entry points select 10_0 and ignore the BGRA flag. The 10.1 functions
 accept 10_0 and 10_1. The ID3D10Device1 interface shares the base device
 identity. It exposes a subset of device commands for input layouts,
 vertex and index buffers, constants, vertex, geometry and pixel shaders,
-a single viewport, render targets, clears, draws, uploads and copies.
+rasterizer state, viewports, scissor rectangles, render targets,
+clears, draws, uploads and copies.
 The resources implement their own 10.x Map, Unmap and GetDesc methods.
 Keep resources and shaders alive while bound. The 10.x interfaces
 support 2D shader-resource views, vertex and pixel samplers, depth
@@ -4930,8 +4934,27 @@ return caller-owned references and ClearState releases the bindings.
 Both stages can select any of these slots. A null sampler uses linear
 filtering across texels and levels with clamp addressing.
 
-The device supports one viewport, clockwise fronts, homogeneous clipping,
-perspective interpolation and up to four matching color targets with
+D3D10 and D3D11 share solid triangle rasterization. The default state
+treats clockwise triangles as front-facing, culls back faces and clips
+depth to the homogeneous volume. A rasterizer state can change the
+winding, cull either face or neither, disable depth clipping, enable
+scissoring and apply constant or slope-scaled depth bias with a signed
+clamp. Wireframe fill is unsupported. Line and multisample flags round
+trip in the descriptor but the renderer only accepts single-sample
+triangle lists.
+
+The context stores up to 16 viewports and 16 scissor rectangles.
+Each setter replaces its array as a unit. At feature levels 10_0 and
+10_1 viewport origins and dimensions truncate toward zero. Negative
+origins are allowed. The supported shaders use index zero. With no
+viewport, or with scissoring enabled and no rectangle, no samples pass.
+Scissors exclude the right and bottom edges. A null output array
+queries the count. Otherwise getters copy the available prefix, return
+its length and zero any remaining entries within the 16-slot limit.
+`ClearState` unbinds the rasterizer object and clears both arrays.
+
+The device supports homogeneous clipping, perspective interpolation
+and up to four matching color targets with
 shared or independent blend settings and channel masks. Bindings preserve
 the objects until replaced, cleared or released with the device. Getter
 coverage is partial.
@@ -4978,7 +5001,7 @@ a conflicting input leave that slot null. Views of a single resource
 conflict only if both their mip ranges and slice ranges intersect.
 
 The output merger supports one matching D32_FLOAT or D24_UNORM_S8_UINT
-buffer, independent depth and stencil clears, masked front-face stencil
+buffer, independent depth and stencil clears, masked two-sided stencil
 operations, depth comparisons, optional depth writes, single-sample
 coverage and channel write masks. The two color targets can use independent
 blend settings and write masks. Additive blend equations support zero, one,

@@ -59,7 +59,10 @@ Gen6 tiles.
    exercise indexed drawing, texture sampling, depth tests and additive
    blending. [Independent outputs](audits/d3d11.md#native-states-and-independent-blending)
    also exercise distinct write masks on the D3D11 device.
-   Extend native 10.x support to more formats and rasterizer states.
+   The [rasterizer checks](audits/d3d11.md#d3d10-and-d3d11-rasterizer-state)
+   cover solid fill, culling, scissoring, viewport arrays and depth bias.
+   Extend native 10.x support to more formats, wireframe fill and
+   shader selection of the viewport and scissor.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

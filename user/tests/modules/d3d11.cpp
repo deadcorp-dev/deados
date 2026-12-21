@@ -108,7 +108,8 @@ static void buffers(ID3D11Device *d, ID3D11DeviceContext *c) {
 }
 
 static bool pixels_match(ID3D11DeviceContext *c, ID3D11Texture2D *dst,
-                         ID3D11Texture2D *back, bool tinted, UINT shift = 0, bool culled = false, bool twins = false) {
+                         ID3D11Texture2D *back, bool tinted, UINT shift = 0, bool culled = false,
+                         bool twins = false, const RECT *clip = nullptr, UINT viewport_shift = 0) {
     c->CopyResource(dst, back);
     D3D11_MAPPED_SUBRESOURCE m;
     if (c->Map(dst, 0, D3D11_MAP_READ, 0, &m) != S_OK) return false;
@@ -121,8 +122,11 @@ static bool pixels_match(ID3D11DeviceContext *c, ID3D11Texture2D *dst,
             // Pixel centers on the descending edge are excluded.
             UINT size = twins ? 16 : 32;
             UINT origin = twins && x >= 24 && y >= 24 ? 24 : 8;
-            if (!culled && x >= origin && y >= origin && x + y + shift < 2*origin + size - 1) {
-                UINT a = 2*(x+shift-origin)+1, b = 2*(y-origin)+1;
+            bool inside = !clip || (LONG(x) >= clip->left && LONG(x) < clip->right
+                && LONG(y) >= clip->top && LONG(y) < clip->bottom);
+            UINT sx = x + viewport_shift;
+            if (inside && !culled && sx >= origin && y >= origin && sx + y + shift < 2*origin + size - 1) {
+                UINT a = 2*(sx+shift-origin)+1, b = 2*(y-origin)+1;
                 UINT r = tinted ? (b*255+2*size)/(4*size) : (b*255+size)/(2*size);
                 UINT g = (a*255+size)/(2*size);
                 UINT blue = ((2*size-a-b)*255+size)/(2*size);
@@ -143,6 +147,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
     return result;
 }
 
+#include "d3d11_raster.h"
 #include "d3d11_query.h"
 #include "d3d11_stages.h"
 #include "d3d11_raw.h"
@@ -829,6 +834,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     c->ClearRenderTargetView(view, orange);
     c->DrawIndexed(3, 4, 0);
     check("culled_pixels", pixels_match(c, dst, back, true, 0, true));
+    raster::draws(d,c,view,dst,back,viewport,orange,transform);
     ID3D11Buffer *transform_buffer = nullptr;
     c->VSGetConstantBuffers(0, 1, &transform_buffer);
     if (check("vertex_constant", transform_buffer == vc)) {
@@ -977,6 +983,7 @@ extern "C" void start() {
     if (!check("device", hr == S_OK && d && c)) ExitProcess(errors);
     check("level", got == want && d->GetFeatureLevel() == want);
     check("flags", d->GetCreationFlags() == flags);
+    raster::bindings(d,c);
     d->GetImmediateContext(&other);
     check("immediate", other == c && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && !c->GetContextFlags());
     if (other) other->Release();

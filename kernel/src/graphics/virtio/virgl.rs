@@ -361,7 +361,22 @@ impl Stream<'_> {
         self.texture_pipeline()?;
         self.lighting_pipeline()?;
         self.shader(7,0,b"VERT\nDCL IN[0..1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nMOV OUT[0], IN[0]\nMOV OUT[1], IN[1]\nEND\n\0")?;
-        self.shader(8,1,b"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR[0]\nMOV OUT[0], IN[0]\nEND\n\0")
+        // Quantize the interpolated color before the host's UNORM store.
+        // Some hosts turn an exact 0.5 into 127 on this path.
+        self.shader(
+            8,
+            1,
+            b"FRAG
+DCL IN[0], GENERIC[0], PERSPECTIVE
+DCL OUT[0], COLOR[0]
+DCL TEMP[0]
+IMM[0] FLT32 {255.0, 0.00392156862745, 0.0, 0.0}
+MUL TEMP[0], IN[0], IMM[0].xxxx
+ROUND TEMP[0], TEMP[0]
+MUL OUT[0], TEMP[0], IMM[0].yyyy
+END
+\0",
+        )
     }
 
     fn blit(

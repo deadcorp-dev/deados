@@ -256,7 +256,13 @@ fn compare<T: PartialOrd>(function: u32, a: T, b: T) -> bool {
 }
 
 #[inline]
-pub(super) fn depth_test(output: &Output, format: u32, stored: &mut u32, z: f32) -> bool {
+pub(super) fn depth_test(
+    output: &Output,
+    format: u32,
+    stored: &mut u32,
+    z: f32,
+    front: bool,
+) -> bool {
     let state = output.depth.depth();
     let depth = state.is_none_or(|s| s.enable != 0);
     let func = state.map_or(2, |s| s.function);
@@ -273,10 +279,9 @@ pub(super) fn depth_test(output: &Output, format: u32, stored: &mut u32, z: f32)
     let incoming = depth24(z);
     let passes_depth = !depth || compare(func, incoming, *stored & 0xffffff);
     if let Some(s) = state.filter(|s| s.stencil != 0) {
-        // The current rasterizer culls back faces before the fragment stage.
         let reference = output.stencil_ref as u8;
         let old = (*stored >> 24) as u8;
-        let [fail, zfail, pass, test] = s.front;
+        let [fail, zfail, pass, test] = if front { s.front } else { s.back };
         let accepts = compare(test, reference & s.read_mask, old & s.read_mask);
         let op = if !accepts {
             fail

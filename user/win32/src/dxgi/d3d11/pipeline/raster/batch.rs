@@ -42,6 +42,9 @@ impl Batch {
             || count as usize > REPLAY_VERTICES
             || !(1..=TRIANGLE_SIDE).contains(&w)
             || !(1..=TRIANGLE_SIDE).contains(&h)
+            || r.rules != RasterizerDesc::default()
+            || r.viewport.x < 0.
+            || r.viewport.y < 0.
             || r.viewport.min != 0.
             || r.viewport.max != 1.
             || r.viewport.x + r.viewport.width > w as f32
@@ -211,6 +214,7 @@ impl Batch {
             let Payload::Code(vs) = &s.shaders[1].0.as_ref()?.payload else {
                 return None;
             };
+            let rules = s.rasterizer.rasterizer();
             Raster {
                 batch: None,
                 coverage: &mut deados_softgl::CoverageSource::default(),
@@ -219,7 +223,9 @@ impl Batch {
                 pc: constants(&s.constants[0], ps)?,
                 desc,
                 targets: [Some((desc, pixels)), None, None, None],
-                viewport: s.viewport?,
+                viewport: s.viewports.first()?,
+                rules,
+                scissor: rules.bounds(&s.scissors, desc),
                 position: vs.position,
                 textures: &[None; program::GRAPHICS_SLOTS],
                 samplers: &s.samplers[0],
