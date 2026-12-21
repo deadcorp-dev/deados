@@ -23,6 +23,28 @@ pub(super) fn half_bits(value: f32) -> u16 {
     sign | magnitude
 }
 
+// R16G16_FLOAT uses one word per sample, with red in the low half.
+#[inline]
+pub(super) fn pack_rg16(red: f32, green: f32) -> u32 {
+    u32::from(half_bits(red)) | (u32::from(half_bits(green)) << 16)
+}
+
+#[inline]
+pub(crate) fn unpack_rg16(pixel: u32) -> [f32; 4] {
+    [half(pixel as u16), half((pixel >> 16) as u16), 0., 1.]
+}
+
+pub(super) fn average_rg16(samples: &[u32]) -> u32 {
+    let (mut red, mut green) = (0., 0.);
+    for &pixel in samples {
+        let [r, g, ..] = unpack_rg16(pixel);
+        red += r;
+        green += g;
+    }
+    let count = samples.len() as f32;
+    pack_rg16(red / count, green / count)
+}
+
 pub(super) fn reduce16(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
     super::subresource::mip_taps(size, |i, taps| {
         let sum: f32 = taps
@@ -87,6 +109,48 @@ mod tests {
         }
         // Even when every payload bit would be discarded, keep a NaN.
         assert!(half(half_bits(f32::from_bits(0x7f80_0001))).is_nan());
+    }
+
+    #[test]
+    fn rg16_channels_keep_their_order_and_sign() {
+        assert_eq!(pack_rg16(-2.125, 3.75), 0x4380_c040);
+        assert_eq!(unpack_rg16(0x4380_c040), [-2.125, 3.75, 0., 1.]);
+        for code in 0..=u16::MAX {
+            let word = u32::from(code) | (u32::from(!code) << 16);
+            let [r, g, ..] = unpack_rg16(word);
+            assert_eq!(pack_rg16(r, g), word);
+        }
+    }
+
+    #[test]
+    fn rg16_mips_keep_independent_signed_gradients() {
+        let src = core::array::from_fn::<_, 8, _>(|i| {
+            let (x, y) = ((i % 4) as f32, (i / 4) as f32);
+            pack_rg16(2. * x + 4. * y - 2.125, 3.75 - x - 4. * y)
+        });
+        let mut row = [0; 2];
+        reduce([4, 2], &src, &mut row, average_rg16);
+        assert_eq!(
+            row.map(unpack_rg16),
+            [[0.875, 1.25, 0., 1.], [4.875, -0.75, 0., 1.]]
+        );
+        for size in [[1, 2], [2, 1]] {
+            let mut last = [0];
+            reduce(size, &row, &mut last, average_rg16);
+            assert_eq!(unpack_rg16(last[0]), [2.875, 0.25, 0., 1.]);
+        }
+    }
+
+    #[test]
+    fn rg16_resolve_narrows_each_channel_once() {
+        for n in [2, 4, 8, 16] {
+            let mut samples = [0x8002_7bff; 16];
+            samples[..n / 2].fill(0x8001_7bfe);
+            // Both means lie halfway between representable values.
+            assert_eq!(average_rg16(&samples[..n]), 0x8001_7bfe);
+            samples[..n / 2].fill(0x0002_fbff);
+            assert_eq!(average_rg16(&samples[..n]), 0);
+        }
     }
 
     #[test]

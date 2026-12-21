@@ -5,11 +5,6 @@ use super::*;
 const STANDARD_PATTERN: u32 = u32::MAX;
 pub(in crate::dxgi::d3d11) const CENTER_PATTERN: u32 = u32::MAX - 1;
 
-fn renderable(format: u32) -> bool {
-    let family = linear_format(format);
-    depth_format(family) || matches!(family, 28 | RGB10A2 | BGRA)
-}
-
 fn count_supported(count: u32) -> bool {
     matches!(count, 1 | 2 | 4 | 8 | 16)
 }
@@ -59,6 +54,9 @@ pub(super) fn validate(t: TextureDesc, initial: bool) -> Result<(), i32> {
 }
 
 fn average(samples: &[u32], format: u32) -> u32 {
+    if format == RG16_FLOAT {
+        return float::average_rg16(samples);
+    }
     if format == R32_FLOAT {
         return float::average(samples);
     }
@@ -116,7 +114,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             || (from.width, from.height) != (to.width, to.height)
             || !matches!(
                 format,
-                28 | 29 | BGRA | 91 | R16_FLOAT | R16_UNORM | R32_FLOAT | RGB10A2
+                28 | 29 | BGRA | 91 | R16_FLOAT | R16_UNORM | RG16_FLOAT | R32_FLOAT | RGB10A2
             )
             || view_format(from.format, format) != Some(format)
             || view_format(to.format, format) != Some(format)

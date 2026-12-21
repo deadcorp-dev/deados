@@ -194,29 +194,14 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c) {
             return word(9+2*x,309+4*y,628-2*x-4*y,1);
         });
 
-        // msOffset adds (1,-1) to the supplied coordinates. Sample 2
-        // at (2,1) received the ramp, while sample 1 kept the clear.
-        ID3D11ShaderResourceView *samples=nullptr;
-        ID3D11PixelShader *fetch=nullptr;
-        UINT args[]={1,2,2,0};
-        auto params=make_buffer(d,args,sizeof(args),D3D11_BIND_CONSTANT_BUFFER);
-        if (check("rgb_ms_view",params && d->CreateShaderResourceView(multi,nullptr,&samples)==S_OK && samples &&
-                  d->CreatePixelShader(msOffset_code,sizeof(msOffset_code),nullptr,&fetch)==S_OK && fetch)) {
-            c->OMSetBlendState(nullptr,nullptr,~0u);
-            c->PSSetShaderResources(5,1,&samples);
-            c->PSSetConstantBuffers(0,1,&params);
-            c->ClearRenderTargetView(rt,clamp);
+        msaa::maskedSamples(d,c,multi,"rgb_ms_view",[&](ID3D11PixelShader *fetch,bool drawn) {
+            if (drawn) c->ClearRenderTargetView(rt,clamp);
             draw(rt,vs,fetch);
-            checkLevel("rgb_ms_drawn",image,0,[](UINT,UINT) { return ramp(2,1); });
-            args[2]=1;
-            c->UpdateSubresource(params,0,nullptr,args,0,0);
-            draw(rt,vs,fetch);
-            checkLevel("rgb_ms_clear",image,0,[](UINT,UINT) { return word(17,415,263,0); });
-        }
+            checkLevel(drawn ? "rgb_ms_drawn" : "rgb_ms_clear",image,0,[&](UINT,UINT) {
+                return drawn ? ramp(2,1) : word(17,415,263,0);
+            });
+        });
         c->ClearState();
-        if (params) params->Release();
-        if (fetch) fetch->Release();
-        if (samples) samples->Release();
     }
     if (sample) sample->Release();
     if (load) load->Release();

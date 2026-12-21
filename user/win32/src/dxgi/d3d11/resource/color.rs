@@ -2,19 +2,30 @@
 //! preserve the stored bits. Only a typed view selects the transfer function.
 use super::{
     BGRA, D16, D24S8, D32, R16_FLOAT, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS,
-    R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RGB10A2, RGB10A2_TYPELESS,
+    R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG16_FLOAT, RG16_TYPELESS, RGB10A2, RGB10A2_TYPELESS,
 };
 
 pub(super) fn depth_format(format: u32) -> bool {
     matches!(format, D16 | D24S8 | D32)
 }
 
+pub(super) fn renderable(format: u32) -> bool {
+    let family = linear_format(format);
+    depth_format(family) || matches!(family, 28 | RG16_FLOAT | RGB10A2 | BGRA)
+}
+
 pub(in crate::dxgi::d3d11) fn r16_color(format: u32) -> bool {
     matches!(format, R16_FLOAT | R16_UNORM)
 }
 
-pub(in crate::dxgi::d3d11) fn scalar_view(format: u32) -> bool {
+pub(super) fn scalar_view(format: u32) -> bool {
     r16_color(format) || matches!(format, R32_FLOAT | R24_UNORM_X8_TYPELESS)
+}
+
+// An out-of-bounds load must return all zeros. These formats would
+// synthesize an alpha of one when decoding a zero word.
+pub(in crate::dxgi::d3d11) fn implicit_alpha(format: u32) -> bool {
+    scalar_view(format) || format == RG16_FLOAT
 }
 
 // Only these typed shader views support comparison reads.
@@ -26,6 +37,7 @@ pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
     match format {
         RGB10A2_TYPELESS => RGB10A2,
         27..=29 => 28,
+        RG16_TYPELESS => RG16_FLOAT,
         R32_TYPELESS | R32_FLOAT => D32,
         R24G8_TYPELESS | R24_UNORM_X8_TYPELESS => D24S8,
         R16_TYPELESS | R16_FLOAT | R16_UNORM => D16,
@@ -44,7 +56,16 @@ pub(in crate::dxgi::d3d11) fn srgb(format: u32) -> bool {
 pub(super) fn typeless(format: u32) -> bool {
     matches!(
         format,
-        RGB10A2_TYPELESS | 27 | R32_TYPELESS | R24G8_TYPELESS | R16_TYPELESS | 70 | 73 | 76 | 90
+        RGB10A2_TYPELESS
+            | 27
+            | RG16_TYPELESS
+            | R32_TYPELESS
+            | R24G8_TYPELESS
+            | R16_TYPELESS
+            | 70
+            | 73
+            | 76
+            | 90
     )
 }
 

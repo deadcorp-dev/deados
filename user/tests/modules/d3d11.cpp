@@ -929,6 +929,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     mrt::run(d,c);
     float_target::run(d,c,DXGI_FORMAT_R32_FLOAT);
     float_target::run(d,c,DXGI_FORMAT_R16_FLOAT);
+    float_target::run(d,c,DXGI_FORMAT_R16G16_FLOAT);
     rgb10::run(d,c);
     depth16::run(d,c);
     color16::run(d,c);

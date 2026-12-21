@@ -419,6 +419,9 @@ pub(in crate::dxgi::d3d11) fn pack(color: [f32; 4], format: u32) -> u32 {
     if format == R16_UNORM {
         return unorm::quantize(color[0], unorm::MAX16);
     }
+    if format == RG16_FLOAT {
+        return float::pack_rg16(color[0], color[1]);
+    }
     if format == R32_FLOAT {
         return color[0].to_bits();
     }
@@ -660,6 +663,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
                 }
                 if t.format == R16_UNORM {
                     unorm::reduce16(size, src, dst);
+                    continue;
+                }
+                if t.format == RG16_FLOAT {
+                    subresource::reduce(size, src, dst, float::average_rg16);
                     continue;
                 }
                 if t.format == R32_FLOAT {

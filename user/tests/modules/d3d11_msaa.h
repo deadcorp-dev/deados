@@ -5,6 +5,30 @@ static constexpr DXGI_FORMAT color = DXGI_FORMAT_B8G8R8A8_UNORM;
 static_assert(offsetof(D3D11_TEXTURE2D_DESC,SampleDesc)==20);
 static_assert(offsetof(D3D10_TEXTURE2D_DESC,SampleDesc)==20);
 
+// A draw with mask 5 changes samples 0 and 2. msOffset adds (1,-1)
+// to the coordinates, so both loads address pixel (2,1).
+template<class Verify>
+static void maskedSamples(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11Texture2D *multi,
+                          const char *name,Verify verify) {
+    ID3D11ShaderResourceView *samples=nullptr;
+    ID3D11PixelShader *fetch=nullptr;
+    UINT args[]={1,2,2,0};
+    auto params=make_buffer(d,args,sizeof(args),D3D11_BIND_CONSTANT_BUFFER);
+    if (check(name,params && d->CreateShaderResourceView(multi,nullptr,&samples)==S_OK && samples &&
+              d->CreatePixelShader(msOffset_code,sizeof(msOffset_code),nullptr,&fetch)==S_OK && fetch)) {
+        c->OMSetBlendState(nullptr,nullptr,~0u);
+        c->PSSetShaderResources(5,1,&samples);
+        c->PSSetConstantBuffers(0,1,&params);
+        verify(fetch,true);
+        args[2]=1;
+        c->UpdateSubresource(params,0,nullptr,args,0,0);
+        verify(fetch,false);
+    }
+    if (params) params->Release();
+    if (fetch) fetch->Release();
+    if (samples) samples->Release();
+}
+
 static void quality(ID3D11Device *d) {
     UINT levels = 9, flags = 0;
     check("ms_quality_null",d->CheckMultisampleQualityLevels(color,4,nullptr)==E_INVALIDARG);

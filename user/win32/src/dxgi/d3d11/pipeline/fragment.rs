@@ -6,6 +6,7 @@ use super::*;
 #[inline]
 pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
     match format {
+        RG16_FLOAT => return float::unpack_rg16(pixel),
         R16_FLOAT => return [vertex::half(pixel as u16), 0., 0., 1.],
         R16_UNORM => return [pixel as f32 / unorm::MAX16 as f32, 0., 0., 1.],
         RGB10A2 => return vertex::rgb10_unorm(pixel),
@@ -140,7 +141,7 @@ pub(super) fn texture_tile(
 ) -> Option<deados_softgl::Shaded> {
     let d = source.desc;
     // The tile path transports RGBA8 and would round higher precision inputs.
-    if scalar_view(d.format)
+    if implicit_alpha(d.format)
         || d.format == RGB10A2
         || source.stride != 0
         || sampler.address[..2].contains(&4)
@@ -425,7 +426,7 @@ fn blend(output: &Output, target: usize, stored: u32, src: Vector, format: u32) 
         return pack(src, format);
     }
     let dst = unpack(stored, format);
-    let src = if matches!(format, R16_FLOAT | R32_FLOAT) {
+    let src = if matches!(format, R16_FLOAT | RG16_FLOAT | R32_FLOAT) {
         src
     } else {
         src.map(|v| v.clamp(0., 1.))

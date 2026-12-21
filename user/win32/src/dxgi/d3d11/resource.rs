@@ -1,7 +1,7 @@
 use super::*;
 mod blocks;
 mod color;
-mod float;
+pub(super) mod float;
 mod multisample;
 pub(super) mod packed;
 pub(super) use blocks::format_support;
@@ -23,6 +23,8 @@ const TEXTURE: Guid = guid(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
 const RGB10A2_TYPELESS: u32 = 23;
 pub(super) const RGB10A2: u32 = 24;
 pub(super) const BGRA: u32 = 87;
+const RG16_TYPELESS: u32 = 33;
+pub(super) const RG16_FLOAT: u32 = 34;
 const R32_TYPELESS: u32 = 39;
 pub(super) const D32: u32 = 40;
 pub(super) const R32_FLOAT: u32 = 41;
@@ -262,7 +264,7 @@ impl Desc {
                 // texture cannot request both output bindings. A typed
                 // depth format cannot be reinterpreted as a shader input.
                 if depth_format(t.format) && bind & 0x28 != 0
-                    || depth && (scalar_view(t.format) || bind & 0x20 != 0)
+                    || depth && (scalar_view(t.format) || family == RG16_FLOAT || bind & 0x20 != 0)
                 {
                     return Err(ARG);
                 }
@@ -277,7 +279,7 @@ impl Desc {
                 if compressed && ((t.width | t.height) & 3 != 0 || bind & !8 != 0 || t.misc != 0) {
                     return Err(ARG);
                 }
-                if !compressed && !depth_format(family) && !matches!(family, 28 | RGB10A2 | BGRA)
+                if !compressed && !renderable(t.format)
                     || (t.mips > 1 || t.slices > 1) && usage == DYNAMIC
                     || self.bytes() > 512 << 20
                     || t.misc != 0
