@@ -4765,13 +4765,13 @@ with 2, 4, 8 or 16 samples per pixel. CheckMultisampleQualityLevels
 reports one quality level for RGBA8 and BGRA8 color families, D32_FLOAT
 and D24_UNORM_S8_UINT. Quality zero uses the standard pattern. The
 standard and center pattern selectors are also accepted. Multisampled
-textures require default usage, one mip, one slice and no initial
-data. Color textures support render-target and shader-resource binding,
-separately or together. Bound outputs must agree on sample count and quality.
+textures require default usage, one mip and no initial data. Color
+textures support render-target and shader-resource binding, separately
+or together. Bound outputs must agree on sample count and quality.
 Copies require whole matching subresources. ResolveSubresource
 averages color into a same-size single-sample default subresource,
 using linear light for sRGB. The swap chain stays single-sample.
-Multisampled arrays and sample-frequency shaders remain unsupported.
+Sample-frequency shaders remain unsupported.
 
 Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB for
 single-sample shader inputs and transfers. CheckFormatSupport exposes
@@ -4782,8 +4782,8 @@ formats and the depth families below. Other format queries remain
 unsupported.
 
 For [shader-readable depth buffers](../docs/audits/d3d11.md#depth-textures-and-comparison-sampling),
-use default usage, one mip, one slice and both depth-stencil and
-shader-resource bind flags. Each view specifies its own typed format.
+use default usage and both depth-stencil and shader-resource bind flags.
+Each view specifies its own typed format.
 
 | Texture storage | Depth-stencil view | Shader-resource view |
 | --- | --- | --- |
@@ -4793,9 +4793,10 @@ shader-resource bind flags. Each view specifies its own typed format.
 Depth reads return depth in the red component and ignore the stencil
 byte. Multisampled views can load individual samples. Copies of depth
 textures require whole matching subresources. Binding the depth
-view as an output unbinds overlapping shader views. A shader view
-bound while the depth output is active stays null. Read-only depth
-views, stencil shader views and depth resolves remain unsupported.
+view as an output unbinds overlapping shader views. An overlapping
+shader view bound while the depth output is active stays null.
+Disjoint mips and slices remain available. Read-only depth views,
+stencil shader views and depth resolves remain unsupported.
 
 Typeless textures require an explicit typed view in the same family.
 A typed texture retains its format. Maps and compatible copies preserve
@@ -4920,7 +4921,8 @@ conflicting read binding stays null. Disjoint mip ranges can be read and
 written in one draw.
 
 For [multisampled color views](../docs/audits/d3d11.md#multisampled-shader-reads-and-alpha-to-coverage),
-Texture2DMS.Load selects one sample without resolving. Pixel shaders
+Texture2DMS.Load selects one sample without resolving. Texture2DMSArray.Load
+also takes a view-relative slice in the third coordinate. Pixel shaders
 at model 4.0 use a fixed sample count and literal index. Model 4.1
 vertex and pixel shaders also support a count determined by the view,
 runtime indices and GetDimensions with a sample count. Fixed counts
@@ -4931,19 +4933,21 @@ zero for an invalid sample index, whose result Direct3D leaves
 undefined. Filtered reads and compute access to these views remain
 unsupported.
 
-Texture2DArray storage supports up to 512 slices of single-sample
-RGBA8, BGRA8, BC1, BC2 or BC3 in the same storage and view formats.
-The device limits the allocation to 512 MiB
-including subresource padding. Multi-slice resources support default
+Texture2DArray storage supports up to 512 slices of RGBA8, BGRA8,
+BC1, BC2, BC3 or the [depth formats](../docs/audits/d3d11.md#depth-texture-arrays)
+above. Multisampled arrays support color and depth formats only.
+The device limits the allocation to 512 MiB including subresource
+padding. Single-sample color and compressed arrays support default
 and immutable shader inputs and staging transfers. Each slice contains
 a complete mip chain. Initial data, mapping, updates and region copies
 use subresource index mip + slice * resource mip count. Whole-resource
 copies require matching mip counts and array sizes. Multi-slice dynamic
-textures, depth buffers and cubes remain unsupported.
+textures and cubes remain unsupported.
 
-Default-usage arrays accept render-target views selecting one mip and
-a contiguous range of slices. The default view selects mip zero and
-every slice. ClearRenderTargetView fills every selected slice. Draws
+Default-usage arrays accept render-target or depth-stencil views selecting
+one mip and a contiguous range of slices. The default view of a typed
+texture selects mip zero and every slice. ClearRenderTargetView and
+ClearDepthStencilView clear all selected slices. Draws
 write the first visible slice of each output. The device does not support
 SV_RenderTargetArrayIndex. Simultaneous targets must match in width,
 height and visible slice count. Multiple outputs may use the same

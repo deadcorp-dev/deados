@@ -175,7 +175,7 @@ pub(super) enum TextureRead {
     // after the lookup, including for a null binding.
     Dimensions(u32),
     Load([u32; 4]),
-    LoadSample([u32; 2], u32),
+    LoadSample([u32; 3], u32),
     Samples,
     Sample {
         sampler: usize,
@@ -469,7 +469,7 @@ impl Program {
             if flags != 0
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
-                && !(opcode == 88 && flags & 31 == 4)
+                && !(opcode == 88 && matches!(flags & 31, 4 | 9))
                 && !(opcode == 90 && flags == 1)
                 && !(vertex && opcode == 88 && flags == 1)
                 && !(geometry && matches!((opcode, flags), (93, 3) | (92, 5)))
@@ -498,7 +498,7 @@ impl Program {
                             program.textures |= bit;
                             program.arrays |= bit;
                         }
-                        _ if flags & 31 == 4 => {
+                        _ if matches!(flags & 31, 4 | 9) => {
                             let count = flags >> 5;
                             if !matches!(count, 0 | 2 | 4 | 8 | 16)
                                 || model == 0x40 && (count == 0 || vertex)
@@ -506,6 +506,9 @@ impl Program {
                                 return None;
                             }
                             program.textures |= bit;
+                            if flags & 31 == 9 {
+                                program.arrays |= bit;
+                            }
                             program.counts.0[slot as usize] = count as u8;
                         }
                         _ => return None,
@@ -811,30 +814,15 @@ impl Program {
                         {
                             return None;
                         }
-                        // LD_MS places the view between the address and
-                        // the scalar sample index.
-                        if i == 0 && opcode == 46 {
-                            let operand = args.next()?;
-                            let slot = args.next()?;
-                            if operand & !0xff0 != 0x107006
-                                || program.textures & 1u128.checked_shl(slot)? == 0
-                                || program.counts.0[slot as usize] == 1
-                            {
-                                return None;
-                            }
-                            instr.resource = slot as u8;
-                            instr.resource_swizzle = (operand >> 4) as u8;
-                        }
-                        // SAMPLE_D places the bindings between the address
-                        // and the two normalized gradient operands.
-                        if i == 0 && matches!(opcode, 69..=74) {
+                        // LD_MS and SAMPLE place the view after the address.
+                        // Only the former expects a multisampled resource.
+                        if i == 0 && matches!(opcode, 46 | 69..=74) {
                             let operand = args.next()?;
                             let slot = args.next()?;
                             if geometry
                                 || operand & !0xff0 != 0x107006
                                 || program.textures & 1u128.checked_shl(slot)? == 0
-                                || program.counts.0[slot as usize] != 1
-                                || args.next()? != 0x106000
+                                || (program.counts.0[slot as usize] != 1) != (opcode == 46)
                             {
                                 return None;
                             }
@@ -849,6 +837,14 @@ impl Program {
                                 {
                                     return None;
                                 }
+                            }
+                            instr.resource = slot as u8;
+                            instr.resource_swizzle = (operand >> 4) as u8;
+                            if opcode == 46 {
+                                continue; // scalar sample index follows
+                            }
+                            if args.next()? != 0x106000 {
+                                return None;
                             }
                             let sampler = args.next()?;
                             let bit = 1u16.checked_shl(sampler)?;
@@ -866,8 +862,6 @@ impl Program {
                                 }
                                 program.comparison_textures |= 1u128 << slot;
                             }
-                            instr.resource = slot as u8;
-                            instr.resource_swizzle = (operand >> 4) as u8;
                             instr.sampler = sampler as u8;
                         }
                     }
@@ -1336,29 +1330,23 @@ impl Program {
                     let v = if op == 61 {
                         let size = texture(slot, TextureRead::Dimensions(x));
                         dimensions(size, instr.resinfo_mode)
-                    } else if op == 46 {
-                        let xy = [0, 1].map(|i| {
+                    } else if self.textures & (1u128 << slot) != 0 {
+                        let [x, y] = [0, 1].map(|i| {
                             read(a, i)
                                 .to_bits()
                                 .wrapping_add_signed(i32::from(instr.offset[i]))
                         });
-                        texture(slot, TextureRead::LoadSample(xy, read(b, 0).to_bits()))
-                    } else if self.textures & (1u128 << slot) != 0 {
-                        texture(
-                            slot,
-                            TextureRead::Load([
-                                x.wrapping_add_signed(i32::from(instr.offset[0])),
-                                read(a, 1)
-                                    .to_bits()
-                                    .wrapping_add_signed(i32::from(instr.offset[1])),
-                                if self.is_array(slot) {
-                                    read(a, 2).to_bits()
-                                } else {
-                                    0
-                                },
-                                read(a, 3).to_bits(),
-                            ]),
-                        )
+                        let slice = if self.is_array(slot) {
+                            read(a, 2).to_bits()
+                        } else {
+                            0
+                        };
+                        let request = if op == 46 {
+                            TextureRead::LoadSample([x, y, slice], read(b, 0).to_bits())
+                        } else {
+                            TextureRead::Load([x, y, slice, read(a, 3).to_bits()])
+                        };
+                        texture(slot, request)
                     } else {
                         buffers
                             .get(slot)

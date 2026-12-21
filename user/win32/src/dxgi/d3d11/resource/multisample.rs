@@ -51,7 +51,7 @@ pub(super) fn validate(t: TextureDesc, initial: bool) -> Result<(), i32> {
     }
     // Binding roles for color and depth are checked with the common
     // resource description, including typed versus typeless storage.
-    if !renderable(t.format) || t.slices != 1 || t.misc != 0 {
+    if !renderable(t.format) || t.misc != 0 {
         return Err(UNSUPPORTED);
     }
     Ok(())

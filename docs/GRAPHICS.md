@@ -69,6 +69,8 @@ Gen6 tiles.
    cover individual color samples and alpha-to-coverage.
    [Shadow map checks](audits/d3d11.md#depth-textures-and-comparison-sampling)
    cover depth loads, comparison samplers and percentage-closer filtering.
+   [Depth array checks](audits/d3d11.md#depth-texture-arrays) cover separate
+   shadow cascades, depth mips and multisampled color and depth slices.
    Extend native 10.x support to more formats, sample-frequency shading
    and shader selection of the viewport and scissor.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)

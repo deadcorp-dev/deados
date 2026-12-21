@@ -159,8 +159,7 @@ impl Batch {
 
     unsafe fn apply_color(&mut self, s: &Pipeline) -> Option<()> {
         if let Some(pixel) = self.pending_color.take() {
-            let (_, pixels) = unsafe { s.targets[0].0.as_ref()?.target()? };
-            pixels.fill(pixel);
+            unsafe { s.targets[0].0.as_ref()?.clear(pixel, u32::MAX)? };
         }
         Some(())
     }

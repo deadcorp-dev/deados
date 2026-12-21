@@ -370,6 +370,7 @@ static void stream_test(ID3D10Device *d, const void *code, SIZE_T length) {
 
 static void draw(ID3D10Device *d, IDXGISwapChain *chain, bool newer) {
     shadow::ten(d);
+    cascades::ten(d);
     ID3D10Device *owner = nullptr;
     check(newer ? "ten1_mips" : "ten_mips", mip_chain(d));
     check("ten_owner",chain->GetDevice(IID_PPV_ARGS(&owner)) == S_OK && owner == d);

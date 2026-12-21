@@ -29,15 +29,16 @@ pub(super) fn read_texture(
     let desc = source.desc;
     match read {
         TextureRead::Samples => [desc.samples as f32, 0., 0., 0.],
-        TextureRead::LoadSample([x, y], sample) => {
-            if x >= desc.width || y >= desc.height || sample >= desc.samples {
+        TextureRead::LoadSample([x, y, slice], sample) => {
+            if x >= desc.width || y >= desc.height || slice >= desc.slices || sample >= desc.samples
+            {
                 return [0.; 4];
             }
             // Samples are adjacent in storage. Decode the selected sample
             // using the typed view, with no filtering or color resolve.
             let pixel = y as usize * desc.width as usize + x as usize;
             let at = pixel * desc.samples as usize + sample as usize;
-            unpack(source.pixels(0)[at], desc.format)
+            unpack(source.pixels(slice as usize)[at], desc.format)
         }
         TextureRead::Dimensions(mip) => {
             // desc already describes the visible mip range. An out-of-range

@@ -73,6 +73,18 @@ float4 shadowMS() : SV_Target {
     return float4(dynamicMS.Load(int2(1,0), 0).r, dynamicMS.Load(int2(1,0), 1).r, 0, 1);
 }
 
+Texture2DArray<float> cascadeMap : register(t7);
+Texture2DMSArray<float> cascadeMS : register(t8);
+float4 cascadeRead() : SV_Target {
+    return cascadeMap.Load(asint(scale));
+}
+float4 cascadeTest() : SV_Target {
+    return cascadeMap.SampleCmpLevelZero(shadowTest, scale.xyz, scale.w);
+}
+float4 cascadeMSRead() : SV_Target {
+    return cascadeMS.Load(asint(scale.xyz), asint(scale.w));
+}
+
 float4 textured(Varyings input) : SV_Target {
     return image.Sample(filtering, input.color.xy) * scale;
 }

@@ -244,8 +244,7 @@ impl Desc {
                     return Err(ARG);
                 }
                 if depth_family && bind & !0x48 != 0
-                    || depth
-                        && (!depth_family || usage != DEFAULT || initial.is_some() || t.mips != 1)
+                    || depth && (!depth_family || usage != DEFAULT || initial.is_some())
                     || matches!(t.format, D32 | D24S8) && !depth
                 {
                     return Err(UNSUPPORTED);
@@ -256,8 +255,7 @@ impl Desc {
                     return Err(ARG);
                 }
                 if !compressed && !matches!(linear_format(t.format), 28 | BGRA | D32 | D24S8)
-                    || t.mips > 1 && usage == DYNAMIC
-                    || t.slices > 1 && (usage == DYNAMIC || depth)
+                    || (t.mips > 1 || t.slices > 1) && usage == DYNAMIC
                     || self.bytes() > 512 << 20
                     || t.misc != 0
                         && (t.misc != 1
@@ -678,7 +676,7 @@ pub(super) unsafe extern "system" fn copy_region(
             return fault(ctx);
         }
         if (matches!(format, D32 | D24S8) || from.sampling().0 > 1)
-            && (!area.is_null() || x != 0 || y != 0 || (*dst).desc.shape() != from.shape())
+            && (!area.is_null() || x != 0 || y != 0 || to.shape() != from.shape())
         {
             return fault(ctx);
         }

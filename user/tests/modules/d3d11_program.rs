@@ -34,6 +34,9 @@ const SHADOW_OFFSET: &[u8] = include_bytes!(env!("DEADOS_SHADOW_OFFSET"));
 const SHADOW_LINEAR: &[u8] = include_bytes!(env!("DEADOS_SHADOW_LINEAR"));
 const SHADOW_VS: &[u8] = include_bytes!(env!("DEADOS_SHADOW_VS"));
 const SHADOW_MS: &[u8] = include_bytes!(env!("DEADOS_SHADOW_MS"));
+const CASCADE_READ: &[u8] = include_bytes!(env!("DEADOS_CASCADE_READ"));
+const CASCADE_CMP: &[u8] = include_bytes!(env!("DEADOS_CASCADE_CMP"));
+const CASCADE_MS: &[u8] = include_bytes!(env!("DEADOS_CASCADE_MS"));
 const COMPUTE40: &[u8] = include_bytes!(env!("DEADOS_COMPUTE40"));
 const ARRAY_LOAD: &[u8] = include_bytes!(env!("DEADOS_ARRAY_LOAD"));
 const ARRAY_LEVEL: &[u8] = include_bytes!(env!("DEADOS_ARRAY_LEVEL"));
@@ -94,6 +97,9 @@ fn validate_container_and_stage() {
         (SHADOW_LINEAR, 0),
         (SHADOW_VS, 1),
         (SHADOW_MS, 0),
+        (CASCADE_READ, 0),
+        (CASCADE_CMP, 0),
+        (CASCADE_MS, 0),
         (ARRAY_LOAD, 0),
         (ARRAY_LEVEL, 0),
         (ARRAY_INFO, 0),
@@ -784,7 +790,7 @@ fn multisample_addresses_and_counts() {
     assert!(!ps.accepts_texture(3, true, 4));
     let outputs = ps.run_quad(&[ZERO; 4], &ZERO, |slot, read| {
         assert_eq!(slot, 3);
-        assert!(matches!(read, TextureRead::LoadSample([11, 11], 1)));
+        assert!(matches!(read, TextureRead::LoadSample([11, 11, 0], 1)));
         [1., 2., 3., 4.]
     });
     assert_eq!(outputs[0][0], [3., 2., 1., 4.]);
@@ -796,7 +802,7 @@ fn multisample_addresses_and_counts() {
     cb[0] = [u32::MAX, 0, 7, 0].map(f32::from_bits);
     ps.run_quad(&[ZERO; 4], &cb, |slot, read| {
         assert_eq!(slot, 5);
-        assert!(matches!(read, TextureRead::LoadSample([0, u32::MAX], 7)));
+        assert!(matches!(read, TextureRead::LoadSample([0, u32::MAX, 0], 7)));
         [0.; 4]
     });
     let ps = Program::parse(MS_INFO, 0).unwrap();
@@ -809,6 +815,46 @@ fn multisample_addresses_and_counts() {
         }
     });
     assert_eq!(out[0][0], [0.125, 0.0625, 0.03125, 1.]);
+}
+
+#[test]
+fn depth_array_coordinates_keep_layer_separate_from_mip_sample_and_reference() {
+    let mut cb = ZERO;
+    cb[0] = [8, 7, 5, 1].map(f32::from_bits);
+    let load = Program::parse(CASCADE_READ, 0).unwrap();
+    load.run_quad(&[ZERO; 4], &cb, |slot, read| {
+        assert_eq!(slot, 7);
+        assert!(matches!(read, TextureRead::Load([8, 7, 5, 1])));
+        [0.; 4]
+    });
+    let ms = Program::parse(CASCADE_MS, 0).unwrap();
+    assert!(ms.accepts_texture(8, true, 4));
+    assert!(!ms.accepts_texture(8, false, 4));
+    assert!(!ms.accepts_texture(8, true, 1));
+    ms.run_quad(&[ZERO; 4], &cb, |slot, read| {
+        assert_eq!(slot, 8);
+        assert!(matches!(read, TextureRead::LoadSample([8, 7, 5], 1)));
+        [0.; 4]
+    });
+    cb[0] = [0.25, 0.75, 5., 0.125];
+    let compare = Program::parse(CASCADE_CMP, 0).unwrap();
+    compare.run_quad(&[ZERO; 4], &cb, |slot, read| {
+        assert_eq!(slot, 7);
+        assert!(matches!(
+            read,
+            TextureRead::Sample {
+                uv: [0.25, 0.75],
+                slice: 5.,
+                reference: Some(0.125),
+                ..
+            }
+        ));
+        [0.; 4]
+    });
+
+    // Narrow the MOV writing the LD_MS address from xyz to xy.
+    let missing_layer = change_word(CASCADE_MS, &[0x100072, 0, 0x208246], 0, 0x100032);
+    assert!(Program::parse(&missing_layer, 0).is_none());
 }
 
 #[test]
