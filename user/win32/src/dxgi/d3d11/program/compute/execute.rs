@@ -1,7 +1,7 @@
 //! Immediate CPU dispatch. Each lane follows its own path through a phase.
 //! Only unconditional barriers divide phases, so branch targets cannot
 //! cross a rendezvous.
-use super::super::arithmetic::{compare, dot, flush, min_max, root, rounding, saturate};
+use super::super::arithmetic::{compare, dot, flush, integer, min_max, root, rounding, saturate};
 use super::super::{Lod, TextureRead, Vector};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
@@ -160,10 +160,7 @@ impl Lane {
                     let [a, b, d] = step.args.map(|src| self.read(src, c, work.constants));
                     *value = match step.opcode {
                         1 => a & b,
-                        30 => a.wrapping_add(b),
-                        32 => u32::from(a == b).wrapping_neg(),
-                        33 => u32::from(a as i32 >= b as i32).wrapping_neg(),
-                        34 => u32::from((a as i32) < b as i32).wrapping_neg(),
+                        30 | 32..=34 | 39 | 79 | 80 => integer(step.opcode, a, b),
                         35 | 82 => a.wrapping_mul(b).wrapping_add(d),
                         36 => (a as i32).max(b as i32) as u32,
                         37 => (a as i32).min(b as i32) as u32,
@@ -172,7 +169,6 @@ impl Lane {
                             second[c] = other;
                             if step.discard_first { other } else { first }
                         }
-                        39 => u32::from(a != b).wrapping_neg(),
                         40 => a.wrapping_neg(),
                         41 => a.wrapping_shl(b),
                         42 => (a as i32).wrapping_shr(b) as u32,
@@ -186,8 +182,6 @@ impl Lane {
                         }
                         59 => !a,
                         60 => a | b,
-                        79 => u32::from(a < b).wrapping_neg(),
-                        80 => u32::from(a >= b).wrapping_neg(),
                         83 => a.max(b),
                         84 => a.min(b),
                         85 => a.wrapping_shr(b),

@@ -4880,9 +4880,8 @@ The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
 up to four registers per file, one constant buffer at b0 per stage and
 32 instructions. All three stages support MOV, ADD, MUL and MAD.
-IADD wraps at 32 bits. IGE compares signed integers and UGE compares
-unsigned integers. FTOI and FTOU truncate toward zero, clamp to the
-destination range and convert NaNs to zero.
+IADD wraps at 32 bits. FTOI and FTOU truncate toward zero, clamp to
+the destination range and convert NaNs to zero.
 Vertex and pixel shaders also accept DIV, ITOF and UTOF.
 Both stages support source negation on MOV, ADD, MUL and MAD
 and allow masked temporary and output writes. They also support
@@ -4898,6 +4897,12 @@ MOV inside a loop can read `v[rN.component][register]` if validation
 proves that every vertex index is zero, one or two. Other indices must
 be immediate. Validation checks container bounds, declarations and
 operands. It does not check the DXBC checksum.
+
+All three stages support [integer comparisons](../docs/audits/d3d11.md#integer-shader-comparisons).
+IEQ and INE compare all 32 bits. ILT and IGE use signed ordering.
+ULT and UGE use unsigned ordering. Each selected component receives
+all ones for true or zero for false. The operands accept swizzles
+without source modifiers. Integer comparisons reject saturation.
 
 All three stages support [floating-point comparisons](../docs/audits/d3d11.md#floating-point-shader-comparisons)
 and MOVC. EQ, NE, LT and GE write all ones for true and zero for false
@@ -4956,8 +4961,8 @@ have a known difference from the tested Windows WARP build.
 use LOOP and ENDLOOP. BREAK exits the innermost switch or loop.
 CONTINUE targets the innermost loop. BREAKC and CONTINUEC use the
 same zero and nonzero tests as IF.
-The decoder tracks exact integer values through MOV, IADD, IGE and
-UGE. It rejects loops unless it can bound the program to 4,096
+The decoder tracks exact integer values through MOV, IADD and all six
+integer comparisons. It rejects loops unless it can bound the program to 4,096
 instruction steps, including repeated loop tests. Inputs and constants
 from buffers may cause earlier exits. They cannot supply the only
 bound. Geometry shaders must also stay within their vertex limit
@@ -5234,10 +5239,11 @@ This covers triangles, points and quadrilateral lines.
 A Shader Model 4.1 pixel shader can write an unsigned
 [SV_Coverage mask](../docs/audits/d3d11.md#pixel-shader-coverage-output)
 alone or alongside color outputs. The scalar output accepts MOV, MOVC, AND,
-ISHL, USHR, EQ, NE, LT and GE. Its bits intersect primitive coverage
-and the sample mask before depth, stencil and occlusion tests. All color targets
-share the result. At sample frequency only the bit for the current
-index applies. Writing SV_Coverage disables alpha-to-coverage.
+ISHL, USHR, EQ, NE, LT, GE, IEQ, INE, ILT, IGE, ULT and UGE.
+Its bits intersect primitive coverage and the sample mask before depth,
+stencil and occlusion tests. All color targets share the result.
+At sample frequency only the bit for the current index applies.
+Writing SV_Coverage disables alpha-to-coverage.
 SV_Coverage as an input requires Shader Model 5.0 and remains unsupported.
 
 AlphaToCoverageEnable uses the alpha of pixel shader output zero

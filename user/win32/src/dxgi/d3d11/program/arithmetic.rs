@@ -44,6 +44,22 @@ pub(super) fn flush(bits: u32) -> u32 {
     }
 }
 
+// The loop proof and both interpreters must agree on wraparound, signed
+// ordering and every bit of a comparison mask. No floating-point flush.
+pub(super) fn integer(op: u32, a: u32, b: u32) -> u32 {
+    let pass = match op {
+        30 => return a.wrapping_add(b),
+        32 => a == b,
+        33 => a as i32 >= b as i32,
+        34 => (a as i32) < b as i32,
+        39 => a != b,
+        79 => a < b,
+        80 => a >= b,
+        _ => unreachable!(),
+    };
+    u32::from(pass).wrapping_neg()
+}
+
 // Comparisons produce register masks, including when written to oMask.
 // Flush only the operands. Reinterpreting a true result as a float
 // yields a NaN, but every bit must reach the consuming instruction.

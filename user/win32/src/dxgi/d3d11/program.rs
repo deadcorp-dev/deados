@@ -7,7 +7,7 @@ mod arithmetic;
 mod compute;
 #[path = "program/loops.rs"]
 mod loops;
-use arithmetic::{Modifier, compare, dot, dot_mask, min_max, root, rounding, saturate};
+use arithmetic::{Modifier, compare, dot, dot_mask, integer, min_max, root, rounding, saturate};
 pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -879,7 +879,8 @@ impl Program {
             let extended = token >> 31 != 0;
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
-            let comparison = matches!(opcode, 24 | 29 | 49 | 57);
+            let float_comparison = matches!(opcode, 24 | 29 | 49 | 57);
+            let comparison = float_comparison || matches!(opcode, 32..=34 | 39 | 79 | 80);
             let saturatable = matches!(opcode, 15..=17 | 26 | 51 | 52 | 64..=68 | 75);
             if flags != 0
                 && !(saturatable && flags == 4)
@@ -1371,7 +1372,8 @@ impl Program {
                 | 28
                 | 29
                 | 30
-                | 33
+                | 32..=34
+                | 39
                 | 41
                 | 43
                 | 45
@@ -1388,6 +1390,7 @@ impl Program {
                 | 60
                 | 61
                 | 64..=75
+                | 79
                 | 80
                 | 85
                 | 86
@@ -1515,7 +1518,7 @@ impl Program {
                             let allowed = match opcode {
                                 55 => i != 0,
                                 0 | 50 | 54 | 56 => !geometry && s.modifier == Modifier::Neg,
-                                _ => saturatable || comparison,
+                                _ => saturatable || float_comparison,
                             };
                             if !allowed {
                                 return None;
@@ -1536,7 +1539,7 @@ impl Program {
                             s.kind = 7;
                         } else if (vertex
                             || geometry && matches!(opcode, 54 | 55)
-                            || matches!(opcode, 27 | 28 | 30 | 33 | 80)
+                            || matches!(opcode, 27 | 28 | 30)
                             || destination == Destination::Depth
                             || saturatable
                             || comparison
@@ -2123,8 +2126,8 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14..=17 | 24 | 26..=30 | 33 | 41 | 43 | 49..=52 | 54..=57
-                    | 59 | 60 | 64..=68 | 75 | 80 | 85 | 86
+                0 | 1 | 14..=17 | 24 | 26..=30 | 32..=34 | 39 | 41 | 43 | 49..=52 | 54..=57
+                    | 59 | 60 | 64..=68 | 75 | 79 | 80 | 85 | 86
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
                     (2, _) => Some(apply_source(constants[a.index as usize], a)),
@@ -2221,12 +2224,12 @@ impl Program {
                             load(a, const_a).map(|v| finish(root(u32::from(op), v.to_bits())))
                         }
                         1 => vand(load(a, const_a), load(b, const_b)),
-                        30 | 33 | 80 => {
+                        30 | 32..=34 | 39 | 79 | 80 => {
                             let left = load(a, const_a);
                             let right = load(b, const_b);
                             core::array::from_fn(|i| {
-                                f32::from_bits(loops::integer(
-                                    op,
+                                f32::from_bits(integer(
+                                    u32::from(op),
                                     left[i].to_bits(),
                                     right[i].to_bits(),
                                 ))

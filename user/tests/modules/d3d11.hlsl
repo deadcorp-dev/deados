@@ -763,6 +763,42 @@ void cmpGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
     }
 }
 
+float4 icPairs() : SV_Target {
+    uint x=asuint(scale.x),y=asuint(scale.y);
+    return float4(x==y,x!=y,asint(x)<asint(y),x<y);
+}
+
+float4 icVector() : SV_Target {
+    return asuint(scale.wzyx)<asuint(scale) ? float4(.25,.5,.75,1) : float4(1,.75,.5,.25);
+}
+
+float4 icSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Target {
+    mask=i!=2 ? 0xffffffffu : 0u;
+    return float4(i==1,1,i>=3,1);
+}
+
+Varyings icVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=asuint(v.color)!=asuint(float4(1,0,0,1)) ? float4(.25,.5,.75,1) : float4(1,.5,.25,1);
+    return o;
+}
+
+[maxvertexcount(3)]
+void icGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=asint(o.color.x)<asint(o.color.y) ? float4(1,0,0,1) : o.color.yxzw;
+        stream.Append(o);
+    }
+}
+
+float4 icLoop(Varyings v) : SV_Target {
+    float4 color=v.color;
+    [loop] for (int i=-2;i!=2;++i) color.xy+=.125;
+    return color;
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

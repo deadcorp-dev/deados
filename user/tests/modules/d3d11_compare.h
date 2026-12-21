@@ -13,6 +13,19 @@ static void ten(ID3D10Device *d,bool newer) {
     HRESULT hr=d->CreatePixelShader(cmpSample_code,sizeof(cmpSample_code),&ps);
     check("ten_cmp_sample",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
     if (ps) ps->Release();
+    vs=nullptr;
+    gs=nullptr;
+    ps=nullptr;
+    check("ten_ic_vs",d->CreateVertexShader(icVertex40_code,sizeof(icVertex40_code),&vs)==S_OK && vs);
+    check("ten_ic_gs",d->CreateGeometryShader(icGeometry40_code,sizeof(icGeometry40_code),&gs)==S_OK && gs);
+    check("ten_ic_ps",d->CreatePixelShader(icPairs40_code,sizeof(icPairs40_code),&ps)==S_OK && ps);
+    if (vs) vs->Release();
+    if (gs) gs->Release();
+    if (ps) ps->Release();
+    ps=nullptr;
+    hr=d->CreatePixelShader(icSample_code,sizeof(icSample_code),&ps);
+    check("ten_ic_sample",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
+    if (ps) ps->Release();
 }
 
 static void single(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11RenderTargetView *view,
@@ -49,6 +62,38 @@ static void single(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11RenderTargetView
             draw(ps);
             check("cmp_results",pixels([&](int,int) { return test[2]; }));
         }
+    });
+    shader("ic_pairs",icPairs40_code,[&](auto ps) {
+        // RGBA record IEQ, INE, ILT and ULT on the same raw words.
+        constexpr UINT equal=0x00ff0000,less=0xff00ffff,greater=0x0000ff00;
+        constexpr UINT signedLess=0x0000ffff,unsignedLess=0xff00ff00;
+        static const UINT cases[][3]={
+            {0,0,equal},{0,1,less},{0x007fffff,1,greater},
+            {0,0x80000000,unsignedLess},{0x80000000,0,signedLess},
+            {0x7fffffff,0x80000000,unsignedLess},{0x80000000,0x7fffffff,signedLess},
+            {0xffffffff,0,signedLess},{0xffffffff,0xfffffffe,greater},
+            {0x01000000,0x01000001,less},{0x7fc00001,0x7fc00001,equal},
+            {0x7fc00001,0x7fc00002,less}
+        };
+        for (const auto &test:cases) {
+            UINT words[]={test[0],test[1],0,0};
+            c->UpdateSubresource(cb,0,nullptr,words,0,0);
+            draw(ps);
+            check("ic_results",pixels([&](int,int) { return test[2]; }));
+        }
+    });
+    shader("ic_vector",icVector40_code,[&](auto ps) {
+        const UINT values[]={0x80000000,1,2,0};
+        c->UpdateSubresource(cb,0,nullptr,values,0,0);
+        draw(ps);
+        check("ic_select",pixels([](int,int) { return 0x4040bfbfu; }));
+    });
+    shader("ic_loop",icLoop40_code,[&](auto ps) {
+        draw(ps);
+        check("ic_iterations",pixels([](int x,int y)->UINT {
+            auto channel=[](int i) { return i>=6 ? 255 : (255*(2*i+5)+8)/16; };
+            return 0xff000000|(channel(x)<<16)|(channel(y)<<8);
+        }));
     });
     shader("cmp_vector",cmpVector40_code,[&](auto ps) {
         const float values[]={-1,-2,2,1};
@@ -110,6 +155,29 @@ static void single(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11RenderTargetView
             c->GSSetShader(nullptr,nullptr,0);
         }
         if (gs) gs->Release();
+        vs=nullptr;
+        gs=nullptr;
+        prev=nullptr;
+        c->VSGetShader(&prev,nullptr,nullptr);
+        bool vertex=check("ic_vs",prev && d->CreateVertexShader(icVertex40_code,sizeof(icVertex40_code),
+                                                                 nullptr,&vs)==S_OK && vs);
+        bool geometry=check("ic_gs",d->CreateGeometryShader(icGeometry40_code,sizeof(icGeometry40_code),
+                                                             nullptr,&gs)==S_OK && gs);
+        if (vertex && geometry) {
+            c->VSSetShader(vs,nullptr,0);
+            c->GSSetShader(gs,nullptr,0);
+            draw(ps);
+            // Only the right vertex takes the GS swap. The PS exchanges R and B.
+            check("ic_emit",pixels([](int x,int)->UINT {
+                int u=2*x-3;
+                return 0xff000000|(((255*u+32)/64)<<16)|(((255*u+8)/16)<<8)|(255-(255*u+16)/32);
+            }));
+            c->GSSetShader(nullptr,nullptr,0);
+            c->VSSetShader(prev,nullptr,0);
+        }
+        if (prev) prev->Release();
+        if (gs) gs->Release();
+        if (vs) vs->Release();
     });
 }
 
@@ -131,13 +199,16 @@ static void texture(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11RenderTargetVie
 }
 
 template<class Draw,class Read> static void multisample(ID3D11Device *d,Draw draw,Read read) {
-    ID3D11PixelShader *ps=nullptr;
-    if (check("cmp_sample",d->CreatePixelShader(cmpSample_code,sizeof(cmpSample_code),
-                                                 nullptr,&ps)==S_OK && ps)) {
-        draw(ps);
-        const UINT expected[]={0xff00ff00,0xffffff00,0,0xff00ffff};
-        for (UINT i=0;i<4;++i) check("cmp_per_sample",read(i,expected[i]));
-    }
-    if (ps) ps->Release();
+    auto verify=[&](const char *name,const auto &code,const char *label) {
+        ID3D11PixelShader *ps=nullptr;
+        if (check(name,d->CreatePixelShader(code,sizeof(code),nullptr,&ps)==S_OK && ps)) {
+            draw(ps);
+            const UINT expected[]={0xff00ff00,0xffffff00,0,0xff00ffff};
+            for (UINT i=0;i<4;++i) check(label,read(i,expected[i]));
+        }
+        if (ps) ps->Release();
+    };
+    verify("cmp_sample",cmpSample_code,"cmp_per_sample");
+    verify("ic_sample",icSample_code,"ic_per_sample");
 }
 }

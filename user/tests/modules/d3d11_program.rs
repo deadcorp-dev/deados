@@ -129,6 +129,12 @@ const CMP_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_CMP_TEXTURE"));
 const CMP_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_CMP_SAMPLE"));
 const CMP_VERTEX: &[u8] = include_bytes!(env!("DEADOS_CMP_VERTEX"));
 const CMP_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_CMP_GEOMETRY"));
+const IC_PAIRS: &[u8] = include_bytes!(env!("DEADOS_IC_PAIRS"));
+const IC_VECTOR: &[u8] = include_bytes!(env!("DEADOS_IC_VECTOR"));
+const IC_LOOP: &[u8] = include_bytes!(env!("DEADOS_IC_LOOP"));
+const IC_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_IC_SAMPLE"));
+const IC_VERTEX: &[u8] = include_bytes!(env!("DEADOS_IC_VERTEX"));
+const IC_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IC_GEOMETRY"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
@@ -364,6 +370,12 @@ fn validate_container_and_stage() {
         (CMP_SAMPLE, 0),
         (CMP_VERTEX, 1),
         (CMP_GEOMETRY, 2),
+        (IC_PAIRS, 0),
+        (IC_VECTOR, 0),
+        (IC_LOOP, 0),
+        (IC_SAMPLE, 0),
+        (IC_VERTEX, 1),
+        (IC_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1563,15 +1575,100 @@ fn break_targets_the_innermost_loop_or_switch() {
     assert_eq!(ps.run(&ZERO, &ZERO)[0], [0., 1., 0., 1.]);
 }
 
-#[test]
-fn float_comparisons_return_exact_bit_masks() {
+fn raw_comparisons(blob: &[u8]) -> Program {
     // Replace the probe's final color conversion with MOV. Every true
     // comparison must set all 32 bits, including the sign bit.
-    let raw = edit_shader(CMP_PAIRS, |code| {
+    let raw = edit_shader(blob, |code| {
         let at = code.iter().position(|&w| w == 0x0a000001).unwrap();
         code.splice(at..at + 10, [0x05000036, 0x1020f2, 0, 0x100e46, 0]);
     });
-    let ps = Program::parse_for_level(&raw, 0, 0xa000).unwrap();
+    Program::parse_for_level(&raw, 0, 0xa000).unwrap()
+}
+
+#[test]
+fn integer_comparisons_preserve_all_source_and_mask_bits() {
+    let ps = raw_comparisons(IC_PAIRS);
+    let words = [
+        0,
+        1,
+        0x007fffff,
+        0x01000000,
+        0x01000001,
+        0x7fc00001,
+        0x7fc00002,
+        0x7fffffff,
+        0x80000000,
+        0xfffffffe,
+        u32::MAX,
+    ];
+    let mut cb = ZERO;
+    for x in words {
+        for y in words {
+            cb[0] = [x, y, 0, 0].map(f32::from_bits);
+            let expected = [x == y, x != y, (x as i32) < y as i32, x < y]
+                .map(|pass| if pass { u32::MAX } else { 0 });
+            assert_eq!(
+                ps.run(&ZERO, &cb)[0].map(f32::to_bits),
+                expected,
+                "{x:#x}, {y:#x}"
+            );
+        }
+    }
+    cb[0] = [0x80000000, 1, 2, 0].map(f32::from_bits);
+    let ps = Program::parse(IC_VECTOR, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0.25, 0.75, 0.75, 0.25]);
+}
+
+#[test]
+fn integer_comparisons_bound_loops_using_the_same_words_as_execution() {
+    let ps = Program::parse(IC_LOOP, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &ZERO)[0], [0.5, 0.5, 0., 0.]);
+    // Replace IEQ/BREAKC_NZ with a continuation predicate and BREAKC_Z.
+    // The initial -2 is already greater than 2 when interpreted as unsigned.
+    for (op, start, sum) in [(39, -2i32, 0.5), (34, -2, 0.5), (79, -2, 0.), (79, 0, 0.25)] {
+        let blob = change_word(IC_LOOP, &[0x4001, 0xfffffffe], 1, start as u32);
+        let blob = change_word(&blob, &[0x07000020], 0, 0x07000000 | op);
+        let blob = change_word(&blob, &[0x03040003], 0, 0x03000003);
+        let ps = Program::parse(&blob, 0).unwrap();
+        assert_eq!(ps.run(&ZERO, &ZERO)[0], [sum, sum, 0., 0.]);
+    }
+    // A counter that steps past the target, or a varying target, cannot
+    // prove a finite exit within the interpreter's step budget.
+    let skip = change_word(IC_LOOP, &[0x10002a, 0, 0x4001, 1], 3, 3);
+    let varying = edit_shader(IC_LOOP, |code| {
+        let at = code.iter().position(|&w| w == 0x07000020).unwrap();
+        code[at + 5..at + 7].copy_from_slice(&[0x10100a, 1]);
+    });
+    assert!(Program::parse(&skip, 0).is_none());
+    assert!(Program::parse(&varying, 0).is_none());
+}
+
+#[test]
+fn integer_comparisons_reject_modifiers_and_bad_operands() {
+    for op in [32, 34, 39, 79] {
+        let op = 0x09000000 | op;
+        let sat = change_word(IC_PAIRS, &[op], 0, op | 0x2000);
+        let abs = edit_shader(IC_PAIRS, |code| {
+            let at = code.iter().position(|&w| w == op).unwrap();
+            code[at] += 0x01000000;
+            code[at + 3] |= 0x80000000;
+            code.insert(at + 4, 0x81);
+        });
+        assert!(Program::parse(&sat, 0).is_none());
+        assert!(Program::parse(&abs, 0).is_none());
+    }
+    for invalid in [
+        change_word(IC_VECTOR, &[0x0900004f], 0, 0x0800004f),
+        change_word(IC_SAMPLE, &[0x06000027, 0xf001, 0x10100a], 2, 0x101006),
+        change_word(IC_SAMPLE, &[0x07000020, 0x100012, 0, 0x10100a], 3, 0x10101a),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+}
+
+#[test]
+fn float_comparisons_return_exact_bit_masks() {
+    let ps = raw_comparisons(CMP_PAIRS);
     let t = u32::MAX;
     let equal = [t, 0, 0, t];
     let less = [0, t, t, 0];
@@ -1602,7 +1699,7 @@ fn float_comparisons_return_exact_bit_masks() {
 }
 
 #[test]
-fn float_comparisons_read_swizzles_before_writing_and_keep_source_bits() {
+fn comparisons_read_swizzles_before_writing_and_keep_source_bits() {
     // MOV r0, cb0[0]; EQ r0.xz, r0.yxwz, r0.xyzw; MOV o0, r0.
     let masked = edit_shader(CMP_VECTOR, |code| {
         let at = code.iter().position(|&w| w == 0x0b000018).unwrap();
@@ -1617,7 +1714,17 @@ fn float_comparisons_read_swizzles_before_writing_and_keep_source_bits() {
     });
     let mut cb = ZERO;
     cb[0] = [0x80000000, 1, 0xffc01234, 0xffc01234].map(f32::from_bits);
-    for (op, x, z) in [(24, u32::MAX, 0), (57, 0, u32::MAX)] {
+    let t = u32::MAX;
+    for (op, x, z) in [
+        (24, t, 0),
+        (57, 0, t), // Subnormal and -0 compare equal. NaNs do not.
+        (32, 0, t),
+        (39, t, 0), // Integer equality compares every bit.
+        (33, t, t),
+        (34, 0, 0), // Signed 1 is greater than INT_MIN.
+        (80, 0, t),
+        (79, t, 0), // Unsigned 1 is less than 0x80000000.
+    ] {
         let blob = change_word(&masked, &[0x07000018, 0x100052], 0, 0x07000000 | op);
         let ps = Program::parse(&blob, 0).unwrap();
         assert_eq!(
@@ -1625,6 +1732,11 @@ fn float_comparisons_read_swizzles_before_writing_and_keep_source_bits() {
             [x, 1, z, 0xffc01234]
         );
     }
+}
+
+#[test]
+fn float_comparisons_select_modified_values() {
+    let mut cb = ZERO;
     let ps = Program::parse(CMP_VECTOR, 0).unwrap();
     cb[0] = [-1., -2., 2., 1.];
     assert_eq!(ps.run(&ZERO, &cb)[0], [0.25, 0.5, 0.5, 0.25]);
@@ -1664,12 +1776,14 @@ fn comparisons_control_branches_discard_depth_and_coverage() {
     assert_eq!(out.discarded, [false, true, false, true]);
     assert_eq!(out.depth[0], 0.75);
     assert_eq!(out.depth[2], 0.25);
-    assert!(Program::parse_for_level(CMP_SAMPLE, 0, 0xa000).is_none());
-    let ps = Program::parse(CMP_SAMPLE, 0).unwrap();
-    for i in 0..4 {
-        ps.inputs.sample.unwrap().broadcast(&mut input, i);
-        let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
-        assert_eq!(out.coverage, [if i == 2 { 0 } else { u32::MAX }; 4]);
+    for sample in [CMP_SAMPLE, IC_SAMPLE] {
+        assert!(Program::parse_for_level(sample, 0, 0xa000).is_none());
+        let ps = Program::parse(sample, 0).unwrap();
+        for i in 0..4 {
+            ps.inputs.sample.unwrap().broadcast(&mut input, i);
+            let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+            assert_eq!(out.coverage, [if i == 2 { 0 } else { u32::MAX }; 4]);
+        }
     }
 }
 

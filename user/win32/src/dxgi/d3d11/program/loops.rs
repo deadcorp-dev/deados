@@ -1,18 +1,10 @@
 //! Prove a finite execution bound before accepting graphics loops.
 //! Track only exact 32-bit words. Draw inputs and floating-point results
 //! are unknown, so a varying exit can shorten a loop but cannot bound it.
+use super::arithmetic::integer;
 use super::{BRANCH_LIMIT, BlockKind, Destination, Instruction, Modifier, Program, Source};
 
 const STEP_LIMIT: usize = 4096;
-
-pub(super) fn integer(op: u8, a: u32, b: u32) -> u32 {
-    match op {
-        30 => a.wrapping_add(b),
-        33 => u32::from(a as i32 >= b as i32).wrapping_neg(),
-        80 => u32::from(a >= b).wrapping_neg(),
-        _ => unreachable!(),
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 struct State {
@@ -65,9 +57,9 @@ impl State {
             let read = |s| self.read(p, s, i);
             *dst = match ins.op {
                 54 => read(ins.src[0]),
-                30 | 33 | 80 => read(ins.src[0])
+                30 | 32..=34 | 39 | 79 | 80 => read(ins.src[0])
                     .zip(read(ins.src[1]))
-                    .map(|(a, b)| integer(ins.op, a, b)),
+                    .map(|(a, b)| integer(u32::from(ins.op), a, b)),
                 _ => None,
             };
         }
