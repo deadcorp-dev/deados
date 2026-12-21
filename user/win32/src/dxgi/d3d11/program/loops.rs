@@ -1,7 +1,7 @@
 //! Prove a finite execution bound before accepting graphics loops.
 //! Track only exact 32-bit words. Draw inputs and floating-point results
 //! are unknown, so a varying exit can shorten a loop but cannot bound it.
-use super::{BRANCH_LIMIT, BlockKind, Destination, Instruction, Program, Source};
+use super::{BRANCH_LIMIT, BlockKind, Destination, Instruction, Modifier, Program, Source};
 
 const STEP_LIMIT: usize = 4096;
 
@@ -43,7 +43,7 @@ fn merge(dst: &mut Option<State>, src: Option<State>) {
 
 impl State {
     fn read(&self, p: &Program, src: Source, lane: usize) -> Option<u32> {
-        if src.negate {
+        if src.modifier != Modifier::None {
             return None;
         }
         let reg = src.index as usize;

@@ -4859,6 +4859,16 @@ proves that every vertex index is zero, one or two. Other indices must
 be immediate. Validation checks container bounds, declarations and
 operands. It does not check the DXBC checksum.
 
+All three stages accept [DP2, DP3 and DP4](../docs/audits/d3d11.md#graphics-shader-dot-products).
+Each dot product reads the first two, three or four components after
+swizzling both sources. Either source can use negation, absolute value
+or negated absolute value. The interpreter accumulates in component
+order, flushing subnormal inputs and intermediate results to signed
+zero. The optional `_sat` modifier clamps the sum to [0, 1] and maps
+NaN to zero. The result fills every selected destination component.
+Vertex and pixel shaders can declare a nonempty subset of an ordinary
+float4 input. Every component read must be declared.
+
 All three stages support [nested branches](../docs/audits/d3d11.md#structured-shader-branches)
 with IF_Z or IF_NZ, an optional ELSE and a matching ENDIF. The scalar
 test examines all 32 bits of an immediate, input, initialized temporary
@@ -5121,6 +5131,7 @@ replaces rasterized depth before depth and stencil tests. Shader Model
 4.0 and 4.1 accept this scalar alone or alongside color. The shader must
 write every declared output. Direct writes to `oDepth` support MOV,
 MOVC, ADD, MUL, MAD, DIV, ITOF and UTOF with scalar operands.
+DP2, DP3 and DP4 can also write their scalar result directly to `oDepth`.
 The output merger clamps depth to the selected viewport's depth range
 before conversion to D32_FLOAT or D24_UNORM_S8_UINT. The depth write
 mask still applies. At pixel frequency one value applies to all covered

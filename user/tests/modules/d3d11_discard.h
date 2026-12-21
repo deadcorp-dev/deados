@@ -80,6 +80,7 @@ struct Shaders {
             for (const auto &test:branching::variants) branching::texture(d,c,view,dst,back,pixels,test);
             shader_loops::texture(d,c,view,dst,back,pixels);
             switches::texture(d,c,view,dst,back,pixels);
+            dots::texture(d,c,view,dst,back);
             c->PSSetShaderResources(4,1,&prev);
             c->PSSetSamplers(1,1,&old);
             if (prev) prev->Release();

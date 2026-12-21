@@ -1,5 +1,6 @@
 //! CS 4.x compute interpreter. Decode structured control flow and all
 //! register, resource and component indices before accepting a shader.
+use super::arithmetic::{Modifier, dot_mask};
 use super::{Tokens, container};
 use alloc::vec::Vec;
 
@@ -32,30 +33,6 @@ enum Value {
     Temp(usize),
     Constant(usize, usize),
     Literal([u32; 4]),
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Modifier {
-    #[default]
-    None,
-    Neg,
-    Abs,
-    NegAbs,
-    IntegerNeg,
-}
-
-impl Modifier {
-    // Apply after swizzling, including when a missing source supplied zero.
-    // Work on the register bits so signed zero and NaN payloads are preserved.
-    fn apply(self, bits: u32) -> u32 {
-        match self {
-            Self::None => bits,
-            Self::Neg => bits ^ 0x80000000,
-            Self::Abs => bits & 0x7fffffff,
-            Self::NegAbs => bits | 0x80000000,
-            Self::IntegerNeg => bits.wrapping_neg(),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -168,9 +145,7 @@ impl Declarations {
             // only. Other extensions may require different precision.
             modifier = match (kind, args.next()?) {
                 (SourceKind::Signed, 0x41) => Modifier::IntegerNeg,
-                (SourceKind::Float, 0x41) => Modifier::Neg,
-                (SourceKind::Float, 0x81) => Modifier::Abs,
-                (SourceKind::Float, 0xc1) => Modifier::NegAbs,
+                (SourceKind::Float, token) => Modifier::float(token)?,
                 _ => return None,
             };
         }
@@ -470,14 +445,7 @@ impl Declarations {
                 | 87 => 2,
                 _ => return None,
             };
-            // Dot products consume the first N components regardless of
-            // which destination channels receive the replicated scalar.
-            let mask = match step.opcode {
-                15 => 3,
-                16 => 7,
-                17 => 15,
-                _ => step.mask,
-            };
+            let mask = dot_mask(step.opcode, step.mask);
             for (i, v) in step.args[..count].iter_mut().enumerate() {
                 let kind = match step.opcode {
                     0 | 14..=17 | 24 | 27..=29 | 49..=52 | 54 | 56 | 57 | 64..=67 => {

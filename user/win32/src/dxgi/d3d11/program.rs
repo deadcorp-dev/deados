@@ -1,10 +1,13 @@
 //! Bounded Shader Model 4.x interpreter. Decode the public DXBC container,
 //! signature records and tokenized instructions once at shader creation.
 //! Graphics preserves integer bits in float4 lanes until an explicit conversion.
+#[path = "program/arithmetic.rs"]
+mod arithmetic;
 #[path = "program/compute.rs"]
 mod compute;
 #[path = "program/loops.rs"]
 mod loops;
+use arithmetic::{Modifier, dot, dot_mask, saturate};
 pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -140,7 +143,11 @@ fn apply_swizzle(v: Vector, swizzle: u8) -> Vector {
 #[inline(always)]
 fn apply_source(v: Vector, s: Source) -> Vector {
     let out = apply_swizzle(v, s.swizzle);
-    if s.negate { vneg(out) } else { out }
+    match s.modifier {
+        Modifier::None => out,
+        Modifier::Neg => vneg(out),
+        m => out.map(|v| f32::from_bits(m.apply(v.to_bits()))),
+    }
 }
 
 #[inline(always)]
@@ -319,7 +326,7 @@ struct Source {
     kind: u8,
     index: u8,
     swizzle: u8,
-    negate: bool,
+    modifier: Modifier,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Destination {
@@ -341,6 +348,7 @@ pub(super) struct ShaderOutputs<const N: usize> {
 struct Instruction {
     op: u8,
     test_nonzero: bool,
+    saturate: bool,
     destination: Destination,
     mask: u8,
     index: u8,
@@ -692,7 +700,7 @@ impl<'a> Tokens<'a> {
             kind,
             index: index as u8,
             swizzle: component,
-            negate: false,
+            modifier: Modifier::None,
         })
     }
 }
@@ -871,7 +879,9 @@ impl Program {
             let extended = token >> 31 != 0;
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
+            let is_dot = matches!(opcode, 15..=17);
             if flags != 0
+                && !(is_dot && flags == 4)
                 && !(matches!(opcode, 3 | 8 | 13 | 31 | 63) && flags == 0x80)
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
@@ -1031,10 +1041,12 @@ impl Program {
                 }
                 95 | 98 if !geometry => {
                     let operand = args.next()?;
+                    // FXC can declare only the components consumed by a dot
+                    // product, even for an ordinary float4 signature.
                     if (vertex && opcode != 95)
                         || (!vertex && (opcode != 98 || !matches!(flags, 2..=7)))
-                        || operand != 0x1010f2
-                            && (vertex || !matches!(operand, 0x101012 | 0x101032))
+                        || operand & !0xf0 != 0x101002
+                        || operand & 0xf0 == 0
                     {
                         return None;
                     }
@@ -1351,7 +1363,7 @@ impl Program {
                 | 1
                 | 11
                 | 12
-                | 14
+                | 14..=17
                 | 27
                 | 28
                 | 29
@@ -1393,7 +1405,9 @@ impl Program {
                         }
                         (Destination::Coverage, 0, 1)
                     } else if dest == 0xc001 {
-                        if !depth_declared || !matches!(opcode, 0 | 14 | 43 | 50 | 54..=56 | 86) {
+                        if !depth_declared
+                            || !matches!(opcode, 0 | 14..=17 | 43 | 50 | 54..=56 | 86)
+                        {
                             return None;
                         }
                         (Destination::Depth, 0, 1)
@@ -1413,6 +1427,7 @@ impl Program {
                     if geometry
                         && destination == Destination::Output
                         && mask != 15
+                        && !is_dot
                         && program.outputs.values[r].is_some()
                     {
                         return None;
@@ -1422,6 +1437,7 @@ impl Program {
                     instr.index = r as u8;
                     instr.destination = destination;
                     instr.mask = mask;
+                    instr.saturate = is_dot && flags == 4;
                     instr.offset = offset;
                     let sources = match opcode {
                         111 => 0,
@@ -1478,26 +1494,28 @@ impl Program {
                             }
                         }
                         46 | 69..=74 => 3,
-                        _ => mask,
+                        _ => dot_mask(opcode, mask),
                     };
                     for (i, s) in instr.src[..sources].iter_mut().enumerate() {
                         let mut operand = args.next()?;
                         if matches!(destination, Destination::Coverage | Destination::Depth)
+                            && !is_dot
                             && operand != 0x4001
                             && operand & 15 != 10
                         {
                             return None;
                         }
                         if operand & 0x80000000 != 0 {
-                            if geometry
-                                || !(matches!(opcode, 0 | 29 | 49 | 50 | 54 | 56)
-                                    || opcode == 55 && i != 0)
-                                || args.next()? != 0x41
+                            s.modifier = Modifier::float(args.next()?)?;
+                            if !is_dot
+                                && (geometry
+                                    || s.modifier != Modifier::Neg
+                                    || !(matches!(opcode, 0 | 29 | 49 | 50 | 54 | 56)
+                                        || opcode == 55 && i != 0))
                             {
                                 return None;
                             }
                             operand &= 0x7fffffff;
-                            s.negate = true;
                         }
                         let sample_index = opcode == 46 && i == 1;
                         if sample_index && model == 0x40 && operand != 0x4001 {
@@ -1515,7 +1533,7 @@ impl Program {
                             || geometry && opcode == 54
                             || matches!(opcode, 27 | 28 | 30 | 33 | 80)
                             || destination == Destination::Depth
-                            || matches!(opcode, 14 | 46 | 61)
+                            || matches!(opcode, 14..=17 | 46 | 61)
                             || stage == 0
                                 && matches!(opcode, 0 | 1 | 29 | 41 | 43 | 45 | 49 | 54..=56 | 59 | 60 | 69..=74 | 85))
                             && matches!(operand, 0x4001 | 0x4002)
@@ -1755,7 +1773,11 @@ impl Program {
             .filter_map(move |(pc, instr)| {
                 let uv = instr.src[0];
                 let slot = instr.resource as usize;
-                if instr.op != 69 || uv.kind != 1 || uv.negate || self.is_array(slot) {
+                if instr.op != 69
+                    || uv.kind != 1
+                    || uv.modifier != Modifier::None
+                    || self.is_array(slot)
+                {
                     return None;
                 }
                 let coords = vertices.each_ref().map(|v| {
@@ -1790,7 +1812,11 @@ impl Program {
                     _ => return None,
                 }
                 .swizzle(s.swizzle);
-                if s.negate { v.negated() } else { Some(v) }
+                match s.modifier {
+                    Modifier::None => Some(v),
+                    Modifier::Neg => v.negated(),
+                    _ => None,
+                }
             };
             let [a, b, c] = op.src;
             let value = match op.op {
@@ -1847,10 +1873,10 @@ impl Program {
                 let (t, k) = if a.kind == 0 { (a, b) } else { (b, a) };
                 if t.kind != 0
                     || t.index != sample.index
-                    || t.negate
+                    || t.modifier != Modifier::None
                     || t.swizzle != 0xe4
                     || k.kind != 2
-                    || k.negate
+                    || k.modifier != Modifier::None
                     || constants[k.index as usize] != [1.; 4]
                 {
                     return None;
@@ -1875,12 +1901,6 @@ impl Program {
         {
             return None;
         }
-        let component = |s: Source, v: Vector| -> Vector {
-            core::array::from_fn(|i| {
-                let f = v[((s.swizzle >> (2 * i)) & 3) as usize];
-                if s.negate { -f } else { f }
-            })
-        };
         let [a, b, _] = op.src;
         let (source, factor) = match op.op {
             54 if a.kind == 1 => (a, [1.; 4]),
@@ -1889,13 +1909,13 @@ impl Program {
                 if input.kind != 1 {
                     return None;
                 }
-                let scale = component(
-                    k,
+                let scale = apply_source(
                     match k.kind {
                         2 => constants[k.index as usize],
                         6 => self.literals[k.index as usize],
                         _ => return None,
                     },
+                    k,
                 );
                 if !scale
                     .iter()
@@ -1908,7 +1928,7 @@ impl Program {
             _ => return None,
         };
         Some(vertices.map(|v| {
-            let value = component(source, v[source.index as usize]);
+            let value = apply_source(v[source.index as usize], source);
             core::array::from_fn(|i| value[i] * factor[i])
         }))
     }
@@ -2096,7 +2116,7 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14 | 27 | 28 | 29 | 30 | 33 | 41 | 43 | 49 | 50 | 54
+                0 | 1 | 14..=17 | 27 | 28 | 29 | 30 | 33 | 41 | 43 | 49 | 50 | 54
                     ..=56 | 59 | 60 | 80 | 85 | 86
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
@@ -2162,6 +2182,14 @@ impl Program {
                         56 => vmul(load(a, const_a), load(b, const_b)),
                         50 => vmad(load(a, const_a), load(b, const_b), load(c, const_c)),
                         14 => vdiv(load(a, const_a), load(b, const_b)),
+                        15..=17 => {
+                            let left = load(a, const_a);
+                            let right = load(b, const_b);
+                            let sum =
+                                dot(u32::from(op), |i| (left[i].to_bits(), right[i].to_bits()));
+                            let bits = if instr.saturate { saturate(sum) } else { sum };
+                            [f32::from_bits(bits); 4]
+                        }
                         1 => vand(load(a, const_a), load(b, const_b)),
                         30 | 33 | 80 => {
                             let left = load(a, const_a);
@@ -2252,7 +2280,7 @@ impl Program {
                     i => input[pixel][(i - 3) as usize],
                 };
                 let v = file[s.index as usize][((s.swizzle >> (2 * lane)) & 3) as usize];
-                if s.negate { -v } else { v }
+                f32::from_bits(s.modifier.apply(v.to_bits()))
             };
 
             if matches!(op, 2 | 3 | 7 | 8 | 13 | 31 | 62 | 63 | 76) {

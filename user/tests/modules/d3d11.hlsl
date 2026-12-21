@@ -583,6 +583,51 @@ void switchGeometry(triangle Varyings v[3],uint id : SV_PrimitiveID,inout Triang
     [unroll] for (int i=0;i<3;i++) stream.Append(v[i]);
 }
 
+float4 dotColor(Varyings v) : SV_Target {
+    return float4(dot(v.color.xy,float2(.5,.25)),
+                  dot(v.color.wyx,float3(.25,.5,.125)),
+                  dot(v.color.wzyx,float4(.125,.25,.125,.25)),1);
+}
+
+float4 dotLighting(Varyings v) : SV_Target {
+    float a=saturate(dot(abs(scale.xyz),float3(2,-.5,.25)));
+    float b=saturate(dot(-abs(scale.wy),float2(-.5,.25)));
+    float c=saturate(dot(-scale.wzyx,float4(.25,.125,-.5,.25)));
+    return float4(a,b,c,1);
+}
+
+float4 dotDepth(Varyings v,out float depth : SV_Depth) : SV_Target {
+    depth=dot(v.color.xyw,float3(.5,.25,.125));
+    return float4(1,1,0,1);
+}
+
+float4 dotTexture(Varyings v) : SV_Target {
+    float4 t=cutout.SampleLevel(cutoutSampler,v.color.xy,0);
+    float gray=dot(t.xyz,float3(.5,.25,.125));
+    return float4(gray,t.a,gray,1);
+}
+
+float4 dotSample(uint i : SV_SampleIndex) : SV_Target {
+    float f=dot(float2(float(i),1),float2(.25,.125));
+    return float4(f,0,0,1);
+}
+
+Varyings dotVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=dot(v.color.xyw,float3(.5,.25,.125));
+    return o;
+}
+
+[maxvertexcount(3)]
+void dotGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=dot(o.color.wzyx,float4(.125,.25,.125,.25));
+        stream.Append(o);
+    }
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

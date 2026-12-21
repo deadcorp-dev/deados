@@ -96,6 +96,13 @@ const SWITCH_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_SWITCH_TEXTURE"));
 const SWITCH_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_SWITCH_SAMPLE"));
 const SWITCH_VERTEX: &[u8] = include_bytes!(env!("DEADOS_SWITCH_VERTEX"));
 const SWITCH_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_SWITCH_GEOMETRY"));
+const DOT_COLOR: &[u8] = include_bytes!(env!("DEADOS_DOT_COLOR"));
+const DOT_LIGHTING: &[u8] = include_bytes!(env!("DEADOS_DOT_LIGHTING"));
+const DOT_DEPTH: &[u8] = include_bytes!(env!("DEADOS_DOT_DEPTH"));
+const DOT_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_DOT_TEXTURE"));
+const DOT_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_DOT_SAMPLE"));
+const DOT_VERTEX: &[u8] = include_bytes!(env!("DEADOS_DOT_VERTEX"));
+const DOT_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_DOT_GEOMETRY"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -298,6 +305,13 @@ fn validate_container_and_stage() {
         (SWITCH_SAMPLE, 0),
         (SWITCH_VERTEX, 1),
         (SWITCH_GEOMETRY, 2),
+        (DOT_COLOR, 0),
+        (DOT_LIGHTING, 0),
+        (DOT_DEPTH, 0),
+        (DOT_TEXTURE, 0),
+        (DOT_SAMPLE, 0),
+        (DOT_VERTEX, 1),
+        (DOT_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1495,6 +1509,164 @@ fn break_targets_the_innermost_loop_or_switch() {
     });
     let ps = Program::parse(&fixed, 0).unwrap();
     assert_eq!(ps.run(&ZERO, &ZERO)[0], [0., 1., 0., 1.]);
+}
+
+#[test]
+fn dots_reduce_swizzled_vectors_before_applying_the_write_mask() {
+    let ps = Program::parse_for_level(DOT_COLOR, 0, 0xa000).unwrap();
+    let mut input = ZERO;
+    input[1] = [2., 4., 8., 16.];
+    assert_eq!(ps.run(&input, &ZERO)[0], [2., 6.25, 5., 1.]);
+    input[1][2] = f32::NAN;
+    let color = ps.run(&input, &ZERO)[0];
+    assert_eq!(color[..2], [2., 6.25]);
+    assert!(color[2].is_nan());
+
+    // Write xz last. Neither y nor w may be overwritten by the broadcast.
+    let masked = edit_shader(DOT_COLOR, |code| {
+        let start = code.iter().position(|&w| w == 0x0a00000f).unwrap();
+        let mut dp2: Vec<_> = code.drain(start..start + 10).collect();
+        dp2[1] = 0x102052;
+        let dp4 = code.iter().position(|&w| w == 0x0a000011).unwrap();
+        code.drain(dp4..dp4 + 10);
+        let ret = code.len() - 1;
+        code.splice(ret..ret, dp2);
+    });
+    let ps = Program::parse(&masked, 0).unwrap();
+    assert_eq!(ps.run(&input, &ZERO)[0], [2., 6.25, 2., 1.]);
+
+    let vs = Program::parse_for_level(DOT_VERTEX, 1, 0xa000).unwrap();
+    assert_eq!(
+        vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!())[1],
+        [4.; 4]
+    );
+    let ps = Program::parse(DOT_DEPTH, 0).unwrap();
+    let out = ps.run_sampled_quad(&[input; 4], &ZERO, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.depth, [4.; 4]);
+    let gs = Program::parse_for_level(DOT_GEOMETRY, 2, 0xa000).unwrap();
+    let vertices = [1., 2., 3.].map(|x| {
+        let mut v = ZERO;
+        v[1] = [x, 0., 0., 1.];
+        v
+    });
+    let mut result = None;
+    gs.triangles(&vertices, 0, &ZERO, |v| {
+        result = Some(v.map(|r| r[1]));
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(result, Some([[0.375; 4], [0.625; 4], [0.875; 4]]));
+}
+
+#[test]
+fn dot_writes_preserve_aliased_sources_and_require_complete_emitted_vertices() {
+    // Replace the texture shader's scalar reduction and packing with
+    // dp3 r1.xz, r1.xyzx, weights followed by mov o0, r1.xwzy.
+    let alias = edit_shader(DOT_TEXTURE, |code| {
+        let at = code.iter().position(|&w| w == 0x0a000010).unwrap();
+        code[at + 1] = 0x100052;
+        code[at + 2] = 1;
+        let ret = code.len() - 1;
+        code.splice(at + 10..ret, [0x05000036, 0x1020f2, 0, 0x1006c6, 1]);
+    });
+    let ps = Program::parse(&alias, 0).unwrap();
+    let out = ps.run_quad(&[ZERO; 4], &ZERO, |_, _| [0.5, 1., 0.5, 0.25]);
+    assert_eq!(out.map(|r| r[0]), [[0.5625, 0.25, 0.5625, 1.]; 4]);
+
+    // Split the first geometry vertex's color between two DP4 instructions.
+    let split = |complete| {
+        edit_shader(DOT_GEOMETRY, |code| {
+            let at = code.iter().position(|&w| w == 0x0b000011).unwrap();
+            code[at + 1] = 0x102052; // o1.xz
+            code[at + 2] = 1;
+            let mut second = code[at..at + 11].to_vec();
+            second[1] = if complete { 0x1020a2 } else { 0x102022 };
+            second[3] = 0x201006; // v[0][1].xxxx
+            code.splice(at + 11..at + 16, second);
+        })
+    };
+    assert!(Program::parse(&split(false), 2).is_none());
+    let gs = Program::parse(&split(true), 2).unwrap();
+    let mut vertex = ZERO;
+    vertex[1] = [1., 0., 0., 1.];
+    let mut first = None;
+    gs.triangles(&[vertex; 3], 0, &ZERO, |v| {
+        first = Some(v[0][1]);
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(first, Some([0.375, 0.75, 0.375, 0.75]));
+}
+
+#[test]
+fn dots_apply_modifiers_to_inputs_and_saturate_only_the_sum() {
+    let ps = Program::parse(DOT_LIGHTING, 0).unwrap();
+    let mut cb = ZERO;
+    for (weights, expected) in [
+        ([-0.25, -0.5, 0.5, -1.], [0.375, 0.375, 0., 1.]),
+        ([0.75, 2., 0., -3.], [0.5, 1., 1., 1.]),
+        ([f32::NAN, 0., 0., 1.], [0., 0.5, 0., 1.]),
+        ([f32::NEG_INFINITY, 0., 0., 0.], [1., 0., 1., 1.]),
+    ] {
+        cb[0] = weights;
+        assert_eq!(ps.run(&ZERO, &cb)[0], expected);
+    }
+    // Modifier on src1, with a swizzle and the same register as src0.
+    let other = edit_shader(DOT_COLOR, |code| {
+        let at = code.iter().position(|&w| w == 0x0a00000f).unwrap();
+        code[at] = 0x0800000f;
+        code.splice(at + 5..at + 10, [0x80101016, 0xc1, 1]);
+    });
+    let mut input = ZERO;
+    input[1] = [-2., -3., 0., 1.];
+    assert_eq!(
+        Program::parse(&other, 0).unwrap().run(&input, &ZERO)[0][0],
+        12.
+    );
+    let ps = Program::parse(DOT_COLOR, 0).unwrap();
+    input[1] = [-f32::MIN_POSITIVE, -f32::from_bits(1), 0., 1.];
+    assert_eq!(ps.run(&input, &ZERO)[0][0].to_bits(), (-0f32).to_bits());
+}
+
+#[test]
+fn dots_read_sampled_texels_and_per_sample_temporaries() {
+    let ps = Program::parse(DOT_TEXTURE, 0).unwrap();
+    let mut input = [ZERO; 4];
+    let result = ps.run_quad(&input, &ZERO, |slot, _| {
+        assert_eq!(slot, 4);
+        [0.5, 1., 0.5, 0.25]
+    });
+    assert_eq!(result.map(|p| p[0]), [[0.5625, 0.25, 0.5625, 1.]; 4]);
+    assert!(Program::parse_for_level(DOT_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(DOT_SAMPLE, 0).unwrap();
+    for i in 0..4 {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let result = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(
+            result.registers.map(|r| r[0]),
+            [[i as f32 * 0.25 + 0.125, 0., 0., 1.]; 4]
+        );
+    }
+}
+
+#[test]
+fn reject_invalid_dot_operands_and_controls() {
+    let dp2 = &[0x0a00000f, 0x102012, 0, 0x100046];
+    let abs = &[0x80208246, 0x81];
+    for invalid in [
+        change_word(DOT_SAMPLE, dp2, 3, 0x100086), // r0.z is undefined
+        change_word(DOT_TEXTURE, &[0x0b000048, 0x1000f2], 1, 0x1000b2), // DP3 needs r1.z
+        change_word(DOT_DEPTH, &[0x101346, 1], 0, 0x101246), // undeclared v1.z
+        change_word(DOT_DEPTH, &[0x1010b2, 1], 0, 0x101002), // empty input
+        change_word(DOT_LIGHTING, abs, 1, 0x80000081), // chained extension
+        change_word(DOT_LIGHTING, abs, 1, 0x101),
+        change_word(DOT_COLOR, &[0x0a00000f], 0, 0x0a00400f), // reserved bit
+        change_word(DOT_COLOR, &[0x05000036], 0, 0x05002036), // unsupported MOV_sat
+        change_word(DOT_COLOR, &[0x0a000011], 0, 0x09000011), // truncated literal
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    assert!(Program::parse(&change_word(DOT_VERTEX, &[0x1010b2, 1], 0, 0x101032), 1).is_none());
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Immediate CPU dispatch. Each lane follows its own path through a phase.
 //! Only unconditional barriers divide phases, so branch targets cannot
 //! cross a rendezvous.
+use super::super::arithmetic::{dot, flush, saturate};
 use super::super::{Lod, TextureRead, Vector};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
@@ -40,20 +41,6 @@ impl Lane {
             Value::Literal(v) => v[c],
         };
         src.modifier.apply(bits)
-    }
-
-    fn dot(&self, step: &Step, cb: &[&[u32]]) -> Option<u32> {
-        let mut sum = None;
-        for i in 0..(step.opcode - 13) as usize {
-            let a = self.read(step.args[0], i, cb);
-            let b = self.read(step.args[1], i, cb);
-            let term = float_op(56, a, b, 0)?;
-            sum = Some(match sum {
-                None => term,
-                Some(prev) => float_op(0, prev, term, 0)?,
-            });
-        }
-        sum
     }
 
     fn image(&self, p: &Compute, step: &Step, work: &mut Dispatch) -> Option<[u32; 4]> {
@@ -145,7 +132,12 @@ impl Lane {
                 None
             };
             let dot = if matches!(step.opcode, 15..=17) {
-                Some(self.dot(step, work.constants)?)
+                Some(dot(step.opcode, |i| {
+                    (
+                        self.read(step.args[0], i, work.constants),
+                        self.read(step.args[1], i, work.constants),
+                    )
+                }))
             } else {
                 None
             };
@@ -230,25 +222,6 @@ fn integer_pair(op: u32, a: u32, b: u32) -> (u32, u32) {
         _ => unreachable!(),
     };
     ((product >> 32) as u32, product as u32)
-}
-
-// Keep register contents as bits. Only floating-point instructions
-// flush subnormals, preserving their sign. MOV and buffer I/O are exact.
-fn flush(bits: u32) -> u32 {
-    if bits & 0x7f80_0000 == 0 {
-        bits & 0x8000_0000
-    } else {
-        bits
-    }
-}
-
-fn saturate(bits: u32) -> u32 {
-    let v = f32::from_bits(flush(bits));
-    if v.is_nan() || v <= 0.0 {
-        0
-    } else {
-        v.min(1.0).to_bits()
-    }
 }
 
 // Use the magnitude so that values rounded to zero retain their sign.
