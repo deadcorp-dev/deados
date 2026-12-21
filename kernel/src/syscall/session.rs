@@ -478,6 +478,13 @@ fn service_call(world: &mut World, mut frame: Context) {
             };
             world.scheduler.current_context_mut().unwrap().registers.rax = result;
         }
+        abi::DEVICE_PARENT_SERVICE => {
+            let parent = u32::try_from(frame.r10)
+                .ok()
+                .and_then(|id| world.devices.manager.parent(id));
+            world.scheduler.current_context_mut().unwrap().registers.rax =
+                parent.map_or(u64::MAX, u64::from);
+        }
         abi::DEVICE_QUERY_SERVICE => {
             let result = match usize::try_from(frame.r10)
                 .ok()

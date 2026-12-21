@@ -1374,10 +1374,24 @@ service, while resource conflicts report Code 12 rather than pretending
 the device works. The firmware framebuffer and fixed legacy I/O owners
 remain separate from otherwise unbound PCI controllers. A matching
 Bochs adapter is represented by its PCI node, not a duplicate synthetic
-device. Device Manager groups by class, displays the actual identifiers
+device. Device Manager defaults to grouping by class, displays identifiers
 and status, supports properties and refresh, and hides absent devices
-unless explicitly requested. Device installation, disabling, removal,
-hotplug and connection/resource views remain unsupported.
+unless explicitly requested.
+
+**View > Devices by connection** uses the retained PCI type 1 bus numbers
+([Intel 6 Series/C200 datasheet](https://www.intel.com/content/dam/www/public/us/en/documents/datasheets/6-chipset-c200-chipset-datasheet.pdf#page=764)).
+A function attaches to the unique PCI-to-PCI bridge in its segment whose
+secondary bus matches the function's bus. The primary bus must match the
+bridge's location and be below the secondary bus, which must be at or
+below the subordinate bus. Other nodes stay under the local root. This
+view leaves firmware routing untouched and does not infer ACPI or ISA
+relationships. Device installation, disabling, removal, hotplug and
+resource views remain unsupported.
+
+For the EliteBook, the Intel chipset descriptions cover Sandy Bridge DRAM
+(`8086:0104`), QM67 LPC (`8086:1C4F`) and 6 Series/C200 PCIe root ports
+1–3 (`8086:1C10`, `1C12`, `1C14`). A named or populated bridge can still
+have Code 28. Each downstream function has its own driver state.
 
 ## Native AHCI storage
 

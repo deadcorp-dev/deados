@@ -278,6 +278,21 @@ impl Function {
     }
     /// Class-code description, not a claim about the installed driver.
     pub fn category(self) -> (&'static str, &'static str) {
+        // Intel Cougar Point and Sandy Bridge identities (cougcore.inf,
+        // SNB2009.inf). These descriptions confer no driver ownership.
+        if self.vendor == 0x8086 && self.class == 6 {
+            let name = match (self.device_id, self.subclass, self.header) {
+                (0x0104, 0, 0) => Some("Intel Sandy Bridge DRAM Controller"),
+                (0x1c4f, 1, 0) => Some("Intel QM67 LPC Interface Controller"),
+                (0x1c10, 4, 1) => Some("Intel 6 Series/C200 PCIe Root Port 1"),
+                (0x1c12, 4, 1) => Some("Intel 6 Series/C200 PCIe Root Port 2"),
+                (0x1c14, 4, 1) => Some("Intel 6 Series/C200 PCIe Root Port 3"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                return (name, "System");
+            }
+        }
         match (self.class, self.subclass, self.interface) {
             (1, 6, 1) => ("SATA AHCI controller", "SCSIAdapter"),
             (1, 8, 2) => ("NVM Express controller", "SCSIAdapter"),
@@ -436,6 +451,46 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn intel_chipset_names_require_matching_function_types() {
+        let mut f = Function::read(
+            &Mock,
+            Address {
+                segment: 0,
+                bus: 0,
+                device: 1,
+                function: 0,
+            },
+        )
+        .unwrap();
+        f.vendor = 0x8086;
+        for (id, name) in [
+            (0x1c10, "Intel 6 Series/C200 PCIe Root Port 1"),
+            (0x1c12, "Intel 6 Series/C200 PCIe Root Port 2"),
+            (0x1c14, "Intel 6 Series/C200 PCIe Root Port 3"),
+        ] {
+            f.device_id = id;
+            assert_eq!(f.category(), (name, "System"));
+        }
+        f.header = 0;
+        assert_eq!(f.category().0, "PCI-to-PCI bridge");
+        f.device_id = 0x1c4f;
+        f.subclass = 1;
+        assert_eq!(
+            f.category(),
+            ("Intel QM67 LPC Interface Controller", "System")
+        );
+        f.device_id = 0x0104;
+        assert_eq!(f.category().0, "PCI bridge");
+        f.subclass = 0;
+        assert_eq!(
+            f.category(),
+            ("Intel Sandy Bridge DRAM Controller", "System")
+        );
+        f.vendor = 0x1234;
+        assert_eq!(f.category().0, "PCI host bridge");
+    }
+
     #[test]
     fn downstream_multifunction_and_64bit_bars_without_config_writes() {
         let mut records = [None; 3];

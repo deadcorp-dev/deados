@@ -425,8 +425,11 @@ pub const PERFORMANCE_INFO_SERVICE: u64 = 0x1009;
 /// Read-only PnP node enumeration. Operation argument is a zero-based index;
 /// result 1 publishes a node, 0 ends enumeration, MAX reports capture failure.
 pub const DEVICE_QUERY_SERVICE: u64 = 0x100a;
+/// Given a one-based devinst, return its parent devinst or MAX for an invalid node.
+pub const DEVICE_PARENT_SERVICE: u64 = 0x1037;
 /// Capacity of the private PnP snapshot, including SATA and partition child nodes.
 pub const DEVICE_NODE_LIMIT: usize = 511;
+pub const DEVICE_ROOT: u32 = DEVICE_NODE_LIMIT as u32 + 1;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DeviceQuery {

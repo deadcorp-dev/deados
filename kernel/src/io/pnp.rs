@@ -298,6 +298,40 @@ impl<const N: usize> Manager<N> {
     pub fn devices(&self) -> impl Iterator<Item = &Device> {
         self.devices.iter().flatten()
     }
+    /// Use the same dense, one-based indices as DeviceQuery. Firmware may
+    /// enumerate a downstream function before its bridge is registered.
+    pub fn parent(&self, devinst: u32) -> Option<u32> {
+        use deados_abi::DEVICE_ROOT;
+        let node = self.devices().nth(devinst.checked_sub(1)? as usize)?;
+        let Some(child) = &node.pci else {
+            return Some(DEVICE_ROOT);
+        };
+        let mut parent = None;
+        for (index, candidate) in self.devices().enumerate() {
+            let Some(bridge) = &candidate.pci else {
+                continue;
+            };
+            let Some((primary, secondary, subordinate)) = bridge.bridge_buses else {
+                continue;
+            };
+            // Only the secondary bus is directly attached. Require increasing
+            // bus numbers to exclude loops and never guess between bridges.
+            if candidate.state != State::Absent
+                && (bridge.class, bridge.subclass, bridge.header) == (6, 4, 1)
+                && bridge.address.segment == child.address.segment
+                && bridge.address.bus == primary
+                && primary < secondary
+                && secondary <= subordinate
+                && secondary == child.address.bus
+            {
+                if parent.is_some() {
+                    return Some(DEVICE_ROOT);
+                }
+                parent = Some(index as u32 + 1);
+            }
+        }
+        Some(parent.unwrap_or(DEVICE_ROOT))
+    }
     /// Resolve a built-in service against the real mounted SYSTEM hive before
     /// touching hardware. Only a successful backend call publishes Started.
     pub fn start<T>(
@@ -493,12 +527,9 @@ mod tests {
         assert_eq!(m.unsupported(old), Err(Error::Identity));
         assert_eq!(m.device(new).unwrap().state, State::Discovered);
     }
-    #[test]
-    fn pci_discovery_owns_unique_bus_identities_without_a_driver() {
-        use crate::drivers::pci_bus::{Address, Function};
-        let mut manager = Manager::<3>::new().unwrap();
-        let record = Function {
-            address: Address {
+    fn pci_record() -> pci_bus::Function {
+        pci_bus::Function {
+            address: pci_bus::Address {
                 segment: 0,
                 bus: 1,
                 device: 3,
@@ -516,7 +547,52 @@ mod tests {
             bars: [None; 6],
             interrupt: None,
             bridge_buses: None,
-        };
+        }
+    }
+    #[test]
+    fn pci_parent_uses_only_unique_direct_bridges_in_the_same_segment() {
+        use deados_abi::DEVICE_ROOT;
+        let mut m = Manager::<8>::new().unwrap();
+        let mut endpoint = pci_record();
+        endpoint.address.bus = 3;
+        m.discover_pci(endpoint, &[]).unwrap();
+        let mut port = endpoint;
+        port.address.bus = 0;
+        port.device_id = 0x1c10;
+        port.class = 6;
+        port.subclass = 4;
+        port.header = 1;
+        port.bridge_buses = Some((0, 2, 3));
+        let id = m.discover_pci(port, &[]).unwrap();
+        m.unsupported(id).unwrap();
+        assert_eq!(m.parent(1), Some(DEVICE_ROOT));
+        assert_eq!(m.parent(2), Some(DEVICE_ROOT));
+        port.address.bus = 2;
+        port.bridge_buses = Some((2, 3, 3));
+        port.address.segment = 1;
+        m.discover_pci(port, &[]).unwrap();
+        assert_eq!(m.parent(1), Some(DEVICE_ROOT));
+        port.address.segment = 0;
+        m.discover_pci(port, &[]).unwrap();
+        assert_eq!(m.parent(1), Some(4));
+        assert_eq!(m.parent(4), Some(2));
+        assert_eq!(m.parent(3), Some(DEVICE_ROOT));
+        assert_eq!(m.device(id).unwrap().state, State::Unsupported);
+        assert_eq!(m.device(id).unwrap().service, None);
+        for (device, buses) in [(4, (1, 3, 3)), (5, (2, 3, 2)), (6, (2, 3, 3))] {
+            port.address.device = device;
+            port.bridge_buses = Some(buses);
+            m.discover_pci(port, &[]).unwrap();
+            assert_eq!(m.parent(1), Some(if device == 6 { DEVICE_ROOT } else { 4 }));
+        }
+        assert_eq!(m.parent(0), None);
+        assert_eq!(m.parent(8), None);
+    }
+    #[test]
+    fn pci_discovery_owns_unique_bus_identities_without_a_driver() {
+        use crate::drivers::pci_bus::{Address, Function};
+        let mut manager = Manager::<3>::new().unwrap();
+        let record = pci_record();
         let first = manager.discover_pci(record, &[]).unwrap();
         let second = manager
             .discover_pci(
@@ -590,7 +666,10 @@ mod tests {
         assert_eq!(manager.probe_failure(first, 1), Err(Error::State));
         manager.probe_failure(absent, 0xc0000185).unwrap();
         assert_eq!(manager.device(absent).unwrap().state, State::Failed);
-        assert_eq!(manager.device(absent).unwrap().failure, Some(Error::Driver(0xc0000185)));
+        assert_eq!(
+            manager.device(absent).unwrap().failure,
+            Some(Error::Driver(0xc0000185))
+        );
         manager.stop(first, || Ok(())).unwrap();
         assert_eq!(manager.device(first).unwrap().state, State::Stopped);
         assert_eq!(

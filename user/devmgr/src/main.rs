@@ -16,7 +16,10 @@ const TREE: i32 = 10;
 const STATUS: i32 = 11;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | 0x00030000 | WS_CLIPCHILDREN;
 const CLASS: [u16; 17] = win32::text::wide("DeadOS_DeviceMgr\0");
+#[derive(Clone)]
 struct Device {
+    instance: DevInst,
+    parent: DevInst,
     id: String,
     description: String,
     class: String,
@@ -29,6 +32,7 @@ struct State {
     devices: Vec<Device>,
     images: Handle,
     hidden: bool,
+    by_connection: bool,
     pressed: bool,
 }
 static mut STATE: Option<State> = None;
@@ -75,7 +79,7 @@ unsafe fn property(id: DevInst, prop: u32) -> String {
         string(&units)
     }
 }
-fn enumerate(hidden: bool) -> Result<Vec<Device>, u32> {
+fn enumerate(hidden: bool, by_connection: bool) -> Result<Vec<Device>, u32> {
     unsafe {
         let flags = if hidden {
             0
@@ -111,7 +115,16 @@ fn enumerate(hidden: bool) -> Result<Vec<Device>, u32> {
             if code != 0 {
                 return Err(code);
             }
+            let mut parent = 0;
+            if by_connection {
+                let code = CM_Get_Parent(&mut parent, instance, 0);
+                if code != CR_SUCCESS {
+                    return Err(code);
+                }
+            }
             devices.push(Device {
+                instance,
+                parent,
                 id: string(&list[pos..pos + len]),
                 description: property(instance, CM_DRP_DEVICEDESC),
                 class: property(instance, CM_DRP_CLASS),
@@ -161,12 +174,40 @@ unsafe fn insert(
         SendMessageW(tree, TVM_INSERTITEMW, 0, (&raw const node) as isize) as Handle
     }
 }
+unsafe fn insert_device(tree: Handle, parent: Handle, index: usize, d: &Device) -> Handle {
+    let label = if d.problem == 28 {
+        format!(
+            "{} [{}] (Code 28)",
+            d.description,
+            d.hardware.strip_prefix("PCI\\").unwrap_or(&d.hardware)
+        )
+    } else if d.problem != 0 {
+        format!("{} (Code {})", d.description, d.problem)
+    } else {
+        d.description.clone()
+    };
+    unsafe {
+        insert(
+            tree,
+            parent,
+            &label,
+            category(&d.class).1,
+            (index + 1) as isize,
+        )
+    }
+}
+
 unsafe fn refresh(window: Handle) -> bool {
     unsafe {
         let Some(s) = (&mut *(&raw mut STATE)).as_mut() else {
             return false;
         };
-        let devices = match enumerate(s.hidden) {
+        let by_connection = s.by_connection;
+        let mut root_id = 0;
+        if by_connection && CM_Locate_DevNodeW(&mut root_id, null(), 0) != CR_SUCCESS {
+            return false;
+        }
+        let devices = match enumerate(s.hidden, by_connection) {
             Ok(d) => d,
             Err(code) => {
                 status(
@@ -177,44 +218,62 @@ unsafe fn refresh(window: Handle) -> bool {
                 return false;
             }
         };
-        s.devices = devices;
+        s.devices.clear();
         let tree = GetDlgItem(window, TREE);
         SendMessageW(tree, TVM_DELETEITEM, 0, TVI_ROOT);
         let root = insert(tree, TVI_ROOT as Handle, "DeadOS", 0, 0);
         if root.is_null() {
             return false;
         }
-        let mut last = "";
-        let mut group = null_mut();
-        for (i, d) in s.devices.iter().enumerate() {
-            let (title, image) = category(&d.class);
-            if title != last {
-                group = insert(tree, root, title, image, 0);
-                if group.is_null() {
-                    return false;
+        if by_connection {
+            // Insert parents before their children regardless of discovery
+            // order. Keep the work list off the stack for deep bridge chains.
+            let mut pending = vec![(root, root_id)];
+            let mut inserted = 0;
+            while let Some((item, id)) = pending.pop() {
+                let mut expand = false;
+                for (i, d) in devices.iter().enumerate().filter(|(_, d)| d.parent == id) {
+                    let child = insert_device(tree, item, i, d);
+                    if child.is_null() || inserted == devices.len() {
+                        return false;
+                    }
+                    inserted += 1;
+                    pending.push((child, d.instance));
+                    expand = true;
                 }
-                last = title;
+                if expand {
+                    SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, item as isize);
+                }
             }
-            let label = if d.problem == 28 {
-                format!(
-                    "{} [{}] (Code 28)",
-                    d.description,
-                    d.hardware.strip_prefix("PCI\\").unwrap_or(&d.hardware)
-                )
-            } else if d.problem != 0 {
-                format!("{} (Code {})", d.description, d.problem)
-            } else {
-                d.description.clone()
-            };
-            if insert(tree, group, &label, image, (i + 1) as isize).is_null() {
+            if inserted != devices.len() {
                 return false;
             }
-            SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, group as isize);
+        } else {
+            let mut last = "";
+            let mut group = null_mut();
+            for (i, d) in devices.iter().enumerate() {
+                let (title, image) = category(&d.class);
+                if title != last {
+                    group = insert(tree, root, title, image, 0);
+                    if group.is_null() {
+                        return false;
+                    }
+                    last = title;
+                }
+                if insert_device(tree, group, i, d).is_null() {
+                    return false;
+                }
+                SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, group as isize);
+            }
         }
         SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, root as isize);
         // Selection sends notifications synchronously. End the state borrow
         // before entering the tree's callback.
-        let count = s.devices.len();
+        let count = devices.len();
+        let Some(s) = (&mut *(&raw mut STATE)).as_mut() else {
+            return false;
+        };
+        s.devices = devices;
         SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET, root as isize);
         status(window, 0, &format!("{count} devices"));
         status(window, 1, "");
@@ -284,15 +343,7 @@ unsafe fn properties(window: Handle) {
         };
         if let Some(d) = s.devices.get(i) {
             // Copy the selected snapshot for the nested dialog lifetime.
-            let d = Device {
-                id: d.id.clone(),
-                description: d.description.clone(),
-                class: d.class.clone(),
-                service: d.service.clone(),
-                hardware: d.hardware.clone(),
-                status: d.status,
-                problem: d.problem,
-            };
+            let d = d.clone();
             DialogBoxParamW(
                 GetModuleHandleW(null()),
                 200usize as *const u16,
@@ -362,6 +413,7 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                     devices: Vec::new(),
                     images,
                     hidden: false,
+                    by_connection: false,
                     pressed: false,
                 });
                 SendMessageW(tree, TVM_SETIMAGELIST, 0, images as isize);
@@ -450,6 +502,15 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                         refresh(w);
                     }
                     1004 => properties(w),
+                    1010 | 1011 => {
+                        let connection = wp as u16 == 1011;
+                        if let Some(s) = (&mut *(&raw mut STATE)).as_mut() {
+                            s.by_connection = connection;
+                        }
+                        CheckMenuItem(GetMenu(w), 1010, if connection { 0 } else { 8 });
+                        CheckMenuItem(GetMenu(w), 1011, if connection { 8 } else { 0 });
+                        refresh(w);
+                    }
                     1014 => {
                         if let Some(s) = (&mut *(&raw mut STATE)).as_mut() {
                             s.hidden = !s.hidden;

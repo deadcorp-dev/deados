@@ -16,7 +16,7 @@ BEGIN
     POPUP "&View"
     BEGIN
         MENUITEM "D&evices by type", 1010, CHECKED
-        MENUITEM "Devices by connection", 1011, GRAYED
+        MENUITEM "Devices by &connection", 1011
         MENUITEM "Resources by type", 1012, GRAYED
         MENUITEM "Resources by connection", 1013, GRAYED
         MENUITEM SEPARATOR
@@ -37,8 +37,8 @@ BEGIN
     CONTROL "", 100, "Static", 0x50000080, 10, 10, 228, 13
     CONTROL "", 101, "Static", 0x50000080, 10, 29, 228, 12
     CONTROL "", 102, "Static", 0x50000080, 10, 44, 228, 12
-    GROUPBOX "Device status", 103, 10, 63, 228, 44
     CONTROL "", 104, "Static", 0x50000080, 17, 76, 214, 19
+    GROUPBOX "Device status", 103, 10, 63, 228, 44
     CONTROL "", 105, "Static", 0x50000080, 10, 116, 228, 20
     DEFPUSHBUTTON "OK", 1, 188, 144, 50, 14
 END

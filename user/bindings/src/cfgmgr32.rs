@@ -35,6 +35,7 @@ unsafe extern "system" {
         flags: u32,
     ) -> ConfigRet;
     pub fn CM_Locate_DevNodeW(node: *mut DevInst, instance: *const u16, flags: u32) -> ConfigRet;
+    pub fn CM_Get_Parent(out: *mut DevInst, id: DevInst, flags: u32) -> ConfigRet;
     pub fn CM_Get_DevNode_Status(
         status: *mut u32,
         problem: *mut u32,

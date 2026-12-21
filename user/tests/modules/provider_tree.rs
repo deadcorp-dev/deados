@@ -4,6 +4,7 @@ use core::ptr::{null, null_mut};
 unsafe extern "system" {
     fn CM_Locate_DevNodeW(d: *mut u32, name: *const u16, flags: u32) -> u32;
     fn CM_Get_Child(out: *mut u32, d: u32, flags: u32) -> u32;
+    fn CM_Get_Parent(out: *mut u32, d: u32, flags: u32) -> u32;
     fn CM_Get_Sibling(out: *mut u32, d: u32, flags: u32) -> u32;
     fn CM_Get_Device_IDW(d: u32, out: *mut u16, count: u32, flags: u32) -> u32;
     fn CM_Open_DevNode_Key(
@@ -82,6 +83,14 @@ pub unsafe fn test() -> u32 {
             CM_Get_Sibling(&mut second, first, 0) == 0 && second != 0 && second != first
         );
         let mut again = 0;
+        check!(
+            "tree.parents",
+            CM_Get_Parent(&mut again, first, 0) == 0
+                && again == root
+                && CM_Get_Parent(&mut again, second, 0) == 0
+                && again == root
+        );
+        check!("tree.root.parent", CM_Get_Parent(&mut again, root, 0) == 13);
         check!(
             "tree.locate",
             CM_Get_Device_IDW(first, name.as_mut_ptr(), 512, 0) == 0

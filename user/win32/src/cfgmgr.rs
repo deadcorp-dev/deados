@@ -48,9 +48,7 @@ fn list(filter: *const u16, flags: u32) -> Result<Vec<u16>, ConfigRet> {
     }
     Err(CR_FAILURE)
 }
-// The retained device manager has a flat discovery list. The local
-// configuration tree has one root and one level of present devices.
-const ROOT: DevInst = abi::DEVICE_NODE_LIMIT as u32 + 1;
+const ROOT: DevInst = abi::DEVICE_ROOT;
 const ROOT_NAME: &[u8] = br"HTREE\ROOT\0";
 
 pub(super) fn node(id: DevInst) -> Result<abi::DeviceQuery, ConfigRet> {
@@ -235,6 +233,14 @@ pub unsafe extern "system" fn CM_Get_DevNode_Registry_PropertyW(
     CR_SUCCESS
 }
 
+fn parent(id: DevInst) -> Result<DevInst, ConfigRet> {
+    if id == ROOT {
+        return Err(CR_NO_SUCH_DEVNODE);
+    }
+    let value = unsafe { crate::arch::service(abi::DEVICE_PARENT_SERVICE, &[u64::from(id)]) };
+    DevInst::try_from(value).map_err(|_| CR_INVALID_DEVNODE)
+}
+
 unsafe fn relative(out: *mut DevInst, id: DevInst, flags: u32, child: bool) -> ConfigRet {
     if out.is_null() {
         return CR_INVALID_POINTER;
@@ -246,16 +252,25 @@ unsafe fn relative(out: *mut DevInst, id: DevInst, flags: u32, child: bool) -> C
         return CR_INVALID_FLAG;
     }
     unsafe { out.write(0) };
-    if node(id).is_err() {
-        return CR_INVALID_DEVNODE;
-    }
-    if child != (id == ROOT) {
-        return CR_NO_SUCH_DEVNODE;
-    }
-    let start = if child { 0 } else { id as usize };
+    let (wanted, start) = if child {
+        if node(id).is_err() {
+            return CR_INVALID_DEVNODE;
+        }
+        (id, 0)
+    } else {
+        match parent(id) {
+            Ok(p) => (p, id as usize),
+            Err(e) => return e,
+        }
+    };
     for index in start..=abi::DEVICE_NODE_LIMIT {
         match query(index) {
             Ok(Some(n)) if n.present != 0 => {
+                match parent(n.devinst) {
+                    Ok(p) if p != wanted => continue,
+                    Err(e) => return e,
+                    _ => {}
+                }
                 unsafe { out.write(n.devinst) };
                 return CR_SUCCESS;
             }
@@ -355,14 +370,13 @@ pub unsafe extern "system" fn CM_Get_Parent(
     if flags != 0 {
         return CR_INVALID_FLAG;
     }
-    if id == 0 || node(id).is_err() {
-        return CR_INVALID_DEVNODE;
+    match parent(id) {
+        Ok(p) => {
+            unsafe { out.write(p) };
+            CR_SUCCESS
+        }
+        Err(e) => e,
     }
-    if id == ROOT {
-        return CR_NO_SUCH_DEVNODE;
-    }
-    unsafe { out.write(ROOT) };
-    CR_SUCCESS
 }
 
 // No device interface links are published. An empty MULTI_SZ takes

@@ -2681,8 +2681,11 @@ PDH supports 16 local queries and 64 counters for available bytes,
 available MiB and system uptime. Remote machines and log sources are
 unsupported. SetupAPI exposes up to 16 local read-only device sets based
 on the CFGMGR32 device nodes. CM_Get_Child and CM_Get_Sibling enumerate
-present devices as direct children of the local root. CM_Get_Device_IDW
-returns the instance name. No interface paths or device registry keys
+present children of the same parent in discovery order. CM_Get_Parent
+returns the direct [PCI bridge](../docs/HARDWARE.md#hardware-abstraction-and-device-inventory)
+when identified or the local root for other devices. The root has no
+parent or sibling. CM_Get_Device_IDW returns the instance name.
+No interface paths or device registry keys
 are published. CM_Open_DevNode_Key reports missing keys for existing-only
 opens and cannot create them. RegEnumValueW enumerates readable machine
 and volatile user values with separate name and data capacities.
