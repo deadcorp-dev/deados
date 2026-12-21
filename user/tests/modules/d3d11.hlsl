@@ -1799,3 +1799,39 @@ float4 dynPixel(Varyings v) : SV_Target {
     [branch] if (asuint(dynTerms[i].w)) blue+=97;
     return float4(0,0,blue/255,1);
 }
+
+// Constant arrays embedded in three different shader programs.
+Varyings icbVertex(Vertex v) {
+    static const float4 corners[4]={
+        float4(3,19,7,1), float4(0,29,7,1),
+        float4(2,21,7,1), float4(1,27,7,1)
+    };
+    uint2 xy=uint2(v.position.xy*32)>>3;
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=corners[xy.x+xy.y*2];
+    return o;
+}
+
+[maxvertexcount(3)]
+void icbGeometry(triangle Varyings p[3],inout TriangleStream<Varyings> stream) {
+    static const float weights[4]={3,5,11,13};
+    [unroll] for (int i=0;i<3;++i) {
+        Varyings o=p[i];
+        o.color.z=o.color.y+weights[uint(o.color.x)];
+        stream.Append(o);
+    }
+}
+
+float4 icbPixel(Varyings v) : SV_Target {
+    static const float4 colors[8]={
+        float4(1,0,9,0), float4(3,0,21,1),
+        float4(0,0,17,1), float4(5,0,30,0),
+        float4(2,0,33,1), float4(8,0,55,0),
+        float4(4,0,50,0), float4(6,0,65,1)
+    };
+    uint i=((uint(v.position.x)+uint(v.position.y)*3)&7)+asuint(scale.x);
+    float blue=v.color.z+colors[i].z-colors[i].x;
+    [branch] if (asuint(colors[i].w)) blue+=97;
+    return float4(0,0,blue/255,1);
+}

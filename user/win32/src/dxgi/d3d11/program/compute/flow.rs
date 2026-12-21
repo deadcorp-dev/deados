@@ -45,7 +45,7 @@ impl Control {
         args: &mut Tokens,
     ) -> Option<()> {
         if matches!(step.opcode, 3 | 31) {
-            step.args[0] = d.operand(args, &p.constants, 1, true, super::SourceKind::Bits)?;
+            step.args[0] = d.operand(args, p, 1, true, super::SourceKind::Bits)?;
         }
         let here = p.steps.len();
         match step.opcode {

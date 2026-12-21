@@ -216,6 +216,10 @@ const CBG_PIXEL: &[u8] = include_bytes!(env!("DEADOS_CBG_PIXEL"));
 const DYN_VERTEX: &[u8] = include_bytes!(env!("DEADOS_DYN_VERTEX"));
 const DYN_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_DYN_GEOMETRY"));
 const DYN_PIXEL: &[u8] = include_bytes!(env!("DEADOS_DYN_PIXEL"));
+const ICB_VERTEX: &[u8] = include_bytes!(env!("DEADOS_ICB_VERTEX"));
+const ICB_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_ICB_GEOMETRY"));
+const ICB_PIXEL: &[u8] = include_bytes!(env!("DEADOS_ICB_PIXEL"));
+const ICB_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_ICB_COMPUTE"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -532,6 +536,9 @@ fn validate_container_and_stage() {
         (DYN_VERTEX, 1),
         (DYN_GEOMETRY, 2),
         (DYN_PIXEL, 0),
+        (ICB_VERTEX, 1),
+        (ICB_GEOMETRY, 2),
+        (ICB_PIXEL, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -555,6 +562,201 @@ fn validate_container_and_stage() {
             }
         }
     }
+}
+
+#[test]
+fn embedded_constants_are_private_to_each_shader() {
+    let vs = Program::parse_for_level(ICB_VERTEX, 1, 0xa000).unwrap();
+    let gs = Program::parse_for_level(ICB_GEOMETRY, 2, 0xa000).unwrap();
+    let mut blob = ICB_PIXEL.to_vec();
+    let ps = Program::parse_for_level(&blob, 0, 0xa000).unwrap();
+    blob.fill(0);
+    assert!(gs.inputs.links(&vs.outputs, false));
+    assert!(ps.inputs.links(&gs.outputs, true));
+    let vertices = [0, 1, 2, 3].map(|i| {
+        let mut v = ZERO;
+        v[0] = [(i & 1) as f32 * 0.25, (i >> 1) as f32 * 0.25, 0., 1.];
+        let out = vs.run_vertex(&v, &ZERO, &[], |_, _| unreachable!());
+        assert_eq!(out[1][0], [3., 0., 2., 1.][i]);
+        assert_eq!(out[1][1], [19., 29., 21., 27.][i]);
+        out
+    });
+    let mut calls = 0;
+    gs.run_geometry(
+        &vertices[..3],
+        0,
+        &ZERO,
+        &[],
+        |_, _| unreachable!(),
+        |triangle| {
+            calls += 1;
+            for v in triangle {
+                assert_eq!(v[1][2], 32.);
+            }
+            Some(())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    let inputs = [0., 1., 2., 3.].map(|x| {
+        let mut input = ZERO;
+        input[0][0] = x;
+        input[1][2] = 32.;
+        input
+    });
+    for (start, terms) in [
+        (0, [8., 115., 114., 25.]),
+        (4, [128., 47., 46., 156.]),
+        (7, [156., 0., 0., 0.]),
+        (65536, [0.; 4]),
+    ] {
+        let mut cb = ZERO;
+        cb[0][0] = f32::from_bits(start);
+        let out = ps.run_quad(&inputs, &cb, |_, _| unreachable!());
+        for i in 0..4 {
+            assert!((out[i][0][2] * 255. - 32. - terms[i]).abs() < 0.00002);
+        }
+    }
+}
+
+#[test]
+fn compute_embedded_constants_keep_raw_bits() {
+    let mut blob = ICB_COMPUTE.to_vec();
+    let cs = Compute::parse_for_level(&blob, 0xa000).unwrap();
+    blob.fill(0);
+    let keys = [
+        0x7fc00123, 0x80000000, 0xffffffff, 0x13579bdf, 0x01234567, 0xff800000, 0x80000001,
+        0x76543210,
+    ];
+    let bias = [3, 5, 7, 11, 13, 17, 19, 23];
+    let input: [u32; 24] = core::array::from_fn(|i| (i as u32).wrapping_mul(0x90080071));
+    let mut out = [0xabad1dea; 26];
+    cs.dispatch([3, 1], &[], [&input], &mut out[1..25]).unwrap();
+    for i in 0..24 {
+        assert_eq!(
+            out[i + 1],
+            (input[i] ^ keys[i % 8]).wrapping_add(bias[(i + 3) % 8])
+        );
+    }
+    assert_eq!([out[0], out[25]], [0xabad1dea; 2]);
+}
+
+#[test]
+fn embedded_constants_validate_the_block_and_selectors() {
+    for blob in [ICB_PIXEL, ICB_COMPUTE] {
+        let rejects = |bytes: &[u8]| {
+            if blob == ICB_PIXEL {
+                assert!(Program::parse(bytes, 0).is_none());
+            } else {
+                assert!(Compute::parse(bytes).is_err());
+            }
+        };
+        let header = [0x1835, 34];
+        for words in [0, 1, 2, 3, 33, 16390, u32::MAX] {
+            rejects(&change_word(blob, &header, 1, words));
+        }
+        rejects(&change_word(blob, &header, 0, 0x2035)); // unsupported custom data
+        for location in [0, 1, 2] {
+            let modified = edit_shader(blob, |code| {
+                let at = code.iter().position(|&w| w == 0x1835).unwrap();
+                let table = code[at..at + 34].to_vec();
+                match location {
+                    0 => {
+                        code.drain(at..at + 34);
+                    }
+                    1 => {
+                        code.splice(at..at, table);
+                    }
+                    _ => {
+                        code.drain(at..at + 34);
+                        let ret = code.len() - 1;
+                        code.splice(ret..ret, table);
+                    }
+                }
+            });
+            rejects(&modified);
+        }
+        rejects(&edit_shader(blob, |code| code.truncate(12)));
+    }
+    let test = [0x90903a, 0x10000a, 0];
+    for invalid in [
+        change_word(ICB_PIXEL, &test, 1, 0x10003a), // unwritten component
+        change_word(ICB_PIXEL, &test, 1, 0x10100a), // input selector
+        change_word(ICB_PIXEL, &test, 2, 1),
+        change_word(ICB_PIXEL, &[0x90902a, 0x10000a, 0], 2, u32::MAX),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    let read = [0x90900a, 0x10001a, 0];
+    for invalid in [
+        change_word(ICB_COMPUTE, &read, 1, 0x10003a),
+        change_word(ICB_COMPUTE, &read, 2, 1),
+    ] {
+        assert!(Compute::parse(&invalid).is_err());
+    }
+}
+
+#[test]
+fn embedded_array_indices_stop_before_the_first_instruction_literal() {
+    let shader = |rows: usize, base: u32, relative: bool| {
+        edit_shader(ICB_VERTEX, |code| {
+            let at = code.iter().position(|&w| w == 0x1835).unwrap();
+            let mut table = vec![0; 2 + 4 * rows];
+            table[..2].copy_from_slice(&[0x1835, (2 + 4 * rows) as u32]);
+            table[2 + 4 * (rows - 1)..][..2].copy_from_slice(&[0x7fc01234, 0x80000001]);
+            code.splice(at..at + 18, table);
+            let mov = code.iter().position(|&w| w == 0x909046).unwrap() - 3;
+            if relative {
+                code.splice(
+                    mov..mov + 6,
+                    [0x07000036, 0x102032, 1, 0xd09046, base, 0x10000a, 0],
+                );
+            } else {
+                code.splice(mov..mov + 6, [0x05000036, 0x102032, 1, 0x109046, base]);
+            }
+        })
+    };
+    let fixed = Program::parse(&shader(4096, 4095, false), 1).unwrap();
+    let indexed = Program::parse(&shader(4096, 4094, true), 1).unwrap();
+    let read = |p: &Program, x| {
+        let mut v = ZERO;
+        v[0][0] = x;
+        p.run(&v, &ZERO)[1].map(f32::to_bits)
+    };
+    let last = [0x7fc01234, 0x80000001, 7f32.to_bits(), 1f32.to_bits()];
+    assert_eq!(read(&fixed, 0.), last);
+    assert_eq!(read(&indexed, 0.25), last);
+    // The following MUL has a nonzero literal at index 4096 in the pool.
+    assert_eq!(&read(&indexed, 0.5)[..2], &[0, 0]);
+    for invalid in [
+        shader(4097, 0, false),
+        shader(4096, 4096, true),
+        shader(4096, 4096, false),
+    ] {
+        assert!(Program::parse(&invalid, 1).is_none());
+    }
+}
+
+#[test]
+fn compute_embedded_constants_allow_fixed_and_base_plus_relative_indices() {
+    let shader = |base| {
+        edit_shader(ICB_COMPUTE, |code| {
+            let xor = code.iter().position(|&w| w == 0x08000057).unwrap();
+            code[xor] = 0x07000057;
+            code.splice(xor + 5..xor + 8, [0x10900a, 7]);
+            let add = code.iter().position(|&w| w == 0x90901a).unwrap() - 5;
+            code[add] = 0x0900001e;
+            code.splice(add + 5..add + 8, [0xd0901a, base, 0x10001a, 0]);
+        })
+    };
+    let cs = Compute::parse(&shader(1)).unwrap();
+    let mut output = [0; 8];
+    cs.dispatch([1, 1], &[], [&[0; 8]], &mut output).unwrap();
+    assert_eq!(
+        output,
+        [13, 17, 19, 23, 0, 5, 7, 11].map(|n| 0x76543210 + n)
+    );
+    assert!(Compute::parse(&shader(8)).is_err());
 }
 
 #[test]
@@ -2343,10 +2545,14 @@ fn branches_select_vertex_channels_and_geometry_emission() {
     }
 }
 
-// The stripped SDK fixtures end in SHDR. Keep the token count, chunk size
+// The stripped SDK fixtures end in SHDR or SHEX. Keep the token count, chunk size
 // and container length consistent when testing other instruction sequences.
 fn edit_shader(blob: &[u8], edit: impl FnOnce(&mut Vec<u32>)) -> Vec<u8> {
-    let start = blob.windows(4).position(|w| w == b"SHDR").unwrap() + 8;
+    let start = blob
+        .windows(4)
+        .position(|w| w == b"SHDR" || w == b"SHEX")
+        .unwrap()
+        + 8;
     let mut code: Vec<_> = blob[start..]
         .chunks_exact(4)
         .map(|w| u32::from_le_bytes(w.try_into().unwrap()))

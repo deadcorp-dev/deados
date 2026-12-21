@@ -398,6 +398,7 @@ impl Signature {
 // 6 and 7 already denote an immediate literal and SV_PrimitiveID.
 const GS_INPUT: u8 = 8;
 const INDEXED_CONSTANT: u8 = 3;
+const INDEXED_IMMEDIATE: u8 = 4;
 
 #[derive(Clone, Copy, Default)]
 struct Source {
@@ -405,7 +406,7 @@ struct Source {
     index: u16,
     swizzle: u8,
     modifier: Modifier,
-    // Only INDEXED_CONSTANT reads this temporary component.
+    // Both indexed constant sources read this temporary component.
     relative: Channel,
 }
 
@@ -474,9 +475,9 @@ impl Instruction {
 const CODE_LIMIT: usize = 4096;
 const TEMP_LIMIT: usize = 32;
 const BRANCH_LIMIT: usize = 16;
-// At most three literal operands per instruction. Both literal indices
-// and switch targets must fit without overlapping the no-target sentinel.
-const _: () = assert!(CODE_LIMIT * 3 < u16::MAX as usize);
+// The embedded table and up to three literals per instruction share u16
+// indices. Switch targets also fit without using the no-target sentinel.
+const _: () = assert!(CONSTANT_VECTORS + CODE_LIMIT * 3 < u16::MAX as usize);
 
 #[derive(Clone, Copy, Default)]
 struct Writes {
@@ -515,7 +516,7 @@ impl Writes {
         match source.kind {
             0 => self.varying[i] & compute::components(mask, source.swizzle) != 0,
             1 => inputs.values[i].is_some() && inputs.flat & (1 << i) == 0,
-            INDEXED_CONSTANT => {
+            INDEXED_CONSTANT | INDEXED_IMMEDIATE => {
                 self.varying[source.relative.reg as usize] & source.relative.mask() != 0
             }
             _ => false,
@@ -601,6 +602,9 @@ pub(super) struct Program {
     arrays: u128,
     counts: SampleCounts,
     temps: usize,
+    // The immediate constant buffer precedes ordinary instruction literals.
+    // Bound relative reads to that prefix even when later literals exist.
+    immediate_count: usize,
     literals: Vec<Vector>,
     code: Vec<Instruction>,
 }
@@ -768,13 +772,43 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
 struct ConstantDeclarations {
     sizes: [usize; CBUFFERS],
     dynamic: u16,
+    immediate_count: usize,
 }
+
+// CUSTOMDATA, class DCL_IMMEDIATE_CONSTANT_BUFFER. Unlike ordinary
+// instructions its second word is the total word count including both headers.
+const IMMEDIATE_BUFFER: u32 = 0x1835;
 
 struct Tokens<'a>(&'a [u8]);
 impl<'a> Tokens<'a> {
     fn instruction(&mut self) -> Option<(u32, Tokens<'a>)> {
         let token = self.next()?;
+        if token & 0x7ff == 53 {
+            if token != IMMEDIATE_BUFFER {
+                return None;
+            }
+            let words = (self.next()? as usize).checked_sub(2)?;
+            if words == 0 || words % 4 != 0 || words / 4 > CONSTANT_VECTORS {
+                return None;
+            }
+            let (data, rest) = self.0.split_at_checked(words * 4)?;
+            self.0 = rest;
+            return Some((token, Tokens(data)));
+        }
         Some((token, self.operands(((token >> 24) & 0x7f) as usize)?))
+    }
+
+    fn immediate_data(mut self, error: &mut ShaderError) -> Option<Vec<Vector>> {
+        let mut data = Vec::new();
+        if data.try_reserve_exact(self.0.len() / 16).is_err() {
+            *error = ShaderError::Memory;
+            return None;
+        }
+        while !self.0.is_empty() {
+            let words = [self.next()?, self.next()?, self.next()?, self.next()?];
+            data.push(words.map(f32::from_bits));
+        }
+        Some(data)
     }
     // A single SAMPLE_CONTROLS token for a 2D texture. Only
     // the signed four-bit U and V fields may be populated.
@@ -837,6 +871,29 @@ impl<'a> Tokens<'a> {
         })
     }
 
+    fn vector_index(
+        &mut self,
+        count: usize,
+        representation: u32,
+        temps: &[u8],
+    ) -> Option<(usize, Option<Channel>)> {
+        // Both buffer types accept immediate32, relative or their sum.
+        let base = match representation {
+            0 | 3 => self.next()? as usize,
+            2 => 0,
+            _ => return None,
+        };
+        if base >= count {
+            return None;
+        }
+        let relative = if representation == 0 {
+            None
+        } else {
+            Some(self.relative_temp(temps)?)
+        };
+        Some((base, relative))
+    }
+
     fn constant_operand(
         &mut self,
         constants: &ConstantDeclarations,
@@ -845,25 +902,34 @@ impl<'a> Tokens<'a> {
         temps: &[u8],
         relative: &mut Channel,
     ) -> Option<(u8, usize)> {
-        // The second index may be immediate32, relative or their sum.
-        // SM4 always supplies an immediate buffer slot.
-        let base = match representation {
-            0 | 3 => self.next()? as usize,
-            2 => 0,
-            _ => return None,
-        };
-        if base >= *constants.sizes.get(slot)? {
-            return None;
-        }
+        let (base, selector) =
+            self.vector_index(*constants.sizes.get(slot)?, representation, temps)?;
         let index = slot * CONSTANT_VECTORS + base;
-        if representation == 0 {
+        let Some(selector) = selector else {
             return Some((2, index));
-        }
+        };
         if constants.dynamic & (1 << slot) == 0 {
             return None;
         }
-        *relative = self.relative_temp(temps)?;
+        *relative = selector;
         Some((INDEXED_CONSTANT, index))
+    }
+
+    fn immediate_operand(
+        &mut self,
+        constants: &ConstantDeclarations,
+        token: u32,
+        temps: &[u8],
+        relative: &mut Channel,
+    ) -> Option<(u8, usize)> {
+        let (base, selector) = self.vector_index(constants.immediate_count, token >> 22, temps)?;
+        if let Some(selector) = selector {
+            *relative = selector;
+            Some((INDEXED_IMMEDIATE, base))
+        } else {
+            // A fixed element is an ordinary literal for all fast paths.
+            Some((6, base))
+        }
     }
 
     // Predicates and scalar texture operands select exactly one component.
@@ -887,6 +953,9 @@ impl<'a> Tokens<'a> {
             0x20800a | 0x420800a | 0x620800a => {
                 let slot = self.next()? as usize;
                 self.constant_operand(constants, slot, token >> 25, temps, &mut relative)?
+            }
+            0x10900a | 0x90900a | 0xd0900a => {
+                self.immediate_operand(constants, token, temps, &mut relative)?
             }
             0x20100a => {
                 let vertex = self.next()? as usize;
@@ -1116,9 +1185,15 @@ impl Program {
         let mut temps = 0;
         let mut max_depth = 0;
         loop {
-            let token = stream.next()?;
-            let n = ((token >> 24) & 0x7f) as usize;
-            let mut args = stream.operands(n)?;
+            let (token, mut args) = stream.instruction()?;
+            if token == IMMEDIATE_BUFFER {
+                if !program.code.is_empty() || !program.literals.is_empty() {
+                    return None;
+                }
+                program.literals = args.immediate_data(error)?;
+                constants.immediate_count = program.literals.len();
+                continue;
+            }
             let opcode = token & 0x7ff;
             let extended = token >> 31 != 0;
             let offset = args.texel_offset(token)?;
@@ -1619,7 +1694,7 @@ impl Program {
                 62 => {
                     // A discard-only PS can control depth and stencil
                     // without declaring any output register.
-                    if n != 1
+                    if !args.0.is_empty()
                         || nesting != 0
                         || stage == 0
                             && !program.may_discard
@@ -1649,6 +1724,7 @@ impl Program {
                     program.inputs.primitive = program.inputs.primitive.filter(declared);
                     program.inputs.front = program.inputs.front.filter(declared);
                     program.inputs.sample = program.inputs.sample.filter(declared);
+                    program.immediate_count = constants.immediate_count;
                     return Some(program);
                 }
                 0
@@ -1903,42 +1979,50 @@ impl Program {
                                 instr.vertex_index =
                                     Some(args.relative_temp(&writes.temps[..temps])?);
                             }
-                            // Temporaries, geometry vertices and constant buffer
-                            // slots have independent bounds checked below.
-                            let idx = if matches!(
-                                file,
-                                0x201006 | 0x100006 | 0x208006 | 0x4208006 | 0x6208006
-                            ) {
-                                args.next()? as usize
-                            } else {
-                                args.register()?
-                            };
                             let used = compute::components(
                                 if sample_index { 1 } else { read_mask },
                                 s.swizzle,
                             );
                             let (kind, index) = match file {
-                                0x100006 if idx < temps && writes.temps[idx] & used == used => {
+                                0x100006 => {
+                                    let idx = args.next()? as usize;
+                                    if idx >= temps || writes.temps[idx] & used != used {
+                                        return None;
+                                    }
                                     (0, idx)
                                 }
-                                0x201006 if idx < program.input_vertices => {
+                                0x201006 => {
+                                    let idx = args.next()? as usize;
                                     let reg = args.register()?;
-                                    if input[reg] & used != used {
+                                    if idx >= program.input_vertices || input[reg] & used != used {
                                         return None;
                                     }
                                     (GS_INPUT + idx as u8, reg)
                                 }
-                                0xa01006
-                                    if instr.vertex_index.is_some()
-                                        && input[idx] & used == used =>
-                                {
-                                    (GS_INPUT, idx)
+                                0xa01006 | 0x101006 => {
+                                    let reg = args.register()?;
+                                    if input[reg] & used != used {
+                                        return None;
+                                    }
+                                    match file {
+                                        0xa01006 if instr.vertex_index.is_some() => (GS_INPUT, reg),
+                                        0x101006 if !geometry => (1, reg),
+                                        _ => return None,
+                                    }
                                 }
-                                0x101006 if !geometry && input[idx] & used == used => (1, idx),
-                                0x208006 | 0x4208006 | 0x6208006 => args.constant_operand(
+                                0x208006 | 0x4208006 | 0x6208006 => {
+                                    let slot = args.next()? as usize;
+                                    args.constant_operand(
+                                        &constants,
+                                        slot,
+                                        file >> 25,
+                                        &writes.temps[..temps],
+                                        &mut s.relative,
+                                    )?
+                                }
+                                0x109006 | 0x909006 | 0xd09006 => args.immediate_operand(
                                     &constants,
-                                    idx,
-                                    file >> 25,
+                                    file,
                                     &writes.temps[..temps],
                                     &mut s.relative,
                                 )?,
@@ -2019,7 +2103,7 @@ impl Program {
                     // under varying flow, including implicit texture gradients.
                     if varying_flow
                         && matches!(opcode, 11 | 12 | 69 | 70 | 74)
-                        && matches!(instr.src[0].kind, 0 | INDEXED_CONSTANT)
+                        && matches!(instr.src[0].kind, 0 | INDEXED_CONSTANT | INDEXED_IMMEDIATE)
                     {
                         return None;
                     }
@@ -2057,6 +2141,17 @@ impl Program {
                 max_depth = max_depth.max(nesting);
             }
         }
+    }
+
+    fn indexed_immediate(&self, source: Source, temps: &[Vector]) -> Vector {
+        let index = source
+            .relative
+            .read(temps)
+            .wrapping_add(u32::from(source.index));
+        self.literals[..self.immediate_count]
+            .get(index as usize)
+            .copied()
+            .unwrap_or([0.; 4])
     }
 
     pub fn vertex_inputs(&self, vertex: u32, instance: u32) -> Registers {
@@ -2558,6 +2653,7 @@ impl Program {
                             0 => temps[pixel][s.index as usize],
                             1 => input[pixel][0][s.index as usize],
                             INDEXED_CONSTANT => s.indexed(temps[pixel], constants),
+                            INDEXED_IMMEDIATE => self.indexed_immediate(s, temps[pixel]),
                             i => input[pixel][(i - GS_INPUT) as usize][s.index as usize],
                         };
                         apply_source(raw, s)
@@ -2701,6 +2797,7 @@ impl Program {
                     1 => input[pixel][0][s.index as usize],
                     2 => constants.constant(s.index),
                     INDEXED_CONSTANT => s.indexed(temps[pixel], constants),
+                    INDEXED_IMMEDIATE => self.indexed_immediate(s, temps[pixel]),
                     6 => self.literals[s.index as usize],
                     i => input[pixel][(i - GS_INPUT) as usize][s.index as usize],
                 }

@@ -4924,6 +4924,14 @@ Missing buffers and reads beyond the bound data return zero. An unknown
 declaration length uses the same 4,096-vector limit. Indexable temporary
 arrays and D3D11.1 constant buffer offsets remain unsupported.
 
+Each graphics or compute program may also declare one
+[immediate constant buffer](../docs/audits/d3d11.md#immediate-constant-buffers)
+of 1 to 4,096 four-component vectors in the bytecode. The shader owns
+the data independently of bound buffers. Reads accept a fixed index,
+an initialized temporary component or their sum. Fixed indices and
+immediate bases must be within the table. A computed index beyond
+the table returns zero.
+
 Vertex and geometry outputs can pass [packed fields](../docs/audits/d3d11.md#packed-floating-point-varyings)
 of type FLOAT32, UINT32 or SINT32 to the next shader stage. Each scalar
 or vector occupies one to four consecutive components of one register.
@@ -5483,10 +5491,11 @@ source and destination alpha, constant factors and their inverses.
 The device reuses identical live state descriptors per device.
 
 The device accepts up to 256 executable SHEX compute instructions and 16
-temporary vectors. Compute constant buffers occupy slots b0 through b13
+temporary vectors. Bound compute constant buffers occupy slots b0 through b13
 and support up to 4,096 immediately indexed vectors each. A missing
 buffer or a read beyond its bound data returns zero. Setting a range
-preserves the other slots.
+preserves the other slots. The separate [immediate constant buffer](../docs/audits/d3d11.md#immediate-constant-buffers)
+also supports relative indexing.
 
 Scalar and vector operations include MOV, MOVC, IADD, IMAD, UMAD, INEG,
 AND, OR, NOT, XOR, ISHL, ISHR, USHR, IEQ, INE, ILT, IGE, ULT, UGE,

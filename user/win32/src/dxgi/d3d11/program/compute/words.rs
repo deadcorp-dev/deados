@@ -68,6 +68,8 @@ impl Operand {
             }
             Value::Temp(r) => temps[r][index]?,
             Value::Literal(v) => Expr::Constant(v[index]),
+            // A lane-dependent lookup needs the interpreter.
+            Value::IndexedImmediate { .. } => return None,
             Value::Constant(slot, r) => Expr::Constant(
                 cb.get(slot)
                     .and_then(|words| words.get(4 * r + index))

@@ -193,6 +193,7 @@ static void compute_test(ID3D11Device *d, ID3D11DeviceContext *c) {
             }
             check("cs_bits",exact);
         }
+        immediate_constants::compute(d,c,dst,read,data,expected);
         if (skip) {
             c->SetPredication(skip,TRUE);
             skip->Release();

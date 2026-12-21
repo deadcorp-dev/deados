@@ -1,7 +1,7 @@
 //! CS 4.x compute interpreter. Decode structured control flow and all
 //! register, resource and component indices before accepting a shader.
 use super::arithmetic::{Modifier, dot_mask};
-use super::{CBUFFERS, ShaderError, Tokens, container};
+use super::{CBUFFERS, IMMEDIATE_BUFFER, ShaderError, Tokens, Vector, container};
 use alloc::vec::Vec;
 
 #[path = "compute/execute.rs"]
@@ -25,6 +25,10 @@ enum Value {
     Local,
     Temp(usize),
     Constant(usize, usize),
+    IndexedImmediate {
+        base: u32,
+        temp: usize,
+    },
     Literal([u32; 4]),
 }
 
@@ -67,6 +71,7 @@ pub(in super::super) struct Compute {
     width: u32,
     height: u32,
     steps: Vec<Step>,
+    immediate: Vec<Vector>,
     pub constants: [usize; CBUFFERS],
     // Strides in words, zero for byte-addressed raw views.
     pub inputs: [Option<u8>; INPUTS],
@@ -83,6 +88,7 @@ impl Default for Compute {
             width: 0,
             height: 0,
             steps: Vec::new(),
+            immediate: Vec::new(),
             constants: [0; CBUFFERS],
             inputs: [None; INPUTS],
             textures: [None; INPUTS],
@@ -125,7 +131,7 @@ impl Declarations {
     fn operand(
         &self,
         args: &mut Tokens,
-        constants: &[usize; CBUFFERS],
+        p: &Compute,
         mask: u8,
         scalar: bool,
         kind: SourceKind,
@@ -177,10 +183,21 @@ impl Declarations {
             0x208000 => {
                 let slot = args.next()? as usize;
                 let r = args.next()? as usize;
-                if r >= *constants.get(slot)? {
+                if r >= *p.constants.get(slot)? {
                     return None;
                 }
                 Value::Constant(slot, r)
+            }
+            0x109000 | 0x909000 | 0xd09000 => {
+                let (base, selector) =
+                    args.vector_index(p.immediate.len(), file >> 22, &self.written[..self.temps])?;
+                match selector {
+                    Some(channel) => Value::IndexedImmediate {
+                        base: base as u32,
+                        temp: 4 * usize::from(channel.reg) + usize::from(channel.lane),
+                    },
+                    None => Value::Literal(p.immediate[base].map(f32::to_bits)),
+                }
             }
             _ => return None,
         };
@@ -283,7 +300,7 @@ impl Declarations {
     }
 
     fn address(&self, p: &Compute, step: &mut Step, args: &mut Tokens) -> Option<()> {
-        step.args[0] = self.operand(args, &p.constants, 1, true, SourceKind::Bits)?;
+        step.args[0] = self.operand(args, p, 1, true, SourceKind::Bits)?;
         if matches!(step.opcode, 167 | 168) {
             if args.next()? != 0x4001 {
                 return None;
@@ -306,7 +323,7 @@ impl Declarations {
             61 => (1, SourceKind::Bits),
             _ => (3, SourceKind::Float),
         };
-        step.args[0] = self.operand(args, &p.constants, mask, false, kind)?;
+        step.args[0] = self.operand(args, p, mask, false, kind)?;
         let resource = args.next()?;
         if resource & !0xff0 != 0x107006 {
             return None;
@@ -314,7 +331,7 @@ impl Declarations {
         step.swizzle = (resource >> 4) as u8;
         step.slot = args.next()? as usize;
         if (*p.textures.get(step.slot)?)? && step.opcode != 61 {
-            self.operand(&mut address, &p.constants, mask | 4, false, kind)?;
+            self.operand(&mut address, p, mask | 4, false, kind)?;
         }
         if matches!(step.opcode, 72 | 73) {
             if args.next()? != 0x106000 {
@@ -326,10 +343,10 @@ impl Declarations {
             }
             step.sampler = sampler as usize;
             if step.opcode == 72 {
-                step.args[1] = self.operand(args, &p.constants, 1, true, SourceKind::Float)?;
+                step.args[1] = self.operand(args, p, 1, true, SourceKind::Float)?;
             } else {
                 for grad in &mut step.args[1..] {
-                    *grad = self.operand(args, &p.constants, 3, false, SourceKind::Float)?;
+                    *grad = self.operand(args, p, 3, false, SourceKind::Float)?;
                 }
             }
         }
@@ -366,7 +383,7 @@ impl Declarations {
                 }
                 _ => return None,
             }
-            step.args[1] = self.operand(args, &p.constants, step.mask, false, SourceKind::Bits)?;
+            step.args[1] = self.operand(args, p, step.mask, false, SourceKind::Bits)?;
             return step.check_access(step.mask);
         }
         step.dest = args.next()? as usize;
@@ -439,7 +456,7 @@ impl Declarations {
                     42 if i == 0 => SourceKind::Signed,
                     _ => SourceKind::Bits,
                 };
-                *v = self.operand(args, &p.constants, mask, false, kind)?;
+                *v = self.operand(args, p, mask, false, kind)?;
             }
         }
         self.written[step.dest] |= step.mask;
@@ -482,15 +499,23 @@ impl Compute {
         }
         let mut p = Self::default();
         p.steps.try_reserve_exact(capacity).map_err(|_| Memory)?;
-        p.decode(&mut stream).ok_or(Invalid)
+        let mut error = Invalid;
+        p.decode(&mut stream, &mut error).ok_or(error)
     }
 
-    fn decode(self, stream: &mut Tokens) -> Option<Self> {
+    fn decode(self, stream: &mut Tokens, error: &mut ShaderError) -> Option<Self> {
         let mut p = self;
         let mut d = Declarations::default();
         let mut control = flow::Control::default();
         loop {
             let (token, mut args) = stream.instruction()?;
+            if token == IMMEDIATE_BUFFER {
+                if !p.steps.is_empty() || !p.immediate.is_empty() {
+                    return None;
+                }
+                p.immediate = args.immediate_data(error)?;
+                continue;
+            }
             let opcode = token & 0x7ff;
             let texel_offset = args.texel_offset(token)?;
             match (opcode, token & 0xfff800) {

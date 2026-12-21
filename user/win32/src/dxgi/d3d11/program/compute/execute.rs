@@ -27,7 +27,7 @@ struct Lane {
 }
 
 impl Lane {
-    fn read(&self, src: Operand, component: usize, cb: &[&[u32]]) -> u32 {
+    fn read(&self, src: Operand, component: usize, p: &Compute, cb: &[&[u32]]) -> u32 {
         let c = ((src.swizzle >> (component * 2)) & 3) as usize;
         let bits = match src.value {
             Value::Thread => self.id[c],
@@ -40,13 +40,17 @@ impl Lane {
                 .and_then(|words| words.get(4 * r + c))
                 .copied()
                 .unwrap_or(0),
+            Value::IndexedImmediate { base, temp } => p
+                .immediate
+                .get(base.wrapping_add(self.temps[temp]) as usize)
+                .map_or(0, |row| row[c].to_bits()),
             Value::Literal(v) => v[c],
         };
         src.modifier.apply(bits)
     }
 
     fn image(&self, p: &Compute, step: &Step, work: &mut Dispatch) -> Option<[u32; 4]> {
-        let read = |arg: usize, i| self.read(step.args[arg], i, work.constants);
+        let read = |arg: usize, i| self.read(step.args[arg], i, p, work.constants);
         let array = p.textures[step.slot]?;
         let uv = |arg| [0, 1].map(|i| f32::from_bits(read(arg, i)));
         let query = match step.opcode {
@@ -92,7 +96,7 @@ impl Lane {
             work.budget = work.budget.checked_sub(1)?;
             let step = &p.steps[pc];
             pc += 1;
-            let scalar = || self.read(step.args[0], 0, work.constants);
+            let scalar = || self.read(step.args[0], 0, p, work.constants);
             match step.opcode {
                 2 | 18 | 22 => {
                     pc = step.target;
@@ -112,7 +116,7 @@ impl Lane {
                 166 | 168 => {
                     let start = step.index(scalar())?;
                     for c in 0..step.mask.count_ones() as usize {
-                        let value = self.read(step.args[1], c, work.constants);
+                        let value = self.read(step.args[1], c, p, work.constants);
                         if step.shared {
                             *work.shared.get_mut(start + c)? = value;
                         } else if let Some(dst) = work.output.get_mut(start + c) {
@@ -136,8 +140,8 @@ impl Lane {
             let dot = if matches!(step.opcode, 15..=17) {
                 Some(dot(step.opcode, |i| {
                     (
-                        self.read(step.args[0], i, work.constants),
-                        self.read(step.args[1], i, work.constants),
+                        self.read(step.args[0], i, p, work.constants),
+                        self.read(step.args[1], i, p, work.constants),
                     )
                 }))
             } else {
@@ -159,7 +163,7 @@ impl Lane {
                         work.inputs[step.slot].get(word).copied().unwrap_or(0)
                     };
                 } else {
-                    let [a, b, d] = step.args.map(|src| self.read(src, c, work.constants));
+                    let [a, b, d] = step.args.map(|src| self.read(src, c, p, work.constants));
                     *value = match step.opcode {
                         1 | 30 | 32..=34 | 36 | 37 | 39 | 41 | 42 | 60 | 79 | 80 | 83..=85 | 87 => {
                             integer(step.opcode, a, b)

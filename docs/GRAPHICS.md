@@ -140,8 +140,9 @@ Gen6 tiles.
    cover all 14 slots and indices through vector 4,095.
    [Dynamic indexing](audits/d3d11.md#dynamic-constant-buffer-indexing)
    covers matrix arrays, geometry lookups and per-pixel branches.
-   Extend this to shader-embedded constant arrays, more input and
-   output registers and additional formats.
+   The [embedded array tests](audits/d3d11.md#immediate-constant-buffers)
+   cover lookups in tables stored with graphics and compute shaders.
+   Expand the input and output register counts and format support.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)
