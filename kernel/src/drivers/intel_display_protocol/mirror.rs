@@ -1,8 +1,11 @@
 //! HP 161C, Sandy Bridge rev 09 and Cougar Point. Keep LVDS on A and use
-//! a separate clock, link, transcoder and DAC on B. No second framebuffer.
+//! a separate clock, link and transcoder on B for VGA, DP or TMDS. No second framebuffer.
 //! SNB PRM vol. 3 pt. 2 section 1.1.2 and pt. 3 (GMBUS, DPLL, DAC, FDI RX).
-use super::{ENABLE, Panel, RUNNING, Registers, VgaStatus};
+use super::{ENABLE, Panel, ProjectionStatus, RUNNING, Registers};
 mod ddc;
+mod digital;
+mod dp_aux;
+use digital::{BUFFER, Output, TRANS_DP};
 
 const CPU: u32 = 0x61000;
 const PCH: u32 = 0xe1000;
@@ -50,14 +53,41 @@ const TIMINGS: [(u32, u32); 11] = [
     (0x44, N),
 ];
 
+impl Output {
+    fn clock(self) -> (u32, u32) {
+        const HIGH_SPEED: u32 = 1 << 30;
+        match self {
+            Self::Vga => (DIVISORS, PLL),
+            Self::Tmds(..) => (DIVISORS, PLL | HIGH_SPEED),
+            // 120 * 108 / 4 = 3240 MHz VCO, P1=2, P2=10 for RBR.
+            Self::Dp { .. } => (2 << 16 | 18 << 8 | 6, HIGH_SPEED | 1 << 26 | 2 << 16 | 2),
+        }
+    }
+
+    fn transcoder(self, offset: u32, value: u32) -> u32 {
+        if self.dp() {
+            // The FDI transport remains 270 MHz, but the outgoing link
+            // runs at 162 MHz. Rescale both ratios for its two lanes.
+            match offset {
+                0x30 => return TU | (N * 3 / 5),
+                0x40 => return N * 2 / 5,
+                _ => {}
+            }
+        }
+        value
+    }
+}
+
 const CONFIG: &[u32] = &[
-    WM, SRC, OFFSET, PITCH, PLANE, SURFACE, PIPE, RX_TU, IMR, FP0, FP1, CLOCK, SELECT, TRANS, DAC,
-    TX, RX,
+    WM, SRC, OFFSET, PITCH, PLANE, SURFACE, PIPE, RX_TU, IMR, FP0, FP1, CLOCK, SELECT, TRANS, TX,
+    RX,
 ];
 
 pub fn writable(reg: u32) -> bool {
     reg == IIR
         || ddc::writable(reg)
+        || reg == DAC
+        || digital::writable(reg)
         || CONFIG.contains(&reg)
         || TIMINGS
             .iter()
@@ -65,14 +95,25 @@ pub fn writable(reg: u32) -> bool {
 }
 
 struct Saved {
+    output: Output,
+    port: u32,
+    dp: Option<(u32, [u32; 10])>,
     config: [u32; CONFIG.len()],
     cpu: [u32; TIMINGS.len()],
     pch: [u32; TIMINGS.len()],
 }
 
 impl Saved {
-    fn capture(r: &impl Registers) -> Self {
+    fn capture(r: &impl Registers, output: Output) -> Self {
         Self {
+            output,
+            port: r.read(output.reg()),
+            dp: output.dp().then(|| {
+                (
+                    r.read(TRANS_DP),
+                    core::array::from_fn(|i| r.read(BUFFER + i as u32 * 4)),
+                )
+            }),
             config: core::array::from_fn(|i| r.read(CONFIG[i])),
             cpu: TIMINGS.map(|(offset, _)| r.read(CPU + offset)),
             pch: TIMINGS.map(|(offset, _)| r.read(PCH + offset)),
@@ -80,6 +121,13 @@ impl Saved {
     }
 
     fn restore(&self, r: &mut impl Registers) {
+        if let Some((trans, drive)) = &self.dp {
+            r.write(TRANS_DP, *trans);
+            for (i, &word) in drive.iter().enumerate() {
+                r.write(BUFFER + i as u32 * 4, word);
+            }
+        }
+        r.write(self.output.reg(), self.port);
         for (i, (offset, _)) in TIMINGS.iter().enumerate() {
             r.write(CPU + offset, self.cpu[i]);
             r.write(PCH + offset, self.pch[i]);
@@ -105,7 +153,7 @@ impl Mirror {
 
 impl<R: Registers> Panel<R> {
     /// Called only after checking the board, GPU stepping and PCH identity.
-    pub fn allow_vga(&mut self) {
+    pub fn allow_mirror(&mut self) {
         self.mirror.available =
             self.pipe == 0 && self.boot.dimensions() == (1024, 768) && self.boot.pitch() == 4096;
     }
@@ -128,17 +176,17 @@ impl<R: Registers> Panel<R> {
                 .iter().all(|&reg| r(reg) & ENABLE == 0)
     }
 
-    pub(super) fn project(&mut self, enable: Option<bool>) -> VgaStatus {
-        use VgaStatus::*;
+    pub(super) fn project(&mut self, enable: Option<bool>) -> ProjectionStatus {
+        use ProjectionStatus::*;
         if !self.mirror.available {
             return Unavailable;
         }
-        if self.mirror.owns_pipe() {
+        if let Some(saved) = &self.mirror.saved {
             if enable == Some(false) {
-                return if self.stop_vga() { Off } else { StopFailed };
+                return if self.stop_mirror() { Off } else { StopFailed };
             }
             return if self.mirror.active {
-                Mirroring
+                saved.output.status()
             } else {
                 StopFailed
             };
@@ -152,17 +200,18 @@ impl<R: Registers> Panel<R> {
         if !self.free_path() {
             return Busy;
         }
-        if let Err(status) = ddc::check(&mut self.regs, self.timeout) {
-            return status;
-        }
+        let output = match self.select_output() {
+            Ok(output) => output,
+            Err(status) => return status,
+        };
         if !self.free_path() {
             return Busy;
         }
-        self.mirror.saved = Some(Saved::capture(&self.regs));
-        if self.start_vga() {
+        self.mirror.saved = Some(Saved::capture(&self.regs, output));
+        if self.start_mirror(output) {
             self.mirror.active = true;
-            Mirroring
-        } else if self.stop_vga() {
+            output.status()
+        } else if self.stop_mirror() {
             LinkFailed
         } else {
             StopFailed
@@ -236,7 +285,7 @@ impl<R: Registers> Panel<R> {
         ok
     }
 
-    fn start_vga(&mut self) -> bool {
+    fn start_mirror(&mut self, output: Output) -> bool {
         // Preserve the link reversal strap. Use 8 bpc and enhanced framing.
         let rx = self.regs.read(RX) & (1 << 15) | 1 << 19 | 1 << 13 | 1 << 6;
         self.regs.write(RX, rx);
@@ -266,11 +315,12 @@ impl<R: Registers> Panel<R> {
             return false;
         }
 
-        self.regs.write(FP0, DIVISORS);
-        self.regs.write(FP1, DIVISORS);
-        self.regs.write(CLOCK, PLL);
+        let (divisors, pll) = output.clock();
+        self.regs.write(FP0, divisors);
+        self.regs.write(FP1, divisors);
+        self.regs.write(CLOCK, pll);
         self.regs.read(CLOCK);
-        self.regs.write(CLOCK, PLL | ENABLE);
+        self.regs.write(CLOCK, pll | ENABLE);
         if self.regs.read(CLOCK) & ENABLE == 0 || !self.delay(250) {
             return false;
         }
@@ -279,65 +329,77 @@ impl<R: Registers> Panel<R> {
         if self.regs.read(SELECT) != select {
             return false;
         }
-        self.regs.write(CLOCK, PLL | ENABLE); // multiplier one after routing
+        self.regs.write(CLOCK, pll | ENABLE); // multiplier one after routing
         for (offset, value) in TIMINGS {
-            self.regs.write(PCH + offset, value);
+            self.regs
+                .write(PCH + offset, output.transcoder(offset, value));
         }
-        if !self.poll_b(|r| r.read(PIPE) & RUNNING == RUNNING) || !self.confirm_timing() {
+        if !self.poll_b(|r| r.read(PIPE) & RUNNING == RUNNING)
+            || !self.confirm_timing(output)
+            || !output.setup(&mut self.regs)
+        {
             return false;
         }
         self.regs.write(TRANS, ENABLE);
         if !self.poll_b(|r| r.read(TRANS) & RUNNING == RUNNING) {
             return false;
         }
-        let dac = self.regs.read(DAC) & 0x00fe_0000 | ENABLE | 1 << 29;
-        self.regs.write(DAC, dac);
-        self.regs.read(DAC) & (7 << 29 | 0x18) == ENABLE | 1 << 29
+        self.enable_port(output)
             && self.poll_b(|r| (400..750).contains(&(r.read(0x71000) & 0x1fff)))
             && self.poll_b(|r| (1..160).contains(&(r.read(0x71000) & 0x1fff)))
+            && self.check_link(output)
             && self.regs.read(0x711ac) == 0
             && self.regs.read(0x44040) & 3 == 0
             && self.matches(self.saved)
     }
 
-    fn confirm_timing(&self) -> bool {
+    fn confirm_timing(&self, output: Output) -> bool {
+        let (divisors, pll) = output.clock();
         let r = |reg| self.regs.read(reg);
-        r(FP0) == DIVISORS
-            && r(FP1) == DIVISORS
-            && r(CLOCK) == PLL | ENABLE
+        r(FP0) == divisors
+            && r(FP1) == divisors
+            && r(CLOCK) == pll | ENABLE
             && r(SRC) == self.saved.source
             && r(PLANE) == LINEAR
             && r(PITCH) == self.saved.pitch
             && r(OFFSET) == 0
             && r(SURFACE) == 0
-            && TIMINGS
-                .iter()
-                .all(|&(offset, value)| r(CPU + offset) == value && r(PCH + offset) == value)
+            && TIMINGS.iter().all(|&(offset, value)| {
+                r(CPU + offset) == value && r(PCH + offset) == output.transcoder(offset, value)
+            })
     }
 
-    fn stop_vga(&mut self) -> bool {
+    fn stop_mirror(&mut self) -> bool {
         self.mirror.active = false;
+        let output = self.mirror.saved.as_ref().unwrap().output;
+        let port = output.reg();
         self.regs.write(PLANE, 0);
         self.regs.write(SURFACE, 0);
         self.regs.write(PIPE, 0);
-        if !self.poll_b(|r| r.read(PIPE) & RUNNING == 0) {
-            // Even if the pipe stalls, suppress external syncs. Retain
-            // the clocks and snapshot for a later explicit cleanup retry.
-            self.regs.write(DAC, self.regs.read(DAC) & !ENABLE);
-            return false;
+        let stopped = self.poll_b(|r| r.read(PIPE) & RUNNING == 0);
+        // DP must be disabled before the FDI link. Also attempt to mute
+        // the external signal on a pipe timeout, retaining state for retry.
+        if output.dp() || !stopped {
+            self.regs.write(port, self.regs.read(port) & !ENABLE);
+            if !stopped || !self.poll_b(|r| r.read(port) & ENABLE == 0) {
+                return false;
+            }
         }
-        for reg in [TX, RX, DAC] {
+        for reg in [TX, RX, port] {
             self.regs.write(reg, self.regs.read(reg) & !ENABLE);
         }
-        if [TX, RX, DAC]
-            .iter()
-            .any(|&reg| self.regs.read(reg) & ENABLE != 0)
-        {
+        if !self.poll_b(|r| [TX, RX, port].iter().all(|&reg| r.read(reg) & ENABLE == 0)) {
             return false;
         }
         self.regs.write(TRANS, 0);
         if !self.poll_b(|r| r.read(TRANS) & RUNNING == 0) {
             return false;
+        }
+        if output.dp() {
+            self.regs.write(TRANS_DP, 3 << 29);
+            if self.regs.read(TRANS_DP) & ENABLE != 0 {
+                return false;
+            }
         }
         self.regs.write(SELECT, self.regs.read(SELECT) & !(1 << 7));
         if self.regs.read(SELECT) & (1 << 7) != 0 {
@@ -349,7 +411,7 @@ impl<R: Registers> Panel<R> {
         }
         let saved = self.mirror.saved.as_ref().unwrap();
         saved.restore(&mut self.regs);
-        if self.regs.read(DAC) & ENABLE != 0
+        if self.regs.read(port) & ENABLE != 0
             || self.regs.read(PLANE) & ENABLE != 0
             || self.regs.read(SELECT) & 0x889 != 8
         {

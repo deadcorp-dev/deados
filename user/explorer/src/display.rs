@@ -23,7 +23,7 @@ const ADVANCED: i32 = 127;
 const BRIGHTNESS: i32 = 128;
 const DIMMER: i32 = 131;
 const BRIGHTER: i32 = 132;
-const VGA: i32 = 133;
+const PROJECT: i32 = 133;
 const APPLY: i32 = 130;
 const BACKGROUND: [i32; 7] = [101, 102, 103, 104, 105, 106, 107];
 const SCREENSAVER: [i32; 1] = [110];
@@ -47,37 +47,52 @@ struct State {
 }
 
 fn projection(command: usize) -> usize {
-    unsafe { shell32::SHDesktopService(shell32::HOST_VGA, command, 0) }
+    unsafe { shell32::SHDesktopService(shell32::HOST_PROJECT, command, 0) }
 }
 
 pub fn project(w: Handle) {
-    use deados_abi::VgaStatus::*;
+    use deados_abi::ProjectionStatus::*;
     let status = match projection(0) {
         n if n == Off as usize => projection(2),
-        n if n == Mirroring as usize || n == StopFailed as usize => projection(1),
+        n if [Mirroring, DisplayPort, Hdmi, Dvi, StopFailed]
+            .iter()
+            .any(|s| n == *s as usize) =>
+        {
+            projection(1)
+        }
         n => n,
     };
     let description = match status {
         n if n == Mirroring as usize => "VGA mirroring is on at 1024 x 768. Press Win+P to stop.",
-        n if n == Off as usize => "VGA mirroring is off.",
+        n if n == DisplayPort as usize => {
+            "DisplayPort mirroring is on at 1024 x 768. Press Win+P to stop."
+        }
+        n if n == Hdmi as usize => "HDMI mirroring is on at 1024 x 768. Press Win+P to stop.",
+        n if n == Dvi as usize => "DVI-compatible video is on at 1024 x 768. Press Win+P to stop.",
+        n if n == UnsupportedLink as usize => {
+            "This monitor does not support the required DisplayPort link."
+        }
+        n if n == Off as usize => "External mirroring is off.",
         n if n == NoMonitor as usize => {
-            "No VGA monitor responded. Connect a powered monitor and try again."
+            "No external monitor responded. Connect a powered monitor and try again."
         }
         n if n == UnsupportedTiming as usize => {
-            "The monitor does not advertise analog 1024 x 768 at 60 Hz."
+            "The monitor does not advertise a compatible 1024 x 768 mode at 60 Hz."
         }
         n if n == WrongMode as usize => {
-            "Apply 1024 x 768 in Display Properties before turning on VGA mirroring."
+            "Apply 1024 x 768 in Display Properties before turning on mirroring."
         }
         n if n == ReadFailed as usize => {
-            "Could not read the VGA monitor information. Check the cable and try again."
+            "Could not read the monitor information. Check the cable and try again."
         }
         n if n == Busy as usize => "The second display path is in use or unavailable.",
         n if n == LinkFailed as usize => {
-            "Could not start the VGA signal. The laptop display is still selected."
+            "Could not start the external display. The laptop display is still selected."
         }
-        n if n == StopFailed as usize => "Could not confirm VGA shutdown. Press Win+P to retry.",
-        _ => "VGA mirroring is unavailable with this display adapter or boot mode.",
+        n if n == StopFailed as usize => {
+            "Could not confirm external display shutdown. Press Win+P to retry."
+        }
+        _ => "Mirroring is unavailable with this display adapter or boot mode.",
     };
     unsafe {
         MessageBoxW(w, wide(description).as_ptr(), wide("Project").as_ptr(), 0);
@@ -187,8 +202,9 @@ unsafe fn show_page(w: Handle, page: usize) {
                 ShowWindow(GetDlgItem(w, id), if i == page { 5 } else { 0 });
             }
         }
-        let available = page == 3 && projection(0) != deados_abi::VgaStatus::Unavailable as usize;
-        ShowWindow(GetDlgItem(w, VGA), if available { 5 } else { 0 });
+        let available =
+            page == 3 && projection(0) != deados_abi::ProjectionStatus::Unavailable as usize;
+        ShowWindow(GetDlgItem(w, PROJECT), if available { 5 } else { 0 });
         InvalidateRect(w, null(), 1);
     }
 }
@@ -664,7 +680,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 let id = wp as u16 as i32;
                 let code = (wp >> 16) as u16;
                 match id {
-                    VGA if code == 0 && (*raw).page == 3 => {
+                    PROJECT if code == 0 && (*raw).page == 3 => {
                         (*raw).busy = true;
                         project(w);
                         (*raw).busy = false;

@@ -1,7 +1,8 @@
 extern crate std;
+mod digital;
 
 use super::*;
-use deados_abi::VgaStatus::*;
+use deados_abi::ProjectionStatus::*;
 use std::{collections::BTreeMap, vec::Vec};
 
 const BUS: u32 = 0xc5108;
@@ -13,6 +14,7 @@ struct Device<'a> {
     regs: BTreeMap<u32, u32>,
     writes: Vec<(u32, u32)>,
     edid: [u8; 128],
+    sink: digital::Sink,
     offset: Cell<usize>,
     acquired: Cell<bool>,
     line: Cell<u32>,
@@ -27,6 +29,7 @@ impl<'a> Device<'a> {
             panel,
             regs: BTreeMap::from([
                 (0xc5100, 3),
+                (0xc4030, 0x101010),
                 (0xc6200, 0x400),
                 (SELECT, 8),
                 (0xf0008, RUNNING),
@@ -40,6 +43,7 @@ impl<'a> Device<'a> {
             ]),
             writes: Vec::new(),
             edid: [0; 128],
+            sink: digital::Sink::default(),
             offset: Cell::new(0),
             acquired: Cell::new(false),
             line: Cell::new(0),
@@ -60,7 +64,7 @@ impl<'a> Device<'a> {
     }
     fn probe(self) -> Panel<Self> {
         let mut p = Panel::probe(self, firmware(), STOLEN, 1_000_000).unwrap();
-        p.allow_vga();
+        p.allow_mirror();
         p
     }
     fn restored(&self) {
@@ -95,7 +99,12 @@ impl Registers for Device<'_> {
         if reg == 0xc510c {
             let i = self.offset.get();
             self.offset.set(i + 4);
-            return u32::from_le_bytes(self.edid[i..i + 4].try_into().unwrap());
+            let block = if self.read(0xc5104) & 0x8000 != 0 {
+                &self.sink.extension
+            } else {
+                &self.edid
+            };
+            return u32::from_le_bytes(block[i..i + 4].try_into().unwrap());
         }
         if reg == 0x71000 && self.stuck != Some(reg) {
             self.line.set((self.line.get() + 1) % 806);
@@ -111,7 +120,7 @@ impl Registers for Device<'_> {
             self.panel.write(reg, value);
             return;
         }
-        assert!(super::super::vga::writable(reg));
+        assert!(super::super::mirror::writable(reg));
         assert!(!matches!(
             reg,
             LVDS | PIPE | PLANE | SURFACE | PITCH | SOURCE | 0xf0008 | 0xc6014 | 0xf000c
@@ -127,9 +136,12 @@ impl Registers for Device<'_> {
                 return;
             }
             0xc5104 if value & (1 << 30) != 0 => {
-                assert_eq!(self.read(0xc5100), 2);
-                assert_eq!(value, 0x6e80_00a1);
+                assert_eq!(self.read(0xc5100), self.sink.pins);
+                assert_eq!(value & !0x8000, 0x6e80_00a1);
                 self.offset.set(0);
+            }
+            0xe4110 | 0xe4210 | 0xe4310 if value & ENABLE != 0 => {
+                value = self.reply_aux(reg, value);
             }
             0xf1014 => value = self.read(reg) & !value,
             0xf100c if value & ENABLE != 0 => {
@@ -232,7 +244,7 @@ fn refuse_an_owned_path_or_a_different_pitch_before_ddc() {
     assert!(p.regs.writes.is_empty());
     let other = Model::new(0x1000);
     let mut second = other.probe().unwrap();
-    second.allow_vga();
+    second.allow_mirror();
     assert_eq!(second.mirror(Some(true)), Unavailable);
     assert_eq!(other.writes.get(), 0);
 }

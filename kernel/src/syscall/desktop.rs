@@ -1240,7 +1240,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     _ => return Err(()),
                 }
             }
-            abi::SHELL_VGA if c == 0 => {
+            abi::SHELL_PROJECT if c == 0 => {
                 world.gui.shell_count(owner).map_err(|_| ())?;
                 let enable = match b {
                     0 => None,

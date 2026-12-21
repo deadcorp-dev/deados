@@ -1,7 +1,7 @@
 //! Boot-local adapter identities and the active source-to-target path.
 //! Only the display owner holds an aperture. Enumeration never returns its base.
 use super::surface::{Format, Layout};
-use deados_abi::VgaStatus;
+use deados_abi::ProjectionStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -77,8 +77,8 @@ impl Registry {
 
 pub trait Miniport {
     fn adapter(&self) -> Adapter;
-    fn mirror(&mut self, _enable: Option<bool>) -> VgaStatus {
-        VgaStatus::Unavailable
+    fn mirror(&mut self, _enable: Option<bool>) -> ProjectionStatus {
+        ProjectionStatus::Unavailable
     }
     /// Read or step an owned panel backlight, returning its confirmed percent.
     fn brightness(&mut self, _step: Option<bool>) -> Option<u8> {
@@ -346,9 +346,9 @@ impl<M: Miniport> Head<M> {
         &self.registry
     }
 
-    pub fn mirror(&mut self, enable: Option<bool>) -> VgaStatus {
+    pub fn mirror(&mut self, enable: Option<bool>) -> ProjectionStatus {
         if self.registry.path.is_none() {
-            return VgaStatus::Unavailable;
+            return ProjectionStatus::Unavailable;
         }
         self.port.mirror(enable)
     }
@@ -424,7 +424,7 @@ impl<M: Miniport> Head<M> {
     }
 
     pub fn stop(&mut self) -> bool {
-        let stopped = self.port.mirror(Some(false)) != VgaStatus::StopFailed;
+        let stopped = self.port.mirror(Some(false)) != ProjectionStatus::StopFailed;
         let visible = self.set_blank(false) != Some(false);
         let restored = self.switch(self.boot.dimensions());
         self.registry.shutdown();

@@ -649,22 +649,34 @@ and [application rendering](#experimental-gen6-application-rendering).
 Select either Start entry and choose 1366 by 768 in Display Properties.
 **Basic display** skips the Intel probe.
 
-**Experimental EliteBook VGA mirroring** uses the 8460p's analog port.
-Connect a powered monitor, apply **1024 by 768** in Display Properties,
-then press **Win+P** or click **Settings > VGA (Win+P)**. Repeat to stop.
-The button appears on the supported Intel boot configuration. The
-shortcut explains when the adapter or boot mode is unsupported.
+**Experimental EliteBook mirroring** supports one external screen.
+Connect a powered monitor to the 8460p's DisplayPort or VGA port. For
+HDMI use a compatible DisplayPort-to-HDMI adapter. Apply **1024 by 768**
+in Display Properties, then press **Win+P** or click **Settings > Project
+(Win+P)**. Repeat to stop. The button appears on the supported Intel boot
+configuration. The shortcut reports which output started or why it failed.
 
 The driver requires GPU revision 09, QM67, LVDS on pipe A with the
 1024 by 768 firmware surface at a 4096-byte pitch, an active non-spread
-reference and an unused second display path. It reads the monitor's base
-EDID on each start and requires analog separate sync and an established
-or standard timing for 1024 by 768 at 60 Hz. Both screens share one
-desktop. Stop mirroring before changing to the native panel resolution
-or exchanging monitors. Blanking or sleep ends mirroring. Use Win+P
-again after wake. There is no automatic cable detection, extended
-desktop or digital output support. Physical VGA output still needs
-[verification on a monitor](audits/intel-display.md#elitebook-vga-mirroring).
+reference and an unused second display path. It reads EDID on each start
+and requires an established or standard 1024 by 768 timing at 60 Hz.
+It checks digital ports B, C and D in order before VGA. Use one cable
+at a time. An incompatible responding display can prevent selection of
+a later port.
+
+- Native DisplayPort uses a single stream at 1.62 Gbit/s on two lanes.
+  An active adapter with a native DP receiver appears as DisplayPort.
+- A passive dual-mode adapter uses TMDS. An HDMI vendor block in the
+  first CTA extension selects HDMI signaling. Other suitable digital
+  displays use DVI-compatible video.
+- VGA requires an analog display with separate syncs.
+
+All three paths are video only. Both screens share one desktop. Stop
+mirroring before switching to the native panel resolution or exchanging
+monitors. Blanking or sleep ends mirroring. Use Win+P again after wake.
+Extended desktops, automatic hotplug switching, MST hubs and digital
+audio are unsupported. Physical output still needs [verification with
+monitors](audits/intel-display.md#elitebook-digital-mirroring).
 
 On the EliteBook, use **Fn+F9** to dim and **Fn+F10** to brighten.
 **Win+F9** and **Win+F10** also work from an external keyboard.

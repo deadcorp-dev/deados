@@ -1943,12 +1943,12 @@ pub const SHELL_CAMERA: u64 = 16;
 pub const CAMERA_BYTES: usize = 320 * 240 * 2;
 /// Shell Bluetooth panel. Scalar queries and user-initiated actions only.
 pub const SHELL_BLUETOOTH: u64 = 17;
-/// Private shell operation. Query, disable or enable the VGA mirror (0, 1, 2).
-pub const SHELL_VGA: u64 = 18;
+/// Private shell operation. Query, disable or enable external mirroring (0, 1, 2).
+pub const SHELL_PROJECT: u64 = 18;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VgaStatus {
+pub enum ProjectionStatus {
     Unavailable = 0,
     Off = 1,
     Mirroring = 2,
@@ -1959,6 +1959,10 @@ pub enum VgaStatus {
     ReadFailed = 7,
     Busy = 8,
     StopFailed = 9,
+    DisplayPort = 10,
+    Hdmi = 11,
+    Dvi = 12,
+    UnsupportedLink = 13,
 }
 pub const INSTALL_TARGETS: usize = 5;
 /// 1 MiB prefix, 64 MiB system volume, two DOSFS roots and 30 paired extents.

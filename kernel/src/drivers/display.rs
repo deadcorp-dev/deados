@@ -22,10 +22,10 @@ enum Port {
 }
 
 impl Miniport for Port {
-    fn mirror(&mut self, enable: Option<bool>) -> deados_abi::VgaStatus {
+    fn mirror(&mut self, enable: Option<bool>) -> deados_abi::ProjectionStatus {
         match self {
             Self::Intel(panel) => panel.mirror(enable),
-            _ => deados_abi::VgaStatus::Unavailable,
+            _ => deados_abi::ProjectionStatus::Unavailable,
         }
     }
     fn brightness(&mut self, brighter: Option<bool>) -> Option<u8> {
@@ -114,7 +114,7 @@ pub(crate) struct Display {
 }
 
 impl Display {
-    pub(crate) fn mirror(&mut self, enable: Option<bool>) -> deados_abi::VgaStatus {
+    pub(crate) fn mirror(&mut self, enable: Option<bool>) -> deados_abi::ProjectionStatus {
         self.head.mirror(enable)
     }
 

@@ -173,3 +173,39 @@ pointer and colors on both screens. Check that Win+P stops the signal,
 that blanking stops it and that 1366 by 768 works again after shutdown
 of the VGA path. Check an unsupported monitor for refusal without a
 change on the panel.
+
+## EliteBook digital mirroring
+
+On 2026-12-21 the Gentoo LiveCD reported an active LVDS connector,
+VGA disconnected and all three DP and three HDMI connector entries
+disconnected. Its I2C device names paired the DP entries with AUX B,
+C and D and the HDMI entries with GMBUS B, C and D. These entries do
+not establish which connectors are physically wired on the laptop
+or on a dock. No external monitor or adapter was attached.
+
+The x64 MSVC workspace library run passed 881 tests with 15 ignored.
+The register model exercises the three digital routes, DDC selection,
+AUX deferral, short replies, two-lane training and drive adjustment,
+HDMI vendor block parsing, DVI fallback and shared scanout. Failures
+include refused clock recovery, missing equalization, link loss after
+training and ignored writes. The tests check cleanup and retry. They
+cannot establish electrical operation, color accuracy or adapter
+compatibility.
+
+The isolated build used the same laptop build tree as the VGA test,
+with the digital display changes overlaid and concurrent D3D11 work
+excluded. Release kernel, runtime, Explorer and PE checks passed.
+A disposable QEMU/KVM build supplied simulated service results.
+Win+P reported no monitor, then DisplayPort enabled, then mirroring
+off. Clicking Project on the Settings page reported HDMI enabled.
+The private DeadOS-Digital.iso uses the real driver and has SHA-256
+77cda049b66d37d22efe7fb2c9fcb7106b08fdb5c3a2224324bd28268632d9b8.
+On QEMU Standard VGA the image displayed an unavailable message on
+Win+P, returned to the desktop on Enter, omitted Project in Settings
+and shut down cleanly.
+
+Physical checks remain open. Boot with LVDS only, select 1024 by 768,
+then connect a DP monitor and toggle Win+P. Compare motion and colors
+on both screens and check sleep, wake and a second activation. Repeat
+with a passive DP-to-HDMI adapter and an HDMI monitor. Check an
+incompatible monitor for refusal and repeat the VGA regression checks.

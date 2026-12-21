@@ -454,9 +454,18 @@ https://cdrdv2-public.intel.com/690991/snb-ihd-os-vol3-part3b-register-offsets.p
 Host bridge GGC, BDSM, BGSM and TOLUD, graphics GTTMMADR and GMADR
 https://www.intel.co.id/content/dam/www/public/us/en/documents/datasheets/2nd-gen-core-family-mobile-vol-2-datasheet.pdf
 
-Sandy Bridge VGA mirror on Cougar Point
+Sandy Bridge external display mirroring on Cougar Point
 Intel PRM above, Vol 3 part 2 section 1.1.2 and pipe B registers,
-part 3 GMBUS, clock routing, DAC, transcoder and FDI receiver registers
+part 3 GMBUS, clock routing, DAC, transcoder and FDI receiver registers,
+south hotplug, HDMI_CTL, TRANS_DP_CTL, DP_CTL, DP_AUX and DP_BUFTRANS
+Intel GMBUS pin declarations for B, C and D (hardware constants only)
+https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/display/intel_gmbus.h.html
+VESA DisplayPort 1.1a sections 2.4, 2.5 and 3.5 (AUX, DPCD, training)
+https://glenwing.github.io/docs/DP-1.1a.pdf
+DPCD training interval field declaration (hardware constant only)
+https://codebrowser.dev/linux/linux/include/drm/display/drm_dp.h.html
+HDMI 1.4a section 8.3, first CEA extension and HDMI vendor identifier
+https://felloff.net/doc/comp/spec/HDMISpecification14a.pdf#page=162
 Intel FDI transmitter field declarations and SNB B-stepping encodings
 (MIT, Copyright 2023 Intel Corporation, hardware constants only)
 https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/display/intel_fdi_regs.h.html

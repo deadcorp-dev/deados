@@ -1,4 +1,4 @@
-mod vga;
+mod mirror;
 
 use super::*;
 use crate::graphics::adapter::Head;

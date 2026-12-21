@@ -169,7 +169,7 @@ pub const HOST_BRIGHTNESS: u32 = 14;
 pub const HOST_SLEEP: u32 = 15;
 pub const HOST_BLUETOOTH: u32 = 17;
 pub const HOST_CAMERA: u32 = 16;
-pub const HOST_VGA: u32 = 18;
+pub const HOST_PROJECT: u32 = 18;
 
 /// DROPFILES, followed by a double-NUL-terminated file list.
 #[repr(C)]

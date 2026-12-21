@@ -8,7 +8,7 @@ use super::{
 use deados_bootinfo::{BootInfo, Framebuffer};
 use deados_kernel::{
     drivers::intel_display_protocol::{
-        BYTES, Inspection, PANEL, Panel, Registers, graphics_base, inspect, vga,
+        BYTES, Inspection, PANEL, Panel, Registers, graphics_base, inspect, mirror,
     },
     graphics::surface::{Format, Layout},
 };
@@ -19,7 +19,7 @@ pub(crate) struct Candidate {
     pub(crate) pci: Record,
     pub(crate) base: u64,
     pub(crate) stolen: u32,
-    vga: bool,
+    mirror: bool,
 }
 
 impl Candidate {
@@ -99,7 +99,7 @@ impl Candidate {
         {
             return Err("reserved graphics memory overlaps boot data");
         }
-        let vga = pci.revision == 9
+        let mirror = pci.revision == 9
             && inventory
                 .find(0x8086, 0x1c4f, 0x0601)
                 .is_some_and(|lpc| onboard(lpc, 31));
@@ -107,7 +107,7 @@ impl Candidate {
             pci,
             base,
             stolen,
-            vga,
+            mirror,
         })
     }
 
@@ -127,8 +127,8 @@ impl Candidate {
         let regs = Io(regs);
         *inspection = Some(inspect(&regs, self.stolen));
         Panel::probe(regs, layout, self.stolen, Clock::calibrate_tsc()?).map(|mut panel| {
-            if self.vga {
-                panel.allow_vga();
+            if self.mirror {
+                panel.allow_mirror();
             }
             (panel, address)
         })
@@ -148,7 +148,7 @@ impl Registers for Io {
     }
     fn write(&mut self, reg: u32, value: u32) {
         // SAFETY: restrict writes to panel fitting and duty, plus the
-        // dedicated VGA path. Never retime or power-cycle LVDS.
+        // second display path. Never retime or power-cycle LVDS.
         assert!(
             matches!(
                 reg,
@@ -164,7 +164,7 @@ impl Registers for Io {
                     | 0x68874
                     | 0x48254
                     | 0xc8254
-            ) || vga::writable(reg)
+            ) || mirror::writable(reg)
         );
         unsafe {
             self.0
