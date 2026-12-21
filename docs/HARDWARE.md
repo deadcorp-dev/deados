@@ -110,9 +110,11 @@ Unmatched configurations, including the EliteBook, retain suspend-to-idle.
 The [power AML interpreter](audits/sleep.md#power-method-interpreter) reads
 root sleep packages and evaluates the EliteBook lid method with a read-only
 input. On the supported QEMU configuration, supplemental tables can supply
-`_PTS` and `_WAK` methods using integers and flat integer packages.
-Hardware writes from AML remain blocked. HP sleep still requires
-firmware I/O and device restoration.
+`_PTS` and `_WAK` methods using integers, flat integer packages,
+private mutexes and short waits. Hardware writes from AML remain
+blocked. The [HP sleep service check](audits/sleep.md#elitebook-sleep-service)
+simulates requests in memory. Physical S3 still requires firmware I/O
+and device restoration.
 
 The kernel flushes mapped files and writable volumes before sleep.
 A failed flush cancels sleep. Leave mounted disks connected. The Wi-Fi

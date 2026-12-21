@@ -122,8 +122,8 @@ Unsupported root syntax or invalid tables can prevent ACPI shutdown.
 There is no general AML namespace, resource enumerator or region I/O.
 
 For the opt-in SeaBIOS S3 profile the kernel can load up to 16 KiB of
-supplemental SSDTs with root integers, flat integer packages and
-methods. Names and package elements share 64 slots. There are also
+supplemental SSDTs with root integers, flat integer packages, private
+mutexes and methods. Names and package elements share 64 slots. There are also
 16 field lists. Method execution supports integer locals and arguments,
 named stores, arithmetic and logical expressions, conditionals, bounded
 While loops, local Increment, nested calls and literal wake status packages.
@@ -131,6 +131,16 @@ Index can target a Store or supply a DerefOf directly. References cannot
 escape. Out-of-range access and reading an uninitialized slot fail. DSDT revision
 sets the integer width. Each hook has a 4096-step budget and a nesting
 limit of 24. Firmware cannot choose ports or memory addresses for I/O.
+
+The sole interpreter owner can acquire one level-zero SSDT mutex
+at a time with timeout 0xffff. The hook must release it before
+returning. Nested ownership, an unmatched release or a declaration
+of the Global Lock disables that path. The QEMU profile accepts
+Stall requests up to 100 microseconds each and imposes a local
+budget of 1000 microseconds per hook. The validation pass accounts
+for time without waiting. The actual hooks use the calibrated TSC,
+with a new starting timestamp after the firmware handoff. See the
+[ACPI ASL reference for Stall, Acquire and Release](https://uefi.org/specs/ACPI/6.5/19_ASL_Reference.html).
 
 At boot and before every entry the interpreter evaluates `_PTS(3)` and
 `_WAK(3)` on a private copy. Missing hooks are optional. A supplied
@@ -172,6 +182,9 @@ python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml methods
 python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml blocked
 python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml packages
 python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml runaway
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml timed
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml overtime
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml locked
 ```
 
 The first test injects an SSDT where wake success depends on a value
@@ -179,22 +192,54 @@ stored by `_PTS`. The second substitutes an unbound store and requires
 S0 fallback. The third fills a three-element package with a loop
 and checks its last element on wake. The fourth requires an endless
 loop to consume its budget and leave S0 idle available.
+The timed case protects both waits with a local mutex. The final
+two require fallback if the time budget is exceeded or the hook
+returns while it still owns the mutex.
 
 The isolated release build passed PE checks and excluded concurrent
-D3D11 changes. The tested `DeadOS-Thermal.iso` SHA-256 was
-`553298D4DF6A34F9F42C37B130824227B35223E0E81B478350A84E7D9996D258`.
-The Windows x64 workspace suite passed 902 tests with 17 ignored.
-The focused run including both local F.22 tables passed all 32 power tests.
+D3D11 changes. The tested `DeadOS-SMI.iso` SHA-256 was
+`E7BF2BBBF38979DBE97AEEC4A32B2B72573E7BE1A118A8A17BA26FD49A854913`.
+The Windows x64 workspace suite passed 905 tests with 18 ignored.
+The focused run including both local F.22 tables passed all 36 power tests.
 
-Each two-CPU KVM guest completed two cycles and a clean shutdown.
-The scalar and package methods reached QEMU's suspended state and
+Four two-CPU KVM guests each completed two cycles and a clean shutdown.
+The timed and package methods reached QEMU's suspended state and
 returned through the waking vector with PM1_STS 0x8101. Both restored
 two CPUs, the unsaved document, keyboard editing and pointer movement.
-The unbound store and endless loop were refused with Unbound and Limit,
+The timed guest logged 51 microseconds requested per cycle. The test
+counts requested delays and does not measure their physical duration.
+The held mutex and over-budget waits were refused with Type and Limit,
 respectively. Both guests used S0 idle and woke on the power button.
 
 See [ACPI 6.6 chapters 7, 19 and 20](https://uefi.org/sites/default/files/resources/ACPI_Spec_6.6.pdf)
 for the system methods, ASL semantics and AML encodings.
+
+## EliteBook sleep service
+
+The F.22 boot diagnostic checks the captured SSMI and GSWS methods
+against a private model. It resolves SSMI in the system bus scope and
+GSWS in PCI0, following the reopened root scopes for the PMIO field
+lists. The model checks the five consecutive 32-bit HPDF fields at
+byte 0x11, the SSMP byte and the APMS bit against this firmware.
+No physical mailbox, controller, interrupt or port is accessed by
+the diagnostic. Its result counts simulated requests only.
+
+The capture test invokes the methods through the HP sleep and wake
+hooks. Before sleep the observed argument pairs are (0xea83, 0)
+and (0x5d, 3). On wake they are (0xea80, 0) and (0x5d, 1).
+The remaining arguments are zero. The model requires MSMI ownership,
+ordered mailbox stores, idle status before the trigger, a 50 microsecond
+settling request and idle status before the response read. Busy polls
+each request one microsecond. The model supplies the response and
+checks the return value and mutex release. A stuck flag on either
+side exhausts the instruction budget. A fresh request starts cleanly.
+
+The host checks also changed individual declarations, the trigger
+and the settling time while retaining valid table checksums. These
+changes invalidated the simulation without disabling lid or S5 data.
+An isolated KVM build supplied the local DSDT and reported four
+simulated requests before completing two timed SeaBIOS S3 cycles.
+The simulated responses provide no evidence of real SMI completion.
 
 ## EliteBook thermal methods
 

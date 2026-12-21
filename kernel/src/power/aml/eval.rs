@@ -1,10 +1,14 @@
 use super::*;
 pub(super) mod ec;
+pub(super) mod smi;
 pub(super) mod thermal;
 
 // Hardware owners supply snapshots, never raw pointers or ports.
-// Only the test model can service firmware writes and notifications.
+// Hardware writes and notifications stay in private models.
 trait Bindings {
+    fn local_name(&self, path: &[u8], _absolute: bool) -> Option<Name> {
+        path.try_into().ok()
+    }
     fn read(&mut self, path: &[u8]) -> Result<u64> {
         Err(unbound(path))
     }
@@ -19,6 +23,9 @@ trait Bindings {
     }
     fn notify(&mut self, path: &[u8], _: u64) -> Result<()> {
         Err(unbound(path))
+    }
+    fn stall(&mut self, _: u8) -> Result<()> {
+        Err(Error::Unsupported(0x21))
     }
     fn mutex(&mut self, path: &[u8], _: Option<u16>) -> Result<()> {
         Err(unbound(path))
@@ -135,6 +142,14 @@ impl<B: Bindings> Engine<'_, '_, B> {
                 0x5b => {
                     c.byte()?;
                     match c.byte()? {
+                        0x21 => {
+                            // ACPI Stall is a short, non-yielding delay.
+                            let us = self.num(&mut c, frame, depth + 1)?;
+                            if us > 100 {
+                                return Err(Error::Limit);
+                            }
+                            self.io.stall(us as u8)?;
+                        }
                         0x23 => {
                             let path = c.path()?;
                             let timeout = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
@@ -300,7 +315,10 @@ impl<B: Bindings> Engine<'_, '_, B> {
             }
             b'A'..=b'Z' | b'_' | b'\\' | b'.' | b'/' => {
                 let path = c.path()?;
-                let index = self.ns.find(path);
+                let index = self
+                    .io
+                    .local_name(path, op == b'\\')
+                    .and_then(|name| self.ns.find(&name));
                 let arity = if let Some(i) = index {
                     match self.ns.entries[i].object {
                         Object::Method(flags, _) => usize::from(flags & 7),
@@ -331,6 +349,37 @@ impl<B: Bindings> Engine<'_, '_, B> {
     }
 }
 
+// Only privately declared, level-zero SSDT mutexes are available here.
+// The BSP is the sole executor. Reject nesting and unbalanced ownership.
+struct Hook<'s, 'a, F> {
+    ns: &'s Namespace<'a>,
+    held: Option<usize>,
+    remaining_us: u16,
+    delay: F,
+}
+impl<F: FnMut(u8)> Bindings for Hook<'_, '_, F> {
+    fn stall(&mut self, us: u8) -> Result<()> {
+        self.remaining_us = self
+            .remaining_us
+            .checked_sub(u16::from(us))
+            .ok_or(Error::Limit)?;
+        (self.delay)(us);
+        Ok(())
+    }
+    fn mutex(&mut self, path: &[u8], timeout: Option<u16>) -> Result<()> {
+        let i = self.ns.find(path).ok_or_else(|| unbound(path))?;
+        if !matches!(self.ns.entries[i].object, Object::LocalMutex) {
+            return Err(Error::Type);
+        }
+        match (self.held, timeout) {
+            (None, Some(0xffff)) => self.held = Some(i),
+            (Some(owner), None) if owner == i => self.held = None,
+            _ => return Err(Error::Type),
+        }
+        Ok(())
+    }
+}
+
 impl Namespace<'_> {
     fn hook(&self, vars: &mut State, name: Name, io: &mut impl Bindings) -> Result<()> {
         let Some(i) = self.find(&name) else {
@@ -350,6 +399,20 @@ impl Namespace<'_> {
         }
     }
 
+    fn timed_hook(&self, vars: &mut State, name: Name, delay: impl FnMut(u8)) -> Result<()> {
+        let mut io = Hook {
+            ns: self,
+            held: None,
+            remaining_us: 1000,
+            delay,
+        };
+        self.hook(vars, name, &mut io)?;
+        if io.held.is_some() {
+            return Err(Error::Type);
+        }
+        Ok(())
+    }
+
     /// Probe both paths in a private copy. With no region bindings, clock,
     /// or asynchronous input, the same state gives the same wake behavior.
     pub fn check_s3(&self) -> Result<()> {
@@ -359,20 +422,24 @@ impl Namespace<'_> {
             }
         }
         let mut probe = self.state;
-        self.hook(&mut probe, *b"_PTS", &mut ())?;
-        self.hook(&mut probe, *b"_WAK", &mut ())
+        self.timed_hook(&mut probe, *b"_PTS", |_| {})?;
+        self.timed_hook(&mut probe, *b"_WAK", |_| {})
     }
 
     /// Commit method stores only after a real firmware return. Recheck
     /// before every transition because named integers persist across cycles.
-    pub fn suspend(&mut self, enter: impl FnOnce() -> bool) -> Result<bool> {
+    pub fn suspend(
+        &mut self,
+        enter: impl FnOnce() -> bool,
+        mut delay: impl FnMut(u8),
+    ) -> Result<bool> {
         self.check_s3()?;
         let mut next = self.state;
-        self.hook(&mut next, *b"_PTS", &mut ())?;
+        self.timed_hook(&mut next, *b"_PTS", &mut delay)?;
         if !enter() {
             return Ok(false);
         }
-        self.hook(&mut next, *b"_WAK", &mut ())?;
+        self.timed_hook(&mut next, *b"_WAK", delay)?;
         self.state = next;
         Ok(true)
     }

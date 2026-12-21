@@ -24,12 +24,74 @@ fn state_is_private_until_resume() {
     ));
     let ssdt = table(b"SSDT", &body);
     let mut ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
-    assert_eq!(ns.suspend(|| false), Ok(false));
+    assert_eq!(ns.suspend(|| false, |_| panic!()), Ok(false));
     assert_eq!(ns.state.0[0], 0);
-    assert_eq!(ns.suspend(|| true), Ok(true));
+    assert_eq!(ns.suspend(|| true, |_| panic!()), Ok(true));
     assert_eq!(ns.state.0[0], 4);
-    assert_eq!(ns.suspend(|| true), Ok(true));
+    assert_eq!(ns.suspend(|| true, |_| panic!()), Ok(true));
     assert!(matches!(ns.extend(&ssdt), Err(Error::Duplicate)));
+}
+
+#[test]
+fn timed_hooks_only_wait_during_the_real_transition() {
+    let mut body = b"\x5b\x01LOCK\x00".to_vec();
+    body.extend(method(
+        *b"_PTS",
+        1,
+        b"\x5b\x23LOCK\xff\xff\x5b\x21\x0a\x32\x5b\x27LOCK",
+    ));
+    body.extend(method(*b"_WAK", 1, b"\x5b\x21\x01\xa4\x12\x04\x02\x00\x00"));
+    let dsdt = table(b"DSDT", &[]);
+    let ssdt = table(b"SSDT", &body);
+    let mut ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
+    let mut waits = Vec::new();
+    assert_eq!(ns.check_s3(), Ok(()));
+    assert_eq!(ns.suspend(|| false, |us| waits.push(us)), Ok(false));
+    assert_eq!(waits, [50]);
+    waits.clear();
+    assert_eq!(ns.suspend(|| true, |us| waits.push(us)), Ok(true));
+    assert_eq!(waits, [50, 1]);
+}
+
+#[test]
+fn private_mutex_and_stall_limits_are_checked_before_entry() {
+    let dsdt = table(b"DSDT", &[]);
+    for (code, error) in [
+        (&b"\x5b\x21\x0a\x65"[..], Error::Limit),
+        (b"\x5b\x23LOCK\xff\xff", Error::Type),
+        (b"\x5b\x27LOCK", Error::Type),
+        (b"\x5b\x23LOCK\xff\xff\x5b\x27OTHR", Error::Type),
+        (b"\x5b\x23LOCK\xff\xff\x5b\x23LOCK\xff\xff", Error::Type),
+        (b"\x5b\x23LOCK\x00\x00", Error::Type),
+        (b"\x5b\x23MISS\xff\xff", Error::Unbound(*b"MISS")),
+    ] {
+        let mut body = b"\x5b\x01LOCK\x00\x5b\x01OTHR\x00".to_vec();
+        body.extend(method(*b"_PTS", 1, b"\x5b\x21\x01"));
+        let mut wake = code.to_vec();
+        wake.extend_from_slice(b"\xa4\x12\x04\x02\x00\x00");
+        body.extend(method(*b"_WAK", 1, &wake));
+        let ssdt = table(b"SSDT", &body);
+        let mut ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
+        assert_eq!(ns.suspend(|| panic!(), |_| panic!()), Err(error));
+    }
+    for bad in [b"\x5b\x01_GL_\x00", b"\x5b\x01LOCK\x01"] {
+        let ssdt = table(b"SSDT", bad);
+        assert!(Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).is_err());
+    }
+    for count in [10, 11] {
+        let body = method(*b"_PTS", 1, &b"\x5b\x21\x0a\x64".repeat(count));
+        let ssdt = table(b"SSDT", &body);
+        let mut ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
+        let mut waited = 0;
+        let result = ns.suspend(|| true, |us| waited += u32::from(us));
+        if count == 10 {
+            assert_eq!(result, Ok(true));
+            assert_eq!(waited, 1000);
+        } else {
+            assert_eq!(result, Err(Error::Limit));
+            assert_eq!(waited, 0);
+        }
+    }
 }
 
 #[test]
@@ -46,7 +108,7 @@ fn unsafe_or_invalid_hooks_never_enter() {
     ] {
         let dsdt = table(b"DSDT", &method(name, flags, code));
         let mut ns = Namespace::dsdt(&dsdt).unwrap();
-        assert_eq!(ns.suspend(|| panic!()), Err(err));
+        assert_eq!(ns.suspend(|| panic!(), |_| panic!()), Err(err));
     }
 }
 
@@ -94,7 +156,21 @@ fn elitebook_methods() {
         assert_eq!(thermal.fan_rpm(counter), Ok(rpm));
     }
     assert_eq!(thermal.probe_wake(), Ok(0x1f));
+    assert_eq!(probe_smi(&ns), Ok(4));
+    let service = smi::Service::parse(&ns).unwrap();
+    let request = [0x5d, 3, 0, 0, 0];
+    for busy in [[u16::MAX, 0], [0, u16::MAX]] {
+        assert_eq!(service.simulate(&request, busy, 1), Err(Error::Limit));
+        // A timeout cannot leak the private mutex into the next request.
+        assert_eq!(service.simulate(&request, [0, 0], u32::MAX), Ok(u32::MAX));
+    }
+    for i in 0..5 {
+        let mut invalid = request;
+        invalid[i] ^= 1;
+        assert_eq!(service.simulate(&invalid, [0, 0], 0), Err(Error::Type));
+    }
     let mut hp = Model {
+        service: Some(&service),
         thermal: Some(&thermal),
         ec: Some((ec, ec.state)),
         sleep: 0xa0,
@@ -128,6 +204,37 @@ fn elitebook_methods() {
     assert!(hp.notifies.contains(&(b"_SB_PCI0EHC1".to_vec(), 0)));
 }
 
+#[test]
+#[ignore = "set DEADOS_HP_DSDT to a local binary HP 161C F.22 table"]
+fn changed_service_layout_and_trigger_are_refused_independently_of_lid() {
+    let source = std::fs::read(std::env::var("DEADOS_HP_DSDT").unwrap()).unwrap();
+    // Alter one declaration or instruction and repair the ACPI checksum.
+    for pattern in [
+        &b"\x5b\x01MSMI\x00"[..],
+        b"\x5b\x80PMIO\x01\x0b\x00\x04\x0a\x80",
+        b"APMS\x01",
+        b"SSMP\x08",
+        b"EDX_\x20",
+        b"GSWS\x01",
+        b"SSMP\x5b\x21\x0a\x32",
+        b"\x70\x0a\xf3",
+    ] {
+        let mut bytes = source.clone();
+        let mut matches = source
+            .windows(pattern.len())
+            .enumerate()
+            .filter(|(_, w)| *w == pattern);
+        let pos = matches.next().unwrap().0 + pattern.len() - 1;
+        assert!(matches.next().is_none());
+        bytes[pos] ^= 1;
+        bytes[9] = bytes[9].wrapping_sub(bytes.iter().copied().fold(0u8, u8::wrapping_add));
+        let ns = Namespace::dsdt(&bytes).unwrap();
+        assert!(probe_smi(&ns).is_err(), "{pattern:?}");
+        assert!(ns.lid().unwrap().unwrap().open(true));
+        assert_eq!(ns.sleep_types(5), Some([7, 7]));
+    }
+}
+
 #[derive(Default)]
 struct Model<'a> {
     thermal: Option<&'a Thermal<'a>>,
@@ -139,6 +246,7 @@ struct Model<'a> {
     thresholds: [u8; 2],
     locked: Option<Name>,
     post: Vec<u64>,
+    service: Option<&'a smi::Service<'a>>,
     smi: Vec<(u64, u64)>,
     trap: Vec<u64>,
     notifies: Vec<(Vec<u8>, u64)>,
@@ -243,7 +351,11 @@ impl Bindings for Model<'_> {
                 return Ok(None);
             }
             b"_SB_ODGW" => self.post.push(args[0]),
-            b"_SB_SSMI" => self.smi.push((args[0], args[1])),
+            b"_SB_SSMI" => {
+                let result = self.service.unwrap().simulate(args, [2, 3], 0xcafe)?;
+                self.smi.push((args[0], args[1]));
+                return Ok(Some(u64::from(result)));
+            }
             b"_SB_LID__LID" => return Ok(Some(1)),
             _ => (),
         }
@@ -277,10 +389,10 @@ fn divide_returns_the_quotient_and_preserves_both_targets() {
         let dsdt = table(b"DSDT", &body);
         let mut ns = Namespace::dsdt(&dsdt).unwrap();
         if divisor == 0 {
-            assert_eq!(ns.suspend(|| panic!()), Err(Error::Encoding));
+            assert_eq!(ns.suspend(|| panic!(), |_| panic!()), Err(Error::Encoding));
             assert_eq!(&ns.state.0[..3], &[0, 0, 0]);
         } else {
-            assert_eq!(ns.suspend(|| true), Ok(true));
+            assert_eq!(ns.suspend(|| true, |_| panic!()), Ok(true));
             assert_eq!(&ns.state.0[..3], &[2, 5, 5]);
         }
     }
@@ -306,10 +418,10 @@ fn indexed_stores_and_loops_are_private_until_resume() {
     let mut ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
     let list = ns.first_element;
     let initial = ns.state;
-    assert_eq!(ns.suspend(|| false), Ok(false));
+    assert_eq!(ns.suspend(|| false, |_| panic!()), Ok(false));
     assert_eq!(ns.state.0, initial.0);
     assert_eq!(ns.state.1, initial.1);
-    assert_eq!(ns.suspend(|| true), Ok(true));
+    assert_eq!(ns.suspend(|| true, |_| panic!()), Ok(true));
     assert_eq!(&ns.state.0[list..], &[3, 3, 3]);
     assert_eq!(ns.state.0[1], 3);
 }
@@ -352,7 +464,7 @@ fn invalid_package_access_or_runaway_loop_cancels_sleep() {
         let dsdt = table(b"DSDT", &[]);
         let ssdt = table(b"SSDT", &body);
         let mut ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
-        assert_eq!(ns.suspend(|| panic!()), Err(err));
+        assert_eq!(ns.suspend(|| panic!(), |_| panic!()), Err(err));
     }
 }
 
@@ -365,7 +477,7 @@ fn integer_width_comes_from_the_dsdt() {
         dsdt[8] = revision;
         dsdt[9] = dsdt[9].wrapping_add(2 - revision);
         let mut ns = Namespace::dsdt(&dsdt).unwrap();
-        ns.suspend(|| true).unwrap();
+        ns.suspend(|| true, |_| panic!()).unwrap();
         assert_eq!(ns.state.0[0], if revision == 1 { 0 } else { 1 << 32 });
     }
 }
@@ -381,8 +493,11 @@ fn changed_control_flow_is_checked_again_before_the_next_suspend() {
     ));
     let dsdt = table(b"DSDT", &body);
     let mut ns = Namespace::dsdt(&dsdt).unwrap();
-    assert_eq!(ns.suspend(|| true), Ok(true));
-    assert_eq!(ns.suspend(|| panic!()), Err(Error::Unbound(*b"SLPT")));
+    assert_eq!(ns.suspend(|| true, |_| panic!()), Ok(true));
+    assert_eq!(
+        ns.suspend(|| panic!(), |_| panic!()),
+        Err(Error::Unbound(*b"SLPT"))
+    );
     assert_eq!(ns.state.0[0], 1);
 }
 

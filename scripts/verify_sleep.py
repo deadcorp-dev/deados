@@ -14,6 +14,19 @@ def sleep_methods(profile):
         assert len(body) + 6 < 64
         return bytes((0x14, len(body) + 6)) + name + b"\x01" + body
 
+    if profile in ("timed", "locked", "overtime"):
+        # A local level-zero mutex around each wait. The rejected variants
+        # leave it owned or exceed the per-hook time allowance.
+        mutex = b"\x5b\x01LOCK\x00"
+        acquire = b"\x5b\x23LOCK\xff\xff"
+        release = b"\x5b\x27LOCK"
+        if profile == "locked":
+            return mutex + method(b"_PTS", acquire)
+        if profile == "overtime":
+            return method(b"_PTS", b"\x5b\x21\x0a\x64" * 11)
+        return (mutex + method(b"_PTS", acquire + b"\x5b\x21\x0a\x32" + release)
+                + method(b"_WAK", acquire + b"\x5b\x21\x01" + release
+                         + b"\xa4\x12\x04\x02\x00\x00"))
     if profile == "runaway":
         # While (One) {} must exhaust the interpreter budget before entry.
         return method(b"_PTS", b"\xa2\x02\x01")
@@ -117,8 +130,8 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
             time.sleep(1)
             if s3:
                 wait("S3 profile admitted=true", timeout=1)
-            elif aml in ("blocked", "runaway"):
-                reason = "Limit" if aml == "runaway" else "Unbound"
+            elif aml in ("blocked", "runaway", "locked", "overtime"):
+                reason = {"blocked": "Unbound", "locked": "Type"}.get(aml, "Limit")
                 wait(f"S3 AML refused {reason}", timeout=1)
                 wait("S3 profile admitted=false", timeout=1)
             elif disable_s3:
@@ -182,6 +195,8 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
     text = log.read_text(errors="replace")
     assert "panic" not in text and "compositor timeout" not in text
     assert text.count("entering " + mode) == text.count("resumed " + mode) == 2
+    waits = re.findall(r"S3 AML Stall requested (\d+) us", text)
+    assert waits == (["51", "51"] if aml == "timed" else [])
     if s3:
         statuses = re.findall(r"S3 firmware return PM1_STS=(0x[0-9a-f]+)", text)
         assert len(statuses) == 2 and all(int(s, 16) & 0x8000 for s in statuses)
@@ -204,10 +219,11 @@ if __name__ == "__main__":
     mode.add_argument("--s3", action="store_true", help="Require a --qemu-s3 image and genuine firmware resume")
     mode.add_argument("--disable-s3", action="store_true",
                       help="Hide S3 in QEMU and require a --qemu-s3 image to fall back to S0")
-    mode.add_argument("--aml", choices=("methods", "blocked", "packages", "runaway"),
+    mode.add_argument("--aml", choices=("methods", "blocked", "packages", "runaway",
+                                        "timed", "locked", "overtime"),
                       help="Inject SSDT sleep methods and verify S3 or the expected S0 fallback")
     args = parser.parse_args()
     folder = Path(tempfile.mkdtemp(prefix="deados-sleep-"))
     print(folder, flush=True)
-    exercise(args.iso.resolve(), folder, args.kvm, args.s3 or args.aml in ("methods", "packages"),
+    exercise(args.iso.resolve(), folder, args.kvm, args.s3 or args.aml in ("methods", "packages", "timed"),
              args.cpus, args.disable_s3, args.aml)

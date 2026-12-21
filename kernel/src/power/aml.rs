@@ -2,8 +2,10 @@
 //! control. Method bodies borrow checked, immutable definition blocks.
 //! Only a platform owner may validate a declared region against its memory map.
 //! No interpreted instruction can choose a physical address or a port.
+mod bus;
 mod eval;
 pub use eval::ec::EcPower;
+pub use eval::smi::probe_smi;
 pub use eval::thermal::Thermal;
 mod lid;
 pub use lid::Lid;
@@ -189,6 +191,7 @@ enum Object<'a> {
     Integer,
     Package { first: usize, count: usize },
     Zone,
+    LocalMutex,
     Method(u8, &'a [u8]),
     Sleep([u8; 2]),
     Region { space: u8, base: u64, bytes: u64 },
@@ -220,6 +223,7 @@ pub struct Namespace<'a> {
     state: State,
     mask: u64,
     lid: Result<Option<Lid>>,
+    services: Result<bus::Services<'a>>,
     fields: [&'a [u8]; 16],
 }
 
@@ -234,6 +238,7 @@ impl<'a> Namespace<'a> {
             first_element: MAX,
             thermal: Ok(None),
             lid: Ok(None),
+            services: Ok(bus::Services::default()),
             fields: [&[]; 16],
             state: State([0; MAX], 0),
             mask: if revision < 2 {
@@ -249,8 +254,8 @@ impl<'a> Namespace<'a> {
         ns.load(Cursor(code), Scope::Root, 0)?;
         Ok(ns)
     }
-    // Supplemental blocks are restricted to integer data, flat packages and
-    // methods. Consume self so a failed load cannot publish partial state.
+    // Supplemental blocks can supply integer data, flat packages, private
+    // mutexes and methods. Never publish a partial namespace on failure.
     pub fn extend(mut self, bytes: &'a [u8]) -> Result<Self> {
         self.load(Cursor(block(bytes, *b"SSDT")?), Scope::Supplement, 0)?;
         Ok(self)
@@ -313,8 +318,8 @@ impl<'a> Namespace<'a> {
                             Ok(None) => Ok(Some(scope.0)),
                             _ => Err(Error::Duplicate),
                         };
-                    } else if name == b"_SB_" {
-                        self.lid = self.lid.and_then(|previous| Lid::scan(scope, previous));
+                    } else if name == b"_SB_" && scope_kind == Scope::Root {
+                        self.system_bus(scope);
                     }
                 }
                 0x14 => {
@@ -378,7 +383,15 @@ impl<'a> Namespace<'a> {
                         }
                     }
                 }
-                0x5b if !extra => match c.byte()? {
+                0x5b => match c.byte()? {
+                    0x01 if extra => {
+                        let name = c.path()?;
+                        if name == b"_GL_" || c.byte()? != 0 {
+                            return Err(Error::Type);
+                        }
+                        self.insert(name, Object::LocalMutex)?;
+                    }
+                    _ if extra => return Err(Error::Unsupported(0x5b)),
                     0x01 => {
                         let name = c.path()?;
                         c.byte()?;

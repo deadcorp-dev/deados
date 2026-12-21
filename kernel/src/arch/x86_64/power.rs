@@ -149,6 +149,13 @@ pub(crate) fn discover(
             &catalog,
             retained,
         );
+        if tables.elitebook.is_some() {
+            let _ = writeln!(
+                serial,
+                "deados: F.22 S3 SMI requests (simulation only) {:?}",
+                aml::probe_smi(&ns)
+            );
+        }
         if let Err(aml::Error::Unbound(name)) = ns.check_s3() {
             let _ = writeln!(
                 serial,

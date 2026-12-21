@@ -117,7 +117,27 @@ impl World {
         let (mode, reason, slept) = if let Some((deep, hooks)) = self.deep.as_mut() {
             let _ = writeln!(Serial::emergency(), "deados: entering S3");
             let before = self.clock.performance_count();
-            let resumed = hooks.suspend(|| deep.enter());
+            let mut stalled_us = 0u32;
+            let resumed = hooks.suspend(
+                || deep.enter(),
+                |us| {
+                    // A fresh start stamp on either side of the firmware
+                    // handoff avoids depending on a continuous TSC epoch.
+                    let ticks = (u128::from(self.clock.frequency()) * u128::from(us))
+                        .div_ceil(1_000_000) as u64;
+                    let start = crate::drivers::clock::stamp();
+                    while crate::drivers::clock::stamp().wrapping_sub(start) < ticks {
+                        core::hint::spin_loop();
+                    }
+                    stalled_us += u32::from(us);
+                },
+            );
+            if stalled_us != 0 {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: S3 AML Stall requested {stalled_us} us"
+                );
+            }
             if let Err(error) = resumed {
                 let _ = writeln!(Serial::emergency(), "deados: S3 AML cancelled {error:?}");
             }
