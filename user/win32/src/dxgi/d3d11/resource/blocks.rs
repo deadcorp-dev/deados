@@ -36,6 +36,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     const SAMPLE: u32 = 0x200;
     const COMPARE: u32 = 0x400;
     const MIP: u32 = 0x1000;
+    const MIP_AUTOGEN: u32 = 0x2000;
     const TARGET: u32 = 0x4000;
     const BLEND: u32 = 0x8000;
     const DEPTH: u32 = 0x10000;
@@ -57,7 +58,17 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
             texture | TARGET | BLEND | MULTISAMPLE_TARGET | MULTISAMPLE_LOAD | RESOLVE
         }
         D32 | D24S8 => TEXTURE2D | DEPTH | MULTISAMPLE_TARGET,
-        R32_FLOAT | R24_UNORM_X8_TYPELESS => texture | COMPARE | MULTISAMPLE_LOAD,
+        R32_FLOAT => {
+            texture
+                | COMPARE
+                | MIP_AUTOGEN
+                | TARGET
+                | BLEND
+                | MULTISAMPLE_TARGET
+                | MULTISAMPLE_LOAD
+                | RESOLVE
+        }
+        R24_UNORM_X8_TYPELESS => texture | COMPARE | MULTISAMPLE_LOAD,
         _ if compression(format).is_some() => texture,
         _ if buffer != 0 => 0,
         _ => return UNSUPPORTED,

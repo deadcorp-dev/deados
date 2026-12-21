@@ -195,6 +195,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_array.h"
 #include "d3d11_array_targets.h"
 #include "d3d11_mrt.h"
+#include "d3d11_r32.h"
 #include "d3d11_blocks.h"
 #include "d3d11_srgb.h"
 #include "d3d11_images.h"
@@ -913,6 +914,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     check("bars_clear_null", bars::bound(c, nullptr, bars::EmptyVertex));
     ids::run(d, c, chain, back, dst, view);
     mrt::run(d,c);
+    float_target::run(d,c);
     if (old) old->Release();
 }
 

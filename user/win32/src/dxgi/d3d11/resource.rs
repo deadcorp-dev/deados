@@ -1,6 +1,7 @@
 use super::*;
 mod blocks;
 mod color;
+mod float;
 mod multisample;
 pub(super) use blocks::format_support;
 pub(super) use color::*;
@@ -233,18 +234,21 @@ impl Desc {
                     return Err(ARG);
                 }
                 let depth = bind & 0x40 != 0;
-                let depth_family = matches!(linear_format(t.format), D32 | D24S8);
+                let family = linear_format(t.format);
                 if t.mips == 0 || t.mips > t.full_count() || !(1..=512).contains(&t.slices) {
                     return Err(ARG);
                 }
-                // Only typeless storage can serve both roles. Typed DSV
-                // formats cannot be shader inputs, even via an explicit view.
-                if matches!(t.format, D32 | D24S8) && bind & 8 != 0 || depth && depth_read(t.format)
+                // R32_TYPELESS may back color or depth views, but the
+                // texture cannot request both output bindings. A typed
+                // depth format cannot be reinterpreted as a shader input.
+                if matches!(t.format, D32 | D24S8) && bind & 0x28 != 0
+                    || depth && (depth_read(t.format) || bind & 0x20 != 0)
                 {
                     return Err(ARG);
                 }
-                if depth_family && bind & !0x48 != 0
-                    || depth && (!depth_family || usage != DEFAULT || initial.is_some())
+                if (depth || family == D24S8) && bind & !0x48 != 0
+                    || depth
+                        && (!matches!(family, D32 | D24S8) || usage != DEFAULT || initial.is_some())
                     || matches!(t.format, D32 | D24S8) && !depth
                 {
                     return Err(UNSUPPORTED);
@@ -254,7 +258,7 @@ impl Desc {
                 if compressed && ((t.width | t.height) & 3 != 0 || bind & !8 != 0 || t.misc != 0) {
                     return Err(ARG);
                 }
-                if !compressed && !matches!(linear_format(t.format), 28 | BGRA | D32 | D24S8)
+                if !compressed && !matches!(family, 28 | BGRA | D32 | D24S8)
                     || (t.mips > 1 || t.slices > 1) && usage == DYNAMIC
                     || self.bytes() > 512 << 20
                     || t.misc != 0
@@ -675,7 +679,9 @@ pub(super) unsafe extern "system" fn copy_region(
         if from.sampling() != to.sampling() {
             return fault(ctx);
         }
-        if (matches!(format, D32 | D24S8) || from.sampling().0 > 1)
+        // The layout key also groups R32_FLOAT with D32. Only a depth
+        // binding or multisampling requires a whole-subresource copy.
+        if ((from.access().1 | to.access().1) & 0x40 != 0 || from.sampling().0 > 1)
             && (!area.is_null() || x != 0 || y != 0 || to.shape() != from.shape())
         {
             return fault(ctx);

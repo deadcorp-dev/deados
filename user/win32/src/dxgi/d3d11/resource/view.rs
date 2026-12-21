@@ -267,7 +267,8 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                 let Some(format) = view_format(t.format, requested) else {
                     return ARG;
                 };
-                if matches!(format, D32 | D24S8) != (KIND == 64) || depth_read(format) && KIND != 8
+                if matches!(format, D32 | D24S8) != (KIND == 64)
+                    || format == R24_UNORM_X8_TYPELESS && KIND != 8
                 {
                     return ARG;
                 }
@@ -412,6 +413,9 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_view(
 }
 
 pub(in crate::dxgi::d3d11) fn pack(color: [f32; 4], format: u32) -> u32 {
+    if format == R32_FLOAT {
+        return color[0].to_bits();
+    }
     let mut bytes = color.map(|value| {
         let scaled = value.clamp(0.0, 1.0) * 255.0;
         let low = scaled as u8;
@@ -643,12 +647,19 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
                 let start = t.offset_pixels(level - 1);
                 let dest = t.offset_pixels(level);
                 let (before, after) = pixels.split_at_mut(dest);
+                let size = [from.width as usize, from.height as usize];
+                let src = &before[start..start + (from.width * from.height) as usize];
+                let dst = &mut after[..(to.width * to.height) as usize];
+                if t.format == R32_FLOAT {
+                    float::reduce(size, src, dst);
+                    continue;
+                }
                 if (*ctx)
                     .coverage
                     .reduce(
-                        [from.width as usize, from.height as usize],
-                        &before[start..start + (from.width * from.height) as usize],
-                        &mut after[..(to.width * to.height) as usize],
+                        size,
+                        src,
+                        dst,
                         if srgb(t.format) {
                             deados_softgl::MipFilter::SrgbEven
                         } else {

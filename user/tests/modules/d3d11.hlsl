@@ -1905,3 +1905,21 @@ void mrtPixel(out float4 targets[8] : SV_Target0) {
 float4 mrtLast() : SV_Target7 {
     return float4(1,2,3,4)/255;
 }
+
+// Preserve negative, fractional and greater-than-one values in R32_FLOAT.
+Varyings r32Vertex(uint id : SV_VertexID) {
+    float2 uv=float2(id&1,id>>1);
+    Varyings o;
+    o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
+    o.color=float4((uv.x+uv.y)*8-5.125,0,0,0.5);
+    return o;
+}
+
+float4 r32Color(Varyings v) : SV_Target {
+    return v.color;
+}
+
+float4 r32Read(Varyings v) : SV_Target {
+    float4 value=image.Load(int3(v.position.xy,0));
+    return value.x+value.y+value.z+value.w;
+}

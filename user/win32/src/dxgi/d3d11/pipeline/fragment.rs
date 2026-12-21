@@ -359,7 +359,11 @@ pub(super) fn blend(output: &Output, target: usize, stored: u32, src: Vector, fo
         return pack(src, format);
     }
     let dst = unpack(stored, format);
-    let src = src.map(|v| v.clamp(0., 1.));
+    let src = if format == R32_FLOAT {
+        src
+    } else {
+        src.map(|v| v.clamp(0., 1.))
+    };
     let color = core::array::from_fn(|i| {
         if state.mask & (1 << i) == 0 {
             return dst[i];

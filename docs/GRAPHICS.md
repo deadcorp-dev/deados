@@ -146,7 +146,9 @@ Gen6 tiles.
    cover 16 and 32 vertex inputs and up to 32 registers between stages.
    The [eight-target tests](audits/d3d11.md#eight-simultaneous-render-targets)
    cover independent blends, sparse bindings and multisample resolve.
-   Extend color and depth format support.
+   The [R32_FLOAT checks](audits/d3d11.md#r32-float-color-targets)
+   cover floating-point color writes, blending, mip generation and resolve.
+   Extend support to packed color and 16-bit depth formats.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

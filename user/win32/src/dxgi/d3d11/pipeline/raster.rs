@@ -749,11 +749,12 @@ impl Raster<'_> {
             // A late incompatible triangle must follow the buffered prefix.
             self.replay(batch);
         }
-        // Both blending and sRGB encoding need the unquantized fragment.
+        // The affine tile path quantizes colors to UNORM8. Float targets,
+        // blending and sRGB encoding need the original fragment.
         let precise = self.output.blend.blend(0).is_some_and(|b| b.enable != 0)
             || self.targets[0]
                 .as_ref()
-                .is_some_and(|(t, _)| srgb(t.format));
+                .is_some_and(|(t, _)| t.format == R32_FLOAT || srgb(t.format));
         let interpolated = self.ps.filter(|ps| ps.perspective_inputs_only());
         let direct = interpolated.and_then(|ps| ps.texture_input(&v, &self.pc));
         // The coverage backend returns one value per pixel. A partially

@@ -58,6 +58,9 @@ pub(super) fn validate(t: TextureDesc, initial: bool) -> Result<(), i32> {
 }
 
 fn average(samples: &[u32], format: u32) -> u32 {
+    if format == R32_FLOAT {
+        return float::average(samples);
+    }
     let n = samples.len() as u32;
     if srgb(format) {
         // Decode in storage order, including for BGRA. Alpha stays linear.
@@ -111,7 +114,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             || to.samples != 1
             || to.usage != DEFAULT
             || (from.width, from.height) != (to.width, to.height)
-            || !matches!(format, 28 | 29 | BGRA | 91)
+            || !matches!(format, 28 | 29 | BGRA | 91 | R32_FLOAT)
             || view_format(from.format, format) != Some(format)
             || view_format(to.format, format) != Some(format)
         {

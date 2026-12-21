@@ -4,6 +4,8 @@ extern crate alloc;
 mod address;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/filter.rs"]
 mod filter;
+#[path = "../../win32/src/dxgi/d3d11/resource/float.rs"]
+mod float_target;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/input.rs"]
 mod input;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/stream/packing.rs"]
@@ -228,6 +230,9 @@ const IO_WIDE_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IO_WIDE_GEOMETRY"));
 const MRT_VERTEX: &[u8] = include_bytes!(env!("DEADOS_MRT_VERTEX"));
 const MRT_PIXEL: &[u8] = include_bytes!(env!("DEADOS_MRT_PIXEL"));
 const MRT_LAST: &[u8] = include_bytes!(env!("DEADOS_MRT_LAST"));
+const R32_VERTEX: &[u8] = include_bytes!(env!("DEADOS_R32_VERTEX"));
+const R32_COLOR: &[u8] = include_bytes!(env!("DEADOS_R32_COLOR"));
+const R32_READ: &[u8] = include_bytes!(env!("DEADOS_R32_READ"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -681,6 +686,32 @@ fn shader_register_limits_apply_to_signatures_declarations_and_operands() {
     }
     let missing = change_word(IO_GEOMETRY, &[0x1020f2, 31, 0x201e46, 0, 15], 1, 30);
     assert!(Program::parse(&missing, 2).is_none());
+}
+
+#[test]
+fn float_target_programs_preserve_non_normalized_colors() {
+    let vs = Program::parse_for_level(R32_VERTEX, 1, 0xa000).unwrap();
+    let ps = Program::parse_for_level(R32_COLOR, 0, 0xa000).unwrap();
+    let load = Program::parse_for_level(R32_READ, 0, 0xa000).unwrap();
+    assert!(ps.inputs.links(&vs.outputs, false));
+    assert!(load.inputs.links(&vs.outputs, false));
+    for (id, value) in [-5.125, 2.875, 2.875, 10.875].into_iter().enumerate() {
+        let vertex = vs.run(&vs.vertex_inputs(id as u32, 0), &ZERO);
+        assert_eq!(ps.run(&vertex, &ZERO)[0], [value, 0., 0., 0.5]);
+    }
+    let input = [0., 1., 2., 3.].map(|x| {
+        let mut v = ZERO;
+        v[0] = [x + 0.5, 0.5, 0., 1.];
+        v
+    });
+    let outputs = load.run_quad(&input, &ZERO, |slot, read| {
+        assert_eq!(slot, 0);
+        let TextureRead::Load([x, 0, 0, 0]) = read else {
+            panic!()
+        };
+        [2. * x as f32 - 2.125, 0., 0., 1.]
+    });
+    assert_eq!(outputs.map(|o| o[0][0]), [-1.125, 0.875, 2.875, 4.875]);
 }
 
 #[test]
