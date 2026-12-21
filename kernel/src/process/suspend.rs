@@ -1,5 +1,5 @@
-//! S0 idle with the session frozen. The BSP retains the kernel root and
-//! owns all device transitions. No firmware sleep control or reset here.
+//! Shared desktop freeze for S0 idle and the opt-in SeaBIOS S3 path.
+//! The BSP retains the kernel root and owns all device transitions.
 use super::*;
 use deados_kernel::drivers::input::{Channel, Event};
 
@@ -87,7 +87,9 @@ impl World {
             for (_, host) in self.devices.ehci.iter().flatten() {
                 let hc = host.controller();
                 if hc.radio_id().is_some() {
-                    if hc.reset_radio().is_err() { return false; }
+                    if hc.reset_radio().is_err() {
+                        return false;
+                    }
                     break;
                 }
             }
@@ -111,17 +113,41 @@ impl World {
         let _ = self.cursor.hide(&mut self.display);
         self.display.clear(0);
         let start = self.clock.milliseconds();
-        let _ = writeln!(Serial::emergency(), "deados: entering S0 idle");
         self.account_cpu(0);
-        arch::interrupts::sleep_timer();
-        let reason = loop {
-            arch::idle();
-            // Drain input without dispatching it to the hidden desktop.
-            self.poll_input(true);
-            let now = self.clock.milliseconds();
-            if let Some(reason) = self.power_controls.wake(now, &mut self.power) {
-                break reason;
+        let (mode, reason, slept) = if let Some(deep) = self.deep.as_mut() {
+            let _ = writeln!(Serial::emergency(), "deados: entering S3");
+            let before = self.clock.performance_count();
+            if deep.enter() {
+                self.clock.resume(before);
+                assert!(self.display.resume_vga(), "S3 VGA restore");
+                // The old decoder may contain half a packet or a modifier.
+                self.input = Controller::initialize(false).ok();
+                assert!(
+                    self.input
+                        .as_ref()
+                        .is_some_and(|c| c.channels() == (true, true)),
+                    "S3 PS/2 restore"
+                );
+                let _ = self
+                    .gui
+                    .input_at(Event::Lost(Channel::Mouse), self.clock.milliseconds());
+                ("S3", "firmware", true)
+            } else {
+                ("S3", "entry rejected", false)
             }
+        } else {
+            let _ = writeln!(Serial::emergency(), "deados: entering S0 idle");
+            arch::interrupts::sleep_timer();
+            let reason = loop {
+                arch::idle();
+                // Drain input without dispatching it to the hidden desktop.
+                self.poll_input(true);
+                let now = self.clock.milliseconds();
+                if let Some(reason) = self.power_controls.wake(now, &mut self.power) {
+                    break reason;
+                }
+            };
+            ("S0 idle", reason, true)
         };
         arch::timer_period(self.timer_period());
         self.account_cpu(1);
@@ -133,9 +159,10 @@ impl World {
         self.wifi_profiles.reconnect.wake();
         let _ = writeln!(
             Serial::emergency(),
-            "deados: resumed S0 idle after {} ms via {reason}",
+            "deados: {} {mode} after {} ms via {reason}",
+            if slept { "resumed" } else { "cancelled" },
             now.saturating_sub(start)
         );
-        true
+        slept
     }
 }

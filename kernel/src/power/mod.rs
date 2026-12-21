@@ -30,6 +30,7 @@ pub enum Error {
 }
 pub mod battery;
 pub mod buttons;
+pub mod s3;
 mod execution;
 pub use execution::ExecutionState;
 

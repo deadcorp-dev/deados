@@ -36,6 +36,8 @@ for option in ("--intel-graphics", "--intel-blt", "--intel-rcs"):
 parser.add_argument('--dev-lab', action='store_true', help='Enable private development diagnostics')
 parser.add_argument('--d3d11-lab-runtime', type=Path,
     help='Use instrumented coverage callbacks for a private verification fixture')
+parser.add_argument('--qemu-s3', action='store_true',
+    help='Use ACPI S3 for Sleep on the supported SeaBIOS guest')
 parser.add_argument('--brief-vm', action='store_true',
     help='Omit successful virtual memory allocation and release lines on COM1')
 parser.add_argument('--fixture-tree', type=Path,
@@ -170,6 +172,8 @@ for family,names in [('wine-system',['README.md','system.sfd','genttf.ff'])]:
     for name in names:shutil.copyfile(root/'fonts'/family/'source'/name,destination/name)
 shutil.copytree(root/'fonts/reactos-vga',licenses/'reactos-vga')
 command = 'verbose-boot dev-lab' if args.dev_lab else 'verbose-boot'
+if args.qemu_s3:
+    command += ' qemu-s3'
 if args.brief_vm:
     command += ' brief-vm'
 if args.iwl6300_rx:

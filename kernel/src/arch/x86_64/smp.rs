@@ -247,7 +247,7 @@ fn stack_top(slot: usize) -> u64 {
     assert!((1..MAX_CPUS).contains(&slot));
     (&raw mut STACKS).cast::<Stack>() as u64 + slot as u64 * STACK_BYTES as u64
 }
-fn read_msr(index: u32) -> u64 {
+pub(super) fn read_msr(index: u32) -> u64 {
     let lo: u32;
     let hi: u32;
     unsafe {
@@ -255,7 +255,7 @@ fn read_msr(index: u32) -> u64 {
     }
     (u64::from(hi) << 32) | u64::from(lo)
 }
-unsafe fn write_msr(index: u32, value: u64) {
+pub(super) unsafe fn write_msr(index: u32, value: u64) {
     unsafe {
         asm!("wrmsr",in("ecx")index,in("eax")value as u32,in("edx")(value>>32) as u32,options(nomem,nostack));
     }
@@ -343,7 +343,7 @@ fn low_page(boot: &BootInfo<'_>, info_start: u64, info_end: u64, start: u64) -> 
                     .is_some_and(|f| p < f.end() && f.address < end)
         })
 }
-/// Build the AP-only root before any SIPI. All selected pages are in the
+/// Build the AP and optional firmware wake root before any SIPI. All selected pages are in the
 /// first 2 MiB. Keep the root and pages for a delayed SIPI after a timeout.
 fn startup_root(pages: &[u64]) -> u64 {
     let links = physical::kernel_links();
@@ -363,7 +363,7 @@ fn startup_root(pages: &[u64]) -> u64 {
     physical::image_physical(&raw const tables.pml4)
 }
 
-unsafe fn prepare_trampoline(page: u64, slot: usize, root: u64) -> bool {
+unsafe fn prepare_trampoline(page: u64, slot: usize, root: u64, entry: u64) -> bool {
     unsafe extern "C" {
         static ap_start: u8;
         static ap_end: u8;
@@ -424,15 +424,100 @@ unsafe fn prepare_trampoline(page: u64, slot: usize, root: u64) -> bool {
         }
         dst.add(off(&raw const ap_stack))
             .cast::<u64>()
-            .write_unaligned(stack_top(slot));
+            .write_unaligned(if slot == 0 {
+                (&raw mut WAKE_STACK.0).cast::<u8>().add(4096) as u64
+            } else {
+                stack_top(slot)
+            });
         dst.add(off(&raw const ap_entry))
             .cast::<u64>()
-            .write_unaligned(ap_main as *const () as u64);
+            .write_unaligned(entry);
     }
     true
 }
 
-pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64, mmio: &mut crate::drivers::hal::BootMmio, setup: impl FnOnce(&Topology, &mut crate::drivers::hal::BootMmio)) {
+pub(crate) struct WakePages {
+    pages: [u64; MAX_CPUS],
+    count: usize,
+    root: u64,
+}
+
+// The firmware entry makes just one call before switching to the retained
+// kernel stack. Keep it separate from every parked AP's stack.
+#[repr(align(16))]
+struct WakeStack([u8; 4096]);
+static mut WAKE_STACK: WakeStack = WakeStack([0; 4096]);
+
+impl WakePages {
+    pub(super) fn ready(&self) -> bool {
+        current_apic_id() == 0
+            && online_mask() == (1 << self.count) - 1
+            && CPUS[1..self.count]
+                .iter()
+                .all(|c| c.state.load(Acquire) == IDLE)
+    }
+
+    pub(super) fn vector(&self) -> u32 {
+        self.pages[0] as u32
+    }
+
+    /// SAFETY: the boot owner supplies the permanent long mode entry.
+    pub(super) unsafe fn prepare(&self, entry: u64) -> bool {
+        self.ready() && unsafe { prepare_trampoline(self.pages[0], 0, self.root, entry) }
+    }
+
+    // After S3 or a failed SLP_EN write, restart exactly the parked set.
+    // The BSP must never dispatch into a mailbox without a live owner.
+    pub(super) fn restart(&self) {
+        for slot in 1..self.count {
+            let cpu = &CPUS[slot];
+            assert_eq!(cpu.state.load(Acquire), PARKED);
+            cpu.polling.store(false, SeqCst);
+            cpu.state.store(STARTING, Release);
+            assert!(
+                start_ipi(cpu.apic_id.load(Relaxed), self.pages[slot])
+                    && wait(1_000_000, || cpu.state.load(Acquire) != STARTING)
+                    && cpu.state.load(Acquire) == IDLE,
+                "S3 CPU {slot} restart"
+            );
+            ONLINE.fetch_or(1 << slot, Release);
+        }
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: S3 CPUs online={}",
+            online_count()
+        );
+    }
+}
+
+const WAKE_APIC: [u64; 4] = [0x80, 0xf0, 0x350, 0x360];
+pub(super) fn save_lapic() -> [u32; 4] {
+    let base = APIC_REGISTERS.load(Acquire);
+    WAKE_APIC.map(|reg| read_apic(base, reg))
+}
+
+pub(super) fn resume_lapic(saved: [u32; 4]) -> bool {
+    let base = APIC_REGISTERS.load(Acquire);
+    let status = read_msr(APIC_MSR);
+    if status & (X2APIC | BASE_MASK | APIC_ENABLE) != APIC.load(Acquire) | APIC_ENABLE
+        || current_apic_id() != 0
+    {
+        return false;
+    }
+    for (reg, value) in WAKE_APIC.into_iter().zip(saved) {
+        write_apic(base, reg, value);
+    }
+    read_apic(base, 0xf0) == saved[1]
+}
+
+pub(crate) fn initialize(
+    boot: &BootInfo<'_>,
+    info_start: u64,
+    info_end: u64,
+    mmio: &mut crate::drivers::hal::BootMmio,
+    setup: impl FnOnce(&Topology, &mut crate::drivers::hal::BootMmio),
+) -> Option<WakePages> {
+    let mut wake = None;
     let mut serial = Serial::emergency();
     let bsp = current_apic_id();
     CPUS[0].apic_id.store(bsp, Relaxed);
@@ -469,13 +554,22 @@ pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64, mm
             registers.write32(0x80, 0).ok_or("APIC priority")?;
         }
         setup(&topology, mmio);
-        if topology.processors().len() == 1 || boot.command().split_ascii_whitespace().any(|s| s == "nosmp") {
+        let want_wake = boot
+            .command()
+            .split_ascii_whitespace()
+            .any(|s| s == "qemu-s3");
+        if (topology.processors().len() == 1 && !want_wake)
+            || boot
+                .command()
+                .split_ascii_whitespace()
+                .any(|s| s == "nosmp")
+        {
             return Ok(());
         }
         let clock = Clock::new().map_err(|_| "startup clock")?;
         TSC_HZ.store(clock.frequency(), Relaxed);
-        let mut pages = [0; MAX_CPUS - 1];
-        let mut count = 0;
+        let mut pages = [0; MAX_CPUS];
+        let mut count = 1;
         let mut next = TRAMPOLINE_START;
         for slot in 1..topology.processors().len() {
             let Some(page) = low_page(boot, info_start, info_end, next) else {
@@ -486,11 +580,20 @@ pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64, mm
             count += 1;
             next = page + PAGE;
         }
-        let pages = &pages[..count];
-        let root = startup_root(pages);
-        for (index, (p, &page)) in topology.processors()[1..].iter().zip(pages).enumerate() {
+        // Assign the BSP last. Enabling S3 must not take a startup page
+        // away from an AP or change the page tables after a SIPI.
+        if want_wake && count == topology.processors().len() && bsp == 0 {
+            pages[0] = low_page(boot, info_start, info_end, next).unwrap_or(0);
+        }
+        let first = usize::from(pages[0] == 0);
+        let root = startup_root(&pages[first..count]);
+        for (index, (p, &page)) in topology.processors()[1..]
+            .iter()
+            .zip(&pages[1..count])
+            .enumerate()
+        {
             let slot = index + 1;
-            if !unsafe { prepare_trampoline(page, slot, root) } {
+            if !unsafe { prepare_trampoline(page, slot, root, ap_main as *const () as u64) } {
                 return Err("AP trampoline geometry");
             }
             let cpu = &CPUS[slot];
@@ -527,6 +630,9 @@ pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64, mm
                 );
             }
         }
+        if pages[0] != 0 && online_count() as usize == count {
+            wake = Some(WakePages { pages, count, root });
+        }
         Ok(())
     })();
     if let Err(reason) = result {
@@ -541,6 +647,7 @@ pub(crate) fn initialize(boot: &BootInfo<'_>, info_start: u64, info_end: u64, mm
     if online_count() > 1 {
         verify_workers();
     }
+    wake
 }
 
 fn halt_forever() -> ! {

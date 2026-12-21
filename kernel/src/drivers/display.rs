@@ -223,6 +223,19 @@ impl Display {
     pub(crate) fn adapters(&self) -> &Registry {
         self.head.registry()
     }
+    pub(crate) fn standard_vga(&self) -> bool {
+        self.online()
+            && self
+                .adapters()
+                .enumerate()
+                .any(|a| a.kind == deados_kernel::graphics::adapter::Kind::StandardVga)
+    }
+
+    pub(crate) fn resume_vga(&mut self) -> bool {
+        self.valid = false;
+        self.standard_vga() && self.head.resume_scanout()
+    }
+
     pub(crate) fn online(&self) -> bool {
         self.adapters().path().is_some() && self.gpu.as_ref().is_none_or(|gpu| gpu.online())
     }

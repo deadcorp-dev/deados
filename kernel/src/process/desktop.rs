@@ -435,6 +435,7 @@ pub(crate) struct World {
     address_wait_order: u64,
     power: Manager,
     power_controls: arch::power::Controls,
+    deep: Option<arch::power::s3::Resume>,
     sleep: Option<SleepState>,
 }
 static mut WORLD: MaybeUninit<World> = MaybeUninit::uninit();
@@ -472,6 +473,7 @@ pub(crate) unsafe fn run(
         .split_ascii_whitespace()
         .any(|v| v == "verify-registry" || v == "verify-storage" || v == "verify-providers");
     let crate::init::Services {
+        deep,
         files,
         registry,
         mut devices,
@@ -750,6 +752,7 @@ pub(crate) unsafe fn run(
         address_wait_order: 0,
         power: Manager::default(),
         power_controls,
+        deep,
         sleep,
     };
     let pointer = (&raw mut WORLD).cast::<World>();

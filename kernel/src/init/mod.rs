@@ -39,6 +39,7 @@ const RAM_WORDS: usize = deados_kernel::memory::MANAGED_BYTES as usize / (64 * 4
 static mut PHYSICAL_BITMAP: [u64; RAM_WORDS] = [0; RAM_WORDS];
 
 pub(crate) struct Services {
+    pub(crate) deep: Option<arch::power::s3::Resume>,
     pub(crate) files: &'static mut crate::init::files::SystemVolume,
     pub(crate) registry: deados_kernel::registry::Registry<'static, 2>,
     pub(crate) devices: crate::io::Devices,
@@ -400,7 +401,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         .command()
         .split_ascii_whitespace()
         .any(|v| v == "verify-hal-interrupts");
-    arch::smp::initialize(
+    let wake_pages = arch::smp::initialize(
         &boot,
         information.start,
         information.end,
@@ -560,7 +561,33 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         let disk = devices
             .partitions
             .boot_disk(boot.command(), disk, &devices.manager);
+        let deep = if boot
+            .command()
+            .split_ascii_whitespace()
+            .any(|v| v == "qemu-s3")
+        {
+            let profile = wake_pages.and_then(|pages| {
+                arch::power::s3::prepare(
+                    pages,
+                    &boot,
+                    information.start,
+                    information.end,
+                    &pci,
+                    &devices,
+                    &display,
+                    keyboard && mouse && disk.is_none(),
+                )
+            });
+            bootlog::line(format_args!(
+                "deados: S3 profile admitted={}",
+                profile.is_some()
+            ));
+            profile
+        } else {
+            None
+        };
         let services = Services {
+            deep,
             files,
             registry,
             devices,

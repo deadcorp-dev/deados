@@ -91,7 +91,7 @@ do not confirm the action. The supported fixed-button profiles are the
 EliteBook and QEMU PC with matching firmware tables and ACPI handoff.
 Firmware retains control of the long-press override.
 
-Choose **Sleep** in that dialog for suspend-to-idle. Wake with a short
+By default **Sleep** in that dialog uses suspend-to-idle. Wake with a short
 power-button press or by opening the lid. The wake press is consumed.
 Keyboard and pointer input do not wake the session. Waking with the lid
 still closed leaves the internal panel blank until the lid opens.
@@ -99,7 +99,16 @@ still closed leaves the internal panel blank until the lid opens.
 Sleep freezes applications in RAM and clears the display. It leaves the
 machine in S0 with powered devices and periodic wake checks. It does not
 lock the session or protect work against power loss. Save before sleeping
-and shut down for transport. There is no S3 or hibernation support.
+and shut down for transport. Hibernation is unsupported.
+
+An opt-in QEMU PC image can use ACPI S3 for the same **Sleep** action.
+It requires SeaBIOS, i440FX/PIIX4, standard VGA, PS/2 keyboard and mouse,
+a complete set of online CPUs, and no active storage or extra PCI devices.
+Boot the ISO as an IDE CD with networking disabled. Use `system_wakeup`
+in the QEMU monitor to wake. See the [S3 profile and commands](audits/sleep.md#qemu-acpi-s3).
+Unmatched configurations, including the EliteBook, retain suspend-to-idle.
+The HP firmware sleep methods and physical device power transitions are
+not implemented.
 
 The kernel flushes mapped files and writable volumes before sleep.
 A failed flush cancels sleep. Leave mounted disks connected. The Wi-Fi

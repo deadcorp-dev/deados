@@ -423,6 +423,20 @@ impl<M: Miniport> Head<M> {
         false
     }
 
+    /// S3 loses the device state even when the requested size is unchanged.
+    pub fn resume_scanout(&mut self) -> bool {
+        if self.registry.path.is_none() {
+            return false;
+        }
+        let target = self.target();
+        self.registry.path = None;
+        if !self.port.program(target) {
+            return false;
+        }
+        self.publish(self.current);
+        true
+    }
+
     pub fn stop(&mut self) -> bool {
         let stopped = self.port.mirror(Some(false)) != ProjectionStatus::StopFailed;
         let visible = self.set_blank(false) != Some(false);
@@ -454,6 +468,18 @@ mod tests {
             self.0 = self.0.saturating_sub(1);
             ready
         }
+    }
+
+    #[test]
+    fn resume_reprograms_unchanged_scanout_and_retires_failed_path() {
+        let mut head = Head::start(Port(0), mode(800)).unwrap();
+        assert!(head.switch((1024, 600)));
+        assert!(head.resume_scanout());
+        assert_eq!(head.registry.path().unwrap().primary, mode(1024));
+        head.port.0 = 1;
+        assert!(!head.resume_scanout());
+        assert!(head.registry.path().is_none());
+        assert!(!head.resume_scanout());
     }
 
     #[test]

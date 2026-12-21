@@ -1,6 +1,7 @@
-"""Exercise desktop suspend-to-idle in a disposable QEMU PC guest."""
+"""Exercise desktop suspend-to-idle or ACPI S3 in a disposable QEMU PC guest."""
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -8,14 +9,23 @@ import time
 from verify_xhci import guest
 
 
-def exercise(iso, folder, kvm):
+def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False):
     log = folder / "guest.log"
     command = guest(iso, log, kvm, desktop=True)
     command[command.index("pc,i8042=off")] = "pc"
-    command[command.index("-smp") + 1] = "2"
-    command += ["-device", "intel-hda,id=sound", "-audiodev", "none,id=sink",
-                "-device", "hda-micro,bus=sound.0,audiodev=sink"]
-    with subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
+    mode = "S3" if s3 else "S0 idle"
+    command[command.index("-smp") + 1] = str(cpus)
+    if s3 or disable_s3:
+        # No additional PCI, DMA or persistent storage drivers on this profile.
+        command = command[:command.index("virtio-scsi-pci,id=scsi0") - 1]
+        command += ["-cdrom", str(iso)]
+        if disable_s3:
+            command += ["-global", "PIIX4_PM.disable_s3=1"]
+    else:
+        command += ["-device", "intel-hda,id=sound", "-audiodev", "none,id=sink",
+                    "-device", "hda-micro,bus=sound.0,audiodev=sink"]
+    monitor = folder / "monitor.log"
+    with monitor.open("wb") as out, subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=out) as vm:
         def send(command, delay=0.25):
             vm.stdin.write((command + "\n").encode())
             vm.stdin.flush()
@@ -60,6 +70,17 @@ def exercise(iso, folder, kvm):
             return (region(275, 175, 140, 16), region(276, 549, 145, 12),
                     [n if n < 12 else 0 for n in ink])
 
+        def check_pointer(cycle):
+            # The pointer starts in the empty center of the Notepad client.
+            # Ignore all other pixels, including the blinking text caret.
+            def center(data):
+                return b"".join(data[i:i + 3 * 192] for row in range(330, 440)
+                                for i in [3 * (row * 1024 + 416)])
+
+            before = center(shot(f"pointer{cycle}"))
+            send("mouse_move 24 0" if cycle == 1 else "mouse_move -24 0")
+            assert center(shot(f"moved{cycle}")) != before, "PS/2 pointer did not move"
+
         def choose_sleep():
             send("system_powerdown", 1)
             key("down")
@@ -68,6 +89,10 @@ def exercise(iso, folder, kvm):
         try:
             wait("compositor present pid=", timeout=120)
             time.sleep(1)
+            if s3:
+                wait("S3 profile admitted=true", timeout=1)
+            elif disable_s3:
+                wait("S3 profile admitted=false", timeout=1)
             existing = log.read_text(errors="replace").count("desktop PE role=4 ")
             key("meta_l-r", 1.4)
             for letter in "notepad":
@@ -81,18 +106,33 @@ def exercise(iso, folder, kvm):
             choose_sleep()
             shot("choice")
             key("esc", 0.7)
-            assert "entering S0 idle" not in log.read_text(errors="replace")
+            assert "entering " + mode not in log.read_text(errors="replace")
             for cycle in (1, 2):
                 choose_sleep()
                 key("ret")
-                wait("entering S0 idle", cycle)
-                key("x")
-                assert not any(shot(f"sleep{cycle}"))
-                if cycle == 1:
-                    time.sleep(5.2)
-                send("system_powerdown", 1)
-                wait("via power button", cycle)
+                wait("entering " + mode, cycle)
+                if s3:
+                    for _ in range(15):
+                        send("info status")
+                        if monitor.read_bytes().count(b"suspended") >= cycle:
+                            break
+                    else:
+                        raise RuntimeError(f"QEMU did not suspend during cycle {cycle} in {monitor}")
+                    time.sleep(1)
+                    send("system_wakeup", 1.5)
+                    wait("S3 firmware return", cycle)
+                    wait(f"S3 CPUs online={cpus}", cycle)
+                    wait("resumed S3", cycle)
+                else:
+                    key("x")
+                    assert not any(shot(f"sleep{cycle}"))
+                    if cycle == 1:
+                        time.sleep(5.2)
+                    send("system_powerdown", 1)
+                    wait("via power button", cycle)
                 assert document(f"awake{cycle}") == saved
+                if s3:
+                    check_pointer(cycle)
                 key("a")
                 edited = document(f"edit{cycle}")
                 assert edited[1] != saved[1] and sum(edited[2]) > sum(saved[2])
@@ -105,16 +145,28 @@ def exercise(iso, folder, kvm):
                 vm.kill()
     text = log.read_text(errors="replace")
     assert "panic" not in text and "compositor timeout" not in text
-    assert text.count("entering S0 idle") == text.count("resumed S0 idle") == 2
+    assert text.count("entering " + mode) == text.count("resumed " + mode) == 2
+    if s3:
+        statuses = re.findall(r"S3 firmware return PM1_STS=(0x[0-9a-f]+)", text)
+        assert len(statuses) == 2 and all(int(s, 16) & 0x8000 for s in statuses)
+        assert text.count("S3 profile admitted=true") == 1
+        for slot in range(1, cpus):
+            # Two suspends, then a final park after a successful restart.
+            assert text.count(f"cpu {slot} parked ") == 3
     assert "shutdown authorized action=2" in text and "shutdown processes retired" in text
-    print("Two sleep/resume cycles and shutdown passed")
+    print(f"Two {mode} sleep/resume cycles and shutdown passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--cpus", type=int, choices=(1, 2, 4), default=2)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--s3", action="store_true", help="Require a --qemu-s3 image and genuine firmware resume")
+    mode.add_argument("--disable-s3", action="store_true",
+                      help="Hide S3 in QEMU and require a --qemu-s3 image to fall back to S0")
     args = parser.parse_args()
     folder = Path(tempfile.mkdtemp(prefix="deados-sleep-"))
     print(folder, flush=True)
-    exercise(args.iso.resolve(), folder, args.kvm)
+    exercise(args.iso.resolve(), folder, args.kvm, args.s3, args.cpus, args.disable_s3)

@@ -1,6 +1,7 @@
 //! Firmware capture, fixed power events and final shutdown writes.
 //! No fixed emulator ACPI port is assumed.
 mod controls;
+pub(crate) mod s3;
 pub(crate) use controls::Controls;
 use core::arch::asm;
 use deados_bootinfo::BootInfo;

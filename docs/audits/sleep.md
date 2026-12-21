@@ -1,10 +1,10 @@
-# Suspend-to-idle verification
+# Sleep verification
 
 ## Scope
 
 On 2026-12-21 the EliteBook 8460p Gentoo LiveCD reported
 `freeze mem disk` and `s2idle [deep]`. Those are Linux capabilities.
-DeadOS keeps the platform in S0. It uses the
+On this laptop DeadOS keeps the platform in S0. It uses the
 [fixed power button and lid profiles](power-controls.md) and never writes
 a sleep type, changes the firmware waking vector or invokes AML.
 See the [sleep state definitions](https://docs.kernel.org/admin-guide/pm/sleep-states.html).
@@ -26,7 +26,7 @@ no general device power transition. Time continues advancing. Wake
 restores the requested timer period, invalidates the old desktop frame,
 restarts the compositor watchdog and resumes previously running audio.
 
-## Checks
+## Suspend-to-idle checks
 
 The Windows x64 workspace library suite passed 860 tests with 15 ignored.
 It covers debounce, missing lid data, closed boot, execution holds,
@@ -59,11 +59,61 @@ python3 scripts/verify_capture.py target/usb2/DeadOS-Sleep.iso target/capture/pr
   second close the power button woke the session with duty still zero.
   Reopening restored 554 without another suspend.
 
+## QEMU ACPI S3
+
+Build the release inputs with `python scripts/build.py`. From the repository
+root in WSL, choose a fresh output path and run
+
+```sh
+python3 scripts/image.py "$PWD" --qemu-s3 --output "$PWD/target/DeadOS-S3.iso"
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --s3
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --disable-s3
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm
+```
+
+The default boot entry gets `qemu-s3`. COM1 reports `S3 profile admitted=true`
+when the firmware, processor and device checks pass. Only the legacy
+SeaBIOS PC with the checked BOCHS/BXPC FADT, version-zero FACS and literal
+DSDT S3 package qualifies. The driver rejects additional SSDTs and known
+sleep hooks. This is a fixed profile without an AML interpreter. The F.22
+EliteBook's `_PTS` and `_WAK` call platform methods including `HPTS` and
+`HWAK`. They involve SMI, embedded controller and thermal operations.
+The laptop also needs coordinated graphics, storage and other driver
+power transitions before a physical S3 attempt.
+
+The desktop completes the same privilege, flush and freeze checks as
+suspend-to-idle. The BSP installs a temporary physical waking vector,
+parks the other CPUs and enters S3 through PM1a. A rejected request
+clears the vector and restores the parked CPUs. Firmware returns through
+a separate real-mode page that shares the boot trampoline code with AP
+startup. The kernel restores CPU state, local interrupts, timers, serial
+output, secondary processors, VGA PCI configuration, display mode and PS/2
+input before returning to applications. An unrecoverable CPU, display or
+input restore failure stops the guest. The verifier checks QEMU's suspended
+state before issuing `system_wakeup` on each cycle.
+
+The Windows x64 workspace library suite passed 884 tests with 15 ignored.
+The isolated release build excluded concurrent D3D11 work and passed PE
+checks. The SHA-256 of `DeadOS-S3.iso` was
+`9CCA3CDE020C282D25B161A50C1DD2BAD0326F2CB3668C787F5352DCA2A10DF8`.
+
+QEMU 11.1.3 with KVM passed two S3 cycles each with `--cpus 1`, `--cpus 2`
+and `--cpus 4`. All six returns reported PM1_STS 0x8101. The checks
+covered cancelling Sleep, preserving unsaved Notepad text, keyboard edits,
+mouse movement, restoring the CPU count and shutting down. With HDA and
+virtio SCSI present, the same ISO rejected S3 and passed two S0 cycles.
+The minimal guest with firmware S3 disabled also fell back to S0 and
+passed both sleep and wake cycles.
+
+References include [ACPI 6.6, FACS and fixed registers](https://uefi.org/specs/ACPI/6.6/05_ACPI_Software_Programming_Model.html),
+[ACPI 6.6, section 16](https://uefi.org/sites/default/files/resources/ACPI_Spec_6.6.pdf)
+and [QEMU machine states and wakeup](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html).
+
 ## Remaining physical checks
 
 No physical suspend was attempted. With work saved and AC power connected,
 check both wake paths, brightness, unsaved text, keyboard, touchpad, USB
 and SD access, audio and manual Wi-Fi reconnect on the F.22 laptop.
 Power draw, thermal behavior, long sleeps, removal of mounted media while
-asleep and physical wake delivery remain unverified. This mode provides
+asleep and physical wake delivery remain unverified. The laptop still has
 no session lock, S3 suspend or disk-backed hibernation.

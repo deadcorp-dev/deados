@@ -99,8 +99,18 @@ impl Clock {
         }
     }
 
+    /// Firmware can reset the TSC on wake. Continue the old performance
+    /// counter epoch and advance wall time from CMOS if it moved forward.
+    pub(crate) fn resume(&mut self, before: u64) {
+        let rtc = deados_time::encode(&Self::rtc_time()).unwrap_or(self.utc_at_start);
+        let elapsed = u128::from(rtc.saturating_sub(self.utc_at_start)) * u128::from(self.hz)
+            / u128::from(deados_time::SECOND);
+        let since = u64::try_from(elapsed).unwrap_or(before).max(before);
+        self.start = ticks().wrapping_sub(since);
+    }
+
     pub(crate) fn performance_count(&self) -> u64 {
-        ticks() - self.start
+        ticks().wrapping_sub(self.start)
     }
     pub(crate) fn frequency(&self) -> u64 {
         self.hz
