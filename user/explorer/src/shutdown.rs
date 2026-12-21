@@ -16,18 +16,23 @@ static PROCEDURE: DialogProc = dialog;
 struct PowerAction {
     name: &'static str,
     description: &'static str,
-    native: u32,
+    native: Option<u32>,
 }
-const ACTIONS: [PowerAction; 2] = [
+const ACTIONS: [PowerAction; 3] = [
     PowerAction {
         name: "Shut down",
         description: "Shuts down DeadOS and turns off the computer.",
-        native: SHUTDOWN_POWER_OFF,
+        native: Some(SHUTDOWN_POWER_OFF),
     },
     PowerAction {
         name: "Restart",
         description: "Reboots the computer and starts DeadOS again.",
-        native: SHUTDOWN_REBOOT,
+        native: Some(SHUTDOWN_REBOOT),
+    },
+    PowerAction {
+        name: "Sleep",
+        description: "Pauses apps. Press the power button to wake.",
+        native: None,
     },
 ];
 
@@ -117,6 +122,11 @@ unsafe extern "system" fn dialog(
                     return 1;
                 }
                 for (index, action) in ACTIONS.iter().enumerate() {
+                    if action.native.is_none()
+                        && shell32::SHDesktopService(shell32::HOST_SLEEP, 0, 0) != 1
+                    {
+                        continue;
+                    }
                     if SendMessageW(combo, CB_ADDSTRING, 0, wide(action.name).as_ptr() as isize)
                         != index as isize
                     {
@@ -158,7 +168,7 @@ unsafe extern "system" fn dialog(
                 }
                 IDHELP => {
                     MessageBoxW(window,
-                        wide("Save your work before continuing. Choose Shut down to turn off the computer, or Restart to start DeadOS again. Cancel leaves the computer running.").as_ptr(),
+                        wide("Save your work before continuing. Choose Shut down to turn off the computer, or Restart to start DeadOS again. Sleep, when available, pauses your session in memory and still uses power. Cancel leaves the computer running.").as_ptr(),
                         wide("Shut Down DeadOS - Help").as_ptr(), 0);
                     1
                 }
@@ -317,7 +327,11 @@ fn confirm() {
         let mut previous = 0;
         let status = RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, 1, 0, &mut previous);
         let status = if status >= 0 {
-            let result = NtShutdownSystem(action.native);
+            let result = match action.native {
+                Some(action) => NtShutdownSystem(action),
+                None if shell32::SHDesktopService(shell32::HOST_SLEEP, 1, 0) == 1 => 0,
+                None => -1,
+            };
             let mut ignored = 0;
             RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, previous, 0, &mut ignored);
             result

@@ -104,6 +104,8 @@ mod loader;
 mod sections;
 #[path = "process_memory.rs"]
 mod process_memory;
+#[path = "suspend.rs"]
+mod suspend;
 #[path = "wifi.rs"]
 mod wifi;
 #[path = "development.rs"]
@@ -3250,10 +3252,12 @@ impl World {
         // millisecond, or immediately if the previous batch was full.
         let now = self.clock.milliseconds();
         if self.last_input_poll != Some(now) {
-            self.last_input_poll = self.poll_input().then_some(now);
+            self.last_input_poll = self.poll_input(false).then_some(now);
         }
         if self.power_controls.poll(now, &mut self.power, &mut self.display) {
             let _ = self.gui.power_button();
+        } else if self.power_controls.take_lid_request() {
+            self.suspend();
         }
         self.pump_storage_and_waits();
         #[cfg(feature = "virgl-profile")]
@@ -3262,7 +3266,7 @@ impl World {
         }
     }
 
-    fn poll_input(&mut self) -> bool {
+    fn poll_input(&mut self, discard: bool) -> bool {
         // Poll USB even when firmware exposes no i8042 channels. Bound work
         // per scheduler turn so continuous motion cannot starve the desktop.
         for _ in 0..64 {
@@ -3274,6 +3278,9 @@ impl World {
             else {
                 return true;
             };
+            if discard {
+                continue;
+            }
             self.power.user_activity(self.clock.milliseconds());
             if self.devices.elitebook_lpc
                 && let Some(deados_kernel::drivers::input::Event::Key(key)) = onboard

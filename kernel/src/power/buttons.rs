@@ -72,6 +72,7 @@ pub fn elitebook_lid(fadt: &[u8], memory: &impl crate::drivers::acpi::Physical) 
 
 #[derive(Default)]
 pub struct Buttons {
+    lid_armed: bool,
     previous_closed: bool,
     closed: bool,
     last_press: Option<u64>,
@@ -81,7 +82,7 @@ pub struct Buttons {
 impl Buttons {
     /// Debounce closing. Open immediately on a positive or unavailable
     /// reading so a failed lid sensor cannot leave the user in the dark.
-    pub fn lid(&mut self, open: Option<bool>) -> Option<bool> {
+    fn lid(&mut self, open: Option<bool>) -> Option<bool> {
         let closed = open == Some(false);
         let stable = closed && self.previous_closed;
         self.previous_closed = closed;
@@ -104,6 +105,22 @@ impl Buttons {
         }
         self.last_press = Some(now);
         true
+    }
+
+    /// One automatic request per observed open-to-closed transition.
+    /// A closed boot or a failed sensor cannot arm a request.
+    pub fn sample_lid(&mut self, open: Option<bool>, power: &Manager) -> (Option<bool>, bool) {
+        let changed = self.lid(open);
+        let request =
+            changed == Some(true) && self.lid_armed && power.execution_requirements() & 1 == 0;
+        if open != Some(false) || changed.is_some() {
+            self.lid_armed = open == Some(true);
+        }
+        (changed, request)
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed
     }
 
     pub fn blank(&self, power: &Manager, now: u64) -> bool {
@@ -159,6 +176,35 @@ mod tests {
         assert!(!b.press(1200, true));
         assert!(!b.press(1300, false));
         assert!(b.press(1400, true));
+    }
+
+    #[test]
+    fn lid_sleep_needs_an_open_edge_and_respects_system_holds() {
+        let mut b = Buttons::default();
+        let mut p = Manager::default();
+        let mut t = crate::power::ExecutionState::default();
+        for sample in [
+            Some(false),
+            Some(false),
+            Some(true),
+            None,
+            Some(false),
+            Some(false),
+        ] {
+            assert!(!b.sample_lid(sample, &p).1);
+        }
+        p.set_execution_state(&mut t, 0x80000001, 0).unwrap();
+        for sample in [true, false, false] {
+            assert!(!b.sample_lid(Some(sample), &p).1);
+        }
+        assert!(b.closed());
+        p.set_execution_state(&mut t, 0x80000000, 0).unwrap();
+        for sample in [false, true, false] {
+            assert!(!b.sample_lid(Some(sample), &p).1);
+        }
+        assert_eq!(b.sample_lid(Some(false), &p), (Some(true), true));
+        assert_eq!(b.sample_lid(Some(false), &p), (None, false));
+        assert_eq!(b.sample_lid(Some(true), &p), (Some(false), false));
     }
 
     #[test]

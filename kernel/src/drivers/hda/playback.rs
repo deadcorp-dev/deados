@@ -146,6 +146,25 @@ impl Controller {
         result
     }
 
+    pub(crate) fn suspend_output(&mut self) -> Result<Option<u32>> {
+        let Some(pid) = self
+            .pcm
+            .as_ref()
+            .filter(|s| s.started && !s.failed)
+            .map(|s| s.owner)
+        else {
+            self.halt()?;
+            return Ok(None);
+        };
+        self.render(pid, abi::AUDIO_STOP, 0, |_| Err("no samples"))?;
+        Ok(Some(pid))
+    }
+
+    pub(crate) fn resume_output(&mut self, pid: u32) -> Result<()> {
+        self.render(pid, abi::AUDIO_START, 0, |_| Err("no samples"))
+            .map(|_| ())
+    }
+
     fn pause(&mut self, s: &mut Stream) -> Result<()> {
         self.halt()?;
         self.progress(s)?;

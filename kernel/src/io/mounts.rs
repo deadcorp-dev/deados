@@ -1757,6 +1757,20 @@ impl Stores {
     pub(crate) fn flush_boot(&mut self) -> Result<(), Error> {
         self.boot()?.flush()
     }
+    /// A removable disk can disappear while polling is suspended.
+    /// Complete device writes without surrendering the live mounts.
+    pub(crate) fn flush_writable(&mut self) -> Result<(), Error> {
+        if let Some(boot) = self.boot.as_mut() {
+            boot.flush()?;
+        }
+        for volume in self.external.iter_mut().flatten() {
+            if let External::Mounted { writable: true, fs, .. } = volume {
+                fs.flush()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Mark writable exFAT volumes clean after a second without changes.
     pub(crate) fn settle(&mut self, now: u64) {
         for slot in &mut self.external {

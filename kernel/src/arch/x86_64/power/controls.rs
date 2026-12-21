@@ -16,6 +16,7 @@ pub(crate) struct Controls {
     armed: Option<u16>,
     last: Option<u64>,
     buttons: Buttons,
+    lid_request: bool,
     requested: bool,
     retry: bool,
 }
@@ -140,13 +141,70 @@ impl Controls {
         if pressed {
             power.user_activity(now);
         }
-        if let Some(closed) = self.buttons.lid(self.lid_open()) {
+        let (change, request) = self.buttons.sample_lid(self.lid_open(), power);
+        self.lid_request = request && !pressed && self.can_sleep();
+        if let Some(closed) = change {
             let _ = writeln!(Serial::emergency(), "deados: lid closed={closed}");
             if !closed {
                 power.user_activity(now);
             }
         }
-        let blank = self.buttons.blank(power, now);
+        self.panel(display, self.buttons.blank(power, now));
+        pressed
+    }
+
+    pub(crate) fn take_lid_request(&mut self) -> bool {
+        core::mem::take(&mut self.lid_request)
+    }
+
+    pub(crate) fn can_sleep(&self) -> bool {
+        self.status.is_some_and(|port| {
+            let control = read(port + 4);
+            let enabled = read(port + 2);
+            control != u16::MAX
+                && control & 1 != 0
+                && enabled != u16::MAX
+                && enabled & PWRBTN_EN != 0
+        })
+    }
+
+    pub(crate) fn prepare_sleep(&mut self, display: &mut Display) -> bool {
+        // Abort on a pending event or a lost handoff. No status is
+        // discarded between this check and the first sleeping poll.
+        if self.take_press() || !self.can_sleep() {
+            return false;
+        }
+        self.panel(display, true);
+        true
+    }
+
+    pub(crate) fn wake(&mut self, now: u64, power: &mut Manager) -> Option<&'static str> {
+        let status = self.take_press();
+        // Consume this edge even when a short sleep falls inside debounce.
+        self.buttons.press(now, status);
+        let open = self.lid_open();
+        let (change, _) = self.buttons.sample_lid(open, power);
+        if status {
+            Some("power button")
+        } else if !self.can_sleep() {
+            Some("wake source lost")
+        } else if change == Some(false) {
+            Some(if open.is_some() {
+                "lid opened"
+            } else {
+                "lid unavailable"
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn resume(&mut self, display: &mut Display) {
+        self.panel(display, self.buttons.closed());
+        self.last = None;
+    }
+
+    fn panel(&mut self, display: &mut Display, blank: bool) {
         if display.intel_panel() && (self.requested != blank || self.retry) {
             let result = display.set_blank(blank);
             if self.requested != blank || result == Some(true) {
@@ -158,6 +216,5 @@ impl Controls {
             self.requested = blank;
             self.retry = result == Some(false);
         }
-        pressed
     }
 }

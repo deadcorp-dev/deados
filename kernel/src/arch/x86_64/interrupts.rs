@@ -36,7 +36,17 @@ pub(super) unsafe fn initialize() {
 
 /// Only the stopped BSP programs PIT channel 0. Channel 2 remains independent.
 pub(crate) fn timer_period(ms: u32) {
-    let divisor = ((1_193_182 * ms.clamp(1, 10) + 500) / 1000) as u16;
+    program_timer(ms.clamp(1, 10));
+}
+
+/// The BSP still polls fixed events in S0. Use a longer period during
+/// sleep and restore the active timer request before dispatching users.
+pub(crate) fn sleep_timer() {
+    program_timer(50);
+}
+
+fn program_timer(ms: u32) {
+    let divisor = ((1_193_182 * ms + 500) / 1000) as u16;
     unsafe {
         out8(0x43, 0x34);
         out8(0x40, divisor as u8);

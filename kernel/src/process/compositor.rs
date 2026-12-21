@@ -124,6 +124,12 @@ impl World {
         }
     }
 
+    pub(super) fn resume_desktop(&mut self) {
+        self.compositor.channel.resume(self.compositor_time());
+        self.gui.invalidate_frame();
+        self.present_desktop();
+    }
+
     pub(crate) fn invalidate_desktop(&mut self) {
         self.restore_scanout();
         self.compositor.channel.retire(false);

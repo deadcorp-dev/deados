@@ -11,7 +11,7 @@ from verify_hda import read_samples
 from verify_usb_write import desktop, fixture, open_run, point_at
 
 
-def run(folder, iso, probe, kvm, absent):
+def run(folder, iso, probe, kvm, absent, sleep=False):
     folder.mkdir()
     disk = fixture(folder, "input", b"Disposable WASAPI test")
     subprocess.run(["mcopy", "-i", disk, probe, "::MIC.EXE"], check=True)
@@ -38,7 +38,7 @@ def run(folder, iso, probe, kvm, absent):
 
     def action(send, wait, edit):
         wait("disk D: format=Fat32 sectors=131072 mounted=true writable=true", timeout=4)
-        for mode in ("n" if absent else "xr"):
+        for mode in ("n" if absent else "xs" if sleep else "xr"):
             start = len(log.read_text(errors="replace"))
             open_run(send, wait, start)
             keys = {":": "shift-semicolon", "\\": "backslash", ".": "dot", " ": "spc"}
@@ -53,6 +53,15 @@ def run(folder, iso, probe, kvm, absent):
                 send("mouse_button 0", 0.35)
                 send("screendump recording-menu.ppm", 0.2)
                 send("sendkey esc 80")
+            if mode == "s":
+                send("system_powerdown", 0.55)
+                send("sendkey down 70")
+                send("sendkey down 70")
+                send("sendkey ret 70")
+                wait("entering S0 idle", start)
+                send("sendkey x 80", 1.5)
+                send("system_powerdown")
+                wait("resumed S0 idle", start)
             result = wait(rf"desktop process exited pid={pid} status=(\S+) mappings_retired=true", start, 30)
             if result.group(1) != "0":
                 raise RuntimeError(f"capture mode {mode} failed at check {result.group(1)}")
@@ -89,8 +98,9 @@ if __name__ == "__main__":
     parser.add_argument("iso", type=Path)
     parser.add_argument("probe", type=Path)
     parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--sleep", action="store_true", help="suspend while capturing")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="deados-capture-"))
     print(root, flush=True)
     for absent in (False, True):
-        run(root / ("absent" if absent else "capture"), args.iso.resolve(), args.probe.resolve(), args.kvm, absent)
+        run(root / ("absent" if absent else "capture"), args.iso.resolve(), args.probe.resolve(), args.kvm, absent, args.sleep)

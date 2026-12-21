@@ -1221,6 +1221,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     u64::from(world.devices.mounted_usb_drives(storage))
                 })
             }
+            abi::SHELL_SLEEP if c == 0 => {
+                world.gui.shell_count(owner).map_err(|_| ())?;
+                match b {
+                    0 => u64::from(world.sleep_available()),
+                    1 => u64::from(world.sleep_request(slot)),
+                    _ => return Err(()),
+                }
+            }
             abi::SHELL_BRIGHTNESS if c == 0 => {
                 world.gui.shell_count(owner).map_err(|_| ())?;
                 let brighter = match b {

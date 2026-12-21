@@ -70,14 +70,16 @@ the focused window. Wide contacts are filtered as possible palms.
 Horizontal scrolling, pinch zoom and per-finger touch input are unsupported.
 See the [hardware observations and verification](audits/elitebook-touchpad.md).
 
-## Lid, screen blanking and power button
+## Sleep, lid, screen blanking and power button
 
 On the HP EliteBook 8460p with BIOS 68SCF F.22, closing the lid
 turns off the native Intel panel backlight after two consecutive
 closed readings. Reopening restores the previous duty setting.
-The desktop keeps running. Closing the lid neither suspends nor
-locks the session. Basic display and external displays have no
-backlight control.
+After an open reading, closing the lid also requests sleep once.
+A system execution hold, disk installation or unavailable wake source
+leaves the desktop running with the panel blank. Booting with the lid
+already closed does not request sleep. Basic display and external
+displays have no backlight control.
 
 The same panel blanks after ten minutes of display inactivity. Keyboard
 or pointer input wakes it while the lid is open. An application display
@@ -89,8 +91,24 @@ do not confirm the action. The supported fixed-button profiles are the
 EliteBook and QEMU PC with matching firmware tables and ACPI handoff.
 Firmware retains control of the long-press override.
 
-See the [power controls verification](audits/power-controls.md) for
-the hardware checks and remaining physical tests.
+Choose **Sleep** in that dialog for suspend-to-idle. Wake with a short
+power-button press or by opening the lid. The wake press is consumed.
+Keyboard and pointer input do not wake the session. Waking with the lid
+still closed leaves the internal panel blank until the lid opens.
+
+Sleep freezes applications in RAM and clears the display. It leaves the
+machine in S0 with powered devices and periodic wake checks. It does not
+lock the session or protect work against power loss. Save before sleeping
+and shut down for transport. There is no S3 or hibernation support.
+
+The kernel flushes mapped files and writable volumes before sleep.
+A failed flush cancels sleep. Leave mounted disks connected. The Wi-Fi
+link disconnects and must be reconnected manually. Active audio streams
+pause and restart on wake, with a discontinuity for microphone clients.
+Clocks keep advancing, so deadlines can expire while apps are paused.
+
+See the [power controls verification](audits/power-controls.md) and
+[sleep verification](audits/sleep.md) for hardware checks and limits.
 
 ## EliteBook battery and AC power
 

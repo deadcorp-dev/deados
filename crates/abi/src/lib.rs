@@ -1908,6 +1908,9 @@ pub const SHELL_USB_DRIVES: u64 = 13;
 /// Registered shell only. Read, dim or brighten (0, 1, 2). Returns
 /// the confirmed percentage plus one, or zero when unavailable.
 pub const SHELL_BRIGHTNESS: u64 = 14;
+/// Registered shell only. 0 queries support, 1 suspends until wake.
+/// Return one for supported or resumed, zero for unavailable or refused.
+pub const SHELL_SLEEP: u64 = 15;
 pub const INSTALL_TARGETS: usize = 5;
 pub const INSTALL_ATA: u32 = 1;
 pub const INSTALL_AHCI: u32 = 2;

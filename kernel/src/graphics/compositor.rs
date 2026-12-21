@@ -38,6 +38,13 @@ impl Channel {
         true
     }
 
+    /// Sleeping CPUs give the consumer no opportunity to make progress.
+    /// Drop any pre-sleep publication and restart its watchdog at wake.
+    pub fn resume(&mut self, now: u64) {
+        self.retire(false);
+        self.pending = self.owner.map(|_| now);
+    }
+
     pub fn ready(&self) -> bool {
         self.pending.is_some() && self.acquired.is_none()
     }
@@ -113,6 +120,18 @@ mod tests {
             channel.stalled(Channel::service_time([4900, 14000, 600], 1000)),
             Some(7)
         );
+    }
+
+    #[test]
+    fn sleep_does_not_evict_the_compositor_or_create_a_consumer() {
+        let mut channel = Channel::default();
+        channel.resume(10);
+        assert!(channel.idle());
+        channel.bind(7, 11);
+        channel.resume(20_000);
+        assert_eq!(channel.stalled(24_999), None);
+        assert_eq!(channel.stalled(25_000), Some(7));
+        assert_eq!(channel.begin(), Some(1));
     }
 
     #[test]

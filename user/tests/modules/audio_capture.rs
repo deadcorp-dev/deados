@@ -1,5 +1,6 @@
 //! Explicit QEMU capture probe. Only run with a synthetic input and scratch D:.
 //! Mode n checks missing capture, x exits with live DMA, r records D:\MIC.WAV.
+//! Mode s also requires one sleep discontinuity during event-driven recording.
 #![no_std]
 #![no_main]
 use core::{
@@ -59,7 +60,7 @@ pub extern "C" fn start() -> ! {
         }
         check(*arg == 32 && *arg.add(1) != 0 && *arg.add(2) == 0, 1);
         let mode = *arg.add(1);
-        check(matches!(mode, 110 | 114 | 120), 2);
+        check(matches!(mode, 110 | 114 | 115 | 120), 2);
         check(CoInitializeEx(null_mut(), 0) >= 0, 3);
         let mut en = null_mut();
         check(
@@ -203,6 +204,8 @@ pub extern "C" fn start() -> ! {
                 45,
             );
             let mut last_time = 0;
+            let mut expected = 0;
+            let mut gap = false;
             for i in 0..if event_mode { 250 } else { 3 } {
                 let mut next = 0;
                 for _ in 0..100 {
@@ -228,10 +231,13 @@ pub extern "C" fn start() -> ! {
                         && !data.is_null(),
                     25,
                 );
-                check(
-                    pos == i as u64 * 480 && stamp >= last_time && status == 0,
-                    26,
-                );
+                if mode == 115 && event_mode && status == 1 {
+                    check(!gap && pos >= expected && stamp > last_time, 49);
+                    gap = true;
+                } else {
+                    check(pos == expected && stamp >= last_time && status == 0, 26);
+                }
+                expected = pos + 480;
                 last_time = stamp;
                 if i == 0 {
                     check(
@@ -266,6 +272,7 @@ pub extern "C" fn start() -> ! {
                     31,
                 );
             }
+            check(gap == (mode == 115 && event_mode), 50);
             (w.unknown.release)(writer);
             (c.unknown.release)(playback);
             CloseHandle(out_event);

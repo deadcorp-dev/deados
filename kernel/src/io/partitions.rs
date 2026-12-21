@@ -225,6 +225,9 @@ impl PartitionDisks {
             self.media = Some(source);
         }
     }
+    pub(crate) fn installing(&self) -> bool {
+        self.copying.is_some()
+    }
     pub(crate) fn live(&self) -> bool {
         self.media.is_some()
     }

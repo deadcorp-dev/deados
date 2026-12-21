@@ -1,0 +1,119 @@
+//! S0 idle with the session frozen. The BSP retains the kernel root and
+//! owns all device transitions. No firmware sleep control or reset here.
+use super::*;
+use deados_kernel::drivers::input::{Channel, Event};
+
+impl World {
+    pub(crate) fn sleep_available(&self) -> bool {
+        self.power.action().is_none()
+            && !self.devices.partitions.installing()
+            && self.power_controls.can_sleep()
+    }
+
+    pub(crate) fn sleep_request(&mut self, slot: usize) -> bool {
+        self.job_ui(slot) & 0x80 == 0
+            && self
+                .effective_token(slot)
+                .privilege_enabled(Privilege::Shutdown)
+            && self.suspend()
+    }
+
+    pub(super) fn suspend(&mut self) -> bool {
+        if !self.sleep_available() {
+            return false;
+        }
+        // Even a fast GUI call can arrive with other cores executing user
+        // slices. Save those contexts before touching shared files or DMA.
+        self.stop_users();
+        let now = self.clock.milliseconds();
+        let (input, output) = if let Some((_, audio)) = &mut self.devices.audio {
+            let Ok(input) = audio.suspend_input(now) else {
+                return false;
+            };
+            (input, audio.suspend_output())
+        } else {
+            (None, Ok(None))
+        };
+        let slept = output.is_ok() && self.freeze_desktop();
+        // Both rollback and normal wake restore only previously running
+        // endpoints. The drivers invalidate a stream on a failed restart.
+        let now = self.clock.milliseconds();
+        if let Some((_, audio)) = &mut self.devices.audio {
+            audio.service(now);
+            if let Ok(Some(pid)) = output
+                && let Err(reason) = audio.resume_output(pid)
+            {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: playback resume failed {reason}"
+                );
+            }
+            if let Some(pid) = input
+                && let Err(reason) = audio.resume_input(pid, now)
+            {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: capture resume failed {reason}"
+                );
+            }
+        }
+        slept
+    }
+
+    fn freeze_desktop(&mut self) -> bool {
+        if let Err(status) = self.flush_all_sections() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: sleep blocked by section {status:#x}"
+            );
+            return false;
+        }
+        if let Some(storage) = self.storage.as_mut()
+            && let Err(error) = storage.store.get_mut().flush_writable()
+        {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: sleep blocked by volume {error:?}"
+            );
+            return false;
+        }
+        if let Some(owner) = self.devices.wlan_owner
+            && self.devices.release_wlan(owner) != 0
+        {
+            return false;
+        }
+        if !self.power_controls.prepare_sleep(&mut self.display) {
+            return false;
+        }
+        self.clock.silence();
+        self.invalidate_desktop();
+        let _ = self.cursor.hide(&mut self.display);
+        self.display.clear(0);
+        let start = self.clock.milliseconds();
+        let _ = writeln!(Serial::emergency(), "deados: entering S0 idle");
+        self.account_cpu(0);
+        arch::interrupts::sleep_timer();
+        let reason = loop {
+            arch::idle();
+            // Drain input without dispatching it to the hidden desktop.
+            self.poll_input(true);
+            let now = self.clock.milliseconds();
+            if let Some(reason) = self.power_controls.wake(now, &mut self.power) {
+                break reason;
+            }
+        };
+        arch::timer_period(self.timer_period());
+        self.account_cpu(1);
+        let now = self.clock.milliseconds();
+        self.power.user_activity(now);
+        let _ = self.gui.input_at(Event::Lost(Channel::Keyboard), now);
+        self.power_controls.resume(&mut self.display);
+        self.resume_desktop();
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: resumed S0 idle after {} ms via {reason}",
+            now.saturating_sub(start)
+        );
+        true
+    }
+}

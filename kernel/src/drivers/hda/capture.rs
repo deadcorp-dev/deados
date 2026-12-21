@@ -178,6 +178,30 @@ impl Controller {
         self.input.as_ref().is_some_and(|s| s.running)
     }
 
+    pub(crate) fn suspend_input(&mut self, now: u64) -> Result<Option<u32>> {
+        let Some(pid) = self
+            .input
+            .as_ref()
+            .filter(|s| s.running)
+            .and_then(|s| s.owner)
+        else {
+            return Ok(None);
+        };
+        self.capture(pid, abi::AUDIO_STOP, 0, now, |_| Err("no packet"))?;
+        // Never deliver pre-sleep packets as fresh samples. Keep the
+        // owner's monotonic position and report the gap on the next read.
+        let s = self.input.as_mut().unwrap();
+        s.head = 0;
+        s.ready = 0;
+        s.gap = true;
+        Ok(Some(pid))
+    }
+
+    pub(crate) fn resume_input(&mut self, pid: u32, now: u64) -> Result<()> {
+        self.capture(pid, abi::AUDIO_START, 0, now, |_| Err("no packet"))
+            .map(|_| ())
+    }
+
     pub(crate) fn input_position(&self, owner: u32) -> Option<u64> {
         let s = self.input.as_ref()?;
         if s.owner != Some(owner) || s.failed {
