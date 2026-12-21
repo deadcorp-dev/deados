@@ -1915,6 +1915,8 @@ pub const SHELL_SLEEP: u64 = 15;
 /// or stop. Zero means failure, one success, two a fresh frame.
 pub const SHELL_CAMERA: u64 = 16;
 pub const CAMERA_BYTES: usize = 320 * 240 * 2;
+/// Shell Bluetooth panel. Scalar queries and user-initiated actions only.
+pub const SHELL_BLUETOOTH: u64 = 17;
 pub const INSTALL_TARGETS: usize = 5;
 pub const INSTALL_ATA: u32 = 1;
 pub const INSTALL_AHCI: u32 = 2;

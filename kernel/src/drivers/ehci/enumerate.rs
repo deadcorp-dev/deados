@@ -93,6 +93,14 @@ impl Controller {
             let Some(raw) = self.configuration(dev, index, &mut bytes)? else {
                 continue;
             };
+            if index == 0
+                && descriptor[4..7] == [0xe0, 1, 1]
+                && self.bluetooth.is_none()
+                && let Some(plan) = deados_kernel::drivers::bluetooth::Plan::parse(raw, route.speed)
+            {
+                self.claim_bluetooth(dev, plan)?;
+                return Ok(());
+            }
             if index == 0 && route.speed == 3 && (vendor, product) == (0x04f2, 0xb230)
                 && self.camera.device.is_none() && deados_kernel::drivers::uvc::supported(raw)
             {

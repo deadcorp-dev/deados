@@ -203,9 +203,17 @@ impl Controller {
                 self.standby[i] = None;
             }
         }
-        if self.ethernet.as_ref().is_some_and(|p| gone(p.notify.address)) {
+        let ethernet = self.ethernet.as_ref().is_some_and(|p| gone(p.notify.address));
+        let radio = self.bluetooth.as_ref().is_some_and(|p| gone(p.notify.address));
+        if ethernet || radio {
             self.stop_async()?;
-            self.ethernet = None;
+            if ethernet {
+                self.ethernet = None;
+            }
+            if radio {
+                self.bluetooth = None;
+            }
+            self.relink_async()?;
         }
         if self.camera.device.is_some_and(|dev| gone(dev.address)) {
             // The address is gone. Unlink iTDs before it can be reused.

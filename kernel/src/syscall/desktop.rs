@@ -1221,6 +1221,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     u64::from(world.devices.mounted_usb_drives(storage))
                 })
             }
+            abi::SHELL_BLUETOOTH => {
+                world.gui.shell_count(owner).map_err(|_| ())?;
+                if b == 7 {
+                    u64::from(world.stereo.as_mut().is_some_and(|s| s.volume(3, 0).is_some()))
+                } else if b == 3 && c >> 48 == 3 && world.devices.audio.as_ref().is_some_and(|(_, a)| a.claimed()) {
+                    0
+                } else {
+                    world.radio.panel(b, c, world.clock.milliseconds())
+                }
+            }
             abi::SHELL_CAMERA => world.camera(slot, b, c)?,
             abi::SHELL_SLEEP if c == 0 => {
                 world.gui.shell_count(owner).map_err(|_| ())?;
@@ -1243,9 +1253,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             abi::SHELL_AUDIO => {
                 // Only the registered taskbar can change the master level.
                 world.gui.shell_count(owner).map_err(|_| ())?;
-                match world.devices.audio.as_mut() {
-                    Some((_, audio)) => audio.output_level(b, c).ok_or(())?,
-                    None => 0,
+                if let Some(s) = world.stereo.as_mut().filter(|s| s.connected()) {
+                    let recording = world.devices.audio.as_ref().is_some_and(|(_, a)| a.recording());
+                    s.volume(b, c).ok_or(())? | u64::from(recording) << 11
+                } else {
+                    match world.devices.audio.as_mut() {
+                        Some((_, audio)) => audio.output_level(b, c).ok_or(())?,
+                        None => 0,
+                    }
                 }
             }
             abi::SHELL_NOTIFY => {
@@ -1270,20 +1285,34 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 let copied = world.write(slot, b, &[position, stamp]).is_ok();
                 return Ok(Some(u64::from(copied)));
             }
-            // Detach the single BSP-owned device while capturing caller memory.
-            let Some((id, mut audio)) = world.devices.audio.take() else {
+            // Do not open the speaker route while a headphone connection is pending.
+            if !input && action == abi::AUDIO_OPEN && world.radio.pairing_audio() {
                 return Ok(Some(0));
-            };
-            let result = if input {
-                audio.capture(owner, action, c, world.clock.milliseconds(), |packet| {
-                    world.write(slot, b, packet).map_err(|_| "capture copy-out")
-                })
-            } else {
-                audio.render(owner, action, c, |buffer| {
+            }
+            // Detach the single BSP-owned device while capturing caller memory.
+            let result = if !input && world.stereo.as_ref().is_some_and(|s| s.route()) {
+                let audio = world.stereo.take().unwrap();
+                let result = audio.render(owner, action, c, |buffer| {
                     world.capture_user(slot, b, buffer).map_err(|_| "PCM capture")
-                })
+                });
+                world.stereo = Some(audio);
+                result
+            } else {
+                let Some((id, mut audio)) = world.devices.audio.take() else {
+                    return Ok(Some(0));
+                };
+                let result = if input {
+                    audio.capture(owner, action, c, world.clock.milliseconds(), |packet| {
+                        world.write(slot, b, packet).map_err(|_| "capture copy-out")
+                    })
+                } else {
+                    audio.render(owner, action, c, |buffer| {
+                        world.capture_user(slot, b, buffer).map_err(|_| "PCM capture")
+                    })
+                };
+                world.devices.audio = Some((id, audio));
+                result
             };
-            world.devices.audio = Some((id, audio));
             if action == abi::AUDIO_CLOSE {
                 world.clear_audio_event(owner, input);
             }

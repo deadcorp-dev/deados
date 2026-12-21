@@ -165,6 +165,8 @@ impl Route {
             }
         } else if channel == 0 {
             0x1c01 // Start in microframe 0, complete in 2..4.
+        } else if channel == 3 {
+            0x3802 // Bluetooth events, start in 1, complete in 3..5.
         } else {
             0xe008 // Start in 3, complete in 5..7.
         };

@@ -25,6 +25,9 @@ use deados_kernel::{
 };
 // The session owner is constructed once on the BSP. Keep the profile in
 // static storage to avoid copying the entire table onto the boot stack.
+use deados_kernel::drivers::bluetooth::{Playback, Radio};
+static mut RADIO: Radio = Radio::new();
+static mut STEREO: Playback = Playback::new();
 static mut PROFILE: Profile = Profile::empty();
 use crate::syscall::file::streams::{Endpoint, Streams};
 static mut STREAMS: Streams = Streams::new();
@@ -278,8 +281,12 @@ struct AudioEvent {
 impl World {
     pub(crate) fn set_audio_event(&mut self, slot: usize, raw: u64, capacity: u64, input: bool) -> Result<(), ()> {
         let owner = self.pids[slot];
-        let (_, device) = self.devices.audio.as_ref().ok_or(())?;
-        let idle = if input { device.input_registration(owner) } else { device.can_register_event(owner) };
+        let idle = if !input && self.stereo.as_ref().is_some_and(|s| s.route()) {
+            self.stereo.as_ref().unwrap().can_register(owner)
+        } else {
+            let (_, device) = self.devices.audio.as_ref().ok_or(())?;
+            if input { device.input_registration(owner) } else { device.can_register_event(owner) }
+        };
         if !idle || !(480..=abi::AUDIO_FRAMES as u64).contains(&capacity) {
             return Err(());
         }
@@ -305,13 +312,18 @@ impl World {
     }
 
     fn notify_audio(&mut self) {
-        let Some((_, device)) = &self.devices.audio else { return };
         let now = self.clock.milliseconds();
         for (i, slot) in self.audio_events.iter_mut().enumerate() {
             let Some(event) = slot else { continue };
             if now < event.next { continue; }
-            let ready = if i == 0 { device.period_ready(event.owner, event.capacity) }
-                else { device.input_ready(event.owner) };
+            let ready = if i == 0 && self.stereo.as_ref().is_some_and(|s| s.route()) {
+                self.stereo.as_ref().unwrap().ready(event.owner, event.capacity)
+            } else {
+                self.devices.audio.as_ref().is_some_and(|(_, device)| {
+                    if i == 0 { device.period_ready(event.owner, event.capacity) }
+                    else { device.input_ready(event.owner) }
+                })
+            };
             if ready {
                 self.sync_objects.inspect_mut(&event.event).unwrap().state.set_event(true).unwrap();
                 event.next = now.saturating_add(10);
@@ -321,6 +333,8 @@ impl World {
 }
 
 pub(crate) struct World {
+    pub(crate) radio: &'static mut Radio,
+    pub(crate) stereo: Option<&'static mut Playback>,
     audio_events: [Option<AudioEvent>; 2],
     last_input_poll: Option<u64>,
     last_audio_service: Option<u64>,
@@ -585,6 +599,9 @@ pub(crate) unsafe fn run(
         .expect("system-data initialization");
     let shared_data = Some(memory.share(frame).expect("system-data shared owner"));
     let world = World {
+        // SAFETY: single desktop and BSP owner, as for PROFILE.
+        radio: unsafe { &mut *(&raw mut RADIO) },
+        stereo: Some(unsafe { &mut *(&raw mut STEREO) }),
         audio_events: [None, None],
         last_input_poll: None,
         last_audio_service: None,
@@ -2920,6 +2937,9 @@ impl World {
         if self.devices.wlan_owner == Some(self.pids[slot]) {
             self.devices.release_wlan(self.pids[slot]);
         }
+        if let Some(s) = &mut self.stereo {
+            s.release(self.pids[slot]);
+        }
         self.clear_audio_event(self.pids[slot], false);
         self.clear_audio_event(self.pids[slot], true);
         self.stations.exit(slot);
@@ -3258,6 +3278,7 @@ impl World {
         // millisecond, or immediately if the previous batch was full.
         let now = self.clock.milliseconds();
         if self.last_input_poll != Some(now) {
+            self.service_radio(now);
             self.last_input_poll = self.poll_input(false).then_some(now);
             for (_, host) in self.devices.ehci.iter().flatten() {
                 host.controller().service_camera(now);
@@ -3312,6 +3333,29 @@ impl World {
         Ok(0)
     }
 
+    fn service_radio(&mut self, now: u64) {
+        let Some(stereo) = &mut self.stereo else { return };
+        let old = stereo.connected();
+        let port = self.devices.ehci.iter().enumerate().find_map(|(i, entry)| {
+            let (_, host) = entry.as_ref()?;
+            host.controller().radio_id().map(|id| (i, id))
+        });
+        self.radio.attach(port);
+        if let Some((index, _)) = port {
+            let (_, host) = self.devices.ehci[index].as_ref().unwrap();
+            let mut hc = host.controller();
+            if let Err(reason) = hc.radio_poll(self.radio, stereo, now) {
+                if self.radio.active() {
+                    let _ = writeln!(Serial::emergency(), "deados: Bluetooth stopped {reason}");
+                    self.radio.fail();
+                    let _ = hc.reset_radio();
+                }
+            }
+        }
+        stereo.update(self.radio.streaming());
+        if old != stereo.connected() { let _ = self.gui.tray_changed(); }
+    }
+
     fn poll_input(&mut self, discard: bool) -> bool {
         // Poll USB even when firmware exposes no i8042 channels. Bound work
         // per scheduler turn so continuous motion cannot starve the desktop.
@@ -3319,6 +3363,7 @@ impl World {
             let now = self.clock.milliseconds();
             let onboard = self.input.as_mut().and_then(Controller::next);
             let Some(event) = onboard
+                .or_else(|| self.radio.input(now))
                 .or_else(|| self.devices.usb.as_mut().and_then(|(_, usb)| usb.controller().next(now)))
                 .or_else(|| self.devices.ehci.iter_mut().flatten().find_map(|(_, hc)| hc.controller().next(now)))
             else {

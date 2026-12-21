@@ -252,7 +252,8 @@ impl Controller {
         }
         let [keyboard, mouse] = self.streams.each_mut().map(Option::as_mut);
         let status = self.ethernet.as_mut().map(|p| &mut p.notify);
-        let mut order = [keyboard, mouse, status];
+        let radio = self.bluetooth.as_mut().map(|p| &mut p.notify);
+        let mut order = [keyboard, mouse, status, radio];
         order.sort_unstable_by_key(|s| s.as_ref().map_or(usize::MAX, |s| s.stride));
         let d = &self.dma;
         let mut link = 1;

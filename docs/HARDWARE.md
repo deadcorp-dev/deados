@@ -212,6 +212,38 @@ An ambiguous reset or address failure stops further hot-plug
 enumeration on the affected controller. Physical controller takeover and
 hub transfers still need [hardware verification](audits/ehci.md).
 
+### Classic Bluetooth on EHCI
+
+Experimental and unverified on hardware. Open **Start > Programs >
+Accessories > Bluetooth**, put a device in pairing mode and choose **Find**.
+The list shows up to six candidates by device class and Bluetooth address.
+Use **Connect** on the intended device. Check the displayed code if the
+device has a display. For a keyboard, type the passkey on the new keyboard
+and press Enter. Keep a working input device available during setup.
+Closing the panel leaves established links open. Pair again after sleep,
+adapter removal or restart.
+
+The first supported EHCI radio must expose a standard USB HCI device and
+interface zero with class/subclass/protocol `e0/01/01`, an interrupt IN
+endpoint and two bulk endpoints (64 bytes at full speed or 512 at high
+speed). Full-speed adapters require a high-speed hub on this controller.
+The radio must already run its firmware and support BR/EDR Secure Simple
+Pairing. There is no vendor firmware upload or radio power switch.
+
+- One boot-protocol HID keyboard and one boot mouse with three buttons
+  and relative X/Y. No report-mode extensions or wheel.
+- One stereo A2DP sink supporting 48 kHz SBC. Close active playback before
+  connecting. Use **Test sound** or start a new playback client. Taskbar
+  volume and mute apply to the wireless output while connected. A broken
+  connection invalidates that client. Close and reopen playback to use
+  the speakers.
+- No Bluetooth LE, legacy PIN pairing, stored bonds, incoming connections,
+  automatic reconnect, headset microphone, call audio or media keys.
+  Discovery uses device class and fixed profile channels. Devices needing
+  SDP service discovery, additional profiles or vendor commands may fail.
+
+See [Bluetooth implementation and verification limits](audits/bluetooth.md).
+
 ### xHCI input
 
 The `usbxhci` PnP service owns one PCI xHCI function (class `0c0330`)

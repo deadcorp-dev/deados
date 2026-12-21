@@ -247,6 +247,7 @@ pub fn invoke(command: i32) {
         63 => crate::launch("glxgears.exe"),
         64 => crate::computer::explore(),
         65 => crate::camera::open(),
+        66 => crate::bluetooth::open(),
         _ => {}
     }
 }

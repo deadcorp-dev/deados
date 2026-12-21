@@ -13,6 +13,7 @@ extern crate alloc;
 extern crate deados_startup;
 
 mod battery;
+mod bluetooth;
 mod camera;
 mod clock;
 mod computer;
@@ -443,6 +444,7 @@ pub extern "system" fn start() -> ! {
             small_icon: null,
         };
         if RegisterClassExW(&class) == 0
+            || !bluetooth::register(WindowClass { ..class })
             || !camera::register(WindowClass { ..class })
             || !speaker::panel::register(WindowClass { ..class })
             || !network::register(class)
@@ -525,7 +527,7 @@ fn message_loop() -> ! {
                 }
                 -1 => ExitProcess(4),
                 _ => {
-                    if camera::pretranslate(&mut message) || computer::pretranslate(&message) {
+                    if bluetooth::pretranslate(&mut message) || camera::pretranslate(&mut message) || computer::pretranslate(&message) {
                         continue;
                     }
                     TranslateMessage(&message);

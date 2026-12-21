@@ -1,4 +1,6 @@
-//! Polled EHCI input, storage, Ethernet and video. The BSP owns both schedules.
+//! Polled EHCI input, storage, Ethernet, Bluetooth and video. The BSP owns both schedules.
+mod bluetooth;
+mod bulk;
 mod camera;
 mod enumerate;
 mod ethernet;
@@ -47,7 +49,7 @@ const SETUP: usize = CONTROL + 256;
 const DATA: usize = CONTROL + 512;
 const INPUT: usize = CONTROL + 2048;
 const PAYLOAD: usize = 8192;
-const BYTES: usize = ethernet::END;
+const BYTES: usize = bluetooth::END;
 const _: () = {
     assert!(DATA + usb::CONFIG_BYTES <= INPUT);
     assert!(INPUT + 2 * 256 <= PAYLOAD);
@@ -145,6 +147,7 @@ pub(crate) struct Controller {
     hz: u64,
     dma: Dma,
     hot: hotplug::Topology,
+    bluetooth: Option<bluetooth::Port>,
     camera: camera::Camera,
     async_failed: Cell<bool>,
     ethernet: Option<ethernet::Port>,
@@ -219,6 +222,7 @@ impl Controller {
             hz,
             dma,
             hot: hotplug::Topology::default(),
+            bluetooth: None,
             camera: camera::Camera::default(),
             async_failed: Cell::new(false),
             ethernet: None,
@@ -338,9 +342,9 @@ impl Controller {
     }
 
     fn submit(&self, head: usize, last: usize, timeout: u64) -> Result<()> {
-        // Leave Ethernet's two overlays and endpoint toggles intact while
+        // Leave background overlays and endpoint toggles intact while
         // EP0 or a storage transfer temporarily owns ASYNCLISTADDR.
-        if self.ethernet.is_some() {
+        if self.background().is_some() {
             self.stop_async()?;
         }
         self.start_async(head)?;
@@ -354,8 +358,8 @@ impl Controller {
             self.async_failed.set(true);
             return Err("EHCI asynchronous schedule");
         }
-        if self.ethernet.is_some() {
-            self.start_async(ethernet::RX)?;
+        if let Some(background) = self.background() {
+            self.start_async(background)?;
         }
         Ok(())
     }
@@ -382,7 +386,9 @@ impl Controller {
         if len > usb::CONFIG_BYTES
             || usize::from(u16::from_le_bytes([setup[6], setup[7]])) != len
             || (len != 0 && setup[0] & 128 == 0
-                && !matches!(setup, [0x21, 1, 0, 1 | 2, 1, 0, 26, 0]))
+                && !matches!(setup, [0x21, 1, 0, 1 | 2, 1, 0, 26, 0])
+                && !matches!(setup, [0x20, 0, 0, 0, 0, 0, 3..=255, 0]
+                    if usize::from(data[2]) + 3 == len))
         {
             return Err("unsupported control request");
         }

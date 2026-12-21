@@ -77,6 +77,21 @@ impl World {
             );
             return false;
         }
+        // Discard pending pairing, input and media before freezing the BSP.
+        // Never replay reports accumulated behind the sleeping desktop.
+        if self.radio.active() {
+            self.radio.fail();
+            if let Some(stereo) = &mut self.stereo {
+                stereo.update(false);
+            }
+            for (_, host) in self.devices.ehci.iter().flatten() {
+                let hc = host.controller();
+                if hc.radio_id().is_some() {
+                    if hc.reset_radio().is_err() { return false; }
+                    break;
+                }
+            }
+        }
         // A camera must be explicitly restarted after wake.
         for (_, host) in self.devices.ehci.iter().flatten() {
             if host.controller().stop_camera().is_err() {
