@@ -4907,7 +4907,12 @@ targets and automatic generation of compressed mipmaps.
 
 The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records.
-Each stage supports four input registers, four output registers and
+The [graphics register limits](../docs/audits/d3d11.md#graphics-input-and-output-registers)
+depend on the shader model. Vertex inputs, vertex outputs and geometry
+inputs each have 16 registers in SM4.0 and 32 in SM4.1. Geometry
+outputs and pixel inputs have 32 in both models. Pixel shaders can
+write four color registers and depth. SM4.1 also supports coverage.
+Each stage has
 [32 temporary registers](../docs/audits/d3d11.md#larger-graphics-programs).
 The decoder accepts up to 4,096 executable instructions per stage,
 excluding declarations and the final unconditional RET. Scalar and
@@ -5144,7 +5149,7 @@ vertices 1 and 2 of each adjacent line or 0, 2 and 4 of each adjacent
 triangle. A triangle strip with adjacency needs six vertices for its
 first triangle and two more per subsequent triangle. A lone trailing
 vertex cannot change the last triangle's neighbors.
-The assembler accepts up to four attributes across 32 input
+The assembler accepts up to 16 attributes in SM4.0 or 32 in SM4.1 across 32 input
 slots and optional R16_UINT or R32_UINT indices. In strips the all-ones
 index restarts assembly before applying the base vertex. Each instance
 starts a fresh strip. Incomplete primitives at the end of a draw or strip
@@ -5185,7 +5190,7 @@ semantics sharing a vertex input register remain unsupported.
 
 The vertex stage accepts scalar unsigned SV_VertexID and SV_InstanceID
 in the x component of separate input registers. These inputs count toward
-the four-register limit and need no layout elements. A shader using only
+the vertex input limit and need no layout elements. A shader using only
 generated inputs can run with a null layout and no vertex buffers.
 SV_VertexID is the draw-local ordinal for a non-indexed draw and the
 unadjusted index for an indexed draw. SV_InstanceID starts at zero for

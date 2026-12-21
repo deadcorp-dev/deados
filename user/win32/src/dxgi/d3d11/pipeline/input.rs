@@ -1,4 +1,5 @@
 //! D3D11 attribute addressing and primitive assembly.
+use super::program::IO_REGISTERS;
 use super::vertex::Format;
 use core::ops::Range;
 
@@ -20,7 +21,7 @@ pub(super) struct Attribute {
 
 #[derive(Default)]
 pub(super) struct Attributes {
-    pub entries: [Option<Attribute>; 4],
+    pub entries: [Option<Attribute>; IO_REGISTERS],
     next: [u32; SLOTS],
 }
 
@@ -276,7 +277,10 @@ mod tests {
         add(0, 6, 7).unwrap();
         add(3, 54, 3).unwrap();
         add(2, 28, 3).unwrap();
-        assert_eq!(a.entries.map(|e| e.unwrap().offset), [0, 0, 4, 2]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| a.entries[i].unwrap().offset),
+            [0, 0, 4, 2]
+        );
         let mut a = Attributes::default();
         let half = Format::from_dxgi(54).unwrap();
         assert!(a.insert(0, half, 0, 2047, 1, 2).is_none());

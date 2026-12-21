@@ -1,5 +1,5 @@
 //! Immediate context bindings. Applications serialize context commands.
-use super::program::{CBUFFERS, Compute, INPUTS, Program, ShaderError, Signature};
+use super::program::{CBUFFERS, Compute, INPUTS, IO_REGISTERS, Program, ShaderError, Signature};
 use super::*;
 mod address;
 mod dispatch;
@@ -151,7 +151,7 @@ enum Payload {
     Code(Program),
     Stream(Program, stream::Declaration),
     Kernel(Compute),
-    Layout(Signature, [Option<input::Attribute>; 4]),
+    Layout(Signature, [Option<input::Attribute>; IO_REGISTERS]),
 }
 #[repr(C)]
 pub(super) struct ShaderObject {

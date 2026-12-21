@@ -31,7 +31,7 @@ fn line_inputs(
         let w = t * q.inverse;
         w / ((1. - t) * p.inverse + w)
     };
-    interpolate(v[0], v[1], ps.inputs.flat, |i| {
+    interpolate(v[0], v[1], ps.varyings, ps.inputs.flat, |i| {
         let t = ps.interpolation_point(i, center, centroid, sample);
         if ps.screen_linear & (1 << i) != 0 {
             t

@@ -220,6 +220,11 @@ const ICB_VERTEX: &[u8] = include_bytes!(env!("DEADOS_ICB_VERTEX"));
 const ICB_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_ICB_GEOMETRY"));
 const ICB_PIXEL: &[u8] = include_bytes!(env!("DEADOS_ICB_PIXEL"));
 const ICB_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_ICB_COMPUTE"));
+const IO_VERTEX: &[u8] = include_bytes!(env!("DEADOS_IO_VERTEX"));
+const IO_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IO_GEOMETRY"));
+const IO_PIXEL: &[u8] = include_bytes!(env!("DEADOS_IO_PIXEL"));
+const IO_WIDE_VERTEX: &[u8] = include_bytes!(env!("DEADOS_IO_WIDE_VERTEX"));
+const IO_WIDE_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IO_WIDE_GEOMETRY"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -562,6 +567,127 @@ fn validate_container_and_stage() {
             }
         }
     }
+}
+
+#[test]
+fn graphics_registers_link_across_both_shader_models() {
+    let ps = Program::parse_for_level(IO_PIXEL, 0, 0xa000).unwrap();
+    assert_eq!(ps.inputs.flat, 1u32 << 31);
+    assert_eq!(ps.screen_linear, 1u32 << 30);
+    for (level, vertex, geometry, last, expected) in [
+        (0xa000, IO_VERTEX, IO_GEOMETRY, 15, 1 + 15 + 14 + 14 + 15),
+        (
+            0xa100,
+            IO_WIDE_VERTEX,
+            IO_WIDE_GEOMETRY,
+            31,
+            1 + 15 + 29 + 30 + 42,
+        ),
+    ] {
+        let vs = Program::parse_for_level(vertex, 1, level).unwrap();
+        let gs = Program::parse_for_level(geometry, 2, level).unwrap();
+        assert!(gs.inputs.links(&vs.outputs, false));
+        assert!(ps.inputs.links(&gs.outputs, true));
+        assert_eq!(ps.inputs.links(&vs.outputs, false), last == 31);
+        let mut input = ZERO;
+        for (i, v) in input.iter_mut().enumerate() {
+            *v = [i as f32; 4];
+        }
+        let v = vs.run(&input, &ZERO);
+        assert_eq!(v[last], input[last]);
+        let mut calls = 0;
+        gs.run_geometry(
+            &[v; 3],
+            0,
+            &ZERO,
+            &[],
+            |_, _| unreachable!(),
+            |mut triangle| {
+                calls += 1;
+                let r = ps.inputs.flat.trailing_zeros() as usize;
+                let tag = triangle[0][r];
+                triangle[1][r] = [f32::NAN; 4];
+                ps.inputs.apply_flat(&mut triangle);
+                assert_eq!(triangle[1][r], tag);
+                let out = ps.run(&triangle[1], &ZERO);
+                assert!((out[0][2] * 255. - expected as f32).abs() < 0.00002);
+                Some(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+    }
+}
+
+#[test]
+fn stream_output_can_pack_the_last_sixteen_varyings() {
+    let vs = Program::parse(IO_WIDE_VERTEX, 1).unwrap();
+    let entries: [_; 16] = core::array::from_fn(|i| packing::Entry {
+        stream: 0,
+        name: c"TEXCOORD".as_ptr().cast(),
+        index: i as u32 + 15,
+        start: 0,
+        count: 4,
+        slot: 0,
+    });
+    // SAFETY: all entries refer to the same terminated static string.
+    let decl = unsafe { packing::Declaration::resolve(&vs.outputs, &entries, &[], true) }.unwrap();
+    let mut bytes = [0u8; 256];
+    let mut filled = 0;
+    let mut writer = packing::Writer {
+        decl: &decl,
+        targets: [Some((&mut bytes, &mut filled)), None, None, None],
+    };
+    let input = core::array::from_fn(|i| [i as f32; 4]);
+    assert!(writer.primitive(&[vs.run(&input, &ZERO)]));
+    assert_eq!(filled, 256);
+    for (i, word) in bytes.chunks_exact(4).enumerate() {
+        assert_eq!(word, ((16 + i / 4) as f32).to_le_bytes());
+    }
+}
+
+#[test]
+fn high_pixel_inputs_select_their_own_evaluation_points() {
+    // Use centroid on v29 and sample frequency on screen-linear v30.
+    let ps = edit_shader(IO_PIXEL, |code| code[0] = 0x41);
+    let ps = change_word(&ps, &[0x3001062, 0x101042, 29], 0, 0x3001862);
+    let ps = change_word(&ps, &[0x3002062, 0x101012, 30], 0, 0x3003862);
+    let ps = Program::parse(&ps, 0).unwrap();
+    assert!(ps.sample_frequency());
+    assert_eq!(ps.interpolation_point(29, 1, 2, 3), 2);
+    assert_eq!(ps.interpolation_point(30, 1, 2, 3), 3);
+    for r in [1, 5, 6, 15, 31] {
+        assert_eq!(ps.interpolation_point(r, 1, 2, 3), 1);
+    }
+}
+
+#[test]
+fn shader_register_limits_apply_to_signatures_declarations_and_operands() {
+    for (blob, stage) in [(IO_WIDE_VERTEX, 1), (IO_WIDE_GEOMETRY, 2)] {
+        assert!(Program::parse_for_level(blob, stage, 0xa000).is_none());
+        let downlevel = edit_shader(blob, |code| code[0] -= 1);
+        assert!(Program::parse(&downlevel, stage).is_none());
+    }
+    for invalid in [
+        change_word(IO_PIXEL, &[30, 0, 3, 31, 0x80f], 3, 32),
+        change_word(IO_PIXEL, &[0x3000862, 0x101082, 31], 2, 32),
+        change_word(IO_PIXEL, &[0x10103a, 31], 1, 32),
+        change_word(IO_PIXEL, &[0x10103a, 31], 1, 28), // in signature but undeclared
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    let missing = change_word(IO_GEOMETRY, &[0x1020f2, 31, 0x201e46, 0, 15], 1, 30);
+    assert!(Program::parse(&missing, 2).is_none());
+    // Widening the inputs must not expose unboundable color outputs.
+    let target = |r| {
+        let ps = change_word(IO_PIXEL, &[0x20, 0, 0, 3, 0, 15], 1, r);
+        let ps = change_word(&ps, &[0x20, r, 0, 3, 0, 15], 4, r);
+        let ps = change_word(&ps, &[0x1020f2, 0], 1, r);
+        let ps = change_word(&ps, &[0x102042, 0], 1, r);
+        change_word(&ps, &[0x1020b2, 0], 1, r)
+    };
+    assert!(Program::parse(&target(3), 0).is_some());
+    assert!(Program::parse(&target(4), 0).is_none());
 }
 
 #[test]
@@ -1556,12 +1682,13 @@ fn vertex_fetch_uses_the_instance_record_and_the_attribute_width() {
 #[test]
 fn vertex_input_declarations_respect_short_float_signatures() {
     let vs = Program::parse_for_level(VF_SHORT, 1, 0xa000).unwrap();
-    let input = [
+    let mut input = ZERO;
+    input[..4].copy_from_slice(&[
         [0.25, 0.5, 0.75, 4.],
         [-0.5, 0.25, 3., 4.],
         [1., 2., 3., 4.],
         [0.5, 1., 0., 1.],
-    ];
+    ]);
     let out = vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!());
     assert_eq!(out[0], [-0.25, 0.75, 0.75, 1.]);
     assert_eq!(out[1], input[3]);
@@ -4952,7 +5079,7 @@ fn discard_uses_raw_scalar_bits_and_keeps_helper_lanes() {
     assert_eq!(out.discarded, [true, false, true, true]);
     assert_eq!(out.registers[1][0], [1., 1., 0., 1.]);
     let ps = Program::parse(DISCARD_ONLY, 0).unwrap();
-    assert!(ps.may_discard && ps.outputs.values == [None; 4]);
+    assert!(ps.may_discard && ps.outputs.values.iter().all(Option::is_none));
 }
 
 #[test]

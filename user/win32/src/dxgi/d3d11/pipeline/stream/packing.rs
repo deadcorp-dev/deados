@@ -1,5 +1,5 @@
 //! Resolve Shader Model 4 output signatures and pack whole primitives.
-use super::program::{Registers, Signature};
+use super::program::{IO_REGISTERS, Registers, Signature};
 
 #[repr(C)]
 pub(crate) struct Entry {
@@ -16,8 +16,6 @@ const _: () = {
     assert!(core::mem::offset_of!(Entry, slot) == 22);
 };
 
-// Each of the four supported shader outputs has four lanes. Components
-// cannot overlap, so even a declaration with gaps needs at most 16 moves.
 #[derive(Clone, Copy, Default)]
 struct Move {
     slot: u8,
@@ -26,10 +24,10 @@ struct Move {
     lane: u8,
 }
 
-#[derive(Default)]
 pub(crate) struct Declaration {
     pub(super) strides: [usize; 4],
-    moves: [Move; 16],
+    // SM4 stream output is limited to 64 components per vertex.
+    moves: [Move; 64],
     count: usize,
     pub passthrough: bool,
 }
@@ -44,9 +42,11 @@ impl Declaration {
     ) -> Option<Self> {
         let mut result = Self {
             passthrough,
-            ..Self::default()
+            strides: [0; 4],
+            moves: [Move::default(); 64],
+            count: 0,
         };
-        let mut used = [0u8; 4];
+        let mut used = [0u8; IO_REGISTERS];
         let mut fields = [0; 4];
         for entry in entries {
             let slot = entry.slot as usize;
@@ -82,7 +82,7 @@ impl Declaration {
                     return None;
                 }
                 used[reg] |= 1 << lane;
-                result.moves[result.count] = Move {
+                *result.moves.get_mut(result.count)? = Move {
                     slot: entry.slot,
                     offset: offset as u8 + 4 * k,
                     register: reg as u8,

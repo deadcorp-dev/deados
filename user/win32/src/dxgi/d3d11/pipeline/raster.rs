@@ -173,7 +173,9 @@ pub(super) unsafe fn draw(
         let vertex_inputs = StageInputs::prepare(s, vs, 1)?;
         let attributes = match s.layout.0.as_ref().map(|layout| &layout.payload) {
             Some(Payload::Layout(inputs, attributes)) if *inputs == vs.inputs => attributes,
-            None if vs.inputs.values.iter().flatten().all(|s| s.system != 0) => &[None; 4],
+            None if vs.inputs.values.iter().flatten().all(|s| s.system != 0) => {
+                &[None; IO_REGISTERS]
+            }
             _ => return None,
         };
         let (gs, stream) = match s.shaders[2].0.as_ref().map(|shader| &shader.payload) {
@@ -206,7 +208,7 @@ pub(super) unsafe fn draw(
         };
         // Several shader inputs can share one immutable buffer, even
         // through different slots or alongside an index stream.
-        let mut sources = [None; 4];
+        let mut sources = [None; IO_REGISTERS];
         for (src, attr) in sources.iter_mut().zip(attributes) {
             if let Some(attr) = attr {
                 let stream = s.streams.get(attr.slot)?;
@@ -552,15 +554,35 @@ fn set_positions(
     }
 }
 
-fn interpolate(a: &Registers, b: &Registers, flat: u8, weight: impl Fn(usize) -> f32) -> Registers {
-    core::array::from_fn(|i| {
-        // Even a zero weight can alter integer bits that encode a NaN.
-        if flat & (1 << i) != 0 {
-            return a[i];
+fn active_registers(mut mask: u32) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
         }
-        let t = weight(i);
-        core::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j]))
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(i)
     })
+}
+
+fn interpolate(
+    a: &Registers,
+    b: &Registers,
+    active: u32,
+    flat: u32,
+    weight: impl Fn(usize) -> f32,
+) -> Registers {
+    let mut result = ZERO;
+    for i in active_registers(active) {
+        // Even a zero weight can alter integer bits that encode a NaN.
+        result[i] = if flat & (1 << i) != 0 {
+            a[i]
+        } else {
+            let t = weight(i);
+            core::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j]))
+        };
+    }
+    result
 }
 
 fn edge(a: Point, b: Point, p: Point) -> i64 {
@@ -578,7 +600,8 @@ impl Raster<'_> {
         let wa = a[self.position][3];
         let wb = b[self.position][3];
         let flat = self.ps.map_or(0, |ps| ps.inputs.flat);
-        interpolate(a, b, flat, |i| {
+        let active = self.ps.map_or(0, |ps| ps.varyings) | (1 << self.position);
+        interpolate(a, b, active, flat, |i| {
             // The position register still holds homogeneous coordinates.
             if i != self.position && linear & (1 << i) != 0 {
                 t * wb / (wa + t * (wb - wa))
@@ -894,11 +917,11 @@ impl Raster<'_> {
                         let e = edges[lane];
                         let center = [0, 1, 2].map(|i| e[i] as f32 * inverse[i]);
                         let mut input = ZERO;
-                        for (i, reg) in input.iter_mut().enumerate() {
+                        for i in active_registers(ps.varyings) {
+                            let reg = &mut input[i];
                             if ps.inputs.flat & (1 << i) != 0 {
                                 *reg = v[0][i];
-                            } else if ps.inputs.values[i].is_some() && ps.pixel_position != Some(i)
-                            {
+                            } else {
                                 let linear = ps.screen_linear & (1 << i) != 0;
                                 let [sx, sy] =
                                     ps.interpolation_point(i, [0; 2], centroids[lane], sample);

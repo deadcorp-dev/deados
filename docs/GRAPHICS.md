@@ -142,7 +142,9 @@ Gen6 tiles.
    covers matrix arrays, geometry lookups and per-pixel branches.
    The [embedded array tests](audits/d3d11.md#immediate-constant-buffers)
    cover lookups in tables stored with graphics and compute shaders.
-   Expand the input and output register counts and format support.
+   The [graphics register tests](audits/d3d11.md#graphics-input-and-output-registers)
+   cover 16 and 32 vertex inputs and up to 32 registers between stages.
+   Expand color output from four to eight targets and extend format support.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

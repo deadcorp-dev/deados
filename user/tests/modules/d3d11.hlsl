@@ -1835,3 +1835,58 @@ float4 icbPixel(Varyings v) : SV_Target {
     [branch] if (asuint(colors[i].w)) blue+=97;
     return float4(0,0,blue/255,1);
 }
+
+// SM4.0 can expand 16 vertex registers to 32 at the geometry stage.
+// SM4.1 permits the same wide signature through the whole pipeline.
+struct IoShort {
+    float4 position : SV_Position;
+    float4 data[15] : TEXCOORD0;
+};
+struct IoWide {
+    float4 position : SV_Position;
+    float4 data[29] : TEXCOORD0;
+    noperspective float4 screen : TEXCOORD29;
+    nointerpolation float4 tag : TEXCOORD30;
+};
+
+IoShort ioVertex(float4 position : POSITION, float4 data[15] : TEXCOORD0) {
+    IoShort o;
+    o.position=position*scale+offset;
+    o.data=data;
+    return o;
+}
+
+[maxvertexcount(3)]
+void ioGeometry(triangle IoShort p[3],inout TriangleStream<IoWide> stream) {
+    [unroll] for (int i=0;i<3;++i) {
+        IoWide o;
+        o.position=p[i].position;
+        [unroll] for (int j=0;j<29;++j) o.data[j]=p[i].data[j%15];
+        o.screen=p[i].data[13];
+        o.tag=p[i].data[14];
+        stream.Append(o);
+    }
+}
+
+IoWide ioWideVertex(float4 position : POSITION, float4 data[31] : TEXCOORD0) {
+    IoWide o;
+    o.position=position*scale+offset;
+    [unroll] for (int j=0;j<29;++j) o.data[j]=data[j];
+    o.screen=data[29];
+    o.tag=data[30];
+    return o;
+}
+
+[maxvertexcount(3)]
+void ioWideGeometry(triangle IoWide p[3],inout TriangleStream<IoWide> stream) {
+    [unroll] for (int i=0;i<3;++i) {
+        IoWide o=p[i];
+        o.tag.w+=11;
+        stream.Append(o);
+    }
+}
+
+float4 ioPixel(IoWide v) : SV_Target {
+    float blue=v.data[0].x+v.data[14].y+v.data[28].z+v.screen.x+v.tag.w;
+    return float4(0,0,blue/255,1);
+}

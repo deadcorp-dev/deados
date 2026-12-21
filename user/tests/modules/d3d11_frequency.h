@@ -29,6 +29,7 @@ static void ten(ID3D10Device *d,bool newer) {
     graphics_constants::ten(d);
     indexed_constants::ten(d);
     immediate_constants::ten(d);
+    wide_registers::ten(d,newer);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);

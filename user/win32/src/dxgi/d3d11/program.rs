@@ -207,8 +207,13 @@ fn dimensions(size: Vector, mode: u8) -> Vector {
     }
 }
 
-pub(super) type Registers = [Vector; 4];
-pub(super) const ZERO: Registers = [[0.; 4]; 4];
+// VS input/output and GS input expand from 16 to 32 at SM4.1. GS output
+// and PS input already have 32 registers at SM4.0. Color output remains
+// bounded by the number of render targets the merger can bind.
+pub(super) const IO_REGISTERS: usize = 32;
+const COLOR_REGISTERS: usize = 4;
+pub(super) type Registers = [Vector; IO_REGISTERS];
+pub(super) const ZERO: Registers = [[0.; 4]; IO_REGISTERS];
 
 // A graphics constant operand fits in Source::index. Its upper four bits
 // select the buffer and the low twelve select a 16-byte vector.
@@ -232,7 +237,7 @@ impl ConstantSource for ConstantBuffers<'_> {
 }
 
 // The standalone shader comparisons supply only a small b0.
-impl ConstantSource for Registers {
+impl<const N: usize> ConstantSource for [Vector; N] {
     fn constant(&self, address: u16) -> Vector {
         self.get(address as usize).copied().unwrap_or([0.; 4])
     }
@@ -282,16 +287,17 @@ impl Channel {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct Signature {
     // Keep the first field of each register directly accessible to the
     // input assembler and rasterizer. Between stages, up to three more
     // semantics can share its remaining components.
-    pub values: [Option<Semantic>; 4],
-    packed: [[Option<Semantic>; 3]; 4],
+    pub values: [Option<Semantic>; IO_REGISTERS],
+    // Most signatures have no extra fields. Store only the ones present.
+    packed: Vec<(usize, Semantic)>,
     // One bit per PS register containing ordinary constant-interpolation
     // fields. Rasterizer-generated channels are written separately.
-    pub flat: u8,
+    pub flat: u32,
     pub layer: Option<Channel>,
     pub viewport: Option<Channel>,
     // The GS reads a dedicated vPrim register. Its output and the PS
@@ -309,13 +315,15 @@ pub(super) struct Signature {
 
 impl Signature {
     fn fields(&self, reg: usize) -> impl Iterator<Item = &Semantic> {
-        self.values[reg]
-            .iter()
-            .chain(self.packed[reg].iter().flatten())
+        self.values[reg].iter().chain(
+            self.packed
+                .iter()
+                .filter_map(move |(r, s)| (*r == reg).then_some(s)),
+        )
     }
 
     fn field(&self, name: [u8; 32], index: u32) -> Option<(usize, &Semantic)> {
-        (0..4).find_map(|reg| {
+        (0..IO_REGISTERS).find_map(|reg| {
             self.fields(reg)
                 .find(|s| s.name == name && s.index == index)
                 .map(|s| (reg, s))
@@ -346,13 +354,13 @@ impl Signature {
         (self.layer.is_none() || self.layer == outputs.layer)
             && (self.viewport.is_none() || self.viewport == outputs.viewport)
             && (!from_geometry || self.primitive.is_none() || self.primitive == outputs.primitive)
-            && (0..4).all(|reg| {
+            && (0..IO_REGISTERS).all(|reg| {
                 self.fields(reg)
                     .all(|input| outputs.fields(reg).any(|o| o == input))
             })
     }
 
-    fn masks(&self) -> [u8; 4] {
+    fn masks(&self) -> [u8; IO_REGISTERS] {
         let mut masks = core::array::from_fn(|r| self.fields(r).fold(0, |m, s| m | s.mask));
         for c in [self.layer, self.viewport, self.primitive]
             .into_iter()
@@ -483,7 +491,7 @@ const _: () = assert!(CONSTANT_VECTORS + CODE_LIMIT * 3 < u16::MAX as usize);
 struct Writes {
     temps: [u8; TEMP_LIMIT],
     varying: [u8; TEMP_LIMIT],
-    outputs: [u8; 4],
+    outputs: [u8; IO_REGISTERS],
     coverage: bool,
     depth: bool,
     emitted: u32,
@@ -584,9 +592,11 @@ pub(super) struct Program {
     pub may_discard: bool,
     // A bit per input register. Perspective correction is independent
     // of the evaluation point (center, centroid or sample).
-    pub sample_varyings: u8,
-    pub centroid_varyings: u8,
-    pub screen_linear: u8,
+    pub sample_varyings: u32,
+    pub centroid_varyings: u32,
+    pub screen_linear: u32,
+    // Ordinary PS inputs actually read, excluding unused signature fields.
+    pub varyings: u32,
     // Only a declared pixel input needs the rasterizer's screen-space
     // position. FXC can keep an unused SV_Position in the signature.
     pub pixel_position: Option<usize>,
@@ -613,12 +623,23 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
+fn signature(
+    data: &[u8],
+    stage: u8,
+    input: bool,
+    model: u32,
+    error: &mut ShaderError,
+) -> Option<Signature> {
+    let limit = match (stage, input, model) {
+        (0, false, _) => COLOR_REGISTERS,
+        (1, _, 0x40) | (2, true, 0x40) => 16,
+        _ => IO_REGISTERS,
+    };
     let mut result = Signature::default();
-    let mut occupied = [0u8; 4];
+    let mut occupied = [0u8; IO_REGISTERS];
     let count = word(data, 0)? as usize;
     // At most one field per lane, plus vPrim or the two scalar PS outputs.
-    if count > occupied.len() * 4 + 2 || word(data, 4)? != 8 {
+    if count > limit * 4 + 2 || word(data, 4)? != 8 {
         return None;
     }
     for i in 0..count {
@@ -683,7 +704,7 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             *present = true;
             continue;
         }
-        let used = occupied.get_mut(reg)?;
+        let used = occupied[..limit].get_mut(reg)?;
         let scalar: Option<&[u8]> = match (stage, input, sem.system) {
             (1, true, VERTEX_ID) => Some(b"SV_VERTEXID"),
             (1, true, INSTANCE_ID) => Some(b"SV_INSTANCEID"),
@@ -761,7 +782,12 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             if result.values[reg].is_none() {
                 result.values[reg] = Some(sem);
             } else {
-                *result.packed[reg].iter_mut().find(|s| s.is_none())? = Some(sem);
+                // Disjoint, nonempty masks bound the total to four fields per register.
+                if result.packed.try_reserve(1).is_err() {
+                    *error = ShaderError::Memory;
+                    return None;
+                }
+                result.packed.push((reg, sem));
             }
         }
     }
@@ -839,7 +865,7 @@ impl<'a> Tokens<'a> {
     }
     fn register(&mut self) -> Option<usize> {
         let i = self.next()? as usize;
-        (i < 4).then_some(i)
+        (i < IO_REGISTERS).then_some(i)
     }
 
     fn declare_constants(&mut self, constants: &mut [usize; CBUFFERS]) -> Option<usize> {
@@ -936,7 +962,7 @@ impl<'a> Tokens<'a> {
     fn scalar_source(
         &mut self,
         input_vertices: usize,
-        input: &[u8; 4],
+        input: &[u8; IO_REGISTERS],
         temps: &[u8],
         constants: &ConstantDeclarations,
         literals: &mut Vec<Vector>,
@@ -990,11 +1016,12 @@ impl<'a> Tokens<'a> {
     }
 }
 
-fn container(
-    blob: &[u8],
+fn container<'a>(
+    blob: &'a [u8],
     stage: u8,
     level: u32,
-) -> Option<(Signature, Signature, Tokens<'_>, u32)> {
+    error: &mut ShaderError,
+) -> Option<(Signature, Signature, Tokens<'a>, u32)> {
     if blob.get(..4)? != b"DXBC" || word(blob, 20)? != 1 || word(blob, 24)? as usize != blob.len() {
         return None;
     }
@@ -1014,8 +1041,8 @@ fn container(
         ranges[i] = (at, end);
         let data = blob.get(at + 8..end)?;
         match &blob[at..at + 4] {
-            b"ISGN" if inputs.is_none() => inputs = Some(signature(data, stage, true)?),
-            b"OSGN" if outputs.is_none() => outputs = Some(signature(data, stage, false)?),
+            b"ISGN" if inputs.is_none() => inputs = Some(data),
+            b"OSGN" if outputs.is_none() => outputs = Some(data),
             b"SHDR" if stage != 5 && code.is_none() => code = Some(data),
             b"SHEX" if stage == 5 && code.is_none() => code = Some(data),
             b"RDEF" | b"STAT" | b"SDBG" | b"SPDB" => {}
@@ -1034,7 +1061,10 @@ fn container(
     {
         return None;
     }
-    Some((inputs?, outputs?, stream, version & 0xffff))
+    let model = version & 0xffff;
+    let inputs = signature(inputs?, stage, true, model, error)?;
+    let outputs = signature(outputs?, stage, false, model, error)?;
+    Some((inputs, outputs, stream, model))
 }
 
 impl Program {
@@ -1134,7 +1164,7 @@ impl Program {
         if stage > 2 {
             return None;
         }
-        let (inputs, outputs, mut stream, model) = container(blob, stage, level)?;
+        let (inputs, outputs, mut stream, model) = container(blob, stage, level, error)?;
         if (inputs.sample.is_some() || outputs.coverage) && model != 0x41 {
             return None;
         }
@@ -1173,9 +1203,9 @@ impl Program {
             }
         }
 
-        let mut input = [0u8; 4];
-        let mut interpolation = [0; 4];
-        let mut output = [0u8; 4];
+        let mut input = [0u8; IO_REGISTERS];
+        let mut interpolation = [0; IO_REGISTERS];
+        let mut output = [0u8; IO_REGISTERS];
         let mut writes = Writes::default();
         let mut constants = ConstantDeclarations::default();
         let mut vprim_declared = false;
@@ -1347,7 +1377,7 @@ impl Program {
                     }
                 }
                 95 if geometry && args.0.len() == 4 => {
-                    if args.next()? != 0xb000 || !inputs.vprim || vprim_declared {
+                    if args.next()? != 0xb000 || !program.inputs.vprim || vprim_declared {
                         return None;
                     }
                     vprim_declared = true;
@@ -1391,7 +1421,7 @@ impl Program {
                         }
                         has_emit |= !writes.stopped;
                         writes.emitted += 1;
-                        writes.outputs = [0; 4];
+                        writes.outputs = [0; IO_REGISTERS];
                     }
                 }
                 96 if vertex => {
@@ -1431,6 +1461,9 @@ impl Program {
                     }
                     input[r] |= mask;
                     interpolation[r] = flags;
+                    if !vertex {
+                        program.varyings |= 1 << r;
+                    }
                     if flags == 1 {
                         program.inputs.flat |= 1 << r;
                     }
@@ -1548,7 +1581,7 @@ impl Program {
                     varying_flow = true;
                     if geometry {
                         // EMIT invalidates outputs on the next iteration.
-                        writes.outputs = [0; 4];
+                        writes.outputs = [0; IO_REGISTERS];
                     }
                 }
                 22 => {
@@ -1700,7 +1733,7 @@ impl Program {
                             && !program.may_discard
                             && !program.outputs.coverage
                             && !program.outputs.depth
-                            && required == [0; 4]
+                            && required == [0; IO_REGISTERS]
                         || geometry
                             && (!has_emit
                                 || array_vertices != 0 && array_vertices != program.input_vertices)
@@ -2506,7 +2539,7 @@ impl Program {
         let mut small;
         let mut wide;
         let mut temps: [&mut [Vector]; N] = if self.temps <= 4 {
-            small = [ZERO; N];
+            small = [[[0.; 4]; 4]; N];
             small.each_mut().map(|file| file.as_mut_slice())
         } else {
             wide = [[[0.; 4]; TEMP_LIMIT]; N];
