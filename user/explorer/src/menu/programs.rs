@@ -28,8 +28,8 @@ const fn folder(label: &'static str, children: &'static [usize]) -> Row {
     }
 }
 
-const TOP: &[usize] = &[0, 1, 2, 3, 4];
-const ROWS: [Row; 10] = [
+const TOP: &[usize] = &[0, 1, 2, 10, 3, 4];
+const ROWS: [Row; 11] = [
     folder("&Accessories", &[5, 6, 7]),
     folder("&Games", &[8, 9]),
     shortcut("&Device Manager", &DEVICES, 5),
@@ -40,6 +40,7 @@ const ROWS: [Row; 10] = [
     shortcut("&Notepad", &NOTEPAD, 60),
     shortcut("&Gears", &GEARS, 63),
     shortcut("&Minefield", &MINEFIELD, 62),
+    shortcut("&File Explorer", &FOLDER, 64),
 ];
 
 // Item data is a bounded index. The persistent Start menu owns each

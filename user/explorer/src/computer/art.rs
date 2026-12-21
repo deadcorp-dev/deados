@@ -21,54 +21,122 @@ const RED: u32 = 0xdb2821;
 const GOLD: u32 = 0xe6a638;
 const CREAM: u32 = 0xffea9c;
 
-pub(super) fn caption(w: Handle, bin: bool) {
-    if bin {
-        gui::caption_icon(
-            w,
-            &[
-                "                ",
-                " kkkkkkkkkkkkkk ",
-                " kwwwwwwwwwwwwk ",
-                " kggggggggggggk ",
-                "  kwggggggggsk  ",
-                "  kwggwwwgggsk  ",
-                "  kwgwbbbwggsk  ",
-                "   kwggbbwggk   ",
-                "   kwgbgbggsk   ",
-                "   kwgbbbwgsk   ",
-                "   kwggwwggsk   ",
-                "    kwggggsk    ",
-                "    kwggggsk    ",
-                "    kssssssk    ",
-                "     kkkkkk     ",
-                "                ",
-            ],
-            &[(b'k', K), (b'w', W), (b'g', S), (b'b', 0x15862e), (b's', G)],
-        );
-        return;
+static BIN_SMALL: branding::program::Art = branding::program::Art {
+    rows: [
+        "                ",
+        " kkkkkkkkkkkkkk ",
+        " kwwwwwwwwwwwwk ",
+        " kggggggggggggk ",
+        "  kwggggggggsk  ",
+        "  kwggwwwgggsk  ",
+        "  kwgwbbbwggsk  ",
+        "   kwggbbwggk   ",
+        "   kwgbgbggsk   ",
+        "   kwgbbbwgsk   ",
+        "   kwggwwggsk   ",
+        "    kwggggsk    ",
+        "    kwggggsk    ",
+        "    kssssssk    ",
+        "     kkkkkk     ",
+        "                ",
+    ],
+    palette: &[(b'k', K), (b'w', W), (b'g', S), (b'b', 0x15862e), (b's', G)],
+};
+static PC_SMALL: branding::program::Art = branding::program::Art {
+    rows: [
+        "  kkkkkkkkkkk   ",
+        "  kwwwwwwwwgk   ",
+        "  kwkkkkkkkgk   ",
+        "  kwkbbbbskgk   ",
+        "  kwkbbbsskgk   ",
+        "  kwkbbssskgk   ",
+        "  kwkbsssskgk   ",
+        "  kwkkkkkkkgk   ",
+        "  kwwwwwwgggk   ",
+        "  kkkkkkkkkkk   ",
+        "    kwwwwgk     ",
+        " kkkkkkkkkkkkkk ",
+        " kwwwwwwwwwwwgk ",
+        " kwgkkkkggggbgk ",
+        " kggggggggggggk ",
+        " kkkkkkkkkkkkkk ",
+    ],
+    palette: &[(b'k', K), (b'w', W), (b'g', S), (b'b', BLUE), (b's', SKY)],
+};
+static DISK_SMALL: branding::program::Art = branding::program::Art {
+    rows: [
+        "................",
+        "................",
+        "................",
+        "...kkkkkkkkkk...",
+        "...kwwwwwwwwk...",
+        "..kwggggggggwk..",
+        "..kwggggggggwk..",
+        ".kwggggggggggwk.",
+        ".kwwwwwwwwwwwwk.",
+        "kkkkkkkkkkkkkkkk",
+        "kwwwwwwwwwwwwwsk",
+        "kgskkkkkkkggbbsk",
+        "kgggggggggggggsk",
+        "kssssssssssssssk",
+        "kkkkkkkkkkkkkkkk",
+        "................",
+    ],
+    palette: &[(b'k', K), (b'w', W), (b'g', S), (b'b', 0x15862e), (b's', G)],
+};
+
+const SMALL: [(u16, &branding::program::Art); 4] = [
+    (COMPUTER, &PC_SMALL),
+    (DRIVE, &DISK_SMALL),
+    (FOLDER, &branding::program::FOLDER),
+    (BIN_ICON, &BIN_SMALL),
+];
+
+pub(super) fn small_index(kind: u16) -> i32 {
+    SMALL.iter().position(|(id, _)| *id == kind).unwrap_or(0) as i32
+}
+
+pub(super) fn caption(w: Handle, kind: u16) {
+    let icon = SMALL[small_index(kind) as usize].1;
+    gui::caption_icon(w, &icon.rows, icon.palette);
+}
+
+pub(super) fn small(dc: Handle, kind: u16, x: i32, y: i32) {
+    let icon = SMALL[small_index(kind) as usize].1;
+    let face = branding::dib_pixel(unsafe { GetSysColor(15) });
+    crate::desktop::blit(dc, x, y, 16, 16, &icon.pixels(face));
+}
+
+pub(super) fn tree_images() -> Handle {
+    unsafe {
+        let width = 16 * SMALL.len();
+        let info = BitmapInfoHeader::top_down_32(width as i32, 16);
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() {
+            return null_mut();
+        }
+        if bits.is_null() {
+            DeleteObject(bitmap);
+            return null_mut();
+        }
+        // The 32-bit top-down strip has exactly width pixels per scanline.
+        let strip = core::slice::from_raw_parts_mut(bits.cast::<u32>(), width * 16);
+        for (i, (_, icon)) in SMALL.iter().enumerate() {
+            let pixels = icon.pixels(0xff00ff);
+            for (dest, src) in strip.chunks_exact_mut(width).zip(pixels.chunks_exact(16)) {
+                dest[i * 16..][..16].copy_from_slice(src);
+            }
+        }
+        let list = ImageList_Create(16, 16, 0x21, SMALL.len() as i32, 1);
+        let copied = !list.is_null() && ImageList_AddMasked(list, bitmap, 0xff00ff) == 0;
+        DeleteObject(bitmap);
+        if !list.is_null() && !copied {
+            ImageList_Destroy(list);
+            return null_mut();
+        }
+        list
     }
-    gui::caption_icon(
-        w,
-        &[
-            "  kkkkkkkkkkk   ",
-            "  kwwwwwwwwgk   ",
-            "  kwkkkkkkkgk   ",
-            "  kwkbbbbskgk   ",
-            "  kwkbbbsskgk   ",
-            "  kwkbbssskgk   ",
-            "  kwkbsssskgk   ",
-            "  kwkkkkkkkgk   ",
-            "  kwwwwwwgggk   ",
-            "  kkkkkkkkkkk   ",
-            "    kwwwwgk     ",
-            " kkkkkkkkkkkkkk ",
-            " kwwwwwwwwwwwgk ",
-            " kwgkkkkggggbgk ",
-            " kggggggggggggk ",
-            " kkkkkkkkkkkkkk ",
-        ],
-        &[(b'k', K), (b'w', W), (b'g', S), (b'b', BLUE), (b's', SKY)],
-    );
 }
 
 struct Art([u32; 1024]);
@@ -204,6 +272,31 @@ impl Art {
                 }
             }
             BACK | FORWARD | UP => self.arrow(kind),
+            FOLDERS => {
+                self.folder(2, 2, 15, 13);
+                self.folder(6, 8, 16, 13);
+                self.rect(2, 16, 1, 3, G);
+                self.rect(2, 18, 3, 1, G);
+            }
+            FIND => {
+                for i in 0..10 {
+                    self.rect(11 + i, 12 + i, 4, 2, K);
+                    self.rect(11 + i, 12 + i, 2, 1, G);
+                }
+                for y in -7i32..=7 {
+                    for x in -7i32..=7 {
+                        let c = match x * x + y * y {
+                            0..=26 if x + y < -3 => W,
+                            0..=26 => 0xb9e8ff,
+                            27..=38 => BLUE,
+                            39..=48 => S,
+                            49..=55 => K,
+                            _ => continue,
+                        };
+                        self.rect(9 + x, 9 + y, 1, 1, c);
+                    }
+                }
+            }
             RESTORE => {
                 self.arrow(BACK);
                 self.folder(10, 12, 13, 10);

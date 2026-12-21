@@ -108,6 +108,7 @@ pub const TVIF_SELECTEDIMAGE: u32 = 0x20;
 pub const TVIF_CHILDREN: u32 = 0x40;
 pub const TVIS_SELECTED: u32 = 2;
 pub const TVIS_EXPANDED: u32 = 0x20;
+pub const TVIS_EXPANDEDONCE: u32 = 0x40;
 pub const TVI_ROOT: isize = -0x10000;
 pub const TVI_FIRST: isize = -0xffff;
 pub const TVI_LAST: isize = -0xfffe;
@@ -120,6 +121,7 @@ pub const TVM_SETIMAGELIST: u32 = 0x1109;
 pub const TVM_GETNEXTITEM: u32 = 0x110a;
 pub const TVM_SELECTITEM: u32 = 0x110b;
 pub const TVM_GETITEMW: u32 = 0x113e;
+pub const TVM_SETITEMW: u32 = 0x113f;
 pub const TVM_ENSUREVISIBLE: u32 = 0x1114;
 pub const TVGN_ROOT: usize = 0;
 pub const TVGN_NEXT: usize = 1;
@@ -135,6 +137,8 @@ pub const TVE_EXPAND: usize = 2;
 pub const TVE_TOGGLE: usize = 3;
 pub const TVN_SELCHANGINGW: u32 = (-450i32) as u32;
 pub const TVN_SELCHANGEDW: u32 = (-451i32) as u32;
+pub const TVN_ITEMEXPANDINGW: u32 = (-454i32) as u32;
+pub const TVN_ITEMEXPANDEDW: u32 = (-455i32) as u32;
 #[link(name = "comctl32", kind = "raw-dylib")]
 unsafe extern "system" {
     pub fn ImageList_LoadImageW(
@@ -147,6 +151,8 @@ unsafe extern "system" {
         flags: u32,
     ) -> Handle;
     pub fn ImageList_Destroy(list: Handle) -> i32;
+    pub fn ImageList_Create(cx: i32, cy: i32, flags: u32, initial: i32, grow: i32) -> Handle;
+    pub fn ImageList_AddMasked(list: Handle, bitmap: Handle, mask: u32) -> i32;
     pub fn ImageList_GetImageCount(list: Handle) -> i32;
     pub fn ImageList_Draw(list: Handle, index: i32, dc: Handle, x: i32, y: i32, style: u32) -> i32;
 }

@@ -8,8 +8,9 @@ use win32::{runtime::wide, *};
 
 const WIDTH: i32 = 96;
 const ROW: i32 = 76;
-const ITEMS: [(Icon, &str); 5] = [
+const ITEMS: [(Icon, &str); 6] = [
     (Icon::Computer, "My Computer"),
+    (Icon::Documents, "My Documents"),
     (Icon::Network, "My Network Places"),
     (Icon::RecycleBin, "Recycle Bin"),
     (Icon::CommandPrompt, "Command Prompt"),
@@ -252,6 +253,10 @@ unsafe fn open(window: Handle, item: usize) {
         let text = match ITEMS[item].0 {
             Icon::Computer => {
                 crate::computer::open();
+                return;
+            }
+            Icon::Documents => {
+                crate::computer::open_documents();
                 return;
             }
             Icon::Network => "Network browsing is not implemented yet.",

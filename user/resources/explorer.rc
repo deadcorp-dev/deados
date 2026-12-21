@@ -24,7 +24,7 @@ BEGIN
     POPUP "Start Context"
     BEGIN
         MENUITEM "&Open", 16
-        MENUITEM "E&xplore", 17, GRAYED
+        MENUITEM "E&xplore", 17
         MENUITEM SEPARATOR
         MENUITEM "P&roperties", 7, GRAYED
     END
@@ -43,6 +43,7 @@ BEGIN
     POPUP "My Computer"
     BEGIN
         MENUITEM "&Open", 46
+        MENUITEM "E&xplore", 17
         MENUITEM SEPARATOR
         MENUITEM "P&roperties", 47
     END

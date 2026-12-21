@@ -19,9 +19,11 @@ const ADDRESS: u16 = 101;
 const UP: u16 = 102;
 const GO: u16 = 103;
 const LIST: u16 = 104;
+const TREE: u16 = 105;
 mod art;
 mod commands;
 mod drag;
+mod folders;
 mod operations;
 mod progress;
 mod properties;
@@ -56,6 +58,12 @@ const HIDDEN: u16 = 127;
 const DESCENDING: u16 = 128;
 const SORT_FIRST: u16 = 130;
 const SORT_LAST: u16 = SORT_FIRST + 4;
+const FOLDERS: u16 = 135;
+const HIDE_PANE: u16 = 136;
+const DOCUMENTS: u16 = 137;
+const FIND: u16 = 138;
+const NEW_WINDOW: u16 = 139;
+const LOCATIONS: u16 = 140;
 const SELECTION_CHANGED: u32 = 0x8001;
 
 #[derive(Clone)]
@@ -104,6 +112,13 @@ struct Transfer {
 
 #[derive(Default)]
 struct Browser {
+    folders: bool,
+    pane: Option<folders::Pane>,
+    images: Handle,
+    pane_width: i32,
+    splitter: Option<i32>,
+    previous_cursor: Option<Handle>,
+    finding: bool,
     // The keyboard cursor may be outside the selection after Ctrl+click.
     chosen: Option<usize>,
     anchor: Option<usize>,
@@ -153,7 +168,30 @@ impl Browser {
 
 static mut WINDOW: Handle = null_mut();
 static mut REGISTERED: bool = false;
+static mut STANDALONE: bool = false;
 static mut STATE: Option<Browser> = None;
+
+fn documents(create: bool) -> Result<String, u32> {
+    let mut buffer = [0; 260];
+    // CSIDL_PERSONAL. Only an explicit Open request creates a missing folder.
+    let id = 5 | if create { 0x8000 } else { 0 };
+    let hr =
+        unsafe { shell32::SHGetFolderPathW(null_mut(), id, null_mut(), 0, buffer.as_mut_ptr()) };
+    if hr == 0 {
+        Ok(string(&buffer))
+    } else {
+        Err(if hr == 1 { 3 } else { hr as u32 & 0xffff })
+    }
+}
+
+fn location_icon(path: Option<&str>) -> u16 {
+    match path {
+        None => art::COMPUTER,
+        Some(recycle::LOCATION) => art::BIN_ICON,
+        Some(path) if path.len() == 3 => art::DRIVE,
+        _ => art::FOLDER,
+    }
+}
 
 fn drives() -> Vec<Row> {
     let mask = unsafe { GetLogicalDrives() };
@@ -377,6 +415,8 @@ unsafe fn publish(w: Handle, dir: Option<String>, mut rows: Vec<Row>) {
             return;
         };
         let details = b.details;
+        let finding = b.finding;
+        let previous_icon = location_icon(b.directory.as_deref());
         let layout = Layout::for_path(dir.as_deref());
         let order = b.orders[layout as usize];
         // Filter only the visible selection model. Transfers, Properties and
@@ -398,20 +438,26 @@ unsafe fn publish(w: Handle, dir: Option<String>, mut rows: Vec<Row>) {
         }
         SendMessageW(list, 0xb, 1, 0);
         InvalidateRect(list, null(), 0);
-        gui::set_text(child(w, ADDRESS), dir.as_deref().unwrap_or("My Computer"));
-
-        let bin = dir.as_deref() == Some(recycle::LOCATION);
-        if (&*(&raw const STATE)).as_ref().is_some_and(Browser::in_bin) != bin {
-            art::caption(w, bin);
+        let address = dir.as_deref().unwrap_or("My Computer");
+        gui::set_text(child(w, ADDRESS), address);
+        if finding {
+            gui::set_text(child(w, GO), "&Go");
         }
-        gui::set_text(w, dir.as_deref().unwrap_or("My Computer"));
+        let icon = location_icon(dir.as_deref());
+        if previous_icon != icon {
+            art::caption(w, icon);
+        }
+        let title = address
+            .rsplit_once('\\')
+            .filter(|(_, leaf)| !leaf.is_empty())
+            .map_or(address, |(_, leaf)| leaf);
+        let personal = title.eq_ignore_ascii_case("Documents")
+            && documents(false).is_ok_and(|p| p.eq_ignore_ascii_case(address));
+        gui::set_text(w, if personal { "My Documents" } else { title });
         let writable = dir.as_deref().is_some_and(writable);
-        EnableWindow(
-            child(w, EJECT),
-            i32::from(dir.as_deref() != Some(recycle::LOCATION)),
-        );
         if let Some(b) = (&mut *(&raw mut STATE)).as_mut() {
             b.directory = dir;
+            b.finding = false;
             b.rows = rows;
             b.hidden = hidden;
             b.chosen = None;
@@ -420,24 +466,28 @@ unsafe fn publish(w: Handle, dir: Option<String>, mut rows: Vec<Row>) {
             b.top = 0;
             b.writable = writable;
         }
+        folders::sync(w);
         commands::update(w);
+    }
+}
+unsafe fn visit(w: Handle, path: Option<String>, rows: Vec<Row>) {
+    unsafe {
+        if let Some(b) = (&mut *(&raw mut STATE)).as_mut()
+            && path != b.directory
+        {
+            if b.back.len() >= 64 {
+                b.back.remove(0);
+            }
+            b.back.push(b.directory.clone());
+            b.forward.clear();
+        }
+        publish(w, path, rows);
+        focus_view(w);
     }
 }
 unsafe fn navigate(w: Handle, path: Option<String>) {
     match load(&path) {
-        Ok(rows) => unsafe {
-            if let Some(b) = (&mut *(&raw mut STATE)).as_mut() {
-                if path != b.directory {
-                    if b.back.len() >= 64 {
-                        b.back.remove(0);
-                    }
-                    b.back.push(b.directory.clone());
-                    b.forward.clear();
-                }
-            }
-            publish(w, path, rows);
-            focus_view(w);
-        },
+        Ok(rows) => unsafe { visit(w, path, rows) },
         Err(err) => {
             gui::alert(
                 w,
@@ -500,6 +550,7 @@ unsafe fn eject(w: Handle, directory: Option<String>) {
             ..core::mem::zeroed()
         };
         if shell32::ShellExecuteExW(&mut info) != 0 {
+            folders::invalidate();
             navigate(w, None);
             gui::alert(
                 w,
@@ -527,12 +578,29 @@ unsafe fn layout(w: Handle) {
     unsafe {
         let area = gui::client(w);
         let width = area.right.max(230);
-        gui::resize(child(w, ADDRESS), gui::rect(60, 53, width - 195, 22));
-        gui::resize(child(w, GO), gui::rect(width - 130, 53, 57, 22));
-        gui::resize(child(w, EJECT), gui::rect(width - 69, 53, 63, 22));
+        let Some(b) = (&*(&raw const STATE)).as_ref() else {
+            return;
+        };
+        let split = view::split(area, b);
+        let tree = child(w, TREE);
+        let height = (area.bottom - view::TOP - 24).max(1);
+        gui::resize(child(w, ADDRESS), gui::rect(77, 36, width - 204, 22));
+        gui::resize(child(w, GO), gui::rect(width - 106, 36, 46, 22));
+        gui::resize(child(w, EJECT), gui::rect(width - 57, 36, 54, 22));
+        if split != 0 {
+            gui::resize(
+                tree,
+                gui::rect(3, view::TOP + 21, split - 5, (height - 21).max(1)),
+            );
+        } else if GetFocus() == tree {
+            focus_view(w);
+        }
+        if (GetWindowLongW(tree, -16) as u32 & WS_VISIBLE != 0) != (split != 0) {
+            ShowWindow(tree, if split != 0 { 5 } else { 0 });
+        }
         gui::resize(
             child(w, LIST),
-            gui::rect(3, 80, width - 6, (area.bottom - 105).max(1)),
+            gui::rect(split + 3, view::TOP, width - split - 6, height),
         );
         if let Some(b) = (&mut *(&raw mut STATE)).as_mut() {
             view::reveal(w, b);
@@ -547,11 +615,6 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                 if !commands::menus(w) {
                     return -1;
                 }
-                STATE = Some(Browser {
-                    heading: CreateFontIndirectW(&LogFont::new(-18, 700, "Tahoma")),
-                    ..Browser::default()
-                });
-                art::caption(w, false);
                 for (class, text, id, style, ex) in [
                     (
                         "Edit",
@@ -562,6 +625,13 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                     ),
                     ("Button", "&Go", GO, WS_TABSTOP, 0),
                     ("Button", "E&ject", EJECT, WS_TABSTOP, 0),
+                    (
+                        "SysTreeView32",
+                        "",
+                        TREE,
+                        WS_TABSTOP | WS_VSCROLL | 0x27,
+                        WS_EX_CLIENTEDGE,
+                    ),
                     (
                         "SysListView32",
                         "",
@@ -575,6 +645,20 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                     {
                         return -1;
                     }
+                }
+                // Acquire the browser-owned GDI resources only after all
+                // mandatory child controls have been created successfully.
+                let images = art::tree_images();
+                STATE = Some(Browser {
+                    folders: true,
+                    pane_width: 194,
+                    heading: CreateFontIndirectW(&LogFont::new(-18, 700, "Tahoma")),
+                    images,
+                    ..Browser::default()
+                });
+                art::caption(w, art::COMPUTER);
+                if !images.is_null() {
+                    SendMessageW(child(w, TREE), TVM_SETIMAGELIST, 0, images as isize);
                 }
                 let list = child(w, LIST);
                 SendMessageW(
@@ -598,7 +682,7 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                 view::paint(w);
                 0
             }
-            0x200..=0x205 | 0x20a | 0x215 => {
+            0x200..=0x205 | 0x20a | 0x215 | 0x2a3 => {
                 if !drag::pointer(w, msg, lp) {
                     view::pointer(w, msg, wp, lp);
                 }
@@ -617,6 +701,11 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
             }
             0x4e if lp != 0 => {
                 let header = &*(lp as *const NotifyHeader);
+                if header.id == TREE as usize
+                    && matches!(header.code, TVN_ITEMEXPANDINGW | TVN_SELCHANGEDW)
+                {
+                    return folders::notify(w, &*(lp as *const TreeNotification));
+                }
                 if header.id == LIST as usize {
                     if header.code == LVN_ITEMCHANGED {
                         let change = &*(lp as *const ListNotification);
@@ -672,6 +761,7 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
             // WM_DEVICECHANGE / DBT_DEVNODES_CHANGED. Recheck the
             // directory too, since the current drive may have disappeared.
             0x219 if wp == 7 => {
+                folders::invalidate();
                 if let Some(b) = (&mut *(&raw mut STATE)).as_mut() {
                     if let Some(job) = &b.running {
                         job.cancel();
@@ -701,12 +791,22 @@ unsafe extern "system" fn procedure(w: Handle, msg: u32, wp: usize, lp: isize) -
                 WINDOW = null_mut();
                 gui::release_caption_icon(w);
                 if let Some(b) = (&mut *(&raw mut STATE)).take() {
+                    if let Some(cursor) = b.previous_cursor {
+                        SetCursor(cursor);
+                    }
                     if let Some(job) = b.running {
                         job.cancel();
                     }
                     if !b.heading.is_null() {
                         DeleteObject(b.heading);
                     }
+                    if !b.images.is_null() {
+                        SendMessageW(child(w, TREE), TVM_SETIMAGELIST, 0, 0);
+                        ImageList_Destroy(b.images);
+                    }
+                }
+                if STANDALONE {
+                    PostQuitMessage(0);
                 }
                 0
             }
@@ -782,21 +882,26 @@ pub(crate) fn select_path(path: &str) {
         return;
     };
     let Ok(rows) = contents(&parent) else { return };
-    open();
+    ensure_window();
     unsafe {
         if !WINDOW.is_null() {
-            publish(WINDOW, Some(parent), rows);
+            visit(WINDOW, Some(parent), rows);
             highlight(WINDOW, &[path.to_string()]);
-            focus_view(WINDOW);
         }
     }
 }
 
 pub(crate) fn refresh_open() {
+    // Shell notifications can arrive while a different application is
+    // active. Only an explicit refresh should display an error dialog.
+    let _ = refresh();
+}
+
+fn refresh() -> Result<(), u32> {
     unsafe {
         let w = WINDOW;
         if w.is_null() {
-            return;
+            return Ok(());
         }
         let Some((directory, selected)) = (&*(&raw const STATE)).as_ref().map(|state| {
             (
@@ -807,11 +912,13 @@ pub(crate) fn refresh_open() {
                     .collect::<Vec<_>>(),
             )
         }) else {
-            return;
+            return Ok(());
         };
-        let Ok(rows) = load(&directory) else { return };
+        let rows = load(&directory)?;
+        folders::invalidate();
         publish(w, directory, rows);
         highlight(w, &selected);
+        Ok(())
     }
 }
 
@@ -824,10 +931,52 @@ pub(crate) fn open_bin() {
     }
 }
 
+pub(crate) fn open_documents() {
+    ensure_window();
+    unsafe {
+        if !WINDOW.is_null() {
+            commands::command(WINDOW, DOCUMENTS);
+        }
+    }
+}
+
+pub(crate) fn explore() {
+    ensure_window();
+    unsafe {
+        if !WINDOW.is_null() {
+            if (&*(&raw const STATE)).as_ref().is_some_and(|b| !b.folders) {
+                commands::command(WINDOW, FOLDERS);
+            }
+            focus_view(WINDOW);
+        }
+    }
+}
+
+pub(crate) fn standalone() -> bool {
+    use win32::command;
+    let (path, _) = command::argument(command::command_tail(command::command_line()));
+    unsafe {
+        STANDALONE = true;
+        ensure_window();
+        if WINDOW.is_null() {
+            return false;
+        }
+        if !path.is_empty() {
+            gui::set_text(child(WINDOW, ADDRESS), &string(&path));
+            commands::command(WINDOW, GO);
+        }
+        true
+    }
+}
+
 pub(crate) fn open() {
     ensure_window();
     unsafe {
-        if !WINDOW.is_null() && (&*(&raw const STATE)).as_ref().is_some_and(Browser::in_bin) {
+        if !WINDOW.is_null()
+            && (&*(&raw const STATE))
+                .as_ref()
+                .is_some_and(|b| b.directory.is_some())
+        {
             commands::command(WINDOW, HOME);
         }
     }
@@ -842,9 +991,15 @@ fn ensure_window() {
         }
         if InitCommonControlsEx(&InitCommonControls {
             size: 8,
-            classes: ICC_LISTVIEW_CLASSES | 0x20, // ICC_PROGRESS_CLASS
+            classes: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | 0x20, // ICC_PROGRESS_CLASS
         }) == 0
         {
+            gui::alert(
+                null_mut(),
+                "File Explorer",
+                "Could not initialize the file browser controls.",
+                MB_ICONERROR,
+            );
             return;
         }
         let class = wide("DeadOS_MyComputer");
@@ -876,8 +1031,8 @@ fn ensure_window() {
                     | WS_MINIMIZEBOX
                     | WS_MAXIMIZEBOX
                     | WS_CLIPCHILDREN,
-                75,
-                60,
+                if STANDALONE { 99 } else { 75 },
+                if STANDALONE { 84 } else { 60 },
                 660,
                 460,
                 null_mut(),

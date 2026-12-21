@@ -157,7 +157,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, _: isize) -> is
     unsafe {
         match msg {
             WM_INITDIALOG => {
-                art::caption(w, false);
+                art::caption(w, art::COMPUTER);
                 refresh(w);
             }
             WM_PAINT => banner(w),

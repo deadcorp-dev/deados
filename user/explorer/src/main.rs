@@ -1,4 +1,4 @@
-//! explorer: the DeadOS taskbar.
+//! Explorer hosts the DeadOS desktop, taskbar and file browser.
 //!
 //! The session's shell. It shows the taskbar along the bottom of the screen:
 //! the DeadOS chevron as the start button, which opens the start menu (Run...
@@ -197,7 +197,7 @@ unsafe extern "system" fn taskbar(
             }
             0x312 => {
                 speaker::panel::close();
-                if matches!(wparam, 1..=3) {
+                if matches!(wparam, 1..=3 | 5) {
                     network::close();
                 }
                 match wparam as i32 {
@@ -205,6 +205,7 @@ unsafe extern "system" fn taskbar(
                     2 => launch("run.exe"),
                     3 => toggle_desktop(window),
                     4 => network::toggle(window, true),
+                    5 => computer::explore(),
                     _ => {}
                 }
                 0
@@ -305,7 +306,7 @@ unsafe extern "system" fn taskbar(
                 KillTimer(window, CLOCK_TIMER);
                 network::close();
                 speaker::panel::close();
-                for id in 1..=4 {
+                for id in 1..=5 {
                     UnregisterHotKey(window, id);
                 }
                 menu::destroy();
@@ -359,6 +360,14 @@ fn launch(command: &str) {
 pub extern "system" fn start() -> ! {
     let null = core::ptr::null_mut();
     unsafe {
+        // A second Explorer is an independent browser, with no desktop,
+        // shell registration or taskbar of its own.
+        if !GetShellWindow().is_null() {
+            if !paint::init() || !computer::standalone() {
+                ExitProcess(1);
+            }
+            message_loop();
+        }
         let instance = GetModuleHandleW(core::ptr::null());
         let class = WindowClass {
             size: size_of::<WindowClass>() as u32,
@@ -429,11 +438,21 @@ pub extern "system" fn start() -> ! {
         RegisterHotKey(window, 2, 0x4008, 82); // Win+R
         RegisterHotKey(window, 3, 0x4008, 68); // Win+D
         RegisterHotKey(window, 4, 0x4008, 66); // Win+B
+        RegisterHotKey(window, 5, 0x4008, 69); // Win+E
         ShowWindow(window, SW_SHOWNOACTIVATE);
+        message_loop()
+    }
+}
+
+fn message_loop() -> ! {
+    unsafe {
         let mut message = Message::new();
         loop {
-            match GetMessageW(&mut message, null, 0, 0) {
-                0 => ExitProcess(message.wparam as u32),
+            match GetMessageW(&mut message, core::ptr::null_mut(), 0, 0) {
+                0 => {
+                    paint::destroy();
+                    ExitProcess(message.wparam as u32);
+                }
                 -1 => ExitProcess(4),
                 _ => {
                     if computer::pretranslate(&message) {

@@ -4,6 +4,7 @@ use crate::{colorref, dib_pixel};
 #[derive(Clone, Copy)]
 pub enum Icon {
     Computer,
+    Documents,
     Network,
     RecycleBin,
     CommandPrompt,
@@ -50,6 +51,25 @@ impl Canvas {
 pub fn render(icon: Icon, background: u32, out: &mut [u32; 32 * 32]) {
     let mut c = Canvas([dib_pixel(background); 32 * 32]);
     match icon {
+        Icon::Documents => {
+            let gold = colorref(211, 146, 40);
+            let paper = colorref(255, 232, 150);
+            c.rect(2, 4, 11, 6, DARK);
+            c.rect(3, 5, 9, 4, paper);
+            c.rect(2, 7, 27, 21, DARK);
+            c.rect(3, 8, 25, 19, gold);
+            c.rect(7, 2, 17, 21, DARK);
+            c.rect(8, 3, 15, 19, LIGHT);
+            for y in [5, 8, 11] {
+                c.rect(10, y, 11, 1, BLUE);
+            }
+            c.rect(1, 13, 30, 16, DARK);
+            c.rect(2, 14, 28, 14, gold);
+            c.rect(2, 14, 27, 13, paper);
+            c.rect(2, 14, 27, 1, LIGHT);
+            c.rect(11, 18, 10, 4, gold);
+            c.rect(12, 19, 8, 2, LIGHT);
+        }
         Icon::Computer => {
             // Tower with two drives, monitor and a shallow keyboard.
             c.bevel(23, 4, 8, 23);

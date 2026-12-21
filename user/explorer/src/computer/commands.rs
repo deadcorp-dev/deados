@@ -34,6 +34,7 @@ pub(super) fn menus(w: Handle) -> bool {
                 "&File",
                 &[
                     (OPEN as usize, "&Open\tEnter"),
+                    (NEW_WINDOW as usize, "New &Window\tCtrl+N"),
                     (NEW as usize, "New &Folder\tCtrl+Shift+N"),
                     (0, ""),
                     (DELETE as usize, "&Delete\tDel"),
@@ -55,6 +56,7 @@ pub(super) fn menus(w: Handle) -> bool {
                     (PASTE as usize, "&Paste\tCtrl+V"),
                     (0, ""),
                     (SELECT_ALL as usize, "Select &All\tCtrl+A"),
+                    (FIND as usize, "&Find in This Folder\tCtrl+F"),
                 ],
             ),
             (
@@ -62,6 +64,7 @@ pub(super) fn menus(w: Handle) -> bool {
                 &[
                     (ICONS as usize, "Large &Icons"),
                     (DETAILS as usize, "&Details"),
+                    (FOLDERS as usize, "&Folders"),
                     (0, ""),
                     (SORT_FIRST as usize, "Sort by Drive"),
                     (SORT_FIRST as usize + 1, "Sort by File System"),
@@ -81,6 +84,7 @@ pub(super) fn menus(w: Handle) -> bool {
                     (FORWARD as usize, "&Forward\tAlt+Right"),
                     (UP as usize, "&Up One Level\tBackspace"),
                     (HOME as usize, "&My Computer"),
+                    (DOCUMENTS as usize, "My &Documents"),
                     (BIN as usize, "&Recycle Bin"),
                 ],
             ),
@@ -120,7 +124,7 @@ pub(super) unsafe fn update(w: Handle) {
         for (i, commands) in [
             &[OPEN, NEW, DELETE, RENAME, RESTORE, EMPTY, EJECT, PROPERTIES][..],
             &[CUT, COPY, PASTE, SELECT_ALL],
-            &[ICONS, DETAILS, HIDDEN],
+            &[ICONS, DETAILS, FOLDERS, HIDDEN],
             &[BACK, FORWARD, UP],
         ]
         .into_iter()
@@ -134,6 +138,7 @@ pub(super) unsafe fn update(w: Handle) {
                         match id {
                             ICONS => Some(!b.details),
                             DETAILS => Some(b.details),
+                            FOLDERS => Some(b.folders),
                             HIDDEN => Some(b.show_hidden),
                             _ => None,
                         },
@@ -142,6 +147,9 @@ pub(super) unsafe fn update(w: Handle) {
                     return;
                 };
                 EnableMenuItem(menu, id as u32, if enabled { 0 } else { 1 });
+                if id == EJECT {
+                    EnableWindow(child(w, EJECT), i32::from(enabled));
+                }
                 if let Some(checked) = checked {
                     CheckMenuItem(menu, id as u32, if checked { 8 } else { 0 });
                 }
@@ -347,7 +355,7 @@ fn reason(error: u32) -> &'static str {
     }
 }
 
-fn failure(w: Handle, error: u32) {
+pub(super) fn failure(w: Handle, error: u32) {
     let text = reason(error);
     gui::alert(
         w,
@@ -558,6 +566,7 @@ pub(super) unsafe fn change(w: Handle, id: u16, drop: Option<(String, bool)>) {
                     .filter_map(|s| s.target().map(String::from))
                     .collect()
             };
+            folders::invalidate();
             navigate(w, Some(dir));
             highlight(w, &paths);
         }
@@ -594,6 +603,143 @@ pub(super) unsafe fn change(w: Handle, id: u16, drop: Option<(String, bool)>) {
     }
 }
 
+fn locations(w: Handle) {
+    unsafe {
+        let Some(b) = (&*(&raw const STATE)).as_ref() else {
+            return;
+        };
+        let epoch = b.epoch;
+        let mut places = Vec::new();
+        for path in b.back.iter().rev().flatten() {
+            if path.len() > 3 && path != recycle::LOCATION && !places.contains(path) {
+                places.push(path.clone());
+                if places.len() == 8 {
+                    break;
+                }
+            }
+        }
+        let drives = drives();
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        AppendMenuW(menu, 0, HOME as usize, wide("My &Computer").as_ptr());
+        AppendMenuW(menu, 0, DOCUMENTS as usize, wide("My &Documents").as_ptr());
+        AppendMenuW(menu, 0, BIN as usize, wide("&Recycle Bin").as_ptr());
+        let mut paths = Vec::new();
+        for (i, drive) in drives.into_iter().enumerate() {
+            if i == 0 {
+                AppendMenuW(menu, 0x800, 0, null());
+            }
+            paths.push(drive.path);
+            AppendMenuW(
+                menu,
+                0,
+                paths.len(),
+                wide(&drive.name.replace('&', "&&")).as_ptr(),
+            );
+        }
+        for (i, path) in places.into_iter().enumerate() {
+            if i == 0 {
+                AppendMenuW(menu, 0x800, 0, null());
+            }
+            let label = wide(&path.replace('&', "&&"));
+            paths.push(path);
+            AppendMenuW(menu, 0, paths.len(), label.as_ptr());
+        }
+        let mut pt = Point { x: 77, y: 58 };
+        ClientToScreen(w, &mut pt);
+        let id = TrackPopupMenu(menu, 0x100, pt.x, pt.y, 0, w, null());
+        DestroyMenu(menu);
+        if id <= 0
+            || !(&*(&raw const STATE))
+                .as_ref()
+                .is_some_and(|b| b.epoch == epoch)
+        {
+            return;
+        }
+        if let Some(path) = paths.get(id as usize - 1) {
+            navigate(w, Some(path.clone()));
+        } else {
+            command(w, id as u16);
+        }
+    }
+}
+
+fn address_mode(w: Handle, finding: bool) {
+    unsafe {
+        let Some(b) = (&mut *(&raw mut STATE)).as_mut() else {
+            return;
+        };
+        let address = child(w, ADDRESS);
+        if b.finding != finding {
+            b.finding = finding;
+            gui::set_text(child(w, GO), if finding { "&Next" } else { "&Go" });
+        }
+        gui::set_text(
+            address,
+            if finding {
+                ""
+            } else {
+                b.directory.as_deref().unwrap_or("My Computer")
+            },
+        );
+        SetFocus(address);
+        SendMessageW(address, EM_SETSEL, 0, -1);
+        InvalidateRect(w, null(), 0);
+    }
+}
+
+fn find_next(w: Handle) {
+    unsafe {
+        let address = child(w, ADDRESS);
+        let query = gui::text(address).to_lowercase();
+        let Some(b) = (&mut *(&raw mut STATE)).as_mut() else {
+            return;
+        };
+        let list = child(w, LIST);
+        let count = if b.details {
+            (SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) as usize).min(b.rows.len())
+        } else {
+            b.rows.len()
+        };
+        let start = b.chosen.map_or(0, |i| (i + 1).min(count));
+        if query.is_empty() {
+            SetFocus(address);
+            return;
+        }
+        let Some(index) = (start..count)
+            .chain(0..start)
+            .find(|&i| b.rows[i].name.to_lowercase().contains(&query))
+        else {
+            gui::alert(
+                w,
+                "Find in This Folder",
+                "No visible item matches that name.",
+                0,
+            );
+            SetFocus(address);
+            SendMessageW(address, EM_SETSEL, 0, -1);
+            return;
+        };
+        let path = b.rows[index].path.clone();
+        if b.details {
+            let mut item: ListItem = core::mem::zeroed();
+            item.state_mask = LVIS_SELECTED;
+            SendMessageW(
+                list,
+                LVM_SETITEMSTATE,
+                usize::MAX,
+                (&raw const item) as isize,
+            );
+        } else {
+            b.marked.clear();
+        }
+        highlight(w, &[path]);
+        focus_view(w);
+    }
+}
+
 pub(super) unsafe fn command(w: Handle, id: u16) {
     unsafe {
         let Some(dir) = (&*(&raw const STATE))
@@ -617,14 +763,56 @@ pub(super) unsafe fn command(w: Handle, id: u16) {
                     failure(w, error);
                 }
             }
-            REFRESH => refresh_open(),
+            REFRESH => {
+                if let Err(error) = refresh() {
+                    failure(w, error);
+                }
+            }
+            LOCATIONS => locations(w),
+            NEW_WINDOW => {
+                let path = dir.as_deref().unwrap_or("My Computer");
+                if path.ends_with('\\') {
+                    crate::launch(&format!("explorer.exe {path}"));
+                } else {
+                    crate::launch(&format!("explorer.exe \"{path}\""));
+                }
+            }
+            FOLDERS | HIDE_PANE => {
+                if let Some(b) = (&mut *(&raw mut STATE)).as_mut() {
+                    b.folders = id == FOLDERS && !b.folders;
+                }
+                folders::sync(w);
+                layout(w);
+                update(w);
+                focus_view(w);
+            }
+            FIND => {
+                let finding = (&*(&raw const STATE)).as_ref().is_some_and(|b| b.finding);
+                address_mode(w, !finding);
+                if finding {
+                    focus_view(w);
+                }
+            }
             HOME => navigate(w, None),
+            DOCUMENTS => match documents(true) {
+                Ok(path) => {
+                    folders::invalidate();
+                    navigate(w, Some(path));
+                }
+                Err(error) => failure(w, error),
+            },
             BIN => navigate(w, Some(recycle::LOCATION.to_string())),
             EJECT => eject(w, dir),
             GO => {
+                if (&*(&raw const STATE)).as_ref().is_some_and(|b| b.finding) {
+                    find_next(w);
+                    return;
+                }
                 let mut path = gui::text(child(w, ADDRESS)).replace('/', "\\");
                 if path.eq_ignore_ascii_case("My Computer") {
                     navigate(w, None);
+                } else if path.eq_ignore_ascii_case("My Documents") {
+                    command(w, DOCUMENTS);
                 } else if path.eq_ignore_ascii_case(recycle::LOCATION) {
                     navigate(w, Some(recycle::LOCATION.to_string()));
                 } else if path.as_bytes().get(1) == Some(&b':')
@@ -635,7 +823,12 @@ pub(super) unsafe fn command(w: Handle, id: u16) {
                     }
                     if path.as_bytes()[2] == b'\\' {
                         match operations::resolved(&path) {
-                            Ok(path) => navigate(w, Some(path)),
+                            Ok(mut path) => {
+                                while path.len() > 3 && path.ends_with('\\') {
+                                    path.pop();
+                                }
+                                navigate(w, Some(path));
+                            }
                             Err(error) => failure(w, error),
                         }
                     } else {
@@ -654,18 +847,23 @@ pub(super) unsafe fn command(w: Handle, id: u16) {
                     }
                 });
                 if let Some(path) = path {
-                    if let Ok(rows) = load(&path) {
-                        if let Some(b) = (&mut *(&raw mut STATE)).as_mut() {
-                            if id == BACK {
-                                b.forward.push(dir);
-                            } else {
-                                b.back.push(dir);
-                            }
+                    let rows = match load(&path) {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            update(w);
+                            failure(w, error);
+                            return;
                         }
-                        publish(w, path, rows);
-                    } else {
-                        failure(w, 3);
+                    };
+                    if let Some(b) = (&mut *(&raw mut STATE)).as_mut() {
+                        if id == BACK {
+                            b.forward.push(dir);
+                        } else {
+                            b.back.push(dir);
+                        }
                     }
+                    publish(w, path, rows);
+                    focus_view(w);
                 }
             }
             UP => {
@@ -686,7 +884,10 @@ pub(super) unsafe fn command(w: Handle, id: u16) {
                 let order = &mut b.orders[layout as usize];
                 match id {
                     ICONS | DETAILS => b.details = id == DETAILS,
-                    HIDDEN => b.show_hidden = !b.show_hidden,
+                    HIDDEN => {
+                        b.show_hidden = !b.show_hidden;
+                        b.pane = None;
+                    }
                     DESCENDING => order.descending = !order.descending,
                     _ => {
                         let column = usize::from(id - SORT_FIRST);
@@ -728,6 +929,8 @@ pub(crate) fn pretranslate(message: &Message) -> bool {
             return false;
         }
         let edit = message.window == child(w, ADDRESS);
+        let tree = child(w, TREE);
+        let finding = (&*(&raw const STATE)).as_ref().is_some_and(|b| b.finding);
         let ctrl = GetKeyState(17) < 0;
         let shift = GetKeyState(16) < 0;
         let alt = GetKeyState(18) < 0 || message.message == 0x104;
@@ -735,31 +938,59 @@ pub(crate) fn pretranslate(message: &Message) -> bool {
             37 if alt => BACK,
             39 if alt => FORWARD,
             38 if alt => UP,
-            76 if ctrl => {
-                SetFocus(child(w, ADDRESS));
-                SendMessageW(child(w, ADDRESS), EM_SETSEL, 0, -1);
+            40 if alt && edit => LOCATIONS,
+            115 if !alt => LOCATIONS,
+            _ if key == 76 && ctrl || key == 68 && alt => {
+                address_mode(w, false);
                 return true;
             }
-            13 if alt && !edit => PROPERTIES,
+            70 if ctrl => {
+                address_mode(w, true);
+                return true;
+            }
+            114 if finding => GO,
+            114 => FIND,
+            9 | 117 => {
+                let has_tree = IsWindowVisible(tree) != 0;
+                let in_tree = message.window == tree;
+                if edit && (shift || !has_tree) || !shift && in_tree {
+                    focus_view(w);
+                } else if has_tree && !in_tree && edit != shift {
+                    SetFocus(tree);
+                } else {
+                    let address = child(w, ADDRESS);
+                    SetFocus(address);
+                    SendMessageW(address, EM_SETSEL, 0, -1);
+                }
+                return true;
+            }
+            13 if alt && !edit && message.window != tree => PROPERTIES,
             13 if edit => GO,
-            27 if edit => {
+            27 if edit || finding => {
+                address_mode(w, false);
                 focus_view(w);
                 return true;
             }
             116 => REFRESH,
+            78 if ctrl && !shift => NEW_WINDOW,
             _ if edit => return false,
+            8 => UP,
             78 if ctrl && shift => NEW,
-            65 if ctrl => SELECT_ALL,
             72 if ctrl && !alt => HIDDEN,
+            86 if ctrl => PASTE,
+            13 if message.window == tree => {
+                focus_view(w);
+                return true;
+            }
+            _ if message.window == tree => return false,
+            65 if ctrl => SELECT_ALL,
             88 if ctrl => CUT,
             67 if ctrl => COPY,
-            86 if ctrl => PASTE,
             113 => RENAME,
             46 if shift && !(&*(&raw const STATE)).as_ref().is_some_and(Browser::in_bin) => {
                 PERMANENT
             }
             46 => DELETE,
-            8 => UP,
             13 if (&*(&raw const STATE)).as_ref().is_some_and(Browser::in_bin) => RESTORE,
             13 => OPEN,
             93 | 121 if key == 93 || shift => {

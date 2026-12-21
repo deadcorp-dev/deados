@@ -1,51 +1,83 @@
 //! Classic Explorer icon arrangement and the drive/folder information pane.
 use super::*;
 use gui::rect;
-const TOP: i32 = 80;
-const CELL: i32 = 108;
-const LINE: i32 = 78;
-const TOOLS: [(u16, &str, i32); 10] = [
-    (BACK, "Back", 49),
-    (FORWARD, "Forward", 56),
-    (UP, "Up", 44),
-    (CUT, "Cut", 43),
-    (COPY, "Copy", 43),
-    (PASTE, "Paste", 43),
-    (DELETE, "Delete", 49),
-    (NEW, "New Folder", 70),
-    (REFRESH, "Refresh", 57),
-    (DETAILS, "Details", 50),
+pub(super) const TOP: i32 = 61;
+const CELL: i32 = 86;
+const LINE: i32 = 73;
+const TOOLS: [(u16, &str, i32); 12] = [
+    (BACK, "Back", 62),
+    (FORWARD, "Forward", 29),
+    (UP, "Up", 29),
+    (FIND, "Search", 72),
+    (FOLDERS, "Folders", 74),
+    (CUT, "Cut", 29),
+    (COPY, "Copy", 29),
+    (PASTE, "Paste", 29),
+    (DELETE, "Delete", 29),
+    (NEW, "New Folder", 29),
+    (REFRESH, "Refresh", 29),
+    (DETAILS, "Details", 70),
 ];
 
-fn tools(details: bool, bin: bool) -> impl Iterator<Item = (u16, &'static str, Rect)> {
-    let mut x = 9;
-    TOOLS.into_iter().filter_map(move |(id, title, width)| {
-        let (id, title, width) = match (bin, id) {
-            (true, CUT) => (RESTORE, "Restore", 65),
-            (true, COPY | PASTE) => return None,
-            (true, NEW) => (EMPTY, "Empty Recycle Bin", 120),
-            _ => (id, title, width),
-        };
-        if matches!(id, CUT | RESTORE | DELETE | REFRESH) {
-            x += 9;
-        }
-        let r = rect(x, 3, width, 44);
-        x += width;
-        if id == DETAILS && details {
-            Some((ICONS, "Icons", r))
-        } else {
-            Some((id, title, r))
-        }
-    })
+pub(super) fn split(area: Rect, b: &Browser) -> i32 {
+    if !b.folders || area.right < 324 || area.bottom < TOP + 84 {
+        0
+    } else {
+        b.pane_width.clamp(126, area.right - 170)
+    }
 }
 
-pub(super) fn over_up(b: &Browser, x: i32, y: i32) -> bool {
-    tools(b.details, b.in_bin()).any(|(id, _, r)| id == UP && crate::paint::contains(r, x, y))
+fn tools(b: &Browser, area: Rect) -> impl Iterator<Item = (u16, &'static str, Rect)> {
+    let bin = b.in_bin();
+    let details = b.details;
+    let split = split(area, b);
+    let mut x = 4;
+    TOOLS
+        .into_iter()
+        .filter_map(move |(id, title, width)| {
+            let (id, title, width) = match (bin, id) {
+                (true, CUT) => (RESTORE, "Restore", 78),
+                (true, COPY | PASTE) => return None,
+                (true, NEW) => (EMPTY, "Empty Bin", 86),
+                _ => (id, title, width),
+            };
+            if matches!(id, FIND | CUT | RESTORE | DELETE | REFRESH) {
+                x += 8;
+            }
+            let width = if area.right < 548 { 29 } else { width };
+            let r = rect(x, 3, width, 28);
+            x += width;
+            if x > area.right {
+                None
+            } else if id == DETAILS && details {
+                Some((ICONS, "Icons", r))
+            } else {
+                Some((id, title, r))
+            }
+        })
+        .chain((split != 0).then_some((
+            HIDE_PANE,
+            "Close Folders",
+            rect(split - 21, TOP + 2, 17, 16),
+        )))
+        .chain([(
+            LOCATIONS,
+            "Locations",
+            rect(area.right.max(230) - 127, 36, 18, 22),
+        )])
+}
+
+pub(super) fn over_up(w: Handle, b: &Browser, x: i32, y: i32) -> bool {
+    tools(b, gui::client(w)).any(|(id, _, r)| id == UP && crate::paint::contains(r, x, y))
 }
 
 pub(super) fn hit(w: Handle, b: &Browser, x: i32, y: i32) -> Option<usize> {
-    let grid = Grid::new(gui::client(w), b.rows.len());
-    if y <= TOP || y >= grid.bottom || x >= grid.right - if grid.limit != 0 { 16 } else { 0 } {
+    let grid = Grid::new(gui::client(w), b);
+    if x < grid.left
+        || y <= TOP
+        || y >= grid.bottom
+        || x >= grid.right - if grid.limit != 0 { 16 } else { 0 }
+    {
         return None;
     }
     let start = b.top * grid.columns;
@@ -62,10 +94,18 @@ struct Grid {
     right: i32,
 }
 impl Grid {
-    fn new(area: Rect, count: usize) -> Self {
-        let left = if area.right >= 470 { 166 } else { 9 };
+    fn new(area: Rect, b: &Browser) -> Self {
+        let count = b.rows.len();
+        let split = split(area, b);
+        let left = if split != 0 {
+            split + 8
+        } else if !b.folders && area.right >= 470 {
+            166
+        } else {
+            9
+        };
         let bottom = area.bottom - 27;
-        let visible = ((bottom - TOP - 6) / LINE).max(1) as usize;
+        let visible = ((bottom - TOP - 3) / LINE).max(1) as usize;
         let mut columns = ((area.right - left - 6) / CELL).max(1) as usize;
         if count > columns * visible {
             columns = ((area.right - left - 22) / CELL).max(1) as usize;
@@ -383,56 +423,89 @@ pub(super) unsafe fn paint(w: Handle) {
         fill(dc, area, 15);
         if let Some(b) = (&*(&raw const STATE)).as_ref() {
             let width = area.right;
-            let grid = Grid::new(area, b.rows.len());
-            for y in [0, 48] {
+            let grid = Grid::new(area, b);
+            let split = split(area, b);
+            for y in [0, 32, TOP - 2] {
                 edge(dc, rect(0, y, width, 2), true);
             }
-            for (id, title, r) in tools(b.details, b.in_bin()) {
+            if split != 0 {
+                let header = rect(3, TOP, split - 5, 21);
+                edge(dc, header, false);
+                text(dc, "Folders", rect(8, TOP, split - 33, 20), false, 18);
+            }
+            for (id, title, r) in tools(b, area) {
                 let enabled = commands::allowed(b, id);
-                if matches!(id, CUT | RESTORE | DELETE | REFRESH) {
-                    edge(dc, rect(r.left - 5, 7, 2, 36), true);
+                if matches!(id, FIND | CUT | RESTORE | DELETE | REFRESH) {
+                    edge(dc, rect(r.left - 5, 5, 2, 24), true);
                 }
                 let down = enabled
                     && (b.pressed == id
+                        || id == FOLDERS && split != 0
+                        || id == FIND && b.finding
                         || id == UP
                             && b.gesture
                                 .as_ref()
                                 .is_some_and(|g| g.over(drag::Target::Parent)));
                 if enabled && (down || b.hot == id) {
+                    if down {
+                        fill(dc, r, 22);
+                    }
                     edge(dc, r, down);
                 }
                 let d = i32::from(down);
-                art::icon(
-                    dc,
-                    id,
-                    (r.left + r.right) / 2 - 12 + d,
-                    r.top + 2 + d,
-                    !enabled,
-                    false,
-                );
-                if !enabled {
-                    text(
-                        dc,
-                        title,
-                        rect(r.left + 1, r.top + 27, r.right - r.left, 16),
-                        true,
-                        20,
-                    );
+                if id == LOCATIONS {
+                    edge(dc, r, down);
+                    for i in 0..4 {
+                        fill(
+                            dc,
+                            rect(r.left + 5 + i + d, r.top + 10 + i + d, 7 - 2 * i, 1),
+                            18,
+                        );
+                    }
+                    continue;
                 }
-                text(
-                    dc,
-                    title,
-                    rect(r.left + d, r.top + 26 + d, r.right - r.left, 16),
-                    true,
-                    if enabled { 18 } else { 17 },
-                );
+                if id == HIDE_PANE {
+                    for i in 0..7 {
+                        for x in [4 + i, 10 - i] {
+                            fill(dc, rect(r.left + x + d, r.top + 5 + i + d, 2, 1), 18);
+                        }
+                    }
+                    continue;
+                }
+                art::icon(dc, id, r.left + 3 + d, r.top + 2 + d, !enabled, false);
+                if r.right - r.left > 30 {
+                    let label = rect(r.left + 29 + d, r.top + d, r.right - r.left - 31, 28);
+                    if !enabled {
+                        text(
+                            dc,
+                            title,
+                            Rect {
+                                left: label.left + 1,
+                                top: label.top + 2,
+                                ..label
+                            },
+                            false,
+                            20,
+                        );
+                    }
+                    text(dc, title, label, false, if enabled { 18 } else { 17 });
+                }
             }
-            text(dc, "Address", rect(9, 53, 48, 22), false, 18);
+            text(
+                dc,
+                if b.finding { "Find" } else { "Address" },
+                rect(7, 36, 48, 22),
+                false,
+                18,
+            );
+            art::small(dc, location_icon(b.directory.as_deref()), 57, 39);
             if !b.details {
-                let pane = rect(3, TOP, width - 6, grid.bottom - TOP + 2);
+                let pane = rect(split + 3, TOP, width - split - 6, grid.bottom - TOP + 2);
                 fill(dc, pane, 5);
                 edge(dc, pane, true);
-                info(dc, b, &grid);
+                if !b.folders {
+                    info(dc, b, &grid);
+                }
                 let start = b.top.min(grid.limit) * grid.columns;
                 for (i, row) in b
                     .rows
@@ -463,7 +536,7 @@ pub(super) unsafe fn paint(w: Handle) {
                     );
                     label(dc, &row.name, r, active);
                     if !active && b.chosen == Some(i) {
-                        edge(dc, rect(r.left + 36, r.top - 2, 36, 36), true);
+                        edge(dc, rect(r.left + (CELL - 36) / 2, r.top - 2, 36, 36), true);
                     }
                 }
                 if grid.limit > 0 && grid.bottom > TOP + 48 {
@@ -490,13 +563,19 @@ pub(super) unsafe fn paint(w: Handle) {
                 }
             }
             let y = area.bottom - 22;
-            let split = (width - 175).max(50);
+            let split = (width - 148).max(50);
             for (x, n) in [(2, split - 4), (split, width - split - 3)] {
                 edge(dc, rect(x, y, n, 20), true);
             }
             let chosen = b.single();
             let left = if let Some(status) = b.gesture.as_ref().and_then(|g| g.status(b)) {
                 status
+            } else if let Some((_, name, _)) = tools(b, area).find(|(id, _, _)| *id == b.hot) {
+                name.to_string()
+            } else if b.finding && GetFocus() == child(w, ADDRESS) {
+                "Enter a name to find in this folder. F3 finds the next match.".to_string()
+            } else if b.folders && b.pane.as_ref().is_some_and(|p| p.incomplete) {
+                "Folder tree limit reached. Use the address bar or refresh.".to_string()
             } else if b.marked.len() > 1 {
                 format!("{} objects selected", b.marked.len())
             } else if let Some(t) = &b.transfer {
@@ -507,7 +586,11 @@ pub(super) unsafe fn paint(w: Handle) {
                 };
                 format!("{} ready to {}", name, if t.cut { "move" } else { "copy" })
             } else if let Some(row) = chosen {
-                format!("{}     {}", row.name, row.status)
+                if let Some((total, free)) = row.space {
+                    format!("{}     {} free of {}", row.name, size(free), size(total))
+                } else {
+                    format!("{}     {}", row.name, row.status)
+                }
             } else {
                 format!(
                     "{} object{}{}",
@@ -521,6 +604,7 @@ pub(super) unsafe fn paint(w: Handle) {
                 )
             };
             text(dc, &left, rect(8, y + 1, split - 14, 18), false, 18);
+            art::small(dc, location_icon(b.directory.as_deref()), split + 5, y + 2);
             text(
                 dc,
                 if b.directory.is_none() {
@@ -532,7 +616,7 @@ pub(super) unsafe fn paint(w: Handle) {
                 } else {
                     "Read-only"
                 },
-                rect(split + 6, y + 1, 155, 18),
+                rect(split + 25, y + 1, (width - split - 31).max(1), 18),
                 false,
                 18,
             );
@@ -544,7 +628,7 @@ pub(super) unsafe fn paint(w: Handle) {
 }
 
 pub(super) fn reveal(w: Handle, b: &mut Browser) {
-    let g = Grid::new(gui::client(w), b.rows.len());
+    let g = Grid::new(gui::client(w), b);
     if let Some(i) = b.chosen {
         let line = i / g.columns;
         b.top = b.top.min(line).max((line + 1).saturating_sub(g.visible));
@@ -612,7 +696,7 @@ pub(super) fn key(w: Handle, key: usize) -> bool {
         if b.details || b.rows.is_empty() {
             return false;
         }
-        let g = Grid::new(gui::client(w), b.rows.len());
+        let g = Grid::new(gui::client(w), b);
         let ctrl = GetKeyState(17) < 0;
         let shift = GetKeyState(16) < 0;
         let delta = match key {
@@ -647,8 +731,12 @@ pub(super) unsafe fn pointer(w: Handle, msg: u32, wp: usize, lp: isize) {
             return;
         };
         let (x, y) = gui::coordinates(lp);
-        let g = Grid::new(gui::client(w), b.rows.len());
-        let tool = tools(b.details, b.in_bin())
+        let area = gui::client(w);
+        let g = Grid::new(area, b);
+        let split = split(area, b);
+        let divider =
+            split != 0 && (split - 2..split + 3).contains(&x) && (TOP..g.bottom).contains(&y);
+        let tool = tools(b, area)
             .find(|(_, _, r)| crate::paint::contains(*r, x, y))
             .map_or(0, |(id, _, _)| id);
         match msg {
@@ -659,25 +747,57 @@ pub(super) unsafe fn pointer(w: Handle, msg: u32, wp: usize, lp: isize) {
                     .min(g.limit);
             }
             0x200 => {
-                if let Some((origin, top)) = b.drag {
+                if let Some(offset) = b.splitter {
+                    let new_width = (x - offset).clamp(126, (area.right - 170).max(126));
+                    if b.pane_width != new_width {
+                        b.pane_width = new_width;
+                        layout(w);
+                    }
+                    return;
+                } else if let Some((origin, top)) = b.drag {
                     let r = g.thumb(top);
                     let travel = (g.bottom - TOP - 34 - (r.bottom - r.top)).max(1);
                     b.top = (top as i32 + (y - origin) * g.limit as i32 / travel)
                         .clamp(0, g.limit as i32) as usize;
-                } else if b.hot == tool {
-                    return;
                 } else {
+                    if b.hot == 0 && b.previous_cursor.is_none() && (tool != 0 || divider) {
+                        TrackMouseEvent(&mut MouseTracking {
+                            size: size_of::<MouseTracking>() as u32,
+                            flags: 2, // TME_LEAVE
+                            window: w,
+                            hover_time: 0,
+                        });
+                    }
+                    if divider && b.previous_cursor.is_none() {
+                        let cursor = LoadCursorW(null_mut(), 32644usize as *const u16);
+                        if !cursor.is_null() {
+                            b.previous_cursor = Some(SetCursor(cursor));
+                        }
+                    } else if !divider && let Some(cursor) = b.previous_cursor.take() {
+                        SetCursor(cursor);
+                    }
+                    if b.hot == tool {
+                        return;
+                    }
                     b.hot = tool;
                 }
+            }
+            0x2a3 => {
+                if let Some(cursor) = b.previous_cursor.take() {
+                    SetCursor(cursor);
+                }
+                b.hot = 0;
             }
             0x215 => {
                 b.pressed = 0;
                 b.drag = None;
+                b.splitter = None;
             }
             WM_LBUTTONUP => {
                 let pressed = b.pressed;
                 b.pressed = 0;
                 b.drag = None;
+                b.splitter = None;
                 if GetCapture() == w {
                     ReleaseCapture();
                 }
@@ -686,10 +806,15 @@ pub(super) unsafe fn pointer(w: Handle, msg: u32, wp: usize, lp: isize) {
                 }
             }
             0x201 | 0x203 | 0x204 => {
-                if tool != 0 && msg != 0x204 {
+                if msg == 0x201 && divider {
+                    SetCapture(w);
+                    if GetCapture() == w {
+                        b.splitter = Some(x - split);
+                    }
+                } else if tool != 0 && msg != 0x204 && commands::allowed(b, tool) {
                     b.pressed = tool;
                     SetCapture(w);
-                } else if !b.details && y > TOP && y < g.bottom {
+                } else if !b.details && x >= split + 3 && y > TOP && y < g.bottom {
                     if x >= g.right - 16 && g.limit != 0 {
                         let t = g.thumb(b.top);
                         if y < t.top {
@@ -721,7 +846,9 @@ pub(super) unsafe fn pointer(w: Handle, msg: u32, wp: usize, lp: isize) {
                     }
                 }
             }
-            WM_RBUTTONUP if !b.details && y > TOP && y < g.bottom => commands::popup(w),
+            WM_RBUTTONUP if !b.details && x >= split + 3 && y > TOP && y < g.bottom => {
+                commands::popup(w)
+            }
             _ => return,
         }
         InvalidateRect(w, null(), 0);

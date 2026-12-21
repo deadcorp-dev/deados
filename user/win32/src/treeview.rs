@@ -16,7 +16,9 @@ struct Node {
     parameter: isize,
     image: i32,
     selected_image: i32,
+    children_hint: bool,
     expanded: bool,
+    expanded_once: bool,
 }
 struct Tree {
     nodes: Vec<Node>,
@@ -38,6 +40,10 @@ impl Tree {
             .iter()
             .find(|n| n.parent == parent)
             .map_or(0, |n| n.id)
+    }
+    fn expandable(&self, id: usize) -> bool {
+        self.get(id)
+            .is_some_and(|n| n.children_hint || self.child(id) != 0)
     }
     fn next(&self, id: usize) -> usize {
         let Some(index) = self.nodes.iter().position(|n| n.id == id) else {
@@ -208,7 +214,7 @@ unsafe fn paint(window: Handle, tree: &Tree, style: u32) {
                     dotline(dc, middle, b, b + 10, false);
                 }
             }
-            if style & 1 != 0 && tree.child(id) != 0 {
+            if style & 1 != 0 && tree.expandable(id) {
                 let boxr = Rect {
                     left: b - 4,
                     top: middle - 4,
@@ -328,6 +334,11 @@ fn item(tree: &Tree, id: usize) -> TreeItem {
         item.item = id as deados_bindings::Handle;
         item.parameter = n.parameter;
         item.state = (if n.expanded { TVIS_EXPANDED } else { 0 })
+            | (if n.expanded_once {
+                TVIS_EXPANDEDONCE
+            } else {
+                0
+            })
             | (if tree.selected == id {
                 TVIS_SELECTED
             } else {
@@ -390,35 +401,67 @@ unsafe fn notify(window: Handle, code: u32) {
         }
     }
 }
-unsafe fn expand(window: Handle, id: usize, action: usize) -> bool {
+unsafe fn expand(window: Handle, id: usize, action: usize, interactive: bool) -> bool {
     unsafe {
         let p = state(window);
-        if p.is_null() {
+        if p.is_null() || !(*p).expandable(id) {
             return false;
         }
-        if (*p).child(id) == 0 {
-            return false;
-        }
-        let Some(n) = (*p).get_mut(id) else {
-            return false;
-        };
-        n.expanded = match action {
+        let n = (*p).get(id).unwrap();
+        let opening = match action {
             TVE_COLLAPSE => false,
             TVE_EXPAND => true,
             TVE_TOGGLE => !n.expanded,
             _ => return false,
         };
-        let collapsed = !n.expanded;
+        if opening == n.expanded {
+            return opening;
+        }
+        let notify = interactive || !n.expanded_once;
+        let Some(r) = window_record(window) else {
+            return false;
+        };
+        let mut note = TreeNotification {
+            header: NotifyHeader {
+                window: window as deados_bindings::Handle,
+                id: r.control_id,
+                code: TVN_ITEMEXPANDINGW,
+            },
+            action: if opening { TVE_EXPAND } else { TVE_COLLAPSE } as u32,
+            old: item(&*p, 0),
+            new: item(&*p, id),
+            point: deados_bindings::Point::default(),
+        };
+        if notify && SendMessageW(r.parent, 0x4e, r.control_id, (&raw const note) as isize) != 0 {
+            return false;
+        }
+        // The owner can supply children here, remove the node, or destroy
+        // the control. Never keep a node reference across a notification.
+        let p = state(window);
+        if p.is_null() || (*p).child(id) == 0 {
+            return false;
+        }
+        let Some(n) = (*p).get_mut(id) else {
+            return false;
+        };
+        n.expanded = opening;
+        n.expanded_once |= opening;
         let selected = (*p).selected;
-        if collapsed && selected != id && (*p).descend(selected, id) {
+        if !opening && selected != id && (*p).descend(selected, id) {
             choose(window, id, 0);
         }
         let p = state(window);
-        if !p.is_null() {
-            (*p).top = (*p)
-                .top
-                .min((*p).visible().len().saturating_sub(rows(client(window))));
-            InvalidateRect(window, ptr::null(), 0);
+        if p.is_null() || (*p).get(id).is_none() {
+            return false;
+        }
+        (*p).top = (*p)
+            .top
+            .min((*p).visible().len().saturating_sub(rows(client(window))));
+        InvalidateRect(window, ptr::null(), 0);
+        if notify {
+            note.new = item(&*p, id);
+            note.header.code = TVN_ITEMEXPANDEDW;
+            SendMessageW(r.parent, 0x4e, r.control_id, (&raw const note) as isize);
         }
         true
     }
@@ -481,8 +524,15 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 };
                 let after = prefix.add(1).read();
                 let i = &*(prefix.add(2).cast::<TreeItem>());
-                if i.mask & !(TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_STATE)
+                if i.mask
+                    & !(TVIF_TEXT
+                        | TVIF_PARAM
+                        | TVIF_IMAGE
+                        | TVIF_SELECTEDIMAGE
+                        | TVIF_STATE
+                        | TVIF_CHILDREN)
                     != 0
+                    || i.mask & TVIF_CHILDREN != 0 && !matches!(i.children, 0 | 1)
                     || i.mask & TVIF_TEXT == 0
                     || (*p).nodes.len() >= 512
                     || parent != 0 && (*p).get(parent).is_none()
@@ -546,6 +596,8 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                         } else {
                             -1
                         },
+                        children_hint: i.mask & TVIF_CHILDREN != 0 && i.children == 1,
+                        expanded_once: false,
                         expanded: i.mask & TVIF_STATE != 0
                             && i.state & i.state_mask & TVIS_EXPANDED != 0,
                     },
@@ -618,6 +670,18 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     _ => 0,
                 }) as isize
             }
+            TVM_SETITEMW if lp != 0 => {
+                let i = &*(lp as *const TreeItem);
+                if i.mask != TVIF_CHILDREN || !matches!(i.children, 0 | 1) {
+                    return 0;
+                }
+                let Some(n) = (*p).get_mut(i.item as usize) else {
+                    return 0;
+                };
+                n.children_hint = i.children != 0;
+                InvalidateRect(window, ptr::null(), 0);
+                1
+            }
             TVM_GETITEMW if lp != 0 => {
                 let i = &mut *(lp as *mut TreeItem);
                 let Some(n) = (*p).get(i.item as usize) else {
@@ -641,7 +705,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     i.selected_image = n.selected_image
                 }
                 if i.mask & TVIF_CHILDREN != 0 {
-                    i.children = i32::from((*p).child(n.id) != 0)
+                    i.children = i32::from((*p).expandable(n.id))
                 }
                 if i.mask & TVIF_STATE != 0 {
                     i.state = item(&*p, n.id).state & i.state_mask
@@ -649,7 +713,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 1
             }
             TVM_SELECTITEM if wp == TVGN_CARET => isize::from(choose(window, lp as usize, 0)),
-            TVM_EXPAND => isize::from(expand(window, lp as usize, wp)),
+            TVM_EXPAND => isize::from(expand(window, lp as usize, wp, false)),
             TVM_ENSUREVISIBLE => {
                 if (*p).get(lp as usize).is_none() {
                     return 0;
@@ -695,16 +759,16 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 if y >= 0 {
                     if let Some(&(id, depth)) = list.get((*p).top + (y / ROW) as usize) {
                         let b = branch(depth, style);
-                        if (b - 5..=b + 5).contains(&x) && (*p).child(id) != 0 {
-                            expand(window, id, TVE_TOGGLE);
+                        if (b - 5..=b + 5).contains(&x) && (*p).expandable(id) {
+                            expand(window, id, TVE_TOGGLE, true);
                         } else if x >= b + 6 {
                             SetFocus(window);
                             choose(window, id, 1);
                             if msg == 0x203 {
                                 let p = state(window);
                                 if !p.is_null() {
-                                    if (*p).child(id) != 0 {
-                                        expand(window, id, TVE_TOGGLE);
+                                    if (*p).expandable(id) {
+                                        expand(window, id, TVE_TOGGLE, true);
                                     } else {
                                         notify(window, (-3i32) as u32);
                                     }
@@ -739,7 +803,10 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
             }
             0x20a => {
                 let max = (*p).visible().len().saturating_sub(rows(client(window)));
-                (*p).top = (*p).top.saturating_add_signed(crate::wheel_rows(wp)).min(max);
+                (*p).top = (*p)
+                    .top
+                    .saturating_add_signed(crate::wheel_rows(wp))
+                    .min(max);
                 InvalidateRect(window, ptr::null(), 0);
                 0
             }
@@ -759,14 +826,14 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     34 => list[(index + rows(client(window))).min(list.len() - 1)].0,
                     37 => {
                         if (*p).get(id).is_some_and(|n| n.expanded) && (*p).child(id) != 0 {
-                            expand(window, id, TVE_COLLAPSE);
+                            expand(window, id, TVE_COLLAPSE, true);
                             return 0;
                         }
-                        (*p).get(id).map_or(id, |n| n.parent.max(1))
+                        (*p).get(id).map_or(0, |n| n.parent)
                     }
                     39 => {
-                        if (*p).child(id) != 0 && !(*p).get(id).unwrap().expanded {
-                            expand(window, id, TVE_EXPAND);
+                        if (*p).expandable(id) && !(*p).get(id).unwrap().expanded {
+                            expand(window, id, TVE_EXPAND, true);
                             return 0;
                         }
                         (*p).child(id)

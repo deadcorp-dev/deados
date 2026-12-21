@@ -338,16 +338,13 @@ def exercise_explorer_progress(folder, iso, kvm, mode):
             send("screendump later.ppm", 0.3)
             wait(f"size={len(payload)} patch=0", timeout=90)
             time.sleep(1)
-            point_at_eject(send)
         elif mode == "button":
             for _ in range(4):
                 send("mouse_move 77 55", 0.1)
             click(send)
-            send("mouse_move 8 -76")
-            send("mouse_move 8 -76")
         else:
             send("sendkey alt-f4 80" if mode == "close" else "sendkey esc 80", 1)
-            point_at_eject(send)
+        point_at_eject(send)
         send(f"screendump {mode}.ppm")
         click(send)
         send("screendump eject.ppm")
@@ -469,12 +466,11 @@ def exercise_explorer_batch(folder, iso, kvm):
         wait("disk D: format=Fat32 sectors=131072 mounted=true writable=true", timeout=3)
         open_computer(send)
         keys("home", "right", "ret", "end", "shift-left")
-        for _ in range(3):
-            send("mouse_move 78 30", 0.08)
+        point_at(send, 496, 192)  # Source folder
         send("sendkey ctrl 500", 0.12)
         click(send)
         send("screendump marked.ppm")
-        send("mouse_move 38 -34")
+        point_at(send, 592, 120)
         click(send)
         send("screendump details.ppm")
         # A conflicting second item must also prevent the first item from being copied.
@@ -496,7 +492,7 @@ def exercise_explorer_batch(folder, iso, kvm):
         keys("ret", "backspace", "ctrl-a", "shift-delete")
         send("screendump nonempty.ppm")
         keys("ret")
-        send("mouse_move 52 13")
+        point_at_eject(send)
         click(send)
         send("screendump eject.ppm")
         wait("USB eject letter=68 status=0", timeout=3)
@@ -537,10 +533,10 @@ def exercise_explorer_scroll(folder, iso, kvm):
         def grid(name):
             send(f"screendump {name}.ppm", 0.3)
             pixels = (folder / f"{name}.ppm").read_bytes().split(b"\n", 3)[3]
-            return [pixels[(y * 1024 + 248) * 3:(y * 1024 + 718) * 3] for y in range(190, 480)]
+            return [pixels[(y * 1024 + 280) * 3:(y * 1024 + 718) * 3] for y in range(168, 480)]
 
         wait("disk D: format=Fat32 sectors=131072 mounted=true writable=false", timeout=3)
-        open_computer(send)
+        send("sendkey meta_l-e 80", 1)
         keys("home", "right", "ret")
         root = grid("root")
         keys("home", "ret")
@@ -551,11 +547,20 @@ def exercise_explorer_scroll(folder, iso, kvm):
         keys("alt-right")
         if grid("forward") != first:
             raise RuntimeError("Forward did not restore the subdirectory")
+        # Rebuild the tree at the drive, then expand it and select Samples
+        # without touching the file view. Enter returns focus to the files.
+        keys("backspace", "f5", "shift-tab", "right", "right", "ret")
+        if grid("tree") != first:
+            raise RuntimeError("The Folders pane did not navigate to Samples")
         keys("home")
         selected = grid("selected")
         keys("end")
         if grid("end") == selected:
             raise RuntimeError("End did not reveal the last item")
+        keys("ctrl-f", *"f000", "ret", "esc")
+        if grid("found") != selected:
+            raise RuntimeError("Find did not reveal and select F000.TXT")
+        keys("end")
         keys("home")
         if grid("home") != selected:
             raise RuntimeError("Home did not restore the first selection")
@@ -569,7 +574,7 @@ def exercise_explorer_scroll(folder, iso, kvm):
     desktop(folder, iso, kvm, False, devices, action)
     if digest(path) != original:
         raise RuntimeError("Protected Explorer fixture changed")
-    print("Explorer history, scrolling and read-only commands passed", flush=True)
+    print("Explorer tree, history, find, scrolling and read-only commands passed", flush=True)
 
 
 def exercise_space(folder, iso, kvm, probe):
@@ -623,10 +628,7 @@ def exercise_attributes(folder, iso, kvm):
                 send(f"sendkey {key} 80", 0.4)
 
         def press(x, y):
-            for _ in range(5):
-                send("mouse_move -90 -90", 0.07)
-            for _ in range(4):
-                send(f"mouse_move {x // 8} {y // 8}", 0.08)
+            point_at(send, x, y)
             click(send)
 
         wait("disk D: format=Fat32 sectors=262144 mounted=true writable=true", timeout=3)
@@ -672,7 +674,8 @@ def exercise_attributes(folder, iso, kvm):
             keys("backspace", "backspace", "end", "alt-ret")
             send("screendump allocated.ppm")
             keys("esc")
-        press(696, 160)
+        point_at_eject(send)
+        click(send)
         send("screendump eject.ppm")
         wait("USB eject letter=68 status=0", timeout=3)
 
@@ -707,12 +710,6 @@ def exercise_drag(folder, iso, kvm):
             for key in seq:
                 send(f"sendkey {key} 80", 0.4)
 
-        def point(x, y):
-            for _ in range(6):
-                send("mouse_move -90 -90", 0.07)
-            for _ in range(4):
-                send(f"mouse_move {x // 8} {y // 8}", 0.08)
-
         def capture(name):
             send(f"screendump {name}.ppm", 0.25)
             pixels = (folder / f"{name}.ppm").read_bytes().split(b"\n", 3)[3]
@@ -720,7 +717,7 @@ def exercise_drag(folder, iso, kvm):
                             for y in range(498, 512))
 
         def drag(name, x, y, dx, dy, copy=False, cancel=False):
-            point(x, y)
+            point_at(send, x, y)
             send("mouse_button 1")
             status = capture(name + "-press")
             if copy:
@@ -745,26 +742,27 @@ def exercise_drag(folder, iso, kvm):
         wait("disk D: format=Fat32 sectors=131072 mounted=true writable=true", timeout=3)
         open_computer(send)
         keys("end", "ret", "end", "ctrl-c")  # Third.txt
-        drag("cancel", 512, 208, -108, 0, cancel=True)
-        drag("copy", 512, 208, -216, 0, copy=True)
-        drag("conflict", 512, 208, -216, 0)
+        drag("cancel", 496, 192, -88, 0, cancel=True)
+        drag("copy", 496, 192, -172, 0, copy=True)
+        drag("conflict", 496, 192, -172, 0)
         keys("ret", "home", "ret", "ctrl-v")
         capture("clipboard")
         keys("backspace")
-        point(592, 120)
+        point_at(send, 592, 120)
         click(send)
         keys("home", "down", "down", "shift-down")
         # Press the Type cell in the selected pair and move both to Inbox.
-        drag("move", 400, 240, 0, -16)
+        # Two five-unit deltas get the same 2x pointer gain as longer drags.
+        drag("move", 592, 224, 0, -20)
         keys("ret")
         capture("inbox")
-        drag("parent", 400, 224, -188, -104)
+        drag("parent", 592, 208, -404, -88)
         keys("backspace")
         capture("returned")
         keys("ret")
         capture("reopened")
-        drag("empty", 400, 208, 0, 80)
-        point(696, 160)
+        drag("empty", 592, 192, 0, 80)
+        point_at_eject(send)
         click(send)
         wait("USB eject letter=68 status=0", timeout=3)
 
@@ -806,14 +804,8 @@ def exercise_sort(folder, iso, kvm):
             for key in seq:
                 send(f"sendkey {key} 80", 0.4)
 
-        def point(x, y):
-            for _ in range(6):
-                send("mouse_move -90 -90", 0.07)
-            for _ in range(4):
-                send(f"mouse_move {x // 8} {y // 8}", 0.08)
-
         def press(x, y):
-            point(x, y)
+            point_at(send, x, y)
             click(send)
 
         def capture(name):
@@ -823,14 +815,15 @@ def exercise_sort(folder, iso, kvm):
             # the pointer, header, size and date text.
             return [b"".join(pixels[(y * 1024 + 86) * 3:(y * 1024 + 225) * 3]
                              for y in range(top, top + 16))
-                    for top in range(202, 282, 16)]
+                    for top in range(183, 263, 16)]
 
         def separator(name):
             pixels = (folder / f"{name}.ppm").read_bytes().split(b"\n", 3)[3]
-            return pixels[(188 * 1024 + 250) * 3:(188 * 1024 + 290) * 3]
+            return pixels[(169 * 1024 + 250) * 3:(169 * 1024 + 290) * 3]
 
         wait("disk D: format=Fat32 sectors=131072 mounted=true writable=true", timeout=3)
         open_computer(send)
+        press(320, 120)  # Hide the tree to expose all five columns.
         press(592, 120)
         capture("drives")
         keys("end", "ret")
@@ -843,17 +836,17 @@ def exercise_sort(folder, iso, kvm):
         archive, alpha, note, zebra, blank = original
         if shown[:3] != original[:3] or shown[4] != zebra or shown[3] == blank:
             raise RuntimeError("Wrong rows after showing hidden items")
-        point(280, 192)
+        point_at(send, 280, 168)
         send("mouse_button 1")
         send("mouse_move -8 0")
         send("mouse_button 0", 0.4)
-        point(552, 192)
+        point_at(send, 552, 168)
         if capture("resized") != original or separator("resized") == separator("details"):
             raise RuntimeError("Name column did not resize independently of sorting")
         click(send)
         if capture("modified") != [archive, zebra, alpha, note, blank]:
             raise RuntimeError("Date Modified order is wrong")
-        press(312, 192)  # Size ascending
+        press(312, 168)  # Size ascending
         if capture("ascending") != [archive, note, zebra, alpha, blank]:
             raise RuntimeError("Size header did not sort numerically")
         if separator("ascending") != separator("resized"):
@@ -870,7 +863,7 @@ def exercise_sort(folder, iso, kvm):
         capture("icons")
         press(152, 88)
         capture("menu")
-        send("mouse_move 25 53")  # Sort by Type
+        send("mouse_move 25 62")  # Sort by Type
         click(send)
         capture("type-icons")
         press(592, 120)
@@ -878,7 +871,7 @@ def exercise_sort(folder, iso, kvm):
         if by_type[:2] != [archive, zebra] or by_type[3:] != [note, blank]:
             raise RuntimeError("The View menu did not reorder the icons by type")
         press(152, 88)
-        send("mouse_move 26 93")  # Show Hidden Files
+        send("mouse_move 26 102")  # Show Hidden Files
         click(send)
         send("mouse_move 90 0")
         if capture("menu-shown")[4] != shown[3]:
@@ -891,7 +884,8 @@ def exercise_sort(folder, iso, kvm):
         capture("single")
         keys("backspace", "ctrl-a", "ctrl-c", "ctrl-shift-n", *"all", "ret", "ret", "ctrl-v")
         capture("all")
-        press(696, 160)
+        point_at_eject(send)
+        click(send)
         wait("USB eject letter=68 status=0", timeout=3)
 
     desktop(folder, iso, kvm, True, devices, action)
@@ -997,7 +991,7 @@ def exercise_properties(folder, iso, kvm):
         inspect("details")
         if metadata("details") != metadata("file"):
             raise RuntimeError("Details and Large Icons showed different properties")
-        send("mouse_move 52 21", 0.2)
+        point_at_eject(send)
         click(send)
         wait("USB eject letter=68 status=0", timeout=3)
 
@@ -1034,12 +1028,6 @@ def exercise_recycle(folder, iso, kvm):
             for key in seq:
                 send(f"sendkey {key} 80", 0.35)
 
-        def point(x, y):
-            for _ in range(6):
-                send("mouse_move -90 -90", 0.07)
-            for _ in range(4):
-                send(f"mouse_move {x // 8} {y // 8}", 0.09)
-
         letter = "E" if reload else "D"
         writable = str(not locked).lower()
         wait(f"disk {letter}: format=Fat32 sectors=131072 mounted=true writable={writable}", timeout=3)
@@ -1049,7 +1037,7 @@ def exercise_recycle(folder, iso, kvm):
             send("screendump confirm.ppm")
             keys("ret", "delete", "tab", "ret")
             send("screendump removed.ppm")
-        point(48, 176)
+        point_at(send, 48, 256)
         for _ in range(2):
             send("mouse_button 1", 0.06)
             send("mouse_button 0", 0.08)
@@ -1062,17 +1050,17 @@ def exercise_recycle(folder, iso, kvm):
             keys("esc")
         if locked:
             keys("ret", "delete", "ctrl-a", "delete")
-            point(416, 120)
+            point_at(send, 520, 120)
             click(send)
             send("screendump blocked.ppm")
         elif not reload:
-            point(272, 120)
+            point_at(send, 400, 120)
             click(send)
             send("screendump restore.ppm")
             keys("tab", "ret", "f5")
             send("screendump restored.ppm")
         else:
-            point(576, 120)
+            point_at(send, 624, 120)
             click(send)
             send("screendump details.ppm")
             click(send)
@@ -1080,7 +1068,7 @@ def exercise_recycle(folder, iso, kvm):
             send("screendump collision.ppm")
             keys("ret", "end", "ret", "tab", "ret")
             send("screendump recovered.ppm")
-            point(416, 120)
+            point_at(send, 520, 120)
             click(send)
             send("screendump empty-confirm.ppm")
             keys("ret")
@@ -1089,7 +1077,7 @@ def exercise_recycle(folder, iso, kvm):
             send("screendump empty.ppm")
         keys("backspace", "end", "ret")
         send("screendump files.ppm")
-        point(696, 160)
+        point_at_eject(send)
         click(send)
         send("screendump eject.ppm")
         wait(f"USB eject letter={ord(letter)} status=0", timeout=3)
@@ -1168,7 +1156,7 @@ def exercise_explorer(folder, iso, kvm):
         send("mouse_button 0", 0.5)
         send("screendump menu.ppm")
         keys("down", "ret")
-        send("mouse_move 92 -34")
+        point_at(send, 592, 120)
         send("screendump files.ppm")
         click(send)
         send("screendump details.ppm")
@@ -1193,7 +1181,7 @@ def exercise_explorer(folder, iso, kvm):
         keys("ret")  # No is the default.
         keys("backspace", "backspace", "end", "shift-delete", "tab", "ret")
         send("screendump removed.ppm")
-        send("mouse_move 52 13")
+        point_at_eject(send)
         click(send)
         send("screendump eject.ppm")
         wait("USB eject letter=68 status=0", timeout=3)
@@ -1367,6 +1355,14 @@ def exercise_large(folder, iso, kvm, probe):
     print("USB 32 MiB transfer, mapped edits, writable and read-only remounts passed", flush=True)
 
 
+def point_at(send, x, y):
+    # Re-anchor at the top left. The guest doubles these USB mouse deltas.
+    for _ in range(6):
+        send("mouse_move -90 -90", 0.08)
+    for _ in range(4):
+        send(f"mouse_move {x // 8} {y // 8}", 0.08)
+
+
 def open_computer(send):
     for _ in range(6):
         send("mouse_move -90 -90", 0.08)
@@ -1378,9 +1374,7 @@ def open_computer(send):
 
 
 def point_at_eject(send):
-    # From the desktop My Computer icon to the Eject button.
-    for _ in range(4):
-        send("mouse_move 81 17", 0.1)
+    point_at(send, 696, 144)
 
 
 def select_drive(send):
@@ -1464,11 +1458,9 @@ def exercise_partitions(folder, iso, kvm, scheme, opt_in=True):
             raise RuntimeError("Retired a busy device")
         send("sendkey ret 80", 0.7)
         # Winver is behind My Computer with its Close button visible.
-        send("mouse_move -63 -27")
-        send("mouse_move -62 -27")
+        point_at(send, 448, 56)
         click(send)
-        send("mouse_move 62 27")
-        send("mouse_move 63 27")
+        point_at_eject(send)
         send(f"screendump {scheme}-retry.ppm")
         wait(f"desktop process exited pid={pid} status=0 mappings_retired=true", start_log, 3)
         click(send)

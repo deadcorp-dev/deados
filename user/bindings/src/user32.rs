@@ -81,6 +81,7 @@ unsafe extern "system" {
         title: *const u16,
     ) -> Handle;
     pub fn FindWindowW(class: *const u16, title: *const u16) -> Handle;
+    pub fn GetShellWindow() -> Handle;
     pub fn LoadAcceleratorsW(instance: Handle, name: *const u16) -> Handle;
     pub fn LoadAcceleratorsA(instance: Handle, name: *const u8) -> Handle;
     pub fn TranslateAcceleratorW(window: Handle, table: Handle, message: *mut Message) -> i32;

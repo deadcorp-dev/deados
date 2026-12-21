@@ -139,7 +139,7 @@ unsafe fn submenu(index: usize) -> Handle {
         }
         let ok = match index {
             2 => programs::create(menu),
-            3 => append(menu, 30, "(Empty)", GRAYED),
+            3 => append(menu, 30, "&My Documents", 0),
             4 => {
                 append(menu, 31, "&Control Panel", GRAYED)
                     && append(menu, 7, "&Taskbar and Start Menu...", GRAYED)
@@ -225,6 +225,7 @@ pub fn desktop_context(owner: Handle, x: i32, y: i32, computer: bool) {
             }
             41 => crate::display::ask(),
             46 => crate::computer::open(),
+            17 => crate::computer::explore(),
             47 => crate::computer::system::show(),
             _ => {}
         }
@@ -239,10 +240,12 @@ pub fn invoke(command: i32) {
         5 => crate::launch("devmgmt.exe"),
         6 => crate::launch("cmd.exe"),
         8 => crate::display::ask(),
+        30 => crate::computer::open_documents(),
         60 => crate::launch("notepad.exe"),
         61 => crate::launch("calc.exe"),
         62 => crate::launch("winmine.exe"),
         63 => crate::launch("glxgears.exe"),
+        64 => crate::computer::explore(),
         _ => {}
     }
 }
@@ -317,6 +320,7 @@ pub fn show_context(owner: Handle, x: i32, y: i32) {
                 3 => crate::launch("taskmgr.exe"),
                 5 => crate::toggle_desktop(owner),
                 16 => crate::open_start(owner),
+                17 => crate::computer::explore(),
                 _ => {}
             }
         }

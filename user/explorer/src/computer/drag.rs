@@ -186,7 +186,7 @@ pub(super) fn pointer(w: Handle, msg: u32, lp: isize) -> bool {
         let copy = GetKeyState(17) < 0;
         let target = if b.marked.is_empty() || GetKeyState(18) < 0 {
             None
-        } else if view::over_up(b, x, y)
+        } else if view::over_up(w, b, x, y)
             && b.directory
                 .as_deref()
                 .and_then(operations::parent)

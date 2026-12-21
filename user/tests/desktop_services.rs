@@ -1583,8 +1583,45 @@ unsafe fn extended_tree_fixture(
         );
     }
 }
+// Exercise lazy population during the synchronous expansion callback. The
+// first request is vetoed, so a second attempt must still notify the owner.
+static mut EXPANSIONS: u32 = 0;
+static mut EXPANDED: bool = false;
 unsafe extern "system" fn parent(w: Handle, msg: u32, wp: usize, lp: isize) -> isize {
-    unsafe { DefWindowProcW(w, msg, wp, lp) }
+    unsafe {
+        if msg == 0x4e && lp != 0 {
+            let header = &*(lp as *const NotifyHeader);
+            if matches!(header.code, TVN_ITEMEXPANDINGW | TVN_ITEMEXPANDEDW) {
+                let note = &*(lp as *const TreeNotification);
+                if note.new.parameter == 33 && note.action == TVE_EXPAND as u32 {
+                    if header.code == TVN_ITEMEXPANDINGW {
+                        EXPANSIONS += 1;
+                        if EXPANSIONS == 1 {
+                            return 1;
+                        }
+                        let mut label = wide("Lazy child");
+                        let mut entry: TreeInsert = core::mem::zeroed();
+                        entry.parent = note.new.item;
+                        entry.after = TVI_LAST as Handle;
+                        entry.item.mask = TVIF_TEXT;
+                        entry.item.text = label.as_mut_ptr();
+                        require(
+                            SendMessageW(
+                                header.window,
+                                TVM_INSERTITEMW,
+                                0,
+                                (&raw const entry) as isize,
+                            ) != 0,
+                            31,
+                        );
+                    } else {
+                        EXPANDED = true;
+                    }
+                }
+            }
+        }
+        DefWindowProcW(w, msg, wp, lp)
+    }
 }
 unsafe fn tree() {
     unsafe {
@@ -1691,6 +1728,55 @@ unsafe fn tree() {
                 && SendMessageW(tree, TVM_GETCOUNT, 0, 0) == 0,
             29,
         );
+        let mut label = wide("Lazy root");
+        let mut lazy: TreeInsert = core::mem::zeroed();
+        lazy.parent = TVI_ROOT as Handle;
+        lazy.after = TVI_LAST as Handle;
+        lazy.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
+        lazy.item.text = label.as_mut_ptr();
+        lazy.item.parameter = 33;
+        lazy.item.children = 1;
+        let root_item = SendMessageW(tree, TVM_INSERTITEMW, 0, (&raw const lazy) as isize);
+        require(root_item != 0, 32);
+        item.mask = TVIF_CHILDREN;
+        item.item = root_item as Handle;
+        require(
+            SendMessageW(tree, TVM_GETITEMW, 0, (&raw mut item) as isize) != 0
+                && item.children == 1,
+            33,
+        );
+        require(
+            SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, root_item) == 0
+                && EXPANSIONS == 1
+                && !EXPANDED,
+            34,
+        );
+        require(
+            SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, root_item) != 0
+                && EXPANSIONS == 2
+                && EXPANDED,
+            35,
+        );
+        require(SendMessageW(tree, TVM_GETCOUNT, 0, 0) == 2, 36);
+        require(
+            SendMessageW(tree, TVM_EXPAND, TVE_COLLAPSE, root_item) != 0
+                && SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, root_item) != 0
+                && EXPANSIONS == 2,
+            37,
+        );
+        let leaf = insert(TVI_ROOT as Handle, "Empty", 44);
+        item.item = leaf;
+        item.children = 1;
+        require(
+            SendMessageW(tree, TVM_SETITEMW, 0, (&raw const item) as isize) != 0,
+            38,
+        );
+        item.children = 0;
+        require(
+            SendMessageW(tree, TVM_SETITEMW, 0, (&raw const item) as isize) != 0
+                && SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, leaf as isize) == 0,
+            39,
+        );
         require(DestroyWindow(root) != 0, 30);
     }
 }
@@ -1764,6 +1850,10 @@ pub extern "system" fn start() -> ! {
     unsafe {
         let tail = win32::command::command_tail(win32::command::command_line());
         let (mode, _) = win32::command::argument(tail);
+        if mode.iter().copied().eq("tree".encode_utf16()) {
+            tree();
+            ExitProcess(0);
+        }
         if mode.iter().copied().eq("volume-seed".encode_utf16()) {
             volume_seed();
             ExitProcess(0);

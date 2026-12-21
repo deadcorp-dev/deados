@@ -3528,16 +3528,18 @@ Show Desktop button share one classic notification-area frame. Start uses the
 shared menu tracker with an owner-drawn DeadOS banner, icons and cascading
 submenus; the Run dialog uses the classic 227x95-DLU Shell layout.
 The window-bound RegisterHotKey/UnregisterHotKey subset supports Ctrl+Esc,
-Win+R and Win+D, with no-repeat and lifetime cleanup. The Windows key alone,
-thread hotkeys and multiple registrations with the same HWND/id are not yet
-implemented. Task buttons use a copy of the current caption icon, with a
-generic window glyph for windows that supply no usable icon. The registered
-shell reads pixels by window ID without borrowing a process-local HICON.
+Win+R, Win+D, Win+E and Win+B, with no-repeat and lifetime cleanup. The
+Windows key alone, thread hotkeys and multiple registrations with the same
+HWND/id are not yet implemented. Task buttons use a copy of the current
+caption icon, with a generic window glyph for windows that supply no usable
+icon. The registered shell reads pixels by window ID without borrowing a
+process-local HICON.
 Programs groups Calculator, Command Prompt and Notepad under Accessories,
 and Gears and Minefield under Games. Both submenus use the same artwork as
 the program windows. Shell namespace and logon management remain limited.
 Explorer owns an opaque, nonactivating desktop surface below application
-windows, with My Computer, Network, Recycle Bin and Command Prompt icons.
+windows, with My Computer, My Documents, Network, Recycle Bin and Command
+Prompt icons.
 Single-click selection and double-click activation are retained. The desktop
 context menu offers Refresh and Display Properties; Settings in the Start
 menu also opens Display Properties. Unsupported shell actions are disabled.
@@ -3604,7 +3606,14 @@ ordinals 410 through 413. InitCommonControlsEx supports single-row tabs, text-on
 report list views, classic Unicode status bars and
 single-selection Unicode tree views. Tree views retain hierarchical items,
 expansion, keyboard/mouse selection, notification callbacks and vertical
-scrolling. Image lists load 16x16 uncompressed bitmap resource strips.
+scrolling. An owner can insert a node with TVIF_CHILDREN and cChildren set
+to one, then populate it during TVN_ITEMEXPANDINGW or veto the request.
+TVM_SETITEMW supports changing just this hint (zero or one). Successful
+first expansion sends TVN_ITEMEXPANDEDW and sets TVIS_EXPANDEDONCE.
+Later explicit TVM_EXPAND requests suppress these notifications. Mouse
+and keyboard expansion still notify the owner. Callback child counts and
+TVE_COLLAPSERESET are unsupported.
+Image lists load 16x16 uncompressed bitmap resource strips.
 ImageList_Create and ImageList_Add support up to 64 classic 16x16
 images per list. The list owns a snapshot of the GDI strip and optional
 monochrome mask. Rendering uses RGB and mask bits without alpha blending.
@@ -5507,14 +5516,28 @@ and logical drive capacities again. Memory reflects the OS memory manager's
 usable pages. Storage reflects volume capacity and free space where reported.
 The Device Manager button opens the device inventory.
 
-Explorer's My Computer opens a modeless browser with live logical drives,
-filesystem names, mount status, directory listing, address navigation and
-double-click to open subdirectories, text files or executables. Explorer
+Open File Explorer with Win+E or Start > Programs > File Explorer. My
+Computer and the Recycle Bin use this same window. With the desktop
+running, `explorer.exe` opens an independent browser and accepts an
+optional absolute folder path. Ctrl+N opens another window at the current
+location. Selection, history and file transfers are local to each window.
+
+The browser shows live logical drives, filesystem names, mount status
+and directory listings. Enter a path in the address bar or double-click
+to open subdirectories, text files or executables. Explorer
 passes a selected executable's quoted path to CreateProcessW. This also
 works on mounted [USB volumes](../docs/HARDWARE.md#usb-mass-storage).
 
-Large Icons is the default view. The information pane shows the selected
-item, including drive capacity when the volume provider reports it.
+The Folders pane follows navigation and loads subfolders on expansion.
+Drag the divider to resize it. The shared tree holds up to 512 items at
+32 levels. Use the address bar or file view for paths outside those limits.
+F5 rebuilds the tree and refreshes the listing. My Documents opens the
+profile's Documents folder, requesting creation on first use. Its tree
+shortcut appears when the directory exists. A profile without writable
+storage may be unable to create it.
+
+Large Icons is the default view. Turn off View > Folders to show the
+information pane in this view, including drive capacity when available.
 Both views share the same selection and order. Click a Details heading
 to sort, click again to reverse, or use the View menu in either view.
 Drives, folders and the Recycle Bin keep separate orders and column
@@ -5522,7 +5545,12 @@ widths until the window closes. Drives default to drive letter order.
 Folders precede files in either direction. Sizes and modification times
 sort by their underlying values. Name comparisons fold ASCII case only.
 Details shows up to 4,096 rows. Use Alt+Left/Right for history, Backspace
-for the parent, Ctrl+L for the address and F5 to refresh.
+for the parent, Ctrl+L or Alt+D for the address, and F4 for locations
+and recent paths. Tab and F6 cycle through the address, tree and file
+view. Ctrl+F searches visible names in the current folder. Press Enter
+to select a match, F3 to find the next and Escape to restore the address.
+See the [File Explorer checks](../docs/audits/file-explorer.md) for
+guest coverage and the Windows tree view comparison.
 
 View > Show Hidden Files (Ctrl+H) toggles hidden files and folders for
 this browser window. They start hidden and are omitted from Select All.
