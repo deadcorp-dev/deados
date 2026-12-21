@@ -117,6 +117,11 @@ def compile_probe(tree, *, modern_only=False):
                                ("dotDepth40", "ps_4_0"), ("dotTexture40", "ps_4_0"),
                                ("dotSample", "ps_4_1"),
                                ("dotVertex40", "vs_4_0"), ("dotGeometry40", "gs_4_0"),
+                               ("rootNormal40", "ps_4_0"), ("rootInverse40", "ps_4_0"),
+                               ("rootClamp40", "ps_4_0"), ("rootSigned40", "ps_4_0"),
+                               ("rootDepth40", "ps_4_0"), ("rootTexture40", "ps_4_0"),
+                               ("rootSample", "ps_4_1"),
+                               ("rootVertex40", "vs_4_0"), ("rootGeometry40", "gs_4_0"),
                                ("weighted40", "ps_4_0"), ("reorder40", "ps_4_0"), ("combined40", "ps_4_0"), ("compute40", "cs_4_0"),
                                ("arrayLoad", "ps_4_1"), ("arrayLevel", "ps_4_1"), ("arrayInfo", "ps_4_1"),
                                ("arrayUV", "ps_4_1"), ("arrayPair", "ps_4_1"), ("arrayGrid", "vs_4_1"),
@@ -144,7 +149,8 @@ def compile_probe(tree, *, modern_only=False):
                                ("sharedTile", "cs_4_1"), ("broadcast", "cs_4_1"), ("sharedRow40", "cs_4_0"),
                                ("scale", "cs_4_1"), ("magnitude", "cs_4_1"),
                                ("integer", "cs_4_1"), ("vectors", "cs_4_1"), ("transform", "cs_4_1"), ("convert", "cs_4_1"),
-                               ("project", "cs_4_1"), ("rounding", "cs_4_1"), ("bars", "cs_4_1")):
+                               ("project", "cs_4_1"), ("rounding", "cs_4_1"),
+                               ("roots", "cs_4_1"), ("bars", "cs_4_1")):
             function = entry.removesuffix("40") if profile.endswith("_4_0") else entry
             source = f"d3d11_{function}.hlsl" if profile.startswith("cs_") else "d3d11.hlsl"
             blob = tree.parent / (entry + ".dxbc")
@@ -282,6 +288,16 @@ def compile_probe(tree, *, modern_only=False):
                DEADOS_DOT_SAMPLE=str(tree.parent / "dotSample.dxbc"),
                DEADOS_DOT_VERTEX=str(tree.parent / "dotVertex40.dxbc"),
                DEADOS_DOT_GEOMETRY=str(tree.parent / "dotGeometry40.dxbc"),
+               DEADOS_ROOT_NORMAL=str(tree.parent / "rootNormal40.dxbc"),
+               DEADOS_ROOT_INVERSE=str(tree.parent / "rootInverse40.dxbc"),
+               DEADOS_ROOT_CLAMP=str(tree.parent / "rootClamp40.dxbc"),
+               DEADOS_ROOT_SIGNED=str(tree.parent / "rootSigned40.dxbc"),
+               DEADOS_ROOT_DEPTH=str(tree.parent / "rootDepth40.dxbc"),
+               DEADOS_ROOT_TEXTURE=str(tree.parent / "rootTexture40.dxbc"),
+               DEADOS_ROOT_SAMPLE=str(tree.parent / "rootSample.dxbc"),
+               DEADOS_ROOT_VERTEX=str(tree.parent / "rootVertex40.dxbc"),
+               DEADOS_ROOT_GEOMETRY=str(tree.parent / "rootGeometry40.dxbc"),
+               DEADOS_ROOTS=str(tree.parent / "roots.dxbc"),
                DEADOS_CS=str(tree.parent / "compute.dxbc"), DEADOS_BITS=str(tree.parent / "bits.dxbc"),
                DEADOS_IMAGES=str(tree.parent / "images.dxbc"), DEADOS_IMAGES40=str(tree.parent / "images40.dxbc"),
                DEADOS_RAWMAP=str(tree.parent / "rawmap.dxbc"),

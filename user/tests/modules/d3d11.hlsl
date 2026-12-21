@@ -628,6 +628,52 @@ void dotGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
     }
 }
 
+float4 rootNormal(Varyings v) : SV_Target {
+    return float4(normalize(v.color.xy),length(v.color.xy),1);
+}
+
+float4 rootInverse() : SV_Target {
+    return rsqrt(scale.wzyx);
+}
+
+float4 rootClamp() : SV_Target {
+    return clamp(rsqrt(abs(scale)),.25,.75);
+}
+
+float4 rootSigned() : SV_Target {
+    return saturate(sqrt(-scale.yzwx));
+}
+
+float4 rootDepth(Varyings v,out float depth : SV_Depth) : SV_Target {
+    depth=sqrt(v.color.x);
+    return float4(1,1,0,1);
+}
+
+float4 rootTexture(Varyings v) : SV_Target {
+    float4 t=cutout.SampleLevel(cutoutSampler,v.color.xy,0);
+    return float4(sqrt(t.w),t.x,sqrt(t.w),1);
+}
+
+float4 rootSample(uint i : SV_SampleIndex) : SV_Target {
+    return float4(rsqrt(float(i)+1),0,0,1);
+}
+
+Varyings rootVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=.5*length(v.color);
+    return o;
+}
+
+[maxvertexcount(3)]
+void rootGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=normalize(o.color);
+        stream.Append(o);
+    }
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

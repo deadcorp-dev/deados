@@ -101,6 +101,8 @@ Gen6 tiles.
    case labels, signed selectors and switches nested inside loops.
    [Dot product checks](audits/d3d11.md#graphics-shader-dot-products) cover
    DP2, DP3 and DP4 in vertex, geometry and pixel shaders.
+   [Square root checks](audits/d3d11.md#shader-square-roots-and-normalization)
+   cover vector lengths, normalization, clamping and compute readback.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

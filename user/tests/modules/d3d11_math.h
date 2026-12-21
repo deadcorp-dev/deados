@@ -21,6 +21,8 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
     check("project_validate", d->CreateComputeShader(project_code, sizeof(project_code), nullptr, nullptr) == S_FALSE);
     check("project_create", d->CreateComputeShader(project_code, sizeof(project_code), nullptr, &project) == S_OK && project);
     check("round_create", d->CreateComputeShader(rounding_code, sizeof(rounding_code), nullptr, &rounding) == S_OK && rounding);
+    ID3D11ComputeShader *rootShader = nullptr;
+    check("root_compute", d->CreateComputeShader(roots_code, sizeof(roots_code), nullptr, &rootShader) == S_OK && rootShader);
     ID3D11Buffer *src = nullptr, *dst = nullptr, *read = nullptr;
     ID3D11ShaderResourceView *srv = nullptr;
     ID3D11UnorderedAccessView *uav = nullptr;
@@ -84,6 +86,24 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
             for (UINT k = 0; k < 4; ++k)
                 expected[i].v[k] = __builtin_bit_cast(UINT, integral[i][k]);
         check("round_modes", float_readback(c, read, dst, expected, 8));
+        if (rootShader) {
+            // Powers of four give exactly representable roots and reciprocals.
+            float values[8][4];
+            for (UINT i = 0; i < 8; ++i) {
+                float v = float(1u << i);
+                values[i][0] = v*v;
+                values[i][1] = i ? .25f*v*v : -0.f;
+                values[i][2] = -v*v;
+                values[i][3] = -.25f*v*v;
+                const float result[] = {v, i ? .5f*v : -0.f, 1.f/v, -2.f/v};
+                for (UINT k = 0; k < 4; ++k)
+                    expected[i].v[k] = __builtin_bit_cast(UINT, result[k]);
+            }
+            c->UpdateSubresource(src, 0, nullptr, values, 0, 0);
+            c->CSSetShader(rootShader, nullptr, 0);
+            c->Dispatch(1,1,1);
+            check("root_compute_words", float_readback(c, read, dst, expected, 8));
+        }
         c->ClearState();
         c->CSGetConstantBuffers(0, 14, held);
         bool empty = true;
@@ -98,4 +118,5 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
     if (uav) uav->Release();
     if (project) project->Release();
     if (rounding) rounding->Release();
+    if (rootShader) rootShader->Release();
 }

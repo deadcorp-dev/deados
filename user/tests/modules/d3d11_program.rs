@@ -103,6 +103,16 @@ const DOT_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_DOT_TEXTURE"));
 const DOT_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_DOT_SAMPLE"));
 const DOT_VERTEX: &[u8] = include_bytes!(env!("DEADOS_DOT_VERTEX"));
 const DOT_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_DOT_GEOMETRY"));
+const ROOT_NORMAL: &[u8] = include_bytes!(env!("DEADOS_ROOT_NORMAL"));
+const ROOT_INVERSE: &[u8] = include_bytes!(env!("DEADOS_ROOT_INVERSE"));
+const ROOT_CLAMP: &[u8] = include_bytes!(env!("DEADOS_ROOT_CLAMP"));
+const ROOT_SIGNED: &[u8] = include_bytes!(env!("DEADOS_ROOT_SIGNED"));
+const ROOT_DEPTH: &[u8] = include_bytes!(env!("DEADOS_ROOT_DEPTH"));
+const ROOT_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_ROOT_TEXTURE"));
+const ROOT_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_ROOT_SAMPLE"));
+const ROOT_VERTEX: &[u8] = include_bytes!(env!("DEADOS_ROOT_VERTEX"));
+const ROOT_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_ROOT_GEOMETRY"));
+const ROOTS: &[u8] = include_bytes!(env!("DEADOS_ROOTS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -312,6 +322,15 @@ fn validate_container_and_stage() {
         (DOT_SAMPLE, 0),
         (DOT_VERTEX, 1),
         (DOT_GEOMETRY, 2),
+        (ROOT_NORMAL, 0),
+        (ROOT_INVERSE, 0),
+        (ROOT_CLAMP, 0),
+        (ROOT_SIGNED, 0),
+        (ROOT_DEPTH, 0),
+        (ROOT_TEXTURE, 0),
+        (ROOT_SAMPLE, 0),
+        (ROOT_VERTEX, 1),
+        (ROOT_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1509,6 +1528,188 @@ fn break_targets_the_innermost_loop_or_switch() {
     });
     let ps = Program::parse(&fixed, 0).unwrap();
     assert_eq!(ps.run(&ZERO, &ZERO)[0], [0., 1., 0., 1.]);
+}
+
+#[test]
+fn square_roots_handle_signed_zero_denormals_and_nonfinite_operands() {
+    // Use identical register masks and reverse swizzles for both instructions.
+    let shader = |word| {
+        let bytes = change_word(ROOT_INVERSE, &[0x06000044, 0x1020f2], 0, word);
+        Program::parse_for_level(&bytes, 0, 0xa000).unwrap()
+    };
+    let sqrt = shader(0x0600004b);
+    let rsq = shader(0x06000044);
+    let mut cb = ZERO;
+    cb[0] = [0., -0., f32::from_bits(1), f32::from_bits(0x807fffff)];
+    assert_eq!(
+        sqrt.run(&ZERO, &cb)[0].map(f32::to_bits),
+        [-0f32, 0., -0., 0.].map(f32::to_bits)
+    );
+    let inf = f32::INFINITY;
+    assert_eq!(rsq.run(&ZERO, &cb)[0], [-inf, inf, -inf, inf]);
+    cb[0] = [f32::NAN, -1., -inf, inf];
+    for (p, expected) in [(&sqrt, inf), (&rsq, 0.)] {
+        let result = p.run(&ZERO, &cb)[0];
+        assert_eq!(result[0].to_bits(), expected.to_bits());
+        assert!(result[1..].iter().all(|v| v.is_nan()));
+    }
+    assert_eq!(shader(0x0600204b).run(&ZERO, &cb)[0], [1., 0., 0., 0.]);
+    cb[0] = [0., -0., 0.25, 16.];
+    assert_eq!(shader(0x06002044).run(&ZERO, &cb)[0], [0.25, 1., 0., 1.]);
+
+    // Compare with double precision across the positive normal exponent range.
+    for exponent in 1..255 {
+        for fraction in [0, 1, 0x345678, 0x7fffff] {
+            let x = f32::from_bits((exponent << 23) | fraction);
+            cb[0] = [x; 4];
+            let root = f64::from(x).sqrt();
+            let a = sqrt.run(&ZERO, &cb)[0][0];
+            let b = rsq.run(&ZERO, &cb)[0][0];
+            assert!(a.to_bits().abs_diff((root as f32).to_bits()) <= 1);
+            assert!((f64::from(b) * root - 1.).abs() <= 2f64.powi(-21));
+        }
+    }
+}
+
+#[test]
+fn roots_normalize_vectors_and_preserve_unwritten_components() {
+    let ps = Program::parse(ROOT_NORMAL, 0).unwrap();
+    let mut input = ZERO;
+    input[1] = [3., 4., 0., 0.];
+    assert_eq!(ps.run(&input, &ZERO)[0], [0.6, 0.8, 5., 1.]);
+    let vs = Program::parse(ROOT_VERTEX, 1).unwrap();
+    assert_eq!(
+        vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!())[1],
+        [2.5; 4]
+    );
+    let gs = Program::parse(ROOT_GEOMETRY, 2).unwrap();
+    let mut colors = None;
+    gs.triangles(&[input; 3], 0, &ZERO, |v| {
+        colors = Some(v.map(|r| r[1]));
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(colors, Some([[0.6, 0.8, 0., 0.]; 3]));
+
+    let ps = Program::parse(ROOT_TEXTURE, 0).unwrap();
+    let color = ps.run_quad(&[input; 4], &ZERO, |slot, _| {
+        assert_eq!(slot, 4);
+        [0.125, 0., 1., 0.25]
+    });
+    assert_eq!(color.map(|p| p[0]), [[0.5, 0.125, 0.5, 1.]; 4]);
+    let ps = Program::parse(ROOT_DEPTH, 0).unwrap();
+    let quad = [0., 0.0625, 0.25, 1.].map(|x| {
+        let mut v = ZERO;
+        v[1][0] = x;
+        v
+    });
+    let out = ps.run_sampled_quad(&quad, &ZERO, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.depth, [0., 0.25, 0.5, 1.]);
+    assert!(Program::parse_for_level(ROOT_SAMPLE, 0, 0xa000).is_none());
+}
+
+#[test]
+fn root_clamps_honor_modifiers_and_min_max_nan_rules() {
+    let mut cb = ZERO;
+    cb[0] = [-4., -1., 64., f32::NAN];
+    let ps = Program::parse(ROOT_CLAMP, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0.5, 0.75, 0.25, 0.25]);
+    cb[0] = [-0.015625, -0.25, -0.0625, -4.];
+    let ps = Program::parse(ROOT_SIGNED, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0.5, 0.25, 1., 0.125]);
+
+    for op in [51, 52] {
+        let blob = edit_shader(ROOT_CLAMP, |code| {
+            let start = code.iter().position(|&w| w == 0x07000044).unwrap();
+            let ret = code.len() - 1;
+            code.splice(
+                start..ret,
+                [
+                    0x0b000000 | op,
+                    0x1020f2,
+                    0,
+                    0x208e46,
+                    0,
+                    0,
+                    0x4002,
+                    2f32.to_bits(),
+                    f32::NAN.to_bits(),
+                    f32::NAN.to_bits(),
+                    0,
+                ],
+            );
+        });
+        cb[0] = [f32::NAN, -1., f32::NAN, f32::from_bits(0x80000001)];
+        let out = Program::parse(&blob, 0).unwrap().run(&ZERO, &cb)[0];
+        assert_eq!(out[..2], [2., -1.]);
+        assert!(out[2].is_nan());
+        let zero = if op == 51 { 0x80000000 } else { 0 };
+        assert_eq!(out[3].to_bits(), zero);
+
+        let sat = change_word(&blob, &[0x0b000000 | op], 0, 0x0b002000 | op);
+        assert_eq!(
+            Program::parse(&sat, 0).unwrap().run(&ZERO, &cb)[0],
+            [1., 0., 0., 0.]
+        );
+        let reverse = change_word(&blob, &[0x4002, 2f32.to_bits()], 4, 0x80000000);
+        cb[0][3] = 0.;
+        let out = Program::parse(&reverse, 0).unwrap().run(&ZERO, &cb)[0];
+        assert_eq!(out[3].to_bits(), zero);
+    }
+}
+
+#[test]
+fn compute_roots_use_the_same_signed_zero_and_source_modifiers() {
+    let cs = Compute::parse(ROOTS).unwrap();
+    let input = [-0f32, 0.25, -16., -4.].map(f32::to_bits);
+    let mut out = [0; 4];
+    cs.dispatch([1, 1], &[], [&input[..]], &mut out).unwrap();
+    assert_eq!(out, [-0f32, 0.5, 0.25, -0.5].map(f32::to_bits));
+    let input = [f32::from_bits(1), f32::INFINITY, -0., 0.].map(f32::to_bits);
+    cs.dispatch([1, 1], &[], [&input[..]], &mut out).unwrap();
+    assert_eq!(
+        out,
+        [0f32, f32::INFINITY, f32::INFINITY, f32::INFINITY].map(f32::to_bits)
+    );
+    let sat = change_word(ROOTS, &[0x0500004b, 0x100032], 0, 0x0500204b);
+    let sat = change_word(&sat, &[0x06000044, 0x100042], 0, 0x06002044);
+    let input = [4f32, -1., -0.25, -4.].map(f32::to_bits);
+    Compute::parse(&sat)
+        .unwrap()
+        .dispatch([1, 1], &[], [&input[..]], &mut out)
+        .unwrap();
+    assert_eq!(out, [1f32, 0., 1., -0.5].map(f32::to_bits));
+}
+
+#[test]
+fn reject_invalid_root_and_min_max_operands() {
+    for invalid in [
+        change_word(
+            ROOT_NORMAL,
+            &[0x05000044, 0x100022, 0, 0x10000a],
+            3,
+            0x10001a,
+        ), // r0.y undefined
+        change_word(ROOT_DEPTH, &[0x0400004b, 0xc001, 0x10100a], 2, 0x101006), // nonscalar depth
+        change_word(ROOT_SIGNED, &[0x80208396, 0x41], 1, 0x141),
+        change_word(ROOT_INVERSE, &[0x06000044], 0, 0x06040044), // predicate flag
+        change_word(ROOT_CLAMP, &[0x0a000034], 0, 0x0a00004b),   // extra source
+        change_word(ROOT_CLAMP, &[0x07000044], 0, 0x07000033),   // missing source
+        change_word(ROOT_TEXTURE, &[0x0500004b, 0x102052], 1, 0x102002), // empty mask
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    for invalid in [
+        change_word(
+            ROOTS,
+            &[0x06000044, 0x100042, 1, 0x8010002a, 0x81],
+            4,
+            0x80000081,
+        ),
+        change_word(ROOTS, &[0x0500004b, 0x100032, 1, 0x100046, 0], 4, 1),
+    ] {
+        assert!(Compute::parse(&invalid).is_err());
+    }
 }
 
 #[test]

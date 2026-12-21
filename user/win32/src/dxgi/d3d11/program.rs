@@ -7,7 +7,7 @@ mod arithmetic;
 mod compute;
 #[path = "program/loops.rs"]
 mod loops;
-use arithmetic::{Modifier, dot, dot_mask, saturate};
+use arithmetic::{Modifier, dot, dot_mask, min_max, root, saturate};
 pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -879,9 +879,9 @@ impl Program {
             let extended = token >> 31 != 0;
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
-            let is_dot = matches!(opcode, 15..=17);
+            let float_modifiers = matches!(opcode, 15..=17 | 51 | 52 | 68 | 75);
             if flags != 0
-                && !(is_dot && flags == 4)
+                && !(float_modifiers && flags == 4)
                 && !(matches!(opcode, 3 | 8 | 13 | 31 | 63) && flags == 0x80)
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
@@ -1375,13 +1375,15 @@ impl Program {
                 | 46
                 | 49
                 | 50
+                | 51
+                | 52
                 | 54
                 | 55
                 | 56
                 | 59
                 | 60
                 | 61
-                | 69..=74
+                | 68..=75
                 | 80
                 | 85
                 | 86
@@ -1406,7 +1408,7 @@ impl Program {
                         (Destination::Coverage, 0, 1)
                     } else if dest == 0xc001 {
                         if !depth_declared
-                            || !matches!(opcode, 0 | 14..=17 | 43 | 50 | 54..=56 | 86)
+                            || !matches!(opcode, 0 | 14..=17 | 43 | 50..=52 | 54..=56 | 68 | 75 | 86)
                         {
                             return None;
                         }
@@ -1427,7 +1429,7 @@ impl Program {
                     if geometry
                         && destination == Destination::Output
                         && mask != 15
-                        && !is_dot
+                        && !float_modifiers
                         && program.outputs.values[r].is_some()
                     {
                         return None;
@@ -1437,11 +1439,11 @@ impl Program {
                     instr.index = r as u8;
                     instr.destination = destination;
                     instr.mask = mask;
-                    instr.saturate = is_dot && flags == 4;
+                    instr.saturate = float_modifiers && flags == 4;
                     instr.offset = offset;
                     let sources = match opcode {
                         111 => 0,
-                        11 | 12 | 27 | 28 | 43 | 45 | 54 | 59 | 61 | 69..=72 | 74 | 86 => 1,
+                        11 | 12 | 27 | 28 | 43 | 45 | 54 | 59 | 61 | 68..=72 | 74 | 75 | 86 => 1,
                         50 | 55 | 73 => 3,
                         _ => 2,
                     };
@@ -1499,7 +1501,7 @@ impl Program {
                     for (i, s) in instr.src[..sources].iter_mut().enumerate() {
                         let mut operand = args.next()?;
                         if matches!(destination, Destination::Coverage | Destination::Depth)
-                            && !is_dot
+                            && !matches!(opcode, 15..=17)
                             && operand != 0x4001
                             && operand & 15 != 10
                         {
@@ -1507,7 +1509,7 @@ impl Program {
                         }
                         if operand & 0x80000000 != 0 {
                             s.modifier = Modifier::float(args.next()?)?;
-                            if !is_dot
+                            if !float_modifiers
                                 && (geometry
                                     || s.modifier != Modifier::Neg
                                     || !(matches!(opcode, 0 | 29 | 49 | 50 | 54 | 56)
@@ -1533,7 +1535,8 @@ impl Program {
                             || geometry && opcode == 54
                             || matches!(opcode, 27 | 28 | 30 | 33 | 80)
                             || destination == Destination::Depth
-                            || matches!(opcode, 14..=17 | 46 | 61)
+                            || float_modifiers
+                            || matches!(opcode, 14 | 46 | 61)
                             || stage == 0
                                 && matches!(opcode, 0 | 1 | 29 | 41 | 43 | 45 | 49 | 54..=56 | 59 | 60 | 69..=74 | 85))
                             && matches!(operand, 0x4001 | 0x4002)
@@ -2116,8 +2119,8 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14..=17 | 27 | 28 | 29 | 30 | 33 | 41 | 43 | 49 | 50 | 54
-                    ..=56 | 59 | 60 | 80 | 85 | 86
+                0 | 1 | 14..=17 | 27..=30 | 33 | 41 | 43 | 49..=52 | 54..=56
+                    | 59 | 60 | 68 | 75 | 80 | 85 | 86
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
                     (2, _) => Some(apply_source(constants[a.index as usize], a)),
@@ -2159,6 +2162,13 @@ impl Program {
                         };
                         apply_source(raw, s)
                     };
+                    let finish = |v: f32| {
+                        if instr.saturate {
+                            f32::from_bits(saturate(v.to_bits()))
+                        } else {
+                            v
+                        }
+                    };
                     let value = match op {
                         54 => load(a, const_a),
                         55 => {
@@ -2187,8 +2197,21 @@ impl Program {
                             let right = load(b, const_b);
                             let sum =
                                 dot(u32::from(op), |i| (left[i].to_bits(), right[i].to_bits()));
-                            let bits = if instr.saturate { saturate(sum) } else { sum };
-                            [f32::from_bits(bits); 4]
+                            [finish(f32::from_bits(sum)); 4]
+                        }
+                        51 | 52 => {
+                            let left = load(a, const_a);
+                            let right = load(b, const_b);
+                            core::array::from_fn(|i| {
+                                finish(min_max(
+                                    u32::from(op),
+                                    left[i].to_bits(),
+                                    right[i].to_bits(),
+                                ))
+                            })
+                        }
+                        68 | 75 => {
+                            load(a, const_a).map(|v| finish(root(u32::from(op), v.to_bits())))
                         }
                         1 => vand(load(a, const_a), load(b, const_b)),
                         30 | 33 | 80 => {

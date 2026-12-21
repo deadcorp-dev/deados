@@ -422,7 +422,7 @@ impl Declarations {
             step.check_access(used)?;
         } else {
             let count = match step.opcode {
-                27 | 28 | 40 | 43 | 54 | 59 | 64..=67 | 86 => 1,
+                27 | 28 | 40 | 43 | 54 | 59 | 64..=68 | 75 | 86 => 1,
                 35 | 50 | 55 | 82 => 3,
                 0
                 | 1
@@ -448,7 +448,7 @@ impl Declarations {
             let mask = dot_mask(step.opcode, step.mask);
             for (i, v) in step.args[..count].iter_mut().enumerate() {
                 let kind = match step.opcode {
-                    0 | 14..=17 | 24 | 27..=29 | 49..=52 | 54 | 56 | 57 | 64..=67 => {
+                    0 | 14..=17 | 24 | 27..=29 | 49..=52 | 54 | 56 | 57 | 64..=68 | 75 => {
                         SourceKind::Float
                     }
                     55 if i != 0 => SourceKind::Float,
@@ -513,7 +513,7 @@ impl Compute {
             match (opcode, token & 0xfff800) {
                 (88, 0x1800 | 0x4000) | (61, 0x800 | 0x1000) => {}
                 (190, 0x1800) | (106, 0x800) | (3 | 31, 0x40000) => {}
-                (0 | 14..=17 | 50..=52 | 54..=56 | 64..=67, 0x2000) => {}
+                (0 | 14..=17 | 50..=52 | 54..=56 | 64..=68 | 75, 0x2000) => {}
                 (190, _) => return None,
                 (_, 0) => {}
                 _ => return None,

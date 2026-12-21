@@ -4886,6 +4886,14 @@ NaN to zero. The result fills every selected destination component.
 Vertex and pixel shaders can declare a nonempty subset of an ordinary
 float4 input. Every component read must be declared.
 
+Graphics and compute shaders support component-wise [SQRT, RSQ, MIN and MAX](../docs/audits/d3d11.md#shader-square-roots-and-normalization)
+with the same floating-point source modifiers and optional saturation.
+These operations flush subnormal inputs to signed zero. SQRT preserves
+the sign of zero and RSQ returns infinity with that sign. Negative
+nonzero inputs to either root produce NaN. MIN and MAX select the
+numeric operand when only one input is NaN. For opposite signed zeros
+MIN returns negative zero and MAX returns positive zero.
+
 All three stages support [nested branches](../docs/audits/d3d11.md#structured-shader-branches)
 with IF_Z or IF_NZ, an optional ELSE and a matching ENDIF. The scalar
 test examines all 32 bits of an immediate, input, initialized temporary
@@ -5147,7 +5155,8 @@ The [SV_Depth pixel output](../docs/audits/d3d11.md#pixel-shader-depth-output)
 replaces rasterized depth before depth and stencil tests. Shader Model
 4.0 and 4.1 accept this scalar alone or alongside color. The shader must
 write every declared output. Direct writes to `oDepth` support MOV,
-MOVC, ADD, MUL, MAD, DIV, ITOF and UTOF with scalar operands.
+MOVC, ADD, MUL, MAD, DIV, SQRT, RSQ, MIN, MAX, ITOF and UTOF with
+scalar operands.
 DP2, DP3 and DP4 can also write their scalar result directly to `oDepth`.
 The output merger clamps depth to the selected viewport's depth range
 before conversion to D32_FLOAT or D24_UNORM_S8_UINT. The depth write
@@ -5294,8 +5303,8 @@ divisor. Either output may be null. Two live destinations must have
 identical masks and distinct temporary registers. All swizzles read
 the original values before either result is written.
 
-Single-precision operations include ADD, MUL, unfused MAD, DIV, MIN,
-MAX, EQ, NE, GE and LT. Floating-point arithmetic flushes subnormals
+Single-precision operations include ADD, MUL, unfused MAD, DIV, SQRT,
+RSQ, MIN, MAX, EQ, NE, GE and LT. Floating-point arithmetic flushes subnormals
 to signed zero. Data movement preserves the underlying bits. ITOF and
 UTOF convert signed and unsigned 32-bit integers to floats. FTOI and
 FTOU truncate toward zero, clamp overflow and map NaN to zero. Scalar

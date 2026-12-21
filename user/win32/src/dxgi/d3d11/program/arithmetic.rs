@@ -53,6 +53,42 @@ pub(super) fn saturate(bits: u32) -> u32 {
     }
 }
 
+pub(super) fn root(op: u32, bits: u32) -> f32 {
+    use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+
+    let x = f32::from_bits(flush(bits));
+    if x == 0. {
+        return if op == 68 {
+            f32::INFINITY.copysign(x)
+        } else {
+            x
+        };
+    }
+    if x < 0. {
+        return f32::NAN;
+    }
+    // SAFETY: the D3D11 provider targets x64, which includes SSE. Divide
+    // by the rounded root to meet the RSQ error bound of 2^-21.
+    let value = unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x))) };
+    if op == 68 { 1. / value } else { value }
+}
+
+pub(super) fn min_max(op: u32, a: u32, b: u32) -> f32 {
+    let x = f32::from_bits(flush(a));
+    let y = f32::from_bits(flush(b));
+    // Rust min/max ignore a single NaN. Resolve equal zeros explicitly
+    // so the sign follows the D3D11 recommendation in either order.
+    if x == 0. && y == 0. {
+        let bits = if op == 51 {
+            x.to_bits() | y.to_bits()
+        } else {
+            x.to_bits() & y.to_bits()
+        };
+        return f32::from_bits(bits);
+    }
+    if op == 51 { x.min(y) } else { x.max(y) }
+}
+
 // DP2, DP3 and DP4 read the first N swizzled components, independent
 // of the destination channels that receive the scalar result.
 fn dot_width(op: u32) -> usize {

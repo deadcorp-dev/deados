@@ -1,7 +1,7 @@
 //! Immediate CPU dispatch. Each lane follows its own path through a phase.
 //! Only unconditional barriers divide phases, so branch targets cannot
 //! cross a rendezvous.
-use super::super::arithmetic::{dot, flush, saturate};
+use super::super::arithmetic::{dot, flush, min_max, root, saturate};
 use super::super::{Lod, TextureRead, Vector};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
@@ -260,11 +260,11 @@ fn float_op(op: u32, a: u32, b: u32, c: u32) -> Option<u32> {
         49 => return Some(truth(x < y)),
         // Use the unfused MAD path and flush the intermediate product.
         50 => f32::from_bits(flush((x * y).to_bits())) + f32::from_bits(flush(c)),
-        51 => x.min(y),
-        52 => x.max(y),
+        51 | 52 => min_max(op, a, b),
         56 => x * y,
         57 => return Some(truth(x != y)),
         64..=67 => return Some(integral(op, flush(a))),
+        68 | 75 => root(op, a),
         86 => a as f32,
         _ => return None,
     };
