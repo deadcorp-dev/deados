@@ -4774,7 +4774,6 @@ or together. Bound outputs must agree on sample count and quality.
 Copies require whole matching subresources. ResolveSubresource
 averages color into a same-size single-sample default subresource,
 using linear light for sRGB. The swap chain stays single-sample.
-Sample-frequency shaders remain unsupported.
 
 Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB for
 single-sample shader inputs and transfers. CheckFormatSupport exposes
@@ -5017,14 +5016,26 @@ shader inputs other than triangles remain unsupported.
 Multisampled draws use software coverage. Triangle coverage uses the
 target's sample positions except at feature level 10_0 with
 MultisampleEnable clear. In that case the center result applies to
-all enabled samples. Pixel shaders run at pixel centers. Depth,
-stencil, blending and writes operate on each passing sample.
+all enabled samples. Depth, stencil, blending and writes operate on
+each passing sample.
+
+At feature level 10_1 a Shader Model 4.1 pixel shader can request
+[sample-frequency shading](../docs/audits/d3d11.md#sample-frequency-shading)
+by declaring the unsigned SV_SampleIndex input or a sample-qualified
+float4 varying. The index starts at zero, even on a single-sample
+target. Sample-qualified inputs use the target sample position with
+perspective correction unless marked noperspective. Ordinary inputs
+stay at the pixel center. Each active sample index uses a separate
+2 by 2 pixel group for derivatives and can write only its own sample.
+This covers triangles, points and quadrilateral lines. Centroid
+interpolation and shader coverage masks remain unsupported.
 
 AlphaToCoverageEnable uses the alpha of pixel shader output zero
 to select a mask shared by all targets. It intersects that mask with
 primitive coverage and the sample mask before depth, stencil and
 occlusion tests. The original source alpha remains available for
-blending. Intermediate values use a 4 by 4 spatial dither.
+blending. Intermediate values use a 4 by 4 spatial dither. At sample
+frequency each invocation tests its own bit of the resulting mask.
 
 The context stores up to 16 viewports and 16 scissor rectangles.
 Each setter replaces its array as a unit. At feature levels 10_0 and

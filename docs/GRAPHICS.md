@@ -75,7 +75,10 @@ Gen6 tiles.
    cover per-triangle layer selection and strip order in stream output.
    [Viewport index checks](audits/d3d11.md#viewport-array-index) cover
    viewport and scissor selection alongside render target layers.
-   Extend native 10.x support to more formats and sample-frequency shading.
+   [Sample-frequency checks](audits/d3d11.md#sample-frequency-shading)
+   cover SV_SampleIndex, sample interpolation and per-sample writes.
+   Extend native 10.x support to more formats, centroid interpolation
+   and shader coverage masks.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

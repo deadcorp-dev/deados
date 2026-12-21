@@ -152,6 +152,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_query.h"
 #include "d3d11_msaa.h"
 #include "d3d11_samples.h"
+#include "d3d11_frequency.h"
 #include "d3d11_shadow.h"
 #include "d3d11_cascades.h"
 #include "d3d11_viewports.h"
@@ -845,6 +846,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     primitives::draws(d,c,view,dst,back,orange);
     msaa::draws(d,c,view,dst,back,orange);
     samples::draws(d,c,view,dst,back,orange);
+    frequency::draws(d,c,view,dst,back,orange);
     shadow::draws(d,c,view,dst,back,viewport,orange);
     cascades::draws(d,c,view,dst,back,viewport,orange);
     layers::draws(d,c,view,dst,back,orange);

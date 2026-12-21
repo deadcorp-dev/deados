@@ -29,6 +29,26 @@ float4 pixel(Varyings input) : SV_Target {
 
 Texture2DMS<float4, 4> fixedMS : register(t3);
 Texture2DMS<float4> dynamicMS : register(t5);
+float4 sampleNumber(uint index : SV_SampleIndex) : SV_Target {
+    return float4(float(index),0,0,16) / 16;
+}
+
+float4 sampleColor(float4 pos : SV_Position, sample float4 color : COLOR0) : SV_Target {
+    return color;
+}
+
+float4 sampleLinear(float4 pos : SV_Position, sample noperspective float4 color : COLOR0) : SV_Target {
+    return color;
+}
+
+float4 sampleMixed(Varyings v, uint index : SV_SampleIndex) : SV_Target {
+    return float4(v.color.x, float(index)*0.0625, 0, 1);
+}
+
+float4 sampleAlpha(uint index : SV_SampleIndex) : SV_Target {
+    return float4(float(index)*0.25, 0, 1, float(index)*0.5);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

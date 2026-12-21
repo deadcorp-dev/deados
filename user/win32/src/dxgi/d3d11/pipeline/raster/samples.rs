@@ -68,6 +68,42 @@ fn threshold([x, y]: Point) -> f32 {
 }
 
 impl Raster<'_> {
+    pub(super) fn shade(
+        &mut self,
+        ps: &Program,
+        covered: [Option<Hit>; 4],
+        inputs: impl Fn(Point) -> [Registers; 4],
+        sampled: impl Fn(usize, usize) -> Option<Vector>,
+    ) {
+        if !ps.sample_frequency() {
+            return self.shade_quad(ps, &mut inputs([0; 2]), covered, sampled);
+        }
+        // Derivatives compare neighboring pixels at the same sample index.
+        // Run all four lanes, but only commit the current bit in live lanes.
+        let mut mask = covered.iter().flatten().fold(0, |m, hit| m | hit.mask);
+        let mut input = if ps.sample_varyings == 0 {
+            inputs([0; 2])
+        } else {
+            [ZERO; 4]
+        };
+        while mask != 0 {
+            let index = mask.trailing_zeros();
+            let bit = 1 << index;
+            mask &= mask - 1;
+            let hits = covered.map(|hit| {
+                hit.filter(|h| h.mask & bit != 0)
+                    .map(|h| Hit { mask: bit, ..h })
+            });
+            if ps.sample_varyings != 0 {
+                input = inputs(self.pattern[index as usize]);
+            }
+            if let Some(channel) = ps.inputs.sample {
+                channel.broadcast(&mut input, index);
+            }
+            self.shade_quad(ps, &mut input, hits, |_, _| None);
+        }
+    }
+
     pub(super) fn finish_coverage(&mut self, lane: usize, hit: &mut Hit, alpha: f32) {
         let Some(pending) = &self.pending else { return };
         let pixel = &pending[lane];
@@ -96,7 +132,7 @@ impl Raster<'_> {
         *self.samples = self.samples.wrapping_add(u64::from(hit.mask.count_ones()));
     }
 
-    // Shading runs once per pixel. Depth, stencil and occlusion count each
+    // At either shading frequency depth, stencil and occlusion count each
     // enabled sample independently, even when their positions coincide.
     pub(super) fn cover(
         &mut self,

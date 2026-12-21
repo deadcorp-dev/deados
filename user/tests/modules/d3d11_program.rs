@@ -18,6 +18,11 @@ const VP_TRIANGLE: &[u8] = include_bytes!(env!("DEADOS_VP_TRIANGLE"));
 const VP_COLOR: &[u8] = include_bytes!(env!("DEADOS_VP_COLOR"));
 const VP_STRIP: &[u8] = include_bytes!(env!("DEADOS_VP_STRIP"));
 const VP_MULTI: &[u8] = include_bytes!(env!("DEADOS_VP_MULTI"));
+const SAMPLE_NUMBER: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_NUMBER"));
+const SAMPLE_COLOR: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_COLOR"));
+const SAMPLE_LINEAR: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_LINEAR"));
+const SAMPLE_MIXED: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_MIXED"));
+const SAMPLE_ALPHA: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_ALPHA"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -143,6 +148,11 @@ fn validate_container_and_stage() {
         (VP_COLOR, 0),
         (VP_STRIP, 2),
         (VP_MULTI, 0),
+        (SAMPLE_NUMBER, 0),
+        (SAMPLE_COLOR, 0),
+        (SAMPLE_LINEAR, 0),
+        (SAMPLE_MIXED, 0),
+        (SAMPLE_ALPHA, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -792,6 +802,50 @@ fn reject_bad_comparison_operands() {
     }
     let implicit = change_word(SHADOW_VS, &[0xc000047, 0x100012], 0, 0xc000046);
     assert!(Program::parse(&implicit, 1).is_none());
+}
+
+#[test]
+fn sample_frequency_is_selected_by_index_or_interpolation() {
+    let vs = Program::parse(VS, 1).unwrap();
+    assert!(!Program::parse(PS, 0).unwrap().sample_frequency());
+    for (blob, reg, varying, linear) in [
+        (SAMPLE_NUMBER, Some(0), 0, 0),
+        (SAMPLE_MIXED, Some(2), 0, 0),
+        (SAMPLE_COLOR, None, 2, 0),
+        (SAMPLE_LINEAR, None, 2, 2),
+    ] {
+        assert!(Program::parse_for_level(blob, 0, 0xa000).is_none());
+        let ps = Program::parse_for_level(blob, 0, 0xa100).unwrap();
+        assert!(ps.sample_frequency() && ps.inputs.links(&vs.outputs));
+        assert_eq!(ps.inputs.sample.map(|c| c.reg), reg);
+        assert_eq!((ps.sample_varyings, ps.screen_linear), (varying, linear));
+    }
+    let ps = Program::parse(SAMPLE_NUMBER, 0).unwrap();
+    let mut input = [ZERO; 4];
+    ps.inputs.sample.unwrap().broadcast(&mut input, 3);
+    for pixel in ps.run_quad(&input, &ZERO, |_, _| unreachable!()) {
+        assert_eq!(pixel[0], [0.1875, 0., 0., 1.]);
+    }
+}
+
+#[test]
+fn reject_inconsistent_sample_declarations() {
+    let signature = &[10, 1, 0, 0x101];
+    let decl = &[0x04000863, 0x101012, 0, 10];
+    for changed in [
+        change_word(SAMPLE_NUMBER, signature, 1, 3),
+        change_word(SAMPLE_NUMBER, signature, 3, 0x303),
+        change_word(SAMPLE_NUMBER, decl, 0, 0x04001063),
+        change_word(SAMPLE_NUMBER, decl, 1, 0x101022),
+        change_word(SAMPLE_NUMBER, decl, 2, 1),
+        change_word(SAMPLE_NUMBER, decl, 3, 5),
+        change_word(SAMPLE_NUMBER, &[0x10100a, 0], 0, 0x10101a),
+        change_word(SAMPLE_NUMBER, &[0x41, 0x21], 0, 0x40),
+        change_word(SAMPLE_COLOR, &[0x41, 15], 0, 0x40),
+        change_word(SAMPLE_COLOR, &[0x03003062, 0x1010f2, 1], 0, 0x03004062),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
 }
 
 #[test]

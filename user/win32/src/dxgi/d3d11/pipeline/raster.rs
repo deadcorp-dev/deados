@@ -1,4 +1,4 @@
-//! Pixel-frequency shading with perspective interpolation and per-sample depth.
+//! Pixel and sample shading with perspective interpolation and per-sample depth.
 //! Positions are clipped before viewport projection.
 use super::super::program::{Registers, Vector, ZERO};
 use super::*;
@@ -279,6 +279,7 @@ pub(super) unsafe fn draw(
             if !measuring
                 && !alpha_coverage
                 && desc.samples == 1
+                && ps.is_none_or(|ps| !ps.sample_frequency())
                 && s.topology == 4
                 && stream.is_none()
                 && gs.is_none()
@@ -438,8 +439,11 @@ struct Screen {
     depth: f32,
 }
 
-fn interpolate(a: &Registers, b: &Registers, t: f32) -> Registers {
-    core::array::from_fn(|i| core::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j])))
+fn interpolate(a: &Registers, b: &Registers, weight: impl Fn(usize) -> f32) -> Registers {
+    core::array::from_fn(|i| {
+        let t = weight(i);
+        core::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j]))
+    })
 }
 
 fn edge(a: Point, b: Point, p: Point) -> i64 {
@@ -450,6 +454,21 @@ fn inclusive(a: Point, b: Point) -> bool {
 }
 
 impl Raster<'_> {
+    fn clip_vertex(&self, a: &Registers, b: &Registers, t: f32) -> Registers {
+        // The intersection is in clip space. Screen-linear attributes
+        // need the fraction along the projected edge instead.
+        let linear = self.ps.map_or(0, |ps| ps.screen_linear);
+        let wa = a[self.position][3];
+        let wb = b[self.position][3];
+        interpolate(a, b, |i| {
+            if linear & (1 << i) != 0 {
+                t * wb / (wa + t * (wb - wa))
+            } else {
+                t
+            }
+        })
+    }
+
     fn project(&self, v: &Registers) -> Option<Screen> {
         let [x, y, z, w] = v[self.position];
         if !(w > 0. && w.is_finite()) {
@@ -500,7 +519,7 @@ impl Raster<'_> {
                 let db = distance(b[self.position], plane);
                 if (da < 0.) != (db < 0.) {
                     let t = da / (da - db);
-                    *next.get_mut(used)? = interpolate(&a, &b, t);
+                    *next.get_mut(used)? = self.clip_vertex(&a, &b, t);
                     edges[used] = da >= 0. && incoming[i];
                     used += 1;
                 }
@@ -581,9 +600,9 @@ impl Raster<'_> {
                 .is_some_and(|(t, _)| srgb(t.format));
         // Vertex-based shortcuts interpolate their inputs. A system index
         // must stay bit-exact and constant across the entire primitive.
-        let interpolated = self
-            .ps
-            .filter(|ps| ps.inputs.layer.is_none() && ps.inputs.viewport.is_none());
+        let interpolated = self.ps.filter(|ps| {
+            ps.inputs.layer.is_none() && ps.inputs.viewport.is_none() && !ps.sample_frequency()
+        });
         let direct = interpolated.and_then(|ps| ps.texture_input(&v, &self.pc));
         // The coverage backend returns one value per pixel. A partially
         // covered pixel can have its center outside the triangle.
@@ -755,22 +774,36 @@ impl Raster<'_> {
                     }
                     continue;
                 }
-                // Extrapolate the same primitive at all four centers. Even
-                // lanes that failed depth can supply a subsequent UV delta.
-                let mut input = edges.map(|e| {
-                    let [a, b, c] = [0, 1, 2].map(|i| e[i] as f32 * inverse[i]);
-                    let denom = a + b + c;
-                    let mut input = ZERO;
-                    for (i, reg) in input.iter_mut().enumerate() {
-                        if ps.inputs.values[i].is_some() {
-                            *reg = core::array::from_fn(|j| {
-                                (v[0][i][j] * a + v[1][i][j] * b + v[2][i][j] * c) / denom
-                            });
+                // Include helper lanes in the same primitive's interpolation.
+                // Unqualified inputs stay at the center on every invocation.
+                let inputs = |[sx, sy]: Point| {
+                    edges.map(|e| {
+                        let center = [0, 1, 2].map(|i| e[i] as f32 * inverse[i]);
+                        let mut input = ZERO;
+                        for (i, reg) in input.iter_mut().enumerate() {
+                            if ps.inputs.values[i].is_some() {
+                                let [a, b, c] = if ps.sample_varyings & (1 << i) == 0 {
+                                    center
+                                } else {
+                                    [0, 1, 2].map(|k| {
+                                        let at = (e[k] + (ex[k] * sx + ey[k] * sy) / 16) as f32;
+                                        if ps.screen_linear & (1 << i) != 0 {
+                                            at
+                                        } else {
+                                            at * inverse[k]
+                                        }
+                                    })
+                                };
+                                let denom = a + b + c;
+                                *reg = core::array::from_fn(|j| {
+                                    (v[0][i][j] * a + v[1][i][j] * b + v[2][i][j] * c) / denom
+                                });
+                            }
                         }
-                    }
-                    input
-                });
-                self.shade(ps, &mut input, covered, |pc, lane| {
+                        input
+                    })
+                };
+                self.shade(ps, covered, inputs, |pc, lane| {
                     samples
                         .as_ref()?
                         .color(pc, x as usize + (lane & 1), y as usize + (lane >> 1))
@@ -779,7 +812,7 @@ impl Raster<'_> {
         }
     }
 
-    fn shade(
+    fn shade_quad(
         &mut self,
         ps: &Program,
         input: &mut [Registers; 4],

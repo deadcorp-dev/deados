@@ -12,6 +12,28 @@ fn diamond(p: Point, center: Point, major: usize) -> bool {
     distance < 128 || distance == 128 && (y > 0 || major == 1 && x == 128)
 }
 
+fn line_inputs(
+    ps: &Program,
+    v: [&Registers; 2],
+    [p, q]: [Screen; 2],
+    center: f32,
+    sample: f32,
+) -> Registers {
+    let perspective = |t: f32| {
+        let w = t * q.inverse;
+        w / ((1. - t) * p.inverse + w)
+    };
+    interpolate(v[0], v[1], |i| {
+        if ps.screen_linear & (1 << i) != 0 {
+            sample
+        } else if ps.sample_varyings & (1 << i) != 0 {
+            perspective(sample)
+        } else {
+            perspective(center)
+        }
+    })
+}
+
 impl Raster<'_> {
     pub(super) fn point(&mut self, vertex: Registers) {
         let pos = vertex[self.position];
@@ -50,7 +72,7 @@ impl Raster<'_> {
                 {
                     let mut covered = [None; 4];
                     covered[lane(pixel)] = Some(hit);
-                    self.shade(ps, &mut [vertex; 4], covered, |_, _| None);
+                    self.shade(ps, covered, |_| [vertex; 4], |_, _| None);
                 }
             }
         }
@@ -69,7 +91,7 @@ impl Raster<'_> {
                 return;
             }
             if (da < 0.) != (db < 0.) {
-                let v = interpolate(&a, &b, da / (da - db));
+                let v = self.clip_vertex(&a, &b, da / (da - db));
                 if da < 0. {
                     a = v;
                 } else {
@@ -138,11 +160,10 @@ impl Raster<'_> {
             let pair: [Registers; 2] = core::array::from_fn(|i| {
                 let offset = (xy[major] + i as i64) * 256 + 128 - a[major];
                 let t = offset as f32 / delta as f32;
-                let w = t * q.inverse;
-                interpolate(v[0], v[1], w / ((1. - t) * p.inverse + w))
+                line_inputs(ps, v, [p, q], t, t)
             });
-            let mut input = core::array::from_fn(|i| pair[(i >> major) & 1]);
-            raster.shade(ps, &mut input, covered, |_, _| None);
+            let input = core::array::from_fn(|i| pair[(i >> major) & 1]);
+            raster.shade(ps, covered, |_| input, |_, _| None);
         };
         // At most one diamond per major-axis column can be crossed.
         // Intersect its center line using integers. Exact minor-axis
