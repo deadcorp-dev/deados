@@ -6,6 +6,7 @@ use super::*;
 #[inline]
 pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
     match format {
+        RGB10A2 => return vertex::rgb10_unorm(pixel),
         R32_FLOAT => return [f32::from_bits(pixel), 0., 0., 1.],
         R24_UNORM_X8_TYPELESS => return [(pixel & 0x00ff_ffff) as f32 / 16777215., 0., 0., 1.],
         _ => {}
@@ -115,8 +116,9 @@ pub(super) fn texture_tile(
     offset: [i8; 2],
 ) -> Option<deados_softgl::Shaded> {
     let d = source.desc;
-    // The tile path transports RGBA8 and cannot preserve a depth texel.
+    // The tile path transports RGBA8 and would round depth and 10-bit color.
     if depth_read(d.format)
+        || d.format == RGB10A2
         || source.stride != 0
         || sampler.address[..2].contains(&4)
         || !filter::supported(sampler.filter)

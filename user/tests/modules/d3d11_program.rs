@@ -8,6 +8,8 @@ mod filter;
 mod float_target;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/input.rs"]
 mod input;
+#[path = "../../win32/src/dxgi/d3d11/resource/packed.rs"]
+mod packed;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/stream/packing.rs"]
 mod packing;
 use program::vertex::{self, BufferKind, TypedBuffer};
@@ -233,6 +235,10 @@ const MRT_LAST: &[u8] = include_bytes!(env!("DEADOS_MRT_LAST"));
 const R32_VERTEX: &[u8] = include_bytes!(env!("DEADOS_R32_VERTEX"));
 const R32_COLOR: &[u8] = include_bytes!(env!("DEADOS_R32_COLOR"));
 const R32_READ: &[u8] = include_bytes!(env!("DEADOS_R32_READ"));
+const RGB_VERTEX: &[u8] = include_bytes!(env!("DEADOS_RGB_VERTEX"));
+const RGB_UV: &[u8] = include_bytes!(env!("DEADOS_RGB_UV"));
+const RGB_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_RGB_SAMPLE"));
+const RGB_READ: &[u8] = include_bytes!(env!("DEADOS_RGB_READ"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -712,6 +718,48 @@ fn float_target_programs_preserve_non_normalized_colors() {
         [2. * x as f32 - 2.125, 0., 0., 1.]
     });
     assert_eq!(outputs.map(|o| o[0][0]), [-1.125, 0.875, 2.875, 4.875]);
+}
+
+#[test]
+fn rgb10_shader_paths_preserve_packed_components() {
+    let vs = Program::parse_for_level(RGB_VERTEX, 1, 0xa000).unwrap();
+    let ps = Program::parse_for_level(R32_COLOR, 0, 0xa000).unwrap();
+    let uv = Program::parse_for_level(RGB_UV, 1, 0xa000).unwrap();
+    let sample = Program::parse_for_level(RGB_SAMPLE, 0, 0xa000).unwrap();
+    let load = Program::parse_for_level(RGB_READ, 0, 0xa000).unwrap();
+    assert!(ps.inputs.links(&vs.outputs, false));
+    assert!(load.inputs.links(&vs.outputs, false));
+    assert!(sample.inputs.links(&uv.outputs, false));
+    let input = [0, 1, 2, 3].map(|id| {
+        let vertex = vs.run(&vs.vertex_inputs(id, 0), &ZERO);
+        let color = ps.run(&vertex, &ZERO)[0];
+        let x = id & 1;
+        let y = id >> 1;
+        assert_eq!(
+            vertex::rgb10_channels(packed::pack(color)),
+            [
+                (x * 16).saturating_sub(1),
+                199 + y * 16,
+                999 - 16 * (x + y),
+                2
+            ]
+        );
+        uv.run(&uv.vertex_inputs(id, 0), &ZERO)
+    });
+    let words = [0x8000_0001, 0x7ff0_0401, 0x000f_fc00, 0xffff_ffff];
+    let out = sample.run_quad(&input, &ZERO, |slot, read| {
+        let TextureRead::Sample {
+            sampler,
+            uv: [x, y],
+            ..
+        } = read
+        else {
+            panic!()
+        };
+        assert_eq!((slot, sampler), (0, 0));
+        vertex::rgb10_unorm(words[x as usize + 2 * y as usize])
+    });
+    assert_eq!(out.map(|o| packed::pack(o[0])), words);
 }
 
 #[test]

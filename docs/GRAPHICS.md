@@ -148,7 +148,9 @@ Gen6 tiles.
    cover independent blends, sparse bindings and multisample resolve.
    The [R32_FLOAT checks](audits/d3d11.md#r32-float-color-targets)
    cover floating-point color writes, blending, mip generation and resolve.
-   Extend support to packed color and 16-bit depth formats.
+   The [RGB10A2 checks](audits/d3d11.md#packed-rgb10a2-color-targets)
+   compare packed color values after drawing, sampling, blending and resolve.
+   Extend depth support to D16_UNORM.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

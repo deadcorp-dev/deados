@@ -1,6 +1,20 @@
 //! Vertex attributes and typed shader buffers share element decoding.
 //! The stored format determines expansion and missing-component defaults.
 
+pub(crate) fn rgb10_channels(word: u32) -> [u32; 4] {
+    [
+        word & 1023,
+        (word >> 10) & 1023,
+        (word >> 20) & 1023,
+        word >> 30,
+    ]
+}
+
+pub(crate) fn rgb10_unorm(word: u32) -> [f32; 4] {
+    let [r, g, b, a] = rgb10_channels(word).map(|n| n as f32);
+    [r / 1023., g / 1023., b / 1023., a / 3.]
+}
+
 #[derive(Clone, Copy)]
 enum Encoding {
     Float,
@@ -152,17 +166,10 @@ impl Format {
             }
             Rgb10A2 | Rgb10A2Uint => {
                 let word = u32::from_le_bytes(data.try_into().unwrap());
-                let channels = [
-                    word & 1023,
-                    (word >> 10) & 1023,
-                    (word >> 20) & 1023,
-                    word >> 30,
-                ];
                 v = if matches!(self.encoding, Rgb10A2Uint) {
-                    channels.map(f32::from_bits)
+                    rgb10_channels(word).map(f32::from_bits)
                 } else {
-                    let [r, g, b, a] = channels.map(|n| n as f32);
-                    [r / 1023., g / 1023., b / 1023., a / 3.]
+                    rgb10_unorm(word)
                 };
             }
             Rg11B10 => {

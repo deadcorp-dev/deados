@@ -416,12 +416,10 @@ pub(in crate::dxgi::d3d11) fn pack(color: [f32; 4], format: u32) -> u32 {
     if format == R32_FLOAT {
         return color[0].to_bits();
     }
-    let mut bytes = color.map(|value| {
-        let scaled = value.clamp(0.0, 1.0) * 255.0;
-        let low = scaled as u8;
-        let fraction = scaled - f32::from(low);
-        low + u8::from(fraction > 0.5 || fraction == 0.5 && low & 1 != 0)
-    });
+    if format == RGB10A2 {
+        return packed::pack(color);
+    }
+    let mut bytes = color.map(|value| packed::unorm(value, 255) as u8);
     if srgb(format) {
         for i in 0..3 {
             bytes[i] = deados_softgl::srgb::encode(color[i]);
@@ -651,7 +649,11 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
                 let src = &before[start..start + (from.width * from.height) as usize];
                 let dst = &mut after[..(to.width * to.height) as usize];
                 if t.format == R32_FLOAT {
-                    float::reduce(size, src, dst);
+                    subresource::reduce(size, src, dst, float::average);
+                    continue;
+                }
+                if t.format == RGB10A2 {
+                    subresource::reduce(size, src, dst, packed::average);
                     continue;
                 }
                 if (*ctx)

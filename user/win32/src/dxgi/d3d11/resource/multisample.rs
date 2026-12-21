@@ -6,7 +6,7 @@ const STANDARD_PATTERN: u32 = u32::MAX;
 pub(in crate::dxgi::d3d11) const CENTER_PATTERN: u32 = u32::MAX - 1;
 
 fn renderable(format: u32) -> bool {
-    matches!(linear_format(format), 28 | BGRA | D32 | D24S8)
+    matches!(linear_format(format), 28 | RGB10A2 | BGRA | D32 | D24S8)
 }
 
 fn count_supported(count: u32) -> bool {
@@ -61,6 +61,9 @@ fn average(samples: &[u32], format: u32) -> u32 {
     if format == R32_FLOAT {
         return float::average(samples);
     }
+    if format == RGB10A2 {
+        return packed::average(samples);
+    }
     let n = samples.len() as u32;
     if srgb(format) {
         // Decode in storage order, including for BGRA. Alpha stays linear.
@@ -81,11 +84,7 @@ fn average(samples: &[u32], format: u32) -> u32 {
             *dst += u32::from(byte);
         }
     }
-    u32::from_le_bytes(sum.map(|total| {
-        let low = total / n;
-        let twice = 2 * (total % n);
-        (low + u32::from(twice > n || twice == n && low & 1 != 0)) as u8
-    }))
+    u32::from_le_bytes(sum.map(|total| packed::mean(total, n) as u8))
 }
 
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
@@ -114,7 +113,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             || to.samples != 1
             || to.usage != DEFAULT
             || (from.width, from.height) != (to.width, to.height)
-            || !matches!(format, 28 | 29 | BGRA | 91 | R32_FLOAT)
+            || !matches!(format, 28 | 29 | BGRA | 91 | R32_FLOAT | RGB10A2)
             || view_format(from.format, format) != Some(format)
             || view_format(to.format, format) != Some(format)
         {

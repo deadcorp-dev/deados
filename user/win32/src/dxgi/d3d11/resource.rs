@@ -3,6 +3,7 @@ mod blocks;
 mod color;
 mod float;
 mod multisample;
+mod packed;
 pub(super) use blocks::format_support;
 pub(super) use color::*;
 pub(super) use multisample::{CENTER_PATTERN, quality_levels, resolve_subresource};
@@ -18,6 +19,8 @@ pub(super) use view::*;
 const RESOURCE: Guid = guid(0xdc8e63f3_d12b_4952_b47b_5e45026a862d);
 const BUFFER: Guid = guid(0x48570b85_d1ee_4fcd_a250_eb350722b037);
 const TEXTURE: Guid = guid(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
+const RGB10A2_TYPELESS: u32 = 23;
+pub(super) const RGB10A2: u32 = 24;
 pub(super) const BGRA: u32 = 87;
 const R32_TYPELESS: u32 = 39;
 pub(super) const D32: u32 = 40;
@@ -258,7 +261,7 @@ impl Desc {
                 if compressed && ((t.width | t.height) & 3 != 0 || bind & !8 != 0 || t.misc != 0) {
                     return Err(ARG);
                 }
-                if !compressed && !matches!(family, 28 | BGRA | D32 | D24S8)
+                if !compressed && !matches!(family, 28 | RGB10A2 | BGRA | D32 | D24S8)
                     || (t.mips > 1 || t.slices > 1) && usage == DYNAMIC
                     || self.bytes() > 512 << 20
                     || t.misc != 0

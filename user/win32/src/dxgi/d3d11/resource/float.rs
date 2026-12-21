@@ -12,21 +12,9 @@ pub(super) fn average(samples: &[u32]) -> u32 {
         .to_bits()
 }
 
-// Both dimensions are powers of two, and may reach one at different levels.
-pub(super) fn reduce([w, h]: [usize; 2], src: &[u32], dst: &mut [u32]) {
-    let width = (w / 2).max(1);
-    let dx = usize::from(w > 1);
-    let dy = if h > 1 { w } else { 0 };
-    for (y, row) in dst.chunks_exact_mut(width).enumerate() {
-        for (x, pixel) in row.iter_mut().enumerate() {
-            let at = 2 * (y * w + x);
-            *pixel = average(&[src[at], src[at + dx], src[at + dy], src[at + dy + dx]]);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::subresource::reduce;
     use super::*;
 
     #[test]
@@ -43,11 +31,11 @@ mod tests {
     fn float_mips_include_both_one_dimensional_tails() {
         let pixels = [-2.125, -0.125, 1.875, 3.875, 1.875, 3.875, 5.875, 7.875].map(f32::to_bits);
         let mut row = [0; 2];
-        reduce([4, 2], &pixels, &mut row);
+        reduce([4, 2], &pixels, &mut row, average);
         assert_eq!(row.map(f32::from_bits), [0.875, 4.875]);
         for size in [[1, 2], [2, 1]] {
             let mut last = [0];
-            reduce(size, &row, &mut last);
+            reduce(size, &row, &mut last, average);
             assert_eq!(f32::from_bits(last[0]), 2.875);
         }
     }

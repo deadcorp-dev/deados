@@ -1923,3 +1923,29 @@ float4 r32Read(Varyings v) : SV_Target {
     float4 value=image.Load(int3(v.position.xy,0));
     return value.x+value.y+value.z+value.w;
 }
+
+// An affine ramp whose low two bits would be lost on an RGBA8 path.
+Varyings rgbVertex(uint id : SV_VertexID) {
+    float2 uv=float2(id&1,id>>1);
+    Varyings o;
+    o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
+    float2 delta=uv*16;
+    o.color=float4(delta.x-1,199+delta.y,999-delta.x-delta.y,682)/1023;
+    return o;
+}
+
+Varyings rgbUV(uint id : SV_VertexID) {
+    float2 uv=float2(id&1,id>>1);
+    Varyings o;
+    o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
+    o.color=float4(uv+scale.xy,0,1);
+    return o;
+}
+
+float4 rgbSample(Varyings v) : SV_Target {
+    return image.Sample(filtering,v.color.xy);
+}
+
+float4 rgbRead(Varyings v) : SV_Target {
+    return image.Load(int3(v.position.xy,0));
+}

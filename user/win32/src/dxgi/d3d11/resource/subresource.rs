@@ -24,3 +24,21 @@ pub(super) fn overlap(
     let intersects = |[a, n]: [u32; 2], [b, m]: [u32; 2]| a < b + m && b < a + n;
     intersects(a_mips, b_mips) && intersects(a_slices, b_slices)
 }
+
+// Both dimensions are powers of two, and may reach one at different levels.
+pub(super) fn reduce(
+    [w, h]: [usize; 2],
+    src: &[u32],
+    dst: &mut [u32],
+    average: impl Fn(&[u32]) -> u32,
+) {
+    let width = (w / 2).max(1);
+    let dx = usize::from(w > 1);
+    let dy = if h > 1 { w } else { 0 };
+    for (y, row) in dst.chunks_exact_mut(width).enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let at = 2 * (y * w + x);
+            *pixel = average(&[src[at], src[at + dx], src[at + dy], src[at + dy + dx]]);
+        }
+    }
+}

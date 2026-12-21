@@ -4836,24 +4836,27 @@ targets, depth/stencil state and additive blending. The 10.1 methods
 also accept extended shader-resource and blend descriptors. Unsupported
 void commands latch a failure visible through GetDeviceRemovedReason.
 
-The device supports ordinary vertex, index and constant buffers,
-single-sample 2D RGBA8 and BGRA8 UNORM and R32_FLOAT textures, initial data, staging
-maps, dynamic discard writes, copies, default-resource updates and 2D
-render-target clears. Resource transfers complete synchronously. A windowed DXGI
-discard chain owns one RGBA8 or BGRA8 render-target buffer. The base
-D3D10 creation path rejects a BGRA8 chain. `Present(0, 0)` copies
+The device supports ordinary vertex, index and constant buffers.
+It accepts single-sample 2D textures in RGBA8 UNORM, BGRA8 UNORM,
+R10G10B10A2_UNORM and R32_FLOAT. These textures support initial data,
+staging maps, dynamic discard writes, copies, default-resource updates
+and render-target clears. Resource transfers complete synchronously.
+
+A windowed DXGI discard chain owns one RGBA8 or BGRA8 render-target buffer.
+The base D3D10 creation path rejects a BGRA8 chain. `Present(0, 0)` copies
 it to the window through GDI. Resizing requires release of both the buffer
 and its views. The immediate context, resources, views and swap chain keep
 their owners alive.
 
 Direct3D 10, 10.1 and 11 support [multisampled targets](../docs/audits/d3d11.md#multisampling-and-line-antialiasing)
 with 2, 4, 8 or 16 samples per pixel. CheckMultisampleQualityLevels
-reports one quality level for RGBA8, BGRA8, R32_FLOAT, D32_FLOAT
-and D24_UNORM_S8_UINT. Quality zero uses the standard pattern. The
-standard and center pattern selectors are also accepted. Multisampled
-textures require default usage, one mip and no initial data. Color
-textures support render-target and shader-resource binding, separately
-or together. Bound outputs must agree on sample count and quality.
+reports one quality level for RGBA8, BGRA8, R10G10B10A2_UNORM,
+R32_FLOAT, D32_FLOAT and D24_UNORM_S8_UINT. Quality zero uses the
+standard pattern. The standard and center pattern selectors are also
+accepted. Multisampled textures require default usage, one mip and
+no initial data. Color textures support render-target and shader-resource
+binding, separately or together. Bound outputs must agree on sample count
+and quality.
 Copies require whole matching subresources. ResolveSubresource
 averages color into a same-size single-sample default subresource,
 using linear light for sRGB. The swap chain stays single-sample.
@@ -4862,13 +4865,20 @@ Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB for
 single-sample shader inputs and transfers. CheckFormatSupport exposes
 the implemented 2D texture, sampling, shader load, mip and CPU access
 flags for these formats. It also covers RGBA8 and BGRA8 UNORM and
-UNORM_SRGB color targets, the corresponding five typeless storage
-formats and the depth families below. It reports BUFFER and IA_VERTEX_BUFFER
-for the supported [float and normalized](../docs/audits/d3d11.md#compact-vertex-inputs)
+UNORM_SRGB color targets, the packed and float color targets below,
+their typeless storage formats and the depth families. It reports BUFFER
+and IA_VERTEX_BUFFER for the supported [float and normalized](../docs/audits/d3d11.md#compact-vertex-inputs)
 and [integer](../docs/audits/d3d11.md#integer-vertex-inputs) vertex formats.
 Only R16_UINT and R32_UINT also report IA_INDEX_BUFFER.
 On a base D3D10 device, queries for B8G8R8A8_UNORM and B8G8R8X8_UNORM
 return E_FAIL and clear the flags.
+
+[R10G10B10A2_UNORM color targets](../docs/audits/d3d11.md#packed-rgb10a2-color-targets)
+store red in the low ten bits, then green and blue in ten bits each and
+alpha in the high two bits. R10G10B10A2_TYPELESS storage requires explicit
+UNORM render-target and shader-resource views. Shader loads, filtering,
+blending and write masks preserve the component widths. The UINT variant
+is available for vertex inputs and typed buffers only.
 
 [R32_FLOAT color targets](../docs/audits/d3d11.md#r32-float-color-targets)
 store the red component as a 32-bit float. Clears, draws and blending
@@ -5260,9 +5270,10 @@ zero for an invalid sample index, whose result Direct3D leaves
 undefined. Filtered reads and compute access to these views remain
 unsupported.
 
-Texture2DArray storage supports up to 512 slices of RGBA8, BGRA8, R32_FLOAT,
-BC1, BC2, BC3 or the [depth formats](../docs/audits/d3d11.md#depth-texture-arrays)
-above. Multisampled arrays support color and depth formats only.
+Texture2DArray storage supports up to 512 slices of RGBA8, BGRA8,
+R10G10B10A2_UNORM, R32_FLOAT, BC1, BC2, BC3 or the
+[depth formats](../docs/audits/d3d11.md#depth-texture-arrays) above.
+Multisampled arrays support color and depth formats only.
 The device limits the allocation to 512 MiB including subresource
 padding. Single-sample color and compressed arrays support default
 and immutable shader inputs and staging transfers. Each slice contains
@@ -5484,7 +5495,8 @@ GenerateMips accepts power-of-two UNORM and R32_FLOAT color textures with defaul
 usage, render-target and shader-resource binding and the generation
 flag. It processes each visible array slice independently, starting
 at the most detailed mip in the view and stopping at the last visible
-level. UNORM four-tap averages round ties to even. Only one subresource
+level. UNORM four-tap averages round ties to even per component,
+including the two-bit alpha in R10G10B10A2_UNORM. Only one subresource
 can be mapped at a time.
 Binding an output clears every overlapping input view. Attempts to bind
 a conflicting input leave that slot null. Views of a single resource
