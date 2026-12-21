@@ -13,3 +13,7 @@ branding = {package="deados-branding", path="../branding"}
 name = "explorer"
 path = "src/main.rs"
 test = false
+[[bin]]
+name = "control"
+path = "src/control.rs"
+test = false

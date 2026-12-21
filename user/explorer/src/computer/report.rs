@@ -7,6 +7,7 @@ pub(super) enum Layout {
     Drives,
     Folder,
     Bin,
+    Panel,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -33,29 +34,31 @@ impl Layout {
     pub(super) fn for_path(path: Option<&str>) -> Self {
         match path {
             None => Self::Drives,
+            Some(panel::LOCATION) => Self::Panel,
             Some(recycle::LOCATION) => Self::Bin,
             Some(_) => Self::Folder,
         }
     }
 
-    fn columns(self) -> [(Field, &'static str, i32); 5] {
+    fn columns(self) -> &'static [(Field, &'static str, i32)] {
         use Field::*;
         match self {
-            Self::Drives => [
+            Self::Panel => &[(Name, "Name", 144), (Detail, "Description", 290)],
+            Self::Drives => &[
                 (Drive, "Drive", 184),
                 (Detail, "File System", 116),
                 (Total, "Total Size", 96),
                 (Free, "Free Space", 96),
                 (Status, "Status", 128),
             ],
-            Self::Folder => [
+            Self::Folder => &[
                 (Name, "Name", 200),
                 (Size, "Size", 82),
                 (Detail, "Type", 110),
                 (Modified, "Date Modified", 138),
                 (Attributes, "Attributes", 90),
             ],
-            Self::Bin => [
+            Self::Bin => &[
                 (Name, "Name", 184),
                 (Detail, "Original Location", 146),
                 (Size, "Size", 76),
@@ -65,8 +68,8 @@ impl Layout {
         }
     }
 
-    pub(super) fn labels(self) -> [&'static str; 5] {
-        self.columns().map(|(_, label, _)| label)
+    pub(super) fn labels(self) -> impl ExactSizeIterator<Item = &'static str> {
+        self.columns().iter().map(|(_, label, _)| *label)
     }
 
     pub(super) fn sort(self, rows: &mut [Row], order: Order) {
@@ -143,7 +146,7 @@ pub(super) unsafe fn populate(list: Handle, layout: Layout, order: Order, rows: 
         if previous != Some((layout, order)) {
             if let Some((old, _)) = previous {
                 let mut widths = [0; 5];
-                for i in (0..columns.len()).rev() {
+                for i in (0..old.columns().len()).rev() {
                     widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
                     SendMessageW(list, LVM_DELETECOLUMN, i, 0);
                 }
@@ -154,7 +157,7 @@ pub(super) unsafe fn populate(list: Handle, layout: Layout, order: Order, rows: 
             let widths = (&*(&raw const STATE))
                 .as_ref()
                 .map_or([0; 5], |b| b.widths[layout as usize]);
-            for (i, (field, label, width)) in columns.into_iter().enumerate() {
+            for (i, &(field, label, width)) in columns.iter().enumerate() {
                 let mut col: ListColumn = core::mem::zeroed();
                 let mut text = if i == order.column {
                     let direction = if order.descending { "desc" } else { "asc" };

@@ -58,6 +58,13 @@ impl Pane {
             for drive in drives() {
                 self.insert(tree, home, &drive.name, Some(drive.path), art::DRIVE);
             }
+            self.insert(
+                tree,
+                home,
+                panel::LOCATION,
+                Some(panel::LOCATION.to_string()),
+                art::PANEL,
+            );
             unsafe { SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, home as isize) };
         }
         if let Ok(path) = documents(false) {

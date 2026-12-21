@@ -4,11 +4,11 @@ use win32::dialog::{Buffer, Font, Item};
 pub(super) fn allowed(b: &Browser, cmd: u16) -> bool {
     let single = b.single().is_some();
     let any = !b.marked.is_empty();
-    let folder = b.directory.is_some() && !b.in_bin();
+    let folder = b.layout() == Layout::Folder;
     match cmd {
         HIDDEN => folder,
         OPEN => single && !b.in_bin(),
-        PROPERTIES => single || (any && folder),
+        PROPERTIES => !b.in_panel() && (single || (any && folder)),
         RESTORE | DELETE if b.in_bin() => any && b.selection().all(|r| !r.read_only),
         EMPTY => b.in_bin() && !b.rows.is_empty() && b.rows.iter().all(|r| !r.read_only),
         RESTORE => false,
@@ -21,7 +21,8 @@ pub(super) fn allowed(b: &Browser, cmd: u16) -> bool {
         BACK => !b.back.is_empty(),
         FORWARD => !b.forward.is_empty(),
         UP => b.directory.is_some(),
-        EJECT => !b.in_bin() && (folder || single),
+        EJECT => folder || (b.layout() == Layout::Drives && single),
+        SORT_FIRST..=SORT_LAST => usize::from(cmd - SORT_FIRST) < b.layout().labels().len(),
         _ => true,
     }
 }
@@ -85,6 +86,7 @@ pub(super) fn menus(w: Handle) -> bool {
                     (UP as usize, "&Up One Level\tBackspace"),
                     (HOME as usize, "&My Computer"),
                     (DOCUMENTS as usize, "My &Documents"),
+                    (CONTROL_PANEL as usize, "Control &Panel"),
                     (BIN as usize, "&Recycle Bin"),
                 ],
             ),
@@ -92,20 +94,23 @@ pub(super) fn menus(w: Handle) -> bool {
     )
 }
 
-pub(super) unsafe fn sort_menu(w: Handle, layout: Layout, order: Order, relabel: bool) {
+pub(super) unsafe fn sort_menu(w: Handle, layout: Layout, order: Order, previous: Layout) {
     unsafe {
         let menu = GetSubMenu(GetMenu(w), 2);
-        for (i, label) in layout.labels().iter().enumerate() {
+        let old_count = previous.labels().len();
+        for i in layout.labels().len()..old_count {
+            RemoveMenu(menu, SORT_FIRST as u32 + i as u32, 0);
+        }
+        for (i, label) in layout.labels().enumerate() {
             let id = SORT_FIRST as usize + i;
             let checked = if i == order.column { 8 } else { 0 };
-            if relabel {
-                ModifyMenuW(
-                    menu,
-                    id as u32,
-                    checked,
-                    id,
-                    wide(&format!("Sort by {label}")).as_ptr(),
-                );
+            if layout != previous {
+                let text = wide(&format!("Sort by {label}"));
+                if i < old_count {
+                    ModifyMenuW(menu, id as u32, checked, id, text.as_ptr());
+                } else {
+                    InsertMenuW(menu, DESCENDING as u32, checked, id, text.as_ptr());
+                }
             } else {
                 CheckMenuItem(menu, id as u32, checked);
             }
@@ -183,7 +188,7 @@ pub(super) unsafe fn popup(w: Handle) {
                 }
             } else if !b.marked.is_empty() {
                 entries.push((OPEN, "&Open"));
-                if b.directory.is_some() {
+                if b.layout() == Layout::Folder {
                     entries.extend([
                         (0, ""),
                         (CUT, "Cu&t"),
@@ -192,7 +197,7 @@ pub(super) unsafe fn popup(w: Handle) {
                         (DELETE, "&Delete"),
                         (RENAME, "Rena&me"),
                     ]);
-                } else {
+                } else if b.layout() == Layout::Drives {
                     entries.push((EJECT, "E&ject USB device"));
                 }
             } else {
@@ -201,11 +206,11 @@ pub(super) unsafe fn popup(w: Handle) {
                     (DETAILS, "&Details"),
                     (REFRESH, "&Refresh"),
                 ]);
-                if b.directory.is_some() {
+                if b.layout() == Layout::Folder {
                     entries.extend([(0, ""), (PASTE, "&Paste"), (NEW, "New &Folder")]);
                 }
             }
-            if !b.marked.is_empty() {
+            if !b.marked.is_empty() && !b.in_panel() {
                 entries.extend([(0, ""), (PROPERTIES, "P&roperties")]);
             }
             for (id, label) in entries {
@@ -611,7 +616,10 @@ fn locations(w: Handle) {
         let epoch = b.epoch;
         let mut places = Vec::new();
         for path in b.back.iter().rev().flatten() {
-            if path.len() > 3 && path != recycle::LOCATION && !places.contains(path) {
+            if path.len() > 3
+                && Layout::for_path(Some(path)) == Layout::Folder
+                && !places.contains(path)
+            {
                 places.push(path.clone());
                 if places.len() == 8 {
                     break;
@@ -625,6 +633,12 @@ fn locations(w: Handle) {
         }
         AppendMenuW(menu, 0, HOME as usize, wide("My &Computer").as_ptr());
         AppendMenuW(menu, 0, DOCUMENTS as usize, wide("My &Documents").as_ptr());
+        AppendMenuW(
+            menu,
+            0,
+            CONTROL_PANEL as usize,
+            wide("Control &Panel").as_ptr(),
+        );
         AppendMenuW(menu, 0, BIN as usize, wide("&Recycle Bin").as_ptr());
         let mut paths = Vec::new();
         for (i, drive) in drives.into_iter().enumerate() {
@@ -794,6 +808,7 @@ pub(super) unsafe fn command(w: Handle, id: u16) {
                 }
             }
             HOME => navigate(w, None),
+            CONTROL_PANEL => navigate(w, Some(panel::LOCATION.to_string())),
             DOCUMENTS => match documents(true) {
                 Ok(path) => {
                     folders::invalidate();
@@ -813,6 +828,8 @@ pub(super) unsafe fn command(w: Handle, id: u16) {
                     navigate(w, None);
                 } else if path.eq_ignore_ascii_case("My Documents") {
                     command(w, DOCUMENTS);
+                } else if path.eq_ignore_ascii_case(panel::LOCATION) {
+                    command(w, CONTROL_PANEL);
                 } else if path.eq_ignore_ascii_case(recycle::LOCATION) {
                     navigate(w, Some(recycle::LOCATION.to_string()));
                 } else if path.as_bytes().get(1) == Some(&b':')

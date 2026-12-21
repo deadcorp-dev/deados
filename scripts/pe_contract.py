@@ -164,6 +164,7 @@ def verify(root):
         raise ValueError('Common Win32 runtime still owns CRT state')
     required = {
         'winver': {'ShellAboutW', 'ExitProcess'},
+        'control': {'OpenEventW', 'SetEvent', 'CloseHandle', 'ExitProcess'},
         'explorer': {'CreateWindowExW', 'DrawTextW', 'LoadMenuW', 'GetSubMenu', 'TrackPopupMenu', 'DestroyMenu', 'DialogBoxIndirectParamW', 'NtShutdownSystem'},
         'run': {'SHRunDialogW', 'GetCommandLineW', 'ExitProcess'},
         'taskmgr': {'InitCommonControlsEx', 'DialogBoxParamW', 'CreateToolhelp32Snapshot', 'Process32FirstW', 'Process32NextW', 'GetSystemTimes', 'GetProcessTimes', 'K32GetProcessMemoryInfo', 'K32GetPerformanceInfo', 'GetMenu', 'SetMenu', 'LoadMenuW'},

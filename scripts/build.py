@@ -42,7 +42,7 @@ from resources import build as build_resources
 explorer_resource=build_resources(ROOT/'user/resources/explorer.rc',ROOT/'target/user-build/explorer-resources.obj')
 # Only Explorer receives this resource object; it is not a global linker flag
 # applied to libraries or unrelated applications.
-subprocess.run(['cargo','rustc','-p','deados-explorer','--release','--locked','--offline',
+subprocess.run(['cargo','rustc','-p','deados-explorer','--bin','explorer','--release','--locked','--offline',
     '--manifest-path',str(ROOT/'user/Cargo.toml'),'--target','x86_64-pc-windows-msvc',
     '--target-dir',str(ROOT/'target/user-build'),'--','-C','link-arg='+str(explorer_resource)],
     cwd=ROOT,env=imported_env,check=True)
@@ -62,7 +62,7 @@ subprocess.run(['cargo','rustc','-p','deados-dxdiag','--release','--locked','--o
     '--target-dir',str(ROOT/'target/user-build'),'--','-C','link-arg='+str(dxdiag_resource)],
     cwd=ROOT,env=imported_env,check=True)
 (ROOT/'target/user').mkdir(exist_ok=True)
-for program in ['explorer','run','winver','taskmgr','devmgmt','dxdiag','cmd','winmine','glxgears','notepad','calc','dwm']:
+for program in ['explorer','control','run','winver','taskmgr','devmgmt','dxdiag','cmd','winmine','glxgears','notepad','calc','dwm']:
     shutil.copyfile(ROOT/'target/user-build/x86_64-pc-windows-msvc/release'/(program+'.exe'),ROOT/'target/user'/(program+'.exe'))
 build_runtime(release)
 from pe_contract import verify as verify_pe_contracts

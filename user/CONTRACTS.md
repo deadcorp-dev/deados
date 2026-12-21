@@ -3541,10 +3541,18 @@ Explorer owns an opaque, nonactivating desktop surface below application
 windows, with My Computer, My Documents, Network, Recycle Bin and Command
 Prompt icons.
 Single-click selection and double-click activation are retained. The desktop
-context menu offers Refresh and Display Properties; Settings in the Start
-menu also opens Display Properties. Unsupported shell actions are disabled.
+context menu offers Refresh and Display Properties. Start > Settings opens
+Control Panel or Display Properties. Unsupported shell actions are disabled.
 My Computer browses local volumes. The Recycle Bin opens in the same
 browser. Network browsing is not implemented yet.
+
+Control Panel is an Explorer folder under My Computer in the Folders
+tree. Open it from Start > Settings, Explorer's Go menu or address bar,
+or run `control.exe` without arguments. Double-click Device Manager,
+Display or System, or select an icon and press Enter. Details lists
+names and descriptions. These items have no file operations. The
+launcher does not load CPL files or accept applet names. See the
+[Control Panel guest checks](../docs/audits/control-panel.md).
 
 Display Properties uses the shared tab, list, combo and modal controls.
 Its Background page previews original DeadOS wallpapers or uncompressed
@@ -5563,8 +5571,8 @@ Large Icons is the default view. Turn off View > Folders to show the
 information pane in this view, including drive capacity when available.
 Both views share the same selection and order. Click a Details heading
 to sort, click again to reverse, or use the View menu in either view.
-Drives, folders and the Recycle Bin keep separate orders and column
-widths until the window closes. Drives default to drive letter order.
+Drives, folders, Control Panel and the Recycle Bin keep separate orders
+and column widths until the window closes. Drives default to drive letter order.
 Folders precede files in either direction. Sizes and modification times
 sort by their underlying values. Name comparisons fold ASCII case only.
 Details shows up to 4,096 rows. Use Alt+Left/Right for history, Backspace

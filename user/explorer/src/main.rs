@@ -21,6 +21,7 @@ mod menu;
 mod network;
 mod paint;
 mod preferences;
+mod request;
 mod shutdown;
 mod speaker;
 
@@ -185,10 +186,12 @@ unsafe extern "system" fn taskbar(
             }
             WM_CREATE => {
                 network::refresh();
+                computer::panel::listen();
                 SetTimer(window, CLOCK_TIMER, 1000, None);
                 0
             }
             WM_TIMER if wparam == CLOCK_TIMER => {
+                computer::panel::receive();
                 let changed = network::refresh();
                 if paint::changed() || changed {
                     InvalidateRect(window, core::ptr::null(), 0);
@@ -304,6 +307,7 @@ unsafe extern "system" fn taskbar(
             0x120 => menu::mnemonic(wparam, lparam),
             WM_DESTROY => {
                 KillTimer(window, CLOCK_TIMER);
+                computer::panel::shutdown();
                 network::close();
                 speaker::panel::close();
                 for id in 1..=5 {
