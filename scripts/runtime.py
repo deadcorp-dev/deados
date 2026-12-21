@@ -25,6 +25,9 @@ AMD64_ONLY = {"RtlAddGrowableFunctionTable", "RtlGrowFunctionTable", "RtlDeleteG
 # The owned msvcrt.dll implements AMD64 scope handling only.
 X86_ABSENT = {"msvcrt.dll"}
 PROVIDER_ORDINALS = {
+    # WSOCK32 forwards these MSWSOCK functions on Windows build 26100.
+    ("wsock32.dll", "AcceptEx"): 1141,
+    ("wsock32.dll", "GetAcceptExSockaddrs"): 1142,
     # Windows 10 build 26100 WinLDAP export table.
     ("wldap32.dll", "ldap_err2string"): 22,
     ("wldap32.dll", "ldap_first_entry"): 26,

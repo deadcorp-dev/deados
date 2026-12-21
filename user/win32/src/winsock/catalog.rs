@@ -6,7 +6,7 @@ use core::mem::{offset_of, size_of};
 const PROVIDER: [u32; 4] = [0xcb8ca637, 0x4c5b050e, 0xa8ee1aa9, 0xce58fbb6];
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct Protocol {
+pub struct Protocol<C = u16> {
     services: [u32; 4],
     flags: u32,
     provider: [u32; 4],
@@ -23,9 +23,11 @@ pub struct Protocol {
     security: i32,
     message: u32,
     token: u32,
-    name: [u16; 256],
+    name: [C; 256],
 }
 const _: () = {
+    assert!(size_of::<Protocol<u8>>() == 372);
+    assert!(offset_of!(Protocol<u8>, name) == 116);
     assert!(size_of::<Protocol>() == 628);
     assert!(offset_of!(Protocol, name) == 116);
     assert!(offset_of!(Protocol, kind) == 88);
@@ -179,16 +181,27 @@ pub unsafe extern "system" fn WSADuplicateSocketW(id: usize, pid: u32, out: *mut
     })
 }
 pub(super) unsafe fn from_info(info: *const c_void, family: i32, kind: i32, proto: i32) -> usize {
-    let entry = unsafe { info.cast::<Protocol>().read_unaligned() };
-    if entry.provider != PROVIDER || !matches!(entry.kind, TCP | UDP) {
+    // WSAPROTOCOL_INFOA and W differ only in the trailing display name.
+    // Read just the shared fields and never copy a W-sized record from A.
+    let p = info.cast::<Protocol<u8>>();
+    let (provider, entry_family, entry_kind, entry_proto, token) = unsafe {
+        (
+            (&raw const (*p).provider).read_unaligned(),
+            (&raw const (*p).family).read_unaligned(),
+            (&raw const (*p).kind).read_unaligned(),
+            (&raw const (*p).protocol).read_unaligned(),
+            (&raw const (*p).token).read_unaligned(),
+        )
+    };
+    if provider != PROVIDER || !matches!(entry_kind, TCP | UDP) {
         return fail(INVALID, BAD);
     }
-    if entry.token == 0 {
+    if token == 0 {
         return unsafe {
             socket(
-                if family == -1 { entry.family } else { family },
-                if kind == -1 { entry.kind } else { kind },
-                if proto == -1 { entry.protocol } else { proto },
+                if family == -1 { entry_family } else { family },
+                if kind == -1 { entry_kind } else { kind },
+                if proto == -1 { entry_proto } else { proto },
             )
         };
     }
@@ -196,10 +209,10 @@ pub(super) unsafe fn from_info(info: *const c_void, family: i32, kind: i32, prot
         let index = net
             .tickets
             .iter()
-            .position(|&(k, _)| k == entry.token as usize)
+            .position(|&(k, _)| k == token as usize)
             .ok_or(INVALID)?;
         let (alias, id) = net.tickets[index];
-        if net.get(id)?.kind != entry.kind {
+        if net.get(id)?.kind != entry_kind {
             return Err(INVALID);
         }
         if net.aliases.len() >= 256 {

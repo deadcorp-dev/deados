@@ -75,6 +75,34 @@ pub unsafe extern "system" fn SetFileAttributesW(name: *const u16, attributes: u
     }
 }
 
+// No transaction manager or transacted file handles yet. Never fall
+// through to an ordinary rename or deletion, even for a null transaction.
+fn reject_transaction(transaction: Handle) -> i32 {
+    let code = match transaction {
+        0 | usize::MAX => 6700, // ERROR_INVALID_TRANSACTION
+        _ => 50,                // ERROR_NOT_SUPPORTED
+    };
+    unsafe { crate::SetLastError(code) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DeleteFileTransactedW(_: *const u16, transaction: Handle) -> i32 {
+    reject_transaction(transaction)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn MoveFileTransactedW(
+    _: *const u16,
+    _: *const u16,
+    _: Option<deados_bindings::CopyProgressRoutine>,
+    _: *mut c_void,
+    _: u32,
+    transaction: Handle,
+) -> i32 {
+    reject_transaction(transaction)
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn MoveFileW(from: *const u16, to: *const u16) -> i32 {
     unsafe { MoveFileExW(from, to, 2) }

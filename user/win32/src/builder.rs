@@ -29,10 +29,18 @@ impl Builder {
         self.word(0)
     }
     pub(crate) fn new(rect: [i16; 4], title: &[u16], count: u16) -> Result<Self, u32> {
+        Self::with_exstyle(rect, title, count, 0)
+    }
+    pub(crate) fn with_exstyle(
+        rect: [i16; 4],
+        title: &[u16],
+        count: u16,
+        exstyle: u32,
+    ) -> Result<Self, u32> {
         let mut writer = Self { words: Vec::new() };
         writer.append(&[1, 0xffff])?;
         writer.dword(0)?;
-        writer.dword(0)?;
+        writer.dword(exstyle)?;
         writer.dword(0x80000000 | 0x00c00000 | 0x80000 | 0x80 | 0x800 | 0x48)?;
         writer.word(count)?;
         for value in rect {

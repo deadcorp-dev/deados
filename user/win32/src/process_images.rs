@@ -154,6 +154,16 @@ pub unsafe extern "system" fn Module32NextW(h: Handle, out: *mut ModuleEntry) ->
     unsafe { enumerate(7, h, out) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn EnumProcessModules(
+    h: Handle,
+    out: *mut Handle,
+    bytes: u32,
+    required: *mut u32,
+) -> i32 {
+    unsafe { K32EnumProcessModules(h, out, bytes, required) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn K32EnumProcessModules(
     h: Handle,
     out: *mut Handle,
@@ -235,7 +245,34 @@ unsafe fn file_name(op: u64, h: Handle, base: Handle, out: *mut u16, count: u32)
         Ok(v) => v,
         Err(e) => return fail(e) as u32,
     };
-    let text = path(&m);
+    unsafe { module_name_wide(path(&m), out, count) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetModuleBaseNameW(
+    h: Handle,
+    base: Handle,
+    out: *mut u16,
+    count: u32,
+) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    if out.is_null() {
+        return fail(87) as u32;
+    }
+    let m = match image(12, arch::signed(h), base) {
+        Ok(v) => v,
+        Err(e) => return fail(e) as u32,
+    };
+    unsafe { module_name_wide(base_name(&m), out, count) }
+}
+
+fn base_name(m: &ModuleSnapshotEntry) -> &[u16] {
+    path(m).rsplit(|c| *c == 92).next().unwrap_or_default()
+}
+
+unsafe fn module_name_wide(text: &[u16], out: *mut u16, count: u32) -> u32 {
     let n = text.len().min(count as usize - 1);
     unsafe {
         ptr::copy_nonoverlapping(text.as_ptr(), out, n);
@@ -406,7 +443,27 @@ pub unsafe extern "system" fn GetModuleFileNameExA(
         Ok(v) => v,
         Err(e) => return fail(e) as u32,
     };
-    let text = path(&m);
+    unsafe { module_name_ansi(path(&m), out, count) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetModuleBaseNameA(
+    h: Handle,
+    base: Handle,
+    out: *mut u8,
+    count: u32,
+) -> u32 {
+    if count == 0 || out.is_null() {
+        return fail(87) as u32;
+    }
+    let m = match image(12, arch::signed(h), base) {
+        Ok(v) => v,
+        Err(e) => return fail(e) as u32,
+    };
+    unsafe { module_name_ansi(base_name(&m), out, count) }
+}
+
+unsafe fn module_name_ansi(text: &[u16], out: *mut u8, count: u32) -> u32 {
     let mut len = 0u32;
     for ch in char::decode_utf16(text.iter().copied()) {
         if len == count - 1 {

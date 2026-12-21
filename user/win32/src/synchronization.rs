@@ -82,15 +82,26 @@ unsafe fn modify(operation: u64, handle: Handle, amount: i32, previous: *mut i32
         1
     }
 }
-fn attributes_allowed(attributes: *const c_void) -> bool {
-    if !attributes.is_null() {
-        unsafe {
-            SetLastError(50);
-        }
-        false
-    } else {
-        true
+unsafe fn attributes_allowed(attributes: *const c_void) -> bool {
+    use deados_bindings::SecurityAttributes;
+    if attributes.is_null() {
+        return true;
     }
+    let a = attributes.cast::<SecurityAttributes>();
+    unsafe {
+        if (*a).length as usize != size_of::<SecurityAttributes>() {
+            SetLastError(87);
+            return false;
+        }
+        if (*a).inherit != 0
+            || !(*a).descriptor.is_null()
+                && !crate::access::explicit_null_dacl((*a).descriptor.cast())
+        {
+            SetLastError(50);
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -100,7 +111,7 @@ pub unsafe extern "system" fn CreateEventW(
     initial: i32,
     name: *const u16,
 ) -> Handle {
-    if !attributes_allowed(attributes) {
+    if !unsafe { attributes_allowed(attributes) } {
         return 0;
     }
     unsafe { create(0, u32::from(manual != 0), initial, 0, name, false, None) }
@@ -111,7 +122,7 @@ pub unsafe extern "system" fn CreateMutexW(
     initial: i32,
     name: *const u16,
 ) -> Handle {
-    if !attributes_allowed(attributes) {
+    if !unsafe { attributes_allowed(attributes) } {
         return 0;
     }
     unsafe { create(1, 0, initial, 0, name, false, None) }
@@ -123,7 +134,7 @@ pub unsafe extern "system" fn CreateSemaphoreW(
     maximum: i32,
     name: *const u16,
 ) -> Handle {
-    if !attributes_allowed(attributes) {
+    if !unsafe { attributes_allowed(attributes) } {
         return 0;
     }
     if initial < 0 || maximum <= 0 || initial > maximum {
@@ -141,7 +152,7 @@ pub unsafe extern "system" fn CreateWaitableTimerW(
     manual: i32,
     name: *const u16,
 ) -> Handle {
-    if !attributes_allowed(attributes) {
+    if !unsafe { attributes_allowed(attributes) } {
         return 0;
     }
     unsafe { create(3, u32::from(manual != 0), 0, 0, name, false, None) }

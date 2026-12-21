@@ -21,7 +21,9 @@ pub unsafe extern "system" fn InitCommonControlsEx(controls: *const InitCommonCo
         return 0;
     }
     let classes = unsafe { (*controls).classes };
-    if classes == 0 || classes & !0x84ff != 0 {
+    // ICC_STANDARD_CLASSES selects the built-in USER32 classes. It can
+    // be combined with any of the dynamically registered controls.
+    if classes == 0 || classes & !0xc4ff != 0 {
         unsafe { SetLastError(50) };
         return 0;
     }

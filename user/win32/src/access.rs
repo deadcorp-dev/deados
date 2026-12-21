@@ -85,6 +85,20 @@ pub unsafe extern "system" fn InitializeSecurityDescriptor(
 const PRESENT: u16 = 4;
 const DEFAULTED: u16 = 8;
 const RELATIVE: u16 = 0x8000;
+
+/// The dispatcher currently represents only default ownership and a null
+/// DACL. Check the header before accessing the absolute pointer fields.
+/// A non-null empty ACL is restrictive and must never pass this test.
+pub(crate) unsafe fn explicit_null_dacl(sd: *const Descriptor) -> bool {
+    unsafe {
+        (*sd).revision == 1
+            && (*sd).control == PRESENT
+            && (*sd).owner == 0
+            && (*sd).group == 0
+            && (*sd).dacl == 0
+    }
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetSecurityDescriptorDacl(
     sd: *mut Descriptor,

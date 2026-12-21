@@ -165,9 +165,11 @@ impl<'a> Catalog<'a> {
             // OUT_STROKE_PRECIS and CLIP_STROKE_PRECIS are enumeration
             // values, ignored by the mapper. DRAFT_QUALITY permits the
             // existing bitmap fallback. The UI families are proportional.
-            || !matches!(logical.output_precision, 0 | 3)
+            || !matches!(logical.output_precision, 0 | 3 | 8)
             || !matches!(logical.clip_precision, 0 | 2)
-            || !matches!(logical.quality, 0 | 1)
+            // CLEARTYPE_QUALITY requests subpixel rendering when available.
+            // Keep the existing rasterizer on displays without that mode.
+            || !matches!(logical.quality, 0 | 1 | 5)
             || !matches!(logical.pitch_family, 0 | 2 | 0x20 | 0x22)
             || !(0..=1000).contains(&logical.weight)
         {
@@ -204,6 +206,11 @@ impl<'a> Catalog<'a> {
         // Retain the original unscaled System fallback for unnamed or absent
         // families; known outline families keep their own actual files.
         if !FACES.iter().any(|row| named(name, row.0)) {
+            // OUT_OUTLINE_PRECIS excludes the bitmap System fallback.
+            // Use the default UI outline family for absent names.
+            if logical.output_precision == 8 {
+                return self.sized(0, logical.height);
+            }
             if self.system.is_none() || logical.height.unsigned_abs() > 1024 {
                 return Err(Error::Format);
             }
@@ -343,6 +350,16 @@ mod tests {
             request.pitch_family = 0x22;
             assert_eq!(catalog.resolve(&request).unwrap(), expected);
         }
+        let mut outline = logical("Tahoma", -12, 0);
+        outline.output_precision = 8;
+        outline.quality = 5;
+        outline.charset = 1;
+        outline.pitch_family = 2;
+        assert_eq!(catalog.resolve(&outline).unwrap(), (5 << 16) | 12);
+        outline.face.fill(0);
+        assert_eq!(catalog.resolve(&outline).unwrap(), 12);
+        outline.output_precision = 255;
+        assert!(catalog.resolve(&outline).is_err());
         let mut bad = logical("Selawik", -16, 400);
         bad.italic = 1;
         assert!(catalog.resolve(&bad).is_err());

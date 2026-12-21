@@ -133,6 +133,11 @@ unsafe fn release(id: usize, active: bool) {
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ConvertThreadToFiber(data: *mut c_void) -> *mut c_void {
+    unsafe { ConvertThreadToFiberEx(data, 0) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ConvertThreadToFiberEx(data: *mut c_void, flags: u32) -> *mut c_void {
     if flags & !1 != 0 {
         return error(87);
@@ -154,6 +159,15 @@ pub unsafe extern "system" fn ConvertFiberToThread() -> i32 {
     with_table(|_| unsafe { (*row).fiber = 0 });
     unsafe { release_active(id) };
     1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateFiber(
+    commit: usize,
+    start: Option<Callback>,
+    data: *mut c_void,
+) -> *mut c_void {
+    unsafe { CreateFiberEx(commit, 0, 0, start, data) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

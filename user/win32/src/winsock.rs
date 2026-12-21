@@ -7,6 +7,7 @@ mod compat;
 mod dns;
 mod events;
 mod extended;
+mod extensions;
 mod resolver;
 mod services;
 mod transport;
@@ -65,6 +66,7 @@ struct Endpoint {
     remote: Option<SockAddrIn>,
     stream: Option<transport::Stream>,
     connecting: bool,
+    needs_context: bool,
     socket_error: u32,
     backlog: usize,
     queue: VecDeque<Packet>,
@@ -120,6 +122,7 @@ impl Net {
             remote: None,
             stream: None,
             connecting: false,
+            needs_context: false,
             socket_error: 0,
             backlog: 0,
             queue: VecDeque::new(),
@@ -413,8 +416,9 @@ pub unsafe extern "system" fn bind(id: usize, addr: *const SockAddrIn, len: i32)
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn getsockname(id: usize, addr: *mut SockAddrIn, len: *mut i32) -> i32 {
     call(-1, |n| {
-        let a = n.get(id)?.local;
-        if a.port == 0 {
+        let s = n.get(id)?;
+        let a = s.local;
+        if a.port == 0 || s.needs_context {
             return Err(INVALID);
         }
         unsafe { output(addr, len, a) }
@@ -818,6 +822,14 @@ pub unsafe extern "system" fn setsockopt(
 ) -> i32 {
     call(-1, |n| {
         let s = n.get_mut(id)?;
+        if (level, name) == (65535, 0x7010) {
+            // SO_UPDATE_CONNECT_CONTEXT publishes the ConnectEx endpoint.
+            if !s.needs_context {
+                return Err(INVALID);
+            }
+            s.needs_context = false;
+            return Ok(0);
+        }
         if data.is_null() || size < 4 {
             return Err(FAULT);
         }

@@ -194,6 +194,7 @@
     "TlsGetValue",
     "TlsSetValue",
     "DeleteFileW",
+    "DeleteFileTransactedW",
     "RemoveDirectoryW",
     "ExitProcess",
     "ExpandEnvironmentStringsA",
@@ -281,6 +282,7 @@
     "MoveFileW",
     "MoveFileExA",
     "MoveFileExW",
+    "MoveFileTransactedW",
     "SetFileAttributesW",
     "ReadFile",
     "ReplaceFileW",
@@ -452,7 +454,9 @@
     "GetTempPath2W",
     "GetSystemTimePreciseAsFileTime",
     "ConvertFiberToThread",
+    "ConvertThreadToFiber",
     "ConvertThreadToFiberEx",
+    "CreateFiber",
     "CreateFiberEx",
     "DeleteFiber",
     "ReadConsoleA",
@@ -1352,6 +1356,7 @@
     "SetTextColor",
     "TextOutW",
     "CreateDCW",
+    "CreateICW",
     "GetICMProfileW",
     "SetRectRgn",
     "GetRgnBox",
@@ -1393,6 +1398,7 @@
     "CreateHalftonePalette"
   ],
   "ntdll.dll": [
+    "RtlCaptureStackBackTrace",
     "RtlAddGrowableFunctionTable",
     "RtlGrowFunctionTable",
     "RtlDeleteGrowableFunctionTable",
@@ -2232,6 +2238,7 @@
     "WSASendTo",
     "WSARecv",
     "WSARecvFrom",
+    "WSASocketA",
     "WSASocketW",
     "inet_ntop",
     "getaddrinfo",
@@ -2787,6 +2794,8 @@
     "Direct3DCreate9"
   ],
   "wsock32.dll": [
+    "AcceptEx",
+    "GetAcceptExSockaddrs",
     "WSAAsyncSelect",
     "accept",
     "bind",
@@ -2826,6 +2835,9 @@
     "DirectDrawCreate"
   ],
   "psapi.dll": [
+    "EnumProcessModules",
+    "GetModuleBaseNameA",
+    "GetModuleBaseNameW",
     "EnumProcesses",
     "GetProcessMemoryInfo",
     "GetModuleFileNameExW",

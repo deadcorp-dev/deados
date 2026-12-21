@@ -14,7 +14,7 @@ pub unsafe extern "system" fn CreateEventExW(
     flags: u32,
     access: u32,
 ) -> Handle {
-    if !attributes_allowed(attributes) {
+    if !unsafe { attributes_allowed(attributes) } {
         return 0;
     }
     if flags & !3 != 0 {
@@ -42,7 +42,7 @@ pub unsafe extern "system" fn CreateSemaphoreExW(
     flags: u32,
     access: u32,
 ) -> Handle {
-    if !attributes_allowed(attributes) {
+    if !unsafe { attributes_allowed(attributes) } {
         return 0;
     }
     if flags != 0 || initial < 0 || maximum <= 0 || initial > maximum {
@@ -166,7 +166,7 @@ pub unsafe extern "system" fn InitOnceComplete(
 pub unsafe extern "system" fn CreateWaitableTimerExW(
     attributes: *const c_void, name: *const u16, flags: u32, access: u32,
 ) -> Handle {
-    if !attributes_allowed(attributes) {
+    if !unsafe { attributes_allowed(attributes) } {
         return 0;
     }
     if flags & !3 != 0 {

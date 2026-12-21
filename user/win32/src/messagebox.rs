@@ -218,7 +218,9 @@ unsafe fn show(
     caption: *const u16,
     kind: u32,
 ) -> Result<i32, u32> {
-    if kind & !0x37f != 0 {
+    const MB_TOPMOST: u32 = 0x40000;
+    const WS_EX_TOPMOST: u32 = 8;
+    if kind & !(0x37f | MB_TOPMOST) != 0 {
         return Err(50);
     }
     let buttons = match kind & 15 {
@@ -300,10 +302,15 @@ unsafe fn show(
         {
             return Err(8u32);
         }
-        let mut template = builder::Builder::new(
+        let mut template = builder::Builder::with_exstyle(
             [0, 0, width as i16, height as i16],
             &caption,
             (rows.len() + buttons.len()) as u16,
+            if kind & MB_TOPMOST != 0 {
+                WS_EX_TOPMOST
+            } else {
+                0
+            },
         )?;
         let text_x = 12 + (icon_width * 4 + base_x - 1) / base_x;
         for (index, row) in rows.iter().enumerate() {

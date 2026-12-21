@@ -4,6 +4,12 @@ pub enum Error {
     Format,
     Capacity,
 }
+// The leading '=' in a drive-directory entry such as =C:=C:\Apps
+// belongs to the name. Only a later '=' separates the value.
+fn separator(row: &[u16]) -> Option<usize> {
+    row.get(1..)?.iter().position(|u| *u == 61).map(|i| i + 1)
+}
+
 fn same(a: &[u16], b: &[u16]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
@@ -25,7 +31,7 @@ impl<'a> View<'a> {
             units: &units[..end],
         };
         for row in view.rows() {
-            if row.iter().position(|u| *u == 61).is_none_or(|at| at == 0) {
+            if separator(row).is_none() {
                 return Err(Error::Format);
             }
         }
@@ -41,7 +47,7 @@ impl<'a> View<'a> {
     }
     pub fn get(self, name: &[u16]) -> Option<&'a [u16]> {
         self.rows().find_map(|row| {
-            let at = row.iter().position(|u| *u == 61)?;
+            let at = separator(row)?;
             same(&row[..at], name).then_some(&row[at + 1..])
         })
     }
@@ -130,7 +136,7 @@ impl<const N: usize> Block<N> {
     pub fn set(&mut self, name: &[u16], value: Option<&[u16]>) -> Result<(), Error> {
         if name.is_empty()
             || name.contains(&0)
-            || name.contains(&61)
+            || separator(name).is_some()
             || value.is_some_and(|v| v.contains(&0))
         {
             return Err(Error::Format);
@@ -138,7 +144,7 @@ impl<const N: usize> Block<N> {
         let mut next = [0; N];
         let mut count = 0;
         for row in self.view().rows() {
-            let split = row.iter().position(|u| *u == 61).ok_or(Error::Format)?;
+            let split = separator(row).ok_or(Error::Format)?;
             if same(&row[..split], name) {
                 continue;
             }
@@ -167,6 +173,25 @@ impl<const N: usize> Block<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drive_directories_round_trip_without_shadowing_regular_names() {
+        let drive = b"=C:".map(u16::from);
+        let path = b"C:\\Apps".map(u16::from);
+        let mut block = Block::<64>::default();
+        block.set(&drive, Some(&path)).unwrap();
+        block.set(&[67, 58], Some(&[61])).unwrap();
+        let mut child = Block::<64>::from_units(block.view().units()).unwrap();
+        assert_eq!(child.view().get(&drive), Some(path.as_slice()));
+        assert_eq!(child.view().get(&[67, 58]), Some(&[61][..]));
+        child.set(&b"=c:".map(u16::from), Some(&[88])).unwrap();
+        assert_eq!(child.view().get(&drive), Some(&[88][..]));
+        assert_eq!(block.view().get(&drive), Some(path.as_slice()));
+        assert_eq!(child.set(&[65, 61], Some(&[66])), Err(Error::Format));
+        child.set(&drive, None).unwrap();
+        assert_eq!(child.view().get(&drive), None);
+        assert!(View::parse(&[61, 67, 58, 0, 0]).is_err());
+    }
+
     #[test]
     fn private_blocks_expand_once_keep_unknown_values_and_refuse_capacity_atomically() {
         let mut block = Block::<64>::default();

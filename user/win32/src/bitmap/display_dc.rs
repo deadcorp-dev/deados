@@ -3,6 +3,18 @@ use super::*;
 use deados_bindings::display::DevModeW;
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateICW(
+    driver: *const u16,
+    device: *const u16,
+    _output: *const u16,
+    mode: *const DevModeW,
+) -> Handle {
+    // Created display DCs already have no drawable surface. They support
+    // device queries, font measurement and independent DeleteDC lifetime.
+    unsafe { CreateDCW(driver, device, core::ptr::null(), mode) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateDCW(
     driver: *const u16,
     device: *const u16,

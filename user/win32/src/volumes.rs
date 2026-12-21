@@ -208,7 +208,17 @@ pub unsafe extern "system" fn GetDiskFreeSpaceExW(
         if n < 3 || n >= 512 {
             return space_error(3);
         }
-        if n > 3 {
+        // GetFullPathNameW retains the extended DOS prefix. Keep it
+        // for the directory lookup, then pass only X:\ to root().
+        let start = if path.starts_with(&[92, 92, 63, 92]) {
+            4
+        } else {
+            0
+        };
+        if (n as usize) < start + 3 || path[start + 1..start + 3] != [58, 92] {
+            return space_error(3);
+        }
+        if n as usize > start + 3 {
             let attributes = unsafe { GetFileAttributesW(path.as_ptr()) };
             if attributes == u32::MAX {
                 return 0;
@@ -217,8 +227,8 @@ pub unsafe extern "system" fn GetDiskFreeSpaceExW(
                 return space_error(267);
             }
         }
-        path[3] = 0;
-        unsafe { root(path.as_ptr()) }
+        path[start + 3] = 0;
+        unsafe { root(path[start..].as_ptr()) }
     };
     let [all, unused, spc] = match space(drive) {
         Ok(units) => units,

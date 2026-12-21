@@ -129,7 +129,8 @@ The shell registers its desktop window separately from the taskbar. USER32
 returns that handle until the desktop or shell host is destroyed, subject
 to the calling job's window restrictions.
 The snapshot path pool holds 2048 UTF-16 units. Live PSAPI module queries
-use the process loader catalogue. K32GetMappedFileNameW covers loaded PE
+use the process loader catalogue, including EnumProcessModules and
+GetModuleBaseNameA/W. K32GetMappedFileNameW covers loaded PE
 images only. Foreign module enumeration requires process query and read
 access. A 32-bit caller cannot enumerate a native 64-bit target.
 
@@ -1193,6 +1194,10 @@ the destination handle. Stop retains the partial destination. Both abort
 with `ERROR_REQUEST_ABORTED` when cleanup succeeds. Restartable copies
 and `CopyFile2` progress callbacks remain unsupported.
 
+`MoveFileTransactedW` and `DeleteFileTransactedW` fail without changing
+files. Null and INVALID_HANDLE_VALUE transactions give ERROR_INVALID_TRANSACTION.
+Other handles give ERROR_NOT_SUPPORTED.
+
 `MoveFileW` and `MoveFileExW` support same-volume renames. MoveFileExA
 and FileRenameInfo share this path. The handle form requires a null root
 and a terminated path inside the supplied record. A destination
@@ -1404,7 +1409,12 @@ modeless sheets are unsupported. SetMapMode supports MM_TEXT. AddFontResourceExW
 uses immutable TrueType files with private and non-enumerable flags. The
 automation numeric parser uses English decimal conventions and rounds ties
 to even. AcceptEx and GetAcceptExSockaddrs use the provider's local IPv4 TCP
-transport and event-based overlapped I/O.
+transport and event-based overlapped I/O. WSASocketA shares the IPv4
+catalogue with WSASocketW. SIO_GET_EXTENSION_FUNCTION_POINTER returns
+these two accept helpers, ConnectEx and DisconnectEx. ConnectEx requires
+a bound loopback TCP socket, an event and no initial payload. Use
+SO_UPDATE_CONNECT_CONTEXT before querying the endpoints. DisconnectEx
+supports loopback TCP synchronously or with an event, without socket reuse.
 
 DirectSoundCreate and DirectSoundCreate8 expose a software playback ring for
 16-bit stereo PCM on the HDA output. A DirectSoundCreate device exposes
@@ -1493,6 +1503,9 @@ with fresh mode/error data and initialized command-line state. Its arguments,
 environment snapshot and callback queue are released by CRT detach. USER/Shell
 and core loader state remain with their providers. 
 
+Environment names can begin with an equals sign, as in the CRT drive
+directory entry `=C:=C:\Apps`. Later equals signs belong to the separator
+or value.
 GetEnvironmentStringsW returns an independently allocated snapshot which remains
 valid across environment changes, and FreeEnvironmentStringsW releases it. CRT
 startup uses those ABI calls rather than private process-parameter access.
@@ -2455,7 +2468,8 @@ end-of-file data.
 Boot drive space queries count 512-byte allocation units and available
 DOSFS slots. On mounted FAT, exFAT and NTFS volumes, GetDiskFreeSpaceW
 reports data clusters and sectors per cluster. GetDiskFreeSpaceExW
-returns the corresponding bytes. NtQueryVolumeInformationFile uses the
+returns the corresponding bytes for ordinary and extended drive-qualified
+directory paths such as `\\?\D:\Apps`. NtQueryVolumeInformationFile uses the
 same geometry for FileFsSizeInformation and FileFsFullSizeInformation.
 The current profile has no per-user quota. Free clusters describe the
 filesystem even on read-only media. Catalog limits and replacement
@@ -2929,8 +2943,10 @@ and queues up to 16 callbacks per thread. An alertable Ex wait delivers queued
 callbacks FIFO in the target thread and returns WAIT_IO_COMPLETION before
 consuming a signaled object. New workers deliver pre-start callbacks after
 loader initialization. Exiting threads discard their queue. Cross-process
-APCs, absolute NT wait times and custom synchronization security
-attributes remain outside this profile.
+APCs and absolute NT wait times remain outside this profile.
+Synchronization objects accept non-inheritable attributes with no descriptor
+or an absolute descriptor specifying only a present null DACL. Inheritance,
+owner overrides and non-null ACLs (including empty ACLs) are unsupported.
 
 Waitable timers share the dispatcher store and named-object namespace. They
 support manual and synchronization reset, relative or absolute UTC due times,
@@ -2970,7 +2986,8 @@ threads and suspended fibers at once. Thread conversion preserves FLS
 values. Cooperative switches save the nonvolatile registers,
 floating-point state, exception chain and TIB stack bounds. FlsFree, fiber
 deletion and normal thread exit call cleanup callbacks outside the table
-lock. Created fibers use fully committed stacks with a default 1 MiB
+lock. CreateFiber and ConvertThreadToFiber use the zero-flag Ex paths.
+Created fibers use fully committed stacks with a default 1 MiB
 reservation and no guard growth. Deleting a suspended fiber releases its
 stack. A stack still active at thread exit remains mapped until process
 exit.
@@ -3320,6 +3337,7 @@ sibling order. Class matching is process-local and foreign title matching
 is limited to stored captions. CallWindowProcA converts supported messages
 for registered Unicode procedures. Standalone ANSI callbacks receive the
 original arguments. SystemParametersInfoW supports SPI_GETWORKAREA.
+MessageBoxA/W supports MB_TOPMOST via the dialog's WS_EX_TOPMOST style.
 MessageBoxIndirectW accepts strings and resource IDs within MessageBoxW's
 profile. Custom icons, callbacks and language selection remain limited.
 
@@ -3487,7 +3505,10 @@ transaction the compositor retains the previous image until EndPaint.
 Memory DCs support pixel
 operations and bitmap transfer. GetDeviceCaps covers display technology,
 resolution, color depth, planes, color count and logical DPI.
-CreateDCW supports DISPLAY and the primary adapter at the current mode.
+CreateDCW and CreateICW support DISPLAY and the primary adapter at the
+current mode. OUT_OUTLINE_PRECIS selects an outline family, falling back
+to Selawik for missing families. CLEARTYPE_QUALITY uses the existing
+rasterizer without subpixel rendering.
 The resulting display DC supports capability queries, compatible bitmap
 and memory DC creation, font selection, text measurement and explicit
 DeleteDC. GetDC(NULL) uses a separate screen DC released via ReleaseDC.
@@ -3688,7 +3709,9 @@ window remains enumerable and
 visible in the style sense, while its surface is omitted from composition.
 COMCTL32 exports InitCommonControls at ordinal 17 for the classic class
 groups. Subclass installation, query, removal and default dispatch have
-ordinals 410 through 413. InitCommonControlsEx supports single-row tabs, text-only
+ordinals 410 through 413. InitCommonControlsEx accepts ICC_STANDARD_CLASSES
+for the built-in USER32 controls, including combined requests with
+ICC_PROGRESS_CLASS. It supports single-row tabs, text-only
 report list views, classic Unicode status bars and
 single-selection Unicode tree views. Tree views retain hierarchical items,
 expansion, keyboard/mouse selection, notification callbacks and vertical

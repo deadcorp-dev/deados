@@ -12,12 +12,25 @@ pub extern "system" fn ntohl(n: u32) -> u32 {
 pub unsafe extern "system" fn getpeername(id: usize, out: *mut SockAddrIn, len: *mut i32) -> i32 {
     call(-1, |net| {
         let socket = net.get(id)?;
-        if socket.connecting {
+        if socket.connecting || socket.needs_context {
             return Err(NOT_CONNECTED);
         }
         let peer = socket.remote.ok_or(NOT_CONNECTED)?;
         unsafe { output(out, len, peer) }
     })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WSASocketA(
+    family: i32,
+    kind: i32,
+    protocol: i32,
+    provider: *const c_void,
+    group: u32,
+    flags: u32,
+) -> usize {
+    // The local provider uses only the common, non-string catalogue fields.
+    unsafe { WSASocketW(family, kind, protocol, provider, group, flags) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -318,6 +331,9 @@ pub unsafe extern "system" fn WSAIoctl(
     if done.is_null() {
         return fail(FAULT, -1);
     }
+    if code == 0xc8000006 {
+        return unsafe { extensions::lookup(id, input, input_len, out, out_len, done) };
+    }
     let (arg, n) = match code {
         0x8004667e if input_len >= 4 => (input.cast_mut(), 0),
         0x4004667f if out_len >= 4 => (out, 4),
@@ -347,6 +363,11 @@ pub(super) struct Transfer {
     bytes: Vec<u8>,
     ov: *mut Overlapped,
     event: Handle,
+}
+impl Transfer {
+    pub(super) fn uses(&self, ov: *mut Overlapped) -> bool {
+        self.ov == ov
+    }
 }
 impl Drop for Transfer {
     fn drop(&mut self) {
