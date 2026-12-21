@@ -4903,14 +4903,19 @@ Only ITOF accepts two's-complement source negation. None of the four
 conversion instructions accepts saturation.
 The pixel stage supports DERIV_RTX, DERIV_RTY, LD, SAMPLE, SAMPLE_L,
 SAMPLE_D and SAMPLE_B.
-The geometry stage reads triangles and emits triangle strips with
-EMIT, CUT and EMITTHENCUT. It requires a declared maximum of 1 to 12
-vertices and complete output writes before each emission. A geometry
-MOV inside a loop can read
-`v[rN.component][register]` if validation proves that every vertex
-index is zero, one or two. Other indices must be immediate. Validation
-checks container bounds, declarations and operands. It does not check
-the DXBC checksum.
+The [geometry stage](../docs/audits/d3d11.md#geometry-shader-primitives)
+accepts points, lines or triangles. Each input array must match the
+declared primitive, which must also match the input assembler at draw
+time. A geometry MOV inside a loop can read `v[rN.component][register]`
+if validation proves every vertex index is within that primitive.
+Other indices must be immediate. Adjacency inputs remain unsupported.
+
+The shader emits a point list, line strip or triangle strip independently
+of its input topology. It must declare a maximum of 1 to 12 vertices and
+write every output component before each EMIT or EMITTHENCUT. A cut
+or the end of an invocation discards any incomplete primitive. CUT has
+no effect on points. Validation checks container bounds, declarations
+and operands. It does not check the DXBC checksum.
 
 All three stages support [integer arithmetic](../docs/audits/d3d11.md#integer-shader-arithmetic).
 IADD, INEG, IMAD and UMAD wrap at 32 bits. IMIN and IMAX compare
@@ -4952,7 +4957,7 @@ or negated absolute value. The interpreter accumulates in component
 order, flushing subnormal inputs and intermediate results to signed
 zero. The optional `_sat` modifier clamps the sum to [0, 1] and maps
 NaN to zero. The result fills every selected destination component.
-Vertex and pixel shaders can declare a nonempty subset of an ordinary
+All three graphics stages can declare a nonempty subset of an ordinary
 float4 input. Every component read must be declared.
 
 Graphics and compute shaders support component-wise [SQRT, RSQ, MIN and MAX](../docs/audits/d3d11.md#shader-square-roots-and-normalization)
@@ -5028,8 +5033,8 @@ Direct3D 10, 10.1 and 11 share stream output on the x64 device.
 `CreateGeometryShaderWithStreamOutput` accepts supported geometry
 bytecode or vertex bytecode describing the preceding stage. Stream zero
 captures complete primitives before clipping, including when the pixel
-shader and render targets are unbound. Pass-through capture expands
-line and triangle strips into lists. The odd triangle of each pair
+shader and render targets are unbound. Capture expands both pass-through
+and geometry shader strips into lists. The odd triangle of each pair
 keeps its leading vertex and exchanges the other two. One buffer can combine
 components, gaps and trailing padding. Multiple output buffers allow
 one element per slot with inferred strides. The declaration uses at
@@ -5100,10 +5105,10 @@ counter, including degenerate and culled triangles. Strip cuts preserve
 the counter. Without a geometry shader the pixel shader receives this
 ID unchanged across clipping, wireframe edges and samples.
 
-A triangle geometry shader can copy the generated ID from its dedicated
+A geometry shader can copy the generated ID from its dedicated
 `vPrim` input with MOV. When a geometry shader is active, a pixel shader
 reading SV_PrimitiveID requires a matching scalar output. It receives
-the leading vertex's value for each emitted triangle. Stream output
+the leading vertex's value for each emitted primitive. Stream output
 captures the separate values written for all vertices.
 
 Vertex and [geometry shaders](../docs/audits/d3d11.md#geometry-shader-resource-reads)
@@ -5158,7 +5163,7 @@ must match in width, height and visible slice count. Multiple outputs
 may use the same resource when their subresources are disjoint.
 
 The geometry shader can select a [render target array slice](../docs/audits/d3d11.md#render-target-array-index)
-per triangle with SV_RenderTargetArrayIndex. The leading vertex selects
+per primitive with SV_RenderTargetArrayIndex. The leading vertex selects
 the same relative slice in each color and depth view. An absent or out-of-range
 index selects the first visible slice. When a pixel shader reads the
 index from the geometry shader, it receives the original value unchanged
@@ -5310,7 +5315,7 @@ queries the count. Otherwise getters copy the available prefix, return
 its length and zero any remaining entries within the 16-slot limit.
 `ClearState` unbinds the rasterizer object and clears both arrays.
 
-The leading vertex of a geometry shader triangle can select a
+The leading vertex of each emitted primitive can select a
 [viewport and scissor](../docs/audits/d3d11.md#viewport-array-index)
 with SV_ViewportArrayIndex. Its unsigned value selects the same slot
 in both arrays, including the viewport's depth range. An omitted index
@@ -5346,7 +5351,7 @@ interpolates between levels with the same spatial filter on both.
 Minimum and maximum filters remain unsupported.
 All three graphics stages accept explicit LOD from a scalar literal or
 a component of a constant, input or temporary register. A geometry input
-uses an immediate triangle vertex and register index. Pixel shaders can use SampleBias
+uses an immediate vertex and register index. Pixel shaders can use SampleBias
 to add a per-pixel scalar to the gradient-derived LOD. The sampler bias
 also applies before the sampler and view limits.
 

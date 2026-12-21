@@ -1450,3 +1450,41 @@ void gtGeometryMS(triangle Varyings v[3],inout TriangleStream<Varyings> stream) 
         stream.Append(o);
     }
 }
+
+[maxvertexcount(4)]
+void gpGeometryExpand(point Varyings v[1],inout TriangleStream<Varyings> stream) {
+    Varyings o=v[0];
+    o.color=float4(v[0].color.x,0,0,1);
+    stream.Append(o);
+    o.position.x+=.5;
+    stream.Append(o);
+    o.position.xy-=.5;
+    stream.Append(o);
+    o.position.x+=.5;
+    stream.Append(o);
+}
+
+[maxvertexcount(2)]
+void gpGeometryEnds(line Varyings v[2],inout PointStream<Varyings> stream) {
+    stream.Append(v[1]);
+    stream.Append(v[0]);
+}
+
+[maxvertexcount(6)]
+void gpGeometryEdges(triangle Varyings v[3],inout LineStream<Varyings> stream) {
+    stream.Append(v[0]);
+    stream.Append(v[1]);
+    stream.Append(v[2]);
+    stream.RestartStrip();
+    Varyings o=v[0];
+    o.position.y-=.5;
+    stream.Append(o);
+    stream.Append(v[2]);
+    stream.RestartStrip();
+    stream.Append(v[0]);
+}
+
+[maxvertexcount(2)]
+void gpGeometryLoop(line Varyings v[2],inout LineStream<Varyings> stream) {
+    [loop] for (uint i=0;i<2;++i) stream.Append(v[i]);
+}

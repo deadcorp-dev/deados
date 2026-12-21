@@ -211,7 +211,7 @@ pub(super) fn validate(p: &Program, vertex_limit: u32) -> Option<()> {
             _ => {
                 let Some(state) = &mut live else { continue };
                 if let Some(c) = ins.vertex_index {
-                    if state.temps[c.reg as usize][c.lane as usize]? >= 3 {
+                    if state.temps[c.reg as usize][c.lane as usize]? as usize >= p.input_vertices {
                         return None;
                     }
                 }

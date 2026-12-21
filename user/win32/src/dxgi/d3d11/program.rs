@@ -466,6 +466,10 @@ impl Default for SampleCounts {
 pub(super) struct Program {
     pub inputs: Signature,
     pub outputs: Signature,
+    // Vertices per input and output primitive. Only geometry shaders
+    // declare these, independent of the maximum vertices per invocation.
+    pub input_vertices: usize,
+    pub output_vertices: usize,
     pub may_discard: bool,
     // A bit per input register. Perspective correction is independent
     // of the evaluation point (center, centroid or sample).
@@ -665,7 +669,7 @@ impl<'a> Tokens<'a> {
     // Predicates and scalar texture operands select exactly one component.
     fn scalar_source(
         &mut self,
-        geometry: bool,
+        input_vertices: usize,
         input: &[u8; 4],
         temps: &[u8],
         constants: usize,
@@ -688,15 +692,15 @@ impl<'a> Tokens<'a> {
                 }
                 (2, i)
             }
-            0x20100a if geometry => {
+            0x20100a => {
                 let vertex = self.register()?;
                 let reg = self.register()?;
-                if vertex >= 3 || input[reg] & (1 << component) == 0 {
+                if vertex >= input_vertices || input[reg] & (1 << component) == 0 {
                     return None;
                 }
                 (3 + vertex as u8, reg)
             }
-            0x10000a | 0x10100a if !geometry || token & 0x1000 == 0 => {
+            0x10000a | 0x10100a if input_vertices == 0 || token & 0x1000 == 0 => {
                 let i = self.register()?;
                 let is_input = token & 0x1000 != 0;
                 let initialized = if is_input { input[i] } else { *temps.get(i)? };
@@ -845,8 +849,8 @@ impl Program {
         };
         let geometry = stage == 2;
         let vertex = stage == 1;
-        let mut triangles = false;
-        let mut strips = false;
+        // FXC can declare the input register arrays before dcl_inputPrimitive.
+        let mut array_vertices = 0;
         let mut limit = 0;
         let mut has_emit = false;
         let mut blocks = [Block::default(); BRANCH_LIMIT];
@@ -908,7 +912,7 @@ impl Program {
                 && !(opcode == 100 && (matches!(flags, 4 | 5) || model == 0x41 && flags == 7))
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
                 && !((vertex || geometry) && opcode == 88 && flags == 1)
-                && !(geometry && matches!((opcode, flags), (93, 3) | (92, 5)))
+                && !(geometry && matches!((opcode, flags), (93, 1..=3) | (92, 1 | 3 | 5)))
                 && !matches!((opcode, flags), (106, 1) | (98, 2..=5) | (88, 3 | 8))
             {
                 return None;
@@ -995,10 +999,17 @@ impl Program {
                         return None;
                     }
                 }
-                // Triangle input, triangle strip output. Each emission
-                // invalidates all output registers, including SV_Position.
-                93 if geometry && flags == 3 && !triangles => triangles = true,
-                92 if geometry && flags == 5 && !strips => strips = true,
+                93 if geometry && program.input_vertices == 0 && (1..=3).contains(&flags) => {
+                    program.input_vertices = flags as usize;
+                }
+                92 if geometry && program.output_vertices == 0 => {
+                    program.output_vertices = match flags {
+                        1 => 1, // point list
+                        3 => 2, // line strip
+                        5 => 3, // triangle strip
+                        _ => return None,
+                    };
+                }
                 94 if geometry && limit == 0 => {
                     limit = args.next()?;
                     if !(1..=12).contains(&limit) {
@@ -1012,9 +1023,16 @@ impl Program {
                     vprim_declared = true;
                 }
                 95 | 97 if geometry => {
-                    if args.next()? != 0x2010f2 || args.next()? != 3 {
+                    let operand = args.next()?;
+                    let count = args.next()? as usize;
+                    if operand & !0xf0 != 0x201002
+                        || operand & 0xf0 == 0
+                        || !(1..=3).contains(&count)
+                        || array_vertices != 0 && array_vertices != count
+                    {
                         return None;
                     }
+                    array_vertices = count;
                     let r = args.register()?;
                     let system = if opcode == 97 {
                         if args.next()? != 1 {
@@ -1027,9 +1045,14 @@ impl Program {
                     if input[r] != 0 || program.inputs.values[r]?.system != system {
                         return None;
                     }
-                    input[r] = 15;
+                    input[r] = ((operand >> 4) & 15) as u8;
                 }
-                9 | 19 | 20 if geometry && triangles && strips && limit > 0 => {
+                9 | 19 | 20
+                    if geometry
+                        && program.input_vertices != 0
+                        && program.output_vertices != 0
+                        && limit > 0 =>
+                {
                     if opcode != 9 {
                         if writes.emitted >= limit || writes.outputs != required {
                             return None;
@@ -1274,7 +1297,7 @@ impl Program {
                         }
                     } else {
                         args.scalar_source(
-                            geometry,
+                            program.input_vertices,
                             &input,
                             &writes.temps[..temps],
                             program.constants,
@@ -1355,7 +1378,9 @@ impl Program {
                             && !program.outputs.coverage
                             && !program.outputs.depth
                             && required == [0; 4]
-                        || geometry && !has_emit
+                        || geometry
+                            && (!has_emit
+                                || array_vertices != 0 && array_vertices != program.input_vertices)
                         || vertex
                             && program
                                 .inputs
@@ -1619,7 +1644,7 @@ impl Program {
                                 }
                                 _ => return None,
                             };
-                            // v[rN.component][register]. Only a proven triangle
+                            // v[rN.component][register]. Only a proven input
                             // vertex index may be used, with no relative offset.
                             if file == 0xa01006 && geometry && opcode == 54 {
                                 let selector = args.next()?;
@@ -1648,14 +1673,17 @@ impl Program {
                                 0x100006 if idx < temps && writes.temps[idx] & used == used => {
                                     (0, idx)
                                 }
-                                0x201006 if geometry && idx < 3 => {
+                                0x201006 if idx < program.input_vertices => {
                                     let reg = args.register()?;
-                                    if input[reg] != 15 {
+                                    if input[reg] & used != used {
                                         return None;
                                     }
                                     (3 + idx as u8, reg)
                                 }
-                                0xa01006 if instr.vertex_index.is_some() && input[idx] == 15 => {
+                                0xa01006
+                                    if instr.vertex_index.is_some()
+                                        && input[idx] & used == used =>
+                                {
                                     (3, idx)
                                 }
                                 0x101006 if !geometry && input[idx] & used == used => (1, idx),
@@ -1696,7 +1724,7 @@ impl Program {
                                 let z = compute::components(4, s.swizzle);
                                 let idx = s.index as usize;
                                 if s.kind == 0 && writes.temps[idx] & z != z
-                                    || s.kind == 1 && input[idx] & z != z
+                                    || matches!(s.kind, 1 | 3..=5) && input[idx] & z != z
                                 {
                                     return None;
                                 }
@@ -1732,7 +1760,7 @@ impl Program {
                         // The comparison reference, explicit LOD and bias
                         // all use a scalar following the two bindings.
                         instr.src[1] = args.scalar_source(
-                            geometry,
+                            program.input_vertices,
                             &input,
                             &writes.temps[..temps],
                             program.constants,
@@ -2066,15 +2094,23 @@ impl Program {
                     count = 0;
                     return;
                 };
-                // Preserve the leading vertex in both the stream output
-                // list and the rasterizer. Odd triangles reverse winding
-                // by exchanging the two trailing vertices.
-                if count >= 2 && result.is_some() {
-                    result = if count % 2 == 0 {
-                        draw([last[0], last[1], vertex])
-                    } else {
-                        draw([last[1], vertex, last[0]])
-                    };
+                if result.is_none() {
+                    return;
+                }
+                // A cut discards any incomplete strip prefix. Preserve the
+                // leading vertex when reversing odd triangles for both SO
+                // and rasterization. The caller uses the first output_vertices entries.
+                match self.output_vertices {
+                    1 => result = draw([vertex, ZERO, ZERO]),
+                    2 if count >= 1 => result = draw([last[(count - 1) % 2], vertex, ZERO]),
+                    3 if count >= 2 => {
+                        result = if count % 2 == 0 {
+                            draw([last[0], last[1], vertex])
+                        } else {
+                            draw([last[1], vertex, last[0]])
+                        };
+                    }
+                    _ => {}
                 }
                 last[count % 2] = vertex;
                 count += 1;

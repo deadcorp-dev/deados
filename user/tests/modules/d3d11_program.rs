@@ -175,6 +175,10 @@ const GT_ARRAY: &[u8] = include_bytes!(env!("DEADOS_GT_ARRAY"));
 const GT_BUFFER: &[u8] = include_bytes!(env!("DEADOS_GT_BUFFER"));
 const GT_SHADOW: &[u8] = include_bytes!(env!("DEADOS_GT_SHADOW"));
 const GT_MS: &[u8] = include_bytes!(env!("DEADOS_GT_MS"));
+const GP_EXPAND: &[u8] = include_bytes!(env!("DEADOS_GP_EXPAND"));
+const GP_ENDS: &[u8] = include_bytes!(env!("DEADOS_GP_ENDS"));
+const GP_EDGES: &[u8] = include_bytes!(env!("DEADOS_GP_EDGES"));
+const GP_LOOP: &[u8] = include_bytes!(env!("DEADOS_GP_LOOP"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -457,6 +461,10 @@ fn validate_container_and_stage() {
         (GT_BUFFER, 2),
         (GT_SHADOW, 2),
         (GT_MS, 2),
+        (GP_EXPAND, 2),
+        (GP_ENDS, 2),
+        (GP_EDGES, 2),
+        (GP_LOOP, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -4739,6 +4747,99 @@ fn reject_inconsistent_primitive_id_declarations() {
 }
 
 #[test]
+fn geometry_assembles_complete_points_lines_and_triangles() {
+    let mut inputs = [ZERO; 3];
+    for (i, v) in inputs.iter_mut().enumerate() {
+        v[0] = [i as f32, 0., 0., 1.];
+        v[1] = [0.25, 0.5, 0.75, 1.];
+    }
+    let positions = |blob: &[u8], width| {
+        let gs = Program::parse_for_level(blob, 2, 0xa000).unwrap();
+        let mut out = vec![];
+        gs.run_geometry(
+            &inputs,
+            0,
+            &ZERO,
+            &[],
+            |_, _| unreachable!(),
+            |vertices| {
+                out.extend(vertices[..width].iter().map(|r| [r[0][0], r[0][1]]));
+                Some(())
+            },
+        )
+        .unwrap();
+        out
+    };
+    assert_eq!(positions(GP_ENDS, 1), [[1., 0.], [0., 0.]]);
+    assert_eq!(positions(GP_LOOP, 2), [[0., 0.], [1., 0.]]);
+    assert_eq!(
+        positions(GP_EXPAND, 3),
+        [
+            [0., 0.],
+            [0.5, 0.],
+            [0., -0.5],
+            [0.5, 0.],
+            [0.5, -0.5],
+            [0., -0.5],
+        ]
+    );
+    // Keep the shared endpoint of the first strip, discard the singleton after the last cut.
+    assert_eq!(
+        positions(GP_EDGES, 2),
+        [[0., 0.], [1., 0.], [1., 0.], [2., 0.], [0., -0.5], [2., 0.],]
+    );
+    let cut = |blob| change_word(blob, &[0x01000013], 0, 0x01000014);
+    assert_eq!(positions(&cut(GP_ENDS), 1), positions(GP_ENDS, 1));
+    assert_eq!(
+        positions(&cut(GP_EDGES), 2),
+        [[1., 0.], [2., 0.], [0., -0.5], [2., 0.]]
+    );
+    let mut calls = 0;
+    let gs = Program::parse(GP_ENDS, 2).unwrap();
+    assert!(
+        gs.run_geometry(
+            &inputs,
+            0,
+            &ZERO,
+            &[],
+            |_, _| unreachable!(),
+            |_| {
+                calls += 1;
+                None
+            }
+        )
+        .is_none()
+    );
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn geometry_input_counts_and_component_masks_bound_each_read() {
+    let color = &[0x0400005f, 0x2010f2, 1, 1];
+    let x = change_word(GP_EXPAND, color, 1, 0x201012);
+    assert!(Program::parse(&x, 2).is_some());
+    let bound = &[0x07000050, 0x100022, 0, 0x10000a, 0, 0x4001, 2];
+    let longer = change_word(GP_LOOP, bound, 6, 3);
+    for bad in [
+        change_word(&longer, &[0x0200005e, 2], 1, 3), // third relative line vertex
+        change_word(GP_ENDS, &[0x201e46, 1, 0], 1, 2),
+        change_word(GP_EXPAND, &[0x20100a, 0, 1], 1, 1),
+        change_word(GP_EXPAND, color, 2, 2), // inconsistent array sizes
+        change_word(GP_ENDS, &[0x0100105d], 0, 0x0100185d), // all declarations disagree
+        change_word(GP_EXPAND, color, 1, 0x201002), // empty mask
+        change_word(&x, &[0x20100a, 0, 1], 0, 0x20101a), // undeclared y
+        change_word(GP_LOOP, &[0x0400005f, 0x2010f2, 2, 1], 1, 0x201072), // indirect w
+        change_word(GT_LEVEL, &[0x0400005f, 0x2010f2, 3, 1], 1, 0x201072), // scalar LOD
+        change_word(GP_ENDS, &[0x0100105d], 0, 0x0100305d), // line adjacency
+        change_word(GP_ENDS, &[0x0100085c], 0, 0x0100205c), // triangle list
+        omit(GP_ENDS, &[0x0100105d]),
+        omit(GP_ENDS, &[0x0100085c]),
+    ] {
+        assert!(Program::parse(&bad, 2).is_none());
+    }
+}
+
+#[test]
 fn geometry_emit_cut_and_winding() {
     let mut input = [ZERO; 3];
     for (i, v) in input.iter_mut().enumerate() {
@@ -4789,7 +4890,7 @@ fn geometry_emit_cut_and_winding() {
     for bad in [
         change_word(GS, &[0x0200005e, 6], 1, 5),
         change_word(GS, &[0x201e46, 0, 0], 1, 3),
-        change_word(GS, &[0x0100285c], 0, 0x0100185c),
+        change_word(GS, &[0x0100285c], 0, 0x0100105c), // line list
     ] {
         assert!(Program::parse(&bad, 2).is_none());
     }

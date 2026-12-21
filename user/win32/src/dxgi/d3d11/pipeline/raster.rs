@@ -173,10 +173,12 @@ pub(super) unsafe fn draw(
             }
             _ => return None,
         };
-        // The geometry bytecode decoder currently accepts triangle inputs.
-        if gs.is_some() && arity != 3 {
+        // IA assembly consumes input primitives. Stream output and the
+        // rasterizer consume complete primitives from the last active stage.
+        if gs.is_some_and(|g| g.input_vertices != arity) {
             return None;
         }
+        let output_arity = gs.map_or(arity, |g| g.output_vertices);
         let last = gs.unwrap_or(vs);
         let gs = match gs {
             Some(g) => Some((
@@ -341,7 +343,7 @@ pub(super) unsafe fn draw(
             if let Some(writer) = &mut writer {
                 counters
                     .stream
-                    .emitted(writer.primitive(&vertices[..arity]));
+                    .emitted(writer.primitive(&vertices[..output_arity]));
             }
             if let Some(raster) = &mut raster {
                 // A geometry shader supplies its own ID from the leading
@@ -373,7 +375,7 @@ pub(super) unsafe fn draw(
                         active_slice = slice;
                     }
                 }
-                match arity {
+                match output_arity {
                     1 => raster.point(vertices[0]),
                     2 => raster.line(vertices[0], vertices[1]),
                     _ => raster.clip(vertices)?,
