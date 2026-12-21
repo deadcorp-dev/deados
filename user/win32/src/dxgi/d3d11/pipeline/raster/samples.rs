@@ -50,8 +50,8 @@ pub(super) struct Hit {
     pub(super) alpha: f32,
 }
 
-// With alpha-to-coverage the final mask depends on pixel shader output
-// zero. Defer all depth/stencil side effects until that mask is known.
+// Defer depth/stencil side effects until the shader supplies oMask or
+// the alpha of render target zero for alpha-to-coverage.
 #[derive(Default)]
 pub(super) struct Pending {
     z: [f32; 16],
@@ -104,15 +104,24 @@ impl Raster<'_> {
         }
     }
 
-    pub(super) fn finish_coverage(&mut self, lane: usize, hit: &mut Hit, alpha: f32) {
+    pub(super) fn finish_coverage(
+        &mut self,
+        lane: usize,
+        hit: &mut Hit,
+        alpha: f32,
+        shader_mask: Option<u32>,
+    ) {
         let Some(pending) = &self.pending else { return };
         let pixel = &pending[lane];
-        // max(0) also maps NaN to zero. Preserve the original alpha for
-        // blending and apply this same mask to every active target.
-        let scaled = (alpha * hit.alpha).max(0.).min(1.) * self.desc.samples as f32;
-        let whole = scaled as u32;
-        let count = whole + u32::from(scaled - whole as f32 > pixel.threshold);
-        hit.mask &= (1 << count) - 1;
+        // An explicit oMask disables alpha-to-coverage. Neither can
+        // restore a sample rejected by geometry or the state sample mask.
+        hit.mask &= shader_mask.unwrap_or_else(|| {
+            // max(0) also maps NaN to zero. Preserve alpha for blending.
+            let scaled = (alpha * hit.alpha).max(0.).min(1.) * self.desc.samples as f32;
+            let whole = scaled as u32;
+            let count = whole + u32::from(scaled - whole as f32 > pixel.threshold);
+            (1 << count) - 1
+        });
         if let Some((format, depth)) = &mut self.depth {
             let mut mask = hit.mask;
             while mask != 0 {

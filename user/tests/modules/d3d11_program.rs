@@ -23,6 +23,11 @@ const SAMPLE_COLOR: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_COLOR"));
 const SAMPLE_LINEAR: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_LINEAR"));
 const SAMPLE_MIXED: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_MIXED"));
 const SAMPLE_ALPHA: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_ALPHA"));
+const OUTPUT_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_OUTPUT_COVERAGE"));
+const SAMPLE_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_COVERAGE"));
+const SELECTED_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_SELECTED_COVERAGE"));
+const DEPTH_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_DEPTH_COVERAGE"));
+const INPUT_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_INPUT_COVERAGE"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -153,6 +158,10 @@ fn validate_container_and_stage() {
         (SAMPLE_LINEAR, 0),
         (SAMPLE_MIXED, 0),
         (SAMPLE_ALPHA, 0),
+        (OUTPUT_COVERAGE, 0),
+        (SAMPLE_COVERAGE, 0),
+        (SELECTED_COVERAGE, 0),
+        (DEPTH_COVERAGE, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -418,9 +427,9 @@ fn sampled_quad_keeps_helper_lanes_and_shader_math() {
         },
     );
     assert_eq!(calls.get(), 2);
-    assert_eq!(result[1][0], [0., 0., 1.5, 0.]);
+    assert_eq!(result.registers[1][0], [0., 0., 1.5, 0.]);
     for i in [0, 2, 3] {
-        assert_eq!(result[i][0], [0.5, 1., 0., 1.]);
+        assert_eq!(result.registers[i][0], [0.5, 1., 0., 1.]);
     }
     let bias = Program::parse(VARYINGBIAS, 0).unwrap();
     assert!(bias.sample_inputs(&vertices).next().is_none());
@@ -843,6 +852,80 @@ fn reject_inconsistent_sample_declarations() {
         change_word(SAMPLE_NUMBER, &[0x41, 0x21], 0, 0x40),
         change_word(SAMPLE_COLOR, &[0x41, 15], 0, 0x40),
         change_word(SAMPLE_COLOR, &[0x03003062, 0x1010f2, 1], 0, 0x03004062),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
+}
+
+#[test]
+fn coverage_is_an_independent_unsigned_output() {
+    let mut cb = ZERO;
+    for blob in [OUTPUT_COVERAGE, DEPTH_COVERAGE] {
+        assert!(Program::parse_for_level(blob, 0, 0xa000).is_none());
+        let ps = Program::parse_for_level(blob, 0, 0xa100).unwrap();
+        assert!(ps.outputs.coverage && !ps.sample_frequency());
+        assert_eq!(ps.outputs.values[0].is_some(), blob == OUTPUT_COVERAGE);
+        assert!(ps.pixel_expression(&cb).is_none());
+        for bits in [0, 1, 0xffff9696, u32::MAX] {
+            cb[0][0] = f32::from_bits(bits);
+            let result = ps.run_sampled_quad(&[ZERO; 4], &cb, |_, _| unreachable!(), |_, _| None);
+            assert_eq!(result.coverage, [bits; 4]);
+            if blob == OUTPUT_COVERAGE {
+                for lane in result.registers {
+                    assert_eq!(lane[0], [0., 1., 0., 0.]);
+                }
+            }
+        }
+    }
+    let ps = Program::parse(SAMPLE_COVERAGE, 0).unwrap();
+    assert!(ps.outputs.coverage && ps.sample_frequency());
+    let mut input = [ZERO; 4];
+    for i in 0..4 {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let result = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(result.coverage, [0x44 >> i; 4]);
+        assert_eq!(result.registers[0][0], [i as f32 * 0.25, 0., 1., 1.]);
+    }
+}
+
+#[test]
+fn coverage_selects_a_bit_without_changing_either_color() {
+    let ps = Program::parse(SELECTED_COVERAGE, 0).unwrap();
+    let mut cb = ZERO;
+    cb[0][0] = f32::from_bits(0x80000006);
+    for i in [0, 1, 2, 3, 31, 33] {
+        let mut input = [ZERO; 4];
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let result = ps.run_sampled_quad(&input, &cb, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(result.coverage, [0x80000006 & (1u32 << (i & 31)); 4]);
+        for lane in result.registers {
+            assert_eq!(lane[0], [1., 0., 0., 1.]);
+            assert_eq!(lane[1], [0., 0., 1., 1.]);
+        }
+    }
+}
+
+#[test]
+fn reject_inconsistent_coverage_signatures_and_writes() {
+    assert!(Program::parse(INPUT_COVERAGE, 0).is_none());
+    let signature = &[0, 0, 1, u32::MAX, 0xe01];
+    let decl = &[0x02000065, 0xf000];
+    let write = &[0x05000036, 0xf001, 0x20800a, 0, 0];
+    // Replace the oMask write with a second valid color write.
+    let mut missing = OUTPUT_COVERAGE.to_vec();
+    for (i, value) in [0x102012, 0, 0x4001].into_iter().enumerate() {
+        missing = change_word(&missing, &[0x05000036], i + 1, value);
+    }
+    for changed in [
+        missing,
+        change_word(OUTPUT_COVERAGE, signature, 0, 1),
+        change_word(OUTPUT_COVERAGE, signature, 2, 3),
+        change_word(OUTPUT_COVERAGE, signature, 3, 1),
+        change_word(OUTPUT_COVERAGE, signature, 4, 0xc03),
+        change_word(OUTPUT_COVERAGE, decl, 1, 0xf001),
+        change_word(OUTPUT_COVERAGE, write, 1, 0xf000),
+        change_word(OUTPUT_COVERAGE, write, 2, 0x208e46),
+        change_word(OUTPUT_COVERAGE, &[0x41, 0x1a], 0, 0x40),
     ] {
         assert!(Program::parse(&changed, 0).is_none());
     }

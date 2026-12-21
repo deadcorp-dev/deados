@@ -6,6 +6,10 @@ static void ten(ID3D10Device *d,bool newer) {
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
     if (ps) ps->Release();
+    ps=nullptr;
+    hr=d->CreatePixelShader(outputCoverage_code,sizeof(outputCoverage_code),&ps);
+    check("ten_coverage",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
+    if (ps) ps->Release();
 }
 
 static UINT number(UINT i) {
@@ -46,6 +50,15 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
     ok &= check("freq_mixed",shader(sampleMixed_code,sizeof(sampleMixed_code),&mixed));
     ok &= check("freq_alpha",shader(sampleAlpha_code,sizeof(sampleAlpha_code),&alpha));
     ok &= check("freq_read",shader(msOffset_code,sizeof(msOffset_code),&load));
+    ID3D11PixelShader *mask=nullptr,*perSample=nullptr,*depthOnly=nullptr,*input=nullptr;
+    ID3D11PixelShader *selected=nullptr;
+    check("coverage_output",shader(outputCoverage_code,sizeof(outputCoverage_code),&mask));
+    check("coverage_sample",shader(sampleCoverage_code,sizeof(sampleCoverage_code),&perSample));
+    check("coverage_only",shader(depthCoverage_code,sizeof(depthCoverage_code),&depthOnly));
+    check("coverage_selected",shader(selectedCoverage_code,sizeof(selectedCoverage_code),&selected));
+    check("coverage_input_level",d->CreatePixelShader(inputCoverage_code,sizeof(inputCoverage_code),
+          nullptr,&input)==E_INVALIDARG && !input);
+    if (input) input->Release();
     if (ok) {
         c->IASetVertexBuffers(0,1,&vb,&sz,&zero);
         c->PSSetConstantBuffers(0,1,&cb);
@@ -55,6 +68,22 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         check("freq_single",msaa::exact(c,dst,back,[](int x,int y)->UINT {
             return x>=2 && y>=2 && x+y<11 ? number(0) : 0;
         }));
+        auto setMask=[&](UINT bits) {
+            args[0]=bits;
+            c->UpdateSubresource(cb,0,nullptr,args,0,0);
+        };
+        const UINT green=0x0000ff00;
+        if (mask) {
+            c->PSSetShader(mask,nullptr,0);
+            for (UINT bits=1;bits<=2;++bits) {
+                setMask(bits);
+                c->ClearRenderTargetView(view,samples::black);
+                c->Draw(3,0);
+                check("coverage_single",msaa::exact(c,dst,back,[&](int x,int y)->UINT {
+                    return bits==1 && x>=2 && y>=2 && x+y<11 ? green : 0;
+                }));
+            }
+        }
         const DXGI_SAMPLE_DESC patterns[]={{2,0},{4,0},{8,0},{16,0},{4,UINT(D3D11_CENTER_MULTISAMPLE_PATTERN)}};
         for (auto sample:patterns) {
             D3D11_TEXTURE2D_DESC t={64,48,1,1,msaa::color,sample,D3D11_USAGE_DEFAULT,
@@ -73,13 +102,13 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                 c->Draw(count,start);
                 c->OMSetBlendState(nullptr,nullptr,~0u);
             };
-            auto read=[&](UINT i,UINT expected,UINT x=11,UINT y=11) {
+            auto read=[&](UINT i,UINT expected,UINT x=11,UINT y=11,ID3D11ShaderResourceView *source=nullptr) {
                 // msOffset applies (+1,-1) to the supplied texel coordinates.
                 args[0]=x-1; args[1]=y+1; args[2]=i;
                 c->UpdateSubresource(cb,0,nullptr,args,0,0);
                 c->OMSetRenderTargets(1,&view,nullptr);
                 c->ClearRenderTargetView(view,samples::black);
-                c->PSSetShaderResources(5,1,&srv);
+                c->PSSetShaderResources(5,1,source ? &source : &srv);
                 c->PSSetShader(load,nullptr,0);
                 c->Draw(3,0);
                 c->PSSetShaderResources(5,1,&empty);
@@ -90,7 +119,52 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
             if (views) {
                 draw(id);
                 for (UINT i=0;i<sample.Count;++i) check("freq_sample",read(i,number(i)));
+                if (mask) {
+                    // The upper bits must never address another pixel.
+                    const UINT bits=0xffff9696;
+                    setMask(bits);
+                    draw(mask);
+                    for (UINT i=0;i<sample.Count;++i)
+                        check("coverage_bits",read(i,bits&(1u<<i) ? green : 0));
+                }
                 if (sample.Count==4 && !sample.Quality) {
+                    if (mask) {
+                        setMask(14);
+                        draw(mask,0,7);
+                        for (UINT i=0;i<4;++i) {
+                            check("coverage_intersection",read(i,i==1 || i==2 ? green : 0));
+                            check("coverage_edge",read(i,i==2 ? green : 0,13,14));
+                        }
+                    }
+                    if (perSample) {
+                        // Bit i of (0x44 >> i) is set only at indices 1 and 3.
+                        draw(perSample);
+                        const UINT expected[]={0,0xff4000ff,0,0xffbf00ff};
+                        for (UINT i=0;i<4;++i) check("coverage_per_sample",read(i,expected[i]));
+                    }
+                    if (selected) {
+                        ID3D11Texture2D *other=nullptr;
+                        ID3D11RenderTargetView *targets[]={rt,nullptr};
+                        ID3D11ShaderResourceView *otherView=nullptr;
+                        if (check("coverage_targets",d->CreateTexture2D(&t,nullptr,&other)==S_OK && other &&
+                            d->CreateRenderTargetView(other,nullptr,&targets[1])==S_OK && targets[1] &&
+                            d->CreateShaderResourceView(other,nullptr,&otherView)==S_OK && otherView)) {
+                            c->OMSetRenderTargets(2,targets,nullptr);
+                            for (auto targetView:targets) c->ClearRenderTargetView(targetView,samples::black);
+                            c->PSSetShader(selected,nullptr,0);
+                            setMask(6);
+                            c->Draw(3,0);
+                            for (UINT i=0;i<4;++i) {
+                                bool enabled=i==1 || i==2;
+                                check("coverage_first",read(i,enabled ? 0xffff0000 : 0));
+                                check("coverage_second",read(i,enabled ? 0xff0000ff : 0,11,11,otherView));
+                            }
+                        }
+                        if (otherView) otherView->Release();
+                        if (targets[1]) targets[1]->Release();
+                        if (other) other->Release();
+                    }
+                    draw(id);
                     for (UINT i=0;i<4;++i) check("freq_edge",read(i,i%2?0:number(i),13,14));
                     draw(id,0,10);
                     for (UINT i=0;i<4;++i) check("freq_mask",read(i,i%2?number(i):0));
@@ -157,6 +231,36 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                         c->Draw(3,0);
                         const UINT expected[]={0xff000000,0x804000ff,0xff8000ff,0xffbf00ff};
                         for (UINT i=0;i<4;++i) check("freq_depth_samples",read(i,expected[i]));
+                        if (mask) {
+                            // An explicit mask disables alpha-to-coverage even with zero alpha.
+                            c->OMSetRenderTargets(1,&rt,nullptr);
+                            c->ClearRenderTargetView(rt,samples::black);
+                            c->OMSetBlendState(state,nullptr,~0u);
+                            c->PSSetShader(mask,nullptr,0);
+                            setMask(9);
+                            c->Draw(3,0);
+                            c->OMSetBlendState(nullptr,nullptr,~0u);
+                            for (UINT i=0;i<4;++i) check("coverage_alpha",read(i,i==0 || i==3 ? green : 0));
+                        }
+                        if (depthOnly) {
+                            c->OMSetRenderTargets(0,nullptr,ds);
+                            c->ClearDepthStencilView(ds,D3D11_CLEAR_DEPTH,1,0);
+                            c->PSSetShader(depthOnly,nullptr,0);
+                            setMask(5);
+                            query=nullptr;
+                            if (d->CreateQuery(&qd,&query)==S_OK && query) c->Begin(query);
+                            c->Draw(3,0);
+                            if (query) c->End(query);
+                            // 28 interior and 8 edge pixels each pass two samples.
+                            count=0;
+                            check("coverage_occlusion",query && queries::wait(c,query,&count,sizeof(count)) && count==72);
+                            if (query) query->Release();
+                            c->OMSetRenderTargets(1,&rt,ds);
+                            c->ClearRenderTargetView(rt,samples::black);
+                            c->PSSetShader(id,nullptr,0);
+                            c->Draw(3,0);
+                            for (UINT i=0;i<4;++i) check("coverage_depth",read(i,i%2 ? number(i) : 0));
+                        }
                     }
                     if (state) state->Release();
                     if (ds) ds->Release();
@@ -172,6 +276,10 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         c->IASetVertexBuffers(0,1,&prev,&stride,&offset);
         c->ClearRenderTargetView(view,orange);
     }
+    if (mask) mask->Release();
+    if (perSample) perSample->Release();
+    if (depthOnly) depthOnly->Release();
+    if (selected) selected->Release();
     if (load) load->Release();
     if (id) id->Release();
     if (color) color->Release();

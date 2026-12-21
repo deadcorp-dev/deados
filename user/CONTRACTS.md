@@ -4825,7 +4825,7 @@ up to four registers per file, one constant buffer at b0 per stage and
 Vertex and pixel shaders also accept DIV, UTOF and source negation
 on MOV, ADD, MUL and MAD. Both allow masked temporary and output
 writes. All declared components of each output must be written
-before RET. The vertex stage also supports AND, scalar-count USHR
+before RET. Both stages support AND, scalar-count ISHL and USHR,
 and up to 32 scalar or vector immediate operands.
 The pixel stage supports DERIV_RTX, DERIV_RTY,
 LD, SAMPLE, SAMPLE_L, SAMPLE_D and SAMPLE_B. The geometry stage reads
@@ -5028,7 +5028,16 @@ perspective correction unless marked noperspective. Ordinary inputs
 stay at the pixel center. Each active sample index uses a separate
 2 by 2 pixel group for derivatives and can write only its own sample.
 This covers triangles, points and quadrilateral lines. Centroid
-interpolation and shader coverage masks remain unsupported.
+interpolation remains unsupported.
+
+A Shader Model 4.1 pixel shader can write an unsigned
+[SV_Coverage mask](../docs/audits/d3d11.md#pixel-shader-coverage-output)
+alone or alongside color outputs. The scalar output accepts MOV, AND,
+ISHL and USHR. Its bits intersect primitive coverage and the sample
+mask before depth, stencil and occlusion tests. All color targets
+share the result. At sample frequency only the bit for the current
+index applies. Writing SV_Coverage disables alpha-to-coverage.
+SV_Coverage as an input requires Shader Model 5.0 and remains unsupported.
 
 AlphaToCoverageEnable uses the alpha of pixel shader output zero
 to select a mask shared by all targets. It intersects that mask with

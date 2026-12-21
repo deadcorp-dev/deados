@@ -252,12 +252,16 @@ pub(super) unsafe fn draw(
             // FL 10.0 can disable triangle multisampling. At FL 10.1
             // the line mode no longer changes triangle coverage.
             let center = (*vertex_shader.device).level == 0xa000 && rules.multisample == 0;
-            let alpha_coverage = s.output.blend.alpha_to_coverage()
-                && ps.is_some_and(|p| p.outputs.values[0].is_some());
+            // Either source of shader-dependent coverage requires late
+            // depth/stencil tests, including a depth pass with only oMask.
+            let late_coverage = ps.is_some_and(|p| {
+                p.outputs.coverage
+                    || (s.output.blend.alpha_to_coverage() && p.outputs.values[0].is_some())
+            });
             let mut r = Raster {
                 batch: None,
                 pattern: samples::pattern(desc, center),
-                pending: alpha_coverage.then(Default::default),
+                pending: late_coverage.then(Default::default),
                 coverage,
                 samples: &mut counters.samples,
                 ps,
@@ -277,7 +281,7 @@ pub(super) unsafe fn draw(
             };
             // A nearest-depth readback cannot count intermediate passing fragments.
             if !measuring
-                && !alpha_coverage
+                && !late_coverage
                 && desc.samples == 1
                 && ps.is_none_or(|ps| !ps.sample_frequency())
                 && s.topology == 4
@@ -836,10 +840,11 @@ impl Raster<'_> {
             },
             sampled,
         );
-        for (lane, (hit, colors)) in covered.into_iter().zip(results).enumerate() {
+        for (lane, (hit, colors)) in covered.into_iter().zip(results.registers).enumerate() {
             let Some(mut hit) = hit else { continue };
             if self.pending.is_some() {
-                self.finish_coverage(lane, &mut hit, colors[0][3]);
+                let mask = ps.outputs.coverage.then_some(results.coverage[lane]);
+                self.finish_coverage(lane, &mut hit, colors[0][3], mask);
             }
             for (i, slot) in self.targets.iter_mut().enumerate() {
                 if let Some((target, pixels)) = slot

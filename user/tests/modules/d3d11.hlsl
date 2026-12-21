@@ -49,6 +49,40 @@ float4 sampleAlpha(uint index : SV_SampleIndex) : SV_Target {
     return float4(float(index)*0.25, 0, 1, float(index)*0.5);
 }
 
+struct Coverage {
+    float4 color : SV_Target;
+    uint mask : SV_Coverage;
+};
+
+Coverage outputCoverage() {
+    Coverage c;
+    c.color = float4(0,1,0,0);
+    c.mask = asuint(scale.x);
+    return c;
+}
+
+Coverage sampleCoverage(uint index : SV_SampleIndex) {
+    Coverage c;
+    c.color = float4(float(index)*0.25,0,1,1);
+    c.mask = 0x44u >> index;
+    return c;
+}
+
+uint depthCoverage() : SV_Coverage {
+    return asuint(scale.x);
+}
+
+void selectedCoverage(uint index : SV_SampleIndex, out float4 first : SV_Target0,
+                      out float4 second : SV_Target1, out uint mask : SV_Coverage) {
+    first = float4(1,0,0,1);
+    second = float4(0,0,1,1);
+    mask = (1u << index) & asuint(scale.x);
+}
+
+float4 inputCoverage(uint mask : SV_Coverage) : SV_Target {
+    return float4(float(mask),0,0,1);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }
