@@ -1,5 +1,49 @@
-//! R32_FLOAT samples are stored as words. Filter the scalar values before
-//! converting back to bits, including the last row or column of a mip chain.
+//! Float color samples. Arithmetic uses f32 even for a binary16 target.
+//! Quantize only when storing a result.
+use super::packed::{read16, write16};
+use super::program::vertex::half;
+
+// D3D11 sections 3.1.5 and 3.2.2 require round-toward-zero on narrowing.
+// Retain the sign on underflow and distinguish finite overflow from infinity.
+pub(super) fn half_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = (bits >> 23) & 255;
+    let fraction = bits & 0x7f_ffff;
+    let magnitude = match exponent {
+        0..=102 => 0,
+        // A subnormal has no implicit leading bit. Express the full
+        // significand in units of 2^-24, dropping fractional bits.
+        103..=112 => ((0x80_0000 | fraction) >> (126 - exponent)) as u16,
+        113..=142 => (((exponent - 112) << 10) | (fraction >> 13)) as u16,
+        255 if fraction == 0 => 0x7c00,
+        255 => 0x7c00 | ((fraction >> 13) as u16).max(1),
+        _ => 0x7bff,
+    };
+    sign | magnitude
+}
+
+pub(super) fn reduce16(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
+    super::subresource::mip_taps(size, |i, taps| {
+        let sum: f32 = taps
+            .into_iter()
+            .map(|at| half(read16(src, at) as u16))
+            .sum();
+        write16(dst, i, half_bits(sum * 0.25));
+    });
+}
+
+pub(super) fn resolve16(src: &[u32], dst: &mut [u32], samples: usize) {
+    // All supported counts are even. A sum of up to 16 finite binary16
+    // values fits in f32, including when every sample is at the limit.
+    for (i, pairs) in src.chunks_exact(samples / 2).enumerate() {
+        let sum: f32 = pairs
+            .iter()
+            .map(|&pair| half(pair as u16) + half((pair >> 16) as u16))
+            .sum();
+        write16(dst, i, half_bits(sum / samples as f32));
+    }
+}
 
 pub(super) fn average(samples: &[u32]) -> u32 {
     // All supported counts are powers of two. Weight each term before
@@ -16,6 +60,65 @@ pub(super) fn average(samples: &[u32]) -> u32 {
 mod tests {
     use super::super::subresource::reduce;
     use super::*;
+
+    #[test]
+    fn every_binary16_encoding_round_trips() {
+        for code in 0..=u16::MAX {
+            assert_eq!(half_bits(half(code)), code);
+        }
+    }
+
+    #[test]
+    fn narrow_toward_zero_preserves_sign_and_nan_class() {
+        for (bits, expected) in [
+            (0x3300_0000, 0),
+            (0x337f_ffff, 0),
+            (0x3380_0000, 1),
+            (0x387f_ffff, 0x03ff),
+            (0x3880_0000, 0x0400),
+            (0x3f80_1fff, 0x3c00),
+            (0x3f80_2000, 0x3c01),
+            (0x477f_e000, 0x7bff),
+            (0x7f7f_ffff, 0x7bff),
+            (0x7f80_0000, 0x7c00),
+        ] {
+            assert_eq!(half_bits(f32::from_bits(bits)), expected);
+            assert_eq!(half_bits(-f32::from_bits(bits)), expected | 0x8000);
+        }
+        // Even when every payload bit would be discarded, keep a NaN.
+        assert!(half(half_bits(f32::from_bits(0x7f80_0001))).is_nan());
+    }
+
+    #[test]
+    fn half_mips_average_signed_values_before_narrowing() {
+        let mut src = [0; 4];
+        for (i, value) in [-2.125, -0.125, 1.875, 3.875, 1.875, 3.875, 5.875, 7.875]
+            .into_iter()
+            .enumerate()
+        {
+            write16(&mut src, i, half_bits(value));
+        }
+        let mut row = [0];
+        reduce16([4, 2], &src, &mut row);
+        assert_eq!(row[0], 0x44e0_3b00);
+        for size in [[1, 2], [2, 1]] {
+            let mut last = [0xdead_beef];
+            reduce16(size, &row, &mut last);
+            assert_eq!(last[0], 0xdead_41c0);
+        }
+    }
+
+    #[test]
+    fn half_resolve_averages_distinct_pixels_and_preserves_padding() {
+        for n in [2, 4, 8, 16] {
+            let mut src = [0x7bff_7bff; 24];
+            src[..n / 2].fill(0xc400_4000); // -4 and 2
+            src[n / 2..n].fill(0x0001_0003); // subnormals
+            let mut dst = [0xfeed_beef; 2];
+            resolve16(&src[..3 * n / 2], &mut dst, n);
+            assert_eq!(dst, [0x0002_bc00, 0xfeed_7bff]);
+        }
+    }
 
     #[test]
     fn float_resolve_averages_samples_without_saturating() {

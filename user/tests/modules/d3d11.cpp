@@ -927,7 +927,8 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     check("bars_clear_null", bars::bound(c, nullptr, bars::EmptyVertex));
     ids::run(d, c, chain, back, dst, view);
     mrt::run(d,c);
-    float_target::run(d,c);
+    float_target::run(d,c,DXGI_FORMAT_R32_FLOAT);
+    float_target::run(d,c,DXGI_FORMAT_R16_FLOAT);
     rgb10::run(d,c);
     depth16::run(d,c);
     color16::run(d,c);

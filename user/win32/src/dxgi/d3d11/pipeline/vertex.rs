@@ -220,7 +220,7 @@ impl<'a> TypedBuffer<'a> {
     }
 }
 
-fn half(bits: u16) -> f32 {
+pub(crate) fn half(bits: u16) -> f32 {
     let sign = (bits as u32 & 0x8000) << 16;
     let exponent = (bits as u32 >> 10) & 31;
     let fraction = bits as u32 & 1023;

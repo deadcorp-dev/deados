@@ -3,7 +3,7 @@ mod blocks;
 mod color;
 mod float;
 mod multisample;
-mod packed;
+pub(super) mod packed;
 pub(super) use blocks::format_support;
 pub(super) use color::*;
 pub(super) use multisample::{CENTER_PATTERN, quality_levels, resolve_subresource};
@@ -30,6 +30,7 @@ const R24G8_TYPELESS: u32 = 44;
 pub(super) const D24S8: u32 = 45;
 pub(super) const R24_UNORM_X8_TYPELESS: u32 = 46;
 const R16_TYPELESS: u32 = 53;
+pub(super) const R16_FLOAT: u32 = 54;
 pub(super) const D16: u32 = 55;
 pub(super) const R16_UNORM: u32 = 56;
 const WRITE: u32 = 0x10000;
@@ -261,7 +262,7 @@ impl Desc {
                 // texture cannot request both output bindings. A typed
                 // depth format cannot be reinterpreted as a shader input.
                 if depth_format(t.format) && bind & 0x28 != 0
-                    || depth && (depth_read(t.format) || bind & 0x20 != 0)
+                    || depth && (scalar_view(t.format) || bind & 0x20 != 0)
                 {
                     return Err(ARG);
                 }

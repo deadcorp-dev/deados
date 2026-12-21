@@ -6,6 +6,7 @@ use super::*;
 #[inline]
 pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
     match format {
+        R16_FLOAT => return [vertex::half(pixel as u16), 0., 0., 1.],
         R16_UNORM => return [pixel as f32 / unorm::MAX16 as f32, 0., 0., 1.],
         RGB10A2 => return vertex::rgb10_unorm(pixel),
         R32_FLOAT => return [f32::from_bits(pixel), 0., 0., 1.],
@@ -34,8 +35,8 @@ pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
 // half of a word. The mip offset itself is always in whole words.
 #[inline]
 fn texel(words: &[u32], index: usize, format: u32) -> u32 {
-    if format == R16_UNORM {
-        unorm::read16(words, index)
+    if r16_color(format) {
+        packed::read16(words, index)
     } else {
         words[index]
     }
@@ -138,8 +139,8 @@ pub(super) fn texture_tile(
     offset: [i8; 2],
 ) -> Option<deados_softgl::Shaded> {
     let d = source.desc;
-    // The tile path transports RGBA8 and would round depth and 10-bit color.
-    if depth_read(d.format)
+    // The tile path transports RGBA8 and would round higher precision inputs.
+    if scalar_view(d.format)
         || d.format == RGB10A2
         || source.stride != 0
         || sampler.address[..2].contains(&4)
@@ -341,11 +342,11 @@ pub(super) fn depth_test(
     let write = depth && state.is_none_or(|s| s.write != 0);
     if format == D16 {
         let incoming = unorm::quantize(z, unorm::MAX16);
-        if depth && !compare(func, incoming, unorm::read16(words, index)) {
+        if depth && !compare(func, incoming, packed::read16(words, index)) {
             return false;
         }
         if write {
-            unorm::write16(words, index, incoming as u16);
+            packed::write16(words, index, incoming as u16);
         }
         return true;
     }
@@ -408,8 +409,8 @@ pub(super) fn write_color(
     // The blend equation operates on one sample. A neighboring half-word
     // can belong to another pixel or an uncovered sample of this pixel.
     let color = blend(output, target, texel(words, index, format), src, format);
-    if format == R16_UNORM {
-        unorm::write16(words, index, color as u16);
+    if r16_color(format) {
+        packed::write16(words, index, color as u16);
     } else {
         words[index] = color;
     }
@@ -424,7 +425,7 @@ fn blend(output: &Output, target: usize, stored: u32, src: Vector, format: u32) 
         return pack(src, format);
     }
     let dst = unpack(stored, format);
-    let src = if format == R32_FLOAT {
+    let src = if matches!(format, R16_FLOAT | R32_FLOAT) {
         src
     } else {
         src.map(|v| v.clamp(0., 1.))

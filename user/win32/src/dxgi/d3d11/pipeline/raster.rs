@@ -753,7 +753,7 @@ impl Raster<'_> {
         // targets, blending and sRGB encoding need the original fragment.
         let precise = self.output.blend.blend(0).is_some_and(|b| b.enable != 0)
             || self.targets[0].as_ref().is_some_and(|(t, _)| {
-                matches!(t.format, R16_UNORM | R32_FLOAT | RGB10A2) || srgb(t.format)
+                scalar_view(t.format) || t.format == RGB10A2 || srgb(t.format)
             });
         let interpolated = self.ps.filter(|ps| ps.perspective_inputs_only());
         let direct = interpolated.and_then(|ps| ps.texture_input(&v, &self.pc));

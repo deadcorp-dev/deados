@@ -1,14 +1,23 @@
 //! DXGI texture families with byte-identical typed views. Resource copies
 //! preserve the stored bits. Only a typed view selects the transfer function.
 use super::{
-    BGRA, D16, D24S8, D32, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS, R24G8_TYPELESS,
-    R32_FLOAT, R32_TYPELESS, RGB10A2, RGB10A2_TYPELESS,
+    BGRA, D16, D24S8, D32, R16_FLOAT, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS,
+    R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RGB10A2, RGB10A2_TYPELESS,
 };
 
 pub(super) fn depth_format(format: u32) -> bool {
     matches!(format, D16 | D24S8 | D32)
 }
 
+pub(in crate::dxgi::d3d11) fn r16_color(format: u32) -> bool {
+    matches!(format, R16_FLOAT | R16_UNORM)
+}
+
+pub(in crate::dxgi::d3d11) fn scalar_view(format: u32) -> bool {
+    r16_color(format) || matches!(format, R32_FLOAT | R24_UNORM_X8_TYPELESS)
+}
+
+// Only these typed shader views support comparison reads.
 pub(in crate::dxgi::d3d11) fn depth_read(format: u32) -> bool {
     matches!(format, R16_UNORM | R32_FLOAT | R24_UNORM_X8_TYPELESS)
 }
@@ -19,7 +28,7 @@ pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
         27..=29 => 28,
         R32_TYPELESS | R32_FLOAT => D32,
         R24G8_TYPELESS | R24_UNORM_X8_TYPELESS => D24S8,
-        R16_TYPELESS | R16_UNORM => D16,
+        R16_TYPELESS | R16_FLOAT | R16_UNORM => D16,
         70..=72 => 71,
         73..=75 => 74,
         76..=78 => 77,

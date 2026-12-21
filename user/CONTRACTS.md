@@ -4838,7 +4838,7 @@ void commands latch a failure visible through GetDeviceRemovedReason.
 
 The device supports ordinary vertex, index and constant buffers.
 It accepts single-sample 2D textures in RGBA8 UNORM, BGRA8 UNORM,
-R10G10B10A2_UNORM, R16_UNORM and R32_FLOAT. These textures support
+R10G10B10A2_UNORM, R16_UNORM, R16_FLOAT and R32_FLOAT. These textures support
 initial data, staging maps, dynamic discard writes, copies,
 default-resource updates and render-target clears. Resource transfers
 complete synchronously.
@@ -4852,7 +4852,7 @@ their owners alive.
 Direct3D 10, 10.1 and 11 support [multisampled targets](../docs/audits/d3d11.md#multisampling-and-line-antialiasing)
 with 2, 4, 8 or 16 samples per pixel. CheckMultisampleQualityLevels
 reports one quality level for RGBA8, BGRA8, R10G10B10A2_UNORM,
-R16_UNORM, R32_FLOAT, D16_UNORM, D32_FLOAT and D24_UNORM_S8_UINT.
+R16_UNORM, R16_FLOAT, R32_FLOAT, D16_UNORM, D32_FLOAT and D24_UNORM_S8_UINT.
 Quality zero uses the standard pattern. The standard and center pattern
 selectors are also accepted. Multisampled textures require default usage, one mip and
 no initial data. Color textures support render-target and shader-resource
@@ -4888,6 +4888,15 @@ Mip generation and multisample resolve average the stored values and
 round once to the nearest even integer on ties. R16_TYPELESS storage
 requires explicit typed views. A texture can request color or depth
 output binding. Requesting both returns E_INVALIDARG.
+
+[R16_FLOAT color targets](../docs/audits/d3d11.md#r16-float-color-targets)
+store one binary16 red component per sample. Shader reads return
+`(red, 0, 0, 1)`. Filtering, blending, mip generation and resolve use
+32-bit floats. Stores round toward zero and clamp finite overflow to
+the largest finite value of the same sign. Signed zero, infinities,
+representable subnormals and the NaN class survive conversion.
+R16_TYPELESS storage accepts explicit R16_FLOAT color views. R16_FLOAT
+does not support depth-stencil binding or comparison sampling.
 
 [R32_FLOAT color targets](../docs/audits/d3d11.md#r32-float-color-targets)
 store the red component as a 32-bit float. Clears, draws and blending
@@ -5287,7 +5296,7 @@ undefined. Filtered reads and compute access to these views remain
 unsupported.
 
 Texture2DArray storage supports up to 512 slices of RGBA8, BGRA8,
-R10G10B10A2_UNORM, R16_UNORM, R32_FLOAT, BC1, BC2, BC3 or the
+R10G10B10A2_UNORM, R16_UNORM, R16_FLOAT, R32_FLOAT, BC1, BC2, BC3 or the
 [depth formats](../docs/audits/d3d11.md#depth-texture-arrays) above.
 Multisampled arrays support color and depth formats only.
 The device limits the allocation to 512 MiB including subresource
@@ -5507,11 +5516,11 @@ arithmetic or an earlier texture read. SampleGrad takes two normalized
 gradients per pixel. Both paths estimate isotropic LOD from the larger
 gradient length in texels. Anisotropic filtering remains unsupported.
 
-GenerateMips accepts power-of-two UNORM and R32_FLOAT color textures with default
-usage, render-target and shader-resource binding and the generation
-flag. It processes each visible array slice independently, starting
-at the most detailed mip in the view and stopping at the last visible
-level. UNORM four-tap averages round ties to even per component,
+GenerateMips accepts power-of-two UNORM, R16_FLOAT and R32_FLOAT color
+textures with default usage, render-target and shader-resource binding
+and the generation flag. It processes each visible array slice
+independently, from the most detailed mip in the view to the last
+visible level. UNORM four-tap averages round ties to even per component,
 including the two-bit alpha in R10G10B10A2_UNORM. Only one subresource
 can be mapped at a time.
 Binding an output clears every overlapping input view. Attempts to bind

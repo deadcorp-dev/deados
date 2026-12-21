@@ -1,6 +1,28 @@
-//! R10G10B10A2_UNORM uses the same component layout for textures, typed
-//! buffers and vertex attributes. Filter each field before packing it.
+//! D16 and R16 store two little-endian samples per word. Odd-width
+//! rows share a word across scanlines. Only subresources have padding.
+//! RGB10A2 uses the same component layout as vertex attributes.
 use super::program::vertex::rgb10_channels;
+use super::unorm::MAX16;
+
+#[inline]
+pub(crate) fn read16(words: &[u32], index: usize) -> u32 {
+    (words[index / 2] >> ((index & 1) * 16)) & MAX16
+}
+
+#[inline]
+pub(crate) fn write16(words: &mut [u32], index: usize, value: u16) {
+    let shift = (index & 1) * 16;
+    let word = &mut words[index / 2];
+    *word = (*word & !(MAX16 << shift)) | (u32::from(value) << shift);
+}
+
+pub(crate) fn clear16(words: &mut [u32], count: usize, value: u16) {
+    let pair = u32::from(value) * 0x0001_0001;
+    words[..count / 2].fill(pair);
+    if count & 1 != 0 {
+        write16(words, count - 1, value);
+    }
+}
 
 pub(super) fn unorm(value: f32, max: u32) -> u32 {
     let scaled = value.clamp(0., 1.) * max as f32;
@@ -32,6 +54,39 @@ mod tests {
     use super::super::program::vertex::rgb10_unorm;
     use super::super::subresource::reduce;
     use super::*;
+
+    #[test]
+    fn odd_rows_keep_the_neighbor_and_final_padding() {
+        let mut words = [0xdead_beef; 9];
+        clear16(&mut words, 15, 0x1234);
+        assert_eq!(words[7], 0xdead_1234);
+        assert_eq!(words[8], 0xdead_beef);
+        write16(&mut words, 4, 0xabcd);
+        assert_eq!(words[2], 0x1234_abcd);
+        write16(&mut words, 5, 0x7654);
+        assert_eq!(words[2], 0x7654_abcd);
+        assert_eq!(read16(&words, 4), 0xabcd);
+        assert_eq!(read16(&words, 5), 0x7654);
+        assert_eq!(read16(&words, 14), 0x1234);
+    }
+
+    #[test]
+    fn masked_multisample_writes_do_not_cross_samples_or_pixels() {
+        for n in [2, 4, 8, 16] {
+            let mut words = [0; 24];
+            clear16(&mut words, 3 * n, 65535);
+            for sample in (0..n).step_by(2) {
+                write16(&mut words, n + sample, sample as u16);
+            }
+            for at in 0..3 * n {
+                let set = (n..2 * n).contains(&at) && at % 2 == 0;
+                assert_eq!(
+                    read16(&words, at),
+                    if set { (at - n) as u32 } else { MAX16 }
+                );
+            }
+        }
+    }
 
     #[test]
     fn ten_bit_colors_and_two_bit_alpha_round_trip() {

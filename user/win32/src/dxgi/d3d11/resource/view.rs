@@ -413,6 +413,9 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_view(
 }
 
 pub(in crate::dxgi::d3d11) fn pack(color: [f32; 4], format: u32) -> u32 {
+    if format == R16_FLOAT {
+        return u32::from(float::half_bits(color[0]));
+    }
     if format == R16_UNORM {
         return unorm::quantize(color[0], unorm::MAX16);
     }
@@ -593,8 +596,8 @@ impl View {
         for slice in 0..desc.slices as usize {
             let pixels =
                 unsafe { core::slice::from_raw_parts_mut(data.add(slice * stride), desc.words()) };
-            if matches!(desc.format, D16 | R16_UNORM) {
-                unorm::clear16(pixels, desc.sample_count(), value as u16);
+            if desc.format == D16 || r16_color(desc.format) {
+                packed::clear16(pixels, desc.sample_count(), value as u16);
             } else if mask == u32::MAX {
                 pixels.fill(value);
             } else {
@@ -651,6 +654,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
                 let size = [from.width as usize, from.height as usize];
                 let src = &before[start..start + from.words()];
                 let dst = &mut after[..to.words()];
+                if t.format == R16_FLOAT {
+                    float::reduce16(size, src, dst);
+                    continue;
+                }
                 if t.format == R16_UNORM {
                     unorm::reduce16(size, src, dst);
                     continue;
