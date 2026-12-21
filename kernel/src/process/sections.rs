@@ -16,9 +16,10 @@ use section_pages::Pages;
 const IMMUTABLE_LIMIT: usize = 96 * 1024 * 1024;
 const PAGES: usize = IMMUTABLE_LIMIT / 4096;
 const _: () = assert!(foreign::MAX_FILE_BYTES <= IMMUTABLE_LIMIT);
-// Pagefile-backed sections have no DOSFS staging buffer. Keep the
-// per-object bound inside the same fully charged backing page array.
-const ANONYMOUS_LIMIT: u64 = 8 * 1024 * 1024;
+// Pagefile-backed sections have no DOSFS staging buffer. Each page is
+// charged at creation; the bound is the backing page array. Browsers
+// share buffers well over 8 MiB between processes.
+const ANONYMOUS_LIMIT: u64 = IMMUTABLE_LIMIT as u64;
 const _: () = assert!(ANONYMOUS_LIMIT <= PAGES as u64 * 4096);
 const INVALID: u32 = 0xc000000d;
 const FAULT: u32 = 0xc0000005;

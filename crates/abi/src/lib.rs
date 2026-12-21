@@ -1217,6 +1217,9 @@ pub const POWER_REQUEST_SERVICE: u64 = 0x1026;
 pub const JOB_SERVICE: u64 = 0x1027;
 pub const PROTECTION_KEY_SERVICE: u64 = 0x1028;
 pub const COMPLETION_SERVICE: u64 = 0x1029;
+/// Completion operation: wait (port, milliseconds) until the port holds a
+/// packet. Returns 0 or STATUS_TIMEOUT and dequeues nothing.
+pub const COMPLETION_WAIT: u64 = 11;
 pub const CHANNEL_SERVICE: u64 = 0x102a;
 pub const CHANNEL_CREATE_UNNAMED: u64 = 0x100;
 pub const SELF_PROCESS_SERVICE: u64 = 0x102b;

@@ -85,6 +85,7 @@ pub(crate) mod offsets {
         pub const TEB_TLS_POINTER: usize = 0x58;
         pub const TEB_PEB: usize = 0x60;
         pub const TEB_LAST_ERROR: usize = 0x68;
+        pub const TEB_FLS_DATA: usize = 0x17c8;
         pub const PEB_IMAGE_BASE: usize = 0x10;
         pub const PEB_LDR: usize = 0x18;
         pub const PEB_LOADER_LOCK: usize = 0x110;
@@ -105,6 +106,7 @@ pub(crate) mod offsets {
         pub const TEB_TLS_POINTER: usize = 0x2c;
         pub const TEB_PEB: usize = 0x30;
         pub const TEB_LAST_ERROR: usize = 0x34;
+        pub const TEB_FLS_DATA: usize = 0xfb4;
         pub const PEB_IMAGE_BASE: usize = 0x08;
         pub const PEB_LDR: usize = 0x0c;
         pub const PEB_LOADER_LOCK: usize = 0xa0;

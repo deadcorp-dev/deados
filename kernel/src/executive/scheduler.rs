@@ -61,6 +61,9 @@ pub struct Scheduler<C, const N: usize, const CPUS: usize = 1> {
     // A hint only. Check the full identity even after a collision or reap.
     // Avoid walking every large saved context on each wait poll.
     hints: [usize; N],
+    // Mirrors a Ready state with no suspension, so dispatch reads only the
+    // contexts of runnable threads.
+    ready: [bool; N],
     // Dispatch ownership is independent of the saved register context.
     // Callers serialize access to this state and must stop a running CPU
     // before retiring its context. The legacy entry points target CPU 0.
@@ -78,9 +81,30 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         Self {
             threads: [const { None }; N],
             hints: [0; N],
+            ready: [false; N],
             current: [None; CPUS],
             order: 0,
         }
+    }
+    fn refresh(&mut self, index: usize) {
+        self.ready[index] = self.threads[index]
+            .as_ref()
+            .is_some_and(|t| t.state == ThreadState::Ready && t.suspend_count == 0);
+    }
+    fn ready_consistent(&self) -> bool {
+        self.threads.iter().zip(&self.ready).all(|(t, &ready)| {
+            ready
+                == t.as_ref()
+                    .is_some_and(|t| t.state == ThreadState::Ready && t.suspend_count == 0)
+        })
+    }
+    fn runnable(&self) -> impl Iterator<Item = (usize, &Thread<C>)> {
+        debug_assert!(self.ready_consistent());
+        self.ready
+            .iter()
+            .enumerate()
+            .filter(|&(_, &ready)| ready)
+            .map(|(i, _)| (i, self.threads[i].as_ref().expect("ready thread")))
     }
     fn index(&self, id: ThreadId) -> Result<usize, Error> {
         if N != 0 {
@@ -210,14 +234,12 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             suspend_count: 0,
             order: self.order,
         });
+        self.ready[index] = true;
         self.order = next_order;
         Ok(id)
     }
     pub fn has_ready_where(&self, eligible: impl Fn(&C) -> bool) -> bool {
-        self.threads
-            .iter()
-            .flatten()
-            .any(|t| t.state == ThreadState::Ready && t.suspend_count == 0 && eligible(&t.context))
+        self.runnable().any(|(_, t)| eligible(&t.context))
     }
     pub fn dispatch(&mut self) -> Result<Option<Dispatch<'_, C>>, Error> {
         self.dispatch_on(0)
@@ -254,27 +276,14 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             (priority, aged, !aged && prefer(&t.context))
         };
         let index = self
-            .threads
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| {
-                t.as_ref()
-                    .filter(|t| {
-                        t.state == ThreadState::Ready
-                            && t.suspend_count == 0
-                            && eligible(&t.context)
-                    })
-                    .map(|t| (i, t))
-            })
-            .max_by(|(_, a), (_, b)| {
-                rank(a)
-                    .cmp(&rank(b))
-                    .then_with(|| b.order.cmp(&a.order))
-            })
+            .runnable()
+            .filter(|(_, t)| eligible(&t.context))
+            .max_by(|(_, a), (_, b)| rank(a).cmp(&rank(b)).then_with(|| b.order.cmp(&a.order)))
             .map(|(i, _)| i);
         let Some(index) = index else {
             return Ok(None);
         };
+        self.ready[index] = false;
         let thread = self.threads[index].as_mut().expect("selected ready thread");
         thread.state = ThreadState::Running;
         self.current[cpu] = Some(thread.id);
@@ -296,6 +305,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         thread.order = self.order;
         self.order = next;
         self.current[cpu] = None;
+        self.refresh(index);
         Ok(())
     }
     /// Suspension is orthogonal to a dispatcher wait. A satisfied suspended
@@ -318,6 +328,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             self.yield_on(cpu)?;
         }
         self.threads[index].as_mut().unwrap().suspend_count = old + 1;
+        self.ready[index] = false;
         Ok(old)
     }
     pub fn resume(&mut self, id: ThreadId) -> Result<u8, Error> {
@@ -328,6 +339,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         }
         let old = thread.suspend_count;
         thread.suspend_count = old.saturating_sub(1);
+        self.refresh(index);
         Ok(old)
     }
 
@@ -338,6 +350,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         let id = self.current_on(cpu)?.ok_or(Error::State)?;
         let index = self.index(id)?;
         self.threads[index].as_mut().expect("current thread").state = ThreadState::Waiting(key);
+        self.ready[index] = false;
         self.current[cpu] = None;
         Ok(())
     }
@@ -349,15 +362,17 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             .filter(|t| t.state == ThreadState::Waiting(key))
             .count();
         self.order.checked_add(count as u64).ok_or(Error::Order)?;
-        for thread in self
-            .threads
-            .iter_mut()
-            .flatten()
-            .filter(|t| t.state == ThreadState::Waiting(key))
-        {
+        for (index, slot) in self.threads.iter_mut().enumerate() {
+            let Some(thread) = slot
+                .as_mut()
+                .filter(|t| t.state == ThreadState::Waiting(key))
+            else {
+                continue;
+            };
             thread.state = ThreadState::Ready;
             thread.order = self.order;
             self.order += 1;
+            self.ready[index] = thread.suspend_count == 0;
         }
         Ok(count)
     }
@@ -415,6 +430,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             }
         }
         self.threads[index].as_mut().expect("live thread").state = ThreadState::Terminated(status);
+        self.ready[index] = false;
         if self.current[cpu] == Some(id) {
             self.current[cpu] = None;
         }

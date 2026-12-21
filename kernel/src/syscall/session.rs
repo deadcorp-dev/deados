@@ -786,6 +786,11 @@ fn service_call(world: &mut World, mut frame: Context) {
             }.unwrap_or_else(|s| s);
             world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
         }
+        abi::COMPLETION_SERVICE if frame.r10 == abi::COMPLETION_WAIT => {
+            if let Some(status) = world.completion_wait(slot, frame.rdx, frame.r8) {
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+        }
         abi::COMPLETION_SERVICE => {
             let status = world.completion_service(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
                 .unwrap_or_else(|s| s);

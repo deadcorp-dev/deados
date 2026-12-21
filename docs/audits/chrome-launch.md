@@ -1233,10 +1233,116 @@ the files individually. This experiment establishes a verified HTTPS
 connection in a diagnostic tab. A rendered homepage and sandboxed
 browsing remain unverified.
 
+### Rendering the homepage
+
+Later runs used `--https-check --until-exit` without `--interact`, two KVM
+vCPUs, 4 GiB, a SCSI CD and the FAT32 profile. The Chrome arguments were
+`--no-first-run --incognito --use-gl=angle --use-angle=swiftshader
+--in-process-gpu --disable-gpu-compositing --ipc-connection-timeout=900
+--user-data-dir=c:\p --no-sandbox --js-flags=--jitless --disable-extensions
+--renderer-process-limit=1 --disable-background-networking
+--disable-gpu-shader-disk-cache --disable-renderer-backgrounding
+--disable-backgrounding-occluded-windows --disable-component-update
+--disable-sync about:blank`. A packet capture of the relay link and QMP
+vCPU samples accompanied each run.
+
+Each registered wait used its own pool worker, and GetQueuedCompletionStatus
+polled with one-millisecond sleeps. A certificate verification result
+reached the network thread 15 s after the verifier finished. Waits whose
+callbacks run in the wait thread now share wait threads, and the port wait
+blocks in the kernel. Verification then took 4.9 s. The server's GOAWAY
+arrived 0.3 s before Chrome's HTTP/2 preface and the request failed with
+net error -337. From 60 s onward, 60 to 93% of the samples on CPU 0 were
+in polled virtio-blk requests. The host saw 197 fdatasync calls in 20 s,
+from NetLog and log writes to the FAT32 profile, each updating both FAT
+copies and FSInfo. Without `--log-net-log` and `--enable-logging` the
+storage share fell to 3 to 10% and the title committed.
+
+Four child processes then raised 0xe0000008 after thread creation failed
+with STATUS_INSUFFICIENT_RESOURCES at 160 live threads. With 512 thread slots,
+live threads peaked at 190. The page partly rendered before the browser
+showed Out of Memory: a 16,515,072-byte anonymous section exceeded the
+8 MiB limit with STATUS_INSUFFICIENT_RESOURCES. Anonymous sections now share the
+96 MiB immutable-section bound.
+
+The next run displayed "Hi there, welcome to Microsoft" after about
+220 s. At about 280 s the renderer wrote 0x1337 to address zero and
+exited with STATUS_ACCESS_VIOLATION. ChromeMain registers that stub as the
+SIGABRT handler, and the faulting stack held UCRT frames. FLS then held
+64 rows per process, and the renderer had just created more threads.
+FLS rows are now allocated per thread or fiber, published in the TEB
+FlsData field and reused after their owner exits.
+
+With that change, the page finished loading by 383 s and no process
+faulted during the 420-second run. The browser mapped 176 views, and
+201 of 256 section objects were live. In a 700-second run, three
+PageDown presses scrolled through the product cards. A fourth PageDown
+and Home produced no change through 685 s, and no process faulted. The
+browser peaked at 190 of 192 views. The per-process view limit is now 384.
+
+QMP samples of both vCPUs during the scroll test showed CPU 0 with no
+idle samples while the AP was mostly idle. CPU 0 services every system
+call. The volume cache sweep took 14.9% of its samples, the network pump
+19.2%, scheduler dispatch 7.8% and user mode 7.8%. The sweep ran on every
+kernel entry and looked up each cached file. Dispatch read every thread
+slot, and the slot count had grown from 160 to 512. The sweep now runs at
+most once per millisecond, and the scheduler keeps a contiguous ready
+mirror so dispatch reads only runnable contexts. CPU 0 was then idle for
+32.6% of its samples, the sweep took 0.9%, dispatch 0.9% and user mode
+14.8%. The welcome heading appeared at 181 s instead of 282 s. Each idle
+RTL8139 poll made four port accesses, which are VM exits under nested KVM.
+The link status is now read every 50 ms, and an idle poll no longer writes
+the empty interrupt status. In the following run CPU 0 was idle for
+79.5% of its samples and the heading appeared at 161 s.
+
+In about six of ten later scroll tests, scrolling stopped and Chrome
+reported that the page was unresponsive. A temporary key handler printed
+each thread's wait, the pending pipe operations and their OVERLAPPED
+records. The renderer compositor thread waited for a synchronous GPU
+channel flush in `GpuChannelHost::VerifyFlush`, and other renderer threads
+waited for browser replies. The renderer's pending write on its browser
+pipe held STATUS_INSUFFICIENT_RESOURCES (0xC000009A) in
+OVERLAPPED.Internal, with three more messages queued behind it in the Mojo
+channel. DeadOS rejected byte-mode writes larger than the 64 KiB pipe
+buffer. Mojo treats a failed write as a lost connection and discards later
+writes while it waits for the read side to close. No renderer message
+reached the browser after that. On Windows, such a write stays pending
+until the reader drains it. Byte-mode writes now queue what fits and
+complete once every byte has been queued. Later writes from the same end
+wait behind them.
+
+The provider probe now writes 192 KiB overlapped into a pipe created with
+4096-byte buffers, then writes 3 more bytes. On Windows, both writes were
+pending, the reader received the bytes in order, and the writes completed
+with 196,608 and 3 bytes. DeadOS failed all three checks with the old limit
+and matched all 1,316 outputs after the change.
+
+After the change, two scroll tests on the final build, and one with the
+temporary key handler still built in, pressed PageDown four times and then
+Home. The page moved at every step, and the countdown in the page banner
+kept updating through the last frame. A stress run then pressed PageDown
+and PageUp 20 times and returned to the top. Its frames after the fifth
+and tenth presses matched, as they had in the stress run before the pipe
+change. Neither the test logs nor the screen showed a process fault, a
+failed section or pipe allocation, or an unresponsive page.
+
+A stress run pressed PageDown and PageUp 20 times at 4-second intervals.
+The renderer and then the browser raised Chrome's out-of-memory exception
+0xE0000008. A 24,903,680-byte section creation had failed with
+STATUS_INSUFFICIENT_RESOURCES while 239 section objects were live, and the
+count later reached the 256-object limit. The global shared-commitment
+table had 5,292 of 49,152 page records free. Every earlier run had come
+within 2,286 to 7,182 records of that limit. The limits are now 512 section
+objects and 131,072 shared records. Repeated with these limits, the stress
+run peaked at 260 live sections and about 206 MiB of shared commitments,
+and no allocation failed.
+
 ## Windows reference
 
 The reference is Windows AMD64 10.0.26100.8457, non-elevated. The provider
-probe compares identical binaries. An explicit empty DACL allowed the
+probe compares identical binaries. Generate the reference from PowerShell
+or cmd. A Git Bash parent passes SEM_NOGPFAULTERRORBOX to the probe, which
+changes the job error-mode result. An explicit empty DACL allowed the
 initial mapping handle and denied subsequent mapping access, even to the
 creator. A defaulted empty DACL did not produce that denial on the host.
 The initial executable TLS callback observed an unowned loader lock.

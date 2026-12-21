@@ -54,6 +54,9 @@ enum WaitTarget {
     Process(Reference),
     Thread(Reference),
     Sync(Reference),
+    // Private to GetQueuedCompletionStatus: ready while the port has a
+    // packet. A port handle is not a waitable object.
+    Port(Reference),
 }
 #[derive(Clone, Copy, Debug)]
 struct QueueWait {
@@ -482,8 +485,25 @@ impl World {
                 }
             }
         }
+        self.park(tid, request)
+    }
+
+    /// Park the caller until the port has a packet or the deadline passes.
+    /// The wait takes no packet; the caller dequeues after it wakes.
+    pub(crate) fn wait_port(&mut self, port: Reference, deadline: Option<u64>) -> Option<u32> {
+        let tid = self.scheduler.current().unwrap();
+        let mut request = WaitRequest::new(1, 0, deadline);
+        request.targets[0] = Some(WaitTarget::Port(port));
+        self.park(tid, request)
+    }
+
+    fn park(&mut self, tid: ThreadId, request: WaitRequest) -> Option<u32> {
         match self.try_wait(tid, Some(&request)) {
-            Ok(None) if !deadline.is_some_and(|end| self.clock.milliseconds() >= end) => {
+            Ok(None)
+                if !request
+                    .deadline
+                    .is_some_and(|end| self.clock.milliseconds() >= end) =>
+            {
                 self.scheduler.current_context_mut().unwrap().pending =
                     Some(Pending::Wait(request));
                 self.scheduler
@@ -540,6 +560,12 @@ impl World {
                     }
                     state.ready(tid.raw()).map_err(state_error)?
                 }
+                WaitTarget::Port(reference) => self
+                    .ports
+                    .inspect(reference)
+                    .unwrap()
+                    .queued()
+                    .then_some(false),
             };
         }
         let mut count = request.count;
@@ -637,6 +663,9 @@ impl World {
                 }
                 WaitTarget::Sync(reference) => {
                     self.sync_objects.release(reference).unwrap();
+                }
+                WaitTarget::Port(reference) => {
+                    self.ports.release(reference).unwrap();
                 }
             }
         }

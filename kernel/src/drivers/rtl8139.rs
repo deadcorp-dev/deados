@@ -181,7 +181,11 @@ impl Rtl8139 {
             return Ok(None);
         }
         if self.r8(0x37) & 1 != 0 {
-            self.w16(0x3e, interrupt);
+            // Status bits are write-one-to-clear. An idle poll skips the
+            // write, which would be another port access.
+            if interrupt != 0 {
+                self.w16(0x3e, interrupt);
+            }
             return Ok(None);
         }
         let base = unsafe { (&raw const (*self.dma.as_ptr()).rx).cast::<u8>() };

@@ -38,6 +38,9 @@ impl Secured for Port {
     }
 }
 impl Port {
+    pub(super) fn queued(&self) -> bool {
+        self.len != 0
+    }
     fn push(&mut self, packet: [u64; 4]) -> Result<(), u32> {
         if self.len + self.reserved >= CAPACITY {
             return Err(FULL);
@@ -407,6 +410,30 @@ impl World {
             .ok()
             .expect("completion port publication");
         result
+    }
+    /// Block GetQueuedCompletionStatus until a packet is queued or the
+    /// timeout ends. Another thread can still take the packet first.
+    pub(crate) fn completion_wait(&mut self, slot: usize, h: u64, timeout: u64) -> Option<u32> {
+        let book = self
+            .processes
+            .inspect(self.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .handles();
+        let Ok(handle) = u32::try_from(h) else {
+            return Some(BAD);
+        };
+        let Ok(r) = book.reference(Handle::from_raw(handle), 1) else {
+            return Some(BAD);
+        };
+        if self.ports.inspect(r).is_err() {
+            return Some(BAD);
+        }
+        let Ok(port) = self.ports.retain(r) else {
+            return Some(FULL);
+        };
+        let deadline = (timeout != u64::from(u32::MAX))
+            .then(|| self.clock.milliseconds().saturating_add(timeout));
+        self.wait_port(port, deadline)
     }
     pub(crate) fn completion_service(
         &mut self,

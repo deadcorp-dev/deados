@@ -538,8 +538,10 @@ options mask. The creation attribute supports DEP, which is enforced
 on both native and compatibility address spaces. The dynamic code policy
 can be set separately on a running process.
 
-Registered waits share the pool worker and retain a duplicate of the
-target handle. Process creation accepts startup attributes for the
+A registered wait whose callback runs in the wait thread shares that
+thread with up to 62 other such waits. Other registered waits use a
+dedicated pool worker. Each retains a duplicate of the target handle until
+its thread leaves the last kernel wait on it. Process creation accepts startup attributes for the
 current parent and zero policy values. Other parent selection and policy
 changes fail. A restricted DLL search can include the application folder,
 the configured DLL directory and the system folder.
@@ -1795,10 +1797,10 @@ charges and residents. File-backed sections and views can span up to
 32 MiB on FAT32 and 8 MiB on FAT12/16, exFAT and NTFS. Read-only mappings
 of immutable boot files can span up to 96 MiB. Section backing metadata
 uses one supervisor frame per 128 pages, allocated on growth and returned
-on rollback or final release. Anonymous sections support
-up to 8 MiB within the shared commitment budget. DOSFS sections remain at 1 MiB.
-There are up to 256 live section objects, 256 backing objects, 192
-views per process, and 49152 global shared-record slots including system
+on rollback or final release. Anonymous sections support up to 96 MiB
+within the shared commitment budget. DOSFS sections remain at 1 MiB.
+There are up to 512 live section objects, 512 backing objects, 384
+views per process, and 131072 global shared-record slots including system
 data. Reservations consume a shared-record slot and RAM commitment but
 not a resident PFN; an admitted full view still needs available page-table
 space, and COW views need their own private commitments.
@@ -2425,8 +2427,10 @@ endpoint separately across processes. Named instances retain their server
 spelling under \Device\NamedPipe\. Unnamed and detached endpoints have no
 reported name. Windows pointer-count bias and disconnected name errors
 are outside this subset. Each direction holds up to 64 KiB and 64 message
-boundaries.
-Larger individual writes fail. A server may supply a self-relative security
+boundaries. A byte-mode write larger than the free space completes after
+the reader makes room, and writes from one end leave in order. In nonwait
+mode such a write stores what fits. Messages larger than 64 KiB fail.
+A server may supply a self-relative security
 descriptor with default ownership and an ordinary DACL up to 512 bytes.
 The kernel captures this policy for client and additional instance opens.
 Only an absent SACL or a single untrusted label with no policy bits is
@@ -2441,9 +2445,10 @@ Disk transfers at explicit offsets finish inline. A synchronous disk handle
 also accepts an OVERLAPPED byte offset and publishes the event, byte count
 and status without acquiring a port association. GetQueuedCompletionStatusEx
 waits for the first packet and drains available packets up to capacity.
-Port waits poll at
-millisecond intervals and do not implement worker concurrency throttling
-or file-handle signaling. An event can be supplied for an explicit wait.
+GetQueuedCompletionStatus blocks until a packet is queued and rechecks the
+port handle every half second. GetQueuedCompletionStatusEx polls at
+millisecond intervals. Port waits do not implement worker concurrency
+throttling or file-handle signaling. An event can be supplied for an explicit wait.
 
 ReadDirectoryChangesW supports synchronous and event or completion-port
 delivery for local directory handles. Up to 16 watches retain their initial
@@ -2818,7 +2823,7 @@ trees, custom thread security attributes and fully synchronized CRT
 state remain unsupported.
 DllMain thread notifications and loader serialization follow the module
 loading contract. Initial stack commitments or reservation sizes are supported
-within the bounded stack and mapping capacities (12 live processes, 160
+within the bounded stack and mapping capacities (12 live processes, 512
 total live threads, including one process and thread for the compositor).
 Worker code should use the implemented native/Win32
 memory, file and process/thread contracts; this is not a general thread-safe
@@ -2844,7 +2849,7 @@ atomically, and zero/finite/infinite waits use the scheduler. A wait owns
 counted references until completion, timeout or thread retirement. The
 process handle table admits 5,120 handles and the session dispatcher store
 admits 6,144 objects. The session can retain 256 open file descriptions.
-The desktop session supports 160 live threads and 192 thread objects,
+The desktop session supports 512 live threads and 640 thread objects,
 including objects retained by handles after thread exit. Each job still admits
 at most eight members, matching the capacity of its process ID snapshot.
 Same-process QueueUserAPC checks the thread handle's THREAD_SET_CONTEXT access
@@ -2888,14 +2893,15 @@ DLL release. Closing a public handle does not wait for executing callbacks.
 CallbackMayRunLong reports whether another worker on that object is
 available. Custom pools and memory pressure notifications are unsupported.
 
-FLS provides 127 indexes across up to 64 active threads and suspended
-fibers. Thread conversion preserves FLS values. Cooperative switches save
-the nonvolatile registers, floating-point state, exception chain and TIB
-stack bounds. FlsFree, fiber deletion and normal thread exit call cleanup
-callbacks outside the table lock. Created fibers use fully committed stacks
-with a default 1 MiB reservation and no guard growth. Deleting a suspended
-fiber releases its stack. A stack still active at thread exit remains
-mapped until process exit.
+FLS provides 127 indexes. A process can hold FLS data for up to 1024
+threads and suspended fibers at once. Thread conversion preserves FLS
+values. Cooperative switches save the nonvolatile registers,
+floating-point state, exception chain and TIB stack bounds. FlsFree, fiber
+deletion and normal thread exit call cleanup callbacks outside the table
+lock. Created fibers use fully committed stacks with a default 1 MiB
+reservation and no guard growth. Deleting a suspended fiber releases its
+stack. A stack still active at thread exit remains mapped until process
+exit.
 EncodePointer and DecodePointer share a process-local key.
 Without hardware random support the fallback only provides obfuscation.
 

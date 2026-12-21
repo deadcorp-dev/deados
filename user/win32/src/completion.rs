@@ -84,7 +84,20 @@ pub unsafe extern "system" fn GetQueuedCompletionStatus(
             Ok(258)
                 if timeout == u32::MAX
                     || unsafe { crate::GetTickCount64() }.wrapping_sub(start) < timeout as u64 =>
-            unsafe { process::Sleep(1) },
+            {
+                // A blocked wait keeps the port alive. Recheck the handle
+                // at least every half second in case it was closed.
+                let spent = unsafe { crate::GetTickCount64() }.wrapping_sub(start);
+                let left = if timeout == u32::MAX {
+                    500
+                } else {
+                    (timeout as u64 - spent).min(500)
+                };
+                if let Err(e) = call(deados_abi::COMPLETION_WAIT, port, left, 0) {
+                    unsafe { ov.write(ptr::null_mut()) };
+                    return fail(e);
+                }
+            }
             Ok(258) => {
                 unsafe { ov.write(ptr::null_mut()) };
                 return fail(258);

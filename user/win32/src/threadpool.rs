@@ -81,6 +81,8 @@ struct Object {
     callback: Callback,
     context: Opaque,
     changed: Handle,
+    // A shared wait thread owns the change event of its registrations.
+    owns_changed: bool,
     owners: AtomicU32,
     lock: SrwLock,
     drained: ConditionVariable,
@@ -111,7 +113,9 @@ impl Drop for Guard {
 unsafe fn release(object: *mut Object) {
     unsafe {
         if (*object).owners.fetch_sub(1, Ordering::AcqRel) == 1 {
-            CloseHandle((*object).changed);
+            if (*object).owns_changed {
+                CloseHandle((*object).changed);
+            }
             HeapFree(GetProcessHeap(), 0, object.cast());
         }
     }
@@ -216,6 +220,47 @@ unsafe extern "system" fn worker(context: Opaque) -> u32 {
     }
     0
 }
+/// Allocate an object holding its public reference. A nonzero `shared`
+/// change event stays owned by the wait thread that supplied it.
+unsafe fn allocate(callback: Callback, context: Opaque, shared: Handle) -> *mut Object {
+    unsafe {
+        let changed = if shared != 0 {
+            shared
+        } else {
+            CreateEventW(ptr::null(), 0, 0, ptr::null())
+        };
+        if changed == 0 {
+            return ptr::null_mut();
+        }
+        let object = HeapAlloc(GetProcessHeap(), 0, size_of::<Object>()).cast::<Object>();
+        if object.is_null() {
+            if shared == 0 {
+                CloseHandle(changed);
+            }
+            SetLastError(8);
+            return ptr::null_mut();
+        }
+        object.write(Object {
+            callback,
+            context,
+            changed,
+            owns_changed: shared == 0,
+            owners: AtomicU32::new(1),
+            lock: SrwLock { ptr: 0 },
+            drained: ConditionVariable { ptr: 0 },
+            state: State {
+                completion: 0,
+                closed: false,
+                pending: 0,
+                active: 0,
+                workers: 0,
+                arm: None,
+                revision: 0,
+            },
+        });
+        object
+    }
+}
 unsafe fn create(
     callback: Option<Callback>,
     context: Opaque,
@@ -230,33 +275,10 @@ unsafe fn create(
             SetLastError(50);
             return ptr::null_mut();
         }
-        let changed = CreateEventW(ptr::null(), 0, 0, ptr::null());
-        if changed == 0 {
-            return ptr::null_mut();
-        }
-        let object = HeapAlloc(GetProcessHeap(), 0, size_of::<Object>()).cast::<Object>();
+        let object = allocate(callback, context, 0);
         if object.is_null() {
-            CloseHandle(changed);
-            SetLastError(8);
             return ptr::null_mut();
         }
-        object.write(Object {
-            callback,
-            context,
-            changed,
-            owners: AtomicU32::new(1),
-            lock: SrwLock { ptr: 0 },
-            drained: ConditionVariable { ptr: 0 },
-            state: State {
-                completion: 0,
-                closed: false,
-                pending: 0,
-                active: 0,
-                workers: 0,
-                arm: None,
-                revision: 0,
-            },
-        });
         let workers = if matches!(callback, Callback::Work(_)) {
             2
         } else {

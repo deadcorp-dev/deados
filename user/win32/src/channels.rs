@@ -223,15 +223,22 @@ pub(super) unsafe fn transfer(
         a[6] = unsafe { GetTickCount64() };
     }
     let mut bytes = 0;
+    let mut sent = 0;
     loop {
         let result = call(op, h, &a, &mut bytes);
         if !done.is_null() {
-            unsafe { done.write(bytes) }
+            unsafe { done.write(sent + bytes) }
         }
         match result {
             Err(e) => return fail(e),
             Ok(0x103) if !ov.is_null() => return fail(997),
-            Ok(0x103) => a[5] = 1,
+            // A blocking byte-mode write has queued part of the data.
+            Ok(0x103) => {
+                a[5] = 1;
+                sent += bytes;
+                a[0] += u64::from(bytes);
+                a[1] -= u64::from(bytes)
+            }
             // A synchronous transaction has sent the request. Retry only the read.
             Ok(0x104) => {
                 op = 9;

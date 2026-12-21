@@ -59,10 +59,13 @@ pub(crate) struct Network {
     nic: Nic,
     pub(crate) stack: Client,
     link: bool,
+    next_link: u64,
     last_config: Option<(Config, u64)>,
     last_gateway: Gateway,
     initialized: bool,
 }
+// Milliseconds between link status reads.
+const LINK_PERIOD: u64 = 50;
 impl Network {
     pub(crate) fn new(nic: Rtl8139) -> Self {
         Self::with_nic(Nic::Realtek(nic))
@@ -93,6 +96,7 @@ impl Network {
                 0x44454144 ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]),
             ),
             link: false,
+            next_link: 0,
             last_config: None,
             last_gateway: Gateway::None,
             initialized: false,
@@ -109,17 +113,21 @@ impl Network {
             );
             self.initialized = true;
         }
-        let link = self.nic.link();
-        if self.link != link {
-            self.link = link;
-            let _ = writeln!(
-                Serial::emergency(),
-                "deados: {} link={}",
-                self.nic.name(),
-                if link { "up" } else { "down" }
-            );
+        // Link changes are rare, and each status read can be a VM exit.
+        if now >= self.next_link {
+            self.next_link = now.saturating_add(LINK_PERIOD);
+            let link = self.nic.link();
+            if self.link != link {
+                self.link = link;
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: {} link={}",
+                    self.nic.name(),
+                    if link { "up" } else { "down" }
+                );
+            }
         }
-        self.stack.set_link(now, link);
+        self.stack.set_link(now, self.link);
         let mut output = [0; FRAME_BYTES];
         let mut input = [0; FRAME_BYTES];
         if let Some(length) = self.stack.poll(now, &mut output) {

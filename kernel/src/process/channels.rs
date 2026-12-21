@@ -194,6 +194,8 @@ pub(super) struct Work {
     size: usize,
     reply: u64,
     capacity: usize,
+    // Bytes of a byte-mode write already queued for the reader.
+    sent: usize,
     order: u64,
     started: u64,
 }
@@ -564,16 +566,35 @@ impl World {
             if p.state != State::Connected {
                 return Err(CLOSING);
             }
-            if work.size > CAP {
+            if p.message && work.size > CAP {
                 return Err(FULL);
             }
+            // Writes leave one end in order, so a later write cannot overtake
+            // or split an unfinished byte-mode write.
+            let order = work.order;
+            let queued = self.completions.pending.iter().flatten().any(|op| {
+                op.id == id
+                    && op
+                        .channel
+                        .is_some_and(|w| matches!(w.kind, SEND | TRANSACT) && w.order < order)
+            });
             let peer = 1 - side;
             let queue = &p.incoming[peer];
-            if CAP - queue.used < work.size || p.message && queue.count == queue.lengths.len() {
+            let room = CAP - queue.used;
+            // A message is queued whole. A byte-mode write of any size queues
+            // what fits and waits for the reader to make room for the rest.
+            let (n, blocked) = if p.message {
+                let full = queue.count == queue.lengths.len();
+                (work.size, room < work.size || full)
+            } else {
+                let n = room.min(work.size - work.sent);
+                (n, n == 0 && work.sent < work.size)
+            };
+            if queued || blocked {
                 return Ok((if mode & 1 == 0 { WAIT } else { 0 }, 0));
             }
-            let n = work.size;
-            self.channel_copy(slot, i, peer, work.address, n, true)?;
+            let address = work.address.checked_add(work.sent as u64).ok_or(FAULT)?;
+            self.channel_copy(slot, i, peer, address, n, true)?;
             let p = &mut self.channels.pipes[i];
             let q = &mut p.incoming[peer];
             q.used += n;
@@ -581,8 +602,12 @@ impl World {
                 q.lengths[q.count] = n;
                 q.count += 1
             }
+            work.sent += n;
+            if work.sent < work.size && mode & 1 == 0 {
+                return Ok((WAIT, n as u32));
+            }
             if work.kind == SEND {
-                return Ok((0, n as u32));
+                return Ok((0, work.sent as u32));
             }
             work.kind = RECEIVE;
             work.address = work.reply;
@@ -637,7 +662,7 @@ impl World {
                     .channel_step(slot, id, &mut work)
                     .unwrap_or_else(|e| (e, 0));
                 if s == WAIT {
-                    progress |= old != work.kind;
+                    progress |= old != work.kind || n != 0;
                     self.completions.pending[index].as_mut().unwrap().channel = Some(work);
                 } else {
                     self.io_finish(index, s, n);
@@ -763,6 +788,7 @@ impl World {
                     size: a[1] as usize,
                     reply: a[3],
                     capacity: a[4] as usize,
+                    sent: 0,
                     order: self.channels.next(),
                     started: if ov == 0 {
                         a[6]
@@ -790,6 +816,12 @@ impl World {
                         self.io_immediate(index, status, n);
                     }
                 }
+                // A pending overlapped write reports its count on completion.
+                let n = if index.is_some() && status == WAIT {
+                    0
+                } else {
+                    n
+                };
                 self.pump_channels();
                 self.write(slot, out, &n).map_err(|_| FAULT)?;
                 if ov == 0 && status == WAIT && work.kind != op {

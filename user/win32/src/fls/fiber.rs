@@ -1,9 +1,9 @@
 //! Cooperative stack switching. The caller must serialize use of a fiber,
 //! including deletion, as required by SwitchToFiber.
-use super::{Callback, destroy, with_table};
+use super::{Callback, active, attach, destroy, with_table};
 use crate::{
     arch::{
-        offsets::{TEB_STACK_BASE, TEB_STACK_LIMIT},
+        offsets::{TEB_FLS_DATA, TEB_STACK_BASE, TEB_STACK_LIMIT},
         teb_word,
     },
     *,
@@ -36,7 +36,7 @@ struct Fx {
 }
 const _: () = assert!(core::mem::offset_of!(Fiber, parameter) == 0);
 
-fn write_tib(offset: usize, value: usize) {
+pub(super) fn write_tib(offset: usize, value: usize) {
     unsafe {
         #[cfg(target_arch = "x86_64")]
         asm!("mov gs:[{}], {}", in(reg) offset, in(reg) value, options(nostack,preserves_flags));
@@ -46,8 +46,11 @@ fn write_tib(offset: usize, value: usize) {
 }
 
 pub(super) fn current() -> usize {
-    let tid = unsafe { GetCurrentThreadId() };
-    with_table(|s| s.rows.iter().find(|r| r.tid == tid).map_or(0, |r| r.fiber))
+    let row = active();
+    if row.is_null() {
+        return 0;
+    }
+    with_table(|_| unsafe { (*row).fiber })
 }
 
 fn error(code: u32) -> *mut c_void {
@@ -89,20 +92,19 @@ unsafe fn allocate(parameter: *mut c_void, start: Option<Callback>, size: usize)
             (*f).previous = teb_word(DATA);
             GetCurrentThreadId()
         };
-        let attached = with_table(|s| {
-            let i = s
-                .rows
-                .iter()
-                .position(|r| tid != 0 && r.tid == tid)
-                .or_else(|| s.rows.iter().position(|r| r.tid == 0 && r.fiber == 0));
-            let Some(i) = i else { return false };
-            s.rows[i].tid = tid;
-            s.rows[i].fiber = f as usize;
-            true
-        });
-        if !attached {
-            release(f as usize, false);
-            return error(8);
+        // A converted thread keeps its existing FLS values.
+        let row = if tid == 0 { ptr::null_mut() } else { active() };
+        if row.is_null() {
+            let row = attach(tid, f as usize);
+            if row.is_null() {
+                release(f as usize, false);
+                return error(8);
+            }
+            if tid != 0 {
+                write_tib(TEB_FLS_DATA, row as usize);
+            }
+        } else {
+            with_table(|_| (*row).fiber = f as usize);
         }
         if tid != 0 {
             write_tib(DATA, f as usize);
@@ -148,11 +150,8 @@ pub unsafe extern "system" fn ConvertFiberToThread() -> i32 {
         error(1281);
         return 0;
     }
-    with_table(|s| {
-        if let Some(row) = s.rows.iter_mut().find(|r| r.fiber == id) {
-            row.fiber = 0;
-        }
-    });
+    let row = active();
+    with_table(|_| unsafe { (*row).fiber = 0 });
     unsafe { release_active(id) };
     1
 }
@@ -187,14 +186,15 @@ pub unsafe extern "system" fn DeleteFiber(fiber: *mut c_void) {
     }
     // Cleanup callbacks run with the lock released. Disallow re-entry
     // through DeleteFiber or SwitchToFiber until the row is retired.
-    if with_table(|s| {
-        let Some(row) = s.rows.iter_mut().find(|r| r.fiber == id && r.tid == 0) else {
-            return false;
-        };
-        !core::mem::replace(&mut row.deleting, true)
-    }) {
-        destroy(0, id);
-        unsafe { release(id, false) }
+    let row = with_table(|s| {
+        let row = s.rows().find(|r| r.fiber == id && r.tid == 0)?;
+        (!core::mem::replace(&mut row.deleting, true)).then_some(ptr::from_mut(row))
+    });
+    if let Some(row) = row {
+        unsafe {
+            destroy(row, false);
+            release(id, false)
+        }
     }
 }
 
@@ -215,22 +215,17 @@ pub unsafe extern "system" fn SwitchToFiber(fiber: *mut c_void) {
     if old == 0 || new == 0 || old == new {
         return;
     }
-    if !with_table(|s| {
-        let Some(i) = s
-            .rows
-            .iter()
-            .position(|r| r.fiber == new && r.tid == 0 && !r.deleting)
-        else {
-            return false;
-        };
-        let Some(j) = s.rows.iter().position(|r| r.fiber == old) else {
-            return false;
-        };
-        s.rows[i].tid = core::mem::take(&mut s.rows[j].tid);
-        true
-    }) {
+    let current = active();
+    let Some(next) = with_table(|s| {
+        let next = s
+            .rows()
+            .find(|r| r.fiber == new && r.tid == 0 && !r.deleting)?;
+        next.tid = core::mem::take(unsafe { &mut (*current).tid });
+        Some(ptr::from_mut(next))
+    }) else {
         return;
-    }
+    };
+    write_tib(TEB_FLS_DATA, next as usize);
     unsafe {
         let a = old as *mut Fiber;
         let b = new as *mut Fiber;

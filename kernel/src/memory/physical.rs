@@ -19,8 +19,13 @@ const OWNER_LIMIT: u64 = u64::MAX >> SLOT_BITS;
 const PAGING_WORDS: usize = super::pagefile::MAX_SLOTS.div_ceil(64);
 const _: () = assert!(super::pagefile::MAX_SLOTS <= SLOT_MASK as usize);
 // Shared commitments are independent of resident PFNs. A 96 MiB boot
-// mapping can coexist with network buffers and compositor surfaces.
-// This bounds metadata at 384 KiB. Actual charges still require RAM.
+// mapping can coexist with network buffers and compositor surfaces. A
+// browser can share more than 200 MiB of tiles and decoded images.
+// This bounds metadata at 1 MiB. Actual charges still require RAM.
+#[cfg(not(test))]
+const SHARED_CAPACITY: usize = 131072;
+// Host tests build several allocators by value on 2 MiB thread stacks.
+#[cfg(test)]
 const SHARED_CAPACITY: usize = 49152;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

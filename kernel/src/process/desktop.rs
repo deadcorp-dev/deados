@@ -41,8 +41,10 @@ static mut CATALOGUES: Catalogues = [const { deados_kernel::process::modules::Ca
 static mut TRANSACTIONS: Transactions = [const { None }; SLOTS];
 // Multiple processes may run worker pools concurrently. Handles to exited
 // threads retain their objects independently of scheduler slots.
-const THREAD_SLOTS: usize = 160;
-const THREAD_OBJECTS: usize = 192;
+// A browser session with a renderer and several utility processes needs
+// well over 160 live threads.
+const THREAD_SLOTS: usize = 512;
+const THREAD_OBJECTS: usize = 640;
 // Each task includes the thread's TLS slots and pending wait. Keep this
 // table out of both the boot stack and the World construction temporary.
 type DesktopScheduler = Scheduler<Task, THREAD_SLOTS, { arch::smp::MAX_CPUS }>;
@@ -58,9 +60,11 @@ const DISPATCHER_OBJECTS: usize = HANDLES + 1024;
 // separate ports even when each queue only has a single reader.
 const COMPLETION_PORTS: usize = 128;
 pub(crate) const FILE_OBJECTS: usize = 256;
-const SECTION_SLOTS: usize = 256;
+// A browser scrolling a large page keeps about 250 sections live.
+const SECTION_SLOTS: usize = 512;
 // A process can map the same section at several independent addresses.
-const VIEW_SLOTS: usize = 192;
+// A browser process maps about 190 views while showing one large page.
+const VIEW_SLOTS: usize = 384;
 type SectionViews = [[Option<sections::View>; VIEW_SLOTS]; SLOTS];
 // Image, section and stack reservations compete with private allocations.
 type ProcessRegions = deados_kernel::memory::Regions<2048>;
@@ -312,6 +316,8 @@ pub(crate) struct World {
     audio_event: Option<AudioEvent>,
     last_input_poll: Option<u64>,
     last_audio_service: Option<u64>,
+    last_network_service: Option<u64>,
+    last_cache_service: Option<u64>,
     memory: PhysicalMemory<'static>,
     shared_data: Option<SharedFrame>,
     image_pool: image_pool::ImagePool,
@@ -569,6 +575,8 @@ pub(crate) unsafe fn run(
         audio_event: None,
         last_input_poll: None,
         last_audio_service: None,
+        last_network_service: None,
+        last_cache_service: None,
         graphics: graphics::Engine::new(Default::default()),
         // The current private service admits one page per texture window.
         gpu: graphics::Resources::new(64 * 4096, 32 * 4096),
@@ -3199,15 +3207,24 @@ impl World {
             self.last_audio_service = Some(now);
         }
         self.notify_audio();
-        self.maintain_volume_cache();
+        // The sweep looks up every cached file. Idle files can wait a
+        // millisecond for release.
+        if self.last_cache_service != Some(now) {
+            self.maintain_volume_cache();
+            self.last_cache_service = Some(now);
+        }
         self.maintain_file_cache();
         self.maintain_image_pressure();
         self.maintain_private_pressure();
         self.update_shared_data();
-        self.devices.pump_network(
-            self.clock.milliseconds(),
-            self.clock.file_time().unwrap_or(0) as u64,
-        );
+        // Every kernel entry pumps, and each adapter pass reads link and
+        // receive status. Those reads are VM exits or uncached device reads.
+        let now = self.clock.milliseconds();
+        if self.last_network_service != Some(now) {
+            self.devices
+                .pump_network(now, self.clock.file_time().unwrap_or(0) as u64);
+            self.last_network_service = Some(now);
+        }
         // An empty controller read can require a VM exit. Retry on the next
         // millisecond, or immediately if the previous batch was full.
         let now = self.clock.milliseconds();

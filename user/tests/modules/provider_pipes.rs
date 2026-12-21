@@ -272,6 +272,70 @@ pub unsafe fn test() -> u32 {
         } else {
             failures += 1
         }
+        // A byte-mode write larger than the pipe buffer stays pending until
+        // the reader drains it. A later write follows it in order.
+        let stream = CreateNamedPipeW(p, 0x40080003, 0, 1, 4096, 4096, 50, 0);
+        let peer = CreateFileW(p, 0xc0000000, 0, 0, 3, 0x40000000, 0);
+        let size = 196608;
+        let data = super::VirtualAllocEx(H::MAX, 0, 2 * size + 4096, 0x3000, 4) as *mut u8;
+        let (e3, e4) = (CreateEventW(0, 1, 0, 0), CreateEventW(0, 1, 0, 0));
+        let mut o3 = [0usize, 0, 0, e3];
+        let mut o4 = [0usize, 0, 0, e4];
+        let (ov3, ov4) = (o3.as_mut_ptr() as H, o4.as_mut_ptr() as H);
+        if stream != usize::MAX && peer != usize::MAX && !data.is_null() {
+            for i in 0..size {
+                *data.add(i) = (i ^ i >> 9) as u8
+            }
+            let sink = data.add(size);
+            check!(
+                "pipe-stream-pending",
+                WriteFile(peer, data, size as u32, &mut n, ov3) == 0
+                    && GetLastError() == 997
+                    && WriteFile(peer, b"end".as_ptr(), 3, &mut n, ov4) == 0
+                    && GetLastError() == 997
+            );
+            let mut total = 0;
+            for _ in 0..4096 {
+                let mut got = 0;
+                let want = (size + 3 - total).min(65536) as u32;
+                let ok = ReadFile(stream, sink.add(total), want, &mut got, ov) != 0
+                    || GetLastError() == 997
+                        && WaitForSingleObject(e, 1500) == 0
+                        && GetOverlappedResult(stream, ov, &mut got, 0) != 0;
+                total += got as usize;
+                if !ok || got == 0 || total == size + 3 {
+                    break;
+                }
+            }
+            check!(
+                "pipe-stream-order",
+                total == size + 3
+                    && core::slice::from_raw_parts(data, size)
+                        == core::slice::from_raw_parts(sink, size)
+                    && core::slice::from_raw_parts(sink.add(size), 3) == b"end"
+            );
+            check!(
+                "pipe-stream-result",
+                WaitForSingleObject(e3, 1500) == 0
+                    && GetOverlappedResult(peer, ov3, &mut n, 0) != 0
+                    && n == size as u32
+                    && WaitForSingleObject(e4, 1500) == 0
+                    && GetOverlappedResult(peer, ov4, &mut n, 0) != 0
+                    && n == 3
+            );
+        } else {
+            failures += 1
+        }
+        if !data.is_null() {
+            super::VirtualFreeEx(H::MAX, data as H, 0, 0x8000);
+        }
+        for h in [peer, stream] {
+            if h != usize::MAX {
+                CloseHandle(h);
+            }
+        }
+        CloseHandle(e3);
+        CloseHandle(e4);
         CloseHandle(e);
         CloseHandle(e2);
     }
