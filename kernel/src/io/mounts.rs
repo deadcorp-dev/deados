@@ -897,11 +897,13 @@ impl Stores {
             });
             let letter = b'D' as u16 + index as u16;
             let partition = disk.partition();
+            use crate::drivers::storage::Disk;
             let usb = matches!(
                 &disk,
-                MountDisk::Whole(crate::drivers::storage::Disk::Usb(_) | crate::drivers::storage::Disk::Ehci(_))
+                MountDisk::Whole(Disk::Usb(_) | Disk::Ehci(_))
                     | MountDisk::UsbPartition { .. }
             );
+            let removable = usb || matches!(disk, MountDisk::Whole(Disk::Sd(_)));
             if matches!(disk, MountDisk::UsbPartition { .. }) && layout.format != Format::Fat32 {
                 continue;
             }
@@ -914,7 +916,7 @@ impl Stores {
             let mut writable = disk.writable();
             let item = if self.mount_namespace
                 && (layout.fat() || matches!(layout.format, Format::Exfat | Format::Ntfs))
-                && (writable || partition.is_some() || usb)
+                && (writable || partition.is_some() || removable)
             {
                 let mounted = if layout.fat() {
                     let mut read_only = |disk, buffer, memory: &mut PhysicalMemory<'_>| {
@@ -1322,10 +1324,10 @@ impl Stores {
                     };
                     self.release_fat_loan(i, memory);
                     use crate::drivers::storage::Disk;
-                    let MountDisk::Whole(mut usb @ (Disk::Usb(_) | Disk::Ehci(_))) = disk else {
-                        unreachable!("only USB disk loans can be withdrawn");
+                    let MountDisk::Whole(mut loan @ (Disk::Usb(_) | Disk::Ehci(_) | Disk::Sd(_))) = disk else {
+                        unreachable!("only removable disk loans can be withdrawn");
                     };
-                    usb.stop().expect("retire USB loan");
+                    loan.stop().expect("retire removable disk loan");
                 }
             }
             self.offline &= !letters;
@@ -1804,7 +1806,7 @@ impl Stores {
     }
     pub(crate) fn stop_external(&mut self, index: usize) -> Result<(), Error> {
         let slot = self.external.get_mut(index).ok_or(Error::Missing)?;
-        // A whole-device read-only USB filesystem has no dirty state.
+        // A whole-device read-only filesystem has no dirty state.
         // Retire its disk loan before the host controller is stopped.
         if matches!(
             slot,

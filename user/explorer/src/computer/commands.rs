@@ -43,7 +43,7 @@ pub(super) fn menus(w: Handle) -> bool {
                     (RESTORE as usize, "&Restore"),
                     (EMPTY as usize, "Empty Recycle &Bin"),
                     (0, ""),
-                    (EJECT as usize, "E&ject USB device"),
+                    (EJECT as usize, "E&ject device"),
                     (PROPERTIES as usize, "P&roperties\tAlt+Enter"),
                     (CLOSE as usize, "&Close"),
                 ],
@@ -193,7 +193,7 @@ pub(super) unsafe fn popup(w: Handle) {
                         (RENAME, "Rena&me"),
                     ]);
                 } else {
-                    entries.push((EJECT, "E&ject USB device"));
+                    entries.push((EJECT, "E&ject device"));
                 }
             } else {
                 entries.extend([

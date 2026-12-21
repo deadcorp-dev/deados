@@ -458,7 +458,7 @@ pub(crate) unsafe fn run(
             files,
             disk,
             [d, e, f, g],
-            devices.usb.is_some() || devices.ehci.iter().any(Option::is_some),
+            devices.usb.is_some() || devices.sd.is_some() || devices.ehci.iter().any(Option::is_some),
             &mut devices.partitions,
             &mut devices.manager,
             &mut memory,
@@ -3165,6 +3165,7 @@ impl World {
         let Some(storage) = self.storage.as_mut() else {
             return 50;
         };
+        let kind = if self.devices.sd_letter(letter) { "SD" } else { "USB" };
         let status = self
             .devices
             .eject_storage(storage, self.files, letter)
@@ -3181,7 +3182,7 @@ impl World {
         );
         let _ = writeln!(
             Serial::emergency(),
-            "deados: USB eject letter={letter} status={status}"
+            "deados: {kind} eject letter={letter} status={status}"
         );
         u64::from(status)
     }

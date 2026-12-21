@@ -13,3 +13,4 @@ pub mod intel_gigabit_protocol;
 pub mod ehci_protocol;
 pub mod xhci_protocol;
 pub mod usb_storage;
+pub mod sd_protocol;

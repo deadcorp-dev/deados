@@ -311,6 +311,9 @@ impl Function {
             (0x0c, 3, 0x20) => ("USB EHCI controller", "USB"),
             (0x0c, 3, _) => ("PCI USB controller", "USB"),
             (0x0c, 5, _) => ("SMBus controller", "System"),
+            (8, 5, 1) if (self.vendor, self.device_id) == (0x197b, 0x2391) =>
+                ("JMicron Standard SD Host Controller", "System"),
+            (8, 5, _) => ("SD host controller", "System"),
             (0x08, _, _) => ("PCI system peripheral", "System"),
             (0x07, _, _) => ("PCI communications controller", "Ports"),
             _ => ("PCI device", "Unknown"),

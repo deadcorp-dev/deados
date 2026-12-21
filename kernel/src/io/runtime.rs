@@ -30,6 +30,7 @@ pub(crate) struct Devices {
     pub(crate) display: DeviceId,
     pub(crate) ehci: [Option<(DeviceId, crate::drivers::ehci::Host)>; crate::drivers::ehci::HOSTS],
     pub(crate) usb: Option<(DeviceId, crate::drivers::xhci::Host)>,
+    pub(crate) sd: Option<(DeviceId, crate::drivers::sdhci::Host)>,
     pub(crate) removable: removable::Removable,
     pub(crate) audio: Option<(DeviceId, crate::drivers::hda::Controller)>,
     pub(crate) dma: crate::drivers::hal::DmaPool,
@@ -259,6 +260,7 @@ impl Devices {
             "DEADOS\\I8042" => ("i8042 keyboard and mouse controller", "System"),
             "DEADOS\\DISK_PARTITION" => ("Disk partition (unmounted)", "Volume"),
             "DEADOS\\AHCI_SATA_DISK" => ("SATA disk", "DiskDrive"),
+            "DEADOS\\SD_MEMORY_CARD" => ("SD memory card", "DiskDrive"),
             "DEADOS\\AHCI_ATAPI" => ("SATA optical drive", "CDROM"),
             "DEADOS\\AHCI_UNKNOWN" => ("Unsupported SATA device", "Unknown"),
             "DEADOS\\ATA_PIO" => ("Primary ATA PIO controller", "hdc"),
@@ -378,6 +380,14 @@ impl Devices {
         self.partitions
             .retire(mounted_partitions, &mut self.manager);
         self.stop_ehci();
+        if let Some((id, sd)) = self.sd.take() {
+            self.manager
+                .stop(id, || {
+                    sd.stop();
+                    Ok(())
+                })
+                .expect("SD controller shutdown");
+        }
         if let Some((id, usb)) = self.usb.take() {
             self.manager
                 .stop(id, || usb.stop().map_err(|_| 0xc0000185))

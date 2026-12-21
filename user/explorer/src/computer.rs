@@ -536,7 +536,7 @@ unsafe fn eject(w: Handle, directory: Option<String>) {
             state.single().map(|row| row.path.clone())
         });
         let Some(root) = path.as_deref().and_then(|path| path.get(..3)) else {
-            gui::alert(w, "Eject", "Select a USB drive first.", MB_ICONWARNING);
+            gui::alert(w, "Eject", "Select a removable drive first.", MB_ICONWARNING);
             return;
         };
         let verb = wide("eject");
@@ -555,18 +555,18 @@ unsafe fn eject(w: Handle, directory: Option<String>) {
             gui::alert(
                 w,
                 "Safe to Remove Hardware",
-                "You can now unplug this USB storage device.",
+                "You can now remove this storage device.",
                 0,
             );
         } else {
             let message = match GetLastError() {
                 32 => {
-                    "This USB device is in use. Close files and programs on all its drives and try again."
+                    "This device is in use. Close files and programs on all its drives and try again."
                 }
-                50 => "This drive does not support USB ejection.",
-                21 => "The USB device is no longer available.",
+                50 => "This drive does not support ejection.",
+                21 => "The device is no longer available.",
                 _ => {
-                    "Could not safely eject this USB device. Check for disk errors before unplugging it."
+                    "Could not safely eject this device. Check for disk errors before removing it."
                 }
             };
             gui::alert(w, "Eject", message, MB_ICONWARNING);

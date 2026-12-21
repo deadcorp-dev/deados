@@ -5691,7 +5691,8 @@ The browser shows live logical drives, filesystem names, mount status
 and directory listings. Enter a path in the address bar or double-click
 to open subdirectories, text files or executables. Explorer
 passes a selected executable's quoted path to CreateProcessW. This also
-works on mounted [USB volumes](../docs/HARDWARE.md#usb-mass-storage).
+works on mounted [USB volumes](../docs/HARDWARE.md#usb-mass-storage)
+and [native SD cards](../docs/HARDWARE.md#native-sd-cards).
 
 The Folders pane follows navigation and loads subfolders on expansion.
 Drag the divider to resize it. The shared tree holds up to 512 items at
@@ -5837,16 +5838,16 @@ See the [writable volume limits](../docs/HARDWARE.md#writable-foreign-volumes-an
 My Computer offers Eject for the selected drive or the drive being
 browsed. SHELL32 implements the DeadOS verb `eject` through ShellExecuteExW
 for explicit drive roots with no arguments. A successful request starts
-no process. It removes all letters on the same USB device after checking
+no process. It removes all letters on the same USB device or SD card after checking
 open references and flushing writable volumes. Errors include
 ERROR_SHARING_VIOLATION for busy volumes, ERROR_NOT_SUPPORTED for fixed
 drives, ERROR_NOT_READY for a lost attachment and ERROR_IO_DEVICE on a
-failed flush. The command does not power down the port.
+failed flush. The command leaves USB ports powered and turns off native SD slot power.
 The shared Open and Save As dialogs use the same drive assignments and
 support editing the directory path. Unsupported volumes return
 ERROR_UNRECOGNIZED_VOLUME (1005).
 
-USB storage changes queue WM_DEVICECHANGE with DBT_DEVNODES_CHANGED
+USB storage and native SD changes queue WM_DEVICECHANGE with DBT_DEVNODES_CHANGED
 and a zero lParam for top-level windows. My Computer refreshes the
 current directory and returns to the drive list if the directory has
 disappeared. This path does not send per-volume or device-interface

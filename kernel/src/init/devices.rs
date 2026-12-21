@@ -1,6 +1,6 @@
 //! Enumerate the proven firmware devices and start their matched built-ins.
 use crate::drivers::{
-    ahci, bootlog, hda,
+    ahci, bootlog, hda, sdhci,
     display::Display,
     hal::DmaPool,
     input::Controller,
@@ -238,6 +238,7 @@ impl Devices {
             }
         };
         let mut usb = None;
+        let mut sd = None;
         let mut ehci = [const { None }; ehci::HOSTS];
         let ehci_usb = ehci::enabled(boot.command());
         let mut audio = None;
@@ -379,6 +380,40 @@ impl Devices {
                 let id = manager.discover_pci(record, &[]).unwrap();
                 manager.resource_failure(id).unwrap();
                 report(&manager, id);
+                continue;
+            }
+            if sd.is_none() && sdhci::matches(record, inventory.function(record)) {
+                let bytes = sdhci::BAR_BYTES;
+                let Some(pci::Bar::Memory { base, wide: false, prefetch: false }) =
+                    record.bars[0].filter(|b| matches!(b, pci::Bar::Memory { base, .. }
+                        if *base != 0 && *base % bytes == 0))
+                else {
+                    let id = manager.discover_pci(record, &[]).unwrap();
+                    manager.resource_failure(id).unwrap();
+                    report(&manager, id);
+                    continue;
+                };
+                let resource = Resource::Memory { start: base, bytes };
+                let id = manager.discover_pci(record, &[resource]).unwrap();
+                let result = manager.start_pci_class(id, registry, "sdhci", || {
+                    // SAFETY: single BSP startup and exclusive ownership of the matched BAR.
+                    unsafe {
+                        mapper.map(boot, base, bytes)
+                            .and_then(|regs| sdhci::Host::start(record, inventory.function(record), regs))
+                    }
+                    .map(Some)
+                    .map_err(|error| {
+                        let _ = writeln!(Serial::emergency(), "deados: SDHCI start failed {error}");
+                        0xc0000185
+                    })
+                });
+                if manager.device(id).unwrap().state == State::Discovered {
+                    manager.resource_failure(id).unwrap();
+                }
+                report(&manager, id);
+                if let Ok(Some(host)) = result {
+                    sd = Some((id, host));
+                }
                 continue;
             }
             if ehci_usb && let Some(index) = ehci.iter().position(Option::is_none)
@@ -679,6 +714,7 @@ impl Devices {
                 display,
                 dma,
                 usb,
+                sd,
                 ehci,
                 removable: Default::default(),
                 audio,

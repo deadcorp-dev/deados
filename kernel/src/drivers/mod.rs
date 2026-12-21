@@ -14,6 +14,7 @@ pub(crate) mod hal;
 pub(crate) mod message_irq;
 pub(crate) mod ahci;
 pub(crate) mod hda;
+pub(crate) mod sdhci;
 pub(crate) mod intel_display;
 pub(crate) mod intel_bcs;
 pub(crate) mod intel_gigabit;

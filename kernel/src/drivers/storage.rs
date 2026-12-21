@@ -166,6 +166,7 @@ pub(crate) enum Disk {
     Ahci(super::ahci::Disk),
     Usb(super::xhci::UsbDisk),
     Ehci(super::ehci::UsbDisk),
+    Sd(super::sdhci::Disk),
 }
 macro_rules! transport {
     ($this:expr, $d:ident => $call:expr) => {
@@ -174,6 +175,7 @@ macro_rules! transport {
             Disk::Ahci($d) => $call,
             Disk::Usb($d) => $call,
             Disk::Ehci($d) => $call,
+            Disk::Sd($d) => $call,
         }
     };
 }

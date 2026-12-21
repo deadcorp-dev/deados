@@ -1,9 +1,9 @@
-//! USB storage changes, serialized on the desktop BSP.
+//! USB and SD storage changes, serialized on the desktop BSP.
 //! Retire old letters and partition loans before admitting replacements.
 use super::{DEVICE_CAPACITY, DataVolume, Devices};
 use crate::{
     drivers::{
-        ehci,
+        ehci, sdhci,
         serial::Serial,
         storage::{DATA_DISKS, Disk},
         xhci,
@@ -22,24 +22,27 @@ use deados_kernel::{
     registry::Registry,
 };
 
-// Keep the original xHCI slot numbers stable. EHCI devices use separate
-// boot-only slots and never reuse an address after removal.
-const TOTAL: usize = SLOTS + ehci::HOSTS * ehci::DRIVES;
+// Keep USB slot numbers stable. Only USB bindings feed the tray icon.
+const SD_SLOT: usize = SLOTS + ehci::HOSTS * ehci::DRIVES;
+const TOTAL: usize = SD_SLOT + 1;
 
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Xhci(&'a xhci::Host, usize),
     Ehci(&'a ehci::Host, usize),
+    Sd(&'a sdhci::Host),
 }
 impl Source<'_> {
     fn open(self, connection: u64, writes: bool) -> Result<Disk, &'static str> {
         match self {
+            Self::Sd(h) => h.open(connection).map(Disk::Sd),
             Self::Xhci(h, i) => h.open(i, connection, writes).map(Disk::Usb),
             Self::Ehci(h, i) => h.open(i, connection, writes).map(Disk::Ehci),
         }
     }
     fn eject(self, connection: u64) -> Result<(), &'static str> {
         match self {
+            Self::Sd(h) => h.eject(connection),
             Self::Xhci(h, i) => h.eject(i, connection),
             Self::Ehci(h, i) => h.eject(i, connection),
         }
@@ -47,7 +50,8 @@ impl Source<'_> {
 }
 
 fn sources<'a>(
-    opening: bool,
+    now: Option<u64>,
+    sd: &'a Option<(DeviceId, sdhci::Host)>,
     usb: &'a Option<(DeviceId, xhci::Host)>,
     ehci: &'a [Option<(DeviceId, ehci::Host)>; ehci::HOSTS],
 ) -> ([u64; TOTAL], [Option<Source<'a>>; TOTAL]) {
@@ -57,7 +61,7 @@ fn sources<'a>(
         let (slots, idle) = host.connections();
         connections[..SLOTS].copy_from_slice(&slots);
         // Only opening a disk needs the control pipe. Eject invalidates the loan.
-        if idle || !opening {
+        if idle || now.is_none() {
             for (i, entry) in ready[..SLOTS].iter_mut().enumerate() {
                 *entry = Some(Source::Xhci(host, i));
             }
@@ -72,6 +76,10 @@ fn sources<'a>(
             connections[at] = address;
             ready[at] = Some(Source::Ehci(host, i));
         }
+    }
+    if let Some((_, host)) = sd {
+        connections[SD_SLOT] = host.connection(now);
+        ready[SD_SLOT] = Some(Source::Sd(host));
     }
     (connections, ready)
 }
@@ -100,9 +108,7 @@ impl Devices {
     pub(crate) fn mounted_usb_drives(&self, storage: &DataVolume) -> u32 {
         // A binding can own unrecognized media or a disconnected volume
         // retained by an open mapping. Only advertise live mounts.
-        let slots = self
-            .removable
-            .bindings
+        let slots = self.removable.bindings[..SD_SLOT]
             .iter()
             .flatten()
             .filter(|binding| binding.retry_at.is_none())
@@ -115,6 +121,12 @@ impl Devices {
             }
         }
         drives
+    }
+
+    pub(crate) fn sd_letter(&self, letter: u64) -> bool {
+        let n = letter.wrapping_sub(u64::from(b'D'));
+        n < VOLUME_SLOTS as u64
+            && self.removable.bindings[SD_SLOT].is_some_and(|b| b.letters & (1 << n) != 0)
     }
 
     pub(crate) fn eject_storage(
@@ -134,7 +146,7 @@ impl Devices {
             .enumerate()
             .find_map(|(i, b)| b.filter(|b| b.letters & (1 << n) != 0).map(|b| (i, b)))
             .ok_or(50u32)?;
-        let (connections, sources) = sources(false, &self.usb, &self.ehci);
+        let (connections, sources) = sources(None, &self.sd, &self.usb, &self.ehci);
         let source = sources[index].ok_or(21u32)?;
         if binding.retry_at.is_some() || connections[index] != binding.connection {
             return Err(21);
@@ -154,7 +166,7 @@ impl Devices {
         registry: &Registry<'static, 2>,
         now: u64,
     ) {
-        let (connections, ready) = sources(true, &self.usb, &self.ehci);
+        let (connections, ready) = sources(Some(now), &self.sd, &self.usb, &self.ehci);
         let stores = storage.store.get_mut();
         for (index, binding) in self.removable.bindings.iter_mut().enumerate() {
             let Some(old) = binding.as_mut() else {
@@ -178,20 +190,21 @@ impl Devices {
                     continue;
                 }
                 if old.partitioned {
-                    self.partitions.detach_usb(slot, &mut self.manager);
+                    self.partitions.detach_removable(slot, &mut self.manager);
                 } else {
                     assert_eq!(self.external_ids[slot].take(), Some(old.id));
                     self.manager
                         .stop(old.id, || Ok(()))
-                        .expect("stop USB disk node");
+                        .expect("stop removable disk node");
                 }
             }
             self.manager
                 .remove_child(old.id)
-                .expect("remove USB disk node");
+                .expect("remove removable disk node");
             let _ = writeln!(
                 Serial::emergency(),
-                "deados: USB storage removed slot={} letters={:#x}",
+                "deados: {} storage removed slot={} letters={:#x}",
+                if index == SD_SLOT { "SD" } else { "USB" },
                 index + 1,
                 old.letters
             );
@@ -214,19 +227,25 @@ impl Devices {
                 break;
             }
             let mut name = Identity::empty();
-            write!(name, "USBSTOR\\SLOT{:02}\\LUN0", index + 1).unwrap();
+            let (hardware, service, kind) = if index == SD_SLOT {
+                write!(name, "SD\\SLOT01").unwrap();
+                ("DEADOS\\SD_MEMORY_CARD", "sdstor", "SD")
+            } else {
+                write!(name, "USBSTOR\\SLOT{:02}\\LUN0", index + 1).unwrap();
+                ("DEADOS\\USB_BULK_DISK", "usbstor", "USB")
+            };
             let id = self
                 .manager
-                .discover(name.as_str(), "DEADOS\\USB_BULK_DISK", &[])
-                .expect("reserved USB disk node");
-            let result = self.manager.start(id, registry, "usbstor", || {
+                .discover(name.as_str(), hardware, &[])
+                .expect("reserved removable disk node");
+            let result = self.manager.start(id, registry, service, || {
                 source
                     .open(connection, self.removable.fat32_writes)
                     .map(Some)
                     .map_err(|reason| {
                         let _ = writeln!(
                             Serial::emergency(),
-                            "deados: USB storage slot={} unavailable {reason}",
+                            "deados: {kind} storage slot={} unavailable {reason}",
                             index + 1
                         );
                         0xc0000185
@@ -244,7 +263,7 @@ impl Devices {
             if let Ok(Some(disk)) = result {
                 let mut slots = [const { None }; VOLUME_SLOTS];
                 binding.disk = Some(slot);
-                binding.partitioned = self.partitions.attach_usb(
+                binding.partitioned = self.partitions.attach_removable(
                     slot,
                     disk,
                     id,

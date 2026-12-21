@@ -515,7 +515,7 @@ impl PartitionDisks {
     pub(super) fn available(&self, slot: usize) -> bool {
         self.parents[slot + 1].is_none()
     }
-    pub(super) fn attach_usb(
+    pub(super) fn attach_removable(
         &mut self,
         slot: usize,
         mut disk: Disk,
@@ -539,16 +539,16 @@ impl PartitionDisks {
     }
 
     /// The caller has already dropped all filesystem loans on this disk.
-    pub(super) fn detach_usb(&mut self, slot: usize, manager: &mut Manager<DEVICE_CAPACITY>) {
+    pub(super) fn detach_removable(&mut self, slot: usize, manager: &mut Manager<DEVICE_CAPACITY>) {
         let index = slot + 1;
         self.remove_children(index, manager);
         let Some(PhysicalDisk::External(mut disk)) = self.bank[index].borrow_mut().take() else {
             unreachable!("missing removable disk")
         };
-        let parent = self.parents[index].take().expect("USB disk owner");
+        let parent = self.parents[index].take().expect("removable disk owner");
         manager
             .stop(parent, || disk.stop().map_err(|_| 0xc0000185))
-            .expect("stop USB disk");
+            .expect("stop removable disk");
     }
 
     fn remove_children(&mut self, index: usize, manager: &mut Manager<DEVICE_CAPACITY>) {

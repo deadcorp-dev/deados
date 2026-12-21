@@ -61,8 +61,8 @@ files before proceeding. Setup does not securely erase unused sectors.
 Attach the disk before booting the ISO. Setup accepts blank and previously
 used fixed disks of at least 65 MiB with 512-byte logical sectors, including
 MBR, GPT and unrecognized layouts. Supported targets are the primary ATA
-master and writable VirtIO or AHCI data slots. USB devices, the paging
-slot and the active DOSFS system store are excluded.
+master and writable VirtIO or AHCI data slots. USB devices, native SD
+cards, the paging slot and the active DOSFS system store are excluded.
 
 After confirmation, Setup checks the capacity and compares the first,
 second and final sectors with the boot scan. It dismounts only the selected
@@ -263,6 +263,39 @@ figure 7-29 and chapters 9 and 11.
 Input reports follow [HID 1.11](https://www.usb.org/sites/default/files/hid1_11.pdf)
 sections 6.2 and 7, Appendix B and the [HID Usage Tables](https://www.usb.org/sites/default/files/hut1_5.pdf)
 Generic Desktop (0x01) and keyboard (0x07) pages.
+
+## Native SD cards
+
+DeadOS can read SD, SDHC and SDXC memory cards through one native PCI
+SD host. Insert a card before boot or while the desktop is running.
+Supported volumes appear in **My Computer** using free data letters
+from D through G. The existing partition and filesystem limits apply
+to whole cards and to MBR and GPT partitions. All native SD volumes
+stay read-only, including when booting with **W**. USB card readers
+use the separate [USB storage path](#usb-mass-storage).
+
+Select the drive and choose **Eject** to retire every volume on that
+card and turn off slot power. Close programs and files on the card
+first. Reinsert it to mount again. Unexpected removal withdraws the
+old volumes. Open references may delay replacement. A card change
+invalidates earlier disk reads even if the new card has the same size.
+The USB taskbar indicator counts USB volumes only.
+
+The driver admits the QEMU SDHCI PCI device (`1b36:0007`, subsystem
+`1af4:1100`) and experimentally the EliteBook 8460p JMicron standard
+SD host (`197b:2391`, subsystem `103c:161c`). It expects PCI class
+`080501`, a single idle 256-byte BAR0 register set, SDHCI 1.00, 2.00
+or 3.00 with a usable base clock and 3.3 V power, and working card detection.
+It leaves other JMicron functions alone. The driver uses one-bit,
+default-speed signaling up to 25 MHz and polls single-block PIO reads.
+Mount validation runs synchronously and can take time on large media.
+Reinsert after a card initialization or transfer failure. There is no
+DMA, UHS negotiation, MMC, SDIO or SDUC support.
+
+See [native SD verification](audits/sd.md) and the SD Association
+[simplified specifications](https://www.sdcard.org/downloads/pls/),
+Physical Layer 6.00 sections 4–5 and SD Host Controller 3.00 section 2
+and appendix C.
 
 ## USB mass storage
 
