@@ -362,7 +362,7 @@ pub(super) unsafe fn draw(
             Some(decl) => Some(stream::Writer::new(s, decl)?),
             None => None,
         };
-        let mut emit = |vertices: [Registers; 3], primitive_id: u32| {
+        let mut emit = |mut vertices: [Registers; 3], primitive_id: u32| {
             if let Some(writer) = &mut writer {
                 counters
                     .stream
@@ -397,6 +397,10 @@ pub(super) unsafe fn draw(
                         (_, raster.targets, raster.depth) = bind_layer(slice)?;
                         active_slice = slice;
                     }
+                }
+                // Stream output retains each vertex's original values.
+                if let Some(ps) = raster.ps {
+                    ps.inputs.apply_flat(&mut vertices);
                 }
                 match output_arity {
                     1 => raster.point(vertices[0]),
@@ -544,8 +548,12 @@ fn set_positions(
     }
 }
 
-fn interpolate(a: &Registers, b: &Registers, weight: impl Fn(usize) -> f32) -> Registers {
+fn interpolate(a: &Registers, b: &Registers, flat: u8, weight: impl Fn(usize) -> f32) -> Registers {
     core::array::from_fn(|i| {
+        // Even a zero weight can alter integer bits that encode a NaN.
+        if flat & (1 << i) != 0 {
+            return a[i];
+        }
         let t = weight(i);
         core::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j]))
     })
@@ -565,7 +573,8 @@ impl Raster<'_> {
         let linear = self.ps.map_or(0, |ps| ps.screen_linear);
         let wa = a[self.position][3];
         let wb = b[self.position][3];
-        interpolate(a, b, |i| {
+        let flat = self.ps.map_or(0, |ps| ps.inputs.flat);
+        interpolate(a, b, flat, |i| {
             // The position register still holds homogeneous coordinates.
             if i != self.position && linear & (1 << i) != 0 {
                 t * wb / (wa + t * (wb - wa))
@@ -882,7 +891,10 @@ impl Raster<'_> {
                         let center = [0, 1, 2].map(|i| e[i] as f32 * inverse[i]);
                         let mut input = ZERO;
                         for (i, reg) in input.iter_mut().enumerate() {
-                            if ps.inputs.values[i].is_some() && ps.pixel_position != Some(i) {
+                            if ps.inputs.flat & (1 << i) != 0 {
+                                *reg = v[0][i];
+                            } else if ps.inputs.values[i].is_some() && ps.pixel_position != Some(i)
+                            {
                                 let linear = ps.screen_linear & (1 << i) != 0;
                                 let [sx, sy] =
                                     ps.interpolation_point(i, [0; 2], centroids[lane], sample);

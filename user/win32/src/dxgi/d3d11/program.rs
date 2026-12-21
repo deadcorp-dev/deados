@@ -206,6 +206,7 @@ pub(super) struct Semantic {
     pub name: [u8; 32],
     pub index: u32,
     pub system: u32,
+    component: u8,
     mask: u8,
 }
 
@@ -251,6 +252,9 @@ pub(super) struct Signature {
     // semantics can share its remaining components.
     pub values: [Option<Semantic>; 4],
     packed: [[Option<Semantic>; 3]; 4],
+    // One bit per PS register containing ordinary constant-interpolation
+    // fields. Rasterizer-generated channels are written separately.
+    pub flat: u8,
     pub layer: Option<Channel>,
     pub viewport: Option<Channel>,
     // The GS reads a dedicated vPrim register. Its output and the PS
@@ -283,9 +287,22 @@ impl Signature {
 
     // Declarations can read a subset of a field. In particular FXC
     // can emit separate dcl_input_ps instructions for vN.x and vN.w.
-    fn accepts_input(&self, reg: usize, system: u32, mask: u8) -> bool {
+    fn input_field(&self, reg: usize, system: u32, mask: u8) -> Option<&Semantic> {
         self.fields(reg)
-            .any(|s| s.system == system && mask & !s.mask == 0)
+            .find(|s| s.system == system && mask & !s.mask == 0)
+    }
+
+    // The assembler and GS put the leading vertex first, including on
+    // odd strip triangles. Preserve the bits before the clipper can
+    // replace that vertex or wireframe can select a different edge.
+    pub(super) fn apply_flat(&self, vertices: &mut [Registers; 3]) {
+        let mut mask = self.flat;
+        while mask != 0 {
+            let r = mask.trailing_zeros() as usize;
+            vertices[1][r] = vertices[0][r];
+            vertices[2][r] = vertices[0][r];
+            mask &= mask - 1;
+        }
     }
 
     pub(super) fn links(&self, outputs: &Self, from_geometry: bool) -> bool {
@@ -440,7 +457,7 @@ impl Writes {
         let i = source.index as usize;
         match source.kind {
             0 => self.varying[i] & compute::components(mask, source.swizzle) != 0,
-            1 => inputs.values[i].is_some(),
+            1 => inputs.values[i].is_some() && inputs.flat & (1 << i) == 0,
             _ => false,
         }
     }
@@ -554,13 +571,14 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
         let mut name = [0; 32];
         name[..len].copy_from_slice(&text[..len]);
         name.make_ascii_uppercase();
+        let component = u8::try_from(word(data, start + 12)?).ok()?;
         let sem = Semantic {
             name,
             index: word(data, start + 4)?,
             system: word(data, start + 8)?,
+            component,
             mask: word(data, start + 20)? as u8,
         };
-        let component = word(data, start + 12)?;
         let reg = word(data, start + 16)? as usize;
         let mask = sem.mask;
         if &name[..len] == PRIMITIVE_NAME && sem.system != PRIMITIVE_ID {
@@ -639,7 +657,7 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
         } else if varying {
             // Ordinary VS/GS outputs and GS/PS inputs occupy a contiguous
             // range within one register, possibly starting above x.
-            if component != 3
+            if !matches!(component, 1..=3)
                 || !(1..=15).contains(&mask)
                 || !matches!(mask >> mask.trailing_zeros(), 1 | 3 | 7 | 15)
             {
@@ -648,9 +666,9 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
         } else if component != 3 || mask != 15 {
             return None;
         }
-        // Flat system values can share a register with one another, but
-        // cannot share the interpolation mode of a floating-point varying.
-        if *used & mask != 0 || *used != 0 && varying != result.values[reg].is_some() {
+        // FXC can pack a generated scalar beside ordinary flat fields.
+        // Their interpolation modes are checked at declaration time.
+        if *used & mask != 0 {
             return None;
         }
         *used |= mask;
@@ -845,9 +863,10 @@ impl Program {
     }
 
     // The single-sample shortcuts only interpolate perspective varyings.
-    // Flat system values must retain their exact bits through shading.
+    // Flat inputs must retain their exact bits through shading.
     pub fn perspective_inputs_only(&self) -> bool {
-        self.inputs.layer.is_none()
+        self.inputs.flat == 0
+            && self.inputs.layer.is_none()
             && self.inputs.viewport.is_none()
             && self.inputs.primitive.is_none()
             && self.inputs.front.is_none()
@@ -980,7 +999,7 @@ impl Program {
                 && !(opcode == 111 && flags == 1)
                 && !(opcode == 88 && matches!(flags & 31, 4 | 9))
                 && !(opcode == 90 && flags == 1)
-                && !(matches!(opcode, 99 | 100) && flags == 1)
+                && !(matches!(opcode, 98..=100) && flags == 1)
                 && !(opcode == 100 && (matches!(flags, 4 | 5) || model == 0x41 && flags == 7))
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
                 && !(geometry && matches!((opcode, flags), (93, 1..=3 | 6 | 7) | (92, 1 | 3 | 5)))
@@ -1129,7 +1148,8 @@ impl Program {
                         0
                     };
                     let mask = ((operand >> 4) & 15) as u8;
-                    if input[r] & mask != 0 || !program.inputs.accepts_input(r, system, mask) {
+                    program.inputs.input_field(r, system, mask)?;
+                    if input[r] & mask != 0 {
                         return None;
                     }
                     input[r] |= mask;
@@ -1171,7 +1191,7 @@ impl Program {
                     // FXC can declare only the components consumed by a dot
                     // product, even for an ordinary float4 signature.
                     if (vertex && opcode != 95)
-                        || (!vertex && (opcode != 98 || !matches!(flags, 2..=7)))
+                        || (!vertex && (opcode != 98 || !matches!(flags, 1..=7)))
                         || operand & !0xf0 != 0x101002
                         || operand & 0xf0 == 0
                     {
@@ -1179,14 +1199,18 @@ impl Program {
                     }
                     let r = args.register()?;
                     let mask = ((operand >> 4) & 15) as u8;
+                    let field = program.inputs.input_field(r, 0, mask)?;
                     if input[r] & mask != 0
                         || input[r] != 0 && (vertex || interpolation[r] != flags)
-                        || !program.inputs.accepts_input(r, 0, mask)
+                        || !vertex && field.component != 3 && flags != 1
                     {
                         return None;
                     }
                     input[r] |= mask;
                     interpolation[r] = flags;
+                    if flags == 1 {
+                        program.inputs.flat |= 1 << r;
+                    }
                     program.set_interpolation(r, flags);
                 }
                 99 if stage == 0 && flags == 1 => {
@@ -1202,9 +1226,11 @@ impl Program {
                     if r != c.reg as usize
                         || operand != (0x101002 | (u32::from(c.mask()) << 4))
                         || input[r] & c.mask() != 0
+                        || !matches!(interpolation[r], 0 | 1)
                     {
                         return None;
                     }
+                    interpolation[r] = 1;
                     input[r] |= c.mask();
                 }
                 100 if stage == 0 && matches!(flags, 4 | 5 | 7) => {
@@ -1234,9 +1260,13 @@ impl Program {
                     let operand = args.next()?;
                     let r = args.register()?;
                     let mask = program.inputs.index_mask(r, args.next()?)?;
-                    if operand != (0x101002 | (u32::from(mask) << 4)) || input[r] & mask != 0 {
+                    if operand != (0x101002 | (u32::from(mask) << 4))
+                        || input[r] & mask != 0
+                        || !matches!(interpolation[r], 0 | 1)
+                    {
                         return None;
                     }
+                    interpolation[r] = 1;
                     input[r] |= mask;
                 }
                 // Scalar outputs have no register index. The declaration

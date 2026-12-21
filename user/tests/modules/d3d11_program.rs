@@ -201,6 +201,11 @@ const CV_VERTEX: &[u8] = include_bytes!(env!("DEADOS_CV_VERTEX"));
 const CV_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_CV_GEOMETRY"));
 const CV_PIXEL: &[u8] = include_bytes!(env!("DEADOS_CV_PIXEL"));
 const CV_PARTIAL: &[u8] = include_bytes!(env!("DEADOS_CV_PARTIAL"));
+const FLAT_VERTEX: &[u8] = include_bytes!(env!("DEADOS_FLAT_VERTEX"));
+const FLAT_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_FLAT_GEOMETRY"));
+const FLAT_PIXEL: &[u8] = include_bytes!(env!("DEADOS_FLAT_PIXEL"));
+const FLAT_MIXED: &[u8] = include_bytes!(env!("DEADOS_FLAT_MIXED"));
+const FLAT_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_FLAT_SAMPLE"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -506,6 +511,11 @@ fn validate_container_and_stage() {
         (CV_GEOMETRY, 2),
         (CV_PIXEL, 0),
         (CV_PARTIAL, 0),
+        (FLAT_VERTEX, 1),
+        (FLAT_GEOMETRY, 2),
+        (FLAT_PIXEL, 0),
+        (FLAT_MIXED, 0),
+        (FLAT_SAMPLE, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -529,6 +539,122 @@ fn validate_container_and_stage() {
             }
         }
     }
+}
+
+#[test]
+fn flat_fields_keep_integer_words_through_geometry_and_pixel_shading() {
+    let vs = Program::parse_for_level(FLAT_VERTEX, 1, 0xa000).unwrap();
+    let gs = Program::parse_for_level(FLAT_GEOMETRY, 2, 0xa000).unwrap();
+    let ps = Program::parse_for_level(FLAT_PIXEL, 0, 0xa000).unwrap();
+    let mixed = Program::parse_for_level(FLAT_MIXED, 0, 0xa000).unwrap();
+    assert!(gs.inputs.links(&vs.outputs, false));
+    assert!(ps.inputs.links(&gs.outputs, true));
+    assert!(mixed.inputs.links(&vs.outputs, false));
+    assert!(!mixed.inputs.links(&gs.outputs, true));
+    assert!(!ps.perspective_inputs_only());
+    let triangle = [0, 1, 2].map(|id| {
+        let v = vs.run(&vs.vertex_inputs(id, 0), &ZERO);
+        assert_eq!(v[1][0].to_bits(), 0x7fc00101 + id);
+        assert_eq!(v[1][1].to_bits() as i32, -2 - id as i32);
+        assert_eq!(v[1][2], 7. + id as f32);
+        v
+    });
+    let mut draws = 0;
+    gs.run_geometry(
+        &triangle,
+        0,
+        &ZERO,
+        &[],
+        |_, _| unreachable!(),
+        |out| {
+            draws += 1;
+            for (i, v) in out.iter().enumerate() {
+                let id = ((i + 1) % 3) as u32;
+                assert_eq!(v[1][0].to_bits(), 0x7fc00101 + id);
+                assert_eq!(v[1][1].to_bits() as i32, -6 - id as i32);
+                assert!((ps.run(v, &ZERO)[0][2] * 255. - (17 + 6 * id) as f32).abs() < 0.00001);
+            }
+            Some(())
+        },
+    )
+    .unwrap();
+    assert_eq!(draws, 1);
+}
+
+#[test]
+fn flat_fields_share_a_register_with_a_rasterizer_generated_id() {
+    let ps = Program::parse(FLAT_MIXED, 0).unwrap();
+    let id = ps.inputs.primitive.unwrap();
+    assert_eq!((id.reg, id.lane), (1, 3));
+    let mut quad = [ZERO; 4];
+    for (i, v) in quad.iter_mut().enumerate() {
+        v[1] = [
+            f32::from_bits(0x7fc00101),
+            f32::from_bits((-2i32) as u32),
+            7.,
+            0.,
+        ];
+        v[2][0] = i as f32;
+    }
+    id.broadcast(&mut quad, 2);
+    let out = ps.run_quad(&quad, &ZERO, |_, _| unreachable!());
+    for (i, p) in out.iter().enumerate() {
+        assert!((p[0][2] * 255. - (77 + i) as f32).abs() < 0.00001);
+    }
+    assert!(Program::parse_for_level(FLAT_SAMPLE, 0, 0xa000).is_none());
+    assert!(Program::parse(FLAT_SAMPLE, 0).unwrap().sample_frequency());
+}
+
+#[test]
+fn flat_replication_preserves_bit_patterns_and_smooth_neighbors() {
+    let ps = Program::parse(FLAT_MIXED, 0).unwrap();
+    assert_eq!(ps.inputs.flat, 1 << 1);
+    let mut triangle = [ZERO; 3];
+    let words = [0x7f800001, u32::MAX, 0x80000000, 0];
+    triangle[0][1] = words.map(f32::from_bits);
+    for (i, v) in triangle.iter_mut().enumerate() {
+        v[0][0] = i as f32;
+        v[2][0] = i as f32 + 2.;
+    }
+    ps.inputs.apply_flat(&mut triangle);
+    for (i, v) in triangle.iter().enumerate() {
+        assert_eq!(v[1].map(f32::to_bits), words);
+        assert_eq!(v[0][0], i as f32);
+        assert_eq!(v[2][0], i as f32 + 2.);
+    }
+}
+
+#[test]
+fn flat_fields_require_matching_component_types_and_register_modes() {
+    let vs = Program::parse(FLAT_VERTEX, 1).unwrap();
+    let changed = change_word(FLAT_PIXEL, &[0, 0, 1, 1, 0x101], 2, 2);
+    assert!(
+        !Program::parse(&changed, 0)
+            .unwrap()
+            .inputs
+            .links(&vs.outputs, false)
+    );
+    let bad = change_word(FLAT_VERTEX, &[0, 0, 2, 1, 0xd02], 2, 4);
+    assert!(Program::parse(&bad, 1).is_none());
+    let mut linear = FLAT_PIXEL.to_vec();
+    for operand in [0x101012, 0x101022, 0x101042] {
+        linear = change_word(&linear, &[0x3000862, operand, 1], 0, 0x3001062);
+        assert!(Program::parse(&linear, 0).is_none());
+    }
+    // Both integer signatures converted to float can use linear interpolation.
+    let float = change_word(&linear, &[0, 0, 1, 1, 0x101], 2, 3);
+    assert!(Program::parse(&float, 0).is_none());
+    let float = change_word(&float, &[0, 0, 2, 1, 0x202], 2, 3);
+    assert!(Program::parse(&float, 0).is_some());
+
+    // The same float fields must remain flat beside SV_PrimitiveID.
+    let mut mixed = change_word(FLAT_MIXED, &[0, 0, 1, 1, 0x101], 2, 3);
+    mixed = change_word(&mixed, &[0, 0, 2, 1, 0x202], 2, 3);
+    assert!(Program::parse(&mixed, 0).is_some());
+    for operand in [0x101012, 0x101022, 0x101042] {
+        mixed = change_word(&mixed, &[0x3000862, operand, 1], 0, 0x3001062);
+    }
+    assert!(Program::parse(&mixed, 0).is_none());
 }
 
 #[test]
@@ -1531,11 +1657,15 @@ fn centroid_location_and_perspective_are_independent() {
 }
 
 #[test]
-fn reject_invalid_centroid_declarations() {
+fn distinguish_flat_and_invalid_centroid_declarations() {
     let decl = &[0x03001862, 0x1010f2, 1];
+    let flat = change_word(CENTROID_COLOR, decl, 0, 0x03000862);
+    let ps = Program::parse(&flat, 0).unwrap();
+    assert_eq!(ps.inputs.flat, 1 << 1);
+    assert_eq!(ps.centroid_varyings, 0);
+    assert!(!ps.perspective_inputs_only());
     for changed in [
         change_word(CENTROID_COLOR, decl, 0, 0x03000062),
-        change_word(CENTROID_COLOR, decl, 0, 0x03000862),
         change_word(CENTROID_COLOR, decl, 0, 0x03003062),
         change_word(CENTROID_COLOR, decl, 0, 0x03003862),
         change_word(CENTROID_COLOR, decl, 1, 0x101012),

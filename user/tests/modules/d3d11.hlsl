@@ -1641,3 +1641,45 @@ float4 cvPixel(Compact v) : SV_Target {
 float4 cvPartial(Compact v) : SV_Target {
     return float4(0,0,(v.weight+v.shift.y+v.uv.x)/256,1);
 }
+
+struct FlatFields {
+    float4 position : SV_Position;
+    nointerpolation uint code : CODE;
+    nointerpolation int delta : DELTA;
+    nointerpolation float gain : GAIN;
+    float coord : COORD;
+};
+
+FlatFields flatVertex(float4 position : POSITION, uint id : SV_VertexID) {
+    FlatFields o;
+    o.position=position*scale+offset;
+    o.code=0x7fc00101u+id;
+    o.delta=-2-int(id);
+    o.gain=7+float(id);
+    o.coord=position.x*32-2.5;
+    return o;
+}
+
+[maxvertexcount(3)]
+void flatGeometry(triangle FlatFields p[3],inout TriangleStream<FlatFields> stream) {
+    [unroll] for (uint i=0;i<3;++i) {
+        FlatFields o=p[(i+1)%3];
+        o.delta-=4;
+        stream.Append(o);
+    }
+}
+
+float4 flatPixel(FlatFields v) : SV_Target {
+    float blue=float(v.code^0x7fc00100u)*4-float(v.delta)+v.gain;
+    return float4(0,0,blue/255,1);
+}
+
+float4 flatMixed(FlatFields v, uint id : SV_PrimitiveID) : SV_Target {
+    float blue=float(v.code^0x7fc00100u)*4-float(v.delta)+v.gain+v.coord+float(id)*32;
+    return float4(0,0,blue/255,1);
+}
+
+float4 flatSample(FlatFields v, uint i : SV_SampleIndex) : SV_Target {
+    float blue=float(v.code^0x7fc00100u)*4-float(v.delta)+v.gain+float(i)*32;
+    return float4(0,0,blue/255,1);
+}

@@ -4911,14 +4911,22 @@ up to four registers per file, one constant buffer at b0 per stage and
 32 instructions. All three stages support up to 32 scalar or vector
 immediate operands and masked writes to temporaries and outputs.
 
-Vertex and geometry outputs can pass [packed floating-point varyings](../docs/audits/d3d11.md#packed-floating-point-varyings)
-to the next shader stage. Each scalar or vector occupies one to four
-consecutive components of one register. The semantic name, index,
-register and component mask must match across stages. Declarations may
-read just part of an input. Fields sharing a pixel input register must
-use the same interpolation mode. Ordinary integer varyings remain
-unsupported. Vertex input elements still use separate registers and
-pixel color outputs still require float4.
+Vertex and geometry outputs can pass [packed fields](../docs/audits/d3d11.md#packed-floating-point-varyings)
+of type FLOAT32, UINT32 or SINT32 to the next shader stage. Each scalar
+or vector occupies one to four consecutive components of one register.
+The semantic name, index, component type, register and component mask
+must match across stages. Declarations may read just part of an input.
+Vertex input elements still use separate registers and pixel color
+outputs still require float4.
+
+Integer pixel inputs require [constant interpolation](../docs/audits/d3d11.md#flat-shader-inputs)
+(`nointerpolation`). Floating-point fields also support this mode.
+All declared components of a pixel input register use one interpolation
+mode, including any packed system values. Every pixel and sample gets
+the exact bits of the primitive's first non-adjacent vertex, even if
+clipping removes that vertex. With a geometry shader the order is the
+emitted order. The three edges of a wireframe triangle share its leading
+vertex. Stream output retains each vertex's individual values.
 
 The [graphics arithmetic instructions](../docs/audits/d3d11.md#geometry-shader-arithmetic)
 MOV, ADD, MUL, MAD and DIV accept negation, absolute value and negated

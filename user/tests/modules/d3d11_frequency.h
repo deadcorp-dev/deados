@@ -24,6 +24,7 @@ static void ten(ID3D10Device *d,bool newer) {
     vertex_formats::ten(d,newer);
     typed_buffers::ten(d);
     compact_varyings::ten(d);
+    flat_fields::ten(d,newer);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
@@ -215,6 +216,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                     geometry_math::multisample(d,draw,read);
                     if (testFace) faces.multisample(d,c,draw,read);
                     if (primitiveSample) primitive_id::multisample(c,primitiveSample,draw,read);
+                    flat_fields::multisample(d,c,draw,read);
                     if (mask) {
                         setMask(14);
                         draw(mask,0,7);
