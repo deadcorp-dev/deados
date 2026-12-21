@@ -332,11 +332,13 @@ pub(super) struct ShaderOutputs<const N: usize> {
     pub registers: [Registers; N],
     pub coverage: [u32; N],
     pub depth: [f32; N],
+    pub discarded: [bool; N],
 }
 
 #[derive(Clone, Copy, Default)]
 struct Instruction {
     op: u8,
+    test_nonzero: bool,
     destination: Destination,
     mask: u8,
     index: u8,
@@ -362,6 +364,7 @@ impl Default for SampleCounts {
 pub(super) struct Program {
     pub inputs: Signature,
     pub outputs: Signature,
+    pub may_discard: bool,
     // A bit per input register. Perspective correction is independent
     // of the evaluation point (center, centroid or sample).
     pub sample_varyings: u8,
@@ -556,6 +559,50 @@ impl<'a> Tokens<'a> {
         let i = self.next()? as usize;
         (i < 4).then_some(i)
     }
+
+    // DISCARD and scalar texture operands select exactly one component.
+    fn scalar_source(
+        &mut self,
+        input: &[u8; 4],
+        temps: &[u8],
+        constants: usize,
+        literals: &mut [Vector],
+        count: &mut usize,
+    ) -> Option<Source> {
+        let token = self.next()?;
+        let component = ((token >> 4) & 3) as u8;
+        let (kind, index) = match token & !0x30 {
+            0x4001 if token == 0x4001 => {
+                let i = *count;
+                *literals.get_mut(i)? = [f32::from_bits(self.next()?); 4];
+                *count += 1;
+                (6, i)
+            }
+            0x20800a if self.next()? == 0 => {
+                let i = self.register()?;
+                if i >= constants {
+                    return None;
+                }
+                (2, i)
+            }
+            0x10000a | 0x10100a => {
+                let i = self.register()?;
+                let is_input = token & 0x1000 != 0;
+                let initialized = if is_input { input[i] } else { *temps.get(i)? };
+                if initialized & (1 << component) == 0 {
+                    return None;
+                }
+                (u8::from(is_input), i)
+            }
+            _ => return None,
+        };
+        Some(Source {
+            kind,
+            index: index as u8,
+            swizzle: component,
+            negate: false,
+        })
+    }
 }
 
 fn container(
@@ -684,12 +731,6 @@ impl Program {
                 .iter()
                 .position(|s| s.is_some_and(|s| s.system == 1))?;
         } else {
-            if !program.outputs.coverage
-                && !program.outputs.depth
-                && program.outputs.values.iter().all(Option::is_none)
-            {
-                return None;
-            }
             for (reg, entry) in program.outputs.values.iter().enumerate() {
                 if let Some(s) = entry {
                     if s.name.split(|b| *b == 0).next()? != b"SV_TARGET"
@@ -723,6 +764,7 @@ impl Program {
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
             if flags != 0
+                && !(opcode == 13 && flags == 0x80)
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
                 && !(opcode == 88 && matches!(flags & 31, 4 | 9))
@@ -968,10 +1010,31 @@ impl Program {
                     }
                     output[r] |= mask;
                 }
+                13 if stage == 0 => {
+                    let instr = program.code.get_mut(program.length)?;
+                    instr.op = 13;
+                    instr.test_nonzero = flags != 0;
+                    instr.src[0] = args.scalar_source(
+                        &input,
+                        &initialized[..temps],
+                        program.constants,
+                        &mut program.literals,
+                        &mut literals,
+                    )?;
+                    program.may_discard = true;
+                    program.length += 1;
+                }
                 62 => {
                     // RET must terminate a straight-line program.
+                    // A discard-only PS can control depth and stencil
+                    // without declaring any output register.
                     if n != 1
                         || !stream.0.is_empty()
+                        || stage == 0
+                            && !program.may_discard
+                            && !program.outputs.coverage
+                            && !program.outputs.depth
+                            && required == [0; 4]
                         || geometry && emitted == 0
                         || !geometry && written != required
                         || coverage_written != program.outputs.coverage
@@ -999,20 +1062,26 @@ impl Program {
                 | 11
                 | 12
                 | 14
+                | 29
                 | 41
                 | 43
                 | 45
                 | 46
+                | 49
                 | 50
                 | 54
                 | 55
                 | 56
+                | 59
+                | 60
                 | 61
                 | 69..=74
                 | 85
                 | 86
                 | 111 => {
-                    if stage != 0 && matches!(opcode, 11 | 12 | 69 | 70 | 73 | 74) {
+                    if stage != 0
+                        && matches!(opcode, 11 | 12 | 29 | 49 | 59 | 60 | 69 | 70 | 73 | 74)
+                    {
                         return None;
                     }
                     if geometry
@@ -1060,7 +1129,7 @@ impl Program {
                     instr.offset = offset;
                     let sources = match opcode {
                         111 => 0,
-                        11 | 12 | 43 | 45 | 54 | 61 | 69..=72 | 74 | 86 => 1,
+                        11 | 12 | 43 | 45 | 54 | 59 | 61 | 69..=72 | 74 | 86 => 1,
                         50 | 55 | 73 => 3,
                         _ => 2,
                     };
@@ -1125,7 +1194,8 @@ impl Program {
                         }
                         if operand & 0x80000000 != 0 {
                             if geometry
-                                || !(matches!(opcode, 0 | 50 | 54 | 56) || opcode == 55 && i != 0)
+                                || !(matches!(opcode, 0 | 29 | 49 | 50 | 54 | 56)
+                                    || opcode == 55 && i != 0)
                                 || args.next()? != 0x41
                             {
                                 return None;
@@ -1150,7 +1220,7 @@ impl Program {
                             || destination == Destination::Depth
                             || matches!(opcode, 14 | 46 | 61)
                             || stage == 0
-                                && matches!(opcode, 1 | 41 | 43 | 45 | 54..=56 | 69..=74 | 85))
+                                && matches!(opcode, 0 | 1 | 29 | 41 | 43 | 45 | 49 | 54..=56 | 59 | 60 | 69..=74 | 85))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let literal = program.literals.get_mut(literals)?;
@@ -1267,44 +1337,13 @@ impl Program {
                     if matches!(opcode, 70..=72 | 74) {
                         // The comparison reference, explicit LOD and bias
                         // all use a scalar following the two bindings.
-                        let token = args.next()?;
-                        let component = ((token >> 4) & 3) as u8;
-                        let (kind, index) = match token & !0x30 {
-                            0x4001 if token == 0x4001 => {
-                                *program.literals.get_mut(literals)? =
-                                    [f32::from_bits(args.next()?); 4];
-                                literals += 1;
-                                (6, literals - 1)
-                            }
-                            0x20800a if args.next()? == 0 => {
-                                let i = args.register()?;
-                                if i >= program.constants {
-                                    return None;
-                                }
-                                (2, i)
-                            }
-                            0x10000a => {
-                                let i = args.register()?;
-                                if i >= temps || initialized[i] & (1 << component) == 0 {
-                                    return None;
-                                }
-                                (0, i)
-                            }
-                            0x10100a => {
-                                let i = args.register()?;
-                                if input[i] & (1 << component) == 0 {
-                                    return None;
-                                }
-                                (1, i)
-                            }
-                            _ => return None,
-                        };
-                        instr.src[1] = Source {
-                            kind,
-                            index: index as u8,
-                            swizzle: component,
-                            negate: false,
-                        };
+                        instr.src[1] = args.scalar_source(
+                            &input,
+                            &initialized[..temps],
+                            program.constants,
+                            &mut program.literals,
+                            &mut literals,
+                        )?;
                     }
                     match destination {
                         Destination::Coverage => coverage_written = true,
@@ -1388,7 +1427,8 @@ impl Program {
     /// the pre-write register until all sources have been read.
     pub fn pixel_expression(&self, constants: &Registers) -> Option<deados_softgl::PixelExpr> {
         use deados_softgl::{PixelExpr, PixelOp};
-        if self.outputs.coverage
+        if self.may_discard
+            || self.outputs.coverage
             || self.outputs.depth
             || self.outputs.values[1..].iter().any(Option::is_some)
         {
@@ -1613,6 +1653,7 @@ impl Program {
         let mut outputs = [ZERO; N];
         let mut coverage = [u32::MAX; N];
         let mut depth = [0.; N];
+        let mut discarded = [false; N];
         for (pc, instr) in self.code[..self.length].iter().enumerate() {
             let op = instr.op;
             if matches!(op, 9 | 19 | 20) {
@@ -1631,7 +1672,10 @@ impl Program {
 
             // Fast vector arithmetic / move paths: hoist op dispatch outside pixel & lane loops
             // and write in-place since non-derivative ops only read this pixel's registers.
-            if matches!(op, 0 | 1 | 14 | 41 | 43 | 50 | 54..=56 | 85 | 86) {
+            if matches!(
+                op,
+                0 | 1 | 14 | 29 | 41 | 43 | 49 | 50 | 54..=56 | 59 | 60 | 85 | 86
+            ) {
                 let const_a = match a.kind {
                     2 => Some(apply_source(constants[a.index as usize], a)),
                     6 => Some(apply_source(self.literals[a.index as usize], a)),
@@ -1681,6 +1725,29 @@ impl Program {
                         50 => vmad(load(a, const_a), load(b, const_b), load(c, const_c)),
                         14 => vdiv(load(a, const_a), load(b, const_b)),
                         1 => vand(load(a, const_a), load(b, const_b)),
+                        29 | 49 => {
+                            // GE and LT flush subnormal inputs. Both
+                            // comparisons are false for unordered operands.
+                            let flush = |v: f32| if v.is_subnormal() { 0. } else { v };
+                            let left = load(a, const_a).map(flush);
+                            let right = load(b, const_b).map(flush);
+                            core::array::from_fn(|i| {
+                                let pass = if op == 29 {
+                                    left[i] >= right[i]
+                                } else {
+                                    left[i] < right[i]
+                                };
+                                f32::from_bits(if pass { u32::MAX } else { 0 })
+                            })
+                        }
+                        59 => load(a, const_a).map(|v| f32::from_bits(!v.to_bits())),
+                        60 => {
+                            let left = load(a, const_a);
+                            let right = load(b, const_b);
+                            core::array::from_fn(|i| {
+                                f32::from_bits(left[i].to_bits() | right[i].to_bits())
+                            })
+                        }
                         41 | 85 => {
                             let va = load(a, const_a);
                             let sh = load(b, const_b)[0].to_bits();
@@ -1739,6 +1806,14 @@ impl Program {
                 if s.negate { -v } else { v }
             };
 
+            if op == 13 {
+                // Discard suppresses all output, but the lane still
+                // executes so its neighbors can take derivatives.
+                for (pixel, killed) in discarded.iter_mut().enumerate() {
+                    *killed |= (read_lane(pixel, a, 0).to_bits() != 0) == instr.test_nonzero;
+                }
+                continue;
+            }
             if matches!(op, 11 | 12) {
                 // DERIV_RTX and DERIV_RTY share one difference per quad.
                 let neighbor = if op == 11 { 1 } else { 2 };
@@ -1838,6 +1913,7 @@ impl Program {
             registers: outputs,
             coverage,
             depth,
+            discarded,
         }
     }
 }

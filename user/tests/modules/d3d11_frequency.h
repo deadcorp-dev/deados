@@ -7,6 +7,7 @@ static void ten(ID3D10Device *d,bool newer) {
     facing::ten(d,newer);
     primitive_id::ten(d);
     depth_output::ten(d,newer);
+    cutout::ten(d,newer);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
@@ -89,6 +90,8 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
     check("primid_sample",shader(primitiveSample_code,sizeof(primitiveSample_code),&primitiveSample));
     depth_output::Shaders depths;
     bool testDepth=depths.init(shader);
+    cutout::Shaders cutouts;
+    bool testDiscard=cutouts.init(shader);
     if (ok) {
         c->IASetVertexBuffers(0,1,&vb,&sz,&zero);
         c->PSSetConstantBuffers(0,1,&cb);
@@ -96,6 +99,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         if (testFace) faces.single(d,c,view,dst,back);
         primitive_id::single(d,c,view,dst,back);
         if (testDepth) depths.single(d,c,view,dst,back,cb);
+        if (testDiscard) cutouts.single(d,c,view,dst,back,cb);
         c->PSSetShader(id,nullptr,0);
         c->ClearRenderTargetView(view,samples::black);
         c->Draw(3,0);
@@ -266,6 +270,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                         d->CreateDepthStencilView(z,nullptr,&ds)==S_OK && ds)) {
                         if (testPosition) positions.bias(d,c,rt,ds,read);
                         if (testDepth) depths.multisample(c,rt,ds,cb,state,id,read);
+                        if (testDiscard) cutouts.multisample(c,rt,ds,cb,id,read);
                         c->OMSetRenderTargets(1,&rt,ds);
                         c->ClearRenderTargetView(rt,samples::black);
                         c->ClearDepthStencilView(ds,D3D11_CLEAR_DEPTH,1,0);

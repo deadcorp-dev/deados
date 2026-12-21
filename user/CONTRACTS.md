@@ -4836,8 +4836,10 @@ operands of MOVC. Both stages allow masked temporary and output
 writes. All declared components of each output must be written
 before RET. Both stages support AND, scalar-count ISHL and USHR,
 and up to 32 scalar or vector immediate operands.
-The pixel stage supports DERIV_RTX, DERIV_RTY,
-LD, SAMPLE, SAMPLE_L, SAMPLE_D and SAMPLE_B. The geometry stage reads
+The pixel stage supports DERIV_RTX, DERIV_RTY, LD, SAMPLE, SAMPLE_L,
+SAMPLE_D and SAMPLE_B. Pixel shader LT and GE accept source negation,
+flush subnormal operands to zero and return false for unordered inputs.
+NOT and OR operate on raw 32-bit components. The geometry stage reads
 triangles and emits triangle strips with EMIT, CUT and EMITTHENCUT. It
 requires a declared maximum of 1 to 12 vertices and complete output writes
 before each emission. MOV accepts scalar and vector literals. Register
@@ -5072,6 +5074,14 @@ mask still applies. At pixel frequency one value applies to all covered
 samples. Sample-frequency invocations can supply distinct depths.
 Coverage and the resulting depth and stencil tests determine occlusion.
 Conservative depth outputs remain unsupported.
+
+Pixel shaders support [DISCARD](../docs/audits/d3d11.md#pixel-shader-discard)
+with a scalar zero or nonzero bit test, including shaders that declare
+no outputs. Any matching test suppresses all color, depth, stencil and
+occlusion changes for that invocation. The lane continues executing
+to supply derivatives to adjacent pixels. At sample frequency the
+discard affects only the current sample. This supports scalar and
+vector HLSL `clip()` within the straight-line instruction subset.
 
 The [SV_IsFrontFace pixel input](../docs/audits/d3d11.md#pixel-shader-facing)
 is an unsigned scalar with all bits set for a front face and zero

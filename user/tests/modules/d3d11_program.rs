@@ -54,6 +54,15 @@ const COLOR_DEPTH: &[u8] = include_bytes!(env!("DEADOS_COLOR_DEPTH"));
 const RAMP_DEPTH: &[u8] = include_bytes!(env!("DEADOS_RAMP_DEPTH"));
 const SAMPLE_DEPTH: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_DEPTH"));
 const MASKED_DEPTH: &[u8] = include_bytes!(env!("DEADOS_MASKED_DEPTH"));
+const ALPHA_CLIP: &[u8] = include_bytes!(env!("DEADOS_ALPHA_CLIP"));
+const VECTOR_CLIP: &[u8] = include_bytes!(env!("DEADOS_VECTOR_CLIP"));
+const DISCARD_FACE: &[u8] = include_bytes!(env!("DEADOS_DISCARD_FACE"));
+const DISCARD_ONLY: &[u8] = include_bytes!(env!("DEADOS_DISCARD_ONLY"));
+const DISCARD_GRADIENT: &[u8] = include_bytes!(env!("DEADOS_DISCARD_GRADIENT"));
+const DISCARD_ALL: &[u8] = include_bytes!(env!("DEADOS_DISCARD_ALL"));
+const DISCARD_ZERO: &[u8] = include_bytes!(env!("DEADOS_DISCARD_ZERO"));
+const DISCARD_GE: &[u8] = include_bytes!(env!("DEADOS_DISCARD_GE"));
+const DISCARD_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_DISCARD_SAMPLE"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -214,6 +223,15 @@ fn validate_container_and_stage() {
         (RAMP_DEPTH, 0),
         (SAMPLE_DEPTH, 0),
         (MASKED_DEPTH, 0),
+        (ALPHA_CLIP, 0),
+        (VECTOR_CLIP, 0),
+        (DISCARD_FACE, 0),
+        (DISCARD_ONLY, 0),
+        (DISCARD_GRADIENT, 0),
+        (DISCARD_ALL, 0),
+        (DISCARD_ZERO, 0),
+        (DISCARD_GE, 0),
+        (DISCARD_SAMPLE, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1089,6 +1107,105 @@ fn reject_inconsistent_sample_declarations() {
         change_word(SAMPLE_NUMBER, &[0x41, 0x21], 0, 0x40),
         change_word(SAMPLE_COLOR, &[0x41, 15], 0, 0x40),
         change_word(SAMPLE_COLOR, &[0x03003062, 0x1010f2, 1], 0, 0x03004062),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
+}
+
+#[test]
+fn discard_uses_raw_scalar_bits_and_keeps_helper_lanes() {
+    let ps = Program::parse_for_level(DISCARD_ZERO, 0, 0xa000).unwrap();
+    assert!(ps.may_discard && ps.pixel_expression(&ZERO).is_none());
+    let mut cb = ZERO;
+    for bits in [0, 1, 0x80000000, u32::MAX] {
+        cb[0][0] = f32::from_bits(bits);
+        let out = ps.run_sampled_quad(&[ZERO; 4], &cb, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(out.discarded, [bits == 0; 4]);
+    }
+    let ps = Program::parse(DISCARD_ALL, 0).unwrap();
+    let out = ps.run_sampled_quad(&[ZERO; 4], &ZERO, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.discarded, [true; 4]);
+
+    // Both clips reject the lower left. Only the first rejects the upper
+    // left, which must still supply X and Y derivatives to the quad.
+    let mut input = [ZERO; 4];
+    for (i, lane) in input.iter_mut().enumerate() {
+        lane[0] = [10.5 + (i % 2) as f32, 13.5 + (i / 2) as f32, 0., 1.];
+    }
+    let ps = Program::parse(DISCARD_GRADIENT, 0).unwrap();
+    let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.discarded, [true, false, true, true]);
+    assert_eq!(out.registers[1][0], [1., 1., 0., 1.]);
+    let ps = Program::parse(DISCARD_ONLY, 0).unwrap();
+    assert!(ps.may_discard && ps.outputs.values == [None; 4]);
+}
+
+#[test]
+fn clip_rejects_negative_components_and_preserves_cutoff_equality() {
+    let mut input = [ZERO; 4];
+    let mut cb = ZERO;
+    cb[0] = [0.5, 0.5, 0., 0.];
+    let ps = Program::parse(ALPHA_CLIP, 0).unwrap();
+    let alpha = [0., 0.5, 1., f32::NAN];
+    let out = ps.run_sampled_quad(
+        &input,
+        &cb,
+        |_, _| unreachable!(),
+        |_, lane| Some([1., 0., 0., alpha[lane]]),
+    );
+    assert_eq!(out.discarded, [true, false, false, false]);
+    assert_eq!(out.registers[1][0], [1., 0., 0., 0.5]);
+    let ps = Program::parse(VECTOR_CLIP, 0).unwrap();
+    input[0][1] = [0.25, 1., 0., 0.];
+    input[1][1] = [1., 0.25, 0., 0.];
+    input[2][1] = [0.5; 4];
+    input[3][1] = [f32::NAN, 1., 0., 0.];
+    let out = ps.run_sampled_quad(&input, &cb, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.discarded, [true, true, false, false]);
+    let ps = Program::parse(DISCARD_GE, 0).unwrap();
+    cb[0][1] = 0.;
+    for (i, x) in [-1., -0., f32::from_bits(0x80000001), f32::NAN]
+        .into_iter()
+        .enumerate()
+    {
+        input[i][1][0] = x;
+    }
+    let out = ps.run_sampled_quad(&input, &cb, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.discarded, [false, true, true, false]);
+}
+
+#[test]
+fn discard_is_independent_of_sample_depth_and_coverage() {
+    assert!(Program::parse_for_level(DISCARD_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(DISCARD_SAMPLE, 0).unwrap();
+    assert!(ps.may_discard && ps.sample_frequency() && ps.outputs.coverage && ps.outputs.depth);
+    let mut cb = ZERO;
+    cb[0] = [0.125, 0., 0., f32::from_bits(15)];
+    let mut input = [ZERO; 4];
+    for i in 0..4 {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let out = ps.run_sampled_quad(&input, &cb, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(out.discarded, [i & 1 != 0; 4]);
+        assert_eq!(out.depth, [0.125; 4]);
+        assert_eq!(out.coverage, [15; 4]);
+    }
+}
+
+#[test]
+fn reject_invalid_discard_flags_and_sources() {
+    let scalar = &[0x0304000d, 0x10000a, 0];
+    let constant = &[0x0400000d, 0x20800a, 0, 0];
+    for changed in [
+        change_word(DISCARD_ONLY, scalar, 0, 0x0300080d),
+        change_word(DISCARD_ONLY, scalar, 0, 0x0404000d),
+        change_word(DISCARD_ONLY, scalar, 1, 0x100006),
+        change_word(DISCARD_ONLY, scalar, 1, 0x10001a),
+        change_word(DISCARD_ONLY, scalar, 1, 0x10101a),
+        change_word(DISCARD_ONLY, scalar, 2, 1),
+        change_word(DISCARD_ZERO, constant, 1, 0x208e46),
+        change_word(DISCARD_ZERO, constant, 2, 1),
+        change_word(DISCARD_ZERO, constant, 3, 1),
+        change_word(DISCARD_ALL, &[0x0304000d, 0x4001], 1, 0x4002),
     ] {
         assert!(Program::parse(&changed, 0).is_none());
     }

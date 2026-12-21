@@ -89,6 +89,8 @@ Gen6 tiles.
    instance resets, geometry shader outputs and per-sample reads.
    [Pixel shader depth checks](audits/d3d11.md#pixel-shader-depth-output)
    cover depth-only draws, stencil updates and multisample visibility.
+   [Discard checks](audits/d3d11.md#pixel-shader-discard) cover alpha
+   cutouts, helper pixels, depth-only passes and sample masks.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

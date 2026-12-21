@@ -253,10 +253,11 @@ pub(super) unsafe fn draw(
             // FL 10.0 can disable triangle multisampling. At FL 10.1
             // the line mode no longer changes triangle coverage.
             let center = (*vertex_shader.device).level == 0xa000 && rules.multisample == 0;
-            // Shader depth can turn an early rejection into a pass. Defer
-            // depth, stencil and occlusion until all shader outputs are known.
+            // Discard, depth and coverage can all change the surviving
+            // samples. Defer depth, stencil and occlusion in these cases.
             let late_tests = ps.is_some_and(|p| {
-                p.outputs.depth
+                p.may_discard
+                    || p.outputs.depth
                     || p.outputs.coverage
                     || (s.output.blend.alpha_to_coverage() && p.outputs.values[0].is_some())
             });
@@ -891,6 +892,9 @@ impl Raster<'_> {
         );
         for (lane, (hit, colors)) in covered.into_iter().zip(results.registers).enumerate() {
             let Some(mut hit) = hit else { continue };
+            if results.discarded[lane] {
+                continue;
+            }
             if self.pending.is_some() {
                 let alpha = ps.outputs.values[0].map(|_| colors[0][3]);
                 let mask = ps.outputs.coverage.then_some(results.coverage[lane]);

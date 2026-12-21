@@ -217,6 +217,57 @@ float4 maskedDepth(out float z : SV_Depth, out uint mask : SV_Coverage) : SV_Tar
     return float4(0,1,0,0);
 }
 
+Texture2D<float4> cutout : register(t4);
+SamplerState cutoutSampler : register(s1);
+
+float4 alphaClip(Varyings v) : SV_Target {
+    float4 color = cutout.Sample(cutoutSampler, v.color.xy);
+    clip(color.a - scale.x);
+    return color;
+}
+
+float4 vectorClip(Varyings v) : SV_Target {
+    clip(v.color.xy - scale.xy);
+    return float4(1,0,0,1);
+}
+
+float4 discardFace(bool front : SV_IsFrontFace) : SV_Target {
+    if (!front) discard;
+    return float4(0,1,0,1);
+}
+
+void discardOnly(float4 p : SV_Position) {
+    clip(p.x - 12.5);
+}
+
+float4 discardGradient(float4 p : SV_Position) : SV_Target {
+    clip(p.x - 11.5);
+    clip(13.5 - p.y);
+    return float4(ddx(p.x), ddy(p.y), 0, 1);
+}
+
+float4 discardAll() : SV_Target {
+    discard;
+    return float4(1,0,0,1);
+}
+
+float4 discardZero() : SV_Target {
+    if (!asuint(scale.x)) discard;
+    return float4(1,0,1,1);
+}
+
+float4 discardGE(Varyings v) : SV_Target {
+    if (v.color.x>=scale.y) discard;
+    return float4(0,0,1,1);
+}
+
+float4 discardSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage, out float z : SV_Depth) : SV_Target {
+    if (i & 1u) discard;
+    mask = asuint(scale.w);
+    z = scale.x;
+    return float4(0,0,1,1);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }
