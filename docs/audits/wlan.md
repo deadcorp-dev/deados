@@ -1346,3 +1346,33 @@ firmware integrity, displayed the unavailable adapter state, accepted
 Win+B, F5 and connection details, and shut down cleanly.
 Physical Intel 6300 reconnection, real AP
 and DHCP traffic after wake, and alternate data volumes remain unverified.
+
+## Saved Wi-Fi link recovery, 2026-12-21
+
+The x86-64 Windows workspace library suite passed 872 tests with 15
+ignored. Reconnect policy tests covered deadline consumption, capped
+backoff, brief and stable connections, switch interruption, manual
+disconnect, one-time connections and terminal errors. The 140-byte
+shell record retains its size and name offsets.
+
+The isolated release image excluded concurrent graphics changes. In a
+QEMU/KVM guest with no radio, firmware integrity passed. Win+B, F5 and
+connection details displayed the unavailable adapter state and desktop
+shutdown completed.
+
+A separate guest fixture supplied a synthetic name, allowed switch,
+association results and link loss while using the real Explorer panel,
+saved profile path, network pump transition and retry clock. A saved
+association dropped at 12058 ms. Opening the panel held the first retry
+past the five-second deadline. Closing it allowed discovery at 19293 ms,
+which returned no matching beacon. The next attempt recovered the
+association at 49538 ms. A second loss triggered the pending indicator.
+Mouse navigation to Saved networks and keyboard activation of Stop
+automatic retries suppressed another attempt across sleep. Connecting
+the saved profile manually re-enabled automatic association on the
+next wake. Disconnect suppressed it across a third sleep. The guest
+shut down cleanly. The fixture substitutions were removed and the
+isolated Wi-Fi sources matched the workspace.
+
+No physical switch, Intel 6300 association, DHCP lease or application
+traffic was exercised by this fixture.

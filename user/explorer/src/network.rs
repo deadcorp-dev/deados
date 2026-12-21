@@ -290,6 +290,7 @@ enum Action {
     Back,
     Use(usize),
     Forget(usize),
+    StopRetry,
     Submit,
     Cancel,
 }
@@ -436,6 +437,7 @@ fn bounds(action: Action, data: Snapshot) -> Rect {
         Action::Details => rect(5, height - 36, WIDTH - 5, height - 5),
         Action::Wifi => rect(13, height - 65, 185, height - 40),
         Action::Saved => rect(191, height - 65, WIDTH - 13, height - 40),
+        Action::StopRetry => rect(15, 224, 200, 250),
         Action::Back => rect(210, 224, 295, 250),
         Action::Use(i) => {
             let y = 64 + 39 * i as i32;
@@ -468,6 +470,7 @@ fn invoke(action: Action) {
             | Action::Network(_)
             | Action::Saved
             | Action::Use(_)
+            | Action::StopRetry
             | Action::Forget(_)
             | Action::Remember
             | Action::Back => {

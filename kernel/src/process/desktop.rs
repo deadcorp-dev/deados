@@ -3272,8 +3272,12 @@ impl World {
         // receive status. Those reads are VM exits or uncached device reads.
         let now = self.clock.milliseconds();
         if self.last_network_service != Some(now) {
+            let associated = self.devices.wlan_owner.is_some();
             self.devices
                 .pump_network(now, self.clock.file_time().unwrap_or(0) as u64);
+            if associated && self.devices.wlan_owner.is_none() {
+                self.wifi_profiles.reconnect.lost(now, self.devices.wlan_link.state);
+            }
             self.last_network_service = Some(now);
         }
         // An empty controller read can require a VM exit. Retry on the next

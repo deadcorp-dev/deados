@@ -40,6 +40,9 @@ pub(super) fn message(data: Snapshot) -> Option<&'static str> {
     if data.radio.is_some_and(|r| r.switch == abi::WLAN_RF_BLOCKED) {
         return Some("Turn on the wireless switch");
     }
+    if state != abi::WLAN_LINK_ACTIVE && saved::scheduled() {
+        return Some("Auto-reconnect pending");
+    }
     Some(match state {
         abi::WLAN_LINK_ACTIVE => "Associated with WPA2-Personal",
         abi::WLAN_LINK_LOST => "Wi-Fi connection lost",
@@ -135,6 +138,17 @@ pub(super) fn invoke(action: Action, data: Snapshot) {
                 FOCUS = Some(Action::Saved);
                 return;
             }
+            Action::StopRetry if page() && saved::scheduled() => {
+                let code = DeadosWlanLab(abi::WIFI_LEAVE, null_mut(), 0);
+                saved::query();
+                NOTE = if code == 0 {
+                    Some("Retries off until restart or reconnect.")
+                } else {
+                    Some("Could not stop retries")
+                };
+                FOCUS = Some(Action::Back);
+                return;
+            }
             Action::Use(i) if page() => saved::select(i, false),
             Action::Forget(i) if page() => {
                 NOTE = if saved::select(i, true) == 0 {
@@ -190,6 +204,7 @@ pub(super) fn invoke(action: Action, data: Snapshot) {
             _ => return,
         };
         reset();
+        saved::query();
         FOCUS = Some(Action::Wifi);
         NOTE = match result {
             0 => None,

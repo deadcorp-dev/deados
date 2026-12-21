@@ -1,5 +1,5 @@
 //! Desktop WPA2-Personal. The registered shell schedules a bounded pass
-//! after boot and wake. No radio I/O in the scheduler or power transitions.
+//! after boot, wake and unexpected link loss. No radio I/O in the scheduler or power transitions.
 //! The calling process owns the retained link until exit or disconnect.
 use super::World;
 use crate::io::Network;
@@ -125,11 +125,20 @@ impl World {
                     dst.bands = 1;
                     list.count += 1;
                 }
-                list.pending = u8::from(
-                    list.count != 0
-                        && saved.reconnect.pending()
-                        && self.devices.wlan_owner.is_none(),
-                );
+                if list.count != 0
+                    && self.devices.wlan_owner.is_none()
+                    && saved.reconnect.scheduled()
+                {
+                    list.scheduled = 1;
+                    // Do not run scans while the physical switch is off.
+                    // Leave the deadline armed so the next allowed poll can join.
+                    if saved.reconnect.pending(self.clock.milliseconds())
+                        && let Some((_, radio)) = &mut self.devices.radios[index]
+                        && radio.switch() == abi::WLAN_RF_ALLOWED
+                    {
+                        list.pending = 1;
+                    }
+                }
                 if self.write(slot, address, &list).is_err() {
                     13
                 } else {
@@ -197,45 +206,31 @@ impl World {
                         1168
                     };
                 }
+                // A manual selection supersedes any queued automatic attempt,
+                // even if the new choice fails authentication.
+                if self.devices.wlan_owner.is_none()
+                    && self.wifi_profiles.profiles.find(ssid).is_some()
+                {
+                    self.wifi_profiles.reconnect.disconnected();
+                }
                 self.rejoin(owner, mac, ssid)
             }
             abi::WIFI_AUTO if empty => {
-                if self.devices.wlan_owner.is_some() || !self.wifi_profiles.reconnect.consume() {
-                    return 170;
-                }
-                let profiles = &self.wifi_profiles.profiles;
-                if profiles.name(0).is_none() {
-                    return 1168;
-                }
-                // The association path itself performs fresh passive discovery.
-                // Only an ordered choice between profiles needs a prior scan.
-                let selected = if profiles.name(1).is_none() {
-                    0
-                } else {
-                    let code = self.wifi_scan(index);
-                    if code != 0 {
-                        return code;
-                    }
-                    let Some(scan) = self.devices.radios[index]
-                        .as_ref()
-                        .and_then(|(_, r)| r.scan.as_ref())
-                    else {
-                        return 1168;
-                    };
-                    let Some(i) = self
+                if self.devices.wlan_owner.is_some()
+                    || !self
                         .wifi_profiles
                         .reconnect
-                        .select(&self.wifi_profiles.profiles, scan)
-                    else {
-                        return 1168;
-                    };
-                    i
-                };
-                let mut name = [0; 32];
-                let ssid = self.wifi_profiles.profiles.name(selected).unwrap();
-                let len = ssid.len();
-                name[..len].copy_from_slice(ssid);
-                self.rejoin(owner, mac, &name[..len])
+                        .consume(self.clock.milliseconds())
+                {
+                    return 170;
+                }
+                let result = self.auto_join(index, owner, mac);
+                if result != 0 {
+                    self.wifi_profiles
+                        .reconnect
+                        .failed(self.clock.milliseconds(), result);
+                }
+                result
             }
             abi::WIFI_JOIN | abi::WIFI_REMEMBER
                 if record && size == size_of::<abi::WifiJoin>() as u64 =>
@@ -260,12 +255,51 @@ impl World {
                 let Some(pass) = input.0.pass.get_mut(..input.0.pass_len as usize) else {
                     return 87;
                 };
+                if self.gui.shell_count(owner).is_ok() {
+                    self.wifi_profiles.reconnect.disconnected();
+                }
                 let result = self.associate(owner, mac, name, Some(pass), op == abi::WIFI_REMEMBER);
                 drop(input);
                 result
             }
             _ => 87,
         }
+    }
+
+    fn auto_join(&mut self, index: usize, owner: u32, mac: [u8; 6]) -> u32 {
+        let profiles = &self.wifi_profiles.profiles;
+        if profiles.name(0).is_none() {
+            return 1168;
+        }
+        // The association path itself performs fresh passive discovery.
+        // Only an ordered choice between profiles needs a prior scan.
+        let selected = if profiles.name(1).is_none() {
+            0
+        } else {
+            let code = self.wifi_scan(index);
+            if code != 0 {
+                return code;
+            }
+            let Some(scan) = self.devices.radios[index]
+                .as_ref()
+                .and_then(|(_, r)| r.scan.as_ref())
+            else {
+                return 1168;
+            };
+            let Some(i) = self
+                .wifi_profiles
+                .reconnect
+                .select(&self.wifi_profiles.profiles, scan)
+            else {
+                return 1168;
+            };
+            i
+        };
+        let mut name = [0; 32];
+        let ssid = self.wifi_profiles.profiles.name(selected).unwrap();
+        let len = ssid.len();
+        name[..len].copy_from_slice(ssid);
+        self.rejoin(owner, mac, &name[..len])
     }
 
     fn wifi_scan(&mut self, index: usize) -> u32 {
@@ -347,8 +381,17 @@ impl World {
                 }
                 self.wifi_profiles
                     .reconnect
-                    .connected(saved.then_some(name));
+                    .connected(self.clock.milliseconds(), saved.then_some(name));
                 0
+            }
+            // The target starts restricted until discovery finds a peer.
+            // No matching beacon is distinct from an observed but unsupported AP.
+            abi::WLAN_AUTH_RESTRICTED
+                if lookup.channel == 0
+                    && lookup.flags & (abi::WLAN_MATCH_REJECTED | abi::WLAN_MATCH_MULTIPLE)
+                        == 0 =>
+            {
+                1168
             }
             abi::WLAN_AUTH_RESTRICTED => 50,
             abi::WLAN_AUTH_NO_BEACON => 1168,

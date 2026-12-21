@@ -681,11 +681,13 @@ pub struct WifiList {
     pub count: u8,
     pub pending: u8,
     pub drive: u8,
-    pub reserved: u8,
+    /// An automatic attempt is scheduled, including during backoff.
+    pub scheduled: u8,
     pub names: [WlanName; WIFI_LIMIT],
 }
 const _: () = {
     assert!(core::mem::size_of::<WifiList>() == 140);
+    assert!(core::mem::offset_of!(WifiList, scheduled) == 3);
     assert!(core::mem::offset_of!(WifiList, names) == 4);
     assert!(core::mem::size_of::<WlanName>() == 34);
 };

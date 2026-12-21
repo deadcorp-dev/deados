@@ -14,7 +14,7 @@ static mut LIST: Option<abi::WifiList> = None;
 fn transfer<T>(op: u32, record: &mut T) -> u32 {
     unsafe { DeadosWlanLab(op, (record as *mut T).cast(), size_of::<T>() as u32) }
 }
-fn query() -> Option<abi::WifiList> {
+pub(super) fn query() -> Option<abi::WifiList> {
     let mut list = abi::WifiList::default();
     if transfer(abi::WIFI_LIST, &mut list) != 0 || usize::from(list.count) > list.names.len() {
         return None;
@@ -41,7 +41,11 @@ fn read(drive: u8) -> Result<Option<Vec<u8>>, u32> {
         Err(code) => Err(code),
     }
 }
+pub(super) fn scheduled() -> bool {
+    unsafe { LIST.is_some_and(|l| l.scheduled != 0) }
+}
 pub(super) fn tick() {
+    let previous = scheduled();
     let Some(mut list) = query() else { return };
     unsafe {
         if !LOADED {
@@ -67,11 +71,19 @@ pub(super) fn tick() {
         // Never start radio work behind a password prompt or a mouse click.
         if list.pending != 0 && !visible() {
             let code = DeadosWlanLab(abi::WIFI_AUTO, null_mut(), 0);
-            NOTE = if code == 0 {
-                None
-            } else {
-                Some("Could not reconnect to saved Wi-Fi")
+            query();
+            NOTE = match code {
+                0 | 21 | 1168 => None,
+                1460 => Some("WPA2 timed out. Check the password"),
+                50 => Some("Unsupported network or channel"),
+                _ => Some("Could not reconnect to saved Wi-Fi"),
             };
+        }
+        if visible() && previous != scheduled() {
+            if FOCUS == Some(Action::StopRetry) {
+                FOCUS = Some(Action::Back);
+            }
+            InvalidateRect(PANEL, null(), 0);
         }
     }
 }
@@ -159,12 +171,14 @@ pub(super) fn select(i: usize, forget: bool) -> u32 {
 }
 pub(super) fn actions(data: Snapshot) -> impl Iterator<Item = Action> {
     let active = data.wifi == Some(abi::WLAN_LINK_ACTIVE);
-    core::iter::once(Action::Back).chain((0..count()).flat_map(move |i| {
-        (!active)
-            .then_some(Action::Use(i))
-            .into_iter()
-            .chain(core::iter::once(Action::Forget(i)))
-    }))
+    core::iter::once(Action::Back)
+        .chain((0..count()).flat_map(move |i| {
+            (!active)
+                .then_some(Action::Use(i))
+                .into_iter()
+                .chain(core::iter::once(Action::Forget(i)))
+        }))
+        .chain((!active && scheduled()).then_some(Action::StopRetry))
 }
 pub(super) fn checkbox(dc: Handle, data: Snapshot) {
     let area = bounds(Action::Remember, data);
@@ -205,6 +219,8 @@ pub(super) fn draw(dc: Handle, data: Snapshot) {
                 "Choose Save when connecting to Wi-Fi."
             } else if data.wifi == Some(abi::WLAN_LINK_ACTIVE) {
                 "Disconnect before changing networks."
+            } else if scheduled() {
+                "Close the panel to allow reconnection."
             } else {
                 "Select a network to reconnect."
             });
@@ -226,6 +242,9 @@ pub(super) fn draw(dc: Handle, data: Snapshot) {
                 }
                 button(dc, data, Action::Forget(i), "Forget");
             }
+        }
+        if scheduled() && data.wifi != Some(abi::WLAN_LINK_ACTIVE) {
+            button(dc, data, Action::StopRetry, "Stop automatic retries");
         }
         button(dc, data, Action::Back, "Back");
     }

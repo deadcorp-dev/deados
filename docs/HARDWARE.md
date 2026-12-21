@@ -2418,12 +2418,23 @@ python3 scripts/image.py . --output target/DeadOS-IntelWiFi.iso \
    without dropping an active connection. To change a password, select
    the network from a fresh scan and save again.
 
-Explorer requests one automatic association at startup and after wake,
-once the network panel is closed. With multiple profiles it first scans
-and prefers the last connected saved network, then the most recently
-saved visible network. Manual disconnect or a one-time connection
-suppresses automatic wake attempts until another saved connection or
-a reboot. There is no continuous retry on link loss.
+Explorer requests automatic association at startup and after wake.
+If a saved connection drops or the access point is absent, DeadOS
+retries after 5, 30, 60 and 120 seconds, then every five minutes.
+One minute of stable association resets the delay on the next loss.
+Automatic attempts wait for the physical wireless switch to be on and
+the network panel to close. Scans are synchronous and can briefly
+pause the desktop. With multiple profiles DeadOS prefers the last
+connected saved network if visible, then the most recently saved
+visible network. A rejected association, key timeout or adapter fault
+ends the current retry sequence.
+
+While an attempt is pending, **Saved networks** offers **Stop automatic
+retries**. This preserves the saved profiles. Like manual disconnect or
+a one-time connection, it suppresses automatic attempts across sleep
+until you connect with a saved profile, save a new connection or reboot.
+A manual connection attempt cancels any queued retry. Reassociation
+starts a new DHCP client and does not restore existing sockets.
 
 **Keep the Wi-Fi ISO and installed disk private.** Setup copies the
 firmware and profile key from an Intel 6300 Wi-Fi image into the installed
