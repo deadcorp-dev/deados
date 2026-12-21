@@ -4760,6 +4760,19 @@ it to the window through GDI. Resizing requires release of both the buffer
 and its views. The immediate context, resources, views and swap chain keep
 their owners alive.
 
+Direct3D 10, 10.1 and 11 support [multisampled targets](../docs/audits/d3d11.md#multisampling-and-line-antialiasing)
+with 2, 4, 8 or 16 samples per pixel. CheckMultisampleQualityLevels
+reports one quality level for RGBA8 and BGRA8 color families, D32_FLOAT
+and D24_UNORM_S8_UINT. Quality zero uses the standard pattern. The
+standard and center pattern selectors are also accepted. Multisampled
+textures require default usage, one mip, one slice, no initial data
+and only the render-target or depth-stencil bind flag. Bound outputs
+must agree on sample count and quality. Copies require whole matching
+subresources. ResolveSubresource averages color into a same-size
+single-sample default subresource, using linear light for sRGB.
+The swap chain stays single-sample. Multisampled shader views,
+sample-frequency shaders and alpha-to-coverage remain unsupported.
+
 Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB for
 single-sample shader inputs and transfers. CheckFormatSupport exposes
 the implemented 2D texture, sampling, shader load, mip and CPU access
@@ -4840,8 +4853,8 @@ a disjoint interval if the frequency changes or the clock goes
 backward. These timings do not isolate GPU execution time.
 
 Stream statistics count complete primitives written and total primitives
-requested before clipping. Occlusion counts single samples that survive
-coverage, the sample mask and depth testing. A bound depth target can
+requested before clipping. Occlusion counts samples that survive
+coverage, the sample mask and depth and stencil tests. A bound depth target can
 receive a depth-only pass with no pixel shader or color target.
 Overlapping query intervals use independent baselines. Predication
 skips supported draws, dispatches, copies, updates and clears when
@@ -4940,7 +4953,7 @@ return caller-owned references and ClearState releases the bindings.
 Both stages can select any of these slots. A null sampler uses linear
 filtering across texels and levels with clamp addressing.
 
-D3D10 and D3D11 share single-sample rasterization. The default state
+D3D10 and D3D11 share the rasterizer. The default state
 treats clockwise triangles as front-facing, culls back faces and clips
 depth to the homogeneous volume. A rasterizer state can change the
 winding, cull either face or neither, disable depth clipping, enable
@@ -4952,11 +4965,19 @@ Clip boundaries and internal edges from triangulation stay hidden.
 Points cover a one-pixel square and aliased lines use the directed
 diamond exit rule. Some fractional endpoints have [different coverage
 on WARP](../docs/audits/d3d11.md#points-lines-strips-and-wireframes).
-Line interpolation follows the major axis. Points
-and independent lines use front-face stencil operations, ignore
-culling and receive no depth bias. Line antialiasing and multisampled
-lines are unsupported. Adjacency, patches and geometry shader inputs
-other than triangles are also unsupported.
+Aliased lines interpolate along the major axis. With MultisampleEnable
+set, a line covers a 1.4-pixel-wide rectangle. Otherwise
+AntialiasedLineEnable selects a center-based filter that scales the
+source alpha before blending. Both modes also apply to wireframes.
+Points and independent lines use front-face stencil operations, ignore
+culling and receive no depth bias. Adjacency, patches and geometry
+shader inputs other than triangles remain unsupported.
+
+Multisampled draws use software coverage. Triangle coverage uses the
+target's sample positions except at feature level 10_0 with
+MultisampleEnable clear. In that case the center result applies to
+all enabled samples. Pixel shaders run at pixel centers. Depth,
+stencil, blending and writes operate on each passing sample.
 
 The context stores up to 16 viewports and 16 scissor rectangles.
 Each setter replaces its array as a unit. At feature levels 10_0 and
@@ -5017,8 +5038,8 @@ conflict only if both their mip ranges and slice ranges intersect.
 
 The output merger supports one matching D32_FLOAT or D24_UNORM_S8_UINT
 buffer, independent depth and stencil clears, masked two-sided stencil
-operations, depth comparisons, optional depth writes, single-sample
-coverage and channel write masks. The two color targets can use independent
+operations, depth comparisons, optional depth writes, sample masks
+and channel write masks. The two color targets can use independent
 blend settings and write masks. Additive blend equations support zero, one,
 source and destination alpha, constant factors and their inverses.
 The device reuses identical live state descriptors per device.
@@ -5104,8 +5125,8 @@ branches or loops, other synchronization scopes, counters and indirect
 dispatch remain unsupported. The device answers the
 D3D10.x hardware options query with the optional compute flag clear.
 
-There is no back-face rendering, multisampling, fullscreen,
-synchronization interval or explicit hardware adapter selection.
+Fullscreen, synchronization intervals and explicit hardware adapter
+selection remain unsupported.
 The standard provider can offload triangles and selected RGB and
 texture expressions to an active Gen6 engine.
 Compute LD requests can fetch a 16 by 16 block from the nearest

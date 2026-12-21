@@ -1,4 +1,5 @@
-//! Single-sample points and aliased lines, including wireframe edges.
+//! Point squares and line segments, including wireframe edges.
+mod filtered;
 use super::*;
 
 // A diamond centered at a half-pixel has radius 128 in snapped units.
@@ -12,25 +13,6 @@ fn diamond(p: Point, center: Point, major: usize) -> bool {
 }
 
 impl Raster<'_> {
-    fn sample(&mut self, [x, y]: Point, z: f32, front: bool) -> Option<usize> {
-        let r = self.scissor;
-        if x < i64::from(r.left)
-            || x >= i64::from(r.right)
-            || y < i64::from(r.top)
-            || y >= i64::from(r.bottom)
-        {
-            return None;
-        }
-        let at = (y * i64::from(self.desc.width) + x) as usize;
-        if let Some((format, depth)) = &mut self.depth
-            && !fragment::depth_test(self.output, *format, &mut depth[at], z.clamp(0., 1.), front)
-        {
-            return None;
-        }
-        *self.samples = self.samples.wrapping_add(1);
-        Some(at)
-    }
-
     pub(super) fn point(&mut self, vertex: Registers) {
         let pos = vertex[self.position];
         let planes = if self.rules.depth_clip != 0 { 6 } else { 4 };
@@ -42,13 +24,35 @@ impl Raster<'_> {
         };
         // A unit square centered on this vertex includes its top and
         // left sides, so an integral coordinate selects the previous pixel.
-        let pixel = point.xy.map(|x| (x - 1) >> 8);
-        if let Some(at) = self.sample(pixel, point.depth, true)
-            && let Some(ps) = self.ps
-        {
-            let mut covered = [None; 4];
-            covered[lane(pixel)] = Some(at);
-            self.shade(ps, &[vertex; 4], covered, |_, _| None);
+        let multisample = self.rules.multisample != 0 && self.desc.samples > 1;
+        let range = |v: i64| {
+            if multisample {
+                ((v - 128) >> 8)..=((v + 127) >> 8)
+            } else {
+                let single = (v - 1) >> 8;
+                single..=single
+            }
+        };
+        for y in range(point.xy[1]) {
+            for x in range(point.xy[0]) {
+                let pixel = [x, y];
+                let hit = self.cover(pixel, true, 1., |offset| {
+                    for i in 0..2 {
+                        let delta = pixel[i] * 256 + 128 - point.xy[i];
+                        if multisample && !(-128..128).contains(&(delta + offset[i] * 16)) {
+                            return None;
+                        }
+                    }
+                    Some(point.depth)
+                });
+                if let Some(hit) = hit
+                    && let Some(ps) = self.ps
+                {
+                    let mut covered = [None; 4];
+                    covered[lane(pixel)] = Some(hit);
+                    self.shade(ps, &[vertex; 4], covered, |_, _| None);
+                }
+            }
         }
     }
 
@@ -111,6 +115,9 @@ impl Raster<'_> {
         if delta == 0 {
             return;
         }
+        if !self.rules.aliased_lines() {
+            return self.filtered_line(v, [p, q], major, front, bias);
+        }
         let sign = delta.signum();
         let r = self.scissor;
         let (lo, hi) = if major == 0 {
@@ -157,7 +164,7 @@ impl Raster<'_> {
             }
             let t = offset as f32 / delta as f32;
             let z = p.depth + t * (q.depth - p.depth) + bias;
-            let Some(at) = self.sample(pixel, z, front) else {
+            let Some(at) = self.cover(pixel, front, 1., |_| Some(z)) else {
                 continue;
             };
             let next = pixel.map(|v| v & !1);

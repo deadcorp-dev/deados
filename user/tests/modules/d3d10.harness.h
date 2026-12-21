@@ -431,6 +431,31 @@ static void draw(ID3D10Device *d, IDXGISwapChain *chain, bool newer) {
             read->Unmap(0);
         }
         d->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        UINT quality=0;
+        if (check("ten_ms_quality",d->CheckMultisampleQualityLevels(t.Format,4,&quality)==S_OK && quality==1)) {
+            auto md=t;
+            md.SampleDesc.Count=4;
+            md.Usage=D3D10_USAGE_DEFAULT;
+            md.CPUAccessFlags=0;
+            md.BindFlags=D3D10_BIND_RENDER_TARGET;
+            ID3D10Texture2D *multi=nullptr;
+            ID3D10RenderTargetView *rt=nullptr;
+            if (check("ten_ms_target",d->CreateTexture2D(&md,nullptr,&multi)==S_OK && multi &&
+                d->CreateRenderTargetView(multi,nullptr,&rt)==S_OK && rt)) {
+                d->OMSetRenderTargets(1,&rt,nullptr);
+                d->ClearRenderTargetView(rt,black);
+                d->DrawIndexedInstanced(6,32,0,0,0);
+                d->ResolveSubresource(back,0,multi,0,t.Format);
+                d->CopyResource(read,back);
+                if (check("ten_ms_map",read->Map(0,D3D10_MAP_READ,0,&m)==S_OK && m.pData)) {
+                    check("ten_ms_grid",ids::grid(m,32,false,0,!newer));
+                    read->Unmap(0);
+                }
+                d->OMSetRenderTargets(1,&view,nullptr);
+                rt->Release();
+            }
+            if (multi) multi->Release();
+        }
         if (check(newer ? "ten1_present" : "ten_present",present_frame(chain))) Sleep(1500);
         sample(d,newer,view,read,back);
         d->Flush();

@@ -218,48 +218,64 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                     return ARG;
                 };
                 if !desc.is_null() {
-                    let valid = match KIND {
-                        8 => {
-                            let v = &*desc.cast::<ShaderDesc>();
-                            first = v.first;
-                            count = if v.levels == u32::MAX {
-                                t.mips.saturating_sub(first)
-                            } else {
-                                v.levels
-                            };
-                            if v.dimension == 5 {
-                                slices = subresource::slices(v.reserved, t.slices);
-                                if slices.is_none() {
-                                    return ARG;
-                                }
-                            } else if v.dimension != 4 || t.slices != 1 {
-                                return ARG;
+                    let valid = if t.samples > 1 {
+                        // TEXTURE2DMS has no mip field. The otherwise unused
+                        // union storage need not be initialized by the caller.
+                        match KIND {
+                            32 => (*desc.cast::<ViewDesc>()).dimension == 6,
+                            64 if (*r).table == TEN_TEXTURE_TABLE.as_ptr() => {
+                                (*desc.cast::<ViewDesc>()).dimension == 5
                             }
-                            first < t.mips && count > 0 && count <= t.mips - first
-                        }
-                        64 => {
-                            if (*r).table == TEN_TEXTURE_TABLE.as_ptr() {
-                                // D3D10 has the same 20-byte layout as an RTV.
-                                // There is no flags word before the mip.
-                                let v = &*desc.cast::<ViewDesc>();
-                                v.dimension == 3 && v.mip == 0
-                            } else {
+                            64 => {
                                 let v = &*desc.cast::<DepthDesc>();
-                                v.dimension == 3 && v.flags == 0 && v.mip == 0
+                                v.dimension == 5 && v.flags == 0
                             }
+                            _ => false,
                         }
-                        _ => {
-                            let v = &*desc.cast::<ViewDesc>();
-                            first = v.mip;
-                            if v.dimension == 5 {
-                                slices = subresource::slices(v.slices, t.slices);
-                                if slices.is_none() {
+                    } else {
+                        match KIND {
+                            8 => {
+                                let v = &*desc.cast::<ShaderDesc>();
+                                first = v.first;
+                                count = if v.levels == u32::MAX {
+                                    t.mips.saturating_sub(first)
+                                } else {
+                                    v.levels
+                                };
+                                if v.dimension == 5 {
+                                    slices = subresource::slices(v.reserved, t.slices);
+                                    if slices.is_none() {
+                                        return ARG;
+                                    }
+                                } else if v.dimension != 4 || t.slices != 1 {
                                     return ARG;
                                 }
-                            } else if v.dimension != 4 || t.slices != 1 {
-                                return ARG;
+                                first < t.mips && count > 0 && count <= t.mips - first
                             }
-                            first < t.mips
+                            64 => {
+                                if (*r).table == TEN_TEXTURE_TABLE.as_ptr() {
+                                    // D3D10 has the same 20-byte layout as an RTV.
+                                    // There is no flags word before the mip.
+                                    let v = &*desc.cast::<ViewDesc>();
+                                    v.dimension == 3 && v.mip == 0
+                                } else {
+                                    let v = &*desc.cast::<DepthDesc>();
+                                    v.dimension == 3 && v.flags == 0 && v.mip == 0
+                                }
+                            }
+                            _ => {
+                                let v = &*desc.cast::<ViewDesc>();
+                                first = v.mip;
+                                if v.dimension == 5 {
+                                    slices = subresource::slices(v.slices, t.slices);
+                                    if slices.is_none() {
+                                        return ARG;
+                                    }
+                                } else if v.dimension != 4 || t.slices != 1 {
+                                    return ARG;
+                                }
+                                first < t.mips
+                            }
                         }
                     };
                     if !valid {
@@ -340,18 +356,19 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn view_desc(v: *mut View, out
                     reserved: (*v).slices.unwrap_or([u32::from((*v).raw()), 0]),
                 });
             }
+            let multi = (*(*v).resource).desc.sampling().0 > 1;
             if (*v).kind == 64 {
                 if (*(*v).resource).table == TEN_TEXTURE_TABLE.as_ptr() {
                     return out.cast::<ViewDesc>().write(ViewDesc {
                         format,
-                        dimension: 3,
+                        dimension: if multi { 5 } else { 3 },
                         mip: 0,
                         slices: [0; 2],
                     });
                 }
                 return out.cast::<DepthDesc>().write(DepthDesc {
                     format,
-                    dimension: 3,
+                    dimension: if multi { 5 } else { 3 },
                     flags: 0,
                     mip: 0,
                     reserved: [0; 2],
@@ -359,7 +376,13 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn view_desc(v: *mut View, out
             }
             out.cast::<ViewDesc>().write(ViewDesc {
                 format: (*v).format,
-                dimension: if (*v).is_array() { 5 } else { 4 },
+                dimension: if multi {
+                    6
+                } else if (*v).is_array() {
+                    5
+                } else {
+                    4
+                },
                 mip: (*v).first,
                 slices: (*v).slices.unwrap_or([0; 2]),
             });
@@ -395,7 +418,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_view(
         // At feature level 10_1 the clear covers all slices in this view.
         for slice in 0..desc.slices as usize {
             let at = data.add(slice * stride);
-            let pixels = core::slice::from_raw_parts_mut(at, (desc.width * desc.height) as usize);
+            let pixels = core::slice::from_raw_parts_mut(at, desc.words());
             pixels.fill(pixel);
         }
     }
@@ -589,7 +612,7 @@ impl View {
         // Rasterization therefore writes only the first visible slice.
         let (desc, data, _, _) = self.range()?;
         Some((desc, unsafe {
-            core::slice::from_raw_parts_mut(data, (desc.width * desc.height) as usize)
+            core::slice::from_raw_parts_mut(data, desc.words())
         }))
     }
 }

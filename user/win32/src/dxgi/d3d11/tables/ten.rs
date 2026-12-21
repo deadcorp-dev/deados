@@ -70,7 +70,7 @@ context!(set_scissors10(count:u32,rects:*const crate::Rect)=>set_scissors);
 context!(get_scissors10(count:*mut u32,rects:*mut crate::Rect)=>get_scissors);
 context!(invalid3(a:usize,b:usize)=>bad3);
 context!(invalid4(a:usize,b:usize,c:usize)=>bad4);
-context!(invalid6(a:usize,b:usize,c:usize,dst:usize,e:usize)=>bad6);
+context!(resolve10(dst:*mut Resource,di:u32,src:*mut Resource,si:u32,format:u32)=>resolve_subresource);
 
 context!(clear_depth10(v:*mut View,flags:u32,depth:f32,stencil:u8)=>clear_depth);
 context!(mips(v:*mut View)=>generate);
@@ -155,7 +155,7 @@ pub(in crate::dxgi::d3d11) static TEN_TABLE: [Method; 101] = [
     Method(clear as _),                 // ClearRenderTargetView
     Method(clear_depth10 as _),         // ClearDepthStencilView
     Method(mips as _),                  // GenerateMips
-    Method(invalid6 as _),              // ResolveSubresource
+    Method(resolve10 as _),             // ResolveSubresource
     Method(read_constants::<1> as _),   // VSGetConstantBuffers
     Method(read_resources::<0> as _),   // PSGetShaderResources
     Method(bound::<0> as _),            // PSGetShader
@@ -208,7 +208,7 @@ pub(in crate::dxgi::d3d11) static TEN_TABLE: [Method; 101] = [
     Method(create_query::<true> as _),  // CreatePredicate
     Method(reject3 as _),               // CreateCounter
     Method(format_support as _),        // CheckFormatSupport
-    Method(unsupported4 as _),          // CheckMultisampleQualityLevels
+    Method(quality_levels as _),        // CheckMultisampleQualityLevels
     Method(counter_info as _),          // CheckCounterInfo
     Method(unsupported10 as _),         // CheckCounter
     Method(flags as _),                 // GetCreationFlags

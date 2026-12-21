@@ -23,16 +23,6 @@ unsafe extern "system" fn bad3(c: *mut Immediate, _: usize, _: usize) {
 unsafe extern "system" fn bad4(c: *mut Immediate, _: usize, _: usize, _: usize) {
     unsafe { fault(c) }
 }
-unsafe extern "system" fn bad6(
-    c: *mut Immediate,
-    _: usize,
-    _: usize,
-    _: usize,
-    _: usize,
-    _: usize,
-) {
-    unsafe { fault(c) }
-}
 unsafe extern "system" fn bad7(
     c: *mut Immediate,
     _: usize,
@@ -149,7 +139,7 @@ pub(super) static DEVICE_TABLE: [Method; 43] = [
     Method(reject3 as _),               // CreateDeferredContext
     Method(reject4 as _),               // OpenSharedResource
     Method(format_support as _),        // CheckFormatSupport
-    Method(unsupported4 as _),          // CheckMultisampleQualityLevels
+    Method(quality_levels as _),        // CheckMultisampleQualityLevels
     Method(counter_info as _),          // CheckCounterInfo
     Method(unsupported10 as _),         // CheckCounter
     Method(feature as _),               // CheckFeatureSupport
@@ -222,7 +212,7 @@ pub(super) static CONTEXT_TABLE: [Method; 115] = [
     Method(generate as _),               // GenerateMips
     Method(bad_lod as _),                // SetResourceMinLOD
     Method(lod as _),                    // GetResourceMinLOD
-    Method(bad6 as _),                   // ResolveSubresource
+    Method(resolve_subresource as _),    // ResolveSubresource
     Method(bad3 as _),                   // ExecuteCommandList
     Method(bad4 as _),                   // HSSetShaderResources
     Method(bad4 as _),                   // HSSetShader

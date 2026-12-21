@@ -20,7 +20,7 @@ pub(in crate::dxgi::d3d11) struct RasterizerDesc {
     pub(super) slope: f32,
     pub(super) depth_clip: i32,
     pub(super) scissor: i32,
-    multisample: i32,
+    pub(super) multisample: i32,
     antialiased_line: i32,
 }
 
@@ -55,9 +55,6 @@ impl RasterizerDesc {
         self.scissor = i32::from(self.scissor != 0);
         self.multisample = i32::from(self.multisample != 0);
         self.antialiased_line = i32::from(self.antialiased_line != 0);
-        if self.wireframe() && !self.aliased_lines() {
-            return Err(UNSUPPORTED);
-        }
         Ok(self)
     }
 

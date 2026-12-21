@@ -1,10 +1,12 @@
-//! Single-sample primitives with perspective interpolation.
+//! Pixel-frequency shading with perspective interpolation and per-sample depth.
 //! Positions are clipped before viewport projection.
 use super::super::program::{Registers, Vector, ZERO};
 use super::*;
 mod batch;
 mod lines;
+mod samples;
 pub(in crate::dxgi::d3d11) use batch::Batch;
+use samples::Hit;
 
 fn vector(data: &[u8], offset: usize) -> Option<Vector> {
     let bytes = data.get(offset..offset + 16)?;
@@ -73,7 +75,8 @@ pub(super) unsafe fn draw(
         if !batch.fits(count * instances) {
             batch.resolve(s)?;
         }
-        let Payload::Code(vs) = &s.shaders[1].0.as_ref()?.payload else {
+        let vertex_shader = s.shaders[1].0.as_ref()?;
+        let Payload::Code(vs) = &vertex_shader.payload else {
             return None;
         };
         let attributes = match s.layout.0.as_ref().map(|layout| &layout.payload) {
@@ -175,7 +178,7 @@ pub(super) unsafe fn draw(
                 .depth
                 .depth()
                 .is_none_or(|ds| ds.enable != 0 || ds.stencil != 0);
-        let mut raster = if s.output.mask & 1 == 0
+        let mut raster = if s.output.mask == 0
             || depth_only && !depth_active
             || s.targets.iter().all(|t| t.0.is_null()) && s.depth.0.is_null()
             || s.viewports.first().is_none()
@@ -236,11 +239,12 @@ pub(super) unsafe fn draw(
             };
             let desc = shape?;
             let rules = s.rasterizer.rasterizer();
-            if (arity == 2 || arity == 3 && rules.wireframe()) && !rules.aliased_lines() {
-                return None;
-            }
+            // FL 10.0 can disable triangle multisampling. At FL 10.1
+            // the line mode no longer changes triangle coverage.
+            let center = (*vertex_shader.device).level == 0xa000 && rules.multisample == 0;
             let mut r = Raster {
                 batch: None,
+                pattern: samples::pattern(desc, center),
                 coverage,
                 samples: &mut counters.samples,
                 ps,
@@ -258,6 +262,7 @@ pub(super) unsafe fn draw(
             };
             // A nearest-depth readback cannot count intermediate passing fragments.
             if !measuring
+                && desc.samples == 1
                 && s.topology == 4
                 && stream.is_none()
                 && gs.is_none()
@@ -265,7 +270,7 @@ pub(super) unsafe fn draw(
             {
                 r.batch = Some(batch);
             }
-            Some(r)
+            (s.output.mask & ((1 << desc.samples) - 1) != 0).then_some(r)
         };
         let mut writer = match stream {
             Some(decl) => Some(stream::Writer::new(s, decl)?),
@@ -361,6 +366,7 @@ pub(super) unsafe fn draw(
 
 struct Raster<'a> {
     batch: Option<&'a mut Batch>,
+    pattern: &'static [Point],
     coverage: &'a mut deados_softgl::CoverageSource,
     samples: &'a mut u64,
     ps: Option<&'a Program>,
@@ -532,13 +538,17 @@ impl Raster<'_> {
                 .as_ref()
                 .is_some_and(|(t, _)| srgb(t.format));
         let direct = self.ps.and_then(|ps| ps.texture_input(&v, &self.pc));
-        let shaded = if inverse[0] == inverse[1]
+        // The coverage backend returns one value per pixel. A partially
+        // covered pixel can have its center outside the triangle.
+        let single = self.desc.samples == 1;
+        let shaded = if single
+            && inverse[0] == inverse[1]
             && inverse[0] == inverse[2]
             && !precise
             && let Some(colors) = self.ps.and_then(|ps| ps.affine(&v, &self.pc))
         {
             self.coverage.shade(screen, colors)
-        } else if let Some((slot, sampler, uv)) = direct
+        } else if single && let Some((slot, sampler, uv)) = direct
                 && let Some(texture) = self.textures[slot]
                 && let Some(state) = self.samplers[sampler].sampler()
                 // Nearest UNORM8 reads are already quantized. Blending
@@ -551,7 +561,8 @@ impl Raster<'_> {
         };
         // Preserve full precision between instructions. A point sample
         // transports the original bytes, while a linear readback rounds.
-        let samples = if shaded.is_none()
+        let samples = if single
+            && shaded.is_none()
             && direct.is_none()
             && let Some(ps) = self.ps
         {
@@ -572,7 +583,7 @@ impl Raster<'_> {
         let colors = self
             .coverage
             .pixel_colors(samples.as_ref(), || self.ps?.pixel_expression(&self.pc));
-        let mask = if shaded.is_none() && samples.is_none() {
+        let mask = if single && shaded.is_none() && samples.is_none() {
             self.coverage.tile(screen)
         } else {
             None
@@ -622,6 +633,24 @@ impl Raster<'_> {
                         continue;
                     }
                     let e = edges[lane];
+                    if !single {
+                        covered[lane] = self.cover([px, py], front, 1., |[sx, sy]| {
+                            let mut at = e;
+                            for i in 0..3 {
+                                at[i] += (ex[i] * sx + ey[i] * sy) / 16;
+                                if at[i] < min[i] {
+                                    return None;
+                                }
+                            }
+                            Some(
+                                z[0] + ((z[1] - z[0]) * at[1] as f32
+                                    + (z[2] - z[0]) * at[2] as f32)
+                                    / area as f32
+                                    + bias,
+                            )
+                        });
+                        continue;
+                    }
                     let inside = if has_shaded_or_colors {
                         let (x, y) = (px as usize, py as usize);
                         shaded
@@ -651,7 +680,11 @@ impl Raster<'_> {
                         });
                         if passes {
                             *self.samples = self.samples.wrapping_add(1);
-                            covered[lane] = Some(at);
+                            covered[lane] = Some(Hit {
+                                base: at,
+                                mask: 1,
+                                alpha: 1.,
+                            });
                         }
                     }
                 }
@@ -662,7 +695,7 @@ impl Raster<'_> {
                 if shaded.is_some() || colors.is_some() {
                     if let Some((target, pixels)) = &mut self.targets[0] {
                         for (at, color) in covered.into_iter().zip(shaded_colors) {
-                            if let Some(at) = at {
+                            if let Some(Hit { base: at, .. }) = at {
                                 pixels[at] = fragment::blend(
                                     self.output,
                                     0,
@@ -703,7 +736,7 @@ impl Raster<'_> {
         &mut self,
         ps: &Program,
         input: &[Registers; 4],
-        covered: [Option<usize>; 4],
+        covered: [Option<Hit>; 4],
         sampled: impl Fn(usize, usize) -> Option<Vector>,
     ) {
         let results = ps.run_sampled_quad(
@@ -717,14 +750,21 @@ impl Raster<'_> {
             },
             sampled,
         );
-        for (at, colors) in covered.into_iter().zip(results) {
-            let Some(at) = at else { continue };
+        for (hit, colors) in covered.into_iter().zip(results) {
+            let Some(hit) = hit else { continue };
             for (i, slot) in self.targets.iter_mut().enumerate() {
                 if let Some((target, pixels)) = slot
                     && ps.outputs[i].is_some()
                 {
-                    pixels[at] =
-                        fragment::blend(self.output, i, pixels[at], colors[i], target.format);
+                    let mut color = colors[i];
+                    color[3] *= hit.alpha;
+                    let mut mask = hit.mask;
+                    while mask != 0 {
+                        let at = hit.base + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        pixels[at] =
+                            fragment::blend(self.output, i, pixels[at], color, target.format);
+                    }
                 }
             }
         }

@@ -619,7 +619,7 @@ pub(super) unsafe extern "system" fn set_targets(
         let mut shape = depth
             .as_ref()
             .and_then(|d| d.texture())
-            .map(|t| (t.width, t.height, t.slices));
+            .map(|t| (t.width, t.height, t.slices, t.samples, t.quality));
         for i in 0..n {
             let view = *targets.add(i);
             if view.is_null() {
@@ -631,10 +631,11 @@ pub(super) unsafe extern "system" fn set_targets(
             let Some(t) = (*view).texture() else {
                 return fault(ctx);
             };
-            if shape.is_some_and(|size| size != (t.width, t.height, t.slices)) {
+            let layout = (t.width, t.height, t.slices, t.samples, t.quality);
+            if shape.is_some_and(|size| size != layout) {
                 return fault(ctx);
             }
-            shape = Some((t.width, t.height, t.slices));
+            shape = Some(layout);
             next[i] = view;
         }
         resolve_draws(ctx);

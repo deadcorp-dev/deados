@@ -150,6 +150,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_raster.h"
 #include "d3d11_primitives.h"
 #include "d3d11_query.h"
+#include "d3d11_msaa.h"
 #include "d3d11_stages.h"
 #include "d3d11_raw.h"
 #include "d3d11_vectors.h"
@@ -837,6 +838,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     check("culled_pixels", pixels_match(c, dst, back, true, 0, true));
     raster::draws(d,c,view,dst,back,viewport,orange,transform);
     primitives::draws(d,c,view,dst,back,orange);
+    msaa::draws(d,c,view,dst,back,orange);
     ID3D11Buffer *transform_buffer = nullptr;
     c->VSGetConstantBuffers(0, 1, &transform_buffer);
     if (check("vertex_constant", transform_buffer == vc)) {

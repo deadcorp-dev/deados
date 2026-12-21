@@ -1,8 +1,10 @@
 use super::*;
 mod blocks;
 mod color;
+mod multisample;
 pub(super) use blocks::format_support;
 pub(super) use color::*;
+pub(super) use multisample::{CENTER_PATTERN, quality_levels, resolve_subresource};
 mod subresource;
 mod ten;
 pub(super) use ten::{
@@ -69,6 +71,8 @@ pub(super) struct Region {
 const _: () = {
     assert!(size_of::<BufferDesc>() == 24 && core::mem::offset_of!(BufferDesc, stride) == 20);
     assert!(size_of::<TextureDesc>() == 44 && core::mem::offset_of!(TextureDesc, usage) == 28);
+    assert!(core::mem::offset_of!(TextureDesc, samples) == 20);
+    assert!(core::mem::offset_of!(TextureDesc, quality) == 24);
     assert!(core::mem::offset_of!(TextureDesc, slices) == 12);
     assert!(size_of::<Data>() == 16 && core::mem::offset_of!(Data, pitch) == 8);
     assert!(size_of::<Region>() == 24);
@@ -81,6 +85,12 @@ enum Desc {
 }
 
 impl TextureDesc {
+    // Samples of a pixel are contiguous. Row pitch, views and copies all
+    // use this same storage order, with padding only between subresources.
+    fn words(self) -> usize {
+        self.width as usize * self.height as usize * self.samples as usize
+    }
+
     fn full_count(self) -> u32 {
         u32::BITS - self.width.max(self.height).leading_zeros()
     }
@@ -98,12 +108,19 @@ impl TextureDesc {
         (0..level)
             .map(|i| {
                 let t = self.level(i);
-                (t.width as usize * t.height as usize).next_multiple_of(4)
+                t.words().next_multiple_of(4)
             })
             .sum()
     }
 }
 impl Desc {
+    fn sampling(self) -> (u32, u32) {
+        match self {
+            Self::Buffer(_) => (1, 0),
+            Self::Texture(t) => (t.samples, t.quality),
+        }
+    }
+
     fn subresources(self) -> u32 {
         match self {
             Self::Texture(t) => t.mips * t.slices,
@@ -127,6 +144,7 @@ impl Desc {
     }
     fn layout_matches(self, other: Self) -> bool {
         self.shape() == other.shape()
+            && self.sampling() == other.sampling()
             && match (self, other) {
                 (Self::Texture(a), Self::Texture(b)) => a.mips == b.mips && a.slices == b.slices,
                 (Self::Buffer(_), Self::Buffer(_)) => true,
@@ -149,7 +167,9 @@ impl Desc {
     fn unit(self) -> u32 {
         match self {
             Self::Buffer(_) => 1,
-            Self::Texture(t) => blocks::compression(t.format).map_or(4, |fmt| fmt.bytes() as u32),
+            Self::Texture(t) => {
+                blocks::compression(t.format).map_or(4 * t.samples, |fmt| fmt.bytes() as u32)
+            }
         }
     }
     fn pitch(self) -> u32 {
@@ -212,6 +232,7 @@ impl Desc {
                 if t.mips == 0 || t.mips > t.full_count() || !(1..=512).contains(&t.slices) {
                     return Err(ARG);
                 }
+                multisample::validate(t, initial.is_some())?;
                 if depth && (bind != 0x40 || usage != DEFAULT || initial.is_some() || t.mips != 1) {
                     return Err(UNSUPPORTED);
                 }
@@ -220,8 +241,6 @@ impl Desc {
                     return Err(ARG);
                 }
                 if !compressed && !matches!(linear_format(t.format), 28 | BGRA | D32 | D24S8)
-                    || t.samples != 1
-                    || t.quality != 0
                     || t.mips > 1 && usage == DYNAMIC
                     || t.slices > 1 && (usage == DYNAMIC || depth)
                     || self.bytes() > 512 << 20
@@ -449,7 +468,7 @@ pub(super) unsafe extern "system" fn texture(
         return ARG;
     }
     let mut desc = unsafe { t.read() };
-    if desc.mips == 0 {
+    if desc.mips == 0 && desc.samples == 1 {
         desc.mips = desc.full_count();
     }
     unsafe { create(d, Desc::Texture(desc), i, out) }
@@ -586,7 +605,11 @@ pub(super) unsafe extern "system" fn update(
             return fault(ctx);
         };
         let a = area.as_ref().copied().unwrap_or(desc.full());
-        if !a.within(desc) || desc.access().1 == 0x40 || desc.access().1 == 4 && !area.is_null() {
+        if desc.sampling().0 != 1
+            || !a.within(desc)
+            || desc.access().1 == 0x40
+            || desc.access().1 == 4 && !area.is_null()
+        {
             return fault(ctx);
         }
         let w = a.right - a.left;
@@ -636,7 +659,10 @@ pub(super) unsafe extern "system" fn copy_region(
             return fault(ctx);
         };
         let (width, height, format) = to.shape();
-        if matches!(format, D32 | D24S8)
+        if from.sampling() != to.sampling() {
+            return fault(ctx);
+        }
+        if (matches!(format, D32 | D24S8) || from.sampling().0 > 1)
             && (!area.is_null() || x != 0 || y != 0 || (*dst).desc.shape() != from.shape())
         {
             return fault(ctx);

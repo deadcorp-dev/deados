@@ -63,8 +63,10 @@ Gen6 tiles.
    cover solid fill, culling, scissoring, viewport arrays and depth bias.
    [Primitive checks](audits/d3d11.md#points-lines-strips-and-wireframes)
    cover points, aliased lines, triangle strips, strip cuts and wireframes.
-   Extend native 10.x support to more formats, line antialiasing and
-   shader selection of the viewport and scissor.
+   [Multisample checks](audits/d3d11.md#multisampling-and-line-antialiasing)
+   cover antialiased lines, 2× through 16× targets and color resolves.
+   Extend native 10.x support to more formats, multisampled shader
+   inputs and shader selection of the viewport and scissor.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

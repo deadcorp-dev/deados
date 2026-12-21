@@ -32,11 +32,13 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     const BLEND: u32 = 0x8000;
     const DEPTH: u32 = 0x10000;
     const LOCK: u32 = 0x20000;
+    const RESOLVE: u32 = 0x40000;
+    const MULTISAMPLE_TARGET: u32 = 0x200000;
     let texture = TEXTURE2D | LOAD | SAMPLE | MIP | LOCK;
     let flags = match format {
         _ if typeless(format) => TEXTURE2D | MIP | LOCK,
-        28 | 29 | BGRA | 91 => texture | TARGET | BLEND,
-        D32 | D24S8 => TEXTURE2D | DEPTH,
+        28 | 29 | BGRA | 91 => texture | TARGET | BLEND | MULTISAMPLE_TARGET | RESOLVE,
+        D32 | D24S8 => TEXTURE2D | DEPTH | MULTISAMPLE_TARGET,
         _ if compression(format).is_some() => texture,
         _ => return UNSUPPORTED,
     };
