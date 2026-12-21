@@ -127,6 +127,7 @@ pub(super) struct Pipeline {
     constants: [Slot<Resource>; 3],
     cs_constants: [Slot<Resource>; CBUFFERS],
     vs_srv: GraphicsViews,
+    gs_srv: GraphicsViews,
     cs_srv: GraphicsViews,
     cs_uav: Slot<View>,
     streams: [Stream; input::SLOTS],
@@ -141,8 +142,8 @@ pub(super) struct Pipeline {
     targets: [Slot<View>; 4],
     depth: Slot<View>,
     ps_srv: GraphicsViews,
-    // PS, VS and CS bindings have independent lifetimes.
-    samplers: [[Slot<State>; program::SAMPLERS]; 3],
+    // Use the same DXBC stage indices as shaders, including CS at 5.
+    samplers: [[Slot<State>; program::SAMPLERS]; 6],
     output: Output,
 }
 
@@ -647,6 +648,7 @@ pub(super) unsafe extern "system" fn set_targets(
             .slots
             .iter_mut()
             .chain(&mut s.vs_srv.slots)
+            .chain(&mut s.gs_srv.slots)
             .chain(&mut s.cs_srv.slots)
         {
             if !source.0.is_null()

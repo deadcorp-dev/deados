@@ -665,6 +665,7 @@ impl<'a> Tokens<'a> {
     // Predicates and scalar texture operands select exactly one component.
     fn scalar_source(
         &mut self,
+        geometry: bool,
         input: &[u8; 4],
         temps: &[u8],
         constants: usize,
@@ -687,7 +688,15 @@ impl<'a> Tokens<'a> {
                 }
                 (2, i)
             }
-            0x10000a | 0x10100a => {
+            0x20100a if geometry => {
+                let vertex = self.register()?;
+                let reg = self.register()?;
+                if vertex >= 3 || input[reg] & (1 << component) == 0 {
+                    return None;
+                }
+                (3 + vertex as u8, reg)
+            }
+            0x10000a | 0x10100a if !geometry || token & 0x1000 == 0 => {
                 let i = self.register()?;
                 let is_input = token & 0x1000 != 0;
                 let initialized = if is_input { input[i] } else { *temps.get(i)? };
@@ -898,7 +907,7 @@ impl Program {
                 && !(matches!(opcode, 99 | 100) && flags == 1)
                 && !(opcode == 100 && (matches!(flags, 4 | 5) || model == 0x41 && flags == 7))
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
-                && !(vertex && opcode == 88 && flags == 1)
+                && !((vertex || geometry) && opcode == 88 && flags == 1)
                 && !(geometry && matches!((opcode, flags), (93, 3) | (92, 5)))
                 && !matches!((opcode, flags), (106, 1) | (98, 2..=5) | (88, 3 | 8))
             {
@@ -925,7 +934,7 @@ impl Program {
             }
             match opcode {
                 106 => {} // global flags, allowRefactoring
-                88 if !geometry => {
+                88 => {
                     if args.next()? != 0x107000 {
                         return None;
                     }
@@ -935,7 +944,7 @@ impl Program {
                         return None;
                     }
                     match flags {
-                        1 if vertex => program.buffers |= bit,
+                        1 if vertex || geometry => program.buffers |= bit,
                         3 => program.textures |= bit,
                         8 => {
                             program.textures |= bit;
@@ -944,7 +953,7 @@ impl Program {
                         _ if matches!(flags & 31, 4 | 9) => {
                             let count = flags >> 5;
                             if !matches!(count, 0 | 2 | 4 | 8 | 16)
-                                || model == 0x40 && (count == 0 || vertex)
+                                || model == 0x40 && (count == 0 || stage != 0)
                             {
                                 return None;
                             }
@@ -958,7 +967,7 @@ impl Program {
                     }
                 }
                 90 => {
-                    if geometry || args.next()? != 0x106000 {
+                    if args.next()? != 0x106000 {
                         return None;
                     }
                     let slot = args.next()?;
@@ -1264,10 +1273,9 @@ impl Program {
                             ..Source::default()
                         }
                     } else {
-                        // Ordinary geometry inputs have two indices. Only
-                        // vPrim above is a scalar geometry input.
                         args.scalar_source(
-                            if geometry { &[0; 4] } else { &input },
+                            geometry,
+                            &input,
                             &writes.temps[..temps],
                             program.constants,
                             &mut program.literals,
@@ -1402,9 +1410,7 @@ impl Program {
                     if stage != 0 && matches!(opcode, 11 | 12 | 69 | 70 | 73 | 74) {
                         return None;
                     }
-                    if geometry && matches!(opcode, 45 | 46 | 61 | 111)
-                        || opcode == 111 && model != 0x41
-                    {
+                    if opcode == 111 && model != 0x41 {
                         return None;
                     }
                     let target = |dest: u32, args: &mut Tokens<'_>| {
@@ -1586,8 +1592,7 @@ impl Program {
                             || saturatable
                             || comparison
                             || bitwise
-                            || matches!(opcode, 46 | 61)
-                            || stage == 0 && matches!(opcode, 45 | 69..=74))
+                            || matches!(opcode, 45 | 46 | 61 | 69..=74))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let literal = program.literals.get_mut(literals)?;
@@ -1678,8 +1683,7 @@ impl Program {
                         if i == 0 && matches!(opcode, 46 | 69..=74) {
                             let operand = args.next()?;
                             let slot = args.next()?;
-                            if geometry
-                                || operand & !0xff0 != 0x107006
+                            if operand & !0xff0 != 0x107006
                                 || program.textures & 1u128.checked_shl(slot)? == 0
                                 || (program.counts.0[slot as usize] != 1) != (opcode == 46)
                             {
@@ -1728,6 +1732,7 @@ impl Program {
                         // The comparison reference, explicit LOD and bias
                         // all use a scalar following the two bindings.
                         instr.src[1] = args.scalar_source(
+                            geometry,
                             &input,
                             &writes.temps[..temps],
                             program.constants,
@@ -2026,11 +2031,24 @@ impl Program {
         )
     }
 
+    #[cfg(test)]
     pub fn triangles(
         &self,
         input: &[Registers; 3],
         primitive_id: u32,
         constants: &Registers,
+        draw: impl FnMut([Registers; 3]) -> Option<()>,
+    ) -> Option<()> {
+        self.run_geometry(input, primitive_id, constants, &[], |_, _| [0.; 4], draw)
+    }
+
+    pub fn run_geometry(
+        &self,
+        input: &[Registers; 3],
+        primitive_id: u32,
+        constants: &Registers,
+        buffers: &[&[Vector]],
+        texture: impl Fn(usize, TextureRead) -> Vector,
         mut draw: impl FnMut([Registers; 3]) -> Option<()>,
     ) -> Option<()> {
         let mut last = [ZERO; 2];
@@ -2040,8 +2058,8 @@ impl Program {
             [input.each_ref()],
             primitive_id,
             constants,
-            &[],
-            |_, _| [0.; 4],
+            buffers,
+            texture,
             |_, _| None,
             |event| {
                 let Some(vertex) = event else {

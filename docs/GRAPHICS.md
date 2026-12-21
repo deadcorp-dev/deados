@@ -117,6 +117,8 @@ Gen6 tiles.
    cover power curves, angles, depth and compute precision.
    [Geometry shader arithmetic checks](audits/d3d11.md#geometry-shader-arithmetic)
    cover division, signed and unsigned conversions and clamping before interpolation.
+   [Geometry shader resource checks](audits/d3d11.md#geometry-shader-resource-reads)
+   cover texture and buffer reads, separate samplers and conflicting outputs.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

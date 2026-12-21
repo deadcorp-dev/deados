@@ -57,7 +57,7 @@ pub(in super::super) unsafe extern "system" fn set_srv<const STAGE: usize>(
             };
             let state = &(*ctx).state;
             if view.is_buffer() {
-                if STAGE == 0 || view.float4_buffer() != (STAGE == 1) {
+                if STAGE == 0 || view.float4_buffer() != matches!(STAGE, 1 | 2) {
                     return fault(ctx);
                 }
                 if same_buffer(v, state.cs_uav.0) || state.writing_stream(view.resource) {
@@ -74,6 +74,7 @@ pub(in super::super) unsafe extern "system" fn set_srv<const STAGE: usize>(
         let slots: &mut [_] = match STAGE {
             0 => &mut state.ps_srv.slots,
             1 => &mut state.vs_srv.slots,
+            2 => &mut state.gs_srv.slots,
             _ => &mut state.cs_srv.slots,
         };
         slots[start..start + n].swap_with_slice(&mut next[..n]);
@@ -98,7 +99,13 @@ pub(in super::super) unsafe extern "system" fn set_uav(
         let v = *views;
         let state = &mut (*ctx).state;
         // An entire buffer is one subresource, even for disjoint views.
-        for slot in state.cs_srv.slots.iter_mut().chain(&mut state.vs_srv.slots) {
+        for slot in state
+            .cs_srv
+            .slots
+            .iter_mut()
+            .chain(&mut state.vs_srv.slots)
+            .chain(&mut state.gs_srv.slots)
+        {
             if same_buffer(v, slot.0) {
                 slot.set(ptr::null_mut());
             }
@@ -133,6 +140,7 @@ pub(in super::super) unsafe extern "system" fn get_srv<const STAGE: usize>(
         let slots: &[_] = match STAGE {
             0 => &state.ps_srv.slots,
             1 => &state.vs_srv.slots,
+            2 => &state.gs_srv.slots,
             _ => &state.cs_srv.slots,
         };
         let first = start as usize;
@@ -174,7 +182,7 @@ unsafe fn run(
         let Payload::Kernel(program) = &state.shaders[5].0.as_ref()?.payload else {
             return None;
         };
-        check_samplers(&state.samplers[2], program.samplers, 0)?;
+        check_samplers(&state.samplers[5], program.samplers, 0)?;
         let mut constants: [&[u32]; CBUFFERS] = [&[]; CBUFFERS];
         for (index, slot) in state.cs_constants.iter().enumerate() {
             if program.constants[index] == 0 {
@@ -198,6 +206,7 @@ unsafe fn run(
                 .vs_srv
                 .slots
                 .iter()
+                .chain(&state.gs_srv.slots)
                 .any(|slot| same_buffer(slot.0, dst))
         {
             return None;
@@ -267,7 +276,7 @@ unsafe fn run(
             {
                 return fragment::unpack(pixel, source.desc.format);
             }
-            fragment::read_texture(source, &state.samplers[2], query)
+            fragment::read_texture(source, &state.samplers[5], query)
         })
     }
 }

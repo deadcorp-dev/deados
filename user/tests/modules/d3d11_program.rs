@@ -168,6 +168,13 @@ const GA_CLAMP: &[u8] = include_bytes!(env!("DEADOS_GA_CLAMP"));
 const GA_VERTEX: &[u8] = include_bytes!(env!("DEADOS_GA_VERTEX"));
 const GA_PIXEL: &[u8] = include_bytes!(env!("DEADOS_GA_PIXEL"));
 const GA_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_GA_SAMPLE"));
+const GT_LOAD: &[u8] = include_bytes!(env!("DEADOS_GT_LOAD"));
+const GT_LEVEL: &[u8] = include_bytes!(env!("DEADOS_GT_LEVEL"));
+const GT_INFO: &[u8] = include_bytes!(env!("DEADOS_GT_INFO"));
+const GT_ARRAY: &[u8] = include_bytes!(env!("DEADOS_GT_ARRAY"));
+const GT_BUFFER: &[u8] = include_bytes!(env!("DEADOS_GT_BUFFER"));
+const GT_SHADOW: &[u8] = include_bytes!(env!("DEADOS_GT_SHADOW"));
+const GT_MS: &[u8] = include_bytes!(env!("DEADOS_GT_MS"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -443,6 +450,13 @@ fn validate_container_and_stage() {
         (GA_VERTEX, 1),
         (GA_PIXEL, 0),
         (GA_SAMPLE, 0),
+        (GT_LOAD, 2),
+        (GT_LEVEL, 2),
+        (GT_INFO, 2),
+        (GT_ARRAY, 2),
+        (GT_BUFFER, 2),
+        (GT_SHADOW, 2),
+        (GT_MS, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -2030,6 +2044,117 @@ fn graphics_pairs_validate_destinations_and_masks() {
         change_word(IM_SAMPLE, &[0x08000023, 0xf001, 0x10100a], 2, 0x101006),
     ] {
         assert!(Program::parse(&invalid, 0).is_none());
+    }
+}
+
+#[test]
+fn geometry_resource_declarations_and_stage_limits() {
+    let gs = Program::parse_for_level(GT_LEVEL, 2, 0xa000).unwrap();
+    assert_eq!((gs.textures, gs.samplers), (1 << 127, 1 << 15));
+    let gs = Program::parse_for_level(GT_BUFFER, 2, 0xa000).unwrap();
+    assert_eq!((gs.textures, gs.buffers), (0, 1 << 127));
+    let gs = Program::parse(GT_ARRAY, 2).unwrap();
+    assert!(gs.accepts_texture(13, true, 1));
+    assert!(!gs.accepts_texture(13, false, 1));
+    let gs = Program::parse(GT_SHADOW, 2).unwrap();
+    assert_eq!(
+        (gs.comparison_textures, gs.comparison_samplers),
+        (1 << 6, 1 << 2)
+    );
+    assert!(Program::parse_for_level(GT_MS, 2, 0xa000).is_none());
+    let gs = Program::parse(GT_MS, 2).unwrap();
+    assert!(!gs.accepts_texture(5, false, 1));
+    assert!(gs.accepts_texture(5, false, 4));
+}
+
+#[test]
+fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
+    let mut input = [ZERO; 3];
+    for (i, v) in input.iter_mut().enumerate() {
+        v[0] = [i as f32, 0., 0., 1.];
+        v[1][3] = i as f32 + 0.5;
+    }
+    let table = [[1.; 4], [2.; 4]];
+    let mut buffers: [&[[f32; 4]]; 128] = [&[]; 128];
+    buffers[127] = &table;
+    let run = |blob: &[u8], buffers: &[&[[f32; 4]]]| {
+        let gs = Program::parse(blob, 2).unwrap();
+        let mut colors = None;
+        gs.run_geometry(
+            &input,
+            0,
+            &ZERO,
+            buffers,
+            |slot, read| match (slot, read) {
+                (127, TextureRead::Load([1, 0, 0, 1])) => [3.; 4],
+                (13, TextureRead::Load([0, 0, 1, 0])) => [4.; 4],
+                (127, TextureRead::Dimensions(1)) => [8., 4., 1., 3.],
+                (5, TextureRead::LoadSample([11, 11, 0], 2)) => [0.25, 0.375, 0., 1.],
+                (5, TextureRead::Samples) => [4., 0., 0., 0.],
+                (
+                    127,
+                    TextureRead::Sample {
+                        sampler: 15,
+                        reference: None,
+                        uv: [1.25, 0.25],
+                        slice: 0.,
+                        offset: [0, 0],
+                        lod: Lod::Explicit(level),
+                    },
+                ) => [level; 4],
+                (
+                    6,
+                    TextureRead::Sample {
+                        sampler: 2,
+                        reference: Some(0.125),
+                        uv: [0.25, 0.25],
+                        slice: 0.,
+                        offset: [0, 0],
+                        lod: Lod::Explicit(0.),
+                    },
+                ) => [0.75, 0., 0., 0.],
+                _ => panic!("unexpected geometry resource read at t{slot}"),
+            },
+            |triangle| {
+                assert_eq!(triangle.map(|r| r[0]), input.map(|r| r[0]));
+                assert!(colors.replace(triangle.map(|r| r[1])).is_none());
+                Some(())
+            },
+        )
+        .unwrap();
+        colors.unwrap()
+    };
+    assert_eq!(run(GT_LEVEL, &[]), [[0.5; 4], [1.5; 4], [2.5; 4]]);
+    assert_eq!(run(GT_LOAD, &[]), [[3.; 4]; 3]);
+    assert_eq!(run(GT_ARRAY, &[]), [[4.; 4]; 3]);
+    assert_eq!(run(GT_INFO, &[]), [[2., 1., 0.75, 1.]; 3]);
+    assert_eq!(run(GT_SHADOW, &[]), [[0.75; 4]; 3]);
+    assert_eq!(run(GT_MS, &[]), [[0.25, 0.375, 0.5, 1.]; 3]);
+    assert_eq!(run(GT_BUFFER, &buffers), [[2.; 4]; 3]);
+    buffers[127] = &table[..1];
+    assert_eq!(run(GT_BUFFER, &buffers), [[0.; 4]; 3]);
+    assert_eq!(run(GT_BUFFER, &[]), [[0.; 4]; 3]);
+}
+
+#[test]
+fn geometry_rejects_bad_resources_and_implicit_gradients() {
+    let lod = &[0x20103a, 0, 1];
+    let implicit = omit(GT_LEVEL, lod);
+    for bad in [
+        change_word(GT_LEVEL, &[0x4001858, 0x107000, 127], 2, 128),
+        change_word(GT_LEVEL, &[0x107e46, 127], 1, 126),
+        change_word(GT_LEVEL, &[0x0300005a, 0x106000, 15], 2, 16),
+        change_word(GT_LEVEL, &[0x106000, 15, 0x20103a], 1, 14),
+        change_word(GT_LEVEL, lod, 1, 3), // vertex outside this triangle
+        change_word(GT_LEVEL, lod, 2, 2), // undeclared input
+        change_word(&implicit, &[0x0f000048], 0, 0x0c000045), // SAMPLE
+        change_word(GT_LEVEL, &[0x0f000048], 0, 0x0f00004a), // SAMPLE_B
+        change_word(GT_SHADOW, &[0x0e000047], 0, 0x0e000046), // SAMPLE_C
+        change_word(GT_SHADOW, &[0x0300085a], 0, 0x0300005a), // ordinary sampler
+        change_word(GT_MS, &[0x04002058], 0, 0x04001858), // single sample
+        change_word(GT_BUFFER, &[0x04000858], 0, 0x04000058),
+    ] {
+        assert!(Program::parse(&bad, 2).is_none());
     }
 }
 

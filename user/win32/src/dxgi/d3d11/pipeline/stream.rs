@@ -158,7 +158,13 @@ impl Pipeline {
                 self.index_format = 0;
                 self.index_offset = 0;
             }
-            for slot in self.vs_srv.slots.iter_mut().chain(&mut self.cs_srv.slots) {
+            for slot in self
+                .vs_srv
+                .slots
+                .iter_mut()
+                .chain(&mut self.gs_srv.slots)
+                .chain(&mut self.cs_srv.slots)
+            {
                 if slot.0.as_ref().is_some_and(|view| view.resource == r) {
                     slot.set(ptr::null_mut());
                 }

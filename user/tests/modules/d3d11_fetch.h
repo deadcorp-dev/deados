@@ -99,7 +99,29 @@ static void run(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *chain,
             c->DrawIndexedInstanced(6, 32, 1, -3, 5);
             return pixels(c, dst, back, params[0], colors);
         };
+        ID3D11GeometryShader *gs=nullptr;
+        bool geometry=check("gt_fetch",d->CreateGeometryShader(gtGeometryBuffer40_code,
+                            sizeof(gtGeometryBuffer40_code),nullptr,&gs)==S_OK && gs);
+        auto gsBound=[&](ID3D11ShaderResourceView *expected) {
+            ID3D11ShaderResourceView *got=nullptr;
+            c->GSGetShaderResources(slot+2,1,&got);
+            bool matches=got==expected;
+            if (got) got->Release();
+            return matches;
+        };
+        if (geometry) {
+            c->GSSetShaderResources(slot+2,1,src+2);
+            check("gt_fetch_bound",gsBound(src[2]));
+        }
         c->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        if (geometry) {
+            check("gt_fetch_evict",gsBound(nullptr));
+            c->GSSetShaderResources(slot+2,1,src+2);
+            check("gt_fetch_conflict",gsBound(nullptr));
+            ID3D11ShaderResourceView *empty=nullptr;
+            c->GSSetShaderResources(slot+2,1,&empty);
+        }
+        if (gs) gs->Release();
         check("fetch_evict", bound(c, src[0], nullptr, nullptr));
         c->VSSetShaderResources(slot+1, 2, src+1);
         check("fetch_conflict", bound(c, src[0], nullptr, nullptr));

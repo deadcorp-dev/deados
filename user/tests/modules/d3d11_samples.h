@@ -46,6 +46,17 @@ static void reads(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11ShaderResourceV
         check("samples_vs_green",draw(ps,0xff00ff00));
         c->VSSetShader(vs,nullptr,0);
         c->VSSetShaderResources(5,1,&empty);
+        ID3D11GeometryShader *gs=nullptr;
+        if (check("gt_ms",d->CreateGeometryShader(gtGeometryMS_code,sizeof(gtGeometryMS_code),
+                                                 nullptr,&gs)==S_OK && gs)) {
+            c->GSSetShaderResources(5,1,&srv);
+            c->GSSetShader(gs,nullptr,0);
+            // The restored PS tint halves red after the BGRA swizzle.
+            check("gt_ms_green",draw(ps,0xff40ff00));
+            c->GSSetShader(nullptr,nullptr,0);
+            c->GSSetShaderResources(5,1,&empty);
+        }
+        if (gs) gs->Release();
     }
     if (cb) cb->Release();
     if (fixed) fixed->Release();

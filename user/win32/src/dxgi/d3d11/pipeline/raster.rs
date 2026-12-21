@@ -40,6 +40,81 @@ fn index(data: &[u8], s: &Pipeline, index: usize) -> Option<u32> {
     Some(value)
 }
 
+// Vertex and geometry stages use the same explicit reads. Validate declared
+// ranges before any writable target or stream is borrowed, even for SO-only draws.
+struct StageInputs<'a> {
+    buffers: [&'a [Vector]; program::GRAPHICS_SLOTS],
+    views: &'a GraphicsViews,
+    samplers: &'a [Slot<State>; program::SAMPLERS],
+}
+
+impl<'a> StageInputs<'a> {
+    unsafe fn prepare(s: &'a Pipeline, program: &Program, stage: usize) -> Option<Self> {
+        let views = match stage {
+            1 => &s.vs_srv,
+            2 => &s.gs_srv,
+            _ => return None,
+        };
+        let samplers = &s.samplers[stage];
+        check_samplers(samplers, program.samplers, program.comparison_samplers)?;
+        unsafe {
+            // The views pin unmapped, read-only buffer ranges for this draw.
+            // No texture output aliases a buffer. Exclude compute writes too.
+            let mut buffers: [&[Vector]; program::GRAPHICS_SLOTS] = [&[]; program::GRAPHICS_SLOTS];
+            let mut declared = program.buffers;
+            while declared != 0 {
+                let slot = declared.trailing_zeros() as usize;
+                declared &= declared - 1;
+                if let Some(view) = views.slots[slot].0.as_ref() {
+                    if s.compute_writes(view.resource) || s.writing_stream(view.resource) {
+                        return None;
+                    }
+                    buffers[slot] = view.vectors()?;
+                }
+            }
+            // Reject mapped or incompatible views and any overlap before taking
+            // mutable slices for the output merger. Other mips or array slices
+            // of the same resource remain readable during the draw.
+            let mut declared = program.textures;
+            while declared != 0 {
+                let slot = declared.trailing_zeros() as usize;
+                declared &= declared - 1;
+                let source = views.slots[slot].0;
+                if let Some(view) = source.as_ref() {
+                    if s.output_overlaps(source) {
+                        return None;
+                    }
+                    let desc = view.texture()?;
+                    if !program.accepts_texture(slot, view.is_array(), desc.samples)
+                        || program.comparison_textures & (1 << slot) != 0
+                            && !depth_read(desc.format)
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some(Self {
+                buffers,
+                views,
+                samplers,
+            })
+        }
+    }
+
+    fn texel(&self, slot: usize, read: program::TextureRead) -> Vector {
+        // The context pins every view and cannot change its bindings during a draw.
+        unsafe {
+            let Some(view) = self.views.slots[slot].0.as_ref() else {
+                return [0.; 4];
+            };
+            let texture = view
+                .source()
+                .expect("validated texture stays bound during draw");
+            fragment::read_texture(texture, self.samplers, read)
+        }
+    }
+}
+
 // All slot pointers are pinned. The single-threaded context cannot change
 // them during a draw. The output texture cannot also be a source buffer.
 pub(super) unsafe fn draw(
@@ -79,7 +154,7 @@ pub(super) unsafe fn draw(
         let Payload::Code(vs) = &vertex_shader.payload else {
             return None;
         };
-        check_samplers(&s.samplers[1], vs.samplers, vs.comparison_samplers)?;
+        let vertex_inputs = StageInputs::prepare(s, vs, 1)?;
         let attributes = match s.layout.0.as_ref().map(|layout| &layout.payload) {
             Some(Payload::Layout(inputs, attributes)) if *inputs == vs.inputs => attributes,
             None if vs.inputs.values.iter().flatten().all(|s| s.system != 0) => &[None; 4],
@@ -104,7 +179,11 @@ pub(super) unsafe fn draw(
         }
         let last = gs.unwrap_or(vs);
         let gs = match gs {
-            Some(g) => Some((g, constants(&s.constants[2], g)?)),
+            Some(g) => Some((
+                g,
+                constants(&s.constants[2], g)?,
+                StageInputs::prepare(s, g, 2)?,
+            )),
             None => None,
         };
         // Several shader inputs can share one immutable buffer, even
@@ -121,49 +200,6 @@ pub(super) unsafe fn draw(
             s.index.0.as_ref()?.buffer_bytes()?
         } else {
             &[]
-        };
-        // The views pin unmapped, read-only buffer ranges for this draw.
-        // No texture output aliases a buffer. Exclude compute writes too.
-        let mut buffers: [&[Vector]; program::GRAPHICS_SLOTS] = [&[]; program::GRAPHICS_SLOTS];
-        let mut declared = vs.buffers;
-        while declared != 0 {
-            let slot = declared.trailing_zeros() as usize;
-            declared &= declared - 1;
-            if let Some(view) = s.vs_srv.slots[slot].0.as_ref() {
-                if s.compute_writes(view.resource) {
-                    return None;
-                }
-                buffers[slot] = view.vectors()?;
-            }
-        }
-        // Reject mapped or incompatible views and any overlap before taking
-        // mutable slices for the output merger. Other mips or array slices
-        // of the same resource remain readable during the draw.
-        let mut declared = vs.textures;
-        while declared != 0 {
-            let slot = declared.trailing_zeros() as usize;
-            declared &= declared - 1;
-            let source = s.vs_srv.slots[slot].0;
-            if let Some(view) = source.as_ref() {
-                if s.output_overlaps(source) {
-                    return None;
-                }
-                let desc = view.texture()?;
-                if !vs.accepts_texture(slot, view.is_array(), desc.samples)
-                    || vs.comparison_textures & (1 << slot) != 0 && !depth_read(desc.format)
-                {
-                    return None;
-                }
-            }
-        }
-        let texel = |slot: usize, read: program::TextureRead| {
-            let Some(view) = s.vs_srv.slots[slot].0.as_ref() else {
-                return [0.; 4];
-            };
-            let texture = view
-                .source()
-                .expect("validated texture stays bound during draw");
-            fragment::read_texture(texture, &s.samplers[1], read)
         };
         let vc = constants(&s.constants[1], vs)?;
         let mut textures = [None; program::GRAPHICS_SLOTS];
@@ -389,7 +425,9 @@ pub(super) unsafe fn draw(
                         *lane = vector(bytes, address)?;
                     }
                 }
-                corners[used] = vs.run_vertex(&input, &vc, &buffers, texel);
+                corners[used] = vs.run_vertex(&input, &vc, &vertex_inputs.buffers, |slot, read| {
+                    vertex_inputs.texel(slot, read)
+                });
                 used += 1;
                 if used < arity {
                     continue;
@@ -399,10 +437,15 @@ pub(super) unsafe fn draw(
                 if odd {
                     primitive.swap(1, 2);
                 }
-                if let Some((g, cb)) = &gs {
-                    g.triangles(&primitive, primitive_id, cb, |vertices| {
-                        emit(vertices, primitive_id)
-                    })?;
+                if let Some((g, cb, inputs)) = &gs {
+                    g.run_geometry(
+                        &primitive,
+                        primitive_id,
+                        cb,
+                        &inputs.buffers,
+                        |slot, read| inputs.texel(slot, read),
+                        |vertices| emit(vertices, primitive_id),
+                    )?;
                 } else {
                     emit(primitive, primitive_id)?;
                 }

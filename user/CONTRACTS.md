@@ -4806,7 +4806,7 @@ rasterizer state, viewports, scissor rectangles, render targets,
 clears, draws, uploads and copies.
 The resources implement their own 10.x Map, Unmap and GetDesc methods.
 Keep resources and shaders alive while bound. The 10.x interfaces
-support 2D shader-resource views, vertex and pixel samplers, depth
+support 2D shader-resource views, vertex, geometry and pixel samplers, depth
 targets, depth/stencil state and additive blending. The 10.1 methods
 also accept extended shader-resource and blend descriptors. Unsupported
 void commands latch a failure visible through GetDeviceRemovedReason.
@@ -5094,17 +5094,19 @@ reading SV_PrimitiveID requires a matching scalar output. It receives
 the leading vertex's value for each emitted triangle. Stream output
 captures the separate values written for all vertices.
 
-The vertex stage accepts explicit R32G32B32A32_FLOAT buffer views on
-ordinary and raw-capable shader resource buffers. VSSetShaderResources
-and VSGetShaderResources operate on ranges of t0 through t127. Each
-binding retains its view and getters return caller-owned references.
+Vertex and [geometry shaders](../docs/audits/d3d11.md#geometry-shader-resource-reads)
+accept explicit R32G32B32A32_FLOAT buffer views on ordinary and raw-capable
+shader resource buffers. VSSetShaderResources, VSGetShaderResources,
+GSSetShaderResources and GSGetShaderResources operate on independent
+ranges of t0 through t127. The D3D11 context retains each view and
+getters return caller-owned references.
 LD reads a float4 at the unsigned element index in the address's x
 component, relative to FirstElement. A null slot or an index outside
-NumElements returns four zeros. Binding the buffer for compute output
-clears all its vertex shader views. Trying to rebind them during output
+NumElements returns four zeros. Binding the buffer for compute or stream
+output clears all its vertex and geometry views. Rebinding them during output
 leaves those slots null. Other typed buffer formats remain unsupported.
 
-Vertex and pixel shaders support unfiltered LD from the single-sample
+All three graphics stages support unfiltered LD from the single-sample
 color Texture2D views above. Integer x and y select a texel. The w lane
 selects the mip relative to MostDetailedMip. A null view, an invalid mip
 or a coordinate outside the selected level returns four zeros. Binding an
@@ -5116,7 +5118,7 @@ For [multisampled color views](../docs/audits/d3d11.md#multisampled-shader-reads
 Texture2DMS.Load selects one sample without resolving. Texture2DMSArray.Load
 also takes a view-relative slice in the third coordinate. Pixel shaders
 at model 4.0 use a fixed sample count and literal index. Model 4.1
-vertex and pixel shaders also support a count determined by the view,
+vertex, geometry and pixel shaders also support a count determined by the view,
 runtime indices and GetDimensions with a sample count. Fixed counts
 must match the bound texture. Loads apply a signed texel offset before
 checking bounds and decode sRGB through the selected view. Missing
@@ -5152,13 +5154,13 @@ across the primitive.
 
 An array shader view selects a contiguous range of slices and the same
 mip range on each slice. The array dimension remains present for a
-single visible slice. Vertex and pixel shaders use the third coordinate
+single visible slice. All three graphics stages use the third coordinate
 as a view-relative slice. Integer LD returns zero outside either range.
 Filtered samples round the slice to nearest even and clamp it to the
 view, independently of sampler addressing. Only U and V affect gradients
 and filtering. Both mip contributions come from the same slice.
 
-Vertex and pixel shaders can query a Texture2D view with GetDimensions
+All three graphics stages can query a Texture2D view with GetDimensions
 (RESINFO). The unsigned mip index is relative to MostDetailedMip.
 The result holds width, height, zero and the view's level count before
 swizzling. A mip outside the view returns zero extents while preserving
@@ -5174,13 +5176,13 @@ on each axis. A load adds the offset before checking bounds. A filtered
 read applies the offset in texels of each mip before address resolution,
 including both levels of a trilinear sample. Buffer loads reject offsets.
 
-Vertex shaders can also use SampleLevel on these views with normalized
-coordinates and an explicit mip level relative to the view. Vertex and
-pixel sampler bindings are independent. Each stage supports setting and
-querying ranges of s0 through s15. Bindings retain the sampler, getters
+All three graphics stages can use SampleLevel with normalized coordinates
+and an explicit mip level relative to the view. Each stage has independent
+sampler slots s0 through s15. GSSetSamplers and GSGetSamplers select
+ranges of geometry slots. The D3D11 context retains the samplers, getters
 return caller-owned references and ClearState releases the bindings.
-Both stages can select any of these slots. A null sampler uses linear
-filtering across texels and levels with clamp addressing.
+A null sampler uses linear filtering across texels and levels with
+clamp addressing.
 
 D3D10 and D3D11 share the rasterizer. The default state
 treats clockwise triangles as front-facing, culls back faces and clips
@@ -5314,7 +5316,7 @@ coverage is partial.
 
 The pixel stage samples multiple uncompressed or BC1 through BC3 Texture2D views
 with normalized coordinates. PSSetShaderResources and PSGetShaderResources
-operate on ranges of t0 through t127 independent of the vertex stage.
+operate on ranges of t0 through t127 independent of vertex and geometry bindings.
 Each binding retains its view and getters return caller-owned references.
 Each sample selects its own texture, sampler and coordinate pair. Each
 axis independently supports wrap, mirror, clamp, border or mirror-once
@@ -5330,8 +5332,9 @@ This choice precedes restriction to the view's mip range, even for
 a single visible level. Mip selection then uses the nearest level or
 interpolates between levels with the same spatial filter on both.
 Minimum and maximum filters remain unsupported.
-Both stages accept explicit LOD from a scalar literal or a component of
-a constant, input or temporary register. Pixel shaders can use SampleBias
+All three graphics stages accept explicit LOD from a scalar literal or
+a component of a constant, input or temporary register. A geometry input
+uses an immediate triangle vertex and register index. Pixel shaders can use SampleBias
 to add a per-pixel scalar to the gradient-derived LOD. The sampler bias
 also applies before the sampler and view limits.
 
@@ -5355,7 +5358,7 @@ conflict only if both their mip ranges and slice ranges intersect.
 
 Comparison samplers use point or linear filtering on single-sample
 R32_FLOAT and R24_UNORM_X8_TYPELESS views. Pixel shaders can use
-SampleCmp with implicit gradients. Vertex and pixel shaders can use
+SampleCmp with implicit gradients. All three graphics stages can use
 SampleCmpLevelZero. Each tap compares the reference against the
 stored depth or border red before filtering the pass values.
 The 24-bit path quantizes the reference like a depth test. The float

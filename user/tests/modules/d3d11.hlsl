@@ -1382,3 +1382,71 @@ Varyings shiftedLevel(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
     o.color = paletteTex.SampleLevel(paletteSampler, scale.xy, scale.w, int2(2,-1)).bgra;
     return o;
 }
+
+[maxvertexcount(3)]
+void gtGeometryLoad(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=detailMap.Load(int3(0,1,1),int2(1,-1));
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gtGeometryLevel(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=detailMap.SampleLevel(baseSampler,float2(1.25,.25),v[i].color.w);
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gtGeometryInfo(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        uint w,h,levels;
+        detailMap.GetDimensions(1,w,h,levels);
+        o.color=float4(w,h,levels,4)*.25;
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gtGeometryArray(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=arrayMap.Load(int4(0,0,1,0));
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gtGeometryBuffer(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=colors[1];
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gtGeometryShadow(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=shadowMap.SampleCmpLevelZero(shadowTest,float2(.25,.25),.125);
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gtGeometryMS(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        uint w,h,samples;
+        dynamicMS.GetDimensions(w,h,samples);
+        o.color=dynamicMS.Load(int2(10,12),2,int2(1,-1));
+        o.color.z=float(samples)*.125;
+        stream.Append(o);
+    }
+}

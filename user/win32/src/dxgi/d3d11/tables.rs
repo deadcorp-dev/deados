@@ -186,8 +186,8 @@ pub(super) static CONTEXT_TABLE: [Method; 115] = [
     Method(end_query as _),              // End
     Method(query_data as _),             // GetData
     Method(set_predication as _),        // SetPredication
-    Method(bad4 as _),                   // GSSetShaderResources
-    Method(bad4 as _),                   // GSSetSamplers
+    Method(set_srv::<2> as _),           // GSSetShaderResources
+    Method(set_samplers::<2> as _),      // GSSetSamplers
     Method(set_targets as _),            // OMSetRenderTargets
     Method(bad8 as _),                   // OMSetRenderTargetsAndUnorderedAccessViews
     Method(set_blend as _),              // OMSetBlendState
@@ -225,7 +225,7 @@ pub(super) static CONTEXT_TABLE: [Method; 115] = [
     Method(set_srv::<5> as _),           // CSSetShaderResources
     Method(set_uav as _),                // CSSetUnorderedAccessViews
     Method(set_shader::<5> as _),        // CSSetShader
-    Method(set_samplers::<2> as _),      // CSSetSamplers
+    Method(set_samplers::<5> as _),      // CSSetSamplers
     Method(set_constants::<5> as _),     // CSSetConstantBuffers
     Method(get_constants::<1> as _),     // VSGetConstantBuffers
     Method(get_srv::<0> as _),           // PSGetShaderResources
@@ -242,8 +242,8 @@ pub(super) static CONTEXT_TABLE: [Method; 115] = [
     Method(get_srv::<1> as _),           // VSGetShaderResources
     Method(get_samplers::<1> as _),      // VSGetSamplers
     Method(get_predication as _),        // GetPredication
-    Method(bad4 as _),                   // GSGetShaderResources
-    Method(bad4 as _),                   // GSGetSamplers
+    Method(get_srv::<2> as _),           // GSGetShaderResources
+    Method(get_samplers::<2> as _),      // GSGetSamplers
     Method(get_targets as _),            // OMGetRenderTargets
     Method(bad7 as _),                   // OMGetRenderTargetsAndUnorderedAccessViews
     Method(get_blend as _),              // OMGetBlendState
@@ -263,7 +263,7 @@ pub(super) static CONTEXT_TABLE: [Method; 115] = [
     Method(get_srv::<5> as _),           // CSGetShaderResources
     Method(get_uav as _),                // CSGetUnorderedAccessViews
     Method(get_shader::<5> as _),        // CSGetShader
-    Method(get_samplers::<2> as _),      // CSGetSamplers
+    Method(get_samplers::<5> as _),      // CSGetSamplers
     Method(get_constants::<5> as _),     // CSGetConstantBuffers
     Method(clear_state as _),            // ClearState
     Method(flush_commands as _),         // Flush

@@ -162,6 +162,19 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                     c->VSSetShaderResources(6,1,&empty);
                     ID3D11SamplerState *none=nullptr;
                     c->VSSetSamplers(2,1,&none);
+                    ID3D11GeometryShader *gs=nullptr;
+                    if (check("gt_compare",d->CreateGeometryShader(gtGeometryShadow40_code,
+                              sizeof(gtGeometryShadow40_code),nullptr,&gs)==S_OK && gs)) {
+                        c->GSSetShaderResources(6,1,&srv);
+                        c->GSSetSamplers(2,1,&pointCmp);
+                        c->GSSetShader(gs,nullptr,0);
+                        // The restored pixel constant halves the red channel.
+                        check("gt_shadow_lit",draw(ps,nullptr,nullptr,0xff80ffff));
+                        c->GSSetShader(nullptr,nullptr,0);
+                        c->GSSetSamplers(2,1,&none);
+                        c->GSSetShaderResources(6,1,&empty);
+                    }
+                    if (gs) gs->Release();
                     c->PSSetSamplers(0,1,&old);
                 } else {
                     check("shadow_ms_load",draw(ms,nullptr,nullptr,0xff40bf00));

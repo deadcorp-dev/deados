@@ -69,7 +69,6 @@ context!(get_rasterizer10(state:*mut *mut State)=>get_rasterizer);
 context!(set_scissors10(count:u32,rects:*const crate::Rect)=>set_scissors);
 context!(get_scissors10(count:*mut u32,rects:*mut crate::Rect)=>get_scissors);
 context!(invalid3(a:usize,b:usize)=>bad3);
-context!(invalid4(a:usize,b:usize,c:usize)=>bad4);
 context!(resolve10(dst:*mut Resource,di:u32,src:*mut Resource,si:u32,format:u32)=>resolve_subresource);
 
 context!(clear_depth10(v:*mut View,flags:u32,depth:f32,stencil:u8)=>clear_depth);
@@ -139,8 +138,8 @@ pub(in crate::dxgi::d3d11) static TEN_TABLE: [Method; 101] = [
     Method(resources::<1> as _),        // VSSetShaderResources
     Method(samplers::<1> as _),         // VSSetSamplers
     Method(set_pred as _),              // SetPredication
-    Method(invalid4 as _),              // GSSetShaderResources
-    Method(invalid4 as _),              // GSSetSamplers
+    Method(resources::<2> as _),        // GSSetShaderResources
+    Method(samplers::<2> as _),         // GSSetSamplers
     Method(targets as _),               // OMSetRenderTargets
     Method(blend as _),                 // OMSetBlendState
     Method(depth_state as _),           // OMSetDepthStencilState
@@ -171,8 +170,8 @@ pub(in crate::dxgi::d3d11) static TEN_TABLE: [Method; 101] = [
     Method(read_resources::<1> as _),   // VSGetShaderResources
     Method(read_samplers::<1> as _),    // VSGetSamplers
     Method(get_pred as _),              // GetPredication
-    Method(invalid4 as _),              // GSGetShaderResources
-    Method(invalid4 as _),              // GSGetSamplers
+    Method(read_resources::<2> as _),   // GSGetShaderResources
+    Method(read_samplers::<2> as _),    // GSGetSamplers
     Method(read_targets as _),          // OMGetRenderTargets
     Method(read_blend as _),            // OMGetBlendState
     Method(read_depth as _),            // OMGetDepthStencilState
