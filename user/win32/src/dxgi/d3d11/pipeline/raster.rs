@@ -1,4 +1,4 @@
-//! Single-sample triangle lists, clockwise fronts and linear perspective
+//! Single-sample triangle lists with linear perspective
 //! interpolation. Positions are clipped before viewport projection.
 use super::super::program::{Registers, Vector, ZERO};
 use super::*;
@@ -162,7 +162,7 @@ pub(super) unsafe fn draw(
         let mut raster = if s.output.mask & 1 == 0
             || depth_only && !depth_active
             || s.targets.iter().all(|t| t.0.is_null()) && s.depth.0.is_null()
-            || stream.is_some() && s.viewport.is_none()
+            || s.viewports.first().is_none()
         {
             if stream.is_none() {
                 return Some(());
@@ -176,7 +176,7 @@ pub(super) unsafe fn draw(
                 }
                 _ => return None,
             };
-            let viewport = s.viewport?;
+            let viewport = s.viewports.first()?;
             // Recheck the disjoint subresource ranges before obtaining slices.
             for (i, t) in s.targets.iter().enumerate() {
                 if overlaps(t.0, s.depth.0)
@@ -219,6 +219,7 @@ pub(super) unsafe fn draw(
                 None
             };
             let desc = shape?;
+            let rules = s.rasterizer.rasterizer();
             let mut r = Raster {
                 batch: None,
                 coverage,
@@ -228,6 +229,8 @@ pub(super) unsafe fn draw(
                 desc,
                 targets,
                 viewport,
+                rules,
+                scissor: rules.bounds(&s.scissors, desc),
                 position: last.position,
                 textures: &textures,
                 samplers: &s.samplers[0],
@@ -307,6 +310,8 @@ struct Raster<'a> {
     desc: TextureDesc,
     targets: [Option<(TextureDesc, &'a mut [u32])>; 4],
     viewport: Viewport,
+    rules: RasterizerDesc,
+    scissor: crate::Rect,
     position: usize,
     textures: &'a [Option<TextureSource<'a>>; program::GRAPHICS_SLOTS],
     samplers: &'a [Slot<State>; program::SAMPLERS],
@@ -334,7 +339,8 @@ impl Raster<'_> {
         {
             return Some(());
         }
-        if (0..6).all(|plane| {
+        let planes = if self.rules.depth_clip != 0 { 6 } else { 4 };
+        if (0..planes).all(|plane| {
             distance(corners[0][self.position], plane) >= 0.
                 && distance(corners[1][self.position], plane) >= 0.
                 && distance(corners[2][self.position], plane) >= 0.
@@ -345,7 +351,7 @@ impl Raster<'_> {
         let mut polygon = [ZERO; 12];
         polygon[..3].copy_from_slice(&corners);
         let mut n = 3;
-        for plane in 0..6 {
+        for plane in 0..planes {
             let mut next = [ZERO; 12];
             let mut used = 0;
             let mut a = polygon[n - 1];
@@ -378,8 +384,12 @@ impl Raster<'_> {
         Some(())
     }
 
-    fn fill(&mut self, v: [Registers; 3]) {
+    fn fill(&mut self, mut v: [Registers; 3]) {
         let vp = self.viewport;
+        let rect = self.scissor;
+        if rect.left >= rect.right || rect.top >= rect.bottom {
+            return;
+        }
         let mut p = [[0; 2]; 3];
         let mut inverse = [0.; 3];
         for i in 0..3 {
@@ -392,12 +402,20 @@ impl Raster<'_> {
             // intersection with very small w. Use eight fractional bits.
             let px = vp.x + (1. + (x / w).clamp(-1., 1.)) * vp.width * 0.5;
             let py = vp.y + (1. - (y / w).clamp(-1., 1.)) * vp.height * 0.5;
-            p[i] = [(px * 256. + 0.5) as i64, (py * 256. + 0.5) as i64];
+            p[i] = [px, py].map(|v| (v * 256. + 0.5f32.copysign(v)) as i64);
         }
         let area = edge(p[0], p[1], p[2]);
-        if area <= 0 {
+        let Some(front) = self.rules.front(area) else {
             return;
+        };
+        // Keep the original facing for stencil, but use clockwise edge
+        // equations and matching attributes for both windings.
+        if area < 0 {
+            p.swap(1, 2);
+            inverse.swap(1, 2);
+            v.swap(1, 2);
         }
+        let area = area.abs();
         let screen = p.map(|xy| xy.map(|v| v as f32 / 256.));
         if let Some(batch) = self.batch.take() {
             if inverse[0] == inverse[1]
@@ -462,10 +480,12 @@ impl Raster<'_> {
         } else {
             None
         };
-        let z = [0, 1, 2].map(|i| v[i][self.position][2] * inverse[i]);
-        let range = |axis: usize, limit: u32| {
+        let z =
+            [0, 1, 2].map(|i| vp.min + (vp.max - vp.min) * (v[i][self.position][2] * inverse[i]));
+        let range = |axis: usize, start: i32, end: i32| {
             let [a, b, c] = p.map(|point| point[axis]);
-            (a.min(b).min(c) / 256 & !1)..((a.max(b).max(c) + 255) / 256).min(i64::from(limit))
+            ((a.min(b).min(c) / 256).max(i64::from(start)) & !1)
+                ..((a.max(b).max(c) + 255) / 256).min(i64::from(end))
         };
         let pairs = [(p[1], p[2]), (p[2], p[0]), (p[0], p[1])];
         let min = pairs.map(|(a, b)| i64::from(!inclusive(a, b)));
@@ -473,12 +493,14 @@ impl Raster<'_> {
         let ey = pairs.map(|(a, b)| (b[0] - a[0]) * 256);
         let ex2 = ex.map(|d| d * 2);
         let width = i64::from(self.desc.width);
-        let height = i64::from(self.desc.height);
-        let x_range = range(0, self.desc.width);
-        let y_range = range(1, self.desc.height);
+        let x_range = range(0, rect.left, rect.right);
+        let y_range = range(1, rect.top, rect.bottom);
         if x_range.is_empty() || y_range.is_empty() {
             return;
         }
+        let bias = self.depth.as_ref().map_or(0., |(format, _)| {
+            self.rules.depth_bias(*format, z, area, ex, ey)
+        });
         let has_shaded_or_colors = shaded.is_some() || colors.is_some();
         let x_start = x_range.start;
         for y in y_range.step_by(2) {
@@ -497,6 +519,13 @@ impl Raster<'_> {
                 for lane in 0..4 {
                     let px = x + (lane & 1) as i64;
                     let py = y + (lane >> 1) as i64;
+                    if px < i64::from(rect.left)
+                        || py < i64::from(rect.top)
+                        || px >= i64::from(rect.right)
+                        || py >= i64::from(rect.bottom)
+                    {
+                        continue;
+                    }
                     let e = edges[lane];
                     let inside = if has_shaded_or_colors {
                         let (x, y) = (px as usize, py as usize);
@@ -515,15 +544,15 @@ impl Raster<'_> {
                     } else {
                         e[0] >= min[0] && e[1] >= min[1] && e[2] >= min[2]
                     };
-                    if px < width && py < height && inside {
+                    if inside {
                         let at = (py * width + px) as usize;
                         // z/w is already in screen space, independent of w correction.
                         let passes = self.depth.as_mut().is_none_or(|(format, depth)| {
-                            let ndc = z[0]
+                            let depth_at_pixel = z[0]
                                 + ((z[1] - z[0]) * e[1] as f32 + (z[2] - z[0]) * e[2] as f32)
                                     / area as f32;
-                            let value = vp.min + (vp.max - vp.min) * ndc;
-                            fragment::depth_test(self.output, *format, &mut depth[at], value)
+                            let value = (depth_at_pixel + bias).clamp(0., 1.);
+                            fragment::depth_test(self.output, *format, &mut depth[at], value, front)
                         });
                         if passes {
                             *self.samples = self.samples.wrapping_add(1);

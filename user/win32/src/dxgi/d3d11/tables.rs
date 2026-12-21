@@ -17,9 +17,6 @@ unsafe extern "system" fn lod(c: *mut Immediate, _: usize) -> f32 {
     unsafe { fault(c) }
     f32::NAN
 }
-unsafe extern "system" fn bad2(c: *mut Immediate, _: usize) {
-    unsafe { fault(c) }
-}
 unsafe extern "system" fn bad3(c: *mut Immediate, _: usize, _: usize) {
     unsafe { fault(c) }
 }
@@ -144,7 +141,7 @@ pub(super) static DEVICE_TABLE: [Method; 43] = [
     Method(reject2 as _),               // CreateClassLinkage
     Method(create_blend as _),          // CreateBlendState
     Method(create_depth_state as _),    // CreateDepthStencilState
-    Method(reject3 as _),               // CreateRasterizerState
+    Method(create_rasterizer as _),     // CreateRasterizerState
     Method(create_sampler as _),        // CreateSamplerState
     Method(create_query::<false> as _), // CreateQuery
     Method(create_query::<true> as _),  // CreatePredicate
@@ -211,9 +208,9 @@ pub(super) static CONTEXT_TABLE: [Method; 115] = [
     Method(bad3 as _),                   // DrawInstancedIndirect
     Method(dispatch_groups as _),        // Dispatch
     Method(bad3 as _),                   // DispatchIndirect
-    Method(bad2 as _),                   // RSSetState
+    Method(set_rasterizer as _),         // RSSetState
     Method(set_viewport as _),           // RSSetViewports
-    Method(bad3 as _),                   // RSSetScissorRects
+    Method(set_scissors as _),           // RSSetScissorRects
     Method(copy_region as _),            // CopySubresourceRegion
     Method(copy as _),                   // CopyResource
     Method(update as _),                 // UpdateSubresource
@@ -262,9 +259,9 @@ pub(super) static CONTEXT_TABLE: [Method; 115] = [
     Method(get_blend as _),              // OMGetBlendState
     Method(get_depth_state as _),        // OMGetDepthStencilState
     Method(get_streams as _),            // SOGetTargets
-    Method(bad2 as _),                   // RSGetState
-    Method(bad4 as _),                   // RSGetViewports
-    Method(bad4 as _),                   // RSGetScissorRects
+    Method(get_rasterizer as _),         // RSGetState
+    Method(get_viewport as _),           // RSGetViewports
+    Method(get_scissors as _),           // RSGetScissorRects
     Method(bad4 as _),                   // HSGetShaderResources
     Method(bad4 as _),                   // HSGetShader
     Method(bad4 as _),                   // HSGetSamplers

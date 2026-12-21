@@ -42,6 +42,8 @@ impl Drop for CacheGuard {
 const SAMPLER: Guid = guid(0xda6fea51_564c_4487_9810_f0d0f9b4e3a5);
 const BLEND: Guid = guid(0x75b68faa_347d_4159_8f45_a0640f01cd9a);
 const DEPTH: Guid = guid(0x03823efb_8d8f_4e1c_9aa2_f64bb2cbfdf1);
+const RASTERIZER: Guid = guid(0x9bb4ab81_ab1a_4d8f_b506_fc04200b6ee7);
+const RASTERIZER10: Guid = guid(0xa2a07292_89af_4345_be2e_c53d9fbb6e9f);
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
@@ -65,7 +67,7 @@ pub(in crate::dxgi::d3d11) struct DepthStateDesc {
     pub read_mask: u8,
     pub write_mask: u8,
     pub front: [u32; 4],
-    back: [u32; 4],
+    pub back: [u32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
@@ -99,6 +101,7 @@ enum Config {
     Sampler(SamplerDesc),
     Blend(BlendDesc),
     Depth(DepthStateDesc),
+    Rasterizer(RasterizerDesc),
 }
 #[repr(C)]
 pub(in crate::dxgi::d3d11) struct State {
@@ -113,6 +116,7 @@ impl State {
             Config::Sampler(_) => SAMPLER,
             Config::Blend(_) => BLEND,
             Config::Depth(_) => DEPTH,
+            Config::Rasterizer(_) => RASTERIZER,
         }
     }
 }
@@ -133,6 +137,7 @@ impl Interface for State {
                     Config::Sampler(_) => id == SAMPLER10,
                     Config::Blend(_) => matches!(id, BLEND10 | BLEND10_1),
                     Config::Depth(_) => id == DEPTH10,
+                    Config::Rasterizer(_) => id == RASTERIZER10,
                 };
         }
         id == CHILD || id == obj.kind()
@@ -158,6 +163,12 @@ impl Interface for State {
 }
 
 impl Slot<State> {
+    pub(super) fn rasterizer(&self) -> RasterizerDesc {
+        match unsafe { self.0.as_ref() }.map(|s| &s.config) {
+            Some(Config::Rasterizer(s)) => *s,
+            _ => RasterizerDesc::default(),
+        }
+    }
     pub(super) fn sampler(&self) -> Option<&SamplerDesc> {
         match unsafe { &self.0.as_ref()?.config } {
             Config::Sampler(s) => Some(s),
@@ -206,6 +217,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn state_desc1(p: *mut State, 
             Config::Sampler(s) => out.cast::<SamplerDesc>().write(s),
             Config::Blend(s) => out.cast::<BlendDesc>().write(s),
             Config::Depth(s) => out.cast::<DepthStateDesc>().write(s),
+            Config::Rasterizer(s) => out.cast::<RasterizerDesc>().write(s),
         }
     }
 }
@@ -253,6 +265,29 @@ unsafe fn create_state(d: *mut Device, config: Config, out: *mut *mut State) -> 
         out.write(state);
     }
     0
+}
+
+pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_rasterizer(
+    d: *mut Device,
+    desc: *const RasterizerDesc,
+    out: *mut *mut State,
+) -> i32 {
+    unsafe {
+        if !out.is_null() {
+            out.write(ptr::null_mut());
+        }
+        let Some(&desc) = desc.as_ref() else {
+            return ARG;
+        };
+        let desc = match desc.validate() {
+            Ok(value) => value,
+            Err(hr) => return hr,
+        };
+        if out.is_null() {
+            return 1;
+        }
+        create_state(d, Config::Rasterizer(desc), out)
+    }
 }
 
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_sampler(
@@ -423,6 +458,26 @@ impl Default for Output {
 }
 unsafe fn valid(ctx: *mut Immediate, p: *mut State, id: Guid) -> bool {
     unsafe { p.is_null() || compatible(ctx, p, STATE_TABLE.as_ptr()) && (*p).kind() == id }
+}
+pub(in crate::dxgi::d3d11) unsafe extern "system" fn set_rasterizer(
+    ctx: *mut Immediate,
+    p: *mut State,
+) {
+    unsafe {
+        if !valid(ctx, p, RASTERIZER) {
+            return fault(ctx);
+        }
+        if (*ctx).state.rasterizer.0 != p {
+            resolve_draws(ctx);
+            (*ctx).state.rasterizer.set(p);
+        }
+    }
+}
+pub(in crate::dxgi::d3d11) unsafe extern "system" fn get_rasterizer(
+    ctx: *mut Immediate,
+    out: *mut *mut State,
+) {
+    unsafe { (*ctx).state.rasterizer.get(out) }
 }
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn set_blend(
     ctx: *mut Immediate,
