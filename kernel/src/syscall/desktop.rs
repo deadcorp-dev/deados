@@ -1248,19 +1248,35 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         abi::COMPOSITOR => return world.compositor_call(slot, a, b, c),
         abi::GRAPHICS => world.graphics_call(slot, a, b, c),
         abi::AUDIO_RENDER => {
-            if a == abi::AUDIO_EVENT {
-                return Ok(Some(u64::from(world.set_audio_event(slot, b, c).is_ok())));
+            let input = a & abi::AUDIO_INPUT != 0;
+            let action = a & !abi::AUDIO_INPUT;
+            if action == abi::AUDIO_EVENT {
+                return Ok(Some(u64::from(world.set_audio_event(slot, b, c, input).is_ok())));
+            }
+            if input && action == abi::AUDIO_POSITION {
+                let Some(position) = world.devices.audio.as_ref()
+                    .and_then(|(_, audio)| audio.input_position(owner)) else { return Ok(Some(0)) };
+                let counter = u128::from(world.clock.performance_count());
+                let stamp = (counter * 10_000_000 / u128::from(world.clock.frequency())) as u64;
+                let copied = world.write(slot, b, &[position, stamp]).is_ok();
+                return Ok(Some(u64::from(copied)));
             }
             // Detach the single BSP-owned device while capturing caller memory.
             let Some((id, mut audio)) = world.devices.audio.take() else {
                 return Ok(Some(0));
             };
-            let result = audio.render(owner, a, c, |buffer| {
-                world.capture_user(slot, b, buffer).map_err(|_| "PCM capture")
-            });
+            let result = if input {
+                audio.capture(owner, action, c, world.clock.milliseconds(), |packet| {
+                    world.write(slot, b, packet).map_err(|_| "capture copy-out")
+                })
+            } else {
+                audio.render(owner, action, c, |buffer| {
+                    world.capture_user(slot, b, buffer).map_err(|_| "PCM capture")
+                })
+            };
             world.devices.audio = Some((id, audio));
-            if a == abi::AUDIO_CLOSE {
-                world.clear_audio_event(owner);
+            if action == abi::AUDIO_CLOSE {
+                world.clear_audio_event(owner, input);
             }
             // A clock query needs the render cursor and performance counter
             // from the same observation, without a trip back to user mode.

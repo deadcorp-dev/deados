@@ -158,9 +158,12 @@ impl Session<'_> {
     }
 
     pub(super) fn task_icon_changed(&mut self) {
-        if let Ok(host) = self.host(None) {
-            let _ = self.send(host, self.shell.message, 0, 0, 0);
-        }
+        let _ = self.tray_changed();
+    }
+
+    pub fn tray_changed(&mut self) -> Result<(), Error> {
+        let host = self.host(None)?;
+        self.send(host, self.shell.message, 0, 0, 0)
     }
     pub fn shell_icon(&self, owner: u32, index: usize) -> Result<deados_abi::CaptionIcon, Error> {
         self.host(Some(owner))?;

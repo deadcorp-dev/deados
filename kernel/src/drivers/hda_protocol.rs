@@ -1,6 +1,7 @@
-//! Intel HD Audio 1.0a sections 3, 4 and 7. Direct analog outputs only.
+//! Intel HD Audio 1.0a sections 3, 4 and 7. Analog playback and PCM capture.
 //! Board-specific values below come from the EliteBook 8460p codec inventory.
 
+pub mod capture;
 pub mod codec;
 pub mod playback;
 

@@ -47,6 +47,12 @@ pub const IID_STREAM_VOLUME: Uuid = Uuid {
     data3: 0x4068,
     data4: [0x8a, 0x15, 0xcf, 0x5e, 0x93, 0xb9, 0x0f, 0xe3],
 };
+pub const IID_CAPTURE: Uuid = Uuid {
+    data1: 0xc8adbd64,
+    data2: 0xe71e,
+    data3: 0x48a0,
+    data4: [0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17],
+};
 pub const IID_RENDER: Uuid = Uuid {
     data1: 0xf294acfc,
     data2: 0x3146,
@@ -144,6 +150,15 @@ pub struct ClockVtable {
     pub characteristics: unsafe extern "system" fn(Object, *mut u32) -> i32,
 }
 #[repr(C)]
+pub struct CaptureVtable {
+    pub unknown: UnknownVtable,
+    pub get: unsafe extern "system" fn(
+        Object, *mut *mut u8, *mut u32, *mut u32, *mut u64, *mut u64,
+    ) -> i32,
+    pub release: unsafe extern "system" fn(Object, u32) -> i32,
+    pub next: unsafe extern "system" fn(Object, *mut u32) -> i32,
+}
+#[repr(C)]
 pub struct RenderVtable {
     pub unknown: UnknownVtable,
     pub get: unsafe extern "system" fn(Object, u32, *mut *mut u8) -> i32,
@@ -171,5 +186,7 @@ const _: () = {
     assert!(size_of::<DeviceVtable>() == 7 * P && offset_of!(DeviceVtable, activate) == 3 * P);
     assert!(size_of::<ClientVtable>() == 15 * P && offset_of!(ClientVtable, service) == 14 * P);
     assert!(size_of::<ClockVtable>() == 6 * P && offset_of!(ClockVtable, position) == 4 * P);
+    assert!(size_of::<CaptureVtable>() == 6 * P && offset_of!(CaptureVtable, get) == 3 * P);
+    assert!(offset_of!(CaptureVtable, release) == 4 * P && offset_of!(CaptureVtable, next) == 5 * P);
     assert!(size_of::<RenderVtable>() == 5 * P && offset_of!(RenderVtable, get) == 3 * P);
 };

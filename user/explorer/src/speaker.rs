@@ -49,15 +49,26 @@ pub fn menu(window: Handle) {
         } else {
             "Test speakers"
         };
-        let items = ["Mute", "25%", "50%", "75%", "100%", test];
+        let items = [
+            "Mute",
+            "25%",
+            "50%",
+            "75%",
+            "100%",
+            test,
+            "Microphone in use",
+        ];
         for (i, label) in items.iter().enumerate() {
+            if i == 6 && value & shell32::AUDIO_RECORDING == 0 {
+                break;
+            }
             let text = if value == 0 { "No audio device" } else { label };
             let mut title = [0u16; 20];
             for (dst, c) in title.iter_mut().zip(text.encode_utf16()) {
                 *dst = c;
             }
             let unavailable = value & (256 | shell32::AUDIO_CLAIMED) != 0 || value & 255 <= 1;
-            let flags = if value == 0 || (i == 5 && unavailable) {
+            let flags = if value == 0 || i == 6 || (i == 5 && unavailable) {
                 3
             } else if (i == 0 && value & 256 != 0) || (i > 0 && (value & 255) == i * 25 + 1) {
                 8
@@ -143,6 +154,19 @@ pub fn draw(dc: Handle, x: i32, y: i32, background: u32) {
                 let p = (i + 5) * 16 + 9 + j;
                 pixels[p] = if value == 0 { 0x666666 } else { 0xc41515 };
                 pixels[p + 1] = pixels[p];
+            }
+        }
+    }
+    if value & shell32::AUDIO_RECORDING != 0 {
+        // Leave the speaker and mute mark visible behind the recording light.
+        for y in 0i32..7 {
+            for x in 0i32..7 {
+                let radius = (x - 3).pow(2) + (y - 3).pow(2);
+                pixels[(y * 16 + 9 + x) as usize] = match radius {
+                    0..=5 => 0xdb1626,
+                    6..=10 => 0xffffff,
+                    _ => continue,
+                };
             }
         }
     }

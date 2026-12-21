@@ -1228,7 +1228,8 @@ These results apply to the experimental runtime and the tested draws only.
 The AMD64 boot driver supports a single polled analog output at 48 kHz,
 16-bit stereo. It serves Beep, MessageBeep and a single
 [WASAPI render client](../user/CONTRACTS.md#wasapi-rendering).
-Capture, HDMI and mixing are unsupported.
+One [microphone stream](#built-in-microphone) can run alongside playback.
+HDMI and mixing are unsupported.
 
 | Controller and PCI subsystem | Codec profile |
 | --- | --- |
@@ -1279,6 +1280,30 @@ silent 44.1 kHz packets. Check a 48 kHz stereo QEMU capture with
 
 See the [Intel High Definition Audio specification, revision 1.0a](https://www.intel.fr/content/dam/www/public/us/en/documents/product-specifications/high-definition-audio-specification.pdf),
 sections 3, 4 and 7 for controller registers, stream descriptors and codec verbs.
+
+### Built-in microphone
+
+The EliteBook 8460p profile uses the fixed internal microphone on IDT pin
+0x11, input four of selector 0x17 and ADC 0x15. It verifies the widget
+types, connections, amplifier ranges and PCM capabilities before offering
+a [WASAPI capture endpoint](../user/CONTRACTS.md#wasapi-capture).
+Gain settings follow the observed internal microphone boost and capture
+levels. The external microphone jack is not selected. This hardware route
+is experimental. QEMU can instead use a direct stereo input with
+`hda-micro`. An output-only codec continues to support playback.
+
+An application starts recording through WASAPI. A red light appears on the
+taskbar speaker during capture. Right-click it to see **Microphone in use**.
+The volume slider and mute control apply to playback only. The indicator
+reports activity and does not prompt for permission.
+
+Input uses its own stream descriptor, converter tag and two-second pinned
+DMA ring. The driver allows for the controller FIFO before copying complete
+10 ms packets to a separate bounded queue. No user pointer reaches DMA.
+The kernel withdraws the stream on a controller fault, a stalled cursor or
+a one-second service gap. Stop disconnects the ADC and gates the EliteBook
+pin. Closing the owner or exiting the process also clears buffered samples.
+See the [capture checks](audits/audio.md#microphone-capture).
 
 ## Experimental ARM64 boot
 

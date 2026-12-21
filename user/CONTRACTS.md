@@ -915,11 +915,11 @@ subscribe to suspend or resume notifications.
 ## WASAPI rendering
 
 CoCreateInstance supports the in-process MMDeviceEnumerator after COM
-initialization. GetDefaultAudioEndpoint exposes the active HD Audio render
-endpoint for all three roles. Without a supported controller and codec the
-request returns E_NOTFOUND. EnumAudioEndpoints returns a snapshot of
-matching devices, including an empty collection for capture. GetId returns
-a caller-owned opaque string. GetDevice reopens the logical analog endpoint
+initialization. GetDefaultAudioEndpoint exposes active HD Audio render
+and capture endpoints for all three roles. An unavailable direction
+returns E_NOTFOUND. EnumAudioEndpoints returns a snapshot of matching
+devices, including an empty capture collection on output-only hardware.
+GetId returns a caller-owned opaque string. GetDevice reopens the endpoint
 by that ID. Free returned ID strings with CoTaskMemFree.
 OpenPropertyStore supports read-only access to the friendly name, device
 description, interface name, form factor and native format. Strings and
@@ -963,10 +963,35 @@ converted streams. GetPosition can also return the performance counter in
 When the queue drains, DMA stops and the clock holds its last position until
 more samples play. It does not extrapolate through underruns.
 
-Exclusive mode, mixing, capture, property stores,
+Exclusive mode, mixing, writable property stores,
 notifications and latency queries are unsupported. The device period is a
 nominal 10 ms interval. See [IAudioClient](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclient)
 and [render packets](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudiorenderclient).
+
+## WASAPI capture
+
+Select the default eCapture device, activate IAudioClient and use
+shared mode with the native 48 kHz stereo S16 PCM mix format. The
+[internal microphone](../docs/HARDWARE.md#built-in-microphone) has one
+system-wide capture client independent of rendering. Initialize reserves
+the input without starting DMA. Capacity is 100 to 1000 ms, rounded up
+to a complete 10 ms period. Polling and event-driven capture are available.
+Register a separate event before Start when using EVENTCALLBACK.
+
+GetCurrentPadding and GetNextPacketSize report the next packet length
+(480 frames, or zero when empty). [IAudioCaptureClient::GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
+returns one packet with optional frame position and an estimated timestamp
+in 100 ns units based on the millisecond device poll. A queue overrun drops
+the oldest packets and flags a discontinuity on the next delivered packet.
+An empty read reports AUDCLNT_S_BUFFER_EMPTY. Pair a successful read on
+the same thread with [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-releasebuffer).
+Release the whole packet to consume it or zero frames to read it again.
+
+Stop preserves queued complete packets. Reset on a stopped client clears
+the queue and resets the 48 kHz [audio clock](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition).
+Releasing the final client or service reference or exiting the owner
+process releases capture. Capture format conversion, loopback recording,
+input gain controls, exclusive mode and legacy waveIn recording are unavailable.
 
 ## Shell path utilities and RPC UUIDs
 

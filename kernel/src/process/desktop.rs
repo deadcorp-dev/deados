@@ -274,10 +274,11 @@ struct AudioEvent {
 }
 
 impl World {
-    pub(crate) fn set_audio_event(&mut self, slot: usize, raw: u64, capacity: u64) -> Result<(), ()> {
+    pub(crate) fn set_audio_event(&mut self, slot: usize, raw: u64, capacity: u64, input: bool) -> Result<(), ()> {
         let owner = self.pids[slot];
         let (_, device) = self.devices.audio.as_ref().ok_or(())?;
-        if !device.can_register_event(owner) || !(480..=abi::AUDIO_FRAMES as u64).contains(&capacity) {
+        let idle = if input { device.input_registration(owner) } else { device.can_register_event(owner) };
+        if !idle || !(480..=abi::AUDIO_FRAMES as u64).contains(&capacity) {
             return Err(());
         }
         let process = self.processes.inspect(self.process_refs[slot].as_ref().unwrap()).unwrap();
@@ -288,36 +289,40 @@ impl World {
             return Err(());
         }
         let event = self.sync_objects.retain(reference).map_err(|_| ())?;
-        self.clear_audio_event(owner);
-        self.audio_event = Some(AudioEvent { owner, event, capacity: capacity as u32, next: 0 });
+        self.clear_audio_event(owner, input);
+        self.audio_events[usize::from(input)] = Some(AudioEvent { owner, event, capacity: capacity as u32, next: 0 });
         Ok(())
     }
 
-    pub(crate) fn clear_audio_event(&mut self, owner: u32) {
-        if self.audio_event.as_ref().is_some_and(|e| e.owner == owner) {
-            let event = self.audio_event.take().unwrap().event;
+    pub(crate) fn clear_audio_event(&mut self, owner: u32, input: bool) {
+        let slot = &mut self.audio_events[usize::from(input)];
+        if slot.as_ref().is_some_and(|e| e.owner == owner) {
+            let event = slot.take().unwrap().event;
             self.sync_objects.release(event).ok().expect("PCM event reference");
         }
     }
 
     fn notify_audio(&mut self) {
-        let Some(event) = &mut self.audio_event else { return };
-        let now = self.clock.milliseconds();
-        if now < event.next {
-            return;
-        }
         let Some((_, device)) = &self.devices.audio else { return };
-        if device.period_ready(event.owner, event.capacity) {
-            self.sync_objects.inspect_mut(&event.event).unwrap().state.set_event(true).unwrap();
-            event.next = now.saturating_add(10);
+        let now = self.clock.milliseconds();
+        for (i, slot) in self.audio_events.iter_mut().enumerate() {
+            let Some(event) = slot else { continue };
+            if now < event.next { continue; }
+            let ready = if i == 0 { device.period_ready(event.owner, event.capacity) }
+                else { device.input_ready(event.owner) };
+            if ready {
+                self.sync_objects.inspect_mut(&event.event).unwrap().state.set_event(true).unwrap();
+                event.next = now.saturating_add(10);
+            }
         }
     }
 }
 
 pub(crate) struct World {
-    audio_event: Option<AudioEvent>,
+    audio_events: [Option<AudioEvent>; 2],
     last_input_poll: Option<u64>,
     last_audio_service: Option<u64>,
+    recording: bool,
     last_network_service: Option<u64>,
     last_cache_service: Option<u64>,
     memory: PhysicalMemory<'static>,
@@ -578,9 +583,10 @@ pub(crate) unsafe fn run(
         .expect("system-data initialization");
     let shared_data = Some(memory.share(frame).expect("system-data shared owner"));
     let world = World {
-        audio_event: None,
+        audio_events: [None, None],
         last_input_poll: None,
         last_audio_service: None,
+        recording: false,
         last_network_service: None,
         last_cache_service: None,
         graphics: graphics::Engine::new(Default::default()),
@@ -2906,7 +2912,8 @@ impl World {
         if self.devices.wlan_owner == Some(self.pids[slot]) {
             self.devices.release_wlan(self.pids[slot]);
         }
-        self.clear_audio_event(self.pids[slot]);
+        self.clear_audio_event(self.pids[slot], false);
+        self.clear_audio_event(self.pids[slot], true);
         self.stations.exit(slot);
         self.console_detach(slot);
         self.loopback.release(self.pids[slot]);
@@ -3214,6 +3221,10 @@ impl World {
             && let Some((_, audio)) = &mut self.devices.audio
         {
             audio.service(now);
+            let recording = audio.recording();
+            if recording != self.recording && self.gui.tray_changed().is_ok() {
+                self.recording = recording;
+            }
             self.last_audio_service = Some(now);
         }
         self.notify_audio();

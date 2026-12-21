@@ -152,10 +152,11 @@ pub const HOST_CLICK: u32 = 3;
 pub const HOST_SELECTION: u32 = 4;
 /// Query (0), toggle mute (1), set output percent (2, data) or test stereo (3).
 /// Zero means unavailable. Otherwise the low byte is percent + 1 and
-/// bits 8, 9 and 10 indicate mute, headphones and a claimed PCM stream.
+/// bits 8 to 11 indicate mute, headphones, claimed output and active recording.
 pub const HOST_AUDIO: u32 = 9;
 pub const AUDIO_HEADPHONES: usize = 1 << 9;
 pub const AUDIO_CLAIMED: usize = 1 << 10;
+pub const AUDIO_RECORDING: usize = 1 << 11;
 pub const HOST_TASK_ICON: u32 = 10;
 /// Register the shell desktop HWND after registering the taskbar.
 pub const HOST_DESKTOP: u32 = 11;

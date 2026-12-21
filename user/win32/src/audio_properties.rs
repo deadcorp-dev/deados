@@ -1,4 +1,4 @@
-//! Read-only IPropertyStore for the active analogue render endpoint.
+//! Read-only IPropertyStore for the active analog endpoints.
 use super::*;
 use deados_bindings::oleaut32::{Variant, VariantValue};
 const DENIED: i32 = 0x80070005u32 as i32;
@@ -63,14 +63,14 @@ static STORE: Methods = Methods {
     set,
     commit,
 };
-pub(super) unsafe fn open(mode: u32, out: Out) -> i32 {
+pub(super) unsafe fn open(mode: u32, capture: bool, out: Out) -> i32 {
     if out.is_null() {
         return POINTER;
     }
     unsafe {
         out.write(null_mut());
         match mode {
-            0 => create(&STORE, IID_STORE, null_mut(), out),
+            0 => directional(&STORE, IID_STORE, capture, out),
             1 | 2 => DENIED,
             _ => INVALID,
         }
@@ -97,15 +97,24 @@ unsafe extern "system" fn at(_: Obj, index: u32, out: *mut Key) -> i32 {
     }
     0
 }
-unsafe extern "system" fn get(_: Obj, key: *const Key, out: *mut Variant) -> i32 {
+unsafe extern "system" fn get(obj: Obj, key: *const Key, out: *mut Variant) -> i32 {
     if key.is_null() || out.is_null() {
         return POINTER;
     }
     unsafe {
         out.write(core::mem::zeroed());
+        let input = (*obj.cast::<Object>()).capture;
         match KEYS.iter().position(|k| *k == *key) {
             Some(n @ 0..=2) => {
-                let label = ["Speakers (DeadOS HD Audio)", "Speakers", "DeadOS HD Audio"][n];
+                let label = if input {
+                    [
+                        "Microphone (DeadOS HD Audio)",
+                        "Microphone",
+                        "DeadOS HD Audio",
+                    ][n]
+                } else {
+                    ["Speakers (DeadOS HD Audio)", "Speakers", "DeadOS HD Audio"][n]
+                };
                 let text = CoTaskMemAlloc((label.len() + 1) * 2).cast::<u16>();
                 if text.is_null() {
                     return MEMORY;
@@ -120,7 +129,9 @@ unsafe extern "system" fn get(_: Obj, key: *const Key, out: *mut Variant) -> i32
             }
             Some(3) => {
                 (*out).kind = 19;
-                (*out).value = VariantValue { int: 1 };
+                (*out).value = VariantValue {
+                    int: if input { 4 } else { 1 },
+                };
             }
             Some(4) => {
                 let size = size_of::<WaveExtensible>();

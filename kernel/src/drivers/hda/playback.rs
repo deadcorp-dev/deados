@@ -40,6 +40,7 @@ impl Controller {
     }
 
     pub(crate) fn release_owner(&mut self, pid: u32) {
+        self.release_input(pid);
         if self.pcm.as_ref().is_some_and(|s| s.owner == pid) {
             self.pcm = None;
             if self.halt().is_err() {

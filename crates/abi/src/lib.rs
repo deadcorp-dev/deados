@@ -1873,6 +1873,26 @@ pub const AUDIO_RESET: u64 = 5;
 pub const AUDIO_PADDING: u64 = 6;
 pub const AUDIO_WRITE: u64 = 7;
 pub const AUDIO_EVENT: u64 = 8;
+
+// The input direction has independent ownership. Reads copy one complete
+// packet to the provider, which retains it through ReleaseBuffer.
+pub const AUDIO_INPUT: u64 = 0x100;
+pub const AUDIO_READ: u64 = 9;
+pub const AUDIO_POSITION: u64 = 10;
+pub const CAPTURE_FRAMES: usize = 480;
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct CapturePacket {
+    pub position: u64,
+    pub qpc: u64,
+    pub flags: u32,
+    pub samples: [[i16; 2]; CAPTURE_FRAMES],
+    pub reserved: u32,
+}
+const _: () = {
+    assert!(core::mem::offset_of!(CapturePacket, samples) == 20);
+    assert!(core::mem::size_of::<CapturePacket>() == 1944);
+};
 /// Maximum queued stereo frames, one second at the hardware rate.
 pub const AUDIO_FRAMES: u32 = 48_000;
 pub const SHELL_POS: u64 = 5;

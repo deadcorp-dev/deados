@@ -9,7 +9,7 @@ pub trait Bus {
     fn wait_ms(&mut self, ms: u64);
 }
 
-fn power(bus: &mut impl Bus, cad: u8, node: u8) -> Result<()> {
+pub(super) fn power(bus: &mut impl Bus, cad: u8, node: u8) -> Result<()> {
     bus.verb(cad, node, 0x70500)?;
     for _ in 0..100 {
         if bus.verb(cad, node, 0xf0500)? & 0x1ff == 0 {

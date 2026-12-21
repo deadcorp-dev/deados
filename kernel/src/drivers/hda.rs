@@ -1,5 +1,6 @@
-//! One polled Intel HD Audio playback stream. The BSP owns the controller,
+//! Independent polled HD Audio playback and microphone streams. The BSP owns the controller,
 //! including all codec transactions, until device shutdown.
+mod capture;
 mod playback;
 mod transport;
 use super::{
@@ -114,6 +115,7 @@ pub(crate) struct Controller {
     last_sense: u64,
     end: Option<u64>,
     pcm: Option<playback::Stream>,
+    input: Option<capture::Input>,
     level: u8,
     muted: bool,
 }
@@ -143,7 +145,8 @@ impl Controller {
                 + 1
                 + (u64::from(self.muted) << 8)
                 + (u64::from(outputs.active.headphone) << 9)
-                + (u64::from(self.claimed()) << 10),
+                + (u64::from(self.claimed()) << 10)
+                + (u64::from(self.recording()) << 11),
         )
     }
 
@@ -195,10 +198,11 @@ impl Controller {
             last_sense: 0,
             end: None,
             pcm: None,
+            input: None,
             level: 100,
             muted: false,
         };
-        if let Err(e) = owner.initialize(profile) {
+        if let Err(e) = owner.initialize(profile, pool, memory) {
             owner.stop()?;
             return Err(e);
         }
@@ -219,7 +223,12 @@ impl Controller {
     fn delay(&self, ms: u64) {
         self.wait(ms, || false);
     }
-    fn initialize(&mut self, profile: Profile) -> Result<()> {
+    fn initialize(
+        &mut self,
+        profile: Profile,
+        pool: &mut DmaPool,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> Result<()> {
         let r = &self.regs;
         self.pci.set_command((self.saved | 0x400) & !4);
         if self.pci.command() & 0x406 != 0x402 {
@@ -283,7 +292,28 @@ impl Controller {
             route.dac,
             route.pin
         );
-        if !outputs.switchable() {
+        if self.stream > 0x80 {
+            match wire::capture::discover(self, profile, present) {
+                Ok(route) => {
+                    if let Ok(dma) = pool.allocate(memory, 32) {
+                        let _ = writeln!(
+                            Serial::emergency(),
+                            "deados: HDA input ADC={:#x} pin={:#x}",
+                            route.adc,
+                            route.pin
+                        );
+                        self.input = Some(capture::Input::new(route, dma));
+                    }
+                }
+                Err(reason) => {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: HDA input unavailable {reason}"
+                    );
+                }
+            }
+        }
+        if !outputs.switchable() && self.input.is_none() {
             self.stop_rings()?;
         }
         self.outputs = Some(outputs);
@@ -328,7 +358,15 @@ impl Controller {
 
     fn reset_stream(&mut self) -> Result<()> {
         self.halt()?;
-        let (r, s) = (&self.regs, self.stream);
+        self.configure_stream(
+            self.stream,
+            wire::TAG,
+            self.dma.bus_address() + offset_of!(Buffers, descriptors) as u64,
+        )
+    }
+
+    fn configure_stream(&self, s: u64, tag: u8, bdl: u64) -> Result<()> {
+        let r = &self.regs;
         r.set_byte(s, 1);
         if !self.wait(20, || r.byte(s) & 1 != 0) {
             return Err("stream reset");
@@ -338,14 +376,11 @@ impl Controller {
             return Err("stream wake");
         }
         r.set_byte(s + 3, 0x1c);
-        r.set_byte(s + 2, wire::TAG << 4);
+        r.set_byte(s + 2, tag << 4);
         r.write(s + 8, STREAM_BYTES);
         r.set_word(s + 12, 1);
         r.set_word(s + 18, wire::FORMAT);
-        r.base(
-            s + 24,
-            self.dma.bus_address() + offset_of!(Buffers, descriptors) as u64,
-        );
+        r.base(s + 24, bdl);
         Ok(())
     }
 
@@ -393,6 +428,7 @@ impl Controller {
         let Some(mut outputs) = self.outputs else {
             return;
         };
+        self.service_input(now_ms);
         if outputs.switchable() && now_ms.wrapping_sub(self.last_sense) >= 100 {
             self.last_sense = now_ms;
             match outputs.poll(self) {
@@ -409,6 +445,7 @@ impl Controller {
                 Err(reason) => {
                     // The pin state or command ring can no longer be trusted.
                     // Stop DMA and invalidate the endpoint until controller reset.
+                    self.invalidate_input();
                     self.outputs = None;
                     let halted = self.halt();
                     let rings = self.stop_rings();
@@ -438,6 +475,7 @@ impl Controller {
     }
 
     pub(crate) fn stop(mut self) -> Result<()> {
+        self.invalidate_input();
         let halted = self.halt();
         let rings = self.stop_rings();
         self.regs.write(INTCTL, 0);
