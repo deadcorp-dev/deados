@@ -1,4 +1,4 @@
-# EHCI input and read-only storage verification
+# EHCI input, storage and Ethernet verification
 
 See [hardware limits](../HARDWARE.md#ehci-usb),
 [FAT32 write checks](usb-storage.md#standard-ehci-and-xhci-write-checks) and the
@@ -126,3 +126,46 @@ the keyboard and check that it accepts input again. Test vertical wheel
 scrolling and remove the active mouse with a second mouse attached.
 For recovery, press **N** at the next boot to skip EHCI. The internal
 keyboard alone cannot establish USB input support.
+
+## USB Ethernet
+
+The EliteBook 8460p running Gentoo reported an ASIX AX88179A
+(`0b95:1790`, bcdDevice `0200`) at 480 Mbit/s behind the Intel
+`8087:0024` and Genesys `05e3:0608` hubs. Gentoo used NCM in configuration
+2. The recorded third configuration is CDC ECM with MAC string index 5,
+notification endpoint 81h and bulk endpoints 82h and 03h. No changes were
+made to the live configuration. The fixture uses a synthetic MAC.
+
+The wire contracts are [USB CDC ECM 1.2](https://home.codevoid.de/paste/ECM120.pdf)
+for segment delimiters, functional descriptors, filtering and link events,
+and [EHCI 1.0](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/ehci-specification-for-usb.pdf)
+sections 4.8 and 4.10 for schedule transitions and queue advancement.
+The [USB redirection protocol](https://github.com/SPICEorg/usbredir/blob/master/usb-redirection-protocol.txt)
+defines the guest test transport.
+
+After building the desktop image and user programs, run
+
+```sh
+python3 -B scripts/verify_usb_ethernet.py path/to/boot.iso --kvm --screenshots target/ecm
+```
+
+The 0.1.626 BIOS guest passed on QEMU 11.1.3 with KVM, a disconnected
+Intel 82574L and a local USB redirection peer. USB keyboard, mouse and
+read-only FAT16 storage shared the controller. The peer checked configuration
+3, interface 1 alternate 1 and directed plus broadcast filtering. The guest
+acquired 10.42.0.10, resolved its gateway through ARP and completed an ICMP
+echo. A burst crossed the receive queue boundary and the peer verified
+the zero-length packet after a 512-byte echo response.
+
+With the screenshot option, Run opened CMD. Visual inspection of
+`ipconfig /all` showed the disconnected Intel adapter and a connected
+USB CDC Ethernet Adapter with the test address. Unindexed `netdiag`
+showed one offer, one ACK and a reachable gateway. Cable loss withdrew
+the lease. Both link recovery and USB removal followed by reconnection
+at the same address produced fresh leases and successful gateway echoes.
+Desktop shutdown halted EHCI and disabled bus mastering.
+
+The guest uses a direct root port and an isolated network. Verification
+on the physical hub chain, real link notifications and performance on
+the EliteBook remain open. On the laptop, disconnect the built-in Ethernet
+cable to check the USB route and repeat the cable and adapter tests.

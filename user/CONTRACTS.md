@@ -468,7 +468,7 @@ Up to 64 pending transfers of at most 16 MiB each and 32 asynchronous
 address lookups are supported. Completion callbacks are unsupported.
 Address results must be released with the matching provider. IPv6
 address formatting does not add IPv6 transport. See Windows Sockets for
-the separate first-adapter IPv4 and DNS limits.
+the separate per-adapter IPv4 and DNS limits.
 
 WinMM exposes the existing HDA renderer as one output device when present.
 There is no capture endpoint. Waveform output accepts 16-bit stereo PCM
@@ -757,8 +757,9 @@ Legacy name queries cover the local host, numeric IPv4 addresses and a
 small service table.
 
 An initially unbound IPv4 stream can also connect through the first
-Ethernet adapter. Up to eight external connections and one DNS lookup
-can run at a time. Nonblocking connect reports WSAEWOULDBLOCK while
+Ethernet adapter with a DHCP lease. Up to eight external connections
+and one DNS lookup can run at a time per adapter. Existing operations
+stay on their original interface. Nonblocking connect reports WSAEWOULDBLOCK while
 the handshake is in progress. WSAEnumNetworkEvents reports the outcome
 in FD_CONNECT. SO_ERROR consumes the saved asynchronous socket error.
 The adapter requires a DHCP lease and the client needs the shared random

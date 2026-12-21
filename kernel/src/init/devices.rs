@@ -298,7 +298,7 @@ impl Devices {
                         }
                         report(&manager, id);
                         if let Ok(Some(owner)) = result {
-                            *port = Some((id, owner));
+                            *port = Some((Some(id), owner));
                         }
                         continue;
                     }
@@ -326,7 +326,7 @@ impl Devices {
                             .map(|nic| Some(Network::new(nic)))
                     }) {
                         Ok(owner) => {
-                            *port = owner.map(|owner| (id, owner));
+                            *port = owner.map(|owner| (Some(id), owner));
                         },
                         Err(error) => {
                             if manager.device(id).unwrap().state == State::Discovered {
@@ -580,6 +580,7 @@ impl Devices {
             manager.unsupported(id).unwrap();
             unbound += 1;
         }
+        Self::attach_usb_networks(&mut networks, &ehci);
         bootlog::line(format_args!(
             "deados: network started={} WLAN recognized={} other={} omitted={}",
             networks.iter().flatten().count(),

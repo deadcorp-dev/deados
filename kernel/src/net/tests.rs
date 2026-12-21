@@ -204,6 +204,25 @@ fn configured() -> Client {
 }
 
 #[test]
+fn adapter_ownership_is_local_to_a_process_token_and_lease() {
+    let mut first = configured();
+    let second = configured();
+    first.lookup(0, 7, 42, b"dev.example").unwrap();
+    first.connect(0, 7, 43, ROUTER, 80, 1).unwrap();
+    assert!(first.owns_lookup(7, 42));
+    assert!(first.owns_stream(7, 43));
+    for (client, owner) in [(&first, 8), (&second, 7)] {
+        assert!(!client.owns_lookup(owner, 42));
+        assert!(!client.owns_stream(owner, 43));
+    }
+    assert!(!first.owns_lookup(7, 43));
+    assert!(!first.owns_stream(7, 42));
+    first.set_link(1, false);
+    assert!(!first.owns_lookup(7, 42));
+    assert!(!first.owns_stream(7, 43));
+}
+
+#[test]
 fn dns_route_checksum_ownership_and_link_loss() {
     let mut c = configured();
     let mut frame = [0; FRAME_BYTES];

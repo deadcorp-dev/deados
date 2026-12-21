@@ -203,6 +203,10 @@ impl Controller {
                 self.standby[i] = None;
             }
         }
+        if self.ethernet.as_ref().is_some_and(|p| gone(p.notify.address)) {
+            self.stop_async()?;
+            self.ethernet = None;
+        }
         for d in &mut self.drives {
             if d.is_some_and(|d| gone(d.dev.address)) {
                 *d = None;

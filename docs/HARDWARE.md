@@ -2185,6 +2185,23 @@ No firmware/flash writes are made; boards requesting software NVM replay
 retain the firmware-initialized PHY. No new third-party dependencies or
 general NDIS support.
 
+On [EHCI USB](#ehci-usb), DeadOS also supports the high-speed CDC ECM
+profile advertised by the ASIX AX88179A (`0b95:1790`, revision 2.00).
+It selects configuration 3, data interface 1 alternate 1 on this device.
+The driver checks the descriptors and reads the MAC from the device.
+An older adapter with the same IDs and only vendor interfaces will not bind.
+One ECM function per controller can occupy a free Ethernet slot. Connect
+the adapter at boot or plug it in on the desktop. Run `ipconfig /all`
+and look for **USB CDC Ethernet Adapter**. Use `netdiag` with its index
+to check carrier, DHCP and the gateway.
+
+The driver checks up to four configurations for a dedicated two-interface
+ECM layout with a 1514-byte segment limit, a link notification endpoint
+and 512-byte bulk endpoints. It waits for the adapter to report link-up.
+Unplugging the adapter releases its slot. USB 3.x on xHCI, NCM aggregation
+and vendor-specific ASIX protocols are outside this profile.
+See the [USB Ethernet checks](audits/ehci.md#usb-ethernet).
+
 The separately testable protocol owner implements Ethernet, ARP, IPv4,
 UDP for DHCP and DNS, DHCP address acquisition/conflict probing/expiry/broadcast
 rebinding at the default T2, and local ICMP echo. Link loss withdraws an
@@ -2204,8 +2221,10 @@ output. Failed validation or storage errors leave the generator
 unavailable. The TLS GCM path supports software AES as well as AES-NI.
 The public boot profile has no seed import or diagnostic read service.
 
-The first adapter can also resolve the next hop for up to eight concurrent
-outbound IPv4 streams and one DNS query. Streams have separate source ports,
+New outbound IPv4 streams and DNS queries use the first adapter with a
+DHCP lease. Each adapter can resolve the next hop for up to eight concurrent
+streams and one DNS query. Existing operations stay on their original
+adapter when another gains a lease. Streams have separate source ports,
 receive windows, retransmission state and process-local tokens. The transmit
 path polls them in rotation. A detached stream occupies its slot while draining
 the final data and FIN. ARP resolves the outbound hop. TCP replies addressed
@@ -2234,7 +2253,8 @@ network namespace browsing and management remain unimplemented. DHCP is
 attempted automatically; IPCONFIG /RENEW is not yet supported.
 
 Use `NETDIAG 2` for the second interface listed by index in `IPCONFIG`.
-Without an index, `NETDIAG` reports the first started interface.
+Without an index, `NETDIAG` prefers the first interface with a lease,
+then the first with carrier, then the first started interface.
 The native command snapshots the shared network owner through
 a separate sized, private DeadOS NTDLL export (not a Windows API). It
 shows carrier, DHCP phase and matching offers/ACKs, gateway status and

@@ -84,9 +84,51 @@ impl Controller {
         );
         // Keep unsupported devices addressed and unconfigured, including
         // cameras whose first configuration exceeds our descriptor budget.
-        let Some((config, storage)) = self.configuration(dev)? else {
-            return Ok(());
+        let mut bytes = [0; usb::CONFIG_BYTES];
+        let count = if route.speed == 3 && self.ethernet.is_none() {
+            descriptor[17].clamp(1, 4)
+        } else {
+            1
         };
+        for index in 0..count {
+            let Some(raw) = self.configuration(dev, index, &mut bytes)? else {
+                continue;
+            };
+            if route.speed == 3
+                && self.ethernet.is_none()
+                && let Some(plan) = deados_kernel::drivers::cdc_ecm::Plan::parse(raw)
+            {
+                if let Err(reason) = self.claim_ethernet(dev, plan) {
+                    if self.async_failed.get() {
+                        return Err(reason);
+                    }
+                    let _ = writeln!(Serial::emergency(), "deados: ECM rejected {reason}");
+                }
+                return Ok(());
+            }
+            if index == 0
+                && let Ok(config) = usb::configuration(raw)
+            {
+                let storage = (route.speed == 3)
+                    .then(|| storage::Plan::parse(raw, 3))
+                    .flatten();
+                if self.claim_device(dev, depth, config, storage)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn claim_device(
+        &mut self,
+        dev: Device,
+        depth: u8,
+        config: usb::Configuration,
+        storage: Option<storage::Plan>,
+    ) -> Result<bool> {
+        let route = dev.route;
+        let slot = usize::from(dev.address - 1);
         let set = [0, 9, config.value, 0, 0, 0, 0, 0];
         let first = config.interfaces[0];
         if route.speed == 3
@@ -118,30 +160,27 @@ impl Controller {
             }
         } else if let Some(candidate) = input::Standby::new(dev, &config) {
             self.claim_input(candidate)?;
+        } else {
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn configuration(
+    fn configuration<'a>(
         &self,
         dev: Device,
-    ) -> Result<Option<(usb::Configuration, Option<storage::Plan>)>> {
-        let mut bytes = [0; usb::CONFIG_BYTES];
-        self.control(dev, [0x80, 6, 0, 2, 0, 0, 9, 0], &mut bytes[..9])?;
+        index: u8,
+        bytes: &'a mut [u8; usb::CONFIG_BYTES],
+    ) -> Result<Option<&'a [u8]>> {
+        if self.try_control(dev, [0x80, 6, index, 2, 0, 0, 9, 0], &mut bytes[..9])? != Some(9) {
+            return Ok(None);
+        }
         let Ok(len) = usb::config_size(&bytes[..9]) else {
             return Ok(None);
         };
         let [lo, hi] = (len as u16).to_le_bytes();
-        self.control(dev, [0x80, 6, 0, 2, 0, 0, lo, hi], &mut bytes[..len])?;
-        let bytes = &bytes[..len];
-        Ok(usb::configuration(bytes).ok().map(|config| {
-            let storage = if dev.route.speed == 3 {
-                storage::Plan::parse(bytes, 3)
-            } else {
-                None
-            };
-            (config, storage)
-        }))
+        let size = self.try_control(dev, [0x80, 6, index, 2, 0, 0, lo, hi], &mut bytes[..len])?;
+        Ok((size == Some(len)).then_some(&bytes[..len]))
     }
 
     pub(super) fn port_status(&self, dev: Device, port: u8) -> Result<u32> {

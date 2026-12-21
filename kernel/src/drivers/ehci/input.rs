@@ -58,9 +58,19 @@ impl Stream {
         index: usize,
         report: Option<hid::MouseReport>,
     ) -> Self {
-        let ep = entry.endpoint;
-        let head = INPUT + index * 256;
-        let (stride, masks) = dev.route.period(entry.interval, index);
+        Self::interrupt(dev, entry.endpoint, INPUT + index * 256, index, report)
+    }
+    pub(super) fn interrupt(
+        dev: Device,
+        ep: usb::InterruptEndpoint,
+        head: usize,
+        index: usize,
+        report: Option<hid::MouseReport>,
+    ) -> Self {
+        let exponent = ep
+            .interval_exponent(dev.route.speed)
+            .expect("validated interval");
+        let (stride, masks) = dev.route.period(exponent, index);
         Self {
             root: dev.root,
             address: dev.address,
@@ -88,7 +98,10 @@ impl Stream {
             wire::token(self.bytes, wire::IN | wire::IOC),
         );
     }
-    fn poll(&mut self, d: &Dma, out: &mut [u8; 64]) -> Result<Option<usize>> {
+    pub(super) fn poll(&mut self, d: &Dma, out: &mut [u8; 64]) -> Result<Option<usize>> {
+        if !self.queued {
+            return Err("EHCI interrupt not scheduled");
+        }
         let token = d.read(self.active + 8);
         if token & wire::ACTIVE != 0 {
             return Ok(None);
@@ -225,8 +238,9 @@ impl Controller {
     }
 
     fn relink(&mut self) -> Result<()> {
+        let run = RUN | (self.read(0) & ASYNC);
         if self.read(0) & PERIODIC != 0 {
-            self.write(0, RUN);
+            self.write(0, run);
             if !self.wait(100, || self.read(4) & (1 << 14) == 0) {
                 return Err("EHCI periodic stop");
             }
@@ -234,7 +248,9 @@ impl Controller {
         for i in 0..1024 {
             self.dma.write(i * 4, 1);
         }
-        let mut order = self.streams.each_mut().map(Option::as_mut);
+        let [keyboard, mouse] = self.streams.each_mut().map(Option::as_mut);
+        let status = self.ethernet.as_mut().map(|p| &mut p.notify);
+        let mut order = [keyboard, mouse, status];
         order.sort_unstable_by_key(|s| s.as_ref().map_or(usize::MAX, |s| s.stride));
         let d = &self.dma;
         let mut link = 1;
@@ -256,7 +272,7 @@ impl Controller {
         }
         if link != 1 {
             fence(Ordering::Release);
-            self.write(0, RUN | PERIODIC);
+            self.write(0, run | PERIODIC);
             if !self.wait(100, || self.read(4) & (1 << 14) != 0) {
                 return Err("EHCI periodic start");
             }

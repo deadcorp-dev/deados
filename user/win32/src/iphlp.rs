@@ -110,6 +110,7 @@ fn adapter(data: &abi::NetworkInfo, index: u32) -> IpAdapterInfo {
     let (name, description): (&[u8], &[u8]) = match (data.pci_vendor, data.pci_device) {
         (0x8086, 0x1502) => (b"E1000PCH", b"Intel 82579LM Gigabit Network Connection"),
         (0x8086, 0x10d3) => (b"E1000E", b"Intel 82574L Gigabit Network Connection"),
+        (0, 0) if data.reserved == abi::NETWORK_USB_ECM => (b"USBECM", b"USB CDC Ethernet Adapter"),
         (0x10ec, 0x8139) | (0, 0) => (b"RTL8139", b"Realtek RTL8139 PCI Ethernet Adapter"),
         _ => (b"Ethernet", b"Ethernet Adapter"),
     };

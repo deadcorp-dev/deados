@@ -165,10 +165,10 @@ impl Drive {
 
 // As for xHCI, disk loans must survive moves of Devices. Each BSP-only
 // cell is installed once. A retired address is never reused on this boot.
-type Bus = &'static RefCell<Option<Controller>>;
+pub(super) type Bus = &'static RefCell<Option<Controller>>;
 static mut BUSES: [RefCell<Option<Controller>>; HOSTS] = [const { RefCell::new(None) }; HOSTS];
 
-pub(crate) struct Host(Bus);
+pub(crate) struct Host(pub(super) Bus);
 
 impl Host {
     /// SAFETY: single BSP during startup, one installation per index.

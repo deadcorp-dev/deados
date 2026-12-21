@@ -47,7 +47,12 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
             _ => Err(10022),
         };
     }
-    let (_, port) = world.devices.networks.iter_mut().flatten().next().ok_or(10051u32)?;
+    // A preferred adapter can change while a process owns a socket.
+    // Always use its original stack, including the receive commit below.
+    let index = world.devices.networks.iter().position(|slot| {
+        slot.as_ref().is_some_and(|(_, net)| net.stack.owns_stream(owner, token))
+    }).or_else(|| world.devices.preferred_network()).ok_or(10051u32)?;
+    let (_, port) = world.devices.networks[index].as_mut().unwrap();
     let stack = &mut port.stack;
     match frame.r10 {
         abi::TCP_OPEN => {
@@ -66,7 +71,7 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
             if bytes != 0 {
                 world.copy_to_user(slot, frame.r8, &buffer[..bytes]).map_err(|_| 10014u32)?;
                 if frame.r10 == abi::TCP_RECV {
-                    let (_, port) = world.devices.networks.iter_mut().flatten().next().unwrap();
+                    let (_, port) = world.devices.networks[index].as_mut().unwrap();
                     port.stack.recv(owner, token, &mut buffer[..bytes], false)?;
                 }
             }
@@ -409,12 +414,12 @@ fn service_call(world: &mut World, mut frame: Context) {
             let v1 = core::mem::size_of::<abi::NetworkDiagnostics>() as u64;
             let v2 = core::mem::size_of::<abi::NetworkDiagnosticsV2>() as u64;
             let v3 = core::mem::size_of::<abi::NetworkDiagnosticsV3>() as u64;
-            let ports = &mut world.devices.networks;
-            let port = if frame.rax == abi::NETWORK_DIAGNOSTICS_SERVICE {
-                ports.iter_mut().flatten().next()
+            let index = if frame.rax == abi::NETWORK_DIAGNOSTICS_SERVICE {
+                world.devices.preferred_network()
             } else {
-                frame.r8.checked_sub(1).and_then(|i| ports.get_mut(i as usize)).and_then(Option::as_mut)
+                frame.r8.checked_sub(1).map(|i| i as usize)
             };
+            let port = index.and_then(|i| world.devices.networks.get_mut(i)).and_then(Option::as_mut);
             let result = match port {
                 Some((_, network)) if [v1, v2, v3].contains(&frame.rdx) => {
                     let info = network.diagnostics();
@@ -451,7 +456,10 @@ fn service_call(world: &mut World, mut frame: Context) {
                     let bytes = name.get_mut(..frame.r9 as usize).ok_or(11001u32)?;
                     world.capture_user(slot, frame.r8, bytes).map_err(|_| 10014u32)?;
                 }
-                let (_, network) = world.devices.networks.iter_mut().flatten().next().ok_or(11001u32)?;
+                let index = world.devices.networks.iter().position(|slot| {
+                    slot.as_ref().is_some_and(|(_, net)| net.stack.owns_lookup(owner, token))
+                }).or_else(|| world.devices.preferred_network()).ok_or(11001u32)?;
+                let (_, network) = world.devices.networks[index].as_mut().unwrap();
                 match frame.r10 {
                     0 => network.stack.lookup(now, owner, token, &name[..frame.r9 as usize]).map(|_| 0),
                     1 => network.stack.lookup_result(now, owner, token)
@@ -462,7 +470,7 @@ fn service_call(world: &mut World, mut frame: Context) {
             world.scheduler.current_context_mut().unwrap().registers.rax = result.unwrap_or_else(u64::from);
         }
         abi::NETWORK_INFO_SERVICE => {
-            let result = match world.devices.networks.iter().flatten().next() {
+            let result = match world.devices.preferred_network().and_then(|i| world.devices.networks[i].as_ref()) {
                 Some((_, network)) => {
                     let info = network.info(
                         world.clock.milliseconds(),

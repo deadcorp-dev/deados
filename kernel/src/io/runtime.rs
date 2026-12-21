@@ -39,7 +39,8 @@ pub(crate) struct Devices {
     pub(crate) interrupts: Option<crate::arch::apic_irq::Fabric>,
     pub(crate) input: DeviceId,
     pub(crate) storage: DeviceId,
-    pub(crate) networks: [Option<(DeviceId, Network)>; deados_abi::NETWORK_LIMIT],
+    // USB miniports borrow their controller. Only PCI NICs own a PnP ID.
+    pub(crate) networks: [Option<(Option<DeviceId>, Network)>; deados_abi::NETWORK_LIMIT],
     pub(crate) wlan: deados_abi::WlanInventoryV2,
     // Snapshot survives a failed start and teardown of the MMIO owner.
     pub(crate) wlan_lab: deados_abi::WlanLabReportV4,
@@ -328,9 +329,10 @@ impl Devices {
             }
         }
         for (id, mut net) in self.networks.iter_mut().filter_map(Option::take) {
-            self.manager
-                .stop(id, || net.stop())
-                .expect("network DMA quiescence");
+            if let Some(id) = id {
+                self.manager.stop(id, || net.stop()).expect("network DMA quiescence");
+            }
+            // EHCI halts both schedules and revokes DMA in stop_ehci below.
         }
         let mut mounted_partitions = 0;
         if let Some(storage) = storage {
@@ -441,7 +443,27 @@ impl Devices {
             );
         }
     }
+    pub(crate) fn preferred_network(&self) -> Option<usize> {
+        self.networks.iter().enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|(_, net)| (net.priority(), i)))
+            .min().map(|(_, i)| i)
+    }
+
+    pub(crate) fn attach_usb_networks(
+        networks: &mut [Option<(Option<DeviceId>, Network)>],
+        controllers: &[Option<(DeviceId, crate::drivers::ehci::Host)>],
+    ) {
+        for (_, host) in controllers.iter().flatten() {
+            if let Some(slot) = networks.iter_mut().find(|s| s.is_none())
+                && let Some(nic) = host.take_ethernet()
+            {
+                *slot = Some((None, Network::usb(nic)));
+            }
+        }
+    }
+
     pub(crate) fn pump_network(&mut self, now: u64, seed: u64) {
+        Self::attach_usb_networks(&mut self.networks, &self.ehci);
         self.service_wlan(false, now);
         // Preserve interface indices across faults. A failed port never
         // takes down another client or its lease.
@@ -449,8 +471,16 @@ impl Devices {
             let Some((_, network)) = slot else { continue };
             if let Err(error) = network.pump(now, seed) {
                 let (id, mut network) = slot.take().unwrap();
+                // Detach already unlinked the old queues. A replacement
+                // can be running on the same address by this point.
+                if network.removed() {
+                    let _ = writeln!(Serial::emergency(), "deados: {} removed", network.name());
+                    continue;
+                }
                 let status = network.stop().err().unwrap_or(error);
-                let _ = self.manager.stop(id, || Err(status));
+                if let Some(id) = id {
+                    let _ = self.manager.stop(id, || Err(status));
+                }
                 let _ = writeln!(
                     Serial::emergency(),
                     "deados: {} stopped after I/O error {status:#x}", network.name()

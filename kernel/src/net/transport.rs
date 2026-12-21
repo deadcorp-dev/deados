@@ -226,6 +226,13 @@ impl Client {
         Ok(())
     }
 
+    pub fn owns_lookup(&self, owner: u32, token: u32) -> bool {
+        self.transport
+            .lookup
+            .as_ref()
+            .is_some_and(|q| q.owner == owner && q.token == token)
+    }
+
     pub fn lookup_result(&mut self, now: u64, owner: u32, token: u32) -> Result<Option<Ip>, u32> {
         let q = self
             .transport

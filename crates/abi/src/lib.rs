@@ -786,6 +786,8 @@ const _: () = {
     assert!(core::mem::offset_of!(WlanLookup, flags) == 48);
 };
 pub const NETWORK_LIMIT: usize = 4;
+/// NetworkInfo.reserved identifies USB ECM when both PCI IDs are zero.
+pub const NETWORK_USB_ECM: u8 = 1;
 pub const WLAN_LIMIT: usize = 8;
 
 #[repr(C)]
@@ -1318,6 +1320,7 @@ pub struct NetworkInfo {
     pub lease_expires: i64,
 }
 const _: () = assert!(core::mem::size_of::<NetworkInfo>() == 48);
+const _: () = assert!(core::mem::offset_of!(NetworkInfo, reserved) == 7);
 const _: () = assert!(core::mem::offset_of!(NetworkInfo, pci_vendor) == 28);
 const _: () = assert!(core::mem::offset_of!(NetworkInfo, pci_device) == 30);
 const _: () = assert!(core::mem::offset_of!(NetworkInfo, lease_obtained) == 32);

@@ -1,18 +1,22 @@
 //! Poll one started miniport under the kernel scheduler's device owner.
 //! The Ethernet and IPv4 protocol state never accesses I/O or DMA directly.
-use crate::drivers::{intel_gigabit::IntelGigabit, rtl8139::Rtl8139, serial::Serial};
+use crate::drivers::{
+    ehci::Ethernet, intel_gigabit::IntelGigabit, rtl8139::Rtl8139, serial::Serial,
+};
 use core::fmt::Write;
 use deados_kernel::net::{Client, Config, FRAME_BYTES, Gateway};
 
 enum Nic {
     Realtek(Rtl8139),
     Intel(IntelGigabit),
+    Usb(Ethernet),
 }
 macro_rules! dispatch {
     ($self:expr, $member:ident $(, $arg:expr)*) => {
         match $self {
             Nic::Realtek(nic) => nic.$member($($arg),*),
             Nic::Intel(nic) => nic.$member($($arg),*),
+            Nic::Usb(nic) => nic.$member($($arg),*),
         }
     };
 }
@@ -21,24 +25,28 @@ impl Nic {
         match self {
             Self::Realtek(nic) => nic.mac,
             Self::Intel(nic) => nic.mac,
+            Self::Usb(nic) => nic.mac,
         }
     }
     fn name(&self) -> &'static str {
         match self {
             Self::Realtek(_) => "RTL8139",
             Self::Intel(nic) => nic.model().name(),
+            Self::Usb(_) => "USB ECM",
         }
     }
     fn ids(&self) -> (u16, u16) {
         match self {
             Self::Realtek(_) => (0x10ec, 0x8139),
             Self::Intel(nic) => (0x8086, nic.model().device()),
+            Self::Usb(_) => (0, 0),
         }
     }
     fn counters(&self) -> (u64, u64, u64) {
         match self {
             Self::Realtek(nic) => (nic.received, nic.submitted, nic.dropped),
             Self::Intel(nic) => (nic.received, nic.submitted, nic.dropped),
+            Self::Usb(nic) => nic.counters,
         }
     }
     fn link(&self) -> bool {
@@ -72,6 +80,15 @@ impl Network {
     }
     pub(crate) fn intel(nic: IntelGigabit) -> Self {
         Self::with_nic(Nic::Intel(nic))
+    }
+    pub(crate) fn usb(nic: Ethernet) -> Self {
+        Self::with_nic(Nic::Usb(nic))
+    }
+    pub(crate) fn removed(&self) -> bool {
+        matches!(&self.nic, Nic::Usb(nic) if nic.removed())
+    }
+    pub(crate) fn priority(&self) -> (bool, bool) {
+        (self.stack.config().is_none(), !self.link)
     }
     pub(crate) fn name(&self) -> &'static str {
         self.nic.name()
@@ -112,6 +129,10 @@ impl Network {
                     ^ u32::from_be_bytes(self.nic.mac()[2..6].try_into().unwrap()),
             );
             self.initialized = true;
+        }
+        if let Nic::Usb(nic) = &mut self.nic {
+            nic.update()?;
+            self.next_link = now;
         }
         // Link changes are rare, and each status read can be a VM exit.
         if now >= self.next_link {
@@ -224,6 +245,11 @@ impl Network {
         let mut value = deados_abi::NetworkInfo {
             pci_vendor,
             pci_device,
+            reserved: if matches!(self.nic, Nic::Usb(_)) {
+                deados_abi::NETWORK_USB_ECM
+            } else {
+                0
+            },
             mac: self.nic.mac(),
             link_up: u8::from(self.link),
             ..Default::default()

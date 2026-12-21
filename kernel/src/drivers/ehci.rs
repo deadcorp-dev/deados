@@ -1,6 +1,7 @@
-//! Polled EHCI input and storage. The BSP serializes control
-//! and bulk submissions while interrupt IN remains on the periodic list.
+//! Polled EHCI input, storage and Ethernet. The BSP owns both schedules.
 mod enumerate;
+mod ethernet;
+pub(crate) use ethernet::Ethernet;
 mod hotplug;
 mod input;
 mod storage;
@@ -45,7 +46,7 @@ const SETUP: usize = CONTROL + 256;
 const DATA: usize = CONTROL + 512;
 const INPUT: usize = CONTROL + 2048;
 const PAYLOAD: usize = 8192;
-const BYTES: usize = PAYLOAD + storage::CHUNK;
+const BYTES: usize = ethernet::END;
 const _: () = {
     assert!(DATA + usb::CONFIG_BYTES <= INPUT);
     assert!(INPUT + 2 * 256 <= PAYLOAD);
@@ -86,10 +87,10 @@ impl Dma {
         self.write(at + 20, 1);
     }
     fn td(&self, at: usize, link: u32, buffer: usize, token: u32) {
-        // qTDs are inactive until the last store. Also follow the link on
-        // short IN (control status stage or the inactive interrupt tail).
+        // EHCI 4.10.2. With no alternate, even a short IN advances via
+        // Next. Each qTD is a separate transfer, including ECM frames.
         self.write(at, link);
-        self.write(at + 4, link);
+        self.write(at + 4, 1);
         self.write(at + 12, self.bus(buffer));
         fence(Ordering::Release);
         self.write(at + 8, token);
@@ -144,6 +145,7 @@ pub(crate) struct Controller {
     dma: Dma,
     hot: hotplug::Topology,
     async_failed: Cell<bool>,
+    ethernet: Option<ethernet::Port>,
     drives: [Option<storage::Drive>; DRIVES],
     streams: [Option<input::Stream>; 2],
     standby: [Option<input::Standby>; 32],
@@ -216,6 +218,7 @@ impl Controller {
             dma,
             hot: hotplug::Topology::default(),
             async_failed: Cell::new(false),
+            ethernet: None,
             drives: [None; DRIVES],
             streams: [None, None],
             standby: [None; 32],
@@ -307,27 +310,50 @@ impl Controller {
 
     // A missed transition can leave the controller owning the DMA pages.
     // Latch failure until shutdown, before allowing any descriptor reuse.
-    fn submit(&self, head: usize, last: usize, timeout: u64) -> Result<()> {
-        let run = RUN | (self.read(0) & PERIODIC);
+    fn start_async(&self, head: usize) -> Result<()> {
         self.async_failed.set(true);
+        let run = RUN | (self.read(0) & PERIODIC);
         fence(Ordering::Release);
         self.write(0x18, self.dma.bus(head));
         self.write(0, run | ASYNC);
-        let done = self.wait(100, || self.read(4) & (1 << 15) != 0)
-            && self.wait(timeout, || {
-                self.dma.read(last + 8) & wire::ACTIVE == 0
-                    || self.dma.read(head + 24) & wire::HALTED != 0
-                    || self.read(4) & (HSE | HALT) != 0
-            });
-        self.write(0, run);
-        if !self.wait(100, || self.read(4) & (1 << 15) == 0)
-            || self.read(4) & (HSE | HALT) != 0
-            || !done
-        {
-            return Err("EHCI asynchronous schedule");
+        if !self.wait(100, || self.read(4) & (1 << 15) != 0) {
+            return Err("EHCI asynchronous start");
+        }
+        self.async_failed.set(false);
+        Ok(())
+    }
+
+    fn stop_async(&self) -> Result<()> {
+        self.async_failed.set(true);
+        self.write(0, RUN | (self.read(0) & PERIODIC));
+        if !self.wait(100, || self.read(4) & (1 << 15) == 0) || self.read(4) & (HSE | HALT) != 0 {
+            return Err("EHCI asynchronous stop");
         }
         fence(Ordering::Acquire);
         self.async_failed.set(false);
+        Ok(())
+    }
+
+    fn submit(&self, head: usize, last: usize, timeout: u64) -> Result<()> {
+        // Leave Ethernet's two overlays and endpoint toggles intact while
+        // EP0 or a storage transfer temporarily owns ASYNCLISTADDR.
+        if self.ethernet.is_some() {
+            self.stop_async()?;
+        }
+        self.start_async(head)?;
+        let done = self.wait(timeout, || {
+            self.dma.read(last + 8) & wire::ACTIVE == 0
+                || self.dma.read(head + 24) & wire::HALTED != 0
+                || self.read(4) & (HSE | HALT) != 0
+        });
+        self.stop_async()?;
+        if !done {
+            self.async_failed.set(true);
+            return Err("EHCI asynchronous schedule");
+        }
+        if self.ethernet.is_some() {
+            self.start_async(ethernet::RX)?;
+        }
         Ok(())
     }
 

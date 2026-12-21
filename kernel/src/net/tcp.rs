@@ -269,14 +269,10 @@ impl Client {
         if port == 0 {
             return Err(10049);
         }
-        let streams = &mut self.transport.streams;
-        if streams
-            .iter()
-            .flatten()
-            .any(|s| s.owned(owner) && s.token == token)
-        {
+        if self.owns_stream(owner, token) {
             return Err(10055);
         }
+        let streams = &mut self.transport.streams;
         let index = streams.iter().position(Option::is_none).ok_or(10055u32)?;
         // Tokens are process-local. Even identical low bits must produce
         // distinct local ports, including during another flow's teardown.
@@ -311,6 +307,14 @@ impl Client {
             used: 0,
         });
         Ok((c.address, local))
+    }
+
+    pub fn owns_stream(&self, owner: u32, token: u32) -> bool {
+        self.transport
+            .streams
+            .iter()
+            .flatten()
+            .any(|s| s.owned(owner) && s.token == token)
     }
 
     fn stream(&mut self, owner: u32, token: u32) -> Result<&mut Stream, u32> {
