@@ -213,6 +213,9 @@ const WIDE_LOOP: &[u8] = include_bytes!(env!("DEADOS_WIDE_LOOP"));
 const CBG_VERTEX: &[u8] = include_bytes!(env!("DEADOS_CBG_VERTEX"));
 const CBG_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_CBG_GEOMETRY"));
 const CBG_PIXEL: &[u8] = include_bytes!(env!("DEADOS_CBG_PIXEL"));
+const DYN_VERTEX: &[u8] = include_bytes!(env!("DEADOS_DYN_VERTEX"));
+const DYN_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_DYN_GEOMETRY"));
+const DYN_PIXEL: &[u8] = include_bytes!(env!("DEADOS_DYN_PIXEL"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -526,6 +529,9 @@ fn validate_container_and_stage() {
         (CBG_VERTEX, 1),
         (CBG_GEOMETRY, 2),
         (CBG_PIXEL, 0),
+        (DYN_VERTEX, 1),
+        (DYN_GEOMETRY, 2),
+        (DYN_PIXEL, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -549,6 +555,181 @@ fn validate_container_and_stage() {
             }
         }
     }
+}
+
+#[test]
+fn indexed_constants_select_matrix_rows_and_geometry_colors() {
+    let vs = Program::parse_for_level(DYN_VERTEX, 1, 0xa000).unwrap();
+    let gs = Program::parse_for_level(DYN_GEOMETRY, 2, 0xa000).unwrap();
+    assert!(gs.inputs.links(&vs.outputs, false));
+    let matrices: [_; 16] = core::array::from_fn(|i| [1., 2., 3., i as f32]);
+    let palette: [_; 9] = core::array::from_fn(|i| [i as f32, 3., 0., 1.]);
+    let rows: [_; 5] = core::array::from_fn(|i| [0., (i * 17) as f32, 0., 0.]);
+    let mut constants = program::ConstantBuffers::default();
+    constants[5] = &matrices;
+    constants[6] = &palette;
+    constants[13] = &rows;
+    let vertices = [0, 1, 2, 3].map(|i| {
+        let mut v = ZERO;
+        let x = (i & 1) as f32 / 4.;
+        let y = (i >> 1) as f32 / 4.;
+        v[0] = [x, y, 0.5, 1.];
+        let out = vs.run_vertex(&v, &constants, &[], |_, _| unreachable!());
+        assert_eq!(
+            out[0],
+            core::array::from_fn(|r| x + y * 2. + 1.5 + (4 * i + r) as f32)
+        );
+        assert_eq!(out[1], palette[1 + i]);
+        out
+    });
+    let mut draws = 0;
+    gs.run_geometry(
+        &vertices[1..],
+        0,
+        &constants,
+        &[],
+        |_, _| unreachable!(),
+        |out| {
+            draws += 1;
+            for (i, v) in out.iter().enumerate() {
+                assert_eq!(v[0], vertices[i + 1][0]);
+                assert_eq!(v[1][2], 3. + rows[i + 2][1]);
+            }
+            Some(())
+        },
+    )
+    .unwrap();
+    assert_eq!(draws, 1);
+}
+
+#[test]
+fn indexed_constant_reads_and_predicates_are_per_lane() {
+    let ps = Program::parse_for_level(DYN_PIXEL, 0, 0xa000).unwrap();
+    let mut data = vec![[0.; 4]; 4096];
+    data[0][1] = 37.;
+    data[4094][1] = 41.;
+    data[4095][1] = 61.;
+    let input = [0, 1, 2, 3].map(|i| {
+        let mut v = ZERO;
+        v[0][0] = i as f32;
+        v[1][2] = 10.;
+        v
+    });
+    for (base, expected) in [(4094, [41., 61., 0., 0.]), (u32::MAX, [0., 37., 0., 0.])] {
+        let mut terms = [[0.; 4]; 9];
+        terms[0][0] = f32::from_bits(base);
+        for i in 0..4 {
+            terms[i + 1][2] = i as f32;
+            terms[i + 1][3] = f32::from_bits((i & 1) as u32);
+        }
+        let mut constants = program::ConstantBuffers::default();
+        constants[6] = &terms;
+        constants[13] = &data;
+        let out = ps.run_quad(&input, &constants, |_, _| unreachable!());
+        for i in 0..4 {
+            let blue = 10. + expected[i] - i as f32 + 97. * (i & 1) as f32;
+            assert!((out[i][0][2] * 255. - blue).abs() < 0.00002);
+        }
+    }
+}
+
+#[test]
+fn indexed_constants_require_a_matching_declaration_and_initialized_index() {
+    let decl = [0x04000859, 0x208e46, 13, 4096];
+    let fetch = [0x420801a, 13, 0x10001a, 0];
+    let predicate = [0x620803a, 6, 1, 0x10000a, 0];
+    let row = [0x6208e46, 5, 3, 0x10001a, 0];
+    assert!(Program::parse(&change_word(DYN_PIXEL, &decl, 3, 0), 0).is_some());
+    for bad in [
+        change_word(DYN_PIXEL, &decl, 0, 0x04000059), // immediate only
+        change_word(DYN_PIXEL, &decl, 0, 0x04001059),
+        change_word(DYN_PIXEL, &fetch, 1, 14),
+        change_word(DYN_PIXEL, &fetch, 1, 12),
+        change_word(DYN_PIXEL, &fetch, 2, 0x10101a), // input
+        change_word(DYN_PIXEL, &fetch, 2, 0x10003a), // unwritten w
+        change_word(DYN_PIXEL, &fetch, 3, 1),
+        change_word(DYN_PIXEL, &predicate, 0, 0x6a0803a), // relative slot
+        change_word(DYN_PIXEL, &predicate, 2, 9),
+        change_word(DYN_PIXEL, &predicate, 3, 0x100006), // vector
+        change_word(DYN_PIXEL, &predicate, 4, u32::MAX),
+    ] {
+        assert!(Program::parse(&bad, 0).is_none());
+    }
+    for bad in [
+        change_word(DYN_VERTEX, &row, 2, 16),
+        change_word(DYN_VERTEX, &row, 2, u32::MAX),
+        change_word(DYN_VERTEX, &row, 3, 0x10002a),
+    ] {
+        assert!(Program::parse(&bad, 1).is_none());
+    }
+}
+
+#[test]
+fn relative_indices_cannot_select_another_constant_buffer() {
+    let ps = Program::parse(DYN_PIXEL, 0).unwrap();
+    let mut constants = program::ConstantBuffers::default();
+    let mut terms = [[0.; 4]; 9];
+    terms[0][1] = f32::from_bits(4095);
+    terms[1][2] = 8.;
+    constants[6] = &terms;
+    constants[7] = &[[31.; 4]];
+    let mut input = ZERO;
+    input[1][2] = 32.;
+    let out = ps.run(&input, &constants)[0];
+    assert!((out[2] * 255. - 32.).abs() < 0.00001);
+}
+
+#[test]
+fn indexed_constant_predicates_propagate_varying_control_flow() {
+    let shader = edit_shader(DYN_PIXEL, |code| {
+        // Replace the ADD inside the varying IF with ddx r0.y, r0.y.
+        let branch = code.iter().position(|&w| w == 0x0604001f).unwrap();
+        let body = branch + 6;
+        code.splice(body..body + 7, [0x0500000b, 0x100022, 0, 0x10001a, 0]);
+    });
+    assert!(Program::parse(&shader, 0).is_none());
+    // Change the selector to a uniform register while preserving the
+    // varying derivative operand. The same branch is now legal.
+    let uniform = edit_shader(&shader, |code| {
+        let branch = code.iter().position(|&w| w == 0x0604001f).unwrap();
+        code.splice(branch..branch, [0x05000036, 0x100012, 0, 0x4001, 2]);
+    });
+    assert!(Program::parse(&uniform, 0).is_some());
+}
+
+#[test]
+fn scalar_texture_bias_uses_the_selected_vector_in_each_lane() {
+    let shader = edit_shader(BIASED, |code| {
+        let decl = code.iter().position(|&w| w == 0x04000059).unwrap();
+        code[decl] = 0x04000859;
+        code[decl + 3] = 4;
+        let sample = code.iter().position(|&w| w == 0x0c00004a).unwrap();
+        code[sample] = 0x0d00004a;
+        code.splice(sample + 9..sample + 12, [0x420800a, 0, 0x10003a, 31]);
+        // Use the last temporary and last component as the relative index.
+        code.splice(
+            sample..sample,
+            [0x02000068, 32, 0x0500001c, 0x100082, 31, 0x10100a, 1],
+        );
+    });
+    let ps = Program::parse(&shader, 0).unwrap();
+    let input = [0., 1., 3., 4.].map(|x| {
+        let mut v = ZERO;
+        v[1][0] = x;
+        v
+    });
+    let cb = [[0.5; 4], [-1.; 4], [1.; 4], [2.; 4]];
+    let out = ps.run_quad(&input, &cb, |_, read| {
+        let TextureRead::Sample {
+            lod: Lod::Gradients { bias, .. },
+            ..
+        } = read
+        else {
+            unreachable!()
+        };
+        [bias; 4]
+    });
+    assert_eq!(out.map(|lane| lane[0][0]), [0.5, -1., 2., 0.]);
 }
 
 #[test]

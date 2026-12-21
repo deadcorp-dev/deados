@@ -218,7 +218,9 @@ impl Declarations {
                 }
                 p.samplers |= bit;
             }
-            89 => args.declare_constants(&mut p.constants)?,
+            89 => {
+                args.declare_constants(&mut p.constants)?;
+            }
             157 | 158 | 161 | 162 => {
                 let token = args.next()?;
                 let slot = args.next()? as usize;

@@ -1767,3 +1767,35 @@ float4 cbgPixel(Varyings v) : SV_Target {
     [branch] if (cbgGate[8].z) blue+=101;
     return float4(0,0,blue/255,1);
 }
+
+// Row-major transforms and a palette share the same per-vertex index.
+cbuffer Transforms : register(b5) { row_major float4x4 dynBones[4]; };
+cbuffer Palette : register(b6) {
+    uint4 dynBase;
+    float4 dynTerms[8];
+};
+
+Varyings dynVertex(Vertex v) {
+    Varyings o;
+    uint2 xy=uint2(v.position.xy*32)>>3;
+    uint corner=xy.x+xy.y*2;
+    o.position=mul(dynBones[corner],v.position);
+    o.color=dynTerms[corner];
+    return o;
+}
+
+[maxvertexcount(3)]
+void dynGeometry(triangle Varyings p[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;++i) {
+        Varyings o=p[i];
+        o.color.z=o.color.y+cbgLast[uint(o.color.x)].y;
+        stream.Append(o);
+    }
+}
+
+float4 dynPixel(Varyings v) : SV_Target {
+    uint i=(uint(v.position.x)+uint(v.position.y)*3)&7;
+    float blue=v.color.z+cbgLast[dynBase.x+i].y-dynTerms[dynBase.y+i].z;
+    [branch] if (asuint(dynTerms[i].w)) blue+=97;
+    return float4(0,0,blue/255,1);
+}

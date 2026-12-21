@@ -4916,10 +4916,13 @@ stages support masked writes to temporaries and outputs.
 
 Each stage has independent [constant buffers](../docs/audits/d3d11.md#graphics-constant-buffers)
 at b0 through b13. Setting a range preserves the other slots. Each
-buffer supports up to 4,096 immediately indexed four-component vectors.
+buffer supports up to 4,096 four-component vectors. Slots are fixed.
+Vector indices can be immediate or [computed by the shader](../docs/audits/d3d11.md#dynamic-constant-buffer-indexing).
+Computed indices require a dynamic declaration and an initialized temporary
+component, optionally added to an immediate base within the declaration.
 Missing buffers and reads beyond the bound data return zero. An unknown
-declaration length uses the same 4,096-vector limit. Dynamic indexing
-and D3D11.1 constant buffer offsets remain unsupported.
+declaration length uses the same 4,096-vector limit. Indexable temporary
+arrays and D3D11.1 constant buffer offsets remain unsupported.
 
 Vertex and geometry outputs can pass [packed fields](../docs/audits/d3d11.md#packed-floating-point-varyings)
 of type FLOAT32, UINT32 or SINT32 to the next shader stage. Each scalar
@@ -5071,7 +5074,9 @@ reaching that point defines it. A returned pixel keeps its outputs
 and skips all later instructions.
 
 Within loops and varying branches, derivatives and implicit texture gradients
-cannot use a temporary as their source. A varying return extends this
+cannot use a temporary or a dynamically indexed constant as their
+source. Validation treats a read through a varying index as a varying
+value. A varying return extends the derivative
 restriction to the rest of the program. Direct inputs remain available
 for gradients, including values from neighboring pixels that returned.
 Validation conservatively treats a vector result as varying if any

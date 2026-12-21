@@ -14,8 +14,12 @@ unsafe fn constants<'a>(
     program: &Program,
 ) -> Option<ConstantBuffers<'a>> {
     let mut result: ConstantBuffers<'a> = [&[]; CBUFFERS];
-    for (i, slot) in slots.iter().enumerate() {
-        if program.constants[i] == 0 || slot.0.is_null() {
+    let mut declared = program.constants;
+    while declared != 0 {
+        let i = declared.trailing_zeros() as usize;
+        declared &= declared - 1;
+        let slot = &slots[i];
+        if slot.0.is_null() {
             continue;
         }
         // The context pins this unmapped buffer throughout the draw. Its
