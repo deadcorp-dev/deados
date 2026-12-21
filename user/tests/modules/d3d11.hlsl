@@ -394,6 +394,77 @@ void returnGeometry(triangle Varyings v[3], uint id : SV_PrimitiveID,
     [unroll] for (uint i=0; i<3; ++i) stream.Append(v[i]);
 }
 
+float4 loopColor(float4 p : SV_Position) : SV_Target {
+    float x=0;
+    [loop] for (int i=0; i<4; ++i) {
+        if (p.x < 10.0 + i) break;
+        x+=0.25;
+    }
+    return float4(x,ddx(x),0,1);
+}
+
+float4 loopSkip(float4 p : SV_Position) : SV_Target {
+    float x=0;
+    [loop] for (int i=0; i<4; ++i) {
+        if (p.x >= 10.0 + i) continue;
+        x+=0.25;
+    }
+    return float4(0,x,0,1);
+}
+
+float4 loopNested(float4 p : SV_Position) : SV_Target {
+    float x=0;
+    [loop] for (int i=0; i<3; ++i) {
+        [loop] for (int j=0; j<2; ++j) {
+            if (p.x < 10.0 + j) break;
+            x+=0.125;
+        }
+    }
+    return float4(0,x,0,1);
+}
+
+Varyings loopVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=0;
+    [loop] for (int i=0;i<4;i++) o.color+=0.125*v.color;
+    return o;
+}
+
+[maxvertexcount(3)]
+void loopGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [loop] for (int i=0;i<3;i++) {
+        stream.Append(v[i]);
+    }
+}
+
+float4 loopSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Target {
+    float x=0;
+    [loop] for (uint j=0;j<4;j++) {
+        if (j>=i) break;
+        x+=0.25;
+    }
+    mask=1u<<i;
+    return float4(x,0,0,1);
+}
+
+float4 loopReturn(float4 p : SV_Position) : SV_Target {
+    [loop] for (int i=0;i<4;i++) {
+        if (p.y < 10.0 + i) return float4(1,0,0,1);
+        if (p.x < 10.0 + i) break;
+    }
+    return float4(0,1,0,1);
+}
+
+float4 loopTexture(Varyings v) : SV_Target {
+    float4 color=0;
+    [loop] for (int i=0;i<4;++i) {
+        if (v.color.x*8 < i) break;
+        color=cutout.SampleLevel(cutoutSampler,float2((i+0.5)*0.25,0),0);
+    }
+    return color;
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

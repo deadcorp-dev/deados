@@ -78,6 +78,14 @@ const RETURN_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_RETURN_SAMPLE"));
 const RETURN_VERTEX: &[u8] = include_bytes!(env!("DEADOS_RETURN_VERTEX"));
 const RETURN_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_RETURN_GEOMETRY"));
 const RETURN_ZERO: &[u8] = include_bytes!(env!("DEADOS_RETURN_ZERO"));
+const LOOP_COLOR: &[u8] = include_bytes!(env!("DEADOS_LOOP_COLOR"));
+const LOOP_SKIP: &[u8] = include_bytes!(env!("DEADOS_LOOP_SKIP"));
+const LOOP_NESTED: &[u8] = include_bytes!(env!("DEADOS_LOOP_NESTED"));
+const LOOP_RETURN: &[u8] = include_bytes!(env!("DEADOS_LOOP_RETURN"));
+const LOOP_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_LOOP_TEXTURE"));
+const LOOP_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_LOOP_SAMPLE"));
+const LOOP_VERTEX: &[u8] = include_bytes!(env!("DEADOS_LOOP_VERTEX"));
+const LOOP_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_LOOP_GEOMETRY"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -262,6 +270,14 @@ fn validate_container_and_stage() {
         (RETURN_VERTEX, 1),
         (RETURN_GEOMETRY, 2),
         (RETURN_ZERO, 0),
+        (LOOP_COLOR, 0),
+        (LOOP_SKIP, 0),
+        (LOOP_NESTED, 0),
+        (LOOP_RETURN, 0),
+        (LOOP_TEXTURE, 0),
+        (LOOP_SAMPLE, 0),
+        (LOOP_VERTEX, 1),
+        (LOOP_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1292,6 +1308,224 @@ fn conditional_return(blob: &[u8]) -> Vec<u8> {
         code[start..end].rotate_left(length);
         code.drain(end..end + 2);
     })
+}
+
+#[test]
+fn loop_break_continue_and_return_are_per_lane() {
+    let mut input = [ZERO; 4];
+    for (i, p) in input.iter_mut().enumerate() {
+        p[0] = [10.5 + (i % 2) as f32, 10.5 + (i / 2) as f32, 0., 1.];
+    }
+    let draw = |blob: &[u8]| {
+        Program::parse_for_level(blob, 0, 0xa000)
+            .unwrap()
+            .run_quad(&input, &ZERO, |_, _| unreachable!())
+            .map(|p| p[0])
+    };
+    assert_eq!(
+        draw(LOOP_COLOR),
+        [
+            [0.25, 0.25, 0., 1.],
+            [0.5, 0.25, 0., 1.],
+            [0.25, 0.25, 0., 1.],
+            [0.5, 0.25, 0., 1.],
+        ]
+    );
+    assert_eq!(draw(LOOP_SKIP).map(|p| p[1]), [0.75, 0.5, 0.75, 0.5]);
+    assert_eq!(draw(LOOP_NESTED).map(|p| p[1]), [0.375, 0.75, 0.375, 0.75]);
+    // The bottom left pixel has already broken out when the bottom
+    // right returns. It still has to execute the code after ENDLOOP.
+    assert_eq!(
+        draw(LOOP_RETURN),
+        [
+            [1., 0., 0., 1.],
+            [1., 0., 0., 1.],
+            [0., 1., 0., 1.],
+            [1., 0., 0., 1.],
+        ]
+    );
+
+    // FXC emits IF/BREAK/ENDIF and IF/increment/CONTINUE/ENDIF.
+    // Test the scalar BREAKC and CONTINUEC variants of these exits.
+    for nz in [true, false] {
+        let flag = if nz { 0x40000 } else { 0 };
+        let early = edit_shader(LOOP_COLOR, |code| {
+            let at = code.iter().position(|&w| w == 0x0304001f).unwrap();
+            code.splice(at..at + 5, [0x03000003 | flag, 0x10002a, 0]);
+        });
+        let skip = edit_shader(LOOP_SKIP, |code| {
+            let at = code.iter().position(|&w| w == 0x0304001f).unwrap();
+            let end = code.iter().position(|&w| w == 0x01000016).unwrap();
+            // Advance the counter before either path can repeat.
+            let step = code.drain(end - 7..end).collect::<Vec<_>>();
+            let add = code.iter().position(|&w| w == 0x01000015).unwrap() + 1;
+            code.splice(
+                at..add,
+                step.into_iter().chain([0x03000008 | flag, 0x10002a, 0]),
+            );
+        });
+        assert_eq!(
+            draw(&early).map(|p| p[0]),
+            if nz { [0.25, 0.5, 0.25, 0.5] } else { [0.; 4] }
+        );
+        assert_eq!(
+            draw(&skip).map(|p| p[1]),
+            if nz {
+                [0.75, 0.5, 0.75, 0.5]
+            } else {
+                [0.25, 0.5, 0.25, 0.5]
+            }
+        );
+    }
+}
+
+#[test]
+fn loop_texture_reads_and_sample_iterations_stop_at_each_exit() {
+    let ps = Program::parse(LOOP_TEXTURE, 0).unwrap();
+    let mut input = [ZERO; 4];
+    for (i, p) in input.iter_mut().enumerate() {
+        p[1][0] = (i as f32 + 0.5) * 0.125;
+    }
+    let reads = std::cell::Cell::new([0; 4]);
+    let out = ps.run_quad(&input, &ZERO, |slot, read| {
+        assert_eq!(slot, 4);
+        let TextureRead::Sample { uv, .. } = read else {
+            panic!()
+        };
+        let mut counts = reads.get();
+        counts[(uv[0] * 4.) as usize] += 1;
+        reads.set(counts);
+        [uv[0], 0., 0., 1.]
+    });
+    assert_eq!(reads.get(), [4, 3, 2, 1]);
+    assert_eq!(out.map(|p| p[0][0]), [0.125, 0.375, 0.625, 0.875]);
+    assert!(Program::parse_for_level(LOOP_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(LOOP_SAMPLE, 0).unwrap();
+    for i in 0..4 {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(out.coverage, [1 << i; 4]);
+        assert_eq!(out.registers[0][0], [i as f32 / 4., 0., 0., 1.]);
+    }
+}
+
+#[test]
+fn counted_vertex_and_geometry_loops_bound_each_indirect_read() {
+    let mut inputs = [ZERO; 3];
+    for (i, p) in inputs.iter_mut().enumerate() {
+        p[0] = [i as f32, 0., 0., 1.];
+        p[1] = [0.25, 0.5, 0.75, 1.];
+    }
+    let vs = Program::parse(LOOP_VERTEX, 1).unwrap();
+    let out = vs.run_vertex(&inputs[0], &ZERO, &[], |_, _| unreachable!());
+    assert_eq!(out[1], [0.125, 0.25, 0.375, 0.5]);
+    let gs = Program::parse(LOOP_GEOMETRY, 2).unwrap();
+    let mut emitted = 0;
+    gs.triangles(&inputs, 0, &ZERO, |tri| {
+        assert_eq!(tri, inputs);
+        emitted += 1;
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(emitted, 1);
+
+    // Check emission and relative indexing independently. Raising the
+    // output limit cannot make a fourth input vertex valid.
+    let max = &[0x0200005e, 3];
+    let longer = change_word(
+        LOOP_GEOMETRY,
+        &[0x07000021, 0x100022, 0, 0x10000a, 0, 0x4001, 3],
+        6,
+        4,
+    );
+    for invalid in [
+        change_word(LOOP_GEOMETRY, max, 1, 2),
+        change_word(&longer, max, 1, 4),
+        change_word(LOOP_GEOMETRY, &[0xa01e46, 0x10000a, 0], 1, 0x10002a),
+        change_word(LOOP_GEOMETRY, &[0xa01e46, 0x10000a, 0], 1, 0x10100a),
+    ] {
+        assert!(Program::parse(&invalid, 2).is_none());
+    }
+}
+
+#[test]
+fn validate_loop_structure_progress_and_step_budget() {
+    // The vertex program has five instructions outside the repeated
+    // body and five per pass, including the final exit check.
+    let bound = &[0x07000021, 0x100022, 1, 0x10000a, 1, 0x4001, 4];
+    assert!(Program::parse(&change_word(LOOP_VERTEX, bound, 6, 817), 1).is_some());
+    assert!(Program::parse(&change_word(LOOP_VERTEX, bound, 6, 818), 1).is_none());
+    let step = &[0x0700001e, 0x100022, 0, 0x10001a, 0, 0x4001, 1];
+    let conditional = &[0x03040003, 0x10002a, 0];
+    for invalid in [
+        change_word(LOOP_COLOR, step, 6, 0),
+        // A varying break cannot be the only bound.
+        omit(LOOP_COLOR, conditional),
+        // One continue path leaves the counter unchanged.
+        omit(LOOP_SKIP, &[0x05000036, 0x100022, 0, 0x10002a, 0]),
+        change_word(LOOP_COLOR, &[0x01000030], 0, 0x01000002),
+        change_word(LOOP_COLOR, &[0x01000030], 0, 0x01000007),
+        change_word(LOOP_COLOR, &[0x01000030], 0, 0x01000016),
+        change_word(LOOP_COLOR, &[0x01000015], 0, 0x01000016),
+        change_word(LOOP_COLOR, &[0x01000016], 0, 0x01000015),
+        omit(LOOP_COLOR, &[0x01000016]),
+        change_word(LOOP_COLOR, conditional, 0, 0x03040803),
+        change_word(LOOP_COLOR, conditional, 1, 0x1000e6),
+        // DERIV_RTX cannot consume a temporary inside the loop.
+        change_word(LOOP_COLOR, &[0x0500002b, 0x100042], 0, 0x0500000b),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+}
+
+#[test]
+fn loop_outputs_must_be_written_on_every_break_path() {
+    // Change the two returns into exits from a single loop. The
+    // post-loop RET sees different colors depending on the break.
+    let exits = edit_shader(RETURN_ZERO, |code| {
+        let start = code.iter().position(|&w| w == 0x0400001f).unwrap();
+        code.insert(start, 0x01000030);
+        let ret = code.iter().position(|&w| w == 0x0100003e).unwrap();
+        code[ret] = 0x01000002;
+        let last = code.len() - 1;
+        code.splice(last..last, [0x01000002, 0x01000016]);
+    });
+    let ps = Program::parse(&exits, 0).unwrap();
+    let mut cb = ZERO;
+    assert_eq!(ps.run(&ZERO, &cb)[0], [1., 0., 0., 1.]);
+    cb[0][0] = 1.;
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0., 0., 1., 1.]);
+    for color in [[0x3f800000, 0, 0], [0, 0, 0x3f800000]] {
+        let missing = omit(
+            &exits,
+            &[
+                0x08000036, 0x1020f2, 0, 0x4002, color[0], color[1], color[2], 0x3f800000,
+            ],
+        );
+        assert!(Program::parse(&missing, 0).is_none());
+    }
+    // Implicit gradients of loop-computed coordinates are unsupported.
+    let implicit = edit_shader(LOOP_TEXTURE, |code| {
+        let at = code.iter().position(|&w| w == 0x0b000048).unwrap();
+        code[at] = 0x09000045;
+        code.drain(at + 9..at + 11);
+    });
+    assert!(Program::parse(&implicit, 0).is_none());
+}
+
+#[test]
+fn loop_counters_preserve_integer_bits_and_wrap() {
+    // Start the signed count at -1. It must increment to zero and
+    // execute an extra pass before the normal four iterations.
+    let init = &[0x08000036, 0x100032, 0, 0x4002, 0, 0, 0, 0];
+    let signed = change_word(LOOP_COLOR, init, 5, u32::MAX);
+    let mut input = ZERO;
+    input[0][0] = 20.;
+    let ps = Program::parse(&signed, 0).unwrap();
+    assert_eq!(ps.run(&input, &ZERO)[0][0], 1.25);
+    let unsigned = change_word(&signed, &[0x07000021, 0x100042], 0, 0x07000050);
+    let ps = Program::parse(&unsigned, 0).unwrap();
+    assert_eq!(ps.run(&input, &ZERO)[0][0], 0.);
 }
 
 #[test]

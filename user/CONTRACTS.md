@@ -4836,7 +4836,9 @@ targets and automatic generation of compressed mipmaps.
 The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
 up to four registers per file, one constant buffer at b0 per stage and
-32 instructions. Arithmetic covers MOV, ADD, MUL and MAD.
+32 instructions. All three stages support MOV, ADD, MUL and MAD.
+IADD wraps at 32 bits. IGE compares signed integers and UGE compares
+unsigned integers.
 Vertex and pixel shaders also accept DIV, ITOF, UTOF and MOVC.
 MOVC selects per component using any set bit in the condition.
 Source negation applies to MOV, ADD, MUL, MAD and the two value
@@ -4849,10 +4851,11 @@ negation, flush subnormal operands to zero and return false for unordered inputs
 NOT and OR operate on raw 32-bit components. The geometry stage reads
 triangles and emits triangle strips with EMIT, CUT and EMITTHENCUT. It
 requires a declared maximum of 1 to 12 vertices and complete output writes
-before each emission. MOV accepts scalar and vector literals. Register
-indices must be immediate. Validation
-checks container bounds, declarations and operands. It does not check
-the DXBC checksum.
+before each emission. MOV accepts scalar and vector literals. A geometry
+MOV inside a loop can read `v[rN.component][register]` if validation
+proves that every vertex index is zero, one or two. Other indices must
+be immediate. Validation checks container bounds, declarations and
+operands. It does not check the DXBC checksum.
 
 All three stages support [nested branches](../docs/audits/d3d11.md#structured-shader-branches)
 with IF_Z or IF_NZ, an optional ELSE and a matching ENDIF. The scalar
@@ -4861,16 +4864,25 @@ or b0 component. Geometry shaders can also test SV_PrimitiveID directly.
 The instruction budget bounds nesting to 16 levels. All three stages
 support [early RET and conditional RETC](../docs/audits/d3d11.md#early-shader-returns).
 RETC_Z and RETC_NZ use the same scalar tests as IF. Programs must end
-with an unconditional RET. Loops and calls remain unsupported.
+with an unconditional RET. Calls remain unsupported.
+
+[Bounded loops](../docs/audits/d3d11.md#bounded-graphics-shader-loops)
+use LOOP and ENDLOOP. BREAK and CONTINUE target the innermost loop.
+BREAKC and CONTINUEC use the same zero and nonzero tests as IF.
+The decoder tracks exact integer values through MOV, IADD, IGE and
+UGE. It rejects loops unless it can bound the program to 4,096
+instruction steps, including repeated loop tests. Inputs and constants
+from buffers may cause earlier exits. They cannot supply the only
+bound. Geometry shaders must also stay within their vertex limit
+across all iterations.
 
 Vertex and pixel shaders must write every declared output component,
-including depth and coverage, before each possible return. Geometry
-shaders must stay within the declared vertex count on every path.
-After ENDIF, a component counts as initialized if every path reaching
-that point defines it. A returned pixel keeps its outputs and skips
-all later instructions, even after an enclosing ELSE or ENDIF.
+including depth and coverage, before each possible return. After
+ENDIF or ENDLOOP, a component counts as initialized if every path
+reaching that point defines it. A returned pixel keeps its outputs
+and skips all later instructions.
 
-Within varying branches, derivatives and implicit texture gradients
+Within loops and varying branches, derivatives and implicit texture gradients
 cannot use a temporary as their source. A varying return extends this
 restriction to the rest of the program. Direct inputs remain available
 for gradients, including values from neighboring pixels that returned.

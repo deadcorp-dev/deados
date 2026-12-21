@@ -3,6 +3,8 @@
 //! Graphics preserves integer bits in float4 lanes until an explicit conversion.
 #[path = "program/compute.rs"]
 mod compute;
+#[path = "program/loops.rs"]
+mod loops;
 pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -343,6 +345,8 @@ struct Instruction {
     mask: u8,
     index: u8,
     src: [Source; 3],
+    // Relative first index of a geometry shader MOV source.
+    vertex_index: Option<Channel>,
     resource: u8,
     sampler: u8,
     resource_swizzle: u8,
@@ -351,7 +355,7 @@ struct Instruction {
 }
 
 const CODE_LIMIT: usize = 32;
-// Each structured branch needs at least IF and ENDIF in the code array.
+// Each structured block needs two delimiters in the code array.
 const BRANCH_LIMIT: usize = CODE_LIMIT / 2;
 
 #[derive(Clone, Copy, Default)]
@@ -362,17 +366,17 @@ struct Writes {
     coverage: bool,
     depth: bool,
     emitted: u32,
-    returned: bool,
+    stopped: bool,
 }
 
 impl Writes {
     // Only paths that reach the join contribute to definite writes
     // and the remaining geometry vertex budget.
     fn join(self, other: Self) -> Self {
-        if self.returned {
+        if self.stopped {
             return other;
         }
-        if other.returned {
+        if other.stopped {
             return self;
         }
         Self {
@@ -382,7 +386,7 @@ impl Writes {
             coverage: self.coverage && other.coverage,
             depth: self.depth && other.depth,
             emitted: self.emitted.max(other.emitted),
-            returned: false,
+            stopped: false,
         }
     }
 
@@ -397,10 +401,12 @@ impl Writes {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Branch {
+struct Block {
     entry: Writes,
-    then_arm: Option<Writes>,
+    // The true arm of an IF or all BREAK paths out of a loop.
+    exits: Option<Writes>,
     outer_varying: bool,
+    loop_body: Option<usize>,
 }
 
 // A single-sample declaration uses 1. SM 4.1 also permits 0 for a
@@ -777,7 +783,8 @@ impl Program {
         let mut strips = false;
         let mut limit = 0;
         let mut has_emit = false;
-        let mut branches = [Branch::default(); BRANCH_LIMIT];
+        let mut blocks = [Block::default(); BRANCH_LIMIT];
+        let mut has_loop = false;
         let mut nesting = 0usize;
         let mut varying_flow = false;
         let mut varying_return = false;
@@ -818,7 +825,7 @@ impl Program {
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
             if flags != 0
-                && !(matches!(opcode, 13 | 31 | 63) && flags == 0x80)
+                && !(matches!(opcode, 3 | 8 | 13 | 31 | 63) && flags == 0x80)
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
                 && !(opcode == 88 && matches!(flags & 31, 4 | 9))
@@ -947,7 +954,7 @@ impl Program {
                         if writes.emitted >= limit || writes.outputs != required {
                             return None;
                         }
-                        has_emit |= !writes.returned;
+                        has_emit |= !writes.stopped;
                         writes.emitted += 1;
                         writes.outputs = [0; 4];
                     }
@@ -1075,11 +1082,48 @@ impl Program {
                     }
                     output[r] |= mask;
                 }
-                13 | 31 | 63 if opcode != 13 || stage == 0 => {
+                48 => {
+                    *blocks.get_mut(nesting)? = Block {
+                        loop_body: Some(program.length + 1),
+                        outer_varying: varying_flow,
+                        ..Block::default()
+                    };
+                    nesting += 1;
+                    has_loop = true;
+                    // Loop exits make the entire body varying (D3D11 16.8.1).
+                    varying_flow = true;
+                    if geometry {
+                        // EMIT invalidates outputs on the next iteration.
+                        writes.outputs = [0; 4];
+                    }
+                    program.code.get_mut(program.length)?.op = 48;
+                    program.length += 1;
+                }
+                22 => {
+                    nesting = nesting.checked_sub(1)?;
+                    let block = &blocks[nesting];
+                    let body = block.loop_body?;
+                    writes = block.exits.unwrap_or(Writes {
+                        stopped: true,
+                        ..writes
+                    });
+                    // Even an exit at the top can see writes from a previous pass.
+                    for ins in &program.code[body..program.length] {
+                        if ins.destination == Destination::Temp {
+                            writes.varying[ins.index as usize] |= ins.mask;
+                        }
+                    }
+                    varying_flow = block.outer_varying || varying_return;
+                    program.code.get_mut(program.length)?.op = 22;
+                    program.length += 1;
+                }
+                2 | 3 | 7 | 8 | 13 | 31 | 63 if opcode != 13 || stage == 0 => {
                     let instr = program.code.get_mut(program.length)?;
                     instr.op = opcode as u8;
                     instr.test_nonzero = flags != 0;
-                    instr.src[0] = if vprim_declared && args.0.len() == 4 {
+                    instr.src[0] = if matches!(opcode, 2 | 7) {
+                        Source::default()
+                    } else if vprim_declared && args.0.len() == 4 {
                         if args.next()? != 0xb001 {
                             return None;
                         }
@@ -1096,13 +1140,24 @@ impl Program {
                             &mut literals,
                         )?
                     };
-                    if opcode == 13 {
+                    if matches!(opcode, 2 | 3 | 7 | 8) {
+                        let block = blocks[..nesting]
+                            .iter_mut()
+                            .rfind(|b| b.loop_body.is_some())?;
+                        if matches!(opcode, 2 | 3) && !writes.stopped {
+                            block.exits =
+                                Some(block.exits.map_or(writes, |prev| prev.join(writes)));
+                        }
+                        if matches!(opcode, 2 | 7) {
+                            writes.stopped = true;
+                        }
+                    } else if opcode == 13 {
                         program.may_discard = true;
                     } else if opcode == 31 {
-                        *branches.get_mut(nesting)? = Branch {
+                        *blocks.get_mut(nesting)? = Block {
                             entry: writes,
-                            then_arm: None,
                             outer_varying: varying_flow,
+                            ..Block::default()
                         };
                         nesting += 1;
                         varying_flow |= writes.varies(instr.src[0], 1, &program.inputs);
@@ -1117,15 +1172,18 @@ impl Program {
                 }
                 18 | 21 => {
                     let index = nesting.checked_sub(1)?;
-                    let branch = &mut branches[index];
+                    let branch = &mut blocks[index];
+                    if branch.loop_body.is_some() {
+                        return None;
+                    }
                     if opcode == 18 {
-                        if branch.then_arm.replace(writes).is_some() {
+                        if branch.exits.replace(writes).is_some() {
                             return None;
                         }
                         writes = branch.entry;
                     } else {
                         // Without ELSE the false path keeps the entry state.
-                        writes = writes.join(branch.then_arm.unwrap_or(branch.entry));
+                        writes = writes.join(branch.exits.unwrap_or(branch.entry));
                         varying_flow = branch.outer_varying || varying_return;
                         nesting = index;
                     }
@@ -1133,7 +1191,7 @@ impl Program {
                     program.length += 1;
                 }
                 62 if !stream.0.is_empty() => {
-                    writes.returned = true;
+                    writes.stopped = true;
                     varying_return |= varying_flow;
                     program.code.get_mut(program.length)?.op = 62;
                     program.length += 1;
@@ -1159,6 +1217,9 @@ impl Program {
                     {
                         return None;
                     }
+                    if has_loop {
+                        loops::validate(&program, limit)?;
+                    }
                     // FXC can retain unused semantics in ISGN. Generate
                     // only inputs declared in the instruction stream.
                     let declared = |c: &Channel| input[c.reg as usize] & c.mask() != 0;
@@ -1173,6 +1234,8 @@ impl Program {
                 | 12
                 | 14
                 | 29
+                | 30
+                | 33
                 | 41
                 | 43
                 | 45
@@ -1186,6 +1249,7 @@ impl Program {
                 | 60
                 | 61
                 | 69..=74
+                | 80
                 | 85
                 | 86
                 | 111 => {
@@ -1226,9 +1290,9 @@ impl Program {
                         (destination, r, mask)
                     };
                     if geometry
+                        && destination == Destination::Output
                         && mask != 15
-                        && (destination != Destination::Output
-                            || program.outputs.values[r].is_some())
+                        && program.outputs.values[r].is_some()
                     {
                         return None;
                     }
@@ -1328,6 +1392,7 @@ impl Program {
                             s.kind = 7;
                         } else if (vertex
                             || geometry && opcode == 54
+                            || matches!(opcode, 30 | 33 | 80)
                             || destination == Destination::Depth
                             || matches!(opcode, 14 | 46 | 61)
                             || stage == 0
@@ -1358,6 +1423,24 @@ impl Program {
                                 }
                                 _ => return None,
                             };
+                            // v[rN.component][register]. Only a proven triangle
+                            // vertex index may be used, with no relative offset.
+                            if file == 0xa01006 && geometry && opcode == 54 {
+                                let selector = args.next()?;
+                                let reg = args.register()?;
+                                let lane = ((selector >> 4) & 3) as u8;
+                                if selector & !0x30 != 0x10000a
+                                    || reg >= temps
+                                    || writes.temps[reg] & (1 << lane) == 0
+                                    || !blocks[..nesting].iter().any(|b| b.loop_body.is_some())
+                                {
+                                    return None;
+                                }
+                                instr.vertex_index = Some(Channel {
+                                    reg: reg as u8,
+                                    lane,
+                                });
+                            }
                             let idx = args.register()?;
                             let used = compute::components(
                                 if sample_index { 1 } else { read_mask },
@@ -1373,6 +1456,9 @@ impl Program {
                                         return None;
                                     }
                                     (3 + idx as u8, reg)
+                                }
+                                0xa01006 if instr.vertex_index.is_some() && input[idx] == 15 => {
+                                    (3, idx)
                                 }
                                 0x101006 if !geometry && input[idx] & used == used => (1, idx),
                                 0x208006 if idx == 0 => {
@@ -1542,7 +1628,7 @@ impl Program {
             .iter()
             .enumerate()
             // Only prefetch samples reached by every invocation.
-            .take_while(|(_, instr)| !matches!(instr.op, 31 | 62 | 63))
+            .take_while(|(_, instr)| !matches!(instr.op, 31 | 48 | 62 | 63))
             .filter_map(move |(pc, instr)| {
                 let uv = instr.src[0];
                 let slot = instr.resource as usize;
@@ -1791,13 +1877,57 @@ impl Program {
         let mut depth = [0.; N];
         let mut discarded = [false; N];
         let mut active = [true; N];
+        // A lane waiting at a loop boundary must not be reactivated
+        // by an intervening ELSE or ENDIF. Returned lanes never resume.
         let mut running = [true; N];
         let mut parents = [[false; N]; BRANCH_LIMIT];
         let mut nesting = 0;
-        for (pc, instr) in self.code[..self.length].iter().enumerate() {
+        #[derive(Clone, Copy)]
+        struct Iteration<const N: usize> {
+            body: usize,
+            exited: [bool; N],
+            continued: [bool; N],
+        }
+        let empty = Iteration {
+            body: 0,
+            exited: [false; N],
+            continued: [false; N],
+        };
+        let mut iterations = [empty; BRANCH_LIMIT];
+        let mut loop_depth = 0;
+        // loops::validate bounded every back edge at shader creation.
+        let mut cursor = 0;
+        while cursor < self.length {
+            let pc = cursor;
+            cursor += 1;
+            let instr = &self.code[pc];
             let op = instr.op;
-            // A returned lane must stay inactive across every enclosing
-            // ELSE and ENDIF, even if its condition register was reused.
+            if op == 48 {
+                iterations[loop_depth] = Iteration {
+                    body: cursor,
+                    ..empty
+                };
+                loop_depth += 1;
+                continue;
+            }
+            if op == 22 {
+                let frame = &mut iterations[loop_depth - 1];
+                for i in 0..N {
+                    active[i] |= frame.continued[i];
+                    running[i] |= frame.continued[i];
+                }
+                if active.contains(&true) {
+                    frame.continued = [false; N];
+                    cursor = frame.body;
+                } else {
+                    active = frame.exited;
+                    for i in 0..N {
+                        running[i] |= active[i];
+                    }
+                    loop_depth -= 1;
+                }
+                continue;
+            }
             if op == 18 {
                 let parent = parents[nesting - 1];
                 active = core::array::from_fn(|i| running[i] && parent[i] && !active[i]);
@@ -1829,12 +1959,21 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14 | 29 | 41 | 43 | 49 | 50 | 54..=56 | 59 | 60 | 85 | 86
+                0 | 1 | 14 | 29 | 30 | 33 | 41 | 43 | 49 | 50 | 54..=56 | 59 | 60 | 80 | 85 | 86
             ) {
-                let const_a = match a.kind {
-                    2 => Some(apply_source(constants[a.index as usize], a)),
-                    6 => Some(apply_source(self.literals[a.index as usize], a)),
-                    7 => Some([f32::from_bits(primitive_id); 4]),
+                let const_a = match (a.kind, instr.vertex_index) {
+                    (2, _) => Some(apply_source(constants[a.index as usize], a)),
+                    (3, Some(c)) => {
+                        // Relative inputs are restricted to geometry MOV.
+                        // Inactive paths have no proven vertex index.
+                        if !active[0] {
+                            continue;
+                        }
+                        let vertex = temps[0][c.reg as usize][c.lane as usize].to_bits() as usize;
+                        Some(apply_source(input[0][vertex][a.index as usize], a))
+                    }
+                    (6, _) => Some(apply_source(self.literals[a.index as usize], a)),
+                    (7, _) => Some([f32::from_bits(primitive_id); 4]),
                     _ => None,
                 };
                 let const_b = match b.kind {
@@ -1883,6 +2022,17 @@ impl Program {
                         50 => vmad(load(a, const_a), load(b, const_b), load(c, const_c)),
                         14 => vdiv(load(a, const_a), load(b, const_b)),
                         1 => vand(load(a, const_a), load(b, const_b)),
+                        30 | 33 | 80 => {
+                            let left = load(a, const_a);
+                            let right = load(b, const_b);
+                            core::array::from_fn(|i| {
+                                f32::from_bits(loops::integer(
+                                    op,
+                                    left[i].to_bits(),
+                                    right[i].to_bits(),
+                                ))
+                            })
+                        }
                         29 | 49 => {
                             // GE and LT flush subnormal inputs. Both
                             // comparisons are false for unordered operands.
@@ -1964,7 +2114,7 @@ impl Program {
                 if s.negate { -v } else { v }
             };
 
-            if matches!(op, 13 | 31 | 62 | 63) {
+            if matches!(op, 2 | 3 | 7 | 8 | 13 | 31 | 62 | 63) {
                 if op == 31 {
                     parents[nesting] = active;
                     nesting += 1;
@@ -1973,7 +2123,7 @@ impl Program {
                     if !active[pixel] {
                         continue;
                     }
-                    let pass = op == 62 || {
+                    let pass = matches!(op, 2 | 7 | 62) || {
                         let bits = if a.kind == 7 {
                             primitive_id
                         } else {
@@ -1986,13 +2136,18 @@ impl Program {
                         13 => discarded[pixel] |= pass,
                         31 => active[pixel] = pass,
                         _ if pass => {
+                            match op {
+                                2 | 3 => iterations[loop_depth - 1].exited[pixel] = true,
+                                7 | 8 => iterations[loop_depth - 1].continued[pixel] = true,
+                                _ => {}
+                            }
                             running[pixel] = false;
                             active[pixel] = false;
                         }
                         _ => {}
                     }
                 }
-                if matches!(op, 62 | 63) && !running.contains(&true) {
+                if matches!(op, 62 | 63) && loop_depth == 0 && !running.contains(&true) {
                     break;
                 }
                 continue;
