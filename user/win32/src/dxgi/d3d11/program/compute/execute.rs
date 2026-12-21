@@ -1,7 +1,7 @@
 //! Immediate CPU dispatch. Each lane follows its own path through a phase.
 //! Only unconditional barriers divide phases, so branch targets cannot
 //! cross a rendezvous.
-use super::super::arithmetic::{dot, flush, min_max, root, saturate};
+use super::super::arithmetic::{dot, flush, min_max, root, rounding, saturate};
 use super::super::{Lod, TextureRead, Vector};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
@@ -224,26 +224,6 @@ fn integer_pair(op: u32, a: u32, b: u32) -> (u32, u32) {
     ((product >> 32) as u32, product as u32)
 }
 
-// Use the magnitude so that values rounded to zero retain their sign.
-// All finite binary32 values starting at 2^23 are already integral.
-fn integral(op: u32, bits: u32) -> u32 {
-    let sign = bits & 0x80000000;
-    let magnitude = bits & 0x7fffffff;
-    if magnitude >= 0x4b000000 {
-        return bits;
-    }
-    let v = f32::from_bits(magnitude);
-    let whole = v as u32;
-    let fraction = v - whole as f32;
-    let increment = match op {
-        64 => fraction > 0.5 || fraction == 0.5 && whole & 1 != 0,
-        65 => sign != 0 && fraction != 0.,
-        66 => sign == 0 && fraction != 0.,
-        _ => false,
-    };
-    sign | ((whole + u32::from(increment)) as f32).to_bits()
-}
-
 fn float_op(op: u32, a: u32, b: u32, c: u32) -> Option<u32> {
     let x = f32::from_bits(flush(a));
     let y = f32::from_bits(flush(b));
@@ -263,7 +243,7 @@ fn float_op(op: u32, a: u32, b: u32, c: u32) -> Option<u32> {
         51 | 52 => min_max(op, a, b),
         56 => x * y,
         57 => return Some(truth(x != y)),
-        64..=67 => return Some(integral(op, flush(a))),
+        26 | 64..=67 => rounding(op, a),
         68 | 75 => root(op, a),
         86 => a as f32,
         _ => return None,

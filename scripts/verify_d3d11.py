@@ -122,6 +122,10 @@ def compile_probe(tree, *, modern_only=False):
                                ("rootDepth40", "ps_4_0"), ("rootTexture40", "ps_4_0"),
                                ("rootSample", "ps_4_1"),
                                ("rootVertex40", "vs_4_0"), ("rootGeometry40", "gs_4_0"),
+                               ("fracModes40", "ps_4_0"), ("fracWrap40", "ps_4_0"),
+                               ("fracMirror40", "ps_4_0"), ("fracDepth40", "ps_4_0"),
+                               ("fracTexture40", "ps_4_0"), ("fracSample", "ps_4_1"),
+                               ("fracVertex40", "vs_4_0"), ("fracGeometry40", "gs_4_0"),
                                ("weighted40", "ps_4_0"), ("reorder40", "ps_4_0"), ("combined40", "ps_4_0"), ("compute40", "cs_4_0"),
                                ("arrayLoad", "ps_4_1"), ("arrayLevel", "ps_4_1"), ("arrayInfo", "ps_4_1"),
                                ("arrayUV", "ps_4_1"), ("arrayPair", "ps_4_1"), ("arrayGrid", "vs_4_1"),
@@ -150,7 +154,7 @@ def compile_probe(tree, *, modern_only=False):
                                ("scale", "cs_4_1"), ("magnitude", "cs_4_1"),
                                ("integer", "cs_4_1"), ("vectors", "cs_4_1"), ("transform", "cs_4_1"), ("convert", "cs_4_1"),
                                ("project", "cs_4_1"), ("rounding", "cs_4_1"),
-                               ("roots", "cs_4_1"), ("bars", "cs_4_1")):
+                               ("roots", "cs_4_1"), ("fractions", "cs_4_1"), ("bars", "cs_4_1")):
             function = entry.removesuffix("40") if profile.endswith("_4_0") else entry
             source = f"d3d11_{function}.hlsl" if profile.startswith("cs_") else "d3d11.hlsl"
             blob = tree.parent / (entry + ".dxbc")
@@ -298,6 +302,15 @@ def compile_probe(tree, *, modern_only=False):
                DEADOS_ROOT_VERTEX=str(tree.parent / "rootVertex40.dxbc"),
                DEADOS_ROOT_GEOMETRY=str(tree.parent / "rootGeometry40.dxbc"),
                DEADOS_ROOTS=str(tree.parent / "roots.dxbc"),
+               DEADOS_FRAC_MODES=str(tree.parent / "fracModes40.dxbc"),
+               DEADOS_FRAC_WRAP=str(tree.parent / "fracWrap40.dxbc"),
+               DEADOS_FRAC_MIRROR=str(tree.parent / "fracMirror40.dxbc"),
+               DEADOS_FRAC_DEPTH=str(tree.parent / "fracDepth40.dxbc"),
+               DEADOS_FRAC_TEXTURE=str(tree.parent / "fracTexture40.dxbc"),
+               DEADOS_FRAC_SAMPLE=str(tree.parent / "fracSample.dxbc"),
+               DEADOS_FRAC_VERTEX=str(tree.parent / "fracVertex40.dxbc"),
+               DEADOS_FRAC_GEOMETRY=str(tree.parent / "fracGeometry40.dxbc"),
+               DEADOS_FRACTIONS=str(tree.parent / "fractions.dxbc"),
                DEADOS_CS=str(tree.parent / "compute.dxbc"), DEADOS_BITS=str(tree.parent / "bits.dxbc"),
                DEADOS_IMAGES=str(tree.parent / "images.dxbc"), DEADOS_IMAGES40=str(tree.parent / "images40.dxbc"),
                DEADOS_RAWMAP=str(tree.parent / "rawmap.dxbc"),

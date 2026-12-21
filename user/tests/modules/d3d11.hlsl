@@ -674,6 +674,49 @@ void rootGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) 
     }
 }
 
+float4 fracModes() : SV_Target {
+    float4 v=float4(round(scale.x),floor(scale.y),ceil(scale.z),trunc(scale.w));
+    return v*.125+.5;
+}
+
+float4 fracWrap(Varyings v) : SV_Target {
+    return frac(v.color.xyyx*float4(4,2,-2,-4));
+}
+
+float4 fracMirror() : SV_Target {
+    return frac(-abs(scale.wzyx));
+}
+
+float4 fracDepth(Varyings v,out float depth : SV_Depth) : SV_Target {
+    depth=frac(-4*v.color.x);
+    return float4(1,1,0,1);
+}
+
+float4 fracTexture(Varyings v) : SV_Target {
+    float2 uv=frac(v.color.xy*float2(2,1)+float2(-.5,0));
+    return cutout.SampleLevel(cutoutSampler,uv,0);
+}
+
+float4 fracSample(uint i : SV_SampleIndex) : SV_Target {
+    return float4(frac(-.375*float(i)),0,0,1);
+}
+
+Varyings fracVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=frac(v.color*float4(-.25,-.5,-.75,-.875));
+    return o;
+}
+
+[maxvertexcount(3)]
+void fracGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=ceil(abs(o.color.yxww));
+        stream.Append(o);
+    }
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

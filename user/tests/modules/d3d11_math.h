@@ -23,6 +23,9 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
     check("round_create", d->CreateComputeShader(rounding_code, sizeof(rounding_code), nullptr, &rounding) == S_OK && rounding);
     ID3D11ComputeShader *rootShader = nullptr;
     check("root_compute", d->CreateComputeShader(roots_code, sizeof(roots_code), nullptr, &rootShader) == S_OK && rootShader);
+    ID3D11ComputeShader *fraction = nullptr;
+    check("frac_compute", d->CreateComputeShader(fractions_code, sizeof(fractions_code),
+                                                 nullptr, &fraction) == S_OK && fraction);
     ID3D11Buffer *src = nullptr, *dst = nullptr, *read = nullptr;
     ID3D11ShaderResourceView *srv = nullptr;
     ID3D11UnorderedAccessView *uav = nullptr;
@@ -104,6 +107,44 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
             c->Dispatch(1,1,1);
             check("root_compute_words", float_readback(c, read, dst, expected, 8));
         }
+        if (fraction) {
+            // Compare exact finite words, including the last float below one.
+            static const UINT input[][4] = {
+                {0,0x80000000,1,0x807fffff},
+                {0x00800000,0x80800000,0xb2800000,0xb3000000},
+                {0xb3000001,0xb3800000,0xb4000000,0xb5000000},
+                {0x7f800000,0xff800000,0x7fc00000,0xffc00001},
+                {0xbf800000,0xc0400000,0x3f800000,0x40000000},
+                {0x4affffff,0xcaffffff,0xbf800001,0xbf7fffff},
+                {0xbf000000,0x3e800000,0xbe800000,0xb3000002},
+                {0x00800001,0x80800001,0x7f7fffff,0xff7fffff}
+            };
+            static const UINT result[][4] = {
+                {}, {0x00800000,0x3f7fffff,0x3f7fffff,0x3f7fffff},
+                {0x3f7fffff,0x3f7fffff,0x3f7ffffe,0x3f7ffff8},
+                {}, {}, {0x3f000000,0x3f000000,0x3f7ffffe,0x33800000},
+                {0x3f000000,0x3e800000,0x3f400000,0x3f7fffff},
+                {0x00800001,0x3f7fffff,0,0}
+            };
+            static_assert(sizeof(input)==sizeof(points) && sizeof(result)==sizeof(input));
+            c->UpdateSubresource(src, 0, nullptr, input, 0, 0);
+            c->CSSetShader(fraction, nullptr, 0);
+            c->Dispatch(1,1,1);
+            c->CopyResource(read, dst);
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (check("frac_map", c->Map(read, 0, D3D11_MAP_READ, 0, &m)==S_OK)) {
+                const auto *actual=static_cast<const Record *>(m.pData);
+                for (UINT i=0; i<8; ++i) {
+                    bool ok=true;
+                    for (UINT k=0; k<4; ++k) {
+                        UINT bits=actual[i].v[k];
+                        ok &= i==3 ? (bits&0x7fffffff)>0x7f800000 : bits==result[i][k];
+                    }
+                    check(i==3 ? "frac_nan" : "frac_words", ok);
+                }
+                c->Unmap(read, 0);
+            }
+        }
         c->ClearState();
         c->CSGetConstantBuffers(0, 14, held);
         bool empty = true;
@@ -119,4 +160,5 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
     if (project) project->Release();
     if (rounding) rounding->Release();
     if (rootShader) rootShader->Release();
+    if (fraction) fraction->Release();
 }

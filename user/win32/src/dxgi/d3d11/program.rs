@@ -7,7 +7,7 @@ mod arithmetic;
 mod compute;
 #[path = "program/loops.rs"]
 mod loops;
-use arithmetic::{Modifier, dot, dot_mask, min_max, root, saturate};
+use arithmetic::{Modifier, dot, dot_mask, min_max, root, rounding, saturate};
 pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -879,7 +879,7 @@ impl Program {
             let extended = token >> 31 != 0;
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
-            let float_modifiers = matches!(opcode, 15..=17 | 51 | 52 | 68 | 75);
+            let float_modifiers = matches!(opcode, 15..=17 | 26 | 51 | 52 | 64..=68 | 75);
             if flags != 0
                 && !(float_modifiers && flags == 4)
                 && !(matches!(opcode, 3 | 8 | 13 | 31 | 63) && flags == 0x80)
@@ -1364,6 +1364,7 @@ impl Program {
                 | 11
                 | 12
                 | 14..=17
+                | 26
                 | 27
                 | 28
                 | 29
@@ -1383,7 +1384,7 @@ impl Program {
                 | 59
                 | 60
                 | 61
-                | 68..=75
+                | 64..=75
                 | 80
                 | 85
                 | 86
@@ -1408,7 +1409,7 @@ impl Program {
                         (Destination::Coverage, 0, 1)
                     } else if dest == 0xc001 {
                         if !depth_declared
-                            || !matches!(opcode, 0 | 14..=17 | 43 | 50..=52 | 54..=56 | 68 | 75 | 86)
+                            || !matches!(opcode, 0 | 14..=17 | 26 | 43 | 50..=52 | 54..=56 | 64..=68 | 75 | 86)
                         {
                             return None;
                         }
@@ -1443,7 +1444,7 @@ impl Program {
                     instr.offset = offset;
                     let sources = match opcode {
                         111 => 0,
-                        11 | 12 | 27 | 28 | 43 | 45 | 54 | 59 | 61 | 68..=72 | 74 | 75 | 86 => 1,
+                        11 | 12 | 26..=28 | 43 | 45 | 54 | 59 | 61 | 64..=72 | 74 | 75 | 86 => 1,
                         50 | 55 | 73 => 3,
                         _ => 2,
                     };
@@ -1538,7 +1539,7 @@ impl Program {
                             || float_modifiers
                             || matches!(opcode, 14 | 46 | 61)
                             || stage == 0
-                                && matches!(opcode, 0 | 1 | 29 | 41 | 43 | 45 | 49 | 54..=56 | 59 | 60 | 69..=74 | 85))
+                                && matches!(opcode, 0 | 1 | 29 | 41 | 43 | 45 | 49 | 50 | 54..=56 | 59 | 60 | 69..=74 | 85))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let literal = program.literals.get_mut(literals)?;
@@ -2119,8 +2120,8 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14..=17 | 27..=30 | 33 | 41 | 43 | 49..=52 | 54..=56
-                    | 59 | 60 | 68 | 75 | 80 | 85 | 86
+                0 | 1 | 14..=17 | 26..=30 | 33 | 41 | 43 | 49..=52 | 54..=56
+                    | 59 | 60 | 64..=68 | 75 | 80 | 85 | 86
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
                     (2, _) => Some(apply_source(constants[a.index as usize], a)),
@@ -2209,6 +2210,9 @@ impl Program {
                                     right[i].to_bits(),
                                 ))
                             })
+                        }
+                        26 | 64..=67 => {
+                            load(a, const_a).map(|v| finish(rounding(u32::from(op), v.to_bits())))
                         }
                         68 | 75 => {
                             load(a, const_a).map(|v| finish(root(u32::from(op), v.to_bits())))

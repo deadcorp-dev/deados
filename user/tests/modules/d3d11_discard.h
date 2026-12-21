@@ -82,6 +82,7 @@ struct Shaders {
             switches::texture(d,c,view,dst,back,pixels);
             dots::texture(d,c,view,dst,back);
             roots::texture(d,c,view,dst,back);
+            fractional::texture(d,c,view,dst,back,pixels);
             c->PSSetShaderResources(4,1,&prev);
             c->PSSetSamplers(1,1,&old);
             if (prev) prev->Release();

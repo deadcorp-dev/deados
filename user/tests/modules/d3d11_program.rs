@@ -113,6 +113,15 @@ const ROOT_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_ROOT_SAMPLE"));
 const ROOT_VERTEX: &[u8] = include_bytes!(env!("DEADOS_ROOT_VERTEX"));
 const ROOT_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_ROOT_GEOMETRY"));
 const ROOTS: &[u8] = include_bytes!(env!("DEADOS_ROOTS"));
+const FRAC_MODES: &[u8] = include_bytes!(env!("DEADOS_FRAC_MODES"));
+const FRAC_WRAP: &[u8] = include_bytes!(env!("DEADOS_FRAC_WRAP"));
+const FRAC_MIRROR: &[u8] = include_bytes!(env!("DEADOS_FRAC_MIRROR"));
+const FRAC_DEPTH: &[u8] = include_bytes!(env!("DEADOS_FRAC_DEPTH"));
+const FRAC_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_FRAC_TEXTURE"));
+const FRAC_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_FRAC_SAMPLE"));
+const FRAC_VERTEX: &[u8] = include_bytes!(env!("DEADOS_FRAC_VERTEX"));
+const FRAC_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_FRAC_GEOMETRY"));
+const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -331,6 +340,14 @@ fn validate_container_and_stage() {
         (ROOT_SAMPLE, 0),
         (ROOT_VERTEX, 1),
         (ROOT_GEOMETRY, 2),
+        (FRAC_MODES, 0),
+        (FRAC_WRAP, 0),
+        (FRAC_MIRROR, 0),
+        (FRAC_DEPTH, 0),
+        (FRAC_TEXTURE, 0),
+        (FRAC_SAMPLE, 0),
+        (FRAC_VERTEX, 1),
+        (FRAC_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1528,6 +1545,141 @@ fn break_targets_the_innermost_loop_or_switch() {
     });
     let ps = Program::parse(&fixed, 0).unwrap();
     assert_eq!(ps.run(&ZERO, &ZERO)[0], [0., 1., 0., 1.]);
+}
+
+#[test]
+fn fractional_results_are_nonnegative_and_strictly_below_one() {
+    // Drop the input modifier and swizzle to compare with the compute shader.
+    let plain = edit_shader(FRAC_MIRROR, |code| {
+        let at = code.iter().position(|&w| w == 0x0700001a).unwrap();
+        code[at] = 0x0600001a;
+        code.splice(at + 3..at + 5, [0x208e46]);
+    });
+    let ps = Program::parse_for_level(&plain, 0, 0xa000).unwrap();
+    let cs = Compute::parse(FRACTIONS).unwrap();
+    let mut cb = ZERO;
+    for (x, expected) in [
+        (0., 0.),
+        (-0., 0.),
+        (f32::from_bits(1), 0.),
+        (f32::from_bits(0x807fffff), 0.),
+        (f32::MIN_POSITIVE, f32::MIN_POSITIVE),
+        (-f32::MIN_POSITIVE, f32::from_bits(0x3f7fffff)),
+        (f32::from_bits(0xb3000000), f32::from_bits(0x3f7fffff)),
+        (f32::from_bits(0xb4000000), f32::from_bits(0x3f7ffffe)),
+        (-1.25, 0.75),
+        (2.125, 0.125),
+        (-8388607.5, 0.5),
+        (-8388608., 0.),
+        (f32::MAX, 0.),
+        (f32::MIN, 0.),
+    ] {
+        cb[0] = [x; 4];
+        let input = cb[0].map(f32::to_bits);
+        let mut out = [0; 4];
+        cs.dispatch([1, 1], &[], [&input[..]], &mut out).unwrap();
+        assert_eq!(out, [expected.to_bits(); 4]);
+        assert_eq!(ps.run(&ZERO, &cb)[0].map(f32::to_bits), out);
+    }
+    cb[0] = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN];
+    assert!(ps.run(&ZERO, &cb)[0].iter().all(|v| v.is_nan()));
+    let sat = change_word(&plain, &[0x0600001a], 0, 0x0600201a);
+    assert_eq!(Program::parse(&sat, 0).unwrap().run(&ZERO, &cb)[0], [0.; 4]);
+    let sat = change_word(FRACTIONS, &[0x0500001a], 0, 0x0500201a);
+    let mut out = [1; 4];
+    Compute::parse(&sat)
+        .unwrap()
+        .dispatch([1, 1], &[], [&cb[0].map(f32::to_bits)[..]], &mut out)
+        .unwrap();
+    assert_eq!(out, [0; 4]);
+}
+
+#[test]
+fn fraction_swizzles_masks_and_signed_rounding_modifiers() {
+    let mut cb = ZERO;
+    cb[0] = [-0.25, 0.875, -1.375, 2.];
+    let ps = Program::parse(FRAC_MIRROR, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0., 0.625, 0.125, 0.75]);
+    let mut input = ZERO;
+    input[1] = [1.; 4];
+    let vs = Program::parse(FRAC_VERTEX, 1).unwrap();
+    assert_eq!(
+        vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!())[1],
+        [0.75, 0.5, 0.25, 0.125]
+    );
+    input[1] = [-1.25, 0.25, 0., -0.5];
+    let gs = Program::parse(FRAC_GEOMETRY, 2).unwrap();
+    let mut colors = None;
+    gs.triangles(&[input; 3], 0, &ZERO, |v| {
+        colors = Some(v.map(|r| r[1]));
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(colors, Some([[1., 2., 1., 1.]; 3]));
+
+    cb[0] = [1.5, -0.25, 0.125, -1.75];
+    let ps = Program::parse(FRAC_MODES, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0.75, 0.375, 0.625, 0.375]);
+    let mut sat = FRAC_MODES.to_vec();
+    for op in 64..=67 {
+        sat = change_word(&sat, &[0x06000000 | op], 0, 0x06002000 | op);
+    }
+    assert_eq!(
+        Program::parse(&sat, 0).unwrap().run(&ZERO, &cb)[0],
+        [0.625, 0.5, 0.625, 0.5]
+    );
+}
+
+#[test]
+fn fractional_texture_coordinates_depth_and_samples() {
+    let mut input = [0.125, 0.375, 0.625, 0.875].map(|u| {
+        let mut p = ZERO;
+        p[1] = [u, 0.5, 0., 1.];
+        p
+    });
+    let ps = Program::parse(FRAC_TEXTURE, 0).unwrap();
+    let colors = ps.run_quad(&input, &ZERO, |slot, read| {
+        assert_eq!(slot, 4);
+        let TextureRead::Sample { uv, .. } = read else {
+            panic!()
+        };
+        assert_eq!(uv[1], 0.5);
+        [uv[0]; 4]
+    });
+    assert_eq!(colors.map(|p| p[0][0]), [0.75, 0.25, 0.75, 0.25]);
+    let ps = Program::parse(FRAC_DEPTH, 0).unwrap();
+    input[0][1][0] = 0.0625;
+    input[1][1][0] = 0.1875;
+    let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.depth, [0.75, 0.25, 0.5, 0.5]);
+    assert!(Program::parse_for_level(FRAC_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(FRAC_SAMPLE, 0).unwrap();
+    for (i, v) in [0., 0.625, 0.25, 0.875].into_iter().enumerate() {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i as u32);
+        let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(out.registers.map(|r| r[0]), [[v, 0., 0., 1.]; 4]);
+    }
+}
+
+#[test]
+fn reject_invalid_rounding_operands_and_controls() {
+    for invalid in [
+        change_word(
+            FRAC_TEXTURE,
+            &[0x0500001a, 0x100032, 0, 0x100046],
+            3,
+            0x100086,
+        ), // r0.z undefined
+        change_word(FRAC_MIRROR, &[0x802081b6, 0xc1], 1, 0x800000c1),
+        change_word(FRAC_DEPTH, &[0x0400001a, 0xc001, 0x10000a], 2, 0x100006),
+        change_word(FRAC_MODES, &[0x06000040, 0x100012], 0, 0x06040040),
+        change_word(FRAC_MODES, &[0x06000041, 0x100022], 1, 0x100012), // r0.y undefined
+        change_word(FRAC_MODES, &[0x06000042, 0x100042], 0, 0x05000042),
+        change_word(FRAC_MODES, &[0x06000043, 0x100082], 0, 0x07000043),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    assert!(Compute::parse(&change_word(FRACTIONS, &[0x0500001a], 0, 0x0504001a)).is_err());
 }
 
 #[test]
@@ -4410,17 +4562,27 @@ fn projection_validation() {
 #[test]
 fn rounding_modes_preserve_sign() {
     let p = Compute::parse(ROUNDING).unwrap();
+    // Return the unscaled results before the graphics probe's UNORM encoding.
+    let raw = edit_shader(FRAC_MODES, |code| {
+        let mad = code.iter().position(|&w| w == 0x0f000032).unwrap();
+        code.splice(mad..mad + 15, [0x05000036, 0x1020f2, 0, 0x100e46, 0]);
+    });
+    let ps = Program::parse(&raw, 0).unwrap();
     for x in [
         -8388608.,
         -3.5,
         -2.5,
         -1.75,
         -0.5,
+        f32::from_bits(0xbf000001),
+        f32::from_bits(0xbeffffff),
         -0.25,
         -0.,
         0.,
         0.25,
         0.5,
+        f32::from_bits(0x3effffff),
+        f32::from_bits(0x3f000001),
         1.75,
         2.5,
         3.5,
@@ -4433,6 +4595,9 @@ fn rounding_modes_preserve_sign() {
         let mut out = [0; 4];
         p.dispatch([1, 1], &[], [&input, &[], &[], &[]], &mut out)
             .unwrap();
+        let mut cb = ZERO;
+        cb[0] = [x; 4];
+        assert_eq!(ps.run(&ZERO, &cb)[0].map(f32::to_bits), out);
         assert_eq!(
             out,
             [x.round_ties_even(), x.floor(), x.ceil(), x.trunc()].map(f32::to_bits)

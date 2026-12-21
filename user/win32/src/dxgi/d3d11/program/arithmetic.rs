@@ -53,6 +53,42 @@ pub(super) fn saturate(bits: u32) -> u32 {
     }
 }
 
+// Work with the magnitude so rounded integers keep the input sign,
+// including a rounded result of zero. FRC always returns positive zero
+// for integral inputs, including both zeros and flushed subnormals.
+pub(super) fn rounding(op: u32, bits: u32) -> f32 {
+    let x = f32::from_bits(flush(bits));
+    let magnitude = x.abs();
+    // Every finite binary32 value of magnitude 2^23 or greater is integral.
+    if magnitude.to_bits() >= 0x4b000000 {
+        return if op != 26 {
+            x
+        } else if x.is_finite() {
+            0.
+        } else {
+            f32::NAN
+        };
+    }
+    let whole = magnitude as u32;
+    let fraction = magnitude - whole as f32;
+    let increment = match op {
+        26 => {
+            if x < 0. && fraction != 0. {
+                // For tiny negative inputs 1 - fraction can round up to
+                // one, outside the half-open interval required by FRC.
+                return (1. - fraction).min(f32::from_bits(0x3f7fffff));
+            }
+            return fraction;
+        }
+        64 => fraction > 0.5 || fraction == 0.5 && whole & 1 != 0,
+        65 => x < 0. && fraction != 0.,
+        66 => x > 0. && fraction != 0.,
+        67 => false,
+        _ => unreachable!(),
+    };
+    ((whole + u32::from(increment)) as f32).copysign(x)
+}
+
 pub(super) fn root(op: u32, bits: u32) -> f32 {
     use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
 

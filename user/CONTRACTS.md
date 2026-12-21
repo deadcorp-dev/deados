@@ -4894,6 +4894,15 @@ nonzero inputs to either root produce NaN. MIN and MAX select the
 numeric operand when only one input is NaN. For opposite signed zeros
 MIN returns negative zero and MAX returns positive zero.
 
+All graphics stages and compute support [rounding and fractional parts](../docs/audits/d3d11.md#shader-rounding-and-fractional-parts)
+with source modifiers and optional saturation. ROUND_NE rounds to the
+nearest integer with ties to even. ROUND_NI, ROUND_PI and ROUND_Z round
+toward negative infinity, positive infinity and zero. These four operations
+preserve the sign of a zero result. FRC subtracts the floor, returning a
+value in [0, 1) for finite inputs and NaN for infinities and NaNs.
+Subnormal inputs flush to signed zero before all five operations.
+Pixel shader MAD also accepts immediate scalar and vector operands.
+
 All three stages support [nested branches](../docs/audits/d3d11.md#structured-shader-branches)
 with IF_Z or IF_NZ, an optional ELSE and a matching ENDIF. The scalar
 test examines all 32 bits of an immediate, input, initialized temporary
@@ -5155,8 +5164,8 @@ The [SV_Depth pixel output](../docs/audits/d3d11.md#pixel-shader-depth-output)
 replaces rasterized depth before depth and stencil tests. Shader Model
 4.0 and 4.1 accept this scalar alone or alongside color. The shader must
 write every declared output. Direct writes to `oDepth` support MOV,
-MOVC, ADD, MUL, MAD, DIV, SQRT, RSQ, MIN, MAX, ITOF and UTOF with
-scalar operands.
+MOVC, ADD, MUL, MAD, DIV, SQRT, RSQ, MIN, MAX, ITOF, UTOF, FRC and
+the four ROUND instructions with scalar operands.
 DP2, DP3 and DP4 can also write their scalar result directly to `oDepth`.
 The output merger clamps depth to the selected viewport's depth range
 before conversion to D32_FLOAT or D24_UNORM_S8_UINT. The depth write
@@ -5311,9 +5320,9 @@ FTOU truncate toward zero, clamp overflow and map NaN to zero. Scalar
 and four-component immediate literals are supported.
 
 DP2, DP3 and DP4 multiply and accumulate in component order and copy
-the result to the selected destination components. ROUND_NE rounds ties
-to even. ROUND_NI, ROUND_PI and ROUND_Z round toward negative infinity,
-positive infinity and zero. Floating-point source modifiers support
+the result to the selected destination components. FRC and the four
+ROUND instructions follow the same rules as in graphics shaders.
+Floating-point source modifiers support
 negation, absolute value and negated absolute value. Saturation clamps
 supported floating-point results to [0, 1] and maps NaN to zero. Double
 precision and relative constant-buffer indexing remain unsupported.
