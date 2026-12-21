@@ -6,6 +6,8 @@ mod address;
 mod filter;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/input.rs"]
 mod input;
+#[path = "../../win32/src/dxgi/d3d11/pipeline/stream/packing.rs"]
+mod packing;
 use program::vertex::{self, BufferKind, TypedBuffer};
 #[path = "../../win32/src/dxgi/d3d11/program.rs"]
 mod program;
@@ -195,6 +197,10 @@ const TB_SINT: &[u8] = include_bytes!(env!("DEADOS_TB_SINT"));
 const TB_UINT: &[u8] = include_bytes!(env!("DEADOS_TB_UINT"));
 const TB_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_TB_GEOMETRY"));
 const TB_PIXEL: &[u8] = include_bytes!(env!("DEADOS_TB_PIXEL"));
+const CV_VERTEX: &[u8] = include_bytes!(env!("DEADOS_CV_VERTEX"));
+const CV_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_CV_GEOMETRY"));
+const CV_PIXEL: &[u8] = include_bytes!(env!("DEADOS_CV_PIXEL"));
+const CV_PARTIAL: &[u8] = include_bytes!(env!("DEADOS_CV_PARTIAL"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -496,6 +502,10 @@ fn validate_container_and_stage() {
         (TB_UINT, 1),
         (TB_GEOMETRY, 2),
         (TB_PIXEL, 0),
+        (CV_VERTEX, 1),
+        (CV_GEOMETRY, 2),
+        (CV_PIXEL, 0),
+        (CV_PARTIAL, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -519,6 +529,140 @@ fn validate_container_and_stage() {
             }
         }
     }
+}
+
+#[test]
+fn compact_varyings_link_and_execute_across_stages() {
+    let vs = Program::parse_for_level(CV_VERTEX, 1, 0xa000).unwrap();
+    let gs = Program::parse_for_level(CV_GEOMETRY, 2, 0xa000).unwrap();
+    let ps = Program::parse_for_level(CV_PIXEL, 0, 0xa000).unwrap();
+    let partial = Program::parse_for_level(CV_PARTIAL, 0, 0xa000).unwrap();
+    assert!(gs.inputs.links(&vs.outputs, false));
+    assert!(ps.inputs.links(&vs.outputs, false));
+    assert!(ps.inputs.links(&gs.outputs, true));
+    assert!(partial.inputs.links(&gs.outputs, true));
+    assert_eq!(ps.screen_linear, 1 << 3);
+    let triangle = [(0., 0.), (8., 0.), (0., 8.)].map(|(x, y)| {
+        let mut v = ZERO;
+        v[0] = [(x + 2.5) / 32., (y + 2.5) / 32., 0., 1.];
+        let out = vs.run(&v, &ZERO);
+        assert_eq!(out[1], [x, y, 3., 5.]);
+        assert_eq!(out[2], [y, x, 11., 13.]);
+        assert_eq!(ps.run(&out, &ZERO)[0][2], (68. + 2. * x + 3. * y) / 256.);
+        assert_eq!(partial.run(&out, &ZERO)[0][2], (18. + y) / 256.);
+        out
+    });
+    let mut draws = 0;
+    gs.run_geometry(
+        &triangle,
+        0,
+        &ZERO,
+        &[],
+        |_, _| unreachable!(),
+        |p| {
+            draws += 1;
+            for (src, out) in triangle.iter().zip(p) {
+                let [x, y, _, _] = src[1];
+                assert_eq!(out[1], [x + 1., y + 2., 6., 9.]);
+                assert_eq!(out[2], [y, x, 12., 15.]);
+                assert_eq!(ps.run(&out, &ZERO)[0][2], (86. + 2. * x + 3. * y) / 256.);
+            }
+            Some(())
+        },
+    )
+    .unwrap();
+    assert_eq!(draws, 1);
+}
+
+#[test]
+fn compact_semantics_keep_their_own_names_indices_and_stream_ranges() {
+    let vs = Program::parse(CV_VERTEX, 1).unwrap();
+    let field = |s: &[u8], index| {
+        let mut name = [0; 32];
+        name[..s.len()].copy_from_slice(s);
+        vs.outputs.stream_field(name, index)
+    };
+    assert_eq!(field(b"COLOR", 0), Some((1, 0, 3)));
+    assert_eq!(field(b"WEIGHT", 0), Some((1, 3, 1)));
+    assert_eq!(field(b"TEXCOORD", 0), Some((2, 0, 2)));
+    assert_eq!(field(b"TEXCOORD", 1), Some((2, 2, 2)));
+    assert_eq!(field(b"TEXCOORD", 2), None);
+    assert_eq!(field(b"EDGE", 0), Some((3, 0, 2)));
+    // A changed index on only the upper pair must break linkage.
+    let upper = &[1, 0, 3, 2, 0xc0c];
+    let wrong = change_word(CV_PIXEL, upper, 0, 2);
+    assert!(
+        !Program::parse(&wrong, 0)
+            .unwrap()
+            .inputs
+            .links(&vs.outputs, false)
+    );
+    let duplicate = change_word(CV_PIXEL, upper, 0, 0);
+    assert!(Program::parse(&duplicate, 0).is_none());
+}
+
+#[test]
+fn compact_stream_fields_cannot_spill_into_neighbors() {
+    let vs = Program::parse(CV_VERTEX, 1).unwrap();
+    let entry = |name: &'static [u8], index, start, count| packing::Entry {
+        stream: 0,
+        name: name.as_ptr(),
+        index,
+        start,
+        count,
+        slot: 0,
+    };
+    // SAFETY: all field names below are terminated static strings.
+    let resolve = |entries: &[packing::Entry]| unsafe {
+        packing::Declaration::resolve(&vs.outputs, entries, &[], true)
+    };
+    for bad in [
+        entry(b"COLOR\0", 0, 2, 2),
+        entry(b"WEIGHT\0", 0, 1, 1),
+        entry(b"TEXCOORD\0", 0, 0, 3),
+        entry(b"TEXCOORD\0", 1, 1, 2),
+    ] {
+        assert!(resolve(&[bad]).is_none());
+    }
+    let decl = resolve(&[
+        entry(b"texcoord\0", 1, 1, 1),
+        entry(b"WEIGHT\0", 0, 0, 1),
+        entry(b"COLOR\0", 0, 2, 1),
+    ])
+    .unwrap();
+    assert!(decl.passthrough);
+    let mut bytes = [0u8; 12];
+    let mut filled = 0;
+    let mut writer = packing::Writer {
+        decl: &decl,
+        targets: [Some((&mut bytes, &mut filled)), None, None, None],
+    };
+    let vertex = vs.run(&ZERO, &ZERO);
+    assert!(!writer.primitive(&[vertex; 2]));
+    assert!(writer.primitive(&[vertex]));
+    assert_eq!(filled, 12);
+    assert_eq!(
+        bytes.as_slice(),
+        [13.0f32, 5., 3.].map(f32::to_le_bytes).as_flattened()
+    );
+}
+
+#[test]
+fn compact_varyings_reject_malformed_masks_and_inconsistent_interpolation() {
+    for blob in [
+        change_word(CV_PIXEL, &[0, 0, 3, 1, 0x707], 4, 0x705),
+        change_word(CV_PIXEL, &[0, 0, 3, 1, 0x808], 4, 0x804),
+        change_word(CV_PIXEL, &[0, 0, 3, 1, 0x808], 2, 1),
+        change_word(CV_PIXEL, &[0x3001062, 0x101082, 1], 0, 0x3002062),
+        change_word(CV_PIXEL, &[0x3001062, 0x101082, 1], 1, 0x101012),
+        change_word(CV_PIXEL, &[0x3002062, 0x101032, 3], 1, 0x101072),
+    ] {
+        assert!(Program::parse(&blob, 0).is_none());
+    }
+    let gs = change_word(CV_GEOMETRY, &[0x201032, 3, 3], 0, 0x2010f2);
+    assert!(Program::parse(&gs, 2).is_none());
+    let vs = change_word(CV_VERTEX, &[0x102032, 3], 0, 0x1020f2);
+    assert!(Program::parse(&vs, 1).is_none());
 }
 
 #[test]

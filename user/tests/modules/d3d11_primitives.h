@@ -97,6 +97,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         adjacency::draws(d,c,vertices,begin,pixels);
         vertex_formats::draws(d,c,begin,pixels);
         typed_buffers::draws(d,c,begin,pixels);
+        compact_varyings::draws(d,c,begin,pixels);
         begin(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         c->Draw(4,0);
         pixels("primitive_strip",[](int x,int y) {

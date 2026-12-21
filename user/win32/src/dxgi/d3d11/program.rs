@@ -246,7 +246,11 @@ impl Channel {
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Signature {
+    // Keep the first field of each register directly accessible to the
+    // input assembler and rasterizer. Between stages, up to three more
+    // semantics can share its remaining components.
     pub values: [Option<Semantic>; 4],
+    packed: [[Option<Semantic>; 3]; 4],
     pub layer: Option<Channel>,
     pub viewport: Option<Channel>,
     // The GS reads a dedicated vPrim register. Its output and the PS
@@ -263,19 +267,39 @@ pub(super) struct Signature {
 }
 
 impl Signature {
+    fn fields(&self, reg: usize) -> impl Iterator<Item = &Semantic> {
+        self.values[reg]
+            .iter()
+            .chain(self.packed[reg].iter().flatten())
+    }
+
+    fn field(&self, name: [u8; 32], index: u32) -> Option<(usize, &Semantic)> {
+        (0..4).find_map(|reg| {
+            self.fields(reg)
+                .find(|s| s.name == name && s.index == index)
+                .map(|s| (reg, s))
+        })
+    }
+
+    // Declarations can read a subset of a field. In particular FXC
+    // can emit separate dcl_input_ps instructions for vN.x and vN.w.
+    fn accepts_input(&self, reg: usize, system: u32, mask: u8) -> bool {
+        self.fields(reg)
+            .any(|s| s.system == system && mask & !s.mask == 0)
+    }
+
     pub(super) fn links(&self, outputs: &Self, from_geometry: bool) -> bool {
         (self.layer.is_none() || self.layer == outputs.layer)
             && (self.viewport.is_none() || self.viewport == outputs.viewport)
             && (!from_geometry || self.primitive.is_none() || self.primitive == outputs.primitive)
-            && self
-                .values
-                .iter()
-                .zip(outputs.values)
-                .all(|(i, o)| i.is_none() || *i == o)
+            && (0..4).all(|reg| {
+                self.fields(reg)
+                    .all(|input| outputs.fields(reg).any(|o| o == input))
+            })
     }
 
     fn masks(&self) -> [u8; 4] {
-        let mut masks = self.values.map(|s| s.map_or(0, |s| s.mask));
+        let mut masks = core::array::from_fn(|r| self.fields(r).fold(0, |m, s| m | s.mask));
         for c in [self.layer, self.viewport, self.primitive]
             .into_iter()
             .flatten()
@@ -307,11 +331,12 @@ impl Signature {
                 return Some((c.reg as usize, c.lane, 1));
             }
         }
-        let reg = self
-            .values
-            .iter()
-            .position(|v| v.is_some_and(|s| s.name == name && s.index == index))?;
-        Some((reg, 0, 4))
+        let (reg, s) = self.field(name, index)?;
+        Some((
+            reg,
+            s.mask.trailing_zeros() as u8,
+            s.mask.count_ones() as u8,
+        ))
     }
 }
 
@@ -511,8 +536,8 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
     let mut result = Signature::default();
     let mut occupied = [0u8; 4];
     let count = word(data, 0)? as usize;
-    // Five flat scalars can occupy two registers beside two full vectors.
-    if count > occupied.len() + 3 || word(data, 4)? != 8 {
+    // At most one field per lane, plus vPrim or the two scalar PS outputs.
+    if count > occupied.len() * 4 + 2 || word(data, 4)? != 8 {
         return None;
     }
     for i in 0..count {
@@ -595,6 +620,7 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             }
             _ => None,
         };
+        let varying = sem.system == 0 && matches!((stage, input), (1, false) | (2, _) | (0, true));
         if let Some(expected) = scalar {
             if component != 1
                 || sem.index != 0
@@ -610,10 +636,21 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             if !matches!(component, 1..=3) || sem.system != 0 || !matches!(mask, 1 | 3 | 7 | 15) {
                 return None;
             }
+        } else if varying {
+            // Ordinary VS/GS outputs and GS/PS inputs occupy a contiguous
+            // range within one register, possibly starting above x.
+            if component != 3
+                || !(1..=15).contains(&mask)
+                || !matches!(mask >> mask.trailing_zeros(), 1 | 3 | 7 | 15)
+            {
+                return None;
+            }
         } else if component != 3 || mask != 15 {
             return None;
         }
-        if *used & mask != 0 {
+        // Flat system values can share a register with one another, but
+        // cannot share the interpolation mode of a floating-point varying.
+        if *used & mask != 0 || *used != 0 && varying != result.values[reg].is_some() {
             return None;
         }
         *used |= mask;
@@ -636,16 +673,14 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
                 return None;
             }
         } else {
-            if scalar.is_some() && mask != 1
-                || result
-                    .values
-                    .iter()
-                    .flatten()
-                    .any(|s| s.name == sem.name && s.index == sem.index)
-            {
+            if scalar.is_some() && mask != 1 || result.field(sem.name, sem.index).is_some() {
                 return None;
             }
-            result.values[reg] = Some(sem);
+            if result.values[reg].is_none() {
+                result.values[reg] = Some(sem);
+            } else {
+                *result.packed[reg].iter_mut().find(|s| s.is_none())? = Some(sem);
+            }
         }
     }
     Some(result)
@@ -914,6 +949,7 @@ impl Program {
         }
 
         let mut input = [0u8; 4];
+        let mut interpolation = [0; 4];
         let mut literals = 0;
         let mut output = [0u8; 4];
         let mut writes = Writes::default();
@@ -1092,10 +1128,11 @@ impl Program {
                     } else {
                         0
                     };
-                    if input[r] != 0 || program.inputs.values[r]?.system != system {
+                    let mask = ((operand >> 4) & 15) as u8;
+                    if input[r] & mask != 0 || !program.inputs.accepts_input(r, system, mask) {
                         return None;
                     }
-                    input[r] = ((operand >> 4) & 15) as u8;
+                    input[r] |= mask;
                 }
                 9 | 19 | 20
                     if geometry
@@ -1141,12 +1178,15 @@ impl Program {
                         return None;
                     }
                     let r = args.register()?;
-                    let semantic = program.inputs.values[r]?;
                     let mask = ((operand >> 4) & 15) as u8;
-                    if semantic.system != 0 || input[r] != 0 || mask & !semantic.mask != 0 {
+                    if input[r] & mask != 0
+                        || input[r] != 0 && (vertex || interpolation[r] != flags)
+                        || !program.inputs.accepts_input(r, 0, mask)
+                    {
                         return None;
                     }
-                    input[r] = mask;
+                    input[r] |= mask;
+                    interpolation[r] = flags;
                     program.set_interpolation(r, flags);
                 }
                 99 if stage == 0 && flags == 1 => {
@@ -1226,15 +1266,19 @@ impl Program {
                     let operand = args.next()?;
                     let r = args.register()?;
                     let system = if opcode == 103 { args.next()? } else { 0 };
-                    let mask = match system {
-                        0 if opcode == 101 && program.outputs.values[r]?.system == 0 => 15,
-                        1 if stage != 0 && r == program.position => 15,
+                    let mask = ((operand >> 4) & 15) as u8;
+                    let valid = match system {
+                        0 if opcode == 101 => program
+                            .outputs
+                            .fields(r)
+                            .any(|s| s.system == 0 && s.mask == mask),
+                        1 if stage != 0 => r == program.position && mask == 15,
                         TARGET_INDEX | VIEWPORT_INDEX if geometry => {
-                            program.outputs.index_mask(r, system)?
+                            program.outputs.index_mask(r, system)? == mask
                         }
-                        _ => return None,
+                        _ => false,
                     };
-                    if operand != (0x102002 | (u32::from(mask) << 4)) || output[r] & mask != 0 {
+                    if !valid || operand & !0xf0 != 0x102002 || output[r] & mask != 0 {
                         return None;
                     }
                     output[r] |= mask;

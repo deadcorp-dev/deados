@@ -1598,3 +1598,46 @@ float4 tbPixel(Varyings v) : SV_Target {
     float blue=tbFloats[i].x+float(tbSigned[i].x)/255;
     return float4(0,0,blue,1);
 }
+
+struct Compact {
+    float4 position : SV_Position;
+    float3 tint : COLOR0;
+    float weight : WEIGHT;
+    float2 uv : TEXCOORD0;
+    float2 shift : TEXCOORD1;
+    noperspective float2 edge : EDGE;
+};
+
+Compact cvVertex(Vertex v) {
+    Compact o;
+    float2 xy=v.position.xy*32-2.5;
+    o.position=v.position*scale+offset;
+    o.tint=float3(xy,3);
+    o.weight=5;
+    o.uv=xy.yx;
+    o.shift=float2(11,13);
+    o.edge=float2(17,19);
+    return o;
+}
+
+[maxvertexcount(3)]
+void cvGeometry(triangle Compact p[3],inout TriangleStream<Compact> stream) {
+    [unroll] for (uint i=0;i<3;++i) {
+        Compact o=p[i];
+        o.tint+=float3(1,2,3);
+        o.weight+=4;
+        o.shift+=float2(1,2);
+        o.edge+=float2(2,1);
+        stream.Append(o);
+    }
+}
+
+float4 cvPixel(Compact v) : SV_Target {
+    float blue=dot(v.tint,float3(1,2,1))+v.weight+v.uv.x+v.uv.y+
+               v.shift.x+v.shift.y+v.edge.x+v.edge.y;
+    return float4(0,0,blue/256,1);
+}
+
+float4 cvPartial(Compact v) : SV_Target {
+    return float4(0,0,(v.weight+v.shift.y+v.uv.x)/256,1);
+}

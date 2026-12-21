@@ -4910,6 +4910,16 @@ geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
 up to four registers per file, one constant buffer at b0 per stage and
 32 instructions. All three stages support up to 32 scalar or vector
 immediate operands and masked writes to temporaries and outputs.
+
+Vertex and geometry outputs can pass [packed floating-point varyings](../docs/audits/d3d11.md#packed-floating-point-varyings)
+to the next shader stage. Each scalar or vector occupies one to four
+consecutive components of one register. The semantic name, index,
+register and component mask must match across stages. Declarations may
+read just part of an input. Fields sharing a pixel input register must
+use the same interpolation mode. Ordinary integer varyings remain
+unsupported. Vertex input elements still use separate registers and
+pixel color outputs still require float4.
+
 The [graphics arithmetic instructions](../docs/audits/d3d11.md#geometry-shader-arithmetic)
 MOV, ADD, MUL, MAD and DIV accept negation, absolute value and negated
 absolute value. All five and MOVC support result saturation. FTOI and
@@ -5054,7 +5064,9 @@ bytecode or vertex bytecode describing the preceding stage. Stream zero
 captures complete primitives before clipping, including when the pixel
 shader and render targets are unbound. Capture expands both pass-through
 and geometry shader strips into lists. The odd triangle of each pair
-keeps its leading vertex and exchanges the other two. One buffer can combine
+keeps its leading vertex and exchanges the other two. StartComponent
+is relative to the named field. A capture must fit in that field even
+when another field shares the register. One buffer can combine
 components, gaps and trailing padding. Multiple output buffers allow
 one element per slot with inferred strides. The declaration uses at
 most 64 components, four slots and a 2048-byte stride.
@@ -5284,7 +5296,7 @@ MultisampleEnable clear. In that case the center result applies to
 all enabled samples. Depth, stencil, blending and writes operate on
 each passing sample.
 
-Shader Model 4.0 and 4.1 pixel shaders accept float4 inputs with
+Shader Model 4.0 and 4.1 pixel shaders accept floating-point inputs with
 [centroid interpolation](../docs/audits/d3d11.md#centroid-interpolation).
 Triangles and quadrilateral lines use the pixel center when all samples
 are covered. For partial coverage they use the lowest covered sample
@@ -5336,7 +5348,7 @@ the primitive, including when packed alongside SV_SampleIndex.
 At feature level 10_1 a Shader Model 4.1 pixel shader can request
 [sample-frequency shading](../docs/audits/d3d11.md#sample-frequency-shading)
 by declaring the unsigned SV_SampleIndex input or a sample-qualified
-float4 varying. The index starts at zero, even on a single-sample
+floating-point varying. The index starts at zero, even on a single-sample
 target. Sample-qualified inputs use the target sample position with
 perspective correction unless marked noperspective. Ordinary inputs
 stay at the pixel center. Each active sample index uses a separate
