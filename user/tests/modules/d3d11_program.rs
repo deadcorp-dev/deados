@@ -206,6 +206,10 @@ const FLAT_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_FLAT_GEOMETRY"));
 const FLAT_PIXEL: &[u8] = include_bytes!(env!("DEADOS_FLAT_PIXEL"));
 const FLAT_MIXED: &[u8] = include_bytes!(env!("DEADOS_FLAT_MIXED"));
 const FLAT_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_FLAT_SAMPLE"));
+const WIDE_VERTEX: &[u8] = include_bytes!(env!("DEADOS_WIDE_VERTEX"));
+const WIDE_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_WIDE_GEOMETRY"));
+const WIDE_PIXEL: &[u8] = include_bytes!(env!("DEADOS_WIDE_PIXEL"));
+const WIDE_LOOP: &[u8] = include_bytes!(env!("DEADOS_WIDE_LOOP"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -539,6 +543,129 @@ fn validate_container_and_stage() {
             }
         }
     }
+}
+
+#[test]
+fn long_programs_use_high_temporaries_in_all_graphics_stages() {
+    let vs = Program::parse_for_level(WIDE_VERTEX, 1, 0xa000).unwrap();
+    let gs = Program::parse_for_level(WIDE_GEOMETRY, 2, 0xa000).unwrap();
+    let ps = Program::parse_for_level(WIDE_PIXEL, 0, 0xa000).unwrap();
+    assert!(gs.inputs.links(&vs.outputs, false));
+    assert!(ps.inputs.links(&gs.outputs, true));
+    // The pixel expression shortcut may fall back on the full interpreter.
+    assert!(ps.pixel_expression(&ZERO).is_none());
+    let mut v = ZERO;
+    v[0] = [11u32, 13, 3, 7].map(f32::from_bits);
+    let vertex = vs.run(&v, &ZERO);
+    let words = vertex[1].map(f32::to_bits);
+    let mut input = ZERO;
+    input[0] = [11.5, 13.5, 0., 1.];
+    let blue = ps.run(&input, &ZERO)[0][2];
+    let xor = words.into_iter().fold(0, |a, b| a ^ b);
+    assert!((blue * 255. - (xor & 255) as f32).abs() < 0.0001);
+    v[0] = vertex[1];
+    let twice = vs.run(&v, &ZERO)[1].map(f32::to_bits);
+    let mut emitted = 0;
+    gs.run_geometry(
+        &[vertex],
+        0,
+        &ZERO,
+        &[],
+        |_, _| unreachable!(),
+        |out| {
+            assert_eq!(out[0][1].map(f32::to_bits), twice);
+            emitted += 1;
+            Some(())
+        },
+    )
+    .unwrap();
+    assert_eq!(emitted, 1);
+}
+
+#[test]
+fn late_switch_selects_each_quad_lane_after_hundreds_of_literals() {
+    let ps = Program::parse_for_level(WIDE_LOOP, 0, 0xa000).unwrap();
+    // Relocate this fixture's two temporaries, including the loop counter,
+    // BREAKC condition and SWITCH selector, to the end of the file.
+    let high = edit_shader(WIDE_LOOP, |code| {
+        let at = code.iter().position(|&w| w == 0x02000068).unwrap();
+        assert_eq!(code[at + 1], 2);
+        code[at + 1] = 32;
+        for i in at + 2..code.len() - 1 {
+            if code[i] & !0xfff == 0x100000 {
+                assert!(code[i + 1] < 2);
+                code[i + 1] += 30;
+            }
+        }
+    });
+    let relocated = Program::parse(&high, 0).unwrap();
+    let mut arms = 0;
+    for x in (0..64).step_by(4) {
+        let quad = core::array::from_fn(|i| {
+            let mut input = ZERO;
+            input[0][0] = (x + i) as f32;
+            input
+        });
+        let result = ps.run_quad(&quad, &ZERO, |_, _| unreachable!());
+        assert_eq!(
+            result,
+            relocated.run_quad(&quad, &ZERO, |_, _| unreachable!())
+        );
+        for (i, pixel) in result.iter().enumerate() {
+            let mut s = (x + i) as u32;
+            for _ in 0..2 {
+                for j in 0..90 {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223 + j);
+                    s ^= s >> 11;
+                }
+                arms |= 1 << (s & 3);
+                s = match s & 3 {
+                    0 => s.wrapping_add(13),
+                    1 => s ^ 29,
+                    2 => s.wrapping_sub(11),
+                    _ => s.wrapping_add(41),
+                };
+            }
+            assert!((pixel[0][2] * 255. - (s & 255) as f32).abs() < 0.0001);
+        }
+    }
+    assert_eq!(arms, 15);
+    let duplicate = change_word(WIDE_LOOP, &[0x03000006, 0x4001, 2], 2, 1);
+    assert!(Program::parse(&duplicate, 0).is_none());
+}
+
+#[test]
+fn long_shader_limits_preserve_the_last_register_and_literal() {
+    // Replace the body after dcl_temps. Each MOV supplies a distinct word.
+    let shader = |temps: u32, reg: u32, length: usize| {
+        edit_shader(WIDE_VERTEX, |code| {
+            let at = code.iter().position(|&w| w == 0x02000068).unwrap();
+            code.truncate(at + 1);
+            code.push(temps);
+            for i in 0..length - 2 {
+                code.extend([0x05000036, 0x100012, reg, 0x4001, 0x7fc00000 + i as u32]);
+            }
+            for output in 0..2 {
+                code.extend([0x05000036, 0x1020f2, output, 0x100006, reg]);
+            }
+            code.push(0x0100003e);
+        })
+    };
+    let vs = Program::parse(&shader(32, 31, 4096), 1).unwrap();
+    assert_eq!(
+        vs.run(&ZERO, &ZERO)[1].map(f32::to_bits),
+        [0x7fc00000 + 4093; 4]
+    );
+    for invalid in [
+        shader(32, 31, 4097),
+        shader(32, 32, 4),
+        shader(33, 31, 4),
+        shader(31, 31, 4),
+    ] {
+        assert!(Program::parse(&invalid, 1).is_none());
+    }
+    let too_few = change_word(WIDE_PIXEL, &[0x02000068, 8], 1, 7);
+    assert!(Program::parse(&too_few, 0).is_none());
 }
 
 #[test]
@@ -6332,7 +6459,7 @@ fn float_transform_tiles() {
     ] {
         assert!(matches!(
             Compute::parse(&bad),
-            Err(program::ComputeError::Invalid)
+            Err(program::ShaderError::Invalid)
         ));
     }
 }

@@ -1,7 +1,7 @@
 //! CS 4.x compute interpreter. Decode structured control flow and all
 //! register, resource and component indices before accepting a shader.
 use super::arithmetic::{Modifier, dot_mask};
-use super::{Tokens, container};
+use super::{ShaderError, Tokens, container};
 use alloc::vec::Vec;
 
 #[path = "compute/execute.rs"]
@@ -16,12 +16,6 @@ pub(in super::super) const CBUFFERS: usize = 14;
 const MAX_STEPS: usize = 256;
 const TEMPS: usize = 16;
 const SHARED: usize = TEMPS;
-
-#[derive(Debug)]
-pub(in super::super) enum ComputeError {
-    Invalid,
-    Memory,
-}
 
 #[derive(Clone, Copy, Default)]
 enum Value {
@@ -479,12 +473,12 @@ impl Step {
 
 impl Compute {
     #[cfg(test)]
-    pub fn parse(blob: &[u8]) -> Result<Self, ComputeError> {
+    pub fn parse(blob: &[u8]) -> Result<Self, ShaderError> {
         Self::parse_for_level(blob, 0xa100)
     }
 
-    pub fn parse_for_level(blob: &[u8], level: u32) -> Result<Self, ComputeError> {
-        use ComputeError::{Invalid, Memory};
+    pub fn parse_for_level(blob: &[u8], level: u32) -> Result<Self, ShaderError> {
+        use ShaderError::{Invalid, Memory};
         let (inputs, outputs, mut stream, _) = container(blob, 5, level).ok_or(Invalid)?;
         if inputs != Default::default() || outputs != Default::default() {
             return Err(Invalid);

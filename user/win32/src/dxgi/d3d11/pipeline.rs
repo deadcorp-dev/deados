@@ -1,5 +1,5 @@
 //! Immediate context bindings. Applications serialize context commands.
-use super::program::{CBUFFERS, Compute, ComputeError, INPUTS, Program, Signature};
+use super::program::{CBUFFERS, Compute, INPUTS, Program, ShaderError, Signature};
 use super::*;
 mod address;
 mod dispatch;
@@ -188,7 +188,7 @@ impl Interface for ShaderObject {
     }
     unsafe fn destroy(p: *mut Self) {
         unsafe {
-            // Compute programs own a fallibly allocated instruction vector.
+            // Both graphics and compute shaders own decoded instruction storage.
             ptr::drop_in_place(p);
             dealloc(p.cast(), Layout::new::<Self>())
         }
@@ -236,17 +236,18 @@ unsafe fn decode(
         }
         let bytes = core::slice::from_raw_parts(code, len);
         if stage == 5 {
-            Compute::parse_for_level(bytes, level)
-                .map(Payload::Kernel)
-                .map_err(|e| match e {
-                    ComputeError::Invalid => ARG,
-                    ComputeError::Memory => MEMORY,
-                })
+            Compute::parse_for_level(bytes, level).map(Payload::Kernel)
         } else {
-            Program::parse_for_level(bytes, stage, level)
-                .map(Payload::Code)
-                .ok_or(ARG)
+            Program::try_parse_for_level(bytes, stage, level).map(Payload::Code)
         }
+        .map_err(shader_error)
+    }
+}
+
+fn shader_error(error: ShaderError) -> i32 {
+    match error {
+        ShaderError::Invalid => ARG,
+        ShaderError::Memory => MEMORY,
     }
 }
 
@@ -290,8 +291,10 @@ pub(super) unsafe extern "system" fn layout(
     out: *mut *mut ShaderObject,
 ) -> i32 {
     unsafe {
-        let Ok(Payload::Code(program)) = decode((*d).level, code, len, 1, out) else {
-            return ARG;
+        let program = match decode((*d).level, code, len, 1, out) {
+            Ok(Payload::Code(program)) => program,
+            Err(error) => return error,
+            _ => return ARG,
         };
         if elems.is_null()
             || count as usize

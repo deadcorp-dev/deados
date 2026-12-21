@@ -1683,3 +1683,56 @@ float4 flatSample(FlatFields v, uint i : SV_SampleIndex) : SV_Target {
     float blue=float(v.code^0x7fc00100u)*4-float(v.delta)+v.gain+float(i)*32;
     return float4(0,0,blue/255,1);
 }
+
+// Keep several independent vectors live across dependent operations.
+uint4 wideFields(uint4 x) {
+    uint4 a=x*3+1;
+    uint4 b=a.yzwx^x;
+    uint4 c=b.zwxy*5+a;
+    uint4 d=c.wxyz^b;
+    uint4 e=d*7+c;
+    uint4 f=e.yzwx^d;
+    uint4 g=f*11+e;
+    uint4 h=g.zwxy^f;
+    [unroll] for (uint i=0;i<20;++i) {
+        h=h*13+(i+1);
+        h^=h>>9;
+    }
+    return (((((h+a)^b)+c)^d)+e)^(f+g);
+}
+
+Varyings wideVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=asfloat(wideFields(asuint(v.position)));
+    return o;
+}
+
+[maxvertexcount(1)]
+void wideGeometry(point Varyings p[1],inout PointStream<Varyings> stream) {
+    Varyings o=p[0];
+    o.color=asfloat(wideFields(asuint(o.color)));
+    stream.Append(o);
+}
+
+float4 widePixel(Varyings v) : SV_Target {
+    uint4 words=wideFields(uint4(v.position.xy,3,7));
+    return float4(0,0,float((words.x^words.y^words.z^words.w)&255)/255,1);
+}
+
+float4 wideLoop(Varyings v) : SV_Target {
+    uint s=uint(v.position.x)+uint(v.position.y)*17;
+    [loop] for (uint j=0;j<2;++j) {
+        [unroll] for (uint i=0;i<90;++i) {
+            s=s*1664525u+(1013904223u+i);
+            s^=s>>11;
+        }
+        [forcecase] switch (s&3) {
+        case 0: s+=13; break;
+        case 1: s^=29; break;
+        case 2: s-=11; break;
+        default: s+=41; break;
+        }
+    }
+    return float4(0,0,float(s&255)/255,1);
+}

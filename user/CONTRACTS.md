@@ -4906,10 +4906,14 @@ toward the allocation limit. The device rejects compressed render
 targets and automatic generation of compressed mipmaps.
 
 The immediate context executes a subset of Shader Model 4.x DXBC vertex,
-geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
-up to four registers per file, one constant buffer at b0 per stage and
-32 instructions. All three stages support up to 32 scalar or vector
-immediate operands and masked writes to temporaries and outputs.
+geometry and pixel programs. It decodes ISGN, OSGN and SHDR records.
+Each stage supports four input registers, four output registers,
+one constant buffer at b0 with up to four vectors and
+[32 temporary registers](../docs/audits/d3d11.md#larger-graphics-programs).
+The decoder accepts up to 4,096 executable instructions per stage,
+excluding declarations and the final unconditional RET. Scalar and
+vector immediates are stored with the program as needed. All three
+stages support masked writes to temporaries and outputs.
 
 Vertex and geometry outputs can pass [packed fields](../docs/audits/d3d11.md#packed-floating-point-varyings)
 of type FLOAT32, UINT32 or SINT32 to the next shader stage. Each scalar
@@ -5029,7 +5033,7 @@ All three stages support [nested branches](../docs/audits/d3d11.md#structured-sh
 with IF_Z or IF_NZ, an optional ELSE and a matching ENDIF. The scalar
 test examines all 32 bits of an immediate, input, initialized temporary
 or b0 component. Geometry shaders can also test SV_PrimitiveID directly.
-The instruction budget bounds nesting to 16 levels. All three stages
+IF, LOOP and SWITCH share a nesting limit of 16 levels. All three stages
 support [early RET and conditional RETC](../docs/audits/d3d11.md#early-shader-returns).
 RETC_Z and RETC_NZ use the same scalar tests as IF. Programs must end
 with an unconditional RET. Calls remain unsupported.

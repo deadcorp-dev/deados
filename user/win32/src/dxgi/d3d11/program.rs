@@ -11,11 +11,18 @@ mod loops;
 mod transcendental;
 #[path = "pipeline/vertex.rs"]
 pub(super) mod vertex;
+use alloc::vec::Vec;
 use arithmetic::{
     Modifier, compare, dot, dot_mask, integer, integer_mad, integer_pair, min_max, root, rounding,
     saturate,
 };
-pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
+pub(super) use compute::{CBUFFERS, Compute, INPUTS};
+
+#[derive(Debug)]
+pub(super) enum ShaderError {
+    Invalid,
+    Memory,
+}
 use vertex::{BufferKind, TypedBuffer};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -364,7 +371,7 @@ const GS_INPUT: u8 = 8;
 #[derive(Clone, Copy, Default)]
 struct Source {
     kind: u8,
-    index: u8,
+    index: u16,
     swizzle: u8,
     modifier: Modifier,
 }
@@ -399,8 +406,10 @@ struct Instruction {
     src: [Source; 3],
     // Relative first index of a geometry shader MOV source.
     vertex_index: Option<Channel>,
-    // SWITCH stores one bit per label PC. CASE stores its raw immediate.
-    switch_data: u32,
+    // A switch and its labels form a backwards chain, independent of
+    // instruction positions in enclosing and nested switches.
+    next_label: Option<u16>,
+    case_value: u32,
     resource: u8,
     sampler: u8,
     resource_swizzle: u8,
@@ -416,15 +425,17 @@ impl Instruction {
     }
 }
 
-const CODE_LIMIT: usize = 32;
-const _: () = assert!(CODE_LIMIT <= u32::BITS as usize); // SWITCH label mask
-// Each structured block needs two delimiters in the code array.
-const BRANCH_LIMIT: usize = CODE_LIMIT / 2;
+const CODE_LIMIT: usize = 4096;
+const TEMP_LIMIT: usize = 32;
+const BRANCH_LIMIT: usize = 16;
+// At most three literal operands per instruction. Both literal indices
+// and switch targets must fit without overlapping the no-target sentinel.
+const _: () = assert!(CODE_LIMIT * 3 < u16::MAX as usize);
 
 #[derive(Clone, Copy, Default)]
 struct Writes {
-    temps: [u8; 4],
-    varying: [u8; 4],
+    temps: [u8; TEMP_LIMIT],
+    varying: [u8; TEMP_LIMIT],
     outputs: [u8; 4],
     coverage: bool,
     depth: bool,
@@ -540,9 +551,9 @@ pub(super) struct Program {
     pub comparison_samplers: u16,
     arrays: u128,
     counts: SampleCounts,
-    literals: [Vector; 32],
-    code: [Instruction; CODE_LIMIT],
-    length: usize,
+    temps: usize,
+    literals: Vec<Vector>,
+    code: Vec<Instruction>,
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
@@ -749,16 +760,14 @@ impl<'a> Tokens<'a> {
         input: &[u8; 4],
         temps: &[u8],
         constants: usize,
-        literals: &mut [Vector],
-        count: &mut usize,
+        literals: &mut Vec<Vector>,
     ) -> Option<Source> {
         let token = self.next()?;
         let component = ((token >> 4) & 3) as u8;
         let (kind, index) = match token & !0x30 {
             0x4001 if token == 0x4001 => {
-                let i = *count;
-                *literals.get_mut(i)? = [f32::from_bits(self.next()?); 4];
-                *count += 1;
+                let i = literals.len();
+                literals.push([f32::from_bits(self.next()?); 4]);
                 (6, i)
             }
             0x20800a if self.next()? == 0 => {
@@ -777,9 +786,13 @@ impl<'a> Tokens<'a> {
                 (GS_INPUT + vertex as u8, reg)
             }
             0x10000a | 0x10100a if input_vertices == 0 || token & 0x1000 == 0 => {
-                let i = self.register()?;
+                let i = self.next()? as usize;
                 let is_input = token & 0x1000 != 0;
-                let initialized = if is_input { input[i] } else { *temps.get(i)? };
+                let initialized = if is_input {
+                    *input.get(i)?
+                } else {
+                    *temps.get(i)?
+                };
                 if initialized & (1 << component) == 0 {
                     return None;
                 }
@@ -789,7 +802,7 @@ impl<'a> Tokens<'a> {
         };
         Some(Source {
             kind,
-            index: index as u8,
+            index: index as u16,
             swizzle: component,
             modifier: Modifier::None,
         })
@@ -846,14 +859,14 @@ fn container(
 impl Program {
     // Only search the labels belonging to this switch, even when it
     // encloses another switch. None denotes DEFAULT in any position.
-    fn label(&self, mut labels: u32, key: Option<u32>) -> Option<usize> {
-        while labels != 0 {
-            let pc = labels.trailing_zeros() as usize;
+    fn label(&self, mut next: Option<u16>, key: Option<u32>) -> Option<usize> {
+        while let Some(index) = next {
+            let pc = usize::from(index);
             let ins = &self.code[pc];
-            if (ins.op == 6).then_some(ins.switch_data) == key {
+            if (ins.op == 6).then_some(ins.case_value) == key {
                 return Some(pc);
             }
-            labels &= labels - 1;
+            next = ins.next_label;
         }
         None
     }
@@ -924,7 +937,19 @@ impl Program {
         Self::parse_for_level(blob, stage, 0xa100)
     }
 
+    // The standalone triangle comparison and host tests use this option
+    // interface. Device creation reports out-of-memory separately.
+    #[allow(dead_code)]
     pub fn parse_for_level(blob: &[u8], stage: u8, level: u32) -> Option<Self> {
+        Self::try_parse_for_level(blob, stage, level).ok()
+    }
+
+    pub fn try_parse_for_level(blob: &[u8], stage: u8, level: u32) -> Result<Self, ShaderError> {
+        let mut error = ShaderError::Invalid;
+        Self::decode(blob, stage, level, &mut error).ok_or(error)
+    }
+
+    fn decode(blob: &[u8], stage: u8, level: u32, error: &mut ShaderError) -> Option<Self> {
         if stage > 2 {
             return None;
         }
@@ -969,7 +994,6 @@ impl Program {
 
         let mut input = [0u8; 4];
         let mut interpolation = [0; 4];
-        let mut literals = 0;
         let mut output = [0u8; 4];
         let mut writes = Writes::default();
         let mut vprim_declared = false;
@@ -977,6 +1001,7 @@ impl Program {
         let mut depth_declared = false;
         let required = program.outputs.masks();
         let mut temps = 0;
+        let mut max_depth = 0;
         loop {
             let token = stream.next()?;
             let n = ((token >> 24) & 0x7f) as usize;
@@ -1007,15 +1032,30 @@ impl Program {
             {
                 return None;
             }
-            if opcode >= 88 && opcode != 111 && program.length != 0 {
+            let pc = program.code.len();
+            let declaration = opcode >= 88 && opcode != 111;
+            if declaration && pc != 0 {
                 return None;
             }
-            if program.length != 0
-                && program.code[program.length - 1].op == 76
-                && !matches!(opcode, 6 | 10 | 23)
-            {
+            if pc != 0 && program.code[pc - 1].op == 76 && !matches!(opcode, 6 | 10 | 23) {
                 return None;
             }
+            // The final RET terminates decoding and has no interpreter slot.
+            // Reserve all possible pushes before decoding the operands.
+            if !declaration && !(opcode == 62 && stream.0.is_empty()) {
+                if pc == CODE_LIMIT {
+                    return None;
+                }
+                if program.code.try_reserve(1).is_err() || program.literals.try_reserve(3).is_err()
+                {
+                    *error = ShaderError::Memory;
+                    return None;
+                }
+            }
+            let mut instr = Instruction {
+                op: opcode as u8,
+                ..Instruction::default()
+            };
             // RET and RETC can end an invocation here. Geometry outputs
             // are checked at each EMIT instead.
             if matches!(opcode, 62 | 63)
@@ -1095,7 +1135,7 @@ impl Program {
                 }
                 104 => {
                     temps = args.next()? as usize;
-                    if temps > 4 {
+                    if temps > TEMP_LIMIT {
                         return None;
                     }
                 }
@@ -1168,8 +1208,6 @@ impl Program {
                         writes.emitted += 1;
                         writes.outputs = [0; 4];
                     }
-                    program.code.get_mut(program.length)?.op = opcode as u8;
-                    program.length += 1;
                 }
                 96 if vertex => {
                     // dcl_input_sgv vN.x, vertexID or instanceID
@@ -1315,9 +1353,7 @@ impl Program {
                 }
                 48 => {
                     *blocks.get_mut(nesting)? = Block {
-                        kind: BlockKind::Loop {
-                            body: program.length + 1,
-                        },
+                        kind: BlockKind::Loop { body: pc + 1 },
                         outer_varying: varying_flow,
                         ..Block::default()
                     };
@@ -1329,8 +1365,6 @@ impl Program {
                         // EMIT invalidates outputs on the next iteration.
                         writes.outputs = [0; 4];
                     }
-                    program.code.get_mut(program.length)?.op = 48;
-                    program.length += 1;
                 }
                 22 => {
                     nesting = nesting.checked_sub(1)?;
@@ -1343,7 +1377,7 @@ impl Program {
                         ..writes
                     });
                     // Even an exit at the top can see writes from a previous pass.
-                    for ins in &program.code[body..program.length] {
+                    for ins in &program.code[body..pc] {
                         for (kind, reg) in ins.targets() {
                             if kind == Destination::Temp {
                                 writes.varying[reg] |= ins.mask;
@@ -1351,8 +1385,6 @@ impl Program {
                         }
                     }
                     varying_flow = block.outer_varying || varying_return;
-                    program.code.get_mut(program.length)?.op = 22;
-                    program.length += 1;
                 }
                 6 | 10 => {
                     let block = blocks[..nesting].last()?;
@@ -1361,9 +1393,7 @@ impl Program {
                     };
                     // Adjacent labels can share a body. Executable code
                     // cannot fall through to a subsequent label (D3D11 22.7.18).
-                    if !writes.stopped
-                        && !matches!(program.code[program.length - 1].op, 6 | 10 | 76)
-                    {
+                    if !writes.stopped && !matches!(program.code[pc - 1].op, 6 | 10 | 76) {
                         return None;
                     }
                     let key = if opcode == 6 {
@@ -1374,17 +1404,11 @@ impl Program {
                     } else {
                         None
                     };
-                    if program
-                        .label(program.code[start].switch_data, key)
-                        .is_some()
-                    {
+                    if program.label(program.code[start].next_label, key).is_some() {
                         return None;
                     }
-                    let label = program.code.get_mut(program.length)?;
-                    label.op = opcode as u8;
-                    label.switch_data = key.unwrap_or_default();
-                    program.code[start].switch_data |= 1u32 << program.length;
-                    program.length += 1;
+                    instr.case_value = key.unwrap_or_default();
+                    instr.next_label = program.code[start].next_label.replace(pc as u16);
                     writes = block.entry;
                 }
                 23 => {
@@ -1395,7 +1419,7 @@ impl Program {
                     };
                     // Without DEFAULT an unmatched selector keeps the entry state.
                     if program
-                        .label(program.code[start].switch_data, None)
+                        .label(program.code[start].next_label, None)
                         .is_none()
                     {
                         block.add_exit(block.entry);
@@ -1404,12 +1428,8 @@ impl Program {
                         writes = writes.join(exits);
                     }
                     varying_flow = block.outer_varying || varying_return;
-                    program.code.get_mut(program.length)?.op = 23;
-                    program.length += 1;
                 }
                 2 | 3 | 7 | 8 | 13 | 31 | 63 | 76 if opcode != 13 || stage == 0 => {
-                    let instr = program.code.get_mut(program.length)?;
-                    instr.op = opcode as u8;
                     instr.test_nonzero = flags != 0;
                     instr.src[0] = if matches!(opcode, 2 | 7) {
                         Source::default()
@@ -1428,7 +1448,6 @@ impl Program {
                             &writes.temps[..temps],
                             program.constants,
                             &mut program.literals,
-                            &mut literals,
                         )?
                     };
                     if matches!(opcode, 2 | 3 | 7 | 8) {
@@ -1449,9 +1468,7 @@ impl Program {
                             kind: if opcode == 31 {
                                 BlockKind::If
                             } else {
-                                BlockKind::Switch {
-                                    start: program.length,
-                                }
+                                BlockKind::Switch { start: pc }
                             },
                             entry: writes,
                             outer_varying: varying_flow,
@@ -1466,7 +1483,6 @@ impl Program {
                             varying_flow || writes.varies(instr.src[0], 1, &program.inputs);
                         varying_flow |= varying_return;
                     }
-                    program.length += 1;
                 }
                 18 | 21 => {
                     let index = nesting.checked_sub(1)?;
@@ -1485,14 +1501,10 @@ impl Program {
                         varying_flow = branch.outer_varying || varying_return;
                         nesting = index;
                     }
-                    program.code.get_mut(program.length)?.op = opcode as u8;
-                    program.length += 1;
                 }
                 62 if !stream.0.is_empty() => {
                     writes.stopped = true;
                     varying_return |= varying_flow;
-                    program.code.get_mut(program.length)?.op = 62;
-                    program.length += 1;
                 }
                 62 => {
                     // A discard-only PS can control depth and stencil
@@ -1517,8 +1529,9 @@ impl Program {
                     {
                         return None;
                     }
+                    program.temps = temps;
                     if has_loop {
-                        loops::validate(&program, limit)?;
+                        loops::validate(&program, limit, max_depth, error)?;
                     }
                     // FXC can retain unused semantics in ISGN. Generate
                     // only inputs declared in the instruction stream.
@@ -1582,13 +1595,13 @@ impl Program {
                                 1,
                             ));
                         }
-                        let r = args.register()?;
+                        let r = args.next()? as usize;
                         let mask = ((dest >> 4) & 15) as u8;
                         if mask == 0 {
                             return None;
                         }
                         let destination = match dest & !0xf0 {
-                            0x102002 if output[r] & mask == mask => Destination::Output,
+                            0x102002 if *output.get(r)? & mask == mask => Destination::Output,
                             0x100002 if r < temps => Destination::Temp,
                             _ => return None,
                         };
@@ -1612,8 +1625,6 @@ impl Program {
                             second = Some((kind, reg as u8));
                         }
                     }
-                    let instr = program.code.get_mut(program.length)?;
-                    instr.op = opcode as u8;
                     instr.index = r as u8;
                     instr.destination = destination;
                     instr.second = second;
@@ -1746,18 +1757,18 @@ impl Program {
                             || matches!(opcode, 45 | 46 | 61 | 69..=74))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
-                            let literal = program.literals.get_mut(literals)?;
+                            let mut literal = [0.; 4];
                             if operand == 0x4001 {
-                                *literal = [f32::from_bits(args.next()?); 4];
+                                literal = [f32::from_bits(args.next()?); 4];
                             } else {
-                                for lane in literal {
+                                for lane in &mut literal {
                                     *lane = f32::from_bits(args.next()?);
                                 }
                                 s.swizzle = 0xe4;
                             }
                             s.kind = 6;
-                            s.index = literals as u8;
-                            literals += 1;
+                            s.index = program.literals.len() as u16;
+                            program.literals.push(literal);
                         } else {
                             let file = match operand & 15 {
                                 6 => {
@@ -1774,7 +1785,7 @@ impl Program {
                             // vertex index may be used, with no relative offset.
                             if file == 0xa01006 && geometry && opcode == 54 {
                                 let selector = args.next()?;
-                                let reg = args.register()?;
+                                let reg = args.next()? as usize;
                                 let lane = ((selector >> 4) & 3) as u8;
                                 if selector & !0x30 != 0x10000a
                                     || reg >= temps
@@ -1792,7 +1803,7 @@ impl Program {
                             }
                             // The first immediate index of a two-dimensional
                             // input selects a vertex, not a float4 register.
-                            let idx = if file == 0x201006 {
+                            let idx = if matches!(file, 0x201006 | 0x100006) {
                                 args.next()? as usize
                             } else {
                                 args.register()?
@@ -1829,7 +1840,7 @@ impl Program {
                                 _ => return None,
                             };
                             s.kind = kind;
-                            s.index = index as u8;
+                            s.index = index as u16;
                         }
                         // SM 4.x applies one shift count to every component.
                         if matches!(opcode, 41 | 42 | 85)
@@ -1897,7 +1908,6 @@ impl Program {
                             &writes.temps[..temps],
                             program.constants,
                             &mut program.literals,
-                            &mut literals,
                         )?;
                     }
                     // D3D11 16.8.2 forbids derivatives of a shader temporary
@@ -1931,12 +1941,15 @@ impl Program {
                             }
                         }
                     }
-                    program.length += 1;
                 }
                 _ => return None,
             }
             if !args.0.is_empty() {
                 return None;
+            }
+            if !declaration {
+                program.code.push(instr);
+                max_depth = max_depth.max(nesting);
             }
         }
     }
@@ -1984,7 +1997,7 @@ impl Program {
         &'a self,
         vertices: &'a [Registers; 3],
     ) -> impl Iterator<Item = (usize, (usize, usize, [[f32; 2]; 3], [i8; 2]))> + 'a {
-        self.code[..self.length]
+        self.code
             .iter()
             .enumerate()
             // Only prefetch samples reached by every invocation.
@@ -2020,9 +2033,14 @@ impl Program {
         {
             return None;
         }
+        // The expression shortcut has a smaller scratch file. Wider
+        // programs use the ordinary quad interpreter.
+        if self.temps > 4 {
+            return None;
+        }
         let mut temps: [Option<PixelExpr>; 4] = [None; 4];
         let mut output = None;
-        for (pc, op) in self.code[..self.length].iter().enumerate() {
+        for (pc, op) in self.code.iter().enumerate() {
             if op.saturate {
                 return None;
             }
@@ -2071,7 +2089,7 @@ impl Program {
         vertices: &[Registers; 3],
         constants: &Registers,
     ) -> Option<(usize, usize, [[f32; 2]; 3])> {
-        let code = &self.code[..self.length];
+        let code = self.code.as_slice();
         let sample = code.first()?;
         let (0, (slot, sampler, coords, [0, 0])) = self.sample_inputs(vertices).next()? else {
             return None;
@@ -2095,7 +2113,7 @@ impl Program {
                 let [a, b, _] = mul.src;
                 let (t, k) = if a.kind == 0 { (a, b) } else { (b, a) };
                 if t.kind != 0
-                    || t.index != sample.index
+                    || t.index != u16::from(sample.index)
                     || t.modifier != Modifier::None
                     || t.swizzle != 0xe4
                     || k.kind != 2
@@ -2114,7 +2132,7 @@ impl Program {
     /// Multiplication by a normal power of two preserves the significand.
     /// The caller checks common W, blending and exact plane coefficients.
     pub fn affine(&self, vertices: &[Registers; 3], constants: &Registers) -> Option<[Vector; 3]> {
-        let [op] = &self.code[..self.length] else {
+        let [op] = self.code.as_slice() else {
             return None;
         };
         if op.destination != Destination::Output
@@ -2276,7 +2294,17 @@ impl Program {
         sampled: impl Fn(usize, usize) -> Option<Vector>,
         mut emit: impl FnMut(Option<Registers>),
     ) -> ShaderOutputs<N> {
-        let mut temps = [ZERO; N];
+        // Keep the common four-register path small. Wider programs
+        // share the same interpreter and never allocate inside a draw.
+        let mut small;
+        let mut wide;
+        let mut temps: [&mut [Vector]; N] = if self.temps <= 4 {
+            small = [ZERO; N];
+            small.each_mut().map(|file| file.as_mut_slice())
+        } else {
+            wide = [[[0.; 4]; TEMP_LIMIT]; N];
+            wide.each_mut().map(|file| file.as_mut_slice())
+        };
         let mut outputs = [ZERO; N];
         let mut coverage = [u32::MAX; N];
         let mut depth = [0.; N];
@@ -2292,13 +2320,13 @@ impl Program {
             // A loop repeats at its first instruction. A switch remembers
             // the selected label before any arm can change the selector.
             loop_body: usize,
-            target: [u8; N],
+            target: [u16; N],
             exited: [bool; N],
             continued: [bool; N],
         }
         let empty = Frame {
             loop_body: 0,
-            target: [u8::MAX; N],
+            target: [u16::MAX; N],
             exited: [false; N],
             continued: [false; N],
         };
@@ -2306,7 +2334,7 @@ impl Program {
         let mut frame_depth = 0;
         // loops::validate bounded every back edge at shader creation.
         let mut cursor = 0;
-        while cursor < self.length {
+        while cursor < self.code.len() {
             let pc = cursor;
             cursor += 1;
             let instr = &self.code[pc];
@@ -2323,7 +2351,7 @@ impl Program {
                 let frame = &frames[frame_depth - 1];
                 // Consecutive labels share the same body.
                 for i in 0..N {
-                    active[i] |= frame.target[i] == pc as u8;
+                    active[i] |= frame.target[i] == pc as u16;
                 }
                 continue;
             }
@@ -2566,7 +2594,7 @@ impl Program {
             };
             let read_lane = |pixel: usize, s: Source, lane: usize| -> f32 {
                 let file: &[Vector] = match s.kind {
-                    0 => &temps[pixel],
+                    0 => temps[pixel],
                     1 => &input[pixel][0],
                     2 => constants,
                     6 => &self.literals,
@@ -2598,10 +2626,10 @@ impl Program {
                     if op == 76 {
                         let frame = &mut frames[frame_depth - 1];
                         let target = self
-                            .label(instr.switch_data, Some(bits()))
-                            .or_else(|| self.label(instr.switch_data, None));
+                            .label(instr.next_label, Some(bits()))
+                            .or_else(|| self.label(instr.next_label, None));
                         if let Some(label) = target {
-                            frame.target[pixel] = label as u8;
+                            frame.target[pixel] = label as u16;
                         } else {
                             frame.exited[pixel] = true;
                             running[pixel] = false;
@@ -2642,10 +2670,14 @@ impl Program {
                 // DERIV_RTX and DERIV_RTY share one difference per quad.
                 let neighbor = if op == 11 { 1 } else { 2 };
                 let diff = vsub(read_vec(neighbor, a), read_vec(0, a));
-                let file = if to_output { &mut outputs } else { &mut temps };
-                for (pixel, registers) in file.iter_mut().enumerate() {
+                for pixel in 0..N {
                     if active[pixel] {
-                        write_masked(&mut registers[dst_idx], diff, mask);
+                        let dst = if to_output {
+                            &mut outputs[pixel][dst_idx]
+                        } else {
+                            &mut temps[pixel][dst_idx]
+                        };
+                        write_masked(dst, diff, mask);
                     }
                 }
                 continue;
@@ -2731,11 +2763,15 @@ impl Program {
                     apply_swizzle(value, instr.resource_swizzle)
                 }
             });
-            let file = if to_output { &mut outputs } else { &mut temps };
             // All sources see the previous register, including in-place swizzles.
-            for (pixel, (registers, value)) in file.iter_mut().zip(values).enumerate() {
+            for (pixel, value) in values.into_iter().enumerate() {
                 if active[pixel] {
-                    write_masked(&mut registers[dst_idx], value, mask);
+                    let dst = if to_output {
+                        &mut outputs[pixel][dst_idx]
+                    } else {
+                        &mut temps[pixel][dst_idx]
+                    };
+                    write_masked(dst, value, mask);
                 }
             }
         }

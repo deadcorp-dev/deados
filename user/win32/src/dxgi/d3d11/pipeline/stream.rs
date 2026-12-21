@@ -55,13 +55,13 @@ pub(in super::super) unsafe extern "system" fn create_stream(
         let blob = core::slice::from_raw_parts(code, len);
         // Vertex bytecode describes the preceding stage's outputs. It
         // does not execute a second time in the geometry slot.
-        let (program, passthrough) = if let Some(gs) = Program::parse_for_level(blob, 2, (*d).level)
-        {
-            (gs, false)
-        } else if let Some(vs) = Program::parse_for_level(blob, 1, (*d).level) {
-            (vs, true)
-        } else {
-            return ARG;
+        let (program, passthrough) = match Program::try_parse_for_level(blob, 2, (*d).level) {
+            Ok(gs) => (gs, false),
+            Err(ShaderError::Invalid) => match Program::try_parse_for_level(blob, 1, (*d).level) {
+                Ok(vs) => (vs, true),
+                Err(error) => return shader_error(error),
+            },
+            Err(error) => return shader_error(error),
         };
         let strides = if n == 0 {
             &[][..]

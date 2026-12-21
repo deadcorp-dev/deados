@@ -2,13 +2,16 @@
 //! Track only exact 32-bit words. Draw inputs and floating-point results
 //! are unknown, so a varying exit can shorten a loop but cannot bound it.
 use super::arithmetic::{integer, integer_mad, integer_pair, saturate};
-use super::{BRANCH_LIMIT, BlockKind, Destination, Instruction, Modifier, Program, Source};
+use super::{
+    BlockKind, Destination, Instruction, Modifier, Program, ShaderError, Source, TEMP_LIMIT,
+};
+use alloc::vec::Vec;
 
 const STEP_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Default)]
 struct State {
-    temps: [[Option<u32>; 4]; 4],
+    temps: [[Option<u32>; 4]; TEMP_LIMIT],
     emitted: u32,
 }
 
@@ -95,20 +98,33 @@ struct Block {
     // The other arm of an IF, paths waiting at CONTINUE or the
     // switch entry state before any case overwrites the selector.
     pending: Option<State>,
-    labels: u32,
+    // Unknown selectors merge the entry state at every label.
+    target: Option<usize>,
     exits: Option<State>,
 }
 
 // The decoder has already checked block nesting, operands and writes.
 // Follow the same instruction order as the quad interpreter, including
 // the last pass through the loop header that breaks out of a counted loop.
-pub(super) fn validate(p: &Program, vertex_limit: u32) -> Option<()> {
-    let mut blocks = [Block::default(); BRANCH_LIMIT];
+pub(super) fn validate(
+    p: &Program,
+    vertex_limit: u32,
+    max_depth: usize,
+    error: &mut ShaderError,
+) -> Option<()> {
+    // Each pending path tracks all temporary words. Allocate only the
+    // nesting depth observed by the decoder, outside the draw path.
+    let mut blocks = Vec::new();
+    if blocks.try_reserve_exact(max_depth).is_err() {
+        *error = ShaderError::Memory;
+        return None;
+    }
+    blocks.resize(max_depth, Block::default());
     let mut depth = 0;
     let mut live = Some(State::default());
     let mut pc = 0;
     for _ in 0..STEP_LIMIT {
-        if pc == p.length {
+        if pc == p.code.len() {
             return Some(());
         }
         let ins = &p.code[pc];
@@ -147,20 +163,16 @@ pub(super) fn validate(p: &Program, vertex_limit: u32) -> Option<()> {
                 depth += 1;
             }
             76 => {
-                let fallback = p.label(ins.switch_data, None);
+                let fallback = p.label(ins.next_label, None);
                 let key = live.and_then(|s| s.read(p, ins.src[0], 0));
                 // A draw-dependent selector can reach any label. Without
                 // DEFAULT it can also bypass the switch body entirely.
-                let (labels, bypass) = if let Some(key) = key {
-                    let target = p.label(ins.switch_data, Some(key)).or(fallback);
-                    (target.map_or(0, |i| 1u32 << i), target.is_none())
-                } else {
-                    (ins.switch_data, fallback.is_none())
-                };
+                let target = key.and_then(|k| p.label(ins.next_label, Some(k)).or(fallback));
+                let bypass = target.is_none() && fallback.is_none();
                 blocks[depth] = Block {
                     kind: BlockKind::Switch { start: pc - 1 },
-                    pending: live,
-                    labels,
+                    pending: if key.is_some() && bypass { None } else { live },
+                    target,
                     exits: if bypass { live } else { None },
                 };
                 live = None;
@@ -168,7 +180,7 @@ pub(super) fn validate(p: &Program, vertex_limit: u32) -> Option<()> {
             }
             6 | 10 => {
                 let block = &blocks[depth - 1];
-                if block.labels & (1u32 << (pc - 1)) != 0 {
+                if block.target.is_none_or(|target| target == pc - 1) {
                     merge(&mut live, block.pending);
                 }
             }
@@ -227,5 +239,5 @@ pub(super) fn validate(p: &Program, vertex_limit: u32) -> Option<()> {
             }
         }
     }
-    (pc == p.length).then_some(())
+    (pc == p.code.len()).then_some(())
 }
