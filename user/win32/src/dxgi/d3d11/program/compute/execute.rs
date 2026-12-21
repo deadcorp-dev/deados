@@ -1,7 +1,7 @@
 //! Immediate CPU dispatch. Each lane follows its own path through a phase.
 //! Only unconditional barriers divide phases, so branch targets cannot
 //! cross a rendezvous.
-use super::super::arithmetic::{dot, flush, min_max, root, rounding, saturate};
+use super::super::arithmetic::{compare, dot, flush, min_max, root, rounding, saturate};
 use super::super::{Lod, TextureRead, Vector};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
@@ -227,22 +227,18 @@ fn integer_pair(op: u32, a: u32, b: u32) -> (u32, u32) {
 fn float_op(op: u32, a: u32, b: u32, c: u32) -> Option<u32> {
     let x = f32::from_bits(flush(a));
     let y = f32::from_bits(flush(b));
-    let truth = |v: bool| u32::from(v).wrapping_neg();
     let result = match op {
         0 => x + y,
         14 => x / y,
-        24 => return Some(truth(x == y)),
+        24 | 29 | 49 | 57 => return Some(compare(op, a, b)),
         // Rust's saturating casts truncate toward zero and map NaN to zero.
         27 => return Some(x as i32 as u32),
         28 => return Some(x as u32),
-        29 => return Some(truth(x >= y)),
         43 => a as i32 as f32,
-        49 => return Some(truth(x < y)),
         // Use the unfused MAD path and flush the intermediate product.
         50 => f32::from_bits(flush((x * y).to_bits())) + f32::from_bits(flush(c)),
         51 | 52 => min_max(op, a, b),
         56 => x * y,
-        57 => return Some(truth(x != y)),
         26 | 64..=67 => rounding(op, a),
         68 | 75 => root(op, a),
         86 => a as f32,

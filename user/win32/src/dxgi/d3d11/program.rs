@@ -7,7 +7,7 @@ mod arithmetic;
 mod compute;
 #[path = "program/loops.rs"]
 mod loops;
-use arithmetic::{Modifier, dot, dot_mask, min_max, root, rounding, saturate};
+use arithmetic::{Modifier, compare, dot, dot_mask, min_max, root, rounding, saturate};
 pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -879,9 +879,10 @@ impl Program {
             let extended = token >> 31 != 0;
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
-            let float_modifiers = matches!(opcode, 15..=17 | 26 | 51 | 52 | 64..=68 | 75);
+            let comparison = matches!(opcode, 24 | 29 | 49 | 57);
+            let saturatable = matches!(opcode, 15..=17 | 26 | 51 | 52 | 64..=68 | 75);
             if flags != 0
-                && !(float_modifiers && flags == 4)
+                && !(saturatable && flags == 4)
                 && !(matches!(opcode, 3 | 8 | 13 | 31 | 63) && flags == 0x80)
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
@@ -1364,6 +1365,7 @@ impl Program {
                 | 11
                 | 12
                 | 14..=17
+                | 24
                 | 26
                 | 27
                 | 28
@@ -1381,6 +1383,7 @@ impl Program {
                 | 54
                 | 55
                 | 56
+                | 57
                 | 59
                 | 60
                 | 61
@@ -1392,18 +1395,16 @@ impl Program {
                     if stage != 0 && matches!(opcode, 11 | 12 | 59 | 60 | 69 | 70 | 73 | 74) {
                         return None;
                     }
-                    if geometry
-                        && matches!(
-                            opcode,
-                            1 | 14 | 29 | 41 | 43 | 45 | 46 | 49 | 55 | 61 | 85 | 86 | 111
-                        )
+                    if geometry && matches!(opcode, 1 | 14 | 41 | 43 | 45 | 46 | 61 | 85 | 86 | 111)
                         || opcode == 111 && model != 0x41
                     {
                         return None;
                     }
                     let dest = args.next()?;
                     let (destination, r, mask) = if dest == 0xf001 {
-                        if !coverage_declared || !matches!(opcode, 1 | 41 | 54 | 55 | 85) {
+                        if !coverage_declared
+                            || !(comparison || matches!(opcode, 1 | 41 | 54 | 55 | 85))
+                        {
                             return None;
                         }
                         (Destination::Coverage, 0, 1)
@@ -1430,7 +1431,7 @@ impl Program {
                     if geometry
                         && destination == Destination::Output
                         && mask != 15
-                        && !float_modifiers
+                        && !(saturatable || comparison || opcode == 55)
                         && program.outputs.values[r].is_some()
                     {
                         return None;
@@ -1440,7 +1441,7 @@ impl Program {
                     instr.index = r as u8;
                     instr.destination = destination;
                     instr.mask = mask;
-                    instr.saturate = float_modifiers && flags == 4;
+                    instr.saturate = saturatable && flags == 4;
                     instr.offset = offset;
                     let sources = match opcode {
                         111 => 0,
@@ -1510,12 +1511,13 @@ impl Program {
                         }
                         if operand & 0x80000000 != 0 {
                             s.modifier = Modifier::float(args.next()?)?;
-                            if !float_modifiers
-                                && (geometry
-                                    || s.modifier != Modifier::Neg
-                                    || !(matches!(opcode, 0 | 29 | 49 | 50 | 54 | 56)
-                                        || opcode == 55 && i != 0))
-                            {
+                            // MOVC tests the unmodified bits of its first source.
+                            let allowed = match opcode {
+                                55 => i != 0,
+                                0 | 50 | 54 | 56 => !geometry && s.modifier == Modifier::Neg,
+                                _ => saturatable || comparison,
+                            };
+                            if !allowed {
                                 return None;
                             }
                             operand &= 0x7fffffff;
@@ -1533,13 +1535,14 @@ impl Program {
                             // MOV can copy vPrim directly to an output or temporary.
                             s.kind = 7;
                         } else if (vertex
-                            || geometry && opcode == 54
+                            || geometry && matches!(opcode, 54 | 55)
                             || matches!(opcode, 27 | 28 | 30 | 33 | 80)
                             || destination == Destination::Depth
-                            || float_modifiers
+                            || saturatable
+                            || comparison
                             || matches!(opcode, 14 | 46 | 61)
                             || stage == 0
-                                && matches!(opcode, 0 | 1 | 29 | 41 | 43 | 45 | 49 | 50 | 54..=56 | 59 | 60 | 69..=74 | 85))
+                                && matches!(opcode, 0 | 1 | 41 | 43 | 45 | 50 | 54..=56 | 59 | 60 | 69..=74 | 85))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let literal = program.literals.get_mut(literals)?;
@@ -2120,7 +2123,7 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14..=17 | 26..=30 | 33 | 41 | 43 | 49..=52 | 54..=56
+                0 | 1 | 14..=17 | 24 | 26..=30 | 33 | 41 | 43 | 49..=52 | 54..=57
                     | 59 | 60 | 64..=68 | 75 | 80 | 85 | 86
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
@@ -2229,19 +2232,15 @@ impl Program {
                                 ))
                             })
                         }
-                        29 | 49 => {
-                            // GE and LT flush subnormal inputs. Both
-                            // comparisons are false for unordered operands.
-                            let flush = |v: f32| if v.is_subnormal() { 0. } else { v };
-                            let left = load(a, const_a).map(flush);
-                            let right = load(b, const_b).map(flush);
+                        24 | 29 | 49 | 57 => {
+                            let left = load(a, const_a);
+                            let right = load(b, const_b);
                             core::array::from_fn(|i| {
-                                let pass = if op == 29 {
-                                    left[i] >= right[i]
-                                } else {
-                                    left[i] < right[i]
-                                };
-                                f32::from_bits(if pass { u32::MAX } else { 0 })
+                                f32::from_bits(compare(
+                                    u32::from(op),
+                                    left[i].to_bits(),
+                                    right[i].to_bits(),
+                                ))
                             })
                         }
                         59 => load(a, const_a).map(|v| f32::from_bits(!v.to_bits())),

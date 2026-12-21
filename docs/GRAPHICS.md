@@ -105,6 +105,8 @@ Gen6 tiles.
    cover vector lengths, normalization, clamping and compute readback.
    [Rounding checks](audits/d3d11.md#shader-rounding-and-fractional-parts)
    cover halfway values, negative texture coordinates and fractional depth.
+   [Floating-point comparison checks](audits/d3d11.md#floating-point-shader-comparisons)
+   cover branch conditions, geometry colors and sample coverage.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

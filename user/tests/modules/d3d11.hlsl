@@ -717,6 +717,52 @@ void fracGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) 
     }
 }
 
+float4 cmpPairs() : SV_Target {
+    return float4(scale.x==scale.y,scale.x!=scale.y,scale.x<scale.y,scale.x>=scale.y);
+}
+
+float4 cmpVector() : SV_Target {
+    return abs(scale.wzyx)==-scale ? float4(.25,.5,.75,1) : float4(1,.75,.5,.25);
+}
+
+float4 cmpGate(Varyings v) : SV_Target {
+    [branch] if (-abs(v.color.y)==-v.color.x) return float4(1,0,0,1);
+    return float4(0,1,0,1);
+}
+
+float4 cmpClip(Varyings v,out float depth : SV_Depth) : SV_Target {
+    if (v.color.x!=v.color.y) discard;
+    depth=v.color.x==.1875 ? .75 : .25;
+    return float4(1,1,0,1);
+}
+
+float4 cmpTexture(Varyings v) : SV_Target {
+    float4 t=cutout.SampleLevel(cutoutSampler,v.color.xy,0);
+    return t.r==t.b ? float4(0,1,1,1) : t;
+}
+
+float4 cmpSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Target {
+    float f=float(i);
+    mask=f!=2 ? 0xffffffffu : 0u;
+    return float4(f==1,1,f>=3,1);
+}
+
+Varyings cmpVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=v.color!=float4(1,0,0,1) ? float4(.25,.5,.75,1) : float4(1,.5,.25,1);
+    return o;
+}
+
+[maxvertexcount(3)]
+void cmpGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=o.color.x==o.color.y ? float4(1,0,0,1) : o.color.yxzw;
+        stream.Append(o);
+    }
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

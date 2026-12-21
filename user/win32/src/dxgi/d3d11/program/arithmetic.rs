@@ -44,6 +44,22 @@ pub(super) fn flush(bits: u32) -> u32 {
     }
 }
 
+// Comparisons produce register masks, including when written to oMask.
+// Flush only the operands. Reinterpreting a true result as a float
+// yields a NaN, but every bit must reach the consuming instruction.
+pub(super) fn compare(op: u32, a: u32, b: u32) -> u32 {
+    let x = f32::from_bits(flush(a));
+    let y = f32::from_bits(flush(b));
+    let pass = match op {
+        24 => x == y,
+        29 => x >= y,
+        49 => x < y,
+        57 => x != y,
+        _ => unreachable!(),
+    };
+    u32::from(pass).wrapping_neg()
+}
+
 pub(super) fn saturate(bits: u32) -> u32 {
     let v = f32::from_bits(flush(bits));
     if v.is_nan() || v <= 0.0 {

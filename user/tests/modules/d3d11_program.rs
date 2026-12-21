@@ -121,6 +121,14 @@ const FRAC_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_FRAC_TEXTURE"));
 const FRAC_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_FRAC_SAMPLE"));
 const FRAC_VERTEX: &[u8] = include_bytes!(env!("DEADOS_FRAC_VERTEX"));
 const FRAC_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_FRAC_GEOMETRY"));
+const CMP_PAIRS: &[u8] = include_bytes!(env!("DEADOS_CMP_PAIRS"));
+const CMP_VECTOR: &[u8] = include_bytes!(env!("DEADOS_CMP_VECTOR"));
+const CMP_GATE: &[u8] = include_bytes!(env!("DEADOS_CMP_GATE"));
+const CMP_CLIP: &[u8] = include_bytes!(env!("DEADOS_CMP_CLIP"));
+const CMP_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_CMP_TEXTURE"));
+const CMP_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_CMP_SAMPLE"));
+const CMP_VERTEX: &[u8] = include_bytes!(env!("DEADOS_CMP_VERTEX"));
+const CMP_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_CMP_GEOMETRY"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
@@ -348,6 +356,14 @@ fn validate_container_and_stage() {
         (FRAC_SAMPLE, 0),
         (FRAC_VERTEX, 1),
         (FRAC_GEOMETRY, 2),
+        (CMP_PAIRS, 0),
+        (CMP_VECTOR, 0),
+        (CMP_GATE, 0),
+        (CMP_CLIP, 0),
+        (CMP_TEXTURE, 0),
+        (CMP_SAMPLE, 0),
+        (CMP_VERTEX, 1),
+        (CMP_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1545,6 +1561,182 @@ fn break_targets_the_innermost_loop_or_switch() {
     });
     let ps = Program::parse(&fixed, 0).unwrap();
     assert_eq!(ps.run(&ZERO, &ZERO)[0], [0., 1., 0., 1.]);
+}
+
+#[test]
+fn float_comparisons_return_exact_bit_masks() {
+    // Replace the probe's final color conversion with MOV. Every true
+    // comparison must set all 32 bits, including the sign bit.
+    let raw = edit_shader(CMP_PAIRS, |code| {
+        let at = code.iter().position(|&w| w == 0x0a000001).unwrap();
+        code.splice(at..at + 10, [0x05000036, 0x1020f2, 0, 0x100e46, 0]);
+    });
+    let ps = Program::parse_for_level(&raw, 0, 0xa000).unwrap();
+    let t = u32::MAX;
+    let equal = [t, 0, 0, t];
+    let less = [0, t, t, 0];
+    let greater = [0, t, 0, t];
+    let unordered = [0, t, 0, 0];
+    for (x, y, expected) in [
+        (1., 1., equal),
+        (-0., 0., equal),
+        (
+            f32::from_bits(0x007fffff),
+            f32::from_bits(0x807fffff),
+            equal,
+        ),
+        (f32::MIN_POSITIVE, f32::from_bits(1), greater),
+        (-f32::MIN_POSITIVE, -0., less),
+        (1., f32::from_bits(0x3f800001), less),
+        (f32::INFINITY, f32::INFINITY, equal),
+        (f32::NEG_INFINITY, f32::INFINITY, less),
+        (f32::INFINITY, f32::MAX, greater),
+        (f32::NAN, 0., unordered),
+        (0., -f32::NAN, unordered),
+        (f32::NAN, f32::NAN, unordered),
+    ] {
+        let mut cb = ZERO;
+        cb[0] = [x, y, 0., 0.];
+        assert_eq!(ps.run(&ZERO, &cb)[0].map(f32::to_bits), expected);
+    }
+}
+
+#[test]
+fn float_comparisons_read_swizzles_before_writing_and_keep_source_bits() {
+    // MOV r0, cb0[0]; EQ r0.xz, r0.yxwz, r0.xyzw; MOV o0, r0.
+    let masked = edit_shader(CMP_VECTOR, |code| {
+        let at = code.iter().position(|&w| w == 0x0b000018).unwrap();
+        let ret = code.len() - 1;
+        code.splice(
+            at..ret,
+            [
+                0x06000036, 0x1000f2, 0, 0x208e46, 0, 0, 0x07000018, 0x100052, 0, 0x100b16, 0,
+                0x100e46, 0, 0x05000036, 0x1020f2, 0, 0x100e46, 0,
+            ],
+        );
+    });
+    let mut cb = ZERO;
+    cb[0] = [0x80000000, 1, 0xffc01234, 0xffc01234].map(f32::from_bits);
+    for (op, x, z) in [(24, u32::MAX, 0), (57, 0, u32::MAX)] {
+        let blob = change_word(&masked, &[0x07000018, 0x100052], 0, 0x07000000 | op);
+        let ps = Program::parse(&blob, 0).unwrap();
+        assert_eq!(
+            ps.run(&ZERO, &cb)[0].map(f32::to_bits),
+            [x, 1, z, 0xffc01234]
+        );
+    }
+    let ps = Program::parse(CMP_VECTOR, 0).unwrap();
+    cb[0] = [-1., -2., 2., 1.];
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0.25, 0.5, 0.5, 0.25]);
+
+    // Keep the comparison mask and select between |cb0| and -|cb0.wzyx|.
+    let select = edit_shader(CMP_VECTOR, |code| {
+        let at = code.iter().position(|&w| w == 0x0f000037).unwrap();
+        code[at] = 0x0d000037;
+        code.splice(
+            at + 5..at + 15,
+            [0x80208e46, 0x81, 0, 0, 0x802081b6, 0xc1, 0, 0],
+        );
+    });
+    let ps = Program::parse(&select, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &cb)[0], [1., 2., -2., -1.]);
+    let invalid = edit_shader(&select, |code| {
+        let at = code.iter().position(|&w| w == 0x0d000037).unwrap();
+        code[at] = 0x0e000037;
+        code[at + 3] |= 0x80000000;
+        code.insert(at + 4, 0x41); // A MOVC predicate cannot be negated.
+    });
+    assert!(Program::parse(&invalid, 0).is_none());
+}
+
+#[test]
+fn comparisons_control_branches_discard_depth_and_coverage() {
+    let mut input = [[0.1875, 0.1875], [0.25, -0.25], [0., -0.], [1., 2.]].map(|xy| {
+        let mut r = ZERO;
+        r[1][..2].copy_from_slice(&xy);
+        r
+    });
+    let gate = Program::parse(CMP_GATE, 0).unwrap();
+    let colors = gate.run_quad(&input, &ZERO, |_, _| unreachable!());
+    assert_eq!(colors.map(|r| r[0][0]), [1., 1., 1., 0.]);
+    let ps = Program::parse(CMP_CLIP, 0).unwrap();
+    let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.discarded, [false, true, false, true]);
+    assert_eq!(out.depth[0], 0.75);
+    assert_eq!(out.depth[2], 0.25);
+    assert!(Program::parse_for_level(CMP_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(CMP_SAMPLE, 0).unwrap();
+    for i in 0..4 {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(out.coverage, [if i == 2 { 0 } else { u32::MAX }; 4]);
+    }
+}
+
+#[test]
+fn compared_values_select_vertices_and_geometry_outputs() {
+    let vs = Program::parse_for_level(CMP_VERTEX, 1, 0xa000).unwrap();
+    let mut input = ZERO;
+    input[1] = [1., 1., 1., 1.];
+    assert_eq!(
+        vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!())[1],
+        [1., 0.5, 0.75, 1.]
+    );
+    let vertices = [[0., 0., 0., 1.], [1., 0., 0., 1.], [0., 0.5, 0., 1.]].map(|color| {
+        let mut v = ZERO;
+        v[1] = color;
+        v
+    });
+    let red = [1., 0., 0., 1.];
+    let half_red = [0.5, 0., 0., 1.];
+    let green = [0., 1., 0., 1.];
+    let black = [0., 0., 0., 1.];
+    // Each vertex compares y against x. A false result swaps red and green.
+    for (op, expected) in [
+        (24, [red, green, half_red]),
+        (29, [red, green, red]),
+        (49, [black, red, half_red]),
+        (57, [black, red, red]),
+    ] {
+        let blob = edit_shader(CMP_GEOMETRY, |code| {
+            for word in code.iter_mut().filter(|w| **w == 0x09000018) {
+                *word = 0x09000000 | op;
+            }
+        });
+        let gs = Program::parse_for_level(&blob, 2, 0xa000).unwrap();
+        let mut colors = None;
+        gs.triangles(&vertices, 0, &ZERO, |v| {
+            colors = Some(v.map(|r| r[1]));
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(colors, Some(expected));
+    }
+}
+
+#[test]
+fn reject_invalid_float_comparison_controls_and_operands() {
+    for invalid in [
+        change_word(CMP_PAIRS, &[0x09000018], 0, 0x09002018), // EQ_sat
+        change_word(CMP_PAIRS, &[0x09000039], 0, 0x09002039), // NE_sat
+        change_word(CMP_PAIRS, &[0x0900001d], 0, 0x0900201d), // GE_sat
+        change_word(CMP_PAIRS, &[0x09000031], 0, 0x09002031), // LT_sat
+        change_word(CMP_GATE, &[0x8010101a, 0xc1], 1, 0x800000c1),
+        change_word(CMP_GATE, &[0x8010101a, 0xc1], 0, 0x8010102a), // undeclared z
+        change_word(CMP_TEXTURE, &[0x0b000048, 0x1000f2], 1, 0x1000b2), // undefined z
+        change_word(CMP_VECTOR, &[0x0b000018], 0, 0x0a000018),
+        change_word(CMP_SAMPLE, &[0x06000039, 0xf001, 0x10000a], 2, 0x100006), // nonscalar
+        change_word(CMP_SAMPLE, &[0x06000039, 0xf001], 1, 0xc001),             // undeclared depth
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    let invalid = change_word(
+        CMP_GEOMETRY,
+        &[0x0d000037, 0x1000f2, 0, 0x100006],
+        3,
+        0x100556,
+    );
+    assert!(Program::parse(&invalid, 2).is_none());
 }
 
 #[test]

@@ -163,6 +163,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_dot.h"
 #include "d3d11_roots.h"
 #include "d3d11_fraction.h"
+#include "d3d11_compare.h"
 #include "d3d11_discard.h"
 #include "d3d11_frequency.h"
 #include "d3d11_shadow.h"

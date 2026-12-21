@@ -4883,15 +4883,13 @@ up to four registers per file, one constant buffer at b0 per stage and
 IADD wraps at 32 bits. IGE compares signed integers and UGE compares
 unsigned integers. FTOI and FTOU truncate toward zero, clamp to the
 destination range and convert NaNs to zero.
-Vertex and pixel shaders also accept DIV, ITOF, UTOF and MOVC.
-MOVC selects per component using any set bit in the condition.
-Source negation applies to MOV, ADD, MUL, MAD and the two value
-operands of MOVC. Both stages allow masked temporary and output
-writes. Both stages support AND, scalar-count ISHL and USHR,
+Vertex and pixel shaders also accept DIV, ITOF and UTOF.
+Both stages support source negation on MOV, ADD, MUL and MAD
+and allow masked temporary and output writes. They also support
+AND, scalar-count ISHL and USHR,
 and up to 32 scalar or vector immediate operands.
 The pixel stage supports DERIV_RTX, DERIV_RTY, LD, SAMPLE, SAMPLE_L,
-SAMPLE_D and SAMPLE_B. Vertex and pixel shader LT and GE accept source
-negation, flush subnormal operands to zero and return false for unordered inputs.
+SAMPLE_D and SAMPLE_B.
 NOT and OR operate on raw 32-bit components. The geometry stage reads
 triangles and emits triangle strips with EMIT, CUT and EMITTHENCUT. It
 requires a declared maximum of 1 to 12 vertices and complete output writes
@@ -4900,6 +4898,15 @@ MOV inside a loop can read `v[rN.component][register]` if validation
 proves that every vertex index is zero, one or two. Other indices must
 be immediate. Validation checks container bounds, declarations and
 operands. It does not check the DXBC checksum.
+
+All three stages support [floating-point comparisons](../docs/audits/d3d11.md#floating-point-shader-comparisons)
+and MOVC. EQ, NE, LT and GE write all ones for true and zero for false
+in each selected component. They treat both signs of zero as equal and
+flush subnormal operands to zero without changing the source registers.
+Only NE returns true when either input is NaN. MOVC selects its first
+value when any bit of the corresponding condition component is set.
+Both comparison operands and both MOVC values accept negation, absolute
+value and negated absolute value. The MOVC condition accepts a swizzle.
 
 All three stages accept [DP2, DP3 and DP4](../docs/audits/d3d11.md#graphics-shader-dot-products).
 Each dot product reads the first two, three or four components after
@@ -5227,8 +5234,8 @@ This covers triangles, points and quadrilateral lines.
 A Shader Model 4.1 pixel shader can write an unsigned
 [SV_Coverage mask](../docs/audits/d3d11.md#pixel-shader-coverage-output)
 alone or alongside color outputs. The scalar output accepts MOV, MOVC, AND,
-ISHL and USHR. Its bits intersect primitive coverage and the sample
-mask before depth, stencil and occlusion tests. All color targets
+ISHL, USHR, EQ, NE, LT and GE. Its bits intersect primitive coverage
+and the sample mask before depth, stencil and occlusion tests. All color targets
 share the result. At sample frequency only the bit for the current
 index applies. Writing SV_Coverage disables alpha-to-coverage.
 SV_Coverage as an input requires Shader Model 5.0 and remains unsupported.
