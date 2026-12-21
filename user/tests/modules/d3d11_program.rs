@@ -14,6 +14,10 @@ use program::{Compute, Lod, Program, TextureRead, ZERO};
 const GS: &[u8] = include_bytes!(env!("DEADOS_GS"));
 const LAYER_STRIP: &[u8] = include_bytes!(env!("DEADOS_LAYER_STRIP"));
 const LAYER_COLOR: &[u8] = include_bytes!(env!("DEADOS_LAYER_COLOR"));
+const VP_TRIANGLE: &[u8] = include_bytes!(env!("DEADOS_VP_TRIANGLE"));
+const VP_COLOR: &[u8] = include_bytes!(env!("DEADOS_VP_COLOR"));
+const VP_STRIP: &[u8] = include_bytes!(env!("DEADOS_VP_STRIP"));
+const VP_MULTI: &[u8] = include_bytes!(env!("DEADOS_VP_MULTI"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -135,6 +139,10 @@ fn validate_container_and_stage() {
         (GS, 2),
         (LAYER_STRIP, 2),
         (LAYER_COLOR, 0),
+        (VP_TRIANGLE, 2),
+        (VP_COLOR, 0),
+        (VP_STRIP, 2),
+        (VP_MULTI, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1417,9 +1425,8 @@ fn geometry_emit_cut_and_winding() {
 fn layer_indices_come_from_strip_leading_vertices() {
     let gs = Program::parse_for_level(LAYER_STRIP, 2, 0xa000).unwrap();
     let ps = Program::parse_for_level(LAYER_COLOR, 0, 0xa000).unwrap();
-    assert_eq!(gs.layer, Some(2));
-    assert_eq!(ps.layer, gs.layer);
-    assert!(gs.outputs[2] == ps.inputs[2]);
+    assert_eq!(gs.outputs.layer, Some(program::Channel { reg: 2, lane: 0 }));
+    assert!(ps.inputs.links(&gs.outputs));
     let mut cb = ZERO;
     cb[0] = [7, u32::MAX, 0, 0].map(f32::from_bits);
     let mut layers = vec![];
@@ -1434,6 +1441,72 @@ fn layer_indices_come_from_strip_leading_vertices() {
     input[2][0] = f32::from_bits(7);
     let pixels = ps.run_quad(&[input; 4], &ZERO, |_, _| unreachable!());
     assert_eq!(pixels[0][0], [0.875; 4]);
+}
+
+#[test]
+fn viewport_and_layer_share_a_register_without_aliasing() {
+    let gs = Program::parse(VP_STRIP, 2).unwrap();
+    let ps = Program::parse(VP_MULTI, 0).unwrap();
+    assert!(ps.inputs.links(&gs.outputs));
+    assert!(
+        !ps.inputs
+            .links(&Program::parse(LAYER_STRIP, 2).unwrap().outputs)
+    );
+    let layer = gs.outputs.layer.unwrap();
+    let viewport = gs.outputs.viewport.unwrap();
+    assert_eq!(layer, program::Channel { reg: 2, lane: 0 });
+    assert_eq!(viewport, program::Channel { reg: 2, lane: 1 });
+    let mut name = [0; 32];
+    let field = b"SV_VIEWPORTARRAYINDEX";
+    name[..field.len()].copy_from_slice(field);
+    assert_eq!(gs.outputs.stream_field(name, 0), Some((2, 1, 1)));
+    let mut cb = ZERO;
+    cb[0] = [16, 1, 2, 3].map(f32::from_bits);
+    let mut indices = vec![];
+    gs.triangles(&[ZERO; 3], &cb, |v| {
+        indices.push((viewport.read(&v[0]), layer.read(&v[0])));
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(indices, [(16, 2), (1, 3)]);
+    let mut input = [ZERO; 4];
+    viewport.broadcast(&mut input, 16);
+    layer.broadcast(&mut input, 2);
+    for pixel in ps.run_quad(&input, &ZERO, |_, _| unreachable!()) {
+        assert_eq!(pixel[0], [1., 0.125, 0., 1.]);
+    }
+
+    let gs = Program::parse_for_level(VP_TRIANGLE, 2, 0xa000).unwrap();
+    let ps = Program::parse_for_level(VP_COLOR, 0, 0xa000).unwrap();
+    assert!(ps.inputs.links(&gs.outputs));
+    assert!(gs.outputs.layer.is_none());
+    assert_eq!(
+        gs.outputs.viewport,
+        Some(program::Channel { reg: 1, lane: 0 })
+    );
+}
+
+#[test]
+fn reject_overlapping_or_incomplete_primitive_indices() {
+    let signature = [5, 1, 2, 0xd02];
+    let decl = [0x04000067, 0x102022, 2, 5];
+    for bad in [
+        change_word(VP_STRIP, &signature, 3, 0xe01),
+        change_word(VP_STRIP, &signature, 3, 0xc03),
+        change_word(VP_STRIP, &decl, 1, 0x102012),
+        change_word(VP_STRIP, &decl, 3, 4),
+        change_word(VP_STRIP, &[0x102022, 2, 0x20801a], 0, 0x102012),
+    ] {
+        assert!(Program::parse(&bad, 2).is_none());
+    }
+    let decl = [0x04000864, 0x101022, 2, 5];
+    for bad in [
+        change_word(VP_MULTI, &decl, 0, 0x04001064),
+        change_word(VP_MULTI, &decl, 1, 0x101012),
+        change_word(VP_MULTI, &[0x10101a, 2], 0, 0x10102a),
+    ] {
+        assert!(Program::parse(&bad, 0).is_none());
+    }
 }
 
 #[test]

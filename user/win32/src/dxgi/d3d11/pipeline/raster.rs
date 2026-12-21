@@ -82,15 +82,10 @@ pub(super) unsafe fn draw(
         check_samplers(&s.samplers[1], vs.samplers, vs.comparison_samplers)?;
         let attributes = match s.layout.0.as_ref().map(|layout| &layout.payload) {
             Some(Payload::Layout(inputs, attributes)) if *inputs == vs.inputs => attributes,
-            None if vs.inputs.iter().flatten().all(|s| s.system != 0) => &[None; 4],
+            None if vs.inputs.values.iter().flatten().all(|s| s.system != 0) => &[None; 4],
             _ => return None,
         };
-        let links = |a: &Program, b: &Program| {
-            b.inputs
-                .iter()
-                .zip(a.outputs)
-                .all(|(i, o)| i.is_none() || *i == o)
-        };
+        let links = |a: &Program, b: &Program| b.inputs.links(&a.outputs);
         let (gs, stream) = match s.shaders[2].0.as_ref().map(|shader| &shader.payload) {
             None => (None, None),
             Some(Payload::Code(g)) if links(vs, g) => (Some(g), None),
@@ -207,7 +202,7 @@ pub(super) unsafe fn draw(
         let mut raster = if s.output.mask == 0
             || depth_only && !depth_active
             || s.targets.iter().all(|t| t.0.is_null()) && s.depth.0.is_null()
-            || s.viewports.first().is_none()
+            || s.viewports.selected(0).is_none()
         {
             if stream.is_none() {
                 return Some(());
@@ -222,7 +217,7 @@ pub(super) unsafe fn draw(
                 }
                 _ => return None,
             };
-            let viewport = s.viewports.first()?;
+            let viewport = s.viewports.selected(0)?;
             // Recheck the disjoint subresource ranges before obtaining slices.
             for (i, t) in s.targets.iter().enumerate() {
                 if overlaps(t.0, s.depth.0)
@@ -257,8 +252,8 @@ pub(super) unsafe fn draw(
             // FL 10.0 can disable triangle multisampling. At FL 10.1
             // the line mode no longer changes triangle coverage.
             let center = (*vertex_shader.device).level == 0xa000 && rules.multisample == 0;
-            let alpha_coverage =
-                s.output.blend.alpha_to_coverage() && ps.is_some_and(|p| p.outputs[0].is_some());
+            let alpha_coverage = s.output.blend.alpha_to_coverage()
+                && ps.is_some_and(|p| p.outputs.values[0].is_some());
             let mut r = Raster {
                 batch: None,
                 pattern: samples::pattern(desc, center),
@@ -271,9 +266,10 @@ pub(super) unsafe fn draw(
                 targets,
                 viewport,
                 rules,
-                scissor: rules.bounds(&s.scissors, desc),
+                scissor: rules.bounds(&s.scissors, 0, desc),
                 position: last.position,
                 layer: 0,
+                viewport_index: 0,
                 textures: &textures,
                 samplers: &s.samplers[0],
                 depth,
@@ -303,10 +299,21 @@ pub(super) unsafe fn draw(
                     .emitted(writer.primitive(&vertices[..arity]));
             }
             if let Some(raster) = &mut raster {
-                if let Some(reg) = last.layer {
+                if let Some(channel) = last.outputs.viewport {
+                    // Stream output has already captured this primitive.
+                    // An unbound viewport suppresses only rasterization.
+                    let index = channel.read(&vertices[0]);
+                    let Some(viewport) = s.viewports.selected(index) else {
+                        return Some(());
+                    };
+                    raster.viewport_index = index;
+                    raster.viewport = viewport;
+                    raster.scissor = raster.rules.bounds(&s.scissors, index, raster.desc);
+                }
+                if let Some(channel) = last.outputs.layer {
                     // Out-of-range indices select slice zero. The pixel shader
                     // sees the original leading vertex value even after clipping.
-                    let layer = vertices[0][reg][0].to_bits();
+                    let layer = channel.read(&vertices[0]);
                     raster.layer = layer;
                     let slice = if layer < raster.desc.slices { layer } else { 0 };
                     if slice != active_slice {
@@ -411,6 +418,7 @@ struct Raster<'a> {
     scissor: crate::Rect,
     position: usize,
     layer: u32,
+    viewport_index: u32,
     textures: &'a [Option<TextureSource<'a>>; program::GRAPHICS_SLOTS],
     samplers: &'a [Slot<State>; program::SAMPLERS],
     depth: Option<(u32, &'a mut [u32])>,
@@ -573,7 +581,9 @@ impl Raster<'_> {
                 .is_some_and(|(t, _)| srgb(t.format));
         // Vertex-based shortcuts interpolate their inputs. A system index
         // must stay bit-exact and constant across the entire primitive.
-        let interpolated = self.ps.filter(|ps| ps.layer.is_none());
+        let interpolated = self
+            .ps
+            .filter(|ps| ps.inputs.layer.is_none() && ps.inputs.viewport.is_none());
         let direct = interpolated.and_then(|ps| ps.texture_input(&v, &self.pc));
         // The coverage backend returns one value per pixel. A partially
         // covered pixel can have its center outside the triangle.
@@ -752,7 +762,7 @@ impl Raster<'_> {
                     let denom = a + b + c;
                     let mut input = ZERO;
                     for (i, reg) in input.iter_mut().enumerate() {
-                        if ps.inputs[i].is_some() && ps.layer != Some(i) {
+                        if ps.inputs.values[i].is_some() {
                             *reg = core::array::from_fn(|j| {
                                 (v[0][i][j] * a + v[1][i][j] * b + v[2][i][j] * c) / denom
                             });
@@ -776,10 +786,11 @@ impl Raster<'_> {
         covered: [Option<Hit>; 4],
         sampled: impl Fn(usize, usize) -> Option<Vector>,
     ) {
-        if let Some(reg) = ps.layer {
-            for pixel in input.iter_mut() {
-                pixel[reg][0] = f32::from_bits(self.layer);
-            }
+        if let Some(channel) = ps.inputs.layer {
+            channel.broadcast(input, self.layer);
+        }
+        if let Some(channel) = ps.inputs.viewport {
+            channel.broadcast(input, self.viewport_index);
         }
         let results = ps.run_sampled_quad(
             input,
@@ -799,7 +810,7 @@ impl Raster<'_> {
             }
             for (i, slot) in self.targets.iter_mut().enumerate() {
                 if let Some((target, pixels)) = slot
-                    && ps.outputs[i].is_some()
+                    && ps.outputs.values[i].is_some()
                 {
                     let mut color = colors[i];
                     color[3] *= hit.alpha;

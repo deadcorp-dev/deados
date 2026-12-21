@@ -146,6 +146,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         c->GSSetShader(gs,nullptr,0);
         render(d,c,dst,back,cb,1);
         render(d,c,dst,back,cb,4);
+        viewports::draws(d,c,view,dst,back,cb);
         ID3D11Buffer *none=nullptr;
         c->GSSetConstantBuffers(0,1,&none);
         c->GSSetShader(nullptr,nullptr,0);

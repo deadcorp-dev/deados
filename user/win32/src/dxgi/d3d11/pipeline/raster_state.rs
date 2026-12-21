@@ -73,7 +73,7 @@ impl RasterizerDesc {
             .then_some(front)
     }
 
-    pub(super) fn bounds(self, scissors: &Bindings<Rect>, target: TextureDesc) -> Rect {
+    pub(super) fn bounds(self, scissors: &Bindings<Rect>, index: u32, target: TextureDesc) -> Rect {
         let full = Rect {
             left: 0,
             top: 0,
@@ -83,7 +83,7 @@ impl RasterizerDesc {
         if self.scissor == 0 {
             return full;
         }
-        let rect = scissors.first().unwrap_or_default();
+        let rect = scissors.selected(index).unwrap_or_default();
         Rect {
             left: rect.left.max(0),
             top: rect.top.max(0),
@@ -187,9 +187,11 @@ pub(super) struct Bindings<T> {
 }
 
 impl<T: Copy + Default> Bindings<T> {
-    // The supported geometry programs do not emit SV_ViewportArrayIndex.
-    pub(super) fn first(&self) -> Option<T> {
-        (self.count != 0).then_some(self.values[0])
+    pub(super) fn selected(&self, index: u32) -> Option<T> {
+        // Only indices outside the API limit fall back to slot zero.
+        // A slot within the limit but beyond the bound prefix is disabled.
+        let slot = if index < LIMIT as u32 { index } else { 0 };
+        (slot < self.count).then(|| self.values[slot as usize])
     }
 
     unsafe fn read<U: Copy + Into<T>>(count: u32, input: *const U) -> Option<Self> {

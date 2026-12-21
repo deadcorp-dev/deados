@@ -518,7 +518,7 @@ impl Compute {
     pub fn parse_for_level(blob: &[u8], level: u32) -> Result<Self, ComputeError> {
         use ComputeError::{Invalid, Memory};
         let (inputs, outputs, mut stream, _) = container(blob, 5, level).ok_or(Invalid)?;
-        if inputs != [None; 4] || outputs != [None; 4] {
+        if inputs != Default::default() || outputs != Default::default() {
             return Err(Invalid);
         }
         // Count token boundaries first. Include declarations in this upper

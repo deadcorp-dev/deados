@@ -283,6 +283,7 @@ pub(super) unsafe extern "system" fn layout(
             || count as usize
                 != program
                     .inputs
+                    .values
                     .iter()
                     .flatten()
                     .filter(|s| s.system == 0)
@@ -306,7 +307,7 @@ pub(super) unsafe extern "system" fn layout(
                     break;
                 }
             }
-            let Some(reg) = program.inputs.iter().position(|v| {
+            let Some(reg) = program.inputs.values.iter().position(|v| {
                 v.is_some_and(|s| s.system == 0 && s.name == name && s.index == e.index)
             }) else {
                 return ARG;

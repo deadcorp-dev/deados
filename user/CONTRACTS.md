@@ -4956,9 +4956,8 @@ must match in width, height and visible slice count. Multiple outputs
 may use the same resource when their subresources are disjoint.
 
 The geometry shader can select a [render target array slice](../docs/audits/d3d11.md#render-target-array-index)
-per triangle with SV_RenderTargetArrayIndex. This unsigned scalar uses
-the x component of a separate register. The leading vertex selects the
-same relative slice in each color and depth view. An absent or out-of-range
+per triangle with SV_RenderTargetArrayIndex. The leading vertex selects
+the same relative slice in each color and depth view. An absent or out-of-range
 index selects the first visible slice. When a pixel shader reads the
 index from the geometry shader, it receives the original value unchanged
 across the primitive.
@@ -5030,12 +5029,22 @@ blending. Intermediate values use a 4 by 4 spatial dither.
 The context stores up to 16 viewports and 16 scissor rectangles.
 Each setter replaces its array as a unit. At feature levels 10_0 and
 10_1 viewport origins and dimensions truncate toward zero. Negative
-origins are allowed. The supported shaders use index zero. With no
-viewport, or with scissoring enabled and no rectangle, no samples pass.
+origins are allowed. With no viewport, or with scissoring enabled and
+no rectangle, no samples pass.
 Scissors exclude the right and bottom edges. A null output array
 queries the count. Otherwise getters copy the available prefix, return
 its length and zero any remaining entries within the 16-slot limit.
 `ClearState` unbinds the rasterizer object and clears both arrays.
+
+The leading vertex of a geometry shader triangle can select a
+[viewport and scissor](../docs/audits/d3d11.md#viewport-array-index)
+with SV_ViewportArrayIndex. Its unsigned value selects the same slot
+in both arrays, including the viewport's depth range. An omitted index
+or a value of 16 or greater selects slot zero. An unbound slot within
+the 16-slot limit stays disabled. The pixel shader sees the original
+index with constant interpolation. The viewport and render target
+indices may occupy separate components of one register. Stream output
+addresses each scalar by semantic and component zero.
 
 The device supports homogeneous clipping, perspective interpolation
 and up to four matching color targets with

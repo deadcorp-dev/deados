@@ -72,12 +72,13 @@ impl Declaration {
                     break;
                 }
             }
-            let reg = signature
-                .iter()
-                .position(|v| v.is_some_and(|s| s.name == name && s.index == entry.index))?;
+            let (reg, first, width) = signature.stream_field(name, entry.index)?;
+            if entry.start + entry.count > width {
+                return None;
+            }
             for k in 0..entry.count {
-                let lane = entry.start + k;
-                if signature[reg]?.mask() & (1 << lane) == 0 || used[reg] & (1 << lane) != 0 {
+                let lane = first + entry.start + k;
+                if used[reg] & (1 << lane) != 0 {
                     return None;
                 }
                 used[reg] |= 1 << lane;

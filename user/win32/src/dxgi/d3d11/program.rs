@@ -205,18 +205,90 @@ pub(super) struct Semantic {
     pub index: u32,
     pub system: u32,
 }
-pub(super) type Signature = [Option<Semantic>; 4];
 
 const TARGET_INDEX: u32 = 4;
+const VIEWPORT_INDEX: u32 = 5;
 const VERTEX_ID: u32 = 6;
 const INSTANCE_ID: u32 = 8;
+const TARGET_NAME: &[u8] = b"SV_RENDERTARGETARRAYINDEX";
+const VIEWPORT_NAME: &[u8] = b"SV_VIEWPORTARRAYINDEX";
 
-impl Semantic {
-    pub(super) fn mask(self) -> u8 {
-        match self.system {
-            TARGET_INDEX | VERTEX_ID | INSTANCE_ID => 1,
-            _ => 15,
+// FXC can pack the two scalar system values in one register. Their
+// components stay independent for linkage, declarations and stream output.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Channel {
+    pub reg: u8,
+    pub lane: u8,
+}
+
+impl Channel {
+    fn mask(self) -> u8 {
+        1 << self.lane
+    }
+
+    pub(super) fn read(self, vertex: &Registers) -> u32 {
+        vertex[self.reg as usize][self.lane as usize].to_bits()
+    }
+
+    pub(super) fn broadcast(self, pixels: &mut [Registers; 4], value: u32) {
+        for pixel in pixels {
+            pixel[self.reg as usize][self.lane as usize] = f32::from_bits(value);
         }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Signature {
+    pub values: [Option<Semantic>; 4],
+    pub layer: Option<Channel>,
+    pub viewport: Option<Channel>,
+}
+
+impl Signature {
+    pub(super) fn links(&self, outputs: &Self) -> bool {
+        (self.layer.is_none() || self.layer == outputs.layer)
+            && (self.viewport.is_none() || self.viewport == outputs.viewport)
+            && self
+                .values
+                .iter()
+                .zip(outputs.values)
+                .all(|(i, o)| i.is_none() || *i == o)
+    }
+
+    fn masks(&self) -> [u8; 4] {
+        let mut masks = self.values.map(|s| if s.is_some() { 15 } else { 0 });
+        for c in [self.layer, self.viewport].into_iter().flatten() {
+            masks[c.reg as usize] |= c.mask();
+        }
+        masks
+    }
+
+    fn index_mask(&self, reg: usize, system: u32) -> Option<u8> {
+        let c = match system {
+            TARGET_INDEX => self.layer?,
+            VIEWPORT_INDEX => self.viewport?,
+            _ => return None,
+        };
+        (reg == c.reg as usize).then_some(c.mask())
+    }
+
+    // Stream-output components are relative to the named semantic.
+    pub(super) fn stream_field(&self, name: [u8; 32], index: u32) -> Option<(usize, u8, u8)> {
+        if index == 0 {
+            let channel = match name.split(|b| *b == 0).next()? {
+                TARGET_NAME => self.layer,
+                VIEWPORT_NAME => self.viewport,
+                _ => None,
+            };
+            if let Some(c) = channel {
+                return Some((c.reg as usize, c.lane, 1));
+            }
+        }
+        let reg = self
+            .values
+            .iter()
+            .position(|v| v.is_some_and(|s| s.name == name && s.index == index))?;
+        Some((reg, 0, 4))
     }
 }
 
@@ -256,8 +328,6 @@ pub(super) struct Program {
     pub inputs: Signature,
     pub outputs: Signature,
     pub position: usize,
-    // Scalar GS output or constant-interpolated PS input register.
-    pub layer: Option<usize>,
     pub constants: usize,
     pub buffers: u128,
     pub textures: u128,
@@ -276,9 +346,11 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
-    let mut result = [None; 4];
+    let mut result = Signature::default();
+    let mut occupied = [0u8; 4];
     let count = word(data, 0)? as usize;
-    if count > 4 || word(data, 4)? != 8 {
+    // At most one extra record can share a register in this profile.
+    if count > occupied.len() + 1 || word(data, 4)? != 8 {
         return None;
     }
     for i in 0..count {
@@ -301,29 +373,51 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             system: word(data, start + 8)?,
         };
         let component = word(data, start + 12)?;
-        let mask = word(data, start + 20)? & 255;
-        if mask != u32::from(sem.mask()) {
-            return None;
-        }
-        if mask == 1 {
-            let expected: &[u8] = match (stage, input, sem.system) {
-                (1, true, VERTEX_ID) => b"SV_VERTEXID",
-                (1, true, INSTANCE_ID) => b"SV_INSTANCEID",
-                (2, false, TARGET_INDEX) | (0, true, TARGET_INDEX) => b"SV_RENDERTARGETARRAYINDEX",
-                _ => return None,
-            };
-            if component != 1 || sem.index != 0 || &name[..len] != expected {
+        let reg = word(data, start + 16)? as usize;
+        let used = occupied.get_mut(reg)?;
+        let mask = (word(data, start + 20)? & 255) as u8;
+        let scalar: Option<&[u8]> = match (stage, input, sem.system) {
+            (1, true, VERTEX_ID) => Some(b"SV_VERTEXID"),
+            (1, true, INSTANCE_ID) => Some(b"SV_INSTANCEID"),
+            (2, false, TARGET_INDEX) | (0, true, TARGET_INDEX) => Some(TARGET_NAME),
+            (2, false, VIEWPORT_INDEX) | (0, true, VIEWPORT_INDEX) => Some(VIEWPORT_NAME),
+            (_, _, TARGET_INDEX | VIEWPORT_INDEX | VERTEX_ID | INSTANCE_ID) => return None,
+            _ => None,
+        };
+        if let Some(expected) = scalar {
+            if component != 1
+                || sem.index != 0
+                || &name[..len] != expected
+                || mask > 8
+                || !mask.is_power_of_two()
+            {
                 return None;
             }
-        } else if component != 3 || stage == 1 && input && sem.system != 0 {
+        } else if component != 3 || mask != 15 || stage == 1 && input && sem.system != 0 {
             return None;
         }
-        if result.contains(&Some(sem)) {
+        if *used & mask != 0 {
             return None;
         }
-        let slot = result.get_mut(word(data, start + 16)? as usize)?;
-        if slot.replace(sem).is_some() {
-            return None;
+        *used |= mask;
+        if matches!(sem.system, TARGET_INDEX | VIEWPORT_INDEX) {
+            let c = Channel {
+                reg: reg as u8,
+                lane: mask.trailing_zeros() as u8,
+            };
+            let index = if sem.system == TARGET_INDEX {
+                &mut result.layer
+            } else {
+                &mut result.viewport
+            };
+            if index.replace(c).is_some() {
+                return None;
+            }
+        } else {
+            if mask != 1 && mask != 15 || result.values.contains(&Some(sem)) {
+                return None;
+            }
+            result.values[reg] = Some(sem);
         }
     }
     Some(result)
@@ -449,13 +543,14 @@ impl Program {
         if stage != 0 {
             program.position = program
                 .outputs
+                .values
                 .iter()
                 .position(|s| s.is_some_and(|s| s.system == 1))?;
         } else {
-            if program.outputs.iter().all(Option::is_none) {
+            if program.outputs.values.iter().all(Option::is_none) {
                 return None;
             }
-            for (reg, entry) in program.outputs.iter().enumerate() {
+            for (reg, entry) in program.outputs.values.iter().enumerate() {
                 if let Some(s) = entry {
                     if s.name.split(|b| *b == 0).next()? != b"SV_TARGET"
                         || s.index != reg as u32
@@ -469,9 +564,9 @@ impl Program {
 
         let mut input = [0u8; 4];
         let mut literals = 0;
-        let mut output = [false; 4];
+        let mut output = [0u8; 4];
         let mut written = [0u8; 4];
-        let required = program.outputs.map(|s| s.map_or(0, Semantic::mask));
+        let required = program.outputs.masks();
         let mut temps = 0;
         let mut initialized = [0u8; 4];
         loop {
@@ -583,7 +678,7 @@ impl Program {
                     } else {
                         0
                     };
-                    if input[r] != 0 || program.inputs[r]?.system != system {
+                    if input[r] != 0 || program.inputs.values[r]?.system != system {
                         return None;
                     }
                     input[r] = 15;
@@ -607,7 +702,7 @@ impl Program {
                     let r = args.register()?;
                     let system = args.next()?;
                     if !matches!(system, VERTEX_ID | INSTANCE_ID)
-                        || program.inputs[r]?.system != system
+                        || program.inputs.values[r]?.system != system
                         || input[r] != 0
                     {
                         return None;
@@ -623,40 +718,37 @@ impl Program {
                         return None;
                     }
                     let r = args.register()?;
-                    if program.inputs[r]?.system != 0 || input[r] != 0 {
+                    if program.inputs.values[r]?.system != 0 || input[r] != 0 {
                         return None;
                     }
                     input[r] = ((operand >> 4) & 15) as u8;
                 }
                 100 if stage == 0 && flags == 1 => {
-                    // dcl_input_ps_siv constant vN.x, renderTargetArrayIndex
-                    if args.next()? != 0x101012 {
-                        return None;
-                    }
+                    // dcl_input_ps_siv constant vN.component, system value
+                    let operand = args.next()?;
                     let r = args.register()?;
-                    if args.next()? != TARGET_INDEX
-                        || program.inputs[r]?.system != TARGET_INDEX
-                        || input[r] != 0
-                    {
+                    let mask = program.inputs.index_mask(r, args.next()?)?;
+                    if operand != (0x101002 | (u32::from(mask) << 4)) || input[r] & mask != 0 {
                         return None;
                     }
-                    input[r] = 1;
-                    program.layer = Some(r);
+                    input[r] |= mask;
                 }
                 101 | 103 => {
                     let operand = args.next()?;
                     let r = args.register()?;
                     let system = if opcode == 103 { args.next()? } else { 0 };
-                    if output[r] || program.outputs[r]?.system != system {
+                    let mask = match system {
+                        0 if opcode == 101 && program.outputs.values[r]?.system == 0 => 15,
+                        1 if stage != 0 && r == program.position => 15,
+                        TARGET_INDEX | VIEWPORT_INDEX if geometry => {
+                            program.outputs.index_mask(r, system)?
+                        }
+                        _ => return None,
+                    };
+                    if operand != (0x102002 | (u32::from(mask) << 4)) || output[r] & mask != 0 {
                         return None;
                     }
-                    match (operand, system) {
-                        (0x1020f2, 0) if opcode == 101 => {}
-                        (0x1020f2, 1) if stage != 0 && r == program.position => {}
-                        (0x102012, TARGET_INDEX) if geometry => program.layer = Some(r),
-                        _ => return None,
-                    }
-                    output[r] = true;
+                    output[r] |= mask;
                 }
                 62 => {
                     // RET must terminate a straight-line program.
@@ -667,6 +759,7 @@ impl Program {
                         || vertex
                             && program
                                 .inputs
+                                .values
                                 .iter()
                                 .zip(input)
                                 .any(|(s, mask)| s.is_some_and(|s| s.system != 0) && mask != 1)
@@ -695,12 +788,12 @@ impl Program {
                         // Pixel and vertex programs can assemble one
                         // output across several writes. RET checks the
                         // union of the masks against the declaration.
-                        0x102002 if output[r] => true,
+                        0x102002 if output[r] & mask == mask => true,
                         0x100002 if r < temps => false,
                         _ => return None,
                     };
-                    let declared = if to_output { required[r] } else { 15 };
-                    if geometry && mask != declared {
+                    if geometry && mask != 15 && (!to_output || program.outputs.values[r].is_some())
+                    {
                         return None;
                     }
                     let instr = program.code.get_mut(program.length)?;
@@ -962,7 +1055,7 @@ impl Program {
 
     pub fn vertex_inputs(&self, vertex: u32, instance: u32) -> Registers {
         let mut input = ZERO;
-        for (reg, semantic) in input.iter_mut().zip(&self.inputs) {
+        for (reg, semantic) in input.iter_mut().zip(&self.inputs.values) {
             reg[0] = match semantic.map(|s| s.system) {
                 Some(VERTEX_ID) => f32::from_bits(vertex),
                 Some(INSTANCE_ID) => f32::from_bits(instance),
@@ -1024,7 +1117,7 @@ impl Program {
     /// the pre-write register until all sources have been read.
     pub fn pixel_expression(&self, constants: &Registers) -> Option<deados_softgl::PixelExpr> {
         use deados_softgl::{PixelExpr, PixelOp};
-        if self.outputs[1..].iter().any(Option::is_some) {
+        if self.outputs.values[1..].iter().any(Option::is_some) {
             return None;
         }
         let mut temps: [Option<PixelExpr>; 4] = [None; 4];
@@ -1078,7 +1171,7 @@ impl Program {
         };
         if sample.mask != 15
             || sample.resource_swizzle != 0xe4
-            || self.outputs[1..].iter().any(Option::is_some)
+            || self.outputs.values[1..].iter().any(Option::is_some)
         {
             return None;
         }
@@ -1119,7 +1212,7 @@ impl Program {
         if !op.output
             || op.index != 0
             || op.mask != 15
-            || self.outputs[1..].iter().any(Option::is_some)
+            || self.outputs.values[1..].iter().any(Option::is_some)
         {
             return None;
         }

@@ -101,6 +101,58 @@ Targets layered(Varyings input) {
     return result;
 }
 
+struct ViewportVertex {
+    float4 position : SV_Position;
+    uint vp : SV_ViewportArrayIndex;
+};
+
+[maxvertexcount(3)]
+void viewportTriangle(triangle Varyings v[3], inout TriangleStream<ViewportVertex> stream) {
+    ViewportVertex o;
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        o.position = v[i].position;
+        o.vp = asuint(scale.x);
+        stream.Append(o);
+    }
+}
+
+float4 viewportColor(ViewportVertex v) : SV_Target {
+    return float4(float(v.vp), 0, 0, 16) / 16;
+}
+
+struct MultiViewVertex {
+    float4 position : SV_Position;
+    float4 color : COLOR0;
+    uint layer : SV_RenderTargetArrayIndex;
+    uint vp : SV_ViewportArrayIndex;
+};
+
+[maxvertexcount(4)]
+void viewportStrip(triangle Varyings v[3], inout TriangleStream<MultiViewVertex> stream) {
+    MultiViewVertex o;
+    o.color = v[0].color;
+    o.position = v[0].position;
+    o.layer = asuint(scale.z);
+    o.vp = asuint(scale.x);
+    stream.Append(o);
+    o.position = v[1].position;
+    o.layer = asuint(scale.w);
+    o.vp = asuint(scale.y);
+    stream.Append(o);
+    o.position = v[2].position;
+    o.layer = 0;
+    o.vp = 0;
+    stream.Append(o);
+    o.position = v[1].position + offset;
+    o.layer = 0;
+    o.vp = 0;
+    stream.Append(o);
+}
+
+float4 multiViewColor(MultiViewVertex v) : SV_Target {
+    return float4(float(v.vp), float(v.layer), 0, 16) / 16;
+}
+
 struct LayerVertex {
     float4 position : SV_Position;
     float4 color : COLOR0;

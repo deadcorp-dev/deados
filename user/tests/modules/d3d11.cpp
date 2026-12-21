@@ -154,6 +154,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_samples.h"
 #include "d3d11_shadow.h"
 #include "d3d11_cascades.h"
+#include "d3d11_viewports.h"
 #include "d3d11_layers.h"
 #include "d3d11_stages.h"
 #include "d3d11_raw.h"
