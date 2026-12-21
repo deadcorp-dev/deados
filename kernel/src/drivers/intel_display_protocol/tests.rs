@@ -74,6 +74,9 @@ fn firmware() -> Layout {
 // next vertical blank. Readback uses the latched image in this model.
 struct Model {
     pipe: u32,
+    pwm: Cell<u32>,
+    period: Cell<u32>,
+    duty: Cell<u32>,
     active: Cell<Image>,
     pending: Cell<Image>,
     armed: Cell<u8>,
@@ -95,6 +98,9 @@ impl Model {
         };
         Self {
             pipe,
+            pwm: Cell::new(ENABLE),
+            period: Cell::new(648 << 16),
+            duty: Cell::new(324),
             active: Cell::new(boot),
             pending: Cell::new(boot),
             armed: Cell::new(0),
@@ -150,6 +156,10 @@ impl Registers for &Model {
         }
         let a = self.active.get();
         for (addr, value) in [
+            (CPU_PWM, ENABLE | ((p >> 12) << 29)),
+            (CPU_DUTY, self.duty.get()),
+            (PCH_PWM, self.pwm.get()),
+            (PCH_PERIOD_DUTY, self.period.get()),
             (LVDS, ENABLE | ((p >> 12) << 29)),
             (PIPE + p, RUNNING),
             (0x41000, ENABLE),
@@ -169,6 +179,17 @@ impl Registers for &Model {
         0
     }
     fn write(&mut self, reg: u32, v: u32) {
+        if reg == CPU_DUTY || reg == PCH_PERIOD_DUTY {
+            self.writes.set(self.writes.get() + 1);
+            if !self.discard.replace(false) {
+                if reg == CPU_DUTY {
+                    self.duty.set(v);
+                } else {
+                    self.period.set(v);
+                }
+            }
+            return;
+        }
         assert!((1..160).contains(&self.line.get()));
         self.writes.set(self.writes.get() + 1);
         let mut a = self.pending.get();
@@ -190,6 +211,57 @@ impl Registers for &Model {
             panic!("unexpected register {reg:x}");
         }
         self.pending.set(a);
+    }
+}
+
+#[test]
+fn brightness_changes_only_the_active_duty_and_stops_with_the_head() {
+    for pipe in [0, 0x1000] {
+        let m = Model::new(pipe);
+        let mut h = Head::start(m.probe().unwrap(), firmware()).unwrap();
+        assert_eq!(h.brightness(None), Some(50));
+        assert_eq!(m.writes.get(), 0);
+        assert_eq!(h.brightness(Some(true)), Some(55));
+        assert_eq!(m.duty.get(), 356);
+        assert_eq!(m.period.get(), 648 << 16);
+        m.discard.set(true);
+        assert_eq!(h.brightness(Some(true)), None);
+        assert_eq!(h.brightness(None), Some(55));
+        assert!(h.switch(PANEL));
+        for _ in 0..22 {
+            h.brightness(Some(false)).unwrap();
+        }
+        assert_eq!(h.brightness(None), Some(5));
+        assert_eq!(m.duty.get(), 32);
+        for _ in 0..22 {
+            h.brightness(Some(true)).unwrap();
+        }
+        assert_eq!(m.duty.get(), 648);
+        m.pwm.set(ENABLE | 1 << 30);
+        m.period.set(648 << 16 | 324);
+        assert_eq!(h.brightness(Some(false)), Some(45));
+        assert_eq!(m.period.get(), 648 << 16 | 292);
+        assert_eq!(m.duty.get(), 648);
+        assert!(h.stop());
+        assert_eq!(h.brightness(Some(false)), None);
+    }
+}
+
+#[test]
+fn brightness_refuses_invalid_or_inactive_pwm() {
+    for bad in [
+        (PCH_PWM, 0),
+        (PCH_PWM, ENABLE | 1 << 29),
+        (CPU_PWM, ENABLE | 1 << 25),
+        (CPU_PWM, ENABLE | 1 << 29),
+        (CPU_DUTY, 0),
+        (CPU_DUTY, 649),
+        (PCH_PERIOD_DUTY, 0),
+    ] {
+        let mut m = Model::new(0);
+        m.reject = Some(bad);
+        assert_eq!(m.probe().unwrap().brightness(Some(true)), None);
+        assert_eq!(m.writes.get(), 0);
     }
 }
 

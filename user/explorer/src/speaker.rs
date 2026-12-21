@@ -3,8 +3,31 @@ use win32::*;
 
 pub mod panel;
 
-fn state() -> usize {
+pub(super) fn state() -> usize {
     unsafe { shell32::SHDesktopService(shell32::HOST_AUDIO, 0, 0) }
+}
+
+pub(super) fn hotkey(window: Handle, id: usize) {
+    let before = state();
+    if before == 0 {
+        return;
+    }
+    let level = (before & 255).saturating_sub(1);
+    let (op, value) = match id {
+        6 => (1, 0),
+        7 => (2, level.saturating_sub(5)),
+        8 => (2, (level + 5).min(100)),
+        _ => return,
+    };
+    let result = unsafe { shell32::SHDesktopService(shell32::HOST_AUDIO, op, value as isize) };
+    if result != 0 {
+        if result & 256 != 0 {
+            crate::show_level(window, "Muted", None);
+        } else {
+            crate::show_level(window, "Volume", Some(((result & 255) - 1) as u8));
+        }
+        panel::refresh();
+    }
 }
 
 pub fn toggle() {

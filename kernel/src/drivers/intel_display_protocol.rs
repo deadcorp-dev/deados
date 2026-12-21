@@ -1,6 +1,6 @@
 //! Sandy Bridge display-only miniport. Reuse an already running LVDS link.
 //! Intel SNB PRM vol. 3 pt. 2, pp. 10, 99, 125-128, 137-139 and 167-173.
-//! Only the source size can change live, with the panel fitter enabled.
+//! Source size uses the panel fitter. Backlight changes only the active duty.
 use crate::graphics::{
     adapter::{Adapter, BasicDisplay, Kind, Miniport},
     intel_blt::scratch::Survey,
@@ -13,6 +13,11 @@ pub const BYTES: u64 = STRIDE as u64 * PANEL.1 as u64;
 const ENABLE: u32 = 1 << 31;
 const RUNNING: u32 = 3 << 30;
 const LVDS: u32 = 0xe1180;
+// SNB PRM vol. 3 part 2 pp. 56-57 and part 3 pp. 54-55.
+const CPU_PWM: u32 = 0x48250;
+const CPU_DUTY: u32 = 0x48254;
+const PCH_PWM: u32 = 0xc8250;
+const PCH_PERIOD_DUTY: u32 = 0xc8254;
 const GTT: u32 = 0x200000;
 const HTOTAL: u32 = 0x60000;
 const VTOTAL: u32 = 0x6000c;
@@ -218,6 +223,36 @@ impl<R: Registers> Panel<R> {
         self.regs.read(0x44040) & (1 << (self.pipe >> 12)) != 0
     }
 
+    fn backlight(&self) -> Option<(u32, u32, u32)> {
+        if self.confirmed.is_none()
+            || lvds(&self.regs) != Some(self.pipe)
+            || self.regs.read(PIPE + self.pipe) & RUNNING != RUNNING
+            || self.fault()
+        {
+            return None;
+        }
+        let control = self.regs.read(PCH_PWM);
+        let timing = self.regs.read(PCH_PERIOD_DUTY);
+        let period = timing >> 16;
+        // The 161C uses active-high PWM. Leave polarity, enable, pipe
+        // selection, period and the choice of CPU/PCH control untouched.
+        if control & (ENABLE | 1 << 29) != ENABLE || period < 100 {
+            return None;
+        }
+        let (register, value) = if control & (1 << 30) != 0 {
+            (PCH_PERIOD_DUTY, timing)
+        } else {
+            let cpu = self.regs.read(CPU_PWM);
+            if cpu & (ENABLE | 1 << 29 | 1 << 25) != ENABLE | ((self.pipe >> 12) << 29) {
+                return None;
+            }
+            (CPU_DUTY, self.regs.read(CPU_DUTY))
+        };
+        (1..=period)
+            .contains(&(value & 0xffff))
+            .then_some((register, value, period))
+    }
+
     fn wait(&self, lines: core::ops::Range<u32>) -> bool {
         let start = self.regs.ticks();
         for _ in 0..2_000_000 {
@@ -275,6 +310,25 @@ impl<R: Registers> Panel<R> {
 }
 
 impl<R: Registers> Miniport for Panel<R> {
+    fn brightness(&mut self, brighter: Option<bool>) -> Option<u8> {
+        let (reg, before, period) = self.backlight()?;
+        let percent = |value: u32| (((value & 0xffff) * 100 + period / 2) / period) as u8;
+        let old = percent(before);
+        let next = match brighter {
+            Some(true) if old < 100 => (old + 5).min(100),
+            Some(false) if old > 5 => (old - 5).max(5),
+            _ => return Some(old),
+        };
+        let duty = (u32::from(next) * period + 50) / 100;
+        let value = (before & 0xffff_0000) | duty;
+        // Both registers require a full dword write. Do not overwrite
+        // firmware changes or claim a level the panel did not latch.
+        if self.backlight()? != (reg, before, period) {
+            return None;
+        }
+        self.regs.write(reg, value);
+        (self.backlight()? == (reg, value, period)).then_some(percent(value))
+    }
     fn adapter(&self) -> Adapter {
         Adapter {
             kind: Kind::IntelGen6,

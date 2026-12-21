@@ -20,6 +20,9 @@ const PLACEMENT: i32 = 105;
 const COLOR: i32 = 107;
 const MODE: i32 = 123;
 const ADVANCED: i32 = 127;
+const BRIGHTNESS: i32 = 128;
+const DIMMER: i32 = 131;
+const BRIGHTER: i32 = 132;
 const APPLY: i32 = 130;
 const BACKGROUND: [i32; 7] = [101, 102, 103, 104, 105, 106, 107];
 const SCREENSAVER: [i32; 1] = [110];
@@ -39,6 +42,32 @@ struct State {
     page: usize,
     dirty: bool,
     busy: bool,
+    brightness: Option<u8>,
+}
+
+pub fn brightness(step: Option<bool>) -> Option<u8> {
+    let command = match step {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    match unsafe { shell32::SHDesktopService(shell32::HOST_BRIGHTNESS, command, 0) } {
+        n @ 1..=101 => Some((n - 1) as u8),
+        _ => None,
+    }
+}
+
+unsafe fn show_brightness(w: Handle, value: Option<u8>) {
+    unsafe {
+        for id in [BRIGHTNESS, DIMMER, BRIGHTER] {
+            ShowWindow(GetDlgItem(w, id), if value.is_some() { 5 } else { 0 });
+        }
+        if let Some(percent) = value {
+            text(w, BRIGHTNESS, &format!("Brightness: {percent}%"));
+            EnableWindow(GetDlgItem(w, DIMMER), i32::from(percent > 5));
+            EnableWindow(GetDlgItem(w, BRIGHTER), i32::from(percent < 100));
+        }
+    }
 }
 
 fn current_mode() -> Option<DevModeW> {
@@ -550,6 +579,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
             }
             EnableWindow(GetDlgItem(w, MODE), i32::from(s.modes.len() > 1));
             EnableWindow(GetDlgItem(w, ADVANCED), 1);
+            show_brightness(w, None);
             show_page(w, 0);
             update(w, s);
             return 1;
@@ -570,14 +600,40 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                     if (0..4).contains(&page) {
                         (*raw).page = page as usize;
                         show_page(w, page as usize);
+                        (*raw).brightness = if page == 3 { brightness(None) } else { None };
+                        show_brightness(w, (*raw).brightness);
+                        if (*raw).brightness.is_some() {
+                            SetTimer(w, 1, 350, None);
+                        } else {
+                            KillTimer(w, 1);
+                        }
                     }
                 }
                 0
+            }
+            WM_TIMER if wp == 1 && (*raw).page == 3 => {
+                let value = brightness(None);
+                if (*raw).brightness != value {
+                    (*raw).brightness = value;
+                    show_brightness(w, value);
+                }
+                1
             }
             WM_COMMAND if !(*raw).busy => {
                 let id = wp as u16 as i32;
                 let code = (wp >> 16) as u16;
                 match id {
+                    DIMMER | BRIGHTER if code == 0 && (*raw).page == 3 => {
+                        // Like the hardware keys, these take effect immediately.
+                        // They are independent of pending resolution changes.
+                        if let Some(level) = brightness(Some(id == BRIGHTER)) {
+                            (*raw).brightness = Some(level);
+                            show_brightness(w, Some(level));
+                        } else {
+                            message(w, "The panel did not confirm the brightness change.");
+                        }
+                        return 1;
+                    }
                     ADVANCED if code == 0 && (*raw).page == 3 => {
                         (*raw).busy = true;
                         advanced(w);
@@ -666,6 +722,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 1
             }
             WM_DESTROY => {
+                KillTimer(w, 1);
                 gui::release_caption_icon(w);
                 0
             }
@@ -696,6 +753,7 @@ pub fn ask() {
             page: 0,
             dirty: false,
             busy: false,
+            brightness: None,
         };
         if state.modes.is_empty()
             || InitCommonControlsEx(&InitCommonControls {

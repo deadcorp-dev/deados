@@ -68,11 +68,14 @@ BEGIN
     CONTROL "Change the desktop color on the Background tab.", 112, "Static", 0x40000080, 14, 52, 228, 12
     CONTROL "Display:", 120, "Static", 0x40000080, 13, 112, 230, 10
     CONTROL "", 121, "Static", 0x40000080, 13, 124, 230, 10
-    GROUPBOX "Screen resolution", 122, 13, 145, 133, 55
     CONTROL "", 123, "ComboBox", 0x40210003, 22, 160, 114, 164
     CONTROL "", 124, "Static", 0x40000081, 22, 181, 114, 10
-    GROUPBOX "Colors", 125, 153, 145, 90, 55
     CONTROL "True Color (32 Bit)", 126, "Static", 0x40000080, 160, 162, 79, 10
+    GROUPBOX "Screen resolution", 122, 13, 145, 133, 55
+    GROUPBOX "Colors", 125, 153, 145, 90, 55
+    CONTROL "", 128, "Static", 0x40000080, 13, 210, 77, 11
+    PUSHBUTTON "&Dimmer", 131, 92, 207, 42, 14
+    PUSHBUTTON "&Brighter", 132, 138, 207, 42, 14
     PUSHBUTTON "Advanced...", 127, 187, 207, 56, 14, 0x08000000
     DEFPUSHBUTTON "OK", 1, 92, 232, 50, 14
     PUSHBUTTON "Cancel", 2, 147, 232, 50, 14

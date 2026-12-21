@@ -76,6 +76,10 @@ impl Registry {
 
 pub trait Miniport {
     fn adapter(&self) -> Adapter;
+    /// Read or step an owned panel backlight, returning its confirmed percent.
+    fn brightness(&mut self, _step: Option<bool>) -> Option<u8> {
+        None
+    }
     fn mode(&self, index: usize) -> Option<Layout>;
     /// The desktop can live in RAM at a different size from scanout.
     fn target(&self, source: Layout) -> Layout {
@@ -332,6 +336,11 @@ impl<M: Miniport> Head<M> {
 
     pub fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    pub fn brightness(&mut self, brighter: Option<bool>) -> Option<u8> {
+        self.registry.path?;
+        self.port.brightness(brighter)
     }
 
     pub fn current(&self) -> Layout {

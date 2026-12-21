@@ -23,6 +23,16 @@ pub struct KeyEvent {
     pub character: Option<u16>,
     pub modifiers: Modifiers,
 }
+impl KeyEvent {
+    /// HP 161C i8042 translated set 1. Fn is consumed by the keyboard.
+    pub fn elitebook_brightness(self) -> Option<bool> {
+        match (self.extended, self.scan) {
+            (true, 0x12) => Some(false),
+            (true, 0x17) => Some(true),
+            _ => None,
+        }
+    }
+}
 #[derive(Debug, Default)]
 pub(super) struct Decoder {
     modifiers: Modifiers,
@@ -86,6 +96,9 @@ impl Decoder {
             } as u16;
         }
         if let Some(key) = match scan {
+            0x20 if extended => Some(0xad), // VK_VOLUME_MUTE
+            0x2e if extended => Some(0xae), // VK_VOLUME_DOWN
+            0x30 if extended => Some(0xaf), // VK_VOLUME_UP
             1 => Some(0x1b),
             0x0e => Some(8),
             0x0f => Some(9),
@@ -198,6 +211,33 @@ fn character(scan: u8, shift: bool) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn elitebook_keys_require_extended_scans_and_preserve_plain_keys() {
+        let mut d = Decoder::default();
+        for (code, vk, level) in [
+            (0x12, 0, Some(false)),
+            (0x17, 0, Some(true)),
+            (0x20, 0xad, None),
+            (0x2e, 0xae, None),
+            (0x30, 0xaf, None),
+        ] {
+            for byte in [code, code | 0x80] {
+                assert_eq!(d.feed(0xe0), None);
+                let key = d.feed(byte).unwrap();
+                assert_eq!(key.pressed, byte == code);
+                assert_eq!(key.elitebook_brightness(), level);
+                assert_eq!(key.virtual_key, vk);
+                assert_eq!(key.character, None);
+            }
+            assert!(d.feed(code).unwrap().character.is_some());
+        }
+        for (scan, vk) in [(0x43, 0x78), (0x44, 0x79)] {
+            let key = d.feed(scan).unwrap();
+            assert_eq!(key.virtual_key, vk);
+            assert_eq!(key.elitebook_brightness(), None);
+        }
+    }
+
     #[test]
     fn keypad_divide_is_distinct_from_the_oem_slash() {
         let mut d = Decoder::default();

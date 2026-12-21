@@ -3565,6 +3565,12 @@ preferences are saved to the default user's local data directory when a
 writable volume is available. Screen saver and theme changes are not yet
 implemented.
 
+On a [supported Intel panel](../docs/HARDWARE.md#desktop-display),
+Settings also shows the current brightness. Dimmer, Brighter and the
+brightness keys adjust the active backlight immediately, independently
+of Apply and Cancel. The registered shell uses a private desktop service
+to read and step the level. It hides the controls when no level is available.
+
 USER32 enumerates the single active adapter and monitor with
 EnumDisplayDevicesW (flags zero). EnumDisplayMonitors supports a null
 device context, optional clipping and early callback termination.

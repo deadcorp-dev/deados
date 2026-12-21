@@ -3247,13 +3247,23 @@ impl World {
         // per scheduler turn so continuous motion cannot starve the desktop.
         for _ in 0..64 {
             let now = self.clock.milliseconds();
-            let Some(event) = self.input.as_mut().and_then(Controller::next)
+            let onboard = self.input.as_mut().and_then(Controller::next);
+            let Some(event) = onboard
                 .or_else(|| self.devices.usb.as_mut().and_then(|(_, usb)| usb.controller().next(now)))
                 .or_else(|| self.devices.ehci.iter_mut().flatten().find_map(|(_, hc)| hc.controller().next(now)))
             else {
                 return true;
             };
             self.power.user_activity(self.clock.milliseconds());
+            if self.devices.elitebook_lpc
+                && let Some(deados_kernel::drivers::input::Event::Key(key)) = onboard
+                && let Some(brighter) = key.elitebook_brightness()
+            {
+                if key.pressed && let Some(level) = self.display.brightness(Some(brighter)) {
+                    self.gui.brightness_changed(level);
+                }
+                continue;
+            }
             self.prepare_scanout_input(event);
             if let deados_kernel::drivers::input::Event::Pointer(pointer) = event {
                 self.move_input_cursor(i32::from(pointer.dx), -i32::from(pointer.dy));

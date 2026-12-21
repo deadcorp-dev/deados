@@ -1221,6 +1221,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     u64::from(world.devices.mounted_usb_drives(storage))
                 })
             }
+            abi::SHELL_BRIGHTNESS if c == 0 => {
+                world.gui.shell_count(owner).map_err(|_| ())?;
+                let brighter = match b {
+                    0 => None,
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => return Err(()),
+                };
+                world.display.brightness(brighter).map_or(0, |n| u64::from(n) + 1)
+            }
             abi::SHELL_AUDIO => {
                 // Only the registered taskbar can change the master level.
                 world.gui.shell_count(owner).map_err(|_| ())?;

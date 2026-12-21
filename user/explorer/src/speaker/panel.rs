@@ -44,6 +44,12 @@ pub fn visible() -> bool {
     unsafe { !PANEL.is_null() }
 }
 
+pub(super) fn refresh() {
+    if visible() {
+        unsafe { InvalidateRect(PANEL, null(), 0) };
+    }
+}
+
 pub fn close() {
     unsafe {
         if visible() {

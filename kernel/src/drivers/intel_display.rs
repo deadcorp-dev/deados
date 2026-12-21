@@ -1,5 +1,5 @@
 //! HP 161C Sandy Bridge LVDS. Retain the firmware's PLLs, link training,
-//! panel power, PWM and global page table. Never relocate a PCI BAR.
+//! panel power, PWM frequency and global page table. Never relocate a PCI BAR.
 use super::{
     clock::{Clock, ticks},
     hal::{BootMmio, MmioMapping},
@@ -133,8 +133,8 @@ impl Registers for Io {
         }
     }
     fn write(&mut self, reg: u32, value: u32) {
-        // SAFETY: only the five double-buffered fields on either pipe.
-        // No writes to timings, clocks, GTT entries or power controls.
+        // SAFETY: the five double-buffered fields on either pipe and the
+        // active backlight duty register. Never retime or power-cycle LVDS.
         assert!(matches!(
             reg,
             0x6001c
@@ -147,6 +147,8 @@ impl Registers for Io {
                 | 0x68870
                 | 0x68074
                 | 0x68874
+                | 0x48254
+                | 0xc8254
         ));
         unsafe {
             self.0

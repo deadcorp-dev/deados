@@ -510,13 +510,27 @@ missing or unsafe boot framebuffer cannot provide a graphical desktop.
 `intelpanel` service can replace a smaller firmware source with a
 1366 by 768 BGRX plane at a 5504-byte pitch. It requires one progressive
 pipe already driving the internal panel at 1366 by 768 with its panel
-fitter enabled. It keeps panel power, brightness, pixel clock and link
-training intact. It cannot bring up an unlit panel or change the timing.
+fitter enabled. Startup preserves the backlight duty, panel power, pixel
+clock and link training. It cannot bring up an unlit panel or change the timing.
 The driver automatically tests [Gen6 desktop copies](#experimental-gen6-desktop-copies)
 and [application rendering](#experimental-gen6-application-rendering).
 
 Select either Start entry and choose 1366 by 768 in Display Properties.
 **Basic display** skips the Intel probe.
+
+On the EliteBook, use **Fn+F9** to dim and **Fn+F10** to brighten.
+**Win+F9** and **Win+F10** also work from an external keyboard.
+**Display Properties > Settings** shows the current level and **Dimmer**
+and **Brighter** buttons when the Intel driver detects a running panel
+with supported backlight control. Brightness changes immediately in steps
+of five percentage points, with limits of 5% and 100%. Cancel does not
+undo these changes and DeadOS does not save the level across boots.
+Basic display and other adapters omit the controls.
+
+With an active audio output, use **Fn+F6** and **Fn+F7** for volume
+and the mute button to toggle mute. The taskbar briefly shows the result
+of a volume or brightness key press. See the
+[EliteBook key and backlight checks](audits/intel-display.md#elitebook-keys-and-backlight-2026-12-21).
 
 Open **Display Properties > Settings > Advanced** to compare the boot
 framebuffer, current output and desktop without restarting. On this Intel

@@ -22,6 +22,12 @@ enum Port {
 }
 
 impl Miniport for Port {
+    fn brightness(&mut self, brighter: Option<bool>) -> Option<u8> {
+        match self {
+            Self::Intel(panel) => panel.brightness(brighter),
+            _ => None,
+        }
+    }
     fn adapter(&self) -> Adapter {
         match self {
             Self::Virtio(port) => Adapter {
@@ -96,6 +102,10 @@ pub(crate) struct Display {
 }
 
 impl Display {
+    pub(crate) fn brightness(&mut self, brighter: Option<bool>) -> Option<u8> {
+        self.head.brightness(brighter)
+    }
+
     /// SAFETY: init donates the sole validated, supervisor-only MMIO range
     /// and back buffer once. Retire boot diagnostics before the first write.
     pub(crate) unsafe fn claim(

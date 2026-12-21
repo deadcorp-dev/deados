@@ -164,6 +164,7 @@ pub const HOST_DESKTOP: u32 = 11;
 pub const HOST_INSTALL: u32 = 12;
 /// Mounted USB drive letters for the registered taskbar, bit zero is A:.
 pub const HOST_USB_DRIVES: u32 = 13;
+pub const HOST_BRIGHTNESS: u32 = 14;
 
 /// DROPFILES, followed by a double-NUL-terminated file list.
 #[repr(C)]

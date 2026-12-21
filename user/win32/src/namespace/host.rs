@@ -99,6 +99,7 @@ pub unsafe extern "system" fn SHDesktopService(
         HOST_REGISTER | HOST_COUNT | HOST_CLICK | HOST_SELECTION
         | deados_bindings::shell32::HOST_DESKTOP
         | deados_bindings::shell32::HOST_USB_DRIVES
+        | deados_bindings::shell32::HOST_BRIGHTNESS
         | deados_bindings::shell32::HOST_INSTALL => native(
             abi::SHELL_HOST,
             operation.into(),

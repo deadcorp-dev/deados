@@ -70,6 +70,17 @@ static mut DESKTOP: Option<alloc::vec::Vec<(Handle, bool)>> = None;
 static mut DESKTOP_FOREGROUND: Handle = core::ptr::null_mut();
 /// Checks the clock once a second and repaints it when the minute changes.
 const CLOCK_TIMER: usize = 1;
+const LEVEL_TIMER: usize = 2;
+// Transient feedback beside the tray. Only accessed by the shell GUI thread.
+static mut LEVEL: Option<(&'static str, Option<u8>)> = None;
+fn show_level(window: Handle, name: &'static str, value: Option<u8>) {
+    unsafe {
+        if SetTimer(window, LEVEL_TIMER, 1700, None) != 0 {
+            LEVEL = Some((name, value));
+        }
+        InvalidateRect(window, core::ptr::null(), 0);
+    }
+}
 const TRAY_CHANGED: u32 = 0x8100;
 const SELECT_FILE: u32 = TRAY_CHANGED + 1;
 const REFRESH_FOLDER: u32 = TRAY_CHANGED + 2;
@@ -164,6 +175,9 @@ unsafe extern "system" fn taskbar(
     unsafe {
         match message {
             TRAY_CHANGED => {
+                if (1..=101).contains(&wparam) {
+                    show_level(window, "Brightness", Some((wparam - 1) as u8));
+                }
                 InvalidateRect(window, core::ptr::null(), 0);
                 0
             }
@@ -209,6 +223,22 @@ unsafe extern "system" fn taskbar(
                 let changed = network::refresh() | battery::refresh();
                 if paint::changed() || changed {
                     InvalidateRect(window, core::ptr::null(), 0);
+                }
+                0
+            }
+            WM_TIMER if wparam == LEVEL_TIMER => {
+                KillTimer(window, LEVEL_TIMER);
+                LEVEL = None;
+                InvalidateRect(window, core::ptr::null(), 0);
+                0
+            }
+            0x312 if (6..=8).contains(&wparam) => {
+                speaker::hotkey(window, wparam);
+                0
+            }
+            0x312 if wparam == 9 || wparam == 10 => {
+                if let Some(level) = display::brightness(Some(wparam == 10)) {
+                    show_level(window, "Brightness", Some(level));
                 }
                 0
             }
@@ -325,9 +355,10 @@ unsafe extern "system" fn taskbar(
             0x120 => menu::mnemonic(wparam, lparam),
             WM_DESTROY => {
                 KillTimer(window, CLOCK_TIMER);
+                KillTimer(window, LEVEL_TIMER);
                 network::close();
                 speaker::panel::close();
-                for id in 1..=5 {
+                for id in 1..=10 {
                     UnregisterHotKey(window, id);
                 }
                 menu::destroy();
@@ -461,6 +492,15 @@ pub extern "system" fn start() -> ! {
         RegisterHotKey(window, 3, 0x4008, 68); // Win+D
         RegisterHotKey(window, 4, 0x4008, 66); // Win+B
         RegisterHotKey(window, 5, 0x4008, 69); // Win+E
+        if speaker::state() != 0 {
+            RegisterHotKey(window, 6, 0x4000, 0xad); // Mute, no repeat
+            RegisterHotKey(window, 7, 0, 0xae); // Volume down
+            RegisterHotKey(window, 8, 0, 0xaf); // Volume up
+        }
+        if display::brightness(None).is_some() {
+            RegisterHotKey(window, 9, 8, 0x78); // Win+F9
+            RegisterHotKey(window, 10, 8, 0x79); // Win+F10
+        }
         ShowWindow(window, SW_SHOWNOACTIVATE);
         message_loop()
     }

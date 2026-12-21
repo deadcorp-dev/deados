@@ -58,6 +58,13 @@ impl Session<'_> {
         let w = self.host(None)?;
         self.window_rect(w.owner, w.id)
     }
+    /// The shell refresh message reserves a nonzero wParam for a
+    /// hardware brightness change (confirmed percentage plus one).
+    pub fn brightness_changed(&mut self, level: u8) {
+        if let Ok(host) = self.host(None) {
+            let _ = self.send(host, self.shell.message, u64::from(level) + 1, 0, 0);
+        }
+    }
     pub fn shell_refresh(&mut self) -> Result<(), Error> {
         let w = self.host(None)?;
         let message = self.shell.message + 2;

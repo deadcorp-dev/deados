@@ -1859,6 +1859,9 @@ pub const SHELL_DESKTOP: u64 = 11;
 pub const SHELL_INSTALL: u64 = 12;
 /// Registered taskbar only. Mounted USB volume mask, bit zero is A:.
 pub const SHELL_USB_DRIVES: u64 = 13;
+/// Registered shell only. Read, dim or brighten (0, 1, 2). Returns
+/// the confirmed percentage plus one, or zero when unavailable.
+pub const SHELL_BRIGHTNESS: u64 = 14;
 pub const INSTALL_TARGETS: usize = 5;
 pub const INSTALL_ATA: u32 = 1;
 pub const INSTALL_AHCI: u32 = 2;

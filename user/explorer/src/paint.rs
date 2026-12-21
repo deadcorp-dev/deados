@@ -254,11 +254,17 @@ pub fn changed() -> bool {
         }
     }
 }
+const LEVEL_WIDTH: i32 = 114;
 fn task_buttons(window: Handle) -> Vec<(Handle, String, Rect)> {
     let Ok(tasks) = win32::gui::titled_windows() else {
         return Vec::new();
     };
-    let available = (tray(window).outer.left - START.right - 10).max(0);
+    let status = if unsafe { crate::LEVEL }.is_some() {
+        LEVEL_WIDTH
+    } else {
+        0
+    };
+    let available = (tray(window).outer.left - START.right - 10 - status).max(0);
     let width = (available / tasks.len().max(1) as i32).min(166);
     if width < 30 {
         return Vec::new();
@@ -456,6 +462,25 @@ pub fn paint(
         }
         SelectObject(dc, normal);
         let tray = tray(window);
+        if let Some((name, value)) = crate::LEVEL {
+            let mut r = Rect {
+                left: tray.outer.left - LEVEL_WIDTH,
+                right: tray.outer.left - 4,
+                ..tray.outer
+            };
+            let text = match value {
+                Some(n) => alloc::format!("{name} {n}%"),
+                None => String::from(name),
+            };
+            let label = win32::runtime::wide(&text);
+            DrawTextW(
+                dc,
+                label.as_ptr(),
+                -1,
+                &mut r,
+                DT_SINGLELINE | 4 | 1 | DT_NOPREFIX,
+            );
+        }
         edge(dc, tray.outer, 16, 20);
         for index in 0..tray.icons {
             let item = [index, tray.outer.left + 3 + index * 20, (HEIGHT - 16) / 2];
