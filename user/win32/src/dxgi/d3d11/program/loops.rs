@@ -1,7 +1,7 @@
 //! Prove a finite execution bound before accepting graphics loops.
 //! Track only exact 32-bit words. Draw inputs and floating-point results
 //! are unknown, so a varying exit can shorten a loop but cannot bound it.
-use super::{BRANCH_LIMIT, Destination, Instruction, Program, Source};
+use super::{BRANCH_LIMIT, BlockKind, Destination, Instruction, Program, Source};
 
 const STEP_LIMIT: usize = 4096;
 
@@ -77,10 +77,11 @@ impl State {
 
 #[derive(Clone, Copy, Default)]
 struct Block {
-    // Zero for IF. A loop's first body instruction always follows LOOP.
-    body: usize,
-    // The other arm of an IF or paths waiting at CONTINUE.
+    kind: BlockKind,
+    // The other arm of an IF, paths waiting at CONTINUE or the
+    // switch entry state before any case overwrites the selector.
     pending: Option<State>,
+    labels: u32,
     exits: Option<State>,
 }
 
@@ -126,14 +127,46 @@ pub(super) fn validate(p: &Program, vertex_limit: u32) -> Option<()> {
             }
             48 => {
                 blocks[depth] = Block {
-                    body: pc,
+                    kind: BlockKind::Loop { body: pc },
                     ..Block::default()
                 };
                 depth += 1;
             }
+            76 => {
+                let fallback = p.label(ins.switch_data, None);
+                let key = live.and_then(|s| s.read(p, ins.src[0], 0));
+                // A draw-dependent selector can reach any label. Without
+                // DEFAULT it can also bypass the switch body entirely.
+                let (labels, bypass) = if let Some(key) = key {
+                    let target = p.label(ins.switch_data, Some(key)).or(fallback);
+                    (target.map_or(0, |i| 1u32 << i), target.is_none())
+                } else {
+                    (ins.switch_data, fallback.is_none())
+                };
+                blocks[depth] = Block {
+                    kind: BlockKind::Switch { start: pc - 1 },
+                    pending: live,
+                    labels,
+                    exits: if bypass { live } else { None },
+                };
+                live = None;
+                depth += 1;
+            }
+            6 | 10 => {
+                let block = &blocks[depth - 1];
+                if block.labels & (1u32 << (pc - 1)) != 0 {
+                    merge(&mut live, block.pending);
+                }
+            }
+            23 => {
+                depth -= 1;
+                merge(&mut live, blocks[depth].exits);
+            }
             2 | 3 | 7 | 8 => {
                 let pass = test();
-                let block = blocks[..depth].iter_mut().rfind(|b| b.body != 0)?;
+                let block = blocks[..depth]
+                    .iter_mut()
+                    .rfind(|b| b.kind.accepts_jump(ins.op <= 3))?;
                 if pass != Some(false) {
                     let dst = if ins.op <= 3 {
                         &mut block.exits
@@ -150,7 +183,10 @@ pub(super) fn validate(p: &Program, vertex_limit: u32) -> Option<()> {
                 let block = &mut blocks[depth - 1];
                 merge(&mut live, block.pending.take());
                 if live.is_some() {
-                    pc = block.body;
+                    let BlockKind::Loop { body } = block.kind else {
+                        return None;
+                    };
+                    pc = body;
                 } else {
                     live = block.exits;
                     depth -= 1;

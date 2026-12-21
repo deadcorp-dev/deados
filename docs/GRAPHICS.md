@@ -97,6 +97,8 @@ Gen6 tiles.
    RET and RETC, including derivatives and outputs on paths that exit early.
    [Loop checks](audits/d3d11.md#bounded-graphics-shader-loops) cover
    nested loops, per-pixel exits and indexed geometry shader input reads.
+   [Switch checks](audits/d3d11.md#graphics-shader-switches) cover shared
+   case labels, signed selectors and switches nested inside loops.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

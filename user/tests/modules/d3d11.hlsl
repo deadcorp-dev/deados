@@ -465,6 +465,124 @@ float4 loopTexture(Varyings v) : SV_Target {
     return color;
 }
 
+float4 switchColor(float4 p : SV_Position) : SV_Target {
+    float x;
+    [forcecase] switch (uint(p.x)) {
+        case 10: x=0; break;
+        case 11:
+        case 13: x=0.25; break;
+        case 12: x=0.5; break;
+        default: x=1; break;
+    }
+    return float4(x,ddx(x),0,1);
+}
+
+float4 switchBits() : SV_Target {
+    float4 color=float4(0,0,1,1);
+    [forcecase] switch (asuint(scale.x)) {
+        case 0: color=float4(1,0,0,1); break;
+        case 0x80000000u: color=float4(0,1,0,1); break;
+        case 0xffffffffu: color=float4(1,1,0,1); break;
+    }
+    return color;
+}
+
+float4 switchNested(float4 p : SV_Position) : SV_Target {
+    float4 color;
+    [forcecase] switch (int(p.x)-11) {
+        case -1:
+            [forcecase] switch (uint(p.y)) {
+                case 10: color=float4(1,0,0,1); break;
+                case 11: color=float4(0,1,0,1); break;
+                default: color=float4(1,1,0,1); break;
+            }
+            break;
+        case 0: color=float4(0,0,1,1); break;
+        default: color=float4(0,1,1,1); break;
+    }
+    return color;
+}
+
+float4 switchLoop(float4 p : SV_Position) : SV_Target {
+    float x=0;
+    [loop] for (int i=0;i<4;i++) {
+        [forcecase] switch (int(p.x)+i) {
+            case 11: x+=0.125; break;
+            case 12: x+=0.25; break;
+            case 14: return float4(1,0,0,1);
+            default: break;
+        }
+        x+=0.125;
+    }
+    return float4(0,x,0,1);
+}
+
+float4 switchTexture(Varyings v) : SV_Target {
+    [forcecase] switch (uint(v.color.x*8)) {
+        case 0: return float4(0,1,1,1);
+        case 1:
+        case 3: return cutout.SampleLevel(cutoutSampler,v.color.xy,0);
+        default: return float4(1,1,0,1);
+    }
+}
+
+float4 switchLoopInside(float4 p : SV_Position) : SV_Target {
+    float x=0;
+    [forcecase] switch (int(p.y)) {
+        case 10:
+            [loop] for (int i=0;i<4;i++) {
+                if (p.x < 10.0 + i) break;
+                x+=0.25;
+            }
+            break;
+        case 11: x=1; break;
+        default: break;
+    }
+    return float4(x,0,0,1);
+}
+
+float4 switchClip(float4 p : SV_Position, out float z : SV_Depth) : SV_Target {
+    float4 color;
+    [forcecase] switch (uint(p.x)) {
+        case 10: z=0.25; color=float4(0,1,1,1); break;
+        case 11: clip(p.y-11.5); z=0.5; color=float4(1,1,0,1); break;
+        default: z=0.75; color=float4(1,0,0,1); break;
+    }
+    return color;
+}
+
+float4 switchSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Target {
+    float4 color;
+    [forcecase] switch (i) {
+        case 0:
+        case 3: mask=9; color=float4(1,0,0,1); break;
+        case 1: mask=2; color=float4(0,1,0,1); break;
+        default: mask=0; color=float4(0,0,1,1); break;
+    }
+    return color;
+}
+
+Varyings switchVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    [forcecase] switch (asuint(v.color.x)) {
+        case 0: o.color=v.color; break;
+        case 0x3f800000u: o.color=v.color.bgra; break;
+        default: o.color=0; break;
+    }
+    return o;
+}
+
+[maxvertexcount(3)]
+void switchGeometry(triangle Varyings v[3],uint id : SV_PrimitiveID,inout TriangleStream<Varyings> stream) {
+    [forcecase] switch (id) {
+        case 0: return;
+        case 1: break;
+        case 2: return;
+    }
+    [unroll] for (int i=0;i<3;i++) stream.Append(v[i]);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

@@ -4839,7 +4839,8 @@ geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
 up to four registers per file, one constant buffer at b0 per stage and
 32 instructions. All three stages support MOV, ADD, MUL and MAD.
 IADD wraps at 32 bits. IGE compares signed integers and UGE compares
-unsigned integers.
+unsigned integers. FTOI and FTOU truncate toward zero, clamp to the
+destination range and convert NaNs to zero.
 Vertex and pixel shaders also accept DIV, ITOF, UTOF and MOVC.
 MOVC selects per component using any set bit in the condition.
 Source negation applies to MOV, ADD, MUL, MAD and the two value
@@ -4867,9 +4868,18 @@ support [early RET and conditional RETC](../docs/audits/d3d11.md#early-shader-re
 RETC_Z and RETC_NZ use the same scalar tests as IF. Programs must end
 with an unconditional RET. Calls remain unsupported.
 
+All three stages accept [SWITCH and ENDSWITCH](../docs/audits/d3d11.md#graphics-shader-switches).
+Each invocation selects a CASE by matching the original 32-bit word
+against distinct immediate values. An optional DEFAULT can appear
+anywhere. Without a match or DEFAULT, execution resumes after ENDSWITCH.
+Adjacent labels may share code. A nonempty case cannot fall through
+to another label. [Per-case returns with sample coverage](../docs/audits/d3d11.md#sample-frequency-returns-inside-a-switch)
+have a known difference from the tested Windows WARP build.
+
 [Bounded loops](../docs/audits/d3d11.md#bounded-graphics-shader-loops)
-use LOOP and ENDLOOP. BREAK and CONTINUE target the innermost loop.
-BREAKC and CONTINUEC use the same zero and nonzero tests as IF.
+use LOOP and ENDLOOP. BREAK exits the innermost switch or loop.
+CONTINUE targets the innermost loop. BREAKC and CONTINUEC use the
+same zero and nonzero tests as IF.
 The decoder tracks exact integer values through MOV, IADD, IGE and
 UGE. It rejects loops unless it can bound the program to 4,096
 instruction steps, including repeated loop tests. Inputs and constants
@@ -4879,7 +4889,7 @@ across all iterations.
 
 Vertex and pixel shaders must write every declared output component,
 including depth and coverage, before each possible return. After
-ENDIF or ENDLOOP, a component counts as initialized if every path
+ENDIF, ENDLOOP or ENDSWITCH, a component counts as initialized if every path
 reaching that point defines it. A returned pixel keeps its outputs
 and skips all later instructions.
 

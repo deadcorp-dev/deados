@@ -10,6 +10,7 @@ static void ten(ID3D10Device *d,bool newer) {
     cutout::ten(d,newer);
     for (const auto &test:branching::variants) branching::ten(d,newer,test);
     shader_loops::ten(d,newer);
+    switches::ten(d,newer);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
@@ -104,6 +105,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         if (testDiscard) cutouts.single(d,c,view,dst,back,cb);
         for (const auto &test:branching::variants) branching::single(d,c,view,dst,back,cb,test);
         shader_loops::single(d,c,view,dst,back,cb);
+        switches::single(d,c,view,dst,back,cb);
         c->PSSetShader(id,nullptr,0);
         c->ClearRenderTargetView(view,samples::black);
         c->Draw(3,0);
@@ -182,6 +184,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                 if (sample.Count==4 && !sample.Quality) {
                     for (const auto &test:branching::variants) branching::multisample(d,draw,read,test);
                     shader_loops::multisample(d,draw,read);
+                    switches::multisample(d,draw,read);
                     if (testFace) faces.multisample(d,c,draw,read);
                     if (primitiveSample) primitive_id::multisample(c,primitiveSample,draw,read);
                     if (mask) {

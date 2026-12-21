@@ -86,6 +86,16 @@ const LOOP_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_LOOP_TEXTURE"));
 const LOOP_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_LOOP_SAMPLE"));
 const LOOP_VERTEX: &[u8] = include_bytes!(env!("DEADOS_LOOP_VERTEX"));
 const LOOP_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_LOOP_GEOMETRY"));
+const SWITCH_COLOR: &[u8] = include_bytes!(env!("DEADOS_SWITCH_COLOR"));
+const SWITCH_BITS: &[u8] = include_bytes!(env!("DEADOS_SWITCH_BITS"));
+const SWITCH_NESTED: &[u8] = include_bytes!(env!("DEADOS_SWITCH_NESTED"));
+const SWITCH_LOOP: &[u8] = include_bytes!(env!("DEADOS_SWITCH_LOOP"));
+const SWITCH_LOOP_INSIDE: &[u8] = include_bytes!(env!("DEADOS_SWITCH_LOOP_INSIDE"));
+const SWITCH_CLIP: &[u8] = include_bytes!(env!("DEADOS_SWITCH_CLIP"));
+const SWITCH_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_SWITCH_TEXTURE"));
+const SWITCH_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_SWITCH_SAMPLE"));
+const SWITCH_VERTEX: &[u8] = include_bytes!(env!("DEADOS_SWITCH_VERTEX"));
+const SWITCH_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_SWITCH_GEOMETRY"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -278,6 +288,16 @@ fn validate_container_and_stage() {
         (LOOP_SAMPLE, 0),
         (LOOP_VERTEX, 1),
         (LOOP_GEOMETRY, 2),
+        (SWITCH_COLOR, 0),
+        (SWITCH_BITS, 0),
+        (SWITCH_NESTED, 0),
+        (SWITCH_LOOP, 0),
+        (SWITCH_LOOP_INSIDE, 0),
+        (SWITCH_CLIP, 0),
+        (SWITCH_TEXTURE, 0),
+        (SWITCH_SAMPLE, 0),
+        (SWITCH_VERTEX, 1),
+        (SWITCH_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1308,6 +1328,257 @@ fn conditional_return(blob: &[u8]) -> Vec<u8> {
         code[start..end].rotate_left(length);
         code.drain(end..end + 2);
     })
+}
+
+#[test]
+fn switches_choose_one_label_per_lane_before_writing_the_selector() {
+    let mut input = [ZERO; 4];
+    for (p, x) in input.iter_mut().zip([10.5, 11.5, 13.5, 14.5]) {
+        p[0] = [x, 10.5, 0., 1.];
+    }
+    let draw = |blob: &[u8], input: &[program::Registers; 4]| {
+        let ps = Program::parse_for_level(blob, 0, 0xa000).unwrap();
+        ps.run_quad(input, &ZERO, |_, _| unreachable!())
+            .map(|p| p[0])
+    };
+    assert_eq!(
+        draw(SWITCH_COLOR, &input),
+        [
+            [0., 0.25, 0., 1.],
+            [0.25, 0.25, 0., 1.],
+            [0.25, 0.25, 0., 1.],
+            [1., 0.25, 0., 1.],
+        ]
+    );
+    for (p, xy) in input
+        .iter_mut()
+        .zip([[10.5, 11.5], [10.5, 12.5], [11.5, 10.5], [12.5, 11.5]])
+    {
+        p[0] = [xy[0], xy[1], 0., 1.];
+    }
+    assert_eq!(
+        draw(SWITCH_NESTED, &input),
+        [
+            [0., 1., 0., 1.],
+            [1., 1., 0., 1.],
+            [0., 0., 1., 1.],
+            [0., 1., 1., 1.],
+        ]
+    );
+    let clip = Program::parse(SWITCH_CLIP, 0).unwrap();
+    let result = clip.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(result.depth, [0.25, 0.25, 0.5, 0.75]);
+    assert_eq!(result.discarded, [false, false, true, false]);
+}
+
+#[test]
+fn switch_default_can_come_first_share_a_body_or_be_absent() {
+    let edit_default = |mode| {
+        edit_shader(SWITCH_BITS, |code| {
+            let start = code.iter().position(|&w| w == 0x0400004c).unwrap();
+            let fallback = code.iter().position(|&w| w == 0x0100000a).unwrap();
+            let end = code.iter().position(|&w| w == 0x01000017).unwrap();
+            let default: Vec<_> = code.drain(fallback..end).collect();
+            match mode {
+                0 => {
+                    code.splice(start + 4..start + 4, default);
+                }
+                1 => code.insert(start + 4, 0x0100000a),
+                2 => {
+                    // Initialize the temporary before a switch without DEFAULT.
+                    code.splice(start..start, default[1..default.len() - 1].iter().copied());
+                }
+                _ => {}
+            }
+        })
+    };
+    let red = [1., 0., 0., 1.];
+    let blue = [0., 0., 1., 1.];
+    for (blob, fallback) in [
+        (SWITCH_BITS, blue),
+        (&edit_default(0), blue),
+        (&edit_default(1), red),
+        (&edit_default(2), blue),
+    ] {
+        let ps = Program::parse(blob, 0).unwrap();
+        for (word, expected) in [
+            (0, red),
+            (1, fallback),
+            (0x80000000, [0., 1., 0., 1.]),
+            (u32::MAX, [1., 1., 0., 1.]),
+        ] {
+            let mut cb = ZERO;
+            cb[0][0] = f32::from_bits(word);
+            assert_eq!(ps.run(&ZERO, &cb)[0], expected);
+        }
+    }
+    assert!(Program::parse(&edit_default(3), 0).is_none());
+}
+
+#[test]
+fn switch_texture_fetches_and_sample_outputs_are_case_local() {
+    let ps = Program::parse(SWITCH_TEXTURE, 0).unwrap();
+    let mut input = [ZERO; 4];
+    for (i, p) in input.iter_mut().enumerate() {
+        p[1][0] = (i as f32 + 0.5) / 8.;
+    }
+    let reads = std::cell::Cell::new(0);
+    let out = ps.run_quad(&input, &ZERO, |slot, read| {
+        assert_eq!(slot, 4);
+        let TextureRead::Sample { uv, .. } = read else {
+            panic!()
+        };
+        reads.set(reads.get() + 1);
+        [uv[0], 0., 0., 1.]
+    });
+    assert_eq!(reads.get(), 2);
+    assert_eq!(
+        out.map(|p| p[0]),
+        [
+            [0., 1., 1., 1.],
+            [0.1875, 0., 0., 1.],
+            [1., 1., 0., 1.],
+            [0.4375, 0., 0., 1.],
+        ]
+    );
+    assert!(Program::parse_for_level(SWITCH_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(SWITCH_SAMPLE, 0).unwrap();
+    for (i, mask) in [9, 2, 0, 9].into_iter().enumerate() {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i as u32);
+        let result = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(result.coverage, [mask; 4]);
+        let mut color = [0., 0., 0., 1.];
+        color[i % 3] = 1.;
+        assert_eq!(result.registers[0][0], color);
+    }
+}
+
+#[test]
+fn break_targets_the_innermost_loop_or_switch() {
+    let mut input = [ZERO; 4];
+    for (p, xy) in input
+        .iter_mut()
+        .zip([[10.5, 10.5], [11.5, 10.5], [14.5, 11.5], [15.5, 12.5]])
+    {
+        p[0] = [xy[0], xy[1], 0., 1.];
+    }
+    let ps = Program::parse(SWITCH_LOOP, 0).unwrap();
+    let colors = ps
+        .run_quad(&input, &ZERO, |_, _| unreachable!())
+        .map(|p| p[0]);
+    assert_eq!(
+        colors,
+        [
+            [0., 0.875, 0., 1.],
+            [1., 0., 0., 1.],
+            [1., 0., 0., 1.],
+            [0., 0.5, 0., 1.],
+        ]
+    );
+    let ps = Program::parse(SWITCH_LOOP_INSIDE, 0).unwrap();
+    let colors = ps
+        .run_quad(&input, &ZERO, |_, _| unreachable!())
+        .map(|p| p[0][0]);
+    assert_eq!(colors, [0.25, 0.5, 1., 0.]);
+
+    // A draw-dependent case that resets the loop counter can defeat the bound.
+    let reset = edit_shader(SWITCH_LOOP, |code| {
+        let at = code.iter().position(|&w| w == 0x0100000a).unwrap() + 1;
+        code.splice(at..at, [0x05000036, 0x100042, 0, 0x4001, 0]);
+    });
+    assert!(Program::parse(&reset, 0).is_none());
+    // A constant selector always picks case 11, so DEFAULT is unreachable.
+    let fixed = edit_shader(&reset, |code| {
+        let at = code.iter().position(|&w| w == 0x0300004c).unwrap();
+        code[at + 1] = 0x4001;
+        code[at + 2] = 11;
+    });
+    let ps = Program::parse(&fixed, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &ZERO)[0], [0., 1., 0., 1.]);
+}
+
+#[test]
+fn switch_selectors_truncate_saturate_and_preserve_raw_bits() {
+    // Use the conversion from the position shader and read its result
+    // directly to check values outside the switch's ordinary case range.
+    let conversion = edit_shader(SWITCH_COLOR, |code| {
+        let at = code.iter().position(|&w| w == 0x0300004c).unwrap();
+        let mov = code.iter().position(|&w| w == 0x08000036).unwrap();
+        code.drain(at..mov);
+        let write = code.iter().position(|&w| w == 0x1020c2).unwrap();
+        code[write] = 0x1020e2;
+    });
+    let signed = change_word(&conversion, &[0x0500001c, 0x100012], 0, 0x0500001b);
+    let unsigned = Program::parse(&conversion, 0).unwrap();
+    let signed = Program::parse(&signed, 0).unwrap();
+    for (x, i, u) in [
+        (-1.75, -1, 0),
+        (2.75, 2, 2),
+        (-0., 0, 0),
+        (f32::NAN, 0, 0),
+        (f32::INFINITY, i32::MAX, u32::MAX),
+        (f32::NEG_INFINITY, i32::MIN, 0),
+        (2147483648., i32::MAX, 0x80000000),
+    ] {
+        let mut input = ZERO;
+        input[0][0] = x;
+        assert_eq!(signed.run(&input, &ZERO)[0][0].to_bits(), i as u32);
+        assert_eq!(unsigned.run(&input, &ZERO)[0][0].to_bits(), u);
+    }
+    let vs = Program::parse(SWITCH_VERTEX, 1).unwrap();
+    for (r, expected) in [
+        (0., [0., 0.5, 0.25, 1.]),
+        (1., [0.25, 0.5, 1., 1.]),
+        (-0., [0.; 4]),
+    ] {
+        let mut input = ZERO;
+        input[1] = [r, 0.5, 0.25, 1.];
+        assert_eq!(
+            vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!())[1],
+            expected
+        );
+    }
+    let gs = Program::parse(SWITCH_GEOMETRY, 2).unwrap();
+    for id in 0..4 {
+        let mut count = 0;
+        gs.triangles(&[ZERO; 3], id, &ZERO, |_| {
+            count += 1;
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(count, u32::from(id == 1 || id == 3));
+    }
+}
+
+#[test]
+fn reject_invalid_switch_labels_flow_and_partial_writes() {
+    let switch = &[0x0400004c, 0x20800a, 0, 0];
+    let first = &[0x03000006, 0x4001, 0];
+    for invalid in [
+        change_word(SWITCH_BITS, switch, 0, 0x0404004c), // predicate flag
+        change_word(SWITCH_BITS, switch, 1, 0x208e46),   // vector selector
+        change_word(SWITCH_BITS, first, 1, 0x10000a),    // nonliteral label
+        change_word(SWITCH_BITS, first, 2, 0x80000000),  // duplicate CASE
+        change_word(SWITCH_BITS, &[0x08000036, 0x100072], 1, 0x100032), // z undefined
+        omit(SWITCH_BITS, switch),                       // orphan CASE
+        omit(SWITCH_BITS, first),                        // code before the first label
+        omit(SWITCH_BITS, &[0x01000002]),                // nonempty fallthrough
+        omit(SWITCH_BITS, &[0x01000017]),                // missing ENDSWITCH
+        change_word(SWITCH_BITS, &[0x01000017], 0, 0x01000015),
+        change_word(SWITCH_BITS, &[0x01000002], 0, 0x01000007), // no enclosing loop
+        edit_shader(SWITCH_BITS, |code| {
+            let at = code.iter().position(|&w| w == 0x0100000a).unwrap();
+            code.insert(at, 0x0100000a); // duplicate DEFAULT
+        }),
+        // Derivatives on temporary registers are invalid in varying cases.
+        edit_shader(SWITCH_COLOR, |code| {
+            let at = code.iter().position(|&w| w == 0x05000036).unwrap();
+            code[at] = 0x0500000b;
+            code[at + 3] = 0x10000a;
+        }),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
 }
 
 #[test]

@@ -347,6 +347,8 @@ struct Instruction {
     src: [Source; 3],
     // Relative first index of a geometry shader MOV source.
     vertex_index: Option<Channel>,
+    // SWITCH stores one bit per label PC. CASE stores its raw immediate.
+    switch_data: u32,
     resource: u8,
     sampler: u8,
     resource_swizzle: u8,
@@ -355,6 +357,7 @@ struct Instruction {
 }
 
 const CODE_LIMIT: usize = 32;
+const _: () = assert!(CODE_LIMIT <= u32::BITS as usize); // SWITCH label mask
 // Each structured block needs two delimiters in the code array.
 const BRANCH_LIMIT: usize = CODE_LIMIT / 2;
 
@@ -400,13 +403,43 @@ impl Writes {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BlockKind {
+    #[default]
+    If,
+    Loop {
+        body: usize,
+    },
+    Switch {
+        start: usize,
+    },
+}
+
+impl BlockKind {
+    fn accepts_jump(self, is_break: bool) -> bool {
+        match self {
+            Self::If => false,
+            Self::Loop { .. } => true,
+            Self::Switch { .. } => is_break,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Block {
+    kind: BlockKind,
     entry: Writes,
-    // The true arm of an IF or all BREAK paths out of a loop.
+    // The true arm of an IF or all BREAK paths out of a loop or switch.
     exits: Option<Writes>,
     outer_varying: bool,
-    loop_body: Option<usize>,
+}
+
+impl Block {
+    fn add_exit(&mut self, writes: Writes) {
+        if !writes.stopped {
+            self.exits = Some(self.exits.map_or(writes, |prev| prev.join(writes)));
+        }
+    }
 }
 
 // A single-sample declaration uses 1. SM 4.1 also permits 0 for a
@@ -712,6 +745,20 @@ fn container(
 }
 
 impl Program {
+    // Only search the labels belonging to this switch, even when it
+    // encloses another switch. None denotes DEFAULT in any position.
+    fn label(&self, mut labels: u32, key: Option<u32>) -> Option<usize> {
+        while labels != 0 {
+            let pc = labels.trailing_zeros() as usize;
+            let ins = &self.code[pc];
+            if (ins.op == 6).then_some(ins.switch_data) == key {
+                return Some(pc);
+            }
+            labels &= labels - 1;
+        }
+        None
+    }
+
     pub fn sample_frequency(&self) -> bool {
         self.inputs.sample.is_some() || self.sample_varyings != 0
     }
@@ -840,6 +887,12 @@ impl Program {
                 return None;
             }
             if opcode >= 88 && opcode != 111 && program.length != 0 {
+                return None;
+            }
+            if program.length != 0
+                && program.code[program.length - 1].op == 76
+                && !matches!(opcode, 6 | 10 | 23)
+            {
                 return None;
             }
             // RET and RETC can end an invocation here. Geometry outputs
@@ -1084,7 +1137,9 @@ impl Program {
                 }
                 48 => {
                     *blocks.get_mut(nesting)? = Block {
-                        loop_body: Some(program.length + 1),
+                        kind: BlockKind::Loop {
+                            body: program.length + 1,
+                        },
                         outer_varying: varying_flow,
                         ..Block::default()
                     };
@@ -1102,7 +1157,9 @@ impl Program {
                 22 => {
                     nesting = nesting.checked_sub(1)?;
                     let block = &blocks[nesting];
-                    let body = block.loop_body?;
+                    let BlockKind::Loop { body } = block.kind else {
+                        return None;
+                    };
                     writes = block.exits.unwrap_or(Writes {
                         stopped: true,
                         ..writes
@@ -1117,7 +1174,60 @@ impl Program {
                     program.code.get_mut(program.length)?.op = 22;
                     program.length += 1;
                 }
-                2 | 3 | 7 | 8 | 13 | 31 | 63 if opcode != 13 || stage == 0 => {
+                6 | 10 => {
+                    let block = blocks[..nesting].last()?;
+                    let BlockKind::Switch { start } = block.kind else {
+                        return None;
+                    };
+                    // Adjacent labels can share a body. Executable code
+                    // cannot fall through to a subsequent label (D3D11 22.7.18).
+                    if !writes.stopped
+                        && !matches!(program.code[program.length - 1].op, 6 | 10 | 76)
+                    {
+                        return None;
+                    }
+                    let key = if opcode == 6 {
+                        if args.next()? != 0x4001 {
+                            return None;
+                        }
+                        Some(args.next()?)
+                    } else {
+                        None
+                    };
+                    if program
+                        .label(program.code[start].switch_data, key)
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    let label = program.code.get_mut(program.length)?;
+                    label.op = opcode as u8;
+                    label.switch_data = key.unwrap_or_default();
+                    program.code[start].switch_data |= 1u32 << program.length;
+                    program.length += 1;
+                    writes = block.entry;
+                }
+                23 => {
+                    nesting = nesting.checked_sub(1)?;
+                    let block = &mut blocks[nesting];
+                    let BlockKind::Switch { start } = block.kind else {
+                        return None;
+                    };
+                    // Without DEFAULT an unmatched selector keeps the entry state.
+                    if program
+                        .label(program.code[start].switch_data, None)
+                        .is_none()
+                    {
+                        block.add_exit(block.entry);
+                    }
+                    if let Some(exits) = block.exits {
+                        writes = writes.join(exits);
+                    }
+                    varying_flow = block.outer_varying || varying_return;
+                    program.code.get_mut(program.length)?.op = 23;
+                    program.length += 1;
+                }
+                2 | 3 | 7 | 8 | 13 | 31 | 63 | 76 if opcode != 13 || stage == 0 => {
                     let instr = program.code.get_mut(program.length)?;
                     instr.op = opcode as u8;
                     instr.test_nonzero = flags != 0;
@@ -1132,8 +1242,10 @@ impl Program {
                             ..Source::default()
                         }
                     } else {
+                        // Ordinary geometry inputs have two indices. Only
+                        // vPrim above is a scalar geometry input.
                         args.scalar_source(
-                            &input,
+                            if geometry { &[0; 4] } else { &input },
                             &writes.temps[..temps],
                             program.constants,
                             &mut program.literals,
@@ -1141,20 +1253,27 @@ impl Program {
                         )?
                     };
                     if matches!(opcode, 2 | 3 | 7 | 8) {
+                        let is_break = matches!(opcode, 2 | 3);
                         let block = blocks[..nesting]
                             .iter_mut()
-                            .rfind(|b| b.loop_body.is_some())?;
-                        if matches!(opcode, 2 | 3) && !writes.stopped {
-                            block.exits =
-                                Some(block.exits.map_or(writes, |prev| prev.join(writes)));
+                            .rfind(|b| b.kind.accepts_jump(is_break))?;
+                        if is_break {
+                            block.add_exit(writes);
                         }
                         if matches!(opcode, 2 | 7) {
                             writes.stopped = true;
                         }
                     } else if opcode == 13 {
                         program.may_discard = true;
-                    } else if opcode == 31 {
+                    } else if matches!(opcode, 31 | 76) {
                         *blocks.get_mut(nesting)? = Block {
+                            kind: if opcode == 31 {
+                                BlockKind::If
+                            } else {
+                                BlockKind::Switch {
+                                    start: program.length,
+                                }
+                            },
                             entry: writes,
                             outer_varying: varying_flow,
                             ..Block::default()
@@ -1173,7 +1292,7 @@ impl Program {
                 18 | 21 => {
                     let index = nesting.checked_sub(1)?;
                     let branch = &mut blocks[index];
-                    if branch.loop_body.is_some() {
+                    if branch.kind != BlockKind::If {
                         return None;
                     }
                     if opcode == 18 {
@@ -1233,6 +1352,8 @@ impl Program {
                 | 11
                 | 12
                 | 14
+                | 27
+                | 28
                 | 29
                 | 30
                 | 33
@@ -1304,7 +1425,7 @@ impl Program {
                     instr.offset = offset;
                     let sources = match opcode {
                         111 => 0,
-                        11 | 12 | 43 | 45 | 54 | 59 | 61 | 69..=72 | 74 | 86 => 1,
+                        11 | 12 | 27 | 28 | 43 | 45 | 54 | 59 | 61 | 69..=72 | 74 | 86 => 1,
                         50 | 55 | 73 => 3,
                         _ => 2,
                     };
@@ -1392,7 +1513,7 @@ impl Program {
                             s.kind = 7;
                         } else if (vertex
                             || geometry && opcode == 54
-                            || matches!(opcode, 30 | 33 | 80)
+                            || matches!(opcode, 27 | 28 | 30 | 33 | 80)
                             || destination == Destination::Depth
                             || matches!(opcode, 14 | 46 | 61)
                             || stage == 0
@@ -1432,7 +1553,9 @@ impl Program {
                                 if selector & !0x30 != 0x10000a
                                     || reg >= temps
                                     || writes.temps[reg] & (1 << lane) == 0
-                                    || !blocks[..nesting].iter().any(|b| b.loop_body.is_some())
+                                    || !blocks[..nesting]
+                                        .iter()
+                                        .any(|b| matches!(b.kind, BlockKind::Loop { .. }))
                                 {
                                     return None;
                                 }
@@ -1628,7 +1751,7 @@ impl Program {
             .iter()
             .enumerate()
             // Only prefetch samples reached by every invocation.
-            .take_while(|(_, instr)| !matches!(instr.op, 31 | 48 | 62 | 63))
+            .take_while(|(_, instr)| !matches!(instr.op, 31 | 48 | 62 | 63 | 76))
             .filter_map(move |(pc, instr)| {
                 let uv = instr.src[0];
                 let slot = instr.resource as usize;
@@ -1877,24 +2000,28 @@ impl Program {
         let mut depth = [0.; N];
         let mut discarded = [false; N];
         let mut active = [true; N];
-        // A lane waiting at a loop boundary must not be reactivated
+        // A lane waiting at a loop or switch boundary must not be reactivated
         // by an intervening ELSE or ENDIF. Returned lanes never resume.
         let mut running = [true; N];
         let mut parents = [[false; N]; BRANCH_LIMIT];
         let mut nesting = 0;
         #[derive(Clone, Copy)]
-        struct Iteration<const N: usize> {
-            body: usize,
+        struct Frame<const N: usize> {
+            // A loop repeats at its first instruction. A switch remembers
+            // the selected label before any arm can change the selector.
+            loop_body: usize,
+            target: [u8; N],
             exited: [bool; N],
             continued: [bool; N],
         }
-        let empty = Iteration {
-            body: 0,
+        let empty = Frame {
+            loop_body: 0,
+            target: [u8::MAX; N],
             exited: [false; N],
             continued: [false; N],
         };
-        let mut iterations = [empty; BRANCH_LIMIT];
-        let mut loop_depth = 0;
+        let mut frames = [empty; BRANCH_LIMIT];
+        let mut frame_depth = 0;
         // loops::validate bounded every back edge at shader creation.
         let mut cursor = 0;
         while cursor < self.length {
@@ -1903,29 +2030,39 @@ impl Program {
             let instr = &self.code[pc];
             let op = instr.op;
             if op == 48 {
-                iterations[loop_depth] = Iteration {
-                    body: cursor,
+                frames[frame_depth] = Frame {
+                    loop_body: cursor,
                     ..empty
                 };
-                loop_depth += 1;
+                frame_depth += 1;
                 continue;
             }
-            if op == 22 {
-                let frame = &mut iterations[loop_depth - 1];
+            if matches!(op, 6 | 10) {
+                let frame = &frames[frame_depth - 1];
+                // Consecutive labels share the same body.
                 for i in 0..N {
-                    active[i] |= frame.continued[i];
-                    running[i] |= frame.continued[i];
+                    active[i] |= frame.target[i] == pc as u8;
                 }
-                if active.contains(&true) {
-                    frame.continued = [false; N];
-                    cursor = frame.body;
-                } else {
-                    active = frame.exited;
+                continue;
+            }
+            if matches!(op, 22 | 23) {
+                let frame = &mut frames[frame_depth - 1];
+                if op == 22 {
                     for i in 0..N {
-                        running[i] |= active[i];
+                        active[i] |= frame.continued[i];
+                        running[i] |= frame.continued[i];
                     }
-                    loop_depth -= 1;
+                    if active.contains(&true) {
+                        frame.continued = [false; N];
+                        cursor = frame.loop_body;
+                        continue;
+                    }
                 }
+                for i in 0..N {
+                    active[i] |= frame.exited[i];
+                    running[i] |= frame.exited[i];
+                }
+                frame_depth -= 1;
                 continue;
             }
             if op == 18 {
@@ -1959,7 +2096,8 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14 | 29 | 30 | 33 | 41 | 43 | 49 | 50 | 54..=56 | 59 | 60 | 80 | 85 | 86
+                0 | 1 | 14 | 27 | 28 | 29 | 30 | 33 | 41 | 43 | 49 | 50 | 54
+                    ..=56 | 59 | 60 | 80 | 85 | 86
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
                     (2, _) => Some(apply_source(constants[a.index as usize], a)),
@@ -2016,6 +2154,9 @@ impl Program {
                                 }
                             })
                         }
+                        // Rust's saturating casts truncate toward zero and map NaN to zero.
+                        27 => load(a, const_a).map(|v| f32::from_bits(v as i32 as u32)),
+                        28 => load(a, const_a).map(|v| f32::from_bits(v as u32)),
                         43 => load(a, const_a).map(|v| v.to_bits() as i32 as f32),
                         0 => vadd(load(a, const_a), load(b, const_b)),
                         56 => vmul(load(a, const_a), load(b, const_b)),
@@ -2114,31 +2255,55 @@ impl Program {
                 if s.negate { -v } else { v }
             };
 
-            if matches!(op, 2 | 3 | 7 | 8 | 13 | 31 | 62 | 63) {
+            if matches!(op, 2 | 3 | 7 | 8 | 13 | 31 | 62 | 63 | 76) {
                 if op == 31 {
                     parents[nesting] = active;
                     nesting += 1;
+                } else if op == 76 {
+                    frames[frame_depth] = empty;
+                    frame_depth += 1;
                 }
                 for pixel in 0..N {
                     if !active[pixel] {
                         continue;
                     }
-                    let pass = matches!(op, 2 | 7 | 62) || {
-                        let bits = if a.kind == 7 {
+                    let bits = || {
+                        if a.kind == 7 {
                             primitive_id
                         } else {
                             read_lane(pixel, a, 0).to_bits()
-                        };
-                        (bits != 0) == instr.test_nonzero
+                        }
                     };
+                    if op == 76 {
+                        let frame = &mut frames[frame_depth - 1];
+                        let target = self
+                            .label(instr.switch_data, Some(bits()))
+                            .or_else(|| self.label(instr.switch_data, None));
+                        if let Some(label) = target {
+                            frame.target[pixel] = label as u8;
+                        } else {
+                            frame.exited[pixel] = true;
+                            running[pixel] = false;
+                        }
+                        active[pixel] = false;
+                        continue;
+                    }
+                    let pass = matches!(op, 2 | 7 | 62) || (bits() != 0) == instr.test_nonzero;
                     match op {
                         // Discarded lanes still supply derivatives after the join.
                         13 => discarded[pixel] |= pass,
                         31 => active[pixel] = pass,
                         _ if pass => {
                             match op {
-                                2 | 3 => iterations[loop_depth - 1].exited[pixel] = true,
-                                7 | 8 => iterations[loop_depth - 1].continued[pixel] = true,
+                                2 | 3 => frames[frame_depth - 1].exited[pixel] = true,
+                                7 | 8 => {
+                                    // The decoder requires an enclosing loop for CONTINUE.
+                                    let frame = frames[..frame_depth]
+                                        .iter_mut()
+                                        .rfind(|f| f.loop_body != 0)
+                                        .unwrap();
+                                    frame.continued[pixel] = true;
+                                }
                                 _ => {}
                             }
                             running[pixel] = false;
@@ -2147,7 +2312,7 @@ impl Program {
                         _ => {}
                     }
                 }
-                if matches!(op, 62 | 63) && loop_depth == 0 && !running.contains(&true) {
+                if matches!(op, 62 | 63) && frame_depth == 0 && !running.contains(&true) {
                     break;
                 }
                 continue;
