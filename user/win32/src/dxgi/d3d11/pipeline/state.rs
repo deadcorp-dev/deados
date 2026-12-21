@@ -1,5 +1,43 @@
 //! Immutable sampler and output-merger state shared by D3D10 and D3D11.
 use super::*;
+use deados_bindings::SrwLock;
+
+// The registry is weak. Serialize lookup and reacquisition with removal
+// of the very last reference or pin. No lock is needed to read a config.
+pub(in crate::dxgi::d3d11) struct StateCache {
+    lock: SrwLock,
+    entries: alloc::vec::Vec<*mut State>,
+}
+
+impl StateCache {
+    pub(in crate::dxgi::d3d11) fn new() -> Self {
+        Self {
+            lock: SrwLock { ptr: 0 },
+            entries: alloc::vec::Vec::new(),
+        }
+    }
+
+    unsafe fn acquire(d: *mut Device) -> CacheGuard {
+        let cache = unsafe { &raw mut (*d).states };
+        unsafe { crate::AcquireSRWLockExclusive(&raw mut (*cache).lock) };
+        CacheGuard(cache)
+    }
+}
+
+struct CacheGuard(*mut StateCache);
+
+impl CacheGuard {
+    fn entries(&mut self) -> &mut alloc::vec::Vec<*mut State> {
+        // SAFETY: the owner holds a live device and exclusive cache access.
+        unsafe { &mut (*self.0).entries }
+    }
+}
+
+impl Drop for CacheGuard {
+    fn drop(&mut self) {
+        unsafe { crate::ReleaseSRWLockExclusive(&raw mut (*self.0).lock) }
+    }
+}
 
 const SAMPLER: Guid = guid(0xda6fea51_564c_4487_9810_f0d0f9b4e3a5);
 const BLEND: Guid = guid(0x75b68faa_347d_4159_8f45_a0640f01cd9a);
@@ -65,8 +103,7 @@ enum Config {
 #[repr(C)]
 pub(in crate::dxgi::d3d11) struct State {
     table: *const Method,
-    refs: AtomicU32,
-    pins: AtomicU32,
+    refs: AtomicU64,
     device: *mut Device,
     config: Config,
 }
@@ -81,35 +118,42 @@ impl State {
 }
 
 impl Interface for State {
-    fn refs(&self) -> &AtomicU32 {
-        &self.refs
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
+        unsafe { &raw const (*this).refs }
     }
-    fn supports(&self, id: Guid) -> bool {
-        if unsafe { (*self.device).api != Api::Eleven } {
+    unsafe fn supports(this: *mut Self, id: Guid) -> bool {
+        let obj = unsafe { &*this };
+        if unsafe { (*obj.device).api != Api::Eleven } {
             const SAMPLER10: Guid = guid(0x9b7e4c0c_342c_4106_a19f_4f2704f689f0);
             const DEPTH10: Guid = guid(0x2b4b1cc8_a4ad_41f8_8322_ca86fc3ec675);
             const BLEND10: Guid = guid(0xedad8d19_8a35_4d6d_8566_2ea276cde161);
             const BLEND10_1: Guid = guid(0xedad8d99_8a35_4d6d_8566_2ea276cde161);
             return id == TEN_CHILD
-                || match self.config {
+                || match obj.config {
                     Config::Sampler(_) => id == SAMPLER10,
                     Config::Blend(_) => matches!(id, BLEND10 | BLEND10_1),
                     Config::Depth(_) => id == DEPTH10,
                 };
         }
-        id == CHILD || id == self.kind()
+        id == CHILD || id == obj.kind()
     }
-    fn binding(&self) -> Option<(&AtomicU32, *mut Device)> {
-        Some((&self.pins, self.device))
+    unsafe fn device(this: *mut Self) -> *mut Device {
+        unsafe { (*this).device }
     }
-    unsafe fn destroy(p: *mut Self) {
+    unsafe fn decrement(p: *mut Self, amount: u64) -> u64 {
         unsafe {
-            let states = &mut (*(*p).device).states;
-            if let Some(i) = states.iter().position(|&entry| entry == p) {
+            let mut guard = StateCache::acquire((*p).device);
+            let old = (*p).refs.fetch_sub(amount, Ordering::AcqRel);
+            if old == amount {
+                let states = guard.entries();
+                let i = states.iter().position(|&entry| entry == p).unwrap();
                 states.swap_remove(i);
             }
-            dealloc(p.cast(), Layout::new::<Self>())
+            old
         }
+    }
+    unsafe fn destroy(p: *mut Self) {
+        unsafe { dealloc(p.cast(), Layout::new::<Self>()) }
     }
 }
 
@@ -170,11 +214,11 @@ unsafe fn create_state(d: *mut Device, config: Config, out: *mut *mut State) -> 
     if out.is_null() {
         return ARG;
     }
-    // The device is single-threaded. A state may still be bound when its
-    // external count reaches zero. Reacquire it through the same AddRef path
-    // used by the getters, without making the registry own a device reference.
+    // Keep the lock through insertion so identical simultaneous requests
+    // return one object, even if its only remaining owner is a binding.
+    let mut guard = unsafe { StateCache::acquire(d) };
+    let states = guard.entries();
     unsafe {
-        let states = &mut (*d).states;
         let mut count = 0;
         for &p in states.iter() {
             let other = &(*p).config;
@@ -196,8 +240,7 @@ unsafe fn create_state(d: *mut Device, config: Config, out: *mut *mut State) -> 
     }
     let state = allocate(State {
         table: STATE_TABLE.as_ptr(),
-        refs: AtomicU32::new(1),
-        pins: AtomicU32::new(0),
+        refs: AtomicU64::new(1),
         device: d,
         config,
     });
@@ -205,7 +248,7 @@ unsafe fn create_state(d: *mut Device, config: Config, out: *mut *mut State) -> 
         return MEMORY;
     }
     unsafe {
-        (*d).states.push(state);
+        states.push(state);
         add(d);
         out.write(state);
     }

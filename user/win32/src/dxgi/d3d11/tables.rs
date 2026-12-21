@@ -7,7 +7,7 @@ pub(super) use ten::{TEN_BUFFER_TABLE, TEN_TABLE, TEN_TEXTURE_TABLE};
 
 unsafe extern "system" fn counter_info(d: *mut Device, _: *mut c_void) {
     unsafe {
-        (*d).fault = INVALID;
+        (*d).fault.store(INVALID, Ordering::Relaxed);
     }
 }
 unsafe extern "system" fn bad_lod(c: *mut Immediate, _: usize, _: f32) {

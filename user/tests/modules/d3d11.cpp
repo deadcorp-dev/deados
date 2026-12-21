@@ -955,6 +955,7 @@ static void surface(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *cha
 
 #include "d3d11_cube.h"
 #include "d3d11_creation.h"
+#include "d3d11_threads.h"
 #include "d3d10.harness.h"
 
 #ifdef DEADOS_GRAPHICS_SUITE
@@ -1011,6 +1012,7 @@ extern "C" void start() {
             check("release_swap", chain->Release() == 0);
         }
         creation::run(sd,flags);
+        threading::run(sd,f);
         ten::run(sd);
         if (w) { DestroyWindow(w); w = nullptr; }
         cube::run(d, c, f);

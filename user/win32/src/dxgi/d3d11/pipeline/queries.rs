@@ -62,8 +62,6 @@ const _: () = {
 #[derive(Clone, Copy, Default)]
 pub(in super::super) struct Counters {
     pub(super) samples: u64,
-    // A nearest-depth readback cannot count intermediate passing fragments.
-    pub(super) measuring: usize,
     pub(super) stream: Statistics,
 }
 impl Statistics {
@@ -76,7 +74,6 @@ impl Counters {
     fn since(self, base: Self) -> Self {
         Self {
             samples: self.samples.wrapping_sub(base.samples),
-            measuring: 0,
             stream: Statistics {
                 written: self.stream.written.wrapping_sub(base.stream.written),
                 needed: self.stream.needed.wrapping_sub(base.stream.needed),
@@ -98,32 +95,34 @@ enum Status {
 #[repr(C)]
 pub(in super::super) struct QueryObject {
     table: *const Method,
-    refs: AtomicU32,
-    pins: AtomicU32,
+    refs: AtomicU64,
     device: *mut Device,
     api: Api,
     desc: QueryDesc,
     status: Status,
 }
 impl Interface for QueryObject {
-    fn supports(&self, id: Guid) -> bool {
-        if self.api == Api::Eleven {
-            matches!(id, CHILD | ASYNC | QUERY) || self.desc.predicate() && id == PREDICATE
+    unsafe fn supports(this: *mut Self, id: Guid) -> bool {
+        let (api, desc) = unsafe { ((*this).api, (*this).desc) };
+        if api == Api::Eleven {
+            matches!(id, CHILD | ASYNC | QUERY) || desc.predicate() && id == PREDICATE
         } else {
             matches!(id, TEN_CHILD | TEN_ASYNC | TEN_QUERY)
-                || self.desc.predicate() && id == TEN_PREDICATE
+                || desc.predicate() && id == TEN_PREDICATE
         }
     }
-    fn refs(&self) -> &AtomicU32 {
-        &self.refs
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
+        unsafe { &raw const (*this).refs }
     }
-    fn binding(&self) -> Option<(&AtomicU32, *mut Device)> {
-        Some((&self.pins, self.device))
+    unsafe fn device(this: *mut Self) -> *mut Device {
+        unsafe { (*this).device }
     }
     unsafe fn destroy(this: *mut Self) {
         unsafe {
             if (*this).measuring_samples() {
-                (*(*this).device).context.counters.measuring -= 1;
+                // A worker can release an unfinished query while the
+                // context is drawing. Do not write its sample counters.
+                (*(*this).device).measuring.fetch_sub(1, Ordering::Relaxed);
             }
             dealloc(this.cast(), Layout::new::<Self>())
         }
@@ -167,8 +166,7 @@ pub(in super::super) unsafe extern "system" fn create_query<const PRED: bool>(
         let api = (*d).api;
         let obj = allocate(QueryObject {
             table: table(api),
-            refs: AtomicU32::new(1),
-            pins: AtomicU32::new(0),
+            refs: AtomicU64::new(1),
             device: d,
             api,
             desc,
@@ -224,7 +222,7 @@ pub(in super::super) unsafe extern "system" fn begin_query(
             Status::Timing(range)
         } else {
             if matches!((*q).desc.kind, OCCLUSION | VISIBLE) && !(*q).measuring_samples() {
-                (*ctx).counters.measuring += 1;
+                (*(*ctx).device).measuring.fetch_add(1, Ordering::Relaxed);
             }
             Status::Measuring((*ctx).counters)
         };
@@ -253,7 +251,7 @@ pub(in super::super) unsafe extern "system" fn end_query(ctx: *mut Immediate, q:
             }
             Status::Measuring(base) => {
                 if (*q).measuring_samples() {
-                    (*ctx).counters.measuring -= 1;
+                    (*(*ctx).device).measuring.fetch_sub(1, Ordering::Relaxed);
                 }
                 Status::Ready(current.since(base))
             }
@@ -294,7 +292,7 @@ pub(in super::super) unsafe extern "system" fn query_data(
         {
             return ARG;
         }
-        let failure = (*q.device).fault;
+        let failure = reason(q.device);
         if failure != 0 {
             return failure;
         }

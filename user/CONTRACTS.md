@@ -4648,12 +4648,19 @@ and 11 device requests return `DXGI_ERROR_UNSUPPORTED`. See the
 
 #### Direct3D 10 and 11 devices
 
-The standard x64 runtime includes a single-threaded CPU test device.
+The standard x64 runtime includes a CPU test device.
 For `D3D11CreateDevice` and `D3D11CreateDeviceAndSwapChain`, pass SDK 7,
-a null software module and `D3D11_CREATE_DEVICE_SINGLETHREADED`. BGRA support
-is the only optional creation flag. Select the CPU device with either
+a null software module and zero flags or any combination of
+`D3D11_CREATE_DEVICE_BGRA_SUPPORT` and `D3D11_CREATE_DEVICE_SINGLETHREADED`.
+Select the CPU device with either
 a null adapter and `D3D_DRIVER_TYPE_WARP` or the enumerated software
 adapter and `D3D_DRIVER_TYPE_UNKNOWN`. Display-only adapters remain unsupported.
+
+By default, threads can share the D3D11 device and create resources
+while the immediate context is rendering. Applications must serialize
+commands on that context. With `SINGLETHREADED`, keep all calls on one
+thread. `D3D11_FEATURE_THREADING` reports concurrent creation support
+and no driver command lists. Deferred contexts remain unsupported.
 
 A null level list with count zero selects 10_1. Explicit lists select
 the first supported test profile in caller order (10_0 or 10_1).

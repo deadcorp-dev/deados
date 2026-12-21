@@ -1,4 +1,4 @@
-//! Immediate context bindings for the single-threaded draw lab.
+//! Immediate context bindings. Applications serialize context commands.
 use super::program::{CBUFFERS, Compute, ComputeError, INPUTS, Program, Signature};
 use super::*;
 mod address;
@@ -25,16 +25,14 @@ const INPUT: Guid = guid(0xe4819ddc_4cf0_4025_bd26_5de82a3e07b7);
 pub(super) unsafe fn pin<T: Interface>(p: *mut T) {
     if !p.is_null() {
         unsafe {
-            (*p).binding().unwrap().0.fetch_add(1, Ordering::Relaxed);
+            (*T::refs(p)).fetch_add(PIN, Ordering::Relaxed);
         }
     }
 }
 pub(super) unsafe fn unpin<T: Interface>(p: *mut T) {
     if !p.is_null() {
         unsafe {
-            if (*p).binding().unwrap().0.fetch_sub(1, Ordering::AcqRel) == 1
-                && (*p).refs().load(Ordering::Acquire) == 0
-            {
+            if T::decrement(p, PIN) == PIN {
                 T::destroy(p);
             }
         }
@@ -153,23 +151,23 @@ enum Payload {
 #[repr(C)]
 pub(super) struct ShaderObject {
     table: *const Method,
-    refs: AtomicU32,
-    pins: AtomicU32,
+    refs: AtomicU64,
     device: *mut Device,
     id: Guid,
     payload: Payload,
 }
 impl Interface for ShaderObject {
-    fn refs(&self) -> &AtomicU32 {
-        &self.refs
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
+        unsafe { &raw const (*this).refs }
     }
-    fn supports(&self, id: Guid) -> bool {
-        if unsafe { (*self.device).api != Api::Eleven } {
+    unsafe fn supports(this: *mut Self, id: Guid) -> bool {
+        let obj = unsafe { &*this };
+        if unsafe { (*obj.device).api != Api::Eleven } {
             if id == TEN_CHILD {
                 return true;
             }
             return id
-                == match self.id {
+                == match obj.id {
                     INPUT => guid(0x9b7e4c0b_342c_4106_a19f_4f2704f689f0),
                     VERTEX => guid(0x9b7e4c0a_342c_4106_a19f_4f2704f689f0),
                     PIXEL => guid(0x4968b601_9d00_4cde_8346_8e7f675819b6),
@@ -177,10 +175,10 @@ impl Interface for ShaderObject {
                     _ => return false,
                 };
         }
-        id == CHILD || id == self.id
+        id == CHILD || id == obj.id
     }
-    fn binding(&self) -> Option<(&AtomicU32, *mut Device)> {
-        Some((&self.pins, self.device))
+    unsafe fn device(this: *mut Self) -> *mut Device {
+        unsafe { (*this).device }
     }
     unsafe fn destroy(p: *mut Self) {
         unsafe {
@@ -201,8 +199,7 @@ unsafe fn create(d: *mut Device, id: Guid, payload: Payload, out: *mut *mut Shad
     }
     let p = allocate(ShaderObject {
         table: SHADER_TABLE.as_ptr(),
-        refs: AtomicU32::new(1),
-        pins: AtomicU32::new(0),
+        refs: AtomicU64::new(1),
         device: d,
         id,
         payload,
@@ -328,9 +325,7 @@ pub(super) unsafe extern "system" fn layout(
 
 unsafe fn compatible<T: Interface>(ctx: *mut Immediate, p: *mut T, table: *const Method) -> bool {
     unsafe {
-        p.is_null()
-            || (p.cast::<*const Method>().read() == table
-                && (*p).binding().unwrap().1 == (*ctx).device)
+        p.is_null() || (p.cast::<*const Method>().read() == table && T::device(p) == (*ctx).device)
     }
 }
 fn shader_id(stage: usize) -> Guid {
@@ -795,6 +790,7 @@ pub(super) unsafe extern "system" fn draw(ctx: *mut Immediate, count: u32, start
             &(*ctx).state,
             &mut (*ctx).coverage,
             &mut (*ctx).counters,
+            (*(*ctx).device).measuring.load(Ordering::Relaxed) != 0,
             &mut (*ctx).batch,
             count,
             start,
@@ -819,6 +815,7 @@ pub(super) unsafe extern "system" fn draw_indexed(
             &(*ctx).state,
             &mut (*ctx).coverage,
             &mut (*ctx).counters,
+            (*(*ctx).device).measuring.load(Ordering::Relaxed) != 0,
             &mut (*ctx).batch,
             count,
             start,
@@ -845,6 +842,7 @@ pub(super) unsafe extern "system" fn draw_instanced(
             &(*ctx).state,
             &mut (*ctx).coverage,
             &mut (*ctx).counters,
+            (*(*ctx).device).measuring.load(Ordering::Relaxed) != 0,
             &mut (*ctx).batch,
             count,
             start,
@@ -872,6 +870,7 @@ pub(super) unsafe extern "system" fn draw_indexed_instanced(
             &(*ctx).state,
             &mut (*ctx).coverage,
             &mut (*ctx).counters,
+            (*(*ctx).device).measuring.load(Ordering::Relaxed) != 0,
             &mut (*ctx).batch,
             count,
             start,

@@ -261,36 +261,36 @@ impl Desc {
 #[repr(C)]
 pub(super) struct Resource {
     table: *const Method,
-    refs: AtomicU32,
-    pins: AtomicU32,
+    refs: AtomicU64,
     device: *mut Device,
     desc: Desc,
     bytes: *mut u8,
     layout: Layout,
     mapped: bool,
     mapped_level: u32,
-    priority: u32,
+    priority: AtomicU32,
     // Byte offset for stream-output append and DrawAuto. Belongs to
     // this allocation even while it is unbound or bound as input.
     pub(super) filled: u32,
 }
 impl Interface for Resource {
-    fn refs(&self) -> &AtomicU32 {
-        &self.refs
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
+        unsafe { &raw const (*this).refs }
     }
-    fn supports(&self, id: Guid) -> bool {
-        if self.table != RESOURCE_TABLE.as_ptr() {
-            return ten::supports(self.desc, id);
+    unsafe fn supports(this: *mut Self, id: Guid) -> bool {
+        let (table, desc) = unsafe { ((*this).table, (*this).desc) };
+        if table != RESOURCE_TABLE.as_ptr() {
+            return ten::supports(desc, id);
         }
         matches!(id, RESOURCE | CHILD)
             || id
-                == match self.desc {
+                == match desc {
                     Desc::Buffer(_) => BUFFER,
                     Desc::Texture(_) => TEXTURE,
                 }
     }
-    fn binding(&self) -> Option<(&AtomicU32, *mut Device)> {
-        Some((&self.pins, self.device))
+    unsafe fn device(this: *mut Self) -> *mut Device {
+        unsafe { (*this).device }
     }
     unsafe fn destroy(this: *mut Self) {
         unsafe {
@@ -311,17 +311,19 @@ impl Resource {
         Some(unsafe { core::slice::from_raw_parts(self.bytes, self.layout.size()) })
     }
     // Caller holds the sole output binding and excludes all readers.
-    pub(super) unsafe fn stream_storage(&mut self) -> Option<(&mut [u8], &mut u32)> {
-        if self.mapped || !self.has_bind(0x10) {
-            return None;
+    pub(super) unsafe fn stream_storage<'a>(r: *mut Self) -> Option<(&'a mut [u8], &'a mut u32)> {
+        unsafe {
+            if (*r).mapped || !(*r).has_bind(0x10) {
+                return None;
+            }
+            // Metadata and reference counts remain accessible to other
+            // threads. Only the stream bytes and cursor are context-owned.
+            let bytes = core::slice::from_raw_parts_mut((*r).bytes, (*r).layout.size());
+            Some((bytes, &mut (*r).filled))
         }
-        let bytes = unsafe { core::slice::from_raw_parts_mut(self.bytes, self.layout.size()) };
-        Some((bytes, &mut self.filled))
     }
     pub(super) fn busy(&self) -> bool {
-        self.mapped
-            || self.refs.load(Ordering::Acquire) != 1
-            || self.pins.load(Ordering::Acquire) != 0
+        self.mapped || self.refs.load(Ordering::Acquire) != 1
     }
     pub(super) unsafe fn pixels(&self) -> &[u32] {
         unsafe { core::slice::from_raw_parts(self.bytes.cast(), self.layout.size() / 4) }
@@ -399,15 +401,14 @@ unsafe fn create(d: *mut Device, desc: Desc, initial: *const Data, out: *mut *mu
                 (_, Desc::Buffer(_)) => TEN_BUFFER_TABLE.as_ptr(),
                 (_, Desc::Texture(_)) => TEN_TEXTURE_TABLE.as_ptr(),
             },
-            refs: AtomicU32::new(1),
-            pins: AtomicU32::new(0),
+            refs: AtomicU64::new(1),
             device: d,
             desc,
             bytes,
             layout,
             mapped: false,
             mapped_level: 0,
-            priority: 0x78000000,
+            priority: AtomicU32::new(0x78000000),
             filled: 0,
         });
         if resource.is_null() {
@@ -465,10 +466,10 @@ pub(super) unsafe extern "system" fn dimension(r: *mut Resource, out: *mut u32) 
     }
 }
 pub(super) unsafe extern "system" fn set_priority(r: *mut Resource, value: u32) {
-    unsafe { (*r).priority = value }
+    unsafe { (*r).priority.store(value, Ordering::Relaxed) }
 }
 pub(super) unsafe extern "system" fn priority(r: *mut Resource) -> u32 {
-    unsafe { (*r).priority }
+    unsafe { (*r).priority.load(Ordering::Relaxed) }
 }
 pub(super) unsafe extern "system" fn description(r: *mut Resource, out: *mut c_void) {
     unsafe {

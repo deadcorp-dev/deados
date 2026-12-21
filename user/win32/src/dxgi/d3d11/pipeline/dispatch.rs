@@ -9,16 +9,18 @@ pub(in super::super) unsafe extern "system" fn feature(
     data: *mut u32,
     bytes: u32,
 ) -> i32 {
-    // D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS is one BOOL. A partial
-    // interpreter does not qualify for the optional hardware capability.
-    if query != 4 {
-        return UNSUPPORTED;
-    }
-    if data.is_null() || bytes != 4 {
-        return ARG;
-    }
-    unsafe {
-        data.write_unaligned(0);
+    match query {
+        // D3D11_FEATURE_DATA_THREADING contains two consecutive BOOLs.
+        // Resources can be created during a draw. No command list support.
+        0 if !data.is_null() && bytes == 8 => unsafe {
+            data.write_unaligned(1);
+            data.add(1).write_unaligned(0);
+        },
+        // The partial interpreter does not qualify for the optional
+        // D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS compute capability.
+        4 if !data.is_null() && bytes == 4 => unsafe { data.write_unaligned(0) },
+        0 | 4 => return ARG,
+        _ => return UNSUPPORTED,
     }
     0
 }

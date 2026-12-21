@@ -156,7 +156,7 @@ impl Batch {
 
     unsafe fn apply_color(&mut self, s: &Pipeline) -> Option<()> {
         if let Some(pixel) = self.pending_color.take() {
-            let (_, pixels) = unsafe { s.targets[0].0.as_mut()?.target()? };
+            let (_, pixels) = unsafe { s.targets[0].0.as_ref()?.target()? };
             pixels.fill(pixel);
         }
         Some(())
@@ -197,8 +197,8 @@ impl Batch {
 
     unsafe fn render(&mut self, s: &Pipeline, replay: bool) -> Option<()> {
         unsafe {
-            let (desc, pixels) = s.targets[0].0.as_mut()?.target()?;
-            let (depth_desc, depth) = s.depth.0.as_mut()?.target()?;
+            let (desc, pixels) = s.targets[0].0.as_ref()?.target()?;
+            let (depth_desc, depth) = s.depth.0.as_ref()?.target()?;
             if !replay && self.submit() {
                 merge(desc.format, pixels, depth, &self.planes);
                 return Some(());

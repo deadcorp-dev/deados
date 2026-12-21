@@ -32,7 +32,7 @@ const _: () = {
 #[repr(C)]
 pub(in crate::dxgi) struct Chain {
     table: *const Method,
-    refs: AtomicU32,
+    refs: AtomicU64,
     factory: This,
     device: *mut Device,
     desc: ChainDesc,
@@ -40,10 +40,10 @@ pub(in crate::dxgi) struct Chain {
 }
 
 impl Interface for Chain {
-    fn refs(&self) -> &AtomicU32 {
-        &self.refs
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
+        unsafe { &raw const (*this).refs }
     }
-    fn supports(&self, id: Guid) -> bool {
+    unsafe fn supports(_: *mut Self, id: Guid) -> bool {
         matches!(id, super::super::OBJECT | SUBOBJECT | SWAP)
     }
     unsafe fn destroy(this: *mut Self) {
@@ -143,7 +143,7 @@ pub(in crate::dxgi) unsafe fn create_swap(
         // The back buffer owns the device through every successful resize.
         let chain = allocate(Chain {
             table: CHAIN_TABLE.as_ptr(),
-            refs: AtomicU32::new(1),
+            refs: AtomicU64::new(1),
             factory,
             device: d,
             desc: sd,
@@ -248,10 +248,10 @@ pub(super) unsafe extern "system" fn present(c: *mut Chain, interval: u32, flags
         return 0x087a0001;
     } // DXGI_STATUS_OCCLUDED
     unsafe {
-        let ctx = &mut (*(*c).device).context;
+        let ctx = &raw mut (*(*c).device).context;
         if (w, h) == (sd.width, sd.height)
             && let Ok(window) = u32::try_from(sd.window)
-            && ctx.batch.present(&ctx.state, (*c).back, window)
+            && (*ctx).batch.present(&(*ctx).state, (*c).back, window)
         {
             return 0;
         }

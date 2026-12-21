@@ -71,8 +71,7 @@ impl<'a> TextureSource<'a> {
 #[repr(C)]
 pub(in crate::dxgi::d3d11) struct View {
     table: *const Method,
-    refs: AtomicU32,
-    pins: AtomicU32,
+    refs: AtomicU64,
     pub(in crate::dxgi::d3d11) resource: *mut Resource,
     pub(in crate::dxgi::d3d11) kind: u32,
     pub(in crate::dxgi::d3d11) first: u32,
@@ -83,18 +82,19 @@ pub(in crate::dxgi::d3d11) struct View {
 }
 
 impl Interface for View {
-    fn refs(&self) -> &AtomicU32 {
-        &self.refs
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
+        unsafe { &raw const (*this).refs }
     }
-    fn supports(&self, id: Guid) -> bool {
-        if unsafe { (*(*self.resource).device).api != Api::Eleven } {
+    unsafe fn supports(this: *mut Self, id: Guid) -> bool {
+        let obj = unsafe { &*this };
+        if unsafe { (*(*obj.resource).device).api != Api::Eleven } {
             const VIEW10: Guid = guid(0xc902b03f_60a7_49ba_9936_2a3ab37a7e33);
             const RTV10: Guid = guid(0x9b7e4c08_342c_4106_a19f_4f2704f689f0);
             const SRV10: Guid = guid(0x9b7e4c07_342c_4106_a19f_4f2704f689f0);
             const SRV10_1: Guid = guid(0x9b7e4c87_342c_4106_a19f_4f2704f689f0);
             const DSV10: Guid = guid(0x9b7e4c09_342c_4106_a19f_4f2704f689f0);
             return matches!(id, TEN_CHILD | VIEW10)
-                || match self.kind {
+                || match obj.kind {
                     32 => id == RTV10,
                     8 => matches!(id, SRV10 | SRV10_1),
                     64 => id == DSV10,
@@ -103,15 +103,15 @@ impl Interface for View {
         }
         matches!(id, CHILD | VIEW)
             || id
-                == match self.kind {
+                == match obj.kind {
                     8 => SRV,
                     64 => DSV,
                     128 => UAV,
                     _ => RTV,
                 }
     }
-    fn binding(&self) -> Option<(&AtomicU32, *mut Device)> {
-        Some((&self.pins, unsafe { (*self.resource).device }))
+    unsafe fn device(this: *mut Self) -> *mut Device {
+        unsafe { (*(*this).resource).device }
     }
     unsafe fn destroy(this: *mut Self) {
         unsafe {
@@ -274,8 +274,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
         }
         let view = allocate(View {
             table: VIEW_TABLE.as_ptr(),
-            refs: AtomicU32::new(1),
-            pins: AtomicU32::new(0),
+            refs: AtomicU64::new(1),
             resource: r,
             kind: KIND,
             first,
@@ -583,7 +582,9 @@ impl View {
             _view: core::marker::PhantomData,
         })
     }
-    pub(in crate::dxgi::d3d11) unsafe fn target(&mut self) -> Option<(TextureDesc, &mut [u32])> {
+    // SAFETY: the context owns exclusive write access to the selected
+    // subresource. The view and its reference count can still be shared.
+    pub(in crate::dxgi::d3d11) unsafe fn target(&self) -> Option<(TextureDesc, &mut [u32])> {
         // Supported shaders have no renderTargetArrayIndex output.
         // Rasterization therefore writes only the first visible slice.
         let (desc, data, _, _) = self.range()?;

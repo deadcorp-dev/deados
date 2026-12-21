@@ -43,6 +43,7 @@ pub(super) unsafe fn draw(
     s: &Pipeline,
     coverage: &mut deados_softgl::CoverageSource,
     counters: &mut Counters,
+    measuring: bool,
     batch: &mut Batch,
     count: u32,
     start: u32,
@@ -204,13 +205,13 @@ pub(super) unsafe fn draw(
             let mut targets: [Option<(TextureDesc, &mut [u32])>; 4] = Default::default();
             let mut shape = None;
             for (slot, bound) in targets.iter_mut().zip(&s.targets) {
-                if let Some(view) = bound.0.as_mut() {
+                if let Some(view) = bound.0.as_ref() {
                     let (t, pixels) = view.target()?;
                     shape = Some(t);
                     *slot = Some((t, pixels));
                 }
             }
-            let depth = if let Some(view) = s.depth.0.as_mut() {
+            let depth = if let Some(view) = s.depth.0.as_ref() {
                 let (t, data) = view.target()?;
                 shape = Some(t);
                 Some((t.format, data))
@@ -233,7 +234,8 @@ pub(super) unsafe fn draw(
                 depth,
                 output: &s.output,
             };
-            if counters.measuring == 0
+            // A nearest-depth readback cannot count intermediate passing fragments.
+            if !measuring
                 && stream.is_none()
                 && gs.is_none()
                 && batch.accepts(&r, count * instances)

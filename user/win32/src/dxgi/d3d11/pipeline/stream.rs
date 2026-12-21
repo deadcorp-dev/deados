@@ -272,7 +272,7 @@ impl<'a> Writer<'a> {
         let mut targets: [Option<(&mut [u8], &mut u32)>; 4] = Default::default();
         for (i, t) in s.so.iter().enumerate() {
             if decl.strides[i] != 0 && !t.buffer.0.is_null() {
-                targets[i] = Some(unsafe { (*t.buffer.0).stream_storage()? });
+                targets[i] = Some(unsafe { Resource::stream_storage(t.buffer.0)? });
             }
         }
         Some(Self { decl, targets })

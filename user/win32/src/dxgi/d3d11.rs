@@ -1,12 +1,12 @@
-//! Shared x64 D3D10/11 provider. Device creation accepts the supported
-//! single-threaded profiles. Each context discovers optional GPU operations.
+//! Shared x64 D3D10/11 provider. D3D11 devices allow concurrent resource
+//! creation. The caller serializes commands on each immediate context.
 use super::{Guid, INVALID, Method, NO_INTERFACE, This, UNKNOWN, UNSUPPORTED};
 use crate::{Handle, guid};
 use alloc::alloc::{Layout, alloc, dealloc};
 use core::{
     ffi::c_void,
     ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
 mod adapter;
@@ -38,43 +38,50 @@ fn allocate<T>(value: T) -> *mut T {
     }
 }
 
-// Each of these interfaces has one controlling identity. All objects except
-// the embedded immediate context have an independent allocation.
+// One atomic transition decides who frees a bound object when Release
+// races with unbinding. Low 32 bits count COM references, high 32 bits
+// count internal pins. Pins keep the allocation alive without creating
+// a device -> context -> child -> device ownership cycle.
+const PIN: u64 = 1 << 32;
+
+// Use field pointers here. A worker acquiring a reference must not borrow
+// an entire object whose context-owned fields may be changing during a draw.
 trait Interface: Sized {
-    fn supports(&self, id: Guid) -> bool;
-    fn refs(&self) -> &AtomicU32;
-    // Bound children stay allocated without keeping the device alive in a
-    // cycle. Only the first external reference holds a device reference.
-    fn binding(&self) -> Option<(&AtomicU32, *mut Device)> {
-        None
+    unsafe fn supports(this: *mut Self, id: Guid) -> bool;
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64;
+    unsafe fn device(_: *mut Self) -> *mut Device {
+        ptr::null_mut()
+    }
+    unsafe fn decrement(this: *mut Self, amount: u64) -> u64 {
+        unsafe { (*Self::refs(this)).fetch_sub(amount, Ordering::AcqRel) }
     }
     unsafe fn destroy(this: *mut Self);
     unsafe fn retain(this: *mut Self) -> u32 {
         unsafe {
-            let count = (*this).refs().fetch_add(1, Ordering::Relaxed) + 1;
-            if count == 1
-                && let Some((_, device)) = (*this).binding()
-            {
-                add(device);
+            let old = (*Self::refs(this)).fetch_add(1, Ordering::Relaxed) as u32;
+            if old == 0 {
+                let device = Self::device(this);
+                if !device.is_null() {
+                    add(device);
+                }
             }
-            count
+            old + 1
         }
     }
     unsafe fn drop_ref(this: *mut Self) -> u32 {
-        let n = unsafe { (*this).refs().fetch_sub(1, Ordering::AcqRel) - 1 };
-        if n == 0 {
-            unsafe {
-                if let Some((pins, device)) = (*this).binding() {
-                    if pins.load(Ordering::Acquire) == 0 {
-                        Self::destroy(this);
-                    }
-                    release(device);
-                } else {
-                    Self::destroy(this);
-                }
+        unsafe {
+            // Read the owner while this reference still protects the object.
+            // Another thread may drop the last pin immediately afterwards.
+            let device = Self::device(this);
+            let old = Self::decrement(this, 1);
+            if old == 1 {
+                Self::destroy(this);
             }
+            if old as u32 == 1 && !device.is_null() {
+                release(device);
+            }
+            old as u32 - 1
         }
-        n
     }
 }
 
@@ -88,7 +95,7 @@ unsafe extern "system" fn query<T: Interface>(
     }
     unsafe {
         out.write(ptr::null_mut());
-        if id.is_null() || !(id.read() == UNKNOWN || (*this).supports(id.read())) {
+        if id.is_null() || !(id.read() == UNKNOWN || T::supports(this, id.read())) {
             return NO_INTERFACE;
         }
         T::retain(this);
@@ -118,21 +125,22 @@ const TEN_DEVICE1: Guid = guid(0x9b7e4c8f_342c_4106_a19f_4f2704f689f0);
 #[repr(C)]
 struct Device {
     table: *const Method,
-    refs: AtomicU32,
+    refs: AtomicU64,
     dxgi: DxgiDevice,
     flags: u32,
     api: Api,
     level: u32,
-    fault: i32,
+    fault: AtomicI32,
+    measuring: AtomicU32,
     context: Immediate,
     // Weak entries. Drop the context and its bindings before this list.
-    states: alloc::vec::Vec<*mut State>,
+    states: StateCache,
 }
 
 #[repr(C)]
 struct Immediate {
     table: *const Method,
-    refs: AtomicU32,
+    refs: AtomicU64,
     device: *mut Device,
     state: Pipeline,
     counters: Counters,
@@ -141,14 +149,14 @@ struct Immediate {
 }
 
 impl Interface for Device {
-    fn supports(&self, id: Guid) -> bool {
-        match self.api {
+    unsafe fn supports(this: *mut Self, id: Guid) -> bool {
+        match unsafe { (*this).api } {
             Api::Eleven => id == DEVICE,
             Api::Ten | Api::TenOne => matches!(id, TEN_DEVICE | TEN_DEVICE1),
         }
     }
-    fn refs(&self) -> &AtomicU32 {
-        &self.refs
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
+        unsafe { &raw const (*this).refs }
     }
     unsafe fn destroy(this: *mut Self) {
         unsafe {
@@ -159,28 +167,17 @@ impl Interface for Device {
 }
 
 impl Interface for Immediate {
-    fn supports(&self, id: Guid) -> bool {
+    unsafe fn supports(_: *mut Self, id: Guid) -> bool {
         matches!(id, CONTEXT | CHILD)
     }
-    fn refs(&self) -> &AtomicU32 {
-        &self.refs
+    unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
+        unsafe { &raw const (*this).refs }
     }
-    // One device reference while there are external context references.
-    // Device creation is restricted to SINGLETHREADED.
-    unsafe fn retain(this: *mut Self) -> u32 {
-        unsafe {
-            let count = (*this).refs.fetch_add(1, Ordering::Relaxed) + 1;
-            if count == 1 {
-                add((*this).device);
-            }
-            count
-        }
+    unsafe fn device(this: *mut Self) -> *mut Device {
+        unsafe { (*this).device }
     }
-    unsafe fn destroy(this: *mut Self) {
-        unsafe {
-            release((*this).device);
-        }
-    }
+    // The context storage is embedded in the device.
+    unsafe fn destroy(_: *mut Self) {}
 }
 
 pub(crate) unsafe fn create_device(
@@ -194,7 +191,7 @@ pub(crate) unsafe fn create_device(
     level: *mut u32,
     context: *mut Handle,
 ) -> i32 {
-    if flags & 1 == 0 || flags & !0x21 != 0 {
+    if (api != Api::Eleven && flags & 1 == 0) || flags & !0x21 != 0 {
         return UNSUPPORTED;
     }
     if !swap.is_null() && desc.is_null() {
@@ -218,18 +215,19 @@ pub(crate) unsafe fn create_device(
         } else {
             TEN_TABLE.as_ptr()
         },
-        refs: AtomicU32::new(1),
+        refs: AtomicU64::new(1),
         flags: if api == Api::Ten {
             flags & !0x20
         } else {
             flags
         },
         level: selected,
-        fault: 0,
-        states: alloc::vec::Vec::new(),
+        fault: AtomicI32::new(0),
+        measuring: AtomicU32::new(0),
+        states: StateCache::new(),
         context: Immediate {
             table: CONTEXT_TABLE.as_ptr(),
-            refs: AtomicU32::new(0),
+            refs: AtomicU64::new(0),
             device: ptr::null_mut(),
             state: Pipeline::default(),
             counters: Counters::default(),
@@ -304,7 +302,7 @@ unsafe extern "system" fn flags(d: *mut Device) -> u32 {
     unsafe { (*d).flags }
 }
 unsafe extern "system" fn reason(d: *mut Device) -> i32 {
-    unsafe { (*d).fault }
+    unsafe { (*d).fault.load(Ordering::Relaxed) }
 }
 unsafe extern "system" fn zero(_: *mut c_void) -> u32 {
     0
@@ -331,6 +329,6 @@ unsafe extern "system" fn flush_commands(ctx: *mut Immediate) {
 // subsequent readback and presentation rather than displaying stale pixels.
 unsafe fn fault(ctx: *mut Immediate) {
     unsafe {
-        (*(*ctx).device).fault = INVALID;
+        (*(*ctx).device).fault.store(INVALID, Ordering::Relaxed);
     }
 }
