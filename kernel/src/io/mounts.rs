@@ -1,7 +1,8 @@
 //! Disk ownership and routing between the immutable boot namespace, DOSFS
 //! data disk and independently discovered foreign block volumes.
 use super::{DEVICE_CAPACITY, MountDisk, PartitionDisks};
-use crate::{drivers::storage::Ata, init::files::SystemVolume};
+use super::BootDisk;
+use crate::init::files::SystemVolume;
 use core::{cell::RefCell, fmt::Write};
 use deados_kernel::io::pnp::{DeviceId, Manager};
 use deados_kernel::io::{
@@ -677,7 +678,7 @@ impl Workspace<'static> for FatWorkspace<'_, '_> {
 }
 
 pub(crate) struct Stores {
-    boot: Option<Store<'static, Ata>>,
+    boot: Option<Store<'static, BootDisk>>,
     external: [Option<External>; DISKS],
     fat_loans: [FatLoans; DISKS],
     mount_namespace: bool,
@@ -768,7 +769,7 @@ impl Stores {
     /// Called once before any user process is published. Import writable raw
     /// files or publish a validated read-only root; no eager partition children.
     pub(crate) unsafe fn mount(
-        boot: Option<Store<'static, Ata>>,
+        boot: Option<Store<'static, BootDisk>>,
         disks: [Option<MountDisk>; DISKS],
         partitions: &mut PartitionDisks,
         manager: &mut Manager<DEVICE_CAPACITY>,
@@ -1540,7 +1541,7 @@ impl Stores {
     pub(crate) fn has_boot(&self) -> bool {
         self.boot.is_some()
     }
-    fn boot(&mut self) -> Result<&mut Store<'static, Ata>, Error> {
+    fn boot(&mut self) -> Result<&mut Store<'static, BootDisk>, Error> {
         self.boot.as_mut().ok_or(Error::Unsupported)
     }
     fn fat(&mut self, index: usize) -> Result<&mut Filesystem, Error> {
@@ -1753,6 +1754,10 @@ impl Stores {
             }
             _ => Err(Error::Unsupported),
         }
+    }
+    /// Drop any partition loan before stopping its physical transport.
+    pub(crate) fn retire_boot(&mut self) -> Result<(), Error> {
+        self.boot.take().ok_or(Error::Absent)?.flush()
     }
     pub(crate) fn flush_boot(&mut self) -> Result<(), Error> {
         self.boot()?.flush()

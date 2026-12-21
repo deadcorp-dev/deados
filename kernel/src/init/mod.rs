@@ -42,7 +42,7 @@ pub(crate) struct Services {
     pub(crate) files: &'static mut crate::init::files::SystemVolume,
     pub(crate) registry: deados_kernel::registry::Registry<'static, 2>,
     pub(crate) devices: crate::io::Devices,
-    pub(crate) disk: Option<crate::drivers::storage::Ata>,
+    pub(crate) disk: Option<crate::io::BootDisk>,
 }
 
 pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
@@ -557,6 +557,9 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         .split_ascii_whitespace()
         .any(|v| v == "verify-input");
     if !verify_input {
+        let disk = devices
+            .partitions
+            .boot_disk(boot.command(), disk, &devices.manager);
         let services = Services {
             files,
             registry,

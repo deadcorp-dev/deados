@@ -240,7 +240,7 @@ if not args.legacy_grub:
     from deadboot import build as build_deadboot
     build_deadboot(root, image, modules, output, command, 0 if args.fixture_tree and not args.dev_lab else 5,
                    install=not (args.fixture_tree or args.compat32_fixture or args.provider_fixture
-                                or args.wlan_firmware or verify_controller))
+                                or (args.wlan_firmware and not args.iwl6300_wifi) or verify_controller))
 else:
     config=(root/'boot/grub.cfg').read_text(encoding='utf-8')
     config=config.replace('    start_deados verbose-boot\n',f'    start_deados {command}\n')

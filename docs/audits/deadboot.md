@@ -195,12 +195,13 @@ padded payload must end exactly at the package length.
 
 ### Desktop installation media
 
-The standard live image has an extra immutable module named `install-media`.
+The standard and Intel 6300 Wi-Fi live images include `install-media`.
 Fixture images and installed systems omit it. The module starts with a
 512-byte header containing `DBINST01` and five little-endian u32 byte
 lengths. The corresponding sector-aligned payloads follow in order.
 
-1. Standalone `DBPK0001` package with a zero-second menu timeout.
+1. Standalone `DBPK0001` package with a zero-second menu timeout and
+   a `dosfs=0000000000000000` placeholder in the default boot command.
 2. FAT32 disk prefix, ending immediately before the package.
 3. FAT32 suffix through the last allocated cluster.
 4. FAT16 disk prefix.
@@ -209,8 +210,18 @@ lengths. The corresponding sector-aligned payloads follow in order.
 Both prefixes include the MBR, BIOS stage at LBA 4 and volume starting
 at LBA 2048. The volume includes the EFI loader and license notices.
 The [installer](../../kernel/src/io/install.rs) copies the chosen prefix
-from sector one, the shared package and the corresponding suffix. It
-flushes and compares the written sectors before writing, flushing and
+from sector one, the shared package and the corresponding suffix.
+On a target with space for both volumes, it substitutes a nonzero
+16-digit hexadecimal timestamp-counter tag in the package header.
+This tag selects a disk and provides no authentication. Setup writes an
+empty DOSFS root and clears the alternate root at LBA 133120. Its second
+MBR entry uses type `0xDA` as a private convention and spans exactly
+123136 sectors. The kernel checks the table, both extents, the stage
+locator and the package tag before opening a bounded partition view.
+The DOSFS driver then validates roots and file checksums before
+publishing any names.
+
+Setup flushes and compares the written sectors before writing, flushing and
 checking the MBR. A failure during this last step can leave an uncertain
 boot record. There is no rollback or secure erase. See the
 [eligible disks and installation limits](../HARDWARE.md#desktop-installer).
@@ -454,3 +465,36 @@ The Windows x86-64 workspace library suite passed 721 tests with 15
 ignored, including installer tests for metadata changes, backup header
 write failure and MBR publication order. Only disposable virtual disks
 were used. Physical storage controllers were not tested.
+
+## Installed user storage verification on 2026-12-21
+
+The x86-64 Windows workspace library suite passed 870 tests with 15
+ignored. The new checks cover the capacity boundary, tag parsing, stale
+alternate metadata, bounded writes, remounting and withheld publication
+after a failed root write or mismatched readback.
+
+The guest build used an isolated tree to exclude concurrent graphics
+work. The SSD production sources matched the working tree. Both images
+passed the PE contract check. QEMU/KVM used SeaBIOS, an emulated ICH9
+AHCI controller, USB input and disposable raw disks.
+
+* On the private Intel 6300 image, `python3 scripts/verify_ssd.py IMAGE --kvm`
+  selected a 160 MiB SATA disk in Setup, confirmed FAT32 and completed
+  verification. After booting the disk alone, Notepad saved `persist` to
+  `C:\ssd.txt`. After shutdown and another cold boot, Notepad reopened
+  the document and prepended `again`. Offline checks found `againpersist`
+  in the active bank. The system area and trailing unallocated bytes
+  retained their hashes across both boots.
+* Booting the live image again, attaching a second copy of the installation,
+  introducing an orphan with recomputed root checksums, and clearing
+  both roots each left disk hashes unchanged. All four guests reached
+  the desktop and shut down.
+* A separate 96 MiB SATA guest used the standard image. Setup displayed
+  the system-only warning. The installed disk booted without a second
+  partition and retained its full hash through shutdown.
+
+Both extracted FAT32 volumes passed `fsck.fat -n`. Inspection of the
+installed packages found the Wi-Fi command, firmware and key only on
+the Wi-Fi installation. Neither contained the live installer. These
+runs did not test radio association, UEFI, FAT16, physical power loss
+or a physical SSD.

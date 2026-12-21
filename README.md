@@ -51,7 +51,8 @@ qemu-system-x86_64 -m 256M -cdrom target/deados.iso -boot order=d \
 ```
 
 The live desktop's **Install** icon opens [DeadOS setup](docs/HARDWARE.md#desktop-installer).
-Choose a writable fixed disk of at least 65 MiB. **Erase and install**
+Choose a writable fixed disk of at least 65 MiB. Use 126 MiB or more for
+built-in persistent C: user storage. **Erase and install**
 replaces all partitions on the selected disk. Back up files first.
 
 ## Contributing and licensing

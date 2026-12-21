@@ -18,7 +18,7 @@ pub(crate) use paging::{PagingDevice, PagingDisk};
 mod removable;
 #[path = "partitions.rs"]
 mod partitions;
-pub(crate) use partitions::{MountDisk, PartitionDisks};
+pub(crate) use partitions::{BootDisk, MountDisk, PartitionDisks};
 pub(crate) const DEVICE_CAPACITY: usize = crate::drivers::pci::CAPACITY
     + 3
     + AHCI_CONTROLLERS * 32
@@ -353,11 +353,7 @@ impl Devices {
         let mut mounted_partitions = 0;
         if let Some(storage) = storage {
             if storage.store.borrow().has_boot() {
-                self.manager
-                    .stop(self.storage, || {
-                        storage.store.get_mut().flush_boot().map_err(|_| 0xc0000185)
-                    })
-                    .expect("data-device quiescence");
+                storage.store.get_mut().retire_boot().expect("data-device quiescence");
             }
             for (index, id) in self.external_ids[..block::DATA_DISKS]
                 .iter()
@@ -395,6 +391,12 @@ impl Devices {
                     "deados: paging device stop failed {error:?}"
                 );
             }
+        }
+        if !self.partitions.owns_legacy()
+            && self.manager.device(self.storage)
+                .is_ok_and(|d| d.state == deados_kernel::io::pnp::State::Started)
+        {
+            self.manager.stop(self.storage, || Ok(())).expect("legacy ATA retirement");
         }
         self.partitions
             .retire(mounted_partitions, &mut self.manager);

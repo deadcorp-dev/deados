@@ -116,7 +116,11 @@ def hybrid(iso, mbr, fat_size, offset, size):
 def installer(work, image, modules, loader, bios, mbr):
     """Two quick-format layouts sharing one standalone DeadBoot package."""
     archive = work / "installed.bin"
-    package(image / "boot", modules, archive, "verbose-boot", 0)
+    # Setup stamps the placeholder only when it also creates a DOSFS volume.
+    command = "verbose-boot dosfs=0000000000000000"
+    if ("wifi.key", "wifi-profile-key") in modules:
+        command += " iwl6300-wifi"
+    package(image / "boot", modules, archive, command, 0)
     size = archive.stat().st_size
     start = 2048
     sectors = 64 * 2048

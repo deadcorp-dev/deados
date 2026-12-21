@@ -1,10 +1,86 @@
-//! Live-media installation. Only the boot module supplies bytes and offsets.
+//! Live-media installation and identification of the installed DOSFS extent.
 //! The caller holds an exclusive fixed disk for the entire operation.
-use super::storage::{Block, Error, SECTOR};
+use super::{
+    fs,
+    partition::{Kind, Partition, Scheme, Table},
+    storage::{Block, Error, SECTOR},
+};
 
 const START: usize = 2048;
 const VOLUME: usize = 64 * 2048;
 const END: usize = (START + VOLUME) * SECTOR;
+
+const DATA: Partition = Partition {
+    number: 2,
+    start: (START + VOLUME) as u64,
+    sectors: fs::sectors_for(fs::MAX_FILES),
+    kind: Kind::Mbr {
+        type_id: 0xda,
+        bootable: false,
+    },
+};
+const _: () = assert!(DATA.start + DATA.sectors == deados_abi::INSTALL_PERSISTENT_SECTORS);
+const PREFIX: &[u8] = b"verbose-boot dosfs=";
+const ID: usize = 24 + PREFIX.len();
+
+/// The tag selects an installation, even with multiple internal drives.
+/// It is not a secret. Zero is reserved for system-only installations.
+pub fn store_tag(command: &str) -> Option<&[u8]> {
+    let tag = command
+        .as_bytes()
+        .strip_prefix(PREFIX)?
+        .split(|&b| b == b' ')
+        .next()?;
+    (tag.len() == 16 && tag != b"0000000000000000" && tag.iter().all(u8::is_ascii_hexdigit))
+        .then_some(tag)
+}
+
+/// Require a validated partition table, our exact layout, and the same
+/// installed package tag the loader handed to this kernel. Never infer
+/// ownership from a private partition type or DOSFS magic alone.
+pub fn installed_store(disk: &mut impl Block, table: &Table, tag: &[u8]) -> Option<Partition> {
+    let system = table.entries().next()?;
+    if !matches!(table.scheme, Scheme::Mbr { .. })
+        || table.count() != 2
+        || system.number != 1
+        || system.start != START as u64
+        || system.sectors != VOLUME as u64
+        || !matches!(
+            system.kind,
+            Kind::Mbr {
+                type_id: 0x0e | 0xef,
+                bootable: true
+            }
+        )
+        || table.entries().nth(1)? != DATA
+        || disk.sectors() < DATA.start + DATA.sectors
+    {
+        return None;
+    }
+    let mut sector = [0; SECTOR];
+    disk.read(0, &mut sector).ok()?;
+    if sector[424..432] != 4u64.to_le_bytes() {
+        return None;
+    }
+    disk.read(4, &mut sector).ok()?;
+    let package = number(&sector, 76) * 4;
+    let size = number(&sector, 80);
+    if &sector[64..72] != b"DBBIOS01"
+        || number(&sector, 72) != 1
+        || package < START
+        || size < SECTOR
+        || package * SECTOR + size > END
+    {
+        return None;
+    }
+    disk.read(package as u64, &mut sector).ok()?;
+    (&sector[..8] == b"DBPK0001"
+        && number(&sector, 8) == size
+        && &sector[24..ID] == PREFIX
+        && &sector[ID..ID + 16] == tag
+        && matches!(sector[ID + 16], 0 | b' '))
+    .then_some(DATA)
+}
 
 /// Remember the exact boot record and both GPT header locations. The fixed
 /// transport remains owned by this slot for the lifetime of the live boot.
@@ -64,6 +140,9 @@ impl<'a> Image<'a> {
             || size > END
             || &system[..8] != b"DBPK0001"
             || number(system, 8) != system.len()
+            || &system[24..ID] != PREFIX
+            || &system[ID..ID + 16] != b"0000000000000000"
+            || !matches!(system[ID + 16], 0 | b' ')
             || head[424..432] != 4u64.to_le_bytes()
             || head[446] != 0x80
             || head[450] != kind
@@ -94,12 +173,18 @@ pub struct CopyJob<'a> {
     image: Image<'a>,
     position: usize,
     verifying: bool,
+    tag: Option<[u8; 16]>,
     clear_mbr: bool,
     clear_backup: Option<u64>,
 }
 
 impl<'a> CopyJob<'a> {
-    pub fn begin(image: Image<'a>, disk: &mut impl Block, saved: &Snapshot) -> Result<Self, Error> {
+    pub fn begin(
+        image: Image<'a>,
+        disk: &mut impl Block,
+        saved: &Snapshot,
+        stamp: u64,
+    ) -> Result<Self, Error> {
         let now = Snapshot::read(disk)?;
         if now.sectors != saved.sectors || now.records != saved.records {
             return Err(Error::Unsupported);
@@ -112,6 +197,12 @@ impl<'a> CopyJob<'a> {
             image,
             position: SECTOR,
             verifying: false,
+            tag: (now.sectors >= DATA.start + DATA.sectors).then(|| {
+                let stamp = stamp.max(1);
+                core::array::from_fn(|i| {
+                    b"0123456789abcdef"[((stamp >> (60 - 4 * i)) & 15) as usize]
+                })
+            }),
             clear_mbr: now.records[0] != [0; SECTOR],
             clear_backup: backup.then_some(last),
         })
@@ -137,12 +228,22 @@ impl<'a> CopyJob<'a> {
             }
         }
         let mut offset = self.position;
-        for part in self.image.parts {
+        for (index, part) in self.image.parts.into_iter().enumerate() {
             if offset >= part.len() {
                 offset -= part.len();
                 continue;
             }
-            let bytes = &part[offset..part.len().min(offset + 512 * 1024)];
+            let mut header = [0; SECTOR];
+            let bytes = if index == 1
+                && offset == 0
+                && let Some(tag) = self.tag
+            {
+                header.copy_from_slice(&part[..SECTOR]);
+                header[ID..ID + 16].copy_from_slice(&tag);
+                &header[..]
+            } else {
+                &part[offset..part.len().min(offset + 512 * 1024)]
+            };
             let sector = (self.position / SECTOR) as u64;
             if self.verifying {
                 verify(disk, sector, bytes)?;
@@ -153,11 +254,33 @@ impl<'a> CopyJob<'a> {
             break;
         }
         if self.position == self.image.size {
+            if self.tag.is_some() {
+                let mut sector = DATA.start;
+                fs::empty_roots(|chunk| {
+                    if self.verifying {
+                        verify(disk, sector, chunk)?;
+                    } else {
+                        disk.write_sectors(sector, chunk)?;
+                    }
+                    sector += (chunk.len() / SECTOR) as u64;
+                    Ok(())
+                })?;
+            }
             if self.verifying {
-                let mbr = &self.image.parts[0][..SECTOR];
-                disk.write(0, mbr.try_into().unwrap())?;
+                let mut mbr = [0; SECTOR];
+                mbr.copy_from_slice(&self.image.parts[0][..SECTOR]);
+                if self.tag.is_some() {
+                    let Kind::Mbr { type_id, .. } = DATA.kind else {
+                        unreachable!()
+                    };
+                    mbr[462..470]
+                        .copy_from_slice(&[0, 0xfe, 0xff, 0xff, type_id, 0xfe, 0xff, 0xff]);
+                    mbr[470..474].copy_from_slice(&(DATA.start as u32).to_le_bytes());
+                    mbr[474..478].copy_from_slice(&(DATA.sectors as u32).to_le_bytes());
+                }
+                disk.write(0, &mbr)?;
                 disk.flush()?;
-                verify(disk, 0, mbr)?;
+                verify(disk, 0, &mbr)?;
                 return Ok(100);
             }
             disk.flush()?;
@@ -203,6 +326,25 @@ mod tests {
                 fault: None,
             }
         }
+
+        // Keep the 65 MiB gap before the two roots sparse.
+        fn index(&self, sector: u64) -> usize {
+            assert!(sector < self.capacity);
+            if sector == self.capacity - 1 {
+                4
+            } else if sector >= DATA.start {
+                5 + (sector - DATA.start) as usize
+            } else {
+                sector as usize
+            }
+        }
+        fn persistent() -> Self {
+            let mut disk = Self::new();
+            disk.capacity = DATA.start + DATA.sectors;
+            disk.data
+                .resize(5 + 2 * fs::ROOT_BYTES / SECTOR, [0xa5; SECTOR]);
+            disk
+        }
     }
 
     impl Block for Disk {
@@ -210,22 +352,17 @@ mod tests {
             self.capacity
         }
         fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
-            *out = if sector == self.capacity - 1 {
-                self.data[4]
-            } else {
-                self.data[sector as usize]
-            };
+            *out = self.data[self.index(sector)];
             Ok(())
         }
         fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
             if self.fault == Some(sector) {
                 return Err(Error::Device);
             }
-            let index = if sector == self.capacity - 1 {
-                4
-            } else {
-                sector as usize
-            };
+            let index = self.index(sector);
+            if index >= self.data.len() {
+                self.data.resize(index + 1, [0; SECTOR]);
+            }
             self.data[index] = *input;
             Ok(())
         }
@@ -249,7 +386,7 @@ mod tests {
             let mut disk = Disk::new();
             let saved = Snapshot::read(&mut disk).unwrap();
             disk.data[index][27] = 9;
-            assert!(CopyJob::begin(IMAGE, &mut disk, &saved).is_err());
+            assert!(CopyJob::begin(IMAGE, &mut disk, &saved, 7).is_err());
             assert_eq!(disk.data[index][27], 9);
             assert_eq!(disk.flushes, 0);
         }
@@ -269,7 +406,7 @@ mod tests {
             }
             let original = disk.data.clone();
             let saved = Snapshot::read(&mut disk).unwrap();
-            let mut job = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
+            let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
             assert_eq!(disk.data, original);
             for progress in [25, 37, 62, 75, 87, 100] {
                 assert_eq!(job.advance(&mut disk), Ok(progress));
@@ -287,7 +424,7 @@ mod tests {
         disk.data[0][450] = 0xee;
         disk.data[4][..8].copy_from_slice(b"EFI PART");
         let saved = Snapshot::read(&mut disk).unwrap();
-        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
+        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
         disk.fault = Some(disk.capacity - 1);
         assert_eq!(job.advance(&mut disk), Err(Error::Device));
         assert_eq!(disk.data[0][450], 0xee);
@@ -299,7 +436,7 @@ mod tests {
     fn publishes_boot_sector_only_after_verification() {
         let mut disk = Disk::new();
         let saved = Snapshot::read(&mut disk).unwrap();
-        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
+        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
         for progress in [25, 37, 62, 75, 87, 100] {
             assert_eq!(disk.data[0], [0; SECTOR]);
             assert_eq!(job.advance(&mut disk), Ok(progress));
@@ -314,25 +451,118 @@ mod tests {
     fn failed_write_leaves_mbr_empty_and_protects_changed_metadata() {
         let mut disk = Disk::new();
         let saved = Snapshot::read(&mut disk).unwrap();
-        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
+        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
         disk.fault = Some(2);
         job.advance(&mut disk).unwrap();
         assert_eq!(job.advance(&mut disk), Err(Error::Device));
         assert_eq!(disk.data[0], [0; SECTOR]);
-        assert!(CopyJob::begin(IMAGE, &mut disk, &saved).is_err());
+        assert!(CopyJob::begin(IMAGE, &mut disk, &saved, 7).is_err());
     }
 
     #[test]
     fn readback_mismatch_leaves_mbr_empty() {
         let mut disk = Disk::new();
         let saved = Snapshot::read(&mut disk).unwrap();
-        let mut copy = CopyJob::begin(IMAGE, &mut disk, &saved).unwrap();
+        let mut copy = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
         for _ in 0..3 {
             copy.advance(&mut disk).unwrap();
         }
         disk.data[1][12] ^= 1;
         assert_eq!(copy.advance(&mut disk), Err(Error::Corrupt));
         assert_eq!(disk.data[0], [0; SECTOR]);
+    }
+
+    #[test]
+    fn exact_fit_formats_both_banks_and_bounds_the_store() {
+        use crate::io::{Basic, Kind, partition::SharedWritable};
+        use core::cell::RefCell;
+        use std::boxed::Box;
+
+        let mut disk = Disk::persistent();
+        disk.capacity -= 1;
+        let saved = Snapshot::read(&mut disk).unwrap();
+        assert!(
+            CopyJob::begin(IMAGE, &mut disk, &saved, 7)
+                .unwrap()
+                .tag
+                .is_none()
+        );
+        disk.capacity += 1;
+        let saved = Snapshot::read(&mut disk).unwrap();
+        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
+        while job.advance(&mut disk).unwrap() != 100 {
+            assert_eq!(disk.data[0], [0; SECTOR]);
+        }
+        assert_eq!(&disk.data[2][ID..ID + 16], b"0000000000000007");
+        assert_eq!(number(&disk.data[0], 470), DATA.start as usize);
+        assert_eq!(number(&disk.data[0], 474), DATA.sectors as usize);
+        assert!(
+            disk.data[5 + fs::ROOT_BYTES / SECTOR..]
+                .iter()
+                .all(|b| *b == [0; SECTOR])
+        );
+        let owner = RefCell::new(Some(disk));
+        let mut view = SharedWritable::new(&owner, DATA).unwrap();
+        assert_eq!(view.write(DATA.sectors, &[9; SECTOR]), Err(Error::Range));
+        let mut roots = Box::new([[0; fs::ROOT_BYTES]; 2]);
+        let mut store = fs::Store::mount(view, &mut roots).unwrap();
+        assert_eq!(store.free_slots(), Ok(30));
+        let basic = Basic {
+            times: [0; 4],
+            attributes: 0,
+        };
+        let name = r"\Device\BootVolume\file.txt"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let id = store.create(&name, Kind::File, basic).unwrap();
+        store.replace_data(id, b"saved", basic).unwrap();
+        let view = store.into_device();
+        let mut reopened = fs::Store::mount(view, &mut roots).unwrap();
+        let mut bytes = [0; 5];
+        assert_eq!(reopened.load(id, &mut bytes), Ok(5));
+        assert_eq!(&bytes, b"saved");
+        assert_eq!(owner.borrow().as_ref().unwrap().data[1], [1; SECTOR]);
+    }
+
+    #[test]
+    fn only_a_complete_nonzero_install_tag_selects_a_disk() {
+        for command in [
+            "verbose-boot",
+            "verbose-boot dosfs=0000000000000000",
+            "verbose-boot dosfs=0123456789abcdef0",
+            "verbose-boot dosfs=0123456789abcdeg",
+            "verbose-boot dosfs=0123456789abcde",
+        ] {
+            assert_eq!(store_tag(command), None);
+        }
+        assert_eq!(
+            store_tag("verbose-boot dosfs=0123456789abcdef iwl6300-wifi"),
+            Some(&b"0123456789abcdef"[..])
+        );
+    }
+
+    #[test]
+    fn metadata_failure_withholds_mbr() {
+        for fault in [true, false] {
+            let mut disk = Disk::persistent();
+            let saved = Snapshot::read(&mut disk).unwrap();
+            let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 9).unwrap();
+            if fault {
+                disk.fault = Some(DATA.start + 128);
+            }
+            loop {
+                match job.advance(&mut disk) {
+                    Ok(100) => panic!("published damaged data store"),
+                    Ok(_) if job.verifying => disk.data[5][0] = 0,
+                    Ok(_) => {}
+                    Err(error) => {
+                        assert_eq!(error, if fault { Error::Device } else { Error::Corrupt });
+                        break;
+                    }
+                }
+            }
+            assert_eq!(disk.data[0], [0; SECTOR]);
+        }
     }
 
     #[test]

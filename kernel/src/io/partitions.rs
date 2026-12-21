@@ -8,7 +8,7 @@ use crate::drivers::{
 };
 use core::{cell::RefCell, fmt::Write};
 use deados_abi::{self as abi, InstallTarget};
-use deados_kernel::io::install::{CopyJob, Image, Snapshot};
+use deados_kernel::io::install::{self, CopyJob, Image, Snapshot};
 use deados_kernel::{
     io::{
         foreign::{self, Format, Layout},
@@ -78,13 +78,13 @@ impl Block for PhysicalDisk {
     // Only a `SharedWritable` partition view writes, after its range check.
     fn write(&mut self, lba: u64, data: &[u8; SECTOR]) -> Result<(), Error> {
         match self {
-            Self::Ata(_) => Err(Error::Unsupported),
+            Self::Ata(d) => d.write(lba, data),
             Self::External(d) => d.write(lba, data),
         }
     }
     fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
         match self {
-            Self::Ata(_) => Err(Error::Unsupported),
+            Self::Ata(d) => d.write_sectors(lba, data),
             Self::External(d) => d.write_sectors(lba, data),
         }
     }
@@ -113,9 +113,46 @@ impl Block for PhysicalDisk {
     }
     fn flush(&mut self) -> Result<(), Error> {
         match self {
-            Self::Ata(_) => Ok(()),
+            Self::Ata(d) => d.flush(),
             Self::External(d) => d.flush(),
         }
+    }
+}
+/// DOSFS uses synchronous writes, with a flush before each root switch.
+/// Only installed stores borrow a partition. Legacy images own their ATA disk.
+pub(crate) enum BootDisk {
+    Legacy(Ata),
+    Installed(DeviceId, SharedWritable<'static, PhysicalDisk>),
+}
+macro_rules! boot_block {
+    ($this:expr, $d:ident => $call:expr) => {
+        match $this {
+            BootDisk::Legacy($d) => $call,
+            BootDisk::Installed(_, $d) => $call,
+        }
+    };
+}
+impl Block for BootDisk {
+    fn sectors(&self) -> u64 {
+        boot_block!(self, d => d.sectors())
+    }
+    fn media_offset(&self) -> u64 {
+        boot_block!(self, d => d.media_offset())
+    }
+    fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+        boot_block!(self, d => d.read(sector, out))
+    }
+    fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<(), Error> {
+        boot_block!(self, d => d.read_sectors(sector, out))
+    }
+    fn write(&mut self, sector: u64, data: &[u8; SECTOR]) -> Result<(), Error> {
+        boot_block!(self, d => d.write(sector, data))
+    }
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        boot_block!(self, d => d.write_sectors(sector, data))
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        boot_block!(self, d => d.flush())
     }
 }
 /// All logical volume I/O routes through this transport-independent owner.
@@ -473,7 +510,7 @@ impl PartitionDisks {
                 *self.bank[0].borrow_mut() = ata.take().map(PhysicalDisk::Ata);
                 let _ = writeln!(
                     Serial::emergency(),
-                    "deados: legacy ATA is not an admitted whole-device DOSFS store; C: persistence unavailable"
+                    "deados: legacy ATA is not an admitted whole-device DOSFS store; checking partition layout"
                 );
             }
         }
@@ -506,6 +543,63 @@ impl PartitionDisks {
             }
         }
     }
+    pub(crate) fn boot_disk(
+        &self,
+        command: &str,
+        legacy: Option<Ata>,
+        manager: &Manager<DEVICE_CAPACITY>,
+    ) -> Option<BootDisk> {
+        let Some(tag) = install::store_tag(command).filter(|_| !self.live()) else {
+            return legacy.map(BootDisk::Legacy);
+        };
+        // Never substitute an unrelated whole-disk store for a missing SSD.
+        if legacy.is_some() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: separate ATA store left unused"
+            );
+        }
+        let mut found = None;
+        for index in 0..abi::INSTALL_TARGETS {
+            let Some(Discovery::Valid { table, children }) = &self.inventory[index] else {
+                continue;
+            };
+            let owner = &self.bank[index];
+            let mut loan = owner.borrow_mut();
+            let Some(disk) = loan.as_mut() else { continue };
+            if !matches!(
+                disk,
+                PhysicalDisk::Ata(_) | PhysicalDisk::External(Disk::Ahci(_) | Disk::Virtio(_))
+            ) {
+                continue;
+            }
+            let Some(part) = install::installed_store(disk, table, tag) else {
+                continue;
+            };
+            if found.is_some() {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: duplicate installed DOSFS tag; C: persistence disabled"
+                );
+                return None;
+            }
+            found = Some((index, part, children[1].as_ref()?.id));
+        }
+        let (index, part, child) = found?;
+        if manager.device(child).ok()?.state != State::Started
+            || matches!(self.bank[index].borrow().as_ref(), Some(PhysicalDisk::External(d)) if !d.writable())
+        {
+            return None;
+        }
+        let view = SharedWritable::new(&self.bank[index], part).ok()?;
+        Some(BootDisk::Installed(child, view))
+    }
+
+    /// Partitioned ATA disks retire with their children, whole stores separately.
+    pub(crate) fn owns_legacy(&self) -> bool {
+        self.parents[0].is_some()
+    }
+
     /// Preserve the original D:G whole-device slots. Select data partitions
     /// in physical-disk/table order, using only unoccupied logical slots.
     pub(crate) fn candidates(
@@ -794,8 +888,9 @@ impl Devices {
         let image =
             Image::parse(p.media.ok_or(Error::Absent)?, target.fat_bits).ok_or(Error::Corrupt)?;
         let mut bank = p.bank[index].try_borrow_mut().map_err(|_| Error::Device)?;
+        let stamp = crate::drivers::clock::ticks();
         let job = if let Some(disk) = bank.as_mut() {
-            let job = CopyJob::begin(image, disk, saved)?;
+            let job = CopyJob::begin(image, disk, saved, stamp)?;
             let letters = p.mounted_letters(index);
             if letters != 0 {
                 let storage = storage.ok_or(Error::Absent)?;
@@ -817,7 +912,7 @@ impl Devices {
             stores
                 .prepare_eject(1 << slot, files)
                 .map_err(|_| Error::Device)?;
-            let job = CopyJob::begin(image, stores.fixed_disk(slot)?, saved)?;
+            let job = CopyJob::begin(image, stores.fixed_disk(slot)?, saved, stamp)?;
             let disk = stores.take_fixed(slot, files, &mut storage.cache, memory)?;
             *bank = Some(PhysicalDisk::External(disk));
             p.parents[index] = Some(id);

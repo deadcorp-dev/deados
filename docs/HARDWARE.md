@@ -159,16 +159,30 @@ can leave the disk unusable. Setup invalidates the old boot record and
 replaces both [GPT headers](https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html)
 when present.
 
-Setup writes and verifies a 64 MiB system volume at the 1 MiB boundary,
-then publishes the MBR. Remaining space is unallocated. Use FAT32 for UEFI
-or legacy BIOS and FAT16 for legacy BIOS. Keep the boot files in place
-because the BIOS loader addresses them by sector. After success, remove
+Setup writes a 64 MiB system volume at the 1 MiB boundary. On disks of at
+least 125.125 MiB (256,256 sectors) it also initializes a 60.125 MiB
+DOSFS partition for C: user files. Setup flushes and verifies both
+volumes' new metadata and the system package before publishing the MBR.
+Smaller targets receive a system-only install. Any remaining space is
+unallocated. Use FAT32 for UEFI or legacy BIOS and FAT16 for legacy BIOS.
+Keep boot files in place because the BIOS loader and the installed data
+volume selector address them by sector. After success, remove
 the ISO and boot the selected disk. The installed system starts directly
 from its own DeadBoot package and omits the live installer.
 
-The system files remain immutable. Persistent user storage still requires
-the separate DOSFS data disk. Installation does not migrate files, create
-a user data partition, configure dual boot or register UEFI boot variables.
+System files remain immutable. The installed desktop stores user-created
+files, supported application settings and saved Wi-Fi profiles on the
+same disk. DOSFS provides 30 entries including directories, with a 1 MiB
+limit per file. The default profile tree uses five entries. The second
+bank of each file is reserved for transactional replacement. Registry
+hives remain read-only.
+
+The live ISO never mounts the installed DOSFS partition as C:. The
+installed package selects a single matching fixed-disk layout by its
+installation tag. A missing store, duplicate tag or two invalid roots
+leave persistence disabled. Boot never formats or repairs such a disk.
+There is no in-place upgrade, migration, dual boot configuration or
+registration of UEFI boot variables. Reinstalling also erases user data.
 
 ## USB enumeration, hubs and boot input
 
@@ -1661,9 +1675,11 @@ flushes writable ports, stops command then FIS engines, clears their DMA
 bases, and disables controller bus mastering.
 
 The existing FAT16/FAT32/NTFS/exFAT and paging implementations use a common
-block owner (VirtIO or AHCI). Legacy ATA still supplies the authored DOSFS
-C: store. Existing VirtIO slots keep their drive assignments; other
-admitted SATA disks fill remaining slots in BDF/port order, up to D:-G:
+block owner (VirtIO or AHCI). The [installer](#desktop-installer) can
+place the DOSFS C: store on AHCI, VirtIO or legacy ATA. Unpartitioned
+authored DOSFS images still use legacy ATA. Existing VirtIO slots keep
+their drive assignments. Other admitted SATA disks fill remaining slots
+in BDF/port order, up to D:-G:
 and the reserved fifth paging slot. Recognized whole-device filesystem
 images may be mounted writable; unrecognized formats are not formatted
 or mounted for writing. A whole-device FAT or exFAT volume that the
@@ -1672,8 +1688,8 @@ mounts read-only instead. The paging slot still requires the authored
 paging header. Up to two AHCI controllers are admitted, within the shared
 MMIO, DMA and disk capacity limits. Only already-active direct SATA links
 and 512-byte logical sectors are admitted; no link reset/spin-up recovery,
-NCQ, port multiplier, ATAPI I/O, hotplug, IRQ-driven completion, NVMe,
-or AHCI DOSFS boot-store selection are implemented yet.
+NCQ, port multiplier, ATAPI I/O, hotplug, IRQ-driven completion or NVMe
+are implemented yet.
 
 ## Read-only disk partition discovery
 
@@ -1722,8 +1738,9 @@ Shutdown retires partition nodes before their transport and does not
 flush or write discovered-only disks. Ambiguous MBR-looking boot code is
 conservatively withheld even if a VBR might otherwise be recognized.
 There is no automatic table repair, partition creation, formatting or
-4Kn support. Only [experimental USB FAT32 writes](#experimental-usb-fat32-writes)
-allow changes inside a partition.
+4Kn support. Writable exceptions include the installed DOSFS store,
+eligible fixed-disk exFAT partitions and
+[experimental USB FAT32 writes](#experimental-usb-fat32-writes).
 
 ## Read-only partition volumes
 
@@ -2140,6 +2157,8 @@ including Local and Roaming under AppData. The default geometry has 16
 records. For a new 30-record disk, use `python scripts/storage_image.py
 --files 30 new-data.raw`. Each directory or file uses one record. Both
 profiles use 64 KiB alternating roots and two 1 MiB banks per record.
+The [desktop installer](#desktop-installer) uses the 30-record layout
+for the data partition on eligible fixed disks.
 The sector count and root geometry must match. Older kernels only recognize
 the 16-record profile. A full older volume without a roaming directory
 stays mounted without that directory.
@@ -2406,8 +2425,11 @@ saved visible network. Manual disconnect or a one-time connection
 suppresses automatic wake attempts until another saved connection or
 a reboot. There is no continuous retry on link loss.
 
-**Keep the Wi-Fi ISO private.** The image contains the random key that
-protects the profile file. Anyone with both can recover credentials.
+**Keep the Wi-Fi ISO and installed disk private.** Setup copies the
+firmware and profile key from an Intel 6300 Wi-Fi image into the installed
+boot package. Anyone with access to that package and the profile file can
+recover credentials. The key on the same disk offers no protection against
+someone reading the entire disk.
 The default build creates a new key each time. To keep profiles across
 rebuilds, supply the same private 16-byte random file with
 `--wifi-profile-key FILE` from the first build. Do not check that file or
@@ -2416,7 +2438,8 @@ MAC. An unreadable or unauthenticated file is left intact. Move it aside
 to start over.
 
 The default location is `C:\Users\Default\AppData\Local\wifi.dat` on
-the persistent DOSFS data disk. Without that disk the panel offers
+the installed DOSFS partition or the separate authored DOSFS disk.
+Without persistent C: storage the panel offers
 reconnection after sleep for this session only. For an AHCI installation
 with a separate writable data volume, select its stable letter at image
 build time, for example `--wifi-profile-drive D` for `D:\DEADOS.WFI`.

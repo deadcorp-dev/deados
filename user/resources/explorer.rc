@@ -125,7 +125,7 @@ BEGIN
     CONTROL "&File system:", 102, "Static", 0x50000000, 12, 36, 50, 11
     CONTROL "", 103, "ComboBox", 0x50210003, 66, 33, 186, 60
     CONTROL "Setup will delete all partitions and files on the selected disk.", 105, "Static", 0x50000080, 19, 70, 226, 11
-    CONTROL "Setup creates a 64 MiB volume and leaves the rest unused.", 106, "Static", 0x50000080, 19, 83, 226, 11
+    CONTROL "Choose a disk to see the system and user storage layout.", 106, "Static", 0x50000080, 19, 83, 226, 11
     PUSHBUTTON "&Install...", 107, 124, 117, 62, 15, 0x08000000
     DEFPUSHBUTTON "Cancel", 2, 192, 117, 60, 15
     GROUPBOX "Warning", 104, 11, 55, 242, 48

@@ -16,7 +16,7 @@ pub const RECORD_BYTES: usize = 2112;
 // record space in the same 64 KiB root without moving either root bank.
 pub const MAX_FILES: usize = (ROOT_BYTES - 64 - 4) / RECORD_BYTES;
 const _: () = assert!(MAX_FILES == 30);
-const fn sectors_for(files: usize) -> u64 {
+pub(super) const fn sectors_for(files: usize) -> u64 {
     (2 * ROOT_BYTES / SECTOR + files * 2 * CAPACITY / SECTOR) as u64
 }
 pub fn geometry(sectors: u64) -> Option<usize> {
@@ -66,6 +66,32 @@ fn update(mut crc: u32, bytes: &[u8]) -> u32 {
 }
 pub fn checksum(bytes: &[u8]) -> u32 {
     !update(u32::MAX, bytes)
+}
+/// Stream a quick format so Setup can write and independently verify both
+/// root banks without putting a full 64 KiB root on the kernel stack.
+pub(super) fn empty_roots(mut emit: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
+    let mut chunk = [0; 4096];
+    chunk[..8].copy_from_slice(MAGIC);
+    chunk[8..12].copy_from_slice(&1u32.to_le_bytes());
+    chunk[12..16].copy_from_slice(&(MAX_FILES as u32).to_le_bytes());
+    chunk[16..24].copy_from_slice(&1u64.to_le_bytes());
+    chunk[24..32].copy_from_slice(&FIRST_ID.to_le_bytes());
+    chunk[32..40].copy_from_slice(&sectors_for(MAX_FILES).to_le_bytes());
+    chunk[40..48].copy_from_slice(&(CAPACITY as u64).to_le_bytes());
+    chunk[48..52].copy_from_slice(&(RECORD_BYTES as u32).to_le_bytes());
+    let mut crc = u32::MAX;
+    let size = chunk.len();
+    for end in (size..=2 * ROOT_BYTES).step_by(size) {
+        if end < ROOT_BYTES {
+            crc = update(crc, &chunk);
+        } else if end == ROOT_BYTES {
+            let checksum = !update(crc, &chunk[..size - 4]);
+            chunk[size - 4..].copy_from_slice(&checksum.to_le_bytes());
+        }
+        emit(&chunk)?;
+        chunk.fill(0);
+    }
+    Ok(())
 }
 fn equal(a: &[u16], b: &[u16]) -> bool {
     let fold = |u: u16| if (97..=122).contains(&u) { u - 32 } else { u };

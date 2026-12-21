@@ -1,10 +1,10 @@
 //! One-time donation, mounting and bootstrap of the owned persistent data disk.
 use crate::{
-    drivers::storage::{Ata, DATA_DISKS as DISKS, Disk},
-    io::{Cache, DEVICE_CAPACITY, DataVolume, MountDisk, PartitionDisks, Stores},
+    drivers::storage::{DATA_DISKS as DISKS, Disk},
+    io::{BootDisk, Cache, DEVICE_CAPACITY, DataVolume, MountDisk, PartitionDisks, Stores},
 };
 use deados_kernel::io::{
-    Basic, Buffers, Kind,
+    Basic, Buffers, Kind, Node,
     fs::{self, Store},
     storage::Error,
 };
@@ -12,11 +12,11 @@ static mut ROOTS: [[u8; fs::ROOT_BYTES]; 2] = [[0; fs::ROOT_BYTES]; 2];
 static mut NAMES: [[u16; 1024]; fs::MAX_FILES] = [[0; 1024]; fs::MAX_FILES];
 static mut STAGING: [u8; fs::CAPACITY] = [0; fs::CAPACITY];
 /// Called once before any user process, on the BSP with exclusive static
-/// storage and an already matched/probed ATA owner. Every donated region is
+/// storage and an already identified DOSFS owner. Every donated region is
 /// disjoint and retained; transport discovery belongs to device initialization.
 pub(crate) unsafe fn mount(
     volume: &mut crate::init::files::SystemVolume,
-    device: Option<Ata>,
+    device: Option<BootDisk>,
     external: [Option<Disk>; DISKS],
     removable: bool,
     partitions: &mut PartitionDisks,
@@ -33,7 +33,38 @@ pub(crate) unsafe fn mount(
     }
     let scratch = unsafe { &mut *(&raw mut STAGING) };
     let mut cache = unsafe { Cache::new() };
-    let boot = unsafe { mount_boot(volume, device, &mut cache, scratch) }?;
+    let child = match &device {
+        Some(BootDisk::Installed(id, _)) => Some(*id),
+        _ => None,
+    };
+    let mut imported = [None; fs::MAX_FILES];
+    let boot = match unsafe { mount_boot(volume, device, &mut cache, scratch, &mut imported) } {
+        Ok(store) => {
+            if let Some(id) = child {
+                manager
+                    .describe(id, "DeadOS user data (DOSFS, C:)")
+                    .expect("started DOSFS partition");
+                crate::drivers::bootlog::line(format_args!(
+                    "deados: mounted installed DOSFS on C:"
+                ));
+            }
+            store
+        }
+        Err(error) if child.is_some() => {
+            // A valid checksum does not guarantee a usable directory tree.
+            // Retire unpublished children before their parents and leave the
+            // immutable desktop available without exposing a partial profile.
+            for node in imported.into_iter().rev().flatten() {
+                volume.discard_import(node).expect("unpublished DOSFS node");
+                cache.discard_import(memory, node);
+            }
+            crate::drivers::bootlog::line(format_args!(
+                "deados: installed DOSFS unavailable ({error:?}); C: persistence disabled"
+            ));
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let store = unsafe {
         Stores::mount(
             boot, slots, partitions, manager, volume, &mut cache, memory, scratch,
@@ -43,14 +74,16 @@ pub(crate) unsafe fn mount(
 }
 unsafe fn mount_boot(
     volume: &mut crate::init::files::SystemVolume,
-    device: Option<Ata>,
+    device: Option<BootDisk>,
     cache: &mut Cache,
     scratch: &mut [u8; fs::CAPACITY],
-) -> Result<Option<Store<'static, Ata>>, Error> {
+    imported: &mut [Option<Node<'static>>; fs::MAX_FILES],
+) -> Result<Option<Store<'static, BootDisk>>, Error> {
     let Some(device) = device else {
         return Ok(None);
     };
     let mut store = Store::mount(device, unsafe { &mut *(&raw mut ROOTS) })?;
+    let mut pending = imported.iter_mut();
     let names = unsafe { &mut *(&raw mut NAMES) };
     for name in &mut names[..store.slots()] {
         volume
@@ -86,6 +119,7 @@ unsafe fn mount_boot(
                 rec.id,
             )
             .map_err(|_| Error::Corrupt)?;
+        *pending.next().ok_or(Error::Full)? = Some(node);
         if rec.kind == Kind::File {
             cache.register(node, &scratch[..rec.length])?;
         }
@@ -118,9 +152,10 @@ unsafe fn mount_boot(
                     Err(Error::Full) if path == ROAMING => continue,
                     result => result?,
                 };
-                volume
+                let node = volume
                     .install_persistent(name, Kind::Directory, basic, 0, fs::CAPACITY, id)
                     .map_err(|_| Error::Full)?;
+                *pending.next().ok_or(Error::Full)? = Some(node);
             }
             Err(_) => return Err(Error::Corrupt),
         }
