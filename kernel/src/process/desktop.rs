@@ -2911,6 +2911,12 @@ impl World {
         if let Some((_, audio)) = &mut self.devices.audio {
             audio.release_owner(self.pids[slot]);
         }
+        for (_, host) in self.devices.ehci.iter().flatten() {
+            let mut hc = host.controller();
+            if hc.camera_owner() == Some(self.pids[slot]) {
+                let _ = hc.stop_camera();
+            }
+        }
         if self.devices.wlan_owner == Some(self.pids[slot]) {
             self.devices.release_wlan(self.pids[slot]);
         }
@@ -3253,6 +3259,9 @@ impl World {
         let now = self.clock.milliseconds();
         if self.last_input_poll != Some(now) {
             self.last_input_poll = self.poll_input(false).then_some(now);
+            for (_, host) in self.devices.ehci.iter().flatten() {
+                host.controller().service_camera(now);
+            }
         }
         if self.power_controls.poll(now, &mut self.power, &mut self.display) {
             let _ = self.gui.power_button();
@@ -3264,6 +3273,43 @@ impl World {
         if let Some(gpu) = self.display.gpu.as_mut() {
             gpu.cadence().pump(false, crate::drivers::clock::stamp);
         }
+    }
+
+    /// The registered shell hosts one Camera window. Copy only completed
+    /// CPU images. Never retain its destination or expose a DMA mapping.
+    pub(crate) fn camera(&mut self, slot: usize, op: u64, address: u64) -> Result<u64, ()> {
+        let owner = self.pids[slot];
+        self.gui.shell_count(owner).map_err(|_| ())?;
+        if (op == 2) != (address != 0) { return Err(()); }
+        if op == 2 {
+            self.prepare_user_write(slot, address, abi::CAMERA_BYTES as u64)?;
+        }
+        let now = self.clock.milliseconds();
+        for (_, host) in self.devices.ehci.iter().flatten() {
+            let mut hc = host.controller();
+            if op == 0 && hc.has_camera() { return Ok(1); }
+            if op == 1 && hc.has_camera() {
+                return match hc.start_camera(owner, now, &mut self.devices.dma, &mut self.memory) {
+                    Ok(()) => Ok(1),
+                    Err(reason) => {
+                        let _ = writeln!(Serial::emergency(), "deados: UVC start failed {reason}");
+                        Ok(0)
+                    }
+                };
+            }
+            if hc.camera_owner() != Some(owner) { continue; }
+            match op {
+                2 => {
+                    let Some(frame) = hc.read_camera(now) else { return Ok(1); };
+                    physical::write_user(self.task(slot).space.as_ref().unwrap(), address, frame)
+                        .map_err(|_| ())?;
+                    return Ok(2);
+                }
+                3 => return Ok(u64::from(hc.stop_camera().is_ok())),
+                _ => return Err(()),
+            }
+        }
+        Ok(0)
     }
 
     fn poll_input(&mut self, discard: bool) -> bool {

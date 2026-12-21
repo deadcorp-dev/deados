@@ -13,6 +13,7 @@ extern crate alloc;
 extern crate deados_startup;
 
 mod battery;
+mod camera;
 mod clock;
 mod computer;
 mod desktop;
@@ -442,6 +443,7 @@ pub extern "system" fn start() -> ! {
             small_icon: null,
         };
         if RegisterClassExW(&class) == 0
+            || !camera::register(WindowClass { ..class })
             || !speaker::panel::register(WindowClass { ..class })
             || !network::register(class)
         {
@@ -523,7 +525,7 @@ fn message_loop() -> ! {
                 }
                 -1 => ExitProcess(4),
                 _ => {
-                    if computer::pretranslate(&message) {
+                    if camera::pretranslate(&mut message) || computer::pretranslate(&message) {
                         continue;
                     }
                     TranslateMessage(&message);

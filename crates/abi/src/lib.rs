@@ -1911,6 +1911,10 @@ pub const SHELL_BRIGHTNESS: u64 = 14;
 /// Registered shell only. 0 queries support, 1 suspends until wake.
 /// Return one for supported or resumed, zero for unavailable or refused.
 pub const SHELL_SLEEP: u64 = 15;
+/// Registered shell camera. Query, start, read into a fixed YUY2 buffer,
+/// or stop. Zero means failure, one success, two a fresh frame.
+pub const SHELL_CAMERA: u64 = 16;
+pub const CAMERA_BYTES: usize = 320 * 240 * 2;
 pub const INSTALL_TARGETS: usize = 5;
 pub const INSTALL_ATA: u32 = 1;
 pub const INSTALL_AHCI: u32 = 2;

@@ -207,6 +207,10 @@ impl Controller {
             self.stop_async()?;
             self.ethernet = None;
         }
+        if self.camera.device.is_some_and(|dev| gone(dev.address)) {
+            // The address is gone. Unlink iTDs before it can be reused.
+            self.camera.detach();
+        }
         for d in &mut self.drives {
             if d.is_some_and(|d| gone(d.dev.address)) {
                 *d = None;

@@ -12,6 +12,7 @@ pub mod hda_protocol;
 pub mod intel_display_protocol;
 pub mod intel_gigabit_protocol;
 pub mod cdc_ecm;
+pub mod uvc;
 pub mod ehci_protocol;
 pub mod xhci_protocol;
 pub mod usb_storage;

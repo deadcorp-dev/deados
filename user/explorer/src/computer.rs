@@ -171,7 +171,7 @@ static mut REGISTERED: bool = false;
 static mut STANDALONE: bool = false;
 static mut STATE: Option<Browser> = None;
 
-fn documents(create: bool) -> Result<String, u32> {
+pub(super) fn documents(create: bool) -> Result<String, u32> {
     let mut buffer = [0; 260];
     // CSIDL_PERSONAL. Only an explicit Open request creates a missing folder.
     let id = 5 | if create { 0x8000 } else { 0 };

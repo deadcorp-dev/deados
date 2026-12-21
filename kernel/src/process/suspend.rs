@@ -77,6 +77,12 @@ impl World {
             );
             return false;
         }
+        // A camera must be explicitly restarted after wake.
+        for (_, host) in self.devices.ehci.iter().flatten() {
+            if host.controller().stop_camera().is_err() {
+                return false;
+            }
+        }
         if let Some(owner) = self.devices.wlan_owner
             && self.devices.release_wlan(owner) != 0
         {

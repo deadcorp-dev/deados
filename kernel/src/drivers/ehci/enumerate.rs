@@ -82,8 +82,7 @@ impl Controller {
             "deados: EHCI addr={address} speed={} depth={depth} {vendor:04x}:{product:04x}",
             route.speed
         );
-        // Keep unsupported devices addressed and unconfigured, including
-        // cameras whose first configuration exceeds our descriptor budget.
+        // Keep unsupported devices addressed and unconfigured.
         let mut bytes = [0; usb::CONFIG_BYTES];
         let count = if route.speed == 3 && self.ethernet.is_none() {
             descriptor[17].clamp(1, 4)
@@ -94,6 +93,13 @@ impl Controller {
             let Some(raw) = self.configuration(dev, index, &mut bytes)? else {
                 continue;
             };
+            if index == 0 && route.speed == 3 && (vendor, product) == (0x04f2, 0xb230)
+                && self.camera.device.is_none() && deados_kernel::drivers::uvc::supported(raw)
+            {
+                self.camera.device = Some(dev);
+                let _ = writeln!(Serial::emergency(), "deados: HP HD Webcam available");
+                return Ok(());
+            }
             if route.speed == 3
                 && self.ethernet.is_none()
                 && let Some(plan) = deados_kernel::drivers::cdc_ecm::Plan::parse(raw)

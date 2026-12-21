@@ -241,10 +241,12 @@ impl Controller {
         let run = RUN | (self.read(0) & ASYNC);
         if self.read(0) & PERIODIC != 0 {
             self.write(0, run);
-            if !self.wait(100, || self.read(4) & (1 << 14) == 0) {
-                return Err("EHCI periodic stop");
-            }
         }
+        // A previous stop may have cleared PSE without returning ownership.
+        if !self.wait(100, || self.read(4) & (1 << 14) == 0) {
+            return Err("EHCI periodic stop");
+        }
+        fence(Ordering::Acquire);
         for i in 0..1024 {
             self.dma.write(i * 4, 1);
         }
@@ -270,7 +272,7 @@ impl Controller {
                 d.write(frame * 4, link);
             }
         }
-        if link != 1 {
+        if self.link_camera() || link != 1 {
             fence(Ordering::Release);
             self.write(0, run | PERIODIC);
             if !self.wait(100, || self.read(4) & (1 << 14) != 0) {

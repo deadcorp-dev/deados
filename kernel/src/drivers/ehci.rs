@@ -1,4 +1,5 @@
-//! Polled EHCI input, storage and Ethernet. The BSP owns both schedules.
+//! Polled EHCI input, storage, Ethernet and video. The BSP owns both schedules.
+mod camera;
 mod enumerate;
 mod ethernet;
 pub(crate) use ethernet::Ethernet;
@@ -144,6 +145,7 @@ pub(crate) struct Controller {
     hz: u64,
     dma: Dma,
     hot: hotplug::Topology,
+    camera: camera::Camera,
     async_failed: Cell<bool>,
     ethernet: Option<ethernet::Port>,
     drives: [Option<storage::Drive>; DRIVES],
@@ -217,6 +219,7 @@ impl Controller {
             hz,
             dma,
             hot: hotplug::Topology::default(),
+            camera: camera::Camera::default(),
             async_failed: Cell::new(false),
             ethernet: None,
             drives: [None; DRIVES],
@@ -378,7 +381,8 @@ impl Controller {
         let len = data.len();
         if len > usb::CONFIG_BYTES
             || usize::from(u16::from_le_bytes([setup[6], setup[7]])) != len
-            || (len != 0 && setup[0] & 128 == 0)
+            || (len != 0 && setup[0] & 128 == 0
+                && !matches!(setup, [0x21, 1, 0, 1 | 2, 1, 0, 26, 0]))
         {
             return Err("unsupported control request");
         }
@@ -389,7 +393,15 @@ impl Controller {
             u32::from_le_bytes(setup[4..].try_into().unwrap()),
         );
         let status = d.bus(STATUS_TD);
-        let pid = if len == 0 { wire::IN } else { 0 };
+        let input = setup[0] & 128 != 0;
+        if !input {
+            for (i, chunk) in data.chunks(4).enumerate() {
+                let mut word = [0; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                d.write(DATA + i * 4, u32::from_le_bytes(word));
+            }
+        }
+        let pid = if len == 0 || !input { wire::IN } else { 0 };
         d.td(
             STATUS_TD,
             1,
@@ -401,7 +413,7 @@ impl Controller {
                 DATA_TD,
                 status,
                 DATA,
-                wire::token(len, wire::IN | wire::DATA1),
+                wire::token(len, wire::DATA1 | if input { wire::IN } else { 0 }),
             );
             d.bus(DATA_TD)
         } else {
@@ -427,7 +439,9 @@ impl Controller {
             return Ok(Some(0));
         }
         let actual = wire::transferred(len, d.read(DATA_TD + 8)).ok_or("EHCI control data")?;
-        d.copy(DATA, &mut data[..actual]);
+        if input {
+            d.copy(DATA, &mut data[..actual]);
+        }
         Ok(Some(actual))
     }
 }

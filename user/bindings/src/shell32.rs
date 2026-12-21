@@ -167,6 +167,7 @@ pub const HOST_INSTALL: u32 = 12;
 pub const HOST_USB_DRIVES: u32 = 13;
 pub const HOST_BRIGHTNESS: u32 = 14;
 pub const HOST_SLEEP: u32 = 15;
+pub const HOST_CAMERA: u32 = 16;
 
 /// DROPFILES, followed by a double-NUL-terminated file list.
 #[repr(C)]

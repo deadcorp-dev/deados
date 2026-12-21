@@ -1221,6 +1221,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     u64::from(world.devices.mounted_usb_drives(storage))
                 })
             }
+            abi::SHELL_CAMERA => world.camera(slot, b, c)?,
             abi::SHELL_SLEEP if c == 0 => {
                 world.gui.shell_count(owner).map_err(|_| ())?;
                 match b {

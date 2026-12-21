@@ -350,6 +350,28 @@ Input reports follow [HID 1.11](https://www.usb.org/sites/default/files/hid1_11.
 sections 6.2 and 7, Appendix B and the [HID Usage Tables](https://www.usb.org/sites/default/files/hut1_5.pdf)
 Generic Desktop (0x01) and keyboard (0x07) pages.
 
+## EliteBook webcam
+
+Open **Start > Programs > Accessories > Camera** and choose **Start**.
+The window shows **Live** when a complete frame arrives. **Stop** freezes
+the last frame. **Save photo...** stops capture and opens the file picker.
+Choose a writable folder for the 24-bit BMP. Cancelling leaves the frame
+available for another save. Choose **Start** to resume preview.
+
+Minimizing or closing the window stops capture. Sleep also stops capture
+and waking requires an explicit restart. Enumeration and opening the
+window leave the camera off. The accessory runs in Explorer. Only the
+registered desktop shell can request frames through its private service.
+
+This experimental profile targets the high-speed Chicony HP HD Webcam
+(`04f2:b230`) on the EliteBook 8460p EHCI hub. It requests UVC 1.0 YUY2
+at 320 by 240 and 15 frames per second. It requires EHCI ownership.
+Other cameras, MJPEG, video recording, microphone capture in Camera,
+DirectShow and Media Foundation clients are outside this profile.
+
+See [webcam verification](audits/camera.md) for the device descriptor,
+synthetic stream checks and remaining physical tests.
+
 ## Native SD cards
 
 DeadOS can read SD, SDHC and SDXC memory cards through one native PCI

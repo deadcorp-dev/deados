@@ -246,6 +246,7 @@ pub fn invoke(command: i32) {
         62 => crate::launch("winmine.exe"),
         63 => crate::launch("glxgears.exe"),
         64 => crate::computer::explore(),
+        65 => crate::camera::open(),
         _ => {}
     }
 }
