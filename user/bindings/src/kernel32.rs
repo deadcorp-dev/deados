@@ -19,6 +19,23 @@ pub const PROGRESS_STOP: u32 = 2;
 pub const PROGRESS_QUIET: u32 = 3;
 
 #[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct SystemPowerStatus {
+    pub line: u8,
+    pub battery: u8,
+    pub percent: u8,
+    pub saver: u8,
+    pub remaining: u32,
+    pub full: u32,
+}
+const _: () = {
+    assert!(size_of::<SystemPowerStatus>() == 12);
+    assert!(align_of::<SystemPowerStatus>() == 4);
+    assert!(core::mem::offset_of!(SystemPowerStatus, remaining) == 4);
+    assert!(core::mem::offset_of!(SystemPowerStatus, full) == 8);
+};
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SecurityAttributes {
     pub length: u32,
@@ -606,6 +623,7 @@ unsafe extern "system" {
     pub fn TlsGetValue(index: u32) -> *mut c_void;
     pub fn TlsSetValue(index: u32, value: *mut c_void) -> i32;
     pub fn GetLocalTime(time: *mut SystemTime);
+    pub fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
     pub fn GetSystemTime(time: *mut SystemTime);
     pub fn GetSystemTimeAsFileTime(time: *mut FileTime);
     pub fn FileTimeToSystemTime(input: *const FileTime, output: *mut SystemTime) -> i32;

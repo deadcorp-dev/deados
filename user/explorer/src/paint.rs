@@ -48,6 +48,7 @@ struct Tray {
     icons: i32,
     outer: Rect,
     usb: Rect,
+    battery: Rect,
     network: Rect,
     speaker: Rect,
     clock: Rect,
@@ -66,7 +67,9 @@ fn tray(window: Handle) -> Tray {
     } else {
         0
     };
-    let width = DESKTOP_WIDTH + CLOCK_GAP + clock_width + 2 + (icons + 2) * 20 + usb_width;
+    let battery_width = if crate::battery::visible() { 20 } else { 0 };
+    let width = DESKTOP_WIDTH + CLOCK_GAP + clock_width + 2 + (icons + 2) * 20
+        + usb_width + battery_width;
     let left = (right - width).max(START.right);
     let outer = Rect {
         left,
@@ -85,22 +88,28 @@ fn tray(window: Handle) -> Tray {
         right: outer.left + 1 + icons * 20 + usb_width,
         ..desktop
     };
+    let battery = Rect {
+        left: usb.right,
+        right: usb.right + battery_width,
+        ..desktop
+    };
     Tray {
         icons,
         outer,
         usb,
+        battery,
         network: Rect {
-            left: usb.right,
-            right: usb.right + 20,
+            left: battery.right,
+            right: battery.right + 20,
             ..desktop
         },
         speaker: Rect {
-            left: usb.right + 20,
-            right: usb.right + 40,
+            left: battery.right + 20,
+            right: battery.right + 40,
             ..desktop
         },
         clock: Rect {
-            left: usb.right + 40,
+            left: battery.right + 40,
             right: desktop.left - CLOCK_GAP,
             ..desktop
         },
@@ -125,6 +134,7 @@ pub(super) fn tray_hit(window: Handle, x: i32, y: i32) -> Option<crate::Press> {
     let tray = tray(window);
     [
         (tray.usb, Press::UsbStorage),
+        (tray.battery, Press::Battery),
         (tray.network, Press::Network),
         (tray.speaker, Press::Speaker),
         (tray.desktop, Press::Desktop),
@@ -284,6 +294,7 @@ pub fn paint(
     task_pressed: Handle,
     desktop_pressed: bool,
     usb_pressed: bool,
+    battery_pressed: bool,
     network_pressed: bool,
     speaker_pressed: bool,
 ) {
@@ -463,6 +474,12 @@ pub fn paint(
                 background,
                 true,
             );
+        }
+        if tray.battery.right > tray.battery.left {
+            if battery_pressed {
+                edge(dc, tray.battery, 16, 20);
+            }
+            crate::battery::draw(dc, tray.battery.left + 2, (HEIGHT - 16) / 2, background);
         }
         if network_pressed {
             edge(dc, tray.network, 16, 20);

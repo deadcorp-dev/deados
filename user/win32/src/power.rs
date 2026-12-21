@@ -84,8 +84,7 @@ pub unsafe extern "system" fn GetSystemFirmwareTable(
     bytes
 }
 
-/// This installation has no battery provider. Use the documented desktop
-/// fallback when the firmware supplies no usable profile.
+/// Use the desktop fallback when firmware supplies no usable profile.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn PowerDeterminePlatformRoleEx(version: u32) -> u32 {
     match call(5, 0, 0, 0) {

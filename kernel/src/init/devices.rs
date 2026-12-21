@@ -711,6 +711,7 @@ impl Devices {
         (
             Self {
                 manager,
+                elitebook_lpc: crate::drivers::elitebook::matches(inventory),
                 display,
                 dma,
                 usb,

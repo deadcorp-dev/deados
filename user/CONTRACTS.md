@@ -2693,10 +2693,15 @@ opens and cannot create them. RegEnumValueW enumerates readable machine
 and volatile user values with separate name and data capacities.
 
 PowerDeterminePlatformRoleEx reads the captured FADT profile, falling
-back to Desktop without a usable profile or a battery provider.
+back to Desktop without a usable profile. GetSystemPowerStatus reports
+AC, charge flags and percentage from the
+[EliteBook power monitor](../docs/HARDWARE.md#elitebook-battery-and-ac-power).
+It distinguishes confirmed empty slots from unknown battery status.
+Unsupported systems report unknown AC and battery fields. Both lifetime
+estimates remain unknown and battery saver is off.
 CallNtPowerInformation supports SystemExecutionState and reports the
-aggregate system and display holds. Battery and processor telemetry
-are unsupported.
+aggregate system and display holds. Its battery and processor information
+levels are unsupported.
 
 SetThreadExecutionState tracks continuous system and display requests per
 thread. One-shot requests reset idle timers. Exit releases outstanding

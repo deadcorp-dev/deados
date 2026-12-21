@@ -49,6 +49,30 @@ independently of PS/2. Advanced touchpad modes
 and general PCI INTx routing are outside this profile. Analog playback is
 limited to the HD Audio profiles below.
 
+## EliteBook battery and AC power
+
+The EliteBook 8460p power monitor is experimental. It requires the
+HP 161C QM67 LPC controller and the ACPI EC0 layout observed on BIOS
+68SCF F.22. Other layouts get no controller traffic. The kernel polls
+on demand at most once per second using ACPI EC reads. An incomplete
+command stops monitoring until reboot.
+
+Click the taskbar battery to see the last sampled charge and power
+source. A crossed-out battery indicates empty slots. The gauge shows
+a bolt while charging and a plug on AC when idle. On systems without
+a recognized battery provider the icon stays hidden.
+
+The monitor reads the adapter and presence bits directly. It can read
+capacity and charging state for one installed pack when the controller
+already selects it. It never writes the pack selector, runs AML methods,
+programs charge limits or changes ACPI mode. Two packs or a mismatched
+selector leave battery status unknown. Time estimates, dock power
+overrides and automated low-battery actions are unsupported.
+
+See [power verification](audits/battery.md) and ACPI 6.6 sections
+[10](https://uefi.org/specs/ACPI/6.6/10_Power_Source_and_Power_Meter_Devices.html)
+and [12](https://uefi.org/specs/ACPI/6.6/12_Embedded_Controller_Interface_Specification.html).
+
 ## Desktop installer
 
 Boot the standard DeadBoot ISO and double-click **Install**. Choose a disk

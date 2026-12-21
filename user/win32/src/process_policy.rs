@@ -134,30 +134,21 @@ pub unsafe extern "system" fn SetProcessMitigationPolicy(
     }
     policy(usize::MAX, 3, unsafe { value.read_unaligned() }, 0).is_some() as i32
 }
-#[repr(C)]
-pub struct Power {
-    line: u8,
-    battery: u8,
-    percent: u8,
-    saver: u8,
-    remaining: u32,
-    full: u32,
-}
-const _: () = {
-    assert!(size_of::<Power>() == 12);
-    assert!(core::mem::offset_of!(Power, remaining) == 4);
-};
+use deados_bindings::SystemPowerStatus;
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn GetSystemPowerStatus(out: *mut Power) -> i32 {
+pub unsafe extern "system" fn GetSystemPowerStatus(out: *mut SystemPowerStatus) -> i32 {
     if out.is_null() {
         return fail(87);
     }
-    // No battery or AC telemetry is exposed by the current power manager.
+    let Some(status) = crate::power::call(7, 0, 0, 0) else {
+        return 0;
+    };
+    let [line, battery, percent, _] = status.to_le_bytes();
     unsafe {
-        out.write_unaligned(Power {
-            line: 255,
-            battery: 255,
-            percent: 255,
+        out.write_unaligned(SystemPowerStatus {
+            line,
+            battery,
+            percent,
             saver: 0,
             remaining: u32::MAX,
             full: u32::MAX,

@@ -28,6 +28,7 @@ pub enum Error {
     Firmware,
     Unsupported,
 }
+pub mod battery;
 mod execution;
 pub use execution::ExecutionState;
 

@@ -12,6 +12,7 @@
 extern crate alloc;
 extern crate deados_startup;
 
+mod battery;
 mod clock;
 mod computer;
 mod desktop;
@@ -56,6 +57,7 @@ enum Press {
     Task(Handle),
     Desktop,
     UsbStorage,
+    Battery,
     Network,
     Speaker,
 }
@@ -199,11 +201,12 @@ unsafe extern "system" fn taskbar(
             }
             WM_CREATE => {
                 network::refresh();
+                battery::refresh();
                 SetTimer(window, CLOCK_TIMER, 1000, None);
                 0
             }
             WM_TIMER if wparam == CLOCK_TIMER => {
-                let changed = network::refresh();
+                let changed = network::refresh() | battery::refresh();
                 if paint::changed() || changed {
                     InvalidateRect(window, core::ptr::null(), 0);
                 }
@@ -241,6 +244,7 @@ unsafe extern "system" fn taskbar(
                         },
                         pressed == Press::Desktop,
                         pressed == Press::UsbStorage,
+                        pressed == Press::Battery,
                         pressed == Press::Network || network::visible(),
                         pressed == Press::Speaker || speaker::panel::visible(),
                     );
@@ -291,6 +295,7 @@ unsafe extern "system" fn taskbar(
                         }
                         Press::Desktop => toggle_desktop(window),
                         Press::UsbStorage => computer::show_usb(USB_DRIVES),
+                        Press::Battery => battery::show(window),
                         Press::Network => network::toggle(window, false),
                         Press::Speaker => speaker::panel::open(window),
                         Press::None => {}

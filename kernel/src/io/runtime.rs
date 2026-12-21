@@ -26,6 +26,7 @@ pub(crate) const DEVICE_CAPACITY: usize = crate::drivers::pci::CAPACITY
 pub(crate) const AHCI_CONTROLLERS: usize = 2;
 const _: () = assert!(DEVICE_CAPACITY == deados_abi::DEVICE_NODE_LIMIT);
 pub(crate) struct Devices {
+    pub(crate) elitebook_lpc: bool,
     pub(crate) manager: Manager<DEVICE_CAPACITY>,
     pub(crate) display: DeviceId,
     pub(crate) ehci: [Option<(DeviceId, crate::drivers::ehci::Host)>; crate::drivers::ehci::HOSTS],

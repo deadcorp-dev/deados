@@ -347,6 +347,7 @@ pub(crate) struct World {
     primary_changes:[Option<u64>;SLOTS],
     power_requests: &'static mut ObjectStore<requests::Request, 32>,
     firmware: &'static arch::power::Tables,
+    battery: Option<crate::drivers::elitebook::Monitor>,
     firmware_type: deados_bootinfo::Firmware,
     jobs: &'static mut ObjectStore<jobs::Job, 16>,
     endpoints: &'static mut ObjectStore<channels::End, 128>,
@@ -537,6 +538,7 @@ pub(crate) unsafe fn run(
     let discovered = arch::power::discover(boot, firmware);
     let _ = writeln!(Serial::emergency(), "deados: firmware sleep={discovered:?}");
     let sleep = discovered.ok();
+    let battery = crate::drivers::elitebook::Monitor::start(devices.elitebook_lpc, firmware, boot);
     bootlog::line(format_args!("deados: boot: calibrating platform clock"));
     let clock = Clock::new().expect("platform time owner");
     let boot_version = crate::init::environment::version(&registry);
@@ -660,6 +662,7 @@ pub(crate) unsafe fn run(
         memberships: core::array::from_fn(|_| None),
         job_exit: [None; SLOTS],
         firmware,
+        battery,
         firmware_type: boot.firmware(),
         // SAFETY: the boot CPU constructs the only World before dispatch.
         scheduler: unsafe { &mut *(&raw mut DESKTOP_SCHEDULER) },

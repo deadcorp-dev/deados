@@ -42,6 +42,13 @@ impl World {
         value: u64,
         bytes: u64,
     ) -> Result<u32, u32> {
+        if op == 7 {
+            if arg != 0 || value != 0 || bytes != 0 {
+                return Err(INVALID);
+            }
+            return Ok(self.battery.as_mut().map(|m| m.read(&self.clock))
+                .unwrap_or_default().packed());
+        }
         if op == 6 {
             return Ok(self.firmware_type as u32);
         }
