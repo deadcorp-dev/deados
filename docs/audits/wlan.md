@@ -1304,3 +1304,45 @@ echo delimiter, cable recovery, USB reattachment and shutdown.
 The guest has no 6300 model. Physical TPM seeding, desktop association,
 lease acquisition, application traffic and radio loss on the EliteBook
 still need a DeadOS boot with the target card and a compatible AP.
+
+## Saved desktop networks and automatic association, 2026-12-21
+
+The kernel stores up to four exact SSIDs and their WPA2 PMKs. Each PMK
+is a credential. The 296-byte DWIFI001 file uses the workspace implementation of
+[AES-GCM](https://csrc.nist.gov/pubs/sp/800/38/d/final)
+with a random 96-bit IV, a 128-bit tag and the format identifier and
+adapter MAC as additional authenticated data. The kernel uses its
+portable AES path. Every connection gets a fresh supplicant nonce.
+The [private Wi-Fi image](../HARDWARE.md#desktop-wi-fi-on-the-intel-6300)
+holds the wrapping key. The file has no rollback protection. Forgetting
+a profile does not securely erase old disk blocks or other copies.
+
+The Windows x64 workspace library suite passed 867 tests with 15 ignored.
+Checks covered authenticated roundtrip, modified files, wrong key and
+adapter, exact binary SSIDs, fresh handshake nonces, capacity, failed
+updates, removal, scan selection and suppression after manual disconnect.
+
+A separate QEMU/KVM fixture exposed one synthetic 2.4 GHz name and
+substituted the radio association and release results. It retained the
+actual shell, private service, PMK derivation, encryption, disk I/O and
+S0 idle path. The first run failed to create the profile on a fresh
+DOSFS data disk. Constructing a temporary OwnedHandle for an invalid
+handle closed it immediately, replacing the original open error with
+error 6. Constructing the guard only on success preserved the open error.
+
+Three boots with the same private fixture ISO and disposable disk then
+covered masked password entry, keyboard opt-in, mouse navigation to
+Saved networks, automatic association on wake and restart, manual
+disconnect across another sleep, explicit reconnect, Forget while
+connected and an empty list with no association after another reboot.
+Screenshots and association counts were checked. The disk contained
+the file signature and neither the test passphrase nor SSID in plaintext.
+The fixture did not simulate DHCP or a working Internet connection.
+
+The release build used the isolated build tree to exclude concurrent
+graphics work. Its Wi-Fi sources matched the workspace after removing
+the fixture substitutions. With no radio, the release QEMU guest passed
+firmware integrity, displayed the unavailable adapter state, accepted
+Win+B, F5 and connection details, and shut down cleanly.
+Physical Intel 6300 reconnection, real AP
+and DHCP traffic after wake, and alternate data volumes remain unverified.

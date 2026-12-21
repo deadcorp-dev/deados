@@ -1,6 +1,13 @@
 //! Desktop WPA2 controls. The GUI thread owns this buffer. Never use a
 //! window caption, clipboard, command line or saved setting for the password.
 use super::*;
+mod saved;
+pub(super) fn tick() {
+    saved::tick()
+}
+pub(super) fn page() -> bool {
+    saved::page()
+}
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -27,6 +34,9 @@ pub(super) fn message(data: Snapshot) -> Option<&'static str> {
     if let Some(note) = unsafe { NOTE } {
         return Some(note);
     }
+    if let Some(message) = saved::warning() {
+        return Some(message);
+    }
     if data.radio.is_some_and(|r| r.switch == abi::WLAN_RF_BLOCKED) {
         return Some("Turn on the wireless switch");
     }
@@ -50,6 +60,7 @@ pub(super) fn reset() {
             core::ptr::write_volatile(b, 0);
         }
         JOIN = abi::WifiJoin::EMPTY;
+        saved::reset();
         NOTE = None;
     }
 }
@@ -77,7 +88,7 @@ pub(super) fn character(ch: usize) {
 
 pub(super) fn actions(data: Snapshot) -> impl Iterator<Item = Action> {
     let edit = editing();
-    let wifi = data.wifi.is_some() && !edit;
+    let wifi = data.wifi.is_some() && !edit && !page();
     let count = if wifi {
         usize::from(data.scan.count)
     } else {
@@ -89,8 +100,12 @@ pub(super) fn actions(data: Snapshot) -> impl Iterator<Item = Action> {
         [Action::Details, Action::Refresh]
     };
     pair.into_iter()
+        .filter(|_| !page())
+        .chain(edit.then_some(Action::Remember))
         .chain(wifi.then_some(Action::Wifi))
         .chain((0..count).map(Action::Network))
+        .chain(wifi.then_some(Action::Saved))
+        .chain(saved::actions(data).filter(|_| page()))
 }
 
 pub(super) fn step(data: Snapshot, focus: Option<Action>, reverse: bool) -> Option<Action> {
@@ -106,6 +121,30 @@ pub(super) fn invoke(action: Action, data: Snapshot) {
         PRESSED = None;
         HOT = None;
         let result = match action {
+            Action::Remember if editing() => {
+                saved::toggle();
+                FOCUS = Some(Action::Submit);
+                return;
+            }
+            Action::Saved => {
+                saved::open();
+                return;
+            }
+            Action::Back => {
+                reset();
+                FOCUS = Some(Action::Saved);
+                return;
+            }
+            Action::Use(i) if page() => saved::select(i, false),
+            Action::Forget(i) if page() => {
+                NOTE = if saved::select(i, true) == 0 {
+                    None
+                } else {
+                    Some("Could not forget network")
+                };
+                FOCUS = Some(Action::Back);
+                return;
+            }
             Action::Network(i) if data.wifi.is_some() && i < usize::from(data.scan.count) => {
                 let name = data.scan.entries[i];
                 if !(1..=32).contains(&name.len) || name.bands & 1 == 0 {
@@ -123,11 +162,21 @@ pub(super) fn invoke(action: Action, data: Snapshot) {
                     NOTE = Some("Enter at least 8 characters");
                     return;
                 }
-                DeadosWlanLab(
-                    abi::WIFI_JOIN,
+                let remember = saved::remember();
+                let result = DeadosWlanLab(
+                    if remember {
+                        abi::WIFI_REMEMBER
+                    } else {
+                        abi::WIFI_JOIN
+                    },
                     (&raw mut JOIN).cast(),
                     size_of::<abi::WifiJoin>() as u32,
-                )
+                );
+                reset();
+                if remember && result == 0 {
+                    saved::persist()
+                }
+                result
             }
             Action::Wifi if data.wifi.is_some() => {
                 let op = if data.wifi == Some(abi::WLAN_LINK_ACTIVE) {
@@ -146,6 +195,7 @@ pub(super) fn invoke(action: Action, data: Snapshot) {
             0 => None,
             5 | 170 => Some("Wi-Fi is in use by another process"),
             8 => Some("No free network adapter slot"),
+            112 => Some("Four networks saved. Forget one first."),
             21 => Some("Check the wireless switch"),
             4319 => Some("Secure random source unavailable"),
             31 => Some("Radio shutdown failed. Restart required"),
@@ -176,6 +226,14 @@ pub(super) fn button(dc: Handle, data: Snapshot, action: Action, title: &str) {
 
 pub(super) fn draw(dc: Handle, data: Snapshot) {
     unsafe {
+        if page() {
+            saved::draw(dc, data);
+            if let Some(action) = FOCUS {
+                let a = bounds(action, data);
+                DrawFocusRect(dc, &rect(a.left + 3, a.top + 3, a.right - 3, a.bottom - 3));
+            }
+            return;
+        }
         let ink = GetSysColor(8);
         let name = win32::text::ssid(&(&*(&raw const JOIN.ssid))[..JOIN.ssid_len as usize]);
         label(
@@ -215,6 +273,7 @@ pub(super) fn draw(dc: Handle, data: Snapshot) {
             colorref(83, 83, 83),
             0,
         );
+        saved::checkbox(dc, data);
         button(dc, data, Action::Submit, "Connect");
         button(dc, data, Action::Cancel, "Cancel");
         if let Some(action) = FOCUS {

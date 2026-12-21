@@ -36,7 +36,9 @@ impl OwnedHandle {
     /// # Safety
     /// The caller transfers ownership of a closable handle or an error sentinel.
     pub unsafe fn new(handle: Handle) -> Option<Self> {
-        (!handle.is_null() && handle as isize != -1).then_some(Self(handle))
+        // Construct only for valid handles. Dropping a rejected temporary
+        // would call CloseHandle and overwrite the original last error.
+        (!handle.is_null() && handle as isize != -1).then(|| Self(handle))
     }
 
     pub fn raw(&self) -> Handle {

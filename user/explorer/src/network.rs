@@ -1,6 +1,12 @@
 //! Only a configured IPv4 address counts as connected.
 //! Radio inventory and firmware acknowledgements never imply association.
 mod wifi;
+
+pub fn auto_connect() {
+    if unsafe { STATE.is_some_and(|s| s.wifi.is_some()) } {
+        wifi::tick();
+    }
+}
 use crate::{HEIGHT, paint};
 use alloc::format;
 use branding::{classic::Icon, colorref};
@@ -262,7 +268,10 @@ impl Snapshot {
 
     fn height(&self) -> i32 {
         if wifi::editing() {
-            return 190;
+            return 220;
+        }
+        if wifi::page() {
+            return 265;
         }
         145 + self.radio_extra() + self.wired.iter().flatten().count().max(1) as i32 * 40
     }
@@ -276,6 +285,11 @@ enum Action {
     Details,
     Wifi,
     Network(usize),
+    Remember,
+    Saved,
+    Back,
+    Use(usize),
+    Forget(usize),
     Submit,
     Cancel,
 }
@@ -420,13 +434,24 @@ fn bounds(action: Action, data: Snapshot) -> Rect {
     match action {
         Action::Refresh => rect(WIDTH - 34, bottom - 108, WIDTH - 11, bottom - 86),
         Action::Details => rect(5, height - 36, WIDTH - 5, height - 5),
-        Action::Wifi => rect(13, height - 65, WIDTH - 13, height - 40),
+        Action::Wifi => rect(13, height - 65, 185, height - 40),
+        Action::Saved => rect(191, height - 65, WIDTH - 13, height - 40),
+        Action::Back => rect(210, 224, 295, 250),
+        Action::Use(i) => {
+            let y = 64 + 39 * i as i32;
+            rect(145, y, 219, y + 25)
+        }
+        Action::Forget(i) => {
+            let y = 64 + 39 * i as i32;
+            rect(224, y, 295, y + 25)
+        }
+        Action::Remember => rect(13, 136, WIDTH - 13, 165),
         Action::Network(i) => {
             let y = bottom - 6 + 18 * i as i32;
             rect(15, y, WIDTH - 15, y + 18)
         }
-        Action::Submit => rect(WIDTH - 192, 148, WIDTH - 106, 175),
-        Action::Cancel => rect(WIDTH - 100, 148, WIDTH - 14, 175),
+        Action::Submit => rect(WIDTH - 192, 178, WIDTH - 106, 205),
+        Action::Cancel => rect(WIDTH - 100, 178, WIDTH - 14, 205),
     }
 }
 fn hit(x: i32, y: i32, data: Snapshot) -> Option<Action> {
@@ -437,10 +462,18 @@ fn invoke(action: Action) {
     unsafe {
         match action {
             Action::Details => DETAILS = !DETAILS,
-            Action::Wifi | Action::Submit | Action::Cancel | Action::Network(_) => {
-                let editing = wifi::editing();
+            Action::Wifi
+            | Action::Submit
+            | Action::Cancel
+            | Action::Network(_)
+            | Action::Saved
+            | Action::Use(_)
+            | Action::Forget(_)
+            | Action::Remember
+            | Action::Back => {
+                let height = STATE.unwrap_or_default().height();
                 wifi::invoke(action, STATE.unwrap_or_default());
-                if visible() && editing != wifi::editing() {
+                if visible() && height != STATE.unwrap_or_default().height() {
                     let height = STATE.unwrap_or_default().height();
                     let (x, y) = origin(height);
                     SetWindowPos(PANEL, null_mut(), x, y, WIDTH, height, 0x14);
@@ -484,16 +517,28 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
                 InvalidateRect(window, null(), 0);
                 0
             }
+            WM_KEYDOWN if wifi::page() => {
+                match wp {
+                    27 => invoke(Action::Back),
+                    9 | 37..=40 => {
+                        FOCUS = wifi::step(
+                            data,
+                            FOCUS,
+                            matches!(wp, 37 | 38) || wp == 9 && GetKeyState(16) < 0,
+                        );
+                        InvalidateRect(window, null(), 0);
+                    }
+                    13 | 32 => invoke(FOCUS.unwrap_or(Action::Back)),
+                    _ => {}
+                }
+                0
+            }
             WM_KEYDOWN if wifi::editing() => {
                 match wp {
                     27 => invoke(Action::Cancel),
                     13 => invoke(FOCUS.unwrap_or(Action::Submit)),
                     9 => {
-                        FOCUS = Some(if FOCUS == Some(Action::Submit) {
-                            Action::Cancel
-                        } else {
-                            Action::Submit
-                        });
+                        FOCUS = wifi::step(data, FOCUS, GetKeyState(16) < 0);
                         InvalidateRect(window, null(), 0);
                     }
                     _ => {}
@@ -606,10 +651,14 @@ fn draw(dc: Handle, data: Snapshot) {
         let inner = paint::edge(dc, rect(0, 0, WIDTH, h), 20, 21);
         let inner = paint::edge(dc, inner, 22, 16);
         paint::fill(dc, inner, 15);
-        let bottom = if wifi::editing() { h - 4 } else { h - 36 };
+        let bottom = if wifi::editing() || wifi::page() {
+            h - 4
+        } else {
+            h - 36
+        };
         let body = paint::edge(dc, rect(4, 4, WIDTH - 4, bottom), 16, 20);
         paint::fill(dc, body, 5);
-        if wifi::editing() {
+        if wifi::editing() || wifi::page() {
             wifi::draw(dc, data);
             SetBkMode(dc, mode);
             return;
@@ -859,6 +908,7 @@ fn draw(dc: Handle, data: Snapshot) {
             }
         }
         if data.wifi.is_some() {
+            wifi::button(dc, data, Action::Saved, "Saved networks");
             wifi::button(
                 dc,
                 data,

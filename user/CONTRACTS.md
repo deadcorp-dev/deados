@@ -439,6 +439,18 @@ passwords 8 to 63 printable ASCII bytes. The kernel clears its password
 buffer on return. A successful join publishes an adapter and starts DHCP.
 The profile keeps diagnostic actions 1 through 24 disabled.
 
+Only the registered shell may use actions 29 through 35. Action 29
+returns a 140-byte WifiList containing count, pending automatic pass,
+profile drive letter (zero for session only), a reserved byte and four
+34-byte WlanName records. Actions 30 and 31 import and export an opaque
+296-byte authenticated file. Action 32 takes the same input as 27 and
+remembers a credential only after successful association. Actions 33
+and 34 select an existing profile by exact SSID in a WlanName for
+reconnection and removal. Action 35 takes null and zero length and
+consumes one automatic pass. The shell handles disk errors separately
+from association. The kernel never returns a password or plaintext
+wireless key to these callers.
+
 In the 676-byte and 932-byte forms, the scan starts at byte 264. A one-based inventory
 slot identifies the first radio with a completed passive scan. Zero
 means no completed scan, distinct from a nonzero slot with zero names.

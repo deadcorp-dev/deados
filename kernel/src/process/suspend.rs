@@ -130,6 +130,7 @@ impl World {
         let _ = self.gui.input_at(Event::Lost(Channel::Keyboard), now);
         self.power_controls.resume(&mut self.display);
         self.resume_desktop();
+        self.wifi_profiles.reconnect.wake();
         let _ = writeln!(
             Serial::emergency(),
             "deados: resumed S0 idle after {} ms via {reason}",

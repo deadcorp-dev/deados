@@ -1,12 +1,10 @@
 //! NIST SP 800-38D. AES-128, 96-bit IV and full 128-bit tag. Intended
-//! only for bounded TLS records. Authenticate before exposing plaintext.
+//! for bounded TLS records and wireless profiles. Authenticate before exposing plaintext.
 use super::Block;
-#[cfg(not(target_os = "none"))]
 use super::xor;
 #[cfg(not(target_os = "none"))]
 use super::{Schedule, available, block, expand};
 
-#[cfg(not(target_os = "none"))]
 fn multiply(x: u128, mut y: u128) -> u128 {
     let mut z = 0;
     for bit in (0..128).rev() {
@@ -16,7 +14,6 @@ fn multiply(x: u128, mut y: u128) -> u128 {
     z
 }
 
-#[cfg(not(target_os = "none"))]
 fn hash(h: u128, aad: &[u8], data: &[u8]) -> u128 {
     let mut sum = 0;
     for piece in [aad, data] {
@@ -60,7 +57,6 @@ impl Key {
         b
     }
 
-    #[cfg(not(target_os = "none"))]
     fn tag(&self, nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> Block {
         let mut j = [0; 16];
         j[..12].copy_from_slice(nonce);
@@ -71,7 +67,6 @@ impl Key {
         tag
     }
 
-    #[cfg(not(target_os = "none"))]
     pub fn record(
         &self,
         nonce: &[u8; 12],

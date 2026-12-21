@@ -228,6 +228,7 @@ unsafe extern "system" fn taskbar(
                 0
             }
             WM_TIMER if wparam == CLOCK_TIMER => {
+                network::auto_connect();
                 let changed = network::refresh() | battery::refresh();
                 if paint::changed() || changed {
                     InvalidateRect(window, core::ptr::null(), 0);

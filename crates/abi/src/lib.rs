@@ -665,6 +665,30 @@ pub const WIFI_STATUS: u32 = 25;
 pub const WIFI_SCAN: u32 = 26;
 pub const WIFI_JOIN: u32 = 27;
 pub const WIFI_LEAVE: u32 = 28;
+/// Registered shell only. The profile file is opaque to user mode.
+pub const WIFI_LIST: u32 = 29;
+pub const WIFI_IMPORT: u32 = 30;
+pub const WIFI_EXPORT: u32 = 31;
+pub const WIFI_REMEMBER: u32 = 32;
+pub const WIFI_REJOIN: u32 = 33;
+pub const WIFI_FORGET: u32 = 34;
+pub const WIFI_AUTO: u32 = 35;
+pub const WIFI_FILE_BYTES: usize = 296;
+pub const WIFI_LIMIT: usize = 4;
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct WifiList {
+    pub count: u8,
+    pub pending: u8,
+    pub drive: u8,
+    pub reserved: u8,
+    pub names: [WlanName; WIFI_LIMIT],
+}
+const _: () = {
+    assert!(core::mem::size_of::<WifiList>() == 140);
+    assert!(core::mem::offset_of!(WifiList, names) == 4);
+    assert!(core::mem::size_of::<WlanName>() == 34);
+};
 
 /// Input only. The caller and kernel each erase their own copy.
 #[repr(C)]

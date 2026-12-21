@@ -269,7 +269,7 @@ fn service_call(world: &mut World, mut frame: Context) {
     world.scheduler.current_context_mut().unwrap().registers = frame;
     match frame.rax {
         abi::WLAN_LAB_SERVICE => {
-            let code: u32 = if (u64::from(abi::WIFI_STATUS)..=u64::from(abi::WIFI_LEAVE)).contains(&frame.r10) {
+            let code: u32 = if (u64::from(abi::WIFI_STATUS)..=u64::from(abi::WIFI_AUTO)).contains(&frame.r10) {
                 world.wifi(slot, frame.r10 as u32, frame.rdx, frame.r8)
             } else if frame.r10 == u64::from(abi::WLAN_LAB_REPORT) {
                 let report = world.devices.wlan_lab;

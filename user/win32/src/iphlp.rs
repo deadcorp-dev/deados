@@ -181,6 +181,19 @@ pub extern "system" fn DeadosWlanLab(action: u32, report: *mut abi::WlanLabRepor
         if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WlanDhcp>() as u32 {
             return 87;
         }
+    } else if (abi::WIFI_LIST..=abi::WIFI_AUTO).contains(&action) {
+        let expected = match action {
+            abi::WIFI_LIST => size_of::<abi::WifiList>(),
+            abi::WIFI_IMPORT | abi::WIFI_EXPORT => abi::WIFI_FILE_BYTES,
+            abi::WIFI_REMEMBER => size_of::<abi::WifiJoin>(),
+            abi::WIFI_REJOIN | abi::WIFI_FORGET => size_of::<abi::WlanName>(),
+            abi::WIFI_AUTO => 0,
+            _ => return 87,
+        };
+        if bytes as usize != expected || report.is_null() != (expected == 0)
+            || (action == abi::WIFI_REMEMBER && !report.is_aligned()) {
+            return 87;
+        }
     } else if action == abi::WIFI_JOIN {
         if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WifiJoin>() as u32 {
             return 87;

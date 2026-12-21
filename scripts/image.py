@@ -19,6 +19,10 @@ wireless.add_argument('--iwl6300-calibrate', action='store_true',
     help='Test the Intel 6300 initialization command queue after RX ALIVE')
 wireless.add_argument('--iwl6300-rx', action='store_true',
     help='Enable the Intel 6300 initialization RX test on the default boot entry')
+parser.add_argument('--wifi-profile-key', type=Path,
+    help='Reuse a private 16-byte random profile key across local Wi-Fi image builds')
+parser.add_argument('--wifi-profile-drive', choices=list('CDEFG'),
+    help='Save encrypted profiles on this drive (default C, D-G use DEADOS.WFI at the root)')
 parser.add_argument('--wlan-firmware', nargs=2, metavar=('VVVV:DDDD', 'FILE'),
     help='Stage one locally supplied wireless firmware image for a PCI vendor and device')
 parser.add_argument('--compat32-fixture',type=Path,
@@ -54,6 +58,8 @@ if (args.intel_graphics or args.intel_blt or args.intel_rcs) and (
     parser.error('Intel acceleration is automatic. Remove obsolete graphics flags to build the standard ISO.')
 if (args.iwl6300_rx or args.iwl6300_calibrate or args.iwl6300_runtime or args.iwl6300_scan or args.iwl6300_lab or args.iwl6300_wifi) and (not args.wlan_firmware or args.wlan_firmware[0] != '8086:4238'):
     parser.error('Intel 6300 tests require --wlan-firmware 8086:4238 FILE')
+if (args.wifi_profile_key or args.wifi_profile_drive) and not args.iwl6300_wifi:
+    parser.error('Wi-Fi profile options require --iwl6300-wifi')
 verify_controller = args.verify_hda or args.verify_xhci or args.verify_ehci
 writable = set(args.fixture_writable)
 if args.d3d11_lab_runtime and not args.dev_lab:
@@ -118,6 +124,19 @@ if args.wlan_firmware:
     digest = hashlib.sha256(header + payload).digest()
     (image/'boot/wlan.fw').write_bytes(header + digest + payload)
     modules.append(('wlan.fw', 'wlan-firmware'))
+if args.iwl6300_wifi:
+    import secrets
+    if args.wifi_profile_key:
+        with args.wifi_profile_key.open('rb') as stream:
+            key = stream.read(17)
+        if len(key) != 16 or not any(key):
+            parser.error('Expected a private 16-byte random Wi-Fi profile key')
+    else:
+        key = secrets.token_bytes(16)
+    drive = (args.wifi_profile_drive or 'C').encode('ascii')
+    (image/'boot/wifi.key').write_bytes(drive + key)
+    modules.append(('wifi.key', 'wifi-profile-key'))
+    print('Private Wi-Fi image includes the profile key. Keep it private.', flush=True)
 from registry_image import build
 for name in build(root,output=image/'boot'):
     modules.append((name,'registry-'+name))

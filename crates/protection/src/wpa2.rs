@@ -8,6 +8,7 @@ use super::{
 };
 mod ccmp;
 mod frames;
+pub mod profiles;
 mod station;
 pub use ccmp::DataLink;
 pub use station::Station;

@@ -103,7 +103,8 @@ and shut down for transport. There is no S3 or hibernation support.
 
 The kernel flushes mapped files and writable volumes before sleep.
 A failed flush cancels sleep. Leave mounted disks connected. The Wi-Fi
-link disconnects and must be reconnected manually. Active audio streams
+link disconnects. The [desktop Wi-Fi profile](#desktop-wi-fi-on-the-intel-6300)
+can reconnect a saved network after wake. Active audio streams
 pause and restart on wake, with a discontinuity for microphone clients.
 Clocks keep advancing, so deadlines can expire while apps are paused.
 
@@ -2386,19 +2387,49 @@ python3 scripts/image.py . --output target/DeadOS-IntelWiFi.iso \
    does not scan. The list shows up to twelve visible names.
 2. Click a name or use the arrow keys and Enter. Type the WPA2-Personal
    password (8 to 63 printable ASCII characters) and choose **Connect**.
-   Escape cancels. Explorer masks the password and saves no profile.
+   Escape cancels. To opt in, check **Save and reconnect automatically**
+   before connecting. Only a successful WPA2 exchange updates the profile.
    Scanning and connecting can pause the desktop for several seconds.
 3. Check for association, then an assigned IPv4 address. A DHCP lease
    enables application traffic. The taskbar does not test Internet access.
    Choose **Disconnect Wi-Fi** to release the radio. Exiting the owner
    process or losing the link also removes the interface.
+4. **Saved networks** lists up to four exact SSIDs. Disconnect before
+   connecting to a different one. **Forget** removes the saved entry
+   without dropping an active connection. To change a password, select
+   the network from a fresh scan and save again.
+
+Explorer requests one automatic association at startup and after wake,
+once the network panel is closed. With multiple profiles it first scans
+and prefers the last connected saved network, then the most recently
+saved visible network. Manual disconnect or a one-time connection
+suppresses automatic wake attempts until another saved connection or
+a reboot. There is no continuous retry on link loss.
+
+**Keep the Wi-Fi ISO private.** The image contains the random key that
+protects the profile file. Anyone with both can recover credentials.
+The default build creates a new key each time. To keep profiles across
+rebuilds, supply the same private 16-byte random file with
+`--wifi-profile-key FILE` from the first build. Do not check that file or
+the image into source control. The profile also requires the same adapter
+MAC. An unreadable or unauthenticated file is left intact. Move it aside
+to start over.
+
+The default location is `C:\Users\Default\AppData\Local\wifi.dat` on
+the persistent DOSFS data disk. Without that disk the panel offers
+reconnection after sleep for this session only. For an AHCI installation
+with a separate writable data volume, select its stable letter at image
+build time, for example `--wifi-profile-drive D` for `D:\DEADOS.WFI`.
+D through G are explicit choices. Keep that volume mounted at the same
+letter. A failed write is reported in the panel. Until a successful save
+the previous file still governs the next boot.
 
 Use one unambiguous SSID with WPA2-PSK and CCMP-128 on an active,
 non-radar 2.4 GHz channel 1 through 11 permitted by the board. The
 driver checks for a fresh beacon on join and caps requested power at
 1 dBm. Test near the access point. Mixed PSK/SAE, required management
-frame protection, group rekeying, roaming, HT aggregation and automatic
-reconnection are unsupported. Use `NETDIAG /WLAN` for radio diagnostics.
+frame protection, group rekeying, roaming and HT aggregation
+are unsupported. Use `NETDIAG /WLAN` for radio diagnostics.
 
 On the HP 161C board without RDRAND, this profile requires the enabled
 Infineon 15D1:000B TPM 1.2. The boot processor requests 48 random bytes

@@ -2,6 +2,7 @@
 //! A matching ID identifies a possible driver, never a started radio.
 pub mod iwl6300;
 pub mod ipv4;
+pub mod reconnect;
 use super::pci_bus::Function;
 use deados_abi::{WlanDevice, WlanInventory};
 use deados_protection::digest::{Digest, SHA256};
