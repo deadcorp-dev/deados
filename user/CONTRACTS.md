@@ -4948,6 +4948,17 @@ nonzero inputs to either root produce NaN. MIN and MAX select the
 numeric operand when only one input is NaN. For opposite signed zeros
 MIN returns negative zero and MAX returns positive zero.
 
+All graphics stages and compute support [EXP, LOG and SINCOS](../docs/audits/d3d11.md#shader-exponentials-logarithms-and-trigonometry)
+with floating-point source modifiers and optional saturation. EXP
+computes two raised to the input power. LOG computes the base-two
+logarithm, returning negative infinity for either zero and NaN for
+negative nonzero inputs after flushing subnormals. SINCOS takes radians
+and writes sine first and cosine second. Either destination can be null.
+Two live destinations must be distinct and use the same mask.
+Saturation applies to both results. Without saturation, signed zeros
+produce sine with the same sign and cosine equal to one. Infinite
+angles give two NaNs.
+
 All graphics stages and compute support [rounding and fractional parts](../docs/audits/d3d11.md#shader-rounding-and-fractional-parts)
 with source modifiers and optional saturation. ROUND_NE rounds to the
 nearest integer with ties to even. ROUND_NI, ROUND_PI and ROUND_Z round
@@ -5218,8 +5229,8 @@ The [SV_Depth pixel output](../docs/audits/d3d11.md#pixel-shader-depth-output)
 replaces rasterized depth before depth and stencil tests. Shader Model
 4.0 and 4.1 accept this scalar alone or alongside color. The shader must
 write every declared output. Direct writes to `oDepth` support MOV,
-MOVC, ADD, MUL, MAD, DIV, SQRT, RSQ, MIN, MAX, ITOF, UTOF, FRC and
-the four ROUND instructions with scalar operands.
+MOVC, ADD, MUL, MAD, DIV, SQRT, RSQ, MIN, MAX, ITOF, UTOF, FRC, EXP,
+LOG, SINCOS and the four ROUND instructions with scalar operands.
 DP2, DP3 and DP4 can also write their scalar result directly to `oDepth`.
 The output merger clamps depth to the selected viewport's depth range
 before conversion to D32_FLOAT or D24_UNORM_S8_UINT. The depth write
@@ -5370,11 +5381,12 @@ identical masks and distinct temporary registers. All swizzles read
 the original values before either result is written.
 
 Single-precision operations include ADD, MUL, unfused MAD, DIV, SQRT,
-RSQ, MIN, MAX, EQ, NE, GE and LT. Floating-point arithmetic flushes subnormals
-to signed zero. Data movement preserves the underlying bits. ITOF and
-UTOF convert signed and unsigned 32-bit integers to floats. FTOI and
-FTOU truncate toward zero, clamp overflow and map NaN to zero. Scalar
-and four-component immediate literals are supported.
+RSQ, MIN, MAX, EXP, LOG, SINCOS, EQ, NE, GE and LT. Floating-point
+arithmetic flushes subnormals to signed zero. Data movement preserves
+the underlying bits. ITOF and UTOF convert signed and unsigned
+32-bit integers to floats. FTOI and FTOU truncate toward zero,
+clamp overflow and map NaN to zero. Scalar and four-component
+immediate literals are supported.
 
 DP2, DP3 and DP4 multiply and accumulate in component order and copy
 the result to the selected destination components. FRC and the four

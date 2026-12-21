@@ -24,6 +24,9 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
     ID3D11ComputeShader *rootShader = nullptr;
     check("root_compute", d->CreateComputeShader(roots_code, sizeof(roots_code), nullptr, &rootShader) == S_OK && rootShader);
     ID3D11ComputeShader *fraction = nullptr;
+    ID3D11ComputeShader *tr = nullptr;
+    check("tr_compute", d->CreateComputeShader(transcendental_code, sizeof(transcendental_code),
+                                               nullptr, &tr) == S_OK && tr);
     check("frac_compute", d->CreateComputeShader(fractions_code, sizeof(fractions_code),
                                                  nullptr, &fraction) == S_OK && fraction);
     ID3D11Buffer *src = nullptr, *dst = nullptr, *read = nullptr;
@@ -145,6 +148,77 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
                 c->Unmap(read, 0);
             }
         }
+        if (tr) {
+            static const float values[][4] = {
+                {-126,0.5f,-314,0},
+                {-90.25f,0.25f,-17,0},
+                {-1.25f,0.75f,-1.5f,0},
+                {-0.5f,1.125f,0.25f,0},
+                {0.5f,1.75f,1,0},
+                {1.75f,2,3,0},
+                {16.25f,8,90,0},
+                {127.875f,32768,314,0},
+            };
+            // Double-precision references for exp2(x), log2(y), sin(z) and cos(z).
+            static const double reference[][4] = {
+                {1.1754943508222875e-38, -1, 0.15859290602857282, 0.987344058653017},
+                {6.792707147101686e-28, -2, 0.9613974918795568, -0.27516333805159693},
+                {0.42044820762685725, -0.4150374992788438, -0.9974949866040544, 0.0707372016677029},
+                {0.7071067811865476, 0.16992500144231237, 0.24740395925452294, 0.9689124217106447},
+                {1.4142135623730951, 0.8073549220576041, 0.8414709848078965, 0.5403023058681398},
+                {3.363585661014858, 1, 0.1411200080598672, -0.9899924966004454},
+                {77935.87748881833, 3, 0.8939966636005579, -0.4480736161291701},
+                {3.1204030629775604e+38, 15, -0.15859290602857282, 0.987344058653017},
+            };
+            c->CSSetShader(tr, nullptr, 0);
+            c->UpdateSubresource(src, 0, nullptr, values, 0, 0);
+            c->Dispatch(1,1,1);
+            c->CopyResource(read, dst);
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (check("tr_map", c->Map(read, 0, D3D11_MAP_READ, 0, &m)==S_OK)) {
+                const auto *actual=static_cast<const Record *>(m.pData);
+                for (UINT i=0; i<8; ++i) {
+                    auto mag=[](double x) { return x<0 ? -x : x; };
+                    double error[4];
+                    for (UINT k=0; k<4; ++k)
+                        error[k]=mag(double(__builtin_bit_cast(float,actual[i].v[k]))-reference[i][k]);
+                    constexpr double limit=1.0/2097152;
+                    double logSize=mag(reference[i][1]);
+                    check("tr_exp_error",error[0]<=limit*reference[i][0]);
+                    check("tr_log_error",error[1]<=limit*(logSize>1 ? logSize : 1));
+                    check("tr_trig_error",error[2]<=.0008 && error[3]<=.0008);
+                }
+                c->Unmap(read, 0);
+            }
+            constexpr UINT inf=0x7f800000,negInf=0xff800000,nan=0x7fc00000;
+            constexpr UINT negZero=0x80000000,one=0x3f800000;
+            static const UINT input[][4]={
+                {0,0,0,0}, {negZero,negZero,negZero,0}, {1,1,1,0},
+                {0x807fffff,0x807fffff,0x807fffff,0}, {inf,inf,inf,0},
+                {negInf,negInf,negInf,0}, {nan,nan,nan,0}, {0x43000000,0xbf800000,0,0}
+            };
+            static const UINT result[][4]={
+                {one,negInf,0,one}, {one,negInf,negZero,one}, {one,negInf,0,one},
+                {one,negInf,negZero,one}, {inf,inf,nan,nan}, {0,nan,nan,nan},
+                {nan,nan,nan,nan}, {inf,nan,0,one}
+            };
+            static_assert(sizeof(input)==sizeof(points) && sizeof(values)==sizeof(points));
+            c->UpdateSubresource(src, 0, nullptr, input, 0, 0);
+            c->Dispatch(1,1,1);
+            c->CopyResource(read,dst);
+            if (check("tr_special_map",c->Map(read,0,D3D11_MAP_READ,0,&m)==S_OK)) {
+                const auto *actual=static_cast<const Record *>(m.pData);
+                for (UINT i=0; i<8; ++i) {
+                    bool ok=true;
+                    for (UINT k=0; k<4; ++k) {
+                        UINT bits=actual[i].v[k];
+                        ok &= result[i][k]==nan ? (bits&0x7fffffff)>inf : bits==result[i][k];
+                    }
+                    check("tr_special",ok);
+                }
+                c->Unmap(read,0);
+            }
+        }
         c->ClearState();
         c->CSGetConstantBuffers(0, 14, held);
         bool empty = true;
@@ -161,4 +235,5 @@ static void math_test(ID3D11Device *d, ID3D11DeviceContext *c) {
     if (rounding) rounding->Release();
     if (rootShader) rootShader->Release();
     if (fraction) fraction->Release();
+    if (tr) tr->Release();
 }

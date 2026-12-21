@@ -7,6 +7,8 @@ mod arithmetic;
 mod compute;
 #[path = "program/loops.rs"]
 mod loops;
+#[path = "program/transcendental.rs"]
+mod transcendental;
 use arithmetic::{
     Modifier, compare, dot, dot_mask, integer, integer_mad, integer_pair, min_max, root, rounding,
     saturate,
@@ -355,7 +357,7 @@ struct Instruction {
     destination: Destination,
     mask: u8,
     index: u8,
-    // IMUL, UMUL and UDIV keep the first live destination above. If both
+    // Two-output instructions keep the first live destination above. If both
     // are live they share the write mask and must name distinct registers.
     second: Option<(Destination, u8)>,
     discard_first: bool,
@@ -898,7 +900,8 @@ impl Program {
             let comparison = float_comparison || matches!(opcode, 32..=34 | 39 | 79 | 80);
             let bitwise = matches!(opcode, 1 | 41 | 42 | 59 | 60 | 85 | 87);
             let arithmetic = matches!(opcode, 30 | 35..=38 | 40 | 78 | 81..=84);
-            let saturatable = matches!(opcode, 15..=17 | 26 | 51 | 52 | 64..=68 | 75);
+            let saturatable =
+                matches!(opcode, 15..=17 | 25 | 26 | 47 | 51 | 52 | 64..=68 | 75 | 77);
             if flags != 0
                 && !(saturatable && flags == 4)
                 && !(matches!(opcode, 3 | 8 | 13 | 31 | 63) && flags == 0x80)
@@ -1386,6 +1389,7 @@ impl Program {
                 | 12
                 | 14..=17
                 | 24
+                | 25
                 | 26
                 | 27
                 | 28
@@ -1394,6 +1398,7 @@ impl Program {
                 | 32..=43
                 | 45
                 | 46
+                | 47
                 | 49
                 | 50
                 | 51
@@ -1406,7 +1411,7 @@ impl Program {
                 | 60
                 | 61
                 | 64..=75
-                | 78..=87
+                | 77..=87
                 | 111 => {
                     if stage != 0 && matches!(opcode, 11 | 12 | 69 | 70 | 73 | 74) {
                         return None;
@@ -1426,9 +1431,8 @@ impl Program {
                             .then_some((Destination::Coverage, 0, 1));
                         }
                         if dest == 0xc001 {
-                            let allowed = matches!(opcode,
-                                0 | 14..=17 | 26 | 43 | 50..=52 | 54..=56 | 64..=68 | 75 | 86
-                            );
+                            let allowed =
+                                saturatable || matches!(opcode, 0 | 14 | 43 | 50 | 54..=56 | 86);
                             return (depth_declared && allowed).then_some((
                                 Destination::Depth,
                                 0,
@@ -1447,7 +1451,7 @@ impl Program {
                         };
                         Some((destination, r, mask))
                     };
-                    let dual = matches!(opcode, 38 | 78 | 81);
+                    let dual = matches!(opcode, 38 | 77 | 78 | 81);
                     let mut dest = args.next()?;
                     let discard_first = dual && dest == 0xd000;
                     if discard_first {
@@ -1486,16 +1490,18 @@ impl Program {
                         111 => 0,
                         11
                         | 12
-                        | 26..=28
+                        | 25..=28
                         | 40
                         | 43
                         | 45
+                        | 47
                         | 54
                         | 59
                         | 61
                         | 64..=72
                         | 74
                         | 75
+                        | 77
                         | 86 => 1,
                         35 | 50 | 55 | 73 | 82 => 3,
                         _ => 2,
@@ -1554,7 +1560,10 @@ impl Program {
                     for (i, s) in instr.src[..sources].iter_mut().enumerate() {
                         let mut operand = args.next()?;
                         if (matches!(destination, Destination::Coverage | Destination::Depth)
-                            || matches!(second, Some((Destination::Coverage, _))))
+                            || matches!(
+                                second,
+                                Some((Destination::Coverage | Destination::Depth, _))
+                            ))
                             && !matches!(opcode, 15..=17)
                             && operand != 0x4001
                             && operand & 15 != 10
@@ -2183,8 +2192,8 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14..=17 | 24 | 26..=30 | 32..=43 | 49..=52 | 54..=57
-                    | 59 | 60 | 64..=68 | 75 | 78..=87
+                0 | 1 | 14..=17 | 24..=30 | 32..=43 | 47 | 49..=52 | 54..=57
+                    | 59 | 60 | 64..=68 | 75 | 77..=87
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
                     (2, _) => Some(apply_source(constants[a.index as usize], a)),
@@ -2273,6 +2282,20 @@ impl Program {
                                     left[i].to_bits(),
                                     right[i].to_bits(),
                                 ))
+                            })
+                        }
+                        25 => load(a, const_a).map(|v| finish(transcendental::exp2(v.to_bits()))),
+                        47 => load(a, const_a).map(|v| finish(transcendental::log2(v.to_bits()))),
+                        77 => {
+                            let angles = load(a, const_a);
+                            core::array::from_fn(|i| {
+                                let (s, c) = transcendental::sincos(angles[i].to_bits());
+                                second[i] = finish(c);
+                                if instr.discard_first {
+                                    second[i]
+                                } else {
+                                    finish(s)
+                                }
                             })
                         }
                         26 | 64..=67 => {

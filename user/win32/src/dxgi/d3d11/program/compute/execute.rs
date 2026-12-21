@@ -4,7 +4,7 @@
 use super::super::arithmetic::{
     compare, dot, flush, integer, integer_mad, integer_pair, min_max, root, rounding, saturate,
 };
-use super::super::{Lod, TextureRead, Vector};
+use super::super::{Lod, TextureRead, Vector, transcendental};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
 
@@ -180,11 +180,23 @@ impl Lane {
                             }
                         }
                         59 => !a,
+                        77 => {
+                            let (sin, cos) = transcendental::sincos(a);
+                            second[c] = cos.to_bits();
+                            if step.discard_first {
+                                second[c]
+                            } else {
+                                sin.to_bits()
+                            }
+                        }
                         op => float_op(op, a, b, d)?,
                     };
                 }
                 if step.saturate {
                     *value = saturate(*value);
+                    if step.second.is_some() {
+                        second[c] = saturate(second[c]);
+                    }
                 }
             }
             self.temps[base..base + 4].copy_from_slice(&result);
@@ -207,6 +219,8 @@ fn float_op(op: u32, a: u32, b: u32, c: u32) -> Option<u32> {
         0 => x + y,
         14 => x / y,
         24 | 29 | 49 | 57 => return Some(compare(op, a, b)),
+        25 => transcendental::exp2(a),
+        47 => transcendental::log2(a),
         // Rust's saturating casts truncate toward zero and map NaN to zero.
         27 => return Some(x as i32 as u32),
         28 => return Some(x as u32),

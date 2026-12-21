@@ -150,6 +150,18 @@ const IM_LOOP: &[u8] = include_bytes!(env!("DEADOS_IM_LOOP"));
 const IM_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_IM_SAMPLE"));
 const IM_VERTEX: &[u8] = include_bytes!(env!("DEADOS_IM_VERTEX"));
 const IM_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IM_GEOMETRY"));
+const TR_EXP: &[u8] = include_bytes!(env!("DEADOS_TR_EXP"));
+const TR_LOG: &[u8] = include_bytes!(env!("DEADOS_TR_LOG"));
+const TR_SIN: &[u8] = include_bytes!(env!("DEADOS_TR_SIN"));
+const TR_COS: &[u8] = include_bytes!(env!("DEADOS_TR_COS"));
+const TR_PAIR: &[u8] = include_bytes!(env!("DEADOS_TR_PAIR"));
+const TR_MODS: &[u8] = include_bytes!(env!("DEADOS_TR_MODS"));
+const TR_POWER: &[u8] = include_bytes!(env!("DEADOS_TR_POWER"));
+const TR_DEPTH: &[u8] = include_bytes!(env!("DEADOS_TR_DEPTH"));
+const TR_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_TR_SAMPLE"));
+const TR_VERTEX: &[u8] = include_bytes!(env!("DEADOS_TR_VERTEX"));
+const TR_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_TR_GEOMETRY"));
+const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
@@ -406,6 +418,17 @@ fn validate_container_and_stage() {
         (IM_SAMPLE, 0),
         (IM_VERTEX, 1),
         (IM_GEOMETRY, 2),
+        (TR_EXP, 0),
+        (TR_LOG, 0),
+        (TR_SIN, 0),
+        (TR_COS, 0),
+        (TR_PAIR, 0),
+        (TR_MODS, 0),
+        (TR_POWER, 0),
+        (TR_DEPTH, 0),
+        (TR_SAMPLE, 0),
+        (TR_VERTEX, 1),
+        (TR_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1993,6 +2016,201 @@ fn graphics_pairs_validate_destinations_and_masks() {
         change_word(IM_SAMPLE, &[0x08000023, 0xf001, 0x10100a], 2, 0x101006),
     ] {
         assert!(Program::parse(&invalid, 0).is_none());
+    }
+}
+
+fn transcendental_shader(blob: &[u8]) -> Program {
+    Program::parse_for_level(blob, 0, 0xa000).unwrap()
+}
+
+fn evaluate_math(ps: &Program, values: [f32; 4]) -> [f32; 4] {
+    let mut cb = ZERO;
+    cb[0] = values;
+    ps.run(&ZERO, &cb)[0]
+}
+
+#[test]
+fn exp_and_log_meet_the_shader_error_limits() {
+    let exp = transcendental_shader(TR_EXP);
+    let log = transcendental_shader(TR_LOG);
+    let limit = 1.0 / 2097152.0;
+    for exponent in -126..128 {
+        for step in (0..64).step_by(4) {
+            let inputs = core::array::from_fn(|i| exponent as f32 + (step + i) as f32 / 64.);
+            let powers = evaluate_math(&exp, inputs);
+            // Cover the complete mantissa interval in every normal binade.
+            let values = core::array::from_fn(|i| {
+                f32::from_bits(((exponent + 127) as u32) << 23 | ((step + i) as u32) << 17)
+            });
+            let logs = evaluate_math(&log, values);
+            for i in 0..4 {
+                let x = f64::from(inputs[i]).exp2();
+                assert!(
+                    (f64::from(powers[i]) - x).abs() <= limit * x,
+                    "EXP {}",
+                    inputs[i]
+                );
+                let y = f64::from(values[i]).log2();
+                assert!(
+                    (f64::from(logs[i]) - y).abs() <= limit * y.abs().max(1.),
+                    "LOG {}",
+                    values[i]
+                );
+            }
+        }
+    }
+    let near = [0x3f7fffff, 0x3f800001, 0x3fffffff, 0x7f7fffff].map(f32::from_bits);
+    for (x, y) in near.into_iter().zip(evaluate_math(&log, near)) {
+        let expected = f64::from(x).log2();
+        assert!((f64::from(y) - expected).abs() <= limit * expected.abs().max(1.));
+    }
+    let edge = evaluate_math(&exp, [-127., -126., f32::from_bits(0x42ffffff), 128.]);
+    assert_eq!(
+        edge,
+        [
+            0.,
+            f32::MIN_POSITIVE,
+            f32::from_bits(0x42ffffff).exp2(),
+            f32::INFINITY
+        ]
+    );
+}
+
+#[test]
+fn sincos_reduces_angles_and_preserves_output_order() {
+    let sin = transcendental_shader(TR_SIN);
+    let cos = transcendental_shader(TR_COS);
+    let pair = transcendental_shader(TR_PAIR);
+    let check = |angles: [f32; 4]| {
+        let s = evaluate_math(&sin, angles);
+        let c = evaluate_math(&cos, angles);
+        let mixed = evaluate_math(&pair, angles);
+        for i in 0..4 {
+            let (a, b) = f64::from(angles[i]).sin_cos();
+            assert!((f64::from(s[i]) - a).abs() <= 0.0008, "sin {}", angles[i]);
+            assert!((f64::from(c[i]) - b).abs() <= 0.0008, "cos {}", angles[i]);
+            assert_eq!(mixed[3 - i], s[i] * 0.25 + c[i] * 0.5);
+        }
+    };
+    for block in -1024..1024 {
+        check(core::array::from_fn(|i| {
+            (block * 4 + i as i32) as f32 * core::f32::consts::PI * (100. / 4096.)
+        }));
+    }
+    // Also check large finite arguments outside the required accuracy interval.
+    for e in 1..255 {
+        let bits = e << 23;
+        check([bits, bits | 0x7fffff, bits | 0x80555555, bits | 0x80000001].map(f32::from_bits));
+    }
+}
+
+#[test]
+fn transcendental_special_values_and_compute_results() {
+    let exp = transcendental_shader(TR_EXP);
+    let log = transcendental_shader(TR_LOG);
+    let sin = transcendental_shader(TR_SIN);
+    let cos = transcendental_shader(TR_COS);
+    let zero = [0, 0x80000000, 1, 0x807fffff].map(f32::from_bits);
+    assert_eq!(evaluate_math(&exp, zero), [1.; 4]);
+    assert_eq!(evaluate_math(&log, zero), [f32::NEG_INFINITY; 4]);
+    assert_eq!(
+        evaluate_math(&sin, zero).map(f32::to_bits),
+        [0, 0x80000000, 0, 0x80000000]
+    );
+    assert_eq!(evaluate_math(&cos, zero), [1.; 4]);
+    let special = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN];
+    let powers = evaluate_math(&exp, special);
+    assert_eq!(powers[0], f32::INFINITY);
+    assert_eq!(powers[1].to_bits(), 0);
+    assert!(powers[2..].iter().all(|v| v.is_nan()));
+    let logs = evaluate_math(&log, [f32::INFINITY, f32::NEG_INFINITY, -1., f32::NAN]);
+    assert_eq!(logs[0], f32::INFINITY);
+    assert!(logs[1..].iter().all(|v| v.is_nan()));
+    for ps in [&sin, &cos] {
+        assert!(evaluate_math(ps, special).iter().all(|v| v.is_nan()));
+    }
+    let cs = Compute::parse(TR_COMPUTE).unwrap();
+    for x in zero
+        .into_iter()
+        .chain(special)
+        .chain([-125.75, 0.75, 2., 123.5, f32::MAX])
+    {
+        let mut out = [0; 4];
+        cs.dispatch([1, 1], &[], [&[x.to_bits(); 4][..]], &mut out)
+            .unwrap();
+        let expected = [&exp, &log, &sin, &cos].map(|ps| evaluate_math(ps, [x; 4])[0]);
+        for (word, value) in out.into_iter().zip(expected) {
+            if value.is_nan() {
+                assert!(f32::from_bits(word).is_nan())
+            } else {
+                assert_eq!(word, value.to_bits())
+            }
+        }
+    }
+}
+
+#[test]
+fn saturate_applies_to_both_trig_outputs_and_single_results() {
+    let pair = change_word(TR_PAIR, &[0x0800004d], 0, 0x0800204d);
+    let ps = transcendental_shader(&pair);
+    let mixed = evaluate_math(&ps, [f32::NAN, -2., 2., -1.]);
+    assert!((mixed[0] - 0.5 * 1f32.cos()).abs() < 0.0008);
+    assert!((mixed[1] - 0.25 * 2f32.sin()).abs() < 0.0008);
+    assert_eq!(&mixed[2..], &[0., 0.]);
+    let exp = change_word(TR_EXP, &[0x06000019], 0, 0x06002019);
+    assert_eq!(
+        evaluate_math(&transcendental_shader(&exp), [f32::NAN, 128., -2., 1.]),
+        [0., 1., 0.25, 1.]
+    );
+    let mods = evaluate_math(&transcendental_shader(TR_MODS), [-2., -4., -0.75, 1.]);
+    assert_eq!(&mods[..2], &[0.25, 1.]);
+    assert!((mods[2] - 0.75f32.sin()).abs() < 0.0008);
+    assert!((mods[3] - 1f32.cos()).abs() < 0.0008);
+
+    let sat = change_word(TR_COMPUTE, &[0x0700004d], 0, 0x0700204d);
+    let sat = change_word(&sat, &[0x05000019], 0, 0x05002019);
+    let sat = change_word(&sat, &[0x0500002f], 0, 0x0500202f);
+    let input = [2f32, 0.25, -2., 0.].map(f32::to_bits);
+    let mut out = [u32::MAX; 4];
+    Compute::parse(&sat)
+        .unwrap()
+        .dispatch([1, 1], &[], [&input[..]], &mut out)
+        .unwrap();
+    assert_eq!(out, [1f32.to_bits(), 0, 0, 0]);
+}
+
+#[test]
+fn validate_transcendental_operands_and_results() {
+    let dual = &[0x0800004d, 0x1000f2, 0, 0x1000f2, 1];
+    let null = edit_shader(TR_SIN, |code| {
+        let at = code.iter().position(|&w| w == 0x0700004d).unwrap();
+        code.splice(at..at + 3, [0x0600004d, 0xd000]);
+    });
+    for invalid in [
+        null,
+        change_word(TR_PAIR, dual, 4, 0),
+        change_word(TR_PAIR, dual, 3, 0x100072),
+        change_word(TR_PAIR, dual, 4, 2),
+        change_word(TR_SIN, &[0x0700004d], 0, 0x0600004d),
+        change_word(TR_LOG, &[0x0600002f], 0, 0x0604002f),
+        change_word(TR_MODS, &[0x8020800a, 0xc1], 1, 0x141),
+        change_word(
+            TR_DEPTH,
+            &[0x0500004d, 0xc001, 0xd000, 0x10100a],
+            3,
+            0x101006,
+        ),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    assert!(Program::parse_for_level(TR_SAMPLE, 0, 0xa000).is_none());
+    let dual = &[0x0700004d, 0x100012, 0, 0x100012, 2, 0x10002a, 0];
+    for invalid in [
+        change_word(TR_COMPUTE, dual, 4, 0),
+        change_word(TR_COMPUTE, dual, 3, 0x100032),
+        change_word(TR_COMPUTE, dual, 5, 0x10003a),
+    ] {
+        assert!(Compute::parse(&invalid).is_err());
     }
 }
 

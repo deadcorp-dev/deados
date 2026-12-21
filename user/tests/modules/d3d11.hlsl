@@ -894,6 +894,64 @@ float4 imSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Targe
     return float4(i==0,1,i==2,1);
 }
 
+float4 trExp() : SV_Target {
+    return exp2(scale);
+}
+
+float4 trLog() : SV_Target {
+    return log2(scale);
+}
+
+float4 trSin() : SV_Target {
+    return sin(scale);
+}
+
+float4 trCos() : SV_Target {
+    return cos(scale);
+}
+
+float4 trPair() : SV_Target {
+    float4 s,c;
+    sincos(scale.wzyx,s,c);
+    return s*.25+c*.5;
+}
+
+float4 trMods() : SV_Target {
+    return float4(saturate(exp2(-abs(scale.x))),saturate(log2(abs(scale.y))),
+                  saturate(sin(-scale.z)),saturate(cos(scale.w)));
+}
+
+float4 trPower(Varyings v) : SV_Target {
+    return float4(pow(abs(v.color.xy),1.5),0,1);
+}
+
+Varyings trVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=exp2(v.color);
+    return o;
+}
+
+[maxvertexcount(3)]
+void trGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=log2(o.color.yxzw);
+        stream.Append(o);
+    }
+}
+
+float4 trSample(uint i : SV_SampleIndex) : SV_Target {
+    float s,c;
+    sincos(float(i),s,c);
+    return float4(s,c,0,1);
+}
+
+float4 trDepth(Varyings v,out float depth : SV_Depth) : SV_Target {
+    depth=sin(v.color.x);
+    return float4(1,1,0,1);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

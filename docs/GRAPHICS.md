@@ -113,6 +113,8 @@ Gen6 tiles.
    cover sign extension, shift counts, logic operations and sample masks.
    [Integer arithmetic checks](audits/d3d11.md#integer-shader-arithmetic)
    cover products, multiply-add, signed and unsigned bounds, and division.
+   [EXP, LOG and SINCOS checks](audits/d3d11.md#shader-exponentials-logarithms-and-trigonometry)
+   cover power curves, angles, depth and compute precision.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
