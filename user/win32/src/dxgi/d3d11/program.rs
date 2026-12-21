@@ -311,6 +311,10 @@ impl Signature {
     }
 }
 
+// Reserve a distinct source kind for each geometry input vertex. Kinds
+// 6 and 7 already denote an immediate literal and SV_PrimitiveID.
+const GS_INPUT: u8 = 8;
+
 #[derive(Clone, Copy, Default)]
 struct Source {
     kind: u8,
@@ -693,12 +697,12 @@ impl<'a> Tokens<'a> {
                 (2, i)
             }
             0x20100a => {
-                let vertex = self.register()?;
+                let vertex = self.next()? as usize;
                 let reg = self.register()?;
                 if vertex >= input_vertices || input[reg] & (1 << component) == 0 {
                     return None;
                 }
-                (3 + vertex as u8, reg)
+                (GS_INPUT + vertex as u8, reg)
             }
             0x10000a | 0x10100a if input_vertices == 0 || token & 0x1000 == 0 => {
                 let i = self.register()?;
@@ -912,7 +916,7 @@ impl Program {
                 && !(opcode == 100 && (matches!(flags, 4 | 5) || model == 0x41 && flags == 7))
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
                 && !((vertex || geometry) && opcode == 88 && flags == 1)
-                && !(geometry && matches!((opcode, flags), (93, 1..=3) | (92, 1 | 3 | 5)))
+                && !(geometry && matches!((opcode, flags), (93, 1..=3 | 6 | 7) | (92, 1 | 3 | 5)))
                 && !matches!((opcode, flags), (106, 1) | (98, 2..=5) | (88, 3 | 8))
             {
                 return None;
@@ -999,8 +1003,13 @@ impl Program {
                         return None;
                     }
                 }
-                93 if geometry && program.input_vertices == 0 && (1..=3).contains(&flags) => {
-                    program.input_vertices = flags as usize;
+                93 if geometry && program.input_vertices == 0 => {
+                    program.input_vertices = match flags {
+                        1..=3 => flags as usize,
+                        6 => 4, // line with adjacency
+                        7 => 6, // triangle with adjacency
+                        _ => return None,
+                    };
                 }
                 92 if geometry && program.output_vertices == 0 => {
                     program.output_vertices = match flags {
@@ -1027,7 +1036,7 @@ impl Program {
                     let count = args.next()? as usize;
                     if operand & !0xf0 != 0x201002
                         || operand & 0xf0 == 0
-                        || !(1..=3).contains(&count)
+                        || !matches!(count, 1..=4 | 6)
                         || array_vertices != 0 && array_vertices != count
                     {
                         return None;
@@ -1664,7 +1673,13 @@ impl Program {
                                     lane,
                                 });
                             }
-                            let idx = args.register()?;
+                            // The first immediate index of a two-dimensional
+                            // input selects a vertex, not a float4 register.
+                            let idx = if file == 0x201006 {
+                                args.next()? as usize
+                            } else {
+                                args.register()?
+                            };
                             let used = compute::components(
                                 if sample_index { 1 } else { read_mask },
                                 s.swizzle,
@@ -1678,13 +1693,13 @@ impl Program {
                                     if input[reg] & used != used {
                                         return None;
                                     }
-                                    (3 + idx as u8, reg)
+                                    (GS_INPUT + idx as u8, reg)
                                 }
                                 0xa01006
                                     if instr.vertex_index.is_some()
                                         && input[idx] & used == used =>
                                 {
-                                    (3, idx)
+                                    (GS_INPUT, idx)
                                 }
                                 0x101006 if !geometry && input[idx] & used == used => (1, idx),
                                 0x208006 if idx == 0 => {
@@ -1724,7 +1739,7 @@ impl Program {
                                 let z = compute::components(4, s.swizzle);
                                 let idx = s.index as usize;
                                 if s.kind == 0 && writes.temps[idx] & z != z
-                                    || matches!(s.kind, 1 | 3..=5) && input[idx] & z != z
+                                    || (s.kind == 1 || s.kind >= GS_INPUT) && input[idx] & z != z
                                 {
                                     return None;
                                 }
@@ -1829,7 +1844,7 @@ impl Program {
         texture: impl Fn(usize, TextureRead) -> Vector,
     ) -> Registers {
         self.execute(
-            [[input; 3]],
+            [core::slice::from_ref(input)],
             0,
             constants,
             buffers,
@@ -2049,7 +2064,7 @@ impl Program {
         sampled: impl Fn(usize, usize) -> Option<Vector>,
     ) -> ShaderOutputs<4> {
         self.execute(
-            input.each_ref().map(|pixel| [pixel; 3]),
+            input.each_ref().map(core::slice::from_ref),
             0,
             constants,
             &[],
@@ -2072,18 +2087,19 @@ impl Program {
 
     pub fn run_geometry(
         &self,
-        input: &[Registers; 3],
+        input: &[Registers],
         primitive_id: u32,
         constants: &Registers,
         buffers: &[&[Vector]],
         texture: impl Fn(usize, TextureRead) -> Vector,
         mut draw: impl FnMut([Registers; 3]) -> Option<()>,
     ) -> Option<()> {
+        let input = input.get(..self.input_vertices)?;
         let mut last = [ZERO; 2];
         let mut count = 0;
         let mut result = Some(());
         self.execute(
-            [input.each_ref()],
+            [input],
             primitive_id,
             constants,
             buffers,
@@ -2123,7 +2139,7 @@ impl Program {
     // advance a whole quad together, including uncovered helper pixels.
     fn execute<const N: usize>(
         &self,
-        input: [[&Registers; 3]; N],
+        input: [&[Registers]; N],
         primitive_id: u32,
         constants: &Registers,
         buffers: &[&[Vector]],
@@ -2238,7 +2254,7 @@ impl Program {
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
                     (2, _) => Some(apply_source(constants[a.index as usize], a)),
-                    (3, Some(c)) => {
+                    (GS_INPUT, Some(c)) => {
                         // Relative inputs are restricted to geometry MOV.
                         // Inactive paths have no proven vertex index.
                         if !active[0] {
@@ -2272,7 +2288,7 @@ impl Program {
                         let raw = match s.kind {
                             0 => temps[pixel][s.index as usize],
                             1 => input[pixel][0][s.index as usize],
-                            i => input[pixel][(i - 3) as usize][s.index as usize],
+                            i => input[pixel][(i - GS_INPUT) as usize][s.index as usize],
                         };
                         apply_source(raw, s)
                     };
@@ -2415,17 +2431,17 @@ impl Program {
                     1 => input[pixel][0][s.index as usize],
                     2 => constants[s.index as usize],
                     6 => self.literals[s.index as usize],
-                    i => input[pixel][(i - 3) as usize][s.index as usize],
+                    i => input[pixel][(i - GS_INPUT) as usize][s.index as usize],
                 };
                 apply_source(raw, s)
             };
             let read_lane = |pixel: usize, s: Source, lane: usize| -> f32 {
                 let file: &[Vector] = match s.kind {
                     0 => &temps[pixel],
-                    1 => input[pixel][0],
+                    1 => &input[pixel][0],
                     2 => constants,
                     6 => &self.literals,
-                    i => input[pixel][(i - 3) as usize],
+                    i => &input[pixel][(i - GS_INPUT) as usize],
                 };
                 let v = file[s.index as usize][((s.swizzle >> (2 * lane)) & 3) as usize];
                 f32::from_bits(s.modifier.apply(v.to_bits()))

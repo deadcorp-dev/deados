@@ -584,7 +584,7 @@ pub(super) unsafe extern "system" fn set_indices(
 }
 pub(super) unsafe extern "system" fn set_topology(ctx: *mut Immediate, t: u32) {
     unsafe {
-        if t > 5 {
+        if t != 0 && input::Topology::from_raw(t).is_none() {
             return fault(ctx);
         }
         if (*ctx).state.topology != t {

@@ -179,6 +179,11 @@ const GP_EXPAND: &[u8] = include_bytes!(env!("DEADOS_GP_EXPAND"));
 const GP_ENDS: &[u8] = include_bytes!(env!("DEADOS_GP_ENDS"));
 const GP_EDGES: &[u8] = include_bytes!(env!("DEADOS_GP_EDGES"));
 const GP_LOOP: &[u8] = include_bytes!(env!("DEADOS_GP_LOOP"));
+const GJ_LINE: &[u8] = include_bytes!(env!("DEADOS_GJ_LINE"));
+const GJ_TRIANGLE: &[u8] = include_bytes!(env!("DEADOS_GJ_TRIANGLE"));
+const GJ_LOOP: &[u8] = include_bytes!(env!("DEADOS_GJ_LOOP"));
+const GJ_FACE: &[u8] = include_bytes!(env!("DEADOS_GJ_FACE"));
+const GJ_ID: &[u8] = include_bytes!(env!("DEADOS_GJ_ID"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -465,6 +470,11 @@ fn validate_container_and_stage() {
         (GP_ENDS, 2),
         (GP_EDGES, 2),
         (GP_LOOP, 2),
+        (GJ_LINE, 2),
+        (GJ_TRIANGLE, 2),
+        (GJ_LOOP, 2),
+        (GJ_FACE, 2),
+        (GJ_ID, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -479,7 +489,12 @@ fn validate_container_and_stage() {
             let mut mutated = blob.to_vec();
             mutated[i] ^= 0xff;
             if let Some(p) = Program::parse(&mutated, stage) {
-                p.run(&ZERO, &ZERO);
+                if stage == 2 {
+                    p.run_geometry(&[ZERO; 6], 0, &ZERO, &[], |_, _| [0.; 4], |_| Some(()))
+                        .unwrap();
+                } else {
+                    p.run(&ZERO, &ZERO);
+                }
             }
         }
     }
@@ -4830,12 +4845,110 @@ fn geometry_input_counts_and_component_masks_bound_each_read() {
         change_word(&x, &[0x20100a, 0, 1], 0, 0x20101a), // undeclared y
         change_word(GP_LOOP, &[0x0400005f, 0x2010f2, 2, 1], 1, 0x201072), // indirect w
         change_word(GT_LEVEL, &[0x0400005f, 0x2010f2, 3, 1], 1, 0x201072), // scalar LOD
-        change_word(GP_ENDS, &[0x0100105d], 0, 0x0100305d), // line adjacency
+        change_word(GP_ENDS, &[0x0100105d], 0, 0x0100305d), // line array too short for adjacency
         change_word(GP_ENDS, &[0x0100085c], 0, 0x0100205c), // triangle list
         omit(GP_ENDS, &[0x0100105d]),
         omit(GP_ENDS, &[0x0100085c]),
     ] {
         assert!(Program::parse(&bad, 2).is_none());
+    }
+}
+
+#[test]
+fn geometry_adjacency_keeps_vertex_and_register_bounds_separate() {
+    for (blob, count) in [
+        (GJ_LINE, 4),
+        (GJ_TRIANGLE, 6),
+        (GJ_LOOP, 6),
+        (GJ_FACE, 6),
+        (GJ_ID, 6),
+    ] {
+        assert_eq!(
+            Program::parse_for_level(blob, 2, 0xa000)
+                .unwrap()
+                .input_vertices,
+            count
+        );
+    }
+    // Take the last SAMPLE_L's scalar LOD from the sixth vertex.
+    let adj = change_word(GT_LEVEL, &[0x0100185d], 0, 0x0100385d);
+    let adj = change_word(&adj, &[0x05000061, 0x2010f2, 3, 0, 1], 2, 6);
+    let adj = change_word(&adj, &[0x0400005f, 0x2010f2, 3, 1], 2, 6);
+    let lod = change_word(&adj, &[0x20103a, 2, 1], 1, 5);
+    let mut inputs = [ZERO; 6];
+    inputs[5][1][3] = 2.5;
+    let mut result = None;
+    Program::parse(&lod, 2)
+        .unwrap()
+        .run_geometry(
+            &inputs,
+            0,
+            &ZERO,
+            &[],
+            |_, read| match read {
+                TextureRead::Sample {
+                    lod: Lod::Explicit(level),
+                    ..
+                } => [level; 4],
+                _ => unreachable!(),
+            },
+            |vertices| {
+                result = Some(vertices.map(|v| v[1][0]));
+                Some(())
+            },
+        )
+        .unwrap();
+    assert_eq!(result, Some([0., 0., 2.5]));
+    let bound = &[0x07000050, 0x100022, 0, 0x10000a, 0, 0x4001, 6];
+    let longer = change_word(GJ_LOOP, bound, 6, 7);
+    for bad in [
+        change_word(&adj, &[0x20103a, 2, 1], 1, 6),
+        change_word(&longer, &[0x0200005e, 6], 1, 7),
+        change_word(GJ_LINE, &[0x201e46, 3, 1], 1, 4),
+        change_word(GJ_TRIANGLE, &[0x201e46, 5, 1], 1, 6),
+        change_word(GJ_TRIANGLE, &[0x201e46, 5, 1], 2, 4),
+        change_word(GJ_TRIANGLE, &[0x0100385d], 0, 0x0100305d),
+        change_word(GJ_TRIANGLE, &[0x0100385d], 0, 0x0100205d),
+    ] {
+        assert!(Program::parse(&bad, 2).is_none());
+    }
+}
+
+#[test]
+fn geometry_reads_all_adjacent_vertices_directly_and_through_a_loop() {
+    let mut inputs = [ZERO; 6];
+    for (i, v) in inputs.iter_mut().enumerate() {
+        v[0] = [i as f32, 0., 0., 1.];
+        v[1] = [0., 1., i as f32, 1.];
+    }
+    for blob in [GJ_LINE, GJ_TRIANGLE, GJ_LOOP] {
+        let gs = Program::parse(blob, 2).unwrap();
+        let n = gs.input_vertices;
+        let mut out = vec![];
+        gs.run_geometry(
+            &inputs,
+            0,
+            &ZERO,
+            &[],
+            |_, _| unreachable!(),
+            |vertices| {
+                out.push(vertices[0]);
+                Some(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, &inputs[..n]);
+        assert!(
+            gs.run_geometry(
+                &inputs[..n - 1],
+                0,
+                &ZERO,
+                &[],
+                |_, _| unreachable!(),
+                |_| unreachable!()
+            )
+            .is_none()
+        );
     }
 }
 

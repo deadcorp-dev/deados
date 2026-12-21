@@ -132,14 +132,8 @@ pub(super) unsafe fn draw(
     if s.skip_command() || instances == 0 || count == 0 {
         return Some(());
     }
-    let (arity, strip) = match s.topology {
-        1 => (1, false),
-        2 => (2, false),
-        3 => (2, true),
-        4 => (3, false),
-        5 => (3, true),
-        _ => return None,
-    };
+    let topology = input::Topology::from_raw(s.topology)?;
+    let arity = topology.vertices;
     if count < arity as u32 {
         return Some(());
     }
@@ -178,7 +172,7 @@ pub(super) unsafe fn draw(
         if gs.is_some_and(|g| g.input_vertices != arity) {
             return None;
         }
-        let output_arity = gs.map_or(arity, |g| g.output_vertices);
+        let output_arity = gs.map_or(topology.interior(), |g| g.output_vertices);
         let last = gs.unwrap_or(vs);
         let gs = match gs {
             Some(g) => Some((
@@ -388,16 +382,39 @@ pub(super) unsafe fn draw(
         } else {
             u32::MAX
         };
-        let end = if strip {
+        let end = if topology.strip {
             count
         } else {
             count - count % arity as u32
         };
         for instance in 0..instances {
             let mut primitive_id = 0u32;
-            let mut corners = [ZERO; 3];
-            let mut used = 0;
-            let mut odd = false;
+            let mut assembly = topology.assemble(ZERO);
+            let mut submit = |primitive: &[Registers]| {
+                if let Some((g, cb, inputs)) = &gs {
+                    g.run_geometry(
+                        primitive,
+                        primitive_id,
+                        cb,
+                        &inputs.buffers,
+                        |slot, read| inputs.texel(slot, read),
+                        |vertices| emit(vertices, primitive_id),
+                    )?;
+                } else {
+                    // Only the GS can see the neighboring vertices.
+                    let mut main = [ZERO; 3];
+                    match primitive {
+                        [_, a, b, _] => main = [*a, *b, ZERO],
+                        [a, _, b, _, c, _] => main = [*a, *b, *c],
+                        p => main[..p.len()].copy_from_slice(p),
+                    }
+                    emit(main, primitive_id)?;
+                }
+                // Degenerate and culled primitives consume IDs. Index cuts
+                // reset assembly only. Each instance starts at zero.
+                primitive_id = primitive_id.wrapping_add(1);
+                Some(())
+            };
             for ordinal in 0..end {
                 // Strip cuts precede base-vertex adjustment and never
                 // invoke the vertex shader or address a vertex buffer.
@@ -405,9 +422,8 @@ pub(super) unsafe fn draw(
                 let (vertex, record) = match base {
                     Some(b) => {
                         let raw = index(indices, s, n as usize)?;
-                        if strip && raw == cut {
-                            used = 0;
-                            odd = false;
+                        if topology.strip && raw == cut {
+                            assembly.push(None, &mut submit)?;
                             continue;
                         }
                         (raw, raw.checked_add_signed(b)?)
@@ -427,43 +443,12 @@ pub(super) unsafe fn draw(
                         *lane = vector(bytes, address)?;
                     }
                 }
-                corners[used] = vs.run_vertex(&input, &vc, &vertex_inputs.buffers, |slot, read| {
+                let shaded = vs.run_vertex(&input, &vc, &vertex_inputs.buffers, |slot, read| {
                     vertex_inputs.texel(slot, read)
                 });
-                used += 1;
-                if used < arity {
-                    continue;
-                }
-                // Preserve the leading vertex of odd strip triangles.
-                let mut primitive = corners;
-                if odd {
-                    primitive.swap(1, 2);
-                }
-                if let Some((g, cb, inputs)) = &gs {
-                    g.run_geometry(
-                        &primitive,
-                        primitive_id,
-                        cb,
-                        &inputs.buffers,
-                        |slot, read| inputs.texel(slot, read),
-                        |vertices| emit(vertices, primitive_id),
-                    )?;
-                } else {
-                    emit(primitive, primitive_id)?;
-                }
-                // Count assembled primitives even when degenerate or culled.
-                // Strip cuts reset assembly only. Each instance starts at zero.
-                primitive_id = primitive_id.wrapping_add(1);
-                if strip {
-                    corners.copy_within(1..arity, 0);
-                    used = arity - 1;
-                    if arity == 3 {
-                        odd = !odd;
-                    }
-                } else {
-                    used = 0;
-                }
+                assembly.push(Some(shaded), &mut submit)?;
             }
+            assembly.push(None, &mut submit)?;
         }
     }
     Some(())

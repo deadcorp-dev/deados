@@ -150,6 +150,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_raster.h"
 #include "d3d11_query.h"
 #include "d3d11_geometry_primitives.h"
+#include "d3d11_adjacency.h"
 #include "d3d11_primitives.h"
 #include "d3d11_msaa.h"
 #include "d3d11_samples.h"

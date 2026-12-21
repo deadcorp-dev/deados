@@ -1488,3 +1488,36 @@ void gpGeometryEdges(triangle Varyings v[3],inout LineStream<Varyings> stream) {
 void gpGeometryLoop(line Varyings v[2],inout LineStream<Varyings> stream) {
     [loop] for (uint i=0;i<2;++i) stream.Append(v[i]);
 }
+
+[maxvertexcount(4)]
+void gjGeometryLine(lineadj Varyings v[4],inout PointStream<Varyings> stream) {
+    [unroll] for (uint i=0;i<4;++i) stream.Append(v[i]);
+}
+
+[maxvertexcount(6)]
+void gjGeometryTriangle(triangleadj Varyings v[6],inout PointStream<Varyings> stream) {
+    [unroll] for (uint i=0;i<6;++i) stream.Append(v[i]);
+}
+
+[maxvertexcount(6)]
+void gjGeometryLoop(triangleadj Varyings v[6],inout PointStream<Varyings> stream) {
+    [loop] for (uint i=0;i<6;++i) stream.Append(v[i]);
+}
+
+[maxvertexcount(3)]
+void gjGeometryFace(triangleadj Varyings v[6],inout TriangleStream<Varyings> stream) {
+    [unroll] for (uint i=0;i<6;i+=2) {
+        Varyings o=v[i];
+        o.color=v[i+1].color;
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(1)]
+void gjGeometryID(triangleadj Varyings v[6],uint id : SV_PrimitiveID,
+                  inout PointStream<PrimitiveVertex> stream) {
+    PrimitiveVertex o;
+    o.position=v[0].position;
+    o.id=id;
+    stream.Append(o);
+}

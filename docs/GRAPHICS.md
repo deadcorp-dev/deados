@@ -121,6 +121,8 @@ Gen6 tiles.
    cover texture and buffer reads, separate samplers and conflicting outputs.
    [Geometry shader primitive checks](audits/d3d11.md#geometry-shader-primitives)
    cover point expansion, line endpoints, strip cuts and stream-output overflow.
+   [Adjacency checks](audits/d3d11.md#geometry-shader-adjacency) cover
+   neighbor order, strip boundaries and draws without a geometry shader.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

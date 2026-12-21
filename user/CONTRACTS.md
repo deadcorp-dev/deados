@@ -4904,11 +4904,13 @@ conversion instructions accepts saturation.
 The pixel stage supports DERIV_RTX, DERIV_RTY, LD, SAMPLE, SAMPLE_L,
 SAMPLE_D and SAMPLE_B.
 The [geometry stage](../docs/audits/d3d11.md#geometry-shader-primitives)
-accepts points, lines or triangles. Each input array must match the
-declared primitive, which must also match the input assembler at draw
-time. A geometry MOV inside a loop can read `v[rN.component][register]`
+accepts points, lines and triangles. With
+[adjacency](../docs/audits/d3d11.md#geometry-shader-adjacency), a line
+has four input vertices and a triangle has six. Each input array must
+match the declared primitive, which must also match the input assembler
+at draw time. A geometry MOV inside a loop can read `v[rN.component][register]`
 if validation proves every vertex index is within that primitive.
-Other indices must be immediate. Adjacency inputs remain unsupported.
+Other indices must be immediate.
 
 The shader emits a point list, line strip or triangle strip independently
 of its input topology. It must declare a maximum of 1 to 12 vertices and
@@ -5075,7 +5077,12 @@ the predicate equals the bound comparison value. ClearState drops the
 binding. The query object retains its completed result until reissued.
 
 `Draw`, `DrawIndexed`, `DrawInstanced` and `DrawIndexedInstanced` accept
-point lists, line lists and strips, and triangle lists and strips.
+point lists and line or triangle lists and strips with or without adjacency.
+Without a geometry shader, stream output and rasterization use only
+vertices 1 and 2 of each adjacent line or 0, 2 and 4 of each adjacent
+triangle. A triangle strip with adjacency needs six vertices for its
+first triangle and two more per subsequent triangle. A lone trailing
+vertex cannot change the last triangle's neighbors.
 The assembler accepts up to four float4 attributes across 32 input
 slots and optional R16_UINT or R32_UINT indices. In strips the all-ones
 index restarts assembly before applying the base vertex. Each instance
@@ -5218,8 +5225,7 @@ set, a line covers a 1.4-pixel-wide rectangle. Otherwise
 AntialiasedLineEnable selects a center-based filter that scales the
 source alpha before blending. Both modes also apply to wireframes.
 Points and independent lines use front-face stencil operations, ignore
-culling and receive no depth bias. Adjacency, patches and geometry
-shader inputs other than triangles remain unsupported.
+culling and receive no depth bias. Patch draws remain unsupported.
 
 Multisampled draws use software coverage. Triangle coverage uses the
 target's sample positions except at feature level 10_0 with
