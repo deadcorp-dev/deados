@@ -24,6 +24,10 @@ const CS: &[u8] = include_bytes!(env!("DEADOS_CS"));
 
 const TILES40: &[u8] = include_bytes!(env!("DEADOS_TILES40"));
 const PIXEL40: &[u8] = include_bytes!(env!("DEADOS_PIXEL40"));
+const MS_READ: &[u8] = include_bytes!(env!("DEADOS_MS_READ"));
+const MS_OFFSET: &[u8] = include_bytes!(env!("DEADOS_MS_OFFSET"));
+const MS_INFO: &[u8] = include_bytes!(env!("DEADOS_MS_INFO"));
+const MS_VERTEX: &[u8] = include_bytes!(env!("DEADOS_MS_VERTEX"));
 const COMPUTE40: &[u8] = include_bytes!(env!("DEADOS_COMPUTE40"));
 const ARRAY_LOAD: &[u8] = include_bytes!(env!("DEADOS_ARRAY_LOAD"));
 const ARRAY_LEVEL: &[u8] = include_bytes!(env!("DEADOS_ARRAY_LEVEL"));
@@ -74,6 +78,10 @@ fn validate_container_and_stage() {
         (FILTERED, 1),
         (TILES40, 1),
         (PIXEL40, 0),
+        (MS_READ, 0),
+        (MS_OFFSET, 0),
+        (MS_INFO, 0),
+        (MS_VERTEX, 1),
         (ARRAY_LOAD, 0),
         (ARRAY_LEVEL, 0),
         (ARRAY_INFO, 0),
@@ -693,6 +701,57 @@ fn change_word(blob: &[u8], pattern: &[u32], word: usize, value: u32) -> Vec<u8>
     let mut changed = blob.to_vec();
     changed[at..at + 4].copy_from_slice(&value.to_le_bytes());
     changed
+}
+
+#[test]
+fn multisample_addresses_and_counts() {
+    let ps = Program::parse_for_level(MS_READ, 0, 0xa000).unwrap();
+    assert!(ps.accepts_texture(3, false, 4));
+    assert!(!ps.accepts_texture(3, false, 2));
+    assert!(!ps.accepts_texture(3, true, 4));
+    let outputs = ps.run_quad(&[ZERO; 4], &ZERO, |slot, read| {
+        assert_eq!(slot, 3);
+        assert!(matches!(read, TextureRead::LoadSample([11, 11], 1)));
+        [1., 2., 3., 4.]
+    });
+    assert_eq!(outputs[0][0], [3., 2., 1., 4.]);
+
+    let ps = Program::parse(MS_OFFSET, 0).unwrap();
+    assert!(!ps.accepts_texture(5, false, 1));
+    assert!(ps.accepts_texture(5, false, 16));
+    let mut cb = ZERO;
+    cb[0] = [u32::MAX, 0, 7, 0].map(f32::from_bits);
+    ps.run_quad(&[ZERO; 4], &cb, |slot, read| {
+        assert_eq!(slot, 5);
+        assert!(matches!(read, TextureRead::LoadSample([0, u32::MAX], 7)));
+        [0.; 4]
+    });
+    let ps = Program::parse(MS_INFO, 0).unwrap();
+    let out = ps.run_quad(&[ZERO; 4], &ZERO, |slot, read| {
+        assert_eq!(slot, 5);
+        match read {
+            TextureRead::Samples => [8., 0., 0., 0.],
+            TextureRead::Dimensions(0) => [32., 16., 0., 1.],
+            _ => panic!(),
+        }
+    });
+    assert_eq!(out[0][0], [0.125, 0.0625, 0.03125, 1.]);
+}
+
+#[test]
+fn reject_incompatible_multisample_declarations() {
+    let declaration = [0x04042058, 0x107000, 3, 0x5555];
+    for flags in [3, 4, 4 | (3 << 5), 4 | (32 << 5)] {
+        let changed = change_word(MS_READ, &declaration, 0, 0x04000058 | (flags << 11));
+        assert!(Program::parse(&changed, 0).is_none());
+    }
+    let bad_slot = change_word(MS_READ, &[0x107e46, 3, 0x4001, 1], 1, 128);
+    assert!(Program::parse(&bad_slot, 0).is_none());
+    let vector = change_word(MS_OFFSET, &[0x107e46, 5, 0x20802a], 2, 0x208e46);
+    assert!(Program::parse(&vector, 0).is_none());
+    let plain = change_word(MS_INFO, &[0x04002058, 0x107000, 5], 0, 0x04001858);
+    assert!(Program::parse(&plain, 0).is_none());
+    assert!(Program::parse_for_level(MS_VERTEX, 1, 0xa000).is_none());
 }
 
 #[test]

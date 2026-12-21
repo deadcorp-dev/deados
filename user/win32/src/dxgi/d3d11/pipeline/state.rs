@@ -187,6 +187,10 @@ impl Slot<State> {
             _ => None,
         }
     }
+
+    pub(super) fn alpha_to_coverage(&self) -> bool {
+        matches!(unsafe { self.0.as_ref() }.map(|s| &s.config), Some(Config::Blend(b)) if b.coverage != 0)
+    }
 }
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn state_device(
     p: *mut State,
@@ -344,9 +348,6 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_blend(
         let Some(s) = desc.as_ref() else {
             return ARG;
         };
-        if s.coverage != 0 {
-            return UNSUPPORTED;
-        }
         let n = if s.independent != 0 { 8 } else { 1 };
         for t in &s.targets[..n] {
             if t.mask > 15 {

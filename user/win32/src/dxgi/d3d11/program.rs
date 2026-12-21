@@ -175,6 +175,8 @@ pub(super) enum TextureRead {
     // after the lookup, including for a null binding.
     Dimensions(u32),
     Load([u32; 4]),
+    LoadSample([u32; 2], u32),
+    Samples,
     Sample {
         sampler: usize,
         uv: [f32; 2],
@@ -228,6 +230,16 @@ struct Instruction {
     offset: [i8; 2],
 }
 
+// A single-sample declaration uses 1. SM 4.1 also permits 0 for a
+// Texture2DMS whose sample count is determined by the bound view.
+struct SampleCounts([u8; GRAPHICS_SLOTS]);
+
+impl Default for SampleCounts {
+    fn default() -> Self {
+        Self([1; GRAPHICS_SLOTS])
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Program {
     pub inputs: Signature,
@@ -237,6 +249,7 @@ pub(super) struct Program {
     pub buffers: u128,
     pub textures: u128,
     arrays: u128,
+    counts: SampleCounts,
     literals: [Vector; 32],
     code: [Instruction; 32],
     length: usize,
@@ -309,7 +322,7 @@ impl<'a> Tokens<'a> {
             return Some([0; 2]);
         }
         let controls = self.next()?;
-        if !matches!(token & 0x7ff, 45 | 69 | 72..=74) || controls & !(0xff << 9) != 1 {
+        if !matches!(token & 0x7ff, 45 | 46 | 69 | 72..=74) || controls & !(0xff << 9) != 1 {
             return None;
         }
         Some([9, 13].map(|shift| (((controls >> shift) as i8) << 4) >> 4))
@@ -335,7 +348,11 @@ impl<'a> Tokens<'a> {
     }
 }
 
-fn container(blob: &[u8], stage: u8, level: u32) -> Option<(Signature, Signature, Tokens<'_>)> {
+fn container(
+    blob: &[u8],
+    stage: u8,
+    level: u32,
+) -> Option<(Signature, Signature, Tokens<'_>, u32)> {
     if blob.get(..4)? != b"DXBC" || word(blob, 20)? != 1 || word(blob, 24)? as usize != blob.len() {
         return None;
     }
@@ -375,12 +392,17 @@ fn container(blob: &[u8], stage: u8, level: u32) -> Option<(Signature, Signature
     {
         return None;
     }
-    Some((inputs?, outputs?, stream))
+    Some((inputs?, outputs?, stream, version & 0xffff))
 }
 
 impl Program {
     pub fn is_array(&self, slot: usize) -> bool {
         self.arrays & (1u128 << slot) != 0
+    }
+
+    pub fn accepts_texture(&self, slot: usize, array: bool, samples: u32) -> bool {
+        let count = u32::from(self.counts.0[slot]);
+        self.is_array(slot) == array && (count == samples || count == 0 && samples > 1)
     }
 
     #[cfg(test)]
@@ -392,7 +414,7 @@ impl Program {
         if stage > 2 {
             return None;
         }
-        let (inputs, outputs, mut stream) = container(blob, stage, level)?;
+        let (inputs, outputs, mut stream, model) = container(blob, stage, level)?;
         let mut program = Self {
             inputs,
             outputs,
@@ -443,34 +465,46 @@ impl Program {
             let flags = (token >> 11) & 0x1fff;
             if flags != 0
                 && !(opcode == 61 && flags <= 2)
+                && !(opcode == 111 && flags == 1)
+                && !(opcode == 88 && flags & 31 == 4)
                 && !(vertex && opcode == 88 && flags == 1)
                 && !(geometry && matches!((opcode, flags), (93, 3) | (92, 5)))
                 && !matches!((opcode, flags), (106, 1) | (98, 2) | (88, 3 | 8))
             {
                 return None;
             }
-            if opcode >= 88 && program.length != 0 {
+            if opcode >= 88 && opcode != 111 && program.length != 0 {
                 return None;
             }
             match opcode {
                 106 => {} // global flags, allowRefactoring
                 88 if !geometry => {
-                    // Float4 buffers and single-sample 2D textures.
-                    if !(matches!(flags, 3 | 8) || vertex && flags == 1) || args.next()? != 0x107000
-                    {
+                    if args.next()? != 0x107000 {
                         return None;
                     }
-                    let bit = 1u128.checked_shl(args.next()?)?;
+                    let slot = args.next()?;
+                    let bit = 1u128.checked_shl(slot)?;
                     if (program.buffers | program.textures) & bit != 0 || args.next()? != 0x5555 {
                         return None;
                     }
-                    if matches!(flags, 3 | 8) {
-                        program.textures |= bit;
-                        if flags == 8 {
+                    match flags {
+                        1 if vertex => program.buffers |= bit,
+                        3 => program.textures |= bit,
+                        8 => {
+                            program.textures |= bit;
                             program.arrays |= bit;
                         }
-                    } else {
-                        program.buffers |= bit;
+                        _ if flags & 31 == 4 => {
+                            let count = flags >> 5;
+                            if !matches!(count, 0 | 2 | 4 | 8 | 16)
+                                || model == 0x40 && (count == 0 || vertex)
+                            {
+                                return None;
+                            }
+                            program.textures |= bit;
+                            program.counts.0[slot as usize] = count as u8;
+                        }
+                        _ => return None,
                     }
                 }
                 90 => {
@@ -599,12 +633,28 @@ impl Program {
                     }
                     return Some(program);
                 }
-                0 | 1 | 11 | 12 | 14 | 45 | 50 | 54 | 56 | 61 | 69 | 72..=74 | 85 | 86 => {
+                0
+                | 1
+                | 11
+                | 12
+                | 14
+                | 45
+                | 46
+                | 50
+                | 54
+                | 56
+                | 61
+                | 69
+                | 72..=74
+                | 85
+                | 86
+                | 111 => {
                     if stage != 0 && matches!(opcode, 11 | 12 | 69 | 73 | 74) {
                         return None;
                     }
                     if !vertex && matches!(opcode, 1 | 85)
-                        || geometry && matches!(opcode, 14 | 45 | 61 | 86)
+                        || geometry && matches!(opcode, 14 | 45 | 46 | 61 | 86 | 111)
+                        || opcode == 111 && model != 0x41
                     {
                         return None;
                     }
@@ -629,11 +679,30 @@ impl Program {
                     instr.mask = mask;
                     instr.offset = offset;
                     let sources = match opcode {
+                        111 => 0,
                         11 | 12 | 45 | 54 | 61 | 69 | 72 | 74 | 86 => 1,
                         50 | 73 => 3,
                         _ => 2,
                     };
                     let read_mask = match opcode {
+                        111 => {
+                            // SAMPLE_INFO returns (sample count,0,0,0).
+                            // The rasterizer operand is not a texture view.
+                            let operand = args.next()?;
+                            let slot = args.next()?;
+                            let bit = 1u128.checked_shl(slot)?;
+                            if program.textures & bit == 0 || program.counts.0[slot as usize] == 1 {
+                                return None;
+                            }
+                            instr.resource = slot as u8;
+                            instr.resource_swizzle = match operand {
+                                v if v & !0xff0 == 0x107006 => (v >> 4) as u8,
+                                v if v & !0x30 == 0x10700a => ((v >> 4) & 3) as u8 * 0x55,
+                                _ => return None,
+                            };
+                            instr.resinfo_mode = if flags == 1 { 2 } else { 0 };
+                            0
+                        }
                         45 | 61 => {
                             // LD and RESINFO both end in a swizzled resource.
                             // Only LD accepts buffers or address offsets.
@@ -646,6 +715,7 @@ impl Program {
                             if operand & !0xff0 != 0x107006
                                 || (program.buffers | program.textures) & bit == 0
                                 || (extended || opcode == 61) && program.buffers & bit != 0
+                                || opcode == 45 && program.counts.0[slot as usize] != 1
                             {
                                 return None;
                             }
@@ -662,7 +732,7 @@ impl Program {
                                 1 // buffer index
                             }
                         }
-                        69 | 72..=74 => 3,
+                        46 | 69 | 72..=74 => 3,
                         _ => mask,
                     };
                     for (i, s) in instr.src[..sources].iter_mut().enumerate() {
@@ -677,12 +747,19 @@ impl Program {
                             operand &= 0x7fffffff;
                             s.negate = true;
                         }
-                        // RESINFO requires an immediate scalar or select-one
-                        // register operand, even for replicated swizzles.
-                        if opcode == 61 && operand != 0x4001 && operand & 15 != 10 {
+                        let sample_index = opcode == 46 && i == 1;
+                        if sample_index && model == 0x40 && operand != 0x4001 {
                             return None;
                         }
-                        if (vertex || matches!(opcode, 14 | 61) || opcode == 73 && i > 0)
+                        // RESINFO and LD_MS indices require a scalar.
+                        if (opcode == 61 || sample_index) && operand != 0x4001 && operand & 15 != 10
+                        {
+                            return None;
+                        }
+                        if (vertex
+                            || matches!(opcode, 14 | 46 | 61)
+                            || stage == 0 && matches!(opcode, 54 | 56)
+                            || opcode == 73 && i > 0)
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let literal = program.literals.get_mut(literals)?;
@@ -710,7 +787,10 @@ impl Program {
                                 _ => return None,
                             };
                             let idx = args.register()?;
-                            let used = compute::components(read_mask, s.swizzle);
+                            let used = compute::components(
+                                if sample_index { 1 } else { read_mask },
+                                s.swizzle,
+                            );
                             let (kind, index) = match file {
                                 0x100006 if idx < temps && initialized[idx] & used == used => {
                                     (0, idx)
@@ -741,6 +821,20 @@ impl Program {
                         {
                             return None;
                         }
+                        // LD_MS places the view between the address and
+                        // the scalar sample index.
+                        if i == 0 && opcode == 46 {
+                            let operand = args.next()?;
+                            let slot = args.next()?;
+                            if operand & !0xff0 != 0x107006
+                                || program.textures & 1u128.checked_shl(slot)? == 0
+                                || program.counts.0[slot as usize] == 1
+                            {
+                                return None;
+                            }
+                            instr.resource = slot as u8;
+                            instr.resource_swizzle = (operand >> 4) as u8;
+                        }
                         // SAMPLE_D places the bindings between the address
                         // and the two normalized gradient operands.
                         if i == 0 && matches!(opcode, 69 | 72..=74) {
@@ -749,6 +843,7 @@ impl Program {
                             if geometry
                                 || operand & !0xff0 != 0x107006
                                 || program.textures & 1u128.checked_shl(slot)? == 0
+                                || program.counts.0[slot as usize] != 1
                                 || args.next()? != 0x106000
                             {
                                 return None;
@@ -1212,11 +1307,7 @@ impl Program {
                 // DERIV_RTX and DERIV_RTY share one difference per quad.
                 let neighbor = if op == 11 { 1 } else { 2 };
                 let diff = vsub(read_vec(neighbor, a), read_vec(0, a));
-                let file = if to_output {
-                    &mut outputs
-                } else {
-                    &mut temps
-                };
+                let file = if to_output { &mut outputs } else { &mut temps };
                 for registers in file.iter_mut() {
                     write_masked(&mut registers[dst_idx], diff, mask);
                 }
@@ -1226,20 +1317,29 @@ impl Program {
             // Capture both differences before overwriting a source temp.
             // A previous texture read can itself supply the coordinates.
             let gradients = if matches!(op, 69 | 74) && N == 4 {
-                [1, 2].map(|neighbor| {
-                    [0, 1].map(|i| read_lane(neighbor, a, i) - read_lane(0, a, i))
-                })
+                [1, 2]
+                    .map(|neighbor| [0, 1].map(|i| read_lane(neighbor, a, i) - read_lane(0, a, i)))
             } else {
                 [[0.; 2]; 2]
             };
             let values: [Vector; N] = core::array::from_fn(|pixel| {
                 let read = |s, lane| read_lane(pixel, s, lane);
-                if matches!(op, 45 | 61) {
+                if op == 111 {
+                    let size = texture(instr.resource as usize, TextureRead::Samples);
+                    apply_swizzle(dimensions(size, instr.resinfo_mode), instr.resource_swizzle)
+                } else if matches!(op, 45 | 46 | 61) {
                     let slot = instr.resource as usize;
                     let x = read(a, 0).to_bits();
                     let v = if op == 61 {
                         let size = texture(slot, TextureRead::Dimensions(x));
                         dimensions(size, instr.resinfo_mode)
+                    } else if op == 46 {
+                        let xy = [0, 1].map(|i| {
+                            read(a, i)
+                                .to_bits()
+                                .wrapping_add_signed(i32::from(instr.offset[i]))
+                        });
+                        texture(slot, TextureRead::LoadSample(xy, read(b, 0).to_bits()))
                     } else if self.textures & (1u128 << slot) != 0 {
                         texture(
                             slot,
@@ -1296,11 +1396,7 @@ impl Program {
                     apply_swizzle(value, instr.resource_swizzle)
                 }
             });
-            let file = if to_output {
-                &mut outputs
-            } else {
-                &mut temps
-            };
+            let file = if to_output { &mut outputs } else { &mut temps };
             // All sources see the previous register, including in-place swizzles.
             for (registers, value) in file.iter_mut().zip(values) {
                 write_masked(&mut registers[dst_idx], value, mask);

@@ -164,9 +164,7 @@ impl Raster<'_> {
             }
             let t = offset as f32 / delta as f32;
             let z = p.depth + t * (q.depth - p.depth) + bias;
-            let Some(at) = self.cover(pixel, front, 1., |_| Some(z)) else {
-                continue;
-            };
+            // Finish pending depth/stencil tests before reusing a quad lane.
             let next = pixel.map(|v| v & !1);
             if quad != next {
                 if covered.iter().any(Option::is_some) {
@@ -175,7 +173,7 @@ impl Raster<'_> {
                 }
                 quad = next;
             }
-            covered[lane(pixel)] = Some(at);
+            covered[lane(pixel)] = self.cover(pixel, front, 1., |_| Some(z));
         }
         if covered.iter().any(Option::is_some) {
             shade(self, quad, covered);
@@ -183,6 +181,6 @@ impl Raster<'_> {
     }
 }
 
-fn lane([x, y]: Point) -> usize {
+pub(super) fn lane([x, y]: Point) -> usize {
     ((x & 1) | ((y & 1) << 1)) as usize
 }

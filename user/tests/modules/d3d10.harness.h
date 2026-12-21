@@ -437,11 +437,28 @@ static void draw(ID3D10Device *d, IDXGISwapChain *chain, bool newer) {
             md.SampleDesc.Count=4;
             md.Usage=D3D10_USAGE_DEFAULT;
             md.CPUAccessFlags=0;
-            md.BindFlags=D3D10_BIND_RENDER_TARGET;
+            md.BindFlags=D3D10_BIND_RENDER_TARGET|D3D10_BIND_SHADER_RESOURCE;
             ID3D10Texture2D *multi=nullptr;
             ID3D10RenderTargetView *rt=nullptr;
             if (check("ten_ms_target",d->CreateTexture2D(&md,nullptr,&multi)==S_OK && multi &&
                 d->CreateRenderTargetView(multi,nullptr,&rt)==S_OK && rt)) {
+                ID3D10ShaderResourceView *srv=nullptr;
+                if (check("ten_ms_srv",d->CreateShaderResourceView(multi,nullptr,&srv)==S_OK && srv)) {
+                    D3D10_SHADER_RESOURCE_VIEW_DESC sd={};
+                    srv->GetDesc(&sd);
+                    check("ten_ms_srv_desc",sd.ViewDimension==D3D10_SRV_DIMENSION_TEXTURE2DMS && sd.Format==t.Format);
+                    srv->Release();
+                }
+                D3D10_BLEND_DESC bd={};
+                bd.AlphaToCoverageEnable=TRUE;
+                bd.RenderTargetWriteMask[0]=D3D10_COLOR_WRITE_ENABLE_ALL;
+                ID3D10BlendState *alpha=nullptr;
+                if (check("ten_ms_alpha",d->CreateBlendState(&bd,&alpha)==S_OK && alpha)) {
+                    D3D10_BLEND_DESC actual={};
+                    alpha->GetDesc(&actual);
+                    check("ten_ms_alpha_desc",actual.AlphaToCoverageEnable==TRUE);
+                    alpha->Release();
+                }
                 d->OMSetRenderTargets(1,&rt,nullptr);
                 d->ClearRenderTargetView(rt,black);
                 d->DrawIndexedInstanced(6,32,0,0,0);

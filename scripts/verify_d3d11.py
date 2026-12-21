@@ -65,6 +65,8 @@ def compile_probe(tree, *, modern_only=False):
     with (tree.parent / "shaders.h").open("w", encoding="ascii") as header:
         for entry, profile in (("vertex", "vs_4_1"), ("pixel", "ps_4_1"), ("textured", "ps_4_1"), ("layered", "ps_4_1"),
                                ("tiles40", "vs_4_0"), ("pixel40", "ps_4_0"), ("textured40", "ps_4_0"),
+                               ("msRead40", "ps_4_0"), ("msOffset", "ps_4_1"),
+                               ("msInfo", "ps_4_1"), ("msVertex", "vs_4_1"),
                                ("weighted40", "ps_4_0"), ("reorder40", "ps_4_0"), ("combined40", "ps_4_0"), ("compute40", "cs_4_0"),
                                ("arrayLoad", "ps_4_1"), ("arrayLevel", "ps_4_1"), ("arrayInfo", "ps_4_1"),
                                ("arrayUV", "ps_4_1"), ("arrayPair", "ps_4_1"), ("arrayGrid", "vs_4_1"),
@@ -102,6 +104,8 @@ def compile_probe(tree, *, modern_only=False):
             header.write(f"alignas(4) static const BYTE {entry}_code[] = {{{data}}};\n")
     checks = tree.parent / "program-tests.exe"
     env = dict(os.environ, DEADOS_VS=str(tree.parent / "vertex.dxbc"),
+               DEADOS_MS_READ=str(tree.parent / "msRead40.dxbc"), DEADOS_MS_OFFSET=str(tree.parent / "msOffset.dxbc"),
+               DEADOS_MS_INFO=str(tree.parent / "msInfo.dxbc"), DEADOS_MS_VERTEX=str(tree.parent / "msVertex.dxbc"),
                DEADOS_TILES40=str(tree.parent / "tiles40.dxbc"),
                DEADOS_PIXEL40=str(tree.parent / "pixel40.dxbc"),
                DEADOS_COMPUTE40=str(tree.parent / "compute40.dxbc"),

@@ -215,7 +215,10 @@ unsafe fn run(
             } else if let (Some(v), Some(array)) = (slot.0.as_ref(), program.textures[i]) {
                 // Both binding orders exclude overlapping render targets.
                 // The only writable CS view is a disjoint buffer.
-                if v.is_array() != array || state.output_overlaps(slot.0) {
+                if v.is_array() != array
+                    || v.texture()?.samples != 1
+                    || state.output_overlaps(slot.0)
+                {
                     return None;
                 }
                 textures[i] = Some(v.source()?);

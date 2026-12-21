@@ -43,13 +43,13 @@ pub(super) fn validate(t: TextureDesc, initial: bool) -> Result<(), i32> {
     if t.usage != DEFAULT || t.mips != 1 || t.cpu != 0 || initial || t.bind == 0 {
         return Err(ARG);
     }
-    // No Texture2DMS shader reads, array views or UAVs yet.
-    let bind = if matches!(t.format, D32 | D24S8) {
+    // Depth formats have no typed shader view in this provider.
+    let allowed = if matches!(t.format, D32 | D24S8) {
         0x40
     } else {
-        0x20
+        0x20 | 0x08
     };
-    if !renderable(t.format) || t.slices != 1 || t.misc != 0 || t.bind != bind {
+    if !renderable(t.format) || t.slices != 1 || t.misc != 0 || t.bind & !allowed != 0 {
         return Err(UNSUPPORTED);
     }
     Ok(())

@@ -4765,13 +4765,15 @@ with 2, 4, 8 or 16 samples per pixel. CheckMultisampleQualityLevels
 reports one quality level for RGBA8 and BGRA8 color families, D32_FLOAT
 and D24_UNORM_S8_UINT. Quality zero uses the standard pattern. The
 standard and center pattern selectors are also accepted. Multisampled
-textures require default usage, one mip, one slice, no initial data
-and only the render-target or depth-stencil bind flag. Bound outputs
-must agree on sample count and quality. Copies require whole matching
-subresources. ResolveSubresource averages color into a same-size
+textures require default usage, one mip, one slice and no initial
+data. Color textures support render-target and shader-resource binding,
+separately or together. Depth textures require depth-stencil binding
+alone. Bound outputs must agree on sample count and quality.
+Copies require whole matching subresources. ResolveSubresource
+averages color into a same-size
 single-sample default subresource, using linear light for sRGB.
-The swap chain stays single-sample. Multisampled shader views,
-sample-frequency shaders and alpha-to-coverage remain unsupported.
+The swap chain stays single-sample. Multisampled arrays, shader reads
+of depth samples and sample-frequency shaders remain unsupported.
 
 Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB for
 single-sample shader inputs and transfers. CheckFormatSupport exposes
@@ -4903,6 +4905,18 @@ overlapping render target clears the affected shader resource views. A
 conflicting read binding stays null. Disjoint mip ranges can be read and
 written in one draw.
 
+For [multisampled color views](../docs/audits/d3d11.md#multisampled-shader-reads-and-alpha-to-coverage),
+Texture2DMS.Load selects one sample without resolving. Pixel shaders
+at model 4.0 use a fixed sample count and literal index. Model 4.1
+vertex and pixel shaders also support a count determined by the view,
+runtime indices and GetDimensions with a sample count. Fixed counts
+must match the bound texture. Loads apply a signed texel offset before
+checking bounds and decode sRGB through the selected view. Missing
+views and out-of-range coordinates return zero. DeadOS also returns
+zero for an invalid sample index, whose result Direct3D leaves
+undefined. Filtered reads and compute access to these views remain
+unsupported.
+
 Texture2DArray storage supports up to 512 slices of single-sample
 RGBA8, BGRA8, BC1, BC2 or BC3 in the same storage and view formats.
 The device limits the allocation to 512 MiB
@@ -4978,6 +4992,12 @@ target's sample positions except at feature level 10_0 with
 MultisampleEnable clear. In that case the center result applies to
 all enabled samples. Pixel shaders run at pixel centers. Depth,
 stencil, blending and writes operate on each passing sample.
+
+AlphaToCoverageEnable uses the alpha of pixel shader output zero
+to select a mask shared by all targets. It intersects that mask with
+primitive coverage and the sample mask before depth, stencil and
+occlusion tests. The original source alpha remains available for
+blending. Intermediate values use a 4 by 4 spatial dither.
 
 The context stores up to 16 viewports and 16 scissor rectangles.
 Each setter replaces its array as a unit. At feature levels 10_0 and

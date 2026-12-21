@@ -151,10 +151,9 @@ pub(super) unsafe fn draw(
                 if s.output_overlaps(source) {
                     return None;
                 }
-                if view.is_array() != vs.is_array(slot) {
+                if !vs.accepts_texture(slot, view.is_array(), view.texture()?.samples) {
                     return None;
                 }
-                view.texture()?;
             }
         }
         let texel = |slot: usize, read: program::TextureRead| {
@@ -215,10 +214,11 @@ pub(super) unsafe fn draw(
                     if s.output_overlaps(source) {
                         return None;
                     }
-                    if view.is_array() != ps?.is_array(slot) {
+                    let source = view.source()?;
+                    if !ps?.accepts_texture(slot, view.is_array(), source.desc.samples) {
                         return None;
                     }
-                    textures[slot] = Some(view.source()?);
+                    textures[slot] = Some(source);
                 }
             }
             let mut targets: [Option<(TextureDesc, &mut [u32])>; 4] = Default::default();
@@ -242,9 +242,12 @@ pub(super) unsafe fn draw(
             // FL 10.0 can disable triangle multisampling. At FL 10.1
             // the line mode no longer changes triangle coverage.
             let center = (*vertex_shader.device).level == 0xa000 && rules.multisample == 0;
+            let alpha_coverage =
+                s.output.blend.alpha_to_coverage() && ps.is_some_and(|p| p.outputs[0].is_some());
             let mut r = Raster {
                 batch: None,
                 pattern: samples::pattern(desc, center),
+                pending: alpha_coverage.then(Default::default),
                 coverage,
                 samples: &mut counters.samples,
                 ps,
@@ -262,6 +265,7 @@ pub(super) unsafe fn draw(
             };
             // A nearest-depth readback cannot count intermediate passing fragments.
             if !measuring
+                && !alpha_coverage
                 && desc.samples == 1
                 && s.topology == 4
                 && stream.is_none()
@@ -367,6 +371,7 @@ pub(super) unsafe fn draw(
 struct Raster<'a> {
     batch: Option<&'a mut Batch>,
     pattern: &'static [Point],
+    pending: Option<[samples::Pending; 4]>,
     coverage: &'a mut deados_softgl::CoverageSource,
     samples: &'a mut u64,
     ps: Option<&'a Program>,
@@ -540,7 +545,7 @@ impl Raster<'_> {
         let direct = self.ps.and_then(|ps| ps.texture_input(&v, &self.pc));
         // The coverage backend returns one value per pixel. A partially
         // covered pixel can have its center outside the triangle.
-        let single = self.desc.samples == 1;
+        let single = self.desc.samples == 1 && self.pending.is_none();
         let shaded = if single
             && inverse[0] == inverse[1]
             && inverse[0] == inverse[2]
@@ -750,8 +755,11 @@ impl Raster<'_> {
             },
             sampled,
         );
-        for (hit, colors) in covered.into_iter().zip(results) {
-            let Some(hit) = hit else { continue };
+        for (lane, (hit, colors)) in covered.into_iter().zip(results).enumerate() {
+            let Some(mut hit) = hit else { continue };
+            if self.pending.is_some() {
+                self.finish_coverage(lane, &mut hit, colors[0][3]);
+            }
             for (i, slot) in self.targets.iter_mut().enumerate() {
                 if let Some((target, pixels)) = slot
                     && ps.outputs[i].is_some()

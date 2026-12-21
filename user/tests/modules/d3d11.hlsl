@@ -27,6 +27,25 @@ float4 pixel(Varyings input) : SV_Target {
     return input.color.bgra * scale;
 }
 
+Texture2DMS<float4, 4> fixedMS : register(t3);
+Texture2DMS<float4> dynamicMS : register(t5);
+float4 msRead() : SV_Target {
+    return fixedMS.Load(int2(11,11), 1).bgra;
+}
+float4 msOffset() : SV_Target {
+    return dynamicMS.Load(asint(scale.xy), asint(scale.z), int2(1,-1));
+}
+float4 msInfo() : SV_Target {
+    uint w, h, samples;
+    dynamicMS.GetDimensions(w,h,samples);
+    return float4(w,h,samples,256) / 256;
+}
+Varyings msVertex(Vertex v) {
+    Varyings o = vertex(v);
+    o.color = dynamicMS.Load(int2(11,11), 2) * v.color;
+    return o;
+}
+
 Texture2D<float4> image : register(t0);
 SamplerState filtering : register(s0);
 

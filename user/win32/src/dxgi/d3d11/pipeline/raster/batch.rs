@@ -218,6 +218,7 @@ impl Batch {
             Raster {
                 batch: None,
                 pattern: &[[0, 0]],
+                pending: None,
                 coverage: &mut deados_softgl::CoverageSource::default(),
                 samples: &mut 0,
                 ps: Some(ps),

@@ -222,6 +222,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                         // TEXTURE2DMS has no mip field. The otherwise unused
                         // union storage need not be initialized by the caller.
                         match KIND {
+                            8 => (*desc.cast::<ShaderDesc>()).dimension == 6,
                             32 => (*desc.cast::<ViewDesc>()).dimension == 6,
                             64 if (*r).table == TEN_TEXTURE_TABLE.as_ptr() => {
                                 (*desc.cast::<ViewDesc>()).dimension == 5
@@ -339,10 +340,13 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn view_desc(v: *mut View, out
                     flags: u32::from((*v).raw()),
                 });
             }
+            let multi = (*(*v).resource).desc.sampling().0 > 1;
             if (*v).kind == 8 {
                 return out.cast::<ShaderDesc>().write(ShaderDesc {
                     format,
-                    dimension: if (*v).raw() {
+                    dimension: if multi {
+                        6
+                    } else if (*v).raw() {
                         11
                     } else if (*v).is_buffer() {
                         1
@@ -352,11 +356,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn view_desc(v: *mut View, out
                         4
                     },
                     first: (*v).first,
-                    levels: (*v).count,
+                    levels: if multi { 0 } else { (*v).count },
                     reserved: (*v).slices.unwrap_or([u32::from((*v).raw()), 0]),
                 });
             }
-            let multi = (*(*v).resource).desc.sampling().0 > 1;
             if (*v).kind == 64 {
                 if (*(*v).resource).table == TEN_TEXTURE_TABLE.as_ptr() {
                     return out.cast::<ViewDesc>().write(ViewDesc {
