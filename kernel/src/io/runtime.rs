@@ -44,6 +44,8 @@ pub(crate) struct Devices {
     pub(crate) wlan: deados_abi::WlanInventoryV2,
     // Snapshot survives a failed start and teardown of the MMIO owner.
     pub(crate) wlan_lab: deados_abi::WlanLabReportV4,
+    pub(crate) wifi_enabled: bool,
+    pub(crate) wifi_rng: Option<deados_protection::drbg::Generator>,
     pub(crate) wlan_owner: Option<u32>,
     pub(crate) wlan_link: deados_abi::WlanLink,
     pub(crate) wlan_ip: Option<deados_kernel::drivers::wlan::ipv4::Interface>,
@@ -208,10 +210,20 @@ impl Devices {
         if self.wlan_owner.is_none() { return; }
         let index = self.wlan_lab.v3.v2.v1.slot as usize - 1;
         let (_, radio) = self.radios[index].as_mut().expect("WLAN owner");
-        let endpoint = self.wlan_ip.as_mut().map(|ip| ip.at(now));
+        // A public connection has exactly one stack, shared with sockets.
+        // The development DHCP test never publishes its private client.
+        let mut port = self.networks.iter_mut().find(|p| p.as_ref().is_some_and(|(_, n)| n.is_wireless()));
+        let endpoint = if let Some(Some((_, network))) = port.as_deref_mut() {
+            Some(network.ip.at(now))
+        } else {
+            self.wlan_ip.as_mut().map(|ip| ip.at(now))
+        };
         match radio.service_link(disconnect, endpoint) {
             Ok(abi::WLAN_LINK_ACTIVE) => {
                 self.wlan_link = radio.link_status().expect("live link");
+                if let Some(Some((_, network))) = port {
+                    network.update_wireless(self.wlan_link);
+                }
                 return;
             }
             Ok(state) => {
@@ -230,6 +242,9 @@ impl Devices {
                     Err(0xc0000185)
                 });
             }
+        }
+        if let Some(port) = port {
+            *port = None;
         }
         self.wlan_ip = None;
         self.wlan_owner = None;
@@ -323,6 +338,7 @@ impl Devices {
                 .stop(id, || audio.stop().map_err(|_| 0xc0000185))
                 .expect("audio DMA quiescence");
         }
+        self.service_wlan(true, 0);
         for (id, radio) in self.radios.iter_mut().filter_map(Option::take) {
             if self.manager.stop(id, || radio.stop().map_err(|_| 0xc0000185)).is_err() {
                 let _ = writeln!(Serial::emergency(), "deados: WLAN PCI restore failed");

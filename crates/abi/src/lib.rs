@@ -660,6 +660,29 @@ pub const WLAN_LAB_CONNECT_2G: u32 = 21;
 pub const WLAN_LAB_LINK_STATUS: u32 = 22;
 pub const WLAN_LAB_DISCONNECT: u32 = 23;
 pub const WLAN_LAB_DHCP: u32 = 24;
+/// Operations on the desktop Wi-Fi boot profile, separate from lab sessions.
+pub const WIFI_STATUS: u32 = 25;
+pub const WIFI_SCAN: u32 = 26;
+pub const WIFI_JOIN: u32 = 27;
+pub const WIFI_LEAVE: u32 = 28;
+
+/// Input only. The caller and kernel each erase their own copy.
+#[repr(C)]
+pub struct WifiJoin {
+    pub ssid: [u8; 32],
+    pub ssid_len: u32,
+    pub pass: [u8; 64],
+    pub pass_len: u32,
+}
+impl WifiJoin {
+    pub const EMPTY: Self = Self { ssid: [0; 32], ssid_len: 0, pass: [0; 64], pass_len: 0 };
+}
+const _: () = {
+    assert!(core::mem::size_of::<WifiJoin>() == 104);
+    assert!(core::mem::align_of::<WifiJoin>() == 4);
+    assert!(core::mem::offset_of!(WifiJoin, pass) == 36);
+    assert!(core::mem::offset_of!(WifiJoin, pass_len) == 100);
+};
 
 /// One isolated wireless DHCP client. Addresses use network byte order.
 #[repr(C)]

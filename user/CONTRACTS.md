@@ -164,8 +164,8 @@ replay then fails. It remains zero if INIT calibration did not complete.
 Runtime acknowledgement means every replay command received a matching
 reply. No test outcome indicates link state. Explorer uses this inventory
 for the wireless portion of the taskbar network panel and `GetAdaptersInfo`
-for assigned Ethernet IPv4 addresses. It makes no Internet reachability
-or wireless association claim.
+for assigned IPv4 addresses. Only the desktop Wi-Fi profile also queries
+the current link state. Explorer makes no Internet reachability claim.
 
 The private `DeadosResumeWlan` takes a one-based inventory slot. Only
 the boot-selected diagnostic for a deferred controller is eligible.
@@ -429,13 +429,24 @@ and DNS occupy offsets 24, 28, 32 and 36 in network byte order. Lease
 duration in seconds is a u32 at 40. Only the bound phase publishes
 configuration. This action never installs an application route.
 
+On the [desktop Wi-Fi profile](../docs/HARDWARE.md#desktop-wi-fi-on-the-intel-6300)
+the private service accepts action 25 for a WlanLink snapshot, 26 for a
+2.4 GHz scan, 27 for a WPA2-Personal join and 28 for owner disconnect.
+Scan and disconnect take null and zero length. Join takes a four-byte
+aligned 104-byte input record with SSID and password arrays at offsets
+0 and 36 and u32 lengths at 32 and 100. SSIDs occupy 1 to 32 bytes and
+passwords 8 to 63 printable ASCII bytes. The kernel clears its password
+buffer on return. A successful join publishes an adapter and starts DHCP.
+The profile keeps diagnostic actions 1 through 24 disabled.
+
 In the 676-byte and 932-byte forms, the scan starts at byte 264. A one-based inventory
 slot identifies the first radio with a completed passive scan. Zero
 means no completed scan, distinct from a nonzero slot with zero names.
 The next three bytes give the name count (0 to 12), truncation flag and
 number of channels scanned. Each 34-byte entry contains up to 32 raw
 SSID octets followed by length and band mask (1 for 2.4 GHz, 2 for 5 GHz).
-The list is immutable for this boot. Hidden names are omitted and
+The startup list remains fixed outside interactive scan profiles.
+Hidden names are omitted and
 identical byte strings are merged across bands. Explorer and NETDIAG
 escape backslashes and render nonprintable or non-ASCII bytes as
 `\xHH`. Names are never used as commands or written to the boot log.
@@ -620,8 +631,10 @@ BCryptGenRandom accepts the system-preferred flag with a null handle or
 the RNG pseudo-handle without that flag. The
 legacy input-entropy flag is ignored. For nonempty requests, both
 CryptGenRandom and BCryptGenRandom use RDRAND and report failure on
-exhausted retries. Without RDRAND only private dev-lab boots with a
-provisioned, successfully rotated seed use HMAC_DRBG. This limited
+exhausted retries. Without RDRAND the kernel can supply HMAC_DRBG output
+from a successfully rotated private dev-lab seed or the desktop Wi-Fi
+profile's boot-time TPM seed. The latter enables only the random operation
+of the private development service. This limited
 implementation does not reproduce the Windows default provider.
 SystemFunction036 (RtlGenRandom) draws from the same source. The CNG
 provider supports streaming SHA-1 and SHA-256 with private hash state.
@@ -730,7 +743,10 @@ membership on the effective token.
 IP Helper exposes IPv4 adapter and loopback rows through GetIfTable2.
 Free the returned allocation with FreeMibTable. Interface indices, LUIDs,
 names and GUIDs identify the current adapter slots. GUIDs also incorporate
-the MAC address. Rate and traffic data are unavailable and read as zero.
+the MAC address. A retained desktop Wi-Fi connection uses
+[interface type 71](https://learn.microsoft.com/windows/win32/api/iptypes/ns-iptypes-ip_adapter_info)
+and [native 802.11 media](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/writing-a-wificx-client-driver).
+Rate and traffic data are unavailable and read as zero.
 No DHCP parameter requests or lease management are available.
 DnsQuery_W accepts standard synchronous A queries, returns one address
 with zero TTL and uses DnsFree with DnsFreeRecordList for cleanup.
@@ -757,7 +773,8 @@ Legacy name queries cover the local host, numeric IPv4 addresses and a
 small service table.
 
 An initially unbound IPv4 stream can also connect through the first
-Ethernet adapter with a DHCP lease. Up to eight external connections
+Ethernet adapter with a DHCP lease, falling back to a leased desktop
+Wi-Fi adapter. Up to eight external connections
 and one DNS lookup can run at a time per adapter. Existing operations
 stay on their original interface. Nonblocking connect reports WSAEWOULDBLOCK while
 the handshake is in progress. WSAEnumNetworkEvents reports the outcome

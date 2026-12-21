@@ -1264,3 +1264,43 @@ AHCI storage. With no wireless controller, malformed DHCP requests
 returned 87 and a valid request reported the missing device through
 the paired agent. The existing laptop session stayed on its earlier
 kernel. Physical data transmission and wireless DHCP remain unverified.
+
+## Desktop WPA2-Personal and application routing, 2026-12-21
+
+The EliteBook 8460p running Gentoo reported 8086:4238 revision 3E,
+subsystem 8086:1111, with the radio allowed. The installed Intel
+firmware matched the pinned image. The i5-2520M did not advertise
+RDRAND. The host reported an Infineon 15D1:000B TPM 1.2 at FED40000.
+These observations identify the target hardware. No access point was
+joined during inspection.
+
+Windows x64 workspace library tests passed 855 with 15 ignored. The
+simulated 6300 bound a lease after encrypted DHCP and conflict probes,
+received gateway replies, opened an outbound stream on that client and
+posted a protected frame. Expiry removed the stream. Separate transport
+tests covered DNS, TCP delivery and adapter ownership. This did not
+complete a TCP handshake over a physical radio.
+
+The TPM FIFO tests covered short responses, inconsistent counts,
+locality release, firmware handoff and refusal to interrupt a command.
+An isolated QEMU build selected a virtual TPM in place of the hardware
+identity checks. The first run failed with locality zero already active.
+After accepting a command-ready handoff, the swtpm 1.2 guest reported
+successful seeding and reached the desktop. A separate Explorer fixture
+supplied two synthetic network names. Win+B, keyboard selection, masked
+typing, backspace, short-password feedback, Escape, reopening with an
+empty password and a failed join were checked in the guest.
+
+The release image used an isolated build tree to exclude concurrent
+graphics work. Its Wi-Fi sources matched the workspace after removing
+the test substitutions. The BIOS QEMU/KVM guest booted
+`DeadOS-IntelWiFi.iso` (SHA-256
+`42d5ce6a89814c5c464b497bccf3a28a3ce505e42e09b0bfe7c49723b28654b8`).
+Firmware integrity passed. Win+B, F5 and connection details showed no
+wireless adapter and desktop shutdown completed. On the same image
+`scripts/verify_usb_ethernet.py` passed DHCP, gateway echo, the 512-byte
+echo delimiter, cable recovery, USB reattachment and shutdown.
+
+The guest has no 6300 model. Physical TPM seeding, desktop association,
+lease acquisition, application traffic and radio loss on the EliteBook
+still need a DeadOS boot with the target card and a compatible AP.

@@ -78,7 +78,8 @@ impl Shell {
             )
             .unwrap_or("")
         }
-        self.line(&format!("Ethernet adapter {}:", info.index));
+        let medium = if info.kind == 71 { "Wi-Fi" } else { "Ethernet" };
+        self.line(&format!("{medium} adapter {}:", info.index));
         self.line(&format!(
             "   Description . . . . . . : {}",
             ascii(&info.description)

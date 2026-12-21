@@ -18,6 +18,7 @@ pub enum Icon {
     Ethernet,
     EthernetOffline,
     WirelessOffline,
+    Wireless,
     Refresh,
 }
 const TRANSPARENT: u32 = 0x01000000;
@@ -161,8 +162,8 @@ fn artwork(icon: Icon) -> Pixels {
             rect(&mut p, 6, 10, 5, 3, DARK);
             rect(&mut p, 7, 11, 3, 1, colorref(127, 255, 97));
         }
-        Icon::Ethernet | Icon::EthernetOffline | Icon::WirelessOffline => {
-            if matches!(icon, Icon::WirelessOffline) {
+        Icon::Ethernet | Icon::EthernetOffline | Icon::WirelessOffline | Icon::Wireless => {
+            if matches!(icon, Icon::WirelessOffline | Icon::Wireless) {
                 for bar in 0..5 {
                     let h = 3 + bar * 3;
                     rect(&mut p, 1 + bar * 3, 15 - h, 3, h, DARK);
@@ -180,7 +181,7 @@ fn artwork(icon: Icon) -> Pixels {
                 frame(&mut p, 9, 7, 7, 6, GOLD);
                 rect(&mut p, 11, 8, 3, 2, CREAM);
                 rect(&mut p, 11, 11, 3, 1, DARK);
-            } else {
+            } else if !matches!(icon, Icon::Wireless) {
                 for (width, color) in [(4, WHITE), (2, RED)] {
                     for i in 0..6 {
                         for x in [9 + i, 14 - i] {

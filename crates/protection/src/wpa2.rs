@@ -187,6 +187,18 @@ pub struct Material {
 }
 
 impl Material {
+    pub fn from_passphrase(ssid: &[u8], pass: &[u8], snonce: &[u8; 32]) -> Option<Self> {
+        if !(1..=32).contains(&ssid.len())
+            || ssid.iter().all(|&b| b == 0)
+            || !(8..=63).contains(&pass.len())
+            || !pass.iter().all(|b| (32..=126).contains(b))
+            || snonce == &[0; 32]
+        {
+            return None;
+        }
+        Some(Self { pmk: master_key(pass, ssid), nonce: Secret(*snonce) })
+    }
+
     pub fn new(pmk: &[u8; 32], nonce: &[u8; 32]) -> Option<Self> {
         if *pmk == [0; 32] || *nonce == [0; 32] {
             return None;
@@ -225,23 +237,7 @@ impl Client {
         rsn: &[u8],
         snonce: &[u8; 32],
     ) -> Option<Self> {
-        if !(1..=32).contains(&ssid.len())
-            || ssid.iter().all(|&b| b == 0)
-            || !(8..=63).contains(&pass.len())
-            || !pass.iter().all(|b| (32..=126).contains(b))
-            || snonce == &[0; 32]
-        {
-            return None;
-        }
-        Self::from_material(
-            local,
-            ap,
-            rsn,
-            Material {
-                pmk: master_key(pass, ssid),
-                nonce: Secret(*snonce),
-            },
-        )
+        Self::from_material(local, ap, rsn, Material::from_passphrase(ssid, pass, snonce)?)
     }
 
     pub fn from_material(

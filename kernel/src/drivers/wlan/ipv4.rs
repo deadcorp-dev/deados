@@ -1,11 +1,11 @@
-//! Private IP client for one retained link. Never enter the desktop
-//! interface table or change the route of the wired development session.
+//! One IPv4 stack per adapter. A retained 6300 link uses the Endpoint
+//! callbacks below for both desktop and isolated diagnostic clients.
 use super::iwl6300::calibration::Endpoint;
 use crate::net::{Client, FRAME_BYTES, Gateway};
 use deados_abi::WlanDhcp;
 
 pub struct Interface {
-    client: Client,
+    pub client: Client,
     now: u64,
     output: [u8; FRAME_BYTES],
     ready: usize,
@@ -19,6 +19,10 @@ impl Interface {
             now as u32 ^ (now >> 32) as u32 ^ u32::from_be_bytes(mac[2..].try_into().unwrap());
         let mut client = Client::new(mac, seed);
         client.set_link(now, true);
+        Self::with_client(client, now)
+    }
+
+    pub fn with_client(client: Client, now: u64) -> Self {
         Self {
             client,
             now,

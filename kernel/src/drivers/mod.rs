@@ -1,4 +1,5 @@
 pub(crate) mod clock;
+pub(crate) mod tpm;
 pub(crate) mod elitebook;
 pub(crate) mod bochs;
 pub(crate) mod bootlog;

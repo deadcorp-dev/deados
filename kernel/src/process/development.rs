@@ -176,13 +176,15 @@ impl World {
         address: u64,
         size: u64,
     ) -> Option<u64> {
-        if !self.development {
+        // The existing random provider can draw from a TPM-seeded
+        // generator. All other lab operations and disk seeds stay private.
+        if !self.development && !(op == abi::LAB_RANDOM && self.devices.wifi_enabled && self.generator.is_some()) {
             return None;
         }
         match op {
             abi::LAB_RANDOM if (1..=32).contains(&size) && cursor == 0 => {
                 // Removable storage may finish mounting after desktop startup.
-                if self.generator.is_none() && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
+                if self.development && self.generator.is_none() && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
                     self.generator = self.lab_generator();
                 }
                 let mut bytes = self.generator.as_mut()?.generate()?;

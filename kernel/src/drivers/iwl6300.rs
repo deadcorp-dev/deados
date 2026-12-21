@@ -29,7 +29,7 @@ impl Test {
             "iwl6300-calibrate" => Some(Self::Calibrate),
             "iwl6300-runtime" => Some(Self::Runtime),
             "iwl6300-scan" => Some(Self::Scan),
-            "iwl6300-lab" => Some(Self::Lab),
+            "iwl6300-lab" | "iwl6300-wifi" => Some(Self::Lab),
             _ => None,
         })
     }

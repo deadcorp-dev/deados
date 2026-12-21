@@ -50,10 +50,10 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
     // A preferred adapter can change while a process owns a socket.
     // Always use its original stack, including the receive commit below.
     let index = world.devices.networks.iter().position(|slot| {
-        slot.as_ref().is_some_and(|(_, net)| net.stack.owns_stream(owner, token))
+        slot.as_ref().is_some_and(|(_, net)| net.ip.client.owns_stream(owner, token))
     }).or_else(|| world.devices.preferred_network()).ok_or(10051u32)?;
     let (_, port) = world.devices.networks[index].as_mut().unwrap();
-    let stack = &mut port.stack;
+    let stack = &mut port.ip.client;
     match frame.r10 {
         abi::TCP_OPEN => {
             let (ip, local) = stack.connect(now, owner, token, (frame.r8 as u32).to_ne_bytes(),
@@ -72,7 +72,7 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
                 world.copy_to_user(slot, frame.r8, &buffer[..bytes]).map_err(|_| 10014u32)?;
                 if frame.r10 == abi::TCP_RECV {
                     let (_, port) = world.devices.networks[index].as_mut().unwrap();
-                    port.stack.recv(owner, token, &mut buffer[..bytes], false)?;
+                    port.ip.client.recv(owner, token, &mut buffer[..bytes], false)?;
                 }
             }
             Ok(bytes as u64)
@@ -269,7 +269,9 @@ fn service_call(world: &mut World, mut frame: Context) {
     world.scheduler.current_context_mut().unwrap().registers = frame;
     match frame.rax {
         abi::WLAN_LAB_SERVICE => {
-            let code: u32 = if frame.r10 == u64::from(abi::WLAN_LAB_REPORT) {
+            let code: u32 = if (u64::from(abi::WIFI_STATUS)..=u64::from(abi::WIFI_LEAVE)).contains(&frame.r10) {
+                world.wifi(slot, frame.r10 as u32, frame.rdx, frame.r8)
+            } else if frame.r10 == u64::from(abi::WLAN_LAB_REPORT) {
                 let report = world.devices.wlan_lab;
                 let legacy = frame.r8 == core::mem::size_of::<abi::WlanLabReport>() as u64;
                 let second = frame.r8 == core::mem::size_of::<abi::WlanLabReportV2>() as u64;
@@ -291,6 +293,8 @@ fn service_call(world: &mut World, mut frame: Context) {
                     };
                     if result.is_err() { 13 } else { 0 }
                 }
+            } else if world.devices.wifi_enabled {
+                50
             } else if frame.r10 <= u64::from(abi::WLAN_LAB_LISTEN_5G) && frame.rdx == 0 && frame.r8 == 0 {
                 world.devices.wlan_lab_action(frame.r10 as u32, None, None)
             } else if frame.r10 == u64::from(abi::WLAN_LAB_DHCP)
@@ -457,12 +461,12 @@ fn service_call(world: &mut World, mut frame: Context) {
                     world.capture_user(slot, frame.r8, bytes).map_err(|_| 10014u32)?;
                 }
                 let index = world.devices.networks.iter().position(|slot| {
-                    slot.as_ref().is_some_and(|(_, net)| net.stack.owns_lookup(owner, token))
+                    slot.as_ref().is_some_and(|(_, net)| net.ip.client.owns_lookup(owner, token))
                 }).or_else(|| world.devices.preferred_network()).ok_or(11001u32)?;
                 let (_, network) = world.devices.networks[index].as_mut().unwrap();
                 match frame.r10 {
-                    0 => network.stack.lookup(now, owner, token, &name[..frame.r9 as usize]).map(|_| 0),
-                    1 => network.stack.lookup_result(now, owner, token)
+                    0 => network.ip.client.lookup(now, owner, token, &name[..frame.r9 as usize]).map(|_| 0),
+                    1 => network.ip.client.lookup_result(now, owner, token)
                         .map(|r| r.map_or(0, |ip| abi::DNS_ADDRESS | u64::from(u32::from_ne_bytes(ip)))),
                     _ => Err(10022),
                 }

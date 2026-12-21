@@ -103,11 +103,16 @@ unsafe fn write_adapters(
     0
 }
 
+fn wireless(data: &abi::NetworkInfo) -> bool {
+    (data.pci_vendor, data.pci_device) == (0x8086, 0x4238)
+}
+
 fn adapter(data: &abi::NetworkInfo, index: u32) -> IpAdapterInfo {
     let mut mac = [0; 8];
     mac[..6].copy_from_slice(&data.mac);
     let any = [0; 4];
     let (name, description): (&[u8], &[u8]) = match (data.pci_vendor, data.pci_device) {
+        (0x8086, 0x4238) => (b"IWL6300", b"Intel Centrino Ultimate-N 6300"),
         (0x8086, 0x1502) => (b"E1000PCH", b"Intel 82579LM Gigabit Network Connection"),
         (0x8086, 0x10d3) => (b"E1000E", b"Intel 82574L Gigabit Network Connection"),
         (0, 0) if data.reserved == abi::NETWORK_USB_ECM => (b"USBECM", b"USB CDC Ethernet Adapter"),
@@ -128,7 +133,7 @@ fn adapter(data: &abi::NetworkInfo, index: u32) -> IpAdapterInfo {
         address_length: 6,
         address: mac,
         index,
-        kind: 6,
+        kind: if wireless(data) { 71 } else { 6 },
         dhcp_enabled: 1,
         current_ip_address: core::ptr::null_mut(),
         ip_address_list: address(data.address, data.mask),
@@ -176,11 +181,15 @@ pub extern "system" fn DeadosWlanLab(action: u32, report: *mut abi::WlanLabRepor
         if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WlanDhcp>() as u32 {
             return 87;
         }
-    } else if action == abi::WLAN_LAB_LINK_STATUS {
+    } else if action == abi::WIFI_JOIN {
+        if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WifiJoin>() as u32 {
+            return 87;
+        }
+    } else if matches!(action, abi::WLAN_LAB_LINK_STATUS | abi::WIFI_STATUS) {
         if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WlanLink>() as u32 {
             return 87;
         }
-    } else if action == abi::WLAN_LAB_DISCONNECT {
+    } else if matches!(action, abi::WLAN_LAB_DISCONNECT | abi::WIFI_SCAN | abi::WIFI_LEAVE) {
         if !report.is_null() || bytes != 0 { return 87; }
     } else if matches!(action, abi::WLAN_LAB_WPA2_2G | abi::WLAN_LAB_CONNECT_2G) {
         if report.is_null() || !report.is_aligned() || bytes != size_of::<abi::WlanHandshake>() as u32 {

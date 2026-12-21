@@ -131,8 +131,17 @@ fn encrypted_dhcp_requires_valid_replies_and_conflict_probes() {
     assert_eq!(ip.report().gateway, 3);
     assert_eq!(ip.report().tx_ok, 8);
     assert_eq!(link.status(), (7, 1, 4, 4, 0));
+    // Desktop sockets operate on this same client. A new off-subnet
+    // stream must actually post its next-hop request on the protected link.
+    let (source, _) = ip.client.connect(4006, 12, 9, [192, 0, 2, 1], 443, 17).unwrap();
+    assert_eq!(source, report.address);
+    assert!(ip.client.owns_stream(12, 9));
+    let before = device.data_posts;
+    link.service(&mut device, Some(ip.at(4006))).unwrap();
+    assert_eq!(device.data_posts, before + 1);
     // Expiry removes the address and the old gateway even without a NAK.
     link.service(&mut device, Some(ip.at(60_002))).unwrap();
+    assert!(!ip.client.owns_stream(12, 9));
     let expired = ip.report();
     assert_eq!(
         (expired.phase, expired.gateway, expired.address),

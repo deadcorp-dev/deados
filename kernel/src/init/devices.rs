@@ -548,7 +548,7 @@ impl Devices {
                 let id = manager.discover_pci(record, &[Resource::Memory {
                     start: adapter.base, bytes: iwl6300::BAR_BYTES,
                 }]).unwrap();
-                manager.describe(id, "Intel Ultimate-N 6300 (diagnostics)").unwrap();
+                manager.describe(id, "Intel Ultimate-N 6300").unwrap();
                 let radio = &mut wlan.radios[index];
                 radio.firmware = deados_abi::WLAN_PROBE_PNP;
                 let result = manager.start(id, registry, "iwl6300", || {
@@ -580,6 +580,17 @@ impl Devices {
             manager.unsupported(id).unwrap();
             unbound += 1;
         }
+        let wifi_enabled = boot.command().split_ascii_whitespace().any(|a| a == "iwl6300-wifi");
+        let wifi_rng = if wifi_enabled && elitebook_lpc
+            && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0
+            && radios.iter().flatten().any(|(_, radio)| radio.lab_enabled())
+        {
+            let generator = crate::drivers::tpm::seed(boot, mapper);
+            bootlog::line(format_args!("deados: Wi-Fi TPM random ready={}", generator.is_some()));
+            generator
+        } else {
+            None
+        };
         Self::attach_usb_networks(&mut networks, &ehci);
         bootlog::line(format_args!(
             "deados: network started={} WLAN recognized={} other={} omitted={}",
@@ -728,6 +739,8 @@ impl Devices {
                 networks,
                 wlan,
                 wlan_startup,
+                wifi_enabled,
+                wifi_rng,
                 wlan_owner: None,
                 wlan_link: Default::default(),
                 wlan_ip: None,

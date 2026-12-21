@@ -2206,7 +2206,7 @@ The separately testable protocol owner implements Ethernet, ARP, IPv4,
 UDP for DHCP and DNS, DHCP address acquisition/conflict probing/expiry/broadcast
 rebinding at the default T2, and local ICMP echo. Link loss withdraws an
 address and link recovery acquires a fresh lease. Up to four started
-Ethernet adapters each have a separate protocol client and IPv4 lease.
+network adapters each have a separate protocol client and IPv4 lease.
 The scheduler polls up to 16 frames per adapter per pass. A link loss or
 driver fault on one port preserves the others and their interface indices.
 A one-time local gateway echo diagnostic records its actual result in
@@ -2221,8 +2221,9 @@ output. Failed validation or storage errors leave the generator
 unavailable. The TLS GCM path supports software AES as well as AES-NI.
 The public boot profile has no seed import or diagnostic read service.
 
-New outbound IPv4 streams and DNS queries use the first adapter with a
-DHCP lease. Each adapter can resolve the next hop for up to eight concurrent
+New outbound IPv4 streams and DNS queries prefer the first wired adapter
+with a DHCP lease, then a leased Wi-Fi adapter. Each adapter can resolve
+the next hop for up to eight concurrent
 streams and one DNS query. Existing operations stay on their original
 adapter when another gains a lease. Streams have separate source ports,
 receive windows, retransmission state and process-local tokens. The transmit
@@ -2272,6 +2273,45 @@ No DMA addresses or arbitrary register access are exposed.
 
 ### Wireless discovery and Intel 6300 diagnostics
 
+#### Desktop Wi-Fi on the Intel 6300
+
+The experimental desktop profile targets the EliteBook 8460p with
+8086:4238 revision 3E, subsystem 8086:1111. After a release build, package
+the pinned Intel firmware in a separate image from the repository root.
+
+```sh
+python3 scripts/image.py . --output target/DeadOS-IntelWiFi.iso \
+    --iwl6300-wifi --wlan-firmware 8086:4238 /path/to/iwlwifi-6000-4.ucode
+```
+
+1. Boot the default entry, turn on the wireless switch and press Win+B.
+   Choose **Find Wi-Fi networks** or press F5. Opening the panel alone
+   does not scan. The list shows up to twelve visible names.
+2. Click a name or use the arrow keys and Enter. Type the WPA2-Personal
+   password (8 to 63 printable ASCII characters) and choose **Connect**.
+   Escape cancels. Explorer masks the password and saves no profile.
+   Scanning and connecting can pause the desktop for several seconds.
+3. Check for association, then an assigned IPv4 address. A DHCP lease
+   enables application traffic. The taskbar does not test Internet access.
+   Choose **Disconnect Wi-Fi** to release the radio. Exiting the owner
+   process or losing the link also removes the interface.
+
+Use one unambiguous SSID with WPA2-PSK and CCMP-128 on an active,
+non-radar 2.4 GHz channel 1 through 11 permitted by the board. The
+driver checks for a fresh beacon on join and caps requested power at
+1 dBm. Test near the access point. Mixed PSK/SAE, required management
+frame protection, group rekeying, roaming, HT aggregation and automatic
+reconnection are unsupported. Use `NETDIAG /WLAN` for radio diagnostics.
+
+On the HP 161C board without RDRAND, this profile requires the enabled
+Infineon 15D1:000B TPM 1.2. The boot processor requests 48 random bytes
+for the kernel generator at locality zero. It never issues a startup,
+clear or provisioning command. If seeding fails, joining fails. See the
+[TCG TIS register specification](https://trustedcomputinggroup.org/resource/pc-client-work-group-pc-client-specific-tpm-interface-specification-tis/)
+and [TPM_GetRandom, section 13.6](https://medias.cdn.trustedcomputinggroup.org/production/main_P3_Commandsrev103_2a13c2959f.pdf#page=140).
+
+#### Diagnostic profiles
+
 Click the network icon beside the clock or press Win+B. Explorer shows
 the started Ethernet adapters and one wireless adapter. It prefers a
 completed startup scan, then board data, then a recognized device ID.
@@ -2291,8 +2331,8 @@ staging status. Up to eight PCI class 0280 endpoints are listed. Other
 network controllers in this class may have no radio. Unknown IDs remain
 unidentified. The [ID table](../kernel/src/drivers/wlan.rs) recognizes
 Intel 6205, Intel 6300 and Broadcom BCM43224 and BCM4313 families.
-Unsupported variants remain unbound with Code 28. USB WLAN, interactive
-scanning, sustained association and wireless data transfer are unavailable.
+Unsupported variants remain unbound with Code 28. USB WLAN is unavailable.
+The standard image does not enable desktop association or data transfer.
 
 The `iwl6300` diagnostic driver targets the EliteBook 8460p board with
 PCI 8086:4238 revision 3E, subsystem 8086:1111 and NVM version 043A.
@@ -2612,12 +2652,13 @@ stop the receiver. Explicit disconnect and process exit also release
 the link. A failed shutdown retires the device.
 
 The receiver counts accepted and rejected CCMP frames and clears the
-temporary Ethernet buffer. Only the explicit [wireless DHCP test](DEADCTL.md#test-wireless-dhcp)
+temporary Ethernet buffer. In lab mode the [wireless DHCP test](DEADCTL.md#test-wireless-dhcp)
 delivers authenticated Ethernet packets to a private IPv4 client. It
 uses the shared DHCP, conflict detection and gateway checks. Disconnect
 or loss of the link discards the client. The desktop interface table and
-application routes remain unchanged. Group rekeying, roaming and
-application traffic over wireless remain unsupported.
+application routes remain unchanged in lab mode. The desktop Wi-Fi
+profile instead publishes the same client to IP Helper, Winsock and DNS
+after a successful four-way handshake.
 
 The first protected Q0 data descriptor follows the last EAPOL reply.
 The descriptor index wraps modulo 256. One 2048-byte command buffer

@@ -1,5 +1,6 @@
-//! Shell network status. Only a configured wired address counts as connected.
+//! Only a configured IPv4 address counts as connected.
 //! Radio inventory and firmware acknowledgements never imply association.
+mod wifi;
 use crate::{HEIGHT, paint};
 use alloc::format;
 use branding::{classic::Icon, colorref};
@@ -23,6 +24,7 @@ unsafe extern "system" {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Wired {
     index: u32,
+    wireless: bool,
     address: [u8; 16],
     gateway: [u8; 16],
 }
@@ -147,6 +149,7 @@ struct Snapshot {
     radio: Option<Radio>,
     wireless_failed: bool,
     scan: abi::WlanScan,
+    wifi: Option<u32>,
     unidentified: bool,
 }
 
@@ -168,6 +171,7 @@ impl Snapshot {
                 let info = unsafe { entry.assume_init_ref() };
                 *dest = Some(Wired {
                     index: info.index,
+                    wireless: info.kind == 71,
                     address: info.ip_address_list.address,
                     gateway: info.gateway_list.address,
                 });
@@ -187,6 +191,10 @@ impl Snapshot {
         } else {
             data.scan = report.scan;
             data.select_radio(&report.v2, &full.progress);
+            data.wifi = wifi::status();
+            if data.wifi == Some(abi::WLAN_LINK_ACTIVE) {
+                data.scan = Default::default();
+            }
         }
         data
     }
@@ -234,7 +242,14 @@ impl Snapshot {
     }
 
     fn radio_extra(&self) -> i32 {
-        if self.radio.is_some_and(|r| r.has_board) {
+        if self.wifi.is_some() {
+            17 + 27
+                + if self.scan.slot != 0 {
+                    20 + i32::from(self.scan.count) * 18
+                } else {
+                    0
+                }
+        } else if self.radio.is_some_and(|r| r.has_board) {
             17 + if self.scan.slot != 0 {
                 20 + i32::from(self.scan.count) * 18
             } else {
@@ -246,6 +261,9 @@ impl Snapshot {
     }
 
     fn height(&self) -> i32 {
+        if wifi::editing() {
+            return 190;
+        }
         145 + self.radio_extra() + self.wired.iter().flatten().count().max(1) as i32 * 40
     }
 }
@@ -256,6 +274,10 @@ const CLASS: [u16; 20] = win32::text::wide("DeadOS_NetworkPopup\0");
 enum Action {
     Refresh,
     Details,
+    Wifi,
+    Network(usize),
+    Submit,
+    Cancel,
 }
 
 // The taskbar GUI thread owns the popup and the last immutable snapshot.
@@ -275,8 +297,15 @@ pub fn visible() -> bool {
 
 pub fn icon() -> Icon {
     let data = unsafe { STATE }.unwrap_or_default();
-    if data.connected() {
+    if data
+        .wired
+        .iter()
+        .flatten()
+        .any(|w| !w.wireless && w.connected())
+    {
         Icon::Ethernet
+    } else if data.connected() {
+        Icon::Wireless
     } else if data.radio.is_some() {
         Icon::WirelessOffline
     } else {
@@ -391,21 +420,39 @@ fn bounds(action: Action, data: Snapshot) -> Rect {
     match action {
         Action::Refresh => rect(WIDTH - 34, bottom - 108, WIDTH - 11, bottom - 86),
         Action::Details => rect(5, height - 36, WIDTH - 5, height - 5),
+        Action::Wifi => rect(13, height - 65, WIDTH - 13, height - 40),
+        Action::Network(i) => {
+            let y = bottom - 6 + 18 * i as i32;
+            rect(15, y, WIDTH - 15, y + 18)
+        }
+        Action::Submit => rect(WIDTH - 192, 148, WIDTH - 106, 175),
+        Action::Cancel => rect(WIDTH - 100, 148, WIDTH - 14, 175),
     }
 }
 fn hit(x: i32, y: i32, data: Snapshot) -> Option<Action> {
-    [Action::Refresh, Action::Details]
-        .into_iter()
-        .find(|&action| paint::contains(bounds(action, data), x, y))
+    wifi::actions(data).find(|&action| paint::contains(bounds(action, data), x, y))
 }
 
 fn invoke(action: Action) {
     unsafe {
         match action {
             Action::Details => DETAILS = !DETAILS,
+            Action::Wifi | Action::Submit | Action::Cancel | Action::Network(_) => {
+                let editing = wifi::editing();
+                wifi::invoke(action, STATE.unwrap_or_default());
+                if visible() && editing != wifi::editing() {
+                    let height = STATE.unwrap_or_default().height();
+                    let (x, y) = origin(height);
+                    SetWindowPos(PANEL, null_mut(), x, y, WIDTH, height, 0x14);
+                }
+            }
             Action::Refresh => {
                 // Timer refreshes and opening the panel are read-only.
-                if let Some(radio) = STATE.and_then(|s| s.radio)
+                if STATE.is_some_and(|s| s.wifi.is_some()) {
+                    if STATE.is_some_and(|s| s.wifi != Some(abi::WLAN_LINK_ACTIVE)) {
+                        wifi::invoke(Action::Wifi, STATE.unwrap_or_default());
+                    }
+                } else if let Some(radio) = STATE.and_then(|s| s.radio)
                     && radio.firmware == abi::WLAN_FW_DEFERRED
                 {
                     DeadosResumeWlan(radio.slot);
@@ -432,18 +479,36 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
                 EndPaint(window, &ps);
                 0
             }
+            WM_CHAR if wifi::editing() => {
+                wifi::character(wp);
+                InvalidateRect(window, null(), 0);
+                0
+            }
+            WM_KEYDOWN if wifi::editing() => {
+                match wp {
+                    27 => invoke(Action::Cancel),
+                    13 => invoke(FOCUS.unwrap_or(Action::Submit)),
+                    9 => {
+                        FOCUS = Some(if FOCUS == Some(Action::Submit) {
+                            Action::Cancel
+                        } else {
+                            Action::Submit
+                        });
+                        InvalidateRect(window, null(), 0);
+                    }
+                    _ => {}
+                }
+                0
+            }
             WM_KEYDOWN => {
                 match wp {
                     27 => close(),
                     0x74 => invoke(Action::Refresh), // F5
                     9 | 37..=40 => {
-                        FOCUS = Some(if FOCUS == Some(Action::Details) {
-                            Action::Refresh
-                        } else {
-                            Action::Details
-                        });
+                        FOCUS = wifi::step(data, FOCUS, matches!(wp, 37 | 38));
                         InvalidateRect(window, null(), 0);
                     }
+                    32 if matches!(FOCUS, Some(Action::Network(_))) => {}
                     13 | 32 => invoke(FOCUS.unwrap_or(Action::Details)),
                     _ => {}
                 }
@@ -484,6 +549,7 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, wp: usize, lp:
             WM_DESTROY if PANEL == window => {
                 let owner = OWNER;
                 let previous = PREVIOUS;
+                wifi::reset();
                 PANEL = null_mut();
                 OWNER = null_mut();
                 PREVIOUS = null_mut();
@@ -540,8 +606,14 @@ fn draw(dc: Handle, data: Snapshot) {
         let inner = paint::edge(dc, rect(0, 0, WIDTH, h), 20, 21);
         let inner = paint::edge(dc, inner, 22, 16);
         paint::fill(dc, inner, 15);
-        let body = paint::edge(dc, rect(4, 4, WIDTH - 4, h - 36), 16, 20);
+        let bottom = if wifi::editing() { h - 4 } else { h - 36 };
+        let body = paint::edge(dc, rect(4, 4, WIDTH - 4, bottom), 16, 20);
         paint::fill(dc, body, 5);
+        if wifi::editing() {
+            wifi::draw(dc, data);
+            SetBkMode(dc, mode);
+            return;
+        }
         let title = if details {
             "Network connection details"
         } else if data.connected() {
@@ -555,13 +627,21 @@ fn draw(dc: Handle, data: Snapshot) {
         let mut y = 33;
         for wired in data.wired.iter().flatten() {
             let up = wired.connected();
-            let icon = if up {
+            let icon = if wired.wireless {
+                if up {
+                    Icon::Wireless
+                } else {
+                    Icon::WirelessOffline
+                }
+            } else if up {
                 Icon::Ethernet
             } else {
                 Icon::EthernetOffline
             };
             paint::icon(dc, icon, 18, y + 8, 16, paper, true);
-            let name = if wired.index == 1 {
+            let name = if wired.wireless {
+                "Wi-Fi".into()
+            } else if wired.index == 1 {
                 "Local Area Connection".into()
             } else {
                 format!("Local Area Connection {}", wired.index)
@@ -581,6 +661,10 @@ fn draw(dc: Handle, data: Snapshot) {
                     ip => ip,
                 };
                 format!("IPv4  {}     Gateway  {}", address(&wired.address), gateway)
+            } else if wired.wireless && up {
+                format!("IPv4     {}", address(&wired.address))
+            } else if wired.wireless {
+                "Waiting for DHCP".into()
             } else if up {
                 format!("Ethernet     {}", address(&wired.address))
             } else {
@@ -641,7 +725,20 @@ fn draw(dc: Handle, data: Snapshot) {
             face,
             true,
         );
-        paint::icon(dc, Icon::WirelessOffline, 18, h - 70, 16, paper, true);
+        let active = data.wifi == Some(abi::WLAN_LINK_ACTIVE);
+        paint::icon(
+            dc,
+            if active {
+                Icon::Wireless
+            } else {
+                Icon::WirelessOffline
+            },
+            18,
+            h - 70,
+            16,
+            paper,
+            true,
+        );
         if let Some(radio) = data.radio {
             let name = match (radio.vendor, radio.device) {
                 (0x8086, 0x4238) => "Intel Centrino Ultimate-N 6300",
@@ -682,7 +779,9 @@ fn draw(dc: Handle, data: Snapshot) {
             );
             label(
                 dc,
-                if details {
+                if let Some(status) = wifi::message(data) {
+                    status
+                } else if details {
                     radio.detail()
                 } else {
                     radio.status()
@@ -711,7 +810,13 @@ fn draw(dc: Handle, data: Snapshot) {
         }
         if data.scan.slot != 0 {
             let count = usize::from(data.scan.count);
-            let heading = if count == 0 {
+            let heading = if data.wifi.is_some() {
+                if count == 0 {
+                    "No networks found"
+                } else {
+                    "Choose a 2.4 GHz network"
+                }
+            } else if count == 0 {
                 "No named networks seen at startup"
             } else if data.scan.truncated != 0 {
                 "Networks at startup (first 12)"
@@ -721,7 +826,10 @@ fn draw(dc: Handle, data: Snapshot) {
             let mut y = h - 26;
             label(dc, heading, rect(15, y, WIDTH - 12, y + 18), true, text, 0);
             y += 20;
-            for entry in &data.scan.entries[..count] {
+            for (i, entry) in data.scan.entries[..count].iter().enumerate() {
+                if data.wifi.is_some() && HOT == Some(Action::Network(i)) {
+                    paint::fill(dc, bounds(Action::Network(i), data), 15);
+                }
                 let Some(bytes) = entry.ssid.get(..usize::from(entry.len)) else {
                     continue;
                 };
@@ -749,6 +857,18 @@ fn draw(dc: Handle, data: Snapshot) {
                 );
                 y += 18;
             }
+        }
+        if data.wifi.is_some() {
+            wifi::button(
+                dc,
+                data,
+                Action::Wifi,
+                if active {
+                    "Disconnect Wi-Fi"
+                } else {
+                    "Find Wi-Fi networks"
+                },
+            );
         }
         let footer = bounds(Action::Details, data);
         let hot = HOT == Some(Action::Details);

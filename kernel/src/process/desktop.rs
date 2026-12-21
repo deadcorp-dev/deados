@@ -104,6 +104,8 @@ mod loader;
 mod sections;
 #[path = "process_memory.rs"]
 mod process_memory;
+#[path = "wifi.rs"]
+mod wifi;
 #[path = "development.rs"]
 mod development;
 #[path = "snapshot.rs"]
@@ -659,7 +661,7 @@ pub(crate) unsafe fn run(
             unsafe { &mut *(&raw mut IO) }
         },
         development: boot.command().split_ascii_whitespace().any(|arg| arg == "dev-lab"),
-        generator: None,
+        generator: devices.wifi_rng.take(),
         protection_key: None,
         memberships: core::array::from_fn(|_| None),
         job_exit: [None; SLOTS],
@@ -729,7 +731,7 @@ pub(crate) unsafe fn run(
     }
     let (root, context, teb) = {
         let world = unsafe { &mut *pointer };
-        if world.development && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
+        if world.development && world.generator.is_none() && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
             world.generator = world.lab_generator();
             let _ = writeln!(
                 Serial::emergency(),
@@ -2909,7 +2911,7 @@ impl World {
         self.console_detach(slot);
         self.loopback.release(self.pids[slot]);
         for (_, network) in self.devices.networks.iter_mut().flatten() {
-            network.stack.release(self.pids[slot]);
+            network.ip.client.release(self.pids[slot]);
         }
         self.cancel_slot_io(slot);
         self.leave_job(slot);

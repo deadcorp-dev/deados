@@ -1,4 +1,4 @@
-//! Shared hardware random source with an opt-in private lab fallback.
+//! Shared hardware random source with a boot-profile-specific fallback.
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{__cpuid, _rdrand32_step};
 #[cfg(target_arch = "x86_64")]
@@ -9,8 +9,8 @@ pub(crate) fn fill(bytes: &mut [u8]) -> bool {
     // supplies private random bits on hardware or through the VM CPU model.
     // Exhausted hardware retries report failure.
     if __cpuid(1).ecx & (1 << 30) == 0 {
-        // A private development guest can have a provisioned, boot-only
-        // generator. The kernel refuses this service on normal images.
+        // The kernel requires a provisioned development generator or
+        // a successful TPM seed on the EliteBook Wi-Fi profile.
         return bytes.chunks_mut(32).all(|part| unsafe {
             crate::arch::service(
                 deados_abi::LAB_SERVICE,

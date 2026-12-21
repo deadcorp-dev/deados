@@ -7,6 +7,8 @@ parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('root',type=Path)
 parser.add_argument('--output',type=Path)
 wireless = parser.add_mutually_exclusive_group()
+wireless.add_argument('--iwl6300-wifi', action='store_true',
+    help='Enable desktop Intel 6300 Wi-Fi on the default entry')
 wireless.add_argument('--iwl6300-lab', action='store_true',
     help='Enable local NETDIAG /WLAN experiments on the default entry')
 wireless.add_argument('--iwl6300-scan', action='store_true',
@@ -50,7 +52,7 @@ if (args.intel_graphics or args.intel_blt or args.intel_rcs) and (
         not args.output or args.output.exists() or args.output.is_symlink()
         or args.output.resolve() == (args.root/'target/deados.iso').resolve()):
     parser.error('Intel acceleration is automatic. Remove obsolete graphics flags to build the standard ISO.')
-if (args.iwl6300_rx or args.iwl6300_calibrate or args.iwl6300_runtime or args.iwl6300_scan or args.iwl6300_lab) and (not args.wlan_firmware or args.wlan_firmware[0] != '8086:4238'):
+if (args.iwl6300_rx or args.iwl6300_calibrate or args.iwl6300_runtime or args.iwl6300_scan or args.iwl6300_lab or args.iwl6300_wifi) and (not args.wlan_firmware or args.wlan_firmware[0] != '8086:4238'):
     parser.error('Intel 6300 tests require --wlan-firmware 8086:4238 FILE')
 verify_controller = args.verify_hda or args.verify_xhci or args.verify_ehci
 writable = set(args.fixture_writable)
@@ -155,6 +157,8 @@ if args.iwl6300_rx:
     command += ' iwl6300-rx'
 if args.iwl6300_calibrate:
     command += ' iwl6300-calibrate'
+if args.iwl6300_wifi:
+    command += ' iwl6300-wifi'
 if args.iwl6300_lab:
     command += ' iwl6300-lab'
 if args.iwl6300_scan:

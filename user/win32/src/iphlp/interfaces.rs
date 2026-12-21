@@ -66,11 +66,12 @@ const _: () = {
 fn active(list: &NetworkList, i: u32) -> bool {
     i == LOCAL || ((1..LOCAL).contains(&i) && list.active & (1 << (i - 1)) != 0)
 }
-fn luid(i: u32) -> u64 {
+fn luid(list: &NetworkList, i: u32) -> u64 {
     if i == LOCAL {
         24u64 << 48
     } else {
-        (6u64 << 48) | (u64::from(i - 1) << 24)
+        let kind = if super::wireless(&list.slots[i as usize - 1]) { 71u64 } else { 6 };
+        (kind << 48) | (u64::from(i - 1) << 24)
     }
 }
 // Interface GUIDs belong to DeadOS. Use a name-based UUID over the
@@ -82,7 +83,7 @@ fn guid(list: &NetworkList, i: u32) -> Uuid {
         0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
     ]);
     hash.update(b"urn:deados:interface:");
-    hash.update(&luid(i).to_be_bytes());
+    hash.update(&luid(list, i).to_be_bytes());
     if i != LOCAL {
         hash.update(&list.slots[i as usize - 1].mac)
     }
@@ -96,11 +97,14 @@ fn guid(list: &NetworkList, i: u32) -> Uuid {
         data4: b[8..16].try_into().unwrap(),
     }
 }
-fn name(i: u32) -> [u8; 11] {
+fn name(list: &NetworkList, i: u32) -> [u8; 11] {
     let mut b = *b"ethernet_0\0";
     if i == LOCAL {
         b = *b"loopback_0\0"
     } else {
+        if super::wireless(&list.slots[i as usize - 1]) {
+            b = *b"wireless_0\0";
+        }
         b[9] += i as u8 - 1
     }
     b
@@ -124,7 +128,7 @@ unsafe fn from_luid(p: *const u64, f: impl FnOnce(&NetworkList, u32) -> u32) -> 
         return 87;
     }
     let key = unsafe { p.read_unaligned() };
-    with_list(|list| match each(list).find(|&i| luid(i) == key) {
+    with_list(|list| match each(list).find(|&i| luid(list, i) == key) {
         Some(i) => f(list, i),
         None => 2,
     })
@@ -150,7 +154,7 @@ pub unsafe extern "system" fn GetIfTable2(out: *mut *mut Table) -> u32 {
             .cast::<Row>();
         for (slot, i) in each(list).enumerate() {
             let r = &mut *rows.add(slot);
-            r.luid = luid(i);
+            r.luid = luid(list, i);
             r.index = i;
             r.guid = guid(list, i);
             r.mtu = 1500;
@@ -171,7 +175,11 @@ pub unsafe extern "system" fn GetIfTable2(out: *mut *mut Table) -> u32 {
                 r.length = 6;
                 r.mac[..6].copy_from_slice(&info.mac);
                 r.permanent = r.mac;
-                r.kind = 6;
+                r.kind = legacy.kind;
+                if r.kind == 71 {
+                    r.media = 16; // NdisMediumNative802_11
+                    r.physical = 9; // NdisPhysicalMediumNative802_11
+                }
                 r.access = 2;
                 r.flags = 5;
                 if info.link_up == 0 {
@@ -203,7 +211,7 @@ pub unsafe extern "system" fn ConvertInterfaceIndexToLuid(index: u32, out: *mut 
         if !active(list, index) {
             return 2;
         }
-        unsafe { out.write_unaligned(luid(index)) };
+        unsafe { out.write_unaligned(luid(list, index)) };
         0
     })
 }
@@ -241,8 +249,8 @@ pub unsafe extern "system" fn ConvertInterfaceLuidToNameW(
         return 87;
     }
     unsafe {
-        from_luid(key, |_, i| {
-            let s = name(i);
+        from_luid(key, |list, i| {
+            let s = name(list, i);
             if n < s.len() {
                 return 8;
             }
@@ -264,10 +272,10 @@ pub unsafe extern "system" fn ConvertInterfaceNameToLuidW(text: *const u16, out:
             if text.len() == 10
                 && text
                     .iter()
-                    .zip(name(i))
+                    .zip(name(list, i))
                     .all(|(&c, b)| c < 128 && (c as u8).eq_ignore_ascii_case(&b))
             {
-                unsafe { out.write_unaligned(luid(i)) };
+                unsafe { out.write_unaligned(luid(list, i)) };
                 return 0;
             }
         }

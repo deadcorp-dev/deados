@@ -4,12 +4,17 @@ use crate::drivers::{
     ehci::Ethernet, intel_gigabit::IntelGigabit, rtl8139::Rtl8139, serial::Serial,
 };
 use core::fmt::Write;
+use deados_kernel::drivers::wlan::ipv4::Interface;
 use deados_kernel::net::{Client, Config, FRAME_BYTES, Gateway};
 
 enum Nic {
     Realtek(Rtl8139),
     Intel(IntelGigabit),
     Usb(Ethernet),
+    Wireless {
+        mac: [u8; 6],
+        counters: (u64, u64, u64),
+    },
 }
 macro_rules! dispatch {
     ($self:expr, $member:ident $(, $arg:expr)*) => {
@@ -17,6 +22,7 @@ macro_rules! dispatch {
             Nic::Realtek(nic) => nic.$member($($arg),*),
             Nic::Intel(nic) => nic.$member($($arg),*),
             Nic::Usb(nic) => nic.$member($($arg),*),
+            Nic::Wireless { .. } => unreachable!("radio owns the link pump and shutdown"),
         }
     };
 }
@@ -26,6 +32,7 @@ impl Nic {
             Self::Realtek(nic) => nic.mac,
             Self::Intel(nic) => nic.mac,
             Self::Usb(nic) => nic.mac,
+            Self::Wireless { mac, .. } => *mac,
         }
     }
     fn name(&self) -> &'static str {
@@ -33,6 +40,7 @@ impl Nic {
             Self::Realtek(_) => "RTL8139",
             Self::Intel(nic) => nic.model().name(),
             Self::Usb(_) => "USB ECM",
+            Self::Wireless { .. } => "Intel 6300",
         }
     }
     fn ids(&self) -> (u16, u16) {
@@ -40,6 +48,7 @@ impl Nic {
             Self::Realtek(_) => (0x10ec, 0x8139),
             Self::Intel(nic) => (0x8086, nic.model().device()),
             Self::Usb(_) => (0, 0),
+            Self::Wireless { .. } => (0x8086, 0x4238),
         }
     }
     fn counters(&self) -> (u64, u64, u64) {
@@ -47,6 +56,7 @@ impl Nic {
             Self::Realtek(nic) => (nic.received, nic.submitted, nic.dropped),
             Self::Intel(nic) => (nic.received, nic.submitted, nic.dropped),
             Self::Usb(nic) => nic.counters,
+            Self::Wireless { counters, .. } => *counters,
         }
     }
     fn link(&self) -> bool {
@@ -65,7 +75,7 @@ impl Nic {
 
 pub(crate) struct Network {
     nic: Nic,
-    pub(crate) stack: Client,
+    pub(crate) ip: Interface,
     link: bool,
     next_link: u64,
     last_config: Option<(Config, u64)>,
@@ -76,24 +86,50 @@ pub(crate) struct Network {
 const LINK_PERIOD: u64 = 50;
 impl Network {
     pub(crate) fn new(nic: Rtl8139) -> Self {
-        Self::with_nic(Nic::Realtek(nic))
+        Self::with_nic(Nic::Realtek(nic), None)
     }
     pub(crate) fn intel(nic: IntelGigabit) -> Self {
-        Self::with_nic(Nic::Intel(nic))
+        Self::with_nic(Nic::Intel(nic), None)
     }
     pub(crate) fn usb(nic: Ethernet) -> Self {
-        Self::with_nic(Nic::Usb(nic))
+        Self::with_nic(Nic::Usb(nic), None)
+    }
+    pub(crate) fn wireless(mac: [u8; 6], now: u64) -> Self {
+        Self::with_nic(
+            Nic::Wireless {
+                mac,
+                counters: (0, 0, 0),
+            },
+            Some(now),
+        )
+    }
+    pub(crate) fn is_wireless(&self) -> bool {
+        matches!(self.nic, Nic::Wireless { .. })
+    }
+    pub(crate) fn update_wireless(&mut self, status: deados_abi::WlanLink) {
+        if let Nic::Wireless { counters, .. } = &mut self.nic {
+            let ip = self.ip.report();
+            *counters = (
+                status.accepted.into(),
+                u64::from(ip.tx_ok) + u64::from(ip.tx_failed),
+                u64::from(status.dropped) + u64::from(ip.tx_failed),
+            );
+        }
     }
     pub(crate) fn removed(&self) -> bool {
         matches!(&self.nic, Nic::Usb(nic) if nic.removed())
     }
-    pub(crate) fn priority(&self) -> (bool, bool) {
-        (self.stack.config().is_none(), !self.link)
+    pub(crate) fn priority(&self) -> (bool, bool, bool) {
+        (
+            self.ip.client.config().is_none(),
+            !self.link,
+            self.is_wireless(),
+        )
     }
     pub(crate) fn name(&self) -> &'static str {
         self.nic.name()
     }
-    fn with_nic(nic: Nic) -> Self {
+    fn with_nic(nic: Nic, linked_at: Option<u64>) -> Self {
         let mac = nic.mac();
         let _ = writeln!(
             Serial::emergency(),
@@ -106,23 +142,35 @@ impl Network {
             mac[4],
             mac[5]
         );
+        let ip = match linked_at {
+            Some(now) => Interface::new(mac, now),
+            None => Interface::with_client(
+                Client::new(
+                    mac,
+                    0x44454144 ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]),
+                ),
+                0,
+            ),
+        };
         Self {
             nic,
-            stack: Client::new(
-                mac,
-                0x44454144 ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]),
-            ),
-            link: false,
+            ip,
+            link: linked_at.is_some(),
             next_link: 0,
             last_config: None,
             last_gateway: Gateway::None,
-            initialized: false,
+            initialized: linked_at.is_some(),
         }
     }
     pub(crate) fn pump(&mut self, now: u64, seed: u64) -> Result<(), u32> {
+        if self.is_wireless() {
+            // service_wlan has already fed this same client via the radio.
+            self.report_changes();
+            return Ok(());
+        }
         if !self.initialized {
             // Time and the firmware MAC distinguish successive boot requests.
-            self.stack = Client::new(
+            self.ip.client = Client::new(
                 self.nic.mac(),
                 seed as u32
                     ^ (seed >> 32) as u32
@@ -148,10 +196,10 @@ impl Network {
                 );
             }
         }
-        self.stack.set_link(now, self.link);
+        self.ip.client.set_link(now, self.link);
         let mut output = [0; FRAME_BYTES];
         let mut input = [0; FRAME_BYTES];
-        if let Some(length) = self.stack.poll(now, &mut output) {
+        if let Some(length) = self.ip.client.poll(now, &mut output) {
             self.nic.transmit(&output[..length]);
         }
         // Bound each pump to 16 frames so a busy LAN cannot monopolize GUI
@@ -160,11 +208,16 @@ impl Network {
             let Some(length) = self.nic.receive(&mut input)? else {
                 break;
             };
-            if let Some(length) = self.stack.receive(now, &input[..length], &mut output) {
+            if let Some(length) = self.ip.client.receive(now, &input[..length], &mut output) {
                 self.nic.transmit(&output[..length]);
             }
         }
-        let config = self.stack.config();
+        self.report_changes();
+        Ok(())
+    }
+
+    fn report_changes(&mut self) {
+        let config = self.ip.client.config();
         if config != self.last_config {
             if let Some((c, _)) = config {
                 let _ = writeln!(
@@ -189,7 +242,7 @@ impl Network {
             }
             self.last_config = config;
         }
-        let gateway = self.stack.gateway();
+        let gateway = self.ip.client.gateway();
         if gateway != self.last_gateway {
             self.last_gateway = gateway;
             if matches!(gateway, Gateway::Reachable | Gateway::Timeout) {
@@ -200,7 +253,6 @@ impl Network {
                 );
             }
         }
-        Ok(())
     }
     pub(crate) fn stop(&mut self) -> Result<(), u32> {
         self.nic.stop()
@@ -210,7 +262,7 @@ impl Network {
             NET_DIAG_LINK_UP, NetworkDiagnostics, NetworkDiagnosticsV2, NetworkDiagnosticsV3,
         };
         let (received, submitted, dropped) = self.nic.counters();
-        let (dhcp_phase, dhcp_offers, dhcp_acks) = self.stack.diagnostics();
+        let (dhcp_phase, dhcp_offers, dhcp_acks) = self.ip.client.diagnostics();
         let mut info = NetworkDiagnosticsV3 {
             v2: NetworkDiagnosticsV2 {
                 base: NetworkDiagnostics {
@@ -221,7 +273,7 @@ impl Network {
                     dhcp_phase,
                     dhcp_offers,
                     dhcp_acks,
-                    gateway: match self.stack.gateway() {
+                    gateway: match self.ip.client.gateway() {
                         Gateway::None => 0,
                         Gateway::Arp => 1,
                         Gateway::Echo => 2,
@@ -254,7 +306,7 @@ impl Network {
             link_up: u8::from(self.link),
             ..Default::default()
         };
-        if let Some((config, start)) = self.stack.config() {
+        if let Some((config, start)) = self.ip.client.config() {
             value.address = config.address;
             value.mask = config.mask;
             value.router = config.router;
