@@ -77,7 +77,7 @@ impl Declaration {
                 .position(|v| v.is_some_and(|s| s.name == name && s.index == entry.index))?;
             for k in 0..entry.count {
                 let lane = entry.start + k;
-                if used[reg] & (1 << lane) != 0 {
+                if signature[reg]?.mask() & (1 << lane) == 0 || used[reg] & (1 << lane) != 0 {
                     return None;
                 }
                 used[reg] |= 1 << lane;

@@ -608,12 +608,16 @@ impl View {
 
     // SAFETY: the context owns exclusive write access to the selected
     // subresource. The view and its reference count can still be shared.
-    pub(in crate::dxgi::d3d11) unsafe fn target(&self) -> Option<(TextureDesc, &mut [u32])> {
-        // Supported shaders have no renderTargetArrayIndex output.
-        // Rasterization therefore writes only the first visible slice.
-        let (desc, data, _, _) = self.range()?;
+    pub(in crate::dxgi::d3d11) unsafe fn target(
+        &self,
+        slice: u32,
+    ) -> Option<(TextureDesc, &mut [u32])> {
+        let (desc, data, _, stride) = self.range()?;
+        if slice >= desc.slices {
+            return None;
+        }
         Some((desc, unsafe {
-            core::slice::from_raw_parts_mut(data, desc.words())
+            core::slice::from_raw_parts_mut(data.add(slice as usize * stride), desc.words())
         }))
     }
 }

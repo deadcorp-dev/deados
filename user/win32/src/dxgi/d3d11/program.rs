@@ -207,8 +207,18 @@ pub(super) struct Semantic {
 }
 pub(super) type Signature = [Option<Semantic>; 4];
 
+const TARGET_INDEX: u32 = 4;
 const VERTEX_ID: u32 = 6;
 const INSTANCE_ID: u32 = 8;
+
+impl Semantic {
+    pub(super) fn mask(self) -> u8 {
+        match self.system {
+            TARGET_INDEX | VERTEX_ID | INSTANCE_ID => 1,
+            _ => 15,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Source {
@@ -246,6 +256,8 @@ pub(super) struct Program {
     pub inputs: Signature,
     pub outputs: Signature,
     pub position: usize,
+    // Scalar GS output or constant-interpolated PS input register.
+    pub layer: Option<usize>,
     pub constants: usize,
     pub buffers: u128,
     pub textures: u128,
@@ -263,7 +275,7 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn signature(data: &[u8], vertex_input: bool) -> Option<Signature> {
+fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
     let mut result = [None; 4];
     let count = word(data, 0)? as usize;
     if count > 4 || word(data, 4)? != 8 {
@@ -290,16 +302,20 @@ fn signature(data: &[u8], vertex_input: bool) -> Option<Signature> {
         };
         let component = word(data, start + 12)?;
         let mask = word(data, start + 20)? & 255;
-        if vertex_input && matches!(sem.system, VERTEX_ID | INSTANCE_ID) {
-            let expected: &[u8] = if sem.system == VERTEX_ID {
-                b"SV_VERTEXID"
-            } else {
-                b"SV_INSTANCEID"
+        if mask != u32::from(sem.mask()) {
+            return None;
+        }
+        if mask == 1 {
+            let expected: &[u8] = match (stage, input, sem.system) {
+                (1, true, VERTEX_ID) => b"SV_VERTEXID",
+                (1, true, INSTANCE_ID) => b"SV_INSTANCEID",
+                (2, false, TARGET_INDEX) | (0, true, TARGET_INDEX) => b"SV_RENDERTARGETARRAYINDEX",
+                _ => return None,
             };
-            if component != 1 || mask != 1 || sem.index != 0 || &name[..len] != expected {
+            if component != 1 || sem.index != 0 || &name[..len] != expected {
                 return None;
             }
-        } else if component != 3 || mask != 15 || vertex_input && sem.system != 0 {
+        } else if component != 3 || stage == 1 && input && sem.system != 0 {
             return None;
         }
         if result.contains(&Some(sem)) {
@@ -376,8 +392,8 @@ fn container(
         ranges[i] = (at, end);
         let data = blob.get(at + 8..end)?;
         match &blob[at..at + 4] {
-            b"ISGN" if inputs.is_none() => inputs = Some(signature(data, stage == 1)?),
-            b"OSGN" if outputs.is_none() => outputs = Some(signature(data, false)?),
+            b"ISGN" if inputs.is_none() => inputs = Some(signature(data, stage, true)?),
+            b"OSGN" if outputs.is_none() => outputs = Some(signature(data, stage, false)?),
             b"SHDR" if stage != 5 && code.is_none() => code = Some(data),
             b"SHEX" if stage == 5 && code.is_none() => code = Some(data),
             b"RDEF" | b"STAT" | b"SDBG" | b"SPDB" => {}
@@ -455,7 +471,7 @@ impl Program {
         let mut literals = 0;
         let mut output = [false; 4];
         let mut written = [0u8; 4];
-        let required = program.outputs.map(|s| if s.is_some() { 15 } else { 0 });
+        let required = program.outputs.map(|s| s.map_or(0, Semantic::mask));
         let mut temps = 0;
         let mut initialized = [0u8; 4];
         loop {
@@ -471,6 +487,7 @@ impl Program {
                 && !(opcode == 111 && flags == 1)
                 && !(opcode == 88 && matches!(flags & 31, 4 | 9))
                 && !(opcode == 90 && flags == 1)
+                && !(opcode == 100 && flags == 1)
                 && !(vertex && opcode == 88 && flags == 1)
                 && !(geometry && matches!((opcode, flags), (93, 3) | (92, 5)))
                 && !matches!((opcode, flags), (106, 1) | (98, 2) | (88, 3 | 8))
@@ -611,17 +628,33 @@ impl Program {
                     }
                     input[r] = ((operand >> 4) & 15) as u8;
                 }
-                101 | 103 => {
-                    if args.next()? != 0x1020f2 {
+                100 if stage == 0 && flags == 1 => {
+                    // dcl_input_ps_siv constant vN.x, renderTargetArrayIndex
+                    if args.next()? != 0x101012 {
                         return None;
                     }
                     let r = args.register()?;
-                    let system = if opcode == 103 { args.next()? } else { 0 };
-                    if output[r]
-                        || program.outputs[r]?.system != system
-                        || system != 0 && !(stage != 0 && system == 1 && r == program.position)
+                    if args.next()? != TARGET_INDEX
+                        || program.inputs[r]?.system != TARGET_INDEX
+                        || input[r] != 0
                     {
                         return None;
+                    }
+                    input[r] = 1;
+                    program.layer = Some(r);
+                }
+                101 | 103 => {
+                    let operand = args.next()?;
+                    let r = args.register()?;
+                    let system = if opcode == 103 { args.next()? } else { 0 };
+                    if output[r] || program.outputs[r]?.system != system {
+                        return None;
+                    }
+                    match (operand, system) {
+                        (0x1020f2, 0) if opcode == 101 => {}
+                        (0x1020f2, 1) if stage != 0 && r == program.position => {}
+                        (0x102012, TARGET_INDEX) if geometry => program.layer = Some(r),
+                        _ => return None,
                     }
                     output[r] = true;
                 }
@@ -655,7 +688,7 @@ impl Program {
                     let dest = args.next()?;
                     let r = args.register()?;
                     let mask = ((dest >> 4) & 15) as u8;
-                    if mask == 0 || geometry && mask != 15 {
+                    if mask == 0 {
                         return None;
                     }
                     let to_output = match dest & !0xf0 {
@@ -666,6 +699,10 @@ impl Program {
                         0x100002 if r < temps => false,
                         _ => return None,
                     };
+                    let declared = if to_output { required[r] } else { 15 };
+                    if geometry && mask != declared {
+                        return None;
+                    }
                     let instr = program.code.get_mut(program.length)?;
                     instr.op = opcode as u8;
                     instr.index = r as u8;
@@ -751,6 +788,7 @@ impl Program {
                             return None;
                         }
                         if (vertex
+                            || geometry && opcode == 54
                             || matches!(opcode, 14 | 46 | 61)
                             || stage == 0 && matches!(opcode, 45 | 54 | 56 | 69..=74))
                             && matches!(operand, 0x4001 | 0x4002)
@@ -773,7 +811,7 @@ impl Program {
                                     s.swizzle = (operand >> 4) as u8;
                                     operand & !0xff0
                                 }
-                                10 if !geometry && operand & 0xfc0 == 0 => {
+                                10 if operand & 0xfc0 == 0 => {
                                     s.swizzle = ((operand >> 4) & 3) as u8 * 0x55;
                                     (operand & !0xfff) | 6
                                 }
@@ -1171,9 +1209,15 @@ impl Program {
                     count = 0;
                     return;
                 };
-                // Alternating strip winding keeps front faces consistent.
+                // Preserve the leading vertex in both the stream output
+                // list and the rasterizer. Odd triangles reverse winding
+                // by exchanging the two trailing vertices.
                 if count >= 2 && result.is_some() {
-                    result = draw([last[0], last[1], vertex]);
+                    result = if count % 2 == 0 {
+                        draw([last[0], last[1], vertex])
+                    } else {
+                        draw([last[1], vertex, last[0]])
+                    };
                 }
                 last[count % 2] = vertex;
                 count += 1;

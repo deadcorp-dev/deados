@@ -50,7 +50,7 @@ impl Raster<'_> {
                 {
                     let mut covered = [None; 4];
                     covered[lane(pixel)] = Some(hit);
-                    self.shade(ps, &[vertex; 4], covered, |_, _| None);
+                    self.shade(ps, &mut [vertex; 4], covered, |_, _| None);
                 }
             }
         }
@@ -141,8 +141,8 @@ impl Raster<'_> {
                 let w = t * q.inverse;
                 interpolate(v[0], v[1], w / ((1. - t) * p.inverse + w))
             });
-            let input = core::array::from_fn(|i| pair[(i >> major) & 1]);
-            raster.shade(ps, &input, covered, |_, _| None);
+            let mut input = core::array::from_fn(|i| pair[(i >> major) & 1]);
+            raster.shade(ps, &mut input, covered, |_, _| None);
         };
         // At most one diamond per major-axis column can be crossed.
         // Intersect its center line using integers. Exact minor-axis

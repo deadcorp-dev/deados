@@ -4825,14 +4825,15 @@ up to four registers per file, one constant buffer at b0 per stage and
 32 straight-line instructions. Arithmetic covers MOV, ADD, MUL and MAD.
 Vertex and pixel shaders also accept DIV, UTOF and source negation
 on MOV, ADD, MUL and MAD. Both allow masked temporary and output
-writes. All four components of each declared output must be written
+writes. All declared components of each output must be written
 before RET. The vertex stage also supports AND, scalar-count USHR
 and up to 32 scalar or vector immediate operands.
 The pixel stage supports DERIV_RTX, DERIV_RTY,
 LD, SAMPLE, SAMPLE_L, SAMPLE_D and SAMPLE_B. The geometry stage reads
 triangles and emits triangle strips with EMIT, CUT and EMITTHENCUT. It
 requires a declared maximum of 1 to 12 vertices and complete output writes
-before each emission. Register indices must be immediate. Validation
+before each emission. MOV accepts scalar and vector literals. Register
+indices must be immediate. Validation
 checks container bounds, declarations and operands. It does not check
 the DXBC checksum.
 
@@ -4950,11 +4951,17 @@ textures and cubes remain unsupported.
 Default-usage arrays accept render-target or depth-stencil views selecting
 one mip and a contiguous range of slices. The default view of a typed
 texture selects mip zero and every slice. ClearRenderTargetView and
-ClearDepthStencilView clear all selected slices. Draws
-write the first visible slice of each output. The device does not support
-SV_RenderTargetArrayIndex. Simultaneous targets must match in width,
-height and visible slice count. Multiple outputs may use the same
-resource when their subresources are disjoint.
+ClearDepthStencilView clear all selected slices. Simultaneous targets
+must match in width, height and visible slice count. Multiple outputs
+may use the same resource when their subresources are disjoint.
+
+The geometry shader can select a [render target array slice](../docs/audits/d3d11.md#render-target-array-index)
+per triangle with SV_RenderTargetArrayIndex. This unsigned scalar uses
+the x component of a separate register. The leading vertex selects the
+same relative slice in each color and depth view. An absent or out-of-range
+index selects the first visible slice. When a pixel shader reads the
+index from the geometry shader, it receives the original value unchanged
+across the primitive.
 
 An array shader view selects a contiguous range of slices and the same
 mip range on each slice. The array dimension remains present for a

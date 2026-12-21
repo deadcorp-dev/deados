@@ -181,6 +181,29 @@ pub(super) unsafe fn draw(
                 .depth
                 .depth()
                 .is_none_or(|ds| ds.enable != 0 || ds.stencil != 0);
+        // All bound outputs have the same visible slice count. Each view
+        // supplies its own first slice and stride. Borrow only that mip of
+        // one slice, since other mips may be bound for reading.
+        let bind_layer = |slice| {
+            let mut targets: [Option<(TextureDesc, &mut [u32])>; 4] = Default::default();
+            let mut shape = None;
+            for (slot, bound) in targets.iter_mut().zip(&s.targets) {
+                if let Some(view) = bound.0.as_ref() {
+                    let (t, pixels) = view.target(slice)?;
+                    shape = Some(t);
+                    *slot = Some((t, pixels));
+                }
+            }
+            let depth = if let Some(view) = s.depth.0.as_ref() {
+                let (t, data) = view.target(slice)?;
+                shape = Some(t);
+                Some((t.format, data))
+            } else {
+                None
+            };
+            Some((shape?, targets, depth))
+        };
+        let mut active_slice = 0;
         let mut raster = if s.output.mask == 0
             || depth_only && !depth_active
             || s.targets.iter().all(|t| t.0.is_null()) && s.depth.0.is_null()
@@ -229,23 +252,7 @@ pub(super) unsafe fn draw(
                     textures[slot] = Some(source);
                 }
             }
-            let mut targets: [Option<(TextureDesc, &mut [u32])>; 4] = Default::default();
-            let mut shape = None;
-            for (slot, bound) in targets.iter_mut().zip(&s.targets) {
-                if let Some(view) = bound.0.as_ref() {
-                    let (t, pixels) = view.target()?;
-                    shape = Some(t);
-                    *slot = Some((t, pixels));
-                }
-            }
-            let depth = if let Some(view) = s.depth.0.as_ref() {
-                let (t, data) = view.target()?;
-                shape = Some(t);
-                Some((t.format, data))
-            } else {
-                None
-            };
-            let desc = shape?;
+            let (desc, targets, depth) = bind_layer(active_slice)?;
             let rules = s.rasterizer.rasterizer();
             // FL 10.0 can disable triangle multisampling. At FL 10.1
             // the line mode no longer changes triangle coverage.
@@ -266,6 +273,7 @@ pub(super) unsafe fn draw(
                 rules,
                 scissor: rules.bounds(&s.scissors, desc),
                 position: last.position,
+                layer: 0,
                 textures: &textures,
                 samplers: &s.samplers[0],
                 depth,
@@ -295,6 +303,18 @@ pub(super) unsafe fn draw(
                     .emitted(writer.primitive(&vertices[..arity]));
             }
             if let Some(raster) = &mut raster {
+                if let Some(reg) = last.layer {
+                    // Out-of-range indices select slice zero. The pixel shader
+                    // sees the original leading vertex value even after clipping.
+                    let layer = vertices[0][reg][0].to_bits();
+                    raster.layer = layer;
+                    let slice = if layer < raster.desc.slices { layer } else { 0 };
+                    if slice != active_slice {
+                        // This slice is disjoint from the previous mutable borrows.
+                        (_, raster.targets, raster.depth) = bind_layer(slice)?;
+                        active_slice = slice;
+                    }
+                }
                 match arity {
                     1 => raster.point(vertices[0]),
                     2 => raster.line(vertices[0], vertices[1]),
@@ -390,6 +410,7 @@ struct Raster<'a> {
     rules: RasterizerDesc,
     scissor: crate::Rect,
     position: usize,
+    layer: u32,
     textures: &'a [Option<TextureSource<'a>>; program::GRAPHICS_SLOTS],
     samplers: &'a [Slot<State>; program::SAMPLERS],
     depth: Option<(u32, &'a mut [u32])>,
@@ -550,7 +571,10 @@ impl Raster<'_> {
             || self.targets[0]
                 .as_ref()
                 .is_some_and(|(t, _)| srgb(t.format));
-        let direct = self.ps.and_then(|ps| ps.texture_input(&v, &self.pc));
+        // Vertex-based shortcuts interpolate their inputs. A system index
+        // must stay bit-exact and constant across the entire primitive.
+        let interpolated = self.ps.filter(|ps| ps.layer.is_none());
+        let direct = interpolated.and_then(|ps| ps.texture_input(&v, &self.pc));
         // The coverage backend returns one value per pixel. A partially
         // covered pixel can have its center outside the triangle.
         let single = self.desc.samples == 1 && self.pending.is_none();
@@ -558,7 +582,7 @@ impl Raster<'_> {
             && inverse[0] == inverse[1]
             && inverse[0] == inverse[2]
             && !precise
-            && let Some(colors) = self.ps.and_then(|ps| ps.affine(&v, &self.pc))
+            && let Some(colors) = interpolated.and_then(|ps| ps.affine(&v, &self.pc))
         {
             self.coverage.shade(screen, colors)
         } else if single && let Some((slot, sampler, uv)) = direct
@@ -577,7 +601,7 @@ impl Raster<'_> {
         let samples = if single
             && shaded.is_none()
             && direct.is_none()
-            && let Some(ps) = self.ps
+            && let Some(ps) = interpolated
         {
             let inputs = ps
                 .sample_inputs(&v)
@@ -723,12 +747,12 @@ impl Raster<'_> {
                 }
                 // Extrapolate the same primitive at all four centers. Even
                 // lanes that failed depth can supply a subsequent UV delta.
-                let input = edges.map(|e| {
+                let mut input = edges.map(|e| {
                     let [a, b, c] = [0, 1, 2].map(|i| e[i] as f32 * inverse[i]);
                     let denom = a + b + c;
                     let mut input = ZERO;
                     for (i, reg) in input.iter_mut().enumerate() {
-                        if ps.inputs[i].is_some() {
+                        if ps.inputs[i].is_some() && ps.layer != Some(i) {
                             *reg = core::array::from_fn(|j| {
                                 (v[0][i][j] * a + v[1][i][j] * b + v[2][i][j] * c) / denom
                             });
@@ -736,7 +760,7 @@ impl Raster<'_> {
                     }
                     input
                 });
-                self.shade(ps, &input, covered, |pc, lane| {
+                self.shade(ps, &mut input, covered, |pc, lane| {
                     samples
                         .as_ref()?
                         .color(pc, x as usize + (lane & 1), y as usize + (lane >> 1))
@@ -748,10 +772,15 @@ impl Raster<'_> {
     fn shade(
         &mut self,
         ps: &Program,
-        input: &[Registers; 4],
+        input: &mut [Registers; 4],
         covered: [Option<Hit>; 4],
         sampled: impl Fn(usize, usize) -> Option<Vector>,
     ) {
+        if let Some(reg) = ps.layer {
+            for pixel in input.iter_mut() {
+                pixel[reg][0] = f32::from_bits(self.layer);
+            }
+        }
         let results = ps.run_sampled_quad(
             input,
             &self.pc,

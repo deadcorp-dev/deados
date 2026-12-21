@@ -81,12 +81,12 @@ impl Raster<'_> {
                 if let Some(ps) = self.ps
                     && covered.iter().any(Option::is_some)
                 {
-                    let input = centers.map(|xy| {
+                    let mut input = centers.map(|xy| {
                         let t = along(xy);
                         let weight = t * q.inverse;
                         interpolate(v[0], v[1], weight / ((1. - t) * p.inverse + weight))
                     });
-                    self.shade(ps, &input, covered, |_, _| None);
+                    self.shade(ps, &mut input, covered, |_, _| None);
                 }
             }
         }

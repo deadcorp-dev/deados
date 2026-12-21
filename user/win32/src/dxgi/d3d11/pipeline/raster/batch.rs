@@ -199,8 +199,9 @@ impl Batch {
 
     unsafe fn render(&mut self, s: &Pipeline, replay: bool) -> Option<()> {
         unsafe {
-            let (desc, pixels) = s.targets[0].0.as_ref()?.target()?;
-            let (depth_desc, depth) = s.depth.0.as_ref()?.target()?;
+            // Draws with a geometry shader bypass batching.
+            let (desc, pixels) = s.targets[0].0.as_ref()?.target(0)?;
+            let (depth_desc, depth) = s.depth.0.as_ref()?.target(0)?;
             if !replay && self.submit() {
                 merge(desc.format, pixels, depth, &self.planes);
                 return Some(());
@@ -228,6 +229,7 @@ impl Batch {
                 rules,
                 scissor: rules.bounds(&s.scissors, desc),
                 position: vs.position,
+                layer: 0,
                 textures: &[None; program::GRAPHICS_SLOTS],
                 samplers: &s.samplers[0],
                 depth: Some((depth_desc.format, depth)),

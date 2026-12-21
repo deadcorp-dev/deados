@@ -101,6 +101,34 @@ Targets layered(Varyings input) {
     return result;
 }
 
+struct LayerVertex {
+    float4 position : SV_Position;
+    float4 color : COLOR0;
+    uint layer : SV_RenderTargetArrayIndex;
+};
+
+[maxvertexcount(4)]
+void layerStrip(triangle Varyings v[3], inout TriangleStream<LayerVertex> stream) {
+    LayerVertex o;
+    o.color = v[0].color;
+    o.position = v[0].position;
+    o.layer = asuint(scale.x);
+    stream.Append(o);
+    o.position = v[1].position;
+    o.layer = asuint(scale.y);
+    stream.Append(o);
+    o.position = v[2].position;
+    o.layer = 53;
+    stream.Append(o);
+    o.position = v[1].position + offset;
+    o.layer = 78;
+    stream.Append(o);
+}
+
+float4 layerColor(LayerVertex v) : SV_Target {
+    return v.color * (float(v.layer) * 0.125);
+}
+
 [maxvertexcount(6)]
 void geometry(triangle Varyings v[3], inout TriangleStream<Varyings> stream) {
     Varyings o;

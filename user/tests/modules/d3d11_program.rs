@@ -12,6 +12,8 @@ mod program;
 mod subresource;
 use program::{Compute, Lod, Program, TextureRead, ZERO};
 const GS: &[u8] = include_bytes!(env!("DEADOS_GS"));
+const LAYER_STRIP: &[u8] = include_bytes!(env!("DEADOS_LAYER_STRIP"));
+const LAYER_COLOR: &[u8] = include_bytes!(env!("DEADOS_LAYER_COLOR"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -131,6 +133,8 @@ fn validate_container_and_stage() {
         (LOOKUP, 0),
         (LAYERED, 0),
         (GS, 2),
+        (LAYER_STRIP, 2),
+        (LAYER_COLOR, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1398,7 +1402,7 @@ fn geometry_emit_cut_and_winding() {
         .unwrap();
     assert_eq!(
         order,
-        [[0., 1., 2.], [2., 1., 0.], [2., 0., 1.], [1., 0., 2.]]
+        [[0., 1., 2.], [1., 0., 2.], [2., 0., 1.], [0., 2., 1.]]
     );
     for bad in [
         change_word(GS, &[0x0200005e, 6], 1, 5),
@@ -1406,6 +1410,56 @@ fn geometry_emit_cut_and_winding() {
         change_word(GS, &[0x0100285c], 0, 0x0100185c),
     ] {
         assert!(Program::parse(&bad, 2).is_none());
+    }
+}
+
+#[test]
+fn layer_indices_come_from_strip_leading_vertices() {
+    let gs = Program::parse_for_level(LAYER_STRIP, 2, 0xa000).unwrap();
+    let ps = Program::parse_for_level(LAYER_COLOR, 0, 0xa000).unwrap();
+    assert_eq!(gs.layer, Some(2));
+    assert_eq!(ps.layer, gs.layer);
+    assert!(gs.outputs[2] == ps.inputs[2]);
+    let mut cb = ZERO;
+    cb[0] = [7, u32::MAX, 0, 0].map(f32::from_bits);
+    let mut layers = vec![];
+    gs.triangles(&[ZERO; 3], &cb, |v| {
+        layers.push(v.map(|r| r[2][0].to_bits()));
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(layers, [[7, u32::MAX, 53], [u32::MAX, 78, 53]]);
+    let mut input = ZERO;
+    input[1] = [1.; 4];
+    input[2][0] = f32::from_bits(7);
+    let pixels = ps.run_quad(&[input; 4], &ZERO, |_, _| unreachable!());
+    assert_eq!(pixels[0][0], [0.875; 4]);
+}
+
+#[test]
+fn reject_invalid_layer_declarations_and_writes() {
+    let decl = [0x04000067, 0x102012, 2, 4];
+    let write = [0x102012, 2, 0x20801a];
+    // Replace the second vertex's layer write with a legal MOV to r0.
+    let temp = change_word(LAYER_STRIP, &write, 0, 0x1000f2);
+    let missing = change_word(&temp, &[0x1000f2, 2, 0x20801a], 1, 0);
+    for bad in [
+        change_word(LAYER_STRIP, &decl, 3, 5),
+        change_word(LAYER_STRIP, &decl, 1, 0x1020f2),
+        change_word(LAYER_STRIP, &write, 0, 0x102022),
+        missing,
+        change_word(LAYER_STRIP, &[4, 1, 2, 0xe01], 1, 3),
+    ] {
+        assert!(Program::parse(&bad, 2).is_none());
+    }
+    let input = [0x04000864, 0x101012, 2, 4];
+    for bad in [
+        change_word(LAYER_COLOR, &input, 0, 0x04001064),
+        change_word(LAYER_COLOR, &input, 1, 0x101032),
+        change_word(LAYER_COLOR, &input, 3, 5),
+        change_word(LAYER_COLOR, &[0x10100a, 2], 0, 0x10101a),
+    ] {
+        assert!(Program::parse(&bad, 0).is_none());
     }
 }
 
