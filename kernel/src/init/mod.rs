@@ -39,6 +39,7 @@ const RAM_WORDS: usize = deados_kernel::memory::MANAGED_BYTES as usize / (64 * 4
 static mut PHYSICAL_BITMAP: [u64; RAM_WORDS] = [0; RAM_WORDS];
 
 pub(crate) struct Services {
+    pub(crate) retained: [Range; 2],
     pub(crate) deep: Option<arch::power::s3::Resume>,
     pub(crate) files: &'static mut crate::init::files::SystemVolume,
     pub(crate) registry: deados_kernel::registry::Registry<'static, 2>,
@@ -582,6 +583,7 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
             None
         };
         let services = Services {
+            retained: [kernel, information],
             deep,
             files,
             registry,

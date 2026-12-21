@@ -3,7 +3,7 @@
 use super::{clock::Clock, pci, serial::Serial};
 use crate::arch::{
     in8, out8,
-    power::{Firmware, Tables},
+    power::{EliteBookPower, Firmware, Tables},
 };
 use core::fmt::Write;
 use deados_bootinfo::BootInfo;
@@ -33,6 +33,7 @@ impl Ports for Ec<'_> {
 }
 
 pub(crate) struct Monitor {
+    firmware: Option<&'static EliteBookPower>,
     last: Option<u64>,
     reading: Reading,
     stopped: bool,
@@ -49,7 +50,7 @@ pub(crate) fn matches(inventory: &pci::Inventory) -> bool {
 }
 
 impl Monitor {
-    pub(crate) fn start(lpc: bool, tables: &Tables, boot: &BootInfo<'_>) -> Option<Self> {
+    pub(crate) fn start(lpc: bool, tables: &'static Tables, boot: &BootInfo<'_>) -> Option<Self> {
         if !lpc {
             return None;
         }
@@ -62,7 +63,15 @@ impl Monitor {
             return None;
         }
         let _ = writeln!(Serial::emergency(), "deados: EliteBook EC0 battery monitor");
+        let firmware = tables.elitebook.as_ref();
+        if firmware.is_some() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: EC0 GACS/GBAP with HPDF Global Lock"
+            );
+        }
         Some(Self {
+            firmware,
             last: None,
             reading: Reading::default(),
             stopped: false,
@@ -76,7 +85,12 @@ impl Monitor {
         }
         let first = self.last.is_none();
         self.last = Some(start);
-        let sample = battery::sample(&mut Ec { clock, start });
+        let mut ec = Ec { clock, start };
+        let sample = if let Some(power) = self.firmware {
+            battery::sample_with(&mut ec, |raw| power.source(raw))
+        } else {
+            battery::sample(&mut ec)
+        };
         // An incomplete transaction can leave an outstanding response.
         // Never start a second command over it.
         self.stopped = sample == Err(Error::Timeout);

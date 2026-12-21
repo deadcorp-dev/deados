@@ -1,7 +1,8 @@
 use super::*;
+pub(super) mod ec;
 
-// An AML name cannot grant access to hardware. The runtime binds only
-// the read-only lid sample. Tests can supply explicit modeled devices.
+// Hardware owners supply snapshots, never raw pointers or ports.
+// Only the test model can service firmware writes and notifications.
 trait Bindings {
     fn read(&mut self, path: &[u8]) -> Result<u64> {
         Err(unbound(path))
@@ -130,8 +131,7 @@ impl<B: Bindings> Engine<'_, '_, B> {
                 0x70
                 | 0x72
                 | 0x74
-                | 0x77
-                | 0x79..=0x7f
+                | 0x77..=0x7f
                 | 0x90..=0x95
                 | b'A'..=b'Z'
                 | b'_'
@@ -190,6 +190,17 @@ impl<B: Bindings> Engine<'_, '_, B> {
                 let v = self.num(c, frame, depth + 1)?;
                 self.target(c, frame, v, false)?;
                 v
+            }
+            0x78 => {
+                c.byte()?;
+                let dividend = self.num(c, frame, depth + 1)?;
+                let divisor = self.num(c, frame, depth + 1)?;
+                if divisor == 0 {
+                    return Err(Error::Encoding);
+                }
+                self.target(c, frame, dividend % divisor, true)?;
+                self.target(c, frame, dividend / divisor, true)?;
+                dividend / divisor
             }
             0x72 | 0x74 | 0x77 | 0x79..=0x7f => {
                 c.byte()?;

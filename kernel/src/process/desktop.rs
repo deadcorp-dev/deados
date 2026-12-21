@@ -473,6 +473,7 @@ pub(crate) unsafe fn run(
         .split_ascii_whitespace()
         .any(|v| v == "verify-registry" || v == "verify-storage" || v == "verify-providers");
     let crate::init::Services {
+        retained,
         deep,
         files,
         registry,
@@ -566,7 +567,7 @@ pub(crate) unsafe fn run(
     // SAFETY: sole boot owner. The captured definition blocks stay
     // immutable for the lifetime of every borrowed AML method.
     let blocks = unsafe { &mut *(&raw mut BLOCKS) };
-    let discovered = arch::power::discover(boot, firmware, blocks, deep.is_some());
+    let discovered = arch::power::discover(boot, firmware, blocks, deep.is_some(), &retained);
     let _ = writeln!(
         Serial::emergency(),
         "deados: firmware sleep={:?}",

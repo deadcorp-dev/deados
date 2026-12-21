@@ -1,7 +1,9 @@
 //! ACPI 6.6 chapters 7, 19 and 20. Bounded root namespace for power
 //! control. Method bodies borrow checked, immutable definition blocks.
-//! No AML value is ever used as an address, port number or native pointer.
+//! Only a platform owner may validate a declared region against its memory map.
+//! No interpreted instruction can choose a physical address or a port.
 mod eval;
+pub use eval::ec::EcPower;
 mod lid;
 pub use lid::Lid;
 #[cfg(test)]
@@ -186,7 +188,7 @@ enum Object<'a> {
     Integer,
     Method(u8, &'a [u8]),
     Sleep([u8; 2]),
-    Region { space: u8, bytes: u64 },
+    Region { space: u8, base: u64, bytes: u64 },
     Opaque,
 }
 #[derive(Clone, Copy)]
@@ -197,6 +199,12 @@ struct Entry<'a> {
 const MAX: usize = 64;
 #[derive(Clone, Copy)]
 struct State([u64; MAX]);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Root,
+    Supplement,
+    EmbeddedController,
+}
 pub struct Namespace<'a> {
     entries: [Entry<'a>; MAX],
     count: usize,
@@ -227,13 +235,13 @@ impl<'a> Namespace<'a> {
     pub fn dsdt(bytes: &'a [u8]) -> Result<Self> {
         let code = block(bytes, *b"DSDT")?;
         let mut ns = Self::empty(bytes[8]);
-        ns.load(Cursor(code), false, 0)?;
+        ns.load(Cursor(code), Scope::Root, 0)?;
         Ok(ns)
     }
     // Supplemental blocks are restricted to root integer data and
     // methods. Consume self so a failed load cannot publish partial state.
     pub fn extend(mut self, bytes: &'a [u8]) -> Result<Self> {
-        self.load(Cursor(block(bytes, *b"SSDT")?), true, 0)?;
+        self.load(Cursor(block(bytes, *b"SSDT")?), Scope::Supplement, 0)?;
         Ok(self)
     }
     fn find(&self, path: &[u8]) -> Option<usize> {
@@ -251,7 +259,8 @@ impl<'a> Namespace<'a> {
         self.count += 1;
         Ok(i)
     }
-    fn load(&mut self, mut c: Cursor<'a>, extra: bool, depth: usize) -> Result<()> {
+    fn load(&mut self, mut c: Cursor<'a>, scope_kind: Scope, depth: usize) -> Result<()> {
+        let extra = scope_kind == Scope::Supplement;
         if depth > 8 {
             return Err(Error::Limit);
         }
@@ -261,7 +270,7 @@ impl<'a> Namespace<'a> {
                     let mut scope = c.package()?;
                     let name = scope.path()?;
                     if name.is_empty() {
-                        self.load(scope, extra, depth + 1)?
+                        self.load(scope, scope_kind, depth + 1)?
                     } else if extra {
                         return Err(Error::Unsupported(0x10));
                     } else if name == b"_SB_" {
@@ -272,6 +281,14 @@ impl<'a> Namespace<'a> {
                     let mut body = c.package()?;
                     let path = body.path()?;
                     let flags = body.byte()?;
+                    if scope_kind == Scope::EmbeddedController
+                        && !matches!(
+                            path,
+                            b"GACS" | b"UPAD" | b"GBAP" | b"PWUP" | b"BTDR" | b"ITLB"
+                        )
+                    {
+                        continue;
+                    }
                     if path.len() == 4 {
                         self.insert(path, Object::Method(flags, body.0))?;
                     } else if extra || path.is_empty() {
@@ -318,7 +335,7 @@ impl<'a> Namespace<'a> {
                         let base = c.integer(self.mask)?;
                         let bytes = c.integer(self.mask)?;
                         base.checked_add(bytes).ok_or(Error::Encoding)?;
-                        self.insert(name, Object::Region { space, bytes })?;
+                        self.insert(name, Object::Region { space, base, bytes })?;
                     }
                     0x81 => {
                         let body = c.package()?;
@@ -350,7 +367,7 @@ impl<'a> Namespace<'a> {
             let mut list = Cursor(body);
             let reg = list.path()?;
             let entry = self.entries[self.find(reg).ok_or(Error::Encoding)?];
-            let Object::Region { space, bytes } = entry.object else {
+            let Object::Region { space, bytes, .. } = entry.object else {
                 return Err(Error::Type);
             };
             let flags = list.byte()?;

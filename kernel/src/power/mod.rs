@@ -29,6 +29,7 @@ pub mod aml;
 pub mod battery;
 pub mod buttons;
 mod execution;
+pub mod firmware;
 pub mod s3;
 pub use execution::ExecutionState;
 

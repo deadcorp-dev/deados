@@ -113,12 +113,18 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
                 wait("S3 profile admitted=false", timeout=1)
             elif disable_s3:
                 wait("S3 profile admitted=false", timeout=1)
-            existing = log.read_text(errors="replace").count("desktop PE role=4 ")
+            startup = log.read_text(errors="replace")
+            existing = startup.count("desktop PE role=4 ")
+            shown = startup.count("window show role=4 ")
             key("meta_l-r", 1.4)
             for letter in "notepad":
                 key(letter)
             key("ret", 1.3)
             wait("desktop PE role=4 ", existing + 1)
+            # Process creation precedes the frame, edit control and status
+            # bar. Early keystrokes can go to the launcher on a busy host.
+            wait("window show role=4 ", shown + 3)
+            time.sleep(0.3)
             for letter in "hello":
                 key(letter)
             saved = document("before")

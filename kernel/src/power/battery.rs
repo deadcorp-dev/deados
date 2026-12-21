@@ -73,12 +73,14 @@ pub(super) fn dsdt_address(fadt: &[u8]) -> Option<u64> {
     (address != 0).then_some(address)
 }
 
+pub(super) const DEVICE: core::ops::Range<usize> = 0x6934..0x857f;
+pub(super) const EC_HASH: u64 = 0xfc41c768bc0834b4;
+
 /// HP 161C, 68SCF F.22. Check the entire EC0 Device object (including
 /// PNP0C09, _CRS, ECRM and the field declarations). The rest of the DSDT
 /// contains boot-specific addresses. No AML methods are executed.
 pub fn elitebook(fadt: &[u8], memory: &impl crate::drivers::acpi::Physical) -> bool {
     const OEM: &[u8] = b"HPQOEM161C    ";
-    const DEVICE: core::ops::Range<usize> = 0x6934..0x857f;
     if fadt.len() < 148 || &fadt[..4] != b"FACP" || &fadt[10..24] != OEM {
         return false;
     }
@@ -114,7 +116,7 @@ pub fn elitebook(fadt: &[u8], memory: &impl crate::drivers::acpi::Physical) -> b
             }
         }
     }
-    sum == 0 && hash == 0xfc41c768bc0834b4
+    sum == 0 && hash == EC_HASH
 }
 
 /// ACPI section 12.3.1. The caller supplies one bounded deadline for a
@@ -176,9 +178,18 @@ fn word(ec: &mut impl Ports, at: u8) -> Result<u32, Error> {
 /// F.22 EC0.ECRM ByteAcc fields. ADP and BATP share a byte. Only use
 /// BFC, BST and BRC when BSEL already names the sole installed battery.
 pub fn sample(ec: &mut impl Ports) -> Result<Reading, Error> {
-    let source = byte(ec, 0x84)? & 0x31;
-    let online = source & 1 != 0;
-    let battery = match source >> 4 {
+    sample_with(ec, |source| Ok((source & 1 != 0, (source >> 4) & 3)))
+}
+
+/// Supply one coherent EC source byte to the ACPI method owner. A
+/// firmware override affects the charging consistency check as well.
+pub fn sample_with(
+    ec: &mut impl Ports,
+    interpret: impl FnOnce(u8) -> Result<(bool, u8), Error>,
+) -> Result<Reading, Error> {
+    let source = byte(ec, 0x84)?;
+    let (online, present) = interpret(source)?;
+    let battery = match present {
         0 => Some(Battery::Absent),
         packs @ (1 | 2) if byte(ec, 0x86)? & 15 == packs - 1 => {
             let state = byte(ec, 0x99)? & 15;
@@ -196,7 +207,7 @@ pub fn sample(ec: &mut impl Ports) -> Result<Reading, Error> {
         }
         _ => None,
     };
-    if byte(ec, 0x84)? & 0x31 != source {
+    if byte(ec, 0x84)? != source {
         return Err(Error::Changed);
     }
     Ok(Reading {
@@ -311,6 +322,26 @@ mod tests {
         ec.stall = true;
         assert_eq!(sample(&mut ec), Err(Error::Timeout));
         assert!(ec.command && ec.pending.is_none());
+    }
+
+    #[test]
+    fn firmware_override_precedes_charge_validation_and_failure_is_retryable() {
+        let mut ec = Mock {
+            source: 0x11,
+            state: 1,
+            ..Default::default()
+        };
+        assert_eq!(sample(&mut ec), Err(Error::Changed));
+        let reading = sample_with(&mut ec, |raw| {
+            assert_eq!(raw, 0x11);
+            Ok((false, 1))
+        })
+        .unwrap();
+        assert_eq!(reading.packed().to_le_bytes(), [0, 1, 74, 0]);
+        assert_eq!(sample_with(&mut ec, |_| Err(Error::Busy)), Err(Error::Busy));
+        assert!(ec.pending.is_none() && !ec.command);
+        ec.state = 2;
+        assert!(sample(&mut ec).is_ok());
     }
 
     #[test]

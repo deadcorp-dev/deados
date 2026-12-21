@@ -1,13 +1,15 @@
 //! Firmware capture, fixed power events and final shutdown writes.
 //! No fixed emulator ACPI port is assumed.
 mod controls;
+mod elitebook;
+pub(crate) use elitebook::Power as EliteBookPower;
 pub(crate) mod s3;
 pub(crate) use controls::Controls;
 use core::arch::asm;
 use deados_bootinfo::BootInfo;
 use deados_kernel::{
     drivers::acpi::{self, Catalog},
-    power::{Action, SleepState, aml::{self,Namespace}},
+    power::{Action, SleepState, aml::{self, Namespace}},
 };
 pub(crate) struct Firmware<'a>(pub(crate) &'a BootInfo<'a>);
 impl acpi::Physical for Firmware<'_> {
@@ -50,6 +52,7 @@ pub(crate) struct Tables {
     bytes: [[u8; 4096]; 4],
     sizes: [usize; 4],
     lid: Option<aml::Lid>,
+    pub(crate) elitebook: Option<EliteBookPower>,
 }
 impl Tables {
     const IDS: [[u8; 4]; 4] = [*b"FACP", *b"APIC", *b"HPET", *b"MCFG"];
@@ -59,6 +62,7 @@ impl Tables {
             bytes: [[0; 4096]; 4],
             sizes: [0; 4],
             lid: None,
+            elitebook: None,
         }
     }
 
@@ -82,7 +86,7 @@ impl Tables {
 }
 
 // Single boot owner. Keep AML backing storage separate from the public
-// table copies. No firmware references survive boot.
+// table copies. AML bodies borrow only the immutable kernel copies.
 pub(crate) struct Blocks {
     dsdt: [u8; 1 << 20],
     ssdt: [u8; 16384],
@@ -96,12 +100,13 @@ impl Blocks {
     }
 }
 
-pub(crate) fn discover<'a>(
+pub(crate) fn discover(
     boot: &BootInfo<'_>,
     tables: &mut Tables,
-    blocks: &'a mut Blocks,
+    blocks: &'static mut Blocks,
     candidate: bool,
-) -> Result<(SleepState, Option<Namespace<'a>>), &'static str> {
+    retained: &[deados_kernel::memory::Range; 2],
+) -> Result<(SleepState, Option<Namespace<'static>>), &'static str> {
     let mut catalog = Catalog::empty();
     let physical = Firmware(boot);
     catalog
@@ -125,7 +130,6 @@ pub(crate) fn discover<'a>(
         aml::capture(&physical, addr, &mut blocks.dsdt, *b"DSDT").map_err(|_| "DSDT capture")?;
     let ns = Namespace::dsdt(&blocks.dsdt[..size]).map_err(|_| "DSDT namespace")?;
     let sleep = SleepState::from_fadt(fadt, &ns).map_err(|_| "FADT/DSDT sleep admission")?;
-    tables.lid = ns.lid().ok().flatten();
     use core::fmt::Write;
     let mut serial = crate::drivers::serial::Serial::emergency();
     let _ = writeln!(
@@ -137,6 +141,14 @@ pub(crate) fn discover<'a>(
     // Describe the first unresolved boundary on the physical laptop.
     // The dry run has no hardware bindings or persistent stores.
     if &blocks.dsdt[10..24] == b"HPQOEM161C    " {
+        tables.elitebook = EliteBookPower::discover(
+            fadt,
+            &blocks.dsdt[..size],
+            &ns,
+            &physical,
+            &catalog,
+            retained,
+        );
         if let Err(aml::Error::Unbound(name)) = ns.check_s3() {
             let _ = writeln!(
                 serial,
@@ -146,6 +158,7 @@ pub(crate) fn discover<'a>(
             );
         }
     }
+    tables.lid = ns.lid().ok().flatten();
     if !candidate || ns.sleep_types(3) != Some([1, 1]) {
         return Ok((sleep, None));
     }

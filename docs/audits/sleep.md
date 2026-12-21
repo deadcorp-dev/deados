@@ -137,12 +137,12 @@ the attempt is cancelled. Only a successful handoff through the firmware
 waking vector commits the method stores. Unsupported hardware requests,
 notifications and mutex operations fail without side effects.
 
-The following focused check uses a local copy of the binary F.22 DSDT.
-No HP firmware is distributed with the test.
+The following focused check uses local copies of the binary F.22 DSDT
+and FACP in the same directory. No HP firmware is distributed with the test.
 
 ```powershell
 $env:DEADOS_HP_DSDT = (Resolve-Path target/power/DSDT).Path
-cargo test --lib --locked --offline --target x86_64-pc-windows-msvc -p deados-kernel power::aml -- --include-ignored
+cargo test --lib --locked --offline --target x86_64-pc-windows-msvc -p deados-kernel power:: -- --include-ignored
 ```
 
 The captured table returned S3 types 5/5, S5 types 7/7 and both lid
@@ -150,10 +150,17 @@ states. Both HP hooks stopped on a write to `SLPT` without bindings.
 The field occupies bits 0 through 3 in the HPDF SystemMemory region
 and requests the global lock with preservation of other bits. A host
 model supplied a cached OS selection, two CPUs, fixed AC and lid state,
-and simulated scoped services. The actual root methods completed both
-paths. Checks covered POST values, SMI arguments, traps, notifications
-and mutex release. The model performs no physical I/O. It does not test
-HP firmware side effects, thermal recovery or device power transitions.
+and simulated platform services. Both root methods completed with
+the captured EC0 methods, including BTDR, ITLB and PWUP. Checks
+covered POST values, SMI arguments, traps, notifications, mutex
+release, preservation of adjacent bits and low-battery thresholds
+20 and 15. The model performs no physical I/O. It does not test HP
+firmware side effects, thermal recovery or device power transitions.
+
+The live [EC0 power monitor](battery.md#f22-firmware-power-data)
+uses the same interpreter for read-only GACS and GBAP queries.
+The Global Lock protects the HPDF snapshot. The monitor never
+binds the writes required by the HP sleep hooks.
 
 For QEMU, build the opt-in image above and run
 
@@ -167,10 +174,10 @@ stored by `_PTS`. The second substitutes an unbound store and requires
 S0 fallback.
 
 The isolated release build passed PE checks and excluded concurrent
-D3D11 changes. The tested `DeadOS-AML.iso` SHA-256 was
-`B2F1A5FA09DBB9A213D61347196A4E4210EED2275B6474CEB9295ED7AB810A8B`.
-The Windows x64 workspace suite passed 892 tests with 16 ignored.
-The focused run including the local F.22 table passed all 10 AML tests.
+D3D11 changes. The tested `DeadOS-EC-Power.iso` SHA-256 was
+`E93B0A560EA211D4FF7BBFA54FEEA509825B898862151542B13977AEEFDE5784`.
+The Windows x64 workspace suite passed 896 tests with 17 ignored.
+The focused run including both local F.22 tables passed all 26 power tests.
 
 Each two-CPU KVM guest completed two cycles and a clean shutdown.
 The injected method pair and the unchanged SeaBIOS profile reached

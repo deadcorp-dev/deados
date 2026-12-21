@@ -136,13 +136,17 @@ source. A crossed-out battery indicates empty slots. The gauge shows
 a bolt while charging and a plug on AC when idle. On systems without
 a recognized battery provider the icon stays hidden.
 
-The monitor reads the adapter and presence bits directly. It can read
-capacity and charging state for one installed pack when the controller
-already selects it. It never writes the pack selector, runs AML methods,
-programs charge limits or changes ACPI mode. The fixed-button driver
-separately requests ACPI mode on supported systems. Two packs or a mismatched
-selector leave battery status unknown. Time estimates, dock power
-overrides and automated low-battery actions are unsupported.
+When the F.22 firmware memory layout matches, the monitor evaluates
+the captured EC0 methods for adapter and battery presence. It reads
+HP's AC override under the ACPI Global Lock. If the lock is busy or
+ACPI mode is unavailable, the sample is unknown until a later poll.
+On a recognized EC0 without that firmware layout the monitor uses
+the controller bits directly. The fixed-button driver handles ACPI mode.
+
+Capacity and charging state require one installed pack already selected
+by the controller. Two packs or a mismatched selector leave battery
+status unknown. The monitor never writes the selector or charge limits.
+Time estimates and automatic low-battery actions are unsupported.
 
 See [power verification](audits/battery.md) and ACPI 6.6 sections
 [10](https://uefi.org/specs/ACPI/6.6/10_Power_Source_and_Power_Meter_Devices.html)
