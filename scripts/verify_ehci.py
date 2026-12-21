@@ -1,4 +1,4 @@
-"""Check read-only EHCI storage on disposable disks with no PS/2 input."""
+"""Check EHCI storage, wheel input and standby devices without PS/2 input."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from verify_xhci import ROOT, guest, storage_fixture
+from verify_xhci import ROOT, check_wheel, guest, storage_fixture
 
 
 def devices(disk):
@@ -63,7 +63,8 @@ def desktop(folder, disk, kvm):
             data = ""
             while time.monotonic() < deadline:
                 data = log.read_text(errors="replace") if log.exists() else ""
-                if vm.poll() is not None or "panic" in data or "EHCI hotplug stopped" in data:
+                if (vm.poll() is not None or "panic" in data or "EHCI hotplug stopped" in data
+                        or "EHCI standby failed" in data):
                     break
                 match = re.compile(pattern).search(data, offset)
                 if match:
@@ -76,49 +77,77 @@ def desktop(folder, disk, kvm):
             vm.stdin.flush()
             time.sleep(delay)
 
+        def shown(process):
+            window = wait(r"window geometry hwnd=(\d+) rect=[^ ]+ parent=0 ", process.end())
+            wait(rf"window show role=\d+ hwnd={window.group(1)} ", window.end())
+            time.sleep(0.5)
+            return process.group(1)
+
+        def open_run(offset):
+            send("sendkey meta_l-r 85", 1)
+            run = wait(r"desktop PE role=1 pid=(\d+) ", offset)
+            shown(run)
+            return run
+
+        def launch(path, offset):
+            run = open_run(offset)
+            keys = {":": "shift-semicolon", "\\": "backslash", ".": "dot", " ": "spc"}
+            for c in path:
+                send(f"sendkey {keys.get(c, c)} 85", 0.28)
+            send("sendkey ret 80", 1)
+            return shown(wait(r"desktop PE role=[24] pid=(\d+) ", run.end()))
+
         try:
             wait("EHCI devices=3 keyboard=true mouse=true")
+            wait("EHCI mouse ready addr=2 wheel=true")
             wait("disk D: format=Fat16 sectors=14336 mounted=true writable=false partition=true")
-            wait("compositor present pid=")
-            time.sleep(1)
-            send("sendkey meta_l-r 85", 1)
-            run = wait("desktop PE role=1 ")
-            keys = {":": "shift-semicolon", "\\": "backslash", ".": "dot"}
-            for c in r"d:\usbtest.exe":
-                send(f"sendkey {keys.get(c, c)} 60")
-            send("sendkey ret 80", 1)
-            pid = wait(r"desktop PE role=[24] pid=(\d+) ", run.end()).group(1)
+            desktop_ready = wait("compositor present pid=")
+            # Fill the three free ports. Removing the first waiting keyboard
+            # must not leave a stale address ahead of the actual replacement.
+            offset = desktop_ready.end()
+            for port, kind, name in [(3, "kbd", "unused"), (5, "kbd", "spare"), (6, "mouse", "wheel")]:
+                send(f"device_add usb-{kind},id={name},bus=hc.0,port={port}")
+                offset = wait("EHCI attached generation=", offset).end()
+            send("device_del unused")
+            wait("EHCI detached mask=0x8", offset)
+            send("device_del keyboard")
+            wait("EHCI keyboard ready addr=5", offset)
+            send("device_del pointer")
+            ready = wait("EHCI mouse ready addr=6 wheel=true", offset)
+            pid = launch(r"notepad.exe d:\readme.txt", ready.end())
+            # The top-level show precedes the edit control's first paint.
+            # Allow the document loaded from USB to reach the compositor.
+            time.sleep(2)
+            check_wheel(folder, "ehci", lambda name: send(f"screendump {name}.ppm", 0.5),
+                        lambda delta: send(f"mouse_move 0 0 {delta}", 1))
+            send("sendkey alt-f4 80")
+            closed = wait(f"desktop process exited pid={pid} status=0 mappings_retired=true")
+            print("Passed EHCI spare keyboard and mouse takeover", flush=True)
+            pid = launch(r"d:\usbtest.exe", closed.end())
             send("sendkey alt-f4 80")
             wait(f"desktop process exited pid={pid} status=0 mappings_retired=true")
             send("device_del storage")
             removed = wait(r"USB storage removed slot=\d+ letters=0x1")
             # Keyboard and mouse share the controller with the removed disk.
-            send("sendkey meta_l-r 85", 1)
-            pid = wait(r"desktop PE role=1 pid=(\d+) ", removed.end()).group(1)
+            pid = open_run(removed.end()).group(1)
             for x, y in [(-75, 75), (-75, 75), (-4, 7)]:
                 send(f"mouse_move {x} {y}")
             send("mouse_button 1")
             send("mouse_button 0")
             wait(f"desktop process exited pid={pid} status=0 mappings_retired=true")
-            send("device_del keyboard")
-            send("device_del pointer")
-            wait("EHCI detached mask=0x1", removed.end())
-            wait("EHCI detached mask=0x2", removed.end())
+            send("device_del spare")
+            send("device_del wheel")
+            wait("EHCI detached mask=0x10", removed.end())
+            wait("EHCI detached mask=0x20", removed.end())
             send("device_add usb-kbd,id=k2,bus=hc.0,port=1", 0.02)
             send("device_add usb-mouse,id=m2,bus=hc.0,port=2", 0.02)
             send("device_add usb-storage,id=replacement,drive=other,bus=hc.0,port=4")
             wait(r"EHCI attached generation=\d+ keyboard=true mouse=true", removed.end())
             mounted = wait("disk D: format=Fat16 sectors=14336 mounted=true writable=false partition=false", removed.end())
-            send("sendkey meta_l-r 85", 1)
-            run = wait("desktop PE role=1 ", mounted.end())
-            for c in r"d:\newtest.exe":
-                send(f"sendkey {keys.get(c, c)} 60")
-            send("sendkey ret 80", 1)
-            pid = wait(r"desktop PE role=[24] pid=(\d+) ", run.end()).group(1)
+            pid = launch(r"d:\newtest.exe", mounted.end())
             send("sendkey alt-f4 80")
             closed = wait(f"desktop process exited pid={pid} status=0 mappings_retired=true")
-            send("sendkey meta_l-r 85", 1)
-            pid = wait(r"desktop PE role=1 pid=(\d+) ", closed.end()).group(1)
+            pid = open_run(closed.end()).group(1)
             # Pointer stayed on Cancel when the previous mouse disconnected.
             send("mouse_button 1")
             send("mouse_button 0")

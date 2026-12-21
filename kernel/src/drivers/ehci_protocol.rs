@@ -35,10 +35,14 @@ pub fn subtree(ports: &[Option<Port>; 32], source: Port) -> u32 {
     mask
 }
 
-pub fn bar_bytes(device: u16, subsystem: u32, enabled: bool) -> Option<u64> {
+pub fn enabled(command: &str) -> bool {
+    !command.split_ascii_whitespace().any(|v| v == "no-ehci-usb")
+}
+
+pub fn bar_bytes(device: u16, subsystem: u32) -> Option<u64> {
     match (device, subsystem) {
         (0x24cd, 0x1100_1af4) => Some(4096),
-        (0x1c26 | 0x1c2d, 0x161c_103c) if enabled => Some(1024),
+        (0x1c26 | 0x1c2d, 0x161c_103c) => Some(1024),
         _ => None,
     }
 }
@@ -234,11 +238,14 @@ mod tests {
 
     #[test]
     fn supported_profiles_only() {
-        assert_eq!(bar_bytes(0x24cd, 0x11001af4, false), Some(4096));
+        assert!(enabled(""));
+        assert!(enabled("verbose-boot"));
+        assert!(!enabled("verbose-boot no-ehci-usb"));
+        assert!(!enabled("no-ehci-usb ehci-usb"));
+        assert_eq!(bar_bytes(0x24cd, 0x11001af4), Some(4096));
         for id in [0x1c26, 0x1c2d] {
-            assert_eq!(bar_bytes(id, 0x161c103c, false), None);
-            assert_eq!(bar_bytes(id, 0x161c103c, true), Some(1024));
-            assert_eq!(bar_bytes(id, 0, true), None);
+            assert_eq!(bar_bytes(id, 0x161c103c), Some(1024));
+            assert_eq!(bar_bytes(id, 0), None);
         }
         assert_eq!(legacy_offset(0x6800), Ok(Some(0x68)));
         assert_eq!(legacy_offset(0), Ok(None));

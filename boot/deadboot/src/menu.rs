@@ -17,6 +17,7 @@ pub enum Key {
     Enter,
     Write,
     Ehci,
+    NoEhci,
 }
 
 struct Screen(Framebuffer);
@@ -103,7 +104,7 @@ pub unsafe fn choose<'a>(
     screen.rect(x, y + 30, 512, 2, BLUE);
     screen.rect(x, y + 248, 512, 2, BLUE);
     screen.text(x, y + 266, "Up/Down  Select    Enter  Boot", DIM);
-    screen.text(x + 408, y + 266, "[E] EHCI USB", TEXT);
+    screen.text(x + 408, y + 266, "[N] No EHCI", TEXT);
     let mut redraw = true;
     let command = loop {
         if redraw {
@@ -135,6 +136,7 @@ pub unsafe fn choose<'a>(
                 Key::Enter => break options[selected].1,
                 Key::Write => break options[4].1,
                 Key::Ehci => break "verbose-boot ehci-usb",
+                Key::NoEhci => break "verbose-boot no-ehci-usb",
                 Key::Up => selected = (selected + options.len() - 1) % options.len(),
                 Key::Down => selected = (selected + 1) % options.len(),
             }

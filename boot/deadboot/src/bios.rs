@@ -249,6 +249,7 @@ fn key() -> Option<menu::Key> {
     match (code >> 8, code as u8) {
         (_, 13) => Some(menu::Key::Enter),
         (_, 69 | 101) => Some(menu::Key::Ehci),
+        (_, 78 | 110) => Some(menu::Key::NoEhci),
         (_, 87 | 119) => Some(menu::Key::Write),
         (72, _) => Some(menu::Key::Up),
         (80, _) => Some(menu::Key::Down),

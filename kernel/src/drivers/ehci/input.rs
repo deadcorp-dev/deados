@@ -3,6 +3,42 @@
 use super::*;
 use deados_kernel::drivers::input::{Channel, Event};
 
+// Keep only the selected interfaces. A receiver can be running its
+// keyboard while its mouse waits for the current pointer to disconnect.
+#[derive(Clone, Copy)]
+pub(super) struct Standby {
+    dev: Device,
+    configuration: Option<u8>,
+    waiting: [Option<usb::HidEndpoint>; 2],
+    report_bytes: u16,
+}
+
+impl Standby {
+    pub(super) fn new(dev: Device, config: &usb::Configuration) -> Option<Self> {
+        let plan = config.hid_plan(dev.route.speed, [true; 2])?;
+        let mut waiting = [None; 2];
+        for entry in &plan.endpoints[..plan.count] {
+            if let Some(i) = entry.channel {
+                waiting[i] = Some(*entry);
+            }
+        }
+        let report_bytes = waiting[1]
+            .and_then(|mouse| {
+                config.interfaces[..config.count]
+                    .iter()
+                    .find(|i| i.number == mouse.interface)
+            })
+            .and_then(|i| i.report_bytes)
+            .unwrap_or(0);
+        Some(Self {
+            dev,
+            configuration: Some(config.value),
+            waiting,
+            report_bytes,
+        })
+    }
+}
+
 pub(super) struct Stream {
     root: u64,
     pub(super) address: u8,
@@ -12,10 +48,16 @@ pub(super) struct Stream {
     stride: usize,
     bytes: usize,
     active: usize,
+    report: Option<hid::MouseReport>,
 }
 
 impl Stream {
-    pub(super) fn new(dev: Device, entry: usb::HidEndpoint, index: usize) -> Self {
+    fn new(
+        dev: Device,
+        entry: usb::HidEndpoint,
+        index: usize,
+        report: Option<hid::MouseReport>,
+    ) -> Self {
         let ep = entry.endpoint;
         let head = INPUT + index * 256;
         let (stride, masks) = dev.route.period(entry.interval, index);
@@ -28,6 +70,7 @@ impl Stream {
             stride,
             bytes: usize::from(ep.packet),
             active: head + 64,
+            report,
         }
     }
     fn tail(&self) -> usize {
@@ -62,7 +105,126 @@ impl Stream {
 }
 
 impl Controller {
+    fn probe_mouse(
+        &self,
+        dev: Device,
+        entry: usb::HidEndpoint,
+        len: u16,
+    ) -> Result<Option<hid::MouseReport>> {
+        let mut bytes = [0; 256];
+        let packet = usize::from(entry.endpoint.packet);
+        if packet < 4 || !(1..=bytes.len()).contains(&usize::from(len)) {
+            return Ok(None);
+        }
+        let [lo, hi] = len.to_le_bytes();
+        let data = &mut bytes[..usize::from(len)];
+        let request = [0x81, 6, 0, 0x22, entry.interface, 0, lo, hi];
+        if self.try_control(dev, request, data)? != Some(data.len()) {
+            return Ok(None);
+        }
+        Ok(hid::MouseReport::parse(data, packet))
+    }
+
+    pub(super) fn claim_input(&mut self, mut candidate: Standby) -> Result<()> {
+        let dev = candidate.dev;
+        let mut ready = [None, None];
+        for (i, pending) in candidate.waiting.iter_mut().enumerate() {
+            if self.streams[i].is_some() {
+                continue;
+            }
+            let Some(entry) = pending.take() else {
+                continue;
+            };
+            // SET_CONFIGURATION resets all endpoint toggles. Issue it only
+            // once, even when the second interface is promoted much later.
+            if let Some(value) = candidate.configuration.take() {
+                self.control(dev, [0, 9, value, 0, 0, 0, 0, 0], &mut [])?;
+            }
+            let report = if i == 1 {
+                self.probe_mouse(dev, entry, candidate.report_bytes)?
+            } else {
+                None
+            };
+            let protocol = u8::from(report.is_some());
+            self.control(
+                dev,
+                [0x21, 11, protocol, 0, entry.interface, 0, 0, 0],
+                &mut [],
+            )?;
+            ready[i] = Some(Stream::new(dev, entry, i, report));
+        }
+        // Publish the new streams only after all interface requests succeeded.
+        // The schedule builder initializes their DMA after stopping the list.
+        for (i, stream) in ready.into_iter().enumerate() {
+            if let Some(stream) = stream {
+                let address = dev.address;
+                if i == 0 {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: EHCI keyboard ready addr={address}"
+                    );
+                } else {
+                    let wheel = stream.report.is_some();
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: EHCI mouse ready addr={address} wheel={wheel}"
+                    );
+                }
+                self.streams[i] = Some(stream);
+            }
+        }
+        if candidate.waiting.iter().any(Option::is_some) {
+            self.standby[usize::from(dev.address - 1)] = Some(candidate);
+        }
+        Ok(())
+    }
+
+    pub(super) fn promote(&mut self) {
+        for slot in 0..self.standby.len() {
+            if self.async_failed.get() || self.streams.iter().all(Option::is_some) {
+                break;
+            }
+            let Some(candidate) = self.standby[slot] else {
+                continue;
+            };
+            if !(0..2).any(|i| self.streams[i].is_none() && candidate.waiting[i].is_some()) {
+                continue;
+            }
+            self.standby[slot] = None;
+            if self.read(candidate.dev.root) & 0x2017 != 5 {
+                continue;
+            }
+            if let Err(reason) = self.claim_input(candidate) {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: EHCI standby failed addr={} {reason}",
+                    candidate.dev.address
+                );
+            }
+        }
+    }
+
+    pub(crate) fn has_wheel(&self) -> bool {
+        self.streams[1].as_ref().is_some_and(|s| s.report.is_some())
+    }
+
     pub(super) fn periodic(&mut self) -> Result<()> {
+        if let Err(reason) = self.relink() {
+            // Schedule ownership is uncertain. Keep the DMA pinned and
+            // never poll or rearm a possibly stale descriptor after timeout.
+            self.hot.failed = true;
+            for (i, stream) in self.streams.iter_mut().enumerate() {
+                if stream.take().is_some() {
+                    self.hot.lost |= 1 << i;
+                }
+            }
+            self.keyboard = hid::Keyboard::default();
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    fn relink(&mut self) -> Result<()> {
         if self.read(0) & PERIODIC != 0 {
             self.write(0, RUN);
             if !self.wait(100, || self.read(4) & (1 << 14) == 0) {
@@ -106,6 +268,14 @@ impl Controller {
     }
     fn lost(&mut self, i: usize) -> Event {
         self.streams[i] = None;
+        if !self.hot.failed && !self.async_failed.get() && self.read(4) & (HALT | HSE) == 0 {
+            self.promote();
+            if let Err(reason) = self.periodic() {
+                // This call reports the original channel loss below.
+                self.hot.lost &= !(1 << i);
+                let _ = writeln!(Serial::emergency(), "deados: EHCI hotplug stopped {reason}");
+            }
+        }
         if i == 0 {
             self.keyboard = hid::Keyboard::default();
             Event::Lost(Channel::Keyboard)
@@ -131,7 +301,10 @@ impl Controller {
             let Some(s) = self.streams[i].as_mut() else {
                 continue;
             };
-            if self.regs.read(self.op + s.root) & 0x2015 != 5
+            // Hub enumeration can fail after selecting a channel but
+            // before its new queue has been linked.
+            if !s.queued
+                || self.regs.read(self.op + s.root) & 0x2017 != 5
                 || self.regs.read(self.op + 4) & (HALT | HSE) != 0
             {
                 return Some(self.lost(i));
@@ -152,7 +325,8 @@ impl Controller {
                 }
             } else {
                 return Some(
-                    hid::mouse(&data[..size], None).map_or_else(|| self.lost(i), Event::Pointer),
+                    hid::mouse(&data[..size], s.report)
+                        .map_or_else(|| self.lost(i), Event::Pointer),
                 );
             }
         }

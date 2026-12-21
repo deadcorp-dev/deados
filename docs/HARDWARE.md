@@ -25,7 +25,8 @@ The standard image starts in verbose mode after five seconds. **Up** and
 **Down** pause automatic startup and wrap through the menu. Press
 **Enter** to start the highlighted row. The firmware mode is selected
 automatically. Change resolution in [Display Properties](#desktop-display).
-On the menu, **E** starts verbose boot with [experimental EHCI USB](#experimental-ehci-usb).
+Press **N** for a verbose boot without [EHCI USB](#ehci-usb) if USB
+handoff causes problems. This setting lasts one boot.
 **W boots immediately** with experimental
 [USB FAT32 writes](#experimental-usb-fat32-writes) enabled for every eligible
 drive in the session. Use only disposable test disks with the write option.
@@ -84,14 +85,16 @@ a user data partition, configure dual boot or register UEFI boot variables.
 
 ## USB enumeration, hubs and boot input
 
-### Experimental EHCI USB
+### EHCI USB
 
 The `usbehci` service can own two EHCI functions (class `0c0320`) with
-32-bit non-prefetchable BAR0. The QEMU `usb-ehci` profile (`8086:24cd`,
-subsystem `1af4:1100`) starts automatically. On the HP EliteBook 8460p
-(`8086:1c26` and `8086:1c2d`, subsystem `103c:161c`), press **E** at
-the boot menu to try `verbose-boot ehci-usb`. Ordinary startup leaves
-those controllers alone. Firmware still handles input in the boot menu.
+32-bit non-prefetchable BAR0. Normal startup enables the QEMU `usb-ehci`
+profile (`8086:24cd`, subsystem `1af4:1100`) and both HP EliteBook 8460p
+controllers (`8086:1c26` and `8086:1c2d`, subsystem `103c:161c`).
+Firmware handles input in the boot menu. **N** selects
+`verbose-boot no-ehci-usb` and skips EHCI ownership on both profiles.
+Use PS/2 or xHCI input for that session. The previous **E** shortcut
+still starts verbose boot with EHCI enabled.
 
 Each controller polls one boot keyboard and one relative boot mouse.
 The driver accepts high-speed root devices and follows up to two
@@ -109,8 +112,17 @@ one port at a time. Unplugging a hub retires its children. The driver
 stops the periodic schedule before relinking queues and preserves the
 data toggle of each remaining HID endpoint.
 
-There is no companion controller, standby device promotion or wheel support
-on this path. An ambiguous reset or address failure stops further hot-plug
+Extra boot keyboards and mice wait on the same controller. Losing an
+active channel promotes the first eligible spare in USB address order.
+The other channel keeps its data toggle, including when both interfaces
+share a receiver. A removed hub's entire branch leaves the candidate
+list before promotion. A failed interface is retired until reconnection.
+
+Mouse input uses the same [HID report layouts](#xhci-input) as xHCI.
+The driver enables vertical scrolling only for a recognized report
+descriptor. A short, stalled or unsupported descriptor falls back to
+boot mouse motion and buttons. There is no companion controller support.
+An ambiguous reset or address failure stops further hot-plug
 enumeration on the affected controller. Physical controller takeover and
 hub transfers still need [hardware verification](audits/ehci.md).
 
@@ -129,7 +141,7 @@ With the legacy USB capability present, the driver requests OS ownership
 and waits up to one second for BIOS release before changing legacy interrupt
 enables or resetting the controller. A timeout cancels the request. The
 driver leaves firmware port routing intact. On Intel systems, use a direct
-port routed to xHCI by firmware. Ports routed to EHCI require the separate EHCI profile.
+port routed to xHCI by firmware. Ports routed to EHCI require a supported [EHCI controller](#ehci-usb).
 
 The driver polls the event ring on the boot processor, allows connections
 to stabilize, resets USB 2 ports and waits for USB 3 links. It addresses
@@ -261,9 +273,8 @@ supported high-speed hubs. Each EHCI controller can address two storage
 devices. The driver accepts one default SCSI transparent Bulk-Only Transport
 interface (08/06/50), with one 512-byte bulk endpoint in each direction.
 Only LUN 0, 512-byte logical sectors and READ CAPACITY(10) are supported.
-Ordinary images keep EHCI storage read-only. Private dev-lab images
-also enable the EliteBook EHCI controllers when the operator chooses
-the experimental W boot entry. This entry permits FAT32 writes on
+Ordinary images keep EHCI storage read-only. On private dev-lab images
+the experimental W boot entry permits FAT32 writes on
 eligible test disks. It applies the same write protection, sync probe
 and partition limits as xHCI. EHCI transfers at most 32 sectors in a
 single WRITE(10), checks command status and never retries a failed write.

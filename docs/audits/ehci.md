@@ -1,6 +1,6 @@
 # EHCI input and read-only storage verification
 
-See [hardware limits](../HARDWARE.md#experimental-ehci-usb) and the
+See [hardware limits](../HARDWARE.md#ehci-usb) and the
 [DeadBoot test prerequisites](deadboot.md#verification).
 
 ## Guest checks
@@ -13,15 +13,17 @@ python3 scripts/verify_deadboot.py path/to/boot.iso --ehci --kvm \
   --code path/to/OVMF_CODE_4M.fd --vars path/to/OVMF_VARS_4M.fd
 ```
 
-The 0.1.471 development build passed the following tests on Q35 with KVM,
-1 GiB RAM, two virtual CPUs, standard VGA and no i8042. Each case booted the
-same optical image. No host USB devices or writable data disks were attached.
+The 0.1.626 development build passed the following tests on Q35 with KVM,
+1 GiB RAM, two virtual CPUs and standard VGA. Only the fallback case
+enabled i8042. Each case booted the same optical image. No host USB devices
+or writable data disks were attached.
 
 | Case | Observation | BIOS | UEFI |
 | --- | --- | --- | --- |
 | One controller | Automatic startup reported both USB channels. Windows+R opened Run and clicking Cancel retired the process and its mappings. | Pass | Pass |
 | Two controllers | E selected `verbose-boot ehci-usb`. The first controller reported only a keyboard and the second only a mouse. Both operated Run. | Pass | Pass |
 | Checkpoint | Both channels present. The driver halted the controller and verified PCI bus mastering was disabled before debug exit 33. | Pass | Pass |
+| Fallback | N selected `verbose-boot no-ehci-usb`. The EHCI function stayed unclaimed. PS/2 input opened Run and Escape closed it. | Pass | Pass |
 
 A screenshot check also showed Run opening and closing at 1024 by 768.
 The earlier input build passed the ten standard xHCI BIOS and UEFI boot
@@ -30,7 +32,7 @@ the schedule enabled on UEFI. Two of three additional boots reproduced
 the warning before kernel entry with QEMU diagnostics and COM1 captured
 in order. All three reached the compositor.
 
-## Storage checks
+## Standby, wheel and storage checks
 
 After building the kernel and user programs, run
 `python3 scripts/verify_ehci.py --kvm` on the ISO build host.
@@ -44,6 +46,14 @@ a stale disk handle returned absent after eject. The controller halted and
 reported bus mastering disabled before debug exit.
 
 The desktop guest mounted the 14,336-sector FAT16 partition read-only as D.
+With the initial keyboard and mouse active, it attached two additional
+keyboards and another wheel mouse. After removing the first spare and
+both originals, the remaining keyboard launched Notepad on `D:\README.TXT`.
+Screen captures showed a three-row scroll and an exact return to the
+starting text. Before wheel support the same document remained at the top.
+The new mouse used report protocol under
+[HID 1.11 sections 6.2.2 and 7.2.6](https://www.usb.org/sites/default/files/hid1_11.pdf).
+
 Windows+R launched `D:\USBTEST.EXE`, a copy of Winver. The process exited
 and released its mappings. Removing the virtual disk withdrew its letter.
 The same controller still accepted Windows+R and a mouse click on Cancel.
@@ -62,7 +72,7 @@ storage digest, root, hub and replacement-disk checks.
 
 ## Host checks and coverage gaps
 
-The workspace library run on x86-64 Windows passed 534 tests with 15
+The workspace library run on x86-64 Windows passed 825 tests with 15
 ignored. EHCI tests cover profile gating, malformed capability pointers,
 firmware timeout and release, nested translator addressing, interrupt
 timing masks and invalid transfer completions.
@@ -96,8 +106,8 @@ the operation of the EliteBook's hubs.
 
 ## Physical check still pending
 
-On the HP EliteBook 8460p, connect input devices before startup. Press
-**E** in the main menu. If COM1 is available, check for both Intel
+On the HP EliteBook 8460p, connect input devices before normal startup.
+If COM1 is available, check for both Intel
 controllers and the expected device path on the controller carrying the
 external hub. USB addresses can vary.
 
@@ -111,6 +121,7 @@ external hub. USB addresses can vary.
 Use the external keyboard to open Run, type and release keys, then close
 the dialog with the mouse. Check the reported storage capacity and open
 a known file on a supported volume. Eject before disconnecting. Reconnect
-the keyboard and check that it accepts input again. Ordinary startup skips
-EHCI takeover on this laptop. The internal keyboard alone cannot establish
-USB input support.
+the keyboard and check that it accepts input again. Test vertical wheel
+scrolling and remove the active mouse with a second mouse attached.
+For recovery, press **N** at the next boot to skip EHCI. The internal
+keyboard alone cannot establish USB input support.

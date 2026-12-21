@@ -127,6 +127,7 @@ impl<'a> Firmware<'a> {
         match (key.scan, key.ch) {
             (_, 13) => Some(menu::Key::Enter),
             (_, 69 | 101) => Some(menu::Key::Ehci),
+            (_, 78 | 110) => Some(menu::Key::NoEhci),
             (_, 87 | 119) => Some(menu::Key::Write),
             (1, _) => Some(menu::Key::Up),
             (2, _) => Some(menu::Key::Down),

@@ -116,16 +116,8 @@ impl Controller {
                     self.hot.generation,
                 ));
             }
-        } else if let Some(plan) =
-            config.hid_plan(route.speed, self.streams.each_ref().map(Option::is_none))
-        {
-            self.control(dev, set, &mut [])?;
-            for entry in &plan.endpoints[..plan.count] {
-                if let Some(i) = entry.channel {
-                    self.control(dev, [0x21, 11, 0, 0, entry.interface, 0, 0, 0], &mut [])?;
-                    self.streams[i] = Some(input::Stream::new(dev, *entry, i));
-                }
-            }
+        } else if let Some(candidate) = input::Standby::new(dev, &config) {
+            self.claim_input(candidate)?;
         }
         Ok(())
     }

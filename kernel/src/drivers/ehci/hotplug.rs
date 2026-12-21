@@ -23,7 +23,7 @@ pub(super) struct Topology {
     hub_port: u8,
     pending: Option<(Port, u64, Stage)>,
     rescan: bool,
-    failed: bool,
+    pub(super) failed: bool,
 }
 
 impl Controller {
@@ -200,6 +200,7 @@ impl Controller {
             if mask & (1 << i) != 0 {
                 self.hot.ports[i] = None;
                 self.hot.hubs[i] = None;
+                self.standby[i] = None;
             }
         }
         for d in &mut self.drives {
@@ -216,7 +217,9 @@ impl Controller {
                 }
             }
         }
+        // Exclude the entire retired subtree before considering spares.
         // No removed QH may still be linked when an address is reused.
+        self.promote();
         self.periodic()?;
         let _ = writeln!(Serial::emergency(), "deados: EHCI detached mask={mask:#x}");
         Ok(())

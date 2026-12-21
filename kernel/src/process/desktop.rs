@@ -3518,7 +3518,8 @@ impl World {
         let mouse = ps2.is_some_and(|c| c.channels().1)
             || usb.as_ref().is_some_and(|c| c.channels().1)
             || self.devices.ehci.iter().flatten().any(|(_, hc)| hc.controller().channels().1);
-        let wheel = ps2.is_some_and(|c| c.has_wheel()) || usb.is_some_and(|c| c.has_wheel());
+        let wheel = ps2.is_some_and(|c| c.has_wheel()) || usb.is_some_and(|c| c.has_wheel())
+            || self.devices.ehci.iter().flatten().any(|(_, hc)| hc.controller().has_wheel());
         u64::from(mouse) | (u64::from(wheel) << 1)
     }
 

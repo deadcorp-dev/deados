@@ -4,6 +4,7 @@ mod enumerate;
 mod hotplug;
 mod input;
 mod storage;
+pub(crate) use deados_kernel::drivers::ehci_protocol::enabled;
 pub(crate) use storage::{DRIVES, Host, UsbDisk};
 pub(crate) const HOSTS: usize = 2;
 
@@ -145,10 +146,11 @@ pub(crate) struct Controller {
     async_failed: Cell<bool>,
     drives: [Option<storage::Drive>; DRIVES],
     streams: [Option<input::Stream>; 2],
+    standby: [Option<input::Standby>; 32],
     keyboard: hid::Keyboard,
 }
 
-pub(crate) fn bar_bytes(record: pci::Record, pci: Function, enabled: bool) -> Option<u64> {
+pub(crate) fn bar_bytes(record: pci::Record, pci: Function) -> Option<u64> {
     if (record.class, record.subclass, record.interface) != (0x0c, 3, 0x20)
         || record.vendor != 0x8086
         || record.header != 0
@@ -156,7 +158,7 @@ pub(crate) fn bar_bytes(record: pci::Record, pci: Function, enabled: bool) -> Op
     {
         return None;
     }
-    wire::bar_bytes(record.device_id, pci.read(0x2c), enabled)
+    wire::bar_bytes(record.device_id, pci.read(0x2c))
 }
 
 impl Controller {
@@ -216,6 +218,7 @@ impl Controller {
             async_failed: Cell::new(false),
             drives: [None; DRIVES],
             streams: [None, None],
+            standby: [None; 32],
             keyboard: hid::Keyboard::default(),
         };
         if let Err(e) = hc.initialize(ports, caps) {
@@ -329,6 +332,20 @@ impl Controller {
     }
 
     fn control(&self, dev: Device, setup: [u8; 8], data: &mut [u8]) -> Result<()> {
+        match self.try_control(dev, setup, data)? {
+            Some(n) if n == data.len() => Ok(()),
+            // BOT 3.2 allows a single-LUN device to STALL GET_MAX_LUN.
+            None if matches!(setup, [0xa1, 0xfe, 0, 0, _, 0, 1, 0]) => {
+                data[0] = 0;
+                Ok(())
+            }
+            _ => Err("EHCI control transfer"),
+        }
+    }
+
+    // Only a device STALL may be handled by the caller as an unsupported
+    // optional request. Keep transfer faults and timeouts distinct.
+    fn try_control(&self, dev: Device, setup: [u8; 8], data: &mut [u8]) -> Result<Option<usize>> {
         if self.async_failed.get() {
             return Err("EHCI control offline");
         }
@@ -372,18 +389,19 @@ impl Controller {
             SETUP_TD,
         );
         self.submit(CONTROL, STATUS_TD, 500)?;
-        // BOT 3.2 allows a single-LUN device to STALL GET_MAX_LUN.
-        if matches!(setup, [0xa1, 0xfe, 0, 0, _, 0, 1, 0]) && wire::stalled(d.read(CONTROL + 24)) {
-            data[0] = 0;
-            return Ok(());
+        if wire::stalled(d.read(CONTROL + 24)) {
+            return Ok(None);
         }
         if wire::transferred(8, d.read(SETUP_TD + 8)) != Some(8)
             || wire::transferred(0, d.read(STATUS_TD + 8)) != Some(0)
-            || (len != 0 && wire::transferred(len, d.read(DATA_TD + 8)) != Some(len))
         {
             return Err("EHCI control transfer");
         }
-        d.copy(DATA, data);
-        Ok(())
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        let actual = wire::transferred(len, d.read(DATA_TD + 8)).ok_or("EHCI control data")?;
+        d.copy(DATA, &mut data[..actual]);
+        Ok(Some(actual))
     }
 }

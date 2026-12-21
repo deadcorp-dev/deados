@@ -239,7 +239,7 @@ impl Devices {
         };
         let mut usb = None;
         let mut ehci = [const { None }; ehci::HOSTS];
-        let ehci_usb = boot.command().split_ascii_whitespace().any(|v| v == "ehci-usb");
+        let ehci_usb = ehci::enabled(boot.command());
         let mut audio = None;
         let mut networks = [const { None }; deados_abi::NETWORK_LIMIT];
         let mut wlan = deados_abi::WlanInventoryV2::default();
@@ -381,8 +381,8 @@ impl Devices {
                 report(&manager, id);
                 continue;
             }
-            if let Some(index) = ehci.iter().position(Option::is_none)
-                && let Some(bytes) = ehci::bar_bytes(record, inventory.function(record), ehci_usb)
+            if ehci_usb && let Some(index) = ehci.iter().position(Option::is_none)
+                && let Some(bytes) = ehci::bar_bytes(record, inventory.function(record))
             {
                 let Some(pci::Bar::Memory { base, wide: false, prefetch: false }) =
                     record.bars[0].filter(|b| matches!(b, pci::Bar::Memory { base, .. }

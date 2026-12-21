@@ -652,8 +652,12 @@ def guest(args, uefi, medium, limited=False):
                "-display", "none", "-vga", "std", "-no-reboot",
                "-monitor", "stdio", "-serial", f"file:{serial}",
                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-               "-device", "usb-ehci,id=hc" if args.ehci else "qemu-xhci,id=hc",
-               "-device", "usb-kbd,bus=hc.0,port=1"]
+               "-device", "usb-ehci,id=hc" if args.ehci else "qemu-xhci,id=hc"]
+        if medium == "fallback":
+            # Keep the PCI function visible and provide independent PS/2 input.
+            cmd[cmd.index("-machine") + 1] = "q35"
+        else:
+            cmd += ["-device", "usb-kbd,bus=hc.0,port=1"]
         if args.high_ram:
             # Put most RAM beyond the low PCI hole, even on large hosts.
             cmd[cmd.index("-machine") + 1] += ",max-ram-below-4g=2G"
@@ -666,7 +670,7 @@ def guest(args, uefi, medium, limited=False):
             cmd += ["-nic", "none"]
         if medium == "dual":
             cmd += ["-device", "usb-ehci,id=second", "-device", "usb-mouse,bus=second.0,port=1"]
-        else:
+        elif medium != "fallback":
             cmd += ["-device", "usb-mouse,bus=hc.0,port=2"]
         # Keep the older point-and-click cases on their calibrated geometry.
         width, height = (1366, 768) if medium == "wide" else (1024, 768)
@@ -747,6 +751,8 @@ def guest(args, uefi, medium, limited=False):
                             raise RuntimeError(f"Removed shortcut {key} changed the menu")
                 if medium == "dual":
                     send("sendkey e 75")
+                elif medium == "fallback":
+                    send("sendkey n 75")
                 elif medium == "writes":
                     # No data disks are attached to this disposable guest.
                     send("sendkey w 75")
@@ -758,6 +764,7 @@ def guest(args, uefi, medium, limited=False):
                 wait(rf"boot handoff=DeadBoot slide=0x[0-9a-f]+ firmware={firmware}")
                 summary = wait(r"boot regions=\d+ modules=[1-9]\d* command=([^\r\n]*)(?=[\r\n])")
                 expected = {"usb": "", "cd": "verbose-boot", "dual": "verbose-boot ehci-usb",
+                            "fallback": "verbose-boot no-ehci-usb",
                             "basic": "verbose-boot basic-display", "wide": "verbose-boot basic-display",
                             "scaled": "verbose-boot basic-display", "writes": "usb-fat32-write",
                             "checkpoint": "verbose-boot verify-boot"}[medium]
@@ -774,7 +781,11 @@ def guest(args, uefi, medium, limited=False):
                         expected += " iwl6300-" + mode
                 if summary.group(1).strip() != expected:
                     raise RuntimeError(summary.group(0))
-                if args.ehci:
+                if medium == "fallback":
+                    wait("input ready keyboard=set1 mouse=ps2 polling=true")
+                    if "EHCI devices=" in log() or "EHCI start failed" in log() or "service=usbehci" in log():
+                        raise RuntimeError("Fallback took ownership of EHCI")
+                elif args.ehci:
                     if medium == "dual":
                         wait("EHCI devices=1 keyboard=true mouse=false")
                         wait("EHCI devices=1 keyboard=false mouse=true")
@@ -892,10 +903,14 @@ def guest(args, uefi, medium, limited=False):
                         return
                     send("sendkey meta_l-r 90", 1)
                     pid = wait(r"desktop PE role=1 pid=(\d+) ").group(1)
-                    for dx, dy in [(-75, 75), (-75, 75), (-4, 7)]:
-                        send(f"mouse_move {dx} {dy}")
-                    send("mouse_button 1")
-                    send("mouse_button 0")
+                    if medium == "fallback":
+                        # The calibrated pointer deltas below are USB-specific.
+                        send("sendkey esc 85")
+                    else:
+                        for dx, dy in [(-75, 75), (-75, 75), (-4, 7)]:
+                            send(f"mouse_move {dx} {dy}")
+                        send("mouse_button 1")
+                        send("mouse_button 0")
                     wait(rf"desktop process exited pid={pid} status=0 mappings_retired=true")
                 if "panic" in log():
                     raise RuntimeError(log()[-1600:])
@@ -958,7 +973,7 @@ if __name__ == "__main__":
     if options.wuxga or options.gears or options.network or options.virtio_gpu or options.virgl:
         cases = ("cd",)
     if options.ehci:
-        cases = ("cd", "dual", "checkpoint")
+        cases = ("cd", "dual", "checkpoint", "fallback")
     if options.checkpoint:
         cases = ("checkpoint",)
     for efi in (False, True):

@@ -18,9 +18,11 @@ On the standard ISO, the first row starts after five seconds. **Up** or
 **Down** cancels the timer and wraps at either end. **Enter** starts the
 highlighted row. The loader chooses the firmware mode automatically.
 Change the desktop resolution in [Display Properties](../HARDWARE.md#desktop-display).
-**W** starts the last entry immediately from any menu row. **E**
-boots with `verbose-boot ehci-usb` for [experimental EHCI USB](../HARDWARE.md#experimental-ehci-usb).
-This shortcut leaves experimental USB writes disabled.
+**W** starts the last entry immediately from any menu row.
+[EHCI USB](../HARDWARE.md#ehci-usb) is enabled by default on supported
+controllers. **N** selects `verbose-boot no-ehci-usb` to skip EHCI.
+**E** still selects `verbose-boot ehci-usb`. Both shortcuts leave
+experimental USB writes disabled.
 
 | Selection | Standard kernel command line | Expected behavior |
 | --- | --- | --- |
