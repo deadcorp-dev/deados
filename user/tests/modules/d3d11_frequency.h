@@ -2,6 +2,7 @@
 // of the sample indices cannot pass by producing the same average.
 namespace frequency {
 static void ten(ID3D10Device *d,bool newer) {
+    centroid::ten(d);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
@@ -29,7 +30,10 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         {{2.f/32,2.f/32,.25f,1},{0,0,0,1}}, {{.125f,-.375f,-.5f,2},{1,0,0,1}},
         {{2.f/32,10.f/32,.25f,1},{0,1,0,1}},
         {{2.f/32,3.5f/32,.25f,1},{0,0,0,1}}, {{10.f/32,3.5f/32,.25f,1},{1,0,0,1}},
-        {{3.5f/32,3.5f/32,.25f,1},{1,1,1,1}}
+        {{3.5f/32,3.5f/32,.25f,1},{1,1,1,1}},
+        // A vertical edge bisects the left column of an aligned quad.
+        {{0,2.f/32,.25f,1},{0,0,0,1}}, {{4.5f/32,2.f/32,.25f,1},{.5625f,0,0,1}},
+        {{4.5f/32,10.f/32,.25f,1},{.5625f,0,0,1}}
     };
     auto vb=make_buffer(d,vertices,sizeof(vertices),D3D11_BIND_VERTEX_BUFFER);
     UINT args[4]={};
@@ -59,6 +63,8 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
     check("coverage_input_level",d->CreatePixelShader(inputCoverage_code,sizeof(inputCoverage_code),
           nullptr,&input)==E_INVALIDARG && !input);
     if (input) input->Release();
+    centroid::Shaders centroids;
+    bool testCentroid=centroids.init(shader);
     if (ok) {
         c->IASetVertexBuffers(0,1,&vb,&sz,&zero);
         c->PSSetConstantBuffers(0,1,&cb);
@@ -68,6 +74,14 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         check("freq_single",msaa::exact(c,dst,back,[](int x,int y)->UINT {
             return x>=2 && y>=2 && x+y<11 ? number(0) : 0;
         }));
+        if (testCentroid) {
+            c->PSSetShader(centroids.linear,nullptr,0);
+            c->ClearRenderTargetView(view,samples::black);
+            c->Draw(3,3);
+            check("centroid_single",msaa::exact(c,dst,back,[](int x,int y)->UINT {
+                return x>=2 && y>=2 && x+y<11 ? centroid::color((x-2)*16+8,(y-2)*16+8) : 0;
+            }));
+        }
         auto setMask=[&](UINT bits) {
             args[0]=bits;
             c->UpdateSubresource(cb,0,nullptr,args,0,0);
@@ -117,6 +131,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                 });
             };
             if (views) {
+                if (testCentroid) centroids.edges(sample,draw,read);
                 draw(id);
                 for (UINT i=0;i<sample.Count;++i) check("freq_sample",read(i,number(i)));
                 if (mask) {
@@ -193,6 +208,12 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                         draw(linear,9,~0u,2);
                         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         for (UINT i=0;i<4;++i) check("freq_line",read(i,0xff000000|(x[i]<<17)));
+                        if (testCentroid) {
+                            c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                            draw(centroids.linear,9,~0u,2);
+                            c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            check("centroid_line",read(3,centroid::color(26,0),11,10));
+                        }
                         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
                         draw(id,11,~0u,1);
                         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -231,6 +252,22 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                         c->Draw(3,0);
                         const UINT expected[]={0xff000000,0x804000ff,0xff8000ff,0xffbf00ff};
                         for (UINT i=0;i<4;++i) check("freq_depth_samples",read(i,expected[i]));
+                        if (testCentroid) {
+                            // Depth rejects sample zero on the second draw.
+                            // It still determines the centroid for sample two.
+                            c->OMSetRenderTargets(1,&rt,ds);
+                            c->ClearRenderTargetView(rt,samples::black);
+                            c->ClearDepthStencilView(ds,D3D11_CLEAR_DEPTH,1,0);
+                            c->OMSetBlendState(nullptr,nullptr,1);
+                            c->PSSetShader(id,nullptr,0);
+                            c->Draw(3,0);
+                            c->OMSetBlendState(nullptr,nullptr,~0u);
+                            c->PSSetShader(centroids.normal,nullptr,0);
+                            c->Draw(3,0);
+                            check("centroid_depth_first",read(0,number(0),13,14));
+                            check("centroid_depth_edge",read(2,centroid::color(54,66),13,14));
+                            check("centroid_depth_full",read(2,centroid::color(24,24)));
+                        }
                         if (mask) {
                             // An explicit mask disables alpha-to-coverage even with zero alpha.
                             c->OMSetRenderTargets(1,&rt,nullptr);

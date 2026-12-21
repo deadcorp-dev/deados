@@ -58,6 +58,7 @@ impl Raster<'_> {
                 let pixels = [[x, y], [x + 1, y], [x, y + 1], [x + 1, y + 1]];
                 let centers = pixels.map(|xy| xy.map(|v| v * 256 + 128));
                 let mut covered = [None; 4];
+                let mut coverage = [0; 4];
                 for i in 0..4 {
                     let center = centers[i];
                     let alpha = if smooth {
@@ -66,7 +67,7 @@ impl Raster<'_> {
                     } else {
                         1.
                     };
-                    covered[i] = self.cover(pixels[i], front, alpha, |[sx, sy]| {
+                    (covered[i], coverage[i]) = self.cover(pixels[i], front, alpha, |[sx, sy]| {
                         let xy = if smooth {
                             center
                         } else {
@@ -81,10 +82,18 @@ impl Raster<'_> {
                 if let Some(ps) = self.ps
                     && covered.iter().any(Option::is_some)
                 {
-                    let inputs = |[sx, sy]: Point| {
-                        centers.map(|xy| {
-                            let at = [xy[0] + sx * 16, xy[1] + sy * 16];
-                            line_inputs(ps, v, [p, q], along(xy), along(at))
+                    let centroids = self.centroids(ps, coverage);
+                    let inputs = |sample: Point| {
+                        core::array::from_fn(|i| {
+                            let xy = centers[i];
+                            let at = |[sx, sy]: Point| along([xy[0] + sx * 16, xy[1] + sy * 16]);
+                            let t = along(xy);
+                            let centroid = if smooth || ps.centroid_varyings == 0 {
+                                t
+                            } else {
+                                at(centroids[i])
+                            };
+                            line_inputs(ps, v, [p, q], t, centroid, at(sample))
                         })
                     };
                     self.shade(ps, covered, inputs, |_, _| None);

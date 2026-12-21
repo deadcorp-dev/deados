@@ -79,7 +79,9 @@ Gen6 tiles.
    cover SV_SampleIndex, sample interpolation and per-sample writes.
    [Coverage output checks](audits/d3d11.md#pixel-shader-coverage-output)
    cover depth-only draws and masks shared by multiple color targets.
-   Extend native 10.x support to more formats and centroid interpolation.
+   [Centroid checks](audits/d3d11.md#centroid-interpolation)
+   cover triangle and line edges, masks and helper pixels.
+   Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

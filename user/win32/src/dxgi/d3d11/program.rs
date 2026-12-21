@@ -346,9 +346,10 @@ impl Default for SampleCounts {
 pub(super) struct Program {
     pub inputs: Signature,
     pub outputs: Signature,
-    // A bit per input register. Screen-linear inputs are a subset of
-    // the sample-qualified varyings in the supported 4.1 profile.
+    // A bit per input register. Perspective correction is independent
+    // of the evaluation point (center, centroid or sample).
     pub sample_varyings: u8,
+    pub centroid_varyings: u8,
     pub screen_linear: u8,
     pub position: usize,
     pub constants: usize,
@@ -557,6 +558,18 @@ impl Program {
         self.inputs.sample.is_some() || self.sample_varyings != 0
     }
 
+    // Triangles use two screen offsets and lines use a distance along
+    // the segment. Both select the evaluation point per input register.
+    pub fn interpolation_point<T>(&self, reg: usize, center: T, centroid: T, sample: T) -> T {
+        if self.sample_varyings & (1 << reg) != 0 {
+            sample
+        } else if self.centroid_varyings & (1 << reg) != 0 {
+            centroid
+        } else {
+            center
+        }
+    }
+
     pub fn is_array(&self, slot: usize) -> bool {
         self.arrays & (1u128 << slot) != 0
     }
@@ -638,7 +651,7 @@ impl Program {
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
                 && !(vertex && opcode == 88 && flags == 1)
                 && !(geometry && matches!((opcode, flags), (93, 3) | (92, 5)))
-                && !matches!((opcode, flags), (106, 1) | (98, 2) | (88, 3 | 8))
+                && !matches!((opcode, flags), (106, 1) | (98, 2..=5) | (88, 3 | 8))
             {
                 return None;
             }
@@ -765,7 +778,7 @@ impl Program {
                 95 | 98 if !geometry => {
                     let operand = args.next()?;
                     if (vertex && opcode != 95)
-                        || (!vertex && (opcode != 98 || !matches!(flags, 2 | 6 | 7)))
+                        || (!vertex && (opcode != 98 || !matches!(flags, 2..=7)))
                         || operand != 0x1010f2
                             && (vertex || !matches!(operand, 0x101012 | 0x101032))
                     {
@@ -776,11 +789,13 @@ impl Program {
                         return None;
                     }
                     input[r] = ((operand >> 4) & 15) as u8;
-                    if matches!(flags, 6 | 7) {
+                    if matches!(flags, 3 | 5) {
+                        program.centroid_varyings |= 1 << r;
+                    } else if matches!(flags, 6 | 7) {
                         program.sample_varyings |= 1 << r;
-                        if flags == 7 {
-                            program.screen_linear |= 1 << r;
-                        }
+                    }
+                    if matches!(flags, 4 | 5 | 7) {
+                        program.screen_linear |= 1 << r;
                     }
                 }
                 99 if stage == 0 && flags == 1 && model == 0x41 => {

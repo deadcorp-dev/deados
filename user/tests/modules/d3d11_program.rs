@@ -28,6 +28,12 @@ const SAMPLE_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_COVERAGE"));
 const SELECTED_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_SELECTED_COVERAGE"));
 const DEPTH_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_DEPTH_COVERAGE"));
 const INPUT_COVERAGE: &[u8] = include_bytes!(env!("DEADOS_INPUT_COVERAGE"));
+const CENTROID_COLOR: &[u8] = include_bytes!(env!("DEADOS_CENTROID_COLOR"));
+const CENTROID_LINEAR: &[u8] = include_bytes!(env!("DEADOS_CENTROID_LINEAR"));
+const PIXEL_LINEAR: &[u8] = include_bytes!(env!("DEADOS_PIXEL_LINEAR"));
+const CENTROID_GRADIENT: &[u8] = include_bytes!(env!("DEADOS_CENTROID_GRADIENT"));
+const CENTROID_MIXED: &[u8] = include_bytes!(env!("DEADOS_CENTROID_MIXED"));
+const CENTROID_MASK: &[u8] = include_bytes!(env!("DEADOS_CENTROID_MASK"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -162,6 +168,12 @@ fn validate_container_and_stage() {
         (SAMPLE_COVERAGE, 0),
         (SELECTED_COVERAGE, 0),
         (DEPTH_COVERAGE, 0),
+        (CENTROID_COLOR, 0),
+        (CENTROID_LINEAR, 0),
+        (PIXEL_LINEAR, 0),
+        (CENTROID_GRADIENT, 0),
+        (CENTROID_MIXED, 0),
+        (CENTROID_MASK, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -811,6 +823,47 @@ fn reject_bad_comparison_operands() {
     }
     let implicit = change_word(SHADOW_VS, &[0xc000047, 0x100012], 0, 0xc000046);
     assert!(Program::parse(&implicit, 1).is_none());
+}
+
+#[test]
+fn centroid_location_and_perspective_are_independent() {
+    let vs = Program::parse(VS, 1).unwrap();
+    for (blob, location, linear) in [
+        (CENTROID_COLOR, 1, false),
+        (CENTROID_LINEAR, 1, true),
+        (CENTROID_GRADIENT, 1, false),
+        (PIXEL_LINEAR, 0, true),
+    ] {
+        let ps = Program::parse_for_level(blob, 0, 0xa000).unwrap();
+        assert!(ps.inputs.links(&vs.outputs));
+        assert!(!ps.sample_frequency());
+        assert_eq!(ps.interpolation_point(0, 0, 1, 2), 0);
+        assert_eq!(ps.interpolation_point(1, 0, 1, 2), location);
+        assert_eq!(ps.screen_linear, if linear { 2 } else { 0 });
+    }
+    let mixed = Program::parse(CENTROID_MIXED, 0).unwrap();
+    assert!(mixed.sample_frequency());
+    assert_eq!(mixed.interpolation_point(1, 0, 1, 2), 1);
+    let mask = Program::parse(CENTROID_MASK, 0).unwrap();
+    assert!(mask.outputs.coverage && !mask.sample_frequency());
+    assert_eq!(mask.interpolation_point(1, 0, 1, 2), 1);
+    let sample = Program::parse(SAMPLE_LINEAR, 0).unwrap();
+    assert_eq!(sample.interpolation_point(1, 0, 1, 2), 2);
+}
+
+#[test]
+fn reject_invalid_centroid_declarations() {
+    let decl = &[0x03001862, 0x1010f2, 1];
+    for changed in [
+        change_word(CENTROID_COLOR, decl, 0, 0x03000062),
+        change_word(CENTROID_COLOR, decl, 0, 0x03000862),
+        change_word(CENTROID_COLOR, decl, 0, 0x03003062),
+        change_word(CENTROID_COLOR, decl, 0, 0x03003862),
+        change_word(CENTROID_COLOR, decl, 1, 0x101012),
+        change_word(CENTROID_COLOR, decl, 2, 0),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
 }
 
 #[test]

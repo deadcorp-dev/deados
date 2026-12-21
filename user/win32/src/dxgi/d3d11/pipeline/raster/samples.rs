@@ -68,6 +68,25 @@ fn threshold([x, y]: Point) -> f32 {
 }
 
 impl Raster<'_> {
+    // Choose once per pixel, before splitting a quad by sample index.
+    // Uncovered helpers use the first enabled location for a sparse
+    // state mask and the center for a full mask (D3D11.3 section 3.5.5).
+    pub(super) fn centroids(&self, ps: &Program, coverage: [u32; 4]) -> [Point; 4] {
+        if ps.centroid_varyings == 0 || self.pattern.len() == 1 {
+            return [[0; 2]; 4];
+        }
+        let full = (1 << self.pattern.len()) - 1;
+        let enabled = self.output.mask & full;
+        coverage.map(|bits| {
+            let mask = if bits == 0 { enabled } else { bits };
+            if mask == full || mask == 0 {
+                [0; 2]
+            } else {
+                self.pattern[mask.trailing_zeros() as usize]
+            }
+        })
+    }
+
     pub(super) fn shade(
         &mut self,
         ps: &Program,
@@ -141,22 +160,22 @@ impl Raster<'_> {
         *self.samples = self.samples.wrapping_add(u64::from(hit.mask.count_ones()));
     }
 
-    // At either shading frequency depth, stencil and occlusion count each
-    // enabled sample independently, even when their positions coincide.
+    // Keep primitive coverage after the state mask alongside the samples
+    // that passed depth/stencil. Even a rejected lane can supply a gradient.
     pub(super) fn cover(
         &mut self,
         [x, y]: Point,
         front: bool,
         alpha: f32,
         depth_at: impl Fn(Point) -> Option<f32>,
-    ) -> Option<Hit> {
+    ) -> (Option<Hit>, u32) {
         let r = self.scissor;
         if x < i64::from(r.left)
             || x >= i64::from(r.right)
             || y < i64::from(r.top)
             || y >= i64::from(r.bottom)
         {
-            return None;
+            return (None, 0);
         }
         let base = (y as usize * self.desc.width as usize + x as usize) * self.pattern.len();
         let mut pending = self
@@ -164,11 +183,13 @@ impl Raster<'_> {
             .as_mut()
             .map(|quad| &mut quad[lines::lane([x, y])]);
         let mut mask = 0u32;
+        let mut coverage = 0u32;
         for (i, &offset) in self.pattern.iter().enumerate() {
             if self.output.mask & (1 << i) == 0 {
                 continue;
             }
             let Some(z) = depth_at(offset) else { continue };
+            coverage |= 1 << i;
             if let Some(pixel) = pending.as_mut() {
                 pixel.z[i] = z.clamp(0., 1.);
             } else if let Some((format, depth)) = &mut self.depth
@@ -190,6 +211,6 @@ impl Raster<'_> {
         } else {
             *self.samples = self.samples.wrapping_add(u64::from(mask.count_ones()));
         }
-        (mask != 0).then_some(Hit { base, mask, alpha })
+        ((mask != 0).then_some(Hit { base, mask, alpha }), coverage)
     }
 }

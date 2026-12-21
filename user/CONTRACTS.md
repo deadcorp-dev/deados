@@ -5021,6 +5021,16 @@ MultisampleEnable clear. In that case the center result applies to
 all enabled samples. Depth, stencil, blending and writes operate on
 each passing sample.
 
+Shader Model 4.0 and 4.1 pixel shaders accept float4 inputs with
+[centroid interpolation](../docs/audits/d3d11.md#centroid-interpolation).
+Triangles and quadrilateral lines use the pixel center when all samples
+are covered. For partial coverage they use the lowest covered sample
+index after applying the state sample mask, before depth, stencil or
+shader coverage tests. An uncovered helper pixel uses the center with
+a full state mask and the first enabled sample otherwise. The centroid
+stays fixed across sample invocations. Center and centroid inputs
+support both perspective correction and noperspective interpolation.
+
 At feature level 10_1 a Shader Model 4.1 pixel shader can request
 [sample-frequency shading](../docs/audits/d3d11.md#sample-frequency-shading)
 by declaring the unsigned SV_SampleIndex input or a sample-qualified
@@ -5029,8 +5039,7 @@ target. Sample-qualified inputs use the target sample position with
 perspective correction unless marked noperspective. Ordinary inputs
 stay at the pixel center. Each active sample index uses a separate
 2 by 2 pixel group for derivatives and can write only its own sample.
-This covers triangles, points and quadrilateral lines. Centroid
-interpolation remains unsupported.
+This covers triangles, points and quadrilateral lines.
 
 A Shader Model 4.1 pixel shader can write an unsigned
 [SV_Coverage mask](../docs/audits/d3d11.md#pixel-shader-coverage-output)

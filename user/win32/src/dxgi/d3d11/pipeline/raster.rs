@@ -283,7 +283,7 @@ pub(super) unsafe fn draw(
             if !measuring
                 && !late_coverage
                 && desc.samples == 1
-                && ps.is_none_or(|ps| !ps.sample_frequency())
+                && ps.is_none_or(|ps| !ps.sample_frequency() && ps.screen_linear == 0)
                 && s.topology == 4
                 && stream.is_none()
                 && gs.is_none()
@@ -602,10 +602,13 @@ impl Raster<'_> {
             || self.targets[0]
                 .as_ref()
                 .is_some_and(|(t, _)| srgb(t.format));
-        // Vertex-based shortcuts interpolate their inputs. A system index
-        // must stay bit-exact and constant across the entire primitive.
+        // The shortcuts use perspective-correct interpolation at the
+        // pixel center. System indices must stay bit-exact.
         let interpolated = self.ps.filter(|ps| {
-            ps.inputs.layer.is_none() && ps.inputs.viewport.is_none() && !ps.sample_frequency()
+            ps.inputs.layer.is_none()
+                && ps.inputs.viewport.is_none()
+                && !ps.sample_frequency()
+                && ps.screen_linear == 0
         });
         let direct = interpolated.and_then(|ps| ps.texture_input(&v, &self.pc));
         // The coverage backend returns one value per pixel. A partially
@@ -691,6 +694,7 @@ impl Raster<'_> {
                 // Coverage and depth/stencil writes belong only to real
                 // fragments. Helper pixels can extend past a target edge.
                 let mut covered = [None; 4];
+                let mut coverage = [0; 4];
                 let mut shaded_colors = [[0.; 4]; 4];
                 for lane in 0..4 {
                     let px = x + (lane & 1) as i64;
@@ -704,21 +708,22 @@ impl Raster<'_> {
                     }
                     let e = edges[lane];
                     if !single {
-                        covered[lane] = self.cover([px, py], front, 1., |[sx, sy]| {
-                            let mut at = e;
-                            for i in 0..3 {
-                                at[i] += (ex[i] * sx + ey[i] * sy) / 16;
-                                if at[i] < min[i] {
-                                    return None;
+                        (covered[lane], coverage[lane]) =
+                            self.cover([px, py], front, 1., |[sx, sy]| {
+                                let mut at = e;
+                                for i in 0..3 {
+                                    at[i] += (ex[i] * sx + ey[i] * sy) / 16;
+                                    if at[i] < min[i] {
+                                        return None;
+                                    }
                                 }
-                            }
-                            Some(
-                                z[0] + ((z[1] - z[0]) * at[1] as f32
-                                    + (z[2] - z[0]) * at[2] as f32)
-                                    / area as f32
-                                    + bias,
-                            )
-                        });
+                                Some(
+                                    z[0] + ((z[1] - z[0]) * at[1] as f32
+                                        + (z[2] - z[0]) * at[2] as f32)
+                                        / area as f32
+                                        + bias,
+                                )
+                            });
                         continue;
                     }
                     let inside = if has_shaded_or_colors {
@@ -780,22 +785,23 @@ impl Raster<'_> {
                 }
                 // Include helper lanes in the same primitive's interpolation.
                 // Unqualified inputs stay at the center on every invocation.
-                let inputs = |[sx, sy]: Point| {
-                    edges.map(|e| {
+                let centroids = self.centroids(ps, coverage);
+                let inputs = |sample: Point| {
+                    core::array::from_fn(|lane| {
+                        let e = edges[lane];
                         let center = [0, 1, 2].map(|i| e[i] as f32 * inverse[i]);
                         let mut input = ZERO;
                         for (i, reg) in input.iter_mut().enumerate() {
                             if ps.inputs.values[i].is_some() {
-                                let [a, b, c] = if ps.sample_varyings & (1 << i) == 0 {
+                                let linear = ps.screen_linear & (1 << i) != 0;
+                                let [sx, sy] =
+                                    ps.interpolation_point(i, [0; 2], centroids[lane], sample);
+                                let [a, b, c] = if !linear && sx == 0 && sy == 0 {
                                     center
                                 } else {
                                     [0, 1, 2].map(|k| {
                                         let at = (e[k] + (ex[k] * sx + ey[k] * sy) / 16) as f32;
-                                        if ps.screen_linear & (1 << i) != 0 {
-                                            at
-                                        } else {
-                                            at * inverse[k]
-                                        }
+                                        if linear { at } else { at * inverse[k] }
                                     })
                                 };
                                 let denom = a + b + c;

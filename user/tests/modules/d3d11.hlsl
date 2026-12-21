@@ -83,6 +83,33 @@ float4 inputCoverage(uint mask : SV_Coverage) : SV_Target {
     return float4(float(mask),0,0,1);
 }
 
+float4 centroidColor(float4 pos : SV_Position, centroid float4 color : COLOR0) : SV_Target {
+    return color;
+}
+
+float4 centroidLinear(float4 pos : SV_Position, centroid noperspective float4 color : COLOR0) : SV_Target {
+    return color;
+}
+
+float4 pixelLinear(float4 pos : SV_Position, noperspective float4 color : COLOR0) : SV_Target {
+    return color;
+}
+
+float4 centroidMixed(float4 pos : SV_Position, centroid float4 color : COLOR0,
+                     uint index : SV_SampleIndex) : SV_Target {
+    return float4(color.xy, float(index)*0.25, 1);
+}
+
+float4 centroidGradient(float4 pos : SV_Position, centroid float4 color : COLOR0) : SV_Target {
+    return ddx(color.xxxx);
+}
+
+float4 centroidMask(float4 pos : SV_Position, centroid float4 color : COLOR0,
+                    out uint mask : SV_Coverage) : SV_Target {
+    mask = 4;
+    return color;
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

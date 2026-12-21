@@ -17,6 +17,7 @@ fn line_inputs(
     v: [&Registers; 2],
     [p, q]: [Screen; 2],
     center: f32,
+    centroid: f32,
     sample: f32,
 ) -> Registers {
     let perspective = |t: f32| {
@@ -24,12 +25,11 @@ fn line_inputs(
         w / ((1. - t) * p.inverse + w)
     };
     interpolate(v[0], v[1], |i| {
+        let t = ps.interpolation_point(i, center, centroid, sample);
         if ps.screen_linear & (1 << i) != 0 {
-            sample
-        } else if ps.sample_varyings & (1 << i) != 0 {
-            perspective(sample)
+            t
         } else {
-            perspective(center)
+            perspective(t)
         }
     })
 }
@@ -58,7 +58,7 @@ impl Raster<'_> {
         for y in range(point.xy[1]) {
             for x in range(point.xy[0]) {
                 let pixel = [x, y];
-                let hit = self.cover(pixel, true, 1., |offset| {
+                let (hit, _) = self.cover(pixel, true, 1., |offset| {
                     for i in 0..2 {
                         let delta = pixel[i] * 256 + 128 - point.xy[i];
                         if multisample && !(-128..128).contains(&(delta + offset[i] * 16)) {
@@ -160,7 +160,7 @@ impl Raster<'_> {
             let pair: [Registers; 2] = core::array::from_fn(|i| {
                 let offset = (xy[major] + i as i64) * 256 + 128 - a[major];
                 let t = offset as f32 / delta as f32;
-                line_inputs(ps, v, [p, q], t, t)
+                line_inputs(ps, v, [p, q], t, t, t)
             });
             let input = core::array::from_fn(|i| pair[(i >> major) & 1]);
             raster.shade(ps, covered, |_| input, |_, _| None);
@@ -194,7 +194,7 @@ impl Raster<'_> {
                 }
                 quad = next;
             }
-            covered[lane(pixel)] = self.cover(pixel, front, 1., |_| Some(z));
+            (covered[lane(pixel)], _) = self.cover(pixel, front, 1., |_| Some(z));
         }
         if covered.iter().any(Option::is_some) {
             shade(self, quad, covered);
