@@ -1,7 +1,6 @@
 use super::*;
 mod blocks;
 mod color;
-pub(super) mod depth;
 mod float;
 mod multisample;
 mod packed;
@@ -10,6 +9,7 @@ pub(super) use color::*;
 pub(super) use multisample::{CENTER_PATTERN, quality_levels, resolve_subresource};
 mod subresource;
 mod ten;
+pub(super) mod unorm;
 pub(super) use ten::{
     buffer_desc10, buffer10, map_buffer10, map_texture10, unmap_buffer10, unmap_texture10,
 };
@@ -257,7 +257,7 @@ impl Desc {
                 if t.mips == 0 || t.mips > t.full_count() || !(1..=512).contains(&t.slices) {
                     return Err(ARG);
                 }
-                // R32_TYPELESS may back color or depth views, but the
+                // R16_TYPELESS and R32_TYPELESS can back color or depth. The
                 // texture cannot request both output bindings. A typed
                 // depth format cannot be reinterpreted as a shader input.
                 if depth_format(t.format) && bind & 0x28 != 0
@@ -265,7 +265,7 @@ impl Desc {
                 {
                     return Err(ARG);
                 }
-                if (depth || matches!(family, D16 | D24S8)) && bind & !0x48 != 0
+                if (depth || family == D24S8) && bind & !0x48 != 0
                     || depth && (!depth_format(family) || usage != DEFAULT || initial.is_some())
                     || depth_format(t.format) && !depth
                 {
@@ -697,7 +697,7 @@ pub(super) unsafe extern "system" fn copy_region(
         if from.sampling() != to.sampling() {
             return fault(ctx);
         }
-        // The layout key also groups R32_FLOAT with D32. Only a depth
+        // R16 and R32 share layout keys with depth. Only a depth
         // binding or multisampling requires a whole-subresource copy.
         if ((from.access().1 | to.access().1) & 0x40 != 0 || from.sampling().0 > 1)
             && (!area.is_null() || x != 0 || y != 0 || to.shape() != from.shape())

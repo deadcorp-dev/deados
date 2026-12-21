@@ -25,20 +25,25 @@ pub(super) fn overlap(
     intersects(a_mips, b_mips) && intersects(a_slices, b_slices)
 }
 
-// Both dimensions are powers of two, and may reach one at different levels.
+// Both dimensions are powers of two and may reach one at different
+// levels. Use logical pixel indices so the same taps work for packed rows.
+pub(super) fn mip_taps([w, h]: [usize; 2], mut emit: impl FnMut(usize, [usize; 4])) {
+    let width = (w / 2).max(1);
+    let dx = usize::from(w > 1);
+    let dy = if h > 1 { w } else { 0 };
+    for y in 0..(h / 2).max(1) {
+        for x in 0..width {
+            let at = 2 * (y * w + x);
+            emit(y * width + x, [at, at + dx, at + dy, at + dy + dx]);
+        }
+    }
+}
+
 pub(super) fn reduce(
-    [w, h]: [usize; 2],
+    size: [usize; 2],
     src: &[u32],
     dst: &mut [u32],
     average: impl Fn(&[u32]) -> u32,
 ) {
-    let width = (w / 2).max(1);
-    let dx = usize::from(w > 1);
-    let dy = if h > 1 { w } else { 0 };
-    for (y, row) in dst.chunks_exact_mut(width).enumerate() {
-        for (x, pixel) in row.iter_mut().enumerate() {
-            let at = 2 * (y * w + x);
-            *pixel = average(&[src[at], src[at + dx], src[at + dy], src[at + dy + dx]]);
-        }
-    }
+    mip_taps(size, |i, taps| dst[i] = average(&taps.map(|at| src[at])));
 }

@@ -749,12 +749,12 @@ impl Raster<'_> {
             // A late incompatible triangle must follow the buffered prefix.
             self.replay(batch);
         }
-        // The affine tile path quantizes colors to UNORM8. Float and 10-bit targets,
-        // blending and sRGB encoding need the original fragment.
+        // The affine tile path quantizes colors to UNORM8. Higher precision
+        // targets, blending and sRGB encoding need the original fragment.
         let precise = self.output.blend.blend(0).is_some_and(|b| b.enable != 0)
-            || self.targets[0]
-                .as_ref()
-                .is_some_and(|(t, _)| matches!(t.format, R32_FLOAT | RGB10A2) || srgb(t.format));
+            || self.targets[0].as_ref().is_some_and(|(t, _)| {
+                matches!(t.format, R16_UNORM | R32_FLOAT | RGB10A2) || srgb(t.format)
+            });
         let interpolated = self.ps.filter(|ps| ps.perspective_inputs_only());
         let direct = interpolated.and_then(|ps| ps.texture_input(&v, &self.pc));
         // The coverage backend returns one value per pixel. A partially
@@ -912,10 +912,11 @@ impl Raster<'_> {
                     if let Some((target, pixels)) = &mut self.targets[0] {
                         for (at, color) in covered.into_iter().zip(shaded_colors) {
                             if let Some(Hit { base: at, .. }) = at {
-                                pixels[at] = fragment::blend(
+                                fragment::write_color(
                                     self.output,
                                     0,
-                                    pixels[at],
+                                    pixels,
+                                    at,
                                     color,
                                     target.format,
                                 );
@@ -1024,8 +1025,7 @@ impl Raster<'_> {
                     while mask != 0 {
                         let at = hit.base + mask.trailing_zeros() as usize;
                         mask &= mask - 1;
-                        pixels[at] =
-                            fragment::blend(self.output, i, pixels[at], color, target.format);
+                        fragment::write_color(self.output, i, pixels, at, color, target.format);
                     }
                 }
             }

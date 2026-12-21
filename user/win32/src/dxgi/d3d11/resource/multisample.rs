@@ -85,7 +85,7 @@ fn average(samples: &[u32], format: u32) -> u32 {
             *dst += u32::from(byte);
         }
     }
-    u32::from_le_bytes(sum.map(|total| packed::mean(total, n) as u8))
+    u32::from_le_bytes(sum.map(|total| unorm::mean(total, n) as u8))
 }
 
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
@@ -114,7 +114,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             || to.samples != 1
             || to.usage != DEFAULT
             || (from.width, from.height) != (to.width, to.height)
-            || !matches!(format, 28 | 29 | BGRA | 91 | R32_FLOAT | RGB10A2)
+            || !matches!(
+                format,
+                28 | 29 | BGRA | 91 | R16_UNORM | R32_FLOAT | RGB10A2
+            )
             || view_format(from.format, format) != Some(format)
             || view_format(to.format, format) != Some(format)
         {
@@ -127,6 +130,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             core::slice::from_raw_parts((*src).bytes.add(start).cast::<u32>(), from.words());
         let target =
             core::slice::from_raw_parts_mut((*dst).bytes.add(end).cast::<u32>(), to.words());
+        if format == R16_UNORM {
+            unorm::resolve16(source, target, from.samples as usize);
+            return;
+        }
         for (dest, samples) in target
             .iter_mut()
             .zip(source.chunks_exact(from.samples as usize))

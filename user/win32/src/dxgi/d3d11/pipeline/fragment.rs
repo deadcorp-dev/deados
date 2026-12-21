@@ -6,12 +6,12 @@ use super::*;
 #[inline]
 pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
     match format {
-        R16_UNORM => return [pixel as f32 / depth::MAX16 as f32, 0., 0., 1.],
+        R16_UNORM => return [pixel as f32 / unorm::MAX16 as f32, 0., 0., 1.],
         RGB10A2 => return vertex::rgb10_unorm(pixel),
         R32_FLOAT => return [f32::from_bits(pixel), 0., 0., 1.],
         R24_UNORM_X8_TYPELESS => {
             return [
-                (pixel & depth::MAX24) as f32 / depth::MAX24 as f32,
+                (pixel & unorm::MAX24) as f32 / unorm::MAX24 as f32,
                 0.,
                 0.,
                 1.,
@@ -35,7 +35,7 @@ pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
 #[inline]
 fn texel(words: &[u32], index: usize, format: u32) -> u32 {
     if format == R16_UNORM {
-        depth::read16(words, index)
+        unorm::read16(words, index)
     } else {
         words[index]
     }
@@ -289,12 +289,12 @@ impl Texture<'_> {
             };
             let passes = if matches!(self.desc.format, R16_UNORM | R24_UNORM_X8_TYPELESS) {
                 let max = if self.desc.format == R16_UNORM {
-                    depth::MAX16
+                    unorm::MAX16
                 } else {
-                    depth::MAX24
+                    unorm::MAX24
                 };
-                let z = pixel.map_or_else(|| depth::unorm(border[0], max), |bits| bits & max);
-                compare(function, depth::unorm(reference, max), z)
+                let z = pixel.map_or_else(|| unorm::quantize(border[0], max), |bits| bits & max);
+                compare(function, unorm::quantize(reference, max), z)
             } else {
                 compare(function, reference, value()[0])
             };
@@ -340,12 +340,12 @@ pub(super) fn depth_test(
     let func = state.map_or(2, |s| s.function);
     let write = depth && state.is_none_or(|s| s.write != 0);
     if format == D16 {
-        let incoming = depth::unorm(z, depth::MAX16);
-        if depth && !compare(func, incoming, depth::read16(words, index)) {
+        let incoming = unorm::quantize(z, unorm::MAX16);
+        if depth && !compare(func, incoming, unorm::read16(words, index)) {
             return false;
         }
         if write {
-            depth::write16(words, index, incoming as u16);
+            unorm::write16(words, index, incoming as u16);
         }
         return true;
     }
@@ -359,7 +359,7 @@ pub(super) fn depth_test(
         }
         return true;
     }
-    let incoming = depth::unorm(z, depth::MAX24);
+    let incoming = unorm::quantize(z, unorm::MAX24);
     let passes_depth = !depth || compare(func, incoming, *stored & 0xffffff);
     if let Some(s) = state.filter(|s| s.stencil != 0) {
         let reference = output.stencil_ref as u8;
@@ -397,7 +397,26 @@ pub(super) fn depth_test(
 }
 
 #[inline]
-pub(super) fn blend(output: &Output, target: usize, stored: u32, src: Vector, format: u32) -> u32 {
+pub(super) fn write_color(
+    output: &Output,
+    target: usize,
+    words: &mut [u32],
+    index: usize,
+    src: Vector,
+    format: u32,
+) {
+    // The blend equation operates on one sample. A neighboring half-word
+    // can belong to another pixel or an uncovered sample of this pixel.
+    let color = blend(output, target, texel(words, index, format), src, format);
+    if format == R16_UNORM {
+        unorm::write16(words, index, color as u16);
+    } else {
+        words[index] = color;
+    }
+}
+
+#[inline]
+fn blend(output: &Output, target: usize, stored: u32, src: Vector, format: u32) -> u32 {
     let Some(state) = output.blend.blend(target) else {
         return pack(src, format);
     };

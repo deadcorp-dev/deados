@@ -378,6 +378,7 @@ static void draw(ID3D10Device *d, IDXGISwapChain *chain, bool newer) {
     float_target::ten(d);
     rgb10::ten(d);
     depth16::ten(d);
+    color16::ten(d);
     ID3D10Device *owner = nullptr;
     check(newer ? "ten1_mips" : "ten_mips", mip_chain(d));
     check("ten_owner",chain->GetDevice(IID_PPV_ARGS(&owner)) == S_OK && owner == d);

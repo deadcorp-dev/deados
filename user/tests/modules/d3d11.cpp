@@ -147,6 +147,16 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
     return result;
 }
 
+template<class Map,class Expected>
+static bool unorm16_pixels(const Map &map,UINT width,UINT height,Expected expected) {
+    if (!map.pData || map.RowPitch<width*sizeof(UINT16)) return false;
+    for (UINT y=0;y<height;++y) {
+        auto row=(const UINT16 *)((const BYTE *)map.pData+y*map.RowPitch);
+        for (UINT x=0;x<width;++x) if (row[x]!=expected(x,y)) return false;
+    }
+    return true;
+}
+
 #include "d3d11_raster.h"
 #include "d3d11_query.h"
 #include "d3d11_geometry_primitives.h"
@@ -198,6 +208,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_r32.h"
 #include "d3d11_rgb10.h"
 #include "d3d11_d16.h"
+#include "d3d11_r16.h"
 #include "d3d11_blocks.h"
 #include "d3d11_srgb.h"
 #include "d3d11_images.h"
@@ -919,6 +930,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     float_target::run(d,c);
     rgb10::run(d,c);
     depth16::run(d,c);
+    color16::run(d,c);
     if (old) old->Release();
 }
 

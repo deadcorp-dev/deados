@@ -3,16 +3,6 @@
 namespace depth16 {
 static constexpr DXGI_FORMAT depth=DXGI_FORMAT_D16_UNORM;
 
-template<class Map,class Expected>
-static bool pixels(const Map &map,Expected expected) {
-    if (!map.pData || map.RowPitch<5*sizeof(UINT16)) return false;
-    for (UINT y=0;y<3;++y) {
-        auto row=(const UINT16 *)((const BYTE *)map.pData+y*map.RowPitch);
-        for (UINT x=0;x<5;++x) if (row[x]!=expected(x,y)) return false;
-    }
-    return true;
-}
-
 static void ten(ID3D10Device *d) {
     const UINT required=D3D10_FORMAT_SUPPORT_TEXTURE2D|D3D10_FORMAT_SUPPORT_DEPTH_STENCIL;
     UINT flags=0;
@@ -32,7 +22,7 @@ static void ten(ID3D10Device *d) {
         d->CopyResource(read,z);
         D3D10_MAPPED_TEXTURE2D map={};
         bool mapped=read->Map(0,D3D10_MAP_READ,0,&map)==S_OK;
-        check("ten_d16_clear",mapped && pixels(map,[](UINT,UINT) { return 49151; }));
+        check("ten_d16_clear",mapped && unorm16_pixels(map,5,3,[](UINT,UINT) { return 49151; }));
         if (mapped) read->Unmap(0);
     }
     if (ds) ds->Release();
@@ -72,7 +62,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c) {
         c->CopyResource(read,texture);
         D3D11_MAPPED_SUBRESOURCE map={};
         bool mapped=c->Map(read,0,D3D11_MAP_READ,0,&map)==S_OK;
-        check(name,mapped && pixels(map,expected));
+        check(name,mapped && unorm16_pixels(map,5,3,expected));
         if (mapped) c->Unmap(read,0);
     };
     if (ok) {

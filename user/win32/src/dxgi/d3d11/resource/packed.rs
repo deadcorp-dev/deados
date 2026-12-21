@@ -17,13 +17,6 @@ pub(super) fn pack([r, g, b, a]: [f32; 4]) -> u32 {
     join([unorm(r, 1023), unorm(g, 1023), unorm(b, 1023), unorm(a, 3)])
 }
 
-// Resolve UNORM samples with one round to the nearest even integer.
-pub(super) fn mean(total: u32, n: u32) -> u32 {
-    let low = total / n;
-    let twice = 2 * (total % n);
-    low + u32::from(twice > n || twice == n && low & 1 != 0)
-}
-
 pub(super) fn average(samples: &[u32]) -> u32 {
     let mut sum = [0; 4];
     for &pixel in samples {
@@ -31,7 +24,7 @@ pub(super) fn average(samples: &[u32]) -> u32 {
             *dst += value;
         }
     }
-    join(sum.map(|total| mean(total, samples.len() as u32)))
+    join(sum.map(|total| super::unorm::mean(total, samples.len() as u32)))
 }
 
 #[cfg(test)]

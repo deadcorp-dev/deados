@@ -1949,3 +1949,12 @@ float4 rgbSample(Varyings v) : SV_Target {
 float4 rgbRead(Varyings v) : SV_Target {
     return image.Load(int3(v.position.xy,0));
 }
+
+// Preserve increments smaller than a single UNORM8 step on two viewport sizes.
+Varyings r16Vertex(uint id : SV_VertexID) {
+    float2 uv=float2(id&1,id>>1);
+    Varyings o;
+    o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
+    o.color=float4((994+40*uv.x+24*uv.y)/65535,0,0,0.5);
+    return o;
+}
