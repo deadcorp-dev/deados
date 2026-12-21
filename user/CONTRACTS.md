@@ -4806,8 +4806,10 @@ the DXBC checksum.
 Direct3D 10, 10.1 and 11 share stream output on the x64 device.
 `CreateGeometryShaderWithStreamOutput` accepts supported geometry
 bytecode or vertex bytecode describing the preceding stage. Stream zero
-captures complete triangles before clipping, including when the pixel
-shader and render targets are unbound. One output buffer can combine
+captures complete primitives before clipping, including when the pixel
+shader and render targets are unbound. Pass-through capture expands
+line and triangle strips into lists. The odd triangle of each pair
+keeps its leading vertex and exchanges the other two. One buffer can combine
 components, gaps and trailing padding. Multiple output buffers allow
 one element per slot with inferred strides. The declaration uses at
 most 64 components, four slots and a 2048-byte stride.
@@ -4815,7 +4817,7 @@ most 64 components, four slots and a 2048-byte stride.
 `SOSetTargets` replaces all output bindings. A byte offset resets the
 buffer's filled size. UINT_MAX resumes appending across draws and
 unbinds. If one required buffer is absent or full, none receives any
-part of that triangle. Outputs displace conflicting inputs. After
+part of that primitive. Outputs displace conflicting inputs. After
 unbinding, `DrawAuto` uses the filled size, input offset and stride of
 the vertex buffer at slot zero. Capture runs on the CPU. Subsequent
 draws use the same raster paths as explicit draws. Signature-only
@@ -4837,7 +4839,7 @@ for Intel or VirGL readback. The renderer reports
 a disjoint interval if the frequency changes or the clock goes
 backward. These timings do not isolate GPU execution time.
 
-Stream statistics count complete triangles written and total triangles
+Stream statistics count complete primitives written and total primitives
 requested before clipping. Occlusion counts single samples that survive
 coverage, the sample mask and depth testing. A bound depth target can
 receive a depth-only pass with no pixel shader or color target.
@@ -4847,8 +4849,12 @@ the predicate equals the bound comparison value. ClearState drops the
 binding. The query object retains its completed result until reissued.
 
 `Draw`, `DrawIndexed`, `DrawInstanced` and `DrawIndexedInstanced` accept
-triangle lists with up to four float4 attributes across 32 input slots
-and optional R16_UINT or R32_UINT indices. Each slot has its own stride,
+point lists, line lists and strips, and triangle lists and strips.
+The assembler accepts up to four float4 attributes across 32 input
+slots and optional R16_UINT or R32_UINT indices. In strips the all-ones
+index restarts assembly before applying the base vertex. Each instance
+starts a fresh strip. Incomplete primitives at the end of a draw or strip
+are discarded. Each slot has its own stride,
 offset and per-vertex or per-instance classification. Appended offsets
 follow declaration order within each slot. All elements of a slot must
 agree on the step rate. Per-vertex elements require rate zero. Per-instance
@@ -4934,14 +4940,23 @@ return caller-owned references and ClearState releases the bindings.
 Both stages can select any of these slots. A null sampler uses linear
 filtering across texels and levels with clamp addressing.
 
-D3D10 and D3D11 share solid triangle rasterization. The default state
+D3D10 and D3D11 share single-sample rasterization. The default state
 treats clockwise triangles as front-facing, culls back faces and clips
 depth to the homogeneous volume. A rasterizer state can change the
 winding, cull either face or neither, disable depth clipping, enable
 scissoring and apply constant or slope-scaled depth bias with a signed
-clamp. Wireframe fill is unsupported. Line and multisample flags round
-trip in the descriptor but the renderer only accepts single-sample
-triangle lists.
+clamp. Wireframe triangles draw the surviving portions of their three
+original edges. They retain the triangle's facing and depth bias.
+Clip boundaries and internal edges from triangulation stay hidden.
+
+Points cover a one-pixel square and aliased lines use the directed
+diamond exit rule. Some fractional endpoints have [different coverage
+on WARP](../docs/audits/d3d11.md#points-lines-strips-and-wireframes).
+Line interpolation follows the major axis. Points
+and independent lines use front-face stencil operations, ignore
+culling and receive no depth bias. Line antialiasing and multisampled
+lines are unsupported. Adjacency, patches and geometry shader inputs
+other than triangles are also unsupported.
 
 The context stores up to 16 viewports and 16 scissor rectangles.
 Each setter replaces its array as a unit. At feature levels 10_0 and

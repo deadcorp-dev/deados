@@ -307,7 +307,7 @@ impl Raster<'_> {
         batch.target.discard();
         batch.vertices.clear();
         for triangle in batch.saved.drain(..) {
-            self.fill(triangle);
+            self.fill(triangle, [true; 3]);
         }
     }
 }

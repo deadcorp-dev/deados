@@ -422,6 +422,15 @@ static void draw(ID3D10Device *d, IDXGISwapChain *chain, bool newer) {
             check("ten_grid",ids::grid(m,32,false,0,!newer));
             read->Unmap(0);
         }
+        d->ClearRenderTargetView(view,black);
+        d->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        d->DrawInstanced(4,32,0,0);
+        d->CopyResource(read,back);
+        if (check("ten_strip_map",read->Map(0,D3D10_MAP_READ,0,&m)==S_OK && m.pData)) {
+            check("ten_strip_grid",ids::grid(m,32,false,0,!newer));
+            read->Unmap(0);
+        }
+        d->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         if (check(newer ? "ten1_present" : "ten_present",present_frame(chain))) Sleep(1500);
         sample(d,newer,view,read,back);
         d->Flush();

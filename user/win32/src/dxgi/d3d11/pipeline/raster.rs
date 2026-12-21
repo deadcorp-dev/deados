@@ -1,8 +1,9 @@
-//! Single-sample triangle lists with linear perspective
-//! interpolation. Positions are clipped before viewport projection.
+//! Single-sample primitives with perspective interpolation.
+//! Positions are clipped before viewport projection.
 use super::super::program::{Registers, Vector, ZERO};
 use super::*;
 mod batch;
+mod lines;
 pub(in crate::dxgi::d3d11) use batch::Batch;
 
 fn vector(data: &[u8], offset: usize) -> Option<Vector> {
@@ -51,10 +52,21 @@ pub(super) unsafe fn draw(
     instances: u32,
     first: u32,
 ) -> Option<()> {
-    if s.skip_command() || instances == 0 || count < 3 {
+    if s.skip_command() || instances == 0 || count == 0 {
         return Some(());
     }
-    if s.topology != 4 || count.checked_mul(instances)? > 1 << 20 {
+    let (arity, strip) = match s.topology {
+        1 => (1, false),
+        2 => (2, false),
+        3 => (2, true),
+        4 => (3, false),
+        5 => (3, true),
+        _ => return None,
+    };
+    if count < arity as u32 {
+        return Some(());
+    }
+    if count.checked_mul(instances)? > 1 << 20 {
         return None;
     }
     unsafe {
@@ -86,6 +98,10 @@ pub(super) unsafe fn draw(
             }
             _ => return None,
         };
+        // The geometry bytecode decoder currently accepts triangle inputs.
+        if gs.is_some() && arity != 3 {
+            return None;
+        }
         let last = gs.unwrap_or(vs);
         let gs = match gs {
             Some(g) => Some((g, constants(&s.constants[2], g)?)),
@@ -220,6 +236,9 @@ pub(super) unsafe fn draw(
             };
             let desc = shape?;
             let rules = s.rasterizer.rasterizer();
+            if (arity == 2 || arity == 3 && rules.wireframe()) && !rules.aliased_lines() {
+                return None;
+            }
             let mut r = Raster {
                 batch: None,
                 coverage,
@@ -239,6 +258,7 @@ pub(super) unsafe fn draw(
             };
             // A nearest-depth readback cannot count intermediate passing fragments.
             if !measuring
+                && s.topology == 4
                 && stream.is_none()
                 && gs.is_none()
                 && batch.accepts(&r, count * instances)
@@ -251,49 +271,87 @@ pub(super) unsafe fn draw(
             Some(decl) => Some(stream::Writer::new(s, decl)?),
             None => None,
         };
-        let mut emit = |triangle| {
+        let mut emit = |vertices: [Registers; 3]| {
             if let Some(writer) = &mut writer {
-                counters.stream.emitted(writer.triangle(&triangle));
+                counters
+                    .stream
+                    .emitted(writer.primitive(&vertices[..arity]));
             }
             if let Some(raster) = &mut raster {
-                raster.clip(triangle)?;
+                match arity {
+                    1 => raster.point(vertices[0]),
+                    2 => raster.line(vertices[0], vertices[1]),
+                    _ => raster.clip(vertices)?,
+                }
             }
             Some(())
         };
+        let cut = if s.index_format == 57 {
+            0xffff
+        } else {
+            u32::MAX
+        };
+        let end = if strip {
+            count
+        } else {
+            count - count % arity as u32
+        };
         for instance in 0..instances {
-            for triangle in 0..count / 3 {
-                let mut corners = [ZERO; 3];
-                for (j, corner) in corners.iter_mut().enumerate() {
-                    // Starting offsets affect buffer fetches. System IDs
-                    // use the draw-local ordinal or the unadjusted index.
-                    let ordinal = triangle * 3 + j as u32;
-                    let n = start.checked_add(ordinal)?;
-                    let (vertex, record) = match base {
-                        Some(b) => {
-                            let raw = index(indices, s, n as usize)?;
-                            (raw, raw.checked_add_signed(b)?)
+            let mut corners = [ZERO; 3];
+            let mut used = 0;
+            let mut odd = false;
+            for ordinal in 0..end {
+                // Strip cuts precede base-vertex adjustment and never
+                // invoke the vertex shader or address a vertex buffer.
+                let n = start.checked_add(ordinal)?;
+                let (vertex, record) = match base {
+                    Some(b) => {
+                        let raw = index(indices, s, n as usize)?;
+                        if strip && raw == cut {
+                            used = 0;
+                            odd = false;
+                            continue;
                         }
-                        None => (ordinal, n),
-                    };
-                    let mut input = vs.vertex_inputs(vertex, instance);
-                    for (lane, src) in input.iter_mut().zip(&sources) {
-                        if let Some((attr, stream, bytes)) = src {
-                            let address = attr.address(
-                                stream.offset,
-                                stream.stride,
-                                record as usize,
-                                first,
-                                instance,
-                            )?;
-                            *lane = vector(bytes, address)?;
-                        }
+                        (raw, raw.checked_add_signed(b)?)
                     }
-                    *corner = vs.run_vertex(&input, &vc, &buffers, texel);
+                    None => (ordinal, n),
+                };
+                let mut input = vs.vertex_inputs(vertex, instance);
+                for (lane, src) in input.iter_mut().zip(&sources) {
+                    if let Some((attr, stream, bytes)) = src {
+                        let address = attr.address(
+                            stream.offset,
+                            stream.stride,
+                            record as usize,
+                            first,
+                            instance,
+                        )?;
+                        *lane = vector(bytes, address)?;
+                    }
+                }
+                corners[used] = vs.run_vertex(&input, &vc, &buffers, texel);
+                used += 1;
+                if used < arity {
+                    continue;
+                }
+                // Preserve the leading vertex of odd strip triangles.
+                let mut primitive = corners;
+                if odd {
+                    primitive.swap(1, 2);
                 }
                 if let Some((g, cb)) = &gs {
-                    g.triangles(&corners, cb, &mut emit)?;
+                    g.triangles(&primitive, cb, &mut emit)?;
                 } else {
-                    emit(corners)?;
+                    emit(primitive)?;
+                }
+                if strip {
+                    corners.copy_within(1..arity, 0);
+                    used = arity - 1;
+                    if arity == 3 {
+                        odd = !odd;
+                    }
+                } else {
+                    used = 0;
                 }
             }
         }
@@ -324,6 +382,18 @@ fn distance([x, y, z, w]: Vector, plane: usize) -> f32 {
 }
 
 type Point = [i64; 2];
+
+#[derive(Clone, Copy)]
+struct Screen {
+    xy: Point,
+    inverse: f32,
+    depth: f32,
+}
+
+fn interpolate(a: &Registers, b: &Registers, t: f32) -> Registers {
+    core::array::from_fn(|i| core::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j])))
+}
+
 fn edge(a: Point, b: Point, p: Point) -> i64 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
@@ -332,6 +402,24 @@ fn inclusive(a: Point, b: Point) -> bool {
 }
 
 impl Raster<'_> {
+    fn project(&self, v: &Registers) -> Option<Screen> {
+        let [x, y, z, w] = v[self.position];
+        if !(w > 0. && w.is_finite()) {
+            return None;
+        }
+        let vp = self.viewport;
+        // Bound intersections at small W. Snap before culling and use
+        // the same eight fractional bits for all primitive types.
+        let px = vp.x + (1. + (x / w).clamp(-1., 1.)) * vp.width * 0.5;
+        let py = vp.y + (1. - (y / w).clamp(-1., 1.)) * vp.height * 0.5;
+        let inverse = 1. / w;
+        Some(Screen {
+            xy: [px, py].map(|v| (v * 256. + 0.5f32.copysign(v)) as i64),
+            inverse,
+            depth: vp.min + (vp.max - vp.min) * (z * inverse),
+        })
+    }
+
     fn clip(&mut self, corners: [Registers; 3]) -> Option<()> {
         if corners
             .iter()
@@ -345,28 +433,32 @@ impl Raster<'_> {
                 && distance(corners[1][self.position], plane) >= 0.
                 && distance(corners[2][self.position], plane) >= 0.
         }) {
-            self.fill(corners);
+            self.fill(corners, [true; 3]);
             return Some(());
         }
         let mut polygon = [ZERO; 12];
+        // Track whether the incoming edge belongs to the original triangle.
+        // Wireframes omit clip boundaries and fan diagonals.
+        let mut incoming = [true; 12];
         polygon[..3].copy_from_slice(&corners);
         let mut n = 3;
         for plane in 0..planes {
             let mut next = [ZERO; 12];
+            let mut edges = [false; 12];
             let mut used = 0;
             let mut a = polygon[n - 1];
             let mut da = distance(a[self.position], plane);
-            for &b in &polygon[..n] {
+            for (i, &b) in polygon[..n].iter().enumerate() {
                 let db = distance(b[self.position], plane);
                 if (da < 0.) != (db < 0.) {
                     let t = da / (da - db);
-                    *next.get_mut(used)? = core::array::from_fn(|i| {
-                        core::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j]))
-                    });
+                    *next.get_mut(used)? = interpolate(&a, &b, t);
+                    edges[used] = da >= 0. && incoming[i];
                     used += 1;
                 }
                 if db >= 0. {
                     *next.get_mut(used)? = b;
+                    edges[used] = incoming[i];
                     used += 1;
                 }
                 a = b;
@@ -376,42 +468,47 @@ impl Raster<'_> {
                 return Some(());
             }
             polygon = next;
+            incoming = edges;
             n = used;
         }
         for i in 1..n - 1 {
-            self.fill([polygon[0], polygon[i], polygon[i + 1]]);
+            self.fill(
+                [polygon[0], polygon[i], polygon[i + 1]],
+                [
+                    i == 1 && incoming[i],
+                    incoming[i + 1],
+                    i + 2 == n && incoming[0],
+                ],
+            );
         }
         Some(())
     }
 
-    fn fill(&mut self, mut v: [Registers; 3]) {
-        let vp = self.viewport;
+    fn fill(&mut self, mut v: [Registers; 3], edges: [bool; 3]) {
         let rect = self.scissor;
         if rect.left >= rect.right || rect.top >= rect.bottom {
             return;
         }
-        let mut p = [[0; 2]; 3];
-        let mut inverse = [0.; 3];
-        for i in 0..3 {
-            let [x, y, _, w] = v[i][self.position];
-            if !(w > 0. && w.is_finite()) {
-                return;
-            }
-            inverse[i] = 1. / w;
-            // Keep projected coordinates bounded even at a clip-plane
-            // intersection with very small w. Use eight fractional bits.
-            let px = vp.x + (1. + (x / w).clamp(-1., 1.)) * vp.width * 0.5;
-            let py = vp.y + (1. - (y / w).clamp(-1., 1.)) * vp.height * 0.5;
-            p[i] = [px, py].map(|v| (v * 256. + 0.5f32.copysign(v)) as i64);
-        }
+        let [Some(a), Some(b), Some(c)] = v.each_ref().map(|vertex| self.project(vertex)) else {
+            return;
+        };
+        let vertices = [a, b, c];
+        let mut p = vertices.map(|v| v.xy);
         let area = edge(p[0], p[1], p[2]);
         let Some(front) = self.rules.front(area) else {
             return;
         };
+        if self.rules.wireframe() {
+            self.wire(&v, vertices, edges, front, area.abs());
+            return;
+        }
+        let mut inverse = vertices.map(|v| v.inverse);
+        let mut z = vertices.map(|v| v.depth);
         // Keep the original facing for stencil, but use clockwise edge
         // equations and matching attributes for both windings.
         if area < 0 {
             p.swap(1, 2);
+            z.swap(1, 2);
             inverse.swap(1, 2);
             v.swap(1, 2);
         }
@@ -480,8 +577,6 @@ impl Raster<'_> {
         } else {
             None
         };
-        let z =
-            [0, 1, 2].map(|i| vp.min + (vp.max - vp.min) * (v[i][self.position][2] * inverse[i]));
         let range = |axis: usize, start: i32, end: i32| {
             let [a, b, c] = p.map(|point| point[axis]);
             ((a.min(b).min(c) / 256).max(i64::from(start)) & !1)
@@ -595,38 +690,41 @@ impl Raster<'_> {
                     }
                     input
                 });
-                let results = ps.run_sampled_quad(
-                    &input,
-                    &self.pc,
-                    |slot, read| {
-                        let Some(texture) = self.textures[slot] else {
-                            return [0.; 4];
-                        };
-                        fragment::read_texture(texture, self.samplers, read)
-                    },
-                    |pc, lane| {
-                        samples.as_ref()?.color(
-                            pc,
-                            x as usize + (lane & 1),
-                            y as usize + (lane >> 1),
-                        )
-                    },
-                );
-                for (at, colors) in covered.into_iter().zip(results) {
-                    let Some(at) = at else { continue };
-                    for (i, slot) in self.targets.iter_mut().enumerate() {
-                        if let Some((target, pixels)) = slot
-                            && ps.outputs[i].is_some()
-                        {
-                            pixels[at] = fragment::blend(
-                                self.output,
-                                i,
-                                pixels[at],
-                                colors[i],
-                                target.format,
-                            );
-                        }
-                    }
+                self.shade(ps, &input, covered, |pc, lane| {
+                    samples
+                        .as_ref()?
+                        .color(pc, x as usize + (lane & 1), y as usize + (lane >> 1))
+                });
+            }
+        }
+    }
+
+    fn shade(
+        &mut self,
+        ps: &Program,
+        input: &[Registers; 4],
+        covered: [Option<usize>; 4],
+        sampled: impl Fn(usize, usize) -> Option<Vector>,
+    ) {
+        let results = ps.run_sampled_quad(
+            input,
+            &self.pc,
+            |slot, read| {
+                let Some(texture) = self.textures[slot] else {
+                    return [0.; 4];
+                };
+                fragment::read_texture(texture, self.samplers, read)
+            },
+            sampled,
+        );
+        for (at, colors) in covered.into_iter().zip(results) {
+            let Some(at) = at else { continue };
+            for (i, slot) in self.targets.iter_mut().enumerate() {
+                if let Some((target, pixels)) = slot
+                    && ps.outputs[i].is_some()
+                {
+                    pixels[at] =
+                        fragment::blend(self.output, i, pixels[at], colors[i], target.format);
                 }
             }
         }

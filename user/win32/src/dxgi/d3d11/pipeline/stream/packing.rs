@@ -109,14 +109,14 @@ impl Declaration {
     }
 }
 
-// One stream may feed several buffers. Only a complete triangle
+// One stream may feed several buffers. Only a complete primitive
 // updates their contents and filled sizes. An unbound slot acts full.
 pub(crate) struct Writer<'a> {
     pub(super) decl: &'a Declaration,
     pub(super) targets: [Option<(&'a mut [u8], &'a mut u32)>; 4],
 }
 impl<'a> Writer<'a> {
-    pub(crate) fn triangle(&mut self, vertices: &[Registers; 3]) -> bool {
+    pub(crate) fn primitive(&mut self, vertices: &[Registers]) -> bool {
         for (target, &stride) in self.targets.iter().zip(&self.decl.strides) {
             if stride == 0 {
                 continue;
@@ -124,7 +124,7 @@ impl<'a> Writer<'a> {
             let Some((bytes, filled)) = target else {
                 return false;
             };
-            if **filled as usize + 3 * stride > bytes.len() {
+            if **filled as usize + vertices.len() * stride > bytes.len() {
                 return false;
             }
         }

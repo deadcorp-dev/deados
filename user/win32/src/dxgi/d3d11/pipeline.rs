@@ -582,10 +582,13 @@ pub(super) unsafe extern "system" fn set_indices(
 }
 pub(super) unsafe extern "system" fn set_topology(ctx: *mut Immediate, t: u32) {
     unsafe {
-        if !matches!(t, 0 | 4) {
+        if t > 5 {
             return fault(ctx);
         }
-        (*ctx).state.topology = t;
+        if (*ctx).state.topology != t {
+            resolve_draws(ctx);
+            (*ctx).state.topology = t;
+        }
     }
 }
 pub(super) unsafe extern "system" fn get_topology(ctx: *mut Immediate, out: *mut u32) {

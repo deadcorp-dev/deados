@@ -4,6 +4,7 @@ use super::*;
 use crate::Rect;
 
 const LIMIT: usize = 16;
+const WIREFRAME: u32 = 2;
 const SOLID: u32 = 3;
 const FRONT: u32 = 2;
 const BACK: u32 = 3;
@@ -42,25 +43,37 @@ impl Default for RasterizerDesc {
 
 impl RasterizerDesc {
     pub(super) fn validate(mut self) -> Result<Self, i32> {
-        if !matches!(self.fill, 2 | SOLID) || !(1..=BACK).contains(&self.cull) {
+        if !matches!(self.fill, WIREFRAME | SOLID) || !(1..=BACK).contains(&self.cull) {
             return Err(ARG);
         }
-        if self.fill != SOLID || !self.clamp.is_finite() || !self.slope.is_finite() {
+        if !self.clamp.is_finite() || !self.slope.is_finite() {
             return Err(UNSUPPORTED);
         }
         // The SDK uses BOOLs. Preserve line and MSAA settings for GetDesc.
-        // Only single-sample solid triangle lists can currently reach fill.
         self.ccw = i32::from(self.ccw != 0);
         self.depth_clip = i32::from(self.depth_clip != 0);
         self.scissor = i32::from(self.scissor != 0);
         self.multisample = i32::from(self.multisample != 0);
         self.antialiased_line = i32::from(self.antialiased_line != 0);
+        if self.wireframe() && !self.aliased_lines() {
+            return Err(UNSUPPORTED);
+        }
         Ok(self)
     }
 
+    pub(super) fn wireframe(self) -> bool {
+        self.fill == WIREFRAME
+    }
+
+    pub(super) fn aliased_lines(self) -> bool {
+        self.multisample == 0 && self.antialiased_line == 0
+    }
+
     pub(super) fn front(self, area: i64) -> Option<bool> {
-        let front = (area < 0) == (self.ccw != 0);
-        (area != 0 && self.cull != if front { FRONT } else { BACK }).then_some(front)
+        // A degenerate triangle is back facing and may still have visible edges.
+        let front = area != 0 && (area < 0) == (self.ccw != 0);
+        ((area != 0 || self.wireframe()) && self.cull != if front { FRONT } else { BACK })
+            .then_some(front)
     }
 
     pub(super) fn bounds(self, scissors: &Bindings<Rect>, target: TextureDesc) -> Rect {
@@ -110,7 +123,12 @@ impl RasterizerDesc {
         let change = |e: [i64; 3]| {
             ((z[1] - z[0]) * e[1] as f32 + (z[2] - z[0]) * e[2] as f32).abs() / area as f32
         };
-        let bias = self.bias as f32 * unit + self.slope * change(ex).max(change(ey));
+        let slope = if area == 0 || self.slope == 0. {
+            0.
+        } else {
+            self.slope * change(ex).max(change(ey))
+        };
+        let bias = self.bias as f32 * unit + slope;
         if self.clamp > 0. {
             bias.min(self.clamp)
         } else if self.clamp < 0. {

@@ -61,7 +61,9 @@ Gen6 tiles.
    also exercise distinct write masks on the D3D11 device.
    The [rasterizer checks](audits/d3d11.md#d3d10-and-d3d11-rasterizer-state)
    cover solid fill, culling, scissoring, viewport arrays and depth bias.
-   Extend native 10.x support to more formats, wireframe fill and
+   [Primitive checks](audits/d3d11.md#points-lines-strips-and-wireframes)
+   cover points, aliased lines, triangle strips, strip cuts and wireframes.
+   Extend native 10.x support to more formats, line antialiasing and
    shader selection of the viewport and scissor.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
