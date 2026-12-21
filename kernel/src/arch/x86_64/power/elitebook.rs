@@ -7,7 +7,7 @@ use deados_kernel::{
     drivers::acpi::{Catalog, Physical},
     memory::Range,
     power::{
-        aml::{EcPower, Namespace},
+        aml::{EcPower, Namespace, Thermal},
         battery::Error,
         firmware::{Layout, snapshot},
     },
@@ -16,6 +16,7 @@ use deados_kernel::{
 pub(crate) struct Power {
     layout: Layout,
     methods: EcPower<'static>,
+    pub(crate) thermal: Option<Thermal<'static>>,
 }
 
 impl Power {
@@ -63,7 +64,13 @@ impl Power {
         if &header != b"FACS\x40\0\0\0" || version != [1] {
             return None;
         }
-        Some(Self { layout, methods })
+        // Unsupported thermal AML must not disable adapter monitoring.
+        let thermal = Thermal::parse(ns, &methods).ok();
+        Some(Self {
+            layout,
+            methods,
+            thermal,
+        })
     }
 
     /// The caller has admitted the matching LPC controller and EC0

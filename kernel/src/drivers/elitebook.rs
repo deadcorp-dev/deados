@@ -70,12 +70,52 @@ impl Monitor {
                 "deados: EC0 GACS/GBAP with HPDF Global Lock"
             );
         }
+        if let Some(thermal) = firmware.and_then(|power| power.thermal.as_ref()) {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: F.22 thermal wake probe (private zone mask) {:?}",
+                thermal.probe_wake()
+            );
+        }
         Some(Self {
             firmware,
             last: None,
             reading: Reading::default(),
             stopped: false,
         })
+    }
+
+    /// Startup and successful resume invalidate even a recent cached
+    /// power reading. Only try the optional fan read after a complete
+    /// sample, with a separate deadline and the same EC transaction owner.
+    pub(crate) fn refresh(&mut self, clock: &Clock) {
+        self.last = None;
+        if self.read(clock).ac.is_none() {
+            return;
+        }
+        let Some(thermal) = self.firmware.and_then(|power| power.thermal.as_ref()) else {
+            return;
+        };
+        let mut ec = Ec {
+            clock,
+            start: clock.milliseconds(),
+        };
+        match battery::fan_counter(&mut ec) {
+            Ok(raw) => {
+                let rpm = thermal.fan_rpm(raw);
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: EC0 fan FRDC={raw} GFRM rpm={rpm:?}"
+                );
+            }
+            Err(error) => {
+                if error == Error::Timeout {
+                    self.stopped = true;
+                    self.reading = Reading::default();
+                }
+                let _ = writeln!(Serial::emergency(), "deados: EC0 fan unavailable {error:?}");
+            }
+        }
     }
 
     pub(crate) fn read(&mut self, clock: &Clock) -> Reading {

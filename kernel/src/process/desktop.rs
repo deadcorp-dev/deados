@@ -589,10 +589,14 @@ pub(crate) unsafe fn run(
             deep.is_some()
         );
     }
-    let battery = crate::drivers::elitebook::Monitor::start(devices.elitebook_lpc, firmware, boot);
+    let mut battery =
+        crate::drivers::elitebook::Monitor::start(devices.elitebook_lpc, firmware, boot);
     bootlog::line(format_args!("deados: boot: calibrating platform clock"));
     let clock = Clock::new().expect("platform time owner");
     let power_controls = arch::power::Controls::start(firmware, battery.is_some(), sleep, &clock);
+    if let Some(monitor) = &mut battery {
+        monitor.refresh(&clock);
+    }
     let boot_version = crate::init::environment::version(&registry);
     let physical_pages = memory.ram_pages() as u64;
     let cpu = core::arch::x86_64::__cpuid(1);

@@ -4,6 +4,7 @@
 //! No interpreted instruction can choose a physical address or a port.
 mod eval;
 pub use eval::ec::EcPower;
+pub use eval::thermal::Thermal;
 mod lid;
 pub use lid::Lid;
 #[cfg(test)]
@@ -186,6 +187,8 @@ impl<'a> Cursor<'a> {
 #[derive(Clone, Copy)]
 enum Object<'a> {
     Integer,
+    Package { first: usize, count: usize },
+    Zone,
     Method(u8, &'a [u8]),
     Sleep([u8; 2]),
     Region { space: u8, base: u64, bytes: u64 },
@@ -197,17 +200,23 @@ struct Entry<'a> {
     object: Object<'a>,
 }
 const MAX: usize = 64;
+const _: () = assert!(MAX <= u64::BITS as usize);
+// Slots grow from opposite ends. A private hook copy includes package
+// contents and an initialization bit per element, never a reference.
 #[derive(Clone, Copy)]
-struct State([u64; MAX]);
+struct State([u64; MAX], u64);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Root,
     Supplement,
     EmbeddedController,
+    Thermal,
 }
 pub struct Namespace<'a> {
     entries: [Entry<'a>; MAX],
     count: usize,
+    first_element: usize,
+    thermal: Result<Option<&'a [u8]>>,
     state: State,
     mask: u64,
     lid: Result<Option<Lid>>,
@@ -222,9 +231,11 @@ impl<'a> Namespace<'a> {
                 object: Object::Opaque,
             }; MAX],
             count: 0,
+            first_element: MAX,
+            thermal: Ok(None),
             lid: Ok(None),
             fields: [&[]; 16],
-            state: State([0; MAX]),
+            state: State([0; MAX], 0),
             mask: if revision < 2 {
                 u32::MAX as u64
             } else {
@@ -238,7 +249,7 @@ impl<'a> Namespace<'a> {
         ns.load(Cursor(code), Scope::Root, 0)?;
         Ok(ns)
     }
-    // Supplemental blocks are restricted to root integer data and
+    // Supplemental blocks are restricted to integer data, flat packages and
     // methods. Consume self so a failed load cannot publish partial state.
     pub fn extend(mut self, bytes: &'a [u8]) -> Result<Self> {
         self.load(Cursor(block(bytes, *b"SSDT")?), Scope::Supplement, 0)?;
@@ -255,10 +266,34 @@ impl<'a> Namespace<'a> {
             return Err(Error::Duplicate);
         }
         let i = self.count;
-        *self.entries.get_mut(i).ok_or(Error::Limit)? = Entry { name, object };
+        if i >= self.first_element {
+            return Err(Error::Limit);
+        }
+        self.entries[i] = Entry { name, object };
         self.count += 1;
         Ok(i)
     }
+    fn integers(&mut self, name: &[u8], mut body: Cursor<'_>) -> Result<()> {
+        let count = usize::from(body.byte()?);
+        let first = self.first_element.checked_sub(count).ok_or(Error::Limit)?;
+        if count == 0 || first <= self.count {
+            return Err(Error::Limit);
+        }
+        self.insert(name, Object::Package { first, count })?;
+        for slot in first..self.first_element {
+            if body.0.is_empty() {
+                break;
+            }
+            self.state.0[slot] = body.integer(self.mask)?;
+            self.state.1 |= 1u64 << slot;
+        }
+        if !body.0.is_empty() {
+            return Err(Error::Encoding);
+        }
+        self.first_element = first;
+        Ok(())
+    }
+
     fn load(&mut self, mut c: Cursor<'a>, scope_kind: Scope, depth: usize) -> Result<()> {
         let extra = scope_kind == Scope::Supplement;
         if depth > 8 {
@@ -273,6 +308,11 @@ impl<'a> Namespace<'a> {
                         self.load(scope, scope_kind, depth + 1)?
                     } else if extra {
                         return Err(Error::Unsupported(0x10));
+                    } else if name == b"_TZ_" && scope_kind == Scope::Root {
+                        self.thermal = match self.thermal {
+                            Ok(None) => Ok(Some(scope.0)),
+                            _ => Err(Error::Duplicate),
+                        };
                     } else if name == b"_SB_" {
                         self.lid = self.lid.and_then(|previous| Lid::scan(scope, previous));
                     }
@@ -281,6 +321,14 @@ impl<'a> Namespace<'a> {
                     let mut body = c.package()?;
                     let path = body.path()?;
                     let flags = body.byte()?;
+                    if scope_kind == Scope::Thermal
+                        && !matches!(
+                            path,
+                            b"RETD" | b"INTM" | b"ECTI" | b"OTHI" | b"NTHS" | b"GFRM"
+                        )
+                    {
+                        continue;
+                    }
                     if scope_kind == Scope::EmbeddedController
                         && !matches!(
                             path,
@@ -305,6 +353,13 @@ impl<'a> Namespace<'a> {
                                 return Err(Error::Type);
                             }
                             self.insert(path, Object::Sleep([a as u8, b as u8]))?;
+                        }
+                        0x12 if (extra && !matches!(path, b"_S3_" | b"_S5_"))
+                            || (scope_kind == Scope::Thermal
+                                && matches!(path, b"LARE" | b"LARP" | b"CUZO" | b"LATR")) =>
+                        {
+                            c.byte()?;
+                            self.integers(path, c.package()?)?;
                         }
                         0x11..=0x13 if !extra => {
                             c.byte()?;
@@ -347,6 +402,10 @@ impl<'a> Namespace<'a> {
                             .iter_mut()
                             .find(|f| f.is_empty())
                             .ok_or(Error::Limit)? = body.0;
+                    }
+                    0x85 if scope_kind == Scope::Thermal => {
+                        let mut zone = c.package()?;
+                        self.insert(zone.path()?, Object::Zone)?;
                     }
                     0x82..=0x87 => {
                         c.package()?;

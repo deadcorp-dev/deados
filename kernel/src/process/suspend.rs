@@ -164,6 +164,9 @@ impl World {
         self.power.user_activity(now);
         let _ = self.gui.input_at(Event::Lost(Channel::Keyboard), now);
         self.power_controls.resume(&mut self.display);
+        if slept && let Some(monitor) = &mut self.battery {
+            monitor.refresh(&self.clock);
+        }
         self.resume_desktop();
         self.wifi_profiles.reconnect.wake();
         let _ = writeln!(

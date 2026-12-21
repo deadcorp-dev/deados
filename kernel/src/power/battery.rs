@@ -163,6 +163,12 @@ fn byte(ec: &mut impl Ports, offset: u8) -> Result<u8, Error> {
     Ok(ec.data())
 }
 
+/// Only the admitted F.22 GFRM profile may request the fan counter.
+/// The target and thermal zone selector are separate registers.
+pub fn fan_counter(ec: &mut impl Ports) -> Result<u8, Error> {
+    byte(ec, 0x2e)
+}
+
 fn word(ec: &mut impl Ports, at: u8) -> Result<u32, Error> {
     let high = byte(ec, at + 1)?;
     let low = byte(ec, at)?;
@@ -253,6 +259,7 @@ mod tests {
         fn data(&mut self) -> u8 {
             self.reads += 1;
             match self.pending.take().unwrap() {
+                0x2e => 96,
                 0x84 if self.change && self.reads > 1 => 1,
                 0x84 => self.source,
                 0x86 => self.slot,
@@ -305,6 +312,20 @@ mod tests {
         ec.change = true;
         ec.reads = 0;
         assert_eq!(sample(&mut ec), Err(Error::Changed));
+    }
+
+    #[test]
+    fn tachometer_uses_one_read_and_never_steals_a_response() {
+        let mut ec = Mock::default();
+        assert_eq!(fan_counter(&mut ec), Ok(96));
+        assert_eq!(ec.reads, 1);
+        ec.pending = Some(0x84);
+        assert_eq!(fan_counter(&mut ec), Err(Error::Busy));
+        assert_eq!(ec.pending, Some(0x84));
+        ec.pending = None;
+        ec.stall = true;
+        assert_eq!(fan_counter(&mut ec), Err(Error::Timeout));
+        assert_eq!(ec.reads, 1);
     }
 
     #[test]

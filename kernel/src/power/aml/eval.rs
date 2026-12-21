@@ -1,5 +1,6 @@
 use super::*;
 pub(super) mod ec;
+pub(super) mod thermal;
 
 // Hardware owners supply snapshots, never raw pointers or ports.
 // Only the test model can service firmware writes and notifications.
@@ -99,6 +100,21 @@ impl<B: Bindings> Engine<'_, '_, B> {
                         return Ok(Some(value));
                     }
                 }
+                0xa2 => {
+                    c.byte()?;
+                    let body = c.package()?.0;
+                    loop {
+                        // Re-read the predicate each time, charging the
+                        // same fuel budget even for an empty loop body.
+                        let mut iteration = Cursor(body);
+                        if self.num(&mut iteration, frame, depth + 1)? == 0 {
+                            break;
+                        }
+                        if let Some(value) = self.run(iteration, frame, depth + 1)? {
+                            return Ok(Some(value));
+                        }
+                    }
+                }
                 0xa3 => {
                     c.byte()?;
                 }
@@ -130,7 +146,7 @@ impl<B: Bindings> Engine<'_, '_, B> {
                 }
                 0x70
                 | 0x72
-                | 0x74
+                | 0x74..=0x75
                 | 0x77..=0x7f
                 | 0x90..=0x95
                 | b'A'..=b'Z'
@@ -145,6 +161,25 @@ impl<B: Bindings> Engine<'_, '_, B> {
         }
         Ok(None)
     }
+    // Only immediate Index uses are accepted. No reference can escape
+    // to another method, survive a rollback or alias a hardware field.
+    fn element(&mut self, c: &mut Cursor<'_>, frame: &mut Frame, depth: usize) -> Result<usize> {
+        self.step(depth)?;
+        if !c.consume(0x88) {
+            return Err(Error::Type);
+        }
+        let name = c.path()?;
+        let i = self.ns.find(name).ok_or_else(|| unbound(name))?;
+        let Object::Package { first, count } = self.ns.entries[i].object else {
+            return Err(Error::Type);
+        };
+        let index = self.num(c, frame, depth + 1)?;
+        if index >= count as u64 || !c.consume(0) {
+            return Err(Error::Encoding);
+        }
+        Ok(first + index as usize)
+    }
+
     fn target(
         &mut self,
         c: &mut Cursor<'_>,
@@ -188,7 +223,31 @@ impl<B: Bindings> Engine<'_, '_, B> {
             0x70 => {
                 c.byte()?;
                 let v = self.num(c, frame, depth + 1)?;
-                self.target(c, frame, v, false)?;
+                if c.peek()? == 0x88 {
+                    let slot = self.element(c, frame, depth + 1)?;
+                    self.vars.0[slot] = v;
+                    self.vars.1 |= 1u64 << slot;
+                } else {
+                    self.target(c, frame, v, false)?;
+                }
+                v
+            }
+            0x83 => {
+                c.byte()?;
+                let slot = self.element(c, frame, depth + 1)?;
+                if self.vars.1 & (1u64 << slot) == 0 {
+                    return Err(Error::Type);
+                }
+                self.vars.0[slot]
+            }
+            0x75 => {
+                c.byte()?;
+                let local @ 0x60..=0x67 = c.byte()? else {
+                    return Err(Error::Type);
+                };
+                let slot = &mut frame.0[(local - 0x60) as usize];
+                let v = slot.ok_or(Error::Type)?.wrapping_add(1) & mask;
+                *slot = Some(v);
                 v
             }
             0x78 => {

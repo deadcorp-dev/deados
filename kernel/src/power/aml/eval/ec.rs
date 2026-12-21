@@ -93,7 +93,6 @@ impl<'a> EcPower<'a> {
         (self.hp_address, 0x17c)
     }
 
-    #[cfg(test)]
     pub(super) fn namespace(&self) -> &Namespace<'a> {
         &self.ns
     }

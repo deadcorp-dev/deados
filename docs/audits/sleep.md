@@ -122,10 +122,13 @@ Unsupported root syntax or invalid tables can prevent ACPI shutdown.
 There is no general AML namespace, resource enumerator or region I/O.
 
 For the opt-in SeaBIOS S3 profile the kernel can load up to 16 KiB of
-supplemental SSDTs with root integers and methods. The namespace holds
-64 root entries and 16 field lists. Method execution supports integer
-locals and arguments, named stores, arithmetic and logical expressions,
-conditionals, nested calls and literal wake status packages. DSDT revision
+supplemental SSDTs with root integers, flat integer packages and
+methods. Names and package elements share 64 slots. There are also
+16 field lists. Method execution supports integer locals and arguments,
+named stores, arithmetic and logical expressions, conditionals, bounded
+While loops, local Increment, nested calls and literal wake status packages.
+Index can target a Store or supply a DerefOf directly. References cannot
+escape. Out-of-range access and reading an uninitialized slot fail. DSDT revision
 sets the integer width. Each hook has a 4096-step budget and a nesting
 limit of 24. Firmware cannot choose ports or memory addresses for I/O.
 
@@ -167,27 +170,60 @@ For QEMU, build the opt-in image above and run
 ```sh
 python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml methods
 python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml blocked
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml packages
+python3 scripts/verify_sleep.py target/DeadOS-S3.iso --kvm --aml runaway
 ```
 
 The first test injects an SSDT where wake success depends on a value
 stored by `_PTS`. The second substitutes an unbound store and requires
-S0 fallback.
+S0 fallback. The third fills a three-element package with a loop
+and checks its last element on wake. The fourth requires an endless
+loop to consume its budget and leave S0 idle available.
 
 The isolated release build passed PE checks and excluded concurrent
-D3D11 changes. The tested `DeadOS-EC-Power.iso` SHA-256 was
-`E93B0A560EA211D4FF7BBFA54FEEA509825B898862151542B13977AEEFDE5784`.
-The Windows x64 workspace suite passed 896 tests with 17 ignored.
-The focused run including both local F.22 tables passed all 26 power tests.
+D3D11 changes. The tested `DeadOS-Thermal.iso` SHA-256 was
+`553298D4DF6A34F9F42C37B130824227B35223E0E81B478350A84E7D9996D258`.
+The Windows x64 workspace suite passed 902 tests with 17 ignored.
+The focused run including both local F.22 tables passed all 32 power tests.
 
 Each two-CPU KVM guest completed two cycles and a clean shutdown.
-The injected method pair and the unchanged SeaBIOS profile reached
-QEMU's suspended state and returned through the waking vector. Both
-restored two CPUs, the unsaved document, keyboard editing and pointer
-movement. The unbound write and the HDA plus virtio SCSI configuration
-each used S0 idle and woke on the power button.
+The scalar and package methods reached QEMU's suspended state and
+returned through the waking vector with PM1_STS 0x8101. Both restored
+two CPUs, the unsaved document, keyboard editing and pointer movement.
+The unbound store and endless loop were refused with Unbound and Limit,
+respectively. Both guests used S0 idle and woke on the power button.
 
 See [ACPI 6.6 chapters 7, 19 and 20](https://uefi.org/sites/default/files/resources/ACPI_Spec_6.6.pdf)
 for the system methods, ASL semantics and AML encodings.
+
+## EliteBook thermal methods
+
+The F.22 thermal scope has its own namespace. At startup a private
+probe runs RETD followed by INTM(1), including OTHI, ECTI and NTHS.
+The probe checks the six entries in each of LARE, LARP, CUZO and
+LATR, plus THSC and WHTR. With the modeled EC available, the
+captured code issues two rounds of status changes for CPUZ, GFXZ,
+EXTZ, LOCZ and BATZ. They yield a combined mask of 0x1f. This does
+not install thermal event handlers or change hardware. The test
+model also executes those methods from the captured HWAK sequence.
+
+The fan query uses one EC read of FRDC at 0x2e after a successful
+power sample at startup or wake. GFRM receives a private copy under
+its modeled ECMX mutex. The captured method returns zero for a zero
+counter. Otherwise it divides 245760 by the counter, rounding to
+the nearest integer. The capture test checks every byte value.
+The target at 0x2f and the thermal selector at 0x22 receive no writes.
+A zero result alone cannot establish the fan's physical condition.
+
+An isolated KVM build supplied the F.22 tables, simulated EC ports
+and firmware memory, and bypassed laptop admission. The startup
+probe reported mask 31. Counters 96, 80 and 0 produced 2560, 3072
+and 0 RPM at startup and after two S0 wakes. Each sample refreshed
+the 74% AC reading. The guest retained and edited the unsaved
+document after both wakes. No live fan measurement was attempted.
+
+See [ACPI ASL reference, Index and Increment](https://uefi.org/specs/ACPI/6.5/19_ASL_Reference.html)
+and [AML grammar, section 20.2.5](https://uefi.org/sites/default/files/resources/ACPI_Spec_6_5_Aug29.pdf).
 
 ## Remaining physical checks
 

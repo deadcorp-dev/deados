@@ -9,15 +9,24 @@ import time
 from verify_xhci import guest
 
 
-def sleep_methods(blocked):
-    # AML for two root methods. _PTS stores Arg0 into FLAG. _WAK checks
-    # the stored value before returning Package (0, 0) or failure (1, 0).
-    # In the negative case replace the Store target with an unbound name.
+def sleep_methods(profile):
     def method(name, body):
         assert len(body) + 6 < 64
         return bytes((0x14, len(body) + 6)) + name + b"\x01" + body
 
-    target = b"SLPT" if blocked else b"FLAG"
+    if profile == "runaway":
+        # While (One) {} must exhaust the interpreter budget before entry.
+        return method(b"_PTS", b"\xa2\x02\x01")
+    if profile == "packages":
+        # While (Local0 < 3) { LIST[Local0] = Arg0; Local0++ }
+        # The wake test reads the final slot, initially uninitialized.
+        return (b"\x08LIST\x12\x02\x03"
+                + method(b"_PTS", b"\x70\x00\x60\xa2\x10\x95\x60\x0a\x03"
+                                  b"\x70\x68\x88LIST\x60\x00\x75\x60")
+                + method(b"_WAK", b"\xa0\x13\x93\x83\x88LIST\x0a\x02\x00\x0a\x03"
+                                  b"\xa4\x12\x04\x02\x00\x00\xa4\x12\x04\x02\x01\x00"))
+    # Store Arg0 in FLAG for _WAK or attempt an unbound field write.
+    target = b"SLPT" if profile == "blocked" else b"FLAG"
     return (b"\x08FLAG\x00" + method(b"_PTS", b"\x70\x68" + target)
             + method(b"_WAK", b"\xa0\x0e\x93FLAG\x0a\x03\xa4\x12\x04\x02\x00\x00"
                               b"\xa4\x12\x04\x02\x01\x00"))
@@ -34,7 +43,7 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
         command = command[:command.index("virtio-scsi-pci,id=scsi0") - 1]
         command += ["-cdrom", str(iso)]
         if aml:
-            (folder / "hooks.aml").write_bytes(sleep_methods(aml == "blocked"))
+            (folder / "hooks.aml").write_bytes(sleep_methods(aml))
             command += ["-acpitable", "sig=SSDT,rev=2,data=hooks.aml"]
         if disable_s3:
             command += ["-global", "PIIX4_PM.disable_s3=1"]
@@ -108,8 +117,9 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
             time.sleep(1)
             if s3:
                 wait("S3 profile admitted=true", timeout=1)
-            elif aml == "blocked":
-                wait("S3 AML refused Unbound", timeout=1)
+            elif aml in ("blocked", "runaway"):
+                reason = "Limit" if aml == "runaway" else "Unbound"
+                wait(f"S3 AML refused {reason}", timeout=1)
                 wait("S3 profile admitted=false", timeout=1)
             elif disable_s3:
                 wait("S3 profile admitted=false", timeout=1)
@@ -194,9 +204,10 @@ if __name__ == "__main__":
     mode.add_argument("--s3", action="store_true", help="Require a --qemu-s3 image and genuine firmware resume")
     mode.add_argument("--disable-s3", action="store_true",
                       help="Hide S3 in QEMU and require a --qemu-s3 image to fall back to S0")
-    mode.add_argument("--aml", choices=("methods", "blocked"),
-                      help="Inject SSDT sleep methods or require fallback on an unbound write")
+    mode.add_argument("--aml", choices=("methods", "blocked", "packages", "runaway"),
+                      help="Inject SSDT sleep methods and verify S3 or the expected S0 fallback")
     args = parser.parse_args()
     folder = Path(tempfile.mkdtemp(prefix="deados-sleep-"))
     print(folder, flush=True)
-    exercise(args.iso.resolve(), folder, args.kvm, args.s3 or args.aml == "methods", args.cpus, args.disable_s3, args.aml)
+    exercise(args.iso.resolve(), folder, args.kvm, args.s3 or args.aml in ("methods", "packages"),
+             args.cpus, args.disable_s3, args.aml)

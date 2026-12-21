@@ -110,8 +110,9 @@ Unmatched configurations, including the EliteBook, retain suspend-to-idle.
 The [power AML interpreter](audits/sleep.md#power-method-interpreter) reads
 root sleep packages and evaluates the EliteBook lid method with a read-only
 input. On the supported QEMU configuration, supplemental tables can supply
-integer-only `_PTS` and `_WAK` methods. Hardware writes from AML remain
-blocked. HP sleep still requires firmware I/O and device restoration.
+`_PTS` and `_WAK` methods using integers and flat integer packages.
+Hardware writes from AML remain blocked. HP sleep still requires
+firmware I/O and device restoration.
 
 The kernel flushes mapped files and writable volumes before sleep.
 A failed flush cancels sleep. Leave mounted disks connected. The Wi-Fi
@@ -128,8 +129,9 @@ See the [power controls verification](audits/power-controls.md) and
 The EliteBook 8460p power monitor is experimental. It requires the
 HP 161C QM67 LPC controller and the ACPI EC0 layout observed on BIOS
 68SCF F.22. Other layouts get no controller traffic. The kernel polls
-on demand at most once per second using ACPI EC reads. An incomplete
-command stops monitoring until reboot.
+on demand at most once per second using ACPI EC reads. Startup and
+successful wake force a fresh sample. An incomplete command stops
+monitoring until reboot.
 
 Click the taskbar battery to see the last sampled charge and power
 source. A crossed-out battery indicates empty slots. The gauge shows
@@ -147,6 +149,12 @@ Capacity and charging state require one installed pack already selected
 by the controller. Two packs or a mismatched selector leave battery
 status unknown. The monitor never writes the selector or charge limits.
 Time estimates and automatic low-battery actions are unsupported.
+
+On the matching F.22 thermal profile, a successful startup or wake
+sample also records the fan counter and the firmware's RPM result
+on COM1. DeadOS leaves fan targets and temperature limits untouched.
+The [thermal wake check](audits/sleep.md#elitebook-thermal-methods)
+runs in private memory and does not enable physical S3.
 
 See [power verification](audits/battery.md) and ACPI 6.6 sections
 [10](https://uefi.org/specs/ACPI/6.6/10_Power_Source_and_Power_Meter_Devices.html)

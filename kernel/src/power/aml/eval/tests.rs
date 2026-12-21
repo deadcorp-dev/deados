@@ -87,7 +87,15 @@ fn elitebook_methods() {
     // into AC. Scoped services are test doubles, never host I/O.
     vars.0[ns.find(b"WOSI").unwrap()] = 6;
     let ec = program.namespace();
+    let thermal = Thermal::parse(&ns, &program).unwrap();
+    for counter in 0..=u8::MAX {
+        let n = u32::from(counter);
+        let rpm = if n == 0 { 0 } else { (245760 + n / 2) / n };
+        assert_eq!(thermal.fan_rpm(counter), Ok(rpm));
+    }
+    assert_eq!(thermal.probe_wake(), Ok(0x1f));
     let mut hp = Model {
+        thermal: Some(&thermal),
         ec: Some((ec, ec.state)),
         sleep: 0xa0,
         ec_sleep: 0x35,
@@ -105,6 +113,9 @@ fn elitebook_methods() {
     assert_eq!(hp.sleep, 0xa0);
     assert_eq!((hp.ec_sleep, hp.ec_flags), (0x05, 0x84));
     assert_eq!(hp.thresholds, [20, 15]);
+    let wake = hp.wake.as_ref().unwrap();
+    assert_eq!(wake.pending, 31);
+    assert_eq!(wake.notifications, 10);
     let state = hp.ec.unwrap().1;
     assert_eq!(state.0[ec.find(b"ACST").unwrap()], 1);
     assert_eq!(state.0[ec.find(b"NBAP").unwrap()], 0);
@@ -119,6 +130,8 @@ fn elitebook_methods() {
 
 #[derive(Default)]
 struct Model<'a> {
+    thermal: Option<&'a Thermal<'a>>,
+    wake: Option<thermal::Wake>,
     ec: Option<(&'a Namespace<'a>, State)>,
     sleep: u8,
     ec_sleep: u8,
@@ -217,6 +230,18 @@ impl Bindings for Model<'_> {
             };
         }
         match path {
+            b"_TZ_RETD" => {
+                assert!(self.wake.is_none());
+                self.wake = Some(self.thermal.unwrap().reset()?);
+                return Ok(None);
+            }
+            b"_TZ_INTM" => {
+                assert_eq!(args, [1]);
+                self.thermal
+                    .unwrap()
+                    .initialize(self.wake.as_mut().unwrap(), args[0])?;
+                return Ok(None);
+            }
             b"_SB_ODGW" => self.post.push(args[0]),
             b"_SB_SSMI" => self.smi.push((args[0], args[1])),
             b"_SB_LID__LID" => return Ok(Some(1)),
@@ -258,6 +283,76 @@ fn divide_returns_the_quotient_and_preserves_both_targets() {
             assert_eq!(ns.suspend(|| true), Ok(true));
             assert_eq!(&ns.state.0[..3], &[2, 5, 5]);
         }
+    }
+}
+
+#[test]
+fn indexed_stores_and_loops_are_private_until_resume() {
+    // Three integers with only the first initialized. Fill all slots and
+    // return from the middle of a second loop on the first iteration.
+    let mut body = b"\x08LIST\x12\x03\x03\x01\x08LAST\x00".to_vec();
+    body.extend(method(
+        *b"_PTS",
+        1,
+        b"\x70\x00\x60\xa2\x10\x95\x60\x0a\x03\x70\x68\x88LIST\x60\x00\x75\x60",
+    ));
+    body.extend(method(
+        *b"_WAK",
+        1,
+        b"\x70\x83\x88LIST\x0a\x02\x00LAST\xa2\x08\x01\xa4\x12\x04\x02\x00\x00",
+    ));
+    let dsdt = table(b"DSDT", &[]);
+    let ssdt = table(b"SSDT", &body);
+    let mut ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
+    let list = ns.first_element;
+    let initial = ns.state;
+    assert_eq!(ns.suspend(|| false), Ok(false));
+    assert_eq!(ns.state.0, initial.0);
+    assert_eq!(ns.state.1, initial.1);
+    assert_eq!(ns.suspend(|| true), Ok(true));
+    assert_eq!(&ns.state.0[list..], &[3, 3, 3]);
+    assert_eq!(ns.state.0[1], 3);
+}
+
+#[test]
+fn package_elements_share_the_namespace_limit() {
+    let dsdt = table(b"DSDT", &[]);
+    for (body, error) in [
+        (&b"\x08LIST\x12\x02\x40"[..], Error::Limit),
+        (b"\x08LIST\x12\x02\x3f\x08NEXT\x00", Error::Limit),
+        (b"\x08LIST\x12\x04\x01\x01\x01", Error::Encoding),
+        (b"\x08LIST\x12\x03\x02\x0a", Error::Truncated),
+        (
+            b"\x08LIST\x12\x05\x01\x12\x02\x01",
+            Error::Unsupported(0x12),
+        ),
+    ] {
+        let ssdt = table(b"SSDT", body);
+        assert_eq!(
+            Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).err(),
+            Some(error)
+        );
+    }
+    let ssdt = table(b"SSDT", b"\x08LIST\x12\x02\x3f");
+    let ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
+    assert_eq!(ns.first_element, ns.count);
+}
+
+#[test]
+fn invalid_package_access_or_runaway_loop_cancels_sleep() {
+    for (code, err) in [
+        (&b"\xa2\x02\x01"[..], Error::Limit),
+        (b"\x75\x60", Error::Type),
+        (b"\x70\x83\x88LIST\x01\x00\x60", Error::Type),
+        (b"\x70\x01\x88LIST\x0a\x02\x00", Error::Encoding),
+        (b"\x70\x01\x88LIST\x00\x61", Error::Encoding),
+    ] {
+        let mut body = b"\x08LIST\x12\x02\x02".to_vec();
+        body.extend(method(*b"_PTS", 1, code));
+        let dsdt = table(b"DSDT", &[]);
+        let ssdt = table(b"SSDT", &body);
+        let mut ns = Namespace::dsdt(&dsdt).unwrap().extend(&ssdt).unwrap();
+        assert_eq!(ns.suspend(|| panic!()), Err(err));
     }
 }
 
