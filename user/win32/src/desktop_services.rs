@@ -68,10 +68,6 @@ pub unsafe extern "system" fn GetClipboardFormatNameW(
     }
     count as i32
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn GetIconInfo(_icon: Handle, _info: *mut core::ffi::c_void) -> i32 {
-    unsupported()
-}
 
 // No DDEML instance can be initialized. A conversation or string
 // supplied here therefore never refers to a live DDEML object.

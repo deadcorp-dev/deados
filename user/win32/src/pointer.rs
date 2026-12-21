@@ -207,19 +207,29 @@ unsafe fn icon_resource(instance: Handle, name: *const u16) -> Option<(Handle, a
         return None;
     }
     let n = u16::from_le_bytes([data[4], data[5]]) as usize;
+    let mut best = None;
+    let mut depth = 0;
     for row in data.get(6..6 + n * 14)?.chunks_exact(14) {
         if row[..2] != [16, 16] {
             continue;
         }
         let id = u16::from_le_bytes([row[12], row[13]]) as usize;
         let (_, bits, len) = unsafe { resource(instance, id as _, 3) }?;
-        if len == 1128 {
-            if let Some(pixels) = icon::parse(unsafe { core::slice::from_raw_parts(bits, len) }) {
-                return Some((key, pixels));
+        if (40..=1392).contains(&len) {
+            let dib = unsafe { core::slice::from_raw_parts(bits, len) };
+            let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+            if bpp > depth
+                && let Some(pixels) = icon::parse(dib)
+            {
+                best = Some((key, pixels));
+                depth = bpp;
+                if depth == 32 {
+                    break;
+                }
             }
         }
     }
-    None
+    best
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn LoadImageW(

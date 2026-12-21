@@ -31,6 +31,8 @@ pub unsafe extern "system" fn GdiAlphaBlend(
     if !local(src) || !local(dst) {
         return error(50);
     }
+    let (x, y) = mapping(dst).device(x, y);
+    let (sx, sy) = mapping(src).device(sx, sy);
     let [op, flags, constant, format] = blend.to_le_bytes();
     if op != 0
         || flags != 0

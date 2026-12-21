@@ -203,11 +203,13 @@ pub unsafe extern "system" fn ExtTextOutW(
     } else {
         None
     };
+    let mut map = Mapping::default();
     let mut align = 0;
     let mut position = Point::default();
     let mut clip = None;
     let success: bool = access(|t| {
         if let Some(style) = t.styles.iter().find(|s| s.dc == dc) {
+            map = style.mapping;
             align = style.align;
             position = style.position;
             if let Some(bands) = style.clip.as_ref() {
@@ -242,6 +244,7 @@ pub unsafe extern "system" fn ExtTextOutW(
             }
         }
         if options & 4 != 0 {
+            let area = map.rect(area);
             let r = if area.left < area.right && area.top < area.bottom {
                 core::slice::from_ref(&area)
             } else {
@@ -315,6 +318,7 @@ pub unsafe extern "system" fn ExtTextOutW(
         x = left;
         y = top;
     }
+    let (x, y) = map.device(x, y);
     let mut packet = abi::Text {
         x,
         y,

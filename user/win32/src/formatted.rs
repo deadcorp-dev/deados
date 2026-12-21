@@ -1,4 +1,4 @@
-//! Single-line DrawText layout over the selected DC's real font and clip.
+//! Bounded DrawText layout over the selected DC's real font and clip.
 use crate::{CreateSolidBrush, DeleteObject, FillRect};
 use crate::{GetTextExtentPoint32W, Handle, Rect, SetLastError, Size, TextOutW, native};
 use deados_abi as abi;
@@ -11,6 +11,8 @@ pub unsafe extern "system" fn DrawTextW(
     rect: *mut Rect,
     format: u32,
 ) -> i32 {
+    const WORD_BREAK: u32 = 0x10;
+    const EXPAND_TABS: u32 = 0x40;
     const SINGLE_LINE: u32 = 0x20;
     const NO_CLIP: u32 = 0x100;
     const CALC_RECT: u32 = 0x400;
@@ -22,6 +24,8 @@ pub unsafe extern "system" fn DrawTextW(
         | 0x2
         | 0x4
         | 0x8
+        | WORD_BREAK
+        | EXPAND_TABS
         | SINGLE_LINE
         | NO_CLIP
         | CALC_RECT
@@ -32,7 +36,6 @@ pub unsafe extern "system" fn DrawTextW(
     // Other formatting contracts need their own layout implementation.
     if rect.is_null()
         || format & !ADMITTED != 0
-        || format & SINGLE_LINE == 0
         || format & 3 == 3
         || format & 12 == 12
         || count < -1
@@ -53,16 +56,28 @@ pub unsafe extern "system" fn DrawTextW(
         unsafe { SetLastError(87) };
         return 0;
     }
+    // A one-line label may omit DT_SINGLELINE. DT_WORDBREAK has no
+    // effect in single-line mode, and tab expansion needs an actual tab.
+    let input = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(text, count) }
+    };
+    if format & EXPAND_TABS != 0 && input.contains(&9) {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    if format & SINGLE_LINE == 0
+        && !input.is_empty()
+        && (format & WORD_BREAK != 0 || input.iter().any(|c| matches!(c, 10 | 13)))
+    {
+        return unsafe { lines(dc, input, rect, format) };
+    }
     let mut decoded = [0u16; 512];
     let mut underline = None;
     let (mut text, mut count) = if format & NO_PREFIX != 0 {
         (text, count)
     } else {
-        let input = if count == 0 {
-            &[][..]
-        } else {
-            unsafe { core::slice::from_raw_parts(text, count) }
-        };
         let mut at = 0;
         let mut n = 0;
         while at < input.len() {
@@ -156,9 +171,9 @@ pub unsafe extern "system" fn DrawTextW(
             _ => 0,
         };
     let y = i64::from(area.top)
-        + match format & 12 {
-            4 => (height - i64::from(size.height)) / 2,
-            8 => height - i64::from(size.height),
+        + match format & (SINGLE_LINE | 12) {
+            0x24 => (height - i64::from(size.height)) / 2,
+            0x28 => height - i64::from(size.height),
             _ => 0,
         };
     let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
@@ -169,20 +184,11 @@ pub unsafe extern "system" fn DrawTextW(
         true
     } else if format & NO_CLIP != 0 {
         (unsafe { TextOutW(dc, x, y, text, count as i32) }) != 0
-    } else if crate::bitmap::local(dc) {
-        unsafe { crate::bitmap::ExtTextOutW(dc, x, y, 4, &area, text, count as u32, core::ptr::null()) != 0 }
     } else {
-        let packet = abi::ClippedText {
-            text: abi::Text {
-                x,
-                y,
-                text: text as u64,
-                units: count as u32,
-                reserved: 0,
-            },
-            clip: area,
-        };
-        native(abi::TEXT_CLIPPED, dc as u64, (&raw const packet) as u64, 0) != u64::MAX
+        unsafe {
+            crate::bitmap::ExtTextOutW(dc, x, y, 4, &area, text, count as u32, core::ptr::null())
+                != 0
+        }
     };
     if success && format & HIDE_PREFIX == 0 {
         if let Some(index) = underline {
@@ -280,4 +286,81 @@ pub unsafe extern "system" fn DrawTextExW(
         }
     }
     result
+}
+
+// Measure with the same prefix decoding and font used to draw. A word
+// wider than the rectangle occupies a line of its own.
+unsafe fn lines(dc: Handle, mut input: &[u16], rect: *mut Rect, format: u32) -> i32 {
+    const CALC_RECT: u32 = 0x400;
+    const WORD_BREAK: u32 = 0x10;
+    let single = (format & !(WORD_BREAK | 12)) | 0x20;
+    let area = unsafe { rect.read() };
+    let width = area.right.saturating_sub(area.left);
+    let mut line = area;
+    let mut widest = 0;
+    while !input.is_empty() {
+        let end = input
+            .iter()
+            .position(|c| matches!(c, 10 | 13))
+            .unwrap_or(input.len());
+        let mut take = 0;
+        let mut size = Rect::default();
+        for n in 0..=end {
+            if n != end && (format & WORD_BREAK == 0 || input[n] != 32 || n == 0) {
+                continue;
+            }
+            let mut extent = Rect::default();
+            let part = if n == 0 { &[32u16][..] } else { &input[..n] };
+            if unsafe {
+                DrawTextW(
+                    dc,
+                    part.as_ptr(),
+                    part.len() as i32,
+                    &mut extent,
+                    single | CALC_RECT,
+                )
+            } == 0
+            {
+                return 0;
+            }
+            if take != 0 && extent.right > width {
+                break;
+            }
+            size = extent;
+            take = n;
+        }
+        if take != 0 {
+            widest = widest.max(size.right);
+            if format & CALC_RECT == 0
+                && unsafe { DrawTextW(dc, input.as_ptr(), take as i32, &mut line, single) } == 0
+            {
+                return 0;
+            }
+        }
+        let Some(next) = line.top.checked_add(size.bottom) else {
+            unsafe { SetLastError(87) };
+            return 0;
+        };
+        line.top = next;
+        input = &input[take..];
+        if input.starts_with(&[13, 10]) {
+            input = &input[2..];
+        } else if !input.is_empty() {
+            input = &input[1..];
+        }
+    }
+    if format & CALC_RECT != 0 {
+        let Some(right) = area.left.checked_add(widest) else {
+            unsafe { SetLastError(87) };
+            return 0;
+        };
+        unsafe {
+            rect.write(Rect {
+                right,
+                bottom: line.top,
+                ..area
+            })
+        };
+    }
+    line.top - area.top
 }

@@ -75,7 +75,7 @@ impl Image {
     ) -> Result<Self, u32> {
         if !(1..=8192).contains(&width)
             || !(1..=8192).contains(&height)
-            || !matches!(depth, 1 | 8 | 32)
+            || !matches!(depth, 1 | 8 | 24 | 32)
         {
             return Err(50);
         }
@@ -93,7 +93,7 @@ impl Image {
             Some(DibView::map(handle, offset, words * 4)?)
         };
         let mut palette = Vec::new();
-        if depth < 32 {
+        if depth <= 8 {
             let n = 1usize << depth;
             if colors.len() > n {
                 return Err(87);
@@ -151,6 +151,12 @@ impl Image {
         if self.depth == 32 {
             return unsafe { self.pixels().add(at / 4 + x).read() };
         }
+        if self.depth == 24 {
+            // Packed BGR triples can end exactly at the scanline boundary.
+            let p = unsafe { self.pixels().cast::<u8>().add(at + x * 3) };
+            let [b, g, r] = unsafe { p.cast::<[u8; 3]>().read() };
+            return u32::from_le_bytes([b, g, r, 0]);
+        }
         let b = unsafe {
             self.pixels()
                 .cast::<u8>()
@@ -169,6 +175,12 @@ impl Image {
         let at = self.row(y);
         if self.depth == 32 {
             unsafe { self.pixel_ptr().add(at / 4 + x).write(value) };
+            return;
+        }
+        if self.depth == 24 {
+            let p = unsafe { self.pixel_ptr().cast::<u8>().add(at + x * 3) };
+            let [b, g, r, _] = value.to_le_bytes();
+            unsafe { p.cast::<[u8; 3]>().write([b, g, r]) };
             return;
         }
         let index = self
@@ -216,7 +228,7 @@ pub unsafe extern "system" fn CreateDIBSection(
         bits.write(core::ptr::null_mut());
     }
     let h = unsafe { &*info };
-    if usage != 0 || h.planes != 1 || !matches!(h.bit_count, 1 | 8 | 32) {
+    if usage != 0 || h.planes != 1 || !matches!(h.bit_count, 1 | 8 | 24 | 32) {
         return error(50);
     }
     let extended = matches!(h.size, 108 | 124) && h.bit_count == 32;
@@ -245,7 +257,7 @@ pub unsafe extern "system" fn CreateDIBSection(
     if dc != 0 && !valid(dc) {
         return error(6);
     }
-    let colors = if h.bit_count < 32 {
+    let colors = if h.bit_count <= 8 {
         let n = 1usize << h.bit_count;
         let count = if h.colors_used == 0 {
             n

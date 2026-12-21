@@ -29,6 +29,7 @@ pub(super) struct Style {
     palette: Handle,
     realized: Vec<u32>,
     origin: Point,
+    pub(super) mapping: Mapping,
     pub(super) position: Point,
     pub(super) align: u32,
     pub(super) extra: i32,
@@ -80,6 +81,7 @@ impl Table {
             palette: STOCK + 15,
             realized: Vec::new(),
             origin: Point::default(),
+            mapping: Mapping::default(),
             position: Point::default(),
             align: 0,
             extra: 0,
@@ -108,6 +110,7 @@ fn inside(clip: &[Rect], x: i32, y: i32) -> bool {
 pub(crate) fn release_style(dc: Handle) {
     access(|t| {
         t.styles.retain(|s| s.dc != dc);
+        t.saved.retain(|(_, s)| s.dc != dc);
         Ok(())
     })
 }
@@ -152,11 +155,11 @@ pub(crate) fn delete_tool(h: Handle) -> Option<i32> {
     }
     access(|t| {
         if t.dc.iter().flatten().any(|d| d.font == h)
-            || t.saved.iter().any(|(d, _)| d.font == h)
+            || t.saved.iter().any(|(d, _)| d.font() == h)
             || t.styles
-            .iter()
-            .chain(t.saved.iter().map(|(_, style)| style))
-            .any(|s| s.pen == h || s.brush == h || s.palette == h)
+                .iter()
+                .chain(t.saved.iter().map(|(_, style)| style))
+                .any(|s| s.pen == h || s.brush == h || s.palette == h)
         {
             return Ok(Some(0));
         }
@@ -418,7 +421,11 @@ pub(crate) fn set_clip(dc: Handle, region: Option<Vec<Rect>>, mode: i32) -> i32 
     access(|t| apply_clip(t, dc, region, mode))
 }
 fn apply_clip(t: &mut Table, dc: Handle, region: Option<Vec<Rect>>, mode: i32) -> Result<i32, u32> {
-    let extent = if mode == 4 { Some(surface_bounds(t, dc)?) } else { None };
+    let extent = if mode == 4 {
+        Some(surface_bounds(t, dc)?)
+    } else {
+        None
+    };
     let s = t.style(dc)?;
     let prior = match &s.paint {
         Some(paint) => &paint.selected,
@@ -463,7 +470,7 @@ pub unsafe extern "system" fn IntersectClipRect(
     let rects = if left >= right || top >= bottom {
         Vec::new()
     } else {
-        match regions::rectangle(r) {
+        match regions::rectangle(mapping(dc).rect(r)) {
             Ok(v) => v,
             Err(e) => return error(e),
         }
@@ -482,10 +489,13 @@ pub unsafe extern "system" fn GetClipRgn(dc: Handle, region: Handle) -> i32 {
             Some(paint) => &paint.selected,
             None => &s.clip,
         };
-        let Some(bands) = selected else { return Ok(Some(0)) };
+        let Some(bands) = selected else {
+            return Ok(Some(0));
+        };
         unsafe { regions::assign(region, bands)? };
         Ok(Some(1))
-    }).unwrap_or(-1)
+    })
+    .unwrap_or(-1)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetClipBox(dc: Handle, out: *mut Rect) -> i32 {
@@ -498,7 +508,11 @@ pub unsafe extern "system" fn GetClipBox(dc: Handle, out: *mut Rect) -> i32 {
             Some(clip) => regions::combine(clip, &[extent], 1)?,
             None => regions::rectangle(extent)?,
         };
-        unsafe { out.write(regions::bounds(&visible)) };
+        let mut bounds = regions::bounds(&visible);
+        if !visible.is_empty() {
+            bounds = t.style(dc)?.mapping.inverse().rect(bounds);
+        }
+        unsafe { out.write(bounds) };
         Ok(regions::kind(&visible))
     })
 }
@@ -535,7 +549,12 @@ impl Ink<'_> {
         }
     }
 }
-fn brush(tools: &[(Handle, Tool)], id: Handle, origin: Point, dc_brush: u32) -> Result<Ink<'_>, u32> {
+fn brush(
+    tools: &[(Handle, Tool)],
+    id: Handle,
+    origin: Point,
+    dc_brush: u32,
+) -> Result<Ink<'_>, u32> {
     if id == STOCK + 18 {
         return Ok(Ink::Color(rgb(dc_brush)));
     }
@@ -567,6 +586,7 @@ fn stroke(tools: &[(Handle, Tool)], id: Handle, dc_pen: u32) -> Result<Ink<'_>, 
 }
 
 struct Target<'a> {
+    mapping: Mapping,
     dc: Handle,
     image: Option<&'a mut Image>,
     clip: Option<&'a [Rect]>,
@@ -602,6 +622,7 @@ impl Target<'_> {
     }
 
     fn paint(&mut self, rect: Rect, ink: &Ink<'_>) -> Result<(), u32> {
+        let rect = self.mapping.rect(rect);
         if matches!(ink, Ink::None) {
             return Ok(());
         }
@@ -660,7 +681,7 @@ impl Target<'_> {
                     row.clear();
                     row.extend((left..right).map(|x| ink.sample(x, y)));
                     // Window DC upload uses the kernel's client bounds.
-                    if unsafe { dib(self.dc, left, y, row.len(), 1, &row) } == 0 {
+                    if upload_window(self.dc, left, y, row.len(), 1, &row) == 0 {
                         return Err(87);
                     }
                 }
@@ -693,6 +714,7 @@ impl Table {
         let s = self.styles.iter_mut().find(|s| s.dc == dc).unwrap();
         let clip = s.clip.take();
         let mut target = Target {
+            mapping: s.mapping,
             dc,
             image,
             clip: clip.as_deref(),
@@ -702,15 +724,63 @@ impl Table {
         result.map(|_| 1)
     }
 }
+// Use the same alternating XOR border as a window DC. Clipping must
+// never introduce a new edge, and corners must be toggled only once.
+pub(crate) fn focus_rect(dc: Handle, rect: Rect) -> i32 {
+    access(|t| {
+        t.with_target(dc, |dest, s, _| {
+            let r = dest.mapping.rect(rect);
+            let image = dest.image.as_mut().ok_or(6u32)?;
+            let mask = rgb(s.background ^ s.text);
+            let left = r.left.max(0);
+            let right = r.right.min(image.width as i32);
+            for y in r.top.max(0)..r.bottom.min(image.height as i32) {
+                let mut toggle = |x: i32| {
+                    if (x + y) & 1 != 0 && dest.clip.is_none_or(|clip| inside(clip, x, y)) {
+                        let (x, y) = (x as usize, y as usize);
+                        image.write(x, y, image.read(x, y) ^ mask);
+                    }
+                };
+                if y == r.top || y + 1 == r.bottom {
+                    for x in left..right {
+                        toggle(x);
+                    }
+                } else if left < right {
+                    if left == r.left {
+                        toggle(left);
+                    }
+                    if right == r.right && right - 1 != r.left {
+                        toggle(right - 1);
+                    }
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
 pub(crate) fn fill(dc: Handle, rect: Rect, id: Handle) -> Option<i32> {
-    let mut handled = local(dc) || local(id) || id == STOCK + 18 || (STOCK..=STOCK + 5).contains(&id);
+    // A null brush uses the current selection on Windows 11 build 26100.
+    let mut handled =
+        id == 0 || local(dc) || local(id) || id == STOCK + 18 || (STOCK..=STOCK + 5).contains(&id);
     let status = access(|t| {
-        handled |= t.styles.iter().any(|s| s.dc == dc && s.clip.is_some());
+        handled |= t.styles.iter().any(|s| {
+            let d = s.mapping.offset();
+            s.dc == dc && (s.clip.is_some() || d.x != 0 || d.y != 0)
+        });
         if !handled {
             return Ok(0);
         }
         t.with_target(dc, |dest, s, tools| {
-            dest.paint(rect, &brush(tools, id, s.origin, s.dc_brush)?)
+            dest.paint(
+                rect,
+                &brush(
+                    tools,
+                    if id == 0 { s.brush } else { id },
+                    s.origin,
+                    s.dc_brush,
+                )?,
+            )
         })
     });
     handled.then_some(status)
@@ -725,7 +795,12 @@ pub unsafe extern "system" fn FrameRect(dc: Handle, rect: *const Rect, id: Handl
     }
     access(|t| {
         t.with_target(dc, |dest, s, tools| {
-            let ink = brush(tools, if id == 0 { s.brush } else { id }, s.origin, s.dc_brush)?;
+            let ink = brush(
+                tools,
+                if id == 0 { s.brush } else { id },
+                s.origin,
+                s.dc_brush,
+            )?;
             dest.frame(r, &ink)
         })
     })
@@ -746,10 +821,25 @@ pub unsafe extern "system" fn Rectangle(
     }
     access(|t| {
         if let Some(p) = t.style(dc)?.path.as_mut().filter(|p| p.open) {
-            p.record(&[
-                Point { x: left, y: top }, Point { x: right - 1, y: top },
-                Point { x: right - 1, y: bottom - 1 }, Point { x: left, y: bottom - 1 },
-            ], false, true)?;
+            p.record(
+                &[
+                    Point { x: left, y: top },
+                    Point {
+                        x: right - 1,
+                        y: top,
+                    },
+                    Point {
+                        x: right - 1,
+                        y: bottom - 1,
+                    },
+                    Point {
+                        x: left,
+                        y: bottom - 1,
+                    },
+                ],
+                false,
+                true,
+            )?;
             return Ok(1);
         }
         t.with_target(dc, |dest, s, tools| {
@@ -798,7 +888,7 @@ pub unsafe extern "system" fn LineTo(dc: Handle, x: i32, y: i32) -> i32 {
         }
         t.with_target(dc, |dest, s, tools| {
             let ink = stroke(tools, s.pen, s.dc_pen)?;
-            line(dest, s.position, Point {x,y}, &ink)?;
+            line(dest, s.position, Point { x, y }, &ink)?;
             s.position = Point { x, y };
             Ok(())
         })
@@ -992,23 +1082,33 @@ fn copied<T: Copy>(source: &[T]) -> Result<Vec<T>, u32> {
     out.extend_from_slice(source);
     Ok(out)
 }
-// Only memory DCs have all their selectable state in this process.
+// Save application selections only. The update region belongs to the
+// current BeginPaint transaction and may change between save and restore.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SaveDC(dc: Handle) -> i32 {
-    if !local(dc) {
-        return error(if valid(dc) { 50 } else { 6 });
-    }
     access(|t| {
-        let d = *t.dc(dc)?;
-        let level = t.saved.iter().filter(|(m, _)| m.handle == dc).count() + 1;
+        let d = if local(dc) {
+            SavedDc::Memory(*t.dc(dc)?)
+        } else {
+            let mut state = abi::DcAttributes::default();
+            if native(abi::DC_ATTRIBUTES, dc as u64, (&raw mut state) as u64, 0) != 1 {
+                return Err(6);
+            }
+            SavedDc::Display(state)
+        };
+        let level = t.saved.iter().filter(|(_, s)| s.dc == dc).count() + 1;
         if level > 64 {
             return Err(8);
         }
         t.saved.try_reserve(1).map_err(|_| 8u32)?;
         let s = t.style(dc)?;
-        if s.paint.is_some() || s.path.is_some() {
+        if s.path.is_some() {
             return Err(50);
         }
+        let selected = match &s.paint {
+            Some(paint) => &paint.selected,
+            None => &s.clip,
+        };
         let style = Style {
             dc,
             pen: s.pen,
@@ -1020,10 +1120,11 @@ pub unsafe extern "system" fn SaveDC(dc: Handle) -> i32 {
             palette: s.palette,
             realized: copied(&s.realized)?,
             origin: s.origin,
+            mapping: s.mapping,
             position: s.position,
             align: s.align,
             extra: s.extra,
-            clip: s.clip.as_deref().map(copied).transpose()?,
+            clip: selected.as_deref().map(copied).transpose()?,
             paint: None,
             graphics_mode: s.graphics_mode,
             arc_direction: s.arc_direction,
@@ -1037,12 +1138,8 @@ pub unsafe extern "system" fn SaveDC(dc: Handle) -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RestoreDC(dc: Handle, level: i32) -> i32 {
-    if !local(dc) {
-        return error(if valid(dc) { 50 } else { 6 });
-    }
     access(|t| {
-        t.dc(dc)?;
-        let count = t.saved.iter().filter(|(d, _)| d.handle == dc).count() as i32;
+        let count = t.saved.iter().filter(|(_, s)| s.dc == dc).count() as i32;
         let index = if level < 0 { count + level } else { level - 1 };
         if index < 0 || index >= count {
             return Err(87);
@@ -1051,17 +1148,34 @@ pub unsafe extern "system" fn RestoreDC(dc: Handle, level: i32) -> i32 {
             .saved
             .iter()
             .enumerate()
-            .filter(|(_, (d, _))| d.handle == dc)
+            .filter(|(_, (_, s))| s.dc == dc)
             .nth(index as usize)
             .ok_or(87u32)?
             .0;
-        let style = t.styles.iter_mut().find(|s| s.dc == dc).ok_or(6u32)?;
-        let (d, s) = t.saved.remove(i);
-        *style = s;
-        *t.dc(dc)? = d;
+        let slot = t.styles.iter().position(|s| s.dc == dc).ok_or(6u32)?;
+        let effective = t.styles[slot]
+            .paint
+            .as_ref()
+            .map(|paint| visible(&paint.update, t.saved[i].1.clip.as_deref()))
+            .transpose()?;
+        // All fallible work precedes popping the snapshot.
+        match t.saved[i].0 {
+            SavedDc::Memory(d) => *t.dc(dc)? = d,
+            SavedDc::Display(state) => {
+                if native(abi::DC_ATTRIBUTES, dc as u64, (&raw const state) as u64, 1) != 1 {
+                    return Err(6);
+                }
+            }
+        }
+        let (_, mut restored) = t.saved.remove(i);
+        if let Some(mut paint) = t.styles[slot].paint.take() {
+            paint.selected = core::mem::replace(&mut restored.clip, effective);
+            restored.paint = Some(paint);
+        }
+        t.styles[slot] = restored;
         let mut keep = index;
-        t.saved.retain(|(entry, _)| {
-            if entry.handle != dc {
+        t.saved.retain(|(_, s)| {
+            if s.dc != dc {
                 return true;
             }
             keep -= 1;
@@ -1160,6 +1274,7 @@ pub unsafe extern "system" fn RectVisible(dc: Handle, rect: *const Rect) -> i32 
     };
     access(|t| {
         let extent = surface_bounds(t, dc)?;
+        let rect = t.style(dc)?.mapping.rect(*rect);
         let area = Rect {
             left: rect.left.max(extent.left),
             top: rect.top.max(extent.top),
@@ -1170,8 +1285,12 @@ pub unsafe extern "system" fn RectVisible(dc: Handle, rect: *const Rect) -> i32 
             return Ok(0);
         }
         let visible = t.style(dc)?.clip.as_ref().is_none_or(|clip| {
-            clip.iter().any(|r| r.left < area.right && r.right > area.left
-                && r.top < area.bottom && r.bottom > area.top)
+            clip.iter().any(|r| {
+                r.left < area.right
+                    && r.right > area.left
+                    && r.top < area.bottom
+                    && r.bottom > area.top
+            })
         });
         Ok(i32::from(visible))
     })
@@ -1188,7 +1307,12 @@ pub unsafe extern "system" fn ExcludeClipRect(
     let rects = if left >= right || top >= bottom {
         Vec::new()
     } else {
-        match regions::rectangle(Rect { left, top, right, bottom }) {
+        match regions::rectangle(mapping(dc).rect(Rect {
+            left,
+            top,
+            right,
+            bottom,
+        })) {
             Ok(v) => v,
             Err(e) => return error(e),
         }

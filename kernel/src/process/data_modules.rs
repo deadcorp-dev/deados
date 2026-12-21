@@ -90,7 +90,7 @@ impl World {
         let span = self.with_resource_source(node, |source| {
             let file = ResourceFile::parse(source).map_err(|_| 193u32)?;
             let span = if image_layout {
-                u64::from(file.image_bytes())
+                u64::from(file.image_bytes()).next_multiple_of(4096)
             } else {
                 (source.len() as u64 + 4095) & !4095
             };

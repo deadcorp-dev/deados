@@ -6,6 +6,7 @@ pub(super) fn coordinates(x: i32, y: i32) -> u64 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetPixel(dc: Handle, x: i32, y: i32) -> u32 {
+    let (x, y) = bitmap::mapping(dc).device(x, y);
     if bitmap::local(dc) {
         return bitmap::pixel(dc, x, y, None);
     }
@@ -13,6 +14,7 @@ pub unsafe extern "system" fn GetPixel(dc: Handle, x: i32, y: i32) -> u32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetPixel(dc: Handle, x: i32, y: i32, color: u32) -> u32 {
+    let (x, y) = bitmap::mapping(dc).device(x, y);
     let Some(color) = bitmap::resolve_pixel(dc, x, y, color) else {
         return u32::MAX;
     };
@@ -40,7 +42,12 @@ pub unsafe extern "system" fn GetNearestColor(dc: Handle, color: u32) -> u32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DrawFocusRect(dc: Handle, rect: *const Rect) -> i32 {
-    i32::from(native(abi::FOCUS_RECT, dc as u64, rect as u64, 0) == 1)
+    let Some(rect) = (unsafe { rect.as_ref() }) else { return 0 };
+    if bitmap::local(dc) {
+        return bitmap::focus_rect(dc, *rect);
+    }
+    let area = bitmap::mapping(dc).rect(*rect);
+    i32::from(native(abi::FOCUS_RECT, dc as u64, (&raw const area) as u64, 0) == 1)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetRectEmpty(rect: *mut Rect) -> i32 {

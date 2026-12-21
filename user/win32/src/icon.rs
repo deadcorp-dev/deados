@@ -1,7 +1,7 @@
 //! Bounded process-owned small icon objects. RT_ICON DIBs support the
-//! 16x16 32bpp classic mask/XOR form; unsupported sizes/formats fail.
+//! 16x16 indexed and 32bpp classic mask/XOR form; unsupported sizes/formats fail.
 use crate::*;
-const COUNT: usize = 16;
+const COUNT: usize = 128;
 #[derive(Clone, Copy)]
 struct Icon {
     handle: Handle,
@@ -31,6 +31,46 @@ pub(super) unsafe fn same(handle: Handle, pixels: &abi::CaptionIcon) -> bool {
 
 pub(super) fn parse(bytes: &[u8]) -> Option<abi::CaptionIcon> {
     let u32_at = |i: usize| u32::from_le_bytes(bytes.get(i..i + 4).unwrap().try_into().unwrap());
+    if bytes.len() >= 40 && matches!(u32_at(12), 0x00040001 | 0x00080001) {
+        let depth = (u32_at(12) >> 16) as usize;
+        let entries = match u32_at(32) {
+            0 => 1 << depth,
+            n => n as usize,
+        };
+        if u32_at(0) != 40
+            || u32_at(4) != 16
+            || u32_at(8) != 32
+            || u32_at(16) != 0
+            || entries > 1 << depth
+        {
+            return None;
+        }
+        let stride = 16 * depth / 8;
+        let start = 40 + 4 * entries;
+        let mask = start + stride * 16;
+        if bytes.len() < mask + 64 {
+            return None;
+        }
+        let mut pixels = [0; 256];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let (x, y) = (i % 16, 15 - i / 16);
+            let b = bytes[start + y * stride + x * depth / 8];
+            let index = if depth == 8 {
+                b
+            } else if x % 2 == 0 {
+                b >> 4
+            } else {
+                b & 15
+            };
+            if index as usize >= entries {
+                return None;
+            }
+            let and = bytes[mask + y * 4 + x / 8] & (0x80 >> (x % 8)) != 0;
+            *pixel =
+                (u32_at(40 + index as usize * 4) & 0xffffff) | if and { 0x80000000 } else { 0 };
+        }
+        return Some(pixels);
+    }
     if bytes.len() != 40 + 16 * 16 * 4 + 16 * 4
         || u32_at(0) != 40
         || u32_at(4) != 16
@@ -81,7 +121,7 @@ pub unsafe extern "system" fn CreateIconFromResourceEx(
             || !matches!(width, 0 | 16)
             || !matches!(height, 0 | 16)
             || flags != 0
-            || size != 1128
+            || !(40..=1392).contains(&size)
         {
             SetLastError(50);
             return 0;
@@ -109,6 +149,52 @@ pub(super) unsafe fn insert(pixels: abi::CaptionIcon) -> Handle {
         SetLastError(8);
         0
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetIconInfo(
+    icon: Handle,
+    info: *mut deados_bindings::IconInfo,
+) -> i32 {
+    if info.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    let Some(image) = (unsafe { get(icon) }) else {
+        unsafe { SetLastError(1402) };
+        return 0;
+    };
+    // CreateBitmap takes top-down, WORD-aligned rows. Keep independent AND
+    // and XOR planes so an inverted pixel survives CreateIconIndirect.
+    let mut mask = [0u8; 32];
+    let mut color = [0u32; 256];
+    for (i, &pixel) in image.pixels.iter().enumerate() {
+        color[i] = pixel & 0xffffff;
+        if pixel & 0x80000000 != 0 {
+            mask[i / 8] |= 0x80 >> (i % 8);
+        }
+    }
+    unsafe {
+        let mono = CreateBitmap(16, 16, 1, 1, mask.as_ptr());
+        if mono == 0 {
+            return 0;
+        }
+        let rgb = CreateBitmap(16, 16, 1, 32, color.as_ptr().cast());
+        if rgb == 0 {
+            let error = GetLastError();
+            DeleteObject(mono);
+            SetLastError(error);
+            return 0;
+        }
+        info.write(deados_bindings::IconInfo {
+            icon: 1,
+            x_hotspot: 8,
+            y_hotspot: 8,
+            mask: mono as _,
+            color: rgb as _,
+        });
+    }
+    1
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -194,7 +280,8 @@ pub(crate) unsafe fn window_icon(window: Handle, message: u32, wp: usize, lp: is
         }
         let class = &*(&raw const CLASSES).cast::<Class>().add(w.class_index);
         if wp == 1 {
-            if w.small_icon == 0 && w.style & (WS_CAPTION | 0x40000000) == WS_CAPTION
+            if w.small_icon == 0
+                && w.style & (WS_CAPTION | 0x40000000) == WS_CAPTION
                 && !publish(window, 0, next, class)
             {
                 SetLastError(50);
@@ -237,6 +324,10 @@ pub unsafe extern "system" fn DrawIconEx(
         unsafe { SetLastError(1402) };
         return 0;
     };
+    let (x, y) = bitmap::mapping(dc).device(x, y);
+    if bitmap::local(dc) {
+        return bitmap::draw_icon(dc, x, y, &image.pixels);
+    }
     i32::from(
         native(
             abi::DRAW_ICON,

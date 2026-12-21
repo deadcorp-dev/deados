@@ -3,6 +3,45 @@
 use super::bits::rgb;
 use super::*;
 
+pub(crate) fn draw_icon(dc: Handle, x: i32, y: i32, pixels: &abi::CaptionIcon) -> i32 {
+    access(|t| {
+        let selected = t.dc(dc)?.selected;
+        let clip = t
+            .styles
+            .iter()
+            .find(|s| s.dc == dc)
+            .and_then(|s| s.clip.as_deref());
+        let image = t
+            .images
+            .iter_mut()
+            .flatten()
+            .find(|b| b.handle == selected)
+            .ok_or(6u32)?;
+        for (i, &color) in pixels.iter().enumerate() {
+            let dx = x.saturating_add((i % 16) as i32);
+            let dy = y.saturating_add((i / 16) as i32);
+            if dx as usize >= image.width
+                || dy as usize >= image.height
+                || clip.as_ref().is_some_and(|bands| {
+                    !bands
+                        .iter()
+                        .any(|r| dx >= r.left && dx < r.right && dy >= r.top && dy < r.bottom)
+                })
+            {
+                continue;
+            }
+            let (dx, dy) = (dx as usize, dy as usize);
+            let base = if color & 0x80000000 != 0 {
+                image.read(dx, dy)
+            } else {
+                0
+            };
+            image.write(dx, dy, base ^ (color & 0xffffff));
+        }
+        Ok(1)
+    })
+}
+
 pub(crate) fn pixel(dc: Handle, x: i32, y: i32, value: Option<u32>) -> u32 {
     access(|t| {
         let b = t.surface(dc)?;
@@ -200,6 +239,11 @@ fn stretch(
     {
         return error(50);
     }
+    let (x, y) = mapping(dest).device(x, y);
+    let (sx, sy) = match source {
+        Source::Dc(dc) => mapping(dc).device(sx, sy),
+        Source::Dib { .. } => (sx, sy),
+    };
     if sx < 0
         || sy < 0
         || sx.checked_add(sw).is_none()
@@ -274,7 +318,8 @@ fn stretch(
                             let Source::Dc(dc) = source else {
                                 unreachable!()
                             };
-                            let c = unsafe { GetPixel(dc, sx + u as i32, sy + v as i32) };
+                            let at = drawing::coordinates(sx + u as i32, sy + v as i32);
+                            let c = native(abi::READ_PIXEL, dc as u64, at, 0) as u32;
                             if c == u32::MAX {
                                 return Err(87);
                             }
@@ -333,7 +378,7 @@ fn stretch(
                 while top < r.bottom {
                     let lines = batch.min((r.bottom - top) as usize);
                     let start = (top - y) as usize * w + (r.left - x) as usize;
-                    if unsafe { dib(dest, r.left, top, cols, lines, &pixels[start..]) } == 0 {
+                    if upload_window(dest, r.left, top, cols, lines, &pixels[start..]) == 0 {
                         return Err(87);
                     }
                     top += lines as i32;
@@ -412,6 +457,8 @@ pub unsafe extern "system" fn MaskBlt(
     if !matches!((fg, bg), (0xcc, 0xaa) | (0xaa, 0xcc)) || !local(src) || !local(dc) {
         return error(50);
     }
+    let (x, y) = mapping(dc).device(x, y);
+    let (sx, sy) = mapping(src).device(sx, sy);
     if w <= 0 || h <= 0 || [mx, my, sx, sy].iter().any(|&v| v < 0) {
         return error(87);
     }

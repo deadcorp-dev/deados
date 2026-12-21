@@ -35,7 +35,7 @@ and exited with zero on each system.
 | 19–26 | SAFEARRAY negative lower bound, bad index, locked resize failure, growth, preserved value, zero initialization and destruction pass. |
 | 27–33 | The small shell image list reports square icons and a valid folder index. Its icon can be retrieved and destroyed. |
 
-## Desktop interaction
+## Desktop interaction before the painting fixes
 
 The local trial ran under QEMU/KVM with two virtual CPUs, 4 GiB RAM,
 standard VGA, a USB keyboard and mouse, and an isolated writable disk.
@@ -45,6 +45,40 @@ dialog, Tab switched panes, and the arrow keys and Enter opened
 `C:\Windows\System32` in the right pane while the left retained `C:\TC`.
 Page Down changed the visible entries. Alt+F4 returned to the desktop with
 process status zero and mappings retired. File changes were not tested.
+
+## Painting and child window order
+
+The AMD64 11.50 trial was launched from `C:\TC\TOTALCMD64.EXE` on a fresh
+1024×768 QEMU/KVM desktop with two CPUs, 4 GiB, standard VGA, xHCI input
+and an isolated disk. The initial comparison showed a blank trial prompt,
+missing icons and headings, and only the left directory. The right list
+had received its entries and painted its bitmap. Showing an overlapping
+child raised it over the list until Tab focused the list.
+
+The [classic painting probe](../../user/tests/modules/provider_classic.rs)
+uses overlapping buttons to check hit testing after an explicit raise,
+ShowWindow and SetFocus. Windows 11 build 26100 x64 without elevation
+kept the front child on top. Before the fix DeadOS failed both the show
+and focus checks. The same Windows build also used the selected brush
+when FillRect received a null brush. This cleared earlier text when the
+application changed its column widths.
+
+The same focused executable returned matching results for all 28 checks
+on that Windows host and in DeadOS. They covered sibling order, button
+states, nested DC saves, invalid restores, coordinate conversion, text
+layout, packed 24-bit rows, reversible focus drawing, clipping, indexed
+icon pixels and object cleanup. The separate full provider reference run
+on Windows failed `keyboard.override` and `keyboard.down`.
+
+The updated guest displayed the trial instructions, both directory
+lists, folder icons, toolbar buttons and column labels together before
+any input. Clicking the requested number opened Configuration. Toggling
+Show drive buttons enabled its dependent controls. Escape discarded
+the change and Enter accepted the default icon library. The maximize
+button resized both panes. Tab, Home and Enter opened `C:\TC` on the
+right while the left pane retained `C:\`. Page Down scrolled the list.
+Alt+F4 returned to the desktop with status zero and mappings retired.
+The run did not exercise file modifications.
 
 ## Scope
 
@@ -56,6 +90,7 @@ images. Other sizes and custom overlays remain unsupported.
 
 The application also probes optional APIs dynamically. One launch logged
 100 distinct unsuccessful procedure names including AlphaBlend, GetWindowInfo
-and SHGetStockIconInfo. Six user exceptions at the same instruction occurred
-before the trial dialog. The application continued, but the dialog text and
-some toolbar graphics were missing and several dates displayed as 1601.
+and SHGetStockIconInfo. Six user exceptions at the same instruction still
+occurred before the trial dialog. The application continued. The drive
+selectors appeared empty and several dates displayed as 1601. The icon
+library preview clipped some of its larger graphics.

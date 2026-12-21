@@ -1556,6 +1556,22 @@ pub type FontMask = [u8; MASK_WIDTH * MASK_HEIGHT];
 /// usage << 16 | RIDEV flags << 32, b = target window. Returns a Win32 error
 /// code, or zero.
 pub const RAW_INPUT: u64 = 108;
+/// Capture (c=0) or restore (c=1) the session-owned part of a DC.
+/// a is the DC handle and b points to DcAttributes.
+pub const DC_ATTRIBUTES: u64 = 109;
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub struct DcAttributes {
+    pub font: u32,
+    pub text_color: u32,
+    pub background_color: u32,
+    pub background_mode: u32,
+    pub stretch_mode: u32,
+}
+const _: () = {
+    assert!(size_of::<DcAttributes>() == 20);
+    assert!(core::mem::offset_of!(DcAttributes, stretch_mode) == 16);
+};
 /// The HRAWINPUT that WM_INPUT carries for one keyboard packet. It holds the
 /// whole packet below bit 31, so a 32-bit LPARAM carries it unchanged.
 pub mod raw_input {

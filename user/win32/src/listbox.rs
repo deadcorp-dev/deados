@@ -79,7 +79,11 @@ unsafe fn area(window: Handle, list: &List) -> (Rect, usize, i32) {
     }
     let rows = max(1, rect.bottom / max(1, list.height)) as usize;
     let shown = unsafe { window_record(window) }.and_then(|r| r.bars[1].shown);
-    let bar = if shown.unwrap_or(list.count() > rows) { 17 } else { 0 };
+    let bar = if shown.unwrap_or(list.count() > rows) {
+        17
+    } else {
+        0
+    };
     (rect, rows, bar)
 }
 fn visible(list: &mut List, rows: usize) {
@@ -243,7 +247,13 @@ unsafe fn draw_items(window: Handle, dc: Handle, record: Window) {
                     control_id: record.control_id as u32,
                     item_id: index as u32,
                     action: 1,
-                    state: u32::from(selected) | if record.style & 0x08000000 != 0 { 4 } else { 0 },
+                    state: u32::from(selected)
+                        | if record.style & 0x08000000 != 0 { 4 } else { 0 }
+                        | if index == (*raw).selected.unwrap_or(0) && GetFocus() == window {
+                            0x10
+                        } else {
+                            0
+                        },
                     window: window as deados_bindings::Handle,
                     dc: dc as deados_bindings::Handle,
                     rect: deados_bindings::Rect {
@@ -317,7 +327,11 @@ unsafe fn draw_items(window: Handle, dc: Handle, record: Window) {
                             right: middle + n + 1,
                             bottom: y + 1,
                         },
-                        GetSysColorBrush(if disabled & (if direction < 0 { 1 } else { 2 }) != 0 { 17 } else { 18 }),
+                        GetSysColorBrush(if disabled & (if direction < 0 { 1 } else { 2 }) != 0 {
+                            17
+                        } else {
+                            18
+                        }),
                     );
                 }
             }
@@ -407,7 +421,11 @@ pub(crate) unsafe extern "system" fn procedure(
             return 0;
         }
         if message == 0xb {
+            let was_enabled = (*raw).redraw;
             (*raw).redraw = wp != 0;
+            if wp != 0 && !was_enabled {
+                InvalidateRect(window, ptr::null(), 1);
+            }
             return 0;
         }
         if message == WM_CREATE && window_record(window).is_some_and(|r| r.style & 0x10 != 0) {
@@ -480,7 +498,7 @@ pub(crate) unsafe extern "system" fn procedure(
         }
         match message {
             0xf | 0x318 => {
-                if message == 0x318 && wp != 0 || message == 0xf && IsWindowVisible(window) != 0 {
+                if wp != 0 || message == 0xf {
                     paint_to(window, wp);
                 }
                 0
@@ -496,7 +514,8 @@ pub(crate) unsafe extern "system" fn procedure(
                     notify(window, -2);
                     return -2;
                 }
-                let sorted = window_record(window).unwrap().style & 2 != 0;
+                // Only LB_ADDSTRING honors LBS_SORT. LB_INSERTSTRING specifies the position.
+                let sorted = message == 0x180 && window_record(window).unwrap().style & 2 != 0;
                 let at = if sorted {
                     list.items.partition_point(|item| {
                         compare(&item.text, &text) != core::cmp::Ordering::Greater

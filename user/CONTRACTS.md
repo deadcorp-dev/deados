@@ -3222,7 +3222,9 @@ accepts RGB triples on the true-color target. DrawIconEx supports normal
 drawing of provider-owned 16-by-16 icons with no animation or background
 brush. DrawFocusRect uses the same XOR border as the controls. DrawTextA
 and GetTextExtentPoint32A convert up to 512 Windows-1252 bytes and use
-the same single-line layout and font measurements as the Unicode paths.
+the same layout and font measurements as the Unicode paths. DrawText
+supports single-line labels, explicit line breaks and basic word wrapping
+at spaces. Expanding embedded tabs remains unsupported.
 
 GDI regions support signed 27-bit rectangle coordinates, offsets, the
 five CombineRgn modes and solid brush fills. SetRectRgn replaces the
@@ -3361,9 +3363,11 @@ and sizing cursors. CreateIconIndirect takes a 16x16 32-bit color bitmap
 and a monochrome mask. Icons support opaque or transparent pixels and
 private cursors support black, white and transparent pixels. LoadIconW
 and LoadImageW share the small application icon and support 16x16
-32-bit DIB entries in executable icon groups. Disk files, resizing and
-application cursor resources remain unsupported. The GUI thread has a
-cursor visibility counter and a selected client cursor. TrackMouseEvent
+4-, 8- and 32-bit DIB entries in executable icon groups. GetIconInfo
+returns separate caller-owned mask and color bitmaps for these icons.
+Disk files, resizing and application cursor resources remain unsupported.
+The GUI thread has a cursor visibility counter and a selected client
+cursor. TrackMouseEvent
 covers client hover and leave, query and cancellation. FlashWindowEx
 supports caption flashing and stopping. Taskbar flashing is unsupported.
 
@@ -3380,7 +3384,7 @@ bitmap table access for up to one second. Reentry and sustained contention
 return ERROR_BUSY. A bitmap can be selected
 into one DC at a time. Deleting the DC releases its stock bitmap and
 leaves caller-owned bitmaps intact. BI_RGB sections support
-1, 8 and 32 bits per pixel, either row orientation, a maximum side of
+1, 8, 24 and 32 bits per pixel, either row orientation, a maximum side of
 8192 and up to 16,777,216 pixels. GetDIBits and SetDIBits require matching
 dimensions and depth. CreateDIBSection accepts anonymous pixel storage or
 a writable shared mapping with a DWORD-aligned offset. It also accepts
@@ -3475,8 +3479,13 @@ clip for supported operations. A procedure that ignores a dequeued
 WM_PAINT does not receive automatic repeats until another invalidation.
 
 The drawing provider keeps the pen, brush, logical palette, brush
-origin, current point and clipping bands per DC. LineTo and Rectangle
-use a solid cosmetic or null pen. FrameRect draws a one-unit border
+origin, current point and clipping bands per DC. MM_TEXT translates
+logical points by the viewport origin minus the window origin. SaveDC
+and RestoreDC retain the drawing attributes and application clip on
+memory and window DCs, up to 64 levels per DC. Active paths cannot be
+saved. A paint update region lasts only for its own paint transaction.
+LineTo and Rectangle use a solid cosmetic or null pen. FrameRect draws
+a one-unit border
 with the supplied brush and the current clip, preserving the selected
 brush and the interior. Pattern brushes snapshot a color
 bitmap. Region clips cover shapes, fills, SetPixel and SRCCOPY.
@@ -3490,7 +3499,8 @@ the System bitmap font. CreateFontA decodes its face name as Windows-1252.
 Window DC text supports horizontal and vertical alignment, updating
 the current point, explicit character advances, opaque backgrounds and
 rectangular clipping. Language flags cover simple glyph availability.
-Complex shaping, glyph-index output and memory DC text are unsupported.
+Memory DCs support clipped text on the selected bitmap. Complex shaping
+and glyph-index output are unsupported.
 
 The classic 96-DPI palette and metrics follow the pinned ReactOS sources listed
 in `licenses/reactos/NOTICE.md`. Tahoma regular/bold are the unmodified files

@@ -229,7 +229,7 @@ pub unsafe extern "system" fn CheckDlgButton(window: Handle, id: i32, check: u32
     let Some(control) = (unsafe { item(window, id) }) else {
         return 0;
     };
-    if check > 1 {
+    if check > 2 {
         unsafe { SetLastError(50) };
         return 0;
     }

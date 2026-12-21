@@ -171,10 +171,13 @@ impl<'a> File<'a> {
         }
         let section_align = u32_at(opt, 32)?;
         let file_align = u32_at(opt, 36)?;
+        // PE sub-page sections must be at the same offsets in both layouts.
+        // Only non-executable resource views can share pages this way.
+        let flat = resource_data && section_align < 4096;
         if !section_align.is_power_of_two()
             || !file_align.is_power_of_two()
-            || section_align < 4096
-            || !(512..=65536).contains(&file_align)
+            || (flat && section_align != file_align)
+            || (!flat && (section_align < 4096 || !(512..=65536).contains(&file_align)))
             || section_align < file_align
         {
             return Err(Error::Alignment);
@@ -244,6 +247,7 @@ impl<'a> File<'a> {
                     .is_none()
                 || (section.file_bytes != 0
                     && (section.file_offset < header_bytes
+                        || (flat && section.file_offset != section.rva)
                         || section.file_offset % file_align != 0))
             {
                 return Err(Error::Section);

@@ -1136,6 +1136,29 @@ mod tests {
         u32::from_le_bytes(gui.arena[offset..offset + 4].try_into().unwrap())
     }
     #[test]
+    fn dc_snapshots_validate_ownership_and_all_fields_before_restore() {
+        session(|gui| {
+            let id = window(gui, 1, 0);
+            let dc = gui.acquire_dc(1, id).unwrap();
+            let original = gui.dc_attributes(1, dc).unwrap();
+            gui.text_color(1, dc, 0x123456).unwrap();
+            let changed = gui.dc_attributes(1, dc).unwrap();
+            assert!(gui.dc_attributes(2, dc).is_err());
+            assert!(gui.restore_attributes(2, dc, original).is_err());
+            let mut invalid = original;
+            invalid.background_mode = 0;
+            assert_eq!(gui.restore_attributes(1, dc, invalid), Err(Error::Geometry));
+            invalid = original;
+            invalid.font = 0;
+            assert_eq!(gui.restore_attributes(1, dc, invalid), Err(Error::Handle));
+            assert_eq!(gui.dc_attributes(1, dc), Ok(changed));
+            gui.restore_attributes(1, dc, original).unwrap();
+            assert_eq!(gui.dc_attributes(1, dc), Ok(original));
+            gui.release_dc(1, dc).unwrap();
+            assert!(gui.restore_attributes(1, dc, changed).is_err());
+        });
+    }
+    #[test]
     fn selected_font_has_a_restorable_default_and_survives_deferred_deletion() {
         session(|gui| {
             let id = window(gui, 1, 0);
@@ -2876,6 +2899,33 @@ mod tests {
         });
     }
     #[test]
+    fn showing_or_focusing_a_child_preserves_explicit_sibling_order() {
+        session(|gui| {
+            let parent = window(gui, 1, 10);
+            let mut child = || gui.create(1, Create {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 20,
+                style: 0x40000000,
+                parent: u64::from(parent),
+                ..Create::default()
+            }, &[]).unwrap();
+            let back = child();
+            let front = child();
+            gui.show(1, parent, 5).unwrap();
+            gui.show(1, front, 5).unwrap();
+            gui.raise_child(1, front).unwrap();
+            gui.show(1, back, 4).unwrap();
+            assert_eq!(gui.child_at_point(parent, (5, 5), 1), Ok(front));
+            gui.set_focus(1, back).unwrap();
+            assert_eq!(gui.get_focus(1), back);
+            assert_eq!(gui.child_at_point(parent, (5, 5), 1), Ok(front));
+            gui.raise_child(1, back).unwrap();
+            assert_eq!(gui.child_at_point(parent, (5, 5), 1), Ok(back));
+        });
+    }
+    #[test]
     fn child_geometry_capture_and_parent_visibility_follow_real_hwnd_relationships() {
         session(|gui| {
             let parent = window(gui, 1, 10);
@@ -3697,7 +3747,9 @@ impl<'a> Session<'a> {
             _ => None,
         };
         window.visible = show != 0;
-        if window.visible && !window.minimized {
+        // Showing a child preserves sibling order. SetWindowPos can
+        // explicitly raise it independently of visibility and focus.
+        if window.visible && !window.minimized && !window.child {
             self.z += 1;
             window.z = self.z;
         }
@@ -3917,11 +3969,6 @@ impl<'a> Session<'a> {
         let root_index = self.index(root.owner, root.id)?;
         self.z += 1;
         self.windows[root_index].as_mut().unwrap().z = self.z;
-        if window.child {
-            let index = self.index(window.owner, window.id)?;
-            self.z += 1;
-            self.windows[index].as_mut().unwrap().z = self.z;
-        }
         if self.focus == window.id {
             return Ok(());
         }

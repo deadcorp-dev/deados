@@ -1877,6 +1877,7 @@ pub unsafe extern "system" fn SetDIBitsToDevice(
     {
         return 0;
     }
+    let (x, y) = bitmap::mapping(dc).device(x, y);
     if bitmap::local(dc) {
         return unsafe { bitmap::upload(dc, x, y, info, bits.cast()) };
     }
@@ -1892,6 +1893,23 @@ pub unsafe extern "system" fn SetDIBitsToDevice(
     let result = native(abi::BLIT, dc as u64, (&raw const packet) as u64, 0);
     if result == u64::MAX { 0 } else { result as i32 }
 }
+// Internal raster spans are already clipped and in device coordinates.
+fn upload_window(dc: Handle, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) -> i32 {
+    if pixels.len() < width.saturating_mul(height) || width > 8192 || height > 8192 {
+        return 0;
+    }
+    let packet = abi::Blit {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+        stride: width as u32 * 4,
+        bottom_up: 0,
+        pixels: pixels.as_ptr() as u64,
+    };
+    i32::try_from(native(abi::BLIT, dc as u64, (&raw const packet) as u64, 0)).unwrap_or(0)
+}
+
 pub unsafe fn dib(dc: Handle, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) -> i32 {
     if pixels.len() < width.saturating_mul(height) || width > 8192 || height > 8192 {
         return 0;

@@ -24,7 +24,7 @@ pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
             | abi::WINDOW_REGION | abi::FONT_SOURCE | abi::FONT_DETAILS | abi::FONT_MASK | abi::CURRENT_OBJECT
             | abi::SCREEN_DC | abi::DELETE_DISPLAY_DC | abi::TEXT_EXTENT
             | abi::ADD_FONT_FILE | abi::CREATE_FONT | abi::SELECT_FONT | abi::DELETE_OBJECT | abi::STOCK_OBJECT
-            | abi::RAW_INPUT
+            | abi::RAW_INPUT | abi::DC_ATTRIBUTES
     ) {
         return true;
     }
@@ -664,6 +664,21 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .background_color(owner, a as u32, b as u32)
                 .map_err(|_| ())?,
         ),
+        abi::DC_ATTRIBUTES => {
+            let id = u32::try_from(a).map_err(|_| ())?;
+            match c {
+                0 => {
+                    let state = world.gui.dc_attributes(owner, id).map_err(|_| ())?;
+                    world.write(slot, b, &state)?;
+                }
+                1 => {
+                    let state = world.read(slot, b)?;
+                    world.gui.restore_attributes(owner, id, state).map_err(|_| ())?;
+                }
+                _ => return Err(()),
+            }
+            1
+        }
         abi::STRETCH_MODE => u64::from(world.gui.stretch_mode(owner, a as u32, b).map_err(|_| ())?),
         abi::BACKGROUND_MODE => u64::from(
             world

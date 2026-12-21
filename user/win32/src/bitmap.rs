@@ -7,10 +7,10 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use deados_bindings::{Bitmap, RgbQuad};
-mod bits;
 mod alpha;
-mod metafile;
+mod bits;
 mod display_dc;
+mod metafile;
 pub use display_dc::CreateDCW;
 mod lettering;
 mod shapes;
@@ -18,9 +18,9 @@ pub use lettering::*;
 pub use shapes::*;
 mod raster;
 mod resource;
-pub(super) use resource::resource_bitmap;
 pub use bits::*;
 pub use raster::*;
+pub(super) use resource::resource_bitmap;
 
 const FIRST: Handle = 0x60000000;
 const END: Handle = 0x61000000;
@@ -67,12 +67,31 @@ struct Image {
     data: Vec<u32>,
     mapping: Option<bits::DibView>,
 }
+#[derive(Clone, Copy)]
+enum SavedDc {
+    Memory(MemoryDc),
+    Display(abi::DcAttributes),
+}
+
+impl SavedDc {
+    fn font(self) -> Handle {
+        match self {
+            Self::Memory(d) => d.font,
+            Self::Display(d) => d.font as Handle,
+        }
+    }
+
+    fn selects(self, h: Handle) -> bool {
+        matches!(self, Self::Memory(d) if d.selected == h)
+    }
+}
+
 struct Table {
     next: Handle,
     dc: [Option<MemoryDc>; 64],
     images: [Option<Image>; 192],
     styles: Vec<shapes::Style>,
-    saved: Vec<(MemoryDc, shapes::Style)>,
+    saved: Vec<(SavedDc, shapes::Style)>,
     tools: Vec<(Handle, shapes::Tool)>,
     meta: Vec<(Handle, Vec<u32>)>,
     fonts: Vec<(Handle, abi::LogicalFont)>,
@@ -204,7 +223,7 @@ pub unsafe extern "system" fn DeleteDC(dc: Handle) -> i32 {
                 .ok_or(6u32)?;
         let record = t.dc[index].take().unwrap();
         t.remove(record.stock)?;
-        t.saved.retain(|(d, _)| d.handle != dc);
+        t.saved.retain(|(_, style)| style.dc != dc);
         t.styles.retain(|s| s.dc != dc);
         Ok(1)
     })
@@ -243,7 +262,11 @@ pub(super) fn select(dc: Handle, h: Handle) -> Handle {
         }
         if h != old.selected && h != old.stock {
             t.image(h)?;
-            if t.in_use(h) || t.saved.iter().any(|(d, _)| d.handle != dc && d.selected == h) {
+            if t.in_use(h)
+                || t.saved
+                    .iter()
+                    .any(|(d, style)| style.dc != dc && d.selects(h))
+            {
                 return Err(170);
             }
         }
@@ -263,7 +286,7 @@ pub(super) fn current(dc: Handle, kind: u32) -> Handle {
 }
 pub(super) fn delete(h: Handle) -> i32 {
     access(|t| {
-        if t.in_use(h) || t.saved.iter().any(|(d, _)| d.selected == h) {
+        if t.in_use(h) || t.saved.iter().any(|(d, _)| d.selects(h)) {
             return Err(170);
         }
         t.remove(h)?;
@@ -315,16 +338,23 @@ pub(super) unsafe fn describe(h: Handle, count: i32, out: *mut c_void) -> i32 {
                 };
                 if b.section && count >= size_of::<DibSection>() as i32 {
                     let mut header = deados_bindings::BitmapInfoHeader::top_down_32(
-                        b.width as i32, b.height as i32,
+                        b.width as i32,
+                        b.height as i32,
                     );
                     // GetObjectW reports a positive height for both orientations.
                     header.height = b.height as i32;
                     header.bit_count = b.depth;
                     header.size_image = (pitch * b.height) as u32;
-                    let (section, offset) = b.mapping.as_ref()
+                    let (section, offset) = b
+                        .mapping
+                        .as_ref()
                         .map_or((0, 0), |view| (view.section, view.offset));
                     out.cast::<DibSection>().write_unaligned(DibSection {
-                        bitmap, header, masks: [0; 3], section, offset,
+                        bitmap,
+                        header,
+                        masks: [0; 3],
+                        section,
+                        offset,
                     });
                     return Ok(size_of::<DibSection>() as i32);
                 }
@@ -376,7 +406,7 @@ pub unsafe extern "system" fn CreateBitmap(
     bits: u32,
     init: *const u8,
 ) -> Handle {
-    if planes != 1 || !matches!(bits, 1 | 8 | 32) {
+    if planes != 1 || !matches!(bits, 1 | 8 | 24 | 32) {
         return error(50);
     }
     access(|t| {
@@ -436,38 +466,118 @@ pub(super) fn image_strip(bitmap: Handle, mask: Handle) -> Option<Vec<[u32; 256]
     })
 }
 
-// The only admitted mapping is MM_TEXT with both origins at (0, 0).
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn LPtoDP(dc: Handle, points: *mut Point, count: i32) -> i32 {
+// MM_TEXT preserves pixel size. Keep the two origins distinct because
+// callers can query, offset or replace either one independently.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Mapping {
+    window: Point,
+    viewport: Point,
+}
+
+impl Mapping {
+    fn offset(self) -> Point {
+        Point {
+            x: self.viewport.x.wrapping_sub(self.window.x),
+            y: self.viewport.y.wrapping_sub(self.window.y),
+        }
+    }
+
+    pub(super) fn device(self, x: i32, y: i32) -> (i32, i32) {
+        let d = self.offset();
+        (x.wrapping_add(d.x), y.wrapping_add(d.y))
+    }
+
+    pub(super) fn rect(self, r: Rect) -> Rect {
+        let (left, top) = self.device(r.left, r.top);
+        let (right, bottom) = self.device(r.right, r.bottom);
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn inverse(self) -> Self {
+        Self {
+            window: self.viewport,
+            viewport: self.window,
+        }
+    }
+}
+
+pub(super) fn mapping(dc: Handle) -> Mapping {
+    access(|t| {
+        Ok(t.styles
+            .iter()
+            .find(|s| s.dc == dc)
+            .map_or(Mapping::default(), |s| s.mapping))
+    })
+}
+
+unsafe fn convert(dc: Handle, points: *mut Point, count: i32, inverse: bool) -> i32 {
     if count < 0 || (count != 0 && points.is_null()) {
         return error(87);
     }
     if !valid(dc) {
         return error(6);
     }
-    1
-}
-unsafe fn origin(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32 {
-    if !valid(dc) {
-        return error(6);
-    }
-    if x != 0 || y != 0 {
-        return error(50);
-    }
-    if !old.is_null() {
+    let map = mapping(dc);
+    let map = if inverse { map.inverse() } else { map };
+    for i in 0..count as usize {
         unsafe {
-            old.write_unaligned(Point::default());
+            let p = points.add(i);
+            let Point { x, y } = p.read_unaligned();
+            let (x, y) = map.device(x, y);
+            p.write_unaligned(Point { x, y });
         }
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LPtoDP(dc: Handle, points: *mut Point, count: i32) -> i32 {
+    unsafe { convert(dc, points, count, false) }
+}
+
+unsafe fn origin(
+    dc: Handle,
+    viewport: bool,
+    value: Option<Point>,
+    offset: bool,
+    old: *mut Point,
+) -> i32 {
+    if value.is_none() && old.is_null() {
+        return error(87);
+    }
+    access(|t| {
+        let map = &mut t.style(dc)?.mapping;
+        let p = if viewport {
+            &mut map.viewport
+        } else {
+            &mut map.window
+        };
+        if !old.is_null() {
+            unsafe { old.write_unaligned(*p) };
+        }
+        if let Some(value) = value {
+            if offset {
+                p.x = p.x.wrapping_add(value.x);
+                p.y = p.y.wrapping_add(value.y);
+            } else {
+                *p = value;
+            }
+        }
+        Ok(1)
+    })
+}
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetViewportOrgEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32 {
-    unsafe { origin(dc, x, y, old) }
+    unsafe { origin(dc, true, Some(Point { x, y }), false, old) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetWindowOrgEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32 {
-    unsafe { origin(dc, x, y, old) }
+    unsafe { origin(dc, false, Some(Point { x, y }), false, old) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn OffsetWindowOrgEx(
@@ -476,7 +586,7 @@ pub unsafe extern "system" fn OffsetWindowOrgEx(
     y: i32,
     old: *mut Point,
 ) -> i32 {
-    unsafe { origin(dc, x, y, old) }
+    unsafe { origin(dc, false, Some(Point { x, y }), true, old) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -493,8 +603,7 @@ pub unsafe extern "system" fn SetMapMode(dc: Handle, mode: i32) -> i32 {
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DPtoLP(dc: Handle, points: *mut Point, count: i32) -> i32 {
-    // MM_TEXT with zero origins is its own inverse.
-    unsafe { LPtoDP(dc, points, count) }
+    unsafe { convert(dc, points, count, true) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -518,20 +627,22 @@ pub unsafe extern "system" fn GetTextAlign(dc: Handle) -> u32 {
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetWindowOrgEx(dc: Handle, out: *mut Point) -> i32 {
-    if out.is_null() {
-        return error(87);
-    }
-    unsafe { origin(dc, 0, 0, out) }
+    unsafe { origin(dc, false, None, false, out) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetViewportOrgEx(dc: Handle, out: *mut Point) -> i32 {
-    unsafe { GetWindowOrgEx(dc, out) }
+    unsafe { origin(dc, true, None, false, out) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn OffsetViewportOrgEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> i32 {
-    unsafe { origin(dc, x, y, old) }
+pub unsafe extern "system" fn OffsetViewportOrgEx(
+    dc: Handle,
+    x: i32,
+    y: i32,
+    old: *mut Point,
+) -> i32 {
+    unsafe { origin(dc, true, Some(Point { x, y }), true, old) }
 }
 
 pub(super) fn set_background_mode(dc: Handle, mode: i32) -> i32 {
@@ -561,8 +672,9 @@ pub(super) fn logical_font(object: Handle) -> Option<abi::LogicalFont> {
         if let Some((_, font)) = t.fonts.iter().find(|f| f.0 == object) {
             return Ok(Some(*font));
         }
-        if object == 0 || (object != unsafe { GetStockObject(13) }
-            && object != unsafe { GetStockObject(17) }) {
+        if object == 0
+            || (object != unsafe { GetStockObject(13) } && object != unsafe { GetStockObject(17) })
+        {
             return Ok(None);
         }
         let mut f = abi::FontDetails::default();

@@ -130,6 +130,27 @@ fn pe32_executable_and_resource_layouts_share_validated_geometry() {
     assert_eq!(data.at_rva(0x1200, 1), Err(Error::Address));
 }
 #[test]
+fn subpage_resource_views_require_matching_file_and_image_layouts() {
+    let mut raw = to_x86(fixture());
+    let opt = 0x98;
+    let table = opt + 224;
+    put32(&mut raw, opt + 32, 16);
+    put32(&mut raw, opt + 36, 16);
+    put32(&mut raw, opt + 56, 0x600);
+    put32(&mut raw, table + 8, 0x200);
+    put32(&mut raw, table + 12, 0x200);
+    put32(&mut raw, table + 52, 0x400);
+    let file = ResourceFile::parse(&raw).unwrap();
+    assert_eq!(file.file_offset(0x410, 16), Ok(0x410));
+    assert_eq!(File::parse(&raw).unwrap_err(), Error::Alignment);
+    put32(&mut raw, opt + 36, 8);
+    assert_eq!(ResourceFile::parse(&raw).unwrap_err(), Error::Alignment);
+    put32(&mut raw, opt + 36, 16);
+    put32(&mut raw, opt + 56, 0x700);
+    put32(&mut raw, table + 52, 0x410);
+    assert_eq!(ResourceFile::parse(&raw).unwrap_err(), Error::Section);
+}
+#[test]
 fn resource_only_view_ignores_entry_but_retains_checked_section_bounds() {
     let mut raw = fixture();
     put32(&mut raw, 0x98 + 16, 0xffffffff);

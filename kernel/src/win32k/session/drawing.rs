@@ -86,6 +86,46 @@ impl Session<'_> {
             _ => Err(Error::Handle),
         }
     }
+    pub fn dc_attributes(&self, owner: u32, id: u32) -> Result<deados_abi::DcAttributes, Error> {
+        let dc = self.contexts[self.dc_index(owner, id)?].unwrap();
+        Ok(deados_abi::DcAttributes {
+            font: dc.font,
+            text_color: dc.text_color,
+            background_color: dc.background_color,
+            background_mode: dc.background_mode,
+            stretch_mode: dc.stretch_mode,
+        })
+    }
+
+    pub fn restore_attributes(
+        &mut self,
+        owner: u32,
+        id: u32,
+        state: deados_abi::DcAttributes,
+    ) -> Result<(), Error> {
+        let index = self.dc_index(owner, id)?;
+        // Validate the entire caller-supplied snapshot before touching the DC.
+        // Paint transactions, damage and ownership never travel with it.
+        if !matches!(state.background_mode, 1 | 2)
+            || !matches!(state.stretch_mode, 1..=3)
+            || (state.text_color | state.background_color) > 0xffffff
+        {
+            return Err(Error::Geometry);
+        }
+        if self.object(owner, state.font, 1)?.delete_pending
+            && self.contexts[index].unwrap().font != state.font
+        {
+            return Err(Error::Handle);
+        }
+        let dc = self.contexts[index].as_mut().unwrap();
+        dc.font = state.font;
+        dc.text_color = state.text_color;
+        dc.background_color = state.background_color;
+        dc.background_mode = state.background_mode;
+        dc.stretch_mode = state.stretch_mode;
+        self.reap_deleted_fonts();
+        Ok(())
+    }
     pub fn acquire_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
         let w = self.windows[self.index(owner, window)?].unwrap();
         if !w.own_dc {

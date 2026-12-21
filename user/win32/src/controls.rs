@@ -369,8 +369,12 @@ unsafe fn clicked(window: Handle, _record: Window) {
     };
     if record.style & 0x08000000 == 0 && record.parent != 0 {
         unsafe {
-            if record.style & 0xf == 3 {
-                change_window(window, |item| item.state ^= 0x100);
+            if matches!(record.style & 0xf, 3 | 6) {
+                let states = if record.style & 0xf == 6 { 3 } else { 2 };
+                change_window(window, |item| {
+                    let next = ((item.state >> 8 & 3) + 1) % states;
+                    item.state = (item.state & !0x300) | (next << 8);
+                });
                 if let Some(record) = window_record(window) {
                     paint_button(window, record);
                 }
@@ -384,6 +388,89 @@ unsafe fn clicked(window: Handle, _record: Window) {
         }
     }
 }
+unsafe fn paint_radio(dc: Handle, top: i32, record: Window) {
+    unsafe {
+        // BS_RADIOBUTTON leaves group selection to the owner.
+        let disabled = record.style & 0x08000000 != 0;
+        let face = if disabled || record.state & 1 != 0 {
+            15
+        } else {
+            5
+        };
+        for (y, inset) in [4, 2, 1, 1, 0, 0, 0, 0, 0, 1, 1, 2, 4]
+            .into_iter()
+            .enumerate()
+        {
+            let row = |left, right| Rect {
+                left,
+                right,
+                top: top + y as i32,
+                bottom: top + y as i32 + 1,
+            };
+            fill(dc, row(inset, 13 - inset), if y < 7 { 16 } else { 20 });
+            if (2..=10).contains(&y) {
+                let inner = [5, 3, 3, 2, 2, 2, 3, 3, 5][y - 2];
+                fill(dc, row(inner, 13 - inner), face);
+            }
+            if record.state & 0x100 != 0 && (4..=8).contains(&y) {
+                let dot = if y == 4 || y == 8 { 5 } else { 4 };
+                fill(dc, row(dot, 13 - dot), if disabled { 17 } else { 18 });
+            }
+        }
+    }
+}
+
+unsafe fn paint_check(dc: Handle, top: i32, record: Window) {
+    unsafe {
+        let box_rect = Rect {
+            left: 0,
+            top,
+            right: 13,
+            bottom: top + 13,
+        };
+        let inner = edge(dc, box_rect, 16, 20);
+        let inner = edge(dc, inner, 21, 22);
+        fill(
+            dc,
+            inner,
+            if record.state & 1 != 0 || record.style & 0x08000000 != 0 {
+                15
+            } else {
+                5
+            },
+        );
+        if record.state & 0x200 != 0 {
+            fill(
+                dc,
+                Rect {
+                    left: 3,
+                    top: top + 3,
+                    right: 10,
+                    bottom: top + 10,
+                },
+                17,
+            );
+        } else if record.state & 0x100 != 0 {
+            for (x, y) in [(3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4)] {
+                fill(
+                    dc,
+                    Rect {
+                        left: x,
+                        top: top + y,
+                        right: x + 1,
+                        bottom: top + y + 2,
+                    },
+                    if record.style & 0x08000000 != 0 {
+                        17
+                    } else {
+                        18
+                    },
+                );
+            }
+        }
+    }
+}
+
 unsafe fn paint_button(window: Handle, record: Window) {
     unsafe {
         let mut paint = PaintStruct::new();
@@ -462,42 +549,12 @@ unsafe fn paint_button(window: Handle, record: Window) {
             EndPaint(window, &paint);
             return;
         }
-        if matches!(record.style & 0xf, 2 | 3) {
+        if matches!(record.style & 0xf, 2..=6) {
             let top = ((rect.bottom - 13) / 2).max(0);
-            let box_rect = Rect {
-                left: 0,
-                top,
-                right: 13,
-                bottom: top + 13,
-            };
-            let inner = edge(dc, box_rect, 16, 20);
-            let inner = edge(dc, inner, 21, 22);
-            fill(
-                dc,
-                inner,
-                if record.state & 1 != 0 || record.style & 0x08000000 != 0 {
-                    15
-                } else {
-                    5
-                },
-            );
-            if record.state & 0x100 != 0 {
-                for (x, y) in [(3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4)] {
-                    fill(
-                        dc,
-                        Rect {
-                            left: x,
-                            top: top + y,
-                            right: x + 1,
-                            bottom: top + y + 2,
-                        },
-                        if record.style & 0x08000000 != 0 {
-                            17
-                        } else {
-                            18
-                        },
-                    );
-                }
+            if record.style & 0xf == 4 {
+                paint_radio(dc, top, record);
+            } else {
+                paint_check(dc, top, record);
             }
             let mut text = [0; 512];
             let count = display_text(&record.text[..record.text_len], false, &mut text);
@@ -624,21 +681,22 @@ unsafe extern "system" fn button(
     }
     match message {
         0x81 => {
-            if !matches!(record.style & 0xf, 0..=3 | 11 | 14 | 15) {
+            if !matches!(record.style & 0xf, 0..=6 | 11 | 14 | 15) {
                 unsafe { SetLastError(50) };
                 0
             } else {
                 1
             }
         }
-        0x1609..=0x160b if matches!(record.style & 0xf, 14 | 15) => {
-            unsafe { command_note(window, message, wparam, lparam) }
-        }
+        0x1609..=0x160b if matches!(record.style & 0xf, 14 | 15) => unsafe {
+            command_note(window, message, wparam, lparam)
+        },
         0x87 => {
             0x2000
                 | match record.style & 0xf {
                     0 | 14 => 0x20,
                     1 | 15 => 0x10,
+                    4 => 0x40,
                     _ => 0,
                 }
         }
@@ -649,7 +707,7 @@ unsafe extern "system" fn button(
         7 | 8 | 0xa => {
             unsafe {
                 if message == 8 || message == 0xa && wparam == 0 {
-                    change_window(window, |item| item.state &= 0x100);
+                    change_window(window, |item| item.state &= 0x300);
                     if GetCapture() == window {
                         ReleaseCapture();
                     }
@@ -680,7 +738,7 @@ unsafe extern "system" fn button(
                     if window_record(window).is_none() {
                         return 0;
                     }
-                    change_window(window, |item| item.state = (item.state & 0x100) | 3);
+                    change_window(window, |item| item.state = (item.state & 0x300) | 3);
                     if let Some(record) = window_record(window) {
                         paint_button(window, record);
                     }
@@ -714,7 +772,7 @@ unsafe extern "system" fn button(
             let notify = record.state & 2 != 0
                 && unsafe { GetCapture() == window && inside(window, lparam) };
             unsafe {
-                change_window(window, |item| item.state &= 0x100);
+                change_window(window, |item| item.state &= 0x300);
                 if GetCapture() == window {
                     ReleaseCapture();
                 }
@@ -730,7 +788,7 @@ unsafe extern "system" fn button(
         0x100 if wparam == 32 => {
             if record.style & 0x08000000 == 0 {
                 unsafe {
-                    change_window(window, |item| item.state = (item.state & 0x100) | 5);
+                    change_window(window, |item| item.state = (item.state & 0x300) | 5);
                     if let Some(record) = window_record(window) {
                         paint_button(window, record);
                     }
@@ -740,7 +798,7 @@ unsafe extern "system" fn button(
         }
         0x101 if wparam == 32 => {
             unsafe {
-                change_window(window, |item| item.state &= 0x100);
+                change_window(window, |item| item.state &= 0x300);
                 if let Some(record) = window_record(window) {
                     paint_button(window, record);
                 }
@@ -753,7 +811,7 @@ unsafe extern "system" fn button(
         0x1f | 0x215 => {
             unsafe {
                 if message == 0x1f || GetCapture() != window {
-                    change_window(window, |item| item.state &= 0x100);
+                    change_window(window, |item| item.state &= 0x300);
                     if message == 0x1f && GetCapture() == window {
                         ReleaseCapture();
                     }
@@ -782,7 +840,7 @@ unsafe extern "system" fn button(
             0
         }
         0xf4 => {
-            if matches!(wparam & 0xf, 0..=3 | 14 | 15) {
+            if matches!(wparam & 0xf, 0..=6 | 14 | 15) {
                 unsafe {
                     change_window(window, |item| {
                         item.style = (item.style & !0xf) | (wparam as u32 & 0xf)
@@ -809,16 +867,21 @@ unsafe extern "system" fn button(
         }
         0xf0 => {
             if record.style & 0xf >= 2 {
-                (record.state >> 8 & 1) as isize
+                (record.state >> 8 & 3) as isize
             } else {
                 0
             }
         }
         0xf1 => {
-            if record.style & 0xf >= 2 && wparam <= 1 {
+            let limit = match record.style & 0xf {
+                5 | 6 => 2,
+                2..=4 => 1,
+                _ => return 0,
+            };
+            if wparam <= limit {
                 unsafe {
                     change_window(window, |item| {
-                        item.state = (item.state & !0x100) | ((wparam as u32) << 8)
+                        item.state = (item.state & !0x300) | ((wparam as u32) << 8)
                     });
                     if let Some(record) = window_record(window) {
                         paint_button(window, record);
@@ -828,7 +891,8 @@ unsafe extern "system" fn button(
             0
         }
         0xf2 => {
-            (if record.state & 1 != 0 { 4 } else { 0 })
+            (record.state >> 8 & 3) as isize
+                | (if record.state & 1 != 0 { 4 } else { 0 })
                 | (if unsafe { GetFocus() == window } {
                     8
                 } else {

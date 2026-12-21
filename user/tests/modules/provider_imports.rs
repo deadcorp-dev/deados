@@ -63,6 +63,7 @@ mod provider_ansi_load;
 mod provider_tree;
 mod provider_association;
 mod provider_dib;
+mod provider_classic;
 mod provider_hash;
 mod provider_waits;
 mod provider_wave;
@@ -1026,6 +1027,7 @@ unsafe fn run() -> ! {
         result += provider_tree::test();
         result += provider_association::test(guest);
         result += provider_dib::test();
+        result += provider_classic::test();
         result += provider_hash::test();
         result += provider_waits::test();
         let current = H::MAX;
