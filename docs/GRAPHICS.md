@@ -67,6 +67,8 @@ Gen6 tiles.
    cover antialiased lines, 2× through 16× targets and color resolves.
    The [shader and coverage checks](audits/d3d11.md#multisampled-shader-reads-and-alpha-to-coverage)
    cover individual color samples and alpha-to-coverage.
+   [Shadow map checks](audits/d3d11.md#depth-textures-and-comparison-sampling)
+   cover depth loads, comparison samplers and percentage-closer filtering.
    Extend native 10.x support to more formats, sample-frequency shading
    and shader selection of the viewport and scissor.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)

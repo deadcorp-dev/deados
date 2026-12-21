@@ -18,8 +18,12 @@ const RESOURCE: Guid = guid(0xdc8e63f3_d12b_4952_b47b_5e45026a862d);
 const BUFFER: Guid = guid(0x48570b85_d1ee_4fcd_a250_eb350722b037);
 const TEXTURE: Guid = guid(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
 pub(super) const BGRA: u32 = 87;
+const R32_TYPELESS: u32 = 39;
 pub(super) const D32: u32 = 40;
+pub(super) const R32_FLOAT: u32 = 41;
+const R24G8_TYPELESS: u32 = 44;
 pub(super) const D24S8: u32 = 45;
+pub(super) const R24_UNORM_X8_TYPELESS: u32 = 46;
 const WRITE: u32 = 0x10000;
 const READ: u32 = 0x20000;
 const DEFAULT: u32 = 0;
@@ -228,14 +232,25 @@ impl Desc {
                 if t.width == 0 || t.height == 0 || t.width > 8192 || t.height > 8192 {
                     return Err(ARG);
                 }
-                let depth = matches!(t.format, D32 | D24S8);
+                let depth = bind & 0x40 != 0;
+                let depth_family = matches!(linear_format(t.format), D32 | D24S8);
                 if t.mips == 0 || t.mips > t.full_count() || !(1..=512).contains(&t.slices) {
                     return Err(ARG);
                 }
-                multisample::validate(t, initial.is_some())?;
-                if depth && (bind != 0x40 || usage != DEFAULT || initial.is_some() || t.mips != 1) {
+                // Only typeless storage can serve both roles. Typed DSV
+                // formats cannot be shader inputs, even via an explicit view.
+                if matches!(t.format, D32 | D24S8) && bind & 8 != 0 || depth && depth_read(t.format)
+                {
+                    return Err(ARG);
+                }
+                if depth_family && bind & !0x48 != 0
+                    || depth
+                        && (!depth_family || usage != DEFAULT || initial.is_some() || t.mips != 1)
+                    || matches!(t.format, D32 | D24S8) && !depth
+                {
                     return Err(UNSUPPORTED);
                 }
+                multisample::validate(t, initial.is_some())?;
                 let compressed = t.compressed();
                 if compressed && ((t.width | t.height) & 3 != 0 || bind & !8 != 0 || t.misc != 0) {
                     return Err(ARG);
@@ -607,7 +622,7 @@ pub(super) unsafe extern "system" fn update(
         let a = area.as_ref().copied().unwrap_or(desc.full());
         if desc.sampling().0 != 1
             || !a.within(desc)
-            || desc.access().1 == 0x40
+            || desc.access().1 & 0x40 != 0
             || desc.access().1 == 4 && !area.is_null()
         {
             return fault(ctx);

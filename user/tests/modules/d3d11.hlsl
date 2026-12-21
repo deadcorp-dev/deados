@@ -49,6 +49,30 @@ Varyings msVertex(Vertex v) {
 Texture2D<float4> image : register(t0);
 SamplerState filtering : register(s0);
 
+Texture2D<float> shadowMap : register(t6);
+SamplerComparisonState shadowTest : register(s2);
+
+float4 shadowRead() : SV_Target {
+    return shadowMap.Load(int3(0,0,0));
+}
+float4 shadowCompare() : SV_Target {
+    return shadowMap.SampleCmp(shadowTest, scale.xy, scale.z);
+}
+float4 shadowOffset() : SV_Target {
+    return shadowMap.SampleCmpLevelZero(shadowTest, scale.xy, scale.z, int2(1,0));
+}
+float4 shadowLinear() : SV_Target {
+    return shadowMap.SampleLevel(filtering, scale.xy, 0);
+}
+Varyings shadowVertex(Vertex v) {
+    Varyings o = vertex(v);
+    o.color = v.color * shadowMap.SampleCmpLevelZero(shadowTest, offset.zw, 0.125);
+    return o;
+}
+float4 shadowMS() : SV_Target {
+    return float4(dynamicMS.Load(int2(1,0), 0).r, dynamicMS.Load(int2(1,0), 1).r, 0, 1);
+}
+
 float4 textured(Varyings input) : SV_Target {
     return image.Sample(filtering, input.color.xy) * scale;
 }

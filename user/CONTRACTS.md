@@ -4767,21 +4767,35 @@ and D24_UNORM_S8_UINT. Quality zero uses the standard pattern. The
 standard and center pattern selectors are also accepted. Multisampled
 textures require default usage, one mip, one slice and no initial
 data. Color textures support render-target and shader-resource binding,
-separately or together. Depth textures require depth-stencil binding
-alone. Bound outputs must agree on sample count and quality.
+separately or together. Bound outputs must agree on sample count and quality.
 Copies require whole matching subresources. ResolveSubresource
-averages color into a same-size
-single-sample default subresource, using linear light for sRGB.
-The swap chain stays single-sample. Multisampled arrays, shader reads
-of depth samples and sample-frequency shaders remain unsupported.
+averages color into a same-size single-sample default subresource,
+using linear light for sRGB. The swap chain stays single-sample.
+Multisampled arrays and sample-frequency shaders remain unsupported.
 
 Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB for
 single-sample shader inputs and transfers. CheckFormatSupport exposes
 the implemented 2D texture, sampling, shader load, mip and CPU access
 flags for these formats. It also covers RGBA8 and BGRA8 UNORM and
 UNORM_SRGB color targets, the corresponding five typeless storage
-formats and D32_FLOAT and D24_UNORM_S8_UINT depth targets. Other
-format queries remain unsupported.
+formats and the depth families below. Other format queries remain
+unsupported.
+
+For [shader-readable depth buffers](../docs/audits/d3d11.md#depth-textures-and-comparison-sampling),
+use default usage, one mip, one slice and both depth-stencil and
+shader-resource bind flags. Each view specifies its own typed format.
+
+| Texture storage | Depth-stencil view | Shader-resource view |
+| --- | --- | --- |
+| R32_TYPELESS | D32_FLOAT | R32_FLOAT |
+| R24G8_TYPELESS | D24_UNORM_S8_UINT | R24_UNORM_X8_TYPELESS |
+
+Depth reads return depth in the red component and ignore the stencil
+byte. Multisampled views can load individual samples. Copies of depth
+textures require whole matching subresources. Binding the depth
+view as an output unbinds overlapping shader views. A shader view
+bound while the depth output is active stays null. Read-only depth
+views, stencil shader views and depth resolves remain unsupported.
 
 Typeless textures require an explicit typed view in the same family.
 A typed texture retains its format. Maps and compatible copies preserve
@@ -5032,7 +5046,7 @@ LOD selects minification and zero or a negative LOD selects magnification.
 This choice precedes restriction to the view's mip range, even for
 a single visible level. Mip selection then uses the nearest level or
 interpolates between levels with the same spatial filter on both.
-Comparison, minimum and maximum filters remain unsupported.
+Minimum and maximum filters remain unsupported.
 Both stages accept explicit LOD from a scalar literal or a component of
 a constant, input or temporary register. Pixel shaders can use SampleBias
 to add a per-pixel scalar to the gradient-derived LOD. The sampler bias
@@ -5055,6 +5069,14 @@ can be mapped at a time.
 Binding an output clears every overlapping input view. Attempts to bind
 a conflicting input leave that slot null. Views of a single resource
 conflict only if both their mip ranges and slice ranges intersect.
+
+Comparison samplers use point or linear filtering on single-sample
+R32_FLOAT and R24_UNORM_X8_TYPELESS views. Pixel shaders can use
+SampleCmp with implicit gradients. Vertex and pixel shaders can use
+SampleCmpLevelZero. Each tap compares the reference against the
+stored depth or border red before filtering the pass values.
+The 24-bit path quantizes the reference like a depth test. The float
+path preserves references outside the normalized range.
 
 The output merger supports one matching D32_FLOAT or D24_UNORM_S8_UINT
 buffer, independent depth and stencil clears, masked two-sided stencil

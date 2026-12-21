@@ -174,6 +174,7 @@ unsafe fn run(
         let Payload::Kernel(program) = &state.shaders[5].0.as_ref()?.payload else {
             return None;
         };
+        check_samplers(&state.samplers[2], program.samplers, 0)?;
         let mut constants: [&[u32]; CBUFFERS] = [&[]; CBUFFERS];
         for (index, slot) in state.cs_constants.iter().enumerate() {
             if program.constants[index] == 0 {
@@ -261,6 +262,7 @@ unsafe fn run(
                 return [0.; 4];
             };
             if let program::TextureRead::Load(at) = query
+                && !depth_read(source.desc.format)
                 && let Some(pixel) = blocks[slot].read(device, &mut remaining, source, at)
             {
                 return fragment::unpack(pixel, source.desc.format);

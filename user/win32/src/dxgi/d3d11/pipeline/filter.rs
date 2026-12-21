@@ -1,11 +1,12 @@
-//! D3D11_FILTER selection for ordinary point and linear texture samples.
+//! D3D11_FILTER selection for point and linear texture samples.
 const MIN_LINEAR: u32 = 0x10;
 const MAG_LINEAR: u32 = 0x04;
 const MIP_LINEAR: u32 = 0x01;
 pub(super) const DEFAULT: u32 = MIN_LINEAR | MAG_LINEAR | MIP_LINEAR;
+pub(super) const COMPARISON: u32 = 0x80;
 
 pub(super) fn supported(bits: u32) -> bool {
-    bits & !DEFAULT == 0
+    bits & !(DEFAULT | COMPARISON) == 0
 }
 
 // Only the array coordinate uses nearest-even rounding. After clamping

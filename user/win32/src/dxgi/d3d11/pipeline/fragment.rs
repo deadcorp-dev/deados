@@ -5,6 +5,11 @@ use super::*;
 
 #[inline]
 pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
+    match format {
+        R32_FLOAT => return [f32::from_bits(pixel), 0., 0., 1.],
+        R24_UNORM_X8_TYPELESS => return [(pixel & 0x00ff_ffff) as f32 / 16777215., 0., 0., 1.],
+        _ => {}
+    }
     let mut bytes = pixel.to_le_bytes();
     if linear_format(format) == BGRA {
         bytes.swap(0, 2);
@@ -57,11 +62,13 @@ pub(super) fn read_texture(
                 desc,
                 pixels: source.pixels(slice as usize),
                 sampler: None,
+                reference: None,
             }
             .load(x, y, mip)
         }
         TextureRead::Sample {
             sampler,
+            reference,
             uv: [u, v],
             slice,
             lod,
@@ -76,6 +83,7 @@ pub(super) fn read_texture(
                 desc,
                 pixels: source.pixels(slice),
                 sampler: samplers[sampler].sampler(),
+                reference,
             };
             let bits = t.sampler.map_or(filter::DEFAULT, |s| s.filter);
             let level = match lod {
@@ -106,7 +114,11 @@ pub(super) fn texture_tile(
     offset: [i8; 2],
 ) -> Option<deados_softgl::Shaded> {
     let d = source.desc;
-    if source.stride != 0 || sampler.address[..2].contains(&4) || !filter::supported(sampler.filter)
+    // The tile path transports RGBA8 and cannot preserve a depth texel.
+    if depth_read(d.format)
+        || source.stride != 0
+        || sampler.address[..2].contains(&4)
+        || !filter::supported(sampler.filter)
     {
         return None;
     }
@@ -136,6 +148,7 @@ pub(super) fn texture_tile(
             },
             pixels: source.pixels(0).get(d.offset_pixels(i)..)?,
             sampler: Some(sampler),
+            reference: None,
         };
         let (w, h) = (level.width as f32, level.height as f32);
         let shaded =
@@ -179,6 +192,7 @@ struct Texture<'a> {
     desc: TextureDesc,
     pixels: &'a [u32],
     sampler: Option<&'a SamplerDesc>,
+    reference: Option<f32>,
 }
 impl Texture<'_> {
     fn load(&self, x: u32, y: u32, mip: u32) -> Vector {
@@ -210,6 +224,7 @@ impl Texture<'_> {
                 desc: self.desc.level(i),
                 pixels: &self.pixels[offset..],
                 sampler: self.sampler,
+                reference: self.reference,
             }
             .filter(u, v, linear, texel_offset)
         };
@@ -230,15 +245,25 @@ impl Texture<'_> {
         });
         let (left, right, fx) = coordinate(u, self.desc.width, s, linear, offset[0]);
         let (top, bottom, fy) = coordinate(v, self.desc.height, t, linear, offset[1]);
+        // Compare before spatial or mip interpolation. D24 quantizes
+        // the reference exactly like the output merger. Never include
+        // the stencil byte in a depth comparison.
+        let function = self.sampler.map_or(1, |s| s.comparison);
         let read = |x: Option<usize>, y: Option<usize>| {
-            // BorderColor is already RGBA, independently of storage order.
-            let (Some(x), Some(y)) = (x, y) else {
-                return border;
+            let pixel = x
+                .zip(y)
+                .map(|(x, y)| self.pixels[y * self.desc.width as usize + x]);
+            let value = || pixel.map_or(border, |bits| unpack(bits, self.desc.format));
+            let Some(reference) = self.reference else {
+                return value();
             };
-            unpack(
-                self.pixels[y * self.desc.width as usize + x],
-                self.desc.format,
-            )
+            let passes = if self.desc.format == R24_UNORM_X8_TYPELESS {
+                let depth = pixel.map_or_else(|| depth24(border[0]), |bits| bits & 0x00ff_ffff);
+                compare(function, depth24(reference), depth)
+            } else {
+                compare(function, reference, value()[0])
+            };
+            [if passes { 1. } else { 0. }; 4]
         };
         if !linear {
             return read(left, top);

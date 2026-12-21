@@ -79,6 +79,7 @@ pub(super) unsafe fn draw(
         let Payload::Code(vs) = &vertex_shader.payload else {
             return None;
         };
+        check_samplers(&s.samplers[1], vs.samplers, vs.comparison_samplers)?;
         let attributes = match s.layout.0.as_ref().map(|layout| &layout.payload) {
             Some(Payload::Layout(inputs, attributes)) if *inputs == vs.inputs => attributes,
             None if vs.inputs.iter().flatten().all(|s| s.system != 0) => &[None; 4],
@@ -151,7 +152,10 @@ pub(super) unsafe fn draw(
                 if s.output_overlaps(source) {
                     return None;
                 }
-                if !vs.accepts_texture(slot, view.is_array(), view.texture()?.samples) {
+                let desc = view.texture()?;
+                if !vs.accepts_texture(slot, view.is_array(), desc.samples)
+                    || vs.comparison_textures & (1 << slot) != 0 && !depth_read(desc.format)
+                {
                     return None;
                 }
             }
@@ -190,6 +194,7 @@ pub(super) unsafe fn draw(
             let (ps, pc) = match s.shaders[0].0.as_ref().map(|shader| &shader.payload) {
                 None => (None, ZERO),
                 Some(Payload::Code(ps)) if links(last, ps) => {
+                    check_samplers(&s.samplers[0], ps.samplers, ps.comparison_samplers)?;
                     (Some(ps), constants(&s.constants[0], ps)?)
                 }
                 _ => return None,
@@ -215,7 +220,10 @@ pub(super) unsafe fn draw(
                         return None;
                     }
                     let source = view.source()?;
-                    if !ps?.accepts_texture(slot, view.is_array(), source.desc.samples) {
+                    if !ps?.accepts_texture(slot, view.is_array(), source.desc.samples)
+                        || ps?.comparison_textures & (1 << slot) != 0
+                            && !depth_read(source.desc.format)
+                    {
                         return None;
                     }
                     textures[slot] = Some(source);

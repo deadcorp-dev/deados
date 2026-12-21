@@ -52,7 +52,7 @@ pub(in crate::dxgi::d3d11) struct SamplerDesc {
     pub address: [u32; 3],
     pub bias: f32,
     anisotropy: u32,
-    comparison: u32,
+    pub(super) comparison: u32,
     pub(super) border: [f32; 4],
     pub min_lod: f32,
     pub max_lod: f32,
@@ -292,6 +292,25 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_rasterizer(
         }
         create_state(d, Config::Rasterizer(desc), out)
     }
+}
+
+// A null sampler uses D3D defaults. Bound states must agree with the
+// shader's sampler declaration before any output is modified.
+pub(super) fn check_samplers(
+    slots: &[Slot<State>; program::SAMPLERS],
+    mut declared: u16,
+    comparison: u16,
+) -> Option<()> {
+    while declared != 0 {
+        let index = declared.trailing_zeros() as usize;
+        declared &= declared - 1;
+        if let Some(s) = slots[index].sampler()
+            && (s.filter & filter::COMPARISON != 0) != (comparison & (1 << index) != 0)
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_sampler(

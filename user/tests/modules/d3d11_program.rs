@@ -28,6 +28,12 @@ const MS_READ: &[u8] = include_bytes!(env!("DEADOS_MS_READ"));
 const MS_OFFSET: &[u8] = include_bytes!(env!("DEADOS_MS_OFFSET"));
 const MS_INFO: &[u8] = include_bytes!(env!("DEADOS_MS_INFO"));
 const MS_VERTEX: &[u8] = include_bytes!(env!("DEADOS_MS_VERTEX"));
+const SHADOW_READ: &[u8] = include_bytes!(env!("DEADOS_SHADOW_READ"));
+const SHADOW_CMP: &[u8] = include_bytes!(env!("DEADOS_SHADOW_CMP"));
+const SHADOW_OFFSET: &[u8] = include_bytes!(env!("DEADOS_SHADOW_OFFSET"));
+const SHADOW_LINEAR: &[u8] = include_bytes!(env!("DEADOS_SHADOW_LINEAR"));
+const SHADOW_VS: &[u8] = include_bytes!(env!("DEADOS_SHADOW_VS"));
+const SHADOW_MS: &[u8] = include_bytes!(env!("DEADOS_SHADOW_MS"));
 const COMPUTE40: &[u8] = include_bytes!(env!("DEADOS_COMPUTE40"));
 const ARRAY_LOAD: &[u8] = include_bytes!(env!("DEADOS_ARRAY_LOAD"));
 const ARRAY_LEVEL: &[u8] = include_bytes!(env!("DEADOS_ARRAY_LEVEL"));
@@ -82,6 +88,12 @@ fn validate_container_and_stage() {
         (MS_OFFSET, 0),
         (MS_INFO, 0),
         (MS_VERTEX, 1),
+        (SHADOW_READ, 0),
+        (SHADOW_CMP, 0),
+        (SHADOW_OFFSET, 0),
+        (SHADOW_LINEAR, 0),
+        (SHADOW_VS, 1),
+        (SHADOW_MS, 0),
         (ARRAY_LOAD, 0),
         (ARRAY_LEVEL, 0),
         (ARRAY_INFO, 0),
@@ -137,7 +149,10 @@ fn validate_container_and_stage() {
 fn texture_filter_modes() {
     let modes = [0, 1, 4, 5, 0x10, 0x11, 0x14, 0x15];
     for bits in 0..=0x1ff {
-        assert_eq!(filter::supported(bits), modes.contains(&bits));
+        assert_eq!(
+            filter::supported(bits),
+            modes.contains(&(bits & !filter::COMPARISON))
+        );
     }
     assert!(!filter::supported(u32::MAX));
     assert_eq!(filter::DEFAULT, 0x15);
@@ -251,6 +266,7 @@ fn sample_uses_uv_and_mul() {
     cb[0] = [1., 0.5, 0.25, 1.];
     let result = p.run_quad(&[input; 4], &cb, |slot, read| {
         let TextureRead::Sample {
+            reference: None,
             slice: 0.,
             sampler,
             uv,
@@ -303,6 +319,7 @@ fn independent_pixel_samples() {
         &constants,
         |slot, read| {
             let TextureRead::Sample {
+                reference: None,
                 slice: 0.,
                 sampler,
                 uv,
@@ -418,6 +435,7 @@ fn computed_coordinates_use_the_current_instruction_inputs() {
         let shader = Program::parse(blob, 0).unwrap();
         let out = shader.run_quad(&input, &cb, |slot, read| {
             let TextureRead::Sample {
+                reference: None,
                 slice: 0.,
                 sampler,
                 uv: [u, v],
@@ -465,6 +483,7 @@ fn explicit_gradients_are_separate_from_the_sample_address() {
     let shader = Program::parse(DIRECTED, 0).unwrap();
     let out = shader.run_quad(&input, &cb, |slot, read| {
         let TextureRead::Sample {
+            reference: None,
             slice: 0.,
             sampler,
             uv: [u, v],
@@ -531,6 +550,7 @@ fn bias_is_per_pixel_and_does_not_change_gradients() {
     });
     let out = shader.run_quad(&input, &cb, |slot, read| {
         let TextureRead::Sample {
+            reference: None,
             slice: 0.,
             sampler,
             uv,
@@ -701,6 +721,59 @@ fn change_word(blob: &[u8], pattern: &[u32], word: usize, value: u32) -> Vec<u8>
     let mut changed = blob.to_vec();
     changed[at..at + 4].copy_from_slice(&value.to_le_bytes());
     changed
+}
+
+#[test]
+fn comparison_sampling_uses_reference_and_location() {
+    let ps = Program::parse_for_level(SHADOW_CMP, 0, 0xa000).unwrap();
+    assert_eq!((ps.comparison_samplers, ps.comparison_textures), (4, 64));
+    let mut cb = ZERO;
+    cb[0] = [0.25, 0.75, 0.5, 0.];
+    let output = ps.run_quad(&[ZERO; 4], &cb, |slot, read| {
+        assert_eq!(slot, 6);
+        let TextureRead::Sample {
+            sampler: 2,
+            uv: [0.25, 0.75],
+            reference: Some(0.5),
+            lod: Lod::Gradients { dx, dy, bias: 0. },
+            offset: [0, 0],
+            ..
+        } = read
+        else {
+            panic!()
+        };
+        assert_eq!((dx, dy), ([0.; 2], [0.; 2]));
+        [0.75, 0., 0., 0.]
+    });
+    assert_eq!(output[0][0], [0.75; 4]);
+    let shifted = Program::parse(SHADOW_OFFSET, 0).unwrap();
+    shifted.run_quad(&[ZERO; 4], &cb, |slot, read| {
+        assert_eq!(slot, 6);
+        assert!(matches!(
+            read,
+            TextureRead::Sample {
+                reference: Some(0.5),
+                lod: Lod::Explicit(0.),
+                offset: [1, 0],
+                ..
+            }
+        ));
+        [0.; 4]
+    });
+}
+
+#[test]
+fn reject_bad_comparison_operands() {
+    for bad in [
+        change_word(SHADOW_CMP, &[0x300085a, 0x106000, 2], 0, 0x300005a),
+        change_word(SHADOW_CMP, &[0x107006, 6], 0, 0x107e46),
+        change_word(SHADOW_CMP, &[0x20802a, 0, 0], 0, 0x208e46),
+        change_word(SHADOW_LINEAR, &[0x300005a, 0x106000, 0], 0, 0x300085a),
+    ] {
+        assert!(Program::parse(&bad, 0).is_none());
+    }
+    let implicit = change_word(SHADOW_VS, &[0xc000047, 0x100012], 0, 0xc000046);
+    assert!(Program::parse(&implicit, 1).is_none());
 }
 
 #[test]
@@ -1047,6 +1120,7 @@ fn vertex_samples_named_texture_and_sampler_with_explicit_lod() {
         let input = shader.vertex_inputs(5, id);
         let out = shader.run_vertex(&input, &constants, &[], |slot, read| {
             let program::TextureRead::Sample {
+                reference: None,
                 slice: 0.,
                 sampler,
                 uv,
@@ -1608,6 +1682,7 @@ fn compute_texture_instructions() {
                 (
                     127,
                     TextureRead::Sample {
+                        reference: None,
                         sampler: 15,
                         uv,
                         slice,
@@ -1621,6 +1696,7 @@ fn compute_texture_instructions() {
                 (
                     127,
                     TextureRead::Sample {
+                        reference: None,
                         sampler: 15,
                         uv,
                         slice,

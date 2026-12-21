@@ -1,7 +1,6 @@
 //! Buffer and texture views pin their resource across binding and presentation.
 use super::*;
 
-const R32_TYPELESS: u32 = 39;
 const RGBA32_FLOAT: u32 = 2;
 const VIEW: Guid = guid(0x839d1216_bb2e_412b_b7f4_a9dbebe08ed1);
 const SRV: Guid = guid(0xb0e06fe0_8192_4e1a_b1ca_36d7414710b2);
@@ -217,6 +216,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                 let Some(format) = view_format(t.format, requested) else {
                     return ARG;
                 };
+                if matches!(format, D32 | D24S8) != (KIND == 64) || depth_read(format) && KIND != 8
+                {
+                    return ARG;
+                }
                 if !desc.is_null() {
                     let valid = if t.samples > 1 {
                         // TEXTURE2DMS has no mip field. The otherwise unused

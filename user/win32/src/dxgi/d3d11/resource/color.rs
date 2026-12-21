@@ -1,10 +1,16 @@
 //! DXGI texture families with byte-identical typed views. Resource copies
 //! preserve the stored bits. Only a typed view selects the transfer function.
-use super::BGRA;
+use super::{BGRA, D24S8, D32, R24_UNORM_X8_TYPELESS, R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS};
+
+pub(in crate::dxgi::d3d11) fn depth_read(format: u32) -> bool {
+    matches!(format, R32_FLOAT | R24_UNORM_X8_TYPELESS)
+}
 
 pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
     match format {
         27..=29 => 28,
+        R32_TYPELESS | R32_FLOAT => D32,
+        R24G8_TYPELESS | R24_UNORM_X8_TYPELESS => D24S8,
         70..=72 => 71,
         73..=75 => 74,
         76..=78 => 77,
@@ -18,7 +24,10 @@ pub(in crate::dxgi::d3d11) fn srgb(format: u32) -> bool {
 }
 
 pub(super) fn typeless(format: u32) -> bool {
-    matches!(format, 27 | 70 | 73 | 76 | 90)
+    matches!(
+        format,
+        27 | R32_TYPELESS | R24G8_TYPELESS | 70 | 73 | 76 | 90
+    )
 }
 
 pub(super) fn view_format(storage: u32, requested: u32) -> Option<u32> {

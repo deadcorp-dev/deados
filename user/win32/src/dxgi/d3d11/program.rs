@@ -179,6 +179,7 @@ pub(super) enum TextureRead {
     Samples,
     Sample {
         sampler: usize,
+        reference: Option<f32>,
         uv: [f32; 2],
         slice: f32,
         offset: [i8; 2],
@@ -248,6 +249,9 @@ pub(super) struct Program {
     pub constants: usize,
     pub buffers: u128,
     pub textures: u128,
+    pub comparison_textures: u128,
+    pub samplers: u16,
+    pub comparison_samplers: u16,
     arrays: u128,
     counts: SampleCounts,
     literals: [Vector; 32],
@@ -322,7 +326,7 @@ impl<'a> Tokens<'a> {
             return Some([0; 2]);
         }
         let controls = self.next()?;
-        if !matches!(token & 0x7ff, 45 | 46 | 69 | 72..=74) || controls & !(0xff << 9) != 1 {
+        if !matches!(token & 0x7ff, 45 | 46 | 69..=74) || controls & !(0xff << 9) != 1 {
             return None;
         }
         Some([9, 13].map(|shift| (((controls >> shift) as i8) << 4) >> 4))
@@ -449,7 +453,6 @@ impl Program {
 
         let mut input = [0u8; 4];
         let mut literals = 0;
-        let mut samplers = 0u16;
         let mut output = [false; 4];
         let mut written = [0u8; 4];
         let required = program.outputs.map(|s| if s.is_some() { 15 } else { 0 });
@@ -467,6 +470,7 @@ impl Program {
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
                 && !(opcode == 88 && flags & 31 == 4)
+                && !(opcode == 90 && flags == 1)
                 && !(vertex && opcode == 88 && flags == 1)
                 && !(geometry && matches!((opcode, flags), (93, 3) | (92, 5)))
                 && !matches!((opcode, flags), (106, 1) | (98, 2) | (88, 3 | 8))
@@ -508,15 +512,17 @@ impl Program {
                     }
                 }
                 90 => {
-                    // Only default-mode samplers.
                     if geometry || args.next()? != 0x106000 {
                         return None;
                     }
                     let slot = args.next()?;
-                    if slot as usize >= SAMPLERS || samplers & (1 << slot) != 0 {
+                    if slot as usize >= SAMPLERS || program.samplers & (1 << slot) != 0 {
                         return None;
                     }
-                    samplers |= 1 << slot;
+                    program.samplers |= 1 << slot;
+                    if flags == 1 {
+                        program.comparison_samplers |= 1 << slot;
+                    }
                 }
                 89 => {
                     // dcl_constantbuffer cb0[N], immediateIndexed
@@ -633,23 +639,8 @@ impl Program {
                     }
                     return Some(program);
                 }
-                0
-                | 1
-                | 11
-                | 12
-                | 14
-                | 45
-                | 46
-                | 50
-                | 54
-                | 56
-                | 61
-                | 69
-                | 72..=74
-                | 85
-                | 86
-                | 111 => {
-                    if stage != 0 && matches!(opcode, 11 | 12 | 69 | 73 | 74) {
+                0 | 1 | 11 | 12 | 14 | 45 | 46 | 50 | 54 | 56 | 61 | 69..=74 | 85 | 86 | 111 => {
+                    if stage != 0 && matches!(opcode, 11 | 12 | 69 | 70 | 73 | 74) {
                         return None;
                     }
                     if !vertex && matches!(opcode, 1 | 85)
@@ -680,7 +671,7 @@ impl Program {
                     instr.offset = offset;
                     let sources = match opcode {
                         111 => 0,
-                        11 | 12 | 45 | 54 | 61 | 69 | 72 | 74 | 86 => 1,
+                        11 | 12 | 45 | 54 | 61 | 69..=72 | 74 | 86 => 1,
                         50 | 73 => 3,
                         _ => 2,
                     };
@@ -732,7 +723,7 @@ impl Program {
                                 1 // buffer index
                             }
                         }
-                        46 | 69 | 72..=74 => 3,
+                        46 | 69..=74 => 3,
                         _ => mask,
                     };
                     for (i, s) in instr.src[..sources].iter_mut().enumerate() {
@@ -758,8 +749,7 @@ impl Program {
                         }
                         if (vertex
                             || matches!(opcode, 14 | 46 | 61)
-                            || stage == 0 && matches!(opcode, 54 | 56)
-                            || opcode == 73 && i > 0)
+                            || stage == 0 && matches!(opcode, 45 | 54 | 56 | 69..=74))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let literal = program.literals.get_mut(literals)?;
@@ -837,7 +827,7 @@ impl Program {
                         }
                         // SAMPLE_D places the bindings between the address
                         // and the two normalized gradient operands.
-                        if i == 0 && matches!(opcode, 69 | 72..=74) {
+                        if i == 0 && matches!(opcode, 69..=74) {
                             let operand = args.next()?;
                             let slot = args.next()?;
                             if geometry
@@ -861,16 +851,29 @@ impl Program {
                                 }
                             }
                             let sampler = args.next()?;
-                            if samplers & 1u16.checked_shl(sampler)? == 0 {
+                            let bit = 1u16.checked_shl(sampler)?;
+                            let comparison = matches!(opcode, 70 | 71);
+                            if program.samplers & bit == 0
+                                || (program.comparison_samplers & bit != 0) != comparison
+                            {
                                 return None;
+                            }
+                            if comparison {
+                                // SAMPLE_C and SAMPLE_C_LZ compare the red
+                                // component only and replicate the result.
+                                if operand != 0x107006 {
+                                    return None;
+                                }
+                                program.comparison_textures |= 1u128 << slot;
                             }
                             instr.resource = slot as u8;
                             instr.resource_swizzle = (operand >> 4) as u8;
                             instr.sampler = sampler as u8;
                         }
                     }
-                    if matches!(opcode, 72 | 74) {
-                        // SAMPLE_L and SAMPLE_B consume a scalar LOD or bias.
+                    if matches!(opcode, 70..=72 | 74) {
+                        // The comparison reference, explicit LOD and bias
+                        // all use a scalar following the two bindings.
                         let token = args.next()?;
                         let component = ((token >> 4) & 3) as u8;
                         let (kind, index) = match token & !0x30 {
@@ -1316,7 +1319,7 @@ impl Program {
 
             // Capture both differences before overwriting a source temp.
             // A previous texture read can itself supply the coordinates.
-            let gradients = if matches!(op, 69 | 74) && N == 4 {
+            let gradients = if matches!(op, 69 | 70 | 74) && N == 4 {
                 [1, 2]
                     .map(|neighbor| [0, 1].map(|i| read_lane(neighbor, a, i) - read_lane(0, a, i)))
             } else {
@@ -1370,6 +1373,7 @@ impl Program {
                             instr.resource as usize,
                             TextureRead::Sample {
                                 sampler: instr.sampler as usize,
+                                reference: matches!(op, 70 | 71).then(|| read(b, 0)),
                                 offset: instr.offset,
                                 uv: [read(a, 0), read(a, 1)],
                                 slice: if self.is_array(instr.resource as usize) {
@@ -1378,6 +1382,7 @@ impl Program {
                                     0.
                                 },
                                 lod: match op {
+                                    71 => Lod::Explicit(0.),
                                     72 => Lod::Explicit(read(b, 0)),
                                     73 => Lod::Gradients {
                                         dx: [read(b, 0), read(b, 1)],

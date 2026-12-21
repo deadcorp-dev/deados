@@ -24,7 +24,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn quality_levels(
         return ARG;
     }
     // Standard and center are reserved selectors, not additional quality levels.
-    let supported = count == 1 || count_supported(count) && renderable(format);
+    // R24_UNORM_X8_TYPELESS can read a multisampled R24G8_TYPELESS
+    // allocation, but cannot itself be the multisampled storage format.
+    let supported = count == 1
+        || count_supported(count) && renderable(format) && format != R24_UNORM_X8_TYPELESS;
     unsafe { out.write(u32::from(supported)) };
     if (1..=32).contains(&count) {
         0
@@ -43,13 +46,12 @@ pub(super) fn validate(t: TextureDesc, initial: bool) -> Result<(), i32> {
     if t.usage != DEFAULT || t.mips != 1 || t.cpu != 0 || initial || t.bind == 0 {
         return Err(ARG);
     }
-    // Depth formats have no typed shader view in this provider.
-    let allowed = if matches!(t.format, D32 | D24S8) {
-        0x40
-    } else {
-        0x20 | 0x08
-    };
-    if !renderable(t.format) || t.slices != 1 || t.misc != 0 || t.bind & !allowed != 0 {
+    if t.format == R24_UNORM_X8_TYPELESS {
+        return Err(ARG);
+    }
+    // Binding roles for color and depth are checked with the common
+    // resource description, including typed versus typeless storage.
+    if !renderable(t.format) || t.slices != 1 || t.misc != 0 {
         return Err(UNSUPPORTED);
     }
     Ok(())

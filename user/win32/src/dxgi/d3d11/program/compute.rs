@@ -102,7 +102,7 @@ pub(in super::super) struct Compute {
     pub inputs: [Option<u8>; INPUTS],
     // A texture occupies the same t register as a buffer. True for arrays.
     pub textures: [Option<bool>; INPUTS],
-    samplers: u16,
+    pub samplers: u16,
     pub output: Option<u8>,
     shared_stride: u8,
 }

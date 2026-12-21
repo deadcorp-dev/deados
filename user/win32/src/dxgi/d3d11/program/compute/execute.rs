@@ -70,6 +70,7 @@ impl Lane {
             61 => TextureRead::Dimensions(read(0, 0)),
             72 | 73 => TextureRead::Sample {
                 sampler: step.sampler,
+                reference: None,
                 uv: uv(0),
                 slice: if array {
                     f32::from_bits(read(0, 2))
