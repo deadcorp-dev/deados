@@ -4824,8 +4824,10 @@ The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
 up to four registers per file, one constant buffer at b0 per stage and
 32 straight-line instructions. Arithmetic covers MOV, ADD, MUL and MAD.
-Vertex and pixel shaders also accept DIV, UTOF and source negation
-on MOV, ADD, MUL and MAD. Both allow masked temporary and output
+Vertex and pixel shaders also accept DIV, ITOF, UTOF and MOVC.
+MOVC selects per component using any set bit in the condition.
+Source negation applies to MOV, ADD, MUL, MAD and the two value
+operands of MOVC. Both stages allow masked temporary and output
 writes. All declared components of each output must be written
 before RET. Both stages support AND, scalar-count ISHL and USHR,
 and up to 32 scalar or vector immediate operands.
@@ -5041,6 +5043,13 @@ screen-linear interpolation of 1/W. All four components use the
 same evaluation point. Helper pixels receive their own coordinates
 for derivatives. Pixel shader depth output remains unsupported.
 
+The [SV_IsFrontFace pixel input](../docs/audits/d3d11.md#pixel-shader-facing)
+is an unsigned scalar with all bits set for a front face and zero
+for a back face. Solid and wireframe triangles use the same winding
+and FrontCounterClockwise state as culling and stencil tests. Points
+and independent lines always face front. Facing stays constant across
+the primitive, including when packed alongside SV_SampleIndex.
+
 At feature level 10_1 a Shader Model 4.1 pixel shader can request
 [sample-frequency shading](../docs/audits/d3d11.md#sample-frequency-shading)
 by declaring the unsigned SV_SampleIndex input or a sample-qualified
@@ -5053,7 +5062,7 @@ This covers triangles, points and quadrilateral lines.
 
 A Shader Model 4.1 pixel shader can write an unsigned
 [SV_Coverage mask](../docs/audits/d3d11.md#pixel-shader-coverage-output)
-alone or alongside color outputs. The scalar output accepts MOV, AND,
+alone or alongside color outputs. The scalar output accepts MOV, MOVC, AND,
 ISHL and USHR. Its bits intersect primitive coverage and the sample
 mask before depth, stencil and occlusion tests. All color targets
 share the result. At sample frequency only the bit for the current

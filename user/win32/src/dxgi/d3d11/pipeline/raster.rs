@@ -283,7 +283,7 @@ pub(super) unsafe fn draw(
             if !measuring
                 && !late_coverage
                 && desc.samples == 1
-                && ps.is_none_or(|ps| !ps.sample_frequency() && ps.screen_linear == 0)
+                && ps.is_none_or(Program::perspective_inputs_only)
                 && s.topology == 4
                 && stream.is_none()
                 && gs.is_none()
@@ -627,14 +627,7 @@ impl Raster<'_> {
             || self.targets[0]
                 .as_ref()
                 .is_some_and(|(t, _)| srgb(t.format));
-        // The shortcuts use perspective-correct interpolation at the
-        // pixel center. System indices must stay bit-exact.
-        let interpolated = self.ps.filter(|ps| {
-            ps.inputs.layer.is_none()
-                && ps.inputs.viewport.is_none()
-                && !ps.sample_frequency()
-                && ps.screen_linear == 0
-        });
+        let interpolated = self.ps.filter(|ps| ps.perspective_inputs_only());
         let direct = interpolated.and_then(|ps| ps.texture_input(&v, &self.pc));
         // The coverage backend returns one value per pixel. A partially
         // covered pixel can have its center outside the triangle.
@@ -840,7 +833,7 @@ impl Raster<'_> {
                     });
                     quad
                 };
-                self.shade(ps, covered, inputs, |pc, lane| {
+                self.shade(ps, front, covered, inputs, |pc, lane| {
                     samples
                         .as_ref()?
                         .color(pc, x as usize + (lane & 1), y as usize + (lane >> 1))
@@ -852,6 +845,7 @@ impl Raster<'_> {
     fn shade_quad(
         &mut self,
         ps: &Program,
+        front: bool,
         input: &mut [Registers; 4],
         covered: [Option<Hit>; 4],
         sampled: impl Fn(usize, usize) -> Option<Vector>,
@@ -861,6 +855,9 @@ impl Raster<'_> {
         }
         if let Some(channel) = ps.inputs.viewport {
             channel.broadcast(input, self.viewport_index);
+        }
+        if let Some(channel) = ps.inputs.front {
+            channel.broadcast(input, if front { u32::MAX } else { 0 });
         }
         let results = ps.run_sampled_quad(
             input,

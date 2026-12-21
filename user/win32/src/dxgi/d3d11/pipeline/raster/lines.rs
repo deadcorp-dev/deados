@@ -95,7 +95,7 @@ impl Raster<'_> {
                         });
                         quad
                     };
-                    self.shade(ps, covered, inputs, |_, _| None);
+                    self.shade(ps, true, covered, inputs, |_, _| None);
                 }
             }
         }
@@ -189,7 +189,7 @@ impl Raster<'_> {
             set_positions(ps, &mut input, xy, [[0; 2]; 4], [0; 2], |i, _| {
                 line_planes([p, q], along[(i >> major) & 1], bias)
             });
-            raster.shade(ps, covered, |_| input, |_, _| None);
+            raster.shade(ps, front, covered, |_| input, |_, _| None);
         };
         // At most one diamond per major-axis column can be crossed.
         // Intersect its center line using integers. Exact minor-axis

@@ -134,6 +134,28 @@ float4 mixedPosition(float4 p : SV_Position, uint index : SV_SampleIndex) : SV_T
     return float4(p.xy * 0.0625, float(index)*0.25, 1);
 }
 
+float4 faceColor(bool front : SV_IsFrontFace) : SV_Target {
+    return front ? float4(1,0,0,1) : float4(0,0,1,1);
+}
+
+float4 faceTint(float4 p : SV_Position, float4 color : COLOR0,
+                bool front : SV_IsFrontFace) : SV_Target {
+    return front ? color : color.bgra;
+}
+
+float4 faceBits(bool front : SV_IsFrontFace) : SV_Target {
+    return float(front);
+}
+
+float4 faceSample(bool front : SV_IsFrontFace, uint index : SV_SampleIndex) : SV_Target {
+    return float4(front ? 1 : 0, float(index)*0.25, front ? 0 : 1, 1);
+}
+
+float4 faceMask(bool front : SV_IsFrontFace, out uint mask : SV_Coverage) : SV_Target {
+    mask = front ? 0xau : 0x5u;
+    return float4(1,1,0,1);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

@@ -40,6 +40,11 @@ const CENTROID_POSITION: &[u8] = include_bytes!(env!("DEADOS_CENTROID_POSITION")
 const POSITION_DELTA: &[u8] = include_bytes!(env!("DEADOS_POSITION_DELTA"));
 const SAMPLE_POSITION: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_POSITION"));
 const MIXED_POSITION: &[u8] = include_bytes!(env!("DEADOS_MIXED_POSITION"));
+const FACE_COLOR: &[u8] = include_bytes!(env!("DEADOS_FACE_COLOR"));
+const FACE_TINT: &[u8] = include_bytes!(env!("DEADOS_FACE_TINT"));
+const FACE_BITS: &[u8] = include_bytes!(env!("DEADOS_FACE_BITS"));
+const FACE_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_FACE_SAMPLE"));
+const FACE_MASK: &[u8] = include_bytes!(env!("DEADOS_FACE_MASK"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -186,6 +191,11 @@ fn validate_container_and_stage() {
         (POSITION_DELTA, 0),
         (SAMPLE_POSITION, 0),
         (MIXED_POSITION, 0),
+        (FACE_COLOR, 0),
+        (FACE_TINT, 0),
+        (FACE_BITS, 0),
+        (FACE_SAMPLE, 0),
+        (FACE_MASK, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -925,6 +935,98 @@ fn reject_invalid_centroid_declarations() {
         change_word(CENTROID_COLOR, decl, 0, 0x03003862),
         change_word(CENTROID_COLOR, decl, 1, 0x101012),
         change_word(CENTROID_COLOR, decl, 2, 0),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
+}
+
+#[test]
+fn facing_is_flat_and_independent_of_sample_index() {
+    let vs = Program::parse(VS, 1).unwrap();
+    for (blob, reg, model_41) in [
+        (FACE_COLOR, 0, false),
+        (FACE_BITS, 0, false),
+        (FACE_TINT, 2, false),
+        (FACE_SAMPLE, 0, true),
+        (FACE_MASK, 0, true),
+    ] {
+        assert_eq!(
+            Program::parse_for_level(blob, 0, 0xa000).is_none(),
+            model_41
+        );
+        let ps = Program::parse_for_level(blob, 0, 0xa100).unwrap();
+        assert!(ps.inputs.links(&vs.outputs));
+        assert!(!ps.perspective_inputs_only());
+        assert_eq!(ps.sample_frequency(), blob == FACE_SAMPLE);
+        let front = ps.inputs.front.unwrap();
+        assert_eq!((front.reg, front.lane), (reg, 0));
+        let mut input = [ZERO; 4];
+        if let Some(sample) = ps.inputs.sample {
+            assert_eq!((sample.reg, sample.lane), (0, 1));
+            sample.broadcast(&mut input, 3);
+        }
+        for (bits, r, b, coverage) in [(u32::MAX, 1., 0., 10), (0, 0., 1., 5)] {
+            front.broadcast(&mut input, bits);
+            for lane in &mut input {
+                lane[1] = [1., 0.5, 0., 1.];
+                assert_eq!(front.read(lane), bits);
+            }
+            let result = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+            let expected = match blob {
+                FACE_COLOR => [r, 0., b, 1.],
+                FACE_TINT => [r, 0.5, b, 1.],
+                FACE_SAMPLE => [r, 0.75, b, 1.],
+                FACE_MASK => {
+                    assert_eq!(result.coverage, [coverage; 4]);
+                    [1., 1., 0., 1.]
+                }
+                _ => [r; 4],
+            };
+            for pixel in result.registers {
+                assert_eq!(pixel[0], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn vertex_conditional_move_and_signed_conversion_use_raw_bits() {
+    // Replace MAD and MOV with MOVC and ITOF using the same operands.
+    let words = change_word(VS, &[0x0b000032, 0x1020f2, 0], 0, 0x0b000037);
+    let words = change_word(&words, &[0x05000036, 0x1020f2, 1], 0, 0x0500002b);
+    let vs = Program::parse(&words, 1).unwrap();
+    let mut cb = ZERO;
+    cb[0] = [1., f32::from_bits(0xffc01234), -0., 4.];
+    cb[1] = [5., 6., 7., 8.];
+    let mut input = ZERO;
+    input[0] = [0., -0., f32::NAN, f32::from_bits(1)];
+    input[1] = [0, -1, 2, i32::MIN].map(|v| f32::from_bits(v as u32));
+    let result = vs.run(&input, &cb);
+    assert_eq!(
+        result[0].map(f32::to_bits),
+        [5f32.to_bits(), 0xffc01234, 0x80000000, 4f32.to_bits()]
+    );
+    assert_eq!(result[1], [0., -1., 2., i32::MIN as f32]);
+}
+
+#[test]
+fn reject_inconsistent_facing_declarations() {
+    let signature = &[0, 9, 1, 0, 0x101];
+    let decl = &[0x04000863, 0x101012, 0, 9];
+    for changed in [
+        change_word(FACE_COLOR, signature, 0, 1),
+        change_word(FACE_COLOR, signature, 1, 10),
+        change_word(FACE_COLOR, signature, 2, 3),
+        change_word(FACE_COLOR, signature, 4, 0x303),
+        change_word(FACE_COLOR, &[u32::from_le_bytes(*b"SV_I")], 0, 0),
+        change_word(FACE_COLOR, decl, 0, 0x04001063),
+        change_word(FACE_COLOR, decl, 1, 0x101022),
+        change_word(FACE_COLOR, decl, 2, 1),
+        change_word(FACE_COLOR, decl, 3, 10),
+        change_word(FACE_COLOR, &[0x101006, 0], 0, 0x101556),
+        change_word(FACE_SAMPLE, &[10, 1, 0, 0x202], 3, 0x101),
+        change_word(FACE_SAMPLE, decl, 3, 10),
+        change_word(FACE_MASK, &[0x08000037, 0xf001, 0x10100a], 2, 0x101006),
     ] {
         assert!(Program::parse(&changed, 0).is_none());
     }

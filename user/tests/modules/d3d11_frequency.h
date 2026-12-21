@@ -4,6 +4,7 @@ namespace frequency {
 static void ten(ID3D10Device *d,bool newer) {
     centroid::ten(d);
     position_input::ten(d,newer);
+    facing::ten(d,newer);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
@@ -37,7 +38,13 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         {{4.5f/32,10.f/32,.25f,1},{.5625f,0,0,1}},
         // Vary both depth and clip W over the original footprint.
         {{2.f/32,2.f/32,.125f,1},{}}, {{.125f,-.375f,1.25f,2},{}},
-        {{2.f/32,10.f/32,.375f,1},{}}
+        {{2.f/32,10.f/32,.375f,1},{}},
+        // Reverse the first triangle, preserving each vertex's color.
+        {{2.f/32,2.f/32,.25f,1},{0,0,0,1}}, {{2.f/32,10.f/32,.25f,1},{0,1,0,1}},
+        {{10.f/32,2.f/32,.25f,1},{1,0,0,1}},
+        // Align the strip's perimeter with pixel centers for wireframe.
+        {{2.5f/32,2.5f/32,.25f,1},{}}, {{10.5f/32,2.5f/32,.25f,1},{}},
+        {{2.5f/32,10.5f/32,.25f,1},{}}, {{10.5f/32,10.5f/32,.25f,1},{}}
     };
     auto vb=make_buffer(d,vertices,sizeof(vertices),D3D11_BIND_VERTEX_BUFFER);
     UINT args[4]={};
@@ -71,10 +78,13 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
     bool testCentroid=centroids.init(shader);
     position_input::Shaders positions;
     bool testPosition=positions.init(shader);
+    facing::Shaders faces;
+    bool testFace=faces.init(shader);
     if (ok) {
         c->IASetVertexBuffers(0,1,&vb,&sz,&zero);
         c->PSSetConstantBuffers(0,1,&cb);
         if (testPosition) positions.single(c,view,dst,back);
+        if (testFace) faces.single(d,c,view,dst,back);
         c->PSSetShader(id,nullptr,0);
         c->ClearRenderTargetView(view,samples::black);
         c->Draw(3,0);
@@ -151,6 +161,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                         check("coverage_bits",read(i,bits&(1u<<i) ? green : 0));
                 }
                 if (sample.Count==4 && !sample.Quality) {
+                    if (testFace) faces.multisample(d,c,draw,read);
                     if (mask) {
                         setMask(14);
                         draw(mask,0,7);

@@ -83,6 +83,8 @@ Gen6 tiles.
    cover triangle and line edges, masks and helper pixels.
    [Pixel position checks](audits/d3d11.md#pixel-shader-position)
    cover screen coordinates, depth, W and position derivatives.
+   [Facing checks](audits/d3d11.md#pixel-shader-facing) cover two-sided
+   shading, wireframes and per-face sample masks.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

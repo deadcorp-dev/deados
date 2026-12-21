@@ -90,12 +90,13 @@ impl Raster<'_> {
     pub(super) fn shade(
         &mut self,
         ps: &Program,
+        front: bool,
         covered: [Option<Hit>; 4],
         inputs: impl Fn(Point) -> [Registers; 4],
         sampled: impl Fn(usize, usize) -> Option<Vector>,
     ) {
         if !ps.sample_frequency() {
-            return self.shade_quad(ps, &mut inputs([0; 2]), covered, sampled);
+            return self.shade_quad(ps, front, &mut inputs([0; 2]), covered, sampled);
         }
         // Derivatives compare neighboring pixels at the same sample index.
         // Run all four lanes, but only commit the current bit in live lanes.
@@ -119,7 +120,7 @@ impl Raster<'_> {
             if let Some(channel) = ps.inputs.sample {
                 channel.broadcast(&mut input, index);
             }
-            self.shade_quad(ps, &mut input, hits, |_, _| None);
+            self.shade_quad(ps, front, &mut input, hits, |_, _| None);
         }
     }
 

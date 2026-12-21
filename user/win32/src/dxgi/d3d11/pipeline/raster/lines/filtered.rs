@@ -106,7 +106,7 @@ impl Raster<'_> {
                         });
                         quad
                     };
-                    self.shade(ps, covered, inputs, |_, _| None);
+                    self.shade(ps, front, covered, inputs, |_, _| None);
                 }
             }
         }
