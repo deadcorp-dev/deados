@@ -79,6 +79,67 @@ def measure_render(path):
     print(f"{path.name}: {len(samples) // 2} frames, 50 ms stereo estimates in Hz {pairs}")
 
 
+def check_menu(folder, iso, kvm):
+    from verify_usb_write import desktop, point_at
+
+    wav = folder / "test.wav"
+    devices = ["-device", "intel-hda,id=sound",
+               "-audiodev", f"wav,id=sink,path={wav},out.frequency=48000",
+               "-device", "hda-output,bus=sound.0,audiodev=sink"]
+
+    def action(send, wait, edit):
+        wait("HDA Virtual .*48000 Hz stereo S16")
+        point_at(send, 944, 752)
+
+        def menu():
+            send("mouse_button 2")
+            send("mouse_button 0", 0.6)
+
+        def test(name):
+            menu()
+            send("sendkey end 80")
+            send(f"screendump {name}.ppm", 0.4)
+            send("sendkey ret 80", 1.3)
+
+        test("full")
+        menu()
+        send("sendkey home 80")
+        send("sendkey down 80")
+        send("sendkey ret 80", 0.4)
+        test("quarter")
+        menu()
+        send("sendkey home 80")
+        send("sendkey ret 80", 0.4)
+        menu()
+        send("screendump muted.ppm", 0.4)
+        send("sendkey esc 80")
+
+    desktop(folder, iso, kvm, False, devices, action, ehci=True)
+    samples = read_samples(wav)
+    # Check consecutive 50 ms windows away from tone boundaries. QEMU may
+    # omit idle time between the two independent DMA runs.
+    # The virtual codec attenuates PCM after the driver's volume scaling.
+    # Measure the actual ratio at the sink, allowing for S16 rounding.
+    peak = max(samples, default=0)
+    if not 100 <= peak <= 2048:
+        raise RuntimeError(f"Unexpected stereo test peak {peak}")
+    cursor = 0
+    for level in (peak, peak // 4):
+        for channel, frequency in enumerate((440, 880)):
+            count = 0
+            while cursor + 4800 <= len(samples) and count < 3:
+                block = samples[cursor:cursor + 4800]
+                cursor += 4800
+                active = block[channel::2]
+                hz = 20 * sum(a <= 0 < b for a, b in zip(active, active[1:]))
+                match = (not any(block[1-channel::2]) and abs(hz - frequency) <= 20
+                         and abs(max(active) - level) <= 3 and abs(min(active) + level) <= 3)
+                count = count + 1 if match else 0
+            if count < 3:
+                raise RuntimeError(f"Missing channel {channel}, {frequency} Hz at peak {level}")
+    print("Taskbar stereo test passed at 100% and 25%")
+
+
 def run(folder, iso, model, codec):
     name = f"{model}-{codec or 'absent'}"
     log = folder / (name + ".log")
@@ -108,6 +169,8 @@ def run(folder, iso, model, codec):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--desktop", type=Path, help="test the speaker menu on a normal boot ISO")
+    parser.add_argument("--kvm", action="store_true", help="accelerate the desktop check")
     parser.add_argument("--render", type=Path, nargs="+",
                         help="Measure QEMU captures from audio_services.exe p or r")
     args = parser.parse_args()
@@ -117,6 +180,9 @@ if __name__ == "__main__":
         sys.exit(0)
     folder = Path(tempfile.mkdtemp(prefix="hda-", dir=ROOT / "target"))
     print(folder, flush=True)
+    if args.desktop:
+        check_menu(folder, args.desktop.resolve(), args.kvm)
+        sys.exit(0)
     iso = folder / "verification.iso"
     subprocess.run([sys.executable, str(ROOT / "scripts/image.py"), str(ROOT),
                     "--output", str(iso), "--verify-hda"], check=True)

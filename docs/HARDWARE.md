@@ -1120,13 +1120,22 @@ Capture, HDMI and mixing are unsupported.
 | HP EliteBook 8460p, 8086:1c20 and 103c:161c | Experimental IDT 92HD81B1X5, codec 111d:7605 at address 0 with subsystem 103c:3587 |
 | QEMU intel-hda or ich9-intel-hda, 1af4:1100 | Direct analog stereo output, short connection list |
 
-The HP profile uses the observed speaker connection from DAC 0x13 to
-pin 0x0d. If the headphone jack reports presence at initialization,
-it selects DAC 0x14 and pin 0x0b instead. The driver validates the
-connection, format and pin controls and enables the external amplifier
-where advertised. Jack changes after initialization are unsupported.
-The physical wiring was inspected under Linux. DeadOS playback on
-the actual laptop remains unverified.
+The HP profile prepares both the speaker path (DAC 0x13 to pin 0x0d)
+and headphone path (DAC 0x14 to pin 0x0b) for the same stereo stream.
+Both paths must pass the connection, format and pin checks. The driver
+enables the external amplifier where advertised. It reads headphone
+presence at startup and every 100 ms while the desktop is running.
+On a change it disables the old output, verifies that it is off and
+enables the new one without restarting the stream. A failed sense or
+pin operation stops playback and disables the endpoint until reboot.
+The wiring was inspected under Linux. DeadOS playback and physical jack
+changes on the laptop remain unverified.
+
+Right-click the taskbar speaker and select **Test speakers** or
+**Test headphones**. The test plays a low tone on the left followed by
+a higher tone on the right. It uses the current master level. The option
+is disabled when muted, at zero volume or while a program owns the stream.
+Reopen the menu after changing the jack to see the current output.
 
 The driver requires a decoded, aligned 16 KiB BAR0, idle DMA engines,
 inactive firmware MSI/MSI-X, 256-entry command and response rings and
@@ -1144,6 +1153,8 @@ from the repository root in WSL. It creates a separate test ISO under
 `target` and checks captured PCM and shutdown without attaching a disk.
 The verification boot option `verify-hda` plays two short tones and
 halts. Ordinary boot does not play a test tone.
+For the [desktop sound test](audits/audio.md), run
+`python3 scripts/verify_hda.py --desktop target/deados.iso --kvm`.
 
 The separate user probe `user/tests/modules/audio_services.rs` defaults to
 silent packets. Pass `p` for native 48 kHz stereo PCM or `r` for 44.1 kHz

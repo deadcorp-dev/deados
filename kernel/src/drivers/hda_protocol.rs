@@ -58,7 +58,6 @@ pub fn route(
     config: u32,
     caps: u32,
     connections: &[u8],
-    plugged: bool,
 ) -> Option<Route> {
     if caps & 0x10 == 0
         || connections.is_empty()
@@ -70,8 +69,8 @@ pub fn route(
     let kind = (config >> 20) & 15;
     let port = config >> 30;
     let (dac, headphone) = match profile {
-        Profile::EliteBook if (pin, port, kind) == (0x0d, 2, 1) && !plugged => (0x13, false),
-        Profile::EliteBook if (pin, port, kind) == (0x0b, 0, 2) && plugged && caps & 8 != 0 => {
+        Profile::EliteBook if (pin, port, kind) == (0x0d, 2, 1) => (0x13, false),
+        Profile::EliteBook if (pin, port, kind) == (0x0b, 0, 2) && caps & 0x0c == 0x0c => {
             (0x14, true)
         }
         Profile::Virtual if port != 1 && kind <= 1 => (connections[0], false),
@@ -107,6 +106,18 @@ pub fn sample(frame: u32, frequency: u32, duration_ms: u32) -> [i16; 2] {
     [(triangle * 2048 / 12000) as i16; 2]
 }
 
+pub const TEST_MS: u32 = 700;
+
+/// Two short, channel-isolated tones with 100 ms of silence between them.
+pub fn test_sample(frame: u32) -> [i16; 2] {
+    let right = RATE * 400 / 1000;
+    if frame < right {
+        [sample(frame, 440, 300)[0], 0]
+    } else {
+        [0, sample(frame - right, 880, TEST_MS - 400)[0]]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,9 +126,8 @@ mod tests {
         let board = profile(0x1c20, 0x161c103c).unwrap();
         assert_eq!(profile(0x1c20, 0x3587103c), None);
         let list = [0x13, 0x14, 0x1c];
-        let speaker = |plugged| route(board, 0xd, 0x90170110, 0x10050, &list, plugged);
         assert_eq!(
-            speaker(false),
+            route(board, 0xd, 0x90170110, 0x10050, &list),
             Some(Route {
                 pin: 13,
                 dac: 19,
@@ -125,9 +135,9 @@ mod tests {
                 headphone: false
             })
         );
-        assert_eq!(speaker(true), None);
+        assert_eq!(route(board, 0xb, 0x0421401f, 0x10018, &list), None);
         assert_eq!(
-            route(board, 0xb, 0x0421401f, 0x1001c, &list, true),
+            route(board, 0xb, 0x0421401f, 0x1001c, &list),
             Some(Route {
                 pin: 11,
                 dac: 20,
@@ -135,11 +145,8 @@ mod tests {
                 headphone: true
             })
         );
-        assert_eq!(
-            route(board, 0xd, 0x90170110, 0x10050, &[0x14, 0x1c], false),
-            None
-        );
-        assert_eq!(route(board, 0xc, 0x04a11020, 0x11734, &list, false), None);
+        assert_eq!(route(board, 0xd, 0x90170110, 0x10050, &[0x14, 0x1c]), None);
+        assert_eq!(route(board, 0xc, 0x04a11020, 0x11734, &list), None);
         assert_eq!(gain(0x80027f7f), Some(111));
         assert_eq!(gain(0x02017f), None);
     }
@@ -154,9 +161,25 @@ mod tests {
         assert!(!pcm_supported(0x40040, 1));
         assert!(!pcm_supported(0xe05e0, 4));
         for list in [&[][..], &[0], &[0x81], &[2, 3, 4, 5, 6]] {
-            assert!(route(Profile::Virtual, 3, 0, 16, list, false).is_none());
+            assert!(route(Profile::Virtual, 3, 0, 16, list).is_none());
         }
     }
+    #[test]
+    fn test_tone_separates_channels_and_ends_in_silence() {
+        let mut peaks = [0i16; 2];
+        for i in 0..playback::RING_FRAMES {
+            let [l, r] = test_sample(i);
+            if i >= RATE * 3 / 10 {
+                assert_eq!(l, 0);
+            }
+            if !(RATE * 4 / 10..RATE * 7 / 10).contains(&i) {
+                assert_eq!(r, 0);
+            }
+            peaks = [peaks[0].max(l), peaks[1].max(r)];
+        }
+        assert_eq!(peaks, [2048, 2048]);
+    }
+
     #[test]
     fn bounded_interleaved_tone_and_silence() {
         assert_eq!(sample(0, 1000, 1), [0; 2]);

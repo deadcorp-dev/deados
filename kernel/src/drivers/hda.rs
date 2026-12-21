@@ -110,6 +110,8 @@ pub(crate) struct Controller {
     stream: u64,
     hz: u64,
     pointer: u8,
+    outputs: Option<wire::codec::Outputs>,
+    last_sense: u64,
     end: Option<u64>,
     pcm: Option<playback::Stream>,
     level: u8,
@@ -118,6 +120,9 @@ pub(crate) struct Controller {
 
 impl Controller {
     pub(crate) fn output_level(&mut self, command: u64, value: u64) -> Option<u64> {
+        let Some(outputs) = self.outputs else {
+            return Some(0);
+        };
         match (command, value) {
             (0, 0) => {}
             (1, 0) => self.muted = !self.muted,
@@ -125,9 +130,21 @@ impl Controller {
                 self.level = value as u8;
                 self.muted = false;
             }
+            (3, 0) if !self.claimed() && !self.muted && self.level != 0 => {
+                self.play(wire::TEST_MS, wire::test_sample).ok()?;
+            }
             _ => return None,
         }
-        Some(u64::from(self.level) + 1 + (u64::from(self.muted) << 8))
+        if self.end.is_some() && (self.muted || self.level == 0) {
+            self.halt().ok()?;
+        }
+        Some(
+            u64::from(self.level)
+                + 1
+                + (u64::from(self.muted) << 8)
+                + (u64::from(outputs.active.headphone) << 9)
+                + (u64::from(self.claimed()) << 10),
+        )
     }
 
     pub(crate) fn start(
@@ -174,6 +191,8 @@ impl Controller {
             stream,
             hz,
             pointer: 0,
+            outputs: None,
+            last_sense: 0,
             end: None,
             pcm: None,
             level: 100,
@@ -256,14 +275,18 @@ impl Controller {
         // global interrupt gates disabled. The polling owner acknowledges it.
         r.set_byte(RIRB + 12, 3);
         r.set_byte(CORB + 12, 2);
-        let route = wire::codec::configure(self, profile, present)?;
+        let outputs = wire::codec::configure(self, profile, present)?;
+        let route = outputs.active;
         let _ = writeln!(
             Serial::emergency(),
             "deados: HDA {profile:?} codecs={present:#x} DAC={:#x} pin={:#x} 48000 Hz stereo S16",
             route.dac,
             route.pin
         );
-        self.stop_rings()?;
+        if !outputs.switchable() {
+            self.stop_rings()?;
+        }
+        self.outputs = Some(outputs);
         let bus = self.dma.bus_address() + offset_of!(Buffers, samples) as u64;
         // The stream is still stopped and neither command engine uses the BDL.
         unsafe {
@@ -333,15 +356,24 @@ impl Controller {
         if !(37..wire::RATE / 2).contains(&frequency) {
             return Err("frequency");
         }
+        self.play(ms, |i| wire::sample(i, frequency, ms))
+    }
+
+    fn play(&mut self, ms: u32, sample: impl Fn(u32) -> [i16; 2]) -> Result<()> {
+        if self.outputs.is_none() || self.claimed() {
+            return Err("output unavailable");
+        }
+        if self.muted || self.level == 0 {
+            return self.halt();
+        }
         self.reset_stream()?;
         // RUN is clear and reset has completed. Publish both periods before
         // allowing the controller to read any of the interleaved frames.
         unsafe {
             let samples = addr_of_mut!((*self.dma.as_ptr()).samples).cast::<[i16; 2]>();
             for i in 0..wire::playback::RING_FRAMES {
-                samples
-                    .add(i as usize)
-                    .write(wire::sample(i, frequency, ms));
+                let frame = sample(i).map(|s| (i32::from(s) * i32::from(self.level) / 100) as i16);
+                samples.add(i as usize).write(frame);
             }
         }
         self.run()?;
@@ -357,7 +389,37 @@ impl Controller {
         }
         Ok(())
     }
-    pub(crate) fn service(&mut self) {
+    pub(crate) fn service(&mut self, now_ms: u64) {
+        let Some(mut outputs) = self.outputs else {
+            return;
+        };
+        if outputs.switchable() && now_ms.wrapping_sub(self.last_sense) >= 100 {
+            self.last_sense = now_ms;
+            match outputs.poll(self) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.outputs = Some(outputs);
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: HDA output DAC={:#x} pin={:#x}",
+                        outputs.active.dac,
+                        outputs.active.pin
+                    );
+                }
+                Err(reason) => {
+                    // The pin state or command ring can no longer be trusted.
+                    // Stop DMA and invalidate the endpoint until controller reset.
+                    self.outputs = None;
+                    let halted = self.halt();
+                    let rings = self.stop_rings();
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: HDA jack failure {reason} stream={halted:?} rings={rings:?}"
+                    );
+                    return;
+                }
+            }
+        }
         if self.pcm.is_some() {
             self.service_pcm();
             return;

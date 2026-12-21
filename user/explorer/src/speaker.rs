@@ -21,14 +21,20 @@ pub fn menu(window: Handle) {
         if popup.is_null() {
             return;
         }
-        let items = ["Mute", "25%", "50%", "75%", "100%"];
+        let test = if value & shell32::AUDIO_HEADPHONES != 0 {
+            "Test headphones"
+        } else {
+            "Test speakers"
+        };
+        let items = ["Mute", "25%", "50%", "75%", "100%", test];
         for (i, label) in items.iter().enumerate() {
             let text = if value == 0 { "No audio device" } else { label };
             let mut title = [0u16; 20];
             for (dst, c) in title.iter_mut().zip(text.encode_utf16()) {
                 *dst = c;
             }
-            let flags = if value == 0 {
+            let unavailable = value & (256 | shell32::AUDIO_CLAIMED) != 0 || value & 255 <= 1;
+            let flags = if value == 0 || (i == 5 && unavailable) {
                 3
             } else if (i == 0 && value & 256 != 0) || (i > 0 && (value & 255) == i * 25 + 1) {
                 8
@@ -52,6 +58,14 @@ pub fn menu(window: Handle) {
             }
             if (2..=5).contains(&selected) && value != 0 {
                 shell32::SHDesktopService(shell32::HOST_AUDIO, 2, ((selected - 1) * 25) as isize);
+            }
+            if selected == 6 && shell32::SHDesktopService(shell32::HOST_AUDIO, 3, 0) == 0 {
+                gui::alert(
+                    window,
+                    "Sound test",
+                    "Unable to play the test. Check the volume and close any program using the audio output.",
+                    MB_ICONWARNING,
+                );
             }
         }
         DestroyMenu(popup);

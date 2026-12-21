@@ -3203,7 +3203,7 @@ impl World {
         if self.last_audio_service != Some(now)
             && let Some((_, audio)) = &mut self.devices.audio
         {
-            audio.service();
+            audio.service(now);
             self.last_audio_service = Some(now);
         }
         self.notify_audio();

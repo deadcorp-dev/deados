@@ -923,7 +923,9 @@ Other stream flags and sample formats are unsupported.
 IAudioStreamVolume supplies two independent linear gains from zero to one.
 Click the taskbar speaker for a vertical volume slider and Mute checkbox.
 The arrow keys adjust the level and Space toggles mute. Right-clicking the
-speaker offers preset levels. Changes apply to new packets, leaving samples
+speaker offers preset levels and a [stereo sound test](../docs/HARDWARE.md#intel-hd-audio-playback).
+The test uses the active analog output and cannot interrupt a PCM client.
+Changes apply to new packets, leaving samples
 already queued for DMA unchanged. The master setting belongs to the
 controller and resets at boot.
 Initialize provides 100 to 1000 ms of capacity. GetBufferSize and

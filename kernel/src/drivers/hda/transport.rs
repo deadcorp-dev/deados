@@ -1,4 +1,4 @@
-//! Synchronous CORB/RIRB command transport during initialization only.
+//! Synchronous CORB/RIRB transport for initialization and jack sensing.
 //! Unsolicited responses and interrupt delivery stay disabled.
 use super::*;
 
