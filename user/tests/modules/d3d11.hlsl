@@ -799,6 +799,51 @@ float4 icLoop(Varyings v) : SV_Target {
     return color;
 }
 
+float4 bwShift() : SV_Target {
+    uint x=asuint(scale.x),k=asuint(scale.y);
+    uint4 words=uint4(asint(x)>>k,x>>k,x<<k,x^asuint(scale.z));
+    return ((words>>asuint(scale.w))&255u)*(1.0/255);
+}
+
+float4 bwLogic() : SV_Target {
+    uint x=asuint(scale.x),y=asuint(scale.y);
+    uint4 words=uint4(x&y,x|y,~x,x^y);
+    return ((words>>asuint(scale.w))&255u)*(1.0/255);
+}
+
+float4 bwVector() : SV_Target {
+    return asfloat(asint(scale.wzyx)>>asuint(scale.y));
+}
+
+float4 bwLoop(Varyings v) : SV_Target {
+    float4 color=v.color;
+    [loop] for (int n=-16;n!=-1;n>>=1) color.xy+=.125;
+    return color;
+}
+
+Varyings bwVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    uint4 bits=(~asuint(v.color))&0x3f800000u;
+    o.color=asfloat(bits|uint4(0,0,0,0x3f800000u));
+    return o;
+}
+
+[maxvertexcount(3)]
+void bwGeometry(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        uint4 bits=asuint(asint(asuint(o.color)<<2)>>31);
+        o.color=asfloat((bits.yxzw^uint4(0,0xffffffffu,0,0))&0x3f800000u);
+        stream.Append(o);
+    }
+}
+
+float4 bwSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Target {
+    mask=(1u<<i)^10u;
+    return float4(i==0,1,i==2,1);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

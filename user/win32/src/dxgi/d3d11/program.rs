@@ -881,6 +881,7 @@ impl Program {
             let flags = (token >> 11) & 0x1fff;
             let float_comparison = matches!(opcode, 24 | 29 | 49 | 57);
             let comparison = float_comparison || matches!(opcode, 32..=34 | 39 | 79 | 80);
+            let bitwise = matches!(opcode, 1 | 41 | 42 | 59 | 60 | 85 | 87);
             let saturatable = matches!(opcode, 15..=17 | 26 | 51 | 52 | 64..=68 | 75);
             if flags != 0
                 && !(saturatable && flags == 4)
@@ -1375,6 +1376,7 @@ impl Program {
                 | 32..=34
                 | 39
                 | 41
+                | 42
                 | 43
                 | 45
                 | 46
@@ -1394,11 +1396,12 @@ impl Program {
                 | 80
                 | 85
                 | 86
+                | 87
                 | 111 => {
-                    if stage != 0 && matches!(opcode, 11 | 12 | 59 | 60 | 69 | 70 | 73 | 74) {
+                    if stage != 0 && matches!(opcode, 11 | 12 | 69 | 70 | 73 | 74) {
                         return None;
                     }
-                    if geometry && matches!(opcode, 1 | 14 | 41 | 43 | 45 | 46 | 61 | 85 | 86 | 111)
+                    if geometry && matches!(opcode, 14 | 43 | 45 | 46 | 61 | 86 | 111)
                         || opcode == 111 && model != 0x41
                     {
                         return None;
@@ -1406,7 +1409,7 @@ impl Program {
                     let dest = args.next()?;
                     let (destination, r, mask) = if dest == 0xf001 {
                         if !coverage_declared
-                            || !(comparison || matches!(opcode, 1 | 41 | 54 | 55 | 85))
+                            || !(comparison || bitwise || matches!(opcode, 54 | 55))
                         {
                             return None;
                         }
@@ -1434,7 +1437,7 @@ impl Program {
                     if geometry
                         && destination == Destination::Output
                         && mask != 15
-                        && !(saturatable || comparison || opcode == 55)
+                        && !(saturatable || comparison || bitwise || opcode == 55)
                         && program.outputs.values[r].is_some()
                     {
                         return None;
@@ -1543,9 +1546,9 @@ impl Program {
                             || destination == Destination::Depth
                             || saturatable
                             || comparison
+                            || bitwise
                             || matches!(opcode, 14 | 46 | 61)
-                            || stage == 0
-                                && matches!(opcode, 0 | 1 | 41 | 43 | 45 | 50 | 54..=56 | 59 | 60 | 69..=74 | 85))
+                            || stage == 0 && matches!(opcode, 0 | 43 | 45 | 50 | 54..=56 | 69..=74))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let literal = program.literals.get_mut(literals)?;
@@ -1625,7 +1628,7 @@ impl Program {
                             s.index = index as u8;
                         }
                         // SM 4.x applies one shift count to every component.
-                        if matches!(opcode, 41 | 85)
+                        if matches!(opcode, 41 | 42 | 85)
                             && i == 1
                             && compute::components(15, s.swizzle).count_ones() != 1
                         {
@@ -2126,8 +2129,8 @@ impl Program {
             // and write in-place since non-derivative ops only read this pixel's registers.
             if matches!(
                 op,
-                0 | 1 | 14..=17 | 24 | 26..=30 | 32..=34 | 39 | 41 | 43 | 49..=52 | 54..=57
-                    | 59 | 60 | 64..=68 | 75 | 79 | 80 | 85 | 86
+                0 | 1 | 14..=17 | 24 | 26..=30 | 32..=34 | 39 | 41..=43 | 49..=52 | 54..=57
+                    | 59 | 60 | 64..=68 | 75 | 79 | 80 | 85..=87
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
                     (2, _) => Some(apply_source(constants[a.index as usize], a)),
@@ -2224,7 +2227,7 @@ impl Program {
                             load(a, const_a).map(|v| finish(root(u32::from(op), v.to_bits())))
                         }
                         1 => vand(load(a, const_a), load(b, const_b)),
-                        30 | 32..=34 | 39 | 79 | 80 => {
+                        30 | 32..=34 | 39 | 41 | 42 | 60 | 79 | 80 | 85 | 87 => {
                             let left = load(a, const_a);
                             let right = load(b, const_b);
                             core::array::from_fn(|i| {
@@ -2247,22 +2250,6 @@ impl Program {
                             })
                         }
                         59 => load(a, const_a).map(|v| f32::from_bits(!v.to_bits())),
-                        60 => {
-                            let left = load(a, const_a);
-                            let right = load(b, const_b);
-                            core::array::from_fn(|i| {
-                                f32::from_bits(left[i].to_bits() | right[i].to_bits())
-                            })
-                        }
-                        41 | 85 => {
-                            let va = load(a, const_a);
-                            let sh = load(b, const_b)[0].to_bits();
-                            if op == 41 {
-                                va.map(|v| f32::from_bits(v.to_bits().wrapping_shl(sh)))
-                            } else {
-                                va.map(|v| f32::from_bits(v.to_bits().wrapping_shr(sh)))
-                            }
-                        }
                         _ => {
                             let va = load(a, const_a);
                             [

@@ -4885,18 +4885,24 @@ the destination range and convert NaNs to zero.
 Vertex and pixel shaders also accept DIV, ITOF and UTOF.
 Both stages support source negation on MOV, ADD, MUL and MAD
 and allow masked temporary and output writes. They also support
-AND, scalar-count ISHL and USHR,
-and up to 32 scalar or vector immediate operands.
+up to 32 scalar or vector immediate operands.
 The pixel stage supports DERIV_RTX, DERIV_RTY, LD, SAMPLE, SAMPLE_L,
 SAMPLE_D and SAMPLE_B.
-NOT and OR operate on raw 32-bit components. The geometry stage reads
-triangles and emits triangle strips with EMIT, CUT and EMITTHENCUT. It
-requires a declared maximum of 1 to 12 vertices and complete output writes
-before each emission. MOV accepts scalar and vector literals. A geometry
-MOV inside a loop can read `v[rN.component][register]` if validation
-proves that every vertex index is zero, one or two. Other indices must
-be immediate. Validation checks container bounds, declarations and
-operands. It does not check the DXBC checksum.
+The geometry stage reads triangles and emits triangle strips with
+EMIT, CUT and EMITTHENCUT. It requires a declared maximum of 1 to 12
+vertices and complete output writes before each emission. MOV accepts
+scalar and vector literals. A geometry MOV inside a loop can read
+`v[rN.component][register]` if validation proves that every vertex
+index is zero, one or two. Other indices must be immediate. Validation
+checks container bounds, declarations and operands. It does not check
+the DXBC checksum.
+
+All three stages support [bitwise instructions](../docs/audits/d3d11.md#bitwise-shader-instructions).
+AND, OR, XOR and NOT operate on raw 32-bit components. ISHL shifts
+left and USHR shifts right, filling with zeros. ISHR shifts right
+and copies the sign bit. Shader Model 4.x uses the low five bits of
+one shift count for all components. These operations allow swizzles
+and masked writes and reject source modifiers and saturation.
 
 All three stages support [integer comparisons](../docs/audits/d3d11.md#integer-shader-comparisons).
 IEQ and INE compare all 32 bits. ILT and IGE use signed ordering.
@@ -4961,12 +4967,12 @@ have a known difference from the tested Windows WARP build.
 use LOOP and ENDLOOP. BREAK exits the innermost switch or loop.
 CONTINUE targets the innermost loop. BREAKC and CONTINUEC use the
 same zero and nonzero tests as IF.
-The decoder tracks exact integer values through MOV, IADD and all six
-integer comparisons. It rejects loops unless it can bound the program to 4,096
-instruction steps, including repeated loop tests. Inputs and constants
-from buffers may cause earlier exits. They cannot supply the only
-bound. Geometry shaders must also stay within their vertex limit
-across all iterations.
+The decoder tracks exact integer values through MOV, IADD, integer
+comparisons, bitwise logic and shifts. It rejects loops unless it can
+bound the program to 4,096 instruction steps, including repeated loop
+tests. Inputs and constants from buffers may cause earlier exits.
+They cannot supply the only bound. Geometry shaders must also stay
+within their vertex limit across all iterations.
 
 Vertex and pixel shaders must write every declared output component,
 including depth and coverage, before each possible return. After
@@ -5238,8 +5244,9 @@ This covers triangles, points and quadrilateral lines.
 
 A Shader Model 4.1 pixel shader can write an unsigned
 [SV_Coverage mask](../docs/audits/d3d11.md#pixel-shader-coverage-output)
-alone or alongside color outputs. The scalar output accepts MOV, MOVC, AND,
-ISHL, USHR, EQ, NE, LT, GE, IEQ, INE, ILT, IGE, ULT and UGE.
+alone or alongside color outputs. The scalar output accepts MOV, MOVC,
+AND, OR, XOR, NOT, ISHL, ISHR, USHR, EQ, NE, LT, GE, IEQ, INE, ILT,
+IGE, ULT and UGE.
 Its bits intersect primitive coverage and the sample mask before depth,
 stencil and occlusion tests. All color targets share the result.
 At sample frequency only the bit for the current index applies.

@@ -57,7 +57,8 @@ impl State {
             let read = |s| self.read(p, s, i);
             *dst = match ins.op {
                 54 => read(ins.src[0]),
-                30 | 32..=34 | 39 | 79 | 80 => read(ins.src[0])
+                59 => read(ins.src[0]).map(|a| !a),
+                1 | 30 | 32..=34 | 39 | 41 | 42 | 60 | 79 | 80 | 85 | 87 => read(ins.src[0])
                     .zip(read(ins.src[1]))
                     .map(|(a, b)| integer(u32::from(ins.op), a, b)),
                 _ => None,

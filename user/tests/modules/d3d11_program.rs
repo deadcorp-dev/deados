@@ -135,6 +135,13 @@ const IC_LOOP: &[u8] = include_bytes!(env!("DEADOS_IC_LOOP"));
 const IC_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_IC_SAMPLE"));
 const IC_VERTEX: &[u8] = include_bytes!(env!("DEADOS_IC_VERTEX"));
 const IC_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IC_GEOMETRY"));
+const BW_SHIFT: &[u8] = include_bytes!(env!("DEADOS_BW_SHIFT"));
+const BW_LOGIC: &[u8] = include_bytes!(env!("DEADOS_BW_LOGIC"));
+const BW_VECTOR: &[u8] = include_bytes!(env!("DEADOS_BW_VECTOR"));
+const BW_LOOP: &[u8] = include_bytes!(env!("DEADOS_BW_LOOP"));
+const BW_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_BW_SAMPLE"));
+const BW_VERTEX: &[u8] = include_bytes!(env!("DEADOS_BW_VERTEX"));
+const BW_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_BW_GEOMETRY"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
@@ -376,6 +383,13 @@ fn validate_container_and_stage() {
         (IC_SAMPLE, 0),
         (IC_VERTEX, 1),
         (IC_GEOMETRY, 2),
+        (BW_SHIFT, 0),
+        (BW_LOGIC, 0),
+        (BW_VECTOR, 0),
+        (BW_LOOP, 0),
+        (BW_SAMPLE, 0),
+        (BW_VERTEX, 1),
+        (BW_GEOMETRY, 2),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1573,6 +1587,161 @@ fn break_targets_the_innermost_loop_or_switch() {
     });
     let ps = Program::parse(&fixed, 0).unwrap();
     assert_eq!(ps.run(&ZERO, &ZERO)[0], [0., 1., 0., 1.]);
+}
+
+#[test]
+fn scalar_shift_counts_use_five_bits_and_preserve_signedness() {
+    // All four components share the count from y, after swizzling the value.
+    for op in [41, 42, 85] {
+        let blob = change_word(BW_VECTOR, &[0x0900002a], 0, 0x09000000 | op);
+        let ps = Program::parse_for_level(&blob, 0, 0xa000).unwrap();
+        for count in (0..64).chain([0x80000000, 0xffffffe4, u32::MAX]) {
+            let mut cb = ZERO;
+            cb[0] = [0x80000001, count, 0x7fc01234, 0xff800001].map(f32::from_bits);
+            let expected = [0xff800001u32, 0x7fc01234, count, 0x80000001].map(|x| {
+                let n = count & 31;
+                match op {
+                    41 => x << n,
+                    42 => ((x as i32) >> n) as u32,
+                    _ => x >> n,
+                }
+            });
+            assert_eq!(
+                ps.run(&ZERO, &cb)[0].map(f32::to_bits),
+                expected,
+                "{op} {count}"
+            );
+        }
+        let vector = change_word(&blob, &[0x20801a], 0, 0x208e46);
+        assert!(Program::parse(&vector, 0).is_none());
+    }
+}
+
+#[test]
+fn bitwise_operations_keep_components_and_overlapping_sources() {
+    // Return the four words before the probe extracts a byte from each.
+    let raw = edit_shader(BW_LOGIC, |code| {
+        let at = code.iter().position(|&w| w == 0x08000055).unwrap();
+        code.splice(at..code.len() - 1, [0x05000036, 0x1020f2, 0, 0x100e46, 0]);
+    });
+    let ps = Program::parse(&raw, 0).unwrap();
+    let mut cb = ZERO;
+    for (x, y) in [
+        (0, u32::MAX),
+        (0x80000001, 0x7fc01234),
+        (0x12345678, 0xabcdef01),
+    ] {
+        cb[0] = [x, y, 0, 0].map(f32::from_bits);
+        assert_eq!(
+            ps.run(&ZERO, &cb)[0].map(f32::to_bits),
+            [x & y, x | y, !x, x ^ y]
+        );
+    }
+
+    // MOV r0, cb0[0]. ISHR r0.xw, r0.wzyx, r0.x. MOV o0, r0.
+    let masked = edit_shader(BW_SHIFT, |code| {
+        let at = code.iter().position(|&w| w == 0x0900002a).unwrap();
+        code.splice(
+            at..code.len() - 1,
+            [
+                0x06000036, 0x1000f2, 0, 0x208e46, 0, 0, 0x0700002a, 0x100092, 0, 0x1001b6, 0,
+                0x10000a, 0, 0x05000036, 0x1020f2, 0, 0x100e46, 0,
+            ],
+        );
+    });
+    cb[0] = [33, 1, 0x7fc00001, 0x80000002].map(f32::from_bits);
+    let ps = Program::parse(&masked, 0).unwrap();
+    assert_eq!(
+        ps.run(&ZERO, &cb)[0].map(f32::to_bits),
+        [0xc0000001, 1, 0x7fc00001, 16]
+    );
+}
+
+#[test]
+fn bitwise_loop_updates_must_reach_a_static_exit() {
+    let ps = Program::parse(BW_LOOP, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &ZERO)[0], [0.5, 0.5, 0., 0.]);
+    let update = &[0x0700002a, 0x100042, 0, 0x10002a, 0, 0x4001, 1];
+    // Replace the update of -16 and the exit value. Each update must
+    // terminate after exactly one iteration with the supplied target.
+    for (op, rhs, target) in [
+        (1, 15, 0),
+        (41, 2, 0xffffffc0),
+        (59, 0, 15),
+        (60, 3, 0xfffffff3),
+        (85, 4, 0x0fffffff),
+        (87, 0xff, 0xffffff0f),
+    ] {
+        let blob = change_word(BW_LOOP, &[0x4001, 0xffffffff], 1, target);
+        let blob = edit_shader(&blob, |code| {
+            let at = code
+                .windows(update.len())
+                .position(|w| w == update)
+                .unwrap();
+            if op == 59 {
+                code[at] = 0x0500003b;
+                code.drain(at + 5..at + 7);
+            } else {
+                code[at] = 0x07000000 | op;
+                code[at + 6] = rhs;
+            }
+        });
+        let ps = Program::parse(&blob, 0).unwrap();
+        assert_eq!(ps.run(&ZERO, &ZERO)[0], [0.125, 0.125, 0., 0.]);
+    }
+    // A masked count of zero stalls. A logical shift can never reach -1.
+    let stalled = change_word(BW_LOOP, update, 6, 32);
+    let logical = change_word(BW_LOOP, update, 0, 0x07000055);
+    let variable = edit_shader(BW_LOOP, |code| {
+        let at = code
+            .windows(update.len())
+            .position(|w| w == update)
+            .unwrap();
+        code[at + 5..at + 7].copy_from_slice(&[0x10100a, 1]);
+    });
+    for invalid in [stalled, logical, variable] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+}
+
+#[test]
+fn bitwise_coverage_outputs_are_scalar() {
+    assert!(Program::parse_for_level(BW_SAMPLE, 0, 0xa000).is_none());
+    let write = &[0x06000057, 0xf001, 0x10000a, 0, 0x4001, 10];
+    for op in [42, 59, 60, 87] {
+        let blob = edit_shader(BW_SAMPLE, |code| {
+            let at = code.windows(write.len()).position(|w| w == write).unwrap();
+            if op == 59 {
+                code[at] = 0x0400003b;
+                code.drain(at + 4..at + 6);
+            } else {
+                code[at] = 0x06000000 | op;
+            }
+        });
+        let ps = Program::parse(&blob, 0).unwrap();
+        for i in [0, 1, 2, 3, 31] {
+            let mut input = [ZERO; 4];
+            ps.inputs.sample.unwrap().broadcast(&mut input, i);
+            let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+            let bit = 1u32 << i;
+            let expected = match op {
+                42 => ((bit as i32) >> 10) as u32,
+                59 => !bit,
+                60 => bit | 10,
+                _ => bit ^ 10,
+            };
+            assert_eq!(out.coverage, [expected; 4]);
+        }
+    }
+    for invalid in [
+        change_word(BW_SAMPLE, write, 2, 0x100006),
+        change_word(BW_SAMPLE, write, 0, 0x06002057),
+        change_word(BW_SAMPLE, write, 0, 0x05000057),
+        change_word(BW_VECTOR, &[0x0900002a], 0, 0x0900202a),
+        change_word(BW_LOGIC, &[0x0600003b], 0, 0x0600203b),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
 }
 
 fn raw_comparisons(blob: &[u8]) -> Program {

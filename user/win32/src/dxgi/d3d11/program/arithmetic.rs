@@ -45,16 +45,23 @@ pub(super) fn flush(bits: u32) -> u32 {
 }
 
 // The loop proof and both interpreters must agree on wraparound, signed
-// ordering and every bit of a comparison mask. No floating-point flush.
+// ordering and every bit of a comparison mask. The wrapping shifts use
+// only the low five count bits. ISHR replicates bit 31, USHR inserts zero.
 pub(super) fn integer(op: u32, a: u32, b: u32) -> u32 {
     let pass = match op {
+        1 => return a & b,
         30 => return a.wrapping_add(b),
         32 => a == b,
         33 => a as i32 >= b as i32,
         34 => (a as i32) < b as i32,
         39 => a != b,
+        41 => return a.wrapping_shl(b),
+        42 => return (a as i32).wrapping_shr(b) as u32,
+        60 => return a | b,
         79 => a < b,
         80 => a >= b,
+        85 => return a.wrapping_shr(b),
+        87 => return a ^ b,
         _ => unreachable!(),
     };
     u32::from(pass).wrapping_neg()

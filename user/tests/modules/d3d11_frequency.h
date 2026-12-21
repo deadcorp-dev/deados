@@ -15,6 +15,7 @@ static void ten(ID3D10Device *d,bool newer) {
     roots::ten(d,newer);
     fractional::ten(d,newer);
     comparison::ten(d,newer);
+    bitwise::ten(d,newer);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
@@ -114,6 +115,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         roots::single(d,c,view,dst,back,cb);
         fractional::single(d,c,view,dst,back,cb);
         comparison::single(d,c,view,dst,back,cb);
+        bitwise::single(d,c,view,dst,back,cb);
         c->PSSetShader(id,nullptr,0);
         c->ClearRenderTargetView(view,samples::black);
         c->Draw(3,0);
@@ -197,6 +199,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                     roots::multisample(d,draw,read);
                     fractional::multisample(d,draw,read);
                     comparison::multisample(d,draw,read);
+                    bitwise::multisample(d,draw,read);
                     if (testFace) faces.multisample(d,c,draw,read);
                     if (primitiveSample) primitive_id::multisample(c,primitiveSample,draw,read);
                     if (mask) {

@@ -159,8 +159,9 @@ impl Lane {
                 } else {
                     let [a, b, d] = step.args.map(|src| self.read(src, c, work.constants));
                     *value = match step.opcode {
-                        1 => a & b,
-                        30 | 32..=34 | 39 | 79 | 80 => integer(step.opcode, a, b),
+                        1 | 30 | 32..=34 | 39 | 41 | 42 | 60 | 79 | 80 | 85 | 87 => {
+                            integer(step.opcode, a, b)
+                        }
                         35 | 82 => a.wrapping_mul(b).wrapping_add(d),
                         36 => (a as i32).max(b as i32) as u32,
                         37 => (a as i32).min(b as i32) as u32,
@@ -170,8 +171,6 @@ impl Lane {
                             if step.discard_first { other } else { first }
                         }
                         40 => a.wrapping_neg(),
-                        41 => a.wrapping_shl(b),
-                        42 => (a as i32).wrapping_shr(b) as u32,
                         54 => a,
                         55 => {
                             if a != 0 {
@@ -181,11 +180,8 @@ impl Lane {
                             }
                         }
                         59 => !a,
-                        60 => a | b,
                         83 => a.max(b),
                         84 => a.min(b),
-                        85 => a.wrapping_shr(b),
-                        87 => a ^ b,
                         op => float_op(op, a, b, d)?,
                     };
                 }
