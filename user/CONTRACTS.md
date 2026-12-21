@@ -4850,8 +4850,10 @@ single-sample shader inputs and transfers. CheckFormatSupport exposes
 the implemented 2D texture, sampling, shader load, mip and CPU access
 flags for these formats. It also covers RGBA8 and BGRA8 UNORM and
 UNORM_SRGB color targets, the corresponding five typeless storage
-formats and the depth families below. Other format queries remain
-unsupported.
+formats and the depth families below. It reports BUFFER and IA_VERTEX_BUFFER
+for supported [vertex formats](../docs/audits/d3d11.md#compact-vertex-inputs).
+On a base D3D10 device, queries for B8G8R8A8_UNORM and B8G8R8X8_UNORM
+return E_FAIL and clear the flags.
 
 For [shader-readable depth buffers](../docs/audits/d3d11.md#depth-textures-and-comparison-sampling),
 use default usage and both depth-stencil and shader-resource bind flags.
@@ -5083,7 +5085,7 @@ vertices 1 and 2 of each adjacent line or 0, 2 and 4 of each adjacent
 triangle. A triangle strip with adjacency needs six vertices for its
 first triangle and two more per subsequent triangle. A lone trailing
 vertex cannot change the last triangle's neighbors.
-The assembler accepts up to four float4 attributes across 32 input
+The assembler accepts up to four float attributes across 32 input
 slots and optional R16_UINT or R32_UINT indices. In strips the all-ones
 index restarts assembly before applying the base vertex. Each instance
 starts a fresh strip. Incomplete primitives at the end of a draw or strip
@@ -5095,6 +5097,27 @@ elements start at StartInstanceLocation and advance every InstanceDataStepRate
 instances. Rate zero holds the starting record fixed. The device limits a
 draw to 1,048,576 vertices or indices across all instances. Indirect draws
 remain unsupported.
+
+Each vertex attribute supplies one register. The vertex shader may
+declare one through four float components starting at x. The input
+layout determines the stored width independently.
+
+| Vertex element type | Components |
+| --- | --- |
+| 32-bit FLOAT | R, RG, RGB or RGBA |
+| 16-bit FLOAT | R, RG or RGBA |
+| 8-bit or 16-bit UNORM and SNORM | R, RG or RGBA |
+| Packed | R10G10B10A2_UNORM and R11G11B10_FLOAT |
+| 8-bit BGR on D3D10.1 and D3D11 | B8G8R8A8_UNORM and B8G8R8X8_UNORM |
+
+Elements align to their byte width up to four bytes. Appended elements
+round the previous end up to the new alignment. Each element must fit
+within the first 2,048 bytes of its record. An unbound stream or a read
+that extends beyond the buffer supplies zero for every stored component.
+Missing components default to zero except w, which defaults to one.
+BGRX ignores the stored X byte and supplies one for alpha.
+Integer attributes and multiple semantics sharing a vertex input
+register remain unsupported.
 
 The vertex stage accepts scalar unsigned SV_VertexID and SV_InstanceID
 in the x component of separate input registers. These inputs count toward

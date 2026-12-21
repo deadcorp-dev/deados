@@ -6,6 +6,8 @@ mod address;
 mod filter;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/input.rs"]
 mod input;
+#[path = "../../win32/src/dxgi/d3d11/pipeline/vertex.rs"]
+mod vertex;
 #[path = "../../win32/src/dxgi/d3d11/program.rs"]
 mod program;
 #[path = "../../win32/src/dxgi/d3d11/resource/subresource.rs"]
@@ -184,6 +186,8 @@ const GJ_TRIANGLE: &[u8] = include_bytes!(env!("DEADOS_GJ_TRIANGLE"));
 const GJ_LOOP: &[u8] = include_bytes!(env!("DEADOS_GJ_LOOP"));
 const GJ_FACE: &[u8] = include_bytes!(env!("DEADOS_GJ_FACE"));
 const GJ_ID: &[u8] = include_bytes!(env!("DEADOS_GJ_ID"));
+const VF_VERTEX: &[u8] = include_bytes!(env!("DEADOS_VF_VERTEX"));
+const VF_SHORT: &[u8] = include_bytes!(env!("DEADOS_VF_SHORT"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -475,6 +479,8 @@ fn validate_container_and_stage() {
         (GJ_LOOP, 2),
         (GJ_FACE, 2),
         (GJ_ID, 2),
+        (VF_VERTEX, 1),
+        (VF_SHORT, 1),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -497,6 +503,47 @@ fn validate_container_and_stage() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn vertex_fetch_uses_the_instance_record_and_the_attribute_width() {
+    let vs = Program::parse(VF_VERTEX, 1).unwrap();
+    let mut layout = input::Attributes::default();
+    let snorm = vertex::Format::from_dxgi(51).unwrap();
+    layout.insert(0, snorm, 7, 2, 1, 2).unwrap();
+    let attr = layout.entries[0].unwrap();
+    let mut stream = [0; 14];
+    stream[8..10].copy_from_slice(&[0x80, 0x7f]);
+    stream[12..14].copy_from_slice(&[0x7f, 0x81]);
+    for (instance, sign) in [(0, -1.), (1, -1.), (2, 1.), (3, 1.), (4, 0.)] {
+        let address = attr.address(2, 4, 77, 1, instance).unwrap();
+        let mut input = ZERO;
+        input[0] = attr.format.fetch(&stream, address);
+        let out = vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!());
+        assert_eq!(out[1], [sign, -sign, 0., 1.]);
+    }
+}
+
+#[test]
+fn vertex_input_declarations_respect_short_float_signatures() {
+    let vs = Program::parse_for_level(VF_SHORT, 1, 0xa000).unwrap();
+    let input = [
+        [0.25, 0.5, 0.75, 4.],
+        [-0.5, 0.25, 3., 4.],
+        [1., 2., 3., 4.],
+        [0.5, 1., 0., 1.],
+    ];
+    let out = vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!());
+    assert_eq!(out[0], [-0.25, 0.75, 0.75, 1.]);
+    assert_eq!(out[1], input[3]);
+    for bad in [
+        change_word(VF_SHORT, &[0x0300005f, 0x101072, 0], 1, 0x1010f2),
+        change_word(VF_SHORT, &[0x0300005f, 0x101032, 1], 1, 0x101072),
+        change_word(VF_SHORT, &[0x0300005f, 0x101012, 2], 1, 0x101032),
+        change_word(VF_SHORT, &[0x10100a, 2], 0, 0x10101a),
+    ] {
+        assert!(Program::parse(&bad, 1).is_none());
     }
 }
 

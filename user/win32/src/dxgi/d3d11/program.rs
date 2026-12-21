@@ -203,6 +203,7 @@ pub(super) struct Semantic {
     pub name: [u8; 32],
     pub index: u32,
     pub system: u32,
+    mask: u8,
 }
 
 const TARGET_INDEX: u32 = 4;
@@ -271,7 +272,7 @@ impl Signature {
     }
 
     fn masks(&self) -> [u8; 4] {
-        let mut masks = self.values.map(|s| if s.is_some() { 15 } else { 0 });
+        let mut masks = self.values.map(|s| s.map_or(0, |s| s.mask));
         for c in [self.layer, self.viewport, self.primitive]
             .into_iter()
             .flatten()
@@ -527,10 +528,11 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             name,
             index: word(data, start + 4)?,
             system: word(data, start + 8)?,
+            mask: word(data, start + 20)? as u8,
         };
         let component = word(data, start + 12)?;
         let reg = word(data, start + 16)? as usize;
-        let mask = (word(data, start + 20)? & 255) as u8;
+        let mask = sem.mask;
         if &name[..len] == PRIMITIVE_NAME && sem.system != PRIMITIVE_ID {
             return None;
         }
@@ -597,7 +599,13 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             {
                 return None;
             }
-        } else if component != 3 || mask != 15 || stage == 1 && input && sem.system != 0 {
+        } else if stage == 1 && input {
+            // Each user vertex attribute occupies the low components
+            // of a separate float register, independent of its DXGI format.
+            if component != 3 || sem.system != 0 || !matches!(mask, 1 | 3 | 7 | 15) {
+                return None;
+            }
+        } else if component != 3 || mask != 15 {
             return None;
         }
         if *used & mask != 0 {
@@ -623,7 +631,13 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
                 return None;
             }
         } else {
-            if mask != 1 && mask != 15 || result.values.contains(&Some(sem)) {
+            if scalar.is_some() && mask != 1
+                || result
+                    .values
+                    .iter()
+                    .flatten()
+                    .any(|s| s.name == sem.name && s.index == sem.index)
+            {
                 return None;
             }
             result.values[reg] = Some(sem);
@@ -1100,10 +1114,12 @@ impl Program {
                         return None;
                     }
                     let r = args.register()?;
-                    if program.inputs.values[r]?.system != 0 || input[r] != 0 {
+                    let semantic = program.inputs.values[r]?;
+                    let mask = ((operand >> 4) & 15) as u8;
+                    if semantic.system != 0 || input[r] != 0 || mask & !semantic.mask != 0 {
                         return None;
                     }
-                    input[r] = ((operand >> 4) & 15) as u8;
+                    input[r] = mask;
                     program.set_interpolation(r, flags);
                 }
                 99 if stage == 0 && flags == 1 => {

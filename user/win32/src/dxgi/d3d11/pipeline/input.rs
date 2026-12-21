@@ -1,4 +1,5 @@
 //! D3D11 attribute addressing and primitive assembly.
+use super::vertex::Format;
 use core::ops::Range;
 
 pub(super) const SLOTS: usize = 32;
@@ -11,6 +12,7 @@ pub(super) fn slots(start: u32, count: u32) -> Option<Range<usize>> {
 #[derive(Clone, Copy)]
 pub(super) struct Attribute {
     pub slot: usize,
+    pub format: Format,
     offset: u32,
     // None selects a vertex. Some(0) holds the starting instance fixed.
     rate: Option<u32>,
@@ -26,6 +28,7 @@ impl Attributes {
     pub fn insert(
         &mut self,
         register: usize,
+        format: Format,
         slot: u32,
         offset: u32,
         class: u32,
@@ -47,20 +50,22 @@ impl Attributes {
                 return None;
             }
         }
+        let alignment = format.bytes.min(4);
         let next = if offset == u32::MAX {
-            self.next[slot]
+            self.next[slot].next_multiple_of(alignment)
         } else {
             offset
         };
-        if next > 2032 || next % 4 != 0 {
+        if next > 2048 - format.bytes || next % alignment != 0 {
             return None;
         }
         self.entries[register] = Some(Attribute {
             slot,
+            format,
             offset: next,
             rate,
         });
-        self.next[slot] = next + 16;
+        self.next[slot] = next + format.bytes;
         Some(())
     }
 }
@@ -250,10 +255,11 @@ mod tests {
         assert_eq!(slots(31, 2), None);
         assert_eq!(slots(u32::MAX, 2), None);
         let mut a = Attributes::default();
-        a.insert(3, 30, 48, 1, 2).unwrap();
-        a.insert(1, 30, 0, 1, 2).unwrap();
-        a.insert(2, 31, u32::MAX, 0, 0).unwrap();
-        a.insert(0, 30, u32::MAX, 1, 2).unwrap();
+        let float4 = Format::from_dxgi(2).unwrap();
+        a.insert(3, float4, 30, 48, 1, 2).unwrap();
+        a.insert(1, float4, 30, 0, 1, 2).unwrap();
+        a.insert(2, float4, 31, u32::MAX, 0, 0).unwrap();
+        a.insert(0, float4, 30, u32::MAX, 1, 2).unwrap();
         let pos = a.entries[2].unwrap();
         let color = a.entries[0].unwrap();
         assert_eq!(pos.address(4, 16, 5, 2, 3), Some(84));
@@ -262,9 +268,29 @@ mod tests {
     }
 
     #[test]
+    fn append_uses_the_next_formats_alignment_and_each_slots_cursor() {
+        let mut a = Attributes::default();
+        let mut add =
+            |reg, format, slot| a.insert(reg, Format::from_dxgi(format)?, slot, u32::MAX, 0, 0);
+        add(1, 61, 3).unwrap();
+        add(0, 6, 7).unwrap();
+        add(3, 54, 3).unwrap();
+        add(2, 28, 3).unwrap();
+        assert_eq!(a.entries.map(|e| e.unwrap().offset), [0, 0, 4, 2]);
+        let mut a = Attributes::default();
+        let half = Format::from_dxgi(54).unwrap();
+        assert!(a.insert(0, half, 0, 2047, 1, 2).is_none());
+        a.insert(0, half, 0, 2046, 1, 2).unwrap();
+        assert!(a.insert(1, half, 0, u32::MAX, 1, 2).is_none());
+        let end = a.entries[0].unwrap();
+        assert_eq!(end.address(4, 2048, 0, 1, 3), Some(6146));
+    }
+
+    #[test]
     fn layout_rejects_mixed_slots_and_invalid_ranges() {
         let mut a = Attributes::default();
-        a.insert(0, 1, 2032, 1, 0).unwrap();
+        let float4 = Format::from_dxgi(2).unwrap();
+        a.insert(0, float4, 1, 2032, 1, 0).unwrap();
         assert_eq!(a.entries[0].unwrap().address(0, 16, 9, 3, 4), Some(2080));
         for (reg, slot, offset, class, step) in [
             (0, 0, 0, 0, 0),
@@ -276,7 +302,7 @@ mod tests {
             (1, 0, 2, 0, 0),
             (1, 0, 0, 2, 0),
         ] {
-            assert!(a.insert(reg, slot, offset, class, step).is_none());
+            assert!(a.insert(reg, float4, slot, offset, class, step).is_none());
         }
     }
 }

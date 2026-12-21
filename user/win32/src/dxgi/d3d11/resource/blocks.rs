@@ -17,13 +17,19 @@ pub(super) fn compression(format: u32) -> Option<BlockFormat> {
 // These SDK flags have the same values for D3D10 and D3D11.
 // Expose only operations that have resource and view implementations.
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
-    _: *mut Device,
+    device: *mut Device,
     format: u32,
     out: *mut u32,
 ) -> i32 {
     if out.is_null() {
         return ARG;
     }
+    if legacy_bgr(unsafe { (*device).api }, format) {
+        unsafe { out.write(0) };
+        return 0x80004005u32 as i32; // E_FAIL on native D3D10
+    }
+    const BUFFER: u32 = 1;
+    const IA_VERTEX_BUFFER: u32 = 2;
     const TEXTURE2D: u32 = 0x20;
     const LOAD: u32 = 0x100;
     const SAMPLE: u32 = 0x200;
@@ -37,6 +43,11 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     const MULTISAMPLE_TARGET: u32 = 0x200000;
     const MULTISAMPLE_LOAD: u32 = 0x400000;
     let texture = TEXTURE2D | LOAD | SAMPLE | MIP | LOCK;
+    let vertex = if supports_vertex_format(format) {
+        BUFFER | IA_VERTEX_BUFFER
+    } else {
+        0
+    };
     let flags = match format {
         _ if typeless(format) => TEXTURE2D | MIP | LOCK,
         28 | 29 | BGRA | 91 => {
@@ -45,9 +56,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
         D32 | D24S8 => TEXTURE2D | DEPTH | MULTISAMPLE_TARGET,
         R32_FLOAT | R24_UNORM_X8_TYPELESS => texture | COMPARE | MULTISAMPLE_LOAD,
         _ if compression(format).is_some() => texture,
+        _ if vertex != 0 => 0,
         _ => return UNSUPPORTED,
     };
-    unsafe { out.write(flags) }
+    unsafe { out.write(flags | vertex) }
     0
 }
 

@@ -1521,3 +1521,18 @@ void gjGeometryID(triangleadj Varyings v[6],uint id : SV_PrimitiveID,
     o.id=id;
     stream.Append(o);
 }
+
+Varyings vfVertex(float4 value : DATA0) {
+    Varyings o;
+    o.position=float4(0,0,0,1);
+    o.color=value;
+    return o;
+}
+
+Varyings vfVertexShort(float3 p : POSITION, float2 shift : TEXCOORD,
+                       float w : WEIGHT, float4 color : COLOR0) {
+    Varyings o;
+    o.position=float4(p.xy+shift,p.z,w);
+    o.color=color;
+    return o;
+}

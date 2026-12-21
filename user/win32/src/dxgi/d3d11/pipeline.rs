@@ -7,6 +7,7 @@ pub(super) use dispatch::*;
 mod filter;
 mod fragment;
 mod input;
+mod vertex;
 mod queries;
 pub(super) use queries::*;
 mod raster;
@@ -268,6 +269,14 @@ pub(super) unsafe extern "system" fn shader<const STAGE: usize>(
     }
 }
 
+pub(super) fn supports_vertex_format(format: u32) -> bool {
+    vertex::Format::from_dxgi(format).is_some()
+}
+
+pub(super) fn legacy_bgr(api: Api, format: u32) -> bool {
+    api == Api::Ten && matches!(format, BGRA | 88)
+}
+
 pub(super) unsafe extern "system" fn layout(
     d: *mut Device,
     elems: *const Element,
@@ -298,9 +307,12 @@ pub(super) unsafe extern "system" fn layout(
             if e.name.is_null() {
                 return ARG;
             }
-            if e.format != 2 {
-                return UNSUPPORTED;
+            if legacy_bgr((*d).api, e.format) {
+                return ARG;
             }
+            let Some(format) = vertex::Format::from_dxgi(e.format) else {
+                return UNSUPPORTED;
+            };
             let mut name = [0u8; 32];
             for (j, b) in name.iter_mut().enumerate() {
                 *b = e.name.add(j).read().to_ascii_uppercase();
@@ -314,7 +326,7 @@ pub(super) unsafe extern "system" fn layout(
                 return ARG;
             };
             if attributes
-                .insert(reg, e.slot, e.offset, e.class, e.step)
+                .insert(reg, format, e.slot, e.offset, e.class, e.step)
                 .is_none()
             {
                 return ARG;

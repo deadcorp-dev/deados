@@ -188,7 +188,10 @@ pub(super) unsafe fn draw(
         for (src, attr) in sources.iter_mut().zip(attributes) {
             if let Some(attr) = attr {
                 let stream = s.streams.get(attr.slot)?;
-                let bytes = stream.buffer.0.as_ref()?.buffer_bytes()?;
+                let bytes = match stream.buffer.0.as_ref() {
+                    Some(buffer) => buffer.buffer_bytes()?,
+                    None => &[],
+                };
                 *src = Some((attr, stream, bytes));
             }
         }
@@ -440,7 +443,7 @@ pub(super) unsafe fn draw(
                             first,
                             instance,
                         )?;
-                        *lane = vector(bytes, address)?;
+                        *lane = attr.format.fetch(bytes, address);
                     }
                 }
                 let shaded = vs.run_vertex(&input, &vc, &vertex_inputs.buffers, |slot, read| {

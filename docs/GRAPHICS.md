@@ -123,6 +123,8 @@ Gen6 tiles.
    cover point expansion, line endpoints, strip cuts and stream-output overflow.
    [Adjacency checks](audits/d3d11.md#geometry-shader-adjacency) cover
    neighbor order, strip boundaries and draws without a geometry shader.
+   [Vertex format checks](audits/d3d11.md#compact-vertex-inputs) cover float
+   and normalized attributes, mixed widths and missing buffer data.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
