@@ -45,16 +45,26 @@ def sleep_methods(profile):
                               b"\xa4\x12\x04\x02\x01\x00"))
 
 
-def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
+def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None, hda=False, duplex=False,
+             no_codec=False):
     log = folder / "guest.log"
     command = guest(iso, log, kvm, desktop=True)
     command[command.index("pc,i8042=off")] = "pc"
     mode = "S3" if s3 else "S0 idle"
     command[command.index("-smp") + 1] = str(cpus)
-    if s3 or disable_s3 or aml:
-        # No additional PCI, DMA or persistent storage drivers on this profile.
+    if s3 or disable_s3 or aml or no_codec:
+        # Use an IDE CD and omit persistent storage.
         command = command[:command.index("virtio-scsi-pci,id=scsi0") - 1]
         command += ["-cdrom", str(iso)]
+        if no_codec:
+            command += ["-device", "intel-hda,id=sound"]
+        if hda:
+            command += ["-device", "intel-hda,id=sound",
+                        "-audiodev", "wav,id=sink,path=test.wav,out.frequency=48000",
+                        "-device", "hda-output,bus=sound.0,audiodev=sink"]
+        if duplex:
+            from verify_capture import synthetic_input
+            command += ["-device", "intel-hda,id=sound", *synthetic_input(folder)]
         if aml:
             (folder / "hooks.aml").write_bytes(sleep_methods(aml))
             command += ["-acpitable", "sig=SSDT,rev=2,data=hooks.aml"]
@@ -125,6 +135,16 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
             key("down")
             key("down")
 
+        def start_duplex():
+            previous = log.read_text(errors="replace")
+            key("meta_l-r", 1.2)
+            for letter in r"c:\mic.exe d":
+                key({":": "shift-semicolon", "\\": "backslash", ".": "dot", " ": "spc"}.get(letter, letter))
+            key("ret", 0.45)
+            wait("desktop PE role=4 ", previous.count("desktop PE role=4 ") + 1)
+            started = log.read_text(errors="replace")[len(previous):]
+            return re.search(r"desktop PE role=4 pid=(\d+) ", started).group(1)
+
         try:
             wait("compositor present pid=", timeout=120)
             time.sleep(1)
@@ -133,6 +153,9 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
             elif aml in ("blocked", "runaway", "locked", "overtime"):
                 reason = {"blocked": "Unbound", "locked": "Type"}.get(aml, "Limit")
                 wait(f"S3 AML refused {reason}", timeout=1)
+                wait("S3 profile admitted=false", timeout=1)
+            elif no_codec:
+                wait("HDA start failed no codec", timeout=1)
                 wait("S3 profile admitted=false", timeout=1)
             elif disable_s3:
                 wait("S3 profile admitted=false", timeout=1)
@@ -150,6 +173,9 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
             time.sleep(0.3)
             for letter in "hello":
                 key(letter)
+            # Let the final keystroke reach the compositor before taking
+            # the reference image, including on a busy KVM host.
+            time.sleep(0.6)
             saved = document("before")
             assert sum(saved[2]) > 25
             choose_sleep()
@@ -157,6 +183,8 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
             key("esc", 0.7)
             assert "entering " + mode not in log.read_text(errors="replace")
             for cycle in (1, 2):
+                if duplex:
+                    pid = start_duplex()
                 choose_sleep()
                 key("ret")
                 wait("entering " + mode, cycle)
@@ -172,6 +200,13 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
                     wait("S3 firmware return", cycle)
                     wait(f"S3 CPUs online={cpus}", cycle)
                     wait("resumed S3", cycle)
+                    if hda or duplex:
+                        wait("S3 HDA restored wake=true", cycle)
+                    if duplex:
+                        wait(f"desktop process exited pid={pid} ")
+                        result = re.search(rf"desktop process exited pid={pid} status=(\S+) mappings_retired=true",
+                                           log.read_text(errors="replace"))
+                        assert result and result.group(1) == "0", f"Duplex probe failed in {log}: {result}"
                 else:
                     key("x")
                     assert not any(shot(f"sleep{cycle}"))
@@ -182,10 +217,20 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
                 assert document(f"awake{cycle}") == saved
                 if s3:
                     check_pointer(cycle)
-                key("a")
+                key("a", 0.7)
                 edited = document(f"edit{cycle}")
                 assert edited[1] != saved[1] and sum(edited[2]) > sum(saved[2])
                 saved = edited
+            if hda:
+                # PS/2 uses one pixel per count. The two pointer checks
+                # above returned the pointer to the center.
+                for _ in range(4):
+                    send("mouse_move 106 92", 0.15)
+                send("mouse_button 2")
+                send("mouse_button 0", 0.6)
+                key("end")
+                shot("sound")
+                key("ret", 1.3)
             send("system_powerdown", 1)
             key("ret")
             vm.wait(timeout=15)
@@ -207,6 +252,12 @@ def exercise(iso, folder, kvm, s3=False, cpus=2, disable_s3=False, aml=None):
             # Two suspends, then a final park after a successful restart.
             assert text.count(f"cpu {slot} parked ") == 3
     assert "shutdown authorized action=2" in text and "shutdown processes retired" in text
+    if hda or duplex:
+        assert text.count("HDA Virtual codecs=") == 3
+        assert "resume failed" not in text and "S3 HDA offline" not in text
+    if hda:
+        from verify_hda import measure_menu
+        measure_menu(folder / "test.wav", (1,))
     print(f"Two {mode} sleep/resume cycles and shutdown passed")
 
 
@@ -219,11 +270,18 @@ if __name__ == "__main__":
     mode.add_argument("--s3", action="store_true", help="Require a --qemu-s3 image and genuine firmware resume")
     mode.add_argument("--disable-s3", action="store_true",
                       help="Hide S3 in QEMU and require a --qemu-s3 image to fall back to S0")
+    mode.add_argument("--no-codec", action="store_true",
+                      help="Require S0 fallback with an unbound Intel HDA controller")
     mode.add_argument("--aml", choices=("methods", "blocked", "packages", "runaway",
                                         "timed", "locked", "overtime"),
                       help="Inject SSDT sleep methods and verify S3 or the expected S0 fallback")
+    audio = parser.add_mutually_exclusive_group()
+    audio.add_argument("--hda", action="store_true", help="Check stereo sound after S3")
+    audio.add_argument("--duplex", action="store_true", help="Run the WASAPI sleep probe from C:\\mic.exe")
     args = parser.parse_args()
+    if (args.hda or args.duplex) and not args.s3:
+        parser.error("audio verification requires --s3")
     folder = Path(tempfile.mkdtemp(prefix="deados-sleep-"))
     print(folder, flush=True)
     exercise(args.iso.resolve(), folder, args.kvm, args.s3 or args.aml in ("methods", "packages", "timed"),
-             args.cpus, args.disable_s3, args.aml)
+             args.cpus, args.disable_s3, args.aml, args.hda, args.duplex, args.no_codec)

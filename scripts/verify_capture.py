@@ -11,6 +11,24 @@ from verify_hda import read_samples
 from verify_usb_write import desktop, fixture, open_run, point_at
 
 
+def synthetic_input(folder):
+    # Private ALSA namespace. Neither direction has a host device.
+    raw = folder / "test.raw"
+
+    def sample(i, hz):
+        return round(8000 * math.sin(2 * math.pi * hz * i / 48000))
+
+    period = b"".join(struct.pack("<hh", sample(i, 600), sample(i, 1000)) for i in range(480))
+    raw.write_bytes(period * 4000)
+    config = folder / "alsa.conf"
+    config.write_text('pcm.sink { type null }\n'
+                      'pcm.source { type file slave.pcm "sink" file "/dev/null" '
+                      f'infile "{raw}" format "raw" }}\n')
+    os.environ["ALSA_CONFIG_PATH"] = str(config)
+    return ["-audiodev", "alsa,id=io,in.dev=source,out.dev=sink,in.frequency=48000,in.channels=2,in.format=s16",
+            "-device", "hda-micro,bus=sound.0,audiodev=io"]
+
+
 def run(folder, iso, probe, kvm, absent, sleep=False):
     folder.mkdir()
     disk = fixture(folder, "input", b"Disposable WASAPI test")
@@ -22,19 +40,7 @@ def run(folder, iso, probe, kvm, absent, sleep=False):
     if absent:
         devices += ["-audiodev", "none,id=io", "-device", "hda-output,bus=sound.0,audiodev=io"]
     else:
-        # Private ALSA namespace. Neither direction has a host device.
-        raw = folder / "test.raw"
-        def sample(i, hz):
-            return round(8000 * math.sin(2 * math.pi * hz * i / 48000))
-        period = b"".join(struct.pack("<hh", sample(i, 600), sample(i, 1000)) for i in range(480))
-        raw.write_bytes(period * 4000)
-        config = folder / "alsa.conf"
-        config.write_text('pcm.sink { type null }\n'
-                          'pcm.source { type file slave.pcm "sink" file "/dev/null" '
-                          f'infile "{raw}" format "raw" }}\n')
-        os.environ["ALSA_CONFIG_PATH"] = str(config)
-        devices += ["-audiodev", "alsa,id=io,in.dev=source,out.dev=sink,in.frequency=48000,in.channels=2,in.format=s16",
-                    "-device", "hda-micro,bus=sound.0,audiodev=io"]
+        devices += synthetic_input(folder)
 
     def action(send, wait, edit):
         wait("disk D: format=Fat32 sectors=131072 mounted=true writable=true", timeout=4)

@@ -1,6 +1,7 @@
-//! Explicit QEMU capture probe. Only run with a synthetic input and scratch D:.
+//! Explicit QEMU capture probe. Only run with synthetic input.
 //! Mode n checks missing capture, x exits with live DMA, r records D:\MIC.WAV.
 //! Mode s also requires one sleep discontinuity during event-driven recording.
+//! Mode d verifies duplex S3 with 600/1000 Hz input and no scratch drive.
 #![no_std]
 #![no_main]
 use core::{
@@ -60,7 +61,9 @@ pub extern "C" fn start() -> ! {
         }
         check(*arg == 32 && *arg.add(1) != 0 && *arg.add(2) == 0, 1);
         let mode = *arg.add(1);
-        check(matches!(mode, 110 | 114 | 115 | 120), 2);
+        let duplex = mode == 100;
+        let sleep = mode == 115 || duplex;
+        check(matches!(mode, 110 | 114 | 120) || sleep, 2);
         check(CoInitializeEx(null_mut(), 0) >= 0, 3);
         let mut en = null_mut();
         check(
@@ -206,6 +209,7 @@ pub extern "C" fn start() -> ! {
             let mut last_time = 0;
             let mut expected = 0;
             let mut gap = false;
+            let mut verified = [0u32; 2];
             for i in 0..if event_mode { 250 } else { 3 } {
                 let mut next = 0;
                 for _ in 0..100 {
@@ -231,11 +235,13 @@ pub extern "C" fn start() -> ! {
                         && !data.is_null(),
                     25,
                 );
-                if mode == 115 && event_mode && status == 1 {
+                if sleep && event_mode && status == 1 {
                     check(!gap && pos >= expected && stamp > last_time, 49);
                     gap = true;
                 } else {
-                    check(pos == expected && stamp >= last_time && status == 0, 26);
+                    check(status == 0, 57);
+                    check(pos == expected, 26);
+                    check(stamp >= last_time, 58);
                 }
                 expected = pos + 480;
                 last_time = stamp;
@@ -261,7 +267,38 @@ pub extern "C" fn start() -> ! {
                         30,
                     );
                 }
-                if event_mode {
+                if event_mode && duplex {
+                    // Check both sides of the discontinuity using complete
+                    // 10 ms packets, allowing partial periods at startup.
+                    let mut valid = true;
+                    for (ch, cycles) in [6u32, 10].into_iter().enumerate() {
+                        let mut crossings = 0u32;
+                        let mut last = 0;
+                        for frame in 0..480 {
+                            let v = data.cast::<i16>().add(frame * 2 + ch).read_unaligned();
+                            crossings += u32::from(last <= 0 && v > 20);
+                            last = v;
+                        }
+                        valid &= crossings.abs_diff(cycles) <= 1;
+                    }
+                    // Require continued consumption on this same playback
+                    // client. Keep its DMA queue full across the handoff.
+                    let mut padding = 0;
+                    check(
+                        (c.padding)(playback, &mut padding) == 0 && padding <= 4800,
+                        54,
+                    );
+                    if padding < 4800 {
+                        let frames = 4800 - padding;
+                        let mut out = null_mut();
+                        check(
+                            (w.get)(writer, frames, &mut out) == 0
+                                && (w.release)(writer, frames, 2) == 0,
+                            55,
+                        );
+                        verified[usize::from(gap)] += u32::from(valid);
+                    }
+                } else if event_mode {
                     let dst = (&raw mut WAV).cast::<u8>().add(44 + i * 1920);
                     for j in 0..1920 {
                         dst.add(j).write_volatile(data.add(j).read());
@@ -272,7 +309,10 @@ pub extern "C" fn start() -> ! {
                     31,
                 );
             }
-            check(gap == (mode == 115 && event_mode), 50);
+            check(gap == (sleep && event_mode), 50);
+            if event_mode && duplex {
+                check(verified[0] >= 10 && verified[1] >= 10, 56);
+            }
             (w.unknown.release)(writer);
             (c.unknown.release)(playback);
             CloseHandle(out_event);
@@ -319,7 +359,9 @@ pub extern "C" fn start() -> ! {
         (d.unknown.release)(dev);
         (d.unknown.release)(output);
         CoUninitialize();
-        save();
+        if !duplex {
+            save();
+        }
         ExitProcess(0);
     }
 }

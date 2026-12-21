@@ -1,5 +1,5 @@
 //! Opt-in SeaBIOS S3. Restrict the hardware contract to one PIIX4 guest
-//! without storage or other active DMA drivers. Firmware owns the reset.
+//! with optional polled HDA and no active storage. Firmware owns the reset.
 use super::{Firmware, read, write};
 use crate::{
     arch::{faults, interrupts, physical, smp},
@@ -30,6 +30,7 @@ pub(crate) struct Resume {
     vga: pci::Function,
     bars: [u32; 2],
     command: u16,
+    audio: Option<deados_kernel::io::pnp::DeviceId>,
 }
 
 pub(crate) fn prepare(
@@ -48,13 +49,25 @@ pub(crate) fn prepare(
         || !devices.interrupts.as_ref()?.quiescent()
         || pci.dropped != 0
         || devices.external.iter().any(Option::is_some)
-        || !pci.records().all(|p| {
-            matches!(
-                (p.vendor, p.device_id),
-                (0x8086, 0x1237 | 0x7000 | 0x7010 | 0x7113) | (0x1234, 0x1111)
-            )
-        })
     {
+        return None;
+    }
+    let mut audio = None;
+    for p in pci.records() {
+        match (p.vendor, p.device_id) {
+            (0x8086, 0x1237 | 0x7000 | 0x7010 | 0x7113) | (0x1234, 0x1111) => {}
+            (0x8086, 0x2668) if audio.is_none() => {
+                let (id, owner) = devices.audio.as_ref()?;
+                if devices.manager.device(*id).ok()?.pci?.address != p.address || !owner.s3_ready()
+                {
+                    return None;
+                }
+                audio = Some(*id);
+            }
+            _ => return None,
+        }
+    }
+    if audio.is_some() != devices.audio.is_some() {
         return None;
     }
     pci.find(0x8086, 0x1237, 0x0600)?;
@@ -102,6 +115,7 @@ pub(crate) fn prepare(
         vga,
         bars,
         command,
+        audio,
     })
 }
 
@@ -113,7 +127,29 @@ const MSRS: [u32; 8] = [
 ];
 
 impl Resume {
-    pub(crate) fn enter(&mut self) -> bool {
+    pub(crate) fn matches_devices(&self, devices: &crate::io::Devices) -> bool {
+        self.audio == devices.audio.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn enter(&mut self, devices: &mut crate::io::Devices) -> bool {
+        if !self.matches_devices(devices) {
+            return false;
+        }
+        let Some((id, controller)) = devices.audio.as_mut() else {
+            return self.enter_firmware();
+        };
+        let (woke, result) = controller.sleep(|| self.enter_firmware());
+        if let Err(reason) = result {
+            // The mapping may no longer be valid. Retire the driver without
+            // accessing MMIO again. Its DMA pages stay pinned by the pool.
+            let _ = writeln!(Serial::emergency(), "deados: S3 HDA offline {reason}");
+            let _ = devices.manager.stop(*id, || Err(0xc0000185));
+            devices.audio = None;
+        }
+        woke
+    }
+
+    fn enter_firmware(&mut self) -> bool {
         let p = self.profile;
         let old = read(p.control);
         let Some(command) = p.command(old) else {

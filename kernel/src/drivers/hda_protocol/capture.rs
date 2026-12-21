@@ -10,7 +10,7 @@ use deados_abi::CAPTURE_FRAMES;
 pub const TAG: u8 = 2;
 type Result<T> = core::result::Result<T, &'static str>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Input {
     cad: u8,
     pub adc: u8,

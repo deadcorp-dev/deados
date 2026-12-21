@@ -18,7 +18,7 @@ const _: () = {
 };
 
 pub(super) struct Input {
-    route: capture::Input,
+    pub(super) route: capture::Input,
     dma: DmaBuffer<Memory>,
     owner: Option<u32>,
     running: bool,

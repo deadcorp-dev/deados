@@ -2,6 +2,7 @@
 //! including all codec transactions, until device shutdown.
 mod capture;
 mod playback;
+mod sleep;
 mod transport;
 use super::{
     clock::{Clock, ticks},
@@ -82,6 +83,10 @@ impl Registers {
     fn write(&self, at: u64, v: u32) {
         unsafe { self.0.write32(at, v).expect("HDA write") }
     }
+    fn streams_idle(&self, caps: u16) -> bool {
+        let count = (caps >> 12) + ((caps >> 8) & 15) + ((caps >> 3) & 31);
+        count <= 30 && (0..count).all(|n| self.byte(0x80 + 32 * u64::from(n)) & 2 == 0)
+    }
     fn base(&self, at: u64, bus: u64) {
         self.write(at + 4, (bus >> 32) as u32);
         self.write(at, bus as u32);
@@ -106,6 +111,7 @@ pub(crate) fn profile(record: pci::Record, pci: Function) -> Option<Profile> {
 pub(crate) struct Controller {
     pci: Function,
     saved: u16,
+    caps: u16,
     regs: Registers,
     dma: DmaBuffer<Buffers>,
     stream: u64,
@@ -176,9 +182,7 @@ impl Controller {
         if caps == u16::MAX || regs.byte(3) != 1 {
             return Err("controller version");
         }
-        let count = (caps >> 12) + ((caps >> 8) & 15) + ((caps >> 3) & 31);
-        if count > 30
-            || (0..count).any(|n| regs.byte(0x80 + 32 * u64::from(n)) & 2 != 0)
+        if !regs.streams_idle(caps)
             || regs.byte(CORB + 12) & 2 != 0
             || regs.byte(RIRB + 12) & 2 != 0
         {
@@ -189,6 +193,7 @@ impl Controller {
         let mut owner = Self {
             pci,
             saved,
+            caps,
             regs,
             dma,
             stream,
@@ -223,16 +228,14 @@ impl Controller {
     fn delay(&self, ms: u64) {
         self.wait(ms, || false);
     }
-    fn initialize(
-        &mut self,
-        profile: Profile,
-        pool: &mut DmaPool,
-        memory: &mut PhysicalMemory<'_>,
-    ) -> Result<()> {
+    fn initialize_link(&mut self, profile: Profile) -> Result<(wire::codec::Outputs, u16)> {
         let r = &self.regs;
         self.pci.set_command((self.saved | 0x400) & !4);
         if self.pci.command() & 0x406 != 0x402 {
             return Err("PCI command");
+        }
+        if r.word(0) != self.caps || r.byte(3) != 1 {
+            return Err("controller changed");
         }
         r.write(INTCTL, 0);
         r.write(GCTL, 0);
@@ -272,6 +275,7 @@ impl Controller {
         if !self.wait(10, || r.word(CORB + 10) == 0 && r.word(RIRB + 8) & 255 == 0) {
             return Err("ring reset");
         }
+        self.pointer = 0;
         r.set_word(RIRB + 10, 1);
         r.set_byte(RIRB + 13, 5);
         r.set_byte(CORB + 13, 1);
@@ -292,6 +296,16 @@ impl Controller {
             route.dac,
             route.pin
         );
+        Ok((outputs, present))
+    }
+
+    fn initialize(
+        &mut self,
+        profile: Profile,
+        pool: &mut DmaPool,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> Result<()> {
+        let (outputs, present) = self.initialize_link(profile)?;
         if self.stream > 0x80 {
             match wire::capture::discover(self, profile, present) {
                 Ok(route) => {
@@ -313,9 +327,6 @@ impl Controller {
                 }
             }
         }
-        if !outputs.switchable() && self.input.is_none() {
-            self.stop_rings()?;
-        }
         self.outputs = Some(outputs);
         let bus = self.dma.bus_address() + offset_of!(Buffers, samples) as u64;
         // The stream is still stopped and neither command engine uses the BDL.
@@ -329,8 +340,14 @@ impl Controller {
                 });
             }
         }
-        self.reset_stream()?;
-        Ok(())
+        self.prepare_output(outputs)
+    }
+
+    fn prepare_output(&mut self, outputs: wire::codec::Outputs) -> Result<()> {
+        if !outputs.switchable() && self.input.is_none() {
+            self.stop_rings()?;
+        }
+        self.reset_stream()
     }
 
     fn stop_rings(&self) -> Result<()> {

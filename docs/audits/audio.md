@@ -35,6 +35,10 @@ generated signal. The check compares the measured peaks at 100% and
 25% volume and confirmed the fourfold difference within S16 rounding.
 The menu showed the selected level and disabled the test after mute.
 
+For S3, the [QEMU sleep checks](sleep.md#hd-audio-across-s3) exercise
+the speaker menu after wake and keep a WASAPI playback and recording
+pair open across firmware resume. The microphone source is synthetic.
+
 ## Microphone capture
 
 On 2026-12-21 the Gentoo codec inventory for the EliteBook 8460p

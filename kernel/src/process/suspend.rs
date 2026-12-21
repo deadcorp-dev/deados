@@ -25,6 +25,15 @@ impl World {
         // Even a fast GUI call can arrive with other cores executing user
         // slices. Save those contexts before touching shared files or DMA.
         self.stop_users();
+        // If a driver was retired after a failed restore, subsequent
+        // requests must use suspend-to-idle.
+        if self
+            .deep
+            .as_ref()
+            .is_some_and(|(resume, _)| !resume.matches_devices(&self.devices))
+        {
+            self.deep = None;
+        }
         let now = self.clock.milliseconds();
         let (input, output) = if let Some((_, audio)) = &mut self.devices.audio {
             let Ok(input) = audio.suspend_input(now) else {
@@ -119,7 +128,7 @@ impl World {
             let before = self.clock.performance_count();
             let mut stalled_us = 0u32;
             let resumed = hooks.suspend(
-                || deep.enter(),
+                || deep.enter(&mut self.devices),
                 |us| {
                     // A fresh start stamp on either side of the firmware
                     // handoff avoids depending on a continuous TSC epoch.

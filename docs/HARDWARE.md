@@ -103,7 +103,11 @@ and shut down for transport. Hibernation is unsupported.
 
 An opt-in QEMU PC image can use ACPI S3 for the same **Sleep** action.
 It requires SeaBIOS, i440FX/PIIX4, standard VGA, PS/2 keyboard and mouse,
-a complete set of online CPUs, and no active storage or extra PCI devices.
+a complete set of online CPUs and no active storage. One QEMU
+`intel-hda` controller (`8086:2668`, subsystem `1af4:1100`) with a working
+polled driver is optional. Playback and microphone clients can stay open
+across sleep. A running recorder gets a discontinuity on the first new packet.
+Other additional PCI devices or a failed audio startup select suspend-to-idle.
 Boot the ISO as an IDE CD with networking disabled. Use `system_wakeup`
 in the QEMU monitor to wake. See the [S3 profile and commands](audits/sleep.md#qemu-acpi-s3).
 Unmatched configurations, including the EliteBook, retain suspend-to-idle.

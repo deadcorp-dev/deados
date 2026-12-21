@@ -115,6 +115,11 @@ def check_menu(folder, iso, kvm):
         send("sendkey esc 80")
 
     desktop(folder, iso, kvm, False, devices, action, ehci=True)
+    measure_menu(wav, (1, 4))
+    print("Taskbar stereo test passed at 100% and 25%")
+
+
+def measure_menu(wav, divisors):
     samples = read_samples(wav)
     # Check consecutive 50 ms windows away from tone boundaries. QEMU may
     # omit idle time between the two independent DMA runs.
@@ -124,7 +129,8 @@ def check_menu(folder, iso, kvm):
     if not 100 <= peak <= 2048:
         raise RuntimeError(f"Unexpected stereo test peak {peak}")
     cursor = 0
-    for level in (peak, peak // 4):
+    for divisor in divisors:
+        level = peak // divisor
         for channel, frequency in enumerate((440, 880)):
             count = 0
             while cursor + 4800 <= len(samples) and count < 3:
@@ -137,7 +143,6 @@ def check_menu(folder, iso, kvm):
                 count = count + 1 if match else 0
             if count < 3:
                 raise RuntimeError(f"Missing channel {channel}, {frequency} Hz at peak {level}")
-    print("Taskbar stereo test passed at 100% and 25%")
 
 
 def run(folder, iso, model, codec):

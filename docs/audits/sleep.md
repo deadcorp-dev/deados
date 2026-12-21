@@ -112,6 +112,55 @@ References include [ACPI 6.6, FACS and fixed registers](https://uefi.org/specs/A
 [ACPI 6.6, section 16](https://uefi.org/sites/default/files/resources/ACPI_Spec_6.6.pdf)
 and [QEMU machine states and wakeup](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html).
 
+## HD Audio across S3
+
+The only optional PCI device in this profile is one QEMU `intel-hda`
+controller. Admission requires the running driver to own the enumerated
+function and its original 32-bit memory BAR. After both streams pause,
+the driver checks all stream RUN bits, stops CORB and RIRB, then disables
+PCI bus mastering and memory decode. On either return path the driver
+checks the controller identity, restores BAR0, resets the link and
+rebuilds the command rings using their existing pinned buffers. The
+software ring cursor also returns to zero. See the [Intel HD Audio
+specification, sections 3, 5 and 7](https://www.intel.com/content/dam/www/public/us/en/documents/product-specifications/high-definition-audio-specification.pdf).
+
+The driver checks the output and any previously discovered input route
+before restarting clients. A failed restore marks the audio device failed
+and keeps its DMA allocations pinned. The desktop can still resume and
+the next Sleep uses S0 idle. Failure to isolate DMA on the identified
+controller stops the guest.
+
+Build `mic.exe` using the [capture probe instructions](audio.md#microphone-capture).
+With a fresh output path and just that file in the fixture tree, run in WSL
+
+```sh
+iso="$PWD/target/DeadOS-HDA-Resume.iso"
+python3 scripts/image.py "$PWD" --qemu-s3 --fixture-tree "$PWD/target/capture/probe" --output "$iso"
+python3 scripts/verify_sleep.py "$iso" --kvm --s3 --hda
+python3 scripts/verify_sleep.py "$iso" --kvm --s3 --duplex
+python3 scripts/verify_sleep.py "$iso" --kvm --no-codec
+```
+
+The previous SMI image booted the output device but rejected S3.
+The isolated release fixture had SHA-256
+`2AF30C913F65A69664906F12A5CD631CBE7443059BD72949064001E7C34D111F`.
+The two-CPU KVM guest completed two firmware wake cycles with each codec.
+With `hda-output`, the taskbar speaker test after the second wake produced
+440 Hz on the left and 880 Hz on the right, with silence on the opposite
+channel. With `hda-micro`, each cycle ran a fresh `C:\mic.exe d` client.
+It kept both WASAPI streams open across Sleep, refilled silent render
+buffers as playback advanced and verified 600/1000 Hz synthetic input on
+both sides of one discontinuity. Neither direction used host audio hardware.
+With no codec the driver failed to start, S3 admission failed and both
+S0 cycles passed. The same image passed the timed AML and virtio SCSI
+fallback checks. A separate instrumented build first rejected entry
+after quiescing HDA, verified restoration, then simulated a route failure
+on a firmware wake. PCI command read back 0x400, the desktop returned
+and the following Sleep used S0 idle. Both edits and shutdown passed.
+
+The workspace library run passed 905 tests with 18 ignored. All 36 focused
+power tests passed with the captured EliteBook DSDT.
+
 ## Power method interpreter
 
 The kernel copies a checksummed DSDT of at most 1 MiB. It walks root
