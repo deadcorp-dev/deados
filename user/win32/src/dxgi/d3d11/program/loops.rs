@@ -1,7 +1,7 @@
 //! Prove a finite execution bound before accepting graphics loops.
 //! Track only exact 32-bit words. Draw inputs and floating-point results
 //! are unknown, so a varying exit can shorten a loop but cannot bound it.
-use super::arithmetic::{integer, integer_mad, integer_pair};
+use super::arithmetic::{integer, integer_mad, integer_pair, saturate};
 use super::{BRANCH_LIMIT, BlockKind, Destination, Instruction, Modifier, Program, Source};
 
 const STEP_LIMIT: usize = 4096;
@@ -75,7 +75,7 @@ impl State {
                         }
                     }),
                     40 => read(ins.src[0]).map(u32::wrapping_neg),
-                    54 => read(ins.src[0]),
+                    54 => read(ins.src[0]).map(|a| if ins.saturate { saturate(a) } else { a }),
                     59 => read(ins.src[0]).map(|a| !a),
                     1 | 30 | 32..=34 | 36 | 37 | 39 | 41 | 42 | 60 | 79 | 80 | 83..=85 | 87 => {
                         read(ins.src[0])

@@ -80,23 +80,8 @@ fn vdiv(a: Vector, b: Vector) -> Vector {
 }
 
 #[inline(always)]
-fn vmad(a: Vector, b: Vector, c: Vector) -> Vector {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    unsafe {
-        let va = core::mem::transmute::<Vector, __m128>(a);
-        let vb = core::mem::transmute::<Vector, __m128>(b);
-        let vc = core::mem::transmute::<Vector, __m128>(c);
-        core::mem::transmute::<__m128, Vector>(_mm_add_ps(_mm_mul_ps(va, vb), vc))
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        [
-            a[0] * b[0] + c[0],
-            a[1] * b[1] + c[1],
-            a[2] * b[2] + c[2],
-            a[3] * b[3] + c[3],
-        ]
-    }
+fn vflush(v: Vector) -> Vector {
+    v.map(|x| f32::from_bits(arithmetic::flush(x.to_bits())))
 }
 
 #[inline(always)]
@@ -900,8 +885,9 @@ impl Program {
             let comparison = float_comparison || matches!(opcode, 32..=34 | 39 | 79 | 80);
             let bitwise = matches!(opcode, 1 | 41 | 42 | 59 | 60 | 85 | 87);
             let arithmetic = matches!(opcode, 30 | 35..=38 | 40 | 78 | 81..=84);
-            let saturatable =
-                matches!(opcode, 15..=17 | 25 | 26 | 47 | 51 | 52 | 64..=68 | 75 | 77);
+            let saturatable = matches!(opcode,
+                0 | 14..=17 | 25 | 26 | 47 | 50..=52 | 54..=56 | 64..=68 | 75 | 77
+            );
             if flags != 0
                 && !(saturatable && flags == 4)
                 && !(matches!(opcode, 3 | 8 | 13 | 31 | 63) && flags == 0x80)
@@ -1416,7 +1402,7 @@ impl Program {
                     if stage != 0 && matches!(opcode, 11 | 12 | 69 | 70 | 73 | 74) {
                         return None;
                     }
-                    if geometry && matches!(opcode, 14 | 43 | 45 | 46 | 61 | 86 | 111)
+                    if geometry && matches!(opcode, 45 | 46 | 61 | 111)
                         || opcode == 111 && model != 0x41
                     {
                         return None;
@@ -1424,6 +1410,7 @@ impl Program {
                     let target = |dest: u32, args: &mut Tokens<'_>| {
                         if dest == 0xf001 {
                             return (coverage_declared
+                                && flags == 0
                                 && (comparison
                                     || bitwise
                                     || arithmetic
@@ -1431,8 +1418,7 @@ impl Program {
                             .then_some((Destination::Coverage, 0, 1));
                         }
                         if dest == 0xc001 {
-                            let allowed =
-                                saturatable || matches!(opcode, 0 | 14 | 43 | 50 | 54..=56 | 86);
+                            let allowed = saturatable || matches!(opcode, 43 | 86);
                             return (depth_declared && allowed).then_some((
                                 Destination::Depth,
                                 0,
@@ -1468,14 +1454,6 @@ impl Program {
                             }
                             second = Some((kind, reg as u8));
                         }
-                    }
-                    if geometry
-                        && destination == Destination::Output
-                        && mask != 15
-                        && !(saturatable || comparison || bitwise || arithmetic || opcode == 55)
-                        && program.outputs.values[r].is_some()
-                    {
-                        return None;
                     }
                     let instr = program.code.get_mut(program.length)?;
                     instr.op = opcode as u8;
@@ -1572,15 +1550,16 @@ impl Program {
                         }
                         if operand & 0x80000000 != 0 {
                             let modifier = args.next()?;
-                            if matches!(opcode, 30 | 35..=38) && modifier == 0x41 {
+                            if matches!(opcode, 30 | 35..=38 | 43) && modifier == 0x41 {
                                 s.modifier = Modifier::IntegerNeg;
                             } else {
                                 s.modifier = Modifier::float(modifier)?;
                                 // MOVC tests the unmodified bits of its first source.
                                 let allowed = match opcode {
                                     55 => i != 0,
-                                    0 | 50 | 54 | 56 => !geometry && s.modifier == Modifier::Neg,
-                                    _ => saturatable || float_comparison,
+                                    _ => {
+                                        saturatable || float_comparison || matches!(opcode, 27 | 28)
+                                    }
                                 };
                                 if !allowed {
                                     return None;
@@ -1601,15 +1580,14 @@ impl Program {
                             // MOV can copy vPrim directly to an output or temporary.
                             s.kind = 7;
                         } else if (vertex
-                            || geometry && matches!(opcode, 54 | 55)
-                            || matches!(opcode, 27 | 28)
+                            || matches!(opcode, 27 | 28 | 43 | 86)
                             || arithmetic
                             || destination == Destination::Depth
                             || saturatable
                             || comparison
                             || bitwise
-                            || matches!(opcode, 14 | 46 | 61)
-                            || stage == 0 && matches!(opcode, 0 | 43 | 45 | 50 | 54..=56 | 69..=74))
+                            || matches!(opcode, 46 | 61)
+                            || stage == 0 && matches!(opcode, 45 | 69..=74))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let literal = program.literals.get_mut(literals)?;
@@ -1880,6 +1858,9 @@ impl Program {
         let mut temps: [Option<PixelExpr>; 4] = [None; 4];
         let mut output = None;
         for (pc, op) in self.code[..self.length].iter().enumerate() {
+            if op.saturate {
+                return None;
+            }
             let read = |s: Source| {
                 let v = match s.kind {
                     0 => temps[s.index as usize]?,
@@ -1943,6 +1924,7 @@ impl Program {
                     && mul.destination == Destination::Output
                     && mul.index == 0
                     && mul.mask == 15
+                    && !mul.saturate
                     && mul.op == 56 =>
             {
                 let [a, b, _] = mul.src;
@@ -1973,6 +1955,7 @@ impl Program {
         if op.destination != Destination::Output
             || op.index != 0
             || op.mask != 15
+            || op.saturate
             || self.outputs.values[1..].iter().any(Option::is_some)
         {
             return None;
@@ -2003,6 +1986,10 @@ impl Program {
             }
             _ => return None,
         };
+        // Absolute value can change the slope inside the triangle.
+        if matches!(source.modifier, Modifier::Abs | Modifier::NegAbs) {
+            return None;
+        }
         Some(vertices.map(|v| {
             let value = apply_source(v[source.index as usize], source);
             core::array::from_fn(|i| value[i] * factor[i])
@@ -2207,7 +2194,7 @@ impl Program {
                         Some(apply_source(input[0][vertex][a.index as usize], a))
                     }
                     (6, _) => Some(apply_source(self.literals[a.index as usize], a)),
-                    (7, _) => Some([f32::from_bits(primitive_id); 4]),
+                    (7, _) => Some(apply_source([f32::from_bits(primitive_id); 4], a)),
                     _ => None,
                 };
                 let const_b = match b.kind {
@@ -2235,13 +2222,7 @@ impl Program {
                         };
                         apply_source(raw, s)
                     };
-                    let finish = |v: f32| {
-                        if instr.saturate {
-                            f32::from_bits(saturate(v.to_bits()))
-                        } else {
-                            v
-                        }
-                    };
+                    let float = |s, pre| vflush(load(s, pre));
                     let mut second = [0.; 4];
                     let value = match op {
                         54 => load(a, const_a),
@@ -2262,48 +2243,42 @@ impl Program {
                         27 => load(a, const_a).map(|v| f32::from_bits(v as i32 as u32)),
                         28 => load(a, const_a).map(|v| f32::from_bits(v as u32)),
                         43 => load(a, const_a).map(|v| v.to_bits() as i32 as f32),
-                        0 => vadd(load(a, const_a), load(b, const_b)),
-                        56 => vmul(load(a, const_a), load(b, const_b)),
-                        50 => vmad(load(a, const_a), load(b, const_b), load(c, const_c)),
-                        14 => vdiv(load(a, const_a), load(b, const_b)),
+                        86 => load(a, const_a).map(|v| v.to_bits() as f32),
+                        0 => vflush(vadd(float(a, const_a), float(b, const_b))),
+                        56 => vflush(vmul(float(a, const_a), float(b, const_b))),
+                        50 => {
+                            let product = vflush(vmul(float(a, const_a), float(b, const_b)));
+                            vflush(vadd(product, float(c, const_c)))
+                        }
+                        14 => vflush(vdiv(float(a, const_a), float(b, const_b))),
                         15..=17 => {
                             let left = load(a, const_a);
                             let right = load(b, const_b);
                             let sum =
                                 dot(u32::from(op), |i| (left[i].to_bits(), right[i].to_bits()));
-                            [finish(f32::from_bits(sum)); 4]
+                            [f32::from_bits(sum); 4]
                         }
                         51 | 52 => {
                             let left = load(a, const_a);
                             let right = load(b, const_b);
                             core::array::from_fn(|i| {
-                                finish(min_max(
-                                    u32::from(op),
-                                    left[i].to_bits(),
-                                    right[i].to_bits(),
-                                ))
+                                min_max(u32::from(op), left[i].to_bits(), right[i].to_bits())
                             })
                         }
-                        25 => load(a, const_a).map(|v| finish(transcendental::exp2(v.to_bits()))),
-                        47 => load(a, const_a).map(|v| finish(transcendental::log2(v.to_bits()))),
+                        25 => load(a, const_a).map(|v| transcendental::exp2(v.to_bits())),
+                        47 => load(a, const_a).map(|v| transcendental::log2(v.to_bits())),
                         77 => {
                             let angles = load(a, const_a);
                             core::array::from_fn(|i| {
                                 let (s, c) = transcendental::sincos(angles[i].to_bits());
-                                second[i] = finish(c);
-                                if instr.discard_first {
-                                    second[i]
-                                } else {
-                                    finish(s)
-                                }
+                                second[i] = c;
+                                if instr.discard_first { c } else { s }
                             })
                         }
                         26 | 64..=67 => {
-                            load(a, const_a).map(|v| finish(rounding(u32::from(op), v.to_bits())))
+                            load(a, const_a).map(|v| rounding(u32::from(op), v.to_bits()))
                         }
-                        68 | 75 => {
-                            load(a, const_a).map(|v| finish(root(u32::from(op), v.to_bits())))
-                        }
+                        68 | 75 => load(a, const_a).map(|v| root(u32::from(op), v.to_bits())),
                         1 => vand(load(a, const_a), load(b, const_b)),
                         35 | 82 => {
                             let left = load(a, const_a);
@@ -2358,22 +2333,19 @@ impl Program {
                             })
                         }
                         59 => load(a, const_a).map(|v| f32::from_bits(!v.to_bits())),
-                        _ => {
-                            let va = load(a, const_a);
-                            [
-                                va[0].to_bits() as f32,
-                                va[1].to_bits() as f32,
-                                va[2].to_bits() as f32,
-                                va[3].to_bits() as f32,
-                            ]
-                        }
+                        _ => unreachable!(),
                     };
                     // Do not write either result until both source vectors have been read.
-                    let mut store = |kind, reg: usize, v: Vector| match kind {
-                        Destination::Coverage => coverage[pixel] = v[0].to_bits(),
-                        Destination::Depth => depth[pixel] = v[0],
-                        Destination::Output => write_masked(&mut outputs[pixel][reg], v, mask),
-                        Destination::Temp => write_masked(&mut temps[pixel][reg], v, mask),
+                    let mut store = |kind, reg: usize, mut v: Vector| {
+                        if instr.saturate {
+                            v = v.map(|x| f32::from_bits(saturate(x.to_bits())));
+                        }
+                        match kind {
+                            Destination::Coverage => coverage[pixel] = v[0].to_bits(),
+                            Destination::Depth => depth[pixel] = v[0],
+                            Destination::Output => write_masked(&mut outputs[pixel][reg], v, mask),
+                            Destination::Temp => write_masked(&mut temps[pixel][reg], v, mask),
+                        }
                     };
                     store(instr.destination, dst_idx, value);
                     if let Some((kind, reg)) = instr.second {

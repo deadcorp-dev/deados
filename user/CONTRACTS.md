@@ -4879,19 +4879,22 @@ targets and automatic generation of compressed mipmaps.
 The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
 up to four registers per file, one constant buffer at b0 per stage and
-32 instructions. All three stages support MOV, ADD, MUL and MAD.
-FTOI and FTOU truncate toward zero, clamp to the destination range
-and convert NaNs to zero.
-Vertex and pixel shaders also accept DIV, ITOF and UTOF.
-Both stages support source negation on MOV, ADD, MUL and MAD
-and allow masked temporary and output writes. They also support
-up to 32 scalar or vector immediate operands.
+32 instructions. All three stages support up to 32 scalar or vector
+immediate operands and masked writes to temporaries and outputs.
+The [graphics arithmetic instructions](../docs/audits/d3d11.md#geometry-shader-arithmetic)
+MOV, ADD, MUL, MAD and DIV accept negation, absolute value and negated
+absolute value. All five and MOVC support result saturation. FTOI and
+FTOU accept the same floating-point source modifiers, truncate toward
+zero, clamp to the destination range and convert NaNs to zero.
+ITOF and UTOF convert signed and unsigned 32-bit words to floats.
+Only ITOF accepts two's-complement source negation. None of the four
+conversion instructions accepts saturation.
 The pixel stage supports DERIV_RTX, DERIV_RTY, LD, SAMPLE, SAMPLE_L,
 SAMPLE_D and SAMPLE_B.
 The geometry stage reads triangles and emits triangle strips with
 EMIT, CUT and EMITTHENCUT. It requires a declared maximum of 1 to 12
-vertices and complete output writes before each emission. MOV accepts
-scalar and vector literals. A geometry MOV inside a loop can read
+vertices and complete output writes before each emission. A geometry
+MOV inside a loop can read
 `v[rN.component][register]` if validation proves that every vertex
 index is zero, one or two. Other indices must be immediate. Validation
 checks container bounds, declarations and operands. It does not check

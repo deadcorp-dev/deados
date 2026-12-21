@@ -161,6 +161,13 @@ const TR_DEPTH: &[u8] = include_bytes!(env!("DEADOS_TR_DEPTH"));
 const TR_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_TR_SAMPLE"));
 const TR_VERTEX: &[u8] = include_bytes!(env!("DEADOS_TR_VERTEX"));
 const TR_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_TR_GEOMETRY"));
+const GA_DIVIDE: &[u8] = include_bytes!(env!("DEADOS_GA_DIVIDE"));
+const GA_SIGNED: &[u8] = include_bytes!(env!("DEADOS_GA_SIGNED"));
+const GA_UNSIGNED: &[u8] = include_bytes!(env!("DEADOS_GA_UNSIGNED"));
+const GA_CLAMP: &[u8] = include_bytes!(env!("DEADOS_GA_CLAMP"));
+const GA_VERTEX: &[u8] = include_bytes!(env!("DEADOS_GA_VERTEX"));
+const GA_PIXEL: &[u8] = include_bytes!(env!("DEADOS_GA_PIXEL"));
+const GA_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_GA_SAMPLE"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -429,6 +436,13 @@ fn validate_container_and_stage() {
         (TR_SAMPLE, 0),
         (TR_VERTEX, 1),
         (TR_GEOMETRY, 2),
+        (GA_DIVIDE, 2),
+        (GA_SIGNED, 2),
+        (GA_UNSIGNED, 2),
+        (GA_CLAMP, 2),
+        (GA_VERTEX, 1),
+        (GA_PIXEL, 0),
+        (GA_SAMPLE, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -2019,6 +2033,146 @@ fn graphics_pairs_validate_destinations_and_masks() {
     }
 }
 
+// Replace just the first vertex's color computation. The other two EMITs
+// still run FXC's original ADD, DIV and MOV with a reused temporary.
+fn geometry_color(words: &[u32]) -> Vec<u8> {
+    edit_shader(GA_DIVIDE, |code| {
+        let start = code.iter().position(|&w| w == 0x0b000000).unwrap();
+        let end = code.iter().position(|&w| w == 0x01000013).unwrap();
+        code.splice(start..end, words.iter().copied());
+    })
+}
+
+fn emitted_color(blob: &[u8], color: [f32; 4]) -> [f32; 4] {
+    let gs = Program::parse_for_level(blob, 2, 0xa000).unwrap();
+    let mut input = [ZERO; 3];
+    input[0][1] = color;
+    let mut first = None;
+    gs.triangles(&input, 0, &ZERO, |tri| {
+        assert!(first.replace(tri[0][1]).is_none());
+        assert_eq!(tri[1][1], [0.25, 0.5, 0.75, 1.]);
+        Some(())
+    })
+    .unwrap();
+    first.unwrap()
+}
+
+#[test]
+fn geometry_division_flushes_signed_denormals_and_saturates_last() {
+    // DIV o1, v[0][1], l(-denorm,2,denorm,-2)
+    let div = geometry_color(&[
+        0x0b00000e,
+        0x1020f2,
+        1,
+        0x201e46,
+        0,
+        1,
+        0x4002,
+        0x80000001,
+        2f32.to_bits(),
+        1,
+        (-2f32).to_bits(),
+    ]);
+    let input = [1., -f32::MIN_POSITIVE, f32::from_bits(1), -0.5];
+    let out = emitted_color(&div, input);
+    assert_eq!(out[0], f32::NEG_INFINITY);
+    assert_eq!(out[1].to_bits(), (-0.0f32).to_bits());
+    assert!(out[2].is_nan());
+    assert_eq!(out[3], 0.25);
+    let sat = change_word(&div, &[0x0b00000e], 0, 0x0b00200e);
+    assert_eq!(emitted_color(&sat, input), [0., 0., 0., 0.25]);
+}
+
+#[test]
+fn geometry_masked_writes_must_cover_every_emitted_vertex() {
+    // MOV_sat o1.xy, |v[0][1]| followed by an exact MOV of zw.
+    let mov = [0x07002036, 0x102032, 1, 0x80201e46, 0x81, 0, 1];
+    let tail = [0x06000036, 0x1020c2, 1, 0x201e46, 0, 1];
+    let split = geometry_color(&[&mov[..], &tail[..]].concat());
+    let input = [-0.5, 4., -0., f32::from_bits(0xffc01234)];
+    assert_eq!(
+        emitted_color(&split, input).map(f32::to_bits),
+        [0.5f32.to_bits(), 1f32.to_bits(), 0x80000000, 0xffc01234]
+    );
+    assert!(Program::parse(&geometry_color(&mov), 2).is_none());
+    // The following EMIT cannot inherit w from the first one.
+    let missing = change_word(&split, &[0x05000036, 0x1020f2, 1], 1, 0x102072);
+    assert!(Program::parse(&missing, 2).is_none());
+}
+
+#[test]
+fn geometry_conversions_keep_integer_and_float_modifiers_distinct() {
+    let unary = |op: u32, modifier| {
+        geometry_color(&[0x07000000 | op, 0x1020f2, 1, 0x80201e46, modifier, 0, 1])
+    };
+    let input = [-1.75, 3.75, f32::INFINITY, f32::NAN];
+    assert_eq!(
+        emitted_color(&unary(27, 0xc1), input).map(f32::to_bits),
+        [u32::MAX, (-3i32) as u32, i32::MIN as u32, 0]
+    );
+    assert_eq!(
+        emitted_color(&unary(28, 0x81), input).map(f32::to_bits),
+        [1, 3, u32::MAX, 0]
+    );
+    let words = [1, u32::MAX, i32::MIN as u32, 0].map(f32::from_bits);
+    assert_eq!(
+        emitted_color(&unary(43, 0x41), words),
+        [-1., 1., i32::MIN as f32, 0.]
+    );
+    let unsigned = geometry_color(&[0x06000056, 0x1020f2, 1, 0x201e46, 0, 1]);
+    assert_eq!(
+        emitted_color(&unsigned, words),
+        [1., u32::MAX as f32, 2147483648., 0.]
+    );
+    for invalid in [
+        unary(43, 0x81),
+        unary(86, 0x41),
+        unary(27 | 0x2000, 0x41),
+        unary(28 | 0x2000, 0x81),
+    ] {
+        assert!(Program::parse(&invalid, 2).is_none());
+    }
+}
+
+#[test]
+fn non_linear_pixel_math_bypasses_draw_shortcuts() {
+    let sat = |blob| change_word(blob, &[0x08000038, 0x1020f2], 0, 0x08002038);
+    let texture = Program::parse(&sat(TEX), 0).unwrap();
+    let mut cb = ZERO;
+    cb[0] = [1.; 4];
+    assert!(texture.texture_input(&[ZERO; 3], &cb).is_none());
+    assert!(texture.pixel_expression(&cb).is_none());
+
+    let pixel = Program::parse(&sat(PS), 0).unwrap();
+    let mut input = ZERO;
+    input[1] = [4., -2., 0.25, 1.];
+    assert!(pixel.affine(&[input; 3], &cb).is_none());
+    assert_eq!(pixel.run(&input, &cb)[0], [0.25, 0., 1., 1.]);
+    let abs = edit_shader(PS, |code| {
+        let at = code.iter().position(|&w| w == 0x08000038).unwrap();
+        code[at] = 0x09000038;
+        code[at + 3] |= 0x80000000;
+        code.insert(at + 4, 0x81);
+    });
+    let pixel = Program::parse(&abs, 0).unwrap();
+    assert!(pixel.affine(&[input; 3], &cb).is_none());
+    assert_eq!(pixel.run(&input, &cb)[0], [0.25, 2., 4., 1.]);
+}
+
+#[test]
+fn loop_proof_clamps_saturated_initial_counter() {
+    let init = &[0x08000036, 0x100032, 0, 0x4002, 0, 0, 0, 0];
+    let signed = change_word(LOOP_COLOR, init, 5, i32::MIN as u32);
+    assert!(Program::parse(&signed, 0).is_none());
+    let zero = change_word(&signed, &init[..4], 0, 0x08002036);
+    let mut input = ZERO;
+    input[0][0] = 20.;
+    assert_eq!(
+        Program::parse(&zero, 0).unwrap().run(&input, &ZERO)[0][0],
+        1.
+    );
+}
+
 fn transcendental_shader(blob: &[u8]) -> Program {
     Program::parse_for_level(blob, 0, 0xa000).unwrap()
 }
@@ -2391,6 +2545,11 @@ fn float_comparisons_select_modified_values() {
     });
     let ps = Program::parse(&select, 0).unwrap();
     assert_eq!(ps.run(&ZERO, &cb)[0], [1., 2., -2., -1.]);
+    let sat = change_word(&select, &[0x0d000037], 0, 0x0d002037);
+    assert_eq!(
+        Program::parse(&sat, 0).unwrap().run(&ZERO, &cb)[0],
+        [1., 1., 0., 0.]
+    );
     let invalid = edit_shader(&select, |code| {
         let at = code.iter().position(|&w| w == 0x0d000037).unwrap();
         code[at] = 0x0e000037;
@@ -2959,7 +3118,7 @@ fn reject_invalid_dot_operands_and_controls() {
         change_word(DOT_LIGHTING, abs, 1, 0x80000081), // chained extension
         change_word(DOT_LIGHTING, abs, 1, 0x101),
         change_word(DOT_COLOR, &[0x0a00000f], 0, 0x0a00400f), // reserved bit
-        change_word(DOT_COLOR, &[0x05000036], 0, 0x05002036), // unsupported MOV_sat
+        change_word(DOT_COLOR, &[0x05000036], 0, 0x05004036), // reserved bit
         change_word(DOT_COLOR, &[0x0a000011], 0, 0x09000011), // truncated literal
     ] {
         assert!(Program::parse(&invalid, 0).is_none());
@@ -4118,6 +4277,8 @@ fn vertex_ids_generate_positions_without_streams() {
 
 #[test]
 fn vertex_ids_validate_semantics_and_written_components() {
+    let abs = change_word(TILES, &[0x80100ae6, 0x41], 1, 0x81);
+    assert!(Program::parse(&abs, 1).is_some());
     for bad in [
         // Signature type, mask, system declaration, register and source lane.
         change_word(TILES, &[6, 1, 0, 0x101], 1, 3),
@@ -4128,7 +4289,7 @@ fn vertex_ids_validate_semantics_and_written_components() {
         // Read an unwritten temp channel or leave output w unwritten.
         change_word(TILES, &[0x05000056, 0x100022, 0, 0x10000a], 3, 0x10001a),
         change_word(TILES, &[0x08000036, 0x1020c2, 0], 1, 0x102042),
-        change_word(TILES, &[0x80100ae6, 0x41], 1, 0x81),
+        change_word(TILES, &[0x80100ae6, 0x41], 1, 0x101), // reserved modifier
     ] {
         assert!(Program::parse(&bad, 1).is_none());
     }

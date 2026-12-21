@@ -947,6 +947,59 @@ float4 trSample(uint i : SV_SampleIndex) : SV_Target {
     return float4(s,c,0,1);
 }
 
+[maxvertexcount(3)]
+void gaGeometryDivide(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=(o.color+float4(.25,.5,.75,1))/(o.color.wwww+1);
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gaGeometrySigned(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        int4 t=int4(o.color*4-1.75);
+        o.color=float4(t+1)*.25;
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gaGeometryUnsigned(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        uint4 t=uint4(o.color*8-2.25);
+        o.color=float4(t)*.125;
+        stream.Append(o);
+    }
+}
+
+[maxvertexcount(3)]
+void gaGeometryClamp(triangle Varyings v[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;i++) {
+        Varyings o=v[i];
+        o.color=saturate(-abs(o.color.yxzw)*2+float4(1,.75,.5,2));
+        stream.Append(o);
+    }
+}
+
+Varyings gaVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=saturate(abs(v.color)*1.5-.25);
+    return o;
+}
+
+float4 gaPixel(Varyings v) : SV_Target {
+    return saturate(abs(v.color.yxzw)*2-.25);
+}
+
+float4 gaSample(uint i : SV_SampleIndex) : SV_Target {
+    return saturate(float4(i,3-i,2,4)*.5-.25);
+}
+
 float4 trDepth(Varyings v,out float depth : SV_Depth) : SV_Target {
     depth=sin(v.color.x);
     return float4(1,1,0,1);
