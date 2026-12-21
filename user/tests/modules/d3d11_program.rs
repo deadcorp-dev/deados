@@ -49,6 +49,11 @@ const PRIMITIVE_COLOR: &[u8] = include_bytes!(env!("DEADOS_PRIMITIVE_COLOR"));
 const PRIMITIVE_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_PRIMITIVE_SAMPLE"));
 const PRIMITIVE_STRIP: &[u8] = include_bytes!(env!("DEADOS_PRIMITIVE_STRIP"));
 const PRIMITIVE_OUTPUT: &[u8] = include_bytes!(env!("DEADOS_PRIMITIVE_OUTPUT"));
+const WRITE_DEPTH: &[u8] = include_bytes!(env!("DEADOS_WRITE_DEPTH"));
+const COLOR_DEPTH: &[u8] = include_bytes!(env!("DEADOS_COLOR_DEPTH"));
+const RAMP_DEPTH: &[u8] = include_bytes!(env!("DEADOS_RAMP_DEPTH"));
+const SAMPLE_DEPTH: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_DEPTH"));
+const MASKED_DEPTH: &[u8] = include_bytes!(env!("DEADOS_MASKED_DEPTH"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -204,6 +209,11 @@ fn validate_container_and_stage() {
         (PRIMITIVE_SAMPLE, 0),
         (PRIMITIVE_STRIP, 2),
         (PRIMITIVE_OUTPUT, 0),
+        (WRITE_DEPTH, 0),
+        (COLOR_DEPTH, 0),
+        (RAMP_DEPTH, 0),
+        (SAMPLE_DEPTH, 0),
+        (MASKED_DEPTH, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1079,6 +1089,86 @@ fn reject_inconsistent_sample_declarations() {
         change_word(SAMPLE_NUMBER, &[0x41, 0x21], 0, 0x40),
         change_word(SAMPLE_COLOR, &[0x41, 15], 0, 0x40),
         change_word(SAMPLE_COLOR, &[0x03003062, 0x1010f2, 1], 0, 0x03004062),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
+}
+
+#[test]
+fn depth_is_separate_from_color_and_coverage() {
+    let mut cb = ZERO;
+    for blob in [WRITE_DEPTH, COLOR_DEPTH, MASKED_DEPTH] {
+        assert_eq!(
+            Program::parse_for_level(blob, 0, 0xa000).is_none(),
+            blob == MASKED_DEPTH
+        );
+        let ps = Program::parse_for_level(blob, 0, 0xa100).unwrap();
+        assert!(ps.outputs.depth && !ps.sample_frequency());
+        assert_eq!(ps.outputs.coverage, blob == MASKED_DEPTH);
+        assert_eq!(ps.outputs.values[0].is_some(), blob != WRITE_DEPTH);
+        assert!(ps.pixel_expression(&cb).is_none());
+        assert!(ps.affine(&[ZERO; 3], &cb).is_none());
+        for z in [-2., 0.125, 3., f32::INFINITY, f32::NAN] {
+            cb[0] = [z, 0., 0., f32::from_bits(0x35)];
+            let result = ps.run_sampled_quad(&[ZERO; 4], &cb, |_, _| unreachable!(), |_, _| None);
+            // Only the output merger knows the viewport depth limits.
+            assert_eq!(result.depth.map(f32::to_bits), [z.to_bits(); 4]);
+            assert_eq!(
+                result.coverage,
+                [if blob == MASKED_DEPTH { 0x35 } else { u32::MAX }; 4]
+            );
+            for pixel in result.registers {
+                match blob {
+                    WRITE_DEPTH => assert_eq!(pixel, ZERO),
+                    COLOR_DEPTH => assert_eq!(pixel[0], [1., 0., 0., 0.]),
+                    _ => assert_eq!(pixel[0], [0., 1., 0., 0.]),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn depth_can_vary_by_pixel_and_sample() {
+    let ps = Program::parse_for_level(RAMP_DEPTH, 0, 0xa000).unwrap();
+    assert!(ps.outputs.depth && ps.pixel_position == Some(0));
+    let mut cb = ZERO;
+    cb[0] = [0., 0.125, -1.25, 0.];
+    let mut input = [ZERO; 4];
+    for (i, lane) in input.iter_mut().enumerate() {
+        lane[0][0] = 10.5 + i as f32;
+    }
+    let result = ps.run_sampled_quad(&input, &cb, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(result.depth, [0.0625, 0.1875, 0.3125, 0.4375]);
+    assert!(Program::parse_for_level(SAMPLE_DEPTH, 0, 0xa000).is_none());
+    let ps = Program::parse(SAMPLE_DEPTH, 0).unwrap();
+    assert!(ps.outputs.depth && ps.sample_frequency());
+    for i in 0..4 {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let result = ps.run_sampled_quad(&input, &cb, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(result.depth, [i as f32 * 0.25; 4]);
+    }
+}
+
+#[test]
+fn reject_inconsistent_depth_signatures_and_writes() {
+    let signature = &[0, 0, 3, u32::MAX, 0xe01];
+    let decl = &[0x02000065, 0xc001];
+    let write = &[0x05000036, 0xc001, 0x20800a];
+    for changed in [
+        change_word(WRITE_DEPTH, signature, 0, 1),
+        change_word(WRITE_DEPTH, signature, 1, 1),
+        change_word(WRITE_DEPTH, signature, 2, 1),
+        change_word(WRITE_DEPTH, signature, 3, 0),
+        change_word(WRITE_DEPTH, signature, 4, 0xc03),
+        change_word(WRITE_DEPTH, &[u32::from_le_bytes(*b"SV_D")], 0, 0),
+        change_word(WRITE_DEPTH, decl, 1, 0xc000),
+        change_word(WRITE_DEPTH, decl, 1, 0xf000),
+        change_word(WRITE_DEPTH, write, 1, 0xf001),
+        change_word(WRITE_DEPTH, write, 2, 0x208e46),
+        change_word(MASKED_DEPTH, decl, 1, 0xf000),
+        change_word(MASKED_DEPTH, write, 1, 0xf001),
+        change_word(MASKED_DEPTH, &[0xf001, 0x20803a], 0, 0xc001),
     ] {
         assert!(Program::parse(&changed, 0).is_none());
     }

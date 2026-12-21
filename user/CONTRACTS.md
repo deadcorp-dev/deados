@@ -5059,7 +5059,19 @@ Z includes the viewport depth transform and applicable depth bias
 before depth-buffer quantization. W is the reciprocal of the
 screen-linear interpolation of 1/W. All four components use the
 same evaluation point. Helper pixels receive their own coordinates
-for derivatives. Pixel shader depth output remains unsupported.
+for derivatives.
+
+The [SV_Depth pixel output](../docs/audits/d3d11.md#pixel-shader-depth-output)
+replaces rasterized depth before depth and stencil tests. Shader Model
+4.0 and 4.1 accept this scalar alone or alongside color. The shader must
+write every declared output. Direct writes to `oDepth` support MOV,
+MOVC, ADD, MUL, MAD, DIV, ITOF and UTOF with scalar operands.
+The output merger clamps depth to the selected viewport's depth range
+before conversion to D32_FLOAT or D24_UNORM_S8_UINT. The depth write
+mask still applies. At pixel frequency one value applies to all covered
+samples. Sample-frequency invocations can supply distinct depths.
+Coverage and the resulting depth and stencil tests determine occlusion.
+Conservative depth outputs remain unsupported.
 
 The [SV_IsFrontFace pixel input](../docs/audits/d3d11.md#pixel-shader-facing)
 is an unsigned scalar with all bits set for a front face and zero

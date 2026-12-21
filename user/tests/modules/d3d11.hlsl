@@ -192,6 +192,31 @@ float4 primitiveOutput(PrimitiveVertex v) : SV_Target {
     return float4(float(v.id), 0, 0, 16) / 16;
 }
 
+float writeDepth() : SV_Depth {
+    return scale.x;
+}
+
+float4 colorDepth(out float z : SV_Depth) : SV_Target {
+    z = scale.x;
+    return float4(1,0,0,0);
+}
+
+float4 rampDepth(float4 p : SV_Position, out float z : SV_Depth) : SV_Target {
+    z = p.x * scale.y + scale.z;
+    return float4(0,1,0,1);
+}
+
+float4 sampleDepth(uint i : SV_SampleIndex, out float z : SV_Depth) : SV_Target {
+    z = float(i) * 0.25;
+    return float4(0,0,1,1);
+}
+
+float4 maskedDepth(out float z : SV_Depth, out uint mask : SV_Coverage) : SV_Target {
+    z = scale.x;
+    mask = asuint(scale.w);
+    return float4(0,1,0,0);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

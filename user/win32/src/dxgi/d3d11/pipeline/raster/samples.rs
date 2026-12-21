@@ -50,8 +50,7 @@ pub(super) struct Hit {
     pub(super) alpha: f32,
 }
 
-// Defer depth/stencil side effects until the shader supplies oMask or
-// the alpha of render target zero for alpha-to-coverage.
+// Preserve rasterizer samples until the shader supplies depth or coverage.
 #[derive(Default)]
 pub(super) struct Pending {
     z: [f32; 16],
@@ -128,21 +127,30 @@ impl Raster<'_> {
         &mut self,
         lane: usize,
         hit: &mut Hit,
-        alpha: f32,
+        alpha: Option<f32>,
         shader_mask: Option<u32>,
+        shader_depth: Option<f32>,
     ) {
         let Some(pending) = &self.pending else { return };
         let pixel = &pending[lane];
         // An explicit oMask disables alpha-to-coverage. Neither can
         // restore a sample rejected by geometry or the state sample mask.
-        hit.mask &= shader_mask.unwrap_or_else(|| {
+        if let Some(mask) = shader_mask {
+            hit.mask &= mask;
+        } else if let Some(alpha) = alpha
+            && self.output.blend.alpha_to_coverage()
+        {
             // max(0) also maps NaN to zero. Preserve alpha for blending.
             let scaled = (alpha * hit.alpha).max(0.).min(1.) * self.desc.samples as f32;
             let whole = scaled as u32;
             let count = whole + u32::from(scaled - whole as f32 > pixel.threshold);
-            (1 << count) - 1
-        });
+            hit.mask &= (1 << count) - 1;
+        }
         if let Some((format, depth)) = &mut self.depth {
+            // oDepth is already in viewport space. The same value applies
+            // to every covered sample of this invocation. Max maps NaN to
+            // MinDepth before conversion to the depth buffer's precision.
+            let z = shader_depth.map(|z| z.max(self.viewport.min).min(self.viewport.max));
             let mut mask = hit.mask;
             while mask != 0 {
                 let i = mask.trailing_zeros() as usize;
@@ -151,7 +159,7 @@ impl Raster<'_> {
                     self.output,
                     *format,
                     &mut depth[hit.base + i],
-                    pixel.z[i],
+                    z.unwrap_or(pixel.z[i]),
                     pixel.front,
                 ) {
                     hit.mask &= !(1 << i);

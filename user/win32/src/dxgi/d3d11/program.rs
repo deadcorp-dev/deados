@@ -254,8 +254,9 @@ pub(super) struct Signature {
     // the preceding stage, even when it uses the same register number.
     pub front: Option<Channel>,
     pub sample: Option<Channel>,
-    // oMask is a separate scalar output and uses no color register.
+    // oMask and oDepth are independent scalars outside the color registers.
     pub coverage: bool,
+    pub depth: bool,
 }
 
 impl Signature {
@@ -324,11 +325,13 @@ enum Destination {
     Temp,
     Output,
     Coverage,
+    Depth,
 }
 
 pub(super) struct ShaderOutputs<const N: usize> {
     pub registers: [Registers; N],
     pub coverage: [u32; N],
+    pub depth: [f32; N],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -432,21 +435,25 @@ fn signature(data: &[u8], stage: u8, input: bool) -> Option<Signature> {
             result.vprim = true;
             continue;
         }
-        // FXC writes SV_Coverage into OSGN with register UINT_MAX.
-        // The metadata describes an unsigned scalar, even with no RTV.
-        if &name[..len] == b"SV_COVERAGE" {
+        // FXC assigns both scalar pixel outputs register UINT_MAX in OSGN.
+        let scalar_output = match &name[..len] {
+            b"SV_COVERAGE" => Some((&mut result.coverage, 1)),
+            b"SV_DEPTH" => Some((&mut result.depth, 3)),
+            _ => None,
+        };
+        if let Some((present, ty)) = scalar_output {
             if stage != 0
                 || input
                 || sem.index != 0
                 || sem.system != 0
                 || reg != u32::MAX as usize
-                || component != 1
+                || component != ty
                 || mask != 1
-                || result.coverage
+                || *present
             {
                 return None;
             }
-            result.coverage = true;
+            *present = true;
             continue;
         }
         let used = occupied.get_mut(reg)?;
@@ -677,7 +684,10 @@ impl Program {
                 .iter()
                 .position(|s| s.is_some_and(|s| s.system == 1))?;
         } else {
-            if !program.outputs.coverage && program.outputs.values.iter().all(Option::is_none) {
+            if !program.outputs.coverage
+                && !program.outputs.depth
+                && program.outputs.values.iter().all(Option::is_none)
+            {
                 return None;
             }
             for (reg, entry) in program.outputs.values.iter().enumerate() {
@@ -696,9 +706,11 @@ impl Program {
         let mut literals = 0;
         let mut output = [0u8; 4];
         let mut written = [0u8; 4];
-        let mut coverage_declared = false;
         let mut vprim_declared = false;
+        let mut coverage_declared = false;
         let mut coverage_written = false;
+        let mut depth_declared = false;
+        let mut depth_written = false;
         let required = program.outputs.masks();
         let mut temps = 0;
         let mut initialized = [0u8; 4];
@@ -916,13 +928,15 @@ impl Program {
                     }
                     input[r] |= mask;
                 }
-                // dcl_output oMask has no component selection or index.
-                101 if args.0.len() == 4 => {
-                    if args.next()? != 0xf000 || !program.outputs.coverage || coverage_declared {
-                        return None;
+                // Scalar outputs have no register index. The declaration
+                // for oDepth carries a component count, unlike oMask.
+                101 if args.0.len() == 4 => match args.next()? {
+                    0xf000 if program.outputs.coverage && !coverage_declared => {
+                        coverage_declared = true
                     }
-                    coverage_declared = true;
-                }
+                    0xc001 if program.outputs.depth && !depth_declared => depth_declared = true,
+                    _ => return None,
+                },
                 102 if geometry => {
                     // dcl_output_sgv oN.component, primitiveID
                     let c = program.outputs.primitive?;
@@ -961,6 +975,7 @@ impl Program {
                         || geometry && emitted == 0
                         || !geometry && written != required
                         || coverage_written != program.outputs.coverage
+                        || depth_written != program.outputs.depth
                         || vertex
                             && program
                                 .inputs
@@ -1012,6 +1027,11 @@ impl Program {
                             return None;
                         }
                         (Destination::Coverage, 0, 1)
+                    } else if dest == 0xc001 {
+                        if !depth_declared || !matches!(opcode, 0 | 14 | 43 | 50 | 54..=56 | 86) {
+                            return None;
+                        }
+                        (Destination::Depth, 0, 1)
                     } else {
                         let r = args.register()?;
                         let mask = ((dest >> 4) & 15) as u8;
@@ -1097,7 +1117,7 @@ impl Program {
                     };
                     for (i, s) in instr.src[..sources].iter_mut().enumerate() {
                         let mut operand = args.next()?;
-                        if destination == Destination::Coverage
+                        if matches!(destination, Destination::Coverage | Destination::Depth)
                             && operand != 0x4001
                             && operand & 15 != 10
                         {
@@ -1127,6 +1147,7 @@ impl Program {
                             s.kind = 7;
                         } else if (vertex
                             || geometry && opcode == 54
+                            || destination == Destination::Depth
                             || matches!(opcode, 14 | 46 | 61)
                             || stage == 0
                                 && matches!(opcode, 1 | 41 | 43 | 45 | 54..=56 | 69..=74 | 85))
@@ -1287,6 +1308,7 @@ impl Program {
                     }
                     match destination {
                         Destination::Coverage => coverage_written = true,
+                        Destination::Depth => depth_written = true,
                         Destination::Output => written[r] |= mask,
                         Destination::Temp => initialized[r] |= mask,
                     }
@@ -1366,7 +1388,10 @@ impl Program {
     /// the pre-write register until all sources have been read.
     pub fn pixel_expression(&self, constants: &Registers) -> Option<deados_softgl::PixelExpr> {
         use deados_softgl::{PixelExpr, PixelOp};
-        if self.outputs.coverage || self.outputs.values[1..].iter().any(Option::is_some) {
+        if self.outputs.coverage
+            || self.outputs.depth
+            || self.outputs.values[1..].iter().any(Option::is_some)
+        {
             return None;
         }
         let mut temps: [Option<PixelExpr>; 4] = [None; 4];
@@ -1587,6 +1612,7 @@ impl Program {
         let mut temps = [ZERO; N];
         let mut outputs = [ZERO; N];
         let mut coverage = [u32::MAX; N];
+        let mut depth = [0.; N];
         for (pc, instr) in self.code[..self.length].iter().enumerate() {
             let op = instr.op;
             if matches!(op, 9 | 19 | 20) {
@@ -1677,6 +1703,10 @@ impl Program {
                     let dst = match instr.destination {
                         Destination::Coverage => {
                             coverage[pixel] = value[0].to_bits();
+                            continue;
+                        }
+                        Destination::Depth => {
+                            depth[pixel] = value[0];
                             continue;
                         }
                         Destination::Output => &mut outputs[pixel][dst_idx],
@@ -1807,6 +1837,7 @@ impl Program {
         ShaderOutputs {
             registers: outputs,
             coverage,
+            depth,
         }
     }
 }

@@ -253,16 +253,17 @@ pub(super) unsafe fn draw(
             // FL 10.0 can disable triangle multisampling. At FL 10.1
             // the line mode no longer changes triangle coverage.
             let center = (*vertex_shader.device).level == 0xa000 && rules.multisample == 0;
-            // Either source of shader-dependent coverage requires late
-            // depth/stencil tests, including a depth pass with only oMask.
-            let late_coverage = ps.is_some_and(|p| {
-                p.outputs.coverage
+            // Shader depth can turn an early rejection into a pass. Defer
+            // depth, stencil and occlusion until all shader outputs are known.
+            let late_tests = ps.is_some_and(|p| {
+                p.outputs.depth
+                    || p.outputs.coverage
                     || (s.output.blend.alpha_to_coverage() && p.outputs.values[0].is_some())
             });
             let mut r = Raster {
                 batch: None,
                 pattern: samples::pattern(desc, center),
-                pending: late_coverage.then(Default::default),
+                pending: late_tests.then(Default::default),
                 coverage,
                 samples: &mut counters.samples,
                 ps,
@@ -283,7 +284,7 @@ pub(super) unsafe fn draw(
             };
             // A nearest-depth readback cannot count intermediate passing fragments.
             if !measuring
-                && !late_coverage
+                && !late_tests
                 && desc.samples == 1
                 && ps.is_none_or(Program::perspective_inputs_only)
                 && s.topology == 4
@@ -891,8 +892,10 @@ impl Raster<'_> {
         for (lane, (hit, colors)) in covered.into_iter().zip(results.registers).enumerate() {
             let Some(mut hit) = hit else { continue };
             if self.pending.is_some() {
+                let alpha = ps.outputs.values[0].map(|_| colors[0][3]);
                 let mask = ps.outputs.coverage.then_some(results.coverage[lane]);
-                self.finish_coverage(lane, &mut hit, colors[0][3], mask);
+                let depth = ps.outputs.depth.then_some(results.depth[lane]);
+                self.finish_coverage(lane, &mut hit, alpha, mask, depth);
             }
             for (i, slot) in self.targets.iter_mut().enumerate() {
                 if let Some((target, pixels)) = slot
