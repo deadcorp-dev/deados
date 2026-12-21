@@ -5,6 +5,8 @@ The initial targets are OpenGL 3.0 then 3.1, Direct3D 10.1 and the Direct3D
 These are development goals. See the [provider contracts](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks)
 for current application support and [Gen6 acceleration](HARDWARE.md#experimental-gen6-application-rendering)
 for automatic hardware selection and software fallback.
+The [compatibility inventory](audits/graphics-compatibility.md) lists missing
+commands, unsupported methods, behavior limits and gaps in test coverage.
 
 The standard runtime now shares [VirGL triangle submission](audits/d3d11.md#shared-virgl-triangle-submission)
 between WGL and Direct3D 10 through 11. [Adjacent Direct3D draws](audits/d3d11.md#adjacent-virgl-draws)
