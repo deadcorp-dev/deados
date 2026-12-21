@@ -5159,17 +5159,25 @@ reading SV_PrimitiveID requires a matching scalar output. It receives
 the leading vertex's value for each emitted primitive. Stream output
 captures the separate values written for all vertices.
 
-Vertex and [geometry shaders](../docs/audits/d3d11.md#geometry-shader-resource-reads)
-accept explicit R32G32B32A32_FLOAT buffer views on ordinary and raw-capable
-shader resource buffers. VSSetShaderResources, VSGetShaderResources,
-GSSetShaderResources and GSGetShaderResources operate on independent
-ranges of t0 through t127. The D3D11 context retains each view and
-getters return caller-owned references.
-LD reads a float4 at the unsigned element index in the address's x
-component, relative to FirstElement. A null slot or an index outside
-NumElements returns four zeros. Binding the buffer for compute or stream
-output clears all its vertex and geometry views. Rebinding them during output
-leaves those slots null. Other typed buffer formats remain unsupported.
+Vertex, geometry and pixel shaders accept explicit
+[typed buffer views](../docs/audits/d3d11.md#typed-graphics-buffer-loads)
+on ordinary and raw-capable shader resource buffers. Each stage has
+independent slots t0 through t127. The D3D11 context retains each
+view and getters return caller-owned references.
+
+The supported vertex element formats above also report SHADER_LOAD.
+Buffer declarations use FLOAT for floating-point and normalized formats,
+SINT for signed integers and UINT for unsigned integers. The return
+type must be uniform across all four lanes. Typed graphics views do
+not extend compute shader or unordered access view support.
+
+LD reads the unsigned element index in the address's x component,
+relative to FirstElement. NumElements must be positive and the
+entire view must fit. An index outside the view zeros the stored
+components and preserves the format's missing-channel defaults.
+A null slot returns four zeros. Binding the buffer for compute writes
+or stream output clears all its graphics shader views, even for
+disjoint ranges. Rebinding them during output leaves those slots null.
 
 All three graphics stages support unfiltered LD from the single-sample
 color Texture2D views above. Integer x and y select a texel. The w lane

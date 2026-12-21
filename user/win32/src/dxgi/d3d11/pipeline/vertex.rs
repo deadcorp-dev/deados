@@ -1,11 +1,12 @@
-//! The IA supplies one four-lane register per element. The stored format
-//! determines expansion and defaults independently of the shader signature.
+//! Vertex attributes and typed shader buffers share element decoding.
+//! The stored format determines expansion and missing-component defaults.
 
 #[derive(Clone, Copy)]
 enum Encoding {
     Float,
     Half,
-    Int32,
+    Uint32,
+    Sint32,
     Uint16,
     Sint16,
     Uint8,
@@ -22,7 +23,7 @@ enum Encoding {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Format {
+pub(crate) struct Format {
     encoding: Encoding,
     pub bytes: u32,
 }
@@ -36,10 +37,14 @@ impl Format {
             16 => (Float, 8),
             41 => (Float, 4),
             // Full-width UINT and SINT already contain the register bits.
-            3 | 4 => (Int32, 16),
-            7 | 8 => (Int32, 12),
-            17 | 18 => (Int32, 8),
-            42 | 43 => (Int32, 4),
+            3 => (Uint32, 16),
+            4 => (Sint32, 16),
+            7 => (Uint32, 12),
+            8 => (Sint32, 12),
+            17 => (Uint32, 8),
+            18 => (Sint32, 8),
+            42 => (Uint32, 4),
+            43 => (Sint32, 4),
             12 => (Uint16, 8),
             36 => (Uint16, 4),
             57 => (Uint16, 2),
@@ -77,6 +82,24 @@ impl Format {
         Some(Self { encoding, bytes })
     }
 
+    pub fn range(self, bytes: usize, first: u32, count: u32) -> Option<core::ops::Range<usize>> {
+        let width = self.bytes as usize;
+        let end = first.checked_add(count)? as usize;
+        if count == 0 || end > bytes / width {
+            return None;
+        }
+        Some(first as usize * width..end * width)
+    }
+
+    fn kind(self) -> BufferKind {
+        use Encoding::*;
+        match self.encoding {
+            Uint32 | Uint16 | Uint8 | Rgb10A2Uint => BufferKind::Uint,
+            Sint32 | Sint16 | Sint8 => BufferKind::Sint,
+            _ => BufferKind::Float,
+        }
+    }
+
     pub fn fetch(self, buffer: &[u8], offset: usize) -> [f32; 4] {
         use Encoding::*;
         // Bounds apply to the entire element. Decode a zero element on a
@@ -88,13 +111,13 @@ impl Format {
             .unwrap_or(&[0; 16][..width]);
         // Registers use f32 storage. Integer inputs retain the bit pattern
         // through MOV until the shader explicitly converts them.
-        let w = match self.encoding {
-            Int32 | Uint16 | Sint16 | Uint8 | Sint8 | Rgb10A2Uint => f32::from_bits(1),
-            _ => 1.,
+        let w = match self.kind() {
+            BufferKind::Float => 1.,
+            _ => f32::from_bits(1),
         };
         let mut v = [0., 0., 0., w];
         match self.encoding {
-            Float | Int32 => {
+            Float | Uint32 | Sint32 => {
                 for (lane, word) in v.iter_mut().zip(data.chunks_exact(4)) {
                     *lane = f32::from_le_bytes(word.try_into().unwrap());
                 }
@@ -152,6 +175,41 @@ impl Format {
             }
         }
         v
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BufferKind {
+    Float,
+    Sint,
+    Uint,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TypedBuffer<'a> {
+    format: Format,
+    data: &'a [u8],
+}
+
+impl<'a> TypedBuffer<'a> {
+    pub fn new(dxgi: u32, data: &'a [u8], first: u32, count: u32) -> Option<Self> {
+        let format = Format::from_dxgi(dxgi)?;
+        let range = format.range(data.len(), first, count)?;
+        Some(Self {
+            format,
+            data: &data[range],
+        })
+    }
+
+    pub fn kind(self) -> BufferKind {
+        self.format.kind()
+    }
+
+    pub fn load(self, index: u32) -> [f32; 4] {
+        // A load outside the view must not reach a neighboring element,
+        // even when that element belongs to the same allocation.
+        let offset = (index as usize).saturating_mul(self.format.bytes as usize);
+        self.format.fetch(self.data, offset)
     }
 }
 

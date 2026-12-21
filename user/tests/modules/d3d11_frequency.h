@@ -22,6 +22,7 @@ static void ten(ID3D10Device *d,bool newer) {
     geometry_primitives::ten(d);
     adjacency::ten(d);
     vertex_formats::ten(d,newer);
+    typed_buffers::ten(d);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);

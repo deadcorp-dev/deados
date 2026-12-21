@@ -46,7 +46,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     let texture = TEXTURE2D | LOAD | SAMPLE | MIP | LOCK;
     let mut buffer = 0;
     if supports_vertex_format(format) {
-        buffer |= BUFFER | IA_VERTEX_BUFFER;
+        buffer |= BUFFER | IA_VERTEX_BUFFER | LOAD;
     }
     if supports_index_format(format) {
         buffer |= BUFFER | IA_INDEX_BUFFER;

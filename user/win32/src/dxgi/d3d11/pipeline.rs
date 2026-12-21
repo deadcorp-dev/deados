@@ -7,7 +7,7 @@ pub(super) use dispatch::*;
 mod filter;
 mod fragment;
 mod input;
-mod vertex;
+use super::program::vertex;
 mod queries;
 pub(super) use queries::*;
 mod raster;

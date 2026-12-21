@@ -1,7 +1,7 @@
 //! Buffer and texture views pin their resource across binding and presentation.
+use super::super::program::vertex::{Format, TypedBuffer};
 use super::*;
 
-const RGBA32_FLOAT: u32 = 2;
 const VIEW: Guid = guid(0x839d1216_bb2e_412b_b7f4_a9dbebe08ed1);
 const SRV: Guid = guid(0xb0e06fe0_8192_4e1a_b1ca_36d7414710b2);
 const DSV: Guid = guid(0x9fdac92a_1876_48c3_afad_25b94f84a9b6);
@@ -196,21 +196,20 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                 if KIND == 8
                     && matches!(b.misc, 0 | 0x20)
                     && !desc.is_null()
-                    && (*desc.cast::<ShaderDesc>()).format == RGBA32_FLOAT =>
+                    && (*desc.cast::<ShaderDesc>()).dimension == 1 =>
             {
-                // A raw-capable allocation may also have an ordinary typed
-                // view. Its elements count float4 records, not raw words.
+                // Raw-capable allocations also allow ordinary typed SRVs.
+                // Both FirstElement and NumElements use the view's format.
                 let v = &*desc.cast::<ShaderDesc>();
-                let elements = b.bytes / 16;
                 if b.bind & KIND == 0
-                    || v.dimension != 1
-                    || v.first >= elements
-                    || v.levels == 0
-                    || v.levels > elements - v.first
+                    || legacy_bgr((*d).api, v.format)
+                    || Format::from_dxgi(v.format)
+                        .and_then(|f| f.range(b.bytes as usize, v.first, v.levels))
+                        .is_none()
                 {
                     return ARG;
                 }
-                (v.first, v.levels, RGBA32_FLOAT)
+                (v.first, v.levels, v.format)
             }
             Desc::Buffer(b) => {
                 if !matches!(KIND, 8 | 128) || b.bind & KIND == 0 || !matches!(b.misc, 0x20 | 0x40)
@@ -504,21 +503,17 @@ impl View {
         matches!(unsafe { (*self.resource).desc }, Desc::Buffer(_))
     }
 
-    pub(in crate::dxgi::d3d11) fn float4_buffer(&self) -> bool {
-        self.format == RGBA32_FLOAT && self.is_buffer()
+    pub(in crate::dxgi::d3d11) fn typed_buffer(&self) -> bool {
+        self.is_buffer() && self.format != 0 && !self.raw()
     }
 
-    // The pinned allocation is 16-byte aligned, and each validated record
-    // spans exactly 16 bytes. The caller must exclude writes during the draw.
-    pub(in crate::dxgi::d3d11) unsafe fn vectors(&self) -> Option<&[[f32; 4]]> {
-        if !self.float4_buffer() {
+    // The view pins the allocation. The caller excludes writes for this draw.
+    pub(in crate::dxgi::d3d11) unsafe fn typed_source(&self) -> Option<TypedBuffer<'_>> {
+        if !self.typed_buffer() {
             return None;
         }
         let bytes = unsafe { (*self.resource).buffer_bytes()? };
-        let start = self.first as usize * 16;
-        let len = self.count as usize;
-        let data = bytes.get(start..start + len * 16)?;
-        Some(unsafe { core::slice::from_raw_parts(data.as_ptr().cast(), len) })
+        TypedBuffer::new(self.format, bytes, self.first, self.count)
     }
 
     // A raw declaration has stride zero. Its view counts individual

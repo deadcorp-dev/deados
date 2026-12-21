@@ -57,7 +57,7 @@ pub(in super::super) unsafe extern "system" fn set_srv<const STAGE: usize>(
             };
             let state = &(*ctx).state;
             if view.is_buffer() {
-                if STAGE == 0 || view.float4_buffer() != matches!(STAGE, 1 | 2) {
+                if view.typed_buffer() != matches!(STAGE, 0..=2) {
                     return fault(ctx);
                 }
                 if same_buffer(v, state.cs_uav.0) || state.writing_stream(view.resource) {
@@ -105,6 +105,7 @@ pub(in super::super) unsafe extern "system" fn set_uav(
             .iter_mut()
             .chain(&mut state.vs_srv.slots)
             .chain(&mut state.gs_srv.slots)
+            .chain(&mut state.ps_srv.slots)
         {
             if same_buffer(v, slot.0) {
                 slot.set(ptr::null_mut());
@@ -207,6 +208,7 @@ unsafe fn run(
                 .slots
                 .iter()
                 .chain(&state.gs_srv.slots)
+                .chain(&state.ps_srv.slots)
                 .any(|slot| same_buffer(slot.0, dst))
         {
             return None;

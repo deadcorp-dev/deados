@@ -39,6 +39,8 @@ impl Batch {
         let w = r.desc.width as usize;
         let h = r.desc.height as usize;
         if !self.available
+            // Replay does not retain pixel shader buffer contents.
+            || !r.buffers.is_empty()
             || count as usize > REPLAY_VERTICES
             || !(1..=TRIANGLE_SIDE).contains(&w)
             || !(1..=TRIANGLE_SIDE).contains(&h)
@@ -232,6 +234,7 @@ impl Batch {
                 layer: 0,
                 viewport_index: 0,
                 primitive_id: 0,
+                buffers: &[],
                 textures: &[None; program::GRAPHICS_SLOTS],
                 samplers: &s.samplers[0],
                 depth: Some((depth_desc.format, depth)),

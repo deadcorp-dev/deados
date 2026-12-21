@@ -9,11 +9,14 @@ mod compute;
 mod loops;
 #[path = "program/transcendental.rs"]
 mod transcendental;
+#[path = "pipeline/vertex.rs"]
+pub(super) mod vertex;
 use arithmetic::{
     Modifier, compare, dot, dot_mask, integer, integer_mad, integer_pair, min_max, root, rounding,
     saturate,
 };
 pub(super) use compute::{CBUFFERS, Compute, ComputeError, INPUTS};
+use vertex::{BufferKind, TypedBuffer};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
 pub(super) const SAMPLERS: usize = u16::BITS as usize;
@@ -487,6 +490,8 @@ pub(super) struct Program {
     pub position: usize,
     pub constants: usize,
     pub buffers: u128,
+    signed_buffers: u128,
+    unsigned_buffers: u128,
     pub textures: u128,
     pub comparison_textures: u128,
     pub samplers: u16,
@@ -842,6 +847,19 @@ impl Program {
         self.arrays & (1u128 << slot) != 0
     }
 
+    pub fn accepts_buffer(&self, slot: usize, kind: BufferKind) -> bool {
+        let bit = 1u128 << slot;
+        self.buffers & bit != 0
+            && kind
+                == if self.signed_buffers & bit != 0 {
+                    BufferKind::Sint
+                } else if self.unsigned_buffers & bit != 0 {
+                    BufferKind::Uint
+                } else {
+                    BufferKind::Float
+                }
+    }
+
     pub fn accepts_texture(&self, slot: usize, array: bool, samples: u32) -> bool {
         let count = u32::from(self.counts.0[slot]);
         self.is_array(slot) == array && (count == samples || count == 0 && samples > 1)
@@ -929,9 +947,8 @@ impl Program {
                 && !(matches!(opcode, 99 | 100) && flags == 1)
                 && !(opcode == 100 && (matches!(flags, 4 | 5) || model == 0x41 && flags == 7))
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
-                && !((vertex || geometry) && opcode == 88 && flags == 1)
                 && !(geometry && matches!((opcode, flags), (93, 1..=3 | 6 | 7) | (92, 1 | 3 | 5)))
-                && !matches!((opcode, flags), (106, 1) | (98, 2..=5) | (88, 3 | 8))
+                && !matches!((opcode, flags), (106, 1) | (98, 2..=5) | (88, 1 | 3 | 8))
             {
                 return None;
             }
@@ -962,11 +979,21 @@ impl Program {
                     }
                     let slot = args.next()?;
                     let bit = 1u128.checked_shl(slot)?;
-                    if (program.buffers | program.textures) & bit != 0 || args.next()? != 0x5555 {
+                    let returns = args.next()?;
+                    if (program.buffers | program.textures) & bit != 0 {
                         return None;
                     }
                     match flags {
-                        1 if vertex || geometry => program.buffers |= bit,
+                        1 => {
+                            match returns {
+                                0x3333 => program.signed_buffers |= bit,
+                                0x4444 => program.unsigned_buffers |= bit,
+                                0x5555 => {}
+                                _ => return None,
+                            }
+                            program.buffers |= bit;
+                        }
+                        _ if returns != 0x5555 => return None,
                         3 => program.textures |= bit,
                         8 => {
                             program.textures |= bit;
@@ -1856,7 +1883,7 @@ impl Program {
         &self,
         input: &Registers,
         constants: &Registers,
-        buffers: &[&[Vector]],
+        buffers: &[Option<TypedBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
     ) -> Registers {
         self.execute(
@@ -2072,6 +2099,7 @@ impl Program {
             .registers
     }
 
+    #[cfg(test)]
     pub fn run_sampled_quad(
         &self,
         input: &[Registers; 4],
@@ -2079,11 +2107,22 @@ impl Program {
         texture: impl Fn(usize, TextureRead) -> Vector,
         sampled: impl Fn(usize, usize) -> Option<Vector>,
     ) -> ShaderOutputs<4> {
+        self.run_pixel(input, constants, &[], texture, sampled)
+    }
+
+    pub fn run_pixel(
+        &self,
+        input: &[Registers; 4],
+        constants: &Registers,
+        buffers: &[Option<TypedBuffer<'_>>],
+        texture: impl Fn(usize, TextureRead) -> Vector,
+        sampled: impl Fn(usize, usize) -> Option<Vector>,
+    ) -> ShaderOutputs<4> {
         self.execute(
             input.each_ref().map(core::slice::from_ref),
             0,
             constants,
-            &[],
+            buffers,
             texture,
             sampled,
             |_| {},
@@ -2106,7 +2145,7 @@ impl Program {
         input: &[Registers],
         primitive_id: u32,
         constants: &Registers,
-        buffers: &[&[Vector]],
+        buffers: &[Option<TypedBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
         mut draw: impl FnMut([Registers; 3]) -> Option<()>,
     ) -> Option<()> {
@@ -2158,7 +2197,7 @@ impl Program {
         input: [&[Registers]; N],
         primitive_id: u32,
         constants: &Registers,
-        buffers: &[&[Vector]],
+        buffers: &[Option<TypedBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
         sampled: impl Fn(usize, usize) -> Option<Vector>,
         mut emit: impl FnMut(Option<Registers>),
@@ -2580,9 +2619,8 @@ impl Program {
                     } else {
                         buffers
                             .get(slot)
-                            .and_then(|table| table.get(x as usize))
-                            .copied()
-                            .unwrap_or([0.; 4])
+                            .and_then(|table| *table)
+                            .map_or([0.; 4], |table| table.load(x))
                     };
                     apply_swizzle(v, instr.resource_swizzle)
                 } else {

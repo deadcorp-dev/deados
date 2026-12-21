@@ -1558,3 +1558,43 @@ Varyings viVertexMixed(int2 corner : POSITION, int2 shift : OFFSET,
     o.color=float4(color)/255;
     return o;
 }
+
+Buffer<float4> tbFloats : register(t125);
+Buffer<int4> tbSigned : register(t126);
+Buffer<uint4> tbUnsigned : register(t127);
+
+Varyings tbVertexFloat(uint id : SV_VertexID) {
+    Varyings o;
+    o.position=float4(0,0,0,1);
+    o.color=tbFloats[id];
+    return o;
+}
+
+Varyings tbVertexSint(uint id : SV_VertexID) {
+    Varyings o;
+    o.position=float4(0,0,0,1);
+    o.color=asfloat(tbSigned[id]);
+    return o;
+}
+
+Varyings tbVertexUint(uint id : SV_VertexID) {
+    Varyings o;
+    o.position=float4(0,0,0,1);
+    o.color=asfloat(tbUnsigned[id]);
+    return o;
+}
+
+[maxvertexcount(3)]
+void tbGeometry(point Varyings p[1],inout PointStream<Varyings> stream) {
+    Varyings o=p[0];
+    [unroll] for (uint i=0;i<3;++i) {
+        o.color=asfloat(tbSigned[i].yxwz);
+        stream.Append(o);
+    }
+}
+
+float4 tbPixel(Varyings v) : SV_Target {
+    uint i=tbUnsigned[uint(v.position.x)-10].x;
+    float blue=tbFloats[i].x+float(tbSigned[i].x)/255;
+    return float4(0,0,blue,1);
+}

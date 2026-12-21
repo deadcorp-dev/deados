@@ -127,6 +127,8 @@ Gen6 tiles.
    and normalized attributes, mixed widths and missing buffer data.
    [Integer vertex checks](audits/d3d11.md#integer-vertex-inputs) cover
    signed and unsigned attributes, bit reinterpretation and instanced draws.
+   [Typed shader buffer checks](audits/d3d11.md#typed-graphics-buffer-loads)
+   cover vertex, geometry and pixel loads, view bounds and conflicting writes.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

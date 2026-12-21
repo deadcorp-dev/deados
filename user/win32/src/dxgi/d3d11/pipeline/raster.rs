@@ -2,6 +2,7 @@
 //! Positions are clipped before viewport projection.
 use super::super::program::{Registers, Vector, ZERO};
 use super::*;
+use vertex::TypedBuffer;
 mod batch;
 mod lines;
 mod samples;
@@ -40,10 +41,40 @@ fn index(data: &[u8], s: &Pipeline, index: usize) -> Option<u32> {
     Some(value)
 }
 
+type Buffers<'a> = [Option<TypedBuffer<'a>>; program::GRAPHICS_SLOTS];
+
+// Each view pins its buffer for the draw. Check all write aliases before
+// borrowing bytes, even when the view covers only part of the allocation.
+unsafe fn prepare_buffers<'a>(
+    s: &'a Pipeline,
+    views: &'a GraphicsViews,
+    p: &Program,
+) -> Option<Buffers<'a>> {
+    let mut buffers = [None; program::GRAPHICS_SLOTS];
+    let mut declared = p.buffers;
+    while declared != 0 {
+        let slot = declared.trailing_zeros() as usize;
+        declared &= declared - 1;
+        unsafe {
+            if let Some(view) = views.slots[slot].0.as_ref() {
+                if s.compute_writes(view.resource) || s.writing_stream(view.resource) {
+                    return None;
+                }
+                let source = view.typed_source()?;
+                if !p.accepts_buffer(slot, source.kind()) {
+                    return None;
+                }
+                buffers[slot] = Some(source);
+            }
+        }
+    }
+    Some(buffers)
+}
+
 // Vertex and geometry stages use the same explicit reads. Validate declared
 // ranges before any writable target or stream is borrowed, even for SO-only draws.
 struct StageInputs<'a> {
-    buffers: [&'a [Vector]; program::GRAPHICS_SLOTS],
+    buffers: Buffers<'a>,
     views: &'a GraphicsViews,
     samplers: &'a [Slot<State>; program::SAMPLERS],
 }
@@ -58,20 +89,7 @@ impl<'a> StageInputs<'a> {
         let samplers = &s.samplers[stage];
         check_samplers(samplers, program.samplers, program.comparison_samplers)?;
         unsafe {
-            // The views pin unmapped, read-only buffer ranges for this draw.
-            // No texture output aliases a buffer. Exclude compute writes too.
-            let mut buffers: [&[Vector]; program::GRAPHICS_SLOTS] = [&[]; program::GRAPHICS_SLOTS];
-            let mut declared = program.buffers;
-            while declared != 0 {
-                let slot = declared.trailing_zeros() as usize;
-                declared &= declared - 1;
-                if let Some(view) = views.slots[slot].0.as_ref() {
-                    if s.compute_writes(view.resource) || s.writing_stream(view.resource) {
-                        return None;
-                    }
-                    buffers[slot] = view.vectors()?;
-                }
-            }
+            let buffers = prepare_buffers(s, views, program)?;
             // Reject mapped or incompatible views and any overlap before taking
             // mutable slices for the output merger. Other mips or array slices
             // of the same resource remain readable during the draw.
@@ -202,6 +220,7 @@ pub(super) unsafe fn draw(
         };
         let vc = constants(&s.constants[1], vs)?;
         let mut textures = [None; program::GRAPHICS_SLOTS];
+        let pixel_buffers;
         // SO runs before clipping and independently of the output
         // merger, viewport, sample mask and pixel shader.
         // A null pixel shader still rasterizes when depth or stencil
@@ -264,6 +283,12 @@ pub(super) unsafe fn draw(
             }
             // Views stay pinned for this draw. Validate each declared range
             // before borrowing output pixels, including repeated input views.
+            let buffers = if let Some(p) = ps.filter(|p| p.buffers != 0) {
+                pixel_buffers = prepare_buffers(s, &s.ps_srv, p)?;
+                &pixel_buffers[..]
+            } else {
+                &[]
+            };
             let mut declared = ps.map_or(0, |p| p.textures);
             while declared != 0 {
                 let slot = declared.trailing_zeros() as usize;
@@ -313,6 +338,7 @@ pub(super) unsafe fn draw(
                 layer: 0,
                 viewport_index: 0,
                 primitive_id: 0,
+                buffers,
                 textures: &textures,
                 samplers: &s.samplers[0],
                 depth,
@@ -474,6 +500,7 @@ struct Raster<'a> {
     layer: u32,
     viewport_index: u32,
     primitive_id: u32,
+    buffers: &'a [Option<TypedBuffer<'a>>],
     textures: &'a [Option<TextureSource<'a>>; program::GRAPHICS_SLOTS],
     samplers: &'a [Slot<State>; program::SAMPLERS],
     depth: Option<(u32, &'a mut [u32])>,
@@ -912,9 +939,10 @@ impl Raster<'_> {
         if let Some(channel) = ps.inputs.front {
             channel.broadcast(input, if front { u32::MAX } else { 0 });
         }
-        let results = ps.run_sampled_quad(
+        let results = ps.run_pixel(
             input,
             &self.pc,
+            self.buffers,
             |slot, read| {
                 let Some(texture) = self.textures[slot] else {
                     return [0.; 4];

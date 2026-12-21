@@ -6,8 +6,7 @@ mod address;
 mod filter;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/input.rs"]
 mod input;
-#[path = "../../win32/src/dxgi/d3d11/pipeline/vertex.rs"]
-mod vertex;
+use program::vertex::{self, BufferKind, TypedBuffer};
 #[path = "../../win32/src/dxgi/d3d11/program.rs"]
 mod program;
 #[path = "../../win32/src/dxgi/d3d11/resource/subresource.rs"]
@@ -191,6 +190,11 @@ const VF_SHORT: &[u8] = include_bytes!(env!("DEADOS_VF_SHORT"));
 const VI_UINT: &[u8] = include_bytes!(env!("DEADOS_VI_UINT"));
 const VI_SINT: &[u8] = include_bytes!(env!("DEADOS_VI_SINT"));
 const VI_MIXED: &[u8] = include_bytes!(env!("DEADOS_VI_MIXED"));
+const TB_FLOAT: &[u8] = include_bytes!(env!("DEADOS_TB_FLOAT"));
+const TB_SINT: &[u8] = include_bytes!(env!("DEADOS_TB_SINT"));
+const TB_UINT: &[u8] = include_bytes!(env!("DEADOS_TB_UINT"));
+const TB_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_TB_GEOMETRY"));
+const TB_PIXEL: &[u8] = include_bytes!(env!("DEADOS_TB_PIXEL"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -487,6 +491,11 @@ fn validate_container_and_stage() {
         (VI_UINT, 1),
         (VI_SINT, 1),
         (VI_MIXED, 1),
+        (TB_FLOAT, 1),
+        (TB_SINT, 1),
+        (TB_UINT, 1),
+        (TB_GEOMETRY, 2),
+        (TB_PIXEL, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -510,6 +519,84 @@ fn validate_container_and_stage() {
             }
         }
     }
+}
+
+#[test]
+fn typed_buffer_declarations_work_across_graphics_stages() {
+    for (blob, stage, mask) in [
+        (TB_FLOAT, 1, 1u128 << 125),
+        (TB_SINT, 1, 1 << 126),
+        (TB_UINT, 1, 1 << 127),
+        (TB_GEOMETRY, 2, 1 << 126),
+        (TB_PIXEL, 0, 7 << 125),
+    ] {
+        let p = Program::parse_for_level(blob, stage, 0xa000).unwrap();
+        assert_eq!((p.buffers, p.textures), (mask, 0));
+    }
+}
+
+#[test]
+fn typed_buffer_bounds_are_relative_to_the_view() {
+    let data = [99, 99, 0, 0x3c, 0, 0xc0, 0, 0x44, 99];
+    let view = TypedBuffer::new(54, &data, 1, 2).unwrap();
+    assert_eq!(view.load(0), [1., 0., 0., 1.]);
+    assert_eq!(view.load(1), [-2., 0., 0., 1.]);
+    for i in [2, 3, u32::MAX] {
+        assert_eq!(view.load(i), [0., 0., 0., 1.]);
+    }
+    for (first, count) in [(0, 0), (2, 3), (4, 1), (u32::MAX, 1), (2, u32::MAX - 1)] {
+        assert!(TypedBuffer::new(54, &data, first, count).is_none());
+    }
+    assert!(TypedBuffer::new(39, &data, 0, 1).is_none());
+}
+
+#[test]
+fn typed_buffer_return_types_must_match_each_slot() {
+    let ps = Program::parse(TB_PIXEL, 0).unwrap();
+    for (slot, formats) in [(125, [2, 28, 54]), (126, [4, 38, 64]), (127, [3, 25, 62])] {
+        for format in formats {
+            let view = TypedBuffer::new(format, &[0; 16], 0, 1).unwrap();
+            for other in 124..=127 {
+                assert_eq!(ps.accepts_buffer(other, view.kind()), slot == other);
+            }
+        }
+    }
+    let uint = change_word(FETCH, &[0x107000, 127, 0x5555], 2, 0x4444);
+    let vs = Program::parse(&uint, 1).unwrap();
+    assert!(vs.accepts_buffer(127, BufferKind::Uint));
+    assert!(!vs.accepts_buffer(127, BufferKind::Float));
+    for bad in [
+        change_word(TB_PIXEL, &[0x107000, 126, 0x3333], 2, 0x3334),
+        change_word(TB_PIXEL, &[0x107000, 127, 0x4444], 1, 126),
+        change_word(TB_PIXEL, &[0x04000858, 0x107000, 127], 0, 0x04001858),
+    ] {
+        assert!(Program::parse(&bad, 0).is_none());
+    }
+}
+
+#[test]
+fn dependent_pixel_buffer_loads_use_each_lanes_index() {
+    let ps = Program::parse(TB_PIXEL, 0).unwrap();
+    let mut buffers = [None; 128];
+    buffers[125] = TypedBuffer::new(61, &[99, 64, 128, 255], 1, 2);
+    buffers[126] = TypedBuffer::new(38, &[0xf0, 255, 7, 0, 32, 0, 8, 0], 0, 2);
+    buffers[127] = TypedBuffer::new(62, &[99, 0, 1, 2, 1], 1, 3);
+    let mut input = [ZERO; 4];
+    for (i, pixel) in input.iter_mut().enumerate() {
+        pixel[0][0] = 10.5 + i as f32;
+    }
+    let out = ps.run_pixel(&input, &ZERO, &buffers, |_, _| unreachable!(), |_, _| None);
+    for (lane, blue) in out.registers.iter().zip([48., 160., 0., 48.]) {
+        assert!((lane[0][2] * 255. - blue).abs() < 0.0001);
+        assert_eq!(lane[0][3], 1.);
+    }
+    buffers[127] = None;
+    let out = ps.run_pixel(&input, &ZERO, &buffers, |_, _| unreachable!(), |_, _| None);
+    assert!(
+        out.registers
+            .iter()
+            .all(|lane| (lane[0][2] * 255. - 48.).abs() < 0.0001)
+    );
 }
 
 #[test]
@@ -2180,6 +2267,14 @@ fn geometry_resource_declarations_and_stage_limits() {
     assert!(gs.accepts_texture(5, false, 4));
 }
 
+fn float4_bytes(values: &[[f32; 4]]) -> Vec<u8> {
+    values
+        .iter()
+        .flatten()
+        .flat_map(|x| x.to_le_bytes())
+        .collect()
+}
+
 #[test]
 fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
     let mut input = [ZERO; 3];
@@ -2187,10 +2282,10 @@ fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
         v[0] = [i as f32, 0., 0., 1.];
         v[1][3] = i as f32 + 0.5;
     }
-    let table = [[1.; 4], [2.; 4]];
-    let mut buffers: [&[[f32; 4]]; 128] = [&[]; 128];
-    buffers[127] = &table;
-    let run = |blob: &[u8], buffers: &[&[[f32; 4]]]| {
+    let table = float4_bytes(&[[1.; 4], [2.; 4]]);
+    let mut buffers = [None; 128];
+    buffers[127] = TypedBuffer::new(2, &table, 0, 2);
+    let run = |blob: &[u8], buffers: &[Option<TypedBuffer<'_>>]| {
         let gs = Program::parse(blob, 2).unwrap();
         let mut colors = None;
         gs.run_geometry(
@@ -2244,7 +2339,7 @@ fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
     assert_eq!(run(GT_SHADOW, &[]), [[0.75; 4]; 3]);
     assert_eq!(run(GT_MS, &[]), [[0.25, 0.375, 0.5, 1.]; 3]);
     assert_eq!(run(GT_BUFFER, &buffers), [[2.; 4]; 3]);
-    buffers[127] = &table[..1];
+    buffers[127] = TypedBuffer::new(2, &table, 0, 1);
     assert_eq!(run(GT_BUFFER, &buffers), [[0.; 4]; 3]);
     assert_eq!(run(GT_BUFFER, &[]), [[0.; 4]; 3]);
 }
@@ -4687,10 +4782,12 @@ fn vertex_loads_compute_tables_by_id() {
         let records: [[f32; 4]; 64] = core::array::from_fn(|i| {
             core::array::from_fn(|c| f32::from_bits(words[1 + 4 * i + c]))
         });
-        let mut buffers: [&[[f32; 4]]; program::GRAPHICS_SLOTS] = [&[]; program::GRAPHICS_SLOTS];
-        buffers[125] = &corners;
-        buffers[126] = &records[..32];
-        buffers[127] = &records[32..];
+        let mut buffers = [None; program::GRAPHICS_SLOTS];
+        let corner_bytes = float4_bytes(&corners);
+        let record_bytes = float4_bytes(&records);
+        buffers[125] = TypedBuffer::new(2, &corner_bytes, 0, 4);
+        buffers[126] = TypedBuffer::new(2, &record_bytes, 0, 32);
+        buffers[127] = TypedBuffer::new(2, &record_bytes, 32, 32);
         for i in 0..32u32 {
             let (x, y) = (i % 8, i / 8);
             for (v, corner) in corners.iter().enumerate() {
@@ -4716,7 +4813,7 @@ fn vertex_loads_compute_tables_by_id() {
                 );
             }
         }
-        buffers[127] = &records[32..45];
+        buffers[127] = TypedBuffer::new(2, &record_bytes, 32, 13);
         for i in [13, 31, u32::MAX] {
             let input = vs.vertex_inputs(u32::MAX, i);
             let out = vs.run_vertex(&input, &ZERO, &buffers, |_, _| unreachable!());
@@ -4733,7 +4830,7 @@ fn validate_vertex_buffer_declarations_and_loads() {
     for bad in [
         change_word(FETCH, &[0x04000858, 0x107000, 125], 2, 128),
         change_word(FETCH, &[0x04000858, 0x107000, 125], 2, 126),
-        change_word(FETCH, &[0x107000, 127, 0x5555], 2, 0x4444),
+        change_word(FETCH, &[0x107000, 127, 0x5555], 2, 0x4445),
         change_word(FETCH, &[0x107e46, 127], 1, 124),
         change_word(FETCH, &[0x107e46, 127], 1, u32::MAX),
         change_word(FETCH, &[0x101006, 0, 0x107e46], 0, 0x101016),
@@ -4743,8 +4840,9 @@ fn validate_vertex_buffer_declarations_and_loads() {
     }
     let bytes = change_word(FETCH, &[0x107e46, 127], 0, 0x107006);
     let vs = Program::parse(&bytes, 1).unwrap();
-    let mut buffers: [&[[f32; 4]]; program::GRAPHICS_SLOTS] = [&[]; program::GRAPHICS_SLOTS];
-    buffers[127] = &[[1., 2., 3., 4.]];
+    let mut buffers = [None; program::GRAPHICS_SLOTS];
+    let bytes = float4_bytes(&[[1., 2., 3., 4.]]);
+    buffers[127] = TypedBuffer::new(2, &bytes, 0, 1);
     assert_eq!(
         vs.run_vertex(&ZERO, &ZERO, &buffers, |_, _| unreachable!())[1],
         [1.; 4]

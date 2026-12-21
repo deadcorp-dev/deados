@@ -163,6 +163,7 @@ impl Pipeline {
                 .slots
                 .iter_mut()
                 .chain(&mut self.gs_srv.slots)
+                .chain(&mut self.ps_srv.slots)
                 .chain(&mut self.cs_srv.slots)
             {
                 if slot.0.as_ref().is_some_and(|view| view.resource == r) {
