@@ -63,6 +63,14 @@ const DISCARD_ALL: &[u8] = include_bytes!(env!("DEADOS_DISCARD_ALL"));
 const DISCARD_ZERO: &[u8] = include_bytes!(env!("DEADOS_DISCARD_ZERO"));
 const DISCARD_GE: &[u8] = include_bytes!(env!("DEADOS_DISCARD_GE"));
 const DISCARD_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_DISCARD_SAMPLE"));
+const BRANCH_NESTED: &[u8] = include_bytes!(env!("DEADOS_BRANCH_NESTED"));
+const BRANCH_ZERO: &[u8] = include_bytes!(env!("DEADOS_BRANCH_ZERO"));
+const BRANCH_GRADIENT: &[u8] = include_bytes!(env!("DEADOS_BRANCH_GRADIENT"));
+const BRANCH_DEPTH: &[u8] = include_bytes!(env!("DEADOS_BRANCH_DEPTH"));
+const BRANCH_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_BRANCH_SAMPLE"));
+const BRANCH_VERTEX: &[u8] = include_bytes!(env!("DEADOS_BRANCH_VERTEX"));
+const BRANCH_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_BRANCH_GEOMETRY"));
+const BRANCH_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_BRANCH_TEXTURE"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -232,6 +240,14 @@ fn validate_container_and_stage() {
         (DISCARD_ZERO, 0),
         (DISCARD_GE, 0),
         (DISCARD_SAMPLE, 0),
+        (BRANCH_NESTED, 0),
+        (BRANCH_ZERO, 0),
+        (BRANCH_GRADIENT, 0),
+        (BRANCH_DEPTH, 0),
+        (BRANCH_SAMPLE, 0),
+        (BRANCH_VERTEX, 1),
+        (BRANCH_GEOMETRY, 2),
+        (BRANCH_TEXTURE, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1110,6 +1126,190 @@ fn reject_inconsistent_sample_declarations() {
     ] {
         assert!(Program::parse(&changed, 0).is_none());
     }
+}
+
+#[test]
+fn nested_branches_restore_the_parent_lanes_and_rejoin_for_derivatives() {
+    let ps = Program::parse_for_level(BRANCH_NESTED, 0, 0xa000).unwrap();
+    assert!(ps.pixel_expression(&ZERO).is_none());
+    let mut input = [ZERO; 4];
+    for (i, lane) in input.iter_mut().enumerate() {
+        lane[0] = [10.5 + (i % 2) as f32, 10.5 + (i / 2) as f32, 0., 1.];
+    }
+    let out = ps.run_quad(&input, &ZERO, |_, _| unreachable!());
+    assert_eq!(
+        out.map(|p| p[0]),
+        [
+            [1., 0., 0., 1.],
+            [0., 0., 1., 1.],
+            [0., 1., 0., 1.],
+            [1., 1., 0., 1.],
+        ]
+    );
+    let ps = Program::parse(BRANCH_GRADIENT, 0).unwrap();
+    for (i, pixel) in ps
+        .run_quad(&input, &ZERO, |_, _| unreachable!())
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(pixel[0], [1., (i % 2) as f32, 0., 1.]);
+    }
+    let ps = Program::parse(BRANCH_ZERO, 0).unwrap();
+    for bits in [0, 1, 0x80000000, u32::MAX] {
+        let mut cb = ZERO;
+        cb[0][0] = f32::from_bits(bits);
+        let color = if bits == 0 {
+            [1., 0., 0., 1.]
+        } else {
+            [0., 0., 1., 1.]
+        };
+        assert_eq!(
+            ps.run_quad(&input, &cb, |_, _| unreachable!())
+                .map(|p| p[0]),
+            [color; 4]
+        );
+    }
+}
+
+#[test]
+fn inactive_branches_skip_texture_reads_discard_and_scalar_writes() {
+    let ps = Program::parse(BRANCH_TEXTURE, 0).unwrap();
+    let mut input = [ZERO; 4];
+    for (i, lane) in input.iter_mut().enumerate() {
+        lane[1][0] = i as f32 * 0.125;
+        lane[0] = [12.5 + (i % 2) as f32, 10.5 + (i / 2) as f32, 0., 1.];
+    }
+    let reads = std::cell::Cell::new(0);
+    let out = ps.run_quad(&input, &ZERO, |slot, read| {
+        assert_eq!(slot, 4);
+        let TextureRead::Sample { uv, .. } = read else {
+            panic!()
+        };
+        assert!(uv[0] >= 0.1875);
+        reads.set(reads.get() + 1);
+        [0., 1., 0., 1.]
+    });
+    assert_eq!(reads.get(), 2);
+    assert_eq!(out[0][0], [1., 0., 1., 1.]);
+    assert_eq!(out[2][0], [0., 1., 0., 1.]);
+    let ps = Program::parse(BRANCH_DEPTH, 0).unwrap();
+    let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+    assert_eq!(out.discarded, [true, false, false, false]);
+    assert_eq!(out.depth, [0.125, 0.75, 0.125, 0.75]);
+    assert!(Program::parse_for_level(BRANCH_SAMPLE, 0, 0xa000).is_none());
+    let ps = Program::parse(BRANCH_SAMPLE, 0).unwrap();
+    for i in 0..4 {
+        ps.inputs.sample.unwrap().broadcast(&mut input, i);
+        let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(out.coverage, [if i % 2 == 0 { 1 } else { 8 }; 4]);
+    }
+}
+
+#[test]
+fn branches_select_vertex_channels_and_geometry_emission() {
+    let vs = Program::parse_for_level(BRANCH_VERTEX, 1, 0xa000).unwrap();
+    let mut input = ZERO;
+    for r in [0.25, 0.5] {
+        input[1] = [r, 0.125, 0.75, 1.];
+        let out = vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!());
+        assert_eq!(
+            out[1],
+            if r < 0.5 {
+                input[1]
+            } else {
+                [0.75, 0.125, r, 1.]
+            }
+        );
+    }
+    let gs = Program::parse_for_level(BRANCH_GEOMETRY, 2, 0xa000).unwrap();
+    for id in [0, 1, u32::MAX] {
+        let mut emitted = 0;
+        gs.triangles(&[input; 3], id, &ZERO, |triangle| {
+            assert_eq!(triangle, [input; 3]);
+            emitted += 1;
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(emitted, u32::from(id != 0));
+    }
+}
+
+#[test]
+fn reject_unbalanced_branches_and_partial_writes() {
+    let condition = &[0x0400001f, 0x20800a, 0, 0];
+    for changed in [
+        change_word(BRANCH_ZERO, condition, 0, 0x0400081f),
+        change_word(BRANCH_ZERO, condition, 1, 0x208e46),
+        change_word(BRANCH_ZERO, condition, 3, 1),
+        change_word(BRANCH_ZERO, &[0x01000012], 0, 0x01000015),
+        change_word(BRANCH_ZERO, &[0x01000015], 0, 0x01000012),
+        change_word(BRANCH_ZERO, &[0x01000015], 0, 0x0100003e),
+        // Only one path defines both components read after ENDIF.
+        change_word(BRANCH_ZERO, &[0x08000036, 0x100032], 1, 0x100012),
+        change_word(
+            BRANCH_ZERO,
+            &[0x01000012, 0x08000036, 0x100032],
+            2,
+            0x100022,
+        ),
+        change_word(
+            BRANCH_TEXTURE,
+            &[0x01000012, 0x08000036, 0x1020f2],
+            2,
+            0x1000f2,
+        ),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
+
+    // Drop a complete instruction, leaving padding before the next
+    // chunk. Both the SHDR byte size and its token count must shrink.
+    fn omit(blob: &[u8], words: &[u32]) -> Vec<u8> {
+        let mut data = blob.to_vec();
+        let start = data.windows(4).position(|w| w == b"SHDR").unwrap() + 8;
+        let size = u32::from_le_bytes(data[start - 4..start].try_into().unwrap()) as usize;
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let at = start
+            + data[start..start + size]
+                .windows(bytes.len())
+                .position(|w| w == bytes)
+                .unwrap();
+        data.copy_within(at + bytes.len()..start + size, at);
+        let new_size = (size - bytes.len()) as u32;
+        data[start - 4..start].copy_from_slice(&new_size.to_le_bytes());
+        data[start + 4..start + 8].copy_from_slice(&(new_size / 4).to_le_bytes());
+        data
+    }
+    // A one-sided definition of oDepth or oMask cannot reach RET.
+    assert!(
+        Program::parse(
+            &omit(BRANCH_DEPTH, &[0x04000036, 0xc001, 0x4001, 0x3f400000]),
+            0
+        )
+        .is_none()
+    );
+    assert!(Program::parse(&omit(BRANCH_SAMPLE, &[0x04000036, 0xf001, 0x4001, 8]), 0).is_none());
+    assert!(Program::parse(&omit(BRANCH_GRADIENT, &[0x01000015]), 0).is_none());
+    // A missing ELSE must retain the incoming state on the false path.
+    let no_else = omit(
+        BRANCH_GRADIENT,
+        &[0x01000012, 0x05000036, 0x100022, 0, 0x4001, 0x3f800000],
+    );
+    assert!(Program::parse(&no_else, 0).is_none());
+    let no_if = omit(BRANCH_GEOMETRY, &[0x0204001f, 0xb001]);
+    assert!(Program::parse(&no_if, 2).is_none());
+    assert!(Program::parse(&omit(&no_if, &[0x01000015]), 2).is_some());
+}
+
+#[test]
+fn derivatives_inside_varying_branches_require_a_direct_source() {
+    // Replace the first arm's MOV with DERIV_RTX of the position input
+    // or of the already initialized temporary holding the condition.
+    let mov = &[0x05000036, 0x100022, 0, 0x4001, 0];
+    let shader = change_word(BRANCH_GRADIENT, mov, 0, 0x0500000b);
+    let deriv = &[0x0500000b, 0x100022, 0, 0x4001, 0];
+    assert!(Program::parse(&change_word(&shader, deriv, 3, 0x10100a), 0).is_some());
+    assert!(Program::parse(&change_word(&shader, deriv, 3, 0x10000a), 0).is_none());
 }
 
 #[test]

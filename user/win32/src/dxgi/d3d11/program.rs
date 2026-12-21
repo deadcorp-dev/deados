@@ -350,6 +350,51 @@ struct Instruction {
     offset: [i8; 2],
 }
 
+const CODE_LIMIT: usize = 32;
+// Each structured branch needs at least IF and ENDIF in the code array.
+const BRANCH_LIMIT: usize = CODE_LIMIT / 2;
+
+#[derive(Clone, Copy, Default)]
+struct Writes {
+    temps: [u8; 4],
+    varying: [u8; 4],
+    outputs: [u8; 4],
+    coverage: bool,
+    depth: bool,
+    emitted: u32,
+}
+
+impl Writes {
+    // At a join, a component must be defined on every path. Either
+    // path may introduce variation or use the most geometry vertices.
+    fn join(self, other: Self) -> Self {
+        Self {
+            temps: core::array::from_fn(|i| self.temps[i] & other.temps[i]),
+            varying: core::array::from_fn(|i| self.varying[i] | other.varying[i]),
+            outputs: core::array::from_fn(|i| self.outputs[i] & other.outputs[i]),
+            coverage: self.coverage && other.coverage,
+            depth: self.depth && other.depth,
+            emitted: self.emitted.max(other.emitted),
+        }
+    }
+
+    fn varies(&self, source: Source, mask: u8, inputs: &Signature) -> bool {
+        let i = source.index as usize;
+        match source.kind {
+            0 => self.varying[i] & compute::components(mask, source.swizzle) != 0,
+            1 => inputs.values[i].is_some(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Branch {
+    entry: Writes,
+    then_arm: Option<Writes>,
+    outer_varying: bool,
+}
+
 // A single-sample declaration uses 1. SM 4.1 also permits 0 for a
 // Texture2DMS whose sample count is determined by the bound view.
 struct SampleCounts([u8; GRAPHICS_SLOTS]);
@@ -383,7 +428,7 @@ pub(super) struct Program {
     arrays: u128,
     counts: SampleCounts,
     literals: [Vector; 32],
-    code: [Instruction; 32],
+    code: [Instruction; CODE_LIMIT],
     length: usize,
 }
 
@@ -723,7 +768,9 @@ impl Program {
         let mut triangles = false;
         let mut strips = false;
         let mut limit = 0;
-        let mut emitted = 0;
+        let mut branches = [Branch::default(); BRANCH_LIMIT];
+        let mut nesting = 0usize;
+        let mut varying_flow = false;
         if stage != 0 {
             program.position = program
                 .outputs
@@ -746,15 +793,12 @@ impl Program {
         let mut input = [0u8; 4];
         let mut literals = 0;
         let mut output = [0u8; 4];
-        let mut written = [0u8; 4];
+        let mut writes = Writes::default();
         let mut vprim_declared = false;
         let mut coverage_declared = false;
-        let mut coverage_written = false;
         let mut depth_declared = false;
-        let mut depth_written = false;
         let required = program.outputs.masks();
         let mut temps = 0;
-        let mut initialized = [0u8; 4];
         loop {
             let token = stream.next()?;
             let n = ((token >> 24) & 0x7f) as usize;
@@ -764,7 +808,7 @@ impl Program {
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
             if flags != 0
-                && !(opcode == 13 && flags == 0x80)
+                && !(matches!(opcode, 13 | 31) && flags == 0x80)
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
                 && !(opcode == 88 && matches!(flags & 31, 4 | 9))
@@ -880,11 +924,11 @@ impl Program {
                 }
                 9 | 19 | 20 if geometry && triangles && strips && limit > 0 => {
                     if opcode != 9 {
-                        if emitted >= limit || written != required {
+                        if writes.emitted >= limit || writes.outputs != required {
                             return None;
                         }
-                        emitted += 1;
-                        written = [0; 4];
+                        writes.emitted += 1;
+                        writes.outputs = [0; 4];
                     }
                     program.code.get_mut(program.length)?.op = opcode as u8;
                     program.length += 1;
@@ -1010,35 +1054,73 @@ impl Program {
                     }
                     output[r] |= mask;
                 }
-                13 if stage == 0 => {
+                13 | 31 if opcode == 31 || stage == 0 => {
                     let instr = program.code.get_mut(program.length)?;
-                    instr.op = 13;
+                    instr.op = opcode as u8;
                     instr.test_nonzero = flags != 0;
-                    instr.src[0] = args.scalar_source(
-                        &input,
-                        &initialized[..temps],
-                        program.constants,
-                        &mut program.literals,
-                        &mut literals,
-                    )?;
-                    program.may_discard = true;
+                    instr.src[0] = if vprim_declared && args.0.len() == 4 {
+                        if args.next()? != 0xb001 {
+                            return None;
+                        }
+                        Source {
+                            kind: 7,
+                            ..Source::default()
+                        }
+                    } else {
+                        args.scalar_source(
+                            &input,
+                            &writes.temps[..temps],
+                            program.constants,
+                            &mut program.literals,
+                            &mut literals,
+                        )?
+                    };
+                    if opcode == 13 {
+                        program.may_discard = true;
+                    } else {
+                        *branches.get_mut(nesting)? = Branch {
+                            entry: writes,
+                            then_arm: None,
+                            outer_varying: varying_flow,
+                        };
+                        nesting += 1;
+                        varying_flow |= writes.varies(instr.src[0], 1, &program.inputs);
+                    }
+                    program.length += 1;
+                }
+                18 | 21 => {
+                    let index = nesting.checked_sub(1)?;
+                    let branch = &mut branches[index];
+                    if opcode == 18 {
+                        if branch.then_arm.replace(writes).is_some() {
+                            return None;
+                        }
+                        writes = branch.entry;
+                    } else {
+                        // Without ELSE the false path keeps the entry state.
+                        writes = writes.join(branch.then_arm.unwrap_or(branch.entry));
+                        varying_flow = branch.outer_varying;
+                        nesting = index;
+                    }
+                    program.code.get_mut(program.length)?.op = opcode as u8;
                     program.length += 1;
                 }
                 62 => {
-                    // RET must terminate a straight-line program.
+                    // Only a final, unconditional RET is supported.
                     // A discard-only PS can control depth and stencil
                     // without declaring any output register.
                     if n != 1
+                        || nesting != 0
                         || !stream.0.is_empty()
                         || stage == 0
                             && !program.may_discard
                             && !program.outputs.coverage
                             && !program.outputs.depth
                             && required == [0; 4]
-                        || geometry && emitted == 0
-                        || !geometry && written != required
-                        || coverage_written != program.outputs.coverage
-                        || depth_written != program.outputs.depth
+                        || geometry && writes.emitted == 0
+                        || !geometry && writes.outputs != required
+                        || writes.coverage != program.outputs.coverage
+                        || writes.depth != program.outputs.depth
                         || vertex
                             && program
                                 .inputs
@@ -1079,13 +1161,14 @@ impl Program {
                 | 85
                 | 86
                 | 111 => {
-                    if stage != 0
-                        && matches!(opcode, 11 | 12 | 29 | 49 | 59 | 60 | 69 | 70 | 73 | 74)
-                    {
+                    if stage != 0 && matches!(opcode, 11 | 12 | 59 | 60 | 69 | 70 | 73 | 74) {
                         return None;
                     }
                     if geometry
-                        && matches!(opcode, 1 | 14 | 41 | 43 | 45 | 46 | 55 | 61 | 85 | 86 | 111)
+                        && matches!(
+                            opcode,
+                            1 | 14 | 29 | 41 | 43 | 45 | 46 | 49 | 55 | 61 | 85 | 86 | 111
+                        )
                         || opcode == 111 && model != 0x41
                     {
                         return None;
@@ -1253,7 +1336,7 @@ impl Program {
                                 s.swizzle,
                             );
                             let (kind, index) = match file {
-                                0x100006 if idx < temps && initialized[idx] & used == used => {
+                                0x100006 if idx < temps && writes.temps[idx] & used == used => {
                                     (0, idx)
                                 }
                                 0x201006 if geometry && idx < 3 => {
@@ -1301,7 +1384,7 @@ impl Program {
                             if program.arrays & (1u128 << slot) != 0 {
                                 let z = compute::components(4, s.swizzle);
                                 let idx = s.index as usize;
-                                if s.kind == 0 && initialized[idx] & z != z
+                                if s.kind == 0 && writes.temps[idx] & z != z
                                     || s.kind == 1 && input[idx] & z != z
                                 {
                                     return None;
@@ -1339,17 +1422,40 @@ impl Program {
                         // all use a scalar following the two bindings.
                         instr.src[1] = args.scalar_source(
                             &input,
-                            &initialized[..temps],
+                            &writes.temps[..temps],
                             program.constants,
                             &mut program.literals,
                             &mut literals,
                         )?;
                     }
+                    // D3D11 16.8.2 forbids derivatives of a shader temporary
+                    // under varying flow, including implicit texture gradients.
+                    if varying_flow
+                        && matches!(opcode, 11 | 12 | 69 | 70 | 74)
+                        && instr.src[0].kind == 0
+                    {
+                        return None;
+                    }
                     match destination {
-                        Destination::Coverage => coverage_written = true,
-                        Destination::Depth => depth_written = true,
-                        Destination::Output => written[r] |= mask,
-                        Destination::Temp => initialized[r] |= mask,
+                        Destination::Coverage => writes.coverage = true,
+                        Destination::Depth => writes.depth = true,
+                        Destination::Output => writes.outputs[r] |= mask,
+                        Destination::Temp => {
+                            if stage == 0 {
+                                let varying = varying_flow
+                                    || instr.src[..sources]
+                                        .iter()
+                                        .any(|&s| writes.varies(s, read_mask, &program.inputs))
+                                    || matches!(opcode, 70..=72 | 74)
+                                        && writes.varies(instr.src[1], 1, &program.inputs)
+                                    || matches!(opcode, 46 | 69..=74)
+                                        && program.arrays & (1u128 << instr.resource) != 0
+                                        && writes.varies(instr.src[0], 4, &program.inputs);
+                                writes.varying[r] =
+                                    (writes.varying[r] & !mask) | if varying { mask } else { 0 };
+                            }
+                            writes.temps[r] |= mask;
+                        }
                     }
                     program.length += 1;
                 }
@@ -1407,6 +1513,8 @@ impl Program {
         self.code[..self.length]
             .iter()
             .enumerate()
+            // Only prefetch unconditional samples before the first IF.
+            .take_while(|(_, instr)| instr.op != 31)
             .filter_map(move |(pc, instr)| {
                 let uv = instr.src[0];
                 let slot = instr.resource as usize;
@@ -1654,9 +1762,27 @@ impl Program {
         let mut coverage = [u32::MAX; N];
         let mut depth = [0.; N];
         let mut discarded = [false; N];
+        let mut active = [true; N];
+        let mut parents = [[false; N]; BRANCH_LIMIT];
+        let mut nesting = 0;
         for (pc, instr) in self.code[..self.length].iter().enumerate() {
             let op = instr.op;
+            // The decoder checks nesting and allows only one ELSE per IF.
+            // Never re-read the condition after an arm may have overwritten it.
+            if op == 18 {
+                let parent = parents[nesting - 1];
+                active = core::array::from_fn(|i| parent[i] && !active[i]);
+                continue;
+            }
+            if op == 21 {
+                nesting -= 1;
+                active = parents[nesting];
+                continue;
+            }
             if matches!(op, 9 | 19 | 20) {
+                if !active[0] {
+                    continue;
+                }
                 if op != 9 {
                     emit(Some(outputs[0]));
                 }
@@ -1693,6 +1819,9 @@ impl Program {
                     _ => None,
                 };
                 for pixel in 0..N {
+                    if !active[pixel] {
+                        continue;
+                    }
                     let load = |s: Source, pre: Option<Vector>| -> Vector {
                         if let Some(v) = pre {
                             return v;
@@ -1806,11 +1935,27 @@ impl Program {
                 if s.negate { -v } else { v }
             };
 
-            if op == 13 {
-                // Discard suppresses all output, but the lane still
-                // executes so its neighbors can take derivatives.
-                for (pixel, killed) in discarded.iter_mut().enumerate() {
-                    *killed |= (read_lane(pixel, a, 0).to_bits() != 0) == instr.test_nonzero;
+            if matches!(op, 13 | 31) {
+                if op == 31 {
+                    parents[nesting] = active;
+                    nesting += 1;
+                }
+                for pixel in 0..N {
+                    if !active[pixel] {
+                        continue;
+                    }
+                    let bits = if a.kind == 7 {
+                        primitive_id
+                    } else {
+                        read_lane(pixel, a, 0).to_bits()
+                    };
+                    let pass = (bits != 0) == instr.test_nonzero;
+                    if op == 31 {
+                        active[pixel] = pass;
+                    } else {
+                        // Discarded lanes still supply derivatives after the join.
+                        discarded[pixel] |= pass;
+                    }
                 }
                 continue;
             }
@@ -1819,8 +1964,10 @@ impl Program {
                 let neighbor = if op == 11 { 1 } else { 2 };
                 let diff = vsub(read_vec(neighbor, a), read_vec(0, a));
                 let file = if to_output { &mut outputs } else { &mut temps };
-                for registers in file.iter_mut() {
-                    write_masked(&mut registers[dst_idx], diff, mask);
+                for (pixel, registers) in file.iter_mut().enumerate() {
+                    if active[pixel] {
+                        write_masked(&mut registers[dst_idx], diff, mask);
+                    }
                 }
                 continue;
             }
@@ -1834,6 +1981,9 @@ impl Program {
                 [[0.; 2]; 2]
             };
             let values: [Vector; N] = core::array::from_fn(|pixel| {
+                if !active[pixel] {
+                    return [0.; 4];
+                }
                 let read = |s, lane| read_lane(pixel, s, lane);
                 if op == 111 {
                     let size = texture(instr.resource as usize, TextureRead::Samples);
@@ -1905,8 +2055,10 @@ impl Program {
             });
             let file = if to_output { &mut outputs } else { &mut temps };
             // All sources see the previous register, including in-place swizzles.
-            for (registers, value) in file.iter_mut().zip(values) {
-                write_masked(&mut registers[dst_idx], value, mask);
+            for (pixel, (registers, value)) in file.iter_mut().zip(values).enumerate() {
+                if active[pixel] {
+                    write_masked(&mut registers[dst_idx], value, mask);
+                }
             }
         }
         ShaderOutputs {

@@ -157,6 +157,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_facing.h"
 #include "d3d11_primitive_id.h"
 #include "d3d11_depth_output.h"
+#include "d3d11_branch.h"
 #include "d3d11_discard.h"
 #include "d3d11_frequency.h"
 #include "d3d11_shadow.h"

@@ -4834,7 +4834,7 @@ targets and automatic generation of compressed mipmaps.
 The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records with
 up to four registers per file, one constant buffer at b0 per stage and
-32 straight-line instructions. Arithmetic covers MOV, ADD, MUL and MAD.
+32 instructions. Arithmetic covers MOV, ADD, MUL and MAD.
 Vertex and pixel shaders also accept DIV, ITOF, UTOF and MOVC.
 MOVC selects per component using any set bit in the condition.
 Source negation applies to MOV, ADD, MUL, MAD and the two value
@@ -4843,8 +4843,8 @@ writes. All declared components of each output must be written
 before RET. Both stages support AND, scalar-count ISHL and USHR,
 and up to 32 scalar or vector immediate operands.
 The pixel stage supports DERIV_RTX, DERIV_RTY, LD, SAMPLE, SAMPLE_L,
-SAMPLE_D and SAMPLE_B. Pixel shader LT and GE accept source negation,
-flush subnormal operands to zero and return false for unordered inputs.
+SAMPLE_D and SAMPLE_B. Vertex and pixel shader LT and GE accept source
+negation, flush subnormal operands to zero and return false for unordered inputs.
 NOT and OR operate on raw 32-bit components. The geometry stage reads
 triangles and emits triangle strips with EMIT, CUT and EMITTHENCUT. It
 requires a declared maximum of 1 to 12 vertices and complete output writes
@@ -4852,6 +4852,21 @@ before each emission. MOV accepts scalar and vector literals. Register
 indices must be immediate. Validation
 checks container bounds, declarations and operands. It does not check
 the DXBC checksum.
+
+All three stages support [nested branches](../docs/audits/d3d11.md#structured-shader-branches)
+with IF_Z or IF_NZ, an optional ELSE and a matching ENDIF. The scalar
+test examines all 32 bits of an immediate, input, initialized temporary
+or b0 component. Geometry shaders can also test SV_PrimitiveID directly.
+The instruction budget bounds nesting to 16 levels. Only a final
+unconditional RET is supported. Loops and calls remain unsupported.
+
+After ENDIF, a component counts as initialized only if both paths
+define it. This includes depth and coverage outputs. Geometry shaders
+must stay within the declared vertex count on every path. Pixels can
+take different branches and then use derivatives after ENDIF. Within
+varying branches, derivatives and implicit texture gradients cannot
+use a temporary as their source. Validation conservatively treats a
+vector result as varying if any component depends on interpolated data.
 
 Direct3D 10, 10.1 and 11 share stream output on the x64 device.
 `CreateGeometryShaderWithStreamOutput` accepts supported geometry
@@ -5087,7 +5102,7 @@ no outputs. Any matching test suppresses all color, depth, stencil and
 occlusion changes for that invocation. The lane continues executing
 to supply derivatives to adjacent pixels. At sample frequency the
 discard affects only the current sample. This supports scalar and
-vector HLSL `clip()` within the straight-line instruction subset.
+vector HLSL `clip()` within the supported instruction subset.
 
 The [SV_IsFrontFace pixel input](../docs/audits/d3d11.md#pixel-shader-facing)
 is an unsigned scalar with all bits set for a front face and zero

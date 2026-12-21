@@ -91,6 +91,8 @@ Gen6 tiles.
    cover depth-only draws, stencil updates and multisample visibility.
    [Discard checks](audits/d3d11.md#pixel-shader-discard) cover alpha
    cutouts, helper pixels, depth-only passes and sample masks.
+   [Shader branching checks](audits/d3d11.md#structured-shader-branches)
+   cover nested pixel branches, vertex colors and conditional geometry emission.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

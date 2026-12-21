@@ -268,6 +268,77 @@ float4 discardSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage, out f
     return float4(0,0,1,1);
 }
 
+float4 branchTexture(Varyings v) : SV_Target {
+    float4 color = float4(1,0,1,1);
+    [branch] if (v.color.x >= 0.1875)
+        color = cutout.SampleLevel(cutoutSampler,v.color.xy,0);
+    return color;
+}
+
+float4 branchNested(float4 p : SV_Position) : SV_Target {
+    float4 c;
+    [branch] if (p.x < 11.5) {
+        [branch] if (p.y < 11.5) c = float4(1,0,0,1);
+        else c = float4(0,1,0,1);
+    } else {
+        c = float4(0,0,1,1);
+        [branch] if (p.y >= 11.5) c = float4(1,1,0,1);
+    }
+    return c;
+}
+
+float4 branchZero() : SV_Target {
+    float4 c;
+    [branch] if (!asuint(scale.x)) c = float4(1,0,0,1);
+    else c = float4(0,0,1,1);
+    return c;
+}
+
+float4 branchGradient(float4 p : SV_Position) : SV_Target {
+    float x;
+    [branch] if (p.x < 11.5) x = 0;
+    else x = 1;
+    return float4(ddx(x),x,0,1);
+}
+
+float4 branchDepth(float4 p : SV_Position, out float z : SV_Depth) : SV_Target {
+    [branch] if (p.x < 13.5) {
+        z = 0.125;
+        clip(p.y - 11.5);
+    } else {
+        z = 0.75;
+    }
+    return float4(1,0,1,1);
+}
+
+float4 branchSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Target {
+    float4 c;
+    [branch] if (i & 1u) {
+        mask = 8;
+        c = float4(1,0,0,1);
+    } else {
+        mask = 1;
+        c = float4(0,1,0,1);
+    }
+    return c;
+}
+
+Varyings branchVertex(Vertex v) {
+    Varyings o;
+    o.position = v.position * scale + offset;
+    [branch] if (v.color.x >= 0.5) o.color = v.color.bgra;
+    else o.color = v.color;
+    return o;
+}
+
+[maxvertexcount(3)]
+void branchGeometry(triangle Varyings v[3], uint id : SV_PrimitiveID,
+                    inout TriangleStream<Varyings> stream) {
+    [branch] if (id) {
+        [unroll] for (uint i=0; i<3; ++i) stream.Append(v[i]);
+    }
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }
