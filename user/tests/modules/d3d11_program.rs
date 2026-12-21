@@ -225,6 +225,9 @@ const IO_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IO_GEOMETRY"));
 const IO_PIXEL: &[u8] = include_bytes!(env!("DEADOS_IO_PIXEL"));
 const IO_WIDE_VERTEX: &[u8] = include_bytes!(env!("DEADOS_IO_WIDE_VERTEX"));
 const IO_WIDE_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_IO_WIDE_GEOMETRY"));
+const MRT_VERTEX: &[u8] = include_bytes!(env!("DEADOS_MRT_VERTEX"));
+const MRT_PIXEL: &[u8] = include_bytes!(env!("DEADOS_MRT_PIXEL"));
+const MRT_LAST: &[u8] = include_bytes!(env!("DEADOS_MRT_LAST"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -678,16 +681,56 @@ fn shader_register_limits_apply_to_signatures_declarations_and_operands() {
     }
     let missing = change_word(IO_GEOMETRY, &[0x1020f2, 31, 0x201e46, 0, 15], 1, 30);
     assert!(Program::parse(&missing, 2).is_none());
-    // Widening the inputs must not expose unboundable color outputs.
-    let target = |r| {
-        let ps = change_word(IO_PIXEL, &[0x20, 0, 0, 3, 0, 15], 1, r);
-        let ps = change_word(&ps, &[0x20, r, 0, 3, 0, 15], 4, r);
-        let ps = change_word(&ps, &[0x1020f2, 0], 1, r);
-        let ps = change_word(&ps, &[0x102042, 0], 1, r);
-        change_word(&ps, &[0x1020b2, 0], 1, r)
-    };
-    assert!(Program::parse(&target(3), 0).is_some());
-    assert!(Program::parse(&target(4), 0).is_none());
+}
+
+#[test]
+fn eight_color_outputs_keep_separate_lanes() {
+    let vs = Program::parse_for_level(MRT_VERTEX, 1, 0xa000).unwrap();
+    let ps = Program::parse_for_level(MRT_PIXEL, 0, 0xa000).unwrap();
+    assert!(ps.inputs.links(&vs.outputs, false));
+    assert!(ps.pixel_expression(&ZERO).is_none());
+    let quad = ps.run_quad(&[ZERO; 4], &ZERO, |_, _| unreachable!());
+    for outputs in quad {
+        for i in 0..8 {
+            assert!(ps.outputs.values[i].is_some());
+            let bytes = outputs[i].map(|v| (v * 255.).round() as usize);
+            assert_eq!(bytes, [16 + i, 32 + 2 * i, 64 + 3 * i, 128 + i]);
+        }
+    }
+}
+
+#[test]
+fn sparse_last_color_output_does_not_alias_target_zero() {
+    let ps = Program::parse_for_level(MRT_LAST, 0, 0xa000).unwrap();
+    assert!(ps.outputs.values[..7].iter().all(Option::is_none));
+    assert!(ps.outputs.values[7].is_some());
+    assert!(ps.pixel_expression(&ZERO).is_none());
+    assert!(ps.affine(&[ZERO; 3], &ZERO).is_none());
+    let out = ps.run(&ZERO, &ZERO);
+    assert_eq!(out[7].map(|v| (v * 255.).round() as u8), [1, 2, 3, 4]);
+    assert_eq!(out[0], [0.; 4]);
+}
+
+#[test]
+fn color_output_signatures_and_writes_stop_at_slot_seven() {
+    let signature = &[0x20, 7, 0, 3, 7, 15];
+    let decl = &[0x3000065, 0x1020f2, 7];
+    let write = &[0x8000036, 0x1020f2, 7];
+    // Move the entire signature, declaration and write one past the limit.
+    let past = change_word(MRT_LAST, signature, 1, 8);
+    let past = change_word(&past, &[0x20, 8, 0, 3, 7, 15], 4, 8);
+    let past = change_word(&past, decl, 2, 8);
+    let past = change_word(&past, write, 2, 8);
+    for invalid in [
+        past,
+        change_word(MRT_LAST, signature, 1, 6),
+        change_word(MRT_LAST, decl, 2, 8),
+        change_word(MRT_LAST, write, 2, 8),
+        change_word(MRT_PIXEL, write, 2, 6),        // missing o7
+        change_word(MRT_PIXEL, write, 1, 0x102072), // missing o7.w
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
 }
 
 #[test]

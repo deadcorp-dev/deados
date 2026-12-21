@@ -1890,3 +1890,18 @@ float4 ioPixel(IoWide v) : SV_Target {
     float blue=v.data[0].x+v.data[14].y+v.data[28].z+v.screen.x+v.tag.w;
     return float4(0,0,blue/255,1);
 }
+
+// A full-screen strip with a distinct byte pattern in each render target.
+float4 mrtVertex(uint id : SV_VertexID) : SV_Position {
+    float2 uv=float2(id&1,id>>1);
+    return float4(uv*float2(2,-2)+float2(-1,1),0,1);
+}
+
+void mrtPixel(out float4 targets[8] : SV_Target0) {
+    [unroll] for (int i=0;i<8;++i)
+        targets[i]=float4(16+i,32+2*i,64+3*i,128+i)/255;
+}
+
+float4 mrtLast() : SV_Target7 {
+    return float4(1,2,3,4)/255;
+}

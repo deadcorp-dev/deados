@@ -86,14 +86,15 @@ pub(super) struct TargetBlend {
 pub(in crate::dxgi::d3d11) struct BlendDesc {
     coverage: i32,
     independent: i32,
-    targets: [TargetBlend; 8],
+    targets: [TargetBlend; RENDER_TARGETS],
 }
 const _: () = {
     assert!(size_of::<SamplerDesc>() == 52 && core::mem::offset_of!(SamplerDesc, border) == 28);
     assert!(
         size_of::<DepthStateDesc>() == 52 && core::mem::offset_of!(DepthStateDesc, front) == 20
     );
-    assert!(size_of::<BlendDesc>() == 264 && core::mem::offset_of!(TargetBlend, mask) == 28);
+    assert!(size_of::<BlendDesc>() == 264 && core::mem::offset_of!(BlendDesc, targets) == 8);
+    assert!(size_of::<TargetBlend>() == 32 && core::mem::offset_of!(TargetBlend, mask) == 28);
 };
 
 #[derive(PartialEq)]
@@ -367,7 +368,11 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_blend(
         let Some(s) = desc.as_ref() else {
             return ARG;
         };
-        let n = if s.independent != 0 { 8 } else { 1 };
+        let n = if s.independent != 0 {
+            RENDER_TARGETS
+        } else {
+            1
+        };
         for t in &s.targets[..n] {
             if t.mask > 15 {
                 return ARG;
@@ -392,14 +397,14 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_blend(
 #[derive(Clone, Copy)]
 pub(in crate::dxgi::d3d11) struct Blend10 {
     coverage: i32,
-    enable: [i32; 8],
+    enable: [i32; RENDER_TARGETS],
     src: u32,
     dst: u32,
     op: u32,
     src_alpha: u32,
     dst_alpha: u32,
     alpha_op: u32,
-    masks: [u8; 8],
+    masks: [u8; RENDER_TARGETS],
 }
 const _: () = assert!(size_of::<Blend10>() == 68 && core::mem::offset_of!(Blend10, masks) == 60);
 
@@ -409,7 +414,7 @@ impl From<BlendDesc> for Blend10 {
         let records = if desc.independent != 0 {
             desc.targets
         } else {
-            [t; 8]
+            [t; RENDER_TARGETS]
         };
         Self {
             coverage: desc.coverage,

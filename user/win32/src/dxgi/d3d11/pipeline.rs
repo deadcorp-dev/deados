@@ -1,5 +1,7 @@
 //! Immediate context bindings. Applications serialize context commands.
-use super::program::{CBUFFERS, Compute, INPUTS, IO_REGISTERS, Program, ShaderError, Signature};
+use super::program::{
+    CBUFFERS, Compute, INPUTS, IO_REGISTERS, Program, RENDER_TARGETS, ShaderError, Signature,
+};
 use super::*;
 mod address;
 mod dispatch;
@@ -139,7 +141,7 @@ pub(super) struct Pipeline {
     rasterizer: Slot<State>,
     viewports: Bindings<Viewport>,
     scissors: Bindings<crate::Rect>,
-    targets: [Slot<View>; 4],
+    targets: [Slot<View>; RENDER_TARGETS],
     depth: Slot<View>,
     ps_srv: GraphicsViews,
     // Use the same DXBC stage indices as shaders, including CS at 5.
@@ -622,7 +624,7 @@ pub(super) unsafe extern "system" fn set_targets(
 ) {
     unsafe {
         let n = count as usize;
-        let mut next = [ptr::null_mut(); 4];
+        let mut next = [ptr::null_mut(); RENDER_TARGETS];
         if n > next.len() || !valid_view(ctx, depth, 64) || n > 0 && targets.is_null() {
             return fault(ctx);
         }
@@ -666,7 +668,7 @@ pub(super) unsafe extern "system" fn set_targets(
             }
         }
         // Retain every new slot before dropping old ones, including swaps.
-        let mut bound: [Slot<View>; 4] = Default::default();
+        let mut bound: [Slot<View>; RENDER_TARGETS] = Default::default();
         for (slot, v) in bound.iter_mut().zip(next) {
             slot.set(v);
         }
@@ -681,18 +683,14 @@ pub(super) unsafe extern "system" fn get_targets(
     depth: *mut *mut View,
 ) {
     unsafe {
-        if count > 8 {
+        if count as usize > RENDER_TARGETS {
             return fault(ctx);
         }
         let s = &(*ctx).state;
         s.depth.get(depth);
         if !out.is_null() {
-            for i in 0..count as usize {
-                if let Some(slot) = s.targets.get(i) {
-                    slot.get(out.add(i));
-                } else {
-                    out.add(i).write(ptr::null_mut());
-                }
+            for (i, slot) in s.targets[..count as usize].iter().enumerate() {
+                slot.get(out.add(i));
             }
         }
     }

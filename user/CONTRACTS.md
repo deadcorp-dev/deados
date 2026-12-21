@@ -4911,7 +4911,7 @@ The [graphics register limits](../docs/audits/d3d11.md#graphics-input-and-output
 depend on the shader model. Vertex inputs, vertex outputs and geometry
 inputs each have 16 registers in SM4.0 and 32 in SM4.1. Geometry
 outputs and pixel inputs have 32 in both models. Pixel shaders can
-write four color registers and depth. SM4.1 also supports coverage.
+write eight color registers and depth. SM4.1 also supports coverage.
 Each stage has
 [32 temporary registers](../docs/audits/d3d11.md#larger-graphics-programs).
 The decoder accepts up to 4,096 executable instructions per stage,
@@ -5266,8 +5266,9 @@ Default-usage arrays accept render-target or depth-stencil views selecting
 one mip and a contiguous range of slices. The default view of a typed
 texture selects mip zero and every slice. ClearRenderTargetView and
 ClearDepthStencilView clear all selected slices. Simultaneous targets
-must match in width, height and visible slice count. Multiple outputs
-may use the same resource when their subresources are disjoint.
+must match in width, height, visible slice count, sample count and
+sample quality. Multiple outputs may use the same resource when their
+subresources are disjoint.
 
 The geometry shader can select a [render target array slice](../docs/audits/d3d11.md#render-target-array-index)
 per primitive with SV_RenderTargetArrayIndex. The leading vertex selects
@@ -5431,11 +5432,12 @@ index with constant interpolation. The viewport and render target
 indices may occupy separate components of one register. Stream output
 addresses each scalar by semantic and component zero.
 
-The device supports homogeneous clipping, perspective interpolation
-and up to four matching color targets with
-shared or independent blend settings and channel masks. Bindings preserve
-the objects until replaced, cleared or released with the device. Getter
-coverage is partial.
+The device supports homogeneous clipping and perspective interpolation.
+The output merger accepts [eight simultaneous render targets](../docs/audits/d3d11.md#eight-simultaneous-render-targets).
+SV_Target0 through SV_Target7 select the corresponding slots. Any slot
+can be null. OMSetRenderTargets replaces all slots and clears conflicting
+shader resource views. OMGetRenderTargets returns a caller-owned reference
+for each non-null view it retrieves.
 
 The pixel stage samples multiple uncompressed or BC1 through BC3 Texture2D views
 with normalized coordinates. PSSetShaderResources and PSGetShaderResources
@@ -5490,8 +5492,9 @@ path preserves references outside the normalized range.
 The output merger supports one matching D32_FLOAT or D24_UNORM_S8_UINT
 buffer, independent depth and stencil clears, masked two-sided stencil
 operations, depth comparisons, optional depth writes, sample masks
-and channel write masks. The two color targets can use independent
-blend settings and write masks. Additive blend equations support zero, one,
+and channel write masks. Each color slot has its own blend enable and
+write mask. D3D10 shares factors across slots. D3D10.1 and D3D11 also
+support independent factors. Additive blend equations support zero, one,
 source and destination alpha, constant factors and their inverses.
 The device reuses identical live state descriptors per device.
 

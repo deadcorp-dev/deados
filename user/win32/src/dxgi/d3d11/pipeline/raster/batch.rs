@@ -217,6 +217,9 @@ impl Batch {
                 return None;
             };
             let rules = s.rasterizer.rasterizer();
+            // accepts() restricts batches to one color view in slot zero.
+            let mut targets = Targets::default();
+            targets[0] = Some((desc, pixels));
             Raster {
                 batch: None,
                 pattern: &[[0, 0]],
@@ -226,7 +229,8 @@ impl Batch {
                 ps: Some(ps),
                 pc: constants(&s.constants[0], ps)?,
                 desc,
-                targets: [Some((desc, pixels)), None, None, None],
+                targets,
+                active_targets: 1,
                 viewport: s.viewports.selected(0)?,
                 rules,
                 scissor: rules.bounds(&s.scissors, 0, desc),

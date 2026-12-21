@@ -208,10 +208,10 @@ fn dimensions(size: Vector, mode: u8) -> Vector {
 }
 
 // VS input/output and GS input expand from 16 to 32 at SM4.1. GS output
-// and PS input already have 32 registers at SM4.0. Color output remains
-// bounded by the number of render targets the merger can bind.
+// and PS input already have 32 registers at SM4.0. Each pixel color
+// register maps directly to the same output-merger slot in both models.
 pub(super) const IO_REGISTERS: usize = 32;
-const COLOR_REGISTERS: usize = 4;
+pub(super) const RENDER_TARGETS: usize = 8;
 pub(super) type Registers = [Vector; IO_REGISTERS];
 pub(super) const ZERO: Registers = [[0.; 4]; IO_REGISTERS];
 
@@ -631,7 +631,7 @@ fn signature(
     error: &mut ShaderError,
 ) -> Option<Signature> {
     let limit = match (stage, input, model) {
-        (0, false, _) => COLOR_REGISTERS,
+        (0, false, _) => RENDER_TARGETS,
         (1, _, 0x40) | (2, true, 0x40) => 16,
         _ => IO_REGISTERS,
     };

@@ -241,7 +241,7 @@ pub(super) unsafe fn draw(
         // supplies its own first slice and stride. Borrow only that mip of
         // one slice, since other mips may be bound for reading.
         let bind_layer = |slice| {
-            let mut targets: [Option<(TextureDesc, &mut [u32])>; 4] = Default::default();
+            let mut targets = Targets::default();
             let mut shape = None;
             for (slot, bound) in targets.iter_mut().zip(&s.targets) {
                 if let Some(view) = bound.0.as_ref() {
@@ -315,6 +315,16 @@ pub(super) unsafe fn draw(
                 }
             }
             let (desc, targets, depth) = bind_layer(active_slice)?;
+            // A shader may write only o7, and any subset of views may be
+            // bound. Changing the array slice leaves this intersection intact.
+            let mut active_targets = 0;
+            if let Some(ps) = ps {
+                for (i, target) in targets.iter().enumerate() {
+                    if target.is_some() && ps.outputs.values[i].is_some() {
+                        active_targets |= 1 << i;
+                    }
+                }
+            }
             let rules = s.rasterizer.rasterizer();
             // FL 10.0 can disable triangle multisampling. At FL 10.1
             // the line mode no longer changes triangle coverage.
@@ -337,6 +347,7 @@ pub(super) unsafe fn draw(
                 pc,
                 desc,
                 targets,
+                active_targets,
                 viewport,
                 rules,
                 scissor: rules.bounds(&s.scissors, 0, desc),
@@ -493,6 +504,8 @@ pub(super) unsafe fn draw(
     Some(())
 }
 
+type Targets<'a> = [Option<(TextureDesc, &'a mut [u32])>; RENDER_TARGETS];
+
 struct Raster<'a> {
     batch: Option<&'a mut Batch>,
     pattern: &'static [Point],
@@ -502,7 +515,8 @@ struct Raster<'a> {
     ps: Option<&'a Program>,
     pc: ConstantBuffers<'a>,
     desc: TextureDesc,
-    targets: [Option<(TextureDesc, &'a mut [u32])>; 4],
+    targets: Targets<'a>,
+    active_targets: u32,
     viewport: Viewport,
     rules: RasterizerDesc,
     scissor: crate::Rect,
@@ -1001,10 +1015,8 @@ impl Raster<'_> {
                 let depth = ps.outputs.depth.then_some(results.depth[lane]);
                 self.finish_coverage(lane, &mut hit, alpha, mask, depth);
             }
-            for (i, slot) in self.targets.iter_mut().enumerate() {
-                if let Some((target, pixels)) = slot
-                    && ps.outputs.values[i].is_some()
-                {
+            for i in active_registers(self.active_targets) {
+                if let Some((target, pixels)) = &mut self.targets[i] {
                     let mut color = colors[i];
                     color[3] *= hit.alpha;
                     let mut mask = hit.mask;
