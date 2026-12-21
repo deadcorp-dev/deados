@@ -7,6 +7,10 @@ use crate::graphics::{
     surface::{Format, Layout},
 };
 
+pub mod vga;
+
+use deados_abi::VgaStatus;
+
 pub const PANEL: (u32, u32) = (1366, 768);
 const STRIDE: u32 = (PANEL.0 * 4 + 63) & !63;
 pub const BYTES: u64 = STRIDE as u64 * PANEL.1 as u64;
@@ -125,6 +129,7 @@ pub struct Panel<R> {
     stolen: u32,
     timeout: u64,
     confirmed: Option<Image>,
+    mirror: vga::Mirror,
     // Register, original full dword and period, only for our own blank.
     dimmed: Option<(u32, u32, u32)>,
 }
@@ -167,6 +172,7 @@ impl<R: Registers> Panel<R> {
             stolen,
             timeout: hz / 20,
             confirmed: Some(saved),
+            mirror: vga::Mirror::default(),
             dimmed: None,
         };
         panel.validate()?;
@@ -311,7 +317,15 @@ impl<R: Registers> Panel<R> {
 }
 
 impl<R: Registers> Miniport for Panel<R> {
+    fn mirror(&mut self, enable: Option<bool>) -> VgaStatus {
+        self.project(enable)
+    }
+
     fn set_blank(&mut self, blank: bool) -> Option<bool> {
+        // Do not leave an external copy visible while the laptop is asleep.
+        if blank && self.project(Some(false)) == VgaStatus::StopFailed {
+            return Some(false);
+        }
         if !blank && self.dimmed.is_none() {
             return Some(true);
         }
@@ -395,6 +409,11 @@ impl<R: Registers> Miniport for Panel<R> {
         }
     }
     fn program(&mut self, mode: Layout) -> bool {
+        // Both readers must agree on pitch. A rejected switch can still
+        // re-confirm the previous mode without changing either pipe.
+        if self.mirror.owns_pipe() {
+            return mode == self.boot && self.matches(self.saved) && !self.fault();
+        }
         if mode == self.boot {
             return self.apply(self.saved);
         }

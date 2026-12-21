@@ -649,6 +649,23 @@ and [application rendering](#experimental-gen6-application-rendering).
 Select either Start entry and choose 1366 by 768 in Display Properties.
 **Basic display** skips the Intel probe.
 
+**Experimental EliteBook VGA mirroring** uses the 8460p's analog port.
+Connect a powered monitor, apply **1024 by 768** in Display Properties,
+then press **Win+P** or click **Settings > VGA (Win+P)**. Repeat to stop.
+The button appears on the supported Intel boot configuration. The
+shortcut explains when the adapter or boot mode is unsupported.
+
+The driver requires GPU revision 09, QM67, LVDS on pipe A with the
+1024 by 768 firmware surface at a 4096-byte pitch, an active non-spread
+reference and an unused second display path. It reads the monitor's base
+EDID on each start and requires analog separate sync and an established
+or standard timing for 1024 by 768 at 60 Hz. Both screens share one
+desktop. Stop mirroring before changing to the native panel resolution
+or exchanging monitors. Blanking or sleep ends mirroring. Use Win+P
+again after wake. There is no automatic cable detection, extended
+desktop or digital output support. Physical VGA output still needs
+[verification on a monitor](audits/intel-display.md#elitebook-vga-mirroring).
+
 On the EliteBook, use **Fn+F9** to dim and **Fn+F10** to brighten.
 **Win+F9** and **Win+F10** also work from an external keyboard.
 **Display Properties > Settings** shows the current level and **Dimmer**

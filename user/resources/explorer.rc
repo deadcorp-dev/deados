@@ -74,6 +74,7 @@ BEGIN
     GROUPBOX "Screen resolution", 122, 13, 145, 133, 55
     GROUPBOX "Colors", 125, 153, 145, 90, 55
     CONTROL "", 128, "Static", 0x40000080, 13, 210, 77, 11
+    PUSHBUTTON "&VGA (Win+P)", 133, 7, 232, 78, 14
     PUSHBUTTON "&Dimmer", 131, 92, 207, 42, 14
     PUSHBUTTON "&Brighter", 132, 138, 207, 42, 14
     PUSHBUTTON "Advanced...", 127, 187, 207, 56, 14, 0x08000000

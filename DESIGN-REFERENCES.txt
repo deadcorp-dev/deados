@@ -454,6 +454,17 @@ https://cdrdv2-public.intel.com/690991/snb-ihd-os-vol3-part3b-register-offsets.p
 Host bridge GGC, BDSM, BGSM and TOLUD, graphics GTTMMADR and GMADR
 https://www.intel.co.id/content/dam/www/public/us/en/documents/datasheets/2nd-gen-core-family-mobile-vol-2-datasheet.pdf
 
+Sandy Bridge VGA mirror on Cougar Point
+Intel PRM above, Vol 3 part 2 section 1.1.2 and pipe B registers,
+part 3 GMBUS, clock routing, DAC, transcoder and FDI receiver registers
+Intel FDI transmitter field declarations and SNB B-stepping encodings
+(MIT, Copyright 2023 Intel Corporation, hardware constants only)
+https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/display/intel_fdi_regs.h.html
+VESA E-EDID A1, analog input, established and standard timing fields
+https://glenwing.github.io/docs/VESA-EEDID-A1.pdf
+VESA DMT 1.12, ID 10h, 1024 x 768 at 60 Hz
+https://glenwing.github.io/docs/VESA-DMT-1.12.pdf#page=30
+
 Sandy Bridge BLT engine, 2011 Intel Core Graphics PRM Vol 1 Part 5
 SRC_COPY_BLT pp. 32-33, BR11, BR13 and BR14, BCS_HWS_PGA p. 90,
 BCS_MI_MODE pp. 93-94, BCS_RINGBUF pp. 101-104, MI commands pp. 115-123

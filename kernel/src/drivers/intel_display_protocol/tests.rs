@@ -1,3 +1,5 @@
+mod vga;
+
 use super::*;
 use crate::graphics::adapter::Head;
 use core::cell::Cell;

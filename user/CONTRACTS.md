@@ -3633,6 +3633,12 @@ brightness keys adjust the active backlight immediately, independently
 of Apply and Cancel. The registered shell uses a private desktop service
 to read and step the level. It hides the controls when no level is available.
 
+Win+P and the VGA button in Settings use the registered shell's private
+desktop service to query, start or stop [EliteBook VGA mirroring](../docs/HARDWARE.md#desktop-display).
+The change takes effect immediately and ends on display blanking.
+The second output reads the same surface and adds no logical monitor.
+A mode switch that needs a different physical stride fails while mirroring.
+
 USER32 enumerates the single active adapter and monitor with
 EnumDisplayDevicesW (flags zero). EnumDisplayMonitors supports a null
 device context, optional clipping and early callback termination.

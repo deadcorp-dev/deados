@@ -100,6 +100,7 @@ pub unsafe extern "system" fn SHDesktopService(
         | deados_bindings::shell32::HOST_DESKTOP
         | deados_bindings::shell32::HOST_USB_DRIVES
         | deados_bindings::shell32::HOST_BRIGHTNESS
+        | deados_bindings::shell32::HOST_VGA
         | deados_bindings::shell32::HOST_SLEEP
         | deados_bindings::shell32::HOST_BLUETOOTH
         | deados_bindings::shell32::HOST_CAMERA

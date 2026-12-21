@@ -8,7 +8,7 @@ use super::{
 use deados_bootinfo::{BootInfo, Framebuffer};
 use deados_kernel::{
     drivers::intel_display_protocol::{
-        BYTES, Inspection, PANEL, Panel, Registers, graphics_base, inspect,
+        BYTES, Inspection, PANEL, Panel, Registers, graphics_base, inspect, vga,
     },
     graphics::surface::{Format, Layout},
 };
@@ -19,6 +19,7 @@ pub(crate) struct Candidate {
     pub(crate) pci: Record,
     pub(crate) base: u64,
     pub(crate) stolen: u32,
+    vga: bool,
 }
 
 impl Candidate {
@@ -98,7 +99,16 @@ impl Candidate {
         {
             return Err("reserved graphics memory overlaps boot data");
         }
-        Ok(Self { pci, base, stolen })
+        let vga = pci.revision == 9
+            && inventory
+                .find(0x8086, 0x1c4f, 0x0601)
+                .is_some_and(|lpc| onboard(lpc, 31));
+        Ok(Self {
+            pci,
+            base,
+            stolen,
+            vga,
+        })
     }
 
     /// SAFETY: the boot lane has reserved the GTTMMADR and front buffer
@@ -116,8 +126,12 @@ impl Candidate {
         let address = regs.virtual_start();
         let regs = Io(regs);
         *inspection = Some(inspect(&regs, self.stolen));
-        Panel::probe(regs, layout, self.stolen, Clock::calibrate_tsc()?)
-            .map(|panel| (panel, address))
+        Panel::probe(regs, layout, self.stolen, Clock::calibrate_tsc()?).map(|mut panel| {
+            if self.vga {
+                panel.allow_vga();
+            }
+            (panel, address)
+        })
     }
 }
 
@@ -133,23 +147,25 @@ impl Registers for Io {
         }
     }
     fn write(&mut self, reg: u32, value: u32) {
-        // SAFETY: the five double-buffered fields on either pipe and the
-        // active backlight duty register. Never retime or power-cycle LVDS.
-        assert!(matches!(
-            reg,
-            0x6001c
-                | 0x6101c
-                | 0x70188
-                | 0x71188
-                | 0x7019c
-                | 0x7119c
-                | 0x68070
-                | 0x68870
-                | 0x68074
-                | 0x68874
-                | 0x48254
-                | 0xc8254
-        ));
+        // SAFETY: restrict writes to panel fitting and duty, plus the
+        // dedicated VGA path. Never retime or power-cycle LVDS.
+        assert!(
+            matches!(
+                reg,
+                0x6001c
+                    | 0x6101c
+                    | 0x70188
+                    | 0x71188
+                    | 0x7019c
+                    | 0x7119c
+                    | 0x68070
+                    | 0x68870
+                    | 0x68074
+                    | 0x68874
+                    | 0x48254
+                    | 0xc8254
+            ) || vga::writable(reg)
+        );
         unsafe {
             self.0
                 .write32(u64::from(reg), value)

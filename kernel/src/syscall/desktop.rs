@@ -1240,6 +1240,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     _ => return Err(()),
                 }
             }
+            abi::SHELL_VGA if c == 0 => {
+                world.gui.shell_count(owner).map_err(|_| ())?;
+                let enable = match b {
+                    0 => None,
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => return Err(()),
+                };
+                world.display.mirror(enable) as u64
+            }
             abi::SHELL_BRIGHTNESS if c == 0 => {
                 world.gui.shell_count(owner).map_err(|_| ())?;
                 let brighter = match b {

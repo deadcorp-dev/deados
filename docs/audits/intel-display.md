@@ -140,3 +140,36 @@ Check the initial level, both keys and both buttons, then switch
 resolution and repeat. Check that the panel stays lit at minimum and
 that Basic display omits brightness controls. Gentoo's active PWM
 configuration may differ from the one left by firmware.
+
+## EliteBook VGA mirroring
+
+On 2026-12-21 Gentoo on the 8460p reported the internal LVDS panel
+connected and VGA disconnected. No monitor was available. No display
+registers were programmed on that machine during this check.
+
+The x64 MSVC workspace library run passed 877 tests with 15 ignored.
+Five Intel VGA model tests cover GMBUS ownership, timeout, NAK, invalid
+EDID and unsuitable inputs, route conflicts, shared scanout, refused
+stride changes, stale or missing training events, ignored writes,
+stopped scanlines, rollback, cleanup retry, blanking and shutdown.
+The model supplies register responses. It cannot establish physical
+clock stability, DAC routing or image quality.
+
+The isolated test build used the earlier 118e7564 tree with the laptop
+changes overlaid through the Wi-Fi recovery work and this VGA change,
+excluding concurrent D3D11 work. The release kernel, Explorer and
+shared runtimes built and the PE checks passed. QEMU/KVM used Standard
+VGA at 1024 by 768. Win+P displayed the unavailable message and Enter
+dismissed it. A separate disposable build substituted the display
+service results for the user interface test. Win+P reported no monitor,
+then mirroring on, then off. Clicking VGA in Settings reported on again.
+The service substitution is absent from the private DeadOS-VGA.iso
+(SHA-256 41461633cb015749828eb484ace38729feaca5e2b9096c89a041faf0e2e20436).
+
+For physical verification, start DeadOS with only LVDS active, select
+1024 by 768 and try Win+P without a cable. Connect an analog monitor
+advertising the supported timing, repeat and compare moving windows,
+pointer and colors on both screens. Check that Win+P stops the signal,
+that blanking stops it and that 1366 by 768 works again after shutdown
+of the VGA path. Check an unsupported monitor for refusal without a
+change on the panel.

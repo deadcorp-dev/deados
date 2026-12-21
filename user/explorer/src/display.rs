@@ -23,6 +23,7 @@ const ADVANCED: i32 = 127;
 const BRIGHTNESS: i32 = 128;
 const DIMMER: i32 = 131;
 const BRIGHTER: i32 = 132;
+const VGA: i32 = 133;
 const APPLY: i32 = 130;
 const BACKGROUND: [i32; 7] = [101, 102, 103, 104, 105, 106, 107];
 const SCREENSAVER: [i32; 1] = [110];
@@ -43,6 +44,44 @@ struct State {
     dirty: bool,
     busy: bool,
     brightness: Option<u8>,
+}
+
+fn projection(command: usize) -> usize {
+    unsafe { shell32::SHDesktopService(shell32::HOST_VGA, command, 0) }
+}
+
+pub fn project(w: Handle) {
+    use deados_abi::VgaStatus::*;
+    let status = match projection(0) {
+        n if n == Off as usize => projection(2),
+        n if n == Mirroring as usize || n == StopFailed as usize => projection(1),
+        n => n,
+    };
+    let description = match status {
+        n if n == Mirroring as usize => "VGA mirroring is on at 1024 x 768. Press Win+P to stop.",
+        n if n == Off as usize => "VGA mirroring is off.",
+        n if n == NoMonitor as usize => {
+            "No VGA monitor responded. Connect a powered monitor and try again."
+        }
+        n if n == UnsupportedTiming as usize => {
+            "The monitor does not advertise analog 1024 x 768 at 60 Hz."
+        }
+        n if n == WrongMode as usize => {
+            "Apply 1024 x 768 in Display Properties before turning on VGA mirroring."
+        }
+        n if n == ReadFailed as usize => {
+            "Could not read the VGA monitor information. Check the cable and try again."
+        }
+        n if n == Busy as usize => "The second display path is in use or unavailable.",
+        n if n == LinkFailed as usize => {
+            "Could not start the VGA signal. The laptop display is still selected."
+        }
+        n if n == StopFailed as usize => "Could not confirm VGA shutdown. Press Win+P to retry.",
+        _ => "VGA mirroring is unavailable with this display adapter or boot mode.",
+    };
+    unsafe {
+        MessageBoxW(w, wide(description).as_ptr(), wide("Project").as_ptr(), 0);
+    }
 }
 
 pub fn brightness(step: Option<bool>) -> Option<u8> {
@@ -148,6 +187,8 @@ unsafe fn show_page(w: Handle, page: usize) {
                 ShowWindow(GetDlgItem(w, id), if i == page { 5 } else { 0 });
             }
         }
+        let available = page == 3 && projection(0) != deados_abi::VgaStatus::Unavailable as usize;
+        ShowWindow(GetDlgItem(w, VGA), if available { 5 } else { 0 });
         InvalidateRect(w, null(), 1);
     }
 }
@@ -623,6 +664,12 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 let id = wp as u16 as i32;
                 let code = (wp >> 16) as u16;
                 match id {
+                    VGA if code == 0 && (*raw).page == 3 => {
+                        (*raw).busy = true;
+                        project(w);
+                        (*raw).busy = false;
+                        return 1;
+                    }
                     DIMMER | BRIGHTER if code == 0 && (*raw).page == 3 => {
                         // Like the hardware keys, these take effect immediately.
                         // They are independent of pending resolution changes.

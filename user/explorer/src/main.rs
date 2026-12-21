@@ -241,6 +241,10 @@ unsafe extern "system" fn taskbar(
                 InvalidateRect(window, core::ptr::null(), 0);
                 0
             }
+            0x312 if wparam == 11 => {
+                display::project(window);
+                0
+            }
             0x312 if (6..=8).contains(&wparam) => {
                 speaker::hotkey(window, wparam);
                 0
@@ -503,6 +507,7 @@ pub extern "system" fn start() -> ! {
         RegisterHotKey(window, 3, 0x4008, 68); // Win+D
         RegisterHotKey(window, 4, 0x4008, 66); // Win+B
         RegisterHotKey(window, 5, 0x4008, 69); // Win+E
+        RegisterHotKey(window, 11, 0x4008, 80); // Win+P
         if speaker::state() != 0 {
             RegisterHotKey(window, 6, 0x4000, 0xad); // Mute, no repeat
             RegisterHotKey(window, 7, 0, 0xae); // Volume down
