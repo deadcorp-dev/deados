@@ -210,6 +210,9 @@ const WIDE_VERTEX: &[u8] = include_bytes!(env!("DEADOS_WIDE_VERTEX"));
 const WIDE_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_WIDE_GEOMETRY"));
 const WIDE_PIXEL: &[u8] = include_bytes!(env!("DEADOS_WIDE_PIXEL"));
 const WIDE_LOOP: &[u8] = include_bytes!(env!("DEADOS_WIDE_LOOP"));
+const CBG_VERTEX: &[u8] = include_bytes!(env!("DEADOS_CBG_VERTEX"));
+const CBG_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_CBG_GEOMETRY"));
+const CBG_PIXEL: &[u8] = include_bytes!(env!("DEADOS_CBG_PIXEL"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
@@ -520,6 +523,9 @@ fn validate_container_and_stage() {
         (FLAT_PIXEL, 0),
         (FLAT_MIXED, 0),
         (FLAT_SAMPLE, 0),
+        (CBG_VERTEX, 1),
+        (CBG_GEOMETRY, 2),
+        (CBG_PIXEL, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -542,6 +548,118 @@ fn validate_container_and_stage() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn graphics_constant_buffers_link_at_feature_level_10() {
+    let vs = Program::parse_for_level(CBG_VERTEX, 1, 0xa000).unwrap();
+    let gs = Program::parse_for_level(CBG_GEOMETRY, 2, 0xa000).unwrap();
+    let ps = Program::parse_for_level(CBG_PIXEL, 0, 0xa000).unwrap();
+    assert!(gs.inputs.links(&vs.outputs, false));
+    assert!(ps.inputs.links(&gs.outputs, true));
+}
+
+#[test]
+fn graphics_constants_validate_each_declaration_and_read() {
+    let decl = [0x04000059, 0x208e46, 13, 4096];
+    let last = [0x20801a, 13, 4095];
+    let predicate = [0x20802a, 7, 8];
+    assert!(Program::parse(CBG_PIXEL, 0).is_some());
+    let unknown = change_word(CBG_PIXEL, &decl, 3, 0);
+    assert!(Program::parse(&unknown, 0).is_some());
+    for invalid in [
+        change_word(&unknown, &last, 2, 4096),
+        change_word(&unknown, &[0x04000059, 0x208e46, 7, 9], 2, 13),
+        change_word(CBG_PIXEL, &decl, 2, 12), // duplicate
+        change_word(CBG_PIXEL, &decl, 2, 14),
+        change_word(CBG_PIXEL, &decl, 3, 4097),
+        change_word(CBG_PIXEL, &decl, 3, 4095),
+        change_word(CBG_PIXEL, &last, 1, 11),
+        change_word(CBG_PIXEL, &last, 1, u32::MAX),
+        change_word(CBG_PIXEL, &last, 2, 4096),
+        change_word(CBG_PIXEL, &last, 2, u32::MAX),
+        change_word(CBG_PIXEL, &predicate, 1, 6),
+        change_word(CBG_PIXEL, &predicate, 2, 9),
+        omit(CBG_PIXEL, &decl),
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+}
+
+#[test]
+fn graphics_constants_preserve_partial_bindings_and_scalar_predicates() {
+    let shader = Program::parse(CBG_PIXEL, 0).unwrap();
+    let mut constants = program::ConstantBuffers::default();
+    let mut input = ZERO;
+    input[1][2] = 3.;
+    let check = |cb: &program::ConstantBuffers<'_>, expected: f32| {
+        let color = shader.run(&input, cb)[0];
+        assert!((color[2] * 255. - expected).abs() < 0.00002);
+    };
+    let mut gate = [[0.; 4]; 9];
+    gate[8][2] = f32::from_bits(1);
+    let mut local = [[0.; 4]; 5];
+    local[4][0] = 11.;
+    let mut last = vec![[0.; 4]; 4096];
+    last[0][2] = 13.;
+    last[4095][1] = 19.;
+    check(&constants, 3.);
+    constants[7] = &gate;
+    constants[12] = &local;
+    constants[13] = &last;
+    check(&constants, 147.);
+    constants[13] = &last[..1];
+    check(&constants, 128.);
+    constants[7] = &gate[..8];
+    check(&constants, 27.);
+    constants[12] = &local[..4];
+    check(&constants, 16.);
+}
+
+#[test]
+fn graphics_fast_paths_and_texture_bias_read_the_last_constant() {
+    // Relocate these single-constant shaders from b0[0] to b13[4095].
+    let relocate = |blob: &[u8], operand| {
+        let blob = change_word(blob, &[0x04000059, 0x208e46, 0, 1], 2, 13);
+        let blob = change_word(&blob, &[0x04000059, 0x208e46, 13, 1], 3, 4096);
+        let blob = change_word(&blob, &[operand, 0, 0], 1, 13);
+        let blob = change_word(&blob, &[operand, 13, 0], 2, 4095);
+        Program::parse(&blob, 0).unwrap()
+    };
+    let pixel = relocate(PS, 0x208e46);
+    let texture = relocate(TEX, 0x208e46);
+    let biased = relocate(BIASED, 0x20800a);
+    let mut v = ZERO;
+    v[1] = [0.25, 0.5, 0.75, 1.];
+    let mut data = vec![[0.; 4]; 4096];
+    for tint in [[1.; 4], [0.5, 2., 1., 1.]] {
+        data[4095] = tint;
+        let mut constants = program::ConstantBuffers::default();
+        constants[13] = &data;
+        let colors = pixel.affine(&[v; 3], &constants).unwrap();
+        assert_eq!(colors, [pixel.run(&v, &constants)[0]; 3]);
+        assert_eq!(colors[0][0], 0.75 * tint[0]);
+        assert_eq!(
+            texture.texture_input(&[v; 3], &constants).is_some(),
+            tint == [1.; 4]
+        );
+        assert!(texture.pixel_expression(&constants).is_some());
+        assert_eq!(
+            texture.run_quad(&[v; 4], &constants, |_, _| [1.; 4])[0][0],
+            tint
+        );
+        let out = biased.run_quad(&[v; 4], &constants, |_, read| {
+            let TextureRead::Sample {
+                lod: Lod::Gradients { bias, .. },
+                ..
+            } = read
+            else {
+                unreachable!()
+            };
+            [bias; 4]
+        });
+        assert_eq!(out[0][0], [tint[0]; 4]);
     }
 }
 
@@ -6568,7 +6686,10 @@ fn projection_constants_and_modifiers() {
 
 #[test]
 fn projection_validation() {
+    let unknown = change_word(PROJECT, &[0x208e46, 13, 6], 2, 0);
+    assert!(Compute::parse(&unknown).is_ok());
     for bad in [
+        change_word(&unknown, &[0x20800a, 13, 5], 2, 4096),
         change_word(PROJECT, &[0x208e46, 13, 6], 1, 14),
         change_word(PROJECT, &[0x208e46, 13, 6], 1, 1),
         change_word(PROJECT, &[0x208e46, 13, 6], 2, 5),

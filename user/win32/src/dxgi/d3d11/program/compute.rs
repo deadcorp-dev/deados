@@ -1,7 +1,7 @@
 //! CS 4.x compute interpreter. Decode structured control flow and all
 //! register, resource and component indices before accepting a shader.
 use super::arithmetic::{Modifier, dot_mask};
-use super::{ShaderError, Tokens, container};
+use super::{CBUFFERS, ShaderError, Tokens, container};
 use alloc::vec::Vec;
 
 #[path = "compute/execute.rs"]
@@ -12,7 +12,6 @@ mod flow;
 mod words;
 
 pub(in super::super) const INPUTS: usize = super::GRAPHICS_SLOTS;
-pub(in super::super) const CBUFFERS: usize = 14;
 const MAX_STEPS: usize = 256;
 const TEMPS: usize = 16;
 const SHARED: usize = TEMPS;
@@ -219,19 +218,7 @@ impl Declarations {
                 }
                 p.samplers |= bit;
             }
-            89 => {
-                if args.next()? != 0x208e46 {
-                    return None;
-                }
-                let count = p.constants.get_mut(args.next()? as usize)?;
-                if *count != 0 {
-                    return None;
-                }
-                *count = args.next()? as usize;
-                if !(1..=4096).contains(count) {
-                    return None;
-                }
-            }
+            89 => args.declare_constants(&mut p.constants)?,
             157 | 158 | 161 | 162 => {
                 let token = args.next()?;
                 let slot = args.next()? as usize;

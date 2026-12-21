@@ -16,7 +16,7 @@ use arithmetic::{
     Modifier, compare, dot, dot_mask, integer, integer_mad, integer_pair, min_max, root, rounding,
     saturate,
 };
-pub(super) use compute::{CBUFFERS, Compute, INPUTS};
+pub(super) use compute::{Compute, INPUTS};
 
 #[derive(Debug)]
 pub(super) enum ShaderError {
@@ -27,6 +27,8 @@ use vertex::{BufferKind, TypedBuffer};
 pub(super) type Vector = [f32; 4];
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
 pub(super) const SAMPLERS: usize = u16::BITS as usize;
+pub(super) const CBUFFERS: usize = 14;
+const CONSTANT_VECTORS: usize = 4096;
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
@@ -207,6 +209,34 @@ fn dimensions(size: Vector, mode: u8) -> Vector {
 
 pub(super) type Registers = [Vector; 4];
 pub(super) const ZERO: Registers = [[0.; 4]; 4];
+
+// A graphics constant operand fits in Source::index. Its upper four bits
+// select the buffer and the low twelve select a 16-byte vector.
+const _: () = assert!(CBUFFERS * CONSTANT_VECTORS <= u16::MAX as usize + 1);
+pub(super) type ConstantBuffers<'a> = [&'a [Vector]; CBUFFERS];
+
+pub(super) trait ConstantSource {
+    fn constant(&self, address: u16) -> Vector;
+}
+
+impl ConstantSource for ConstantBuffers<'_> {
+    #[inline]
+    fn constant(&self, address: u16) -> Vector {
+        let address = address as usize;
+        // The shader declaration can be larger than the bound resource.
+        self[address / CONSTANT_VECTORS]
+            .get(address % CONSTANT_VECTORS)
+            .copied()
+            .unwrap_or([0.; 4])
+    }
+}
+
+// The standalone shader comparisons supply only a small b0.
+impl ConstantSource for Registers {
+    fn constant(&self, address: u16) -> Vector {
+        self.get(address as usize).copied().unwrap_or([0.; 4])
+    }
+}
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(super) struct Semantic {
@@ -541,7 +571,7 @@ pub(super) struct Program {
     // position. FXC can keep an unused SV_Position in the signature.
     pub pixel_position: Option<usize>,
     pub position: usize,
-    pub constants: usize,
+    pub constants: [usize; CBUFFERS],
     pub buffers: u128,
     signed_buffers: u128,
     unsigned_buffers: u128,
@@ -753,13 +783,36 @@ impl<'a> Tokens<'a> {
         (i < 4).then_some(i)
     }
 
+    fn declare_constants(&mut self, constants: &mut [usize; CBUFFERS]) -> Option<()> {
+        if self.next()? != 0x208e46 {
+            return None;
+        }
+        let count = constants.get_mut(self.next()? as usize)?;
+        let size = self.next()? as usize;
+        if *count != 0 || size > CONSTANT_VECTORS {
+            return None;
+        }
+        // A declared size of zero means unknown length (D3D11.3 §22.3.3).
+        // Validate indices against the shader limit and reads against the binding.
+        *count = if size == 0 { CONSTANT_VECTORS } else { size };
+        Some(())
+    }
+
+    fn constant_index(&mut self, constants: &[usize; CBUFFERS], slot: usize) -> Option<usize> {
+        let element = self.next()? as usize;
+        if element >= *constants.get(slot)? {
+            return None;
+        }
+        Some(slot * CONSTANT_VECTORS + element)
+    }
+
     // Predicates and scalar texture operands select exactly one component.
     fn scalar_source(
         &mut self,
         input_vertices: usize,
         input: &[u8; 4],
         temps: &[u8],
-        constants: usize,
+        constants: &[usize; CBUFFERS],
         literals: &mut Vec<Vector>,
     ) -> Option<Source> {
         let token = self.next()?;
@@ -770,12 +823,9 @@ impl<'a> Tokens<'a> {
                 literals.push([f32::from_bits(self.next()?); 4]);
                 (6, i)
             }
-            0x20800a if self.next()? == 0 => {
-                let i = self.register()?;
-                if i >= constants {
-                    return None;
-                }
-                (2, i)
+            0x20800a => {
+                let slot = self.next()? as usize;
+                (2, self.constant_index(constants, slot)?)
             }
             0x20100a => {
                 let vertex = self.next()? as usize;
@@ -1123,16 +1173,7 @@ impl Program {
                         program.comparison_samplers |= 1 << slot;
                     }
                 }
-                89 => {
-                    // dcl_constantbuffer cb0[N], immediateIndexed
-                    if program.constants != 0 || args.next()? != 0x208e46 || args.next()? != 0 {
-                        return None;
-                    }
-                    program.constants = args.next()? as usize;
-                    if !(1..=4).contains(&program.constants) {
-                        return None;
-                    }
-                }
+                89 => args.declare_constants(&mut program.constants)?,
                 104 => {
                     temps = args.next()? as usize;
                     if temps > TEMP_LIMIT {
@@ -1446,7 +1487,7 @@ impl Program {
                             program.input_vertices,
                             &input,
                             &writes.temps[..temps],
-                            program.constants,
+                            &program.constants,
                             &mut program.literals,
                         )?
                     };
@@ -1801,9 +1842,9 @@ impl Program {
                                     lane,
                                 });
                             }
-                            // The first immediate index of a two-dimensional
-                            // input selects a vertex, not a float4 register.
-                            let idx = if matches!(file, 0x201006 | 0x100006) {
+                            // Temporaries, geometry vertices and constant buffer
+                            // slots have independent bounds checked below.
+                            let idx = if matches!(file, 0x201006 | 0x100006 | 0x208006) {
                                 args.next()? as usize
                             } else {
                                 args.register()?
@@ -1830,13 +1871,7 @@ impl Program {
                                     (GS_INPUT, idx)
                                 }
                                 0x101006 if !geometry && input[idx] & used == used => (1, idx),
-                                0x208006 if idx == 0 => {
-                                    let i = args.register()?;
-                                    if i >= program.constants {
-                                        return None;
-                                    }
-                                    (2, i)
-                                }
+                                0x208006 => (2, args.constant_index(&program.constants, idx)?),
                                 _ => return None,
                             };
                             s.kind = kind;
@@ -1906,7 +1941,7 @@ impl Program {
                             program.input_vertices,
                             &input,
                             &writes.temps[..temps],
-                            program.constants,
+                            &program.constants,
                             &mut program.literals,
                         )?;
                     }
@@ -1969,7 +2004,7 @@ impl Program {
     pub fn run_vertex(
         &self,
         input: &Registers,
-        constants: &Registers,
+        constants: &impl ConstantSource,
         buffers: &[Option<TypedBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
     ) -> Registers {
@@ -1986,7 +2021,7 @@ impl Program {
     }
 
     #[cfg(test)]
-    pub fn run(&self, input: &Registers, constants: &Registers) -> Registers {
+    pub fn run(&self, input: &Registers, constants: &impl ConstantSource) -> Registers {
         self.run_quad(&[*input; 4], constants, |_, _| [0.; 4])[0]
     }
 
@@ -2024,7 +2059,10 @@ impl Program {
     /// Trace the pixel program through masked writes to one output.
     /// Only sampler reads and draw constants may contribute. Preserve
     /// the pre-write register until all sources have been read.
-    pub fn pixel_expression(&self, constants: &Registers) -> Option<deados_softgl::PixelExpr> {
+    pub fn pixel_expression(
+        &self,
+        constants: &impl ConstantSource,
+    ) -> Option<deados_softgl::PixelExpr> {
         use deados_softgl::{PixelExpr, PixelOp};
         if self.may_discard
             || self.outputs.coverage
@@ -2047,7 +2085,7 @@ impl Program {
             let read = |s: Source| {
                 let v = match s.kind {
                     0 => temps[s.index as usize]?,
-                    2 => PixelExpr::constant(constants[s.index as usize]),
+                    2 => PixelExpr::constant(constants.constant(s.index)),
                     6 => PixelExpr::constant(self.literals[s.index as usize]),
                     _ => return None,
                 }
@@ -2087,7 +2125,7 @@ impl Program {
     pub fn texture_input(
         &self,
         vertices: &[Registers; 3],
-        constants: &Registers,
+        constants: &impl ConstantSource,
     ) -> Option<(usize, usize, [[f32; 2]; 3])> {
         let code = self.code.as_slice();
         let sample = code.first()?;
@@ -2118,7 +2156,7 @@ impl Program {
                     || t.swizzle != 0xe4
                     || k.kind != 2
                     || k.modifier != Modifier::None
-                    || constants[k.index as usize] != [1.; 4]
+                    || constants.constant(k.index) != [1.; 4]
                 {
                     return None;
                 }
@@ -2131,7 +2169,11 @@ impl Program {
     /// Lower an opaque varying copy or uniform tint to per-vertex RGB.
     /// Multiplication by a normal power of two preserves the significand.
     /// The caller checks common W, blending and exact plane coefficients.
-    pub fn affine(&self, vertices: &[Registers; 3], constants: &Registers) -> Option<[Vector; 3]> {
+    pub fn affine(
+        &self,
+        vertices: &[Registers; 3],
+        constants: &impl ConstantSource,
+    ) -> Option<[Vector; 3]> {
         let [op] = self.code.as_slice() else {
             return None;
         };
@@ -2153,7 +2195,7 @@ impl Program {
                 }
                 let scale = apply_source(
                     match k.kind {
-                        2 => constants[k.index as usize],
+                        2 => constants.constant(k.index),
                         6 => self.literals[k.index as usize],
                         _ => return None,
                     },
@@ -2184,7 +2226,7 @@ impl Program {
     pub fn run_quad(
         &self,
         input: &[Registers; 4],
-        constants: &Registers,
+        constants: &impl ConstantSource,
         texture: impl Fn(usize, TextureRead) -> Vector,
     ) -> [Registers; 4] {
         self.run_sampled_quad(input, constants, texture, |_, _| None)
@@ -2195,7 +2237,7 @@ impl Program {
     pub fn run_sampled_quad(
         &self,
         input: &[Registers; 4],
-        constants: &Registers,
+        constants: &impl ConstantSource,
         texture: impl Fn(usize, TextureRead) -> Vector,
         sampled: impl Fn(usize, usize) -> Option<Vector>,
     ) -> ShaderOutputs<4> {
@@ -2205,7 +2247,7 @@ impl Program {
     pub fn run_pixel(
         &self,
         input: &[Registers; 4],
-        constants: &Registers,
+        constants: &impl ConstantSource,
         buffers: &[Option<TypedBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
         sampled: impl Fn(usize, usize) -> Option<Vector>,
@@ -2226,7 +2268,7 @@ impl Program {
         &self,
         input: &[Registers; 3],
         primitive_id: u32,
-        constants: &Registers,
+        constants: &impl ConstantSource,
         draw: impl FnMut([Registers; 3]) -> Option<()>,
     ) -> Option<()> {
         self.run_geometry(input, primitive_id, constants, &[], |_, _| [0.; 4], draw)
@@ -2236,7 +2278,7 @@ impl Program {
         &self,
         input: &[Registers],
         primitive_id: u32,
-        constants: &Registers,
+        constants: &impl ConstantSource,
         buffers: &[Option<TypedBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
         mut draw: impl FnMut([Registers; 3]) -> Option<()>,
@@ -2288,7 +2330,7 @@ impl Program {
         &self,
         input: [&[Registers]; N],
         primitive_id: u32,
-        constants: &Registers,
+        constants: &impl ConstantSource,
         buffers: &[Option<TypedBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
         sampled: impl Fn(usize, usize) -> Option<Vector>,
@@ -2410,7 +2452,7 @@ impl Program {
                     | 59 | 60 | 64..=68 | 75 | 77..=87
             ) {
                 let const_a = match (a.kind, instr.vertex_index) {
-                    (2, _) => Some(apply_source(constants[a.index as usize], a)),
+                    (2, _) => Some(apply_source(constants.constant(a.index), a)),
                     (GS_INPUT, Some(c)) => {
                         // Relative inputs are restricted to geometry MOV.
                         // Inactive paths have no proven vertex index.
@@ -2425,12 +2467,12 @@ impl Program {
                     _ => None,
                 };
                 let const_b = match b.kind {
-                    2 => Some(apply_source(constants[b.index as usize], b)),
+                    2 => Some(apply_source(constants.constant(b.index), b)),
                     6 => Some(apply_source(self.literals[b.index as usize], b)),
                     _ => None,
                 };
                 let const_c = match c.kind {
-                    2 => Some(apply_source(constants[c.index as usize], c)),
+                    2 => Some(apply_source(constants.constant(c.index), c)),
                     6 => Some(apply_source(self.literals[c.index as usize], c)),
                     _ => None,
                 };
@@ -2582,25 +2624,18 @@ impl Program {
                 continue;
             }
 
-            let read_vec = |pixel: usize, s: Source| -> Vector {
-                let raw = match s.kind {
+            let raw = |pixel: usize, s: Source| -> Vector {
+                match s.kind {
                     0 => temps[pixel][s.index as usize],
                     1 => input[pixel][0][s.index as usize],
-                    2 => constants[s.index as usize],
+                    2 => constants.constant(s.index),
                     6 => self.literals[s.index as usize],
                     i => input[pixel][(i - GS_INPUT) as usize][s.index as usize],
-                };
-                apply_source(raw, s)
+                }
             };
+            let read_vec = |pixel, s| apply_source(raw(pixel, s), s);
             let read_lane = |pixel: usize, s: Source, lane: usize| -> f32 {
-                let file: &[Vector] = match s.kind {
-                    0 => temps[pixel],
-                    1 => &input[pixel][0],
-                    2 => constants,
-                    6 => &self.literals,
-                    i => &input[pixel][(i - GS_INPUT) as usize],
-                };
-                let v = file[s.index as usize][((s.swizzle >> (2 * lane)) & 3) as usize];
+                let v = raw(pixel, s)[((s.swizzle >> (2 * lane)) & 3) as usize];
                 f32::from_bits(s.modifier.apply(v.to_bits()))
             };
 

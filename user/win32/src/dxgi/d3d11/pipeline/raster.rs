@@ -1,6 +1,6 @@
 //! Pixel and sample shading with perspective interpolation and per-sample depth.
 //! Positions are clipped before viewport projection.
-use super::super::program::{Registers, Vector, ZERO};
+use super::super::program::{ConstantBuffers, Registers, Vector, ZERO};
 use super::*;
 use vertex::TypedBuffer;
 mod batch;
@@ -9,22 +9,22 @@ mod samples;
 pub(in crate::dxgi::d3d11) use batch::Batch;
 use samples::Hit;
 
-fn vector(data: &[u8], offset: usize) -> Option<Vector> {
-    let bytes = data.get(offset..offset + 16)?;
-    let mut result = [0.; 4];
-    for (out, word) in result.iter_mut().zip(bytes.chunks_exact(4)) {
-        *out = f32::from_le_bytes(word.try_into().ok()?);
-    }
-    Some(result)
-}
-
-unsafe fn constants(slot: &Slot<Resource>, program: &Program) -> Option<Registers> {
-    let mut result = ZERO;
-    if program.constants > 0 && !slot.0.is_null() {
-        let bytes = unsafe { (*slot.0).buffer_bytes()? };
-        for (i, dst) in result.iter_mut().enumerate().take(program.constants) {
-            *dst = vector(bytes, i * 16)?;
+unsafe fn constants<'a>(
+    slots: &'a [Slot<Resource>; CBUFFERS],
+    program: &Program,
+) -> Option<ConstantBuffers<'a>> {
+    let mut result: ConstantBuffers<'a> = [&[]; CBUFFERS];
+    for (i, slot) in slots.iter().enumerate() {
+        if program.constants[i] == 0 || slot.0.is_null() {
+            continue;
         }
+        // The context pins this unmapped buffer throughout the draw. Its
+        // exclusive bind flag rules out writable aliases. Allocations and
+        // lengths are 16-byte aligned, and every bit pattern is a valid f32.
+        let bytes = unsafe { (*slot.0).buffer_bytes()? };
+        result[i] = unsafe {
+            core::slice::from_raw_parts(bytes.as_ptr().cast::<Vector>(), bytes.len() / 16)
+        };
     }
     Some(result)
 }
@@ -265,7 +265,7 @@ pub(super) unsafe fn draw(
             None
         } else {
             let (ps, pc) = match s.shaders[0].0.as_ref().map(|shader| &shader.payload) {
-                None => (None, ZERO),
+                None => (None, ConstantBuffers::default()),
                 Some(Payload::Code(ps)) if ps.inputs.links(&last.outputs, gs.is_some()) => {
                     check_samplers(&s.samplers[0], ps.samplers, ps.comparison_samplers)?;
                     (Some(ps), constants(&s.constants[0], ps)?)
@@ -494,7 +494,7 @@ struct Raster<'a> {
     coverage: &'a mut deados_softgl::CoverageSource,
     samples: &'a mut u64,
     ps: Option<&'a Program>,
-    pc: Registers,
+    pc: ConstantBuffers<'a>,
     desc: TextureDesc,
     targets: [Option<(TextureDesc, &'a mut [u32])>; 4],
     viewport: Viewport,

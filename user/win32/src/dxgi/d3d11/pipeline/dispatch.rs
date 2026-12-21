@@ -185,7 +185,7 @@ unsafe fn run(
         };
         check_samplers(&state.samplers[5], program.samplers, 0)?;
         let mut constants: [&[u32]; CBUFFERS] = [&[]; CBUFFERS];
-        for (index, slot) in state.cs_constants.iter().enumerate() {
+        for (index, slot) in state.constants[5].iter().enumerate() {
             if program.constants[index] == 0 {
                 continue;
             }

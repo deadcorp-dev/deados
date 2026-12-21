@@ -125,8 +125,7 @@ pub(super) struct Pipeline {
     layout: Slot<ShaderObject>,
     // Indexed by the DXBC program type (PS, VS, GS, HS, DS, CS).
     shaders: [Slot<ShaderObject>; 6],
-    constants: [Slot<Resource>; 3],
-    cs_constants: [Slot<Resource>; CBUFFERS],
+    constants: [[Slot<Resource>; CBUFFERS]; 6],
     vs_srv: GraphicsViews,
     gs_srv: GraphicsViews,
     cs_srv: GraphicsViews,
@@ -428,8 +427,7 @@ pub(super) unsafe extern "system" fn set_constants<const STAGE: usize>(
     unsafe {
         let n = count as usize;
         let first = start as usize;
-        let limit = if STAGE == 5 { CBUFFERS } else { 1 };
-        if first + n > limit || buffers.is_null() {
+        if first >= CBUFFERS || n > CBUFFERS - first || buffers.is_null() {
             return fault(ctx);
         }
         // Pin the complete incoming range before releasing the old one.
@@ -446,11 +444,7 @@ pub(super) unsafe extern "system" fn set_constants<const STAGE: usize>(
             resolve_draws(ctx);
         }
         let state = &mut (*ctx).state;
-        if STAGE == 5 {
-            state.cs_constants[first..first + n].swap_with_slice(&mut next[..n]);
-        } else {
-            core::mem::swap(&mut state.constants[STAGE], &mut next[0]);
-        }
+        state.constants[STAGE][first..first + n].swap_with_slice(&mut next[..n]);
     }
 }
 pub(super) unsafe extern "system" fn get_constants<const STAGE: usize>(
@@ -465,17 +459,12 @@ pub(super) unsafe extern "system" fn get_constants<const STAGE: usize>(
         }
         let n = count as usize;
         let first = start as usize;
-        let limit = if STAGE == 5 { CBUFFERS } else { 1 };
-        if first + n > limit || out.is_null() {
+        if first >= CBUFFERS || n > CBUFFERS - first || out.is_null() {
             return fault(ctx);
         }
         let state = &(*ctx).state;
-        if STAGE == 5 {
-            for (i, slot) in state.cs_constants[first..first + n].iter().enumerate() {
-                slot.get(out.add(i));
-            }
-        } else {
-            state.constants[STAGE].get(out);
+        for (i, slot) in state.constants[STAGE][first..first + n].iter().enumerate() {
+            slot.get(out.add(i));
         }
     }
 }

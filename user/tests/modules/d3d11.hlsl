@@ -1736,3 +1736,34 @@ float4 wideLoop(Varyings v) : SV_Target {
     }
     return float4(0,0,float(s&255)/255,1);
 }
+
+// Exercise the same high slots with different data at each stage.
+cbuffer LocalTerms : register(b12) { float4 cbgLocal[5]; };
+cbuffer LastTerms : register(b13) { float4 cbgLast[4096]; };
+cbuffer Gates : register(b7) { uint4 cbgGate[9]; };
+
+float cbgTerm() {
+    return cbgLocal[4].x + cbgLast[4095].y;
+}
+
+Varyings cbgVertex(Vertex v) {
+    Varyings o;
+    o.position=v.position*scale+offset;
+    o.color=float4(0,0,cbgTerm(),1);
+    return o;
+}
+
+[maxvertexcount(3)]
+void cbgGeometry(triangle Varyings p[3],inout TriangleStream<Varyings> stream) {
+    [unroll] for (int i=0;i<3;++i) {
+        Varyings o=p[i];
+        o.color.z+=cbgTerm();
+        stream.Append(o);
+    }
+}
+
+float4 cbgPixel(Varyings v) : SV_Target {
+    float blue=v.color.z+cbgTerm()+cbgLast[0].z;
+    [branch] if (cbgGate[8].z) blue+=101;
+    return float4(0,0,blue/255,1);
+}

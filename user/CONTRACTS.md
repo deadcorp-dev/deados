@@ -4907,13 +4907,19 @@ targets and automatic generation of compressed mipmaps.
 
 The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records.
-Each stage supports four input registers, four output registers,
-one constant buffer at b0 with up to four vectors and
+Each stage supports four input registers, four output registers and
 [32 temporary registers](../docs/audits/d3d11.md#larger-graphics-programs).
 The decoder accepts up to 4,096 executable instructions per stage,
 excluding declarations and the final unconditional RET. Scalar and
 vector immediates are stored with the program as needed. All three
 stages support masked writes to temporaries and outputs.
+
+Each stage has independent [constant buffers](../docs/audits/d3d11.md#graphics-constant-buffers)
+at b0 through b13. Setting a range preserves the other slots. Each
+buffer supports up to 4,096 immediately indexed four-component vectors.
+Missing buffers and reads beyond the bound data return zero. An unknown
+declaration length uses the same 4,096-vector limit. Dynamic indexing
+and D3D11.1 constant buffer offsets remain unsupported.
 
 Vertex and geometry outputs can pass [packed fields](../docs/audits/d3d11.md#packed-floating-point-varyings)
 of type FLOAT32, UINT32 or SINT32 to the next shader stage. Each scalar
@@ -5032,7 +5038,8 @@ Pixel shader MAD also accepts immediate scalar and vector operands.
 All three stages support [nested branches](../docs/audits/d3d11.md#structured-shader-branches)
 with IF_Z or IF_NZ, an optional ELSE and a matching ENDIF. The scalar
 test examines all 32 bits of an immediate, input, initialized temporary
-or b0 component. Geometry shaders can also test SV_PrimitiveID directly.
+or constant buffer component. Geometry shaders can also test
+SV_PrimitiveID directly.
 IF, LOOP and SWITCH share a nesting limit of 16 levels. All three stages
 support [early RET and conditional RETC](../docs/audits/d3d11.md#early-shader-returns).
 RETC_Z and RETC_NZ use the same scalar tests as IF. Programs must end
@@ -5474,7 +5481,7 @@ The device accepts up to 256 executable SHEX compute instructions and 16
 temporary vectors. Compute constant buffers occupy slots b0 through b13
 and support up to 4,096 immediately indexed vectors each. A missing
 buffer or a read beyond its bound data returns zero. Setting a range
-preserves the other slots. Graphics stages still use only b0.
+preserves the other slots.
 
 Scalar and vector operations include MOV, MOVC, IADD, IMAD, UMAD, INEG,
 AND, OR, NOT, XOR, ISHL, ISHR, USHR, IEQ, INE, ILT, IGE, ULT, UGE,
