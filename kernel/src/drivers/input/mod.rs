@@ -3,6 +3,7 @@ pub mod hid;
 mod keyboard;
 mod mouse;
 pub mod ps2;
+mod synaptics;
 pub use keyboard::{KeyEvent, Modifiers};
 pub use mouse::PointerEvent;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,20 +21,38 @@ pub enum Event {
 pub struct Decoder {
     keyboard: keyboard::Decoder,
     mouse: mouse::Decoder,
+    pad: Option<synaptics::Pad>,
 }
 impl Decoder {
     pub fn new(format: ps2::MouseFormat) -> Self {
         Self {
             keyboard: keyboard::Decoder::default(),
             mouse: mouse::Decoder::new(format),
+            pad: match format {
+                ps2::MouseFormat::Synaptics { stick } => Some(synaptics::Pad::new(stick)),
+                _ => None,
+            },
         }
     }
 
     pub fn feed(&mut self, status: u8, byte: u8) -> Option<Event> {
+        self.feed_at(status, byte, 0)
+    }
+
+    /// A tap produces two edges even if the device stops transmitting
+    /// immediately after lift. Drain this before reading another byte.
+    pub fn pending(&mut self) -> Option<Event> {
+        self.pad.as_mut()?.pending().map(Event::Pointer)
+    }
+
+    pub fn feed_at(&mut self, status: u8, byte: u8, ms: u64) -> Option<Event> {
         if status & 1 == 0 {
             return None;
         }
         let auxiliary = status & 0x20 != 0;
+        if auxiliary && let Some(pad) = self.pad.as_mut() {
+            return pad.feed(status, byte, ms, &mut self.mouse);
+        }
         if status & 0xc0 != 0 {
             if auxiliary {
                 self.mouse.reset_packet();

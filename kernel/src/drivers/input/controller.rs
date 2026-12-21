@@ -89,9 +89,10 @@ pub(crate) struct Controller {
 impl Controller {
     /// PnP donates exclusive ports before this call. Publish only successfully
     /// configured channels; failed channels are inhibited by the protocol.
-    pub(crate) fn initialize() -> Result<Self, u32> {
+    pub(crate) fn initialize(elitebook: bool) -> Result<Self, u32> {
         let mut ports = Ports::new();
-        let result = ps2::start(&mut ports).map_err(|error| {
+        let probe_pad = elitebook && ports.hz >= 1000;
+        let result = ps2::start(&mut ports, probe_pad).map_err(|error| {
             bootlog::line(format_args!("deados: i8042 controller failed: {error:?}"));
             0xc0000185u32
         })?;
@@ -107,6 +108,15 @@ impl Controller {
         }
         let keyboard = result.keyboard.is_ok();
         let mouse = result.mouse.ok();
+        if let Some(ps2::MouseFormat::Synaptics { stick }) = mouse {
+            bootlog::line(format_args!(
+                "deados: i8042 Synaptics AUX3 absolute W mode, AUX0 stick={stick}"
+            ));
+        } else if probe_pad {
+            bootlog::line(format_args!(
+                "deados: i8042 Synaptics unavailable, legacy AUX"
+            ));
+        }
         if !keyboard && mouse.is_none() {
             return Err(0xc0000185);
         }
@@ -123,16 +133,22 @@ impl Controller {
     }
 
     pub(crate) fn has_wheel(&self) -> bool {
-        self.mouse == Some(ps2::MouseFormat::Wheel)
+        matches!(
+            self.mouse,
+            Some(ps2::MouseFormat::Wheel | ps2::MouseFormat::Synaptics { .. })
+        )
     }
 
     pub(crate) fn stop(&mut self) -> Result<(), ps2::Failure> {
         self.keyboard = false;
-        self.mouse = None;
-        ps2::stop(&mut self.ports)
+        self.decoder = Decoder::default();
+        ps2::stop(&mut self.ports, self.mouse.take())
     }
 
     pub(crate) fn next(&mut self) -> Option<Event> {
+        if let Some(event) = self.decoder.pending() {
+            return Some(event);
+        }
         for _ in 0..32 {
             let status = self.ports.status();
             if status == 0xff || status & 1 == 0 {
@@ -147,7 +163,14 @@ impl Controller {
             } {
                 continue;
             }
-            if let Some(event) = self.decoder.feed(status, byte) {
+            let ms = if matches!(self.mouse, Some(ps2::MouseFormat::Synaptics { .. }))
+                && status & 0x20 != 0
+            {
+                ticks() / (self.ports.hz / 1000)
+            } else {
+                0
+            };
+            if let Some(event) = self.decoder.feed_at(status, byte, ms) {
                 return Some(event);
             }
         }

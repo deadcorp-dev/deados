@@ -204,8 +204,9 @@ impl Devices {
         bootlog::line(format_args!(
             "deados: boot: initializing i8042 keyboard/mouse"
         ));
+        let elitebook_lpc = crate::drivers::elitebook::matches(inventory);
         let input_owner = manager.start(input, registry, "i8042", || {
-            Controller::initialize().map(Some)
+            Controller::initialize(elitebook_lpc).map(Some)
         });
         report(&manager, input);
         let input_owner = match input_owner {
@@ -711,7 +712,7 @@ impl Devices {
         (
             Self {
                 manager,
-                elitebook_lpc: crate::drivers::elitebook::matches(inventory),
+                elitebook_lpc,
                 display,
                 dma,
                 usb,

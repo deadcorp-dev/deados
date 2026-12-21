@@ -5,6 +5,7 @@
 //! Register contracts: IBM Hardware Interface Technical Reference, Common
 //! Interfaces (October 1990), Keyboard/Auxiliary Device Controller.
 use super::Channel;
+mod mux;
 
 pub trait Bus {
     fn status(&mut self) -> u8;
@@ -46,6 +47,9 @@ pub enum MouseFormat {
     #[default]
     Standard,
     Wheel,
+    Synaptics {
+        stick: bool,
+    },
 }
 
 fn stage<T>(
@@ -95,6 +99,12 @@ fn data(bus: &mut impl Bus, value: u8) -> Result<(), Error> {
 }
 
 fn receive(bus: &mut impl Bus, auxiliary: bool, accept: impl Fn(u8) -> bool) -> Result<u8, Error> {
+    receive_if(bus, |status, byte| {
+        status & 0xc0 == 0 && (status & 0x20 != 0) == auxiliary && accept(byte)
+    })
+}
+
+fn receive_if(bus: &mut impl Bus, accept: impl Fn(u8, u8) -> bool) -> Result<u8, Error> {
     bus.begin_wait();
     let mut last = None;
     loop {
@@ -106,7 +116,7 @@ fn receive(bus: &mut impl Bus, auxiliary: bool, accept: impl Fn(u8) -> bool) -> 
             bus.settle();
             let byte = bus.read_data();
             last = Some((status, byte));
-            if status & 0xc0 == 0 && (status & 0x20 != 0) == auxiliary && accept(byte) {
+            if accept(status, byte) {
                 return Ok(byte);
             }
         }
@@ -247,7 +257,7 @@ fn mouse(bus: &mut impl Bus) -> Result<MouseFormat, Failure> {
     Ok(format)
 }
 
-pub fn start(bus: &mut impl Bus) -> Result<Start, Failure> {
+pub fn start(bus: &mut impl Bus, elitebook: bool) -> Result<Start, Failure> {
     let result = (|| {
         let config = configure(bus)?;
         let keyboard = keyboard(bus, config);
@@ -258,7 +268,11 @@ pub fn start(bus: &mut impl Bus) -> Result<Start, Failure> {
                 "inhibit failed port",
             )?;
         }
-        let mouse = mouse(bus);
+        let mouse = if elitebook {
+            mux::start(bus).or_else(|_| mouse(bus))
+        } else {
+            mouse(bus)
+        };
         if mouse.is_err() {
             stage(
                 gate(bus, Channel::Mouse, false),
@@ -275,12 +289,21 @@ pub fn start(bus: &mut impl Bus) -> Result<Start, Failure> {
     if result.is_err() {
         // A partially configured controller is not published. Attempt to
         // inhibit both ports independently even if one command fails.
-        let _ = stop(bus);
+        let _ = stop(bus, None);
     }
     result
 }
 
-pub fn stop(bus: &mut impl Bus) -> Result<(), Failure> {
+pub fn stop(bus: &mut impl Bus, format: Option<MouseFormat>) -> Result<(), Failure> {
+    let restore = if matches!(format, Some(MouseFormat::Synaptics { .. })) {
+        stage(
+            mux::restore(bus),
+            Some(Channel::Mouse),
+            "restore PS/2 relative mode",
+        )
+    } else {
+        Ok(())
+    };
     let keyboard = stage(
         gate(bus, Channel::Keyboard, false),
         Some(Channel::Keyboard),
@@ -291,7 +314,7 @@ pub fn stop(bus: &mut impl Bus) -> Result<(), Failure> {
         Some(Channel::Mouse),
         "stop port",
     );
-    keyboard.and(mouse)
+    restore.and(keyboard).and(mouse)
 }
 
 #[cfg(test)]
@@ -319,6 +342,14 @@ mod tests {
         absent: bool,
         stuck_irq: bool,
         translation_supported: bool,
+        route: Option<u8>,
+        active: bool,
+        mux: bool,
+        echoes: Vec<u8>,
+        pad: Vec<u8>,
+        mode: u8,
+        reject_mode: bool,
+        missing_stick: bool,
     }
     impl Fake {
         fn new() -> Self {
@@ -339,6 +370,14 @@ mod tests {
                 absent: false,
                 stuck_irq: false,
                 translation_supported: true,
+                route: None,
+                active: false,
+                mux: false,
+                echoes: Vec::new(),
+                pad: Vec::new(),
+                mode: 0,
+                reject_mode: false,
+                missing_stick: false,
             }
         }
         fn queue(&mut self, channel: Channel, value: u8) {
@@ -363,6 +402,10 @@ mod tests {
         fn write_command(&mut self, value: u8) {
             assert!(self.output.is_empty());
             self.commands.push(value);
+            if self.route.take().is_some() {
+                assert!(matches!(value, 0xa7 | 0xa8));
+                return;
+            }
             match value {
                 0xad => self.config |= 0x10,
                 0xae => self.config &= !0x10,
@@ -371,11 +414,66 @@ mod tests {
                 0x20 => self.queue(Channel::Keyboard, self.config),
                 0x60 => self.config_next = true,
                 0xd4 => self.aux_next = true,
+                0xd3 => {}
+                0x90..=0x93 if self.active => self.route = Some(value - 0x90),
                 _ => panic!("unexpected controller command {value:#x}"),
             }
         }
         fn write_data(&mut self, value: u8) {
             assert!(self.output.is_empty());
+            if self.commands.last() == Some(&0xd3) {
+                self.echoes.push(value);
+                if self.mux
+                    && (self.echoes.ends_with(&[0xf0, 0x56, 0xa4])
+                        || self.echoes.ends_with(&[0xf0, 0x56, 0xa5]))
+                {
+                    self.active = value == 0xa4;
+                    self.queue(Channel::Mouse, 0x11);
+                } else {
+                    self.queue(Channel::Mouse, value);
+                }
+                return;
+            }
+            if let Some(port) = self.route.take() {
+                assert_eq!(self.config & 0x20, 0);
+                if port == 0 {
+                    if !self.missing_stick {
+                        self.queue(Channel::Mouse, 0xfa);
+                        if value == 0xf2 {
+                            self.queue(Channel::Mouse, 0);
+                        }
+                    }
+                    return;
+                }
+                assert_eq!(port, 3);
+                self.pad.push(value);
+                // Neither a stick ACK nor an error on the pad is an ACK.
+                self.output
+                    .extend([(0x21, 0xfa), (0xe5, 0xfe), (0xe1, 0xfa)]);
+                match value {
+                    0xf6 => self.mode = 0,
+                    20 if self
+                        .pad
+                        .ends_with(&[0xe8, 3, 0xe8, 0, 0xe8, 0, 0xe8, 1, 0xf3, 20]) =>
+                    {
+                        if !self.reject_mode {
+                            self.mode = 0xc1;
+                        }
+                    }
+                    0xe9 => {
+                        let command = &self.pad[self.pad.len() - 9..];
+                        let reply = match command {
+                            [0xe8, 0, 0xe8, 0, 0xe8, 0, 0xe8, 0, 0xe9] => [5, 0x47, 0x17],
+                            [0xe8, 0, 0xe8, 0, 0xe8, 0, 0xe8, 2, 0xe9] => [0xd0, 0, 0x73],
+                            [0xe8, 0, 0xe8, 0, 0xe8, 0, 0xe8, 1, 0xe9] => [0x18, 0x57, self.mode],
+                            _ => panic!("invalid Synaptics query {command:x?}"),
+                        };
+                        self.output.extend(reply.map(|b| (0xe1, b)));
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if core::mem::take(&mut self.config_next) {
                 self.config = value | if self.stuck_irq { 1 } else { 0 };
                 if !self.translation_supported {
@@ -436,10 +534,45 @@ mod tests {
     }
 
     #[test]
+    fn native_pad_checks_mode_and_restores_relative_packets_on_stop() {
+        for missing in [false, true] {
+            let mut bus = Fake::new();
+            bus.mux = true;
+            bus.missing_stick = missing;
+            let result = start(&mut bus, true).unwrap();
+            assert_eq!(result.mouse, Ok(MouseFormat::Synaptics { stick: !missing }));
+            assert_eq!(result.keyboard, Ok(()));
+            assert!(bus.active && bus.mode == 0xc1);
+            assert_eq!(bus.pad.last(), Some(&0xf4));
+            stop(&mut bus, result.mouse.ok()).unwrap();
+            assert!(!bus.active);
+            assert_eq!(bus.mode, 0);
+            assert_eq!(bus.config & 0x30, 0x30);
+        }
+    }
+
+    #[test]
+    fn missing_mux_or_unconfirmed_mode_falls_back_to_relative_mouse() {
+        for mux in [false, true] {
+            let mut bus = Fake::new();
+            bus.mux = mux;
+            bus.reject_mode = true;
+            let result = start(&mut bus, true).unwrap();
+            assert_eq!(result.mouse, Ok(MouseFormat::Standard));
+            assert_eq!(result.keyboard, Ok(()));
+            assert!(!bus.active);
+            assert_eq!(bus.pad.is_empty(), !mux);
+            if mux {
+                assert!(bus.pad.ends_with(&[0xf5, 0xf6]));
+            }
+        }
+    }
+
+    #[test]
     fn admits_both_ports_and_stops_without_waiting_for_device_ack() {
         let mut bus = Fake::new();
         bus.queue(Channel::Keyboard, 0x1e); // firmware residue
-        let result = start(&mut bus).unwrap();
+        let result = start(&mut bus, false).unwrap();
         assert_eq!(result.config & 0x73, 0x70);
         assert_eq!(result.keyboard, Ok(()));
         assert_eq!(result.mouse, Ok(MouseFormat::Standard));
@@ -464,7 +597,7 @@ mod tests {
         );
         assert_eq!(bus.config & 0x33, 0);
         bus.missing = Some(Channel::Mouse);
-        stop(&mut bus).unwrap();
+        stop(&mut bus, result.mouse.ok()).unwrap();
         assert_eq!(bus.config & 0x33, 0x30);
     }
 
@@ -472,7 +605,7 @@ mod tests {
     fn controller_without_translation_requests_native_scan_set_one() {
         let mut bus = Fake::new();
         bus.translation_supported = false;
-        let result = start(&mut bus).unwrap();
+        let result = start(&mut bus, false).unwrap();
         assert_eq!(result.config & 0x40, 0);
         assert_eq!(result.keyboard, Ok(()));
         assert_eq!(result.mouse, Ok(MouseFormat::Standard));
@@ -491,7 +624,7 @@ mod tests {
     fn missing_auxiliary_keeps_keyboard_and_inhibits_mouse() {
         let mut bus = Fake::new();
         bus.missing = Some(Channel::Mouse);
-        let result = start(&mut bus).unwrap();
+        let result = start(&mut bus, false).unwrap();
         assert_eq!(result.keyboard, Ok(()));
         assert_eq!(
             result.mouse,
@@ -512,7 +645,7 @@ mod tests {
     fn refused_keyboard_does_not_prevent_mouse() {
         let mut bus = Fake::new();
         bus.reject_keyboard = true;
-        let result = start(&mut bus).unwrap();
+        let result = start(&mut bus, false).unwrap();
         assert_eq!(result.keyboard.unwrap_err().error, Error::Rejected(0xfc));
         assert_eq!(result.mouse, Ok(MouseFormat::Standard));
         assert_eq!(bus.config & 0x33, 0x10);
@@ -522,7 +655,7 @@ mod tests {
     fn retries_only_real_resend_and_ignores_stale_and_damaged_responses() {
         let mut bus = Fake::new();
         bus.resend_keyboard = true;
-        let result = start(&mut bus).unwrap();
+        let result = start(&mut bus, false).unwrap();
         assert_eq!(result.keyboard, Ok(()));
         assert_eq!(result.mouse, Ok(MouseFormat::Standard));
         assert_eq!(
@@ -538,7 +671,7 @@ mod tests {
     fn refused_rate_command_keeps_standard_mouse() {
         let mut bus = Fake::new();
         bus.reject_rate = true;
-        let result = start(&mut bus).unwrap();
+        let result = start(&mut bus, false).unwrap();
         assert_eq!(result.mouse, Ok(MouseFormat::Standard));
         assert!(bus.writes.ends_with(&[
             (Channel::Mouse, 0xf3),
@@ -551,7 +684,7 @@ mod tests {
     fn admits_three_button_wheel_format() {
         let mut bus = Fake::new();
         bus.mouse_id = 3;
-        let result = start(&mut bus).unwrap();
+        let result = start(&mut bus, false).unwrap();
         assert_eq!(result.mouse, Ok(MouseFormat::Wheel));
         assert_eq!(bus.writes.last(), Some(&(Channel::Mouse, 0xf4)));
     }
@@ -560,7 +693,7 @@ mod tests {
     fn refuses_unknown_mouse_packet_format_and_disables_failed_port() {
         let mut bus = Fake::new();
         bus.mouse_id = 4;
-        let result = start(&mut bus).unwrap();
+        let result = start(&mut bus, false).unwrap();
         assert_eq!(result.mouse.unwrap_err().error, Error::MouseId(4));
         assert_eq!(result.keyboard, Ok(()));
         assert_eq!(bus.config & 0x30, 0x20);
@@ -571,12 +704,15 @@ mod tests {
     fn absent_controller_never_writes_ports_and_configuration_failure_gates_both() {
         let mut bus = Fake::new();
         bus.absent = true;
-        assert_eq!(start(&mut bus).unwrap_err().error, Error::Unavailable);
+        assert_eq!(
+            start(&mut bus, false).unwrap_err().error,
+            Error::Unavailable
+        );
         assert!(bus.commands.is_empty() && bus.writes.is_empty());
         let mut bus = Fake::new();
         bus.stuck_irq = true;
         assert!(matches!(
-            start(&mut bus).unwrap_err().error,
+            start(&mut bus, false).unwrap_err().error,
             Error::Configuration(_)
         ));
         assert_eq!(bus.config & 0x30, 0x30);

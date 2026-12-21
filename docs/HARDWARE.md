@@ -44,10 +44,31 @@ PS/2 keyboard and mouse are admitted independently. The desktop can start
 without either. The i8042 driver negotiates the
 [three-button IntelliMouse mode](https://learn.microsoft.com/windows-hardware/drivers/hid/keyboard-and-mouse-hid-client-drivers#activating-buttons-4-5-and-wheel-on-ps2-mice)
 for a vertical wheel (ID 3). Standard mice (ID 0) retain three-byte packets.
-The USB profile below supports a boot keyboard and mouse
-independently of PS/2. Advanced touchpad modes
-and general PCI INTx routing are outside this profile. Analog playback is
-limited to the HD Audio profiles below.
+The USB profile below supports a boot keyboard and mouse independently
+of PS/2. General PCI INTx routing is outside this profile. Analog
+playback is limited to the HD Audio profiles below.
+
+## EliteBook touchpad
+
+The HP EliteBook 8460p (161C) has experimental support for the Synaptics
+7.5 pad on AUX3 and a separate PS/2 pointing stick on AUX0. Startup checks
+the active multiplexing controller, pad identity, capabilities and mode
+readback. If the native probe fails, DeadOS retries ordinary PS/2 input.
+Other boards skip the probe.
+
+| Action | Gesture |
+| --- | --- |
+| Move the pointer | Slide one finger |
+| Left-click or double-click | Tap once or twice with one finger |
+| Drag | Tap once, then touch again within 300 ms and slide. Lift to release. |
+| Scroll vertically | Slide two fingers up or down |
+| Right-click | Tap with two fingers |
+| Middle-click | Tap with three fingers |
+
+The physical buttons remain available. Scrolling sends wheel detents to
+the focused window. Wide contacts are filtered as possible palms.
+Horizontal scrolling, pinch zoom and per-finger touch input are unsupported.
+See the [hardware observations and verification](audits/elitebook-touchpad.md).
 
 ## EliteBook battery and AC power
 
