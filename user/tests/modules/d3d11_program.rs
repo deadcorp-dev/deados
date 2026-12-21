@@ -71,6 +71,13 @@ const BRANCH_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_BRANCH_SAMPLE"));
 const BRANCH_VERTEX: &[u8] = include_bytes!(env!("DEADOS_BRANCH_VERTEX"));
 const BRANCH_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_BRANCH_GEOMETRY"));
 const BRANCH_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_BRANCH_TEXTURE"));
+const RETURN_NESTED: &[u8] = include_bytes!(env!("DEADOS_RETURN_NESTED"));
+const RETURN_TEXTURE: &[u8] = include_bytes!(env!("DEADOS_RETURN_TEXTURE"));
+const RETURN_DEPTH: &[u8] = include_bytes!(env!("DEADOS_RETURN_DEPTH"));
+const RETURN_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_RETURN_SAMPLE"));
+const RETURN_VERTEX: &[u8] = include_bytes!(env!("DEADOS_RETURN_VERTEX"));
+const RETURN_GEOMETRY: &[u8] = include_bytes!(env!("DEADOS_RETURN_GEOMETRY"));
+const RETURN_ZERO: &[u8] = include_bytes!(env!("DEADOS_RETURN_ZERO"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -248,6 +255,13 @@ fn validate_container_and_stage() {
         (BRANCH_VERTEX, 1),
         (BRANCH_GEOMETRY, 2),
         (BRANCH_TEXTURE, 0),
+        (RETURN_NESTED, 0),
+        (RETURN_TEXTURE, 0),
+        (RETURN_DEPTH, 0),
+        (RETURN_SAMPLE, 0),
+        (RETURN_VERTEX, 1),
+        (RETURN_GEOMETRY, 2),
+        (RETURN_ZERO, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -1234,6 +1248,252 @@ fn branches_select_vertex_channels_and_geometry_emission() {
     }
 }
 
+// The stripped SDK fixtures end in SHDR. Keep the token count, chunk size
+// and container length consistent when testing other instruction sequences.
+fn edit_shader(blob: &[u8], edit: impl FnOnce(&mut Vec<u32>)) -> Vec<u8> {
+    let start = blob.windows(4).position(|w| w == b"SHDR").unwrap() + 8;
+    let mut code: Vec<_> = blob[start..]
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    assert_eq!(code[1] as usize, code.len());
+    edit(&mut code);
+    code[1] = code.len() as u32;
+    let mut data = blob[..start].to_vec();
+    data[start - 4..].copy_from_slice(&(code[1] * 4).to_le_bytes());
+    data.extend(code.into_iter().flat_map(u32::to_le_bytes));
+    let size = data.len() as u32;
+    data[24..28].copy_from_slice(&size.to_le_bytes());
+    data
+}
+
+fn omit(blob: &[u8], words: &[u32]) -> Vec<u8> {
+    edit_shader(blob, |code| {
+        let at = code.windows(words.len()).position(|w| w == words).unwrap();
+        code.drain(at..at + words.len());
+    })
+}
+
+// FXC emits IF, output writes, RET, ENDIF. These fixtures don't modify
+// the predicate in that arm. Move the writes before a single RETC to
+// exercise the equivalent scalar opcode in the host interpreter.
+fn conditional_return(blob: &[u8]) -> Vec<u8> {
+    edit_shader(blob, |code| {
+        let mut start = 2;
+        while code[start] & 0x7ff != 31 {
+            start += ((code[start] >> 24) & 127) as usize;
+        }
+        let length = (code[start] >> 24) as usize;
+        let end = code
+            .windows(2)
+            .position(|w| w == [0x0100003e, 0x01000015])
+            .unwrap();
+        code[start] = (code[start] & !0x7ff) | 63;
+        code[start..end].rotate_left(length);
+        code.drain(end..end + 2);
+    })
+}
+
+#[test]
+fn nested_returns_stay_inactive_across_else_and_endif() {
+    let ps = Program::parse(RETURN_NESTED, 0).unwrap();
+    let mut input = [ZERO; 4];
+    // Two pixels exit from opposite arms and the bottom row executes
+    // ddx on the original input, including the returned neighbors.
+    for (i, p) in input.iter_mut().enumerate() {
+        p[0] = [12.5 + (i % 2) as f32, 10.5 + (i / 2) as f32, 0., 1.];
+    }
+    let pixels = ps.run_quad(&input, &ZERO, |_, _| unreachable!());
+    assert_eq!(
+        pixels.map(|p| p[0]),
+        [
+            [1., 0., 0., 1.],
+            [1., 1., 0., 1.],
+            [0., 0., 1., 1.],
+            [0., 0., 1., 1.]
+        ]
+    );
+    // Once an invocation has returned, later discard and depth writes
+    // must not change its result.
+    for blob in [RETURN_DEPTH, &conditional_return(RETURN_DEPTH)] {
+        let ps = Program::parse(blob, 0).unwrap();
+        let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+        assert_eq!(out.discarded, [true, false, false, false]);
+        assert_eq!(out.depth, [0.125, 0.75, 0.125, 0.75]);
+    }
+    for blob in [RETURN_SAMPLE, &conditional_return(RETURN_SAMPLE)] {
+        let ps = Program::parse(blob, 0).unwrap();
+        for i in 0..4 {
+            ps.inputs.sample.unwrap().broadcast(&mut input, i);
+            let out = ps.run_sampled_quad(&input, &ZERO, |_, _| unreachable!(), |_, _| None);
+            assert_eq!(out.coverage, [if i % 2 == 0 { 1 } else { 8 }; 4]);
+        }
+    }
+}
+
+#[test]
+fn conditional_returns_use_raw_bits_and_skip_texture_fetches() {
+    for blob in [RETURN_ZERO, &conditional_return(RETURN_ZERO)] {
+        let ps = Program::parse(blob, 0).unwrap();
+        for bits in [0, 1, 0x80000000, u32::MAX] {
+            let mut cb = ZERO;
+            cb[0][0] = f32::from_bits(bits);
+            let expected = if bits == 0 {
+                [1., 0., 0., 1.]
+            } else {
+                [0., 0., 1., 1.]
+            };
+            assert_eq!(ps.run(&ZERO, &cb)[0], expected);
+        }
+    }
+    for blob in [RETURN_TEXTURE, &conditional_return(RETURN_TEXTURE)] {
+        let ps = Program::parse(blob, 0).unwrap();
+        assert!(ps.sample_inputs(&[ZERO; 3]).next().is_none());
+        let mut input = [ZERO; 4];
+        for (i, p) in input.iter_mut().enumerate() {
+            p[1][0] = i as f32 * 0.125;
+        }
+        let reads = std::cell::Cell::new(0);
+        let out = ps.run_quad(&input, &ZERO, |slot, read| {
+            assert_eq!(slot, 4);
+            let TextureRead::Sample { uv, .. } = read else {
+                panic!()
+            };
+            assert!(uv[0] >= 0.1875);
+            reads.set(reads.get() + 1);
+            [0., 1., 0., 1.]
+        });
+        assert_eq!(reads.get(), 2);
+        assert_eq!(out[0][0], [1., 0., 1., 1.]);
+        assert_eq!(out[3][0], [0., 1., 0., 1.]);
+    }
+}
+
+#[test]
+fn vertex_and_geometry_returns_preserve_outputs_and_emission_limits() {
+    let mut input = ZERO;
+    for blob in [RETURN_VERTEX, &conditional_return(RETURN_VERTEX)] {
+        let vs = Program::parse(blob, 1).unwrap();
+        for r in [0.25, 0.5] {
+            input[1] = [r, 0.125, 0.75, 1.];
+            let out = vs.run_vertex(&input, &ZERO, &[], |_, _| unreachable!());
+            assert_eq!(
+                out[1],
+                if r < 0.5 {
+                    input[1]
+                } else {
+                    [0.75, 0.125, r, 1.]
+                }
+            );
+        }
+    }
+    // Both paths emit three vertices, but no invocation emits six.
+    let split = edit_shader(RETURN_GEOMETRY, |code| {
+        let ret = code.iter().position(|&w| w == 0x0100003e).unwrap();
+        let emit = code[ret + 2..code.len() - 1].to_vec();
+        code.splice(ret..ret, emit);
+    });
+    let too_many = omit(&split, &[0x0100003e]);
+    assert!(Program::parse(&too_many, 2).is_none());
+    for blob in [
+        RETURN_GEOMETRY,
+        &conditional_return(RETURN_GEOMETRY),
+        &split,
+    ] {
+        let gs = Program::parse(blob, 2).unwrap();
+        for id in [0, 1, u32::MAX] {
+            let mut emitted = 0;
+            gs.triangles(&[input; 3], id, &ZERO, |tri| {
+                assert_eq!(tri, [input; 3]);
+                emitted += 1;
+                Some(())
+            })
+            .unwrap();
+            assert_eq!(emitted, u32::from(id != 0 || blob == split));
+        }
+    }
+}
+
+#[test]
+fn validate_each_exit_and_only_merge_paths_that_continue() {
+    for blob in [RETURN_DEPTH, &conditional_return(RETURN_DEPTH)] {
+        let missing = omit(blob, &[0x04000036, 0xc001, 0x4001, 0x3f400000]);
+        assert!(Program::parse(&missing, 0).is_none());
+    }
+    for blob in [RETURN_SAMPLE, &conditional_return(RETURN_SAMPLE)] {
+        let missing = omit(blob, &[0x04000036, 0xf001, 0x4001, 8]);
+        assert!(Program::parse(&missing, 0).is_none());
+    }
+    for blob in [RETURN_VERTEX, &conditional_return(RETURN_VERTEX)] {
+        let missing = omit(blob, &[0x05000036, 0x1020f2, 1, 0x101e46, 1]);
+        assert!(Program::parse(&missing, 1).is_none());
+    }
+    let retc = conditional_return(RETURN_ZERO);
+    let condition = &[0x0400003f, 0x20800a, 0, 0];
+    for invalid in [
+        change_word(&retc, condition, 0, 0x0400083f), // unknown flags
+        change_word(&retc, condition, 1, 0x208e46),   // vector predicate
+        change_word(&retc, condition, 3, 1),          // undeclared constant
+        change_word(&retc, &[0x08000036, 0x1020f2], 1, 0x102032), // partial output
+        change_word(RETURN_ZERO, &[0x0100003e], 0, 0x0104003e),
+        change_word(RETURN_DEPTH, &[0x0304001f, 0x10000a, 0], 0, 0x0304003f), // no outputs yet
+        edit_shader(&retc, |code| code.truncate(code.len() - 9)),             // terminal RETC
+    ] {
+        assert!(Program::parse(&invalid, 0).is_none());
+    }
+    // IF_Z writes red and returns. Only ELSE defines r0, so that
+    // register is available after ENDIF only with the early return.
+    let live = edit_shader(RETURN_ZERO, |code| {
+        let first = code.iter().position(|&w| w == 0x0400001f).unwrap();
+        code.splice(first..first, [0x02000068, 1]); // dcl_temps 1
+        let endif = code.iter().position(|&w| w == 0x01000015).unwrap();
+        code[endif] = 0x01000012; // ELSE
+        code[endif + 2] = 0x1000f2; // mov r0, blue
+        let last = code.len() - 1;
+        code.splice(
+            last..last,
+            [0x01000015, 0x05000036, 0x1020f2, 0, 0x100e46, 0],
+        );
+    });
+    let ps = Program::parse(&live, 0).unwrap();
+    let mut cb = ZERO;
+    assert_eq!(ps.run(&ZERO, &cb)[0], [1., 0., 0., 1.]);
+    cb[0][0] = 1.;
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0., 0., 1., 1.]);
+    assert!(Program::parse(&omit(&live, &[0x0100003e]), 0).is_none());
+}
+
+#[test]
+fn varying_returns_restrict_derivatives_until_the_end_of_main() {
+    // All lanes have initialized r0.x, but some exit before the derivative.
+    let temp = change_word(
+        RETURN_NESTED,
+        &[0x0500000b, 0x102042, 0, 0x10100a],
+        3,
+        0x10000a,
+    );
+    assert!(Program::parse(&temp, 0).is_none());
+    for blob in [RETURN_TEXTURE, &conditional_return(RETURN_TEXTURE)] {
+        let temp = change_word(blob, &[0x09000045, 0x1020f2, 0, 0x101046, 1], 3, 0x100006);
+        let temp = change_word(&temp, &[0x09000045, 0x1020f2, 0, 0x100006, 1], 4, 0);
+        assert!(Program::parse(&temp, 0).is_none());
+    }
+    // A uniform RETC does not restrict subsequent derivatives.
+    let uniform = edit_shader(&conditional_return(RETURN_ZERO), |code| {
+        let mov = code.iter().position(|&w| w == 0x08000036).unwrap();
+        code.splice(mov..mov, [0x02000068, 1]); // dcl_temps 1
+        let blue = code.len() - 9;
+        code[blue + 1] = 0x1000f2;
+        let last = code.len() - 1;
+        code.splice(last..last, [0x0500000b, 0x1020f2, 0, 0x100e46, 0]);
+    });
+    let ps = Program::parse(&uniform, 0).unwrap();
+    assert_eq!(ps.run(&ZERO, &ZERO)[0], [1., 0., 0., 1.]);
+    let mut cb = ZERO;
+    cb[0][0] = 1.;
+    assert_eq!(ps.run(&ZERO, &cb)[0], [0.; 4]);
+}
+
 #[test]
 fn reject_unbalanced_branches_and_partial_writes() {
     let condition = &[0x0400001f, 0x20800a, 0, 0];
@@ -1262,24 +1522,6 @@ fn reject_unbalanced_branches_and_partial_writes() {
         assert!(Program::parse(&changed, 0).is_none());
     }
 
-    // Drop a complete instruction, leaving padding before the next
-    // chunk. Both the SHDR byte size and its token count must shrink.
-    fn omit(blob: &[u8], words: &[u32]) -> Vec<u8> {
-        let mut data = blob.to_vec();
-        let start = data.windows(4).position(|w| w == b"SHDR").unwrap() + 8;
-        let size = u32::from_le_bytes(data[start - 4..start].try_into().unwrap()) as usize;
-        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let at = start
-            + data[start..start + size]
-                .windows(bytes.len())
-                .position(|w| w == bytes)
-                .unwrap();
-        data.copy_within(at + bytes.len()..start + size, at);
-        let new_size = (size - bytes.len()) as u32;
-        data[start - 4..start].copy_from_slice(&new_size.to_le_bytes());
-        data[start + 4..start + 8].copy_from_slice(&(new_size / 4).to_le_bytes());
-        data
-    }
     // A one-sided definition of oDepth or oMask cannot reach RET.
     assert!(
         Program::parse(

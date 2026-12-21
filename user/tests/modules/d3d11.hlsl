@@ -339,6 +339,61 @@ void branchGeometry(triangle Varyings v[3], uint id : SV_PrimitiveID,
     }
 }
 
+float4 returnNested(float4 p : SV_Position) : SV_Target {
+    [branch] if (p.x < 13.5) {
+        [branch] if (p.y < 11.5) return float4(1,0,0,1);
+        [branch] if (p.x < 11.5) return float4(0,1,0,1);
+    } else {
+        [branch] if (p.y < 11.5) return float4(1,1,0,1);
+    }
+    return float4(0,0,ddx(p.x),1);
+}
+
+float4 returnZero() : SV_Target {
+    [branch] if (!asuint(scale.x)) return float4(1,0,0,1);
+    return float4(0,0,1,1);
+}
+
+float4 returnTexture(Varyings v) : SV_Target {
+    [branch] if (v.color.x < 0.1875) return float4(1,0,1,1);
+    return cutout.Sample(cutoutSampler,v.color.xy);
+}
+
+float4 returnDepth(float4 p : SV_Position, out float z : SV_Depth) : SV_Target {
+    [branch] if (p.x >= 13.5) {
+        z = 0.75;
+        return float4(1,0,1,1);
+    }
+    clip(p.y - 11.5);
+    z = 0.125;
+    return float4(1,0,1,1);
+}
+
+float4 returnSample(uint i : SV_SampleIndex, out uint mask : SV_Coverage) : SV_Target {
+    [branch] if (i & 1u) {
+        mask = 8;
+        return float4(1,0,0,1);
+    }
+    mask = 1;
+    return float4(0,1,0,1);
+}
+
+Varyings returnVertex(Vertex v) {
+    Varyings o;
+    o.position = v.position * scale + offset;
+    o.color = v.color;
+    [branch] if (v.color.x < 0.5) return o;
+    o.color = v.color.bgra;
+    return o;
+}
+
+[maxvertexcount(3)]
+void returnGeometry(triangle Varyings v[3], uint id : SV_PrimitiveID,
+                    inout TriangleStream<Varyings> stream) {
+    [branch] if (!id) return;
+    [unroll] for (uint i=0; i<3; ++i) stream.Append(v[i]);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

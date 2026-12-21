@@ -362,12 +362,19 @@ struct Writes {
     coverage: bool,
     depth: bool,
     emitted: u32,
+    returned: bool,
 }
 
 impl Writes {
-    // At a join, a component must be defined on every path. Either
-    // path may introduce variation or use the most geometry vertices.
+    // Only paths that reach the join contribute to definite writes
+    // and the remaining geometry vertex budget.
     fn join(self, other: Self) -> Self {
+        if self.returned {
+            return other;
+        }
+        if other.returned {
+            return self;
+        }
         Self {
             temps: core::array::from_fn(|i| self.temps[i] & other.temps[i]),
             varying: core::array::from_fn(|i| self.varying[i] | other.varying[i]),
@@ -375,6 +382,7 @@ impl Writes {
             coverage: self.coverage && other.coverage,
             depth: self.depth && other.depth,
             emitted: self.emitted.max(other.emitted),
+            returned: false,
         }
     }
 
@@ -605,7 +613,7 @@ impl<'a> Tokens<'a> {
         (i < 4).then_some(i)
     }
 
-    // DISCARD and scalar texture operands select exactly one component.
+    // Predicates and scalar texture operands select exactly one component.
     fn scalar_source(
         &mut self,
         input: &[u8; 4],
@@ -768,9 +776,11 @@ impl Program {
         let mut triangles = false;
         let mut strips = false;
         let mut limit = 0;
+        let mut has_emit = false;
         let mut branches = [Branch::default(); BRANCH_LIMIT];
         let mut nesting = 0usize;
         let mut varying_flow = false;
+        let mut varying_return = false;
         if stage != 0 {
             program.position = program
                 .outputs
@@ -808,7 +818,7 @@ impl Program {
             let offset = args.texel_offset(token)?;
             let flags = (token >> 11) & 0x1fff;
             if flags != 0
-                && !(matches!(opcode, 13 | 31) && flags == 0x80)
+                && !(matches!(opcode, 13 | 31 | 63) && flags == 0x80)
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
                 && !(opcode == 88 && matches!(flags & 31, 4 | 9))
@@ -823,6 +833,16 @@ impl Program {
                 return None;
             }
             if opcode >= 88 && opcode != 111 && program.length != 0 {
+                return None;
+            }
+            // RET and RETC can end an invocation here. Geometry outputs
+            // are checked at each EMIT instead.
+            if matches!(opcode, 62 | 63)
+                && !geometry
+                && (writes.outputs != required
+                    || writes.coverage != program.outputs.coverage
+                    || writes.depth != program.outputs.depth)
+            {
                 return None;
             }
             match opcode {
@@ -927,6 +947,7 @@ impl Program {
                         if writes.emitted >= limit || writes.outputs != required {
                             return None;
                         }
+                        has_emit |= !writes.returned;
                         writes.emitted += 1;
                         writes.outputs = [0; 4];
                     }
@@ -1054,7 +1075,7 @@ impl Program {
                     }
                     output[r] |= mask;
                 }
-                13 | 31 if opcode == 31 || stage == 0 => {
+                13 | 31 | 63 if opcode != 13 || stage == 0 => {
                     let instr = program.code.get_mut(program.length)?;
                     instr.op = opcode as u8;
                     instr.test_nonzero = flags != 0;
@@ -1077,7 +1098,7 @@ impl Program {
                     };
                     if opcode == 13 {
                         program.may_discard = true;
-                    } else {
+                    } else if opcode == 31 {
                         *branches.get_mut(nesting)? = Branch {
                             entry: writes,
                             then_arm: None,
@@ -1085,6 +1106,12 @@ impl Program {
                         };
                         nesting += 1;
                         varying_flow |= writes.varies(instr.src[0], 1, &program.inputs);
+                    } else {
+                        // A varying return affects the rest of main, even
+                        // beyond its enclosing ENDIFs (D3D11 16.8.1).
+                        varying_return |=
+                            varying_flow || writes.varies(instr.src[0], 1, &program.inputs);
+                        varying_flow |= varying_return;
                     }
                     program.length += 1;
                 }
@@ -1099,28 +1126,29 @@ impl Program {
                     } else {
                         // Without ELSE the false path keeps the entry state.
                         writes = writes.join(branch.then_arm.unwrap_or(branch.entry));
-                        varying_flow = branch.outer_varying;
+                        varying_flow = branch.outer_varying || varying_return;
                         nesting = index;
                     }
                     program.code.get_mut(program.length)?.op = opcode as u8;
                     program.length += 1;
                 }
+                62 if !stream.0.is_empty() => {
+                    writes.returned = true;
+                    varying_return |= varying_flow;
+                    program.code.get_mut(program.length)?.op = 62;
+                    program.length += 1;
+                }
                 62 => {
-                    // Only a final, unconditional RET is supported.
                     // A discard-only PS can control depth and stencil
                     // without declaring any output register.
                     if n != 1
                         || nesting != 0
-                        || !stream.0.is_empty()
                         || stage == 0
                             && !program.may_discard
                             && !program.outputs.coverage
                             && !program.outputs.depth
                             && required == [0; 4]
-                        || geometry && writes.emitted == 0
-                        || !geometry && writes.outputs != required
-                        || writes.coverage != program.outputs.coverage
-                        || writes.depth != program.outputs.depth
+                        || geometry && !has_emit
                         || vertex
                             && program
                                 .inputs
@@ -1513,8 +1541,8 @@ impl Program {
         self.code[..self.length]
             .iter()
             .enumerate()
-            // Only prefetch unconditional samples before the first IF.
-            .take_while(|(_, instr)| instr.op != 31)
+            // Only prefetch samples reached by every invocation.
+            .take_while(|(_, instr)| !matches!(instr.op, 31 | 62 | 63))
             .filter_map(move |(pc, instr)| {
                 let uv = instr.src[0];
                 let slot = instr.resource as usize;
@@ -1763,20 +1791,21 @@ impl Program {
         let mut depth = [0.; N];
         let mut discarded = [false; N];
         let mut active = [true; N];
+        let mut running = [true; N];
         let mut parents = [[false; N]; BRANCH_LIMIT];
         let mut nesting = 0;
         for (pc, instr) in self.code[..self.length].iter().enumerate() {
             let op = instr.op;
-            // The decoder checks nesting and allows only one ELSE per IF.
-            // Never re-read the condition after an arm may have overwritten it.
+            // A returned lane must stay inactive across every enclosing
+            // ELSE and ENDIF, even if its condition register was reused.
             if op == 18 {
                 let parent = parents[nesting - 1];
-                active = core::array::from_fn(|i| parent[i] && !active[i]);
+                active = core::array::from_fn(|i| running[i] && parent[i] && !active[i]);
                 continue;
             }
             if op == 21 {
                 nesting -= 1;
-                active = parents[nesting];
+                active = core::array::from_fn(|i| running[i] && parents[nesting][i]);
                 continue;
             }
             if matches!(op, 9 | 19 | 20) {
@@ -1935,7 +1964,7 @@ impl Program {
                 if s.negate { -v } else { v }
             };
 
-            if matches!(op, 13 | 31) {
+            if matches!(op, 13 | 31 | 62 | 63) {
                 if op == 31 {
                     parents[nesting] = active;
                     nesting += 1;
@@ -1944,18 +1973,27 @@ impl Program {
                     if !active[pixel] {
                         continue;
                     }
-                    let bits = if a.kind == 7 {
-                        primitive_id
-                    } else {
-                        read_lane(pixel, a, 0).to_bits()
+                    let pass = op == 62 || {
+                        let bits = if a.kind == 7 {
+                            primitive_id
+                        } else {
+                            read_lane(pixel, a, 0).to_bits()
+                        };
+                        (bits != 0) == instr.test_nonzero
                     };
-                    let pass = (bits != 0) == instr.test_nonzero;
-                    if op == 31 {
-                        active[pixel] = pass;
-                    } else {
+                    match op {
                         // Discarded lanes still supply derivatives after the join.
-                        discarded[pixel] |= pass;
+                        13 => discarded[pixel] |= pass,
+                        31 => active[pixel] = pass,
+                        _ if pass => {
+                            running[pixel] = false;
+                            active[pixel] = false;
+                        }
+                        _ => {}
                     }
+                }
+                if matches!(op, 62 | 63) && !running.contains(&true) {
+                    break;
                 }
                 continue;
             }

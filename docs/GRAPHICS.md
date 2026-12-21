@@ -93,6 +93,8 @@ Gen6 tiles.
    cutouts, helper pixels, depth-only passes and sample masks.
    [Shader branching checks](audits/d3d11.md#structured-shader-branches)
    cover nested pixel branches, vertex colors and conditional geometry emission.
+   [Early return checks](audits/d3d11.md#early-shader-returns) cover
+   RET and RETC, including derivatives and outputs on paths that exit early.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

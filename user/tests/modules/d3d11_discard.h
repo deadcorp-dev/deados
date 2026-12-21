@@ -77,7 +77,7 @@ struct Shaders {
                     return (p>>24)*2>=255u*i ? p : 0;
                 }));
             }
-            branching::texture(d,c,view,dst,back,pixels);
+            for (const auto &test:branching::variants) branching::texture(d,c,view,dst,back,pixels,test);
             c->PSSetShaderResources(4,1,&prev);
             c->PSSetSamplers(1,1,&old);
             if (prev) prev->Release();

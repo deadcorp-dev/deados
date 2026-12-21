@@ -4839,8 +4839,7 @@ Vertex and pixel shaders also accept DIV, ITOF, UTOF and MOVC.
 MOVC selects per component using any set bit in the condition.
 Source negation applies to MOV, ADD, MUL, MAD and the two value
 operands of MOVC. Both stages allow masked temporary and output
-writes. All declared components of each output must be written
-before RET. Both stages support AND, scalar-count ISHL and USHR,
+writes. Both stages support AND, scalar-count ISHL and USHR,
 and up to 32 scalar or vector immediate operands.
 The pixel stage supports DERIV_RTX, DERIV_RTY, LD, SAMPLE, SAMPLE_L,
 SAMPLE_D and SAMPLE_B. Vertex and pixel shader LT and GE accept source
@@ -4857,16 +4856,24 @@ All three stages support [nested branches](../docs/audits/d3d11.md#structured-sh
 with IF_Z or IF_NZ, an optional ELSE and a matching ENDIF. The scalar
 test examines all 32 bits of an immediate, input, initialized temporary
 or b0 component. Geometry shaders can also test SV_PrimitiveID directly.
-The instruction budget bounds nesting to 16 levels. Only a final
-unconditional RET is supported. Loops and calls remain unsupported.
+The instruction budget bounds nesting to 16 levels. All three stages
+support [early RET and conditional RETC](../docs/audits/d3d11.md#early-shader-returns).
+RETC_Z and RETC_NZ use the same scalar tests as IF. Programs must end
+with an unconditional RET. Loops and calls remain unsupported.
 
-After ENDIF, a component counts as initialized only if both paths
-define it. This includes depth and coverage outputs. Geometry shaders
-must stay within the declared vertex count on every path. Pixels can
-take different branches and then use derivatives after ENDIF. Within
-varying branches, derivatives and implicit texture gradients cannot
-use a temporary as their source. Validation conservatively treats a
-vector result as varying if any component depends on interpolated data.
+Vertex and pixel shaders must write every declared output component,
+including depth and coverage, before each possible return. Geometry
+shaders must stay within the declared vertex count on every path.
+After ENDIF, a component counts as initialized if every path reaching
+that point defines it. A returned pixel keeps its outputs and skips
+all later instructions, even after an enclosing ELSE or ENDIF.
+
+Within varying branches, derivatives and implicit texture gradients
+cannot use a temporary as their source. A varying return extends this
+restriction to the rest of the program. Direct inputs remain available
+for gradients, including values from neighboring pixels that returned.
+Validation conservatively treats a vector result as varying if any
+component depends on interpolated data.
 
 Direct3D 10, 10.1 and 11 share stream output on the x64 device.
 `CreateGeometryShaderWithStreamOutput` accepts supported geometry
