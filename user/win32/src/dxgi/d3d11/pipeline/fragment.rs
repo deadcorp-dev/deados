@@ -6,9 +6,17 @@ use super::*;
 #[inline]
 pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
     match format {
+        R16_UNORM => return [pixel as f32 / depth::MAX16 as f32, 0., 0., 1.],
         RGB10A2 => return vertex::rgb10_unorm(pixel),
         R32_FLOAT => return [f32::from_bits(pixel), 0., 0., 1.],
-        R24_UNORM_X8_TYPELESS => return [(pixel & 0x00ff_ffff) as f32 / 16777215., 0., 0., 1.],
+        R24_UNORM_X8_TYPELESS => {
+            return [
+                (pixel & depth::MAX24) as f32 / depth::MAX24 as f32,
+                0.,
+                0.,
+                1.,
+            ];
+        }
         _ => {}
     }
     let mut bytes = pixel.to_le_bytes();
@@ -19,6 +27,17 @@ pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
         deados_softgl::srgb::rgba(bytes)
     } else {
         bytes.map(|b| f32::from(b) / 255.)
+    }
+}
+
+// Address samples from a single mip. R16 rows can start on either
+// half of a word. The mip offset itself is always in whole words.
+#[inline]
+fn texel(words: &[u32], index: usize, format: u32) -> u32 {
+    if format == R16_UNORM {
+        depth::read16(words, index)
+    } else {
+        words[index]
     }
 }
 
@@ -39,7 +58,10 @@ pub(super) fn read_texture(
             // using the typed view, with no filtering or color resolve.
             let pixel = y as usize * desc.width as usize + x as usize;
             let at = pixel * desc.samples as usize + sample as usize;
-            unpack(source.pixels(slice as usize)[at], desc.format)
+            unpack(
+                texel(source.pixels(slice as usize), at, desc.format),
+                desc.format,
+            )
         }
         TextureRead::Dimensions(mip) => {
             // desc already describes the visible mip range. An out-of-range
@@ -149,7 +171,7 @@ pub(super) fn texture_tile(
                 format: linear_format(level.format),
                 ..level
             },
-            pixels: source.pixels(0).get(d.offset_pixels(i)..)?,
+            pixels: source.pixels(0).get(d.offset_words(i)..)?,
             sampler: Some(sampler),
             reference: None,
         };
@@ -208,8 +230,9 @@ impl Texture<'_> {
         if x >= level.width || y >= level.height {
             return [0.; 4];
         }
-        let at = self.desc.offset_pixels(mip) + (y * level.width + x) as usize;
-        unpack(self.pixels[at], level.format)
+        let words = &self.pixels[self.desc.offset_words(mip)..];
+        let at = (y * level.width + x) as usize;
+        unpack(texel(words, at, level.format), level.format)
     }
 
     fn sample(&self, u: f32, v: f32, bits: u32, lod: f32, texel_offset: [i8; 2]) -> Vector {
@@ -222,7 +245,7 @@ impl Texture<'_> {
             fraction,
         } = selection(self.desc, self.sampler, bits, lod);
         let sample = |i| {
-            let offset = self.desc.offset_pixels(i);
+            let offset = self.desc.offset_words(i);
             Self {
                 desc: self.desc.level(i),
                 pixels: &self.pixels[offset..],
@@ -248,21 +271,30 @@ impl Texture<'_> {
         });
         let (left, right, fx) = coordinate(u, self.desc.width, s, linear, offset[0]);
         let (top, bottom, fy) = coordinate(v, self.desc.height, t, linear, offset[1]);
-        // Compare before spatial or mip interpolation. D24 quantizes
+        // Compare before spatial or mip interpolation. UNORM views quantize
         // the reference exactly like the output merger. Never include
         // the stencil byte in a depth comparison.
         let function = self.sampler.map_or(1, |s| s.comparison);
         let read = |x: Option<usize>, y: Option<usize>| {
-            let pixel = x
-                .zip(y)
-                .map(|(x, y)| self.pixels[y * self.desc.width as usize + x]);
+            let pixel = x.zip(y).map(|(x, y)| {
+                texel(
+                    self.pixels,
+                    y * self.desc.width as usize + x,
+                    self.desc.format,
+                )
+            });
             let value = || pixel.map_or(border, |bits| unpack(bits, self.desc.format));
             let Some(reference) = self.reference else {
                 return value();
             };
-            let passes = if self.desc.format == R24_UNORM_X8_TYPELESS {
-                let depth = pixel.map_or_else(|| depth24(border[0]), |bits| bits & 0x00ff_ffff);
-                compare(function, depth24(reference), depth)
+            let passes = if matches!(self.desc.format, R16_UNORM | R24_UNORM_X8_TYPELESS) {
+                let max = if self.desc.format == R16_UNORM {
+                    depth::MAX16
+                } else {
+                    depth::MAX24
+                };
+                let z = pixel.map_or_else(|| depth::unorm(border[0], max), |bits| bits & max);
+                compare(function, depth::unorm(reference, max), z)
             } else {
                 compare(function, reference, value()[0])
             };
@@ -298,7 +330,8 @@ fn compare<T: PartialOrd>(function: u32, a: T, b: T) -> bool {
 pub(super) fn depth_test(
     output: &Output,
     format: u32,
-    stored: &mut u32,
+    words: &mut [u32],
+    index: usize,
     z: f32,
     front: bool,
 ) -> bool {
@@ -306,6 +339,17 @@ pub(super) fn depth_test(
     let depth = state.is_none_or(|s| s.enable != 0);
     let func = state.map_or(2, |s| s.function);
     let write = depth && state.is_none_or(|s| s.write != 0);
+    if format == D16 {
+        let incoming = depth::unorm(z, depth::MAX16);
+        if depth && !compare(func, incoming, depth::read16(words, index)) {
+            return false;
+        }
+        if write {
+            depth::write16(words, index, incoming as u16);
+        }
+        return true;
+    }
+    let stored = &mut words[index];
     if format == D32 {
         if depth && !compare(func, z, f32::from_bits(*stored)) {
             return false;
@@ -315,7 +359,7 @@ pub(super) fn depth_test(
         }
         return true;
     }
-    let incoming = depth24(z);
+    let incoming = depth::unorm(z, depth::MAX24);
     let passes_depth = !depth || compare(func, incoming, *stored & 0xffffff);
     if let Some(s) = state.filter(|s| s.stencil != 0) {
         let reference = output.stencil_ref as u8;

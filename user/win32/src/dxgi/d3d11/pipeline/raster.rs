@@ -892,7 +892,7 @@ impl Raster<'_> {
                         // z/w is already in screen space, independent of w correction.
                         let passes = self.depth.as_mut().is_none_or(|(format, depth)| {
                             let value = depth_at(e).clamp(0., 1.);
-                            fragment::depth_test(self.output, *format, &mut depth[at], value, front)
+                            fragment::depth_test(self.output, *format, depth, at, value, front)
                         });
                         if passes {
                             *self.samples = self.samples.wrapping_add(1);

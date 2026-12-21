@@ -1,6 +1,7 @@
 use super::*;
 mod blocks;
 mod color;
+pub(super) mod depth;
 mod float;
 mod multisample;
 mod packed;
@@ -28,6 +29,9 @@ pub(super) const R32_FLOAT: u32 = 41;
 const R24G8_TYPELESS: u32 = 44;
 pub(super) const D24S8: u32 = 45;
 pub(super) const R24_UNORM_X8_TYPELESS: u32 = 46;
+const R16_TYPELESS: u32 = 53;
+pub(super) const D16: u32 = 55;
+pub(super) const R16_UNORM: u32 = 56;
 const WRITE: u32 = 0x10000;
 const READ: u32 = 0x20000;
 const DEFAULT: u32 = 0;
@@ -95,8 +99,19 @@ enum Desc {
 impl TextureDesc {
     // Samples of a pixel are contiguous. Row pitch, views and copies all
     // use this same storage order, with padding only between subresources.
-    fn words(self) -> usize {
+    fn sample_count(self) -> usize {
         self.width as usize * self.height as usize * self.samples as usize
+    }
+
+    // Each level starts at a word boundary. If the level ends on a
+    // half-word, the other half belongs to the alignment padding.
+    fn words(self) -> usize {
+        let n = self.sample_count();
+        if linear_format(self.format) == D16 {
+            n.div_ceil(2)
+        } else {
+            n
+        }
     }
 
     fn full_count(self) -> u32 {
@@ -112,7 +127,7 @@ impl TextureDesc {
     }
     // Decoded texels and uncompressed input preserve 16-byte alignment at
     // each subresource. The validated 8192 limit bounds the complete chain.
-    pub(super) fn offset_pixels(self, level: u32) -> usize {
+    pub(super) fn offset_words(self, level: u32) -> usize {
         (0..level)
             .map(|i| {
                 let t = self.level(i);
@@ -175,6 +190,7 @@ impl Desc {
     fn unit(self) -> u32 {
         match self {
             Self::Buffer(_) => 1,
+            Self::Texture(t) if linear_format(t.format) == D16 => 2 * t.samples,
             Self::Texture(t) => {
                 blocks::compression(t.format).map_or(4 * t.samples, |fmt| fmt.bytes() as u32)
             }
@@ -244,15 +260,14 @@ impl Desc {
                 // R32_TYPELESS may back color or depth views, but the
                 // texture cannot request both output bindings. A typed
                 // depth format cannot be reinterpreted as a shader input.
-                if matches!(t.format, D32 | D24S8) && bind & 0x28 != 0
+                if depth_format(t.format) && bind & 0x28 != 0
                     || depth && (depth_read(t.format) || bind & 0x20 != 0)
                 {
                     return Err(ARG);
                 }
-                if (depth || family == D24S8) && bind & !0x48 != 0
-                    || depth
-                        && (!matches!(family, D32 | D24S8) || usage != DEFAULT || initial.is_some())
-                    || matches!(t.format, D32 | D24S8) && !depth
+                if (depth || matches!(family, D16 | D24S8)) && bind & !0x48 != 0
+                    || depth && (!depth_format(family) || usage != DEFAULT || initial.is_some())
+                    || depth_format(t.format) && !depth
                 {
                     return Err(UNSUPPORTED);
                 }
@@ -261,7 +276,7 @@ impl Desc {
                 if compressed && ((t.width | t.height) & 3 != 0 || bind & !8 != 0 || t.misc != 0) {
                     return Err(ARG);
                 }
-                if !compressed && !matches!(family, 28 | RGB10A2 | BGRA | D32 | D24S8)
+                if !compressed && !depth_format(family) && !matches!(family, 28 | RGB10A2 | BGRA)
                     || (t.mips > 1 || t.slices > 1) && usage == DYNAMIC
                     || self.bytes() > 512 << 20
                     || t.misc != 0

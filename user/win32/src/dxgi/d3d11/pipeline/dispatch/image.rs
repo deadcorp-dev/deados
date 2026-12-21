@@ -42,7 +42,7 @@ impl Block {
                 self.pixels.try_reserve_exact(4096).ok()?;
                 self.pixels.resize(4096, 0);
             }
-            let pixels = &source.pixels(slice as usize)[desc.offset_pixels(mip)..];
+            let pixels = &source.pixels(slice as usize)[desc.offset_words(mip)..];
             let mut texels = [0; 256];
             let count = (level.width - key[0]).min(16) as usize;
             for row in 0..(level.height - key[1]).min(16) {

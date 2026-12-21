@@ -158,7 +158,8 @@ impl Raster<'_> {
                 if !fragment::depth_test(
                     self.output,
                     *format,
-                    &mut depth[hit.base + i],
+                    depth,
+                    hit.base + i,
                     z.unwrap_or(pixel.z[i]),
                     pixel.front,
                 ) {
@@ -205,7 +206,8 @@ impl Raster<'_> {
                 && !fragment::depth_test(
                     self.output,
                     *format,
-                    &mut depth[base + i],
+                    depth,
+                    base + i,
                     z.clamp(0., 1.),
                     front,
                 )

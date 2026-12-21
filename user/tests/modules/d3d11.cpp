@@ -197,6 +197,7 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
 #include "d3d11_mrt.h"
 #include "d3d11_r32.h"
 #include "d3d11_rgb10.h"
+#include "d3d11_d16.h"
 #include "d3d11_blocks.h"
 #include "d3d11_srgb.h"
 #include "d3d11_images.h"
@@ -917,6 +918,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     mrt::run(d,c);
     float_target::run(d,c);
     rgb10::run(d,c);
+    depth16::run(d,c);
     if (old) old->Release();
 }
 

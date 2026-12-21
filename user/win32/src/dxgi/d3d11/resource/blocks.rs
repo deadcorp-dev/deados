@@ -57,9 +57,9 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
         _ if typeless(format) => TEXTURE2D | MIP | LOCK,
         28 | 29 | BGRA | 91 => color,
         RGB10A2 => color | MIP_AUTOGEN,
-        D32 | D24S8 => TEXTURE2D | DEPTH | MULTISAMPLE_TARGET,
+        D16 | D32 | D24S8 => TEXTURE2D | DEPTH | MULTISAMPLE_TARGET,
         R32_FLOAT => color | COMPARE | MIP_AUTOGEN,
-        R24_UNORM_X8_TYPELESS => texture | COMPARE | MULTISAMPLE_LOAD,
+        R16_UNORM | R24_UNORM_X8_TYPELESS => texture | COMPARE | MULTISAMPLE_LOAD,
         _ if compression(format).is_some() => texture,
         _ if buffer != 0 => 0,
         _ => return UNSUPPORTED,
@@ -80,7 +80,7 @@ impl TextureDesc {
     // Only called after dimensions, mip and slice counts are bounded.
     pub(super) fn offset_bytes(self, mip: u32) -> usize {
         let Some(fmt) = compression(self.format) else {
-            return self.offset_pixels(mip) * 4;
+            return self.offset_words(mip) * 4;
         };
         (0..mip)
             .map(|i| {
@@ -124,7 +124,7 @@ impl Desc {
 
     pub(super) fn bytes(self) -> usize {
         let extra = match self {
-            Self::Texture(t) if t.decoded() => t.offset_pixels(t.mips) * 4 * t.slices as usize,
+            Self::Texture(t) if t.decoded() => t.offset_words(t.mips) * 4 * t.slices as usize,
             _ => 0,
         };
         self.raw_bytes() + extra
@@ -147,7 +147,7 @@ impl Resource {
         let desc = Desc::Texture(level);
         let region = area.unwrap_or_else(|| desc.full());
         let src = slice * t.offset_bytes(t.mips) + t.offset_bytes(mip);
-        let dest = slice * t.offset_pixels(t.mips) + t.offset_pixels(mip);
+        let dest = slice * t.offset_words(t.mips) + t.offset_words(mip);
         // Both offsets refer to disjoint aligned chains in the same
         // allocation. Borrow exactly one level from each, skipping padding.
         let (bytes, pixels) = unsafe {

@@ -4851,7 +4851,7 @@ their owners alive.
 Direct3D 10, 10.1 and 11 support [multisampled targets](../docs/audits/d3d11.md#multisampling-and-line-antialiasing)
 with 2, 4, 8 or 16 samples per pixel. CheckMultisampleQualityLevels
 reports one quality level for RGBA8, BGRA8, R10G10B10A2_UNORM,
-R32_FLOAT, D32_FLOAT and D24_UNORM_S8_UINT. Quality zero uses the
+R32_FLOAT, D16_UNORM, D32_FLOAT and D24_UNORM_S8_UINT. Quality zero uses the
 standard pattern. The standard and center pattern selectors are also
 accepted. Multisampled textures require default usage, one mip and
 no initial data. Color textures support render-target and shader-resource
@@ -4895,8 +4895,17 @@ Each view specifies its own typed format.
 
 | Texture storage | Depth-stencil view | Shader-resource view |
 | --- | --- | --- |
+| R16_TYPELESS | D16_UNORM | R16_UNORM |
 | R32_TYPELESS | D32_FLOAT | R32_FLOAT |
 | R24G8_TYPELESS | D24_UNORM_S8_UINT | R24_UNORM_X8_TYPELESS |
+
+[D16_UNORM](../docs/audits/d3d11.md#d16-depth-buffers) stores two bytes
+per sample. A typed depth texture accepts a default depth view.
+Use R16_TYPELESS for shader-readable depth or staging readback. The
+R16_UNORM view returns the stored value divided by 65,535 in red, zero
+in green and blue and one in alpha. R16_UNORM textures support transfers
+and shader input. Color output and automatic mip generation remain
+unsupported for this format.
 
 Depth reads return depth in the red component and ignore the stencil
 byte. Multisampled views can load individual samples. Copies of depth
@@ -5382,7 +5391,7 @@ MOVC, ADD, MUL, MAD, DIV, SQRT, RSQ, MIN, MAX, ITOF, UTOF, FRC, EXP,
 LOG, SINCOS and the four ROUND instructions with scalar operands.
 DP2, DP3 and DP4 can also write their scalar result directly to `oDepth`.
 The output merger clamps depth to the selected viewport's depth range
-before conversion to D32_FLOAT or D24_UNORM_S8_UINT. The depth write
+before conversion to D16_UNORM, D32_FLOAT or D24_UNORM_S8_UINT. The depth write
 mask still applies. At pixel frequency one value applies to all covered
 samples. Sample-frequency invocations can supply distinct depths.
 Coverage and the resulting depth and stencil tests determine occlusion.
@@ -5503,17 +5512,18 @@ a conflicting input leave that slot null. Views of a single resource
 conflict only if both their mip ranges and slice ranges intersect.
 
 Comparison samplers use point or linear filtering on single-sample
-R32_FLOAT and R24_UNORM_X8_TYPELESS views. Pixel shaders can use
+R16_UNORM, R32_FLOAT and R24_UNORM_X8_TYPELESS views. Pixel shaders can use
 SampleCmp with implicit gradients. All three graphics stages can use
 SampleCmpLevelZero. Each tap compares the reference against the
 stored depth or border red before filtering the pass values.
-The 24-bit path quantizes the reference like a depth test. The float
+The 16-bit and 24-bit paths quantize the reference like a depth test. The float
 path preserves references outside the normalized range.
 
-The output merger supports one matching D32_FLOAT or D24_UNORM_S8_UINT
-buffer, independent depth and stencil clears, masked two-sided stencil
-operations, depth comparisons, optional depth writes, sample masks
-and channel write masks. Each color slot has its own blend enable and
+The output merger supports one matching D16_UNORM, D32_FLOAT or
+D24_UNORM_S8_UINT buffer, depth comparisons, optional depth writes,
+sample masks and channel write masks. D24_UNORM_S8_UINT supports
+independent depth and stencil clears and masked two-sided stencil
+operations. Each color slot has its own blend enable and
 write mask. D3D10 shares factors across slots. D3D10.1 and D3D11 also
 support independent factors. Additive blend equations support zero, one,
 source and destination alpha, constant factors and their inverses.

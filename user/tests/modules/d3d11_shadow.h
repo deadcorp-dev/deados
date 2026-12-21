@@ -6,7 +6,8 @@ struct Formats {
 };
 static const Formats maps[]={
     {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT},
-    {DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24_UNORM_X8_TYPELESS}
+    {DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24_UNORM_X8_TYPELESS},
+    {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM}
 };
 
 static void ten(ID3D10Device *d) {
@@ -122,7 +123,9 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                 if (bound) bound->Release();
                 D3D11_VIEWPORT shadowViewport={0,0,2,2,0,1};
                 c->RSSetViewports(1,&shadowViewport);
-                c->ClearDepthStencilView(ds,D3D11_CLEAR_DEPTH|(f.depth==DXGI_FORMAT_D32_FLOAT?0:D3D11_CLEAR_STENCIL),.75f,0xdb);
+                UINT clear=D3D11_CLEAR_DEPTH;
+                if (f.depth==DXGI_FORMAT_D24_UNORM_S8_UINT) clear|=D3D11_CLEAR_STENCIL;
+                c->ClearDepthStencilView(ds,clear,.75f,0xdb);
                 c->PSSetShader(nullptr,nullptr,0);
                 c->Draw(3,0);
                 c->RSSetViewports(1,&viewport);

@@ -150,7 +150,9 @@ Gen6 tiles.
    cover floating-point color writes, blending, mip generation and resolve.
    The [RGB10A2 checks](audits/d3d11.md#packed-rgb10a2-color-targets)
    compare packed color values after drawing, sampling, blending and resolve.
-   Extend depth support to D16_UNORM.
+   The [D16_UNORM checks](audits/d3d11.md#d16-depth-buffers)
+   cover depth writes, bias, comparison sampling and array views.
+   Extend R16_UNORM to color targets, blending and mip generation.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

@@ -267,7 +267,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                 let Some(format) = view_format(t.format, requested) else {
                     return ARG;
                 };
-                if matches!(format, D32 | D24S8) != (KIND == 64)
+                if depth_format(format) != (KIND == 64)
                     || format == R24_UNORM_X8_TYPELESS && KIND != 8
                 {
                     return ARG;
@@ -459,13 +459,18 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_depth(
             resolve_draws(ctx);
         }
         let depth = depth.clamp(0., 1.);
-        let (value, mask) = if (*v).format == D32 {
+        let (value, mask) = if (*v).format != D24S8 {
             if flags & 1 == 0 {
                 return;
             }
-            (depth.to_bits(), u32::MAX)
+            let value = if (*v).format == D16 {
+                depth::unorm(depth, depth::MAX16)
+            } else {
+                depth.to_bits()
+            };
+            (value, u32::MAX)
         } else {
-            let value = depth24(depth) | (stencil as u32) << 24;
+            let value = depth::unorm(depth, depth::MAX24) | (stencil as u32) << 24;
             let mask = match flags {
                 1 => 0xffffff,
                 2 => 0xff000000,
@@ -477,13 +482,6 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_depth(
             return fault(ctx);
         }
     }
-}
-
-pub(in crate::dxgi::d3d11) fn depth24(z: f32) -> u32 {
-    let scaled = f64::from(z.clamp(0., 1.)) * 16777215.;
-    let n = scaled as u32;
-    let f = scaled - f64::from(n);
-    n + u32::from(f > 0.5 || f == 0.5 && n & 1 != 0)
 }
 
 impl View {
@@ -538,7 +536,7 @@ impl View {
         Some((unsafe { r.bytes.cast::<u32>().add(first) }, len))
     }
 
-    // Base of the first visible mip, visible pixels per slice (including
+    // Base of the first visible mip, visible words per slice (including
     // alignment padding) and distance between corresponding array mips.
     fn range(&self) -> Option<(TextureDesc, *mut u32, usize, usize)> {
         unsafe {
@@ -555,12 +553,12 @@ impl View {
             let [first_slice, slices] = self.slices.unwrap_or([0, 1]);
             sub.slices = slices;
             let stride = if self.is_array() {
-                t.offset_pixels(t.mips)
+                t.offset_words(t.mips)
             } else {
                 0
             };
-            let start = first_slice as usize * stride + t.offset_pixels(self.first);
-            let len = sub.offset_pixels(sub.mips);
+            let start = first_slice as usize * stride + t.offset_words(self.first);
+            let len = sub.offset_words(sub.mips);
             let pixels = if t.decoded() {
                 r.bytes.add(r.desc.raw_bytes())
             } else {
@@ -592,7 +590,9 @@ impl View {
         for slice in 0..desc.slices as usize {
             let pixels =
                 unsafe { core::slice::from_raw_parts_mut(data.add(slice * stride), desc.words()) };
-            if mask == u32::MAX {
+            if desc.format == D16 {
+                depth::clear16(pixels, desc.sample_count(), value as u16);
+            } else if mask == u32::MAX {
                 pixels.fill(value);
             } else {
                 for p in pixels {
@@ -642,8 +642,8 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
             for level in 1..t.mips {
                 let from = t.level(level - 1);
                 let to = t.level(level);
-                let start = t.offset_pixels(level - 1);
-                let dest = t.offset_pixels(level);
+                let start = t.offset_words(level - 1);
+                let dest = t.offset_words(level);
                 let (before, after) = pixels.split_at_mut(dest);
                 let size = [from.width as usize, from.height as usize];
                 let src = &before[start..start + (from.width * from.height) as usize];

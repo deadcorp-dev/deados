@@ -2,6 +2,8 @@
 extern crate alloc;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/address.rs"]
 mod address;
+#[path = "../../win32/src/dxgi/d3d11/resource/depth.rs"]
+mod depth;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/filter.rs"]
 mod filter;
 #[path = "../../win32/src/dxgi/d3d11/resource/float.rs"]

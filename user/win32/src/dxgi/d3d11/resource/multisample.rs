@@ -6,7 +6,8 @@ const STANDARD_PATTERN: u32 = u32::MAX;
 pub(in crate::dxgi::d3d11) const CENTER_PATTERN: u32 = u32::MAX - 1;
 
 fn renderable(format: u32) -> bool {
-    matches!(linear_format(format), 28 | RGB10A2 | BGRA | D32 | D24S8)
+    let family = linear_format(format);
+    depth_format(family) || matches!(family, 28 | RGB10A2 | BGRA)
 }
 
 fn count_supported(count: u32) -> bool {

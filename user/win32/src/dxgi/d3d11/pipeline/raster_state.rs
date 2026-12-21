@@ -114,8 +114,10 @@ impl RasterizerDesc {
             } else {
                 f32::from_bits(1 << exp.saturating_sub(1))
             }
+        } else if format == D16 {
+            1. / depth::MAX16 as f32
         } else {
-            1. / 16777215.
+            1. / depth::MAX24 as f32
         };
         let change = |e: [i64; 3]| {
             ((z[1] - z[0]) * e[1] as f32 + (z[2] - z[0]) * e[2] as f32).abs() / area as f32
