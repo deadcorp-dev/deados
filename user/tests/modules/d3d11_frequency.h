@@ -3,6 +3,7 @@
 namespace frequency {
 static void ten(ID3D10Device *d,bool newer) {
     centroid::ten(d);
+    position_input::ten(d,newer);
     ID3D10PixelShader *ps=nullptr;
     HRESULT hr=d->CreatePixelShader(sampleNumber_code,sizeof(sampleNumber_code),&ps);
     check("ten_sample_frequency",newer ? hr==S_OK && ps : hr==E_INVALIDARG && !ps);
@@ -33,7 +34,10 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         {{3.5f/32,3.5f/32,.25f,1},{1,1,1,1}},
         // A vertical edge bisects the left column of an aligned quad.
         {{0,2.f/32,.25f,1},{0,0,0,1}}, {{4.5f/32,2.f/32,.25f,1},{.5625f,0,0,1}},
-        {{4.5f/32,10.f/32,.25f,1},{.5625f,0,0,1}}
+        {{4.5f/32,10.f/32,.25f,1},{.5625f,0,0,1}},
+        // Vary both depth and clip W over the original footprint.
+        {{2.f/32,2.f/32,.125f,1},{}}, {{.125f,-.375f,1.25f,2},{}},
+        {{2.f/32,10.f/32,.375f,1},{}}
     };
     auto vb=make_buffer(d,vertices,sizeof(vertices),D3D11_BIND_VERTEX_BUFFER);
     UINT args[4]={};
@@ -65,9 +69,12 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
     if (input) input->Release();
     centroid::Shaders centroids;
     bool testCentroid=centroids.init(shader);
+    position_input::Shaders positions;
+    bool testPosition=positions.init(shader);
     if (ok) {
         c->IASetVertexBuffers(0,1,&vb,&sz,&zero);
         c->PSSetConstantBuffers(0,1,&cb);
+        if (testPosition) positions.single(c,view,dst,back);
         c->PSSetShader(id,nullptr,0);
         c->ClearRenderTargetView(view,samples::black);
         c->Draw(3,0);
@@ -132,6 +139,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
             };
             if (views) {
                 if (testCentroid) centroids.edges(sample,draw,read);
+                if (testPosition) positions.edges(c,sample,draw,read);
                 draw(id);
                 for (UINT i=0;i<sample.Count;++i) check("freq_sample",read(i,number(i)));
                 if (mask) {
@@ -204,6 +212,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                     ID3D11RasterizerState *quad=nullptr;
                     if (check("freq_raster",d->CreateRasterizerState(&rd,&quad)==S_OK && quad)) {
                         c->RSSetState(quad);
+                        if (testPosition) positions.primitives(c,draw,read);
                         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
                         draw(linear,9,~0u,2);
                         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -232,6 +241,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
                     if (check("freq_depth",d->CreateBlendState(&blend,&state)==S_OK && state &&
                         d->CreateTexture2D(&t,nullptr,&z)==S_OK && z &&
                         d->CreateDepthStencilView(z,nullptr,&ds)==S_OK && ds)) {
+                        if (testPosition) positions.bias(d,c,rt,ds,read);
                         c->OMSetRenderTargets(1,&rt,ds);
                         c->ClearRenderTargetView(rt,samples::black);
                         c->ClearDepthStencilView(ds,D3D11_CLEAR_DEPTH,1,0);

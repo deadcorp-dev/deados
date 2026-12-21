@@ -351,6 +351,9 @@ pub(super) struct Program {
     pub sample_varyings: u8,
     pub centroid_varyings: u8,
     pub screen_linear: u8,
+    // Only a declared pixel input needs the rasterizer's screen-space
+    // position. FXC can keep an unused SV_Position in the signature.
+    pub pixel_position: Option<usize>,
     pub position: usize,
     pub constants: usize,
     pub buffers: u128,
@@ -558,6 +561,17 @@ impl Program {
         self.inputs.sample.is_some() || self.sample_varyings != 0
     }
 
+    fn set_interpolation(&mut self, r: usize, mode: u32) {
+        if matches!(mode, 3 | 5) {
+            self.centroid_varyings |= 1 << r;
+        } else if matches!(mode, 6 | 7) {
+            self.sample_varyings |= 1 << r;
+        }
+        if matches!(mode, 4 | 5 | 7) {
+            self.screen_linear |= 1 << r;
+        }
+    }
+
     // Triangles use two screen offsets and lines use a distance along
     // the segment. Both select the evaluation point per input register.
     pub fn interpolation_point<T>(&self, reg: usize, center: T, centroid: T, sample: T) -> T {
@@ -648,6 +662,7 @@ impl Program {
                 && !(opcode == 88 && matches!(flags & 31, 4 | 9))
                 && !(opcode == 90 && flags == 1)
                 && !(matches!(opcode, 99 | 100) && flags == 1)
+                && !(opcode == 100 && (matches!(flags, 4 | 5) || model == 0x41 && flags == 7))
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
                 && !(vertex && opcode == 88 && flags == 1)
                 && !(geometry && matches!((opcode, flags), (93, 3) | (92, 5)))
@@ -789,14 +804,7 @@ impl Program {
                         return None;
                     }
                     input[r] = ((operand >> 4) & 15) as u8;
-                    if matches!(flags, 3 | 5) {
-                        program.centroid_varyings |= 1 << r;
-                    } else if matches!(flags, 6 | 7) {
-                        program.sample_varyings |= 1 << r;
-                    }
-                    if matches!(flags, 4 | 5 | 7) {
-                        program.screen_linear |= 1 << r;
-                    }
+                    program.set_interpolation(r, flags);
                 }
                 99 if stage == 0 && flags == 1 && model == 0x41 => {
                     // dcl_input_ps_sgv constant vN.component, sampleIndex
@@ -811,6 +819,28 @@ impl Program {
                         return None;
                     }
                     input[r] |= c.mask();
+                }
+                100 if stage == 0 && matches!(flags, 4 | 5 | 7) => {
+                    // dcl_input_ps_siv linear noperspective [centroid/sample],
+                    // vN.mask, position. Only the declared components are readable.
+                    let operand = args.next()?;
+                    let r = args.register()?;
+                    let mask = ((operand >> 4) & 15) as u8;
+                    let semantic = program.inputs.values[r]?;
+                    if args.next()? != 1
+                        || semantic.system != 1
+                        || semantic.index != 0
+                        || semantic.name.split(|b| *b == 0).next()? != b"SV_POSITION"
+                        || operand & !0xf0 != 0x101002
+                        || mask == 0
+                        || input[r] != 0
+                        || program.pixel_position.is_some()
+                    {
+                        return None;
+                    }
+                    input[r] = mask;
+                    program.pixel_position = Some(r);
+                    program.set_interpolation(r, flags);
                 }
                 100 if stage == 0 && flags == 1 => {
                     // dcl_input_ps_siv constant vN.component, system value

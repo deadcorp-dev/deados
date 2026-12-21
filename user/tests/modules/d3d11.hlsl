@@ -110,6 +110,30 @@ float4 centroidMask(float4 pos : SV_Position, centroid float4 color : COLOR0,
     return color;
 }
 
+float4 pixelPosition(float4 p : SV_Position) : SV_Target {
+    return p * float4(0.0625,0.0625,1,0.5);
+}
+
+float4 positionXY(float4 p : SV_Position) : SV_Target {
+    return p.xyxy * 0.03125;
+}
+
+float4 centroidPosition(centroid noperspective float4 p : SV_Position) : SV_Target {
+    return p * float4(0.0625,0.0625,1,0.5);
+}
+
+float4 positionDelta(float4 p : SV_Position) : SV_Target {
+    return float4(ddx(p.xy), ddy(p.xy));
+}
+
+float4 samplePosition(sample noperspective float4 p : SV_Position) : SV_Target {
+    return p * float4(0.0625,0.0625,1,0.5);
+}
+
+float4 mixedPosition(float4 p : SV_Position, uint index : SV_SampleIndex) : SV_Target {
+    return float4(p.xy * 0.0625, float(index)*0.25, 1);
+}
+
 float4 msRead() : SV_Target {
     return fixedMS.Load(int2(11,11), 1).bgra;
 }

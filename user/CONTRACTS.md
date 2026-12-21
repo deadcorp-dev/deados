@@ -5031,6 +5031,16 @@ a full state mask and the first enabled sample otherwise. The centroid
 stays fixed across sample invocations. Center and centroid inputs
 support both perspective correction and noperspective interpolation.
 
+The [SV_Position pixel input](../docs/audits/d3d11.md#pixel-shader-position)
+provides render-target X and Y, including the viewport origin, at the
+pixel center or centroid. Shader Model 4.1 also supports evaluation
+at the current sample. Center coordinates have a half-pixel offset.
+Z includes the viewport depth transform and applicable depth bias
+before depth-buffer quantization. W is the reciprocal of the
+screen-linear interpolation of 1/W. All four components use the
+same evaluation point. Helper pixels receive their own coordinates
+for derivatives. Pixel shader depth output remains unsupported.
+
 At feature level 10_1 a Shader Model 4.1 pixel shader can request
 [sample-frequency shading](../docs/audits/d3d11.md#sample-frequency-shading)
 by declaring the unsigned SV_SampleIndex input or a sample-qualified

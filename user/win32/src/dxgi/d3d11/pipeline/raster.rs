@@ -443,6 +443,30 @@ struct Screen {
     depth: f32,
 }
 
+// SV_Position is generated for the whole aligned quad, including helper
+// lanes. Its Z is unquantized and its W is the reciprocal of interpolated
+// 1/W. Both planes are evaluated at the same location as screen X and Y.
+fn set_positions(
+    ps: &Program,
+    input: &mut [Registers; 4],
+    [x, y]: Point,
+    centroids: [Point; 4],
+    sample: Point,
+    planes: impl Fn(usize, Point) -> (f32, f32),
+) {
+    let Some(reg) = ps.pixel_position else { return };
+    for (lane, registers) in input.iter_mut().enumerate() {
+        let offset = ps.interpolation_point(reg, [0; 2], centroids[lane], sample);
+        let (depth, inverse) = planes(lane, offset);
+        registers[reg] = [
+            (x + (lane & 1) as i64) as f32 + 0.5 + offset[0] as f32 / 16.,
+            (y + (lane >> 1) as i64) as f32 + 0.5 + offset[1] as f32 / 16.,
+            depth,
+            1. / inverse,
+        ];
+    }
+}
+
 fn interpolate(a: &Registers, b: &Registers, weight: impl Fn(usize) -> f32) -> Registers {
     core::array::from_fn(|i| {
         let t = weight(i);
@@ -465,7 +489,8 @@ impl Raster<'_> {
         let wa = a[self.position][3];
         let wb = b[self.position][3];
         interpolate(a, b, |i| {
-            if linear & (1 << i) != 0 {
+            // The position register still holds homogeneous coordinates.
+            if i != self.position && linear & (1 << i) != 0 {
                 t * wb / (wa + t * (wb - wa))
             } else {
                 t
@@ -680,6 +705,14 @@ impl Raster<'_> {
         let bias = self.depth.as_ref().map_or(0., |(format, _)| {
             self.rules.depth_bias(*format, z, area, ex, ey)
         });
+        let plane = |values: [f32; 3], e: [i64; 3]| {
+            values[0]
+                + ((values[1] - values[0]) * e[1] as f32 + (values[2] - values[0]) * e[2] as f32)
+                    / area as f32
+        };
+        let depth_at = |e| plane(z, e) + bias;
+        let shifted =
+            |e: [i64; 3], [sx, sy]: Point| [0, 1, 2].map(|i| e[i] + (ex[i] * sx + ey[i] * sy) / 16);
         let has_shaded_or_colors = shaded.is_some() || colors.is_some();
         let x_start = x_range.start;
         for y in y_range.step_by(2) {
@@ -709,20 +742,10 @@ impl Raster<'_> {
                     let e = edges[lane];
                     if !single {
                         (covered[lane], coverage[lane]) =
-                            self.cover([px, py], front, 1., |[sx, sy]| {
-                                let mut at = e;
-                                for i in 0..3 {
-                                    at[i] += (ex[i] * sx + ey[i] * sy) / 16;
-                                    if at[i] < min[i] {
-                                        return None;
-                                    }
-                                }
-                                Some(
-                                    z[0] + ((z[1] - z[0]) * at[1] as f32
-                                        + (z[2] - z[0]) * at[2] as f32)
-                                        / area as f32
-                                        + bias,
-                                )
+                            self.cover([px, py], front, 1., |offset| {
+                                let at = shifted(e, offset);
+                                (at[0] >= min[0] && at[1] >= min[1] && at[2] >= min[2])
+                                    .then(|| depth_at(at))
                             });
                         continue;
                     }
@@ -747,10 +770,7 @@ impl Raster<'_> {
                         let at = (py * width + px) as usize;
                         // z/w is already in screen space, independent of w correction.
                         let passes = self.depth.as_mut().is_none_or(|(format, depth)| {
-                            let depth_at_pixel = z[0]
-                                + ((z[1] - z[0]) * e[1] as f32 + (z[2] - z[0]) * e[2] as f32)
-                                    / area as f32;
-                            let value = (depth_at_pixel + bias).clamp(0., 1.);
+                            let value = depth_at(e).clamp(0., 1.);
                             fragment::depth_test(self.output, *format, &mut depth[at], value, front)
                         });
                         if passes {
@@ -787,22 +807,24 @@ impl Raster<'_> {
                 // Unqualified inputs stay at the center on every invocation.
                 let centroids = self.centroids(ps, coverage);
                 let inputs = |sample: Point| {
-                    core::array::from_fn(|lane| {
+                    let mut quad = core::array::from_fn(|lane| {
                         let e = edges[lane];
                         let center = [0, 1, 2].map(|i| e[i] as f32 * inverse[i]);
                         let mut input = ZERO;
                         for (i, reg) in input.iter_mut().enumerate() {
-                            if ps.inputs.values[i].is_some() {
+                            if ps.inputs.values[i].is_some() && ps.pixel_position != Some(i) {
                                 let linear = ps.screen_linear & (1 << i) != 0;
                                 let [sx, sy] =
                                     ps.interpolation_point(i, [0; 2], centroids[lane], sample);
                                 let [a, b, c] = if !linear && sx == 0 && sy == 0 {
                                     center
                                 } else {
-                                    [0, 1, 2].map(|k| {
-                                        let at = (e[k] + (ex[k] * sx + ey[k] * sy) / 16) as f32;
-                                        if linear { at } else { at * inverse[k] }
-                                    })
+                                    let at = shifted(e, [sx, sy]).map(|w| w as f32);
+                                    if linear {
+                                        at
+                                    } else {
+                                        [0, 1, 2].map(|k| at[k] * inverse[k])
+                                    }
                                 };
                                 let denom = a + b + c;
                                 *reg = core::array::from_fn(|j| {
@@ -811,7 +833,12 @@ impl Raster<'_> {
                             }
                         }
                         input
-                    })
+                    });
+                    set_positions(ps, &mut quad, [x, y], centroids, sample, |lane, offset| {
+                        let at = shifted(edges[lane], offset);
+                        (depth_at(at), plane(inverse, at))
+                    });
+                    quad
                 };
                 self.shade(ps, covered, inputs, |pc, lane| {
                     samples

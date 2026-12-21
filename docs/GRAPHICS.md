@@ -81,6 +81,8 @@ Gen6 tiles.
    cover depth-only draws and masks shared by multiple color targets.
    [Centroid checks](audits/d3d11.md#centroid-interpolation)
    cover triangle and line edges, masks and helper pixels.
+   [Pixel position checks](audits/d3d11.md#pixel-shader-position)
+   cover screen coordinates, depth, W and position derivatives.
    Extend native 10.x support to more formats and pixel shader inputs.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)

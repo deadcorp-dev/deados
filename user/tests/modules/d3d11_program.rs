@@ -34,6 +34,12 @@ const PIXEL_LINEAR: &[u8] = include_bytes!(env!("DEADOS_PIXEL_LINEAR"));
 const CENTROID_GRADIENT: &[u8] = include_bytes!(env!("DEADOS_CENTROID_GRADIENT"));
 const CENTROID_MIXED: &[u8] = include_bytes!(env!("DEADOS_CENTROID_MIXED"));
 const CENTROID_MASK: &[u8] = include_bytes!(env!("DEADOS_CENTROID_MASK"));
+const PIXEL_POSITION: &[u8] = include_bytes!(env!("DEADOS_PIXEL_POSITION"));
+const POSITION_XY: &[u8] = include_bytes!(env!("DEADOS_POSITION_XY"));
+const CENTROID_POSITION: &[u8] = include_bytes!(env!("DEADOS_CENTROID_POSITION"));
+const POSITION_DELTA: &[u8] = include_bytes!(env!("DEADOS_POSITION_DELTA"));
+const SAMPLE_POSITION: &[u8] = include_bytes!(env!("DEADOS_SAMPLE_POSITION"));
+const MIXED_POSITION: &[u8] = include_bytes!(env!("DEADOS_MIXED_POSITION"));
 const PROJECT: &[u8] = include_bytes!(env!("DEADOS_PROJECT"));
 const ROUNDING: &[u8] = include_bytes!(env!("DEADOS_ROUNDING"));
 const TRANSFORM: &[u8] = include_bytes!(env!("DEADOS_TRANSFORM"));
@@ -174,6 +180,12 @@ fn validate_container_and_stage() {
         (CENTROID_GRADIENT, 0),
         (CENTROID_MIXED, 0),
         (CENTROID_MASK, 0),
+        (PIXEL_POSITION, 0),
+        (POSITION_XY, 0),
+        (CENTROID_POSITION, 0),
+        (POSITION_DELTA, 0),
+        (SAMPLE_POSITION, 0),
+        (MIXED_POSITION, 0),
     ] {
         assert!(Program::parse(blob, stage).is_some());
         assert!(Program::parse(blob, stage ^ 1).is_none());
@@ -823,6 +835,58 @@ fn reject_bad_comparison_operands() {
     }
     let implicit = change_word(SHADOW_VS, &[0xc000047, 0x100012], 0, 0xc000046);
     assert!(Program::parse(&implicit, 1).is_none());
+}
+
+#[test]
+fn pixel_position_tracks_declaration_location_and_frequency() {
+    let vs = Program::parse(VS, 1).unwrap();
+    // An unused SV_Position in ISGN does not request position generation.
+    assert!(
+        Program::parse(CENTROID_COLOR, 0)
+            .unwrap()
+            .pixel_position
+            .is_none()
+    );
+    for (blob, location, per_sample, model_41) in [
+        (PIXEL_POSITION, 0, false, false),
+        (POSITION_XY, 0, false, false),
+        (POSITION_DELTA, 0, false, false),
+        (CENTROID_POSITION, 1, false, false),
+        (SAMPLE_POSITION, 2, true, true),
+        (MIXED_POSITION, 0, true, true),
+    ] {
+        assert_eq!(
+            Program::parse_for_level(blob, 0, 0xa000).is_none(),
+            model_41
+        );
+        let ps = Program::parse_for_level(blob, 0, 0xa100).unwrap();
+        assert!(ps.inputs.links(&vs.outputs));
+        assert_eq!(ps.pixel_position, Some(0));
+        assert_eq!(ps.screen_linear, 1);
+        assert_eq!(ps.interpolation_point(0, 0, 1, 2), location);
+        assert_eq!(ps.sample_frequency(), per_sample);
+    }
+}
+
+#[test]
+fn reject_inconsistent_pixel_position_declarations() {
+    let decl = &[0x04002064, 0x1010f2, 0, 1];
+    let signature = &[0, 1, 3, 0, 0xf0f];
+    for changed in [
+        change_word(PIXEL_POSITION, signature, 0, 1),
+        change_word(PIXEL_POSITION, signature, 1, 0),
+        change_word(PIXEL_POSITION, signature, 2, 1),
+        change_word(PIXEL_POSITION, &[u32::from_le_bytes(*b"SV_P")], 0, 0),
+        change_word(PIXEL_POSITION, decl, 0, 0x04001064),
+        change_word(PIXEL_POSITION, decl, 0, 0x04003864),
+        change_word(PIXEL_POSITION, decl, 1, 0x101002),
+        change_word(PIXEL_POSITION, decl, 1, 0x101032),
+        change_word(PIXEL_POSITION, decl, 2, 1),
+        change_word(PIXEL_POSITION, decl, 3, 5),
+        change_word(POSITION_XY, &[0x101446, 0], 0, 0x101e46),
+    ] {
+        assert!(Program::parse(&changed, 0).is_none());
+    }
 }
 
 #[test]

@@ -12,6 +12,13 @@ fn diamond(p: Point, center: Point, major: usize) -> bool {
     distance < 128 || distance == 128 && (y > 0 || major == 1 && x == 128)
 }
 
+fn line_planes([p, q]: [Screen; 2], t: f32, bias: f32) -> (f32, f32) {
+    (
+        p.depth + t * (q.depth - p.depth) + bias,
+        p.inverse + t * (q.inverse - p.inverse),
+    )
+}
+
 fn line_inputs(
     ps: &Program,
     v: [&Registers; 2],
@@ -55,24 +62,40 @@ impl Raster<'_> {
                 single..=single
             }
         };
-        for y in range(point.xy[1]) {
-            for x in range(point.xy[0]) {
-                let pixel = [x, y];
-                let (hit, _) = self.cover(pixel, true, 1., |offset| {
-                    for i in 0..2 {
-                        let delta = pixel[i] * 256 + 128 - point.xy[i];
-                        if multisample && !(-128..128).contains(&(delta + offset[i] * 16)) {
-                            return None;
-                        }
+        // A multisampled point can reach several pixels of one quad.
+        // Keep their individual centroids for position derivatives.
+        let [xs, ys] = point.xy.map(range);
+        for y in ((*ys.start() & !1)..=*ys.end()).step_by(2) {
+            for x in ((*xs.start() & !1)..=*xs.end()).step_by(2) {
+                let mut covered = [None; 4];
+                let mut coverage = [0; 4];
+                for lane in 0..4 {
+                    let pixel = [x + (lane & 1) as i64, y + (lane >> 1) as i64];
+                    if !xs.contains(&pixel[0]) || !ys.contains(&pixel[1]) {
+                        continue;
                     }
-                    Some(point.depth)
-                });
-                if let Some(hit) = hit
-                    && let Some(ps) = self.ps
+                    (covered[lane], coverage[lane]) = self.cover(pixel, true, 1., |offset| {
+                        for i in 0..2 {
+                            let delta = pixel[i] * 256 + 128 - point.xy[i];
+                            if multisample && !(-128..128).contains(&(delta + offset[i] * 16)) {
+                                return None;
+                            }
+                        }
+                        Some(point.depth)
+                    });
+                }
+                if let Some(ps) = self.ps
+                    && covered.iter().any(Option::is_some)
                 {
-                    let mut covered = [None; 4];
-                    covered[lane(pixel)] = Some(hit);
-                    self.shade(ps, covered, |_| [vertex; 4], |_, _| None);
+                    let centroids = self.centroids(ps, coverage);
+                    let inputs = |sample| {
+                        let mut quad = [vertex; 4];
+                        set_positions(ps, &mut quad, [x, y], centroids, sample, |_, _| {
+                            (point.depth, point.inverse)
+                        });
+                        quad
+                    };
+                    self.shade(ps, covered, inputs, |_, _| None);
                 }
             }
         }
@@ -157,12 +180,15 @@ impl Raster<'_> {
             let Some(ps) = raster.ps else { return };
             // Extrapolate both major-axis centers of the aligned quad
             // for texture gradients, even when only one sample survived.
-            let pair: [Registers; 2] = core::array::from_fn(|i| {
+            let along = [0, 1].map(|i| {
                 let offset = (xy[major] + i as i64) * 256 + 128 - a[major];
-                let t = offset as f32 / delta as f32;
-                line_inputs(ps, v, [p, q], t, t, t)
+                offset as f32 / delta as f32
             });
-            let input = core::array::from_fn(|i| pair[(i >> major) & 1]);
+            let pair = along.map(|t| line_inputs(ps, v, [p, q], t, t, t));
+            let mut input = core::array::from_fn(|i| pair[(i >> major) & 1]);
+            set_positions(ps, &mut input, xy, [[0; 2]; 4], [0; 2], |i, _| {
+                line_planes([p, q], along[(i >> major) & 1], bias)
+            });
             raster.shade(ps, covered, |_| input, |_, _| None);
         };
         // At most one diamond per major-axis column can be crossed.

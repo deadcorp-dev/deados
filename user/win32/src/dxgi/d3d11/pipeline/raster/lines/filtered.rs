@@ -82,19 +82,29 @@ impl Raster<'_> {
                 if let Some(ps) = self.ps
                     && covered.iter().any(Option::is_some)
                 {
-                    let centroids = self.centroids(ps, coverage);
+                    let centroids = if smooth {
+                        [[0; 2]; 4]
+                    } else {
+                        self.centroids(ps, coverage)
+                    };
+                    let at = |i: usize, [sx, sy]: Point| {
+                        let xy = centers[i];
+                        along([xy[0] + sx * 16, xy[1] + sy * 16])
+                    };
                     let inputs = |sample: Point| {
-                        core::array::from_fn(|i| {
-                            let xy = centers[i];
-                            let at = |[sx, sy]: Point| along([xy[0] + sx * 16, xy[1] + sy * 16]);
-                            let t = along(xy);
-                            let centroid = if smooth || ps.centroid_varyings == 0 {
+                        let mut quad = core::array::from_fn(|i| {
+                            let t = along(centers[i]);
+                            let centroid = if ps.centroid_varyings == 0 {
                                 t
                             } else {
-                                at(centroids[i])
+                                at(i, centroids[i])
                             };
-                            line_inputs(ps, v, [p, q], t, centroid, at(sample))
-                        })
+                            line_inputs(ps, v, [p, q], t, centroid, at(i, sample))
+                        });
+                        set_positions(ps, &mut quad, [x, y], centroids, sample, |i, offset| {
+                            line_planes([p, q], at(i, offset), bias)
+                        });
+                        quad
                     };
                     self.shade(ps, covered, inputs, |_, _| None);
                 }
