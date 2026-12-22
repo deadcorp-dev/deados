@@ -716,3 +716,139 @@ pub unsafe extern "system" fn RegQueryMultipleValuesW(
     }
     0
 }
+
+// Open a temporary subkey only for a nonempty relative path. Deleting a
+// value must never create a missing key.
+unsafe fn change_value(
+    root: Handle,
+    path: *const u16,
+    create: bool,
+    action: impl FnOnce(Handle) -> i32,
+) -> i32 {
+    if path.is_null() || unsafe { *path } == 0 {
+        return action(root);
+    }
+    let mut key = 0;
+    let status = unsafe {
+        if create {
+            RegCreateKeyExW(
+                root,
+                path,
+                0,
+                ptr::null_mut(),
+                0,
+                2,
+                ptr::null(),
+                &mut key,
+                ptr::null_mut(),
+            )
+        } else {
+            RegOpenKeyExW(root, path, 0, 2, &mut key)
+        }
+    };
+    if status != 0 {
+        return status;
+    }
+    let status = action(key);
+    unsafe { RegCloseKey(key) };
+    status
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegSetKeyValueW(
+    root: Handle,
+    path: *const u16,
+    name: *const u16,
+    kind: u32,
+    data: *const u8,
+    size: u32,
+) -> i32 {
+    if data.is_null() && size != 0 {
+        return 87;
+    }
+    unsafe {
+        change_value(root, path, true, |key| {
+            RegSetValueExW(key, name, 0, kind, data, size)
+        })
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegDeleteKeyValueW(
+    root: Handle,
+    path: *const u16,
+    name: *const u16,
+) -> i32 {
+    unsafe { change_value(root, path, false, |key| RegDeleteValueW(key, name)) }
+}
+
+// Registry storage has no atomic subtree rename or transaction enlistment.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegRenameKey(_: Handle, _: *const u16, _: *const u16) -> i32 {
+    50
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegCreateKeyTransactedW(
+    _: Handle,
+    _: *const u16,
+    _: u32,
+    _: *mut u16,
+    _: u32,
+    _: u32,
+    _: *const c_void,
+    _: *mut Handle,
+    _: *mut u32,
+    _: Handle,
+    _: *const c_void,
+) -> i32 {
+    50
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn LsaNtStatusToWinError(status: i32) -> u32 {
+    crate::native_support::RtlNtStatusToDosError(status)
+}
+
+// As for Cred*W, there is no logon service or credential store.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredReadA(_: *const u8, _: u32, _: u32, _: *mut *mut c_void) -> i32 {
+    failure(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredWriteA(_: *const c_void, _: u32) -> i32 {
+    failure(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CredDeleteA(_: *const u8, _: u32, _: u32) -> i32 {
+    failure(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LogonUserW(
+    _: *const u16,
+    _: *const u16,
+    _: *const u16,
+    _: u32,
+    _: u32,
+    _: *mut Handle,
+) -> i32 {
+    failure(50)
+}
+
+// Private descriptor inheritance is not supported. Never substitute a
+// permissive descriptor or free caller-owned memory.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreatePrivateObjectSecurityEx(
+    _: *const c_void,
+    _: *const c_void,
+    _: *mut *mut c_void,
+    _: *const u8,
+    _: i32,
+    _: u32,
+    _: Handle,
+    _: *const c_void,
+) -> i32 {
+    failure(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DestroyPrivateObjectSecurity(_: *mut *mut c_void) -> i32 {
+    failure(50)
+}

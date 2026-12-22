@@ -229,3 +229,94 @@ pub unsafe extern "system" fn GetLogicalProcessorInformationEx(
 ) -> i32 {
     unsafe { query(relation, true, out, size) }
 }
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct CpuSet {
+    size: u32,
+    kind: u32,
+    id: u32,
+    group: u16,
+    logical: u8,
+    core: u8,
+    cache: u8,
+    node: u8,
+    efficiency: u8,
+    flags: u8,
+    reserved: u32,
+    tag: u64,
+}
+const _: () = {
+    assert!(size_of::<CpuSet>() == 32);
+    assert!(core::mem::offset_of!(CpuSet, logical) == 14);
+    assert!(core::mem::offset_of!(CpuSet, tag) == 24);
+};
+
+fn group_indices(ids: &[u8], shift: u32) -> [u8; 16] {
+    let mut out = [0; 16];
+    let mut index = 0;
+    groups(ids, shift, |mask| {
+        for (i, dst) in out.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                *dst = index;
+            }
+        }
+        index += 1;
+    });
+    out
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSystemCpuSetInformation(
+    buffer: *mut CpuSet,
+    size: u32,
+    returned: *mut u32,
+    process: crate::Handle,
+    flags: u32,
+) -> i32 {
+    if returned.is_null() || flags != 0 {
+        return fail(87);
+    }
+    if process != 0 && unsafe { crate::process_images::GetProcessId(process) } == 0 {
+        return 0;
+    }
+    let mut ids = [0u8; 16];
+    let count = match call(16, ids.as_mut_ptr() as u64, 0, 0) {
+        Ok(n @ 1..=16) => n as usize,
+        Ok(_) => return fail(50),
+        Err(e) => return fail(e),
+    };
+    let bytes = (count * size_of::<CpuSet>()) as u32;
+    unsafe { returned.write(bytes) };
+    if size < bytes {
+        return fail(122);
+    }
+    if buffer.is_null() {
+        return fail(87);
+    }
+    let ids = &ids[..count];
+    let max = __cpuid(0).eax;
+    let (core_shift, package_shift) = topology(max);
+    let mut last = (0, package_shift);
+    caches(max, |shift, cache| {
+        if cache.level > last.0 {
+            last = (cache.level, shift);
+        }
+    });
+    let cores = group_indices(ids, core_shift);
+    let caches = group_indices(ids, last.1);
+    // Single homogeneous group. CPU set IDs are stable for the boot.
+    for i in 0..count {
+        unsafe {
+            buffer.add(i).write_unaligned(CpuSet {
+                size: size_of::<CpuSet>() as u32,
+                id: u32::from(ids[i]),
+                logical: i as u8,
+                core: cores[i],
+                cache: caches[i],
+                ..CpuSet::default()
+            });
+        }
+    }
+    1
+}

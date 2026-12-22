@@ -16,6 +16,8 @@ const TIMEOUT: u32 = 258;
 
 #[derive(Clone, Copy)]
 enum Callback {
+    Simple(unsafe extern "system" fn(Opaque, Opaque)),
+    LegacyWork(unsafe extern "system" fn(Opaque) -> u32),
     Work(PoolCallback),
     Timer(PoolCallback),
     LegacyTimer(timers::Function),
@@ -127,6 +129,10 @@ unsafe fn invoke_callback(object: *mut Object, status: u32) {
         let context = (*object).context;
         match (*object).callback {
             Callback::Work(f) | Callback::Timer(f) => f(token, context, object.cast()),
+            Callback::Simple(f) => f(token, context),
+            Callback::LegacyWork(f) => {
+                f(context);
+            }
             Callback::Wait(f) => f(token, context, object.cast(), status),
             Callback::LegacyTimer(f) => f(context, 1),
             Callback::Registered(r) => (r.callback)(context, u8::from(status == TIMEOUT)),
@@ -506,4 +512,41 @@ pub unsafe extern "system" fn SetThreadpoolThreadMinimum(_pool: Opaque, _count: 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetThreadpoolThreadMaximum(_pool: Opaque, _count: u32) {
     unsafe { SetLastError(6) }
+}
+
+// One pending invocation. Closing drops the public reference immediately.
+// The worker drains the invocation and releases its own reference on exit.
+unsafe fn once(callback: Option<Callback>, context: Opaque, environment: *const c_void) -> i32 {
+    unsafe {
+        let work = create(callback, context, environment);
+        if work.is_null() {
+            return 0;
+        }
+        SubmitThreadpoolWork(work);
+        close(work);
+        1
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TrySubmitThreadpoolCallback(
+    callback: Option<unsafe extern "system" fn(Opaque, Opaque)>,
+    context: Opaque,
+    environment: *const c_void,
+) -> i32 {
+    unsafe { once(callback.map(Callback::Simple), context, environment) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn QueueUserWorkItem(
+    callback: Option<unsafe extern "system" fn(Opaque) -> u32>,
+    context: Opaque,
+    flags: u32,
+) -> i32 {
+    // These callbacks already have a dedicated thread, including long-running work.
+    if flags & !0x10 != 0 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    unsafe { once(callback.map(Callback::LegacyWork), context, ptr::null()) }
 }

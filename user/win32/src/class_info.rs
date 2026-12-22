@@ -217,6 +217,12 @@ pub unsafe extern "system" fn UnregisterClassA(name: *const u8, instance: Handle
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetClassLongPtrA(hwnd: Handle, index: i32, value: isize) -> usize {
+    // All supported fields are independent of character encoding.
+    unsafe { SetClassLongPtrW(hwnd, index, value) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetClassLongPtrW(hwnd: Handle, index: i32, value: isize) -> usize {
     if matches!(index, -14 | -12 | -10 | -34) {
         let Some(w) = (unsafe { window_record(hwnd) }) else {
             unsafe { SetLastError(1400) };
@@ -232,4 +238,15 @@ pub unsafe extern "system" fn SetClassLongPtrA(hwnd: Handle, index: i32, value: 
         return core::mem::replace(field, value as usize);
     }
     unsafe { SetClassLongW(hwnd, index, value as i32) as usize }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClassWord(window: Handle, index: i32) -> u16 {
+    // The local class record has no extra bytes. GCW_ATOM is the
+    // supported predefined word.
+    if index != -32 {
+        unsafe { SetLastError(1413) };
+        return 0;
+    }
+    unsafe { GetClassLongW(window, index) as u16 }
 }

@@ -652,3 +652,53 @@ pub unsafe extern "system" fn RegEnumValueA(
         copy_registry_value(&buffer, bytes, ty, kind, data, size)
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateNamedPipeA(
+    name: *const u8,
+    flags: u32,
+    mode: u32,
+    max: u32,
+    out: u32,
+    input: u32,
+    timeout: u32,
+    security: *const deados_bindings::SecurityAttributes,
+) -> Handle {
+    let name = convert!(name, usize::MAX);
+    unsafe {
+        crate::channels::CreateNamedPipeW(
+            optional(&name),
+            flags,
+            mode,
+            max,
+            out,
+            input,
+            timeout,
+            security,
+        )
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReplaceFileA(
+    dest: *const u8,
+    source: *const u8,
+    backup: *const u8,
+    flags: u32,
+    exclude: *const c_void,
+    reserved: *const c_void,
+) -> i32 {
+    let dest = convert!(dest, 0);
+    let source = convert!(source, 0);
+    let backup = convert!(backup, 0);
+    unsafe {
+        crate::files::ReplaceFileW(
+            optional(&dest),
+            optional(&source),
+            optional(&backup),
+            flags,
+            exclude,
+            reserved,
+        )
+    }
+}

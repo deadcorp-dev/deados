@@ -128,6 +128,7 @@ impl World {
         let tid = t.id;
         match op {
             18 => Ok(tid.raw()),
+            32 => Ok(self.processes.inspect(&t.process).unwrap().id().raw()),
             27 => {
                 let cycles = t.ticks[0].saturating_add(t.ticks[1]);
                 self.write(slot, arg, &cycles).map_err(|_| ADDRESS)?;

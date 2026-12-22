@@ -227,6 +227,8 @@ pub use ole::{
 use deados_protection::digest;
 pub mod cert;
 mod advapi;
+mod transactions;
+mod wic;
 pub use advapi::*;
 mod random;
 pub use random::BCryptGenRandom;

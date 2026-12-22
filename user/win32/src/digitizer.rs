@@ -114,3 +114,26 @@ pub unsafe extern "system" fn IsTouchWindow(window: Handle, _flags: *mut u32) ->
 pub unsafe extern "system" fn UnregisterTouchWindow(window: Handle) -> i32 {
     unsafe { RegisterPointerDeviceNotifications(window, 0) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetPointerInfo(_: u32, _: *mut c_void) -> i32 {
+    invalid()
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetPointerFrameTouchInfo(
+    _: u32,
+    _: *mut u32,
+    _: *mut c_void,
+) -> i32 {
+    invalid()
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetAutoRotationState(state: *mut u32) -> i32 {
+    if state.is_null() {
+        return invalid();
+    }
+    unsafe { state.write(0x10) }; // AR_NOSENSOR
+    1
+}

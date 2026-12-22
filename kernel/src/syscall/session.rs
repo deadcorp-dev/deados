@@ -946,7 +946,7 @@ fn service_call(world: &mut World, mut frame: Context) {
                 world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
             }
             13 => world.wait_for_loader(slot),
-            17..=30 => {
+            17..=30 | 32 => {
                 let value = world
                     .thread_information(slot, frame.r10, frame.rdx, frame.r8, frame.r9)
                     .unwrap_or_else(|status| status);

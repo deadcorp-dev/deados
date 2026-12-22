@@ -155,6 +155,7 @@ pub unsafe extern "system" fn GetTokenInformation(
     // TokenIsAppContainer and TokenAppContainerSid.
     let bytes = match class {
         1 | 25 => size_of::<SidAttributes>() + sid,
+        4 | 5 => size_of::<usize>() + sid,
         2 | 11 | 28 => {
             size_of::<usize>()
                 + size_of::<SidAttributes>() * list.count as usize
@@ -180,6 +181,15 @@ pub unsafe extern "system" fn GetTokenInformation(
     }
     unsafe {
         match class {
+            // The desktop's LocalSystem token uses its own SID as
+            // default owner and primary group, including on derivatives.
+            // Both records contain one pointer into the caller's buffer.
+            4 | 5 => {
+                let target = buffer.cast::<*mut u8>();
+                let data = target.add(1).cast::<u8>();
+                ptr::copy_nonoverlapping(info.sid.as_ptr(), data, sid);
+                target.write_unaligned(data);
+            }
             1 | 25 => {
                 let data = buffer.cast::<u8>().add(size_of::<SidAttributes>());
                 ptr::copy_nonoverlapping(info.sid.as_ptr(), data, sid);
@@ -694,4 +704,12 @@ pub unsafe extern "system" fn AppPolicyGetProcessTerminationMethod(
     // Only unpackaged desktop processes are available.
     unsafe { method.write(0) } // AppPolicyProcessTerminationMethod_ExitProcess
     0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AllocateLocallyUniqueId(out: *mut u64) -> i32 {
+    if out.is_null() {
+        return fail(998);
+    }
+    call(50, out as u64, 0, 0).map_or_else(fail, |_| 1)
 }

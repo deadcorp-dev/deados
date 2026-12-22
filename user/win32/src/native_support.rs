@@ -185,3 +185,26 @@ pub unsafe extern "system" fn NtSetValueKey(
 pub unsafe extern "system" fn NtDeleteKey(handle: Handle) -> i32 {
     key(NATIVE_DELETE, [handle as u64, 0, 0, 0, 0, 0, 0])
 }
+
+// The object manager has no public directory handles. A filesystem
+// directory handle cannot be substituted for an NT object directory.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtOpenDirectoryObject(
+    _: *mut Handle,
+    _: u32,
+    _: *const ObjectAttributes,
+) -> i32 {
+    0xc00000bbu32 as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtQueryDirectoryObject(
+    _: Handle,
+    _: *mut c_void,
+    _: u32,
+    _: u8,
+    _: u8,
+    _: *mut u32,
+    _: *mut u32,
+) -> i32 {
+    0xc00000bbu32 as i32
+}

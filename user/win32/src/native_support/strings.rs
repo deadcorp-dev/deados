@@ -168,3 +168,57 @@ pub unsafe extern "system" fn RtlEqualUnicodeString(
 ) -> u8 {
     u8::from(unsafe { RtlCompareUnicodeString(a, b, insensitive) } == 0)
 }
+
+// Relative-name references require a directory handle and its own lifetime.
+// Support the absolute result and optional file part only.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RtlDosPathNameToNtPathName_U_WithStatus(
+    name: *const u16,
+    out: *mut UnicodeString,
+    part: *mut *mut u16,
+    relative: *mut core::ffi::c_void,
+) -> i32 {
+    if name.is_null() || out.is_null() {
+        return INVALID;
+    }
+    if !relative.is_null() {
+        return 0xc00000bbu32 as i32;
+    }
+    let mut full = [0u16; crate::full_path::PATH_LIMIT];
+    let mut leaf = ptr::null_mut();
+    let n =
+        unsafe { crate::GetFullPathNameW(name, full.len() as u32, full.as_mut_ptr(), &mut leaf) }
+            as usize;
+    if n == 0 || n >= full.len() {
+        return 0xc000003bu32 as i32;
+    }
+    let path = &full[..n];
+    let (prefix, skip): (&[u16], usize) = match path {
+        [92, 92, 46 | 63, 92, ..] => (&[92, 63, 63, 92], 4),
+        [92, 92, ..] => (&[92, 63, 63, 92, 85, 78, 67, 92], 2),
+        _ => (&[92, 63, 63, 92], 0),
+    };
+    let length = prefix.len() + n - skip;
+    let buffer = unsafe { allocate(((length + 1) * 2) as u16) };
+    if buffer.is_null() {
+        return NO_MEMORY;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(prefix.as_ptr(), buffer, prefix.len());
+        ptr::copy_nonoverlapping(
+            full.as_ptr().add(skip),
+            buffer.add(prefix.len()),
+            n - skip + 1,
+        );
+        out.write(string(buffer, length));
+        if !part.is_null() {
+            let at = (leaf as usize).wrapping_sub(full.as_ptr() as usize) / 2;
+            part.write(if (skip..n).contains(&at) {
+                buffer.add(prefix.len() + at - skip)
+            } else {
+                ptr::null_mut()
+            });
+        }
+    }
+    0
+}

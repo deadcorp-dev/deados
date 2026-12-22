@@ -261,3 +261,15 @@ pub unsafe extern "system" fn EnumPropsA(window: Handle, callback: Option<PropEn
         }
     }
 }
+
+// Synchronous sends dispatch on the caller's own queue. Posted
+// messages never have a blocked sender on a different thread.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn InSendMessageEx(_: *const core::ffi::c_void) -> u32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn InSendMessage() -> i32 {
+    0
+}

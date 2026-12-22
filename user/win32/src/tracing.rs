@@ -214,3 +214,13 @@ pub unsafe extern "system" fn EventWrite(
 ) -> u32 {
     unsafe { EventWriteTransfer(id, descriptor, ptr::null(), ptr::null(), count, data) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetTraceLoggerHandle(_: *const core::ffi::c_void) -> u64 {
+    unsafe { crate::SetLastError(6) };
+    usize::MAX as u64
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TraceEvent(_: u64, _: *const core::ffi::c_void) -> u32 {
+    6 // No active logger handles.
+}

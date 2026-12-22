@@ -505,3 +505,23 @@ pub unsafe extern "system" fn CM_Get_Device_IDA(
         CR_SUCCESS
     }
 }
+
+// The snapshot provider has no subscription channel.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Register_Notification(
+    filter: *const c_void,
+    _: *mut c_void,
+    callback: *const c_void,
+    out: *mut HandleNotification,
+) -> ConfigRet {
+    if filter.is_null() || callback.is_null() || out.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    0x34 // CR_CALL_NOT_IMPLEMENTED
+}
+type HandleNotification = *mut c_void;
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CM_Unregister_Notification(_: HandleNotification) -> ConfigRet {
+    0x34
+}

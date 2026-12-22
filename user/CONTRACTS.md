@@ -104,7 +104,11 @@ references copy their nonempty key and retain the loader. Enumeration
 reads at most seven single-face TrueType files, each up to 16 MiB, with
 family names up to 32 UTF-16 units. The collection retains the files and
 their validated outline data. GetFiles on a custom face returns the
-original file. There is no custom collection cache or support for TTC,
+original file. IDWriteFactory::CreateFontFace accepts one TrueType
+file, index zero and no simulations. A file-created face retains the file
+and validated outline independently of the caller. It has no originating
+family for collection lookup. Path-based references are unavailable.
+There is no custom collection cache or support for TTC,
 CFF or variable font axes.
 
 Horizontal GDI-compatible metrics round to the device pixel grid without
@@ -499,6 +503,8 @@ A duplication ticket is valid once, in the same process, while the
 endpoint is open. The local namespace holds up to 64 service registrations
 with a single IPv4 address pair each and 32 snapshot lookups.
 Vector operations support synchronous and event-based overlapped I/O.
+WSASendMsg shares WSASendTo for messages without ancillary data. The
+local stack has no installable provider catalog for WSCGetProviderInfo.
 Up to 64 pending transfers of at most 16 MiB each and 32 asynchronous
 address lookups are supported. Completion callbacks are unsupported.
 Address results must be released with the matching provider. IPv6
@@ -648,6 +654,10 @@ Profile components and value names are limited to 255 UTF-16 code units.
 Key handles use process access grants. Deleting a
 leaf invalidates its identity even when another handle survives deletion.
 The native query path remains limited to mounted machine hives.
+RegSetKeyValueW creates a missing relative key. RegDeleteKeyValueW only
+opens an existing one. Both close temporary handles. Atomic key rename,
+transaction creation and transacted registry writes are unsupported.
+A failed transaction never falls back to a normal registry operation.
 
 CryptAcquireContextA/W support verification-only PROV_RSA_FULL and
 PROV_RSA_AES contexts with the default provider or its enumerated name.
@@ -919,7 +929,9 @@ and proxy discovery are unsupported.
 
 IP Helper exposes no pending address-change subscription. NotifyAddrChange
 returns ERROR_NOT_SUPPORTED for paired arguments. CancelIPChangeNotify
-reports no matching request. GetAdaptersAddresses and GetInterfaceInfo
+reports no matching request. NotifyIpInterfaceChange rejects subscriptions
+and CancelMibChangeNotify2 has no live registration to cancel.
+GetAdaptersAddresses and GetInterfaceInfo
 report ERROR_NO_DATA without a native adapter. They do not yet marshal
 a running adapter. GetAdaptersInfo retains the legacy IPv4 snapshot.
 
@@ -2438,6 +2450,13 @@ releases allocated strings. Comparisons use counted UTF-16 units with
 optional single-unit uppercasing. NtDuplicateObject uses the same handle
 transfer as DuplicateHandle with OBJ_INHERIT as the supported explicit
 attribute. NtReadVirtualMemory returns the process memory service status.
+RtlDosPathNameToNtPathName_U_WithStatus returns a heap-owned name and an
+optional pointer into that name. Relative directory references and NT
+object directory enumeration are unsupported. PathCchCanonicalize uses
+the bounded MAX_PATH canonicalizer. PropVariantToString supports wide
+strings, empty values and selected integers. WICConvertBitmapSource
+retains a source with the requested pixel format. Pixel conversion is
+unsupported.
 
 GetProcessHeaps enumerates the default heap and up to 32 live private heaps.
 HeapCreate uses independent, page-backed segment lists. A nonzero maximum
@@ -2511,6 +2530,11 @@ server handle. ReadFileEx and WriteFileEx on overlapped pipes ignore
 hEvent and reserve a callback slot on the submitting thread. Immediate
 errors suppress the callback. Completion and cancellation use the same
 alertable waits as user APCs. Completion-port bindings are excluded.
+
+CreateNamedPipeA and ReplaceFileA convert paths through Windows-1252.
+GetOverlappedResultEx supports zero, finite and infinite waits on the
+existing file and pipe completions. A zero timeout reports incomplete
+I/O immediately. An expired finite wait reports WAIT_TIMEOUT.
 
 Local named pipes support up to 48 instances per desktop session with
 same-user access, byte or message mode, synchronous or overlapped I/O,
@@ -2684,7 +2708,9 @@ longer supplies an entry. For AMD64 code outside the image catalogue,
 RtlAddFunctionTable and RtlAddGrowableFunctionTable share 128 registrations.
 Each table holds sorted, nonoverlapping entries. Growable tables may start
 empty. RtlGrowFunctionTable publishes an increased prefix within the declared
-capacity and address range. Callers retain the storage and keep published
+capacity. The registered half-open address range limits lookup. An entry
+can extend past that range, as observed on Windows build 26100.
+Callers retain the storage and keep published
 entries stable until RtlDeleteFunctionTable or RtlDeleteGrowableFunctionTable
 respectively. Unwind history caching and callback tables remain unsupported.
 
@@ -3000,6 +3026,11 @@ work, waits and timers accept the default callback environment. Each object
 uses one worker, with a second worker for work submissions when capacity
 permits. Workers hold references through callback return, including deferred
 DLL release. Closing a public handle does not wait for executing callbacks.
+TrySubmitThreadpoolCallback and QueueUserWorkItem schedule one invocation
+per worker. QueueUserWorkItem accepts default and long-running work.
+GetSystemCpuSetInformation describes the single homogeneous group using
+boot-stable IDs. Ideal-processor hints and full working set enumeration
+are unsupported.
 CallbackMayRunLong reports whether another worker on that object is
 available. Custom pools and memory pressure notifications are unsupported.
 
@@ -3264,8 +3295,12 @@ session input dispatcher.
 
 GetClassInfoW and GetClassInfoExW query the process class table by atom
 or name. Class extra storage remains unsupported. GetClassLongW exposes
-class metadata and SetClassLongW can toggle CS_DBLCLKS for current and
-future windows.
+class metadata and GetClassWord returns GCW_ATOM. SetClassLongW can
+toggle CS_DBLCLKS for current and future windows. SetClassLongPtrA/W
+share pointer-sized cursor, brush and icon replacement. InSendMessage
+and InSendMessageEx report no blocked sender for same-queue dispatch.
+IsGUIThread identifies the existing GUI thread. Conversion to another
+GUI thread is unavailable.
 
 Overlapped windows acquire WS_CAPTION even with a zero initial style.
 A borderless child can start at zero size and acquire pixels on resize.
@@ -3401,8 +3436,9 @@ USER32 exposes a single US keyboard layout (00000409) for the current
 thread. MapVirtualKeyW and MapVirtualKeyExW cover set-1 scan codes,
 extended keys and unshifted characters. ImmGetIMEFileNameW returns
 an empty name for this non-IME layout when given space for a terminator.
-Layout selection, other layouts
-and input method editors are unsupported.
+ImmGetDescriptionW returns zero without changing the output buffer.
+No composition font or IME capability flags are available.
+Layout selection, other layouts and input method editors are unsupported.
 
 GetLastInputInfo returns the low 32 bits of the most recent session
 input time. Desktop timer ticks do not refresh it. GetQueueStatus
@@ -5939,7 +5975,11 @@ hardware-specific timing support.
 OpenProcessToken records requested token rights for the caller's own
 process. Other processes require query rights and the same user and
 provide read-only token handles. A duplicate retains the token after
-closing the original. GetTokenInformation exposes the user SID, groups,
+closing the original. AllocateLocallyUniqueId shares the kernel token
+identifier allocator. The LocalSystem profile uses its user SID for the
+default owner and primary group. TokenOwner and TokenPrimaryGroup
+return pointers into the caller's buffer.
+GetTokenInformation also exposes the user SID, groups,
 assigned privileges, default DACL, token statistics, primary type, session, logon SID,
 unsplit elevation type,
 elevation, filtering status, restricting SIDs, UI access, AppContainer

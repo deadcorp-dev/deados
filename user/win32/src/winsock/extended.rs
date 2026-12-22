@@ -710,3 +710,57 @@ pub unsafe extern "system" fn GetAcceptExSockaddrs(
         bn.write(16);
     }
 }
+
+#[repr(C)]
+pub struct Message {
+    name: *const SockAddrIn,
+    name_len: i32,
+    buffers: *const Buffer,
+    count: u32,
+    control: Buffer,
+    flags: u32,
+}
+const _: () = {
+    assert!(size_of::<Message>() == 7 * size_of::<usize>());
+    assert!(core::mem::offset_of!(Message, control) == 4 * size_of::<usize>());
+};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WSASendMsg(
+    id: usize,
+    msg: *const Message,
+    flags: u32,
+    done: *mut u32,
+    ov: *mut c_void,
+    cb: *const c_void,
+) -> i32 {
+    if msg.is_null() {
+        return fail(FAULT, -1);
+    }
+    let m = unsafe { &*msg };
+    if m.control.length != 0 {
+        return fail(UNSUPPORTED, -1);
+    }
+    unsafe {
+        WSASendTo(
+            id, m.buffers, m.count, done, flags, m.name, m.name_len, ov, cb,
+        )
+    }
+}
+
+// The local stack has no installable provider catalog.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn WSCGetProviderInfo(
+    _: *const u8,
+    _: i32,
+    _: *mut u8,
+    _: *mut usize,
+    _: u32,
+    error: *mut i32,
+) -> i32 {
+    if error.is_null() {
+        return fail(FAULT, -1);
+    }
+    unsafe { error.write(UNSUPPORTED as i32) };
+    -1
+}

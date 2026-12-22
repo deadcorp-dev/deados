@@ -132,12 +132,24 @@ pub unsafe extern "system" fn GetOverlappedResult(
     bytes: *mut u32,
     wait: i32,
 ) -> i32 {
+    unsafe { GetOverlappedResultEx(h, ov, bytes, if wait == 0 { 0 } else { u32::MAX }, 0) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetOverlappedResultEx(
+    h: Handle,
+    ov: *mut Overlapped,
+    bytes: *mut u32,
+    timeout: u32,
+    alertable: i32,
+) -> i32 {
     if ov.is_null() || bytes.is_null() {
         return fail(87);
     }
     if let Err(e) = call(5, h, 0, 0) {
         return fail(e);
     }
+    let mut started = None;
     loop {
         let status = unsafe { (&raw const (*ov).internal).read_volatile() } as i32;
         if status != 0x103 {
@@ -148,14 +160,28 @@ pub unsafe extern "system" fn GetOverlappedResult(
                 1
             };
         }
-        if wait == 0 {
-            return fail(996);
-        }
+        let remaining = match timeout {
+            0 => return fail(996),
+            u32::MAX => u32::MAX,
+            _ => {
+                let now = unsafe { crate::GetTickCount64() };
+                let elapsed = now.saturating_sub(*started.get_or_insert(now));
+                if elapsed >= u64::from(timeout) {
+                    return fail(258);
+                }
+                timeout - elapsed as u32
+            }
+        };
         let event = unsafe { (*ov).event } as usize & !1;
-        if event == 0 {
-            unsafe { process::Sleep(1) }
-        } else if unsafe { process::WaitForSingleObject(event, u32::MAX) } != 0 {
-            return 0;
+        let result = if event == 0 {
+            unsafe { crate::system_profile::SleepEx(1, alertable) }
+        } else {
+            unsafe { process::WaitForSingleObjectEx(event, remaining, alertable) }
+        };
+        match result {
+            0 => (),
+            u32::MAX => return 0,
+            other => return fail(other),
         }
     }
 }
@@ -337,7 +363,15 @@ pub unsafe extern "system" fn NtCancelIoFileEx(
     // An OVERLAPPED begins with the two IO_STATUS_BLOCK words. The kernel
     // only uses the request address as the cancellation key.
     let status = unsafe {
-        ntdll::invoke(deados_abi::COMPLETION_SERVICE, 8, h as u64, request as u64, 0, 0, 0)
+        ntdll::invoke(
+            deados_abi::COMPLETION_SERVICE,
+            8,
+            h as u64,
+            request as u64,
+            0,
+            0,
+            0,
+        )
     };
     if status >= 0 {
         unsafe { result.write(Default::default()) };

@@ -258,3 +258,17 @@ pub unsafe extern "system" fn SetThreadGroupAffinity(
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetProcessIdOfThread(thread: Handle) -> u32 {
+    request(32, thread, 0, 0).unwrap_or_default()
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadIdealProcessor(thread: Handle, index: u32) -> u32 {
+    // The scheduler implements hard affinity only. Never pin a thread for a hint.
+    if request(18, thread, 0, 0).is_some() {
+        fail(if index > usize::BITS { 87 } else { 50 });
+    }
+    u32::MAX
+}

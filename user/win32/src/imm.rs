@@ -136,3 +136,25 @@ pub unsafe extern "system" fn ImmGetCandidateListA(
     // No context is attached to the US layout, so no encoded list is returned.
     unsafe { ImmGetCandidateListW(context, index, out, bytes) }
 }
+
+// No installed input method. An empty description leaves the caller's
+// text untouched. There is no composition font or IME capability mask.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetDescriptionW(_: Handle, _: *mut u16, _: u32) -> u32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetProperty(_: Handle, _: u32) -> u32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetCompositionFontW(_: Handle, _: *mut c_void) -> i32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmSetCompositionFontW(_: Handle, _: *const c_void) -> i32 {
+    0
+}

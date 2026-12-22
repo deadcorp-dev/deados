@@ -103,10 +103,10 @@ unsafe fn valid_prefix(table: &Table, count: usize) -> bool {
     // SAFETY: the registering caller supplies this initialized prefix. The
     // alignment, capacity and address extent were checked at registration.
     let data = unsafe { slice::from_raw_parts(table.address as *const u8, bytes) };
-    let entries = table.address as *const RuntimeFunction;
-    // SAFETY: count is nonzero and the published prefix is readable.
-    let last = unsafe { (*entries.add(count - 1)).end };
-    u64::from(last) <= table.end - table.base && deados_pe::unwind::find(data, 0).is_ok()
+    // Windows 26100 accepts a final entry extending beyond RangeEnd.
+    // The half-open range gates lookup in find(), independently of the
+    // sorted, nonoverlapping entries in the published prefix.
+    deados_pe::unwind::find(data, 0).is_ok()
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

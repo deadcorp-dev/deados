@@ -184,7 +184,7 @@ table!(FILE_TABLE, 6, key, loader, analyze);
 
 /// Snapshot one bounded, validated TrueType outline before the stream
 /// releases the fragment. The file remains alive for GetFiles and its key.
-unsafe fn read(file: This) -> Result<Vec<u8>, i32> {
+pub(super) unsafe fn read(file: This) -> Result<Vec<u8>, i32> {
     unsafe {
         let mut key = ptr::null();
         let mut n = 0;

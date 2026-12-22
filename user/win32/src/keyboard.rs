@@ -392,3 +392,13 @@ pub unsafe extern "system" fn mouse_event(
 ) {
     unsafe { SetLastError(50) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetKeyboardLayoutNameA(out: *mut u8) -> i32 {
+    if out.is_null() {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    unsafe { out.cast::<[u8; 9]>().write(*b"00000409\0") };
+    1
+}

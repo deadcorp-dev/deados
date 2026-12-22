@@ -83,3 +83,8 @@ pub unsafe extern "system" fn GetSystemWow64DirectoryW(output: *mut u16, capacit
     const WOW: [u16; 9] = ascii_wide("\\SysWOW64");
     unsafe { copy_directory([windows_directory(), &WOW], output, capacity) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSystemWindowsDirectoryW(output: *mut u16, capacity: u32) -> u32 {
+    unsafe { GetWindowsDirectoryW(output, capacity) }
+}

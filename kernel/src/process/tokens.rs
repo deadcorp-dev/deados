@@ -9,7 +9,7 @@ const DENIED: u32 = 5;
 const BAD: u32 = 6;
 // Process identities are never reused in a boot. Keep derived objects
 // and modification IDs in a separate range from these live identities.
-fn next_luid() -> Result<u64, u32> {
+pub(super) fn next_luid() -> Result<u64, u32> {
     use core::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(3 << 32);
     NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_add(1))

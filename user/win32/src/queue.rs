@@ -292,3 +292,15 @@ pub unsafe extern "system" fn PostThreadMessageA(
 ) -> i32 {
     unsafe { PostThreadMessageW(thread, message, wp, lp) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsGUIThread(convert: i32) -> i32 {
+    if unsafe { GetCurrentThreadId() } == thread() {
+        1
+    } else if convert != 0 {
+        // Only the existing desktop queue is available for this process.
+        8 // ERROR_NOT_ENOUGH_MEMORY
+    } else {
+        0
+    }
+}

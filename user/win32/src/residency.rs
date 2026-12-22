@@ -99,3 +99,9 @@ pub unsafe extern "system" fn K32QueryWorkingSetEx(
     }
     1
 }
+
+// Address-by-address residency cannot enumerate a complete working set.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32QueryWorkingSet(_: Handle, _: *mut c_void, _: u32) -> i32 {
+    checked(50)
+}

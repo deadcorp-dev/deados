@@ -363,3 +363,14 @@ pub unsafe extern "system" fn SHGetKnownFolderIDList(
         status
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHGetSpecialFolderPathA(
+    owner: Handle,
+    output: *mut u8,
+    folder: i32,
+    create: i32,
+) -> i32 {
+    let id = folder | if create != 0 { 0x8000 } else { 0 };
+    i32::from(unsafe { SHGetFolderPathA(owner, id, 0, 0, output) } == 0)
+}

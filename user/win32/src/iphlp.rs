@@ -446,3 +446,23 @@ pub unsafe extern "system" fn GetExtendedTcpTable(
         50
     }
 }
+
+// Like NotifyAddrChange, snapshots have no asynchronous change stream.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NotifyIpInterfaceChange(
+    family: u16,
+    callback: *const core::ffi::c_void,
+    _: *mut core::ffi::c_void,
+    _: u8,
+    handle: *mut crate::Handle,
+) -> u32 {
+    if !matches!(family, 0 | 2 | 23) || callback.is_null() || handle.is_null() {
+        return 87;
+    }
+    50
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CancelMibChangeNotify2(handle: crate::Handle) -> u32 {
+    if handle == 0 { 87 } else { 6 }
+}

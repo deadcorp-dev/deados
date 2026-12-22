@@ -537,6 +537,9 @@ impl World {
             45 => self.set_thread_token(caller,a,b),
             46 => self.open_thread_token(caller,a,b,c),
             47 => self.token_statistics(caller,a,b),
+            50 => super::tokens::next_luid().and_then(|id| {
+                self.write(caller, a, &id).map(|_| 0).map_err(|_| 998u32)
+            }),
             25..=32 | 34 | 43 | 44 => self.user_object(caller, operation, a, b),
             8..=15 | 17..=19 => self.query_catalog(caller, operation, a, b, c),
             3 => self.open_process_by_id(caller, a, b, c),

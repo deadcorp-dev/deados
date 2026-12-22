@@ -1,6 +1,8 @@
 //! AMD64 native and Win32 provider interoperability. Exit code identifies the failed check.
 #![no_std]
 #![no_main]
+#[path = "native_startup/engine.rs"]
+mod engine;
 use core::{
     ffi::c_void,
     ptr::{null, null_mut},
@@ -285,6 +287,7 @@ pub extern "C" fn start() -> ! {
         strings();
         objects();
         protocols();
+        engine::run();
         RtlSetLastWin32Error(234);
         check(GetLastError() == 234, 20);
         win32::SetLastError(87);

@@ -615,3 +615,30 @@ pub unsafe extern "system" fn PathStripPathA(path: *mut u8) {
         unsafe { ptr::copy(path.add(start), path, text.len() + 1 - start) }
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PathCchCanonicalize(
+    out: *mut u16,
+    count: usize,
+    input: *const u16,
+) -> i32 {
+    if out.is_null() || input.is_null() || count == 0 || count > 32768 {
+        return 0x80070057u32 as i32;
+    }
+    let mut result = [0; MAX_PATH];
+    let length = unsafe { wide_path(input) }.and_then(|path| canonical(path, &mut result));
+    match length {
+        Some(n) if n < count => {
+            unsafe { output(out, &result[..n]) };
+            0
+        }
+        other => {
+            unsafe { out.write(0) };
+            if other.is_some() {
+                0x8007007au32 as i32
+            } else {
+                0x800700ceu32 as i32
+            }
+        }
+    }
+}

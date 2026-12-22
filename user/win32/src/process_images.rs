@@ -477,3 +477,26 @@ unsafe fn module_name_ansi(text: &[u16], out: *mut u8, count: u32) -> u32 {
     unsafe { out.add(len as usize).write(0) };
     len
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32GetProcessImageFileNameW(
+    h: Handle,
+    out: *mut u16,
+    mut size: u32,
+) -> u32 {
+    if unsafe { QueryFullProcessImageNameW(h, 1, out, &mut size) } == 0 {
+        0
+    } else {
+        size
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32GetModuleBaseNameW(
+    h: Handle,
+    base: Handle,
+    out: *mut u16,
+    count: u32,
+) -> u32 {
+    unsafe { GetModuleBaseNameW(h, base, out, count) }
+}

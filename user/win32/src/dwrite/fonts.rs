@@ -240,7 +240,10 @@ unsafe extern "system" fn from_face(this: This, face: This, out: Out) -> i32 {
         if face.is_null() || *face.cast::<*const Method>() != FACE_TABLE.as_ptr() {
             return INVALID;
         }
-        let font = value::<FontFace>(face).0;
+        let FontFace::Catalog(reference) = value::<FontFace>(face) else {
+            return INVALID;
+        };
+        let font = reference.ptr();
         let owner = value::<Group>(value::<Font>(font).family.ptr()).owner.ptr();
         if owner != this
             && (!value::<Catalog>(owner).sources.is_empty()
@@ -477,16 +480,49 @@ unsafe extern "system" fn has(this: This, ch: u32, out: *mut i32) -> i32 {
     unsafe { out.write(i32::from(glyph != 0)) }
     0
 }
-struct FontFace(This);
-impl Drop for FontFace {
-    fn drop(&mut self) {
-        unsafe { release(self.0) };
+enum FontFace {
+    Catalog(custom::Ref),
+    File(custom::Source),
+}
+
+// A file may come from an application loader. Use the public file and
+// stream interfaces, retaining the file for GetFiles and snapshotting
+// the validated outline before the loader releases its fragment.
+pub(super) unsafe extern "system" fn file_face(
+    _: This,
+    kind: u32,
+    count: u32,
+    files: *const This,
+    index: u32,
+    simulations: u32,
+    out: Out,
+) -> i32 {
+    if out.is_null() {
+        return POINTER;
     }
+    unsafe { out.write(ptr::null_mut()) };
+    if count != 1 || files.is_null() || index != 0 || simulations & !3 != 0 {
+        return INVALID;
+    }
+    if kind != 1 || simulations != 0 {
+        return UNSUPPORTED;
+    }
+    let file = unsafe { files.read() };
+    if file.is_null() {
+        return INVALID;
+    }
+    let file = unsafe { custom::Ref::retain(file) };
+    let bytes = match unsafe { custom::read(file.ptr()) } {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
+    let face = FontFace::File(custom::Source { file, bytes });
+    unsafe { create(out, &FACE_TABLE, FACE, face) }
 }
 unsafe extern "system" fn create_face(this: This, out: Out) -> i32 {
     unsafe {
-        add(this);
-        create(out, &FACE_TABLE, FACE, FontFace(this))
+        let face = FontFace::Catalog(custom::Ref::retain(this));
+        create(out, &FACE_TABLE, FACE, face)
     }
 }
 table!(
@@ -506,7 +542,10 @@ table!(
 );
 
 unsafe fn source<'a>(this: This) -> Face<'a> {
-    unsafe { value::<Font>(value::<FontFace>(this).0).face() }
+    match unsafe { value::<FontFace>(this) } {
+        FontFace::Catalog(font) => unsafe { value::<Font>(font.ptr()).face() },
+        FontFace::File(source) => Face::parse(&source.bytes).expect("validated file outline"),
+    }
 }
 pub(super) unsafe fn installed<'a>(this: This) -> Result<Face<'a>, i32> {
     if this.is_null() {
@@ -567,9 +606,12 @@ unsafe extern "system" fn files(this: This, n: *mut u32, items: Out) -> i32 {
     if unsafe { n.read() } == 0 {
         return SHORT;
     }
-    let font = unsafe { value::<Font>(value::<FontFace>(this).0) };
     unsafe {
         n.write(1);
+        let font = match value::<FontFace>(this) {
+            FontFace::File(source) => return source.file.copy_to(items),
+            FontFace::Catalog(font) => value::<Font>(font.ptr()),
+        };
         if let Some(source) = font.custom() {
             source.file.copy_to(items)
         } else {

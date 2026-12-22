@@ -299,3 +299,43 @@ pub unsafe extern "system" fn PropVariantClear(value: *mut Variant) -> i32 {
     }
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn PropVariantToString(
+    input: *const Variant,
+    out: *mut u16,
+    count: u32,
+) -> i32 {
+    if input.is_null() || out.is_null() || count == 0 {
+        return INVALID;
+    }
+    unsafe {
+        out.write(0);
+        let mut converted = core::mem::zeroed::<Variant>();
+        let text = match (*input).kind {
+            0 | 1 => return 0,
+            8 | 31 => (*input).value.pointer.cast::<u16>(),
+            2 | 3 | 16..=23 => {
+                let hr = crate::automation::VariantChangeType(&mut converted, input, 0, 8);
+                if hr < 0 {
+                    return hr;
+                }
+                converted.value.pointer.cast::<u16>()
+            }
+            _ => return UNSUPPORTED,
+        };
+        let mut n = 0;
+        if !text.is_null() {
+            while n + 1 < count as usize && text.add(n).read() != 0 {
+                out.add(n).write(text.add(n).read());
+                n += 1;
+            }
+        }
+        out.add(n).write(0);
+        let truncated = !text.is_null() && text.add(n).read() != 0;
+        if converted.kind == 8 {
+            crate::automation::SysFreeString(converted.value.pointer.cast());
+        }
+        if truncated { 0x8007007au32 as i32 } else { 0 }
+    }
+}

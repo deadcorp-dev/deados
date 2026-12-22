@@ -138,7 +138,6 @@ pub(crate) use fonts::outline_bytes;
 mod custom;
 mod format;
 unavailable!(file_reference, Ptr, Ptr);
-unavailable!(file_face, u32, u32, Ptr, u32, u32);
 unavailable!(interop);
 unavailable!(layout, Ptr, u32, Ptr, f32, f32);
 unavailable!(gdi_layout, Ptr, u32, Ptr, f32, f32, f32, Ptr, i32);
@@ -170,7 +169,7 @@ table!(
     custom::unregister::<true>,
     file_reference,
     custom::reference,
-    file_face,
+    fonts::file_face,
     format::rendering,
     format::monitor,
     format::custom,

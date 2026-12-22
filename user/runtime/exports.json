@@ -1,5 +1,17 @@
 {
   "kernel32.dll": [
+    "K32GetModuleBaseNameW",
+    "CreateNamedPipeA",
+    "GetOverlappedResultEx",
+    "GetProcessIdOfThread",
+    "GetSystemCpuSetInformation",
+    "GetSystemWindowsDirectoryW",
+    "K32GetProcessImageFileNameW",
+    "K32QueryWorkingSet",
+    "QueueUserWorkItem",
+    "ReplaceFileA",
+    "SetThreadIdealProcessor",
+    "TrySubmitThreadpoolCallback",
     "CreateWaitableTimerExA",
     "SetWaitableTimerEx",
     "OpenJobObjectW",
@@ -689,6 +701,15 @@
     "InterlockedCompareExchange"
   ],
   "user32.dll": [
+    "SetClassLongPtrW",
+    "InSendMessage",
+    "InSendMessageEx",
+    "IsGUIThread",
+    "GetAutoRotationState",
+    "GetKeyboardLayoutNameA",
+    "GetPointerInfo",
+    "GetPointerFrameTouchInfo",
+    "GetClassWord",
     "UpdateLayeredWindowIndirect",
     "ChangeWindowMessageFilterEx",
     "IsHungAppWindow",
@@ -1400,6 +1421,9 @@
     "CreateHalftonePalette"
   ],
   "ntdll.dll": [
+    "NtOpenDirectoryObject",
+    "NtQueryDirectoryObject",
+    "RtlDosPathNameToNtPathName_U_WithStatus",
     "NtDuplicateObject",
     "NtReadVirtualMemory",
     "RtlAcquireSRWLockExclusive",
@@ -1503,6 +1527,7 @@
     "NtAllocateVirtualMemoryEx"
   ],
   "shell32.dll": [
+    "SHGetSpecialFolderPathA",
     "Shell_NotifyIconGetRect",
     "SHGetKnownFolderIDList",
     "SHChangeNotifyRegister",
@@ -1913,6 +1938,8 @@
     "RemoveWindowSubclass"
   ],
   "cfgmgr32.dll": [
+    "CM_Register_Notification",
+    "CM_Unregister_Notification",
     "CM_Get_Device_ID_List_SizeW",
     "CM_Get_Device_ID_ListW",
     "CM_Locate_DevNodeW",
@@ -1929,6 +1956,8 @@
     "CM_Get_Device_Interface_List_SizeW"
   ],
   "iphlpapi.dll": [
+    "NotifyIpInterfaceChange",
+    "CancelMibChangeNotify2",
     "GetExtendedTcpTable",
     "GetIfTable2",
     "FreeMibTable",
@@ -1949,6 +1978,20 @@
     "GetInterfaceInfo"
   ],
   "advapi32.dll": [
+    "AllocateLocallyUniqueId",
+    "CreatePrivateObjectSecurityEx",
+    "CredDeleteA",
+    "CredReadA",
+    "CredWriteA",
+    "DestroyPrivateObjectSecurity",
+    "GetTraceLoggerHandle",
+    "LogonUserW",
+    "LsaNtStatusToWinError",
+    "RegCreateKeyTransactedW",
+    "RegDeleteKeyValueW",
+    "RegRenameKey",
+    "RegSetKeyValueW",
+    "TraceEvent",
     "CreateWellKnownSid",
     "CreateProcessWithTokenW",
     "CreateServiceW",
@@ -2216,6 +2259,8 @@
     "BCryptVerifySignature"
   ],
   "ws2_32.dll": [
+    "WSASendMsg",
+    "WSCGetProviderInfo",
     "WSAAccept",
     "WSAConnect",
     "WSAHtonl",
@@ -2583,6 +2628,10 @@
     "DwmEnableBlurBehindWindow"
   ],
   "imm32.dll": [
+    "ImmGetCompositionFontW",
+    "ImmGetDescriptionW",
+    "ImmGetProperty",
+    "ImmSetCompositionFontW",
     "ImmGetOpenStatus",
     "ImmGetVirtualKey",
     "ImmGetConversionStatus",
@@ -2886,6 +2935,10 @@
     "RoOriginateErrorW"
   ],
   "combase.dll": [
+    "CoInitializeEx",
+    "CoUninitialize",
+    "CoInitializeSecurity",
+    "CoGetApartmentType",
     "CoTaskMemAlloc",
     "CoTaskMemFree",
     "CoIncrementMTAUsage",
@@ -3076,6 +3129,7 @@
     "IsNetworkAlive"
   ],
   "propsys.dll": [
+    "PropVariantToString",
     "InitPropVariantFromCLSID",
     "PSGetPropertyKeyFromName",
     "VariantCompare",
@@ -3158,5 +3212,15 @@
     "ldap_simple_bind_s",
     "ldap_unbind_s",
     "ldap_value_free_len"
+  ],
+  "ktmw32.dll": [
+    "CommitTransaction",
+    "CreateTransaction"
+  ],
+  "api-ms-win-core-path-l1-1-0.dll": [
+    "PathCchCanonicalize"
+  ],
+  "windowscodecs.dll": [
+    "WICConvertBitmapSource"
   ]
 }
