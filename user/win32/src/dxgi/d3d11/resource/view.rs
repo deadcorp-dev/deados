@@ -401,10 +401,15 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_view(
         if (*v).kind != 32 || !owned((*ctx).device, r) || (*r).mapped {
             return fault(ctx);
         }
-        let pixel = pack(color.read(), (*v).format);
-        if (*ctx).batch.defer_color(&(*ctx).state, v, pixel) {
-            return;
-        }
+        let pixel = if (*v).format == RGBA16_FLOAT {
+            float::pack_rgba16(color.read())
+        } else {
+            let word = pack(color.read(), (*v).format);
+            if (*ctx).batch.defer_color(&(*ctx).state, v, word) {
+                return;
+            }
+            [word, 0]
+        };
         resolve_draws(ctx);
         if (*v).clear(pixel, u32::MAX).is_none() {
             return fault(ctx);
@@ -487,7 +492,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_depth(
             };
             (value, mask)
         };
-        if (*v).clear(value, mask).is_none() {
+        if (*v).clear([value, 0], mask).is_none() {
             return fault(ctx);
         }
     }
@@ -594,12 +599,15 @@ impl View {
     }
     // The context must exclude other accesses to all selected slices.
     // Clears span the view, skipping hidden mips and alignment padding.
-    pub(in crate::dxgi::d3d11) unsafe fn clear(&self, value: u32, mask: u32) -> Option<()> {
+    pub(in crate::dxgi::d3d11) unsafe fn clear(&self, pixel: [u32; 2], mask: u32) -> Option<()> {
+        let value = pixel[0];
         let (desc, data, _, stride) = self.range()?;
         for slice in 0..desc.slices as usize {
             let pixels =
                 unsafe { core::slice::from_raw_parts_mut(data.add(slice * stride), desc.words()) };
-            if desc.format == D16 || r16_color(desc.format) {
+            if desc.format == RGBA16_FLOAT {
+                pixels.as_chunks_mut::<2>().0.fill(pixel);
+            } else if desc.format == D16 || r16_color(desc.format) {
                 packed::clear16(pixels, desc.sample_count(), value as u16);
             } else if mask == u32::MAX {
                 pixels.fill(value);
@@ -663,6 +671,15 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
                 }
                 if t.format == R16_UNORM {
                     unorm::reduce16(size, src, dst);
+                    continue;
+                }
+                if t.format == RGBA16_FLOAT {
+                    subresource::reduce(
+                        size,
+                        src.as_chunks::<2>().0,
+                        dst.as_chunks_mut::<2>().0,
+                        float::average_rgba16,
+                    );
                     continue;
                 }
                 if t.format == RG16_FLOAT {

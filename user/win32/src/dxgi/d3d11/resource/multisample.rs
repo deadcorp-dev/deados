@@ -114,7 +114,15 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             || (from.width, from.height) != (to.width, to.height)
             || !matches!(
                 format,
-                28 | 29 | BGRA | 91 | R16_FLOAT | R16_UNORM | RG16_FLOAT | R32_FLOAT | RGB10A2
+                28 | 29
+                    | BGRA
+                    | 91
+                    | R16_FLOAT
+                    | R16_UNORM
+                    | RG16_FLOAT
+                    | RGBA16_FLOAT
+                    | R32_FLOAT
+                    | RGB10A2
             )
             || view_format(from.format, format) != Some(format)
             || view_format(to.format, format) != Some(format)
@@ -128,6 +136,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             core::slice::from_raw_parts((*src).bytes.add(start).cast::<u32>(), from.words());
         let target =
             core::slice::from_raw_parts_mut((*dst).bytes.add(end).cast::<u32>(), to.words());
+        if format == RGBA16_FLOAT {
+            float::resolve_rgba16(source, target, from.samples as usize);
+            return;
+        }
         if format == R16_FLOAT {
             float::resolve16(source, target, from.samples as usize);
             return;

@@ -45,6 +45,38 @@ pub(super) fn average_rg16(samples: &[u32]) -> u32 {
     pack_rg16(red / count, green / count)
 }
 
+// Two adjacent words make one sample. Work in word pairs so the same
+// code handles an odd-width row and a single pixel at the tail of a mip.
+#[inline]
+pub(crate) fn pack_rgba16([r, g, b, a]: [f32; 4]) -> [u32; 2] {
+    [pack_rg16(r, g), pack_rg16(b, a)]
+}
+
+#[inline]
+pub(crate) fn unpack_rgba16([rg, ba]: [u32; 2]) -> [f32; 4] {
+    let [r, g, ..] = unpack_rg16(rg);
+    let [b, a, ..] = unpack_rg16(ba);
+    [r, g, b, a]
+}
+
+pub(super) fn average_rgba16(samples: &[[u32; 2]]) -> [u32; 2] {
+    let mut sum = [0.; 4];
+    for &pixel in samples {
+        for (total, value) in sum.iter_mut().zip(unpack_rgba16(pixel)) {
+            *total += value;
+        }
+    }
+    pack_rgba16(sum.map(|value| value / samples.len() as f32))
+}
+
+pub(super) fn resolve_rgba16(src: &[u32], dst: &mut [u32], samples: usize) {
+    let source = src.as_chunks::<2>().0;
+    let target = dst.as_chunks_mut::<2>().0;
+    for (out, pixel) in target.iter_mut().zip(source.chunks_exact(samples)) {
+        *out = average_rgba16(pixel);
+    }
+}
+
 pub(super) fn reduce16(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
     super::subresource::mip_taps(size, |i, taps| {
         let sum: f32 = taps
@@ -109,6 +141,60 @@ mod tests {
         }
         // Even when every payload bit would be discarded, keep a NaN.
         assert!(half(half_bits(f32::from_bits(0x7f80_0001))).is_nan());
+    }
+
+    #[test]
+    fn rgba16_stores_blue_and_alpha_in_the_second_word() {
+        let pixel = [-2.125, 3.75, 0.5, -4.];
+        let words = [0x4380_c040, 0xc400_3800];
+        assert_eq!(pack_rgba16(pixel), words);
+        assert_eq!(unpack_rgba16(words), pixel);
+        let special = [0x7c00_8000, 0x0001_fc00];
+        assert_eq!(pack_rgba16(unpack_rgba16(special)), special);
+    }
+
+    #[test]
+    fn rgba16_mips_keep_pixel_pairs_together() {
+        let src: [_; 8] = core::array::from_fn(|i| {
+            let (x, y) = ((i % 4) as f32, (i / 4) as f32);
+            pack_rgba16([x, y, x - y, 4. - x - y])
+        });
+        let mut row = [[0; 2]; 2];
+        reduce([4, 2], &src, &mut row, average_rgba16);
+        assert_eq!(
+            row.map(unpack_rgba16),
+            [[0.5, 0.5, 0., 3.], [2.5, 0.5, 2., 1.]]
+        );
+        for size in [[1, 2], [2, 1]] {
+            let mut last = [[0; 2]];
+            reduce(size, &row, &mut last, average_rgba16);
+            assert_eq!(unpack_rgba16(last[0]), [1.5, 0.5, 1., 2.]);
+        }
+    }
+
+    #[test]
+    fn rgba16_resolve_preserves_adjacent_pixels_and_padding() {
+        for n in [2, 4, 8, 16] {
+            let mut src = [[0x7bff_fbff, 0x0001_8001]; 48];
+            src[n..n + n / 2].fill([0x4000_c000, 0x0002_8002]);
+            src[n + n / 2..2 * n].fill([0x4400_4000, 0x0003_8003]);
+            src[2 * n..3 * n].fill([0x3c00_bc00, 0x3800_4400]);
+            let mut dst = [0xdead_beef; 8];
+            resolve_rgba16(src[..3 * n].as_flattened(), &mut dst, n);
+            assert_eq!(
+                dst,
+                [
+                    0x7bff_fbff,
+                    0x0001_8001,
+                    0x4200_0000,
+                    0x0002_8002,
+                    0x3c00_bc00,
+                    0x3800_4400,
+                    0xdead_beef,
+                    0xdead_beef,
+                ]
+            );
+        }
     }
 
     #[test]

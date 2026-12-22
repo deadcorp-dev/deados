@@ -375,9 +375,7 @@ static void draw(ID3D10Device *d, IDXGISwapChain *chain, bool newer) {
     viewports::ten(d);
     frequency::ten(d,newer);
     mrt::ten(d);
-    float_target::ten(d,DXGI_FORMAT_R32_FLOAT);
-    float_target::ten(d,DXGI_FORMAT_R16_FLOAT);
-    float_target::ten(d,DXGI_FORMAT_R16G16_FLOAT);
+    for (const auto &f:float_target::formats) float_target::ten(d,f);
     rgb10::ten(d);
     depth16::ten(d);
     color16::ten(d);

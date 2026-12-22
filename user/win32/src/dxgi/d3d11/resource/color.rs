@@ -3,6 +3,7 @@
 use super::{
     BGRA, D16, D24S8, D32, R16_FLOAT, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS,
     R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG16_FLOAT, RG16_TYPELESS, RGB10A2, RGB10A2_TYPELESS,
+    RGBA16_FLOAT, RGBA16_TYPELESS,
 };
 
 pub(super) fn depth_format(format: u32) -> bool {
@@ -11,7 +12,7 @@ pub(super) fn depth_format(format: u32) -> bool {
 
 pub(super) fn renderable(format: u32) -> bool {
     let family = linear_format(format);
-    depth_format(family) || matches!(family, 28 | RG16_FLOAT | RGB10A2 | BGRA)
+    depth_format(family) || matches!(family, 28 | RG16_FLOAT | RGBA16_FLOAT | RGB10A2 | BGRA)
 }
 
 pub(in crate::dxgi::d3d11) fn r16_color(format: u32) -> bool {
@@ -35,6 +36,7 @@ pub(in crate::dxgi::d3d11) fn depth_read(format: u32) -> bool {
 
 pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
     match format {
+        RGBA16_TYPELESS => RGBA16_FLOAT,
         RGB10A2_TYPELESS => RGB10A2,
         27..=29 => 28,
         RG16_TYPELESS => RG16_FLOAT,
@@ -56,7 +58,8 @@ pub(in crate::dxgi::d3d11) fn srgb(format: u32) -> bool {
 pub(super) fn typeless(format: u32) -> bool {
     matches!(
         format,
-        RGB10A2_TYPELESS
+        RGBA16_TYPELESS
+            | RGB10A2_TYPELESS
             | 27
             | RG16_TYPELESS
             | R32_TYPELESS

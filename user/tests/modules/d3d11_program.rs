@@ -707,7 +707,8 @@ fn float_target_programs_preserve_non_normalized_colors() {
     for (id, value) in [-5.125, 2.875, 2.875, 10.875].into_iter().enumerate() {
         let vertex = vs.run(&vs.vertex_inputs(id as u32, 0), &ZERO);
         let green = [6.25, 2.25, -1.75, -5.75][id];
-        assert_eq!(ps.run(&vertex, &ZERO)[0], [value, green, 0., 0.5]);
+        let blue = [2.125, 4.125, -1.875, 0.125][id];
+        assert_eq!(ps.run(&vertex, &ZERO)[0], [value, green, blue, 0.5]);
     }
     let input = [0., 1., 2., 3.].map(|x| {
         let mut v = ZERO;

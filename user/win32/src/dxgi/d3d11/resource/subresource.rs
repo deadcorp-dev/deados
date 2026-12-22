@@ -39,11 +39,11 @@ pub(super) fn mip_taps([w, h]: [usize; 2], mut emit: impl FnMut(usize, [usize; 4
     }
 }
 
-pub(super) fn reduce(
+pub(super) fn reduce<T: Copy>(
     size: [usize; 2],
-    src: &[u32],
-    dst: &mut [u32],
-    average: impl Fn(&[u32]) -> u32,
+    src: &[T],
+    dst: &mut [T],
+    average: impl Fn(&[T]) -> T,
 ) {
     mip_taps(size, |i, taps| dst[i] = average(&taps.map(|at| src[at])));
 }

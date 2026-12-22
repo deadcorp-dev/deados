@@ -32,15 +32,24 @@ pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
     }
 }
 
-// Address samples from a single mip. R16 rows can start on either
-// half of a word. The mip offset itself is always in whole words.
+// Preserve the stored bits for depth comparisons before converting to float.
 #[inline]
-fn texel(words: &[u32], index: usize, format: u32) -> u32 {
+fn read_word(words: &[u32], index: usize, format: u32) -> u32 {
     if r16_color(format) {
         packed::read16(words, index)
     } else {
         words[index]
     }
+}
+
+// The index counts samples within one mip. Mip offsets are in words,
+// even when a row starts halfway through a word or a sample spans two.
+#[inline]
+fn read_color(words: &[u32], index: usize, format: u32) -> Vector {
+    if format == RGBA16_FLOAT {
+        return float::unpack_rgba16(words.as_chunks::<2>().0[index]);
+    }
+    unpack(read_word(words, index, format), format)
 }
 
 pub(super) fn read_texture(
@@ -60,10 +69,7 @@ pub(super) fn read_texture(
             // using the typed view, with no filtering or color resolve.
             let pixel = y as usize * desc.width as usize + x as usize;
             let at = pixel * desc.samples as usize + sample as usize;
-            unpack(
-                texel(source.pixels(slice as usize), at, desc.format),
-                desc.format,
-            )
+            read_color(source.pixels(slice as usize), at, desc.format)
         }
         TextureRead::Dimensions(mip) => {
             // desc already describes the visible mip range. An out-of-range
@@ -142,7 +148,7 @@ pub(super) fn texture_tile(
     let d = source.desc;
     // The tile path transports RGBA8 and would round higher precision inputs.
     if implicit_alpha(d.format)
-        || d.format == RGB10A2
+        || matches!(d.format, RGBA16_FLOAT | RGB10A2)
         || source.stride != 0
         || sampler.address[..2].contains(&4)
         || !filter::supported(sampler.filter)
@@ -234,7 +240,7 @@ impl Texture<'_> {
         }
         let words = &self.pixels[self.desc.offset_words(mip)..];
         let at = (y * level.width + x) as usize;
-        unpack(texel(words, at, level.format), level.format)
+        read_color(words, at, level.format)
     }
 
     fn sample(&self, u: f32, v: f32, bits: u32, lod: f32, texel_offset: [i8; 2]) -> Vector {
@@ -278,14 +284,8 @@ impl Texture<'_> {
         // the stencil byte in a depth comparison.
         let function = self.sampler.map_or(1, |s| s.comparison);
         let read = |x: Option<usize>, y: Option<usize>| {
-            let pixel = x.zip(y).map(|(x, y)| {
-                texel(
-                    self.pixels,
-                    y * self.desc.width as usize + x,
-                    self.desc.format,
-                )
-            });
-            let value = || pixel.map_or(border, |bits| unpack(bits, self.desc.format));
+            let pixel = x.zip(y).map(|(x, y)| y * self.desc.width as usize + x);
+            let value = || pixel.map_or(border, |at| read_color(self.pixels, at, self.desc.format));
             let Some(reference) = self.reference else {
                 return value();
             };
@@ -295,7 +295,10 @@ impl Texture<'_> {
                 } else {
                     unorm::MAX24
                 };
-                let z = pixel.map_or_else(|| unorm::quantize(border[0], max), |bits| bits & max);
+                let z = pixel.map_or_else(
+                    || unorm::quantize(border[0], max),
+                    |at| read_word(self.pixels, at, self.desc.format) & max,
+                );
                 compare(function, unorm::quantize(reference, max), z)
             } else {
                 compare(function, reference, value()[0])
@@ -409,29 +412,38 @@ pub(super) fn write_color(
 ) {
     // The blend equation operates on one sample. A neighboring half-word
     // can belong to another pixel or an uncovered sample of this pixel.
-    let color = blend(output, target, texel(words, index, format), src, format);
-    if r16_color(format) {
-        packed::write16(words, index, color as u16);
+    let color = blend(output, target, words, index, src, format);
+    if format == RGBA16_FLOAT {
+        words.as_chunks_mut::<2>().0[index] = float::pack_rgba16(color);
+    } else if r16_color(format) {
+        packed::write16(words, index, pack(color, format) as u16);
     } else {
-        words[index] = color;
+        words[index] = pack(color, format);
     }
 }
 
 #[inline]
-fn blend(output: &Output, target: usize, stored: u32, src: Vector, format: u32) -> u32 {
+fn blend(
+    output: &Output,
+    target: usize,
+    words: &[u32],
+    index: usize,
+    src: Vector,
+    format: u32,
+) -> Vector {
     let Some(state) = output.blend.blend(target) else {
-        return pack(src, format);
+        return src;
     };
     if state.enable == 0 && state.mask == 15 {
-        return pack(src, format);
+        return src;
     }
-    let dst = unpack(stored, format);
-    let src = if matches!(format, R16_FLOAT | RG16_FLOAT | R32_FLOAT) {
+    let dst = read_color(words, index, format);
+    let src = if matches!(format, R16_FLOAT | RG16_FLOAT | RGBA16_FLOAT | R32_FLOAT) {
         src
     } else {
         src.map(|v| v.clamp(0., 1.))
     };
-    let color = core::array::from_fn(|i| {
+    core::array::from_fn(|i| {
         if state.mask & (1 << i) == 0 {
             return dst[i];
         }
@@ -455,6 +467,5 @@ fn blend(output: &Output, target: usize, stored: u32, src: Vector, format: u32) 
             (state.src, state.dst)
         };
         src[i] * factor(s) + dst[i] * factor(d)
-    });
-    pack(color, format)
+    })
 }

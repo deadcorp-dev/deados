@@ -20,6 +20,8 @@ pub(super) use view::*;
 const RESOURCE: Guid = guid(0xdc8e63f3_d12b_4952_b47b_5e45026a862d);
 const BUFFER: Guid = guid(0x48570b85_d1ee_4fcd_a250_eb350722b037);
 const TEXTURE: Guid = guid(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
+const RGBA16_TYPELESS: u32 = 9;
+pub(super) const RGBA16_FLOAT: u32 = 10;
 const RGB10A2_TYPELESS: u32 = 23;
 pub(super) const RGB10A2: u32 = 24;
 pub(super) const BGRA: u32 = 87;
@@ -106,15 +108,18 @@ impl TextureDesc {
         self.width as usize * self.height as usize * self.samples as usize
     }
 
-    // Each level starts at a word boundary. If the level ends on a
-    // half-word, the other half belongs to the alignment padding.
-    fn words(self) -> usize {
-        let n = self.sample_count();
-        if linear_format(self.format) == D16 {
-            n.div_ceil(2)
-        } else {
-            n
+    // Views and CPU transfers must agree on the size of one sample.
+    // Compressed textures use this for their decoded RGBA8 copy only.
+    fn sample_bytes(self) -> u32 {
+        match linear_format(self.format) {
+            D16 => 2,
+            RGBA16_FLOAT => 8,
+            _ => 4,
         }
+    }
+
+    fn words(self) -> usize {
+        (self.sample_count() * self.sample_bytes() as usize).div_ceil(4)
     }
 
     fn full_count(self) -> u32 {
@@ -193,10 +198,8 @@ impl Desc {
     fn unit(self) -> u32 {
         match self {
             Self::Buffer(_) => 1,
-            Self::Texture(t) if linear_format(t.format) == D16 => 2 * t.samples,
-            Self::Texture(t) => {
-                blocks::compression(t.format).map_or(4 * t.samples, |fmt| fmt.bytes() as u32)
-            }
+            Self::Texture(t) => blocks::compression(t.format)
+                .map_or_else(|| t.sample_bytes() * t.samples, |fmt| fmt.bytes() as u32),
         }
     }
     fn pitch(self) -> u32 {
@@ -264,7 +267,10 @@ impl Desc {
                 // texture cannot request both output bindings. A typed
                 // depth format cannot be reinterpreted as a shader input.
                 if depth_format(t.format) && bind & 0x28 != 0
-                    || depth && (scalar_view(t.format) || family == RG16_FLOAT || bind & 0x20 != 0)
+                    || depth
+                        && (scalar_view(t.format)
+                            || matches!(family, RG16_FLOAT | RGBA16_FLOAT)
+                            || bind & 0x20 != 0)
                 {
                     return Err(ARG);
                 }

@@ -1911,7 +1911,7 @@ Varyings r32Vertex(uint id : SV_VertexID) {
     float2 uv=float2(id&1,id>>1);
     Varyings o;
     o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
-    o.color=float4((uv.x+uv.y)*8-5.125,6.25-4*uv.x-8*uv.y,0,0.5);
+    o.color=float4((uv.x+uv.y)*8-5.125,6.25-4*uv.x-8*uv.y,2.125+2*uv.x-4*uv.y,0.5);
     return o;
 }
 

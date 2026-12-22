@@ -275,6 +275,7 @@ unsafe fn run(
             if let program::TextureRead::Load(at) = query
                 // Block fetch requires whole words and returns a zero word
                 // for an invalid address, before typed view decoding.
+                && source.desc.format != RGBA16_FLOAT
                 && !implicit_alpha(source.desc.format)
                 && let Some(pixel) = blocks[slot].read(device, &mut remaining, source, at)
             {
