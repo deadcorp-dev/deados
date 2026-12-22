@@ -1950,6 +1950,15 @@ float4 rgbRead(Varyings v) : SV_Target {
     return image.Load(int3(v.position.xy,0));
 }
 
+// The red ramp crosses word boundaries on a five-byte scanline.
+Varyings r8Vertex(uint id : SV_VertexID) {
+    float2 uv=float2(id&1,id>>1);
+    Varyings o;
+    o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
+    o.color=float4((8+40*uv.x+72*uv.y)/255,1,0.25,0.5);
+    return o;
+}
+
 // Preserve increments smaller than a single UNORM8 step on two viewport sizes.
 Varyings r16Vertex(uint id : SV_VertexID) {
     float2 uv=float2(id&1,id>>1);

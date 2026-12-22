@@ -1,8 +1,27 @@
-//! D16 and R16 store two little-endian samples per word. Odd-width
-//! rows share a word across scanlines. Only subresources have padding.
+//! R8 stores four little-endian samples per word, D16 and R16 store two.
+//! Scanlines can share a word. Only subresources have padding.
 //! RGB10A2 uses the same component layout as vertex attributes.
 use super::program::vertex::rgb10_channels;
 use super::unorm::MAX16;
+
+#[inline]
+pub(crate) fn read8(words: &[u32], index: usize) -> u32 {
+    (words[index / 4] >> ((index & 3) * 8)) & 255
+}
+
+#[inline]
+pub(crate) fn write8(words: &mut [u32], index: usize, value: u8) {
+    let shift = (index & 3) * 8;
+    let word = &mut words[index / 4];
+    *word = (*word & !(255 << shift)) | (u32::from(value) << shift);
+}
+
+pub(crate) fn clear8(words: &mut [u32], count: usize, value: u8) {
+    words[..count / 4].fill(u32::from_le_bytes([value; 4]));
+    for i in count / 4 * 4..count {
+        write8(words, i, value);
+    }
+}
 
 #[inline]
 pub(crate) fn read16(words: &[u32], index: usize) -> u32 {
@@ -54,6 +73,26 @@ mod tests {
     use super::super::program::vertex::rgb10_unorm;
     use super::super::subresource::reduce;
     use super::*;
+
+    #[test]
+    fn r8_scanlines_share_words_without_touching_neighbors_or_padding() {
+        for count in 12..=16 {
+            let mut words = [0xdead_beef; 5];
+            clear8(&mut words, count, 0x42);
+            write8(&mut words, 4, 0x31);
+            write8(&mut words, 5, 0x72);
+            assert_eq!(words[1], 0x4242_7231);
+            for i in 0..20 {
+                let expected = match i {
+                    4 => 0x31,
+                    5 => 0x72,
+                    _ if i < count => 0x42,
+                    _ => [0xef, 0xbe, 0xad, 0xde][i % 4],
+                };
+                assert_eq!(read8(&words, i), expected);
+            }
+        }
+    }
 
     #[test]
     fn odd_rows_keep_the_neighbor_and_final_padding() {

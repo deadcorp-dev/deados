@@ -56,7 +56,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     let flags = match format {
         _ if typeless(format) => TEXTURE2D | MIP | LOCK,
         28 | 29 | BGRA | 91 => color,
-        R16_FLOAT | RG16_FLOAT | RG16_UNORM | RGBA16_FLOAT | RGBA16_UNORM | RGB10A2
+        R8_UNORM | R16_FLOAT | RG16_FLOAT | RG16_UNORM | RGBA16_FLOAT | RGBA16_UNORM | RGB10A2
         | RG11B10_FLOAT => color | MIP_AUTOGEN,
         D16 | D32 | D24S8 => TEXTURE2D | DEPTH | MULTISAMPLE_TARGET,
         R16_UNORM | R32_FLOAT => color | COMPARE | MIP_AUTOGEN,

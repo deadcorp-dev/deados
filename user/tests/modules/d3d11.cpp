@@ -969,7 +969,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     for (const auto &f:float_target::formats) float_target::run(d,c,f);
     rgb10::run(d,c);
     depth16::run(d,c);
-    for (const auto &f:color16::formats) color16::run(d,c,f);
+    for (const auto &f:unorm_target::formats) unorm_target::run(d,c,f);
     if (old) old->Release();
 }
 

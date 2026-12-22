@@ -424,6 +424,9 @@ pub(in crate::dxgi::d3d11) fn pack(color: [f32; 4], format: u32) -> u32 {
     if format == R16_UNORM {
         return unorm::quantize(color[0], unorm::MAX16);
     }
+    if format == R8_UNORM {
+        return unorm::quantize(color[0], 255);
+    }
     if format == RG16_FLOAT {
         return float::pack_rg16(color[0], color[1]);
     }
@@ -615,6 +618,8 @@ impl View {
                 pixels.as_chunks_mut::<2>().0.fill(pixel);
             } else if desc.format == D16 || r16_color(desc.format) {
                 packed::clear16(pixels, desc.sample_count(), value as u16);
+            } else if desc.format == R8_UNORM {
+                packed::clear8(pixels, desc.sample_count(), value as u8);
             } else if mask == u32::MAX {
                 pixels.fill(value);
             } else {
@@ -677,6 +682,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
                 }
                 if t.format == R16_UNORM {
                     unorm::reduce16(size, src, dst);
+                    continue;
+                }
+                if t.format == R8_UNORM {
+                    unorm::reduce8(size, src, dst);
                     continue;
                 }
                 if let Some(view) = Rgba16::view(t.format) {

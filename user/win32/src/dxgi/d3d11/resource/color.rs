@@ -1,9 +1,10 @@
 //! DXGI texture families with byte-identical typed views. Resource copies
 //! preserve the stored bits. Only a typed view selects the transfer function.
 use super::{
-    BGRA, D16, D24S8, D32, R16_FLOAT, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS,
-    R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG11B10_FLOAT, RG16_FLOAT, RG16_TYPELESS, RG16_UNORM,
-    RGB10A2, RGB10A2_TYPELESS, RGBA16_FLOAT, RGBA16_TYPELESS, RGBA16_UNORM, float, unorm,
+    BGRA, D16, D24S8, D32, R8_TYPELESS, R8_UNORM, R16_FLOAT, R16_TYPELESS, R16_UNORM,
+    R24_UNORM_X8_TYPELESS, R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG11B10_FLOAT, RG16_FLOAT,
+    RG16_TYPELESS, RG16_UNORM, RGB10A2, RGB10A2_TYPELESS, RGBA16_FLOAT, RGBA16_TYPELESS,
+    RGBA16_UNORM, float, unorm,
 };
 
 // The two-word storage layout is shared. Only a typed view selects how
@@ -54,7 +55,7 @@ pub(super) fn renderable(format: u32) -> bool {
     depth_format(family)
         || matches!(
             family,
-            28 | RG16_FLOAT | RGBA16_FLOAT | RGB10A2 | RG11B10_FLOAT | BGRA
+            28 | R8_UNORM | RG16_FLOAT | RGBA16_FLOAT | RGB10A2 | RG11B10_FLOAT | BGRA
         )
 }
 
@@ -63,7 +64,7 @@ pub(in crate::dxgi::d3d11) fn r16_color(format: u32) -> bool {
 }
 
 pub(super) fn scalar_view(format: u32) -> bool {
-    r16_color(format) || matches!(format, R32_FLOAT | R24_UNORM_X8_TYPELESS)
+    r16_color(format) || matches!(format, R8_UNORM | R32_FLOAT | R24_UNORM_X8_TYPELESS)
 }
 
 // An out-of-bounds load must return all zeros. These formats would
@@ -86,6 +87,7 @@ pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
         R32_TYPELESS | R32_FLOAT => D32,
         R24G8_TYPELESS | R24_UNORM_X8_TYPELESS => D24S8,
         R16_TYPELESS | R16_FLOAT | R16_UNORM => D16,
+        R8_TYPELESS => R8_UNORM,
         70..=72 => 71,
         73..=75 => 74,
         76..=78 => 77,
@@ -108,6 +110,7 @@ pub(super) fn typeless(format: u32) -> bool {
             | R32_TYPELESS
             | R24G8_TYPELESS
             | R16_TYPELESS
+            | R8_TYPELESS
             | 70
             | 73
             | 76

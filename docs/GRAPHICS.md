@@ -166,7 +166,9 @@ Gen6 tiles.
    cover independent channel masks, missing components and filtered reads.
    The [R11G11B10_FLOAT checks](audits/d3d11.md#packed-r11g11b10-float-color-targets)
    cover packed HDR writes, filtering, blending and multisample resolve.
-   Add single-channel R8_UNORM textures and render targets next.
+   The [R8_UNORM checks](audits/d3d11.md#r8-unorm-color-targets)
+   cover five-byte rows, partial transfers and two-sample resolve.
+   Add two-channel R8G8_UNORM textures and render targets next.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

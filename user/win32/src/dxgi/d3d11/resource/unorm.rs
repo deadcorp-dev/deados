@@ -1,5 +1,5 @@
 //! Normalized fixed-point color and depth arithmetic.
-use super::packed::{read16, write16};
+use super::packed::{read8, read16, write8, write16};
 
 pub(crate) const MAX16: u32 = u16::MAX as u32;
 pub(crate) const MAX24: u32 = 0x00ff_ffff;
@@ -75,6 +75,22 @@ pub(super) fn average_rgba16(samples: &[[u32; 2]]) -> [u32; 2] {
     join(sum.map(|total| mean(total, samples.len() as u32)))
 }
 
+pub(super) fn reduce8(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
+    super::subresource::mip_taps(size, |i, taps| {
+        let sum = taps.into_iter().map(|at| read8(src, at)).sum();
+        write8(dst, i, mean(sum, 4) as u8);
+    });
+}
+
+pub(super) fn resolve8(src: &[u32], dst: &mut [u32], samples: usize, pixels: usize) {
+    // At 2x MSAA a word contains two pixels. For an odd pixel count
+    // its high half is padding and must not generate a destination byte.
+    for i in 0..pixels {
+        let sum = (0..samples).map(|s| read8(src, i * samples + s)).sum();
+        write8(dst, i, mean(sum, samples as u32) as u8);
+    }
+}
+
 pub(super) fn reduce16(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
     super::subresource::mip_taps(size, |i, taps| {
         let sum = taps.into_iter().map(|at| read16(src, at)).sum();
@@ -98,6 +114,38 @@ pub(super) fn resolve16(src: &[u32], dst: &mut [u32], samples: usize) {
 mod tests {
     use super::super::subresource::{reduce, resolve};
     use super::*;
+
+    #[test]
+    fn r8_mips_preserve_subword_tails_and_round_ties_to_even() {
+        let src = [0x3d33_291f, 0x6157_4d43];
+        let mut row = [0xabcd_ffff];
+        reduce8([4, 2], &src, &mut row);
+        assert_eq!(row[0], 0xabcd_4a36);
+        for size in [[1, 2], [2, 1]] {
+            let mut last = [0x1234_5678];
+            reduce8(size, &row, &mut last);
+            assert_eq!(last[0], 0x1234_5640);
+        }
+        for size in [[1, 4], [4, 1]] {
+            reduce8(size, &[0x0201_0100], &mut row);
+            assert_eq!(row[0], 0xabcd_0200);
+        }
+    }
+
+    #[test]
+    fn r8_resolve_stops_at_the_last_pixel_even_with_two_samples() {
+        for n in [2, 4, 8, 16] {
+            let mut src = [u32::MAX; 12];
+            for i in 0..n {
+                let high = u8::from(i >= n / 2);
+                write8(&mut src, n + i, high);
+                write8(&mut src, 2 * n + i, 1 + high);
+            }
+            let mut dst = [0xdead_beef];
+            resolve8(&src[..(3 * n).div_ceil(4)], &mut dst, n, 3);
+            assert_eq!(dst[0], 0xde02_00ff);
+        }
+    }
 
     #[test]
     fn rg16_round_trips_every_code_and_supplies_missing_components() {
