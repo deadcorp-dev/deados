@@ -1,4 +1,4 @@
-//! R8 stores four little-endian samples per word, D16 and R16 store two.
+//! R8 stores four little-endian samples per word. D16, R16 and R8G8 store two.
 //! Scanlines can share a word. Only subresources have padding.
 //! RGB10A2 uses the same component layout as vertex attributes.
 use super::program::vertex::rgb10_channels;

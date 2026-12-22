@@ -36,6 +36,8 @@ pub(super) const R32_FLOAT: u32 = 41;
 const R24G8_TYPELESS: u32 = 44;
 pub(super) const D24S8: u32 = 45;
 pub(super) const R24_UNORM_X8_TYPELESS: u32 = 46;
+const RG8_TYPELESS: u32 = 48;
+pub(super) const RG8_UNORM: u32 = 49;
 const R16_TYPELESS: u32 = 53;
 pub(super) const R16_FLOAT: u32 = 54;
 pub(super) const D16: u32 = 55;
@@ -118,7 +120,7 @@ impl TextureDesc {
     fn sample_bytes(self) -> u32 {
         match linear_format(self.format) {
             R8_UNORM => 1,
-            D16 => 2,
+            D16 | RG8_UNORM => 2,
             RGBA16_FLOAT => 8,
             _ => 4,
         }
@@ -277,7 +279,7 @@ impl Desc {
                         && (scalar_view(t.format)
                             || matches!(
                                 family,
-                                R8_UNORM | RG11B10_FLOAT | RG16_FLOAT | RGBA16_FLOAT
+                                R8_UNORM | RG8_UNORM | RG11B10_FLOAT | RG16_FLOAT | RGBA16_FLOAT
                             )
                             || bind & 0x20 != 0)
                 {

@@ -75,19 +75,48 @@ pub(super) fn average_rgba16(samples: &[[u32; 2]]) -> [u32; 2] {
     join(sum.map(|total| mean(total, samples.len() as u32)))
 }
 
-pub(super) fn reduce8(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
+pub(super) fn pack_rg8(red: f32, green: f32) -> u32 {
+    quantize(red, 255) | (quantize(green, 255) << 8)
+}
+
+pub(crate) fn unpack_rg8(pixel: u32) -> [f32; 4] {
+    [
+        (pixel & 255) as f32 / 255.,
+        (pixel >> 8) as f32 / 255.,
+        0.,
+        1.,
+    ]
+}
+
+// R8 and R8G8 pack consecutive channels into bytes. Average one channel
+// at a time so carries and rounding cannot cross the component boundary.
+pub(super) fn reduce8<const CHANNELS: usize>(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
     super::subresource::mip_taps(size, |i, taps| {
-        let sum = taps.into_iter().map(|at| read8(src, at)).sum();
-        write8(dst, i, mean(sum, 4) as u8);
+        for channel in 0..CHANNELS {
+            let sum = taps
+                .into_iter()
+                .map(|at| read8(src, at * CHANNELS + channel))
+                .sum();
+            write8(dst, i * CHANNELS + channel, mean(sum, 4) as u8);
+        }
     });
 }
 
-pub(super) fn resolve8(src: &[u32], dst: &mut [u32], samples: usize, pixels: usize) {
-    // At 2x MSAA a word contains two pixels. For an odd pixel count
+pub(super) fn resolve8<const CHANNELS: usize>(
+    src: &[u32],
+    dst: &mut [u32],
+    samples: usize,
+    pixels: usize,
+) {
+    // At 2x MSAA an R8 word contains two pixels. For an odd pixel count
     // its high half is padding and must not generate a destination byte.
     for i in 0..pixels {
-        let sum = (0..samples).map(|s| read8(src, i * samples + s)).sum();
-        write8(dst, i, mean(sum, samples as u32) as u8);
+        for channel in 0..CHANNELS {
+            let sum = (0..samples)
+                .map(|s| read8(src, (i * samples + s) * CHANNELS + channel))
+                .sum();
+            write8(dst, i * CHANNELS + channel, mean(sum, samples as u32) as u8);
+        }
     }
 }
 
@@ -116,18 +145,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rg8_round_trips_every_pair_and_supplies_missing_components() {
+        assert_eq!(pack_rg8(0.5, 0.25), 0x4080);
+        assert_eq!(pack_rg8(-1., 2.), 0xff00);
+        assert_eq!(unpack_rg8(0x00ff), [1., 0., 0., 1.]);
+        for pixel in 0..=MAX16 {
+            let [r, g, ..] = unpack_rg8(pixel);
+            assert_eq!(pack_rg8(r, g), pixel);
+        }
+    }
+
+    #[test]
+    fn rg8_mips_preserve_opposing_gradients_and_tail_padding() {
+        let mut src = [0; 4];
+        for i in 0..8 {
+            let (x, y) = ((i % 4) as u16, (i / 4) as u16);
+            let red = 31 + 10 * x + 36 * y;
+            let green = 128 - 20 * x + 24 * y;
+            write16(&mut src, i, red | (green << 8));
+        }
+        let mut row = [0];
+        reduce8::<2>([4, 2], &src, &mut row);
+        assert_eq!(row[0].to_le_bytes(), [54, 130, 74, 90]);
+        for size in [[1, 2], [2, 1]] {
+            let mut last = [0xabcd_ffff];
+            reduce8::<2>(size, &row, &mut last);
+            assert_eq!(last[0].to_le_bytes(), [64, 110, 0xcd, 0xab]);
+        }
+        for size in [[1, 2], [2, 1]] {
+            let mut dst = [0];
+            reduce8::<2>(size, &[0x0201_0100], &mut dst);
+            assert_eq!(dst[0], 0x0200);
+        }
+    }
+
+    #[test]
+    fn rg8_resolve_rounds_each_channel_without_carries_between_bytes() {
+        for n in [2, 4, 8, 16] {
+            let mut src = [u32::MAX; 24];
+            for i in 0..n {
+                let high = u16::from(i >= n / 2);
+                write16(&mut src, n + i, 0x0100 + high * 0x0101);
+                write16(&mut src, 2 * n + i, 0x01ff);
+            }
+            let mut dst = [0xdead_beef; 2];
+            resolve8::<2>(&src[..3 * n / 2], &mut dst, n, 3);
+            assert_eq!(dst, [0x0200_ffff, 0xdead_01ff]);
+        }
+    }
+
+    #[test]
     fn r8_mips_preserve_subword_tails_and_round_ties_to_even() {
         let src = [0x3d33_291f, 0x6157_4d43];
         let mut row = [0xabcd_ffff];
-        reduce8([4, 2], &src, &mut row);
+        reduce8::<1>([4, 2], &src, &mut row);
         assert_eq!(row[0], 0xabcd_4a36);
         for size in [[1, 2], [2, 1]] {
             let mut last = [0x1234_5678];
-            reduce8(size, &row, &mut last);
+            reduce8::<1>(size, &row, &mut last);
             assert_eq!(last[0], 0x1234_5640);
         }
         for size in [[1, 4], [4, 1]] {
-            reduce8(size, &[0x0201_0100], &mut row);
+            reduce8::<1>(size, &[0x0201_0100], &mut row);
             assert_eq!(row[0], 0xabcd_0200);
         }
     }
@@ -142,7 +221,7 @@ mod tests {
                 write8(&mut src, 2 * n + i, 1 + high);
             }
             let mut dst = [0xdead_beef];
-            resolve8(&src[..(3 * n).div_ceil(4)], &mut dst, n, 3);
+            resolve8::<1>(&src[..(3 * n).div_ceil(4)], &mut dst, n, 3);
             assert_eq!(dst[0], 0xde02_00ff);
         }
     }

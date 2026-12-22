@@ -5,13 +5,14 @@ struct Format {
     UINT channels;
     const char *prefix, *tenPrefix;
 
-    bool byte() const { return type==DXGI_FORMAT_R8_UNORM; }
-    const BYTE *vertex() const { return byte() ? r8Vertex40_code : r16Vertex40_code; }
-    SIZE_T length() const { return byte() ? sizeof(r8Vertex40_code) : sizeof(r16Vertex40_code); }
+    bool byteChannels() const { return type==DXGI_FORMAT_R8_UNORM || type==DXGI_FORMAT_R8G8_UNORM; }
+    const BYTE *vertex() const { return byteChannels() ? r8Vertex40_code : r16Vertex40_code; }
+    SIZE_T length() const { return byteChannels() ? sizeof(r8Vertex40_code) : sizeof(r16Vertex40_code); }
 };
 
 static constexpr Format formats[]={
     {DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R8_TYPELESS,DXGI_FORMAT_UNKNOWN,1,"r8_","ten_r8_"},
+    {DXGI_FORMAT_R8G8_UNORM,DXGI_FORMAT_R8G8_TYPELESS,DXGI_FORMAT_UNKNOWN,2,"rg8_","ten_rg8_"},
     {DXGI_FORMAT_R16_UNORM,DXGI_FORMAT_R16_TYPELESS,DXGI_FORMAT_R16_FLOAT,1,"r16_","ten_r16_"},
     {DXGI_FORMAT_R16G16_UNORM,DXGI_FORMAT_R16G16_TYPELESS,DXGI_FORMAT_R16G16_FLOAT,
      2,"rg16unorm_","ten_rg16unorm_"},
@@ -22,11 +23,11 @@ static constexpr Format formats[]={
 struct Codes { UINT lane[4]; };
 
 static Codes odd8(UINT x,UINT y) {
-    return {24+8*x+24*y};
+    return {24+8*x+24*y,126-16*x+16*y};
 }
 
 static Codes even8(UINT x,UINT y) {
-    return {31+10*x+36*y};
+    return {31+10*x+36*y,128-20*x+24*y};
 }
 
 static Codes odd16(UINT x,UINT y) {
@@ -46,11 +47,14 @@ static bool pixels16(const Map &map,UINT width,UINT height,UINT channels,Expecte
 
 template<class Map,class Expected>
 static bool pixels(const Map &map,UINT width,UINT height,const Format &f,Expected expected) {
-    if (!f.byte()) return pixels16(map,width,height,f.channels,expected);
-    if (!map.pData || map.RowPitch<width) return false;
+    if (!f.byteChannels()) return pixels16(map,width,height,f.channels,expected);
+    if (!map.pData || map.RowPitch<width*f.channels) return false;
     for (UINT y=0;y<height;++y) {
         auto row=(const BYTE *)map.pData+y*map.RowPitch;
-        for (UINT x=0;x<width;++x) if (row[x]!=expected(x,y).lane[0]) return false;
+        for (UINT x=0;x<width;++x) {
+            auto pixel=expected(x,y);
+            for (UINT i=0;i<f.channels;++i) if (row[x*f.channels+i]!=pixel.lane[i]) return false;
+        }
     }
     return true;
 }
@@ -87,7 +91,7 @@ static void ten(ID3D10Device *d,const Format &f) {
         d->CopyResource(read,image);
         D3D10_MAPPED_TEXTURE2D map={};
         bool mapped=read->Map(0,D3D10_MAP_READ,0,&map)==S_OK;
-        check("pixels",mapped && pixels(map,5,3,f,f.byte() ? odd8 : odd16));
+        check("pixels",mapped && pixels(map,5,3,f,f.byteChannels() ? odd8 : odd16));
         if (mapped) read->Unmap(0);
     }
     if (ps) ps->Release();
@@ -100,8 +104,8 @@ static void ten(ID3D10Device *d,const Format &f) {
 static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
     const auto format=f.type;
     const TargetChecks check{f.prefix};
-    const auto odd=f.byte() ? odd8 : odd16;
-    const auto even=f.byte() ? even8 : even16;
+    const auto odd=f.byteChannels() ? odd8 : odd16;
+    const auto even=f.byteChannels() ? even8 : even16;
     const UINT required=D3D11_FORMAT_SUPPORT_TEXTURE2D|D3D11_FORMAT_SUPPORT_RENDER_TARGET|
         D3D11_FORMAT_SUPPORT_BLENDABLE|D3D11_FORMAT_SUPPORT_MIP_AUTOGEN|
         D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET|D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE|
@@ -136,11 +140,11 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         s.Texture2D.MipLevels=1;
         ok &= check("views",d->CreateRenderTargetView(image,&v,&rt)==S_OK && rt &&
                     d->CreateShaderResourceView(image,&s,&srv)==S_OK && srv);
-        if (f.byte()) {
-            s.Format=DXGI_FORMAT_A8_UNORM;
+        if (f.byteChannels()) {
+            s.Format=f.channels==2 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_A8_UNORM;
             check("other_family",d->CreateShaderResourceView(image,&s,nullptr)==E_INVALIDARG);
         }
-        if (f.channels>1) {
+        if (!f.byteChannels() && f.channels>1) {
             if (f.channels==2) {
                 s.Format=DXGI_FORMAT_R32_FLOAT;
                 check("other_family",d->CreateShaderResourceView(image,&s,nullptr)==E_INVALIDARG);
@@ -170,7 +174,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         d->CreatePixelShader(r32Color40_code,sizeof(r32Color40_code),nullptr,&ps)==S_OK && ps &&
         d->CreatePixelShader(rgbRead40_code,sizeof(rgbRead40_code),nullptr,&load)==S_OK && load);
     if (ok) {
-        if (f.channels>1) {
+        if (!f.byteChannels() && f.channels>1) {
             D3D11_SHADER_RESOURCE_VIEW_DESC s={f.floatView,D3D11_SRV_DIMENSION_TEXTURE2D};
             s.Texture2D.MipLevels=1;
             check("typed_mismatch",d->CreateShaderResourceView(chain,&s,nullptr)==E_INVALIDARG);
@@ -194,7 +198,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
             c->OMSetRenderTargets(0,nullptr,nullptr);
         };
         ID3D11ShaderResourceView *empty=nullptr;
-        if (f.channels>1) {
+        if (!f.byteChannels() && f.channels>1) {
             // The UNORM codes are binary16 encodings for 1/4, 1/2, 3/4 and 1.
             const float bits[]={0x3400/65535.f,0x3800/65535.f,0x3a00/65535.f,0x3c00/65535.f};
             c->ClearRenderTargetView(rt,bits);
@@ -204,17 +208,30 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
             verify("reinterpret",chain,0,4,2,[](UINT,UINT) { return Codes{16384,32768,49151,65535}; });
             c->PSSetShaderResources(0,1,&empty);
         }
-        if (f.byte()) {
-            // A three-byte update in each five-byte row straddles a word
-            // boundary. Copy a different rectangle back from the typed mip.
-            const BYTE rows[3][7]={{1,2,3,4,5,201,202},{6,7,8,9,10,203,204},{11,12,13,14,15,205,206}};
-            c->UpdateSubresource(image,0,nullptr,rows,sizeof(rows[0]),0);
-            verify("upload",image,0,5,3,[](UINT x,UINT y) { return Codes{1+5*y+x}; });
+        if (f.byteChannels()) {
+            // A padded upload and a three-pixel patch both cross word
+            // boundaries. Odd byte pitches put alternate RG rows off alignment.
+            const UINT pitch=f.channels==2 ? 11 : 7, patchPitch=3*f.channels+1;
+            BYTE rows[3*11]={},patch[3*7]={};
+            for (UINT y=0;y<3;++y) {
+                for (UINT x=0;x<5;++x) {
+                    auto pixel=rows+y*pitch+x*f.channels;
+                    pixel[0]=BYTE(1+5*y+x);
+                    if (f.channels==2) pixel[1]=BYTE(220-5*y-x);
+                }
+                for (UINT x=0;x<3;++x) {
+                    auto pixel=patch+y*patchPitch+x*f.channels;
+                    pixel[0]=BYTE(31+10*y+x);
+                    if (f.channels==2) pixel[1]=BYTE(123-10*y-x);
+                }
+            }
+            auto original=[](UINT x,UINT y) { return Codes{1+5*y+x,220-5*y-x}; };
+            c->UpdateSubresource(image,0,nullptr,rows,pitch,0);
+            verify("upload",image,0,5,3,original);
             const D3D11_BOX area={1,0,0,4,3,1};
-            const BYTE patch[3][4]={{31,32,33,210},{41,42,43,211},{51,52,53,212}};
-            c->UpdateSubresource(image,0,&area,patch,sizeof(patch[0]),0);
-            auto updated=[](UINT x,UINT y) {
-                return Codes{x>=1 && x<4 ? 30+10*y+x : 1+5*y+x};
+            c->UpdateSubresource(image,0,&area,patch,patchPitch,0);
+            auto updated=[&](UINT x,UINT y) {
+                return x>=1 && x<4 ? Codes{30+10*y+x,124-10*y-x} : original(x,y);
             };
             verify("update",image,0,5,3,updated);
             const D3D11_BOX region={1,1,0,5,3,1};
@@ -228,14 +245,14 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         }
         const float half[]={.5f,2,-1,.25f};
         c->ClearRenderTargetView(rt,half);
-        verify("clear",image,0,5,3,[&](UINT,UINT) { return Codes{f.byte() ? 128u : 32768u,65535,0,16384}; });
+        verify("clear",image,0,5,3,[&](UINT,UINT) { return f.byteChannels() ? Codes{128,255} : Codes{32768,65535,0,16384}; });
         draw(rt,ps);
         verify("pixels",image,0,5,3,odd);
         c->PSSetShaderResources(0,1,&srv);
         c->ClearRenderTargetView(base,half);
         draw(base,load);
         verify("load",chain,0,4,2,odd);
-        if (f.byte() || f.channels==2) {
+        if (f.byteChannels() || f.channels==2) {
             // A narrow destination would hide the missing-component defaults.
             ID3D11Texture2D *expanded=nullptr,*copy=nullptr;
             ID3D11RenderTargetView *out=nullptr;
@@ -253,7 +270,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
                 bool mapped=c->Map(copy,0,D3D11_MAP_READ,0,&map)==S_OK;
                 check("defaults",mapped && pixels16(map,5,3,4,[&](UINT x,UINT y) {
                     auto p=odd(x,y);
-                    if (f.byte()) return Codes{p.lane[0]*257,0,0,65535};
+                    if (f.byteChannels()) return Codes{p.lane[0]*257,f.channels==2 ? p.lane[1]*257 : 0,0,65535};
                     return Codes{p.lane[0],p.lane[1],0,65535};
                 }));
                 if (mapped) c->Unmap(copy,0);
@@ -267,10 +284,11 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         verify("base",chain,0,4,2,even);
         c->GenerateMips(mips);
         verify("mip1",chain,1,2,1,[&](UINT x,UINT) {
-            return Codes{(f.byte() ? 54 : 1016)+20*x,30006-40*x,58018+60*x,32768};
+            if (f.byteChannels()) return Codes{54+20*x,130-40*x};
+            return Codes{1016+20*x,30006-40*x,58018+60*x,32768};
         });
         verify("mip2",chain,2,1,1,[&](UINT,UINT) {
-            return Codes{f.byte() ? 64u : 1026u,29986,58048,32768};
+            return f.byteChannels() ? Codes{64,110} : Codes{1026,29986,58048,32768};
         });
 
         static D3D11_BLEND_DESC b;
@@ -318,27 +336,31 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
                 c->PSSetShaderResources(0,1,&empty);
             });
         }
-        const float clear[]={f.byte() ? 200.f/255 : 5000.f/65535,10000.f/65535,30000.f/65535,20000.f/65535};
+        const Codes cleared=f.byteChannels() ? Codes{200,40} : Codes{5000,10000,30000,20000};
+        const float maxCode=f.byteChannels() ? 255.f : 65535.f;
+        float clear[4];
+        for (UINT i=0;i<4;++i) clear[i]=cleared.lane[i]/maxCode;
         c->ClearRenderTargetView(ms,clear);
         c->OMSetBlendState(nullptr,nullptr,5);
         draw(ms,ps);
         c->ResolveSubresource(image,0,multi,0,format);
         auto resolved=[&](UINT x,UINT y) {
-            if (f.byte()) return Codes{112+4*x+12*y};
+            if (f.byteChannels()) return Codes{112+4*x+12*y,83-8*x+8*y};
             return Codes{3001+4*x+4*y,20001-8*x+8*y,44004+12*x-4*y,26384};
         };
         verify("resolve",image,0,5,3,resolved);
         if (format!=DXGI_FORMAT_R16_UNORM) {
-            const char *name=f.byte() ? "r8_ms_view" : f.channels==2 ? "rg16unorm_ms_view" : "rgba16unorm_ms_view";
+            const char *name=f.byteChannels() ? (f.channels==2 ? "rg8_ms_view" : "r8_ms_view")
+                                              : (f.channels==2 ? "rg16unorm_ms_view" : "rgba16unorm_ms_view");
             msaa::maskedSamples(d,c,multi,name,[&](ID3D11PixelShader *fetch,bool drawn) {
                 draw(rt,fetch);
                 verify(drawn ? "ms_drawn" : "ms_clear",image,0,5,3,[&](UINT,UINT) {
-                    return drawn ? odd(2,1) : Codes{f.byte() ? 200u : 5000u,10000,30000,20000};
+                    return drawn ? odd(2,1) : cleared;
                 });
             });
         }
-        if (f.byte()) {
-            // Two samples per pixel leave a half-word of padding after pixel 15.
+        if (f.byteChannels()) {
+            // At 2x, R8 leaves a partial word and R8G8 fills the last word.
             ID3D11Texture2D *pair=nullptr;
             ID3D11RenderTargetView *target=nullptr;
             md.SampleDesc.Count=2;

@@ -727,7 +727,7 @@ fn float_target_programs_preserve_non_normalized_colors() {
 }
 
 #[test]
-fn r8_strip_links_and_preserves_red_and_source_alpha() {
+fn r8_strip_links_and_preserves_both_ramps_and_source_alpha() {
     let vs = Program::parse_for_level(R8_VERTEX, 1, 0xa000).unwrap();
     let ps = Program::parse_for_level(R32_COLOR, 0, 0xa000).unwrap();
     assert!(ps.inputs.links(&vs.outputs, false));
@@ -735,6 +735,7 @@ fn r8_strip_links_and_preserves_red_and_source_alpha() {
         let vertex = vs.run(&vs.vertex_inputs(id as u32, 0), &ZERO);
         let color = ps.run(&vertex, &ZERO)[0];
         assert_eq!(unorm::quantize(color[0], 255), code);
+        assert_eq!(unorm::quantize(color[1], 255), [126, 46, 174, 94][id]);
         assert_eq!(color[3], 0.5);
     }
 }

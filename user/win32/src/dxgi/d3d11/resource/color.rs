@@ -2,9 +2,9 @@
 //! preserve the stored bits. Only a typed view selects the transfer function.
 use super::{
     BGRA, D16, D24S8, D32, R8_TYPELESS, R8_UNORM, R16_FLOAT, R16_TYPELESS, R16_UNORM,
-    R24_UNORM_X8_TYPELESS, R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG11B10_FLOAT, RG16_FLOAT,
-    RG16_TYPELESS, RG16_UNORM, RGB10A2, RGB10A2_TYPELESS, RGBA16_FLOAT, RGBA16_TYPELESS,
-    RGBA16_UNORM, float, unorm,
+    R24_UNORM_X8_TYPELESS, R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG8_TYPELESS, RG8_UNORM,
+    RG11B10_FLOAT, RG16_FLOAT, RG16_TYPELESS, RG16_UNORM, RGB10A2, RGB10A2_TYPELESS, RGBA16_FLOAT,
+    RGBA16_TYPELESS, RGBA16_UNORM, float, unorm,
 };
 
 // The two-word storage layout is shared. Only a typed view selects how
@@ -55,22 +55,25 @@ pub(super) fn renderable(format: u32) -> bool {
     depth_format(family)
         || matches!(
             family,
-            28 | R8_UNORM | RG16_FLOAT | RGBA16_FLOAT | RGB10A2 | RG11B10_FLOAT | BGRA
+            28 | R8_UNORM | RG8_UNORM | RG16_FLOAT | RGBA16_FLOAT | RGB10A2 | RG11B10_FLOAT | BGRA
         )
 }
 
-pub(in crate::dxgi::d3d11) fn r16_color(format: u32) -> bool {
-    matches!(format, R16_FLOAT | R16_UNORM)
+pub(in crate::dxgi::d3d11) fn two_byte_color(format: u32) -> bool {
+    matches!(format, RG8_UNORM | R16_FLOAT | R16_UNORM)
 }
 
 pub(super) fn scalar_view(format: u32) -> bool {
-    r16_color(format) || matches!(format, R8_UNORM | R32_FLOAT | R24_UNORM_X8_TYPELESS)
+    matches!(
+        format,
+        R8_UNORM | R16_FLOAT | R16_UNORM | R32_FLOAT | R24_UNORM_X8_TYPELESS
+    )
 }
 
 // An out-of-bounds load must return all zeros. These formats would
 // synthesize an alpha of one when decoding a zero word.
 pub(in crate::dxgi::d3d11) fn implicit_alpha(format: u32) -> bool {
-    scalar_view(format) || matches!(format, RG16_FLOAT | RG16_UNORM | RG11B10_FLOAT)
+    scalar_view(format) || matches!(format, RG8_UNORM | RG16_FLOAT | RG16_UNORM | RG11B10_FLOAT)
 }
 
 // Only these typed shader views support comparison reads.
@@ -86,6 +89,7 @@ pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
         RG16_TYPELESS | RG16_UNORM => RG16_FLOAT,
         R32_TYPELESS | R32_FLOAT => D32,
         R24G8_TYPELESS | R24_UNORM_X8_TYPELESS => D24S8,
+        RG8_TYPELESS => RG8_UNORM,
         R16_TYPELESS | R16_FLOAT | R16_UNORM => D16,
         R8_TYPELESS => R8_UNORM,
         70..=72 => 71,
@@ -109,6 +113,7 @@ pub(super) fn typeless(format: u32) -> bool {
             | RG16_TYPELESS
             | R32_TYPELESS
             | R24G8_TYPELESS
+            | RG8_TYPELESS
             | R16_TYPELESS
             | R8_TYPELESS
             | 70

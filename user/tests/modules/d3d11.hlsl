@@ -1950,12 +1950,13 @@ float4 rgbRead(Varyings v) : SV_Target {
     return image.Load(int3(v.position.xy,0));
 }
 
-// The red ramp crosses word boundaries on a five-byte scanline.
+// Opposing horizontal ramps make the two byte lanes distinguishable.
 Varyings r8Vertex(uint id : SV_VertexID) {
     float2 uv=float2(id&1,id>>1);
     Varyings o;
     o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
-    o.color=float4((8+40*uv.x+72*uv.y)/255,1,0.25,0.5);
+    float2 codes=float2(8,126)+float2(40,-80)*uv.x+float2(72,48)*uv.y;
+    o.color=float4(codes/255,0.25,0.5);
     return o;
 }
 
