@@ -3,18 +3,26 @@
 namespace bc {
 static const DXGI_FORMAT formats[]={DXGI_FORMAT_BC1_UNORM,DXGI_FORMAT_BC2_UNORM,
                                     DXGI_FORMAT_BC3_UNORM,DXGI_FORMAT_BC4_UNORM,
-                                    DXGI_FORMAT_BC5_UNORM};
+                                    DXGI_FORMAT_BC5_UNORM,DXGI_FORMAT_BC4_SNORM,DXGI_FORMAT_BC5_SNORM};
+static bool isSigned(DXGI_FORMAT f) {
+    return f==DXGI_FORMAT_BC4_SNORM || f==DXGI_FORMAT_BC5_SNORM;
+}
 static bool hasImplicitAlpha(DXGI_FORMAT f) {
-    return f==DXGI_FORMAT_BC4_UNORM || f==DXGI_FORMAT_BC5_UNORM;
+    return f==DXGI_FORMAT_BC4_UNORM || f==DXGI_FORMAT_BC5_UNORM || isSigned(f);
 }
 static UINT pitch(DXGI_FORMAT f) {
-    return f==DXGI_FORMAT_BC1_UNORM || f==DXGI_FORMAT_BC4_UNORM ? 8 : 16;
+    return f==DXGI_FORMAT_BC1_UNORM || f==DXGI_FORMAT_BC4_UNORM || f==DXGI_FORMAT_BC4_SNORM ? 8 : 16;
 }
 static UINT alpha(DXGI_FORMAT f) {
     return f==DXGI_FORMAT_BC2_UNORM || f==DXGI_FORMAT_BC3_UNORM ? 153 : 255;
 }
 static UINT channel(DXGI_FORMAT f,UINT color,UINT lane) {
     if (lane==3) return alpha(f);
+    if (isSigned(f)) {
+        // Positive SNORM endpoints for the shared UNORM8 draw and compute outputs.
+        UINT value=lane==0 ? 12+24*color : lane==1 && f==DXGI_FORMAT_BC5_SNORM ? 108-18*color : 0;
+        return (value*255+63)/127;
+    }
     if (hasImplicitAlpha(f)) {
         if (lane==0) return 32+64*color;
         return f==DXGI_FORMAT_BC5_UNORM && lane==1 ? 222-46*color : 0;
@@ -28,10 +36,10 @@ static UINT pixel(DXGI_FORMAT f,UINT color,bool bgra,bool tint=false) {
 }
 static void fill(UINT *p,DXGI_FORMAT f,UINT color) {
     if (hasImplicitAlpha(f)) {
-        p[0]=32+64*color;
+        p[0]=isSigned(f) ? 12+24*color : 32+64*color;
         p[1]=0;
-        if (f==DXGI_FORMAT_BC5_UNORM) {
-            p[2]=222-46*color;
+        if (pitch(f)==16) {
+            p[2]=isSigned(f) ? 108-18*color : 222-46*color;
             p[3]=0;
         }
         return;
@@ -194,6 +202,82 @@ static void draw(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11DepthStencilView *
     }
 }
 
+// Check each view of one allocation in both shader slots, then sample a
+// separate signed copy while reading the unsigned view of the same bytes.
+static void signedViews(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11VertexShader *vs,
+                        ID3D11Texture2D *src,ID3D11Texture2D *dst,ID3D11Texture2D *read,
+                        ID3D11ShaderResourceView *plain,bool dual) {
+    const TargetChecks check{dual?"bcs_5_":"bcs_4_"};
+    auto format=dual?DXGI_FORMAT_BC5_SNORM:DXGI_FORMAT_BC4_SNORM;
+    D3D11_SHADER_RESOURCE_VIEW_DESC v={format,D3D11_SRV_DIMENSION_TEXTURE2D};
+    v.Texture2D.MipLevels=1;
+    ID3D11ShaderResourceView *snorm=nullptr;
+    ID3D11ShaderResourceView *copyView=nullptr;
+    ID3D11Texture2D *typed=nullptr;
+    D3D11_TEXTURE2D_DESC t={4,4,1,1,format,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    bool ok=check("view",d->CreateShaderResourceView(src,&v,&snorm)==S_OK && snorm);
+    ok &= check("typed",d->CreateTexture2D(&t,nullptr,&typed)==S_OK && typed &&
+                d->CreateShaderResourceView(typed,nullptr,&copyView)==S_OK && copyView);
+    if (ok) {
+        v.Format=dual?DXGI_FORMAT_BC5_UNORM:DXGI_FORMAT_BC4_UNORM;
+        check("mismatch",d->CreateShaderResourceView(typed,&v,nullptr)==E_INVALIDARG);
+        const BYTE blocks[][16]={
+            {127,128,0x88,0xc6,0xfa,0x77,0x39,0x05, 129,63,0x77,0x39,0x05,0x88,0xc6,0xfa},
+            {129,63,0x88,0xc6,0xfa,0x77,0x39,0x05, 127,128,0x77,0x39,0x05,0x88,0xc6,0xfa}
+        };
+        // Rounded (value + 1) * 65535 / 2 for the two unsigned palettes,
+        // then the same bytes interpreted as (127,-128) and (-127,63).
+        const int codes[][8]={
+            {49087,49216,49113,49138,49164,49190,32768,65535},
+            {49344,40863,48132,46921,45709,44498,43286,42075},
+            {65535,0,56173,46811,37449,28086,18724,9362},
+            {0,49022,9804,19609,29413,39218,0,65535}
+        };
+        auto draw=[&](ID3D11PixelShader *shader) {
+            c->PSSetShader(shader,nullptr,0);
+            for (UINT pass=0;pass<2;++pass) {
+                c->UpdateSubresource(pass?typed:src,0,nullptr,blocks[pass],pitch(format),0);
+                if (pass) c->CopyResource(src,typed);
+                else c->CopyResource(typed,src);
+                for (UINT mode=0;mode<3;++mode) {
+                    auto loaded=mode==0?snorm:plain;
+                    auto sampled=mode==2?copyView:loaded;
+                    c->PSSetShaderResources(0,1,&loaded);
+                    c->PSSetShaderResources(11,1,&sampled);
+                    c->Draw(4,0);
+                    c->CopyResource(read,dst);
+                    D3D11_MAPPED_SUBRESOURCE m={};
+                    if (!check("map",c->Map(read,0,D3D11_MAP_READ,0,&m)==S_OK)) return;
+                    bool exact=m.pData && m.RowPitch>=32;
+                    for (UINT i=0;exact && i<16;++i) {
+                        auto p=(const UINT16*)((const BYTE*)m.pData+(i/4)*m.RowPitch)+4*(i%4);
+                        for (UINT j=0;j<4;++j) {
+                            bool filtered=j>=2;
+                            bool green=j%2!=0;
+                            bool signedLane=mode==0 || (mode==2 && filtered);
+                            UINT palette=2*UINT(signedLane)+(pass^UINT(green));
+                            auto code=[&](UINT k) {
+                                UINT s=k<8?k:15-k;
+                                return green && !dual ? 32768 : codes[palette][green?7-s:s];
+                            };
+                            int want=code(i);
+                            if (filtered && i%4!=3) want=(want+code(i+1)+1)/2;
+                            int tolerance=filtered?2:1;
+                            exact &= p[j]>=want-tolerance && p[j]<=want+tolerance;
+                        }
+                    }
+                    c->Unmap(read,0);
+                    check(mode==0?"signed":mode==1?"unsigned":"copied",exact);
+                }
+            }
+        };
+        sampleHalfTexel(d,c,vs,check,draw,bcSigned40_code,sizeof(bcSigned40_code));
+    }
+    if (copyView) copyView->Release();
+    if (typed) typed->Release();
+    if (snorm) snorm->Release();
+}
+
 // Red uses selectors 0..7 followed by 7..0. Green uses the opposite order
 // and the other interpolation mode. Check each lane at UNORM16 precision.
 static void precision(ID3D11Device *d,ID3D11DeviceContext *c,DXGI_FORMAT format) {
@@ -271,6 +355,7 @@ static void precision(ID3D11Device *d,ID3D11DeviceContext *c,DXGI_FORMAT format)
             draw(load);
             sampleHalfTexel(d,c,vs,check,draw);
         }
+        signedViews(d,c,vs,src,dst,read,srv,dual);
         c->ClearState();
     }
     if (load) load->Release();

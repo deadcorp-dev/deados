@@ -15,16 +15,44 @@ pub(super) fn bc4(bytes: [u8; 8]) -> [u32; 16] {
     for i in 1..d {
         table[1 + i as usize] = ((d - i) * a + i * b + d / 2) / d;
     }
+    select_bc4(bytes, table)
+}
+
+fn select_bc4(bytes: [u8; 8], table: [u32; 8]) -> [u32; 16] {
     let indices = u64::from_le_bytes(bytes) >> 16;
     core::array::from_fn(|i| table[((indices >> (3 * i)) & 7) as usize])
 }
 
-// BC5 stores two independent BC4 blocks, red first. Keep both UNORM16
+// Signed BC endpoints have denominator 127. Both interpolation divisors
+// (5 and 7) divide 35, so each exact numerator fits in a signed halfword.
+const BC_SCALE: i32 = 35;
+const BC_ONE: i32 = 127 * BC_SCALE;
+
+pub(super) fn bc4_snorm(bytes: [u8; 8]) -> [u32; 16] {
+    let x = bytes[0] as i8;
+    let y = bytes[1] as i8;
+    // Compare the signed codes before mapping both -128 and -127 to -1.
+    let d = if x > y { 7 } else { 5 };
+    let a = i32::from(x.max(-127)) * BC_SCALE;
+    let b = i32::from(y.max(-127)) * BC_SCALE;
+    let mut table = [a, b, 0, 0, 0, 0, -BC_ONE, BC_ONE];
+    for i in 1..d {
+        table[1 + i as usize] = ((d - i) * a + i * b) / d;
+    }
+    select_bc4(bytes, table.map(|n| n as u16 as u32))
+}
+
+pub(crate) fn unpack_bc_snorm(pixel: u32) -> [f32; 4] {
+    let component = |n: u32| f32::from(n as i16) / BC_ONE as f32;
+    [component(pixel), component(pixel >> 16), 0., 1.]
+}
+
+// BC5 stores two independent BC4 blocks, red first. Keep both 16-bit
 // codes in one word so decoded mip offsets stay identical to BC4.
-pub(super) fn bc5(bytes: [u8; 16]) -> [u32; 16] {
+pub(super) fn bc5(bytes: [u8; 16], decode: impl Fn([u8; 8]) -> [u32; 16]) -> [u32; 16] {
     let (channels, _) = bytes.as_chunks::<8>();
-    let red = bc4(channels[0]);
-    let green = bc4(channels[1]);
+    let red = decode(channels[0]);
+    let green = decode(channels[1]);
     core::array::from_fn(|i| pair(red[i], green[i]))
 }
 
@@ -177,10 +205,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_blocks_preserve_endpoints_and_independent_interpolation() {
+        let block = bc5(
+            [
+                127, 128, 0x88, 0xc6, 0xfa, 0x77, 0x39, 0x05, 129, 63, 0x77, 0x39, 0x05, 0x88,
+                0xc6, 0xfa,
+            ],
+            bc4_snorm,
+        );
+        let red = [
+            1.,
+            -1.,
+            5. / 7.,
+            3. / 7.,
+            1. / 7.,
+            -1. / 7.,
+            -3. / 7.,
+            -5. / 7.,
+        ];
+        let green = [127., -127., 25., -13., -51., -89., 63., -127.];
+        for (i, pixel) in block.into_iter().enumerate() {
+            let j = i.min(15 - i);
+            assert_eq!(unpack_bc_snorm(pixel), [red[j], green[j] / 127., 0., 1.]);
+        }
+        for byte in 0..=255 {
+            let block = bc4_snorm([byte, byte, 0x88, 0xc6, 0xfa, 0, 0, 0]);
+            let value = f32::from((byte as i8).max(-127)) / 127.;
+            for &pixel in &block[..6] {
+                assert_eq!(unpack_bc_snorm(pixel), [value, 0., 0., 1.]);
+            }
+            assert_eq!(unpack_bc_snorm(block[6])[0], -1.);
+            assert_eq!(unpack_bc_snorm(block[7])[0], 1.);
+        }
+    }
+
+    #[test]
     fn bc5_uses_independent_palettes_and_selectors() {
-        let block = bc5([
-            255, 0, 0x88, 0xc6, 0xfa, 0x77, 0x39, 0x05, 10, 254, 0x77, 0x39, 0x05, 0x88, 0xc6, 0xfa,
-        ]);
+        let block = bc5(
+            [
+                255, 0, 0x88, 0xc6, 0xfa, 0x77, 0x39, 0x05, 10, 254, 0x77, 0x39, 0x05, 0x88, 0xc6,
+                0xfa,
+            ],
+            bc4,
+        );
         let red = [65535, 0, 56173, 46811, 37449, 28086, 18724, 9362];
         let green = [65535, 0, 52736, 40195, 27653, 15112, 65278, 2570];
         for (i, pixel) in block.into_iter().enumerate() {

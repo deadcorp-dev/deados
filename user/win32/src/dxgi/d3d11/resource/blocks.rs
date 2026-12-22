@@ -10,14 +10,16 @@ pub(super) enum Compression {
     Rgba8(BlockFormat),
     Bc4,
     Bc5,
+    Bc4Signed,
+    Bc5Signed,
 }
 
 impl Compression {
     pub(super) fn bytes(self) -> usize {
         match self {
             Self::Rgba8(fmt) => fmt.bytes(),
-            Self::Bc4 => 8,
-            Self::Bc5 => 16,
+            Self::Bc4 | Self::Bc4Signed => 8,
+            Self::Bc5 | Self::Bc5Signed => 16,
         }
     }
 
@@ -26,7 +28,9 @@ impl Compression {
         match self {
             Self::Rgba8(fmt) => fmt.decode(bytes).unwrap().map(u32::from_le_bytes),
             Self::Bc4 => unorm::bc4(bytes.try_into().unwrap()),
-            Self::Bc5 => unorm::bc5(bytes.try_into().unwrap()),
+            Self::Bc5 => unorm::bc5(bytes.try_into().unwrap(), unorm::bc4),
+            Self::Bc4Signed => unorm::bc4_snorm(bytes.try_into().unwrap()),
+            Self::Bc5Signed => unorm::bc5(bytes.try_into().unwrap(), unorm::bc4_snorm),
         }
     }
 }
@@ -36,6 +40,8 @@ pub(super) fn compression(format: u32) -> Option<Compression> {
         71 => Some(Compression::Rgba8(BlockFormat::Bc1)),
         74 => Some(Compression::Rgba8(BlockFormat::Bc2)),
         77 => Some(Compression::Rgba8(BlockFormat::Bc3)),
+        BC4_UNORM if format == BC4_SNORM => Some(Compression::Bc4Signed),
+        BC5_UNORM if format == BC5_SNORM => Some(Compression::Bc5Signed),
         BC4_UNORM => Some(Compression::Bc4),
         BC5_UNORM => Some(Compression::Bc5),
         _ => None,
@@ -106,6 +112,29 @@ impl TextureDesc {
         self.bind & 8 != 0 && self.compressed()
     }
 
+    // Two views of the same typeless block may require different palettes
+    // and even different interpolation modes. Only these resources need a
+    // second decoded chain. A typed SNORM texture uses its sole chain.
+    fn alternate(self) -> Option<u32> {
+        match self.format {
+            BC4_TYPELESS => Some(BC4_SNORM),
+            BC5_TYPELESS => Some(BC5_SNORM),
+            _ => None,
+        }
+    }
+
+    fn chain_bytes(self) -> usize {
+        self.offset_words(self.mips) * 4 * self.slices as usize
+    }
+
+    pub(super) fn decoded_offset(self, view: u32) -> usize {
+        if self.alternate() == Some(view) {
+            self.chain_bytes()
+        } else {
+            0
+        }
+    }
+
     // Only called after dimensions, mip and slice counts are bounded.
     pub(super) fn offset_bytes(self, mip: u32) -> usize {
         let Some(fmt) = compression(self.format) else {
@@ -153,7 +182,9 @@ impl Desc {
 
     pub(super) fn bytes(self) -> usize {
         let extra = match self {
-            Self::Texture(t) if t.decoded() => t.offset_words(t.mips) * 4 * t.slices as usize,
+            Self::Texture(t) if t.decoded() => {
+                t.chain_bytes() * (1 + usize::from(t.alternate().is_some()))
+            }
             _ => 0,
         };
         self.raw_bytes() + extra
@@ -169,7 +200,16 @@ impl Resource {
         if !t.decoded() {
             return;
         }
-        let fmt = compression(t.format).unwrap();
+        unsafe {
+            self.decode_view(t, t.format, index, area);
+            if let Some(format) = t.alternate() {
+                self.decode_view(t, format, index, area);
+            }
+        }
+    }
+
+    unsafe fn decode_view(&self, t: TextureDesc, format: u32, index: u32, area: Option<Region>) {
+        let fmt = compression(format).unwrap();
         let mip = index % t.mips;
         let slice = (index / t.mips) as usize;
         let level = t.level(mip);
@@ -183,7 +223,7 @@ impl Resource {
             let from = self.bytes.add(src);
             let to = self
                 .bytes
-                .add(self.desc.raw_bytes())
+                .add(self.desc.raw_bytes() + t.decoded_offset(format))
                 .cast::<u32>()
                 .add(dest);
             (

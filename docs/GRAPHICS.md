@@ -175,7 +175,9 @@ Gen6 tiles.
    The [BC4_UNORM](audits/d3d11.md#bc4-unorm-textures) and
    [BC5_UNORM](audits/d3d11.md#bc5-unorm-textures) checks cover one
    and two compressed channels with 16-bit filtering precision.
-   Add signed BC4 and BC5 texture reads next.
+   The [signed BC4 and BC5 checks](audits/d3d11.md#signed-bc4-and-bc5-textures)
+   cover negative values and switching between typed views.
+   Add cube maps and direction-based sampling next.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

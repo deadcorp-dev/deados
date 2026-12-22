@@ -241,6 +241,7 @@ const RGB_VERTEX: &[u8] = include_bytes!(env!("DEADOS_RGB_VERTEX"));
 const RGB_UV: &[u8] = include_bytes!(env!("DEADOS_RGB_UV"));
 const RGB_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_RGB_SAMPLE"));
 const RGB_READ: &[u8] = include_bytes!(env!("DEADOS_RGB_READ"));
+const BC_SIGNED: &[u8] = include_bytes!(env!("DEADOS_BC_SIGNED"));
 const R8_VERTEX: &[u8] = include_bytes!(env!("DEADOS_R8_VERTEX"));
 const A8_VERTEX: &[u8] = include_bytes!(env!("DEADOS_A8_VERTEX"));
 const R16_VERTEX: &[u8] = include_bytes!(env!("DEADOS_R16_VERTEX"));
@@ -810,6 +811,20 @@ fn rgb10_shader_paths_preserve_packed_components() {
         vertex::rgb10_unorm(words[x as usize + 2 * y as usize])
     });
     assert_eq!(out.map(|o| packed::pack(o[0])), words);
+}
+
+#[test]
+fn signed_texture_probe_keeps_negative_loads_and_samples() {
+    let vs = Program::parse_for_level(RGB_UV, 1, 0xa000).unwrap();
+    let ps = Program::parse_for_level(BC_SIGNED, 0, 0xa000).unwrap();
+    assert!(ps.inputs.links(&vs.outputs, false));
+    let input = [0, 1, 2, 3].map(|id| vs.run(&vs.vertex_inputs(id, 0), &ZERO));
+    let out = ps.run_quad(&input, &ZERO, |slot, read| match (slot, read) {
+        (0, TextureRead::Load(_)) => [-1., 0.5, 0., 1.],
+        (11, TextureRead::Sample { sampler: 0, .. }) => [1., -0.5, 0., 1.],
+        _ => panic!(),
+    });
+    assert_eq!(out.map(|o| o[0]), [[0., 0.75, 1., 0.25]; 4]);
 }
 
 #[test]

@@ -163,7 +163,8 @@ struct TargetChecks {
 // Four-column fixtures sample halfway to the next texel.
 template<class Draw>
 static void sampleHalfTexel(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11VertexShader *vs,
-                            TargetChecks check,Draw draw) {
+                            TargetChecks check,Draw draw,const BYTE *code=rgbSample40_code,
+                            SIZE_T length=sizeof(rgbSample40_code)) {
     ID3D11VertexShader *uv=nullptr;
     ID3D11PixelShader *sample=nullptr;
     ID3D11SamplerState *sampler=nullptr;
@@ -173,7 +174,7 @@ static void sampleHalfTexel(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11VertexS
     auto cb=make_buffer(d,offset,sizeof(offset),D3D11_BIND_CONSTANT_BUFFER);
     if (check("filter",cb && d->CreateSamplerState(&s,&sampler)==S_OK && sampler &&
         d->CreateVertexShader(rgbUV40_code,sizeof(rgbUV40_code),nullptr,&uv)==S_OK && uv &&
-        d->CreatePixelShader(rgbSample40_code,sizeof(rgbSample40_code),nullptr,&sample)==S_OK && sample)) {
+        d->CreatePixelShader(code,length,nullptr,&sample)==S_OK && sample)) {
         c->VSSetShader(uv,nullptr,0);
         c->VSSetConstantBuffers(0,1,&cb);
         c->PSSetSamplers(0,1,&sampler);

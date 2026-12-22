@@ -1950,6 +1950,14 @@ float4 rgbRead(Varyings v) : SV_Target {
     return image.Load(int3(v.position.xy,0));
 }
 
+// The two views share the same compressed bytes. Map both ranges into
+// UNORM16 so a negative value survives the render-target write.
+float4 bcSigned(Varyings v) : SV_Target {
+    float2 loaded=image.Load(int3(v.position.xy,0)).rg;
+    float2 filtered=paletteTex.Sample(filtering,v.color.xy).rg;
+    return float4(loaded,filtered)*0.5+0.5;
+}
+
 // Opposing horizontal ramps make the two byte lanes distinguishable.
 Varyings r8Vertex(uint id : SV_VertexID) {
     float2 uv=float2(id&1,id>>1);

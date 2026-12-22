@@ -1,10 +1,11 @@
 //! DXGI texture families with byte-identical typed views. Resource copies
 //! preserve the stored bits. Only a typed view selects the transfer function.
 use super::{
-    A8_UNORM, BC4_TYPELESS, BC4_UNORM, BC5_TYPELESS, BC5_UNORM, BGRA, D16, D24S8, D32, R8_TYPELESS,
-    R8_UNORM, R16_FLOAT, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS, R24G8_TYPELESS, R32_FLOAT,
-    R32_TYPELESS, RG8_TYPELESS, RG8_UNORM, RG11B10_FLOAT, RG16_FLOAT, RG16_TYPELESS, RG16_UNORM,
-    RGB10A2, RGB10A2_TYPELESS, RGBA16_FLOAT, RGBA16_TYPELESS, RGBA16_UNORM, float, unorm,
+    A8_UNORM, BC4_SNORM, BC4_TYPELESS, BC4_UNORM, BC5_SNORM, BC5_TYPELESS, BC5_UNORM, BGRA, D16,
+    D24S8, D32, R8_TYPELESS, R8_UNORM, R16_FLOAT, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS,
+    R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG8_TYPELESS, RG8_UNORM, RG11B10_FLOAT, RG16_FLOAT,
+    RG16_TYPELESS, RG16_UNORM, RGB10A2, RGB10A2_TYPELESS, RGBA16_FLOAT, RGBA16_TYPELESS,
+    RGBA16_UNORM, float, unorm,
 };
 
 // The two-word storage layout is shared. Only a typed view selects how
@@ -105,8 +106,8 @@ pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
         70..=72 => 71,
         73..=75 => 74,
         76..=78 => 77,
-        BC4_TYPELESS => BC4_UNORM,
-        BC5_TYPELESS => BC5_UNORM,
+        BC4_TYPELESS | BC4_SNORM => BC4_UNORM,
+        BC5_TYPELESS | BC5_SNORM => BC5_UNORM,
         90 | 91 => BGRA,
         _ => format,
     }

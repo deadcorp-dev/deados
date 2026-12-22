@@ -589,7 +589,8 @@ impl View {
             let start = first_slice as usize * stride + t.offset_words(self.first);
             let len = sub.offset_words(sub.mips);
             let pixels = if t.decoded() {
-                r.bytes.add(r.desc.raw_bytes())
+                r.bytes
+                    .add(r.desc.raw_bytes() + t.decoded_offset(self.format))
             } else {
                 r.bytes
             };
