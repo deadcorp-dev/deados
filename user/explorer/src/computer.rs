@@ -25,6 +25,7 @@ mod commands;
 mod drag;
 mod folders;
 mod operations;
+pub(super) mod panel;
 mod progress;
 mod properties;
 mod recycle;
@@ -64,10 +65,12 @@ const DOCUMENTS: u16 = 137;
 const FIND: u16 = 138;
 const NEW_WINDOW: u16 = 139;
 const LOCATIONS: u16 = 140;
+const CONTROL_PANEL: u16 = 141;
 const SELECTION_CHANGED: u32 = 0x8001;
 
 #[derive(Clone)]
 struct Row {
+    applet: Option<fn(Handle)>,
     icon: u16,
     bytes: u64,
     attributes: u32,
@@ -125,10 +128,12 @@ struct Browser {
     marked: BTreeSet<usize>,
     pending_update: bool,
     details: bool,
+    // Keep Control Panel's choice of Icons or Details separate from files.
+    other_details: bool,
     show_hidden: bool,
     hidden: Vec<Row>,
-    orders: [Order; 3],
-    widths: [[i32; 5]; 3],
+    orders: [Order; 4],
+    widths: [[i32; 5]; 4],
     report: Option<(Layout, Order)>,
     writable: bool,
     transfer: Option<Transfer>,
@@ -152,6 +157,10 @@ impl Browser {
 
     fn in_bin(&self) -> bool {
         self.directory.as_deref() == Some(recycle::LOCATION)
+    }
+
+    fn in_panel(&self) -> bool {
+        self.layout() == Layout::Panel
     }
 
     fn single(&self) -> Option<&Row> {
@@ -187,6 +196,7 @@ pub(super) fn documents(create: bool) -> Result<String, u32> {
 fn location_icon(path: Option<&str>) -> u16 {
     match path {
         None => art::COMPUTER,
+        Some(panel::LOCATION) => art::PANEL,
         Some(recycle::LOCATION) => art::BIN_ICON,
         Some(path) if path.len() == 3 => art::DRIVE,
         _ => art::FOLDER,
@@ -231,6 +241,7 @@ fn drives() -> Vec<Row> {
                 None
             };
             Row {
+                applet: None,
                 icon: art::DRIVE,
                 bytes: 0,
                 attributes: 0,
@@ -365,6 +376,7 @@ fn enumerate(path: &str) -> Result<Vec<Row>, u32> {
             let bytes = (u64::from(data.size_high) << 32) | u64::from(data.size_low);
             let (icon, kind) = file_kind(&name, directory);
             rows.push(Row {
+                applet: None,
                 icon,
                 bytes,
                 attributes: data.attributes,
@@ -391,6 +403,7 @@ unsafe fn child(w: Handle, id: u16) -> Handle {
 }
 fn load(dir: &Option<String>) -> Result<Vec<Row>, u32> {
     match dir {
+        Some(path) if path == panel::LOCATION => Ok(panel::rows()),
         Some(path) if path == recycle::LOCATION => recycle::list(),
         Some(path) => contents(path),
         None => Ok(drives()),
@@ -411,13 +424,16 @@ unsafe fn publish(w: Handle, dir: Option<String>, mut rows: Vec<Row>) {
     unsafe {
         drag::cancel(w);
         let list = child(w, LIST);
-        let Some(b) = (&*(&raw const STATE)).as_ref() else {
+        let Some(b) = (&mut *(&raw mut STATE)).as_mut() else {
             return;
         };
+        let layout = Layout::for_path(dir.as_deref());
+        if b.in_panel() != (layout == Layout::Panel) {
+            core::mem::swap(&mut b.details, &mut b.other_details);
+        }
         let details = b.details;
         let finding = b.finding;
         let previous_icon = location_icon(b.directory.as_deref());
-        let layout = Layout::for_path(dir.as_deref());
         let order = b.orders[layout as usize];
         // Filter only the visible selection model. Transfers, Properties and
         // directory removal checks must still see every descendant.
@@ -427,7 +443,7 @@ unsafe fn publish(w: Handle, dir: Option<String>, mut rows: Vec<Row>) {
             Vec::new()
         };
         layout.sort(&mut rows, order);
-        commands::sort_menu(w, layout, order, layout != b.layout());
+        commands::sort_menu(w, layout, order, b.layout());
         if (GetWindowLongW(list, -16) as u32 & WS_VISIBLE != 0) != details {
             ShowWindow(list, if details { 5 } else { 0 });
         }
@@ -454,7 +470,7 @@ unsafe fn publish(w: Handle, dir: Option<String>, mut rows: Vec<Row>) {
         let personal = title.eq_ignore_ascii_case("Documents")
             && documents(false).is_ok_and(|p| p.eq_ignore_ascii_case(address));
         gui::set_text(w, if personal { "My Documents" } else { title });
-        let writable = dir.as_deref().is_some_and(writable);
+        let writable = layout == Layout::Folder && dir.as_deref().is_some_and(writable);
         if let Some(b) = (&mut *(&raw mut STATE)).as_mut() {
             b.directory = dir;
             b.finding = false;
@@ -507,10 +523,12 @@ unsafe fn selected(w: Handle) {
             commands::command(w, RESTORE);
             return;
         }
-        let row = (&*(&raw const STATE))
-            .as_ref()
-            .and_then(Browser::single)
-            .map(|r| (r.path.clone(), r.directory));
+        let selection = (&*(&raw const STATE)).as_ref().and_then(Browser::single);
+        if let Some(open) = selection.and_then(|r| r.applet) {
+            open(w);
+            return;
+        }
+        let row = selection.map(|r| (r.path.clone(), r.directory));
         if let Some((path, directory)) = row {
             if directory {
                 navigate(w, Some(path));

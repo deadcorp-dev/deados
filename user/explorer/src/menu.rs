@@ -141,7 +141,7 @@ unsafe fn submenu(index: usize) -> Handle {
             2 => programs::create(menu),
             3 => append(menu, 30, "&My Documents", 0),
             4 => {
-                append(menu, 31, "&Control Panel", GRAYED)
+                append(menu, 31, "&Control Panel", 0)
                     && append(menu, 7, "&Taskbar and Start Menu...", GRAYED)
                     && append(menu, 8, "&Display Properties...", 0)
             }
@@ -223,10 +223,10 @@ pub fn desktop_context(owner: Handle, x: i32, y: i32, computer: bool) {
             40 => {
                 InvalidateRect(owner, ptr::null(), 0);
             }
-            41 => crate::display::ask(),
+            41 => crate::display::ask(ptr::null_mut()),
             46 => crate::computer::open(),
             17 => crate::computer::explore(),
-            47 => crate::computer::system::show(),
+            47 => crate::computer::system::show(ptr::null_mut()),
             _ => {}
         }
     }
@@ -239,8 +239,9 @@ pub fn invoke(command: i32) {
         4 => crate::launch("winver.exe"),
         5 => crate::launch("devmgmt.exe"),
         6 => crate::launch("cmd.exe"),
-        8 => crate::display::ask(),
+        8 => crate::display::ask(ptr::null_mut()),
         30 => crate::computer::open_documents(),
+        31 => crate::computer::panel::open(),
         60 => crate::launch("notepad.exe"),
         61 => crate::launch("calc.exe"),
         62 => crate::launch("winmine.exe"),

@@ -1,7 +1,7 @@
-//! System Properties for the desktop's My Computer object.
+//! System Properties for My Computer and Control Panel.
 use super::{art, drives, size};
 use alloc::{format, string::String, vec};
-use core::ptr::{null, null_mut};
+use core::ptr::null;
 use win32::{
     display::*,
     gui::rect,
@@ -173,7 +173,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, _: isize) -> is
     }
 }
 
-pub(crate) fn show() {
+pub(crate) fn show(owner: Handle) {
     unsafe {
         if OPEN {
             return;
@@ -182,14 +182,14 @@ pub(crate) fn show() {
         let result = DialogBoxParamW(
             GetModuleHandleW(null()),
             202usize as *const u16,
-            null_mut(),
+            owner,
             Some(core::ptr::read_volatile(&PROCEDURE)),
             0,
         );
         OPEN = false;
         if result < 0 {
             gui::alert(
-                null_mut(),
+                owner,
                 "System Properties",
                 "Unable to open System Properties.",
                 MB_ICONWARNING,

@@ -281,13 +281,7 @@ fn info(dc: Handle, b: &Browser, g: &Grid) {
     let current = folder
         .map(|p| p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p))
         .unwrap_or("My Computer");
-    let icon = if b.in_bin() {
-        art::BIN_ICON
-    } else if folder.is_some() {
-        art::FOLDER
-    } else {
-        art::COMPUTER
-    };
+    let icon = location_icon(folder);
     art::icon(dc, icon, 18, TOP + 16, false, false);
     let old = unsafe { SelectObject(dc, b.heading) };
     text(dc, current, rect(17, TOP + 49, 144, 26), false, 8);
@@ -327,7 +321,7 @@ fn info(dc: Handle, b: &Browser, g: &Grid) {
     };
     if b.marked.len() > 1 {
         line(&format!("{} objects selected", b.marked.len()), true);
-        if folder.is_some() {
+        if folder.is_some() && !b.in_panel() {
             let folders = b.selection().filter(|row| row.directory).count();
             let files = b.marked.len() - folders;
             let suffix = |n| if n == 1 { "" } else { "s" };
@@ -342,6 +336,16 @@ fn info(dc: Handle, b: &Browser, g: &Grid) {
         }
     } else if let Some(row) = selected {
         line(&row.name, true);
+        if b.in_panel() {
+            let mut rest = row.detail.as_str();
+            while let Some(end) = rest.char_indices().nth(22).map(|(i, _)| i) {
+                let split = rest[..end].rfind(' ').unwrap_or(end);
+                line(&rest[..split], false);
+                rest = rest[split..].trim_start();
+            }
+            line(rest, false);
+            return;
+        }
         if b.in_bin() {
             line("Original location:", false);
         }
@@ -383,6 +387,10 @@ fn info(dc: Handle, b: &Browser, g: &Grid) {
             ] {
                 line(s, false);
             }
+        }
+    } else if b.in_panel() {
+        for s in ["Double-click an item", "to view or change", "its settings."] {
+            line(s, false);
         }
     } else if folder.is_some() {
         for s in ["Select an item to view", "its description."] {
@@ -578,7 +586,7 @@ pub(super) unsafe fn paint(w: Handle) {
                 "Folder tree limit reached. Use the address bar or refresh.".to_string()
             } else if b.marked.len() > 1 {
                 format!("{} objects selected", b.marked.len())
-            } else if let Some(t) = &b.transfer {
+            } else if let Some(t) = b.transfer.as_ref().filter(|_| !b.in_panel()) {
                 let name = if t.items.len() == 1 {
                     t.items[0].name.clone()
                 } else {
@@ -586,7 +594,9 @@ pub(super) unsafe fn paint(w: Handle) {
                 };
                 format!("{} ready to {}", name, if t.cut { "move" } else { "copy" })
             } else if let Some(row) = chosen {
-                if let Some((total, free)) = row.space {
+                if b.in_panel() {
+                    row.detail.clone()
+                } else if let Some((total, free)) = row.space {
                     format!("{}     {} free of {}", row.name, size(free), size(total))
                 } else {
                     format!("{}     {}", row.name, row.status)
@@ -609,6 +619,8 @@ pub(super) unsafe fn paint(w: Handle) {
                 dc,
                 if b.directory.is_none() {
                     "My Computer"
+                } else if b.in_panel() {
+                    panel::LOCATION
                 } else if b.in_bin() {
                     recycle::LOCATION
                 } else if b.writable {

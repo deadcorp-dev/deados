@@ -6,7 +6,7 @@ use crate::{
 };
 use alloc::{format, vec, vec::Vec};
 use branding::wallpaper::{COLOR_NAMES, PLACEMENTS};
-use core::ptr::{null, null_mut};
+use core::ptr::null;
 use win32::{
     comctl32::*,
     display::*,
@@ -797,7 +797,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
         }
     }
 }
-pub fn ask() {
+pub fn ask(owner: Handle) {
     unsafe {
         if OPEN {
             return;
@@ -826,12 +826,12 @@ pub fn ask() {
             || DialogBoxParamW(
                 GetModuleHandleW(null()),
                 200usize as *const u16,
-                null_mut(),
+                owner,
                 Some(core::ptr::read_volatile(&PROCEDURE)),
                 (&raw mut state) as isize,
             ) < 0
         {
-            message(null_mut(), "Unable to open Display Properties.");
+            message(owner, "Unable to open Display Properties.");
         }
         OPEN = false;
     }

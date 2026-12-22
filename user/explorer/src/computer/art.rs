@@ -10,6 +10,9 @@ pub(super) const APP: u16 = 205;
 pub(super) const PICTURE: u16 = 206;
 pub(super) const MUSIC: u16 = 207;
 pub(super) const BIN_ICON: u16 = 208;
+pub(super) const PANEL: u16 = 209;
+pub(super) const DISPLAY: u16 = 210;
+pub(super) const DEVICES: u16 = 211;
 
 const K: u32 = 0x202126;
 const G: u32 = 0x797b80;
@@ -85,11 +88,12 @@ static DISK_SMALL: branding::program::Art = branding::program::Art {
     palette: &[(b'k', K), (b'w', W), (b'g', S), (b'b', 0x15862e), (b's', G)],
 };
 
-const SMALL: [(u16, &branding::program::Art); 4] = [
+const SMALL: [(u16, &branding::program::Art); 5] = [
     (COMPUTER, &PC_SMALL),
     (DRIVE, &DISK_SMALL),
     (FOLDER, &branding::program::FOLDER),
     (BIN_ICON, &BIN_SMALL),
+    (PANEL, &branding::program::CONTROL_PANEL),
 ];
 
 pub(super) fn small_index(kind: u16) -> i32 {
@@ -213,6 +217,16 @@ impl Art {
         self.rect(4, 28, 5, 1, K);
         self.rect(23, 28, 5, 1, K);
     }
+    fn monitor(&mut self) {
+        self.box3(10, 23, 12, 5, S);
+        self.box3(6, 27, 20, 4, S);
+        self.box3(1, 2, 30, 23, S);
+        self.rect(4, 5, 24, 16, G);
+        self.rect(5, 6, 23, 15, K);
+        self.rect(6, 7, 21, 13, BLUE);
+        self.rect(24, 22, 3, 1, 0x187830);
+    }
+
     fn arrow(&mut self, kind: u16) {
         let (dark, light, base) = if kind == UP {
             (0x163376, 0x96ddff, 0x397ddd)
@@ -241,6 +255,52 @@ impl Art {
     fn draw(&mut self, kind: u16) {
         match kind {
             DRIVE => self.disk(),
+            PANEL => {
+                self.box3(1, 3, 30, 26, S);
+                self.rect(3, 5, 26, 4, BLUE);
+                self.rect(24, 6, 4, 2, W);
+                for (i, x) in [9, 20, 13].into_iter().enumerate() {
+                    let y = 12 + i as i32 * 6;
+                    self.rect(5, y, 22, 2, G);
+                    self.rect(5, y + 1, 22, 1, W);
+                    self.box3(x, y - 2, 5, 6, SKY);
+                }
+            }
+            DISPLAY => {
+                self.monitor();
+                for (i, c) in [W, 0xffe445, 0x54e2de, 0x55c854, 0xd252b7, RED, BLUE]
+                    .into_iter()
+                    .enumerate()
+                {
+                    self.rect(6 + 3 * i as i32, 7, 3, 10, c);
+                }
+                self.rect(6, 17, 21, 3, K);
+                self.rect(6, 17, 7, 3, BLUE);
+                self.rect(13, 17, 7, 3, W);
+            }
+            DEVICES => {
+                self.monitor();
+                self.rect(7, 8, 18, 10, SKY);
+                self.rect(7, 8, 18, 2, W);
+                for i in 0..8 {
+                    self.rect(21 + i, 21 + i, 4, 4, K);
+                    self.rect(22 + i, 21 + i, 2, 2, G);
+                }
+                for y in -7..=7 {
+                    for x in -7..=7 {
+                        let c = match x * x + y * y {
+                            0..=23 => 0xc3e6ff,
+                            24..=33 => BLUE,
+                            34..=42 => S,
+                            43..=53 => K,
+                            _ => continue,
+                        };
+                        self.rect(18 + x, 18 + y, 1, 1, c);
+                    }
+                }
+                self.rect(15, 16, 2, 3, W);
+                self.rect(16, 15, 3, 1, W);
+            }
             FOLDER => self.folder(2, 5, 28, 22),
             APP => {
                 self.box3(2, 4, 28, 24, S);

@@ -142,7 +142,7 @@ if args.iwl6300_wifi:
 from registry_image import build
 for name in build(root,output=image/'boot'):
     modules.append((name,'registry-'+name))
-for name in ['explorer.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','dxdiag.exe','cmd.exe','winmine.exe','glxgears.exe','notepad.exe','calc.exe']:
+for name in ['explorer.exe','control.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','dxdiag.exe','cmd.exe','winmine.exe','glxgears.exe','notepad.exe','calc.exe']:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)
     modules.append((name,name))
 shutil.copyfile(root/'target/user/dwm.exe',image/'boot/dwm.exe')

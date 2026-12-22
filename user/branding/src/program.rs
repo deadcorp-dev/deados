@@ -247,6 +247,28 @@ pub static ABOUT: Art = Art {
     palette: COLORS,
 };
 
+pub static CONTROL_PANEL: Art = Art {
+    rows: [
+        "................",
+        ".dddddddddddddd.",
+        ".dbbbbbbbbbbbbd.",
+        ".dccccccccccccd.",
+        ".dwwwwwwwwwwwwd.",
+        ".dwwwbbbwwwwwwd.",
+        ".dwddbpbdddddwd.",
+        ".dwwwbbbwwwwwwd.",
+        ".dwwwwwwwbbbwwd.",
+        ".dwddddddbpbdwd.",
+        ".dwwwwwwwbbbwwd.",
+        ".dwwbbbwwwwwwwd.",
+        ".dwdbpbddddddwd.",
+        ".dwwbbbwwwwwwwd.",
+        ".dddddddddddddd.",
+        "................",
+    ],
+    palette: COLORS,
+};
+
 pub static DISPLAY: Art = Art {
     rows: [
         "................",
