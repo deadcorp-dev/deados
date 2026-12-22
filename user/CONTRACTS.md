@@ -4883,9 +4883,10 @@ void commands latch a failure visible through GetDeviceRemovedReason.
 
 The device supports ordinary vertex, index and constant buffers.
 It accepts single-sample 2D textures in RGBA8 UNORM, BGRA8 UNORM,
-R10G10B10A2_UNORM, R16_UNORM, R16_FLOAT, R16G16_FLOAT, R16G16B16A16_FLOAT
-and R32_FLOAT. These textures support initial data, staging maps, dynamic
-discard writes, copies, default-resource updates and render-target clears.
+R10G10B10A2_UNORM, R16_UNORM, R16_FLOAT, R16G16_FLOAT, R16G16B16A16_UNORM,
+R16G16B16A16_FLOAT and R32_FLOAT. These textures support initial data,
+staging maps, dynamic discard writes, copies, default-resource updates
+and render-target clears.
 Resource transfers complete synchronously.
 
 A windowed DXGI discard chain owns one RGBA8 or BGRA8 render-target buffer.
@@ -4897,8 +4898,8 @@ their owners alive.
 Direct3D 10, 10.1 and 11 support [multisampled targets](../docs/audits/d3d11.md#multisampling-and-line-antialiasing)
 with 2, 4, 8 or 16 samples per pixel. CheckMultisampleQualityLevels
 reports one quality level for RGBA8, BGRA8, R10G10B10A2_UNORM,
-R16_UNORM, R16_FLOAT, R16G16_FLOAT, R16G16B16A16_FLOAT, R32_FLOAT,
-D16_UNORM, D32_FLOAT and D24_UNORM_S8_UINT.
+R16_UNORM, R16_FLOAT, R16G16_FLOAT, R16G16B16A16_UNORM, R16G16B16A16_FLOAT,
+R32_FLOAT, D16_UNORM, D32_FLOAT and D24_UNORM_S8_UINT.
 Quality zero uses the standard pattern. The standard and center pattern
 selectors are also accepted. Multisampled textures require default usage, one mip and
 no initial data. Color textures support render-target and shader-resource
@@ -4957,9 +4958,17 @@ store four binary16 components in RGBA order, eight bytes per sample.
 All four channels support independent write masks and retain values
 outside the unit interval. Filtering, blending, mip generation and
 resolve operate in 32-bit floating point before conversion to binary16.
-R16G16B16A16_TYPELESS storage requires explicit R16G16B16A16_FLOAT
-views. Depth-stencil binding and comparison sampling are unsupported.
-Swap chains remain limited to RGBA8 and BGRA8.
+
+[R16G16B16A16_UNORM color targets](../docs/audits/d3d11.md#r16g16b16a16-unorm-color-targets)
+use the same eight bytes per sample. Shader reads divide each stored
+component by 65,535. Writes clamp each enabled component to the unit
+interval. Mip generation and resolve average the stored codes separately
+for each channel, rounding once with ties to even.
+
+R16G16B16A16_TYPELESS storage requires explicit FLOAT or UNORM views.
+The view selects the interpretation of the stored bits. Typed resources
+require matching view formats. Neither color format supports depth-stencil
+binding or comparison sampling. Swap chains remain limited to RGBA8 and BGRA8.
 
 [R32_FLOAT color targets](../docs/audits/d3d11.md#r32-float-color-targets)
 store the red component as a 32-bit float. Clears, draws and blending
@@ -5359,8 +5368,9 @@ undefined. Filtered reads and compute access to these views remain
 unsupported.
 
 Texture2DArray storage supports up to 512 slices of RGBA8, BGRA8,
-R10G10B10A2_UNORM, R16_UNORM, R16_FLOAT, R16G16_FLOAT, R16G16B16A16_FLOAT,
-R32_FLOAT, BC1, BC2, BC3 or the [depth formats](../docs/audits/d3d11.md#depth-texture-arrays) above.
+R10G10B10A2_UNORM, R16_UNORM, R16_FLOAT, R16G16_FLOAT, R16G16B16A16_UNORM,
+R16G16B16A16_FLOAT, R32_FLOAT, BC1, BC2, BC3 or the
+[depth formats](../docs/audits/d3d11.md#depth-texture-arrays) above.
 Multisampled arrays support color and depth formats only.
 The device limits the allocation to 512 MiB including subresource
 padding. Single-sample color and compressed arrays support default

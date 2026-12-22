@@ -1,19 +1,6 @@
 // The full-screen strip spans a 4 by 2 viewport. Binary fractions keep
 // the expected values exactly representable through filtering and blending.
 namespace float_target {
-struct Checks {
-    const char *prefix;
-
-    bool operator()(const char *name,bool ok) const {
-        char label[48];
-        UINT n=0;
-        for (auto p=prefix;*p && n<sizeof(label)-1;++p) label[n++]=*p;
-        while (*name && n<sizeof(label)-1) label[n++]=*name++;
-        label[n]=0;
-        return ::check(label,ok);
-    }
-};
-
 struct Format {
     DXGI_FORMAT type, storage;
     UINT halfChannels; // Zero denotes the single 32-bit component.
@@ -65,7 +52,7 @@ static bool pixels(const Map &map,UINT mip,UINT channels,Expected expected) {
 
 static void ten(ID3D10Device *d,const Format &f) {
     const auto format=f.type;
-    const Checks check{f.tenPrefix};
+    const TargetChecks check{f.tenPrefix};
     const UINT required=D3D10_FORMAT_SUPPORT_RENDER_TARGET|D3D10_FORMAT_SUPPORT_BLENDABLE;
     UINT flags=0;
     check("caps",d->CheckFormatSupport(format,&flags)==S_OK && (flags&required)==required);
@@ -106,7 +93,7 @@ static void ten(ID3D10Device *d,const Format &f) {
 
 // Check raw codes separately from the normal values in the ramp.
 static void clearCases(ID3D11DeviceContext *c,ID3D11RenderTargetView *rt,
-                       ID3D11Texture2D *image,ID3D11Texture2D *read,Checks check,UINT channels) {
+                       ID3D11Texture2D *image,ID3D11Texture2D *read,TargetChecks check,UINT channels) {
     static const struct { const char *name; UINT bits; UINT16 code; } cases[]={
         {"round",0x3f801800,0x3c00},
         {"round_negative",0xbf801800,0xbc00},
@@ -146,7 +133,7 @@ static void clearCases(ID3D11DeviceContext *c,ID3D11RenderTargetView *rt,
 
 // Two slices with a 3 by 2 base and a 1 by 1 tail. Padding in the
 // input rows is deliberately different from the logical texels.
-static void arrayTransfers(ID3D11Device *d,ID3D11DeviceContext *c,Checks check) {
+static void arrayTransfers(ID3D11Device *d,ID3D11DeviceContext *c,TargetChecks check) {
     UINT16 data[4][2][16];
     D3D11_SUBRESOURCE_DATA initial[4]={};
     for (UINT i=0;i<4;++i) {
@@ -199,7 +186,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
     const bool half=f.halfChannels!=0;
     const bool rgba=f.halfChannels==4;
     const bool multiChannel=f.halfChannels>=2;
-    const Checks check{f.prefix};
+    const TargetChecks check{f.prefix};
     if (rgba) arrayTransfers(d,c,check);
     const UINT required=D3D11_FORMAT_SUPPORT_RENDER_TARGET|D3D11_FORMAT_SUPPORT_BLENDABLE|
         D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET|D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE|
@@ -305,31 +292,14 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         });
         c->PSSetShaderResources(0,1,&srv);
         if (half) {
-            ID3D11VertexShader *uv=nullptr;
-            ID3D11PixelShader *sample=nullptr;
-            ID3D11SamplerState *sampler=nullptr;
-            D3D11_SAMPLER_DESC s={D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,D3D11_TEXTURE_ADDRESS_CLAMP,
-                D3D11_TEXTURE_ADDRESS_CLAMP,D3D11_TEXTURE_ADDRESS_CLAMP,0,1,D3D11_COMPARISON_NEVER};
-            const float offset[]={.125f,0,0,0};
-            auto cb=make_buffer(d,offset,sizeof(offset),D3D11_BIND_CONSTANT_BUFFER);
-            if (check("filter",cb && d->CreateSamplerState(&s,&sampler)==S_OK && sampler &&
-                d->CreateVertexShader(rgbUV40_code,sizeof(rgbUV40_code),nullptr,&uv)==S_OK && uv &&
-                d->CreatePixelShader(rgbSample40_code,sizeof(rgbSample40_code),nullptr,&sample)==S_OK && sample)) {
-                c->VSSetShader(uv,nullptr,0);
-                c->VSSetConstantBuffers(0,1,&cb);
-                c->PSSetSamplers(0,1,&sampler);
+            sampleHalfTexel(d,c,vs,check,[&](ID3D11PixelShader *sample) {
                 c->ClearRenderTargetView(alt,clear);
                 draw(alt,sample);
                 checkLevel("linear",other,0,[](UINT x,UINT y) {
                     auto a=ramp(x,y), b=ramp(x==3 ? x : x+1,y);
                     return Color{(a.r+b.r)*0.5f,(a.g+b.g)*0.5f,(a.b+b.b)*0.5f,0.5f};
                 });
-                c->VSSetShader(vs,nullptr,0);
-            }
-            if (cb) cb->Release();
-            if (sampler) sampler->Release();
-            if (sample) sample->Release();
-            if (uv) uv->Release();
+            });
         }
         c->ClearRenderTargetView(alt,clear);
         draw(alt,load);

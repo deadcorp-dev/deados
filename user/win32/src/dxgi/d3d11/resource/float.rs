@@ -69,14 +69,6 @@ pub(super) fn average_rgba16(samples: &[[u32; 2]]) -> [u32; 2] {
     pack_rgba16(sum.map(|value| value / samples.len() as f32))
 }
 
-pub(super) fn resolve_rgba16(src: &[u32], dst: &mut [u32], samples: usize) {
-    let source = src.as_chunks::<2>().0;
-    let target = dst.as_chunks_mut::<2>().0;
-    for (out, pixel) in target.iter_mut().zip(source.chunks_exact(samples)) {
-        *out = average_rgba16(pixel);
-    }
-}
-
 pub(super) fn reduce16(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
     super::subresource::mip_taps(size, |i, taps| {
         let sum: f32 = taps
@@ -112,7 +104,7 @@ pub(super) fn average(samples: &[u32]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::subresource::reduce;
+    use super::super::subresource::{reduce, resolve};
     use super::*;
 
     #[test]
@@ -180,7 +172,7 @@ mod tests {
             src[n + n / 2..2 * n].fill([0x4400_4000, 0x0003_8003]);
             src[2 * n..3 * n].fill([0x3c00_bc00, 0x3800_4400]);
             let mut dst = [0xdead_beef; 8];
-            resolve_rgba16(src[..3 * n].as_flattened(), &mut dst, n);
+            resolve(&src[..3 * n], dst.as_chunks_mut::<2>().0, n, average_rgba16);
             assert_eq!(
                 dst,
                 [

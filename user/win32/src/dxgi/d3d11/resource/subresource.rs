@@ -39,6 +39,13 @@ pub(super) fn mip_taps([w, h]: [usize; 2], mut emit: impl FnMut(usize, [usize; 4
     }
 }
 
+// T is one complete sample, including both words of an RGBA16 color.
+pub(super) fn resolve<T>(src: &[T], dst: &mut [T], samples: usize, average: impl Fn(&[T]) -> T) {
+    for (out, pixel) in dst.iter_mut().zip(src.chunks_exact(samples)) {
+        *out = average(pixel);
+    }
+}
+
 pub(super) fn reduce<T: Copy>(
     size: [usize; 2],
     src: &[T],

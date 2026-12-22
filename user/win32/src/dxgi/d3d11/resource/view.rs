@@ -401,8 +401,8 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_view(
         if (*v).kind != 32 || !owned((*ctx).device, r) || (*r).mapped {
             return fault(ctx);
         }
-        let pixel = if (*v).format == RGBA16_FLOAT {
-            float::pack_rgba16(color.read())
+        let pixel = if let Some(view) = Rgba16::view((*v).format) {
+            view.pack(color.read())
         } else {
             let word = pack(color.read(), (*v).format);
             if (*ctx).batch.defer_color(&(*ctx).state, v, word) {
@@ -605,7 +605,7 @@ impl View {
         for slice in 0..desc.slices as usize {
             let pixels =
                 unsafe { core::slice::from_raw_parts_mut(data.add(slice * stride), desc.words()) };
-            if desc.format == RGBA16_FLOAT {
+            if Rgba16::view(desc.format).is_some() {
                 pixels.as_chunks_mut::<2>().0.fill(pixel);
             } else if desc.format == D16 || r16_color(desc.format) {
                 packed::clear16(pixels, desc.sample_count(), value as u16);
@@ -673,12 +673,12 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
                     unorm::reduce16(size, src, dst);
                     continue;
                 }
-                if t.format == RGBA16_FLOAT {
+                if let Some(view) = Rgba16::view(t.format) {
                     subresource::reduce(
                         size,
                         src.as_chunks::<2>().0,
                         dst.as_chunks_mut::<2>().0,
-                        float::average_rgba16,
+                        |samples| view.average(samples),
                     );
                     continue;
                 }

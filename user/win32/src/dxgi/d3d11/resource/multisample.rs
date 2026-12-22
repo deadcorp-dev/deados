@@ -121,6 +121,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
                     | R16_UNORM
                     | RG16_FLOAT
                     | RGBA16_FLOAT
+                    | RGBA16_UNORM
                     | R32_FLOAT
                     | RGB10A2
             )
@@ -136,8 +137,13 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             core::slice::from_raw_parts((*src).bytes.add(start).cast::<u32>(), from.words());
         let target =
             core::slice::from_raw_parts_mut((*dst).bytes.add(end).cast::<u32>(), to.words());
-        if format == RGBA16_FLOAT {
-            float::resolve_rgba16(source, target, from.samples as usize);
+        if let Some(view) = Rgba16::view(format) {
+            subresource::resolve(
+                source.as_chunks::<2>().0,
+                target.as_chunks_mut::<2>().0,
+                from.samples as usize,
+                |samples| view.average(samples),
+            );
             return;
         }
         if format == R16_FLOAT {
@@ -148,11 +154,8 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             unorm::resolve16(source, target, from.samples as usize);
             return;
         }
-        for (dest, samples) in target
-            .iter_mut()
-            .zip(source.chunks_exact(from.samples as usize))
-        {
-            *dest = average(samples, format);
-        }
+        subresource::resolve(source, target, from.samples as usize, |samples| {
+            average(samples, format)
+        });
     }
 }

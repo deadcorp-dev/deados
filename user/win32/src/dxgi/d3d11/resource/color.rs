@@ -3,8 +3,47 @@
 use super::{
     BGRA, D16, D24S8, D32, R16_FLOAT, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS,
     R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG16_FLOAT, RG16_TYPELESS, RGB10A2, RGB10A2_TYPELESS,
-    RGBA16_FLOAT, RGBA16_TYPELESS,
+    RGBA16_FLOAT, RGBA16_TYPELESS, RGBA16_UNORM, float, unorm,
 };
+
+// The two-word storage layout is shared. Only a typed view selects how
+// to interpret those words when sampling, writing or averaging pixels.
+#[derive(Clone, Copy)]
+pub(in crate::dxgi::d3d11) enum Rgba16 {
+    Float,
+    Unorm,
+}
+
+impl Rgba16 {
+    pub(in crate::dxgi::d3d11) fn view(format: u32) -> Option<Self> {
+        match format {
+            RGBA16_FLOAT => Some(Self::Float),
+            RGBA16_UNORM => Some(Self::Unorm),
+            _ => None,
+        }
+    }
+
+    pub(in crate::dxgi::d3d11) fn pack(self, color: [f32; 4]) -> [u32; 2] {
+        match self {
+            Self::Float => float::pack_rgba16(color),
+            Self::Unorm => unorm::pack_rgba16(color),
+        }
+    }
+
+    pub(in crate::dxgi::d3d11) fn unpack(self, pixel: [u32; 2]) -> [f32; 4] {
+        match self {
+            Self::Float => float::unpack_rgba16(pixel),
+            Self::Unorm => unorm::unpack_rgba16(pixel),
+        }
+    }
+
+    pub(super) fn average(self, samples: &[[u32; 2]]) -> [u32; 2] {
+        match self {
+            Self::Float => float::average_rgba16(samples),
+            Self::Unorm => unorm::average_rgba16(samples),
+        }
+    }
+}
 
 pub(super) fn depth_format(format: u32) -> bool {
     matches!(format, D16 | D24S8 | D32)
@@ -36,7 +75,7 @@ pub(in crate::dxgi::d3d11) fn depth_read(format: u32) -> bool {
 
 pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
     match format {
-        RGBA16_TYPELESS => RGBA16_FLOAT,
+        RGBA16_TYPELESS | RGBA16_UNORM => RGBA16_FLOAT,
         RGB10A2_TYPELESS => RGB10A2,
         27..=29 => 28,
         RG16_TYPELESS => RG16_FLOAT,

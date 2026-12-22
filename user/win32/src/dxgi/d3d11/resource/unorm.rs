@@ -20,6 +20,34 @@ pub(super) fn mean(total: u32, n: u32) -> u32 {
     low + u32::from(twice > n || twice == n && low & 1 != 0)
 }
 
+fn join([r, g, b, a]: [u32; 4]) -> [u32; 2] {
+    [r | (g << 16), b | (a << 16)]
+}
+
+fn codes([rg, ba]: [u32; 2]) -> [u32; 4] {
+    [rg & MAX16, rg >> 16, ba & MAX16, ba >> 16]
+}
+
+pub(super) fn pack_rgba16(color: [f32; 4]) -> [u32; 2] {
+    join(color.map(|v| quantize(v, MAX16)))
+}
+
+pub(super) fn unpack_rgba16(pixel: [u32; 2]) -> [f32; 4] {
+    codes(pixel).map(|v| v as f32 / MAX16 as f32)
+}
+
+pub(super) fn average_rgba16(samples: &[[u32; 2]]) -> [u32; 2] {
+    // At most 16 samples contribute. Separate sums avoid carries between
+    // adjacent channels and keep ties exact until the final division.
+    let mut sum = [0; 4];
+    for &pixel in samples {
+        for (total, code) in sum.iter_mut().zip(codes(pixel)) {
+            *total += code;
+        }
+    }
+    join(sum.map(|total| mean(total, samples.len() as u32)))
+}
+
 pub(super) fn reduce16(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
     super::subresource::mip_taps(size, |i, taps| {
         let sum = taps.into_iter().map(|at| read16(src, at)).sum();
@@ -41,7 +69,61 @@ pub(super) fn resolve16(src: &[u32], dst: &mut [u32], samples: usize) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::subresource::{reduce, resolve};
     use super::*;
+
+    #[test]
+    fn rgba16_round_trips_every_code_in_each_channel() {
+        assert_eq!(
+            pack_rgba16([0.5, 2., -1., 0.25]),
+            [0xffff_8000, 0x4000_0000]
+        );
+        assert_eq!(unpack_rgba16([MAX16, MAX16 << 16]), [1., 0., 0., 1.]);
+        for value in 0..=MAX16 {
+            let pixel = join([value, MAX16 - value, value ^ 0x5555, value ^ 0xaaaa]);
+            assert_eq!(pack_rgba16(unpack_rgba16(pixel)), pixel);
+        }
+    }
+
+    #[test]
+    fn rgba16_mips_keep_different_gradients_in_both_words() {
+        let src: [_; 8] = core::array::from_fn(|i| {
+            let (x, y) = (i as u32 % 4, i as u32 / 4);
+            join([
+                1005 + 10 * x + 12 * y,
+                30004 - 20 * x + 24 * y,
+                58009 + 30 * x - 12 * y,
+                32768,
+            ])
+        });
+        let mut row = [[0; 2]; 2];
+        reduce([4, 2], &src, &mut row, average_rgba16);
+        assert_eq!(
+            row.map(codes),
+            [[1016, 30006, 58018, 32768], [1036, 29966, 58078, 32768]]
+        );
+        for size in [[1, 2], [2, 1]] {
+            let mut last = [[0; 2]];
+            reduce(size, &row, &mut last, average_rgba16);
+            assert_eq!(codes(last[0]), [1026, 29986, 58048, 32768]);
+        }
+    }
+
+    #[test]
+    fn rgba16_resolve_rounds_each_tie_without_cross_channel_carries() {
+        for n in [2, 4, 8, 16] {
+            let mut src = [[u32::MAX; 2]; 48];
+            src[n..n + n / 2].fill(join([0, 1, 65533, 65534]));
+            src[n + n / 2..2 * n].fill(join([1, 2, 65534, 65535]));
+            src[2 * n..3 * n].fill([0x0001_ffff, 0xffff_0001]);
+            let mut dst = [[0xdead_beef; 2]; 4];
+            resolve(&src[..3 * n], &mut dst, n, average_rgba16);
+            assert_eq!(dst[0], [u32::MAX; 2]);
+            assert_eq!(codes(dst[1]), [0, 2, 65534, 65534]);
+            assert_eq!(dst[2], [0x0001_ffff, 0xffff_0001]);
+            assert_eq!(dst[3], [0xdead_beef; 2]);
+        }
+    }
 
     #[test]
     fn depth16_normalization_round_trips_every_code() {

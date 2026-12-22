@@ -1955,6 +1955,7 @@ Varyings r16Vertex(uint id : SV_VertexID) {
     float2 uv=float2(id&1,id>>1);
     Varyings o;
     o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
-    o.color=float4((994+40*uv.x+24*uv.y)/65535,0,0,0.5);
+    float3 codes=float3(994,30002,58000)+float3(40,-80,120)*uv.x+float3(24,48,-24)*uv.y;
+    o.color=float4(codes/65535,0.5);
     return o;
 }

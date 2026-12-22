@@ -733,7 +733,10 @@ fn r16_strip_preserves_low_bits_and_source_alpha() {
     for (id, code) in [994, 1034, 1018, 1058].into_iter().enumerate() {
         let vertex = vs.run(&vs.vertex_inputs(id as u32, 0), &ZERO);
         let color = ps.run(&vertex, &ZERO)[0];
-        assert_eq!(unorm::quantize(color[0], unorm::MAX16), code);
+        let codes = color.map(|v| unorm::quantize(v, unorm::MAX16));
+        let green = [30002, 29922, 30050, 29970][id];
+        let blue = [58000, 58120, 57976, 58096][id];
+        assert_eq!(codes, [code, green, blue, 32768]);
         assert_eq!(color[3], 0.5);
     }
 }

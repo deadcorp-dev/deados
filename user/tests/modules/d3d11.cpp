@@ -147,6 +147,45 @@ static ID3D11Buffer *make_buffer(ID3D11Device *d, const void *data, UINT size, U
     return result;
 }
 
+struct TargetChecks {
+    const char *prefix;
+
+    bool operator()(const char *name,bool ok) const {
+        char label[48];
+        UINT n=0;
+        for (auto p=prefix;*p && n<sizeof(label)-1;++p) label[n++]=*p;
+        while (*name && n<sizeof(label)-1) label[n++]=*name++;
+        label[n]=0;
+        return ::check(label,ok);
+    }
+};
+
+// Both four-column fixtures sample halfway to the next texel.
+template<class Draw>
+static void sampleHalfTexel(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11VertexShader *vs,
+                            TargetChecks check,Draw draw) {
+    ID3D11VertexShader *uv=nullptr;
+    ID3D11PixelShader *sample=nullptr;
+    ID3D11SamplerState *sampler=nullptr;
+    D3D11_SAMPLER_DESC s={D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,D3D11_TEXTURE_ADDRESS_CLAMP,
+        D3D11_TEXTURE_ADDRESS_CLAMP,D3D11_TEXTURE_ADDRESS_CLAMP,0,1,D3D11_COMPARISON_NEVER};
+    const float offset[]={.125f,0,0,0};
+    auto cb=make_buffer(d,offset,sizeof(offset),D3D11_BIND_CONSTANT_BUFFER);
+    if (check("filter",cb && d->CreateSamplerState(&s,&sampler)==S_OK && sampler &&
+        d->CreateVertexShader(rgbUV40_code,sizeof(rgbUV40_code),nullptr,&uv)==S_OK && uv &&
+        d->CreatePixelShader(rgbSample40_code,sizeof(rgbSample40_code),nullptr,&sample)==S_OK && sample)) {
+        c->VSSetShader(uv,nullptr,0);
+        c->VSSetConstantBuffers(0,1,&cb);
+        c->PSSetSamplers(0,1,&sampler);
+        draw(sample);
+        c->VSSetShader(vs,nullptr,0);
+    }
+    if (cb) cb->Release();
+    if (sampler) sampler->Release();
+    if (sample) sample->Release();
+    if (uv) uv->Release();
+}
+
 template<class Map,class Expected>
 static bool unorm16_pixels(const Map &map,UINT width,UINT height,Expected expected) {
     if (!map.pData || map.RowPitch<width*sizeof(UINT16)) return false;
@@ -930,7 +969,8 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     for (const auto &f:float_target::formats) float_target::run(d,c,f);
     rgb10::run(d,c);
     depth16::run(d,c);
-    color16::run(d,c);
+    color16::run(d,c,DXGI_FORMAT_R16_UNORM);
+    color16::run(d,c,DXGI_FORMAT_R16G16B16A16_UNORM);
     if (old) old->Release();
 }
 

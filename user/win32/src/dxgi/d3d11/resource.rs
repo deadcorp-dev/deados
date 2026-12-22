@@ -22,6 +22,7 @@ const BUFFER: Guid = guid(0x48570b85_d1ee_4fcd_a250_eb350722b037);
 const TEXTURE: Guid = guid(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
 const RGBA16_TYPELESS: u32 = 9;
 pub(super) const RGBA16_FLOAT: u32 = 10;
+const RGBA16_UNORM: u32 = 11;
 const RGB10A2_TYPELESS: u32 = 23;
 pub(super) const RGB10A2: u32 = 24;
 pub(super) const BGRA: u32 = 87;

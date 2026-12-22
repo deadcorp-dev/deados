@@ -46,8 +46,8 @@ fn read_word(words: &[u32], index: usize, format: u32) -> u32 {
 // even when a row starts halfway through a word or a sample spans two.
 #[inline]
 fn read_color(words: &[u32], index: usize, format: u32) -> Vector {
-    if format == RGBA16_FLOAT {
-        return float::unpack_rgba16(words.as_chunks::<2>().0[index]);
+    if let Some(view) = Rgba16::view(format) {
+        return view.unpack(words.as_chunks::<2>().0[index]);
     }
     unpack(read_word(words, index, format), format)
 }
@@ -148,7 +148,8 @@ pub(super) fn texture_tile(
     let d = source.desc;
     // The tile path transports RGBA8 and would round higher precision inputs.
     if implicit_alpha(d.format)
-        || matches!(d.format, RGBA16_FLOAT | RGB10A2)
+        || Rgba16::view(d.format).is_some()
+        || d.format == RGB10A2
         || source.stride != 0
         || sampler.address[..2].contains(&4)
         || !filter::supported(sampler.filter)
@@ -413,8 +414,8 @@ pub(super) fn write_color(
     // The blend equation operates on one sample. A neighboring half-word
     // can belong to another pixel or an uncovered sample of this pixel.
     let color = blend(output, target, words, index, src, format);
-    if format == RGBA16_FLOAT {
-        words.as_chunks_mut::<2>().0[index] = float::pack_rgba16(color);
+    if let Some(view) = Rgba16::view(format) {
+        words.as_chunks_mut::<2>().0[index] = view.pack(color);
     } else if r16_color(format) {
         packed::write16(words, index, pack(color, format) as u16);
     } else {
