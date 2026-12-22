@@ -3475,10 +3475,13 @@ tracks new and present category bits on the process GUI queue.
 Only the requested bits become observed on a status query.
 
 GetMessageW and PeekMessageW support window, thread-only and numeric
-filters on the calling thread?s queue. PeekMessageW can inspect a message
-without advancing delivered keyboard state. PostThreadMessageW targets
-the calling thread. MsgWaitForMultipleObjectsEx admits up to 63
-dispatcher objects plus the queue and supports alertable and wait-all
+filters on the calling thread's queue. When keyboard input is first
+in the matching queue, a matching posted message takes precedence.
+This lets a translated character precede a pending key release.
+Other input, paint and timer categories retain their existing ordering.
+PeekMessageW can inspect a message without advancing delivered keyboard
+state. PostThreadMessageW targets the calling thread.
+MsgWaitForMultipleObjectsEx admits up to 63 dispatcher objects plus the queue and supports alertable and wait-all
 modes. Queue masks cover posted messages, keyboard, mouse, paint, timers
 and hotkeys. Worker queues support posted messages and timers. SetTimer
 accepts a TIMERPROC; retrieval puts it in WM_TIMER's lParam and
@@ -3497,10 +3500,11 @@ GetWindowDC and GetDCEx support owned windows and the DCX_WINDOW and
 DCX_CACHE flags. External clipping regions are unsupported.
 
 GetMessageW converts the internal message to the caller's MSG layout
-(28 bytes on I386, 48 on AMD64). TranslateMessage uses the latest
-retrieved key-down translation for that window. Delayed translation after
-retrieving a newer key-down for the same window and independent keyboard
-layouts are outside this profile.
+(28 bytes on I386, 48 on AMD64). TranslateMessage translates ordinary
+and system key-down messages using the US layout and the current queue
+keyboard state, including for a saved MSG. Key releases and keys without
+a character return nonzero without posting a character. Independent
+layouts, dead keys and Alt+numpad composition are unsupported.
 
 GetKeyboardState returns the 256-byte snapshot associated with the last
 retrieved input for the process GUI queue. GetKeyState uses the same

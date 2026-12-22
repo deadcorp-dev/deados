@@ -25,18 +25,29 @@ def window_activity(data, pid):
     return len(created), len(shown)
 
 
+def work_area(path):
+    # Exclude the clock in the 28-pixel taskbar (deados_abi::TASKBAR_HEIGHT).
+    header = b"P6\n1024 768\n255\n"
+    ppm = path.read_bytes()
+    if not ppm.startswith(header) or len(ppm) != len(header) + 1024 * 768 * 3:
+        raise RuntimeError(f"Unexpected desktop capture in {path}")
+    return ppm[len(header):-28 * 1024 * 3]
+
+
+def blank_toolbar(path):
+    # Inside the maximized client, clear of the caption and pointer.
+    pixels = work_area(path)
+    width = 1024 * 3
+    start = 40 * width + 100 * 3
+    solid = pixels[start:start + 3] * 800
+    return all(pixels[row:row + len(solid)] == solid
+               for row in range(start, start + 70 * width, width))
+
+
 def check_interaction(out):
     """Identical captures rule out visible progress. Differences still need review."""
-    def work_area(name):
-        # Exclude the clock in the 28-pixel taskbar (deados_abi::TASKBAR_HEIGHT).
-        header = b"P6\n1024 768\n255\n"
-        data = (out / name).read_bytes()
-        if not data.startswith(header) or len(data) != len(header) + 1024 * 768 * 3:
-            raise RuntimeError(f"Unexpected desktop capture in {out / name}")
-        return data[len(header):-28 * 1024 * 3]
-
-    initial = work_area("desktop.ppm")
-    if all(work_area(name) == initial for name in ("address.ppm", "navigation.ppm")):
+    initial = work_area(out / ("focus.ppm" if (out / "focus.ppm").exists() else "desktop.ppm"))
+    if all(work_area(out / name) == initial for name in ("address.ppm", "navigation.ppm")):
         raise RuntimeError(f"No visible response to address entry or navigation. See {out}")
     print("Inspect address.ppm and navigation.ppm for the text and loaded page.")
 
@@ -55,7 +66,7 @@ def attach_profile(cmd, folder, source=None):
     return volume
 
 
-def exercise(vm, log, out, probe, profile, observe, interact):
+def exercise(vm, log, out, probe, profile, observe, interact, click_address=False):
     def send(command, delay=.2):
         vm.stdin.write((command + "\n").encode())
         vm.stdin.flush()
@@ -119,7 +130,26 @@ def exercise(vm, log, out, probe, profile, observe, interact):
         data = log.read_bytes()[start:]
         if not window_activity(data, pid)[1] or re.search(exited, data):
             raise RuntimeError(f"No live Firefox show request. See {out}")
-        send("sendkey ctrl-l 130", 3)
+        # A show request can precede the first browser paint by many
+        # seconds. Do not count the transition from a blank client to
+        # the toolbar as a response to typing.
+        if blank_toolbar(out / "desktop.ppm"):
+            raise RuntimeError(f"Blank toolbar before input. Increase --observe. See {out}")
+        if click_address:
+            # Clamp at the top left. The guest doubles these HID deltas,
+            # putting the pointer at (416, 88) on the 1024x768 desktop.
+            # Take a fresh baseline after the click to exclude motion.
+            for _ in range(12):
+                send("mouse_move -90 -90", .08)
+            for _ in range(5):
+                send("mouse_move 40 0", .09)
+            send("mouse_move 8 44", .3)
+            send("mouse_button 1", .12)
+            send("mouse_button 0", 3)
+            send(f"screendump {shot}", .7)
+            shutil.copyfile(shot, out / "focus.ppm")
+        else:
+            send("sendkey ctrl-l 130", 3)
         for key in ["a", "b", "o", "u", "t", "shift-semicolon", "a", "b", "o", "u", "t"]:
             send(f"sendkey {key} 110", .48)
         send(f"screendump {shot}", .7)
@@ -174,8 +204,12 @@ def main():
                         help="Seconds to observe Firefox after loading XUL")
     parser.add_argument("--interact", action="store_true",
                         help="After a show request, capture Ctrl+L, about:about and Alt+F4")
+    parser.add_argument("--click-address", action="store_true",
+                        help="Click the address field instead of using Ctrl+L during --interact")
     parser.add_argument("--kvm", action="store_true")
     args = parser.parse_args()
+    if args.click_address and not args.interact:
+        parser.error("--click-address requires --interact")
     if args.profile_image:
         if not args.profile_image.is_file() or args.profile_image.stat().st_size != 512 * 1024 * 1024:
             parser.error("Expected a 512 MiB raw test profile image")
@@ -217,7 +251,8 @@ def main():
                 volume = attach_profile(cmd, folder, args.profile_image)
         with subprocess.Popen(cmd, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
             try:
-                exercise(vm, log, out, args.probe, args.profile, args.observe, args.interact)
+                exercise(vm, log, out, args.probe, args.profile, args.observe, args.interact,
+                         args.click_address)
             finally:
                 if vm.poll() is None:
                     vm.terminate()

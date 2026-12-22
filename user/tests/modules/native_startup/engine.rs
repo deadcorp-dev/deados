@@ -399,6 +399,53 @@ unsafe fn maximize(w: Handle) {
     }
 }
 
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn SetKeyboardState(state: *const u8) -> i32;
+}
+
+// Exercise translation on a private window, without sending host input.
+unsafe fn translation(w: Handle) {
+    unsafe {
+        let mut saved = [0; 256];
+        check(GetKeyboardState(saved.as_mut_ptr()) != 0, 140);
+        let mut state = [0u8; 256];
+        let mut key = Message::new();
+        key.window = w;
+        key.message = WM_KEYDOWN;
+        key.wparam = b'L' as usize;
+        key.lparam = 0x260001;
+        let mut out = Message::new();
+        for (modifier, expected) in [(0, b'l'), (16, b'L'), (17, 12)] {
+            state.fill(0);
+            if modifier != 0 {
+                state[modifier] = 128;
+            }
+            check(SetKeyboardState(state.as_ptr()) != 0, 141);
+            check(TranslateMessage(&key) != 0, 142);
+            check(PeekMessageW(&mut out, w, WM_CHAR, WM_CHAR, 1) != 0, 143);
+            check(
+                out.window == w
+                    && out.message == WM_CHAR
+                    && out.wparam == expected as usize
+                    && out.lparam == key.lparam,
+                144,
+            );
+        }
+        check(SetKeyboardState([0; 256].as_ptr()) != 0, 145);
+        key.message = 0x101;
+        key.lparam = 0xc0260001u32 as isize;
+        check(TranslateMessage(&key) != 0, 146);
+        key.message = WM_KEYDOWN;
+        key.wparam = 0x70;
+        key.lparam = 0x3b0001;
+        check(TranslateMessage(&key) != 0, 147);
+        check(PeekMessageW(&mut out, w, WM_CHAR, WM_CHAR, 1) == 0, 148);
+        check(TranslateMessage(&Message::new()) == 0, 149);
+        check(SetKeyboardState(saved.as_ptr()) != 0, 150);
+    }
+}
+
 unsafe fn window_class() {
     unsafe {
         let name = [78u16, 97, 116, 105, 118, 101, 87, 105, 110, 0];
@@ -428,6 +475,7 @@ unsafe fn window_class() {
         check(!w.is_null() && GetClassWord(w, -32) == atom, 79);
         gui_info(w);
         maximize(w);
+        translation(w);
         check(IsGUIThread(0) != 0 && InSendMessageEx(null()) == 0, 80);
         check(
             SetClassLongPtrW(w, -12, cursor as isize) == 0

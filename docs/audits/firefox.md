@@ -79,6 +79,55 @@ Mozilla process exited with status zero and retired their mappings,
 and the taskbar item remained in the capture. Places, favicons and
 cookies passed integrity_check on the stopped guest's profile copy.
 
+## Keyboard input and repeat launches
+
+Temporary tracing on a disposable offline guest identified the
+crashreporter.exe invocation as --ping-cleanup. The missing import
+prevents cleanup. There was no evidence that the browser crashed.
+The other helper was crashhelper.exe. No content process launch was
+observed through the traced CreateProcess path.
+
+In a single-vCPU run with 162 seconds of observation after XUL loaded, the main
+thread reached the message loop and retrieved the Ctrl+L key-down
+messages. It translated and dispatched them, then peeked and removed
+WM_CHAR with value 12. During the next 34 seconds the trace showed
+no further key retrieval. Stack samples included Places schema setup
+and SQLite statements. A separate repeat allowed about 60 seconds
+between Ctrl+L and typing. The address and navigation captures still
+showed no change in the browser. Both Mozilla processes exited with
+status zero after Alt+F4.
+
+The Windows-hosted kernel regression test queued a key-down and release, consumed
+the key-down and posted two characters. Before the queue change the
+next unfiltered peek returned the release. After the change it returned
+the first posted character. The test checks a filtered peek, character
+order and the delivered key state before and after removing the release.
+The existing nonclient sizing test also checks ordering around a
+peeked mouse move.
+
+A separate guest-only window test paused its message loop for 6.2
+seconds while QEMU sent Ctrl+L, about:about and Enter over xHCI.
+For each non-modifier key-down it translated the message, peeked
+the next message in the WM_KEYFIRST to WM_KEYLAST range and removed
+WM_CHAR by type. It read character 12, all eleven address characters
+and carriage return in order and exited zero. This exercises the input
+backlog independently of Firefox.
+
+The first mouse run caught a blank client before the toolbar painted.
+The guest doubled large HID deltas, putting the cursor at (832, 176).
+The later appearance of the toolbar changed the captures even though
+the address was empty. The repeat test now rejects a solid toolbar
+area before input and compensates for pointer acceleration.
+
+On the corrected single-vCPU run, the browser had painted its toolbar
+at 135 seconds after XUL loaded. Clicking (416, 88) put the I-beam
+inside the address field. The work area in focus.ppm, address.ppm and
+navigation.ppm was identical. The interaction test failed. Alt+F4
+destroyed five windows and both Mozilla processes exited with status
+zero and retired their mappings. A taskbar button remained in close.ppm.
+The three extracted SQLite databases passed integrity_check. This run
+used a copy of the previous profile and no network adapter.
+
 ## Earlier failures
 
 An earlier run with an explicit profile on C: appeared to hang after
@@ -230,7 +279,10 @@ exception report, serial log and desktop capture under
 `target/firefox-start` for the actual browser outcome. When a show
 request was observed, the optional `--interact` check sends Ctrl+L,
 types about:about, presses Enter and then tries Alt+F4. Compare the
-address, navigation and close captures manually. Sending keys alone
+address, navigation and close captures manually. With `--click-address`
+and `--interact`, the test clicks (416, 88) instead of pressing Ctrl+L.
+It compares against focus.ppm taken after the click so moving the
+pointer alone cannot pass the check. Sending keys alone
 does not demonstrate that Firefox acted on them. The interaction
 check now fails when both address and navigation captures match the
 initial work area exactly. It excludes the taskbar so a clock change
@@ -239,9 +291,9 @@ this failure. Changed pixels still require visual review.
 
 ## Provider evidence
 
-The unchanged probe exited zero on non-elevated Windows 11 build 26100
+The same probe binary exited zero on non-elevated Windows 11 build 26100
 AMD64 and in the DeadOS guest. The tested probe SHA-256 was
-`2BCAAA6E6F0C560CA951C886C966183225D4A8DCFB1BC0FBB7217E6FA53F70CA`.
+`5E73E4E664C98F08862A6BA49992B1B3CB14601FE096A8CDDB364667DCD9465D`.
 Failure codes cover individual checks.
 
 | Exit codes | Checks |
@@ -267,6 +319,12 @@ Failure codes cover individual checks.
 | 120-121 | Maximize and restore, checking synchronous window position, visibility, size state and client dimensions |
 | 122-129 | Create a suspended helper with extended startup data and CREATE_NO_WINDOW, check for no visible console, resume, wait, verify exit code and close handles |
 | 130-139 | Compare standard handle values, event transfers and exclusion, all-null rejection, mixed lists, attribute storage and event cleanup |
+| 140-150 | Translate an L key with plain, Shift and Ctrl states, check WM_CHAR fields, release, F1 and non-key results, and restore keyboard state |
+
+The translation probe failed at 142 on the earlier DeadOS provider.
+The updated provider and Windows produced lowercase L, uppercase L
+and character 12 from the same key message with different modifiers.
+Neither key release nor F1 posted a character.
 
 The first background launch probe failed at 124 before admitting
 CREATE_NO_WINDOW. The expanded probe failed at 136 on the old runtime.
@@ -291,7 +349,7 @@ adapter. On Windows build 26100 a short 23-byte proxy query cleared all
 23 bytes, preserved the following byte and reported 24 required. The
 initial probe incorrectly expected unchanged bytes.
 
-The Windows-hosted library suite passed 910 tests with 18 ignored.
+The Windows-hosted library suite passed 911 tests with 18 ignored.
 Firefox itself was tested only on AMD64.
 
 References include the Windows SDK declarations,
@@ -306,5 +364,7 @@ for [counted string conversion](https://learn.microsoft.com/en-us/windows-hardwa
 [GUI thread information](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo),
 [connection state](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-internetgetconnectedstateexw),
 [Internet options](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-internetqueryoptionw)
+[TranslateMessage](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translatemessage),
+[PeekMessageW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagew)
 and [protocol lookup](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-getprotobyname).
 The tested protocol catalogue and ordinal assignments are build observations.

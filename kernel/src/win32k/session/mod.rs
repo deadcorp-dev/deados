@@ -270,6 +270,40 @@ mod tests {
     }
 
     #[test]
+    fn posted_characters_precede_pending_key_releases_without_advancing_input_state() {
+        session(|gui| {
+            let w = window(gui, 1, 0);
+            let target = gui.windows[gui.index(1, w).unwrap()].unwrap();
+            gui.keys[0x41] = true;
+            gui.send(target, 0x100, 0x41, 1, 0).unwrap();
+            gui.keys[0x41] = false;
+            gui.send(target, 0x101, 0x41, 1, 0).unwrap();
+            assert_eq!(gui.receive(1).unwrap().message, 0x100);
+            for ch in [97, 98] {
+                gui.post(1, Message {
+                    window: u64::from(w),
+                    message: 0x102,
+                    wparam: ch,
+                    ..Default::default()
+                }).unwrap();
+            }
+            let release = deados_abi::MessageFilter {
+                first: 0x101,
+                last: 0x101,
+                ..Default::default()
+            };
+            assert_eq!(gui.read_message(1, release, false).unwrap().message, 0x101);
+            assert_eq!(gui.read_message(1, Default::default(), false).unwrap().wparam, 97);
+            assert_eq!(gui.receive(1).unwrap().wparam, 97);
+            assert_eq!(gui.receive(1).unwrap().wparam, 98);
+            assert!(gui.key_state(1, 0x41) < 0);
+            assert_eq!(gui.receive(1).unwrap().message, 0x101);
+            assert_eq!(gui.key_state(1, 0x41), 0);
+            assert!(gui.receive(1).is_none());
+        });
+    }
+
+    #[test]
     fn peeking_filters_owners_and_keeps_observed_input_available_until_removed() {
         session(|gui| {
             let w = window(gui, 1, 0);

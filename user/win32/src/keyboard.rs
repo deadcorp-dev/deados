@@ -42,7 +42,7 @@ pub unsafe extern "system" fn ImmGetIMEFileNameW(
 
 // US layout without dead keys. Only the aggregate modifier states
 // participate in translation on build 26100.
-fn translated(key: u32, scan: u32, state: &[u8; 256], flags: u32) -> Option<u16> {
+pub(super) fn translated(key: u32, scan: u32, state: &[u8; 256], flags: u32) -> Option<u16> {
     if scan & 0x8000 != 0 && (flags & 2 == 0 || state[18] & 128 != 0) {
         return None;
     }

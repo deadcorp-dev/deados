@@ -2,10 +2,11 @@
 use super::*;
 use deados_abi::{ASYNC_SHOW, MessageFilter};
 
+const KEYBOARD: u32 = 1;
 pub(super) const POSTED: u32 = 0x008 | 0x100;
 pub(super) fn category(message: u32) -> u32 {
     match message {
-        0x100..=0x109 => 1,
+        0x100..=0x109 => KEYBOARD,
         0x200 | 0xa0 => 2,
         0x201..=0x20e | 0xa1..=0xad => 4,
         0x113 => 0x10,
@@ -104,9 +105,23 @@ impl Session<'_> {
     pub fn read_thread_message(
         &mut self, owner: u32, thread: u32, filter: MessageFilter, remove: bool,
     ) -> Option<Message> {
-        let index = self.queue[..self.queued]
-            .iter()
-            .position(|q| q.is_some_and(|q| q.owner == owner && q.thread == thread && self.matches_filter(q, filter)))?;
+        // TranslateMessage may post a character after more keyboard
+        // input has arrived. Prefer the first matching post over pending
+        // keys, without advancing their snapshots or reordering pointer
+        // motion that an interactive move/size loop has already peeked.
+        let mut first = None;
+        for (index, item) in self.queue[..self.queued].iter().enumerate() {
+            let Some(q) = item else { continue };
+            if q.owner != owner || q.thread != thread || !self.matches_filter(*q, filter) {
+                continue;
+            }
+            if q.category == POSTED || (first.is_none() && q.category != KEYBOARD) {
+                first = Some(index);
+                break;
+            }
+            first.get_or_insert(index);
+        }
+        let index = first?;
         let item = self.queue[index].as_mut().unwrap();
         if remove || item.message.padding == ASYNC_SHOW {
             self.remove_message(index)

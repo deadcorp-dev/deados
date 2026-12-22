@@ -492,7 +492,6 @@ struct Class {
 struct KeyTranslation {
     message: u32,
     key: usize,
-    time: u32,
     character: u16,
 }
 
@@ -1438,7 +1437,6 @@ unsafe fn publish_message(message: *mut Message, packet: abi::Message) {
         let translation = (packet.private & 0x80000000 != 0).then_some(KeyTranslation {
             message: value.message,
             key: value.wparam,
-            time: value.time,
             character: packet.private as u16,
         });
         unsafe { change_window(value.window as Handle, |w| w.translation = translation) };
@@ -1448,20 +1446,26 @@ unsafe fn publish_message(message: *mut Message, packet: abi::Message) {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn TranslateMessage(message: *const Message) -> i32 {
     let message = unsafe { &*message };
-    if !matches!(message.message, WM_KEYDOWN | 0x104) {
+    match message.message {
+        WM_KEYDOWN | 0x104 => {}
+        0x101 | 0x105 => return 1,
+        _ => return 0,
+    }
+    // A caller can translate a saved MSG after retrieving another key.
+    // Use the queue's current modifiers, as for ToUnicodeEx. The driver
+    // character saved by publish_message belongs to console input.
+    let mut state = [0; 256];
+    if unsafe { GetKeyboardState(state.as_mut_ptr()) } == 0 {
         return 0;
     }
-    let Some(key) = unsafe { window_record(message.window as Handle) }.and_then(|w| w.translation)
-    else {
-        return 0;
+    let scan = (message.lparam as u32 >> 16) & 0xff;
+    let Some(character) = keyboard::translated(message.wparam as u32, scan, &state, 0) else {
+        return 1;
     };
-    if key.message != message.message || key.key != message.wparam || key.time != message.time {
-        return 0;
-    }
     let next = abi::Message {
         window: message.window as u64,
         message: if message.message == 0x104 { 0x106 } else { WM_CHAR },
-        wparam: u64::from(key.character),
+        wparam: u64::from(character),
         lparam: message.lparam as i64,
         time: message.time,
         point: Point { x: message.point.x, y: message.point.y },
