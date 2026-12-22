@@ -170,6 +170,39 @@ pub unsafe extern "system" fn OpenWaitableTimerW(
 type TimerRoutine = unsafe extern "system" fn(*mut c_void, u32, u32);
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateWaitableTimerExA(
+    attributes: *const c_void,
+    name: *const u8,
+    flags: u32,
+    access: u32,
+) -> Handle {
+    let mut buffer = [0; 260];
+    let Ok(name) = (unsafe { ansi_name(name, &mut buffer) }) else {
+        return 0;
+    };
+    unsafe { CreateWaitableTimerExW(attributes, name, flags, access) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetWaitableTimerEx(
+    timer: Handle,
+    due: *const i64,
+    period: i32,
+    callback: Option<TimerRoutine>,
+    context: *mut c_void,
+    wake: *const c_void,
+    _tolerance: u32,
+) -> i32 {
+    if !wake.is_null() {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    // A tolerance permits coalescing. Scheduling at the requested time
+    // stays within that window even without a coalescing scheduler.
+    unsafe { SetWaitableTimer(timer, due, period, callback, context, 0) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetWaitableTimer(
     timer: Handle,
     due: *const i64,

@@ -175,8 +175,7 @@ pub unsafe extern "system" fn GetUserNameExW(format: u32, out: *mut u16, size: *
 
 // WELL_KNOWN_SID_TYPE for the local SID and SDDL profiles. Domain
 // relative identities require a domain owner and are outside this set.
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn IsWellKnownSid(sid: *const u8, kind: u32) -> i32 {
+fn well_known(kind: u32, bytes: &mut [u8; 68]) -> Result<usize, u32> {
     let name = match kind {
         0 => "S-1-0-0",
         1 => "WD",
@@ -204,11 +203,49 @@ pub unsafe extern "system" fn IsWellKnownSid(sid: *const u8, kind: u32) -> i32 {
         71 => "OW",
         79 => "MP",
         84 => "AC",
-        _ => return fail(50),
+        _ => return Err(50),
     };
+    sddl::sid(name, bytes).map_err(|_| 1337)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateWellKnownSid(
+    kind: u32,
+    domain: *const u8,
+    sid: *mut u8,
+    size: *mut u32,
+) -> i32 {
+    if size.is_null() {
+        return fail(87);
+    }
+    if !domain.is_null() {
+        return fail(50);
+    }
+    let mut bytes = [0; 68];
+    let length = match well_known(kind, &mut bytes) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    unsafe {
+        let capacity = size.read();
+        size.write(length as u32);
+        if capacity < length as u32 {
+            return fail(122);
+        }
+        if sid.is_null() {
+            return fail(87);
+        }
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), sid, length);
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn IsWellKnownSid(sid: *const u8, kind: u32) -> i32 {
     let mut expected = [0; 68];
-    let Ok(length) = sddl::sid(name, &mut expected) else {
-        return fail(1337);
+    let length = match well_known(kind, &mut expected) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
     };
     if sid.is_null() || unsafe { sid.read() != 1 || sid.add(1).read() as usize * 4 + 8 != length } {
         return 0;

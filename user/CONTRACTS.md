@@ -481,6 +481,12 @@ is command-specific. The last dword records observed result operation
 bits, including observations preceding a timeout. No scan frames or DMA
 addresses are exposed through this trace.
 
+WS2_32 and WSOCK32 expose getprotobyname and getprotobynumber at
+ordinals 53 and 54. Protocol lookup returns a thread-owned PROTOENT
+with a null-terminated alias list. Names are case insensitive. Unknown
+names and numbers return WSANO_DATA. A protocol name can be known
+even when sockets for that protocol are unavailable.
+
 Winsock event selection tracks read, write, accept, connect and close on
 the in-process IPv4 sockets. Adapter-backed TCP clients can also select
 read, write, connect and close. A per-process worker checks adapter
@@ -1293,11 +1299,13 @@ actions out of that implementation.
 
 ## DLL initialization belongs to the loader
 
-The kernel captures and maps the complete image graph, with up to 32
+The kernel captures and maps the complete image graph, with up to 96
 images per process including the executable. Selected API set names
 resolve to the corresponding shared host for imports and unqualified
-loads. Core contracts use KERNEL32 or installed forwarder DLLs. CRT
-contracts require an available ucrtbase.dll, which the OS does not ship.
+loads. Selected core contracts use KERNEL32 or installed forwarder DLLs.
+The supported version contracts use VERSION. The registry and security
+base contracts use ADVAPI32. CRT contracts, including the multibyte
+contract, require an available ucrtbase.dll, which the OS does not ship.
 Missing hosts and absent exports fail resolution. The first user-mode
 entry is the owned NTDLL `DeadosProcessStart` bootstrap, which initializes DLLs
 in dependency order before calling the executable's actual PE entry. This is
@@ -2422,6 +2430,15 @@ SEC_IMAGE_NO_EXECUTE, inherited views and custom security descriptors
 are also unsupported. No third-party
 dependency is used.
 
+NTDLL heap allocation, reallocation and release share the Win32 heap
+owner. RtlInitAnsiString borrows its buffer. RtlAnsiStringToUnicodeString
+uses Windows-1252 and either a caller buffer or a process heap allocation.
+RtlDuplicateUnicodeString supports flags 0, 1 and 3. RtlFreeUnicodeString
+releases allocated strings. Comparisons use counted UTF-16 units with
+optional single-unit uppercasing. NtDuplicateObject uses the same handle
+transfer as DuplicateHandle with OBJ_INHERIT as the supported explicit
+attribute. NtReadVirtualMemory returns the process memory service status.
+
 GetProcessHeaps enumerates the default heap and up to 32 live private heaps.
 HeapCreate uses independent, page-backed segment lists. A nonzero maximum
 commits the full rounded size at creation. Growable heaps add segments.
@@ -2952,8 +2969,10 @@ Waitable timers share the dispatcher store and named-object namespace. They
 support manual and synchronization reset, relative or absolute UTC due times,
 periodic signaling, cancellation, and SYNCHRONIZE handles opened by name.
 Cancellation preserves an already signaled timer. An absolute due time is
-converted to the scheduler clock when armed. Timer callbacks and system wake
-on timer expiration remain outside this profile.
+converted to the scheduler clock when armed. CreateWaitableTimerExA uses
+the ASCII object name path. SetWaitableTimerEx schedules the requested
+due time without coalescing. High-resolution requests, timer callbacks
+and wake contexts remain unsupported.
 
 GlobalAddAtomW, GlobalFindAtomW and GlobalDeleteAtom share a desktop-session
 table across processes. Integer atoms consume no slots. String atoms retain
@@ -2973,7 +2992,10 @@ private lock encodings, debug allocation or performance spin-count hints.
 
 Condition variables use address waits with a generation counter and
 reacquire the caller's SRW lock or critical section after a wake or timeout. InitOnce supports
-synchronous callbacks. Interlocked lists support push and flush. Thread pool
+synchronous callbacks. Native SRW, condition variable and run-once entry
+points share this state. RtlSleepConditionVariableSRW converts finite NT
+intervals to milliseconds rounded up. Intervals that cannot be represented
+below INFINITE are unsupported. Interlocked lists support push and flush. Thread pool
 work, waits and timers accept the default callback environment. Each object
 uses one worker, with a second worker for work submissions when capacity
 permits. Workers hold references through callback return, including deferred

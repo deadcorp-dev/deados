@@ -8,6 +8,7 @@ mod dns;
 mod events;
 mod extended;
 mod extensions;
+mod protocols;
 mod resolver;
 mod services;
 mod transport;
@@ -947,6 +948,8 @@ struct Names {
     aliases: [*mut u8; 1],
     host: HostEnt,
     service: ServEnt,
+    protocol: protocols::ProtoEnt,
+    protocol_aliases: [*const u8; 2],
 }
 static mut NAMES: [Names; 32] = [const { unsafe { core::mem::zeroed() } }; 32];
 fn names<T>(f: impl FnOnce(&mut Names) -> Result<T>) -> Result<T> {

@@ -87,6 +87,8 @@ PROVIDER_ORDINALS = {
     ("ws2_32.dll", "socket"): 23,
     ("ws2_32.dll", "gethostbyaddr"): 51,
     ("ws2_32.dll", "gethostbyname"): 52,
+    ("ws2_32.dll", "getprotobyname"): 53,
+    ("ws2_32.dll", "getprotobynumber"): 54,
     ("ws2_32.dll", "getservbyname"): 55,
     ("ws2_32.dll", "getservbyport"): 56,
     ("ws2_32.dll", "gethostname"): 57,

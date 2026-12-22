@@ -7,6 +7,9 @@ use crate::{
 use core::{ffi::c_void, ptr};
 use deados_abi::registry::*;
 
+mod rtl;
+mod strings;
+
 fn string(buffer: *const u16, n: usize) -> UnicodeString {
     UnicodeString {
         length: (n * 2) as u16,

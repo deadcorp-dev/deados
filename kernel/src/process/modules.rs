@@ -52,6 +52,7 @@ impl ModuleName {
             | "api-ms-win-core-datetime-l1-1-0.dll"
             | "api-ms-win-core-datetime-l1-1-1.dll"
             | "api-ms-win-core-debug-l1-1-0.dll"
+            | "api-ms-win-core-errorhandling-l1-1-1.dll"
             | "api-ms-win-core-fibers-l1-1-0.dll"
             | "api-ms-win-core-fibers-l1-1-1.dll"
             | "api-ms-win-core-fibers-l1-1-2.dll"
@@ -60,9 +61,12 @@ impl ModuleName {
             | "api-ms-win-core-file-l2-1-0.dll"
             | "api-ms-win-core-handle-l1-1-0.dll"
             | "api-ms-win-core-heap-l1-1-0.dll"
+            | "api-ms-win-core-heap-l2-1-0.dll"
             | "api-ms-win-core-interlocked-l1-1-0.dll"
             | "api-ms-win-core-kernel32-legacy-l1-1-1.dll"
             | "api-ms-win-core-libraryloader-l1-1-0.dll"
+            | "api-ms-win-core-libraryloader-l1-2-0.dll"
+            | "api-ms-win-core-libraryloader-l1-2-1.dll"
             | "api-ms-win-core-localization-l1-2-0.dll"
             | "api-ms-win-core-localization-l1-2-1.dll"
             | "api-ms-win-core-localization-obsolete-l1-2-0.dll"
@@ -70,17 +74,28 @@ impl ModuleName {
             | "api-ms-win-core-namedpipe-l1-1-0.dll"
             | "api-ms-win-core-processenvironment-l1-1-0.dll"
             | "api-ms-win-core-processthreads-l1-1-1.dll"
+            | "api-ms-win-core-psapi-l1-1-0.dll"
+            | "api-ms-win-core-realtime-l1-1-0.dll"
             | "api-ms-win-core-string-l1-1-0.dll"
             | "api-ms-win-core-synch-l1-1-0.dll"
             | "api-ms-win-core-sysinfo-l1-2-0.dll"
             | "api-ms-win-core-timezone-l1-1-0.dll"
             | "api-ms-win-core-util-l1-1-0.dll" => Self::new("kernel32.dll").expect("fixed host name"),
+            "api-ms-win-core-registry-l1-1-0.dll"
+            | "api-ms-win-security-base-l1-1-0.dll" => {
+                Self::new("advapi32.dll").expect("fixed host name")
+            }
+            "api-ms-win-core-version-l1-1-0.dll"
+            | "api-ms-win-core-version-l1-1-1.dll" => {
+                Self::new("version.dll").expect("fixed host name")
+            }
             "api-ms-win-crt-convert-l1-1-0.dll"
             | "api-ms-win-crt-environment-l1-1-0.dll"
             | "api-ms-win-crt-filesystem-l1-1-0.dll"
             | "api-ms-win-crt-heap-l1-1-0.dll"
             | "api-ms-win-crt-locale-l1-1-0.dll"
             | "api-ms-win-crt-math-l1-1-0.dll"
+            | "api-ms-win-crt-multibyte-l1-1-0.dll"
             | "api-ms-win-crt-runtime-l1-1-0.dll"
             | "api-ms-win-crt-stdio-l1-1-0.dll"
             | "api-ms-win-crt-string-l1-1-0.dll"
@@ -457,6 +472,20 @@ mod tests {
         }
         b
     }
+    #[test]
+    fn exact_contracts_select_the_existing_shared_provider() {
+        for (api, host) in [
+            ("api-ms-win-core-version-l1-1-1", "version"),
+            ("api-ms-win-security-base-l1-1-0", "advapi32"),
+            ("api-ms-win-core-registry-l1-1-0", "advapi32"),
+            ("api-ms-win-core-libraryloader-l1-2-1", "kernel32"),
+            ("api-ms-win-crt-multibyte-l1-1-0", "ucrtbase"),
+            ("api-ms-win-core-version-l1-1-9", "api-ms-win-core-version-l1-1-9"),
+        ] {
+            assert_eq!(ModuleName::new(api).unwrap().host(), ModuleName::new(host).unwrap());
+        }
+    }
+
     #[test]
     fn contracts_bind_only_to_live_hosts_and_follow_forwarders() {
         let api = "API-MS-WIN-CRT-string-l1-1-0";

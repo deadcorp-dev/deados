@@ -1071,7 +1071,23 @@ pub unsafe extern "system" fn ReadProcessMemory(
     bytes: usize,
     copied: *mut usize,
 ) -> i32 {
-    let status = unsafe {
+    let status = unsafe { NtReadVirtualMemory(process, address, buffer, bytes, copied) };
+    if status != 0 {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+        return 0;
+    }
+    1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtReadVirtualMemory(
+    process: crate::Handle,
+    address: *const c_void,
+    buffer: *mut c_void,
+    bytes: usize,
+    copied: *mut usize,
+) -> i32 {
+    unsafe {
         crate::ntdll::invoke(
             deados_abi::READ_PROCESS_MEMORY_SERVICE,
             crate::arch::signed(process),
@@ -1081,12 +1097,7 @@ pub unsafe extern "system" fn ReadProcessMemory(
             copied as u64,
             0,
         )
-    };
-    if status != 0 {
-        unsafe { SetLastError(crate::files::status_error(status)) };
-        return 0;
     }
-    1
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

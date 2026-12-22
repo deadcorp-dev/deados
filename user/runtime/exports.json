@@ -1,5 +1,7 @@
 {
   "kernel32.dll": [
+    "CreateWaitableTimerExA",
+    "SetWaitableTimerEx",
     "OpenJobObjectW",
     "EnumResourceLanguagesW",
     "CallbackMayRunLong",
@@ -1398,6 +1400,29 @@
     "CreateHalftonePalette"
   ],
   "ntdll.dll": [
+    "NtDuplicateObject",
+    "NtReadVirtualMemory",
+    "RtlAcquireSRWLockExclusive",
+    "RtlAcquireSRWLockShared",
+    "RtlAddFunctionTable",
+    "RtlAllocateHeap",
+    "RtlAnsiStringToUnicodeString",
+    "RtlCompareMemory",
+    "RtlCompareUnicodeString",
+    "RtlDuplicateUnicodeString",
+    "RtlEqualUnicodeString",
+    "RtlFreeHeap",
+    "RtlGetLastWin32Error",
+    "RtlInitAnsiString",
+    "RtlQueryPerformanceCounter",
+    "RtlReAllocateHeap",
+    "RtlReleaseSRWLockExclusive",
+    "RtlReleaseSRWLockShared",
+    "RtlRunOnceExecuteOnce",
+    "RtlRunOnceInitialize",
+    "RtlSetLastWin32Error",
+    "RtlSleepConditionVariableSRW",
+    "RtlWakeAllConditionVariable",
     "RtlCaptureStackBackTrace",
     "RtlAddGrowableFunctionTable",
     "RtlGrowFunctionTable",
@@ -1617,6 +1642,10 @@
     "UuidToStringW"
   ],
   "api-ms-win-core-processthreads-l1-1-0.dll": [
+    "GetProcessTimes",
+    "GetThreadId",
+    "OpenProcessToken",
+    "SuspendThread",
     "GetCurrentProcess",
     "GetCurrentProcessId",
     "GetCurrentThreadId",
@@ -1642,6 +1671,7 @@
     "GetCurrentPackageId"
   ],
   "api-ms-win-core-synch-l1-2-0.dll": [
+    "InitOnceExecuteOnce",
     "InitializeCriticalSectionEx",
     "Sleep",
     "WaitOnAddress",
@@ -1828,6 +1858,9 @@
     "SetLocalTime"
   ],
   "api-ms-win-core-rtlsupport-l1-1-0.dll": [
+    "RtlAddFunctionTable",
+    "RtlCaptureStackBackTrace",
+    "RtlCompareMemory",
     "RtlCaptureContext",
     "RtlPcToFileHeader",
     "RtlLookupFunctionEntry",
@@ -1916,6 +1949,7 @@
     "GetInterfaceInfo"
   ],
   "advapi32.dll": [
+    "CreateWellKnownSid",
     "CreateProcessWithTokenW",
     "CreateServiceW",
     "ChangeServiceConfigW",
@@ -2216,6 +2250,8 @@
     "connect",
     "gethostbyaddr",
     "gethostbyname",
+    "getprotobyname",
+    "getprotobynumber",
     "getservbyname",
     "getservbyport",
     "gethostname",
@@ -2822,6 +2858,8 @@
     "socket",
     "gethostbyaddr",
     "gethostbyname",
+    "getprotobyname",
+    "getprotobynumber",
     "getservbyname",
     "getservbyport",
     "gethostname",
