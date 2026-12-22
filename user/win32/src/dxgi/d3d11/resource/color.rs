@@ -2,8 +2,8 @@
 //! preserve the stored bits. Only a typed view selects the transfer function.
 use super::{
     BGRA, D16, D24S8, D32, R16_FLOAT, R16_TYPELESS, R16_UNORM, R24_UNORM_X8_TYPELESS,
-    R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG16_FLOAT, RG16_TYPELESS, RGB10A2, RGB10A2_TYPELESS,
-    RGBA16_FLOAT, RGBA16_TYPELESS, RGBA16_UNORM, float, unorm,
+    R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG16_FLOAT, RG16_TYPELESS, RG16_UNORM, RGB10A2,
+    RGB10A2_TYPELESS, RGBA16_FLOAT, RGBA16_TYPELESS, RGBA16_UNORM, float, unorm,
 };
 
 // The two-word storage layout is shared. Only a typed view selects how
@@ -65,7 +65,7 @@ pub(super) fn scalar_view(format: u32) -> bool {
 // An out-of-bounds load must return all zeros. These formats would
 // synthesize an alpha of one when decoding a zero word.
 pub(in crate::dxgi::d3d11) fn implicit_alpha(format: u32) -> bool {
-    scalar_view(format) || format == RG16_FLOAT
+    scalar_view(format) || matches!(format, RG16_FLOAT | RG16_UNORM)
 }
 
 // Only these typed shader views support comparison reads.
@@ -78,7 +78,7 @@ pub(in crate::dxgi::d3d11) fn linear_format(format: u32) -> u32 {
         RGBA16_TYPELESS | RGBA16_UNORM => RGBA16_FLOAT,
         RGB10A2_TYPELESS => RGB10A2,
         27..=29 => 28,
-        RG16_TYPELESS => RG16_FLOAT,
+        RG16_TYPELESS | RG16_UNORM => RG16_FLOAT,
         R32_TYPELESS | R32_FLOAT => D32,
         R24G8_TYPELESS | R24_UNORM_X8_TYPELESS => D24S8,
         R16_TYPELESS | R16_FLOAT | R16_UNORM => D16,

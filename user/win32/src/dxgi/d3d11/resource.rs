@@ -28,6 +28,7 @@ pub(super) const RGB10A2: u32 = 24;
 pub(super) const BGRA: u32 = 87;
 const RG16_TYPELESS: u32 = 33;
 pub(super) const RG16_FLOAT: u32 = 34;
+pub(super) const RG16_UNORM: u32 = 35;
 const R32_TYPELESS: u32 = 39;
 pub(super) const D32: u32 = 40;
 pub(super) const R32_FLOAT: u32 = 41;

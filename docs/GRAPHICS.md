@@ -162,7 +162,9 @@ Gen6 tiles.
    cover eight-byte pixels, array transfers and four-channel rendering.
    The [R16G16B16A16_UNORM checks](audits/d3d11.md#r16g16b16a16-unorm-color-targets)
    cover normalized colors, masked blending and shared FLOAT and UNORM views.
-   Extend normalized 16-bit color support to R16G16_UNORM.
+   The [R16G16_UNORM checks](audits/d3d11.md#r16g16-unorm-color-targets)
+   cover independent channel masks, missing components and filtered reads.
+   Add packed R11G11B10_FLOAT color targets next.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

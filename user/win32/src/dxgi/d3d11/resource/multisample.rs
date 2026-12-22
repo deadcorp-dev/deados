@@ -57,6 +57,9 @@ fn average(samples: &[u32], format: u32) -> u32 {
     if format == RG16_FLOAT {
         return float::average_rg16(samples);
     }
+    if format == RG16_UNORM {
+        return unorm::average_rg16(samples);
+    }
     if format == R32_FLOAT {
         return float::average(samples);
     }
@@ -120,6 +123,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
                     | R16_FLOAT
                     | R16_UNORM
                     | RG16_FLOAT
+                    | RG16_UNORM
                     | RGBA16_FLOAT
                     | RGBA16_UNORM
                     | R32_FLOAT

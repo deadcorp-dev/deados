@@ -20,8 +20,35 @@ pub(super) fn mean(total: u32, n: u32) -> u32 {
     low + u32::from(twice > n || twice == n && low & 1 != 0)
 }
 
+fn pair(r: u32, g: u32) -> u32 {
+    r | (g << 16)
+}
+
+pub(super) fn pack_rg16(red: f32, green: f32) -> u32 {
+    pair(quantize(red, MAX16), quantize(green, MAX16))
+}
+
+pub(crate) fn unpack_rg16(pixel: u32) -> [f32; 4] {
+    [
+        (pixel & MAX16) as f32 / MAX16 as f32,
+        (pixel >> 16) as f32 / MAX16 as f32,
+        0.,
+        1.,
+    ]
+}
+
+pub(super) fn average_rg16(samples: &[u32]) -> u32 {
+    let (mut red, mut green) = (0, 0);
+    for &pixel in samples {
+        red += pixel & MAX16;
+        green += pixel >> 16;
+    }
+    let n = samples.len() as u32;
+    pair(mean(red, n), mean(green, n))
+}
+
 fn join([r, g, b, a]: [u32; 4]) -> [u32; 2] {
-    [r | (g << 16), b | (a << 16)]
+    [pair(r, g), pair(b, a)]
 }
 
 fn codes([rg, ba]: [u32; 2]) -> [u32; 4] {
@@ -71,6 +98,47 @@ pub(super) fn resolve16(src: &[u32], dst: &mut [u32], samples: usize) {
 mod tests {
     use super::super::subresource::{reduce, resolve};
     use super::*;
+
+    #[test]
+    fn rg16_round_trips_every_code_and_supplies_missing_components() {
+        assert_eq!(pack_rg16(0.5, 0.25), 0x4000_8000);
+        assert_eq!(pack_rg16(-1., 2.), 0xffff_0000);
+        assert_eq!(unpack_rg16(MAX16), [1., 0., 0., 1.]);
+        for code in 0..=MAX16 {
+            let pixel = pair(code, MAX16 - code);
+            let [r, g, ..] = unpack_rg16(pixel);
+            assert_eq!(pack_rg16(r, g), pixel);
+        }
+    }
+
+    #[test]
+    fn rg16_mips_keep_independent_gradients_through_both_tails() {
+        let src: [_; 8] = core::array::from_fn(|i| {
+            let (x, y) = (i as u32 % 4, i as u32 / 4);
+            pair(1005 + 10 * x + 12 * y, 30004 - 20 * x + 24 * y)
+        });
+        let mut row = [0; 2];
+        reduce([4, 2], &src, &mut row, average_rg16);
+        assert_eq!(row, [pair(1016, 30006), pair(1036, 29966)]);
+        for size in [[1, 2], [2, 1]] {
+            let mut last = [0];
+            reduce(size, &row, &mut last, average_rg16);
+            assert_eq!(last[0], pair(1026, 29986));
+        }
+    }
+
+    #[test]
+    fn rg16_resolve_rounds_each_tie_without_cross_channel_carries() {
+        for n in [2, 4, 8, 16] {
+            let mut src = [u32::MAX; 48];
+            src[n..n + n / 2].fill(pair(0, 1));
+            src[n + n / 2..2 * n].fill(pair(1, 2));
+            src[2 * n..3 * n].fill(pair(MAX16, 1));
+            let mut dst = [0xdead_beef; 4];
+            resolve(&src[..3 * n], &mut dst, n, average_rg16);
+            assert_eq!(dst, [u32::MAX, pair(0, 2), pair(MAX16, 1), 0xdead_beef]);
+        }
+    }
 
     #[test]
     fn rgba16_round_trips_every_code_in_each_channel() {
