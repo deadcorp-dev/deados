@@ -286,7 +286,36 @@ fn stretch(
         };
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(w * h).map_err(|_| 8u32)?;
-        for j in 0..h {
+        // Read an unscaled window source in bounded bands. A worker
+        // rendering to a DIB can share its process's DC without taking
+        // ownership of the window's input queue.
+        if let Source::Dc(dc) = source
+            && input.is_none()
+            && (w, h) == (sw, sh)
+        {
+            pixels.resize(w * h, 0u32);
+            let rows = 1024 * 1024 / w;
+            for top in (0..h).step_by(rows) {
+                let packet = abi::Blit {
+                    x: sx,
+                    y: sy + top as i32,
+                    width: w as u32,
+                    height: (h - top).min(rows) as u32,
+                    stride: w as u32 * 4,
+                    bottom_up: 0,
+                    pixels: pixels[top * w..].as_mut_ptr() as u64,
+                };
+                if native(abi::READ_BLIT, dc as u64, (&raw const packet) as u64, 0) != 1 {
+                    return Err(87);
+                }
+            }
+            // Match GetPixel's RGB result even for a window with alpha.
+            for pixel in &mut pixels {
+                *pixel &= 0x00ff_ffff;
+            }
+        }
+        let first_row = pixels.len() / w;
+        for j in first_row..h {
             for i in 0..w {
                 let left = i * sw / w;
                 let top = j * sh / h;

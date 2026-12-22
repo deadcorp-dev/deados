@@ -17,6 +17,7 @@ class Image:
             raise ValueError(f'{path}: missing PE header')
         machine, count, _, _, _, optional_size, self.flags = self.unpack('<HHIIIHH', pe+4)
         self.optional = pe+24
+        self.optional_size = optional_size
         if machine != 0x8664 or self.unpack('<H', self.optional)[0] != 0x20b or optional_size < 128:
             raise ValueError(f'{path}: expected AMD64 PE32+')
         if not 1 <= count <= 96:
@@ -38,6 +39,15 @@ class Image:
             if address <= rva and rva-address+size <= raw_size and raw+rva-address+size <= len(self.data):
                 return raw+rva-address
         raise ValueError(f'{self.path}: RVA {rva:#x} has no file-backed bytes')
+
+    def executable(self, rva):
+        if not isinstance(rva, int):
+            return False
+        for index, (_, address, raw_size, _) in enumerate(self.sections):
+            if address <= rva < address + raw_size:
+                characteristics = self.unpack('<I', self.optional + self.optional_size + 40*index + 36)[0]
+                return bool(characteristics & 0x20000000)
+        return False
 
     def string(self, rva):
         start = self.offset(rva)
@@ -130,6 +140,7 @@ def verify(root):
         image = Image(output/library)
         actual = image.exports()
         internal = set()
+        native = set()
         if library == 'msvcrt.dll':
             contract = json.loads((root/'user/msvcrt/contract.json').read_text(encoding='utf-8'))
             internal = set(contract['build_internal_exports'])
@@ -138,8 +149,18 @@ def verify(root):
                 raise ValueError('CRT has no genuine owned DLL entry')
         if not image.flags & 0x2000 or set(actual) != set(names) | internal:
             raise ValueError(f'{library}: DLL export contract changed')
+        if library == 'ntdll.dll':
+            native = {name for name in names if not name.startswith('Deados')}
+            imports = image.imports()
+            if set(imports) != {'deados_runtime.dll'} or set(imports['deados_runtime.dll']) != native:
+                raise ValueError('NTDLL native imports do not match its public exports')
+            if len({actual[name] for name in native}) != len(native):
+                raise ValueError('NTDLL has duplicate native entry points')
         for name in names:
-            if library == 'msvcrt.dll':
+            if library == 'ntdll.dll' and name in native:
+                if not image.executable(actual[name]) or not isinstance(common.get(name), int):
+                    raise ValueError(f'{library}!{name}: expected callable native entry')
+            elif library == 'msvcrt.dll':
                 if not isinstance(actual[name], int):
                     raise ValueError(f'{library}!{name}: CRT state/implementation forwarded out of its owner')
             elif actual[name] != 'deados_runtime.'+name or not isinstance(common.get(name), int):

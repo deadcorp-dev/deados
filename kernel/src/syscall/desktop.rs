@@ -20,7 +20,7 @@ pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
             | abi::CREATE | abi::DESTROY | abi::RECEIVE | abi::PEEK_MESSAGE
             | abi::POST | abi::QUEUE_STATUS | abi::LAST_MESSAGE | abi::TIMER | abi::KILL_TIMER
             | abi::WINDOW_RECT | abi::CLIENT_RECT | abi::IS_VISIBLE | abi::WINDOW_GEOMETRY
-            | abi::GET_DC | abi::RELEASE_DC | abi::STRETCH_MODE | abi::BLIT
+            | abi::GET_DC | abi::RELEASE_DC | abi::STRETCH_MODE | abi::BLIT | abi::READ_BLIT
             | abi::WINDOW_REGION | abi::FONT_SOURCE | abi::FONT_DETAILS | abi::FONT_MASK | abi::CURRENT_OBJECT
             | abi::SCREEN_DC | abi::DELETE_DISPLAY_DC | abi::TEXT_EXTENT
             | abi::ADD_FONT_FILE | abi::CREATE_FONT | abi::SELECT_FONT | abi::DELETE_OBJECT | abi::STOCK_OBJECT
@@ -103,6 +103,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             | abi::TEXT_EXTENT
             | abi::TEXT_DECORATION
             | abi::BLIT
+            | abi::READ_BLIT
             | abi::SELECT_FONT
             | abi::DELETE_OBJECT
             | abi::TEXT_COLOR
@@ -805,10 +806,11 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             u64::from(world.gui.enable(owner, a as u32, b != 0).map_err(|_| ())?)
         }
         abi::SHOW => {
-            let previous = world
-                .gui
-                .show_from(owner, a as u32, b as u32)
-                .map_err(|_| ())?;
+            let previous = match c {
+                0 => world.gui.show_from(owner, a as u32, b as u32),
+                1 if matches!(b, 1 | 3 | 9) => world.gui.show_inline(owner, a as u32, b as u32),
+                _ => return Err(()),
+            }.map_err(|_| ())?;
             world.present_desktop();
             let _ = writeln!(
                 Serial::emergency(),
@@ -999,6 +1001,33 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 .text_extent(owner, a as u32, &text[..packet.units as usize])
                 .map_err(|_| ())?;
             world.write(slot, c, &size)?;
+            1
+        }
+        abi::READ_BLIT => {
+            let packet: abi::Blit = world.read(slot, b)?;
+            if !(1..=8192).contains(&packet.width)
+                || !(1..=8192).contains(&packet.height)
+                || packet.stride != packet.width * 4
+                || packet.bottom_up != 0
+                || packet.y < 0
+            {
+                return Err(());
+            }
+            let bytes = u64::from(packet.stride) * u64::from(packet.height);
+            if bytes > 4 * 1024 * 1024 {
+                return Err(());
+            }
+            let last = packet.y.checked_add(packet.height as i32 - 1).ok_or(())?;
+            world.gui.read_dc_row(owner, a as u32, packet.x, last, packet.width).map_err(|_| ())?;
+            world.prepare_user_write(slot, packet.pixels, bytes)?;
+            let space = world.task(slot).space.as_ref().unwrap();
+            for row in 0..packet.height {
+                let data = world.gui.read_dc_row(
+                    owner, a as u32, packet.x, packet.y + row as i32, packet.width,
+                ).map_err(|_| ())?;
+                let dest = packet.pixels + u64::from(row) * u64::from(packet.stride);
+                physical::write_user(space, dest, data).map_err(|_| ())?;
+            }
             1
         }
         abi::BLIT => {

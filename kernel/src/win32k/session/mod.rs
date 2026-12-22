@@ -1136,6 +1136,22 @@ mod tests {
         u32::from_le_bytes(gui.arena[offset..offset + 4].try_into().unwrap())
     }
     #[test]
+    fn dc_readback_checks_bounds_ownership_and_lifetime() {
+        session(|gui| {
+            let id = window(gui, 1, 0);
+            let dc = gui.acquire_dc(1, id).unwrap();
+            gui.pixel(1, dc, (2, 1), Some(0x123456)).unwrap();
+            gui.pixel(1, dc, (3, 1), Some(0x789abc)).unwrap();
+            assert_eq!(gui.read_dc_row(1, dc, 2, 1, 2).unwrap(), &[0x12, 0x34, 0x56, 0, 0x78, 0x9a, 0xbc, 0]);
+            assert!(gui.read_dc_row(2, dc, 2, 1, 2).is_err());
+            for (x, y, width) in [(-1, 0, 1), (0, -1, 1), (0, 0, 0), (0, 0, u32::MAX), (0, i32::MAX, 1)] {
+                assert_eq!(gui.read_dc_row(1, dc, x, y, width), Err(Error::Geometry));
+            }
+            gui.release_dc(1, dc).unwrap();
+            assert!(gui.read_dc_row(1, dc, 2, 1, 2).is_err());
+        });
+    }
+    #[test]
     fn dc_snapshots_validate_ownership_and_all_fields_before_restore() {
         session(|gui| {
             let id = window(gui, 1, 0);
@@ -3678,6 +3694,14 @@ impl<'a> Session<'a> {
         self.show(window.owner, id, show)
     }
     pub fn show(&mut self, owner: u32, id: u32, show: u32) -> Result<bool, Error> {
+        self.show_impl(owner, id, show, false)
+    }
+    /// The local provider delivers WM_WINDOWPOSCHANGED synchronously.
+    /// DefWindowProc then generates WM_SIZE unless the application handles it.
+    pub fn show_inline(&mut self, owner: u32, id: u32, show: u32) -> Result<bool, Error> {
+        self.show_impl(owner, id, show, true)
+    }
+    fn show_impl(&mut self, owner: u32, id: u32, show: u32, inline: bool) -> Result<bool, Error> {
         let index = self.index(owner, id)?;
         if matches!(show, 0 | 2 | 3 | 6 | 7)
             && self.resize_press.is_some_and(|(pressed, _)| pressed == id)
@@ -3761,7 +3785,9 @@ impl<'a> Session<'a> {
             } else {
                 (rect.right as u32 & 65535) | ((rect.bottom as u32 & 65535) << 16)
             };
-            self.send(window, 5, kind, i64::from(dimensions), 0)?;
+            if !inline {
+                self.send(window, 5, kind, i64::from(dimensions), 0)?;
+            }
             self.repaint_frame(window)?;
         }
         if window.visible && !window.minimized {
@@ -4704,6 +4730,30 @@ impl<'a> Session<'a> {
         let window = *window;
         self.repaint_frame(window)
     }
+    /// Borrow only the requested pixels. Window borders and row padding
+    /// outside the DC's coordinate space must never reach the caller.
+    pub fn read_dc_row(
+        &self,
+        owner: u32,
+        id: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+    ) -> Result<&[u8], Error> {
+        let (dc, window) = self.dc_window(owner, id)?;
+        let (left, top, bounds) = dc.geometry(window);
+        if !(0..bounds.right).contains(&x)
+            || !(0..bounds.bottom).contains(&y)
+            || width == 0
+            || width > (bounds.right - x) as u32
+        {
+            return Err(Error::Geometry);
+        }
+        let row = (top + y as usize) * window.width as usize;
+        let start = window.offset + (row + left + x as usize) * 4;
+        Ok(&self.arena[start..start + width as usize * 4])
+    }
+
     pub fn pixel(
         &mut self,
         owner: u32,

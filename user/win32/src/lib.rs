@@ -1211,7 +1211,14 @@ pub unsafe extern "system" fn DestroyWindow(window: Handle) -> i32 {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ShowWindow(window: Handle, show: i32) -> i32 {
     let show = process::startup_show(show);
-    let result = native(abi::SHOW, window as u64, show as u64, 0);
+    let resize = matches!(show, 1 | 3 | 9)
+        && unsafe { window_record(window) }.is_some_and(|w| {
+            w.style & 0x40c00000 == 0x00c00000 && w.parent != usize::MAX - 2
+        })
+        && window_query::query(window).is_some_and(|w| {
+            w.minimized != 0 || (w.maximized != 0) != (show == 3)
+        });
+    let result = native(abi::SHOW, window as u64, show as u64, u64::from(resize));
     if result == u64::MAX {
         unsafe {
             SetLastError(6);
@@ -1226,8 +1233,9 @@ pub unsafe extern "system" fn ShowWindow(window: Handle, show: i32) -> i32 {
                     record.style |= 0x10000000;
                 }
             });
-            if (result != 0) != (show != 0) {
-                placement::visibility_changed(window, show);
+            let visibility = (result != 0) != (show != 0);
+            if resize || visibility {
+                placement::show_changed(window, show, resize, visibility);
             }
             if show != 0 {
                 window::initial_geometry(window);

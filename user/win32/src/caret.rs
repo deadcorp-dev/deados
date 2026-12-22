@@ -157,3 +157,15 @@ pub unsafe extern "system" fn ShowCaret(hwnd: Handle) -> i32 {
 pub unsafe extern "system" fn HideCaret(hwnd: Handle) -> i32 {
     visibility(hwnd, false)
 }
+
+pub(super) fn snapshot() -> Option<(Handle, crate::Rect, bool)> {
+    let i = current()?;
+    let c = unsafe { slot(i).read()? };
+    let rect = crate::Rect {
+        left: c.position.x,
+        top: c.position.y,
+        right: c.position.x.saturating_add(c.size.x),
+        bottom: c.position.y.saturating_add(c.size.y),
+    };
+    Some((local_window(i).id, rect, c.hidden == 0))
+}

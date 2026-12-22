@@ -194,7 +194,10 @@ pub unsafe extern "system" fn SHGetKnownFolderPath(
     let Some(key) = (unsafe { folder.as_ref() }) else {
         return INVALID;
     };
-    if token != 0 || flags & !0xc400 != 0 {
+    // KF_FLAG_NO_ALIAS affects PIDLs only. KF_FLAG_SIMPLE_IDLIST is
+    // valid for filesystem paths and needs no PIDL construction here.
+    const PATH_FLAGS: u32 = 0xc400 | 0x1000 | 0x0100;
+    if token != 0 || flags & !PATH_FLAGS != 0 {
         return UNSUPPORTED;
     }
     let Some(&(_, id)) = KNOWN.iter().find(|(guid, _)| guid == key) else {

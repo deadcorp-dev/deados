@@ -341,7 +341,7 @@ pub(crate) unsafe fn position_changed(window: Handle, lp: isize) -> isize {
             SendMessageW(
                 window,
                 5,
-                0,
+                if IsIconic(window) != 0 { 1 } else if IsZoomed(window) != 0 { 2 } else { 0 },
                 ((client.right as u32 & 65535) | (client.bottom as u32 & 65535) << 16) as isize,
             );
         }

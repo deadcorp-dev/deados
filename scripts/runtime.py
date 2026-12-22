@@ -294,15 +294,22 @@ def build_machine(machine, release=None):
         if library == 'shell32.dll':
             from resources import build as build_resources
             resources.append(str(build_resources(ROOT/'user/resources/shell32.rc',definitions/'shell32-resources.obj',machine)))
+        # Native AMD64 clients can resolve NTDLL exports by reading the
+        # PE export table directly. Let the linker emit callable import
+        # thunks backed by the common runtime. Keep private transports
+        # as forwarders, including the process bootstrap.
+        native = machine == "x64" and library == "ntdll.dll"
+        if native:
+            resources.append(str(dll.with_suffix(".dll.lib")))
         definition = definitions / (library + ".def")
         definition.write_text("LIBRARY " + library + "\nEXPORTS\n" + "".join(
-            "    " + name + "=deados_runtime." + name
+            "    " + name + ("" if native and not name.startswith("Deados") else "=deados_runtime." + name)
             + (f" @{PROVIDER_ORDINALS[library, name]}" if (library, name) in PROVIDER_ORDINALS else "")
             + "\n" for name in names
         ), encoding="utf-8")
         subprocess.run([
             str(linker), "-flavor", "link", "/dll", "/noentry", "/nodefaultlib", "/machine:" + machine,
-            # The generated PE contains forwarders and data only, with no handlers.
+            # I386 providers contain only forwarders and data, with no handlers.
             *(["/safeseh:no"] if machine == "x86" else []),
             "/subsystem:windows", "/Brepro", "/base:" + hex(profile["forwarder"](index)),
             "/def:" + str(definition), "/out:" + str(output / library),

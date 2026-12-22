@@ -466,3 +466,14 @@ pub unsafe extern "system" fn NotifyIpInterfaceChange(
 pub unsafe extern "system" fn CancelMibChangeNotify2(handle: crate::Handle) -> u32 {
     if handle == 0 { 87 } else { 6 }
 }
+
+pub(crate) fn has_default_route() -> Result<bool, u32> {
+    Ok(snapshot()?.is_some_and(|list| {
+        list.slots.iter().enumerate().any(|(i, a)| {
+            list.active & (1 << i) != 0
+                && a.link_up != 0
+                && a.address != [0; 4]
+                && a.router != [0; 4]
+        })
+    }))
+}

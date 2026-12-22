@@ -195,6 +195,210 @@ unsafe extern "system" {
     fn IsGUIThread(convert: i32) -> i32;
     fn InSendMessageEx(reserved: *const c_void) -> u32;
 }
+#[repr(C)]
+struct GuiThreadInfo {
+    size: u32,
+    flags: u32,
+    active: Handle,
+    focus: Handle,
+    capture: Handle,
+    menu: Handle,
+    moving: Handle,
+    caret: Handle,
+    bounds: [i32; 4],
+}
+const _: () = assert!(size_of::<GuiThreadInfo>() == 72);
+
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetGUIThreadInfo(id: u32, info: *mut GuiThreadInfo) -> i32;
+    fn CreateCaret(w: Handle, bitmap: Handle, width: i32, height: i32) -> i32;
+    fn SetCaretPos(x: i32, y: i32) -> i32;
+    fn DestroyCaret() -> i32;
+}
+
+unsafe fn gui_info(w: Handle) {
+    unsafe {
+        let id = GetCurrentThreadId();
+        let mut info: GuiThreadInfo = core::mem::zeroed();
+        info.flags = 123;
+        check(
+            GetGUIThreadInfo(id, &mut info) == 0 && GetLastError() == 87 && info.flags == 123,
+            101,
+        );
+        info.size = size_of::<GuiThreadInfo>() as u32;
+        check(
+            GetGUIThreadInfo(id, &mut info) != 0
+                && info.active == GetActiveWindow()
+                && info.focus == GetFocus()
+                && info.capture == GetCapture()
+                && info.caret.is_null(),
+            102,
+        );
+        check(
+            CreateCaret(w, null_mut(), 2, 6) != 0 && SetCaretPos(3, 5) != 0,
+            103,
+        );
+        check(
+            GetGUIThreadInfo(id, &mut info) != 0
+                && info.caret == w
+                && info.bounds == [3, 5, 5, 11]
+                && info.flags & 1 == 0,
+            104,
+        );
+        check(
+            DestroyCaret() != 0 && GetGUIThreadInfo(id, &mut info) != 0 && info.caret.is_null(),
+            105,
+        );
+        check(
+            GetGUIThreadInfo(id, null_mut()) == 0 && GetLastError() == 998,
+            106,
+        );
+    }
+}
+
+#[link(name = "wininet", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn InternetQueryOptionW(
+        handle: Handle,
+        option: u32,
+        buffer: *mut c_void,
+        bytes: *mut u32,
+    ) -> i32;
+    fn InternetGetConnectedState(flags: *mut u32, reserved: u32) -> i32;
+    fn InternetGetConnectedStateExW(
+        flags: *mut u32,
+        name: *mut u16,
+        count: u32,
+        reserved: u32,
+    ) -> i32;
+}
+unsafe fn connectivity() {
+    unsafe {
+        let mut flags = u32::MAX;
+        let mut name = [123u16; 4];
+        check(
+            InternetGetConnectedStateExW(&mut flags, name.as_mut_ptr(), 3, 1) == 0
+                && GetLastError() == 87
+                && flags == 0
+                && name == [0, 123, 123, 123],
+            107,
+        );
+        let connected = InternetGetConnectedStateExW(&mut flags, name.as_mut_ptr(), 3, 0);
+        check(
+            if connected != 0 {
+                flags & 2 != 0 && name == [76, 65, 0, 123]
+            } else {
+                flags == 0 && name[0] == 0 && name[3] == 123 && GetLastError() == 0
+            },
+            108,
+        );
+        let mut basic = u32::MAX;
+        check(
+            InternetGetConnectedState(&mut basic, 0) == connected && basic == flags,
+            109,
+        );
+        check(
+            InternetGetConnectedStateExW(null_mut(), null_mut(), 0, 0) == connected,
+            110,
+        );
+        let mut bytes = 0;
+        check(
+            InternetQueryOptionW(null_mut(), 50, null_mut(), &mut bytes) == 0
+                && GetLastError() == 122
+                && bytes == 4,
+            111,
+        );
+        let mut state = [123u32; 2];
+        bytes = 8;
+        check(
+            InternetQueryOptionW(null_mut(), 50, state.as_mut_ptr().cast(), &mut bytes) != 0
+                && bytes == 4
+                && state == [if connected != 0 { 1 } else { 2 }, 123],
+            112,
+        );
+        let mut proxy = [usize::MAX; 4];
+        bytes = 23;
+        check(
+            InternetQueryOptionW(null_mut(), 38, proxy.as_mut_ptr().cast(), &mut bytes) == 0
+                && GetLastError() == 122
+                && bytes == 24
+                && proxy == [0, 0, 0xff00_0000_0000_0000, usize::MAX],
+            113,
+        );
+        check(
+            InternetQueryOptionW(null_mut(), 38, proxy.as_mut_ptr().cast(), &mut bytes) != 0
+                && bytes == 24
+                && proxy == [1, 0, 0, usize::MAX],
+            114,
+        );
+        check(
+            InternetQueryOptionW(null_mut(), 9999, state.as_mut_ptr().cast(), &mut bytes) == 0
+                && GetLastError() == 12009
+                && bytes == 0,
+            115,
+        );
+    }
+}
+
+#[repr(C)]
+struct Position {
+    window: Handle,
+    after: Handle,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: u32,
+}
+const _: () = assert!(size_of::<Position>() == 40);
+
+static mut NOTICES: u32 = 0;
+unsafe extern "system" fn observe(w: Handle, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        if msg == 0x47 && lp != 0 {
+            let pos = &*(lp as *const Position);
+            let mut r = Rect::default();
+            if pos.window == w
+                && GetWindowRect(w, &mut r) != 0
+                && pos.flags & 1 == 0
+                && (pos.x, pos.y, pos.width, pos.height)
+                    == (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            {
+                NOTICES |= 1;
+                if pos.flags & 0x40 != 0 {
+                    NOTICES |= 2;
+                }
+            }
+        }
+        if msg == 5 {
+            let mut r = Rect::default();
+            if GetClientRect(w, &mut r) != 0
+                && lp as u32 == (r.right as u32 | ((r.bottom as u32) << 16))
+            {
+                if wp == 2 {
+                    NOTICES |= 4;
+                }
+                if wp == 0 {
+                    NOTICES |= 8;
+                }
+            }
+        }
+        DefWindowProcW(w, msg, wp, lp)
+    }
+}
+unsafe fn maximize(w: Handle) {
+    unsafe {
+        NOTICES = 0;
+        ShowWindow(w, 3);
+        check(NOTICES & 7 == 7 && IsZoomed(w) != 0, 120);
+        NOTICES = 0;
+        ShowWindow(w, 9);
+        check(NOTICES & 9 == 9 && IsZoomed(w) == 0, 121);
+        ShowWindow(w, 0);
+    }
+}
+
 unsafe fn window_class() {
     unsafe {
         let name = [78u16, 97, 116, 105, 118, 101, 87, 105, 110, 0];
@@ -202,7 +406,7 @@ unsafe fn window_class() {
         let cursor = LoadCursorW(null_mut(), 32512usize as *const u16);
         let mut class: WindowClass = core::mem::zeroed();
         class.size = size_of::<WindowClass>() as u32;
-        class.procedure = Some(DefWindowProcW);
+        class.procedure = Some(observe);
         class.instance = instance;
         class.class_name = name.as_ptr();
         let atom = RegisterClassExW(&class);
@@ -222,6 +426,8 @@ unsafe fn window_class() {
             null(),
         );
         check(!w.is_null() && GetClassWord(w, -32) == atom, 79);
+        gui_info(w);
+        maximize(w);
         check(IsGUIThread(0) != 0 && InSendMessageEx(null()) == 0, 80);
         check(
             SetClassLongPtrW(w, -12, cursor as isize) == 0
@@ -281,6 +487,75 @@ unsafe fn principals() {
     }
 }
 
+#[link(name = "shell32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn SHGetKnownFolderPath(
+        folder: *const u32,
+        flags: u32,
+        token: Handle,
+        path: *mut *mut u16,
+    ) -> i32;
+}
+
+unsafe fn native_entry() {
+    type Query = unsafe extern "system" fn(Handle, u32, *mut c_void, u32, *mut u32) -> i32;
+    unsafe {
+        let module = GetModuleHandleW((*b"ntdll.dll\0").map(u16::from).as_ptr());
+        let address = GetProcAddress(module, c"NtQueryObject".as_ptr().cast());
+        check(!module.is_null() && !address.is_null(), 116);
+        let mut info: MemoryBasicInformation = core::mem::zeroed();
+        let size = size_of::<MemoryBasicInformation>();
+        check(
+            VirtualQuery(address, &mut info, size) == size
+                && info.allocation_base == module
+                && info.protect & 0xf0 != 0,
+            117,
+        );
+        let query: Query = core::mem::transmute(address);
+        let event = CreateEventW(null(), 1, 0, null());
+        let mut basic = [0u32; 14];
+        let mut bytes = 0;
+        check(
+            !event.is_null()
+                && query(event, 0, basic.as_mut_ptr().cast(), 56, &mut bytes) == 0
+                && bytes == 56
+                && basic[2] != 0,
+            118,
+        );
+        check(CloseHandle(event) != 0, 119);
+    }
+}
+
+unsafe fn profile_folders() {
+    let roaming = [0x3eb685db, 0x4cf665f9, 0xefe33aa0, 0x3d9f7265];
+    let local = [0xf1b32785, 0x4fcf6fba, 0x8e7b559d, 0x9170157f];
+    for (code, key, id) in [(95, roaming, 0x1a), (98, local, 0x1c)] {
+        let mut path = [0u16; 260];
+        let mut result = null_mut();
+        unsafe {
+            check(
+                shell32::SHGetFolderPathW(
+                    null_mut(),
+                    id | 0x4000,
+                    null_mut(),
+                    0,
+                    path.as_mut_ptr(),
+                ) == 0
+                    && path[0] != 0,
+                code,
+            );
+            check(
+                SHGetKnownFolderPath(key.as_ptr(), 0x5100, null_mut(), &mut result) == 0
+                    && !result.is_null(),
+                code + 1,
+            );
+            let same = lstrcmpW(path.as_ptr(), result) == 0;
+            ole32::CoTaskMemFree(result.cast());
+            check(same, code + 2);
+        }
+    }
+}
+
 pub(super) unsafe fn run() {
     unsafe {
         principals();
@@ -288,6 +563,9 @@ pub(super) unsafe fn run() {
         pipe_wait();
         window_class();
         face::run();
+        native_entry();
+        profile_folders();
+        connectivity();
     }
     unsafe {
         check(

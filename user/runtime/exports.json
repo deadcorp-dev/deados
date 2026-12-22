@@ -701,6 +701,7 @@
     "InterlockedCompareExchange"
   ],
   "user32.dll": [
+    "GetGUIThreadInfo",
     "SetClassLongPtrW",
     "InSendMessage",
     "InSendMessageEx",
@@ -2850,6 +2851,9 @@
     "glTexParameterfv"
   ],
   "wininet.dll": [
+    "InternetQueryOptionW",
+    "InternetGetConnectedState",
+    "InternetGetConnectedStateExW",
     "GetUrlCacheEntryInfoExW",
     "InternetOpenA",
     "InternetConnectA",

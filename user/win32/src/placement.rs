@@ -192,7 +192,8 @@ pub unsafe extern "system" fn EndDeferWindowPos(batch: Handle) -> i32 {
 // ShowWindow commits visibility directly, outside the SetWindowPos path.
 // Notify the owning thread synchronously after both style and session state
 // agree. The callback may hide or destroy the window before it returns.
-pub(super) unsafe fn visibility_changed(window: Handle, show: i32) {
+pub(super) unsafe fn show_changed(window: Handle, show: i32, resize: bool, visibility: bool) {
+    const SWP_FRAMECHANGED: u32 = 0x20;
     const SWP_SHOWWINDOW: u32 = 0x40;
     const SWP_HIDEWINDOW: u32 = 0x80;
     const SWP_NOACTIVATE: u32 = 0x10;
@@ -200,12 +201,18 @@ pub(super) unsafe fn visibility_changed(window: Handle, show: i32) {
     const SWP_NOSIZE: u32 = 1;
     const SWP_NOMOVE: u32 = 2;
 
-    let flags = match show {
-        0 => SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
-        1 | 5 => SWP_SHOWWINDOW,
-        4 => SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
-        8 => SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        _ => return,
+    let flags = if resize {
+        unsafe { change_window(window, |w| w.initial_geometry = false) };
+        SWP_FRAMECHANGED | if visibility { SWP_SHOWWINDOW } else { 0 }
+    } else {
+        let visibility_flags = match show {
+            0 => SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
+            1 | 5 => SWP_SHOWWINDOW,
+            4 => SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
+            8 => SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            _ => return,
+        };
+        visibility_flags | SWP_NOSIZE | SWP_NOMOVE
     };
     let mut rect = Rect::default();
     unsafe {
@@ -223,7 +230,7 @@ pub(super) unsafe fn visibility_changed(window: Handle, show: i32) {
             y: rect.top,
             width: rect.right - rect.left,
             height: rect.bottom - rect.top,
-            flags: flags | SWP_NOSIZE | SWP_NOMOVE,
+            flags,
         };
         SendMessageW(window, 0x47, 0, (&raw mut position) as isize);
     }

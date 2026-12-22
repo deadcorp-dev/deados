@@ -5,28 +5,60 @@
 Firefox 162.0.2 (en-US, build 20261218144139) ran its Windows launcher
 in DeadOS and loaded mozglue.dll, nss3.dll, gkcodecs.dll, lgpllibs.dll and
 xul.dll. All 1,796 normal XUL imports and all 158 normal imports of
-crashhelper.exe resolved. The browser window did not appear.
+crashhelper.exe resolved. The browser opened a maximized window and
+painted the tab strip, New Tab title, toolbar and address bar.
 
-On an offline KVM boot with a temporary DOSFS volume and an explicit
-profile argument, the Firefox process remained present for 45 seconds
-after loading XUL. Five windows were created, including message-only
-windows. No show requests were logged for them. The desktop capture
-showed only the shell. There was no recorded Firefox exception or exit.
-The disposable volume contained a parent.lock under the Default user's
-firefox directory. The requested C:\profile location was not confirmed.
-A second boot with no data disk or profile arguments and `--observe 60`
-also created five windows and showed none. The initial Firefox process
-did not exit or raise a recorded exception during that period. The
-window activity counter was checked by replaying the two logs and a
-prior error-dialog log with three created and three shown windows.
+The offline KVM guest created a profile on a disposable FAT32 volume.
+After shutdown, the volume contained compatibility.ini, prefs.js,
+cookies.sqlite, permissions.sqlite, storage.sqlite, cert9.db and key4.db.
+Firefox created seven windows and requested display of one. The
+maximized toolbar spanned the 1024-pixel desktop. The content area
+remained empty. The window control glyphs appeared as boxes. At 75
+seconds after XUL loaded, the guest received Ctrl+L, about:about,
+Enter and Alt+F4. All four captures were identical. The initial process
+remained present with no logged exception. The run did not demonstrate
+navigation or closing the window. Networking was disabled in the guest.
 
-The trace includes unsuccessful geometry requests for a null window,
-unsupported virtual memory operations and an unresolved dynamic lookup
-of CreateDXGIFactory2. These observations do not establish which
-operation, if any, prevents a visible window. Profile initialization,
-browser input, page loading and networking remain unverified.
+In a separate run, 55 seconds after XUL loaded, the test moved the
+pointer to (416, 88) inside the address bar and clicked before repeating
+the keyboard sequence. The pointer moved, but no caret or text appeared.
+The captures after typing, Enter and Alt+F4 matched the post-click
+capture byte for byte. The cause of the stalled UI remains unresolved.
 
 ## Earlier failures
+
+An earlier run with an explicit profile on C: appeared to hang after
+five hidden windows. Temporary guest diagnostics and Mozilla's published
+symbols identified stack candidates in ProfileMissingDialog and
+AppWindow::ShowModal. Firefox requested AppData with KF_FLAG_NO_ALIAS,
+KF_FLAG_SIMPLE_IDLIST and KF_FLAG_DONT_VERIFY. The Shell provider
+rejected the first two flags. Accepting them for filesystem paths let
+Firefox create the requested C:\profile, open its cookies database
+and write preferences. The 30-record DOSFS volume reached capacity,
+so subsequent runs used a separate D: volume for the profile.
+
+The next failures included delay-load exceptions for
+InternetGetConnectedStateExW, InternetQueryOptionW and GetGUIThreadInfo.
+All three calls resolved on the subsequent FAT32 run.
+
+The next reproducible exception was an instruction fetch at
+0xffffffffffffffff. The first return address in firefox.exe was RVA
+0x2a2fe. Mozilla's public symbols placed it in QueryObjectInformation
+at the NtQueryObject call. The launcher reads the native PE export
+table directly. DeadOS had supplied a forwarding string. With callable
+NTDLL entries the same guest reached a maximized Mozilla Firefox window
+and the exception stopped. The PE check now verifies executable entry
+points and the corresponding runtime imports.
+
+Initially the maximized window was white. A temporary trace showed
+the software renderer copying from a window DC to a memory bitmap on
+another thread. The pixel-at-a-time path could not read the source on
+that thread. A bounded read of the owning process's DC restored the
+browser controls. The session test covers row layout, bad bounds,
+foreign ownership and released DCs. The next run drew only the top
+left of the maximized client. The Windows comparison showed that the
+owning thread receives WM_WINDOWPOSCHANGED on maximize and restore.
+Delivering it synchronously restored the full-width toolbar.
 
 The first run failed to create the process with error 127 at
 NTDLL.NtDuplicateObject. After adding native exports, API set resolution,
@@ -120,24 +152,38 @@ the application, staging files and ISO.
 TMPDIR=/dev/shm python3 -B scripts/verify_firefox.py \
     target/firefox/extracted/core \
     "/mnt/c/Program Files (x86)/Windows Kits/10/Redist/10.0.26100.0/ucrt/DLLs/x64/ucrtbase.dll" \
-    --probe target/firefox/probe/probe.exe --kvm
+    --probe target/firefox/probe/probe.exe --kvm --fat-profile --observe 75 --interact
 ```
 
 The check boots an offline QEMU guest with two CPUs, 4 GiB RAM, standard
-VGA and xHCI input. It uses a fresh ISO and no host profile. Add
-`--profile` to attach a temporary 30-record DOSFS disk and pass
-`-profile C:\profile`. The default run has no data disk.
+VGA and xHCI input. It uses a fresh ISO and no host profile. The
+`--fat-profile` option requires mkfs.fat and mdir. It attaches a 30-record
+DOSFS disk on C: and a disposable 512 MiB VirtIO FAT32 volume on D:,
+passes `-profile D:\profile` and checks for prefs.js and compatibility.ini
+after QEMU stops. The file listing is saved as profile.txt. The smaller
+`--profile` configuration keeps the profile on C: and omits the FAT32
+disk. Omitting both options boots without a data disk.
+
 It launches both programs through Run. The load check requires the
 optional probe to exit zero when supplied and Firefox to load NSS and
 XUL. The default observation period is 45 seconds after XUL loads or
-until process exit. Use `--observe` to change the duration. Inspect the exception report, serial log and desktop capture under
-`target/firefox-start` for the actual browser outcome.
+until process exit. Use `--observe` to change the duration. Inspect the
+exception report, serial log and desktop capture under
+`target/firefox-start` for the actual browser outcome. When a show
+request was observed, the optional `--interact` check sends Ctrl+L,
+types about:about, presses Enter and then tries Alt+F4. Compare the
+address, navigation and close captures manually. Sending keys alone
+does not demonstrate that Firefox acted on them. The interaction
+check now fails when both address and navigation captures match the
+initial work area exactly. It excludes the taskbar so a clock change
+cannot count as a response. Replaying the 75-second run reproduced
+this failure. Changed pixels still require visual review.
 
 ## Provider evidence
 
 The unchanged probe exited zero on non-elevated Windows 11 build 26100
 AMD64 and in the DeadOS guest. The tested probe SHA-256 was
-`05731EAABE3735199CF7BA4871DF2FF50B8AA768B3DCB61CEFA256EBE5E5E97A`.
+`352769D3D14081192908C0BD50968B8A40A877871E6B79901A4A00495D1DADE9`.
 Failure codes cover individual checks.
 
 | Exit codes | Checks |
@@ -155,14 +201,34 @@ Failure codes cover individual checks.
 | 69-77 | ANSI named pipe, pending connection, zero and alertable finite waits, cancellation, close and empty IME description |
 | 78-83 | Class registration, atom, GUI thread, message state, cursor exchange, restoration and class removal |
 | 84-94 | Obtain Tahoma through the system catalog, create a face from its file and check glyph count, returned file and reference key after releasing the original objects |
+| 95-100 | Compare local and roaming AppData with SHGetFolderPathW, then free the returned paths |
+| 101-106 | GUI thread size and null errors, active, focus and capture handles, caret creation, position and teardown |
+| 107-110 | Reserved argument, short connection name, consistency with basic query and optional outputs |
+| 111-115 | Connected state, direct proxy sizing and output, short buffer clearing and invalid option |
+| 116-119 | Resolve NtQueryObject to an executable page in NTDLL, query a live event through that address and release it |
+| 120-121 | Maximize and restore, checking synchronous window position, visibility, size state and client dimensions |
 
-The Windows-hosted library suite passed 907 tests with 18 ignored.
-The AMD64 and I386 providers passed the PE contract check. Firefox itself
-was tested only on AMD64.
+The network checks assume a direct connection or an offline desktop.
+The reference host reported LAN and RAS installed, and a three-character
+name buffer received LA and a terminator. The guest has no network
+adapter. On Windows build 26100 a short 23-byte proxy query cleared all
+23 bytes, preserved the following byte and reported 24 required. The
+initial probe incorrectly expected unchanged bytes.
 
-References include the Windows SDK declarations and Microsoft documentation
+The Windows-hosted library suite passed 908 tests with 18 ignored.
+The AMD64 PE contract check passed. The I386 runtime also built with
+the updated providers. Firefox itself was tested only on AMD64.
+
+References include the Windows SDK declarations, the
+[PE export address table](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table),
+[WM_WINDOWPOSCHANGED](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-windowposchanged)
+and Microsoft documentation
 for [counted string conversion](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlansistringtounicodestring),
 [run-once initialization](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunonceexecuteonce),
-[well-known SIDs](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createwellknownsid)
+[well-known SIDs](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createwellknownsid),
+[known folder flags](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/ne-shlobj_core-known_folder_flag),
+[GUI thread information](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo),
+[connection state](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-internetgetconnectedstateexw),
+[Internet options](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-internetqueryoptionw)
 and [protocol lookup](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-getprotobyname).
 The tested protocol catalogue and ordinal assignments are build observations.

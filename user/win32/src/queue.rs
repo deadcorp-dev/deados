@@ -304,3 +304,61 @@ pub unsafe extern "system" fn IsGUIThread(convert: i32) -> i32 {
         0
     }
 }
+
+#[repr(C)]
+pub struct GuiThreadInfo {
+    size: u32,
+    flags: u32,
+    active: Handle,
+    focus: Handle,
+    capture: Handle,
+    menu_owner: Handle,
+    move_size: Handle,
+    caret: Handle,
+    caret_rect: Rect,
+}
+const _: () = {
+    assert!(core::mem::offset_of!(GuiThreadInfo, active) == 8);
+    assert!(core::mem::offset_of!(GuiThreadInfo, caret_rect) == 8 + 6 * size_of::<Handle>());
+    assert!(size_of::<GuiThreadInfo>() == if cfg!(target_pointer_width = "64") { 72 } else { 48 });
+};
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetGUIThreadInfo(id: u32, info: *mut GuiThreadInfo) -> i32 {
+    if info.is_null() {
+        unsafe { SetLastError(998) };
+        return 0;
+    }
+    let size = size_of::<GuiThreadInfo>() as u32;
+    if unsafe { (*info).size } != size || id == u32::MAX {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    // Carets belong to the owning USER thread. Do not mix the caller's
+    // input state with a different thread's foreground window.
+    let current = unsafe { GetCurrentThreadId() };
+    if current != thread() || (id != 0 && id != current) {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let active = unsafe { GetActiveWindow() };
+    if id == 0 && (active == 0 || window_query::query(active).is_none_or(|w| w.tid != current)) {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let (caret, caret_rect, visible) = caret::snapshot().unwrap_or_default();
+    unsafe {
+        info.write(GuiThreadInfo {
+            size,
+            flags: u32::from(visible),
+            active,
+            focus: GetFocus(),
+            capture: GetCapture(),
+            menu_owner: 0,
+            move_size: 0,
+            caret,
+            caret_rect,
+        });
+    }
+    1
+}

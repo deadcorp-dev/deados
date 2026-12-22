@@ -829,6 +829,12 @@ WSAPoll checks local read and write readiness, pending accepts, EOF and
 invalid descriptors. There is no out-of-band source. The if_nametoindex
 lookup is limited to the identifiers returned by GetAdaptersInfo.
 
+InternetGetConnectedState and InternetGetConnectedStateExW report a LAN
+connection for an active adapter with link, IPv4 address and router.
+This local status does not establish reachability of any particular host.
+InternetQueryOptionW supports connected state and direct proxy settings
+for a null handle.
+
 WinINet supports direct synchronous ANSI HTTP GET over IPv4. Responses
 must use Content-Length or close the connection and fit in 4 MiB including
 headers. Handles inherit timeouts, context and status callbacks. Closing
@@ -1324,6 +1330,11 @@ in dependency order before calling the executable's actual PE entry. This is
 an internal DeadOS loader contract, not an implementation of a differently
 shaped Windows entry-point signature. It applies to every admitted NT/Win32
 process, independently of its executable name.
+
+AMD64 NTDLL exposes public functions at executable RVAs in its own PE
+image. Linker-generated thunks import the same implementations from
+deados_runtime.dll. Private DeadOS entry points and the I386 NTDLL
+continue to use PE forwarders.
 
 The runtime publishes process-local PEB loader lists for the executable
 and DLLs. The load and memory lists follow catalogue order. The initialization
@@ -3198,7 +3209,9 @@ drag gestures is outside this profile. SHGetFolderPathA/W and
 SHGetSpecialFolderPathW support Windows, System, local and roaming
 AppData, profile, Desktop directory and Documents on the single local
 profile. SHGetKnownFolderPath covers the same physical folders plus
-Downloads. It accepts the create, default-path and skip-verification flags.
+Downloads and ProgramData. It accepts the create, default-path and
+skip-verification flags. KF_FLAG_NO_ALIAS and KF_FLAG_SIMPLE_IDLIST
+are accepted for these filesystem paths.
 Each returned path belongs to the caller and requires CoTaskMemFree.
 Folder creation covers the last path component. Alternate tokens and
 redirected profile folders are unsupported.
@@ -3300,7 +3313,11 @@ toggle CS_DBLCLKS for current and future windows. SetClassLongPtrA/W
 share pointer-sized cursor, brush and icon replacement. InSendMessage
 and InSendMessageEx report no blocked sender for same-queue dispatch.
 IsGUIThread identifies the existing GUI thread. Conversion to another
-GUI thread is unavailable.
+GUI thread is unavailable. GetGUIThreadInfo reports the calling GUI
+thread's active, focus, capture and caret windows and the caret's
+client rectangle. A zero thread ID requires the caller to own the
+foreground window. Cross-thread queries and menu and move/size loop
+state are unsupported.
 
 Overlapped windows acquire WS_CAPTION even with a zero initial style.
 A borderless child can start at zero size and acquire pixels on resize.
@@ -3345,6 +3362,9 @@ For ordinary top-level windows owned by the caller's GUI thread, ShowWindow
 sends WM_WINDOWPOSCHANGED synchronously after a visibility transition
 with SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SW_SHOW or SW_SHOWNA.
 The callback receives the current bounds and the show or hide flag.
+Maximizing and restoring a local captioned top-level window also sends
+WM_WINDOWPOSCHANGED with its new bounds. DefWindowProc generates
+WM_SIZE with the current size state and WM_MOVE synchronously.
 Top-level popups receive initial WM_SIZE and WM_MOVE after WM_CREATE.
 Ordinary overlapped windows defer the pair until first shown unless
 a size change has already supplied the dimensions. Hiding and showing
@@ -3552,7 +3572,10 @@ null handle. GetClipRgn retrieves the application selection. GetClipBox
 bounds the effective clip within the selected bitmap or window client
 area. It does not account for occlusion by other windows.
 BitBlt and StretchBlt support positive-size SRCCOPY with overlap, clipping at the
-destination and stretch modes 1 through 3. StretchDIBits uses the same
+destination and stretch modes 1 through 3. Unscaled window DC sources
+are captured in top-down bands of up to 4 MiB. A worker thread may
+read a DC owned by its process. Source bounds must fit the DC.
+StretchDIBits uses the same
 path for complete 32-bit BI_RGB images with either row orientation.
 It accepts a 40-byte header or a 44-byte BITMAPINFO size. Unscaled
 window transfers up to 4 MiB without an application clip skip the

@@ -25,7 +25,33 @@ def window_activity(data, pid):
     return len(created), len(shown)
 
 
-def exercise(vm, log, out, probe, profile, observe):
+def check_interaction(out):
+    """Identical captures rule out visible progress. Differences still need review."""
+    def work_area(name):
+        # Exclude the clock in the 28-pixel taskbar (deados_abi::TASKBAR_HEIGHT).
+        header = b"P6\n1024 768\n255\n"
+        data = (out / name).read_bytes()
+        if not data.startswith(header) or len(data) != len(header) + 1024 * 768 * 3:
+            raise RuntimeError(f"Unexpected desktop capture in {out / name}")
+        return data[len(header):-28 * 1024 * 3]
+
+    initial = work_area("desktop.ppm")
+    if all(work_area(name) == initial for name in ("address.ppm", "navigation.ppm")):
+        raise RuntimeError(f"No visible response to address entry or navigation. See {out}")
+    print("Inspect address.ppm and navigation.ppm for the text and loaded page.")
+
+
+def attach_profile(cmd, folder):
+    volume = folder / "data.raw"
+    with volume.open("xb") as file:
+        file.truncate(512 * 1024 * 1024)
+    subprocess.run(["mkfs.fat", "-F", "32", "-s", "8", volume], check=True)
+    cmd.extend(["-drive", f"file={volume},format=raw,if=none,id=profile",
+                "-device", "virtio-blk-pci,drive=profile,disable-modern=on"])
+    return volume
+
+
+def exercise(vm, log, out, probe, profile, observe, interact):
     def send(command, delay=.2):
         vm.stdin.write((command + "\n").encode())
         vm.stdin.flush()
@@ -47,10 +73,10 @@ def exercise(vm, log, out, probe, profile, observe):
         start = log.stat().st_size
         send("sendkey meta_l-r 85")
         wait(rb"window show role=1 ", start)
-        time.sleep(1.5)
+        time.sleep(2.5)
         keys = {":": "shift-semicolon", "\\": "backslash", ".": "dot", " ": "spc", "-": "minus"}
         for char in path:
-            send(f"sendkey {keys.get(char, char)} 55")
+            send(f"sendkey {keys.get(char, char)} 90", .32)
         offset = log.stat().st_size
         send("sendkey ret 80")
         return offset, wait(rb"desktop PE role=4 pid=(\d+) ", offset)[1]
@@ -66,7 +92,7 @@ def exercise(vm, log, out, probe, profile, observe):
 
     command = r"c:\core\firefox.exe"
     if profile:
-        command += r" -profile c:\profile"
+        command += " -profile " + profile
     start, pid = run(command)
     wait(rb"DLL loaded pid=" + pid + rb" name=nss3\.dll ", start)
     print("Firefox launcher loaded NSS", flush=True)
@@ -85,6 +111,22 @@ def exercise(vm, log, out, probe, profile, observe):
     shot = log.parent / "desktop.ppm"
     send(f"screendump {shot}", .7)
     shutil.copyfile(shot, out / shot.name)
+    if interact:
+        data = log.read_bytes()[start:]
+        if not window_activity(data, pid)[1] or re.search(exited, data):
+            raise RuntimeError(f"No live Firefox show request. See {out}")
+        send("sendkey ctrl-l 90", 1)
+        for key in ["a", "b", "o", "u", "t", "shift-semicolon", "a", "b", "o", "u", "t"]:
+            send(f"sendkey {key} 55")
+        send(f"screendump {shot}", .7)
+        shutil.copyfile(shot, out / "address.ppm")
+        send("sendkey ret 80", 10)
+        send(f"screendump {shot}", .7)
+        shutil.copyfile(shot, out / "navigation.ppm")
+        if not re.search(exited, log.read_bytes()[start:]):
+            send("sendkey alt-f4 100", 8)
+            send(f"screendump {shot}", .7)
+            shutil.copyfile(shot, out / "close.ppm")
     data = log.read_bytes()[start:]
     if b"deados: panic" in data or b"deados: stop code=" in data:
         raise RuntimeError("Kernel stopped during launch")
@@ -109,10 +151,15 @@ def main():
     parser.add_argument("core", type=Path, help="Clean extracted Firefox installer core directory")
     parser.add_argument("ucrt", type=Path, help="Windows SDK x64 redist ucrtbase.dll")
     parser.add_argument("--probe", type=Path, help="Built native_startup.rs executable")
-    parser.add_argument("--profile", action="store_true",
-                        help="Use an explicit profile on a disposable DOSFS disk")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--fat-profile", action="store_const", const=r"d:\profile", dest="profile",
+                          help="Use a disposable FAT32 profile on D: with DOSFS on C:")
+    profiles.add_argument("--profile", action="store_const", const=r"c:\profile",
+                          help="Use an explicit profile on a disposable DOSFS disk")
     parser.add_argument("--observe", type=int, default=45,
                         help="Seconds to observe Firefox after loading XUL")
+    parser.add_argument("--interact", action="store_true",
+                        help="After a show request, capture Ctrl+L, about:about and Alt+F4")
     parser.add_argument("--kvm", action="store_true")
     args = parser.parse_args()
     if args.observe < 1:
@@ -142,12 +189,15 @@ def main():
         cmd[cmd.index("-m") + 1] = "4G"
         cmd[cmd.index("-smp") + 1] = "2"
         cmd.extend(["-device", "qemu-xhci,id=hc", "-device", "usb-kbd", "-device", "usb-mouse"])
+        volume = None
         if args.profile:
             disk = create(folder / "profile.raw", files=30)
             cmd.extend(["-drive", f"file={disk},format=raw,if=ide,index=0"])
+            if args.profile.startswith("d:"):
+                volume = attach_profile(cmd, folder)
         with subprocess.Popen(cmd, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
             try:
-                exercise(vm, log, out, args.probe, args.profile, args.observe)
+                exercise(vm, log, out, args.probe, args.profile, args.observe, args.interact)
             finally:
                 if vm.poll() is None:
                     vm.terminate()
@@ -158,6 +208,17 @@ def main():
                         vm.wait()
                 if log.exists():
                     shutil.copyfile(log, out / "serial.log")
+        if volume:
+            # Read the profile only after QEMU has released the disk.
+            listing = subprocess.run(["mdir", "-b", "-i", volume, "::/profile"],
+                                     stdout=subprocess.PIPE, check=True).stdout
+            (out / "profile.txt").write_bytes(listing)
+            files = {path.rsplit(b"/", 1)[-1].lower() for path in listing.splitlines()}
+            if not {b"prefs.js", b"compatibility.ini"} <= files:
+                raise RuntimeError(f"Missing Firefox profile files. See {out}")
+            print("Verified profile preferences and compatibility file on D:")
+        if args.interact:
+            check_interaction(out)
 
 
 if __name__ == "__main__":

@@ -1614,6 +1614,9 @@ pub const RAW_INPUT: u64 = 108;
 /// Capture (c=0) or restore (c=1) the session-owned part of a DC.
 /// a is the DC handle and b points to DcAttributes.
 pub const DC_ATTRIBUTES: u64 = 109;
+/// Read a process-owned window DC into tightly packed top-down BGRX rows.
+/// a is the DC handle and b points to a Blit with writable pixel storage.
+pub const READ_BLIT: u64 = 110;
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct DcAttributes {
