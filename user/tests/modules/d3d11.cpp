@@ -160,7 +160,7 @@ struct TargetChecks {
     }
 };
 
-// Both four-column fixtures sample halfway to the next texel.
+// Four-column fixtures sample halfway to the next texel.
 template<class Draw>
 static void sampleHalfTexel(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11VertexShader *vs,
                             TargetChecks check,Draw draw) {
@@ -970,6 +970,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     rgb10::run(d,c);
     depth16::run(d,c);
     for (const auto &f:unorm_target::formats) unorm_target::run(d,c,f);
+    bc::red(d,c);
     if (old) old->Release();
 }
 

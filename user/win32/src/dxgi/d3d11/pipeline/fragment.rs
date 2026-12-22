@@ -7,7 +7,7 @@ use super::*;
 pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
     match format {
         RG16_FLOAT => return float::unpack_rg16(pixel),
-        RG16_UNORM => return unorm::unpack_rg16(pixel),
+        RG16_UNORM | BC4_UNORM => return unorm::unpack_rg16(pixel),
         R16_FLOAT => return [vertex::half(pixel as u16), 0., 0., 1.],
         R16_UNORM => return [pixel as f32 / unorm::MAX16 as f32, 0., 0., 1.],
         R8_UNORM => return [pixel as f32 / 255., 0., 0., 1.],
@@ -95,7 +95,7 @@ pub(super) fn read_texture(
         }
         TextureRead::Load([x, y, slice, mip]) => {
             if slice >= desc.slices {
-                return [0.; 4];
+                return unpack(0, desc.format);
             }
             Texture {
                 desc,
@@ -155,7 +155,7 @@ pub(super) fn texture_tile(
     let d = source.desc;
     // The tile path transports RGBA8 and would round higher precision inputs.
     if !word_fetch(d.format)
-        || d.format == RGB10A2
+        || matches!(d.format, RGB10A2 | BC4_UNORM)
         || source.stride != 0
         || sampler.address[..2].contains(&4)
         || !filter::supported(sampler.filter)
@@ -238,12 +238,13 @@ impl Texture<'_> {
     fn load(&self, x: u32, y: u32, mip: u32) -> Vector {
         // The view starts at its most detailed mip. Check before shifting
         // dimensions or computing a row, including for negative HLSL inputs.
+        // LD outside a bound view zeros only the stored components.
         if mip >= self.desc.mips {
-            return [0.; 4];
+            return unpack(0, self.desc.format);
         }
         let level = self.desc.level(mip);
         if x >= level.width || y >= level.height {
-            return [0.; 4];
+            return unpack(0, level.format);
         }
         let words = &self.pixels[self.desc.offset_words(mip)..];
         let at = (y * level.width + x) as usize;

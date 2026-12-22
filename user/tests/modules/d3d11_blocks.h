@@ -1,10 +1,30 @@
 // Padded block rows. The last three mips of the 16x8 chain occupy
 // one block each, including the 4x2, 2x1 and 1x1 levels.
 namespace bc {
-static const DXGI_FORMAT formats[]={DXGI_FORMAT_BC1_UNORM,DXGI_FORMAT_BC2_UNORM,DXGI_FORMAT_BC3_UNORM};
-static UINT pitch(DXGI_FORMAT f) {return f==DXGI_FORMAT_BC1_UNORM?8:16;}
-static UINT alpha(DXGI_FORMAT f) {return f==DXGI_FORMAT_BC1_UNORM?255:153;}
+static const DXGI_FORMAT formats[]={DXGI_FORMAT_BC1_UNORM,DXGI_FORMAT_BC2_UNORM,
+                                    DXGI_FORMAT_BC3_UNORM,DXGI_FORMAT_BC4_UNORM};
+static UINT pitch(DXGI_FORMAT f) {
+    return f==DXGI_FORMAT_BC1_UNORM || f==DXGI_FORMAT_BC4_UNORM ? 8 : 16;
+}
+static UINT alpha(DXGI_FORMAT f) {
+    return f==DXGI_FORMAT_BC2_UNORM || f==DXGI_FORMAT_BC3_UNORM ? 153 : 255;
+}
+static UINT channel(DXGI_FORMAT f,UINT color,UINT lane) {
+    if (lane==3) return alpha(f);
+    if (f==DXGI_FORMAT_BC4_UNORM) return lane==0 ? 32+64*color : 0;
+    return color==3 || lane==color ? 255 : 0;
+}
+static UINT pixel(DXGI_FORMAT f,UINT color,bool bgra,bool tint=false) {
+    UINT r=channel(f,color,0),b=channel(f,color,2);
+    if (tint) r/=2;
+    return (bgra?b:r) | (channel(f,color,1)<<8) | ((bgra?r:b)<<16) | (alpha(f)<<24);
+}
 static void fill(UINT *p,DXGI_FORMAT f,UINT color) {
+    if (f==DXGI_FORMAT_BC4_UNORM) {
+        p[0]=32+64*color;
+        p[1]=0;
+        return;
+    }
     if (f!=DXGI_FORMAT_BC1_UNORM) {
         p[0]=f==DXGI_FORMAT_BC2_UNORM?0x99999999:153;
         p[1]=f==DXGI_FORMAT_BC2_UNORM?0x99999999:0;
@@ -94,16 +114,17 @@ static bool verify(ID3D11DeviceContext *c,ID3D11Buffer *read,ID3D11Buffer *dst,D
     for (UINT i=0;i<512;i++) {
         UINT x=i%32,y=i/32,slice=x/8,mip=y/4;
         for (UINT j=0;j<4;j++) {
-            UINT rgba=j==3 ? alpha(f) : 255;
             UINT color=((x?x-1:0)/4+2*(y/4)+pass)%4;
-            UINT want=(!x || x>8 || y>=8) ? 0 : (color==3 || j==3 || j==2-color) ? rgba : 0;
+            // An out-of-bounds load zeros stored channels. Missing alpha still defaults to one.
+            UINT outside=f==DXGI_FORMAT_BC4_UNORM && j==3 ? 255 : 0;
+            UINT want=(!x || x>8 || y>=8) ? outside : channel(f,color,j==3?3:2-j);
             ok &= values[1+i].v[j]==want;
             const UINT dims[]={mip<3?8u>>mip:0,mip<3?4u>>mip:0,mip<3?1u:0,3};
             ok &= values[1+i+512].v[j]==dims[j];
             bool valid=!slice && mip<3 && x<(8u>>mip) && y%4<(4u>>mip);
-            ok &= values[1+i+1024].v[j]==(valid && (j==3 || j==mip)?rgba:0);
-            ok &= values[1+i+1536].v[j]==(j==3 || j==0 ? rgba:0);
-            ok &= values[1+i+2048].v[j]==(j==3 || j==1 ? rgba:0);
+            ok &= values[1+i+1024].v[j]==(valid ? channel(f,mip,j) : outside);
+            ok &= values[1+i+1536].v[j]==channel(f,0,j);
+            ok &= values[1+i+2048].v[j]==channel(f,1,j);
         }
     }
     c->Unmap(read,0);
@@ -146,9 +167,9 @@ static void draw(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11DepthStencilView *
             if(check("bc_draw_read",c->Map(read,0,D3D11_MAP_READ,0,&m)==S_OK)) {
                 bool exact=true;
                 for(UINT y=0;y<48;y++) for(UINT x=0;x<64;x++) {
-                    UINT color=(x/32==y/32)?0xff0000:0xff00;
+                    UINT color=(x/32==y/32)?0:1;
                     auto row=(const UINT*)((const BYTE*)m.pData+y*m.RowPitch);
-                    exact &= row[x]==((alpha(f)<<24)|color);
+                    exact &= row[x]==pixel(f,color,true);
                 }
                 check("bc_draw_pixels",exact);
                 c->Unmap(read,0);
@@ -160,6 +181,83 @@ static void draw(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11DepthStencilView *
         if(texture) texture->Release();
         if(upload) upload->Release();
     }
+}
+
+// Selectors 0..7 followed by 7..0 cross byte boundaries in both halves.
+// Check the palette before and after filtering at UNORM16 precision.
+static void red(ID3D11Device *d,ID3D11DeviceContext *c) {
+    const TargetChecks check{"bc4_"};
+    ID3D11Texture2D *src=nullptr,*dst=nullptr,*read=nullptr;
+    ID3D11ShaderResourceView *srv=nullptr;
+    ID3D11RenderTargetView *rt=nullptr;
+    ID3D11VertexShader *vs=nullptr;
+    ID3D11PixelShader *load=nullptr;
+    D3D11_TEXTURE2D_DESC t={4,4,1,1,DXGI_FORMAT_BC4_TYPELESS,{1,0},D3D11_USAGE_DEFAULT,
+                            D3D11_BIND_SHADER_RESOURCE};
+    UINT quality=1;
+    check("no_msaa",d->CheckMultisampleQualityLevels(DXGI_FORMAT_BC4_UNORM,4,&quality)==S_OK && !quality);
+    bool ok=check("typeless",d->CreateTexture2D(&t,nullptr,&src)==S_OK && src);
+    if (ok) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC v={DXGI_FORMAT_BC1_UNORM,D3D11_SRV_DIMENSION_TEXTURE2D};
+        v.Texture2D.MipLevels=1;
+        check("mismatch",d->CreateShaderResourceView(src,&v,nullptr)==E_INVALIDARG);
+        v.Format=DXGI_FORMAT_BC4_UNORM;
+        ok=check("view",d->CreateShaderResourceView(src,&v,&srv)==S_OK && srv);
+    }
+    t.Format=DXGI_FORMAT_R16G16B16A16_UNORM;
+    t.BindFlags=D3D11_BIND_RENDER_TARGET;
+    ok &= check("output",d->CreateTexture2D(&t,nullptr,&dst)==S_OK && dst &&
+                d->CreateRenderTargetView(dst,nullptr,&rt)==S_OK && rt);
+    t.BindFlags=0;
+    t.Usage=D3D11_USAGE_STAGING;
+    t.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    ok &= check("resources",d->CreateTexture2D(&t,nullptr,&read)==S_OK && read &&
+        d->CreateVertexShader(r8Vertex40_code,sizeof(r8Vertex40_code),nullptr,&vs)==S_OK && vs &&
+        d->CreatePixelShader(rgbRead40_code,sizeof(rgbRead40_code),nullptr,&load)==S_OK && load);
+    if (ok) {
+        D3D11_VIEWPORT vp={0,0,4,4,0,1};
+        c->RSSetViewports(1,&vp);
+        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        c->VSSetShader(vs,nullptr,0);
+        c->PSSetShaderResources(0,1,&srv);
+        c->OMSetRenderTargets(1,&rt,nullptr);
+        const BYTE blocks[][8]={{255,0,0x88,0xc6,0xfa,0x77,0x39,0x05},
+                                {10,254,0x88,0xc6,0xfa,0x77,0x39,0x05}};
+        const int codes[][8]={{65535,0,56173,46811,37449,28086,18724,9362},
+                              {2570,65278,15112,27653,40195,52736,0,65535}};
+        for (UINT pass=0;pass<2;++pass) {
+            c->UpdateSubresource(src,0,nullptr,blocks[pass],8,0);
+            auto redAt=[&](UINT i) {return codes[pass][i<8?i:15-i];};
+            auto draw=[&](ID3D11PixelShader *ps) {
+                c->PSSetShader(ps,nullptr,0);
+                c->Draw(4,0);
+                c->CopyResource(read,dst);
+                D3D11_MAPPED_SUBRESOURCE m={};
+                if (!check("map",c->Map(read,0,D3D11_MAP_READ,0,&m)==S_OK)) return;
+                bool exact=m.pData && m.RowPitch>=32;
+                for (UINT i=0;exact && i<16;++i) {
+                    auto p=(const UINT16*)((const BYTE*)m.pData+(i/4)*m.RowPitch)+4*(i%4);
+                    int want=redAt(i);
+                    if (ps!=load && i%4!=3) want=(want+redAt(i+1)+1)/2;
+                    // Allow one code for interpolation and another for filtering.
+                    int tolerance=ps==load?1:2;
+                    exact=p[0]>=want-tolerance && p[0]<=want+tolerance && !p[1] && !p[2] && p[3]==65535;
+                }
+                c->Unmap(read,0);
+                check(ps==load?"load":"linear",exact);
+            };
+            draw(load);
+            sampleHalfTexel(d,c,vs,check,draw);
+        }
+        c->ClearState();
+    }
+    if (load) load->Release();
+    if (vs) vs->Release();
+    if (rt) rt->Release();
+    if (srv) srv->Release();
+    if (read) read->Release();
+    if (dst) dst->Release();
+    if (src) src->Release();
 }
 
 static void compute(ID3D11Device *d, ID3D11DeviceContext *c,ID3D11Buffer *read,ID3D11Buffer *dst,

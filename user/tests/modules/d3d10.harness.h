@@ -250,7 +250,9 @@ static void sample(ID3D10Device *d, bool newer, ID3D10RenderTargetView *view,
                 d->PSSetShaderResources(0,1,&compressed);
                 d->ClearDepthStencilView(dsv,D3D10_CLEAR_DEPTH,1,0);
                 d->DrawIndexedInstanced(6,32,0,0,0);
-                check(newer?"ten1_bc_pixels":"ten_bc_pixels",sampled(d,read,back,(bc::alpha(f)<<24)|0xff00));
+                // The bound tint halves red in the textured shader.
+                UINT expected=bc::pixel(f,1,newer,true);
+                check(newer?"ten1_bc_pixels":"ten_bc_pixels",sampled(d,read,back,expected));
                 d->PSSetShaderResources(0,1,&srv);
             }
             if(compressed) compressed->Release();

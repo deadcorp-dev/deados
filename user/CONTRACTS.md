@@ -4970,7 +4970,8 @@ Copies require whole matching subresources. ResolveSubresource
 averages color into a same-size single-sample default subresource,
 using linear light for sRGB. The swap chain stays single-sample.
 
-Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB for
+Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB
+and [BC4_UNORM](../docs/audits/d3d11.md#bc4-unorm-textures) for
 single-sample shader inputs and transfers. CheckFormatSupport exposes
 the implemented 2D texture, sampling, shader load, mip and CPU access
 flags for these formats. It also covers RGBA8 and BGRA8 UNORM and
@@ -5119,10 +5120,14 @@ divisible by four. Map returns the original blocks and a byte pitch
 per block row. Subresource boxes start at block boundaries and can
 end at the logical mip edge. Every nonempty mip occupies at least one
 block. Dynamic textures have one slice and one level. Shader inputs
-keep a decoded RGBA8 chain alongside the compressed data. Writes
-refresh affected blocks before shader access. Both chains count
-toward the allocation limit. The device rejects compressed render
-targets and automatic generation of compressed mipmaps.
+keep a decoded chain alongside the compressed data. BC1 through BC3
+decode to RGBA8. Each eight-byte BC4_UNORM block decodes to 16 red
+values at UNORM16 precision. Loads and sampling supply zero for green
+and blue and one for alpha. BC4_TYPELESS storage accepts a BC4_UNORM
+shader view. Signed BC4 remains unsupported. Writes refresh affected
+blocks before shader access. Both chains count toward the allocation
+limit. The device rejects compressed render targets and automatic
+generation of compressed mipmaps.
 
 The immediate context executes a subset of Shader Model 4.x DXBC vertex,
 geometry and pixel programs. It decodes ISGN, OSGN and SHDR records.
@@ -5451,11 +5456,12 @@ disjoint ranges. Rebinding them during output leaves those slots null.
 
 All three graphics stages support unfiltered LD from the single-sample
 color Texture2D views above. Integer x and y select a texel. The w lane
-selects the mip relative to MostDetailedMip. A null view, an invalid mip
-or a coordinate outside the selected level returns four zeros. Binding an
-overlapping render target clears the affected shader resource views. A
-conflicting read binding stays null. Disjoint mip ranges can be read and
-written in one draw.
+selects the mip relative to MostDetailedMip. A null view returns four
+zeros. An invalid mip or texel position zeros the stored components
+and preserves defaults for missing components, including alpha one
+for BC4_UNORM. Binding an overlapping render target clears the affected
+shader resource views. A conflicting read binding stays null. Disjoint
+mip ranges can be read and written in one draw.
 
 For [multisampled color views](../docs/audits/d3d11.md#multisampled-shader-reads-and-alpha-to-coverage),
 Texture2DMS.Load selects one sample without resolving. Texture2DMSArray.Load
@@ -5473,7 +5479,7 @@ unsupported.
 Texture2DArray storage supports up to 512 slices of RGBA8, BGRA8, A8_UNORM,
 R8_UNORM, R8G8_UNORM, R10G10B10A2_UNORM, R11G11B10_FLOAT, R16_UNORM,
 R16_FLOAT, R16G16_UNORM, R16G16_FLOAT, R16G16B16A16_UNORM,
-R16G16B16A16_FLOAT, R32_FLOAT, BC1, BC2, BC3 or the
+R16G16B16A16_FLOAT, R32_FLOAT, BC1, BC2, BC3, BC4_UNORM or the
 [depth formats](../docs/audits/d3d11.md#depth-texture-arrays) above.
 Multisampled arrays support color and depth formats only.
 The device limits the allocation to 512 MiB including subresource
@@ -5502,7 +5508,8 @@ across the primitive.
 An array shader view selects a contiguous range of slices and the same
 mip range on each slice. The array dimension remains present for a
 single visible slice. All three graphics stages use the third coordinate
-as a view-relative slice. Integer LD returns zero outside either range.
+as a view-relative slice. Outside either range, integer LD uses the
+same defaults as Texture2D, including alpha one for BC4_UNORM.
 Filtered samples round the slice to nearest even and clamp it to the
 view, independently of sampler addressing. Only U and V affect gradients
 and filtering. Both mip contributions come from the same slice.
@@ -5661,9 +5668,10 @@ can be null. OMSetRenderTargets replaces all slots and clears conflicting
 shader resource views. OMGetRenderTargets returns a caller-owned reference
 for each non-null view it retrieves.
 
-The pixel stage samples multiple uncompressed or BC1 through BC3 Texture2D views
-with normalized coordinates. PSSetShaderResources and PSGetShaderResources
-operate on ranges of t0 through t127 independent of vertex and geometry bindings.
+The pixel stage samples multiple uncompressed, BC1 through BC3 or
+BC4_UNORM Texture2D views with normalized coordinates.
+PSSetShaderResources and PSGetShaderResources operate on ranges of t0
+through t127 independent of vertex and geometry bindings.
 Each binding retains its view and getters return caller-owned references.
 Each sample selects its own texture, sampler and coordinate pair. Each
 axis independently supports wrap, mirror, clamp, border or mirror-once
@@ -5773,14 +5781,15 @@ beyond a view have no effect. Binding u0 removes every input from the
 same buffer. A conflicting input binding leaves that slot null.
 
 The same compute input slots accept Texture2D and Texture2DArray
-views of RGBA8, BGRA8, BC1, BC2 and BC3 UNORM or UNORM_SRGB textures.
-CSSetSamplers and
-CSGetSamplers manage s0 through s15 independently of graphics
-bindings. LD, RESINFO, SAMPLE_L and SAMPLE_D use view-relative
-levels and slices. Signed texel offsets apply along X and Y.
-Out-of-range loads and unbound textures return zero. Explicit LOD
-and gradient samples use the graphics sampler's addressing and
-filtering rules. A render target or depth attachment evicts
+views of RGBA8, BGRA8, BC1, BC2 and BC3 UNORM or UNORM_SRGB textures
+and BC4_UNORM textures. CSSetSamplers and CSGetSamplers manage s0
+through s15 independently of graphics bindings. LD, RESINFO,
+SAMPLE_L and SAMPLE_D use view-relative levels and slices. Signed
+texel offsets apply along X and Y.
+Out-of-range loads preserve missing component defaults. Unbound
+textures return four zeros. Explicit LOD and gradient samples use
+the graphics sampler's addressing and filtering rules. A render
+target or depth attachment evicts
 overlapping compute inputs. Binding a conflicting input yields a
 null slot. Disjoint slices and levels can stay bound together.
 

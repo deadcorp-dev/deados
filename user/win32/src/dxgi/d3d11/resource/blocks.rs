@@ -1,15 +1,39 @@
 //! Block-compressed resources retain the original DDS-compatible rows.
-//! Only shader-readable textures also allocate decoded RGBA pixels,
+//! Only shader-readable textures also allocate decoded texels,
 //! after the last aligned compressed slice. No mapped pointer or byte
 //! copy can reach the decoded region.
 use super::*;
 use deados_softgl::BlockFormat;
 
-pub(super) fn compression(format: u32) -> Option<BlockFormat> {
+#[derive(Clone, Copy)]
+pub(super) enum Compression {
+    Rgba8(BlockFormat),
+    Bc4,
+}
+
+impl Compression {
+    pub(super) fn bytes(self) -> usize {
+        match self {
+            Self::Rgba8(fmt) => fmt.bytes(),
+            Self::Bc4 => 8,
+        }
+    }
+
+    // The caller slices one whole physical block, even at a mip edge.
+    fn decode(self, bytes: &[u8]) -> [u32; 16] {
+        match self {
+            Self::Rgba8(fmt) => fmt.decode(bytes).unwrap().map(u32::from_le_bytes),
+            Self::Bc4 => unorm::bc4(bytes.try_into().unwrap()),
+        }
+    }
+}
+
+pub(super) fn compression(format: u32) -> Option<Compression> {
     match linear_format(format) {
-        71 => Some(BlockFormat::Bc1),
-        74 => Some(BlockFormat::Bc2),
-        77 => Some(BlockFormat::Bc3),
+        71 => Some(Compression::Rgba8(BlockFormat::Bc1)),
+        74 => Some(Compression::Rgba8(BlockFormat::Bc2)),
+        77 => Some(Compression::Rgba8(BlockFormat::Bc3)),
+        BC4_UNORM => Some(Compression::Bc4),
         _ => None,
     }
 }
@@ -169,12 +193,12 @@ impl Resource {
         for y in (region.top..region.bottom).step_by(4) {
             for x in (region.left..region.right).step_by(4) {
                 let start = desc.byte_offset(x, y);
-                let block = fmt.decode(&bytes[start..start + fmt.bytes()]).unwrap();
+                let block = fmt.decode(&bytes[start..start + fmt.bytes()]);
+                let width = 4.min(level.width - x) as usize;
                 for j in 0..4.min(level.height - y) {
                     let at = ((y + j) * level.width + x) as usize;
-                    for i in 0..4.min(level.width - x) as usize {
-                        pixels[at + i] = u32::from_le_bytes(block[4 * j as usize + i]);
-                    }
+                    let row = 4 * j as usize;
+                    pixels[at..at + width].copy_from_slice(&block[row..row + width]);
                 }
             }
         }

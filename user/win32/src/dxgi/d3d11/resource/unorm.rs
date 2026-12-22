@@ -4,6 +4,21 @@ use super::packed::{read8, read16, write8, write16};
 pub(crate) const MAX16: u32 = u16::MAX as u32;
 pub(crate) const MAX24: u32 = 0x00ff_ffff;
 
+// D3D11.3 section 19.5.9 requires UNORM16 precision through filtering.
+// Expand each endpoint exactly before interpolating. Each decoded word
+// holds the red code in its low half and zero in its green half.
+pub(super) fn bc4(bytes: [u8; 8]) -> [u32; 16] {
+    let a = u32::from(bytes[0]) * 257;
+    let b = u32::from(bytes[1]) * 257;
+    let mut table = [a, b, 0, 0, 0, 0, 0, MAX16];
+    let d = if a > b { 7 } else { 5 };
+    for i in 1..d {
+        table[1 + i as usize] = ((d - i) * a + i * b + d / 2) / d;
+    }
+    let indices = u64::from_le_bytes(bytes) >> 16;
+    core::array::from_fn(|i| table[((indices >> (3 * i)) & 7) as usize])
+}
+
 // Use the same conversion for clears, raster depth and comparison samples.
 // With 24 bits in each input significand, f64 preserves the full product.
 pub(crate) fn quantize(z: f32, max: u32) -> u32 {
@@ -151,6 +166,22 @@ pub(super) fn resolve16(src: &[u32], dst: &mut [u32], samples: usize) {
 mod tests {
     use super::super::subresource::{reduce, resolve};
     use super::*;
+
+    #[test]
+    fn bc4_decodes_all_selectors_before_filtering() {
+        for (a, b, codes) in [
+            (255, 0, [65535, 0, 56173, 46811, 37449, 28086, 18724, 9362]),
+            (10, 254, [2570, 65278, 15112, 27653, 40195, 52736, 0, 65535]),
+            (77, 77, [19789, 19789, 19789, 19789, 19789, 19789, 0, 65535]),
+        ] {
+            let block = bc4([a, b, 0x88, 0xc6, 0xfa, 0x77, 0x39, 0x05]);
+            assert_eq!(block[..8], codes);
+            for i in 0..8 {
+                let red = codes[i] as f32 / MAX16 as f32;
+                assert_eq!(unpack_rg16(block[15 - i]), [red, 0., 0., 1.]);
+            }
+        }
+    }
 
     #[test]
     fn a8_round_trips_every_code_in_alpha_and_ignores_rgb() {

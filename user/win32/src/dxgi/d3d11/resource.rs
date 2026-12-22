@@ -45,6 +45,8 @@ pub(super) const R16_UNORM: u32 = 56;
 const R8_TYPELESS: u32 = 60;
 pub(super) const R8_UNORM: u32 = 61;
 pub(super) const A8_UNORM: u32 = 65;
+const BC4_TYPELESS: u32 = 79;
+pub(super) const BC4_UNORM: u32 = 80;
 const WRITE: u32 = 0x10000;
 const READ: u32 = 0x20000;
 const DEFAULT: u32 = 0;
@@ -117,7 +119,7 @@ impl TextureDesc {
     }
 
     // Views and CPU transfers must agree on the size of one sample.
-    // Compressed textures use this for their decoded RGBA8 copy only.
+    // Compressed textures use this for the decoded word per texel only.
     fn sample_bytes(self) -> u32 {
         match linear_format(self.format) {
             A8_UNORM | R8_UNORM => 1,

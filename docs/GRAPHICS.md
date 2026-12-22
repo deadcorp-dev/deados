@@ -172,7 +172,9 @@ Gen6 tiles.
    cover odd byte pitches, channel masks and independent color averages.
    The [A8_UNORM checks](audits/d3d11.md#a8-unorm-color-targets)
    cover alpha-only stores, shader reads, blending and multisample resolve.
-   Add BC4_UNORM compressed textures and shader reads next.
+   The [BC4_UNORM checks](audits/d3d11.md#bc4-unorm-textures) cover
+   single-channel texture compression and 16-bit filtering precision.
+   Add BC5_UNORM textures with independent red and green blocks next.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)
