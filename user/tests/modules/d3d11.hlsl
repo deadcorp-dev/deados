@@ -1960,6 +1960,13 @@ Varyings r8Vertex(uint id : SV_VertexID) {
     return o;
 }
 
+// Put the same ramp in alpha, with nonzero RGB to expose wrong-lane writes.
+Varyings a8Vertex(uint id : SV_VertexID) {
+    Varyings o=r8Vertex(id);
+    o.color=o.color.yzwx;
+    return o;
+}
+
 // Preserve increments smaller than a single UNORM8 step on two viewport sizes.
 Varyings r16Vertex(uint id : SV_VertexID) {
     float2 uv=float2(id&1,id>>1);

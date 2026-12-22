@@ -5,12 +5,22 @@ struct Format {
     UINT channels;
     const char *prefix, *tenPrefix;
 
-    bool byteChannels() const { return type==DXGI_FORMAT_R8_UNORM || type==DXGI_FORMAT_R8G8_UNORM; }
-    const BYTE *vertex() const { return byteChannels() ? r8Vertex40_code : r16Vertex40_code; }
-    SIZE_T length() const { return byteChannels() ? sizeof(r8Vertex40_code) : sizeof(r16Vertex40_code); }
+    bool alphaOnly() const { return type==DXGI_FORMAT_A8_UNORM; }
+    bool byteChannels() const {
+        return alphaOnly() || type==DXGI_FORMAT_R8_UNORM || type==DXGI_FORMAT_R8G8_UNORM;
+    }
+    const BYTE *vertex() const {
+        if (alphaOnly()) return a8Vertex40_code;
+        return byteChannels() ? r8Vertex40_code : r16Vertex40_code;
+    }
+    SIZE_T length() const {
+        if (alphaOnly()) return sizeof(a8Vertex40_code);
+        return byteChannels() ? sizeof(r8Vertex40_code) : sizeof(r16Vertex40_code);
+    }
 };
 
 static constexpr Format formats[]={
+    {DXGI_FORMAT_A8_UNORM,DXGI_FORMAT_A8_UNORM,DXGI_FORMAT_UNKNOWN,1,"a8_","ten_a8_"},
     {DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R8_TYPELESS,DXGI_FORMAT_UNKNOWN,1,"r8_","ten_r8_"},
     {DXGI_FORMAT_R8G8_UNORM,DXGI_FORMAT_R8G8_TYPELESS,DXGI_FORMAT_UNKNOWN,2,"rg8_","ten_rg8_"},
     {DXGI_FORMAT_R16_UNORM,DXGI_FORMAT_R16_TYPELESS,DXGI_FORMAT_R16_FLOAT,1,"r16_","ten_r16_"},
@@ -20,6 +30,7 @@ static constexpr Format formats[]={
      4,"rgba16unorm_","ten_rgba16unorm_"}
 };
 
+// Expected codes follow storage order. A8 stores alpha in the first byte.
 struct Codes { UINT lane[4]; };
 
 static Codes odd8(UINT x,UINT y) {
@@ -133,15 +144,21 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
     bool ok=check("storage",d->CreateTexture2D(&t,nullptr,&image)==S_OK && image);
     if (ok) {
         D3D11_RENDER_TARGET_VIEW_DESC v={DXGI_FORMAT_D16_UNORM,D3D11_RTV_DIMENSION_TEXTURE2D};
-        check("invalid_views",d->CreateRenderTargetView(image,nullptr,nullptr)==E_INVALIDARG &&
-              d->CreateRenderTargetView(image,&v,nullptr)==E_INVALIDARG);
+        if (f.alphaOnly()) {
+            v.Format=DXGI_FORMAT_R8_UNORM;
+            check("invalid_views",d->CreateRenderTargetView(image,&v,nullptr)==E_INVALIDARG);
+        } else {
+            check("invalid_views",d->CreateRenderTargetView(image,nullptr,nullptr)==E_INVALIDARG &&
+                  d->CreateRenderTargetView(image,&v,nullptr)==E_INVALIDARG);
+        }
         v.Format=format;
         D3D11_SHADER_RESOURCE_VIEW_DESC s={format,D3D11_SRV_DIMENSION_TEXTURE2D};
         s.Texture2D.MipLevels=1;
         ok &= check("views",d->CreateRenderTargetView(image,&v,&rt)==S_OK && rt &&
                     d->CreateShaderResourceView(image,&s,&srv)==S_OK && srv);
         if (f.byteChannels()) {
-            s.Format=f.channels==2 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_A8_UNORM;
+            s.Format=f.alphaOnly() ? DXGI_FORMAT_R8_UNORM :
+                     f.channels==2 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_A8_UNORM;
             check("other_family",d->CreateShaderResourceView(image,&s,nullptr)==E_INVALIDARG);
         }
         if (!f.byteChannels() && f.channels>1) {
@@ -245,7 +262,10 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         }
         const float half[]={.5f,2,-1,.25f};
         c->ClearRenderTargetView(rt,half);
-        verify("clear",image,0,5,3,[&](UINT,UINT) { return f.byteChannels() ? Codes{128,255} : Codes{32768,65535,0,16384}; });
+        verify("clear",image,0,5,3,[&](UINT,UINT) {
+            if (f.alphaOnly()) return Codes{64};
+            return f.byteChannels() ? Codes{128,255} : Codes{32768,65535,0,16384};
+        });
         draw(rt,ps);
         verify("pixels",image,0,5,3,odd);
         c->PSSetShaderResources(0,1,&srv);
@@ -270,6 +290,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
                 bool mapped=c->Map(copy,0,D3D11_MAP_READ,0,&map)==S_OK;
                 check("defaults",mapped && pixels16(map,5,3,4,[&](UINT x,UINT y) {
                     auto p=odd(x,y);
+                    if (f.alphaOnly()) return Codes{0,0,0,p.lane[0]*257};
                     if (f.byteChannels()) return Codes{p.lane[0]*257,f.channels==2 ? p.lane[1]*257 : 0,0,65535};
                     return Codes{p.lane[0],p.lane[1],0,65535};
                 }));
@@ -306,17 +327,27 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
             draw(rt,ps);
             c->OMSetBlendState(nullptr,nullptr,~0u);
         };
-        blend("mask",D3D11_COLOR_WRITE_ENABLE_ALPHA);
+        const BYTE rgb=D3D11_COLOR_WRITE_ENABLE_RED|D3D11_COLOR_WRITE_ENABLE_GREEN|D3D11_COLOR_WRITE_ENABLE_BLUE;
+        blend("mask",f.alphaOnly() ? rgb : D3D11_COLOR_WRITE_ENABLE_ALPHA);
         verify("masked",image,0,5,3,[&](UINT x,UINT y) {
             auto p=odd(x,y);
             p.lane[3]=65535;
             return p;
         });
-        blend("add",D3D11_COLOR_WRITE_ENABLE_RED|(f.channels==4 ? D3D11_COLOR_WRITE_ENABLE_BLUE : 0));
+        const BYTE colors=D3D11_COLOR_WRITE_ENABLE_RED|(f.channels==4 ? D3D11_COLOR_WRITE_ENABLE_BLUE : 0);
+        blend("add",f.alphaOnly() ? D3D11_COLOR_WRITE_ENABLE_ALPHA : colors);
         verify("blended",image,0,5,3,[&](UINT x,UINT y) {
             auto p=odd(x,y);
+            if (f.alphaOnly()) return Codes{2*p.lane[0]};
             return Codes{3*p.lane[0]/2,p.lane[1],65535,65535};
         });
+        if (f.alphaOnly()) {
+            blend("add_again",D3D11_COLOR_WRITE_ENABLE_ALPHA);
+            verify("saturate",image,0,5,3,[&](UINT x,UINT y) {
+                UINT a=3*odd(x,y).lane[0];
+                return Codes{a>255 ? 255u : a};
+            });
+        }
         if (f.channels==2) {
             blend("green",D3D11_COLOR_WRITE_ENABLE_GREEN);
             verify("green_blended",image,0,5,3,[&](UINT x,UINT y) {
@@ -340,6 +371,10 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         const float maxCode=f.byteChannels() ? 255.f : 65535.f;
         float clear[4];
         for (UINT i=0;i<4;++i) clear[i]=cleared.lane[i]/maxCode;
+        if (f.alphaOnly()) {
+            clear[3]=clear[0];
+            clear[0]=0;
+        }
         c->ClearRenderTargetView(ms,clear);
         c->OMSetBlendState(nullptr,nullptr,5);
         draw(ms,ps);
@@ -350,8 +385,9 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         };
         verify("resolve",image,0,5,3,resolved);
         if (format!=DXGI_FORMAT_R16_UNORM) {
-            const char *name=f.byteChannels() ? (f.channels==2 ? "rg8_ms_view" : "r8_ms_view")
-                                              : (f.channels==2 ? "rg16unorm_ms_view" : "rgba16unorm_ms_view");
+            const char *name=f.alphaOnly() ? "a8_ms_view" :
+                f.byteChannels() ? (f.channels==2 ? "rg8_ms_view" : "r8_ms_view")
+                                 : (f.channels==2 ? "rg16unorm_ms_view" : "rgba16unorm_ms_view");
             msaa::maskedSamples(d,c,multi,name,[&](ID3D11PixelShader *fetch,bool drawn) {
                 draw(rt,fetch);
                 verify(drawn ? "ms_drawn" : "ms_clear",image,0,5,3,[&](UINT,UINT) {
@@ -360,7 +396,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
             });
         }
         if (f.byteChannels()) {
-            // At 2x, R8 leaves a partial word and R8G8 fills the last word.
+            // At 2x, A8 and R8 leave a partial word and R8G8 fills the last word.
             ID3D11Texture2D *pair=nullptr;
             ID3D11RenderTargetView *target=nullptr;
             md.SampleDesc.Count=2;

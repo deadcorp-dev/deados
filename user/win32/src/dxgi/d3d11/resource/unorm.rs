@@ -75,6 +75,14 @@ pub(super) fn average_rgba16(samples: &[[u32; 2]]) -> [u32; 2] {
     join(sum.map(|total| mean(total, samples.len() as u32)))
 }
 
+pub(super) fn pack_a8([_, _, _, alpha]: [f32; 4]) -> u32 {
+    quantize(alpha, 255)
+}
+
+pub(crate) fn unpack_a8(alpha: u8) -> [f32; 4] {
+    [0., 0., 0., f32::from(alpha) / 255.]
+}
+
 pub(super) fn pack_rg8(red: f32, green: f32) -> u32 {
     quantize(red, 255) | (quantize(green, 255) << 8)
 }
@@ -88,7 +96,7 @@ pub(crate) fn unpack_rg8(pixel: u32) -> [f32; 4] {
     ]
 }
 
-// R8 and R8G8 pack consecutive channels into bytes. Average one channel
+// A8, R8 and R8G8 pack consecutive channels into bytes. Average one channel
 // at a time so carries and rounding cannot cross the component boundary.
 pub(super) fn reduce8<const CHANNELS: usize>(size: [usize; 2], src: &[u32], dst: &mut [u32]) {
     super::subresource::mip_taps(size, |i, taps| {
@@ -108,7 +116,7 @@ pub(super) fn resolve8<const CHANNELS: usize>(
     samples: usize,
     pixels: usize,
 ) {
-    // At 2x MSAA an R8 word contains two pixels. For an odd pixel count
+    // At 2x MSAA an A8 or R8 word contains two pixels. For an odd pixel count
     // its high half is padding and must not generate a destination byte.
     for i in 0..pixels {
         for channel in 0..CHANNELS {
@@ -143,6 +151,20 @@ pub(super) fn resolve16(src: &[u32], dst: &mut [u32], samples: usize) {
 mod tests {
     use super::super::subresource::{reduce, resolve};
     use super::*;
+
+    #[test]
+    fn a8_round_trips_every_code_in_alpha_and_ignores_rgb() {
+        assert_eq!(unpack_a8(0), [0.; 4]);
+        assert_eq!(unpack_a8(255), [0., 0., 0., 1.]);
+        for code in 0..=u8::MAX {
+            let [r, g, b, a] = unpack_a8(code);
+            assert_eq!([r, g, b], [0.; 3]);
+            assert_eq!(pack_a8([1. - a, 0.25, 0.5, a]), u32::from(code));
+        }
+        assert_eq!(pack_a8([1., 1., 1., -1.]), 0);
+        assert_eq!(pack_a8([0., 0., 0., 0.5]), 128);
+        assert_eq!(pack_a8([0., 0., 0., 2.]), 255);
+    }
 
     #[test]
     fn rg8_round_trips_every_pair_and_supplies_missing_components() {

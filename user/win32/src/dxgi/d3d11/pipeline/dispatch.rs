@@ -273,10 +273,7 @@ unsafe fn run(
                 return [0.; 4];
             };
             if let program::TextureRead::Load(at) = query
-                // Block fetch requires whole words and returns a zero word
-                // for an invalid address, before typed view decoding.
-                && Rgba16::view(source.desc.format).is_none()
-                && !implicit_alpha(source.desc.format)
+                && word_fetch(source.desc.format)
                 && let Some(pixel) = blocks[slot].read(device, &mut remaining, source, at)
             {
                 return fragment::unpack(pixel, source.desc.format);

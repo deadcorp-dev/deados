@@ -126,6 +126,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
                     | R16_FLOAT
                     | R16_UNORM
                     | R8_UNORM
+                    | A8_UNORM
                     | RG8_UNORM
                     | RG16_FLOAT
                     | RG16_UNORM
@@ -164,7 +165,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
             unorm::resolve16(source, target, from.samples as usize);
             return;
         }
-        if format == R8_UNORM {
+        if matches!(format, A8_UNORM | R8_UNORM) {
             unorm::resolve8::<1>(source, target, from.samples as usize, to.sample_count());
             return;
         }

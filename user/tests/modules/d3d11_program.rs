@@ -242,6 +242,7 @@ const RGB_UV: &[u8] = include_bytes!(env!("DEADOS_RGB_UV"));
 const RGB_SAMPLE: &[u8] = include_bytes!(env!("DEADOS_RGB_SAMPLE"));
 const RGB_READ: &[u8] = include_bytes!(env!("DEADOS_RGB_READ"));
 const R8_VERTEX: &[u8] = include_bytes!(env!("DEADOS_R8_VERTEX"));
+const A8_VERTEX: &[u8] = include_bytes!(env!("DEADOS_A8_VERTEX"));
 const R16_VERTEX: &[u8] = include_bytes!(env!("DEADOS_R16_VERTEX"));
 const TR_COMPUTE: &[u8] = include_bytes!(env!("DEADOS_TR_COMPUTE"));
 const FRACTIONS: &[u8] = include_bytes!(env!("DEADOS_FRACTIONS"));
@@ -737,6 +738,19 @@ fn r8_strip_links_and_preserves_both_ramps_and_source_alpha() {
         assert_eq!(unorm::quantize(color[0], 255), code);
         assert_eq!(unorm::quantize(color[1], 255), [126, 46, 174, 94][id]);
         assert_eq!(color[3], 0.5);
+    }
+}
+
+#[test]
+fn alpha_strip_places_the_ramp_in_the_fourth_component() {
+    let vs = Program::parse_for_level(A8_VERTEX, 1, 0xa000).unwrap();
+    let ps = Program::parse_for_level(R32_COLOR, 0, 0xa000).unwrap();
+    assert!(ps.inputs.links(&vs.outputs, false));
+    for (id, alpha) in [8, 48, 80, 120].into_iter().enumerate() {
+        let vertex = vs.run(&vs.vertex_inputs(id as u32, 0), &ZERO);
+        let color = ps.run(&vertex, &ZERO)[0];
+        assert_eq!(unorm::quantize(color[3], 255), alpha);
+        assert_ne!(color[0], color[3]);
     }
 }
 

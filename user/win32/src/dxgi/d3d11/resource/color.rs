@@ -1,7 +1,7 @@
 //! DXGI texture families with byte-identical typed views. Resource copies
 //! preserve the stored bits. Only a typed view selects the transfer function.
 use super::{
-    BGRA, D16, D24S8, D32, R8_TYPELESS, R8_UNORM, R16_FLOAT, R16_TYPELESS, R16_UNORM,
+    A8_UNORM, BGRA, D16, D24S8, D32, R8_TYPELESS, R8_UNORM, R16_FLOAT, R16_TYPELESS, R16_UNORM,
     R24_UNORM_X8_TYPELESS, R24G8_TYPELESS, R32_FLOAT, R32_TYPELESS, RG8_TYPELESS, RG8_UNORM,
     RG11B10_FLOAT, RG16_FLOAT, RG16_TYPELESS, RG16_UNORM, RGB10A2, RGB10A2_TYPELESS, RGBA16_FLOAT,
     RGBA16_TYPELESS, RGBA16_UNORM, float, unorm,
@@ -55,7 +55,14 @@ pub(super) fn renderable(format: u32) -> bool {
     depth_format(family)
         || matches!(
             family,
-            28 | R8_UNORM | RG8_UNORM | RG16_FLOAT | RGBA16_FLOAT | RGB10A2 | RG11B10_FLOAT | BGRA
+            28 | A8_UNORM
+                | R8_UNORM
+                | RG8_UNORM
+                | RG16_FLOAT
+                | RGBA16_FLOAT
+                | RGB10A2
+                | RG11B10_FLOAT
+                | BGRA
         )
 }
 
@@ -66,14 +73,15 @@ pub(in crate::dxgi::d3d11) fn two_byte_color(format: u32) -> bool {
 pub(super) fn scalar_view(format: u32) -> bool {
     matches!(
         format,
-        R8_UNORM | R16_FLOAT | R16_UNORM | R32_FLOAT | R24_UNORM_X8_TYPELESS
+        A8_UNORM | R8_UNORM | R16_FLOAT | R16_UNORM | R32_FLOAT | R24_UNORM_X8_TYPELESS
     )
 }
 
-// An out-of-bounds load must return all zeros. These formats would
-// synthesize an alpha of one when decoding a zero word.
-pub(in crate::dxgi::d3d11) fn implicit_alpha(format: u32) -> bool {
-    scalar_view(format) || matches!(format, RG8_UNORM | RG16_FLOAT | RG16_UNORM | RG11B10_FLOAT)
+// A block fetch assumes one word per texel and represents an invalid
+// address with a zero word. That word must decode to zero in all lanes.
+// Compressed shader inputs already have a decoded RGBA8 copy.
+pub(in crate::dxgi::d3d11) fn word_fetch(format: u32) -> bool {
+    matches!(linear_format(format), 28 | BGRA | RGB10A2 | 71 | 74 | 77)
 }
 
 // Only these typed shader views support comparison reads.

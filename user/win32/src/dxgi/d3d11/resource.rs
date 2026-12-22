@@ -44,6 +44,7 @@ pub(super) const D16: u32 = 55;
 pub(super) const R16_UNORM: u32 = 56;
 const R8_TYPELESS: u32 = 60;
 pub(super) const R8_UNORM: u32 = 61;
+pub(super) const A8_UNORM: u32 = 65;
 const WRITE: u32 = 0x10000;
 const READ: u32 = 0x20000;
 const DEFAULT: u32 = 0;
@@ -119,7 +120,7 @@ impl TextureDesc {
     // Compressed textures use this for their decoded RGBA8 copy only.
     fn sample_bytes(self) -> u32 {
         match linear_format(self.format) {
-            R8_UNORM => 1,
+            A8_UNORM | R8_UNORM => 1,
             D16 | RG8_UNORM => 2,
             RGBA16_FLOAT => 8,
             _ => 4,

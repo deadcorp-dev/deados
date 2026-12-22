@@ -11,6 +11,7 @@ pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
         R16_FLOAT => return [vertex::half(pixel as u16), 0., 0., 1.],
         R16_UNORM => return [pixel as f32 / unorm::MAX16 as f32, 0., 0., 1.],
         R8_UNORM => return [pixel as f32 / 255., 0., 0., 1.],
+        A8_UNORM => return unorm::unpack_a8(pixel as u8),
         RG8_UNORM => return unorm::unpack_rg8(pixel),
         RGB10A2 => return vertex::rgb10_unorm(pixel),
         RG11B10_FLOAT => return vertex::rg11b10_float(pixel),
@@ -41,7 +42,7 @@ pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
 fn read_word(words: &[u32], index: usize, format: u32) -> u32 {
     if two_byte_color(format) {
         packed::read16(words, index)
-    } else if format == R8_UNORM {
+    } else if matches!(format, A8_UNORM | R8_UNORM) {
         packed::read8(words, index)
     } else {
         words[index]
@@ -153,8 +154,7 @@ pub(super) fn texture_tile(
 ) -> Option<deados_softgl::Shaded> {
     let d = source.desc;
     // The tile path transports RGBA8 and would round higher precision inputs.
-    if implicit_alpha(d.format)
-        || Rgba16::view(d.format).is_some()
+    if !word_fetch(d.format)
         || d.format == RGB10A2
         || source.stride != 0
         || sampler.address[..2].contains(&4)
@@ -424,7 +424,7 @@ pub(super) fn write_color(
         words.as_chunks_mut::<2>().0[index] = view.pack(color);
     } else if two_byte_color(format) {
         packed::write16(words, index, pack(color, format) as u16);
-    } else if format == R8_UNORM {
+    } else if matches!(format, A8_UNORM | R8_UNORM) {
         packed::write8(words, index, pack(color, format) as u8);
     } else {
         words[index] = pack(color, format);
