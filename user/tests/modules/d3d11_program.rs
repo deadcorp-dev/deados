@@ -2010,6 +2010,7 @@ fn sample_uses_uv_and_mul() {
     cb[0] = [1., 0.5, 0.25, 1.];
     let result = p.run_quad(&[input; 4], &cb, |slot, read| {
         let TextureRead::Sample {
+            face: 0,
             reference: None,
             slice: 0.,
             sampler,
@@ -2063,6 +2064,7 @@ fn independent_pixel_samples() {
         &constants,
         |slot, read| {
             let TextureRead::Sample {
+                face: 0,
                 reference: None,
                 slice: 0.,
                 sampler,
@@ -2179,6 +2181,7 @@ fn computed_coordinates_use_the_current_instruction_inputs() {
         let shader = Program::parse(blob, 0).unwrap();
         let out = shader.run_quad(&input, &cb, |slot, read| {
             let TextureRead::Sample {
+                face: 0,
                 reference: None,
                 slice: 0.,
                 sampler,
@@ -2227,6 +2230,7 @@ fn explicit_gradients_are_separate_from_the_sample_address() {
     let shader = Program::parse(DIRECTED, 0).unwrap();
     let out = shader.run_quad(&input, &cb, |slot, read| {
         let TextureRead::Sample {
+            face: 0,
             reference: None,
             slice: 0.,
             sampler,
@@ -2294,6 +2298,7 @@ fn bias_is_per_pixel_and_does_not_change_gradients() {
     });
     let out = shader.run_quad(&input, &cb, |slot, read| {
         let TextureRead::Sample {
+            face: 0,
             reference: None,
             slice: 0.,
             sampler,
@@ -3522,6 +3527,7 @@ fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
                 (
                     127,
                     TextureRead::Sample {
+                        face: 0,
                         sampler: 15,
                         reference: None,
                         uv: [1.25, 0.25],
@@ -3533,6 +3539,7 @@ fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
                 (
                     6,
                     TextureRead::Sample {
+                        face: 0,
                         sampler: 2,
                         reference: Some(0.125),
                         uv: [0.25, 0.25],
@@ -5880,6 +5887,7 @@ fn vertex_samples_named_texture_and_sampler_with_explicit_lod() {
         let input = shader.vertex_inputs(5, id);
         let out = shader.run_vertex(&input, &constants, &[], |slot, read| {
             let program::TextureRead::Sample {
+                face: 0,
                 reference: None,
                 slice: 0.,
                 sampler,
@@ -6842,7 +6850,7 @@ fn cube_graphics_declarations_and_direction_gradients() {
         let calls = core::cell::Cell::new(0);
         ps.run_quad(&quad, &ZERO, |slot, read| {
             let TextureRead::Sample {
-                slice,
+                face,
                 uv,
                 lod: Lod::Gradients { dx, dy, bias },
                 ..
@@ -6852,14 +6860,11 @@ fn cube_graphics_declarations_and_direction_gradients() {
             };
             assert_eq!((slot, bias), (2, 0.));
             if index == 1 {
-                assert_eq!(
-                    (slice, uv, dx, dy),
-                    (0., [0.75, 0.25], [0.5, 0.], [0., 0.5])
-                );
+                assert_eq!((face, uv, dx, dy), (0, [0.75, 0.25], [0.5, 0.], [0., 0.5]));
             } else {
                 // All four corners tie on Z. Each lane projects the same
                 // differences onto its own face before selecting a mip.
-                assert_eq!(slice, if calls.get() % 2 == 0 { 4. } else { 5. });
+                assert_eq!(face, if calls.get() % 2 == 0 { 4 } else { 5 });
                 assert_eq!(dy, [0., 1.]);
                 assert_eq!(dx[0], 1.);
             }
@@ -6868,6 +6873,156 @@ fn cube_graphics_declarations_and_direction_gradients() {
         });
         assert_eq!(calls.get(), 4);
     }
+}
+
+#[test]
+fn cube_array_ranges_count_complete_cubes_from_any_face() {
+    for total in [6, 11, 12, 17, 18, 510, 512] {
+        for first in 0..=total {
+            let available = (total - first) / 6;
+            let range = |count| subresource::cube_faces([first, count], total);
+            assert_eq!(
+                range(u32::MAX),
+                (available > 0).then_some([first, available * 6])
+            );
+            for count in [0, 1, 2, available, available + 1, u32::MAX - 1] {
+                let expected = (1..=available).contains(&count).then(|| [first, count * 6]);
+                assert_eq!(range(count), expected);
+            }
+        }
+        assert_eq!(subresource::cube_faces([u32::MAX, 1], total), None);
+    }
+}
+
+#[test]
+fn cube_array_filters_never_cross_into_another_cube() {
+    for cube in [0, 1, 2, 84] {
+        for side in 0..6 {
+            for u in [0., 0.125, 0.5, 0.875, 1.] {
+                for v in [0., 0.125, 0.5, 0.875, 1.] {
+                    for size in [1, 4, 7] {
+                        let sample = |group| {
+                            program::cube::filter(
+                                group * 6 + side,
+                                size,
+                                [u, v],
+                                true,
+                                |slice, at| {
+                                    assert_eq!(slice / 6, group);
+                                    assert!(at < (size * size) as usize);
+                                    [(slice % 6) as f32, at as f32, 0., 1.]
+                                },
+                            )
+                        };
+                        assert_eq!(sample(cube), sample(0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cube_array_shader_uses_w_but_only_differentiates_xyz() {
+    let auto = include_bytes!(env!("DEADOS_CUBE_ARRAY_AUTO"));
+    for code in [
+        auto.as_slice(),
+        include_bytes!(env!("DEADOS_CUBE_ARRAY_LEVEL")).as_slice(),
+        include_bytes!(env!("DEADOS_CUBE_ARRAY_GRAD")).as_slice(),
+    ] {
+        assert!(Program::parse_for_level(code, 0, 0xa000).is_none());
+        let ps = Program::parse_for_level(code, 0, 0xa100).unwrap();
+        assert!(ps.accepts_texture(2, TextureKind::CubeArray, 1));
+        for other in [TextureKind::Cube, TextureKind::Array, TextureKind::Flat] {
+            assert!(!ps.accepts_texture(2, other, 1));
+        }
+    }
+    // Redirect the array-index write to X, leaving W undefined.
+    let bad = change_word(auto, &[0x09000032, 0x100082, 0], 1, 0x100012);
+    assert!(Program::parse(&bad, 0).is_none());
+    let single = change_word(&bad, &[0x04005058, 0x107000, 2], 0, 0x04003058);
+    assert!(Program::parse(&single, 0).is_some());
+    let old = change_word(
+        include_bytes!(env!("DEADOS_CUBE_GRAD")),
+        &[0x04003058, 0x107000, 2],
+        0,
+        0x04005058,
+    );
+    assert!(Program::parse(&old, 0).is_none());
+
+    let ps = Program::parse(auto, 0).unwrap();
+    let input = [0, 1, 2, 3].map(|i| {
+        let mut r = ZERO;
+        let x = (i % 2) as f32 + 0.5;
+        let y = (i / 2) as f32 + 0.5;
+        r[0] = [x, y, 0., 1.];
+        r[1] = [x * 0.5, y * 0.5, 0., 1.];
+        r
+    });
+    let out = ps.run_quad(&input, &ZERO, |_, op| {
+        let TextureRead::Sample {
+            face,
+            slice,
+            uv,
+            lod: Lod::Gradients { dx, dy, .. },
+            ..
+        } = op
+        else {
+            panic!()
+        };
+        assert_eq!((face, dx, dy), (0, [0.25, 0.], [0., 0.25]));
+        [slice, uv[0], uv[1], 1.]
+    });
+    for (i, pixel) in out.iter().enumerate() {
+        let (x, y) = ((i % 2) as f32, (i / 2) as f32);
+        assert_eq!(pixel[0], [2. * x, 0.375 + 0.25 * x, 0.375 + 0.25 * y, 1.]);
+    }
+}
+
+#[test]
+fn cube_array_compute_shader_keeps_face_and_cube_separate() {
+    let blob = include_bytes!(env!("DEADOS_CUBE_ARRAY_READ"));
+    assert!(Compute::parse_for_level(blob, 0xa000).is_err());
+    let old = change_word(
+        include_bytes!(env!("DEADOS_CUBE_READ")),
+        &[0x04003058, 0x107000, 2],
+        0,
+        0x04005058,
+    );
+    assert!(Compute::parse(&old).is_err());
+    let cs = Compute::parse(blob).unwrap();
+    assert_eq!(cs.textures[2], Some(TextureKind::CubeArray));
+    let mut result = [0; 12];
+    cs.dispatch_images(
+        [1, 1],
+        &[],
+        [&[]; program::INPUTS],
+        &mut result,
+        |slot, op| {
+            assert_eq!(slot, 2);
+            match op {
+                TextureRead::Dimensions(1) => [2., 2., 2., 3.],
+                TextureRead::Sample {
+                    face: 5,
+                    slice: 0.,
+                    lod: Lod::Explicit(1.),
+                    ..
+                } => [1.; 4],
+                TextureRead::Sample {
+                    face: 0,
+                    slice: 1.,
+                    lod: Lod::Gradients { dx, dy, .. },
+                    ..
+                } => {
+                    assert_eq!((dx, dy), ([0.5, 0.], [0., 0.5]));
+                    [0., 1., 0., 1.]
+                }
+                _ => panic!(),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(result, [2, 2, 2, 3, 255, 255, 255, 255, 0, 255, 0, 255]);
 }
 
 #[test]
@@ -6907,23 +7062,20 @@ fn cube_compute_dimensions_and_gradients() {
                 TextureRead::Dimensions(1) => [2., 2., 0., 3.],
                 TextureRead::Sample {
                     uv,
-                    slice,
+                    face,
                     lod: Lod::Explicit(level),
                     ..
                 } => {
-                    assert_eq!((uv, slice, level), ([0.75, 0.75], 5., 1.));
+                    assert_eq!((uv, face, level), ([0.75, 0.75], 5, 1.));
                     [1.; 4]
                 }
                 TextureRead::Sample {
                     uv,
-                    slice,
+                    face,
                     lod: Lod::Gradients { dx, dy, .. },
                     ..
                 } => {
-                    assert_eq!(
-                        (slice, uv, dx, dy),
-                        (0., [0.75, 0.25], [0.5, 0.], [0., 0.5])
-                    );
+                    assert_eq!((face, uv, dx, dy), (0, [0.75, 0.25], [0.5, 0.], [0., 0.5]));
                     [0., 1., 0., 1.]
                 }
                 _ => panic!(),
@@ -6968,6 +7120,7 @@ fn compute_texture_instructions() {
                 (
                     127,
                     TextureRead::Sample {
+                        face: 0,
                         reference: None,
                         sampler: 15,
                         uv,
@@ -6982,6 +7135,7 @@ fn compute_texture_instructions() {
                 (
                     127,
                     TextureRead::Sample {
+                        face: 0,
                         reference: None,
                         sampler: 15,
                         uv,

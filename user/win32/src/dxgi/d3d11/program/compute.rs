@@ -217,6 +217,7 @@ impl Declarations {
                 let kind = match dimension {
                     3 => TextureKind::Flat,
                     6 => TextureKind::Cube,
+                    10 => TextureKind::CubeArray,
                     8 => TextureKind::Array,
                     _ => return None,
                 };
@@ -321,7 +322,7 @@ impl Declarations {
     }
 
     fn texture(&self, p: &Compute, step: &mut Step, args: &mut Tokens) -> Option<()> {
-        // The resource follows the address. Recheck Z for arrays and cubes.
+        // Recheck the full address after the view dimension is known.
         let mut address = Tokens(args.0);
         let (mask, kind) = match step.opcode {
             45 => (0xb, SourceKind::Bits),
@@ -337,7 +338,13 @@ impl Declarations {
         step.slot = args.next()? as usize;
         let texture = (*p.textures.get(step.slot)?)?;
         if texture != TextureKind::Flat && step.opcode != 61 {
-            self.operand(&mut address, p, mask | 4, false, kind)?;
+            self.operand(
+                &mut address,
+                p,
+                mask | texture.coordinate_mask(),
+                false,
+                kind,
+            )?;
         }
         if matches!(step.opcode, 72 | 73) {
             if args.next()? != 0x106000 {
@@ -352,7 +359,7 @@ impl Declarations {
                 step.args[1] = self.operand(args, p, 1, true, SourceKind::Float)?;
             } else {
                 for grad in &mut step.args[1..] {
-                    let mask = if texture == TextureKind::Cube { 7 } else { 3 };
+                    let mask = if texture.is_cube() { 7 } else { 3 };
                     *grad = self.operand(args, p, mask, false, SourceKind::Float)?;
                 }
             }
@@ -493,7 +500,7 @@ impl Compute {
     pub fn parse_for_level(blob: &[u8], level: u32) -> Result<Self, ShaderError> {
         use ShaderError::{Invalid, Memory};
         let mut error = Invalid;
-        let (inputs, outputs, mut stream, _) =
+        let (inputs, outputs, mut stream, model) =
             container(blob, 5, level, &mut error).ok_or(error)?;
         if inputs != Default::default() || outputs != Default::default() {
             return Err(Invalid);
@@ -509,10 +516,10 @@ impl Compute {
         let mut p = Self::default();
         p.steps.try_reserve_exact(capacity).map_err(|_| Memory)?;
         let mut error = Invalid;
-        p.decode(&mut stream, &mut error).ok_or(error)
+        p.decode(&mut stream, &mut error, model).ok_or(error)
     }
 
-    fn decode(self, stream: &mut Tokens, error: &mut ShaderError) -> Option<Self> {
+    fn decode(self, stream: &mut Tokens, error: &mut ShaderError, model: u32) -> Option<Self> {
         let mut p = self;
         let mut d = Declarations::default();
         let mut control = flow::Control::default();
@@ -528,6 +535,7 @@ impl Compute {
             let opcode = token & 0x7ff;
             let texel_offset = args.texel_offset(token)?;
             match (opcode, token & 0xfff800) {
+                (88, 0x5000) if model == 0x41 => {}
                 (88, 0x1800 | 0x3000 | 0x4000) | (61, 0x800 | 0x1000) => {}
                 (190, 0x1800) | (106, 0x800) | (3 | 31, 0x40000) => {}
                 (0 | 14..=17 | 25 | 26 | 47 | 50..=52 | 54..=56 | 64..=68 | 75 | 77, 0x2000) => {}
@@ -568,7 +576,7 @@ impl Compute {
                     }
                     if matches!(opcode, 45 | 72 | 73)
                         && (opcode == 45 || token >> 31 != 0)
-                        && p.textures[step.slot] == Some(TextureKind::Cube)
+                        && p.textures[step.slot]?.is_cube()
                     {
                         return None;
                     }

@@ -29,13 +29,14 @@ fn orient(face: usize, [x, y, z]: [f32; 3]) -> [f32; 3] {
 pub struct Location {
     pub uv: [f32; 2],
     pub slice: f32,
+    pub face: usize,
     projection: Option<[f32; 3]>,
 }
 
 impl Location {
     pub fn new(kind: TextureKind, read: impl Fn(usize) -> f32) -> Self {
         let (x, y) = (read(0), read(1));
-        if kind != TextureKind::Cube {
+        if !kind.is_cube() {
             return Self {
                 uv: [x, y],
                 slice: if kind == TextureKind::Array {
@@ -43,6 +44,7 @@ impl Location {
                 } else {
                     0.
                 },
+                face: 0,
                 projection: None,
             };
         }
@@ -52,7 +54,12 @@ impl Location {
         let (s, t) = (u / major, v / major);
         Self {
             uv: [0.5 * s + 0.5, 0.5 * t + 0.5],
-            slice: side as f32,
+            slice: if kind == TextureKind::CubeArray {
+                read(3)
+            } else {
+                0.
+            },
+            face: side,
             projection: Some([s, t, major]),
         }
     }
@@ -64,7 +71,7 @@ impl Location {
         };
         // Differentiate the quotient on this face even when another lane
         // of the quad selects a different face.
-        let [du, dv, dm] = orient(self.slice as usize, [x, y, read(2)]);
+        let [du, dv, dm] = orient(self.face, [x, y, read(2)]);
         [0.5 * (du - s * dm) / major, 0.5 * (dv - t * dm) / major]
     }
 }
@@ -91,12 +98,17 @@ fn adjacent(side: usize, n: i32, x: i32, y: i32) -> (usize, usize) {
 }
 
 pub fn filter(
-    side: usize,
+    slice: usize,
     size: u32,
     uv: [f32; 2],
     linear: bool,
     read: impl Fn(usize, usize) -> Vector,
 ) -> Vector {
+    // The view may start at any resource face. Rotate relative to the
+    // selected group of six within the view, even on a seam.
+    let side = slice % 6;
+    let base = slice - side;
+    let read = |face, at| read(base + face, at);
     let n = size as i32;
     if !uv.iter().all(|v| (0.0..=1.0).contains(v)) {
         return [0.; 4];
@@ -183,9 +195,9 @@ mod tests {
             for y in [-1., 1.] {
                 for z in [-1., 1.] {
                     let p = Location::new(TextureKind::Cube, |i| [x, y, z][i]);
-                    assert_eq!(p.slice, if z > 0. { 4. } else { 5. });
+                    assert_eq!(p.face, if z > 0. { 4 } else { 5 });
                     for size in [1, 3, 8] {
-                        let v = filter(p.slice as usize, size, p.uv, true, |side, at| {
+                        let v = filter(p.face, size, p.uv, true, |side, at| {
                             assert!(at < (size * size) as usize);
                             let mut rgb = [0.; 4];
                             rgb[side / 2] = if side % 2 == 0 { 3. } else { -3. };
@@ -204,11 +216,11 @@ mod tests {
             let mut d = [1., -2., 3.];
             d[side / 2] = if side % 2 == 0 { 4. } else { -4. };
             let p = Location::new(TextureKind::Cube, |i| d[i]);
-            assert_eq!(p.slice, side as f32);
+            assert_eq!(p.face, side);
             assert_eq!(p.gradient(|i| d[i] * 2.), [0.; 2]);
         }
         let p = Location::new(TextureKind::Cube, |i| [1., -1., 0.][i]);
-        assert_eq!((p.slice, p.uv), (3., [1., 0.5]));
+        assert_eq!((p.face, p.uv), (3, [1., 0.5]));
         assert_eq!(filter(3, 4, p.uv, false, |_, at| [at as f32; 4]), [11.; 4]);
         let zero = Location::new(TextureKind::Cube, |_| 0.);
         assert_eq!(filter(4, 4, zero.uv, true, |_, _| panic!()), [0.; 4]);

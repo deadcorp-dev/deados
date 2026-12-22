@@ -72,6 +72,7 @@ impl Lane {
                     reference: None,
                     uv: coord.uv,
                     slice: coord.slice,
+                    face: coord.face,
                     offset: step.texel_offset,
                     lod: if step.opcode == 72 {
                         Lod::Explicit(f32::from_bits(read(1, 0)))

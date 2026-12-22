@@ -1966,6 +1966,20 @@ float4 cubeAuto(Varyings v) : SV_Target {
     return environment.Sample(filtering, float3(1, 1 - 2*v.color.y, 1 - 2*v.color.x));
 }
 
+TextureCubeArray<float4> skies : register(t2);
+float4 cubeArrayLevel(Varyings v) : SV_Target {
+    return skies.SampleLevel(filtering, directions[uint(v.position.x)], 0);
+}
+
+float4 cubeArrayGrad(Varyings v) : SV_Target {
+    return skies.SampleGrad(filtering, float4(2, 1, -1, 1), float3(0, 0, -2), float3(0, -2, 0));
+}
+
+float4 cubeArrayAuto(Varyings v) : SV_Target {
+    // At 2x2 the direction moves by one texel while the cube index jumps by two.
+    return skies.Sample(filtering, float4(1, 0.5 - v.color.y, 0.5 - v.color.x, 2*v.position.x - 1));
+}
+
 // The two views share the same compressed bytes. Map both ranges into
 // UNORM16 so a negative value survives the render-target write.
 float4 bcSigned(Varyings v) : SV_Target {

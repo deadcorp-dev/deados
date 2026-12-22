@@ -33,6 +33,21 @@ pub(super) enum TextureKind {
     Flat,
     Array,
     Cube,
+    CubeArray,
+}
+
+impl TextureKind {
+    pub fn is_cube(self) -> bool {
+        matches!(self, Self::Cube | Self::CubeArray)
+    }
+
+    fn coordinate_mask(self) -> u8 {
+        match self {
+            Self::Flat => 3,
+            Self::Array | Self::Cube => 7,
+            Self::CubeArray => 15,
+        }
+    }
 }
 
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
@@ -202,7 +217,9 @@ pub(super) enum TextureRead {
         sampler: usize,
         reference: Option<f32>,
         uv: [f32; 2],
+        // The array index is independent of the projected cube face.
         slice: f32,
+        face: usize,
         offset: [i8; 2],
         lod: Lod,
     },
@@ -889,7 +906,7 @@ impl<'a> Tokens<'a> {
         if *count != 0 || size > CONSTANT_VECTORS {
             return None;
         }
-        // A declared size of zero means unknown length (D3D11.3 Â§22.3.3).
+        // A declared size of zero means unknown length (D3D11.3 §22.3.3).
         // Validate indices against the shader limit and reads against the binding.
         *count = if size == 0 { CONSTANT_VECTORS } else { size };
         Some(slot)
@@ -1137,12 +1154,11 @@ impl Program {
     }
 
     fn texture_kind(&self, slot: usize) -> TextureKind {
-        if self.cubes & (1u128 << slot) != 0 {
-            TextureKind::Cube
-        } else if self.is_array(slot) {
-            TextureKind::Array
-        } else {
-            TextureKind::Flat
+        match (self.cubes & (1u128 << slot) != 0, self.is_array(slot)) {
+            (false, false) => TextureKind::Flat,
+            (false, true) => TextureKind::Array,
+            (true, false) => TextureKind::Cube,
+            (true, true) => TextureKind::CubeArray,
         }
     }
 
@@ -1269,7 +1285,7 @@ impl Program {
                 && !(geometry && matches!((opcode, flags), (93, 1..=3 | 6 | 7) | (92, 1 | 3 | 5)))
                 && !matches!(
                     (opcode, flags),
-                    (106, 1) | (98, 2..=5) | (88, 1 | 3 | 6 | 8)
+                    (106, 1) | (98, 2..=5) | (88, 1 | 3 | 6 | 8 | 10)
                 )
             {
                 return None;
@@ -1332,13 +1348,17 @@ impl Program {
                         }
                         _ if returns != 0x5555 => return None,
                         3 => program.textures |= bit,
-                        6 => {
+                        6 | 8 | 10 => {
+                            if flags == 10 && model != 0x41 {
+                                return None;
+                            }
                             program.textures |= bit;
-                            program.cubes |= bit;
-                        }
-                        8 => {
-                            program.textures |= bit;
-                            program.arrays |= bit;
+                            if flags != 8 {
+                                program.cubes |= bit;
+                            }
+                            if flags != 6 {
+                                program.arrays |= bit;
+                            }
                         }
                         _ if matches!(flags & 31, 4 | 9) => {
                             let count = flags >> 5;
@@ -2112,21 +2132,22 @@ impl Program {
                             {
                                 return None;
                             }
-                            // The resource follows the address, so only now
-                            // do we know whether the third component is read.
-                            // Cube gradients also consume a third component.
-                            let bit = 1u128 << slot;
-                            if program.cubes & bit != 0 {
+                            // The declaration follows the address. Recheck
+                            // every extra coordinate now, including the W
+                            // index of a cube array. Gradients never use W.
+                            let kind = program.texture_kind(slot as usize);
+                            if kind.is_cube() {
                                 if extended {
                                     return None;
                                 }
                                 read_mask |= 4;
                             }
-                            if (program.arrays | program.cubes) & bit != 0 {
-                                let z = compute::components(4, s.swizzle);
+                            if kind != TextureKind::Flat {
+                                let used = compute::components(kind.coordinate_mask(), s.swizzle);
                                 let idx = s.index as usize;
-                                if s.kind == 0 && writes.temps[idx] & z != z
-                                    || (s.kind == 1 || s.kind >= GS_INPUT) && input[idx] & z != z
+                                if s.kind == 0 && writes.temps[idx] & used != used
+                                    || (s.kind == 1 || s.kind >= GS_INPUT)
+                                        && input[idx] & used != used
                                 {
                                     return None;
                                 }
@@ -2187,7 +2208,13 @@ impl Program {
                                 && writes.varies(instr.src[1], 1, &program.inputs)
                             || matches!(opcode, 46 | 69..=74)
                                 && program.arrays & (1u128 << instr.resource) != 0
-                                && writes.varies(instr.src[0], 4, &program.inputs));
+                                && writes.varies(
+                                    instr.src[0],
+                                    program
+                                        .texture_kind(instr.resource as usize)
+                                        .coordinate_mask(),
+                                    &program.inputs,
+                                ));
                     for (kind, r) in instr.targets() {
                         match kind {
                             Destination::Coverage => writes.coverage = true,
@@ -2960,7 +2987,7 @@ impl Program {
             // Capture both differences before overwriting a source temp.
             // A previous texture read can itself supply the coordinates.
             let gradients = if matches!(op, 69 | 70 | 74) && N == 4 {
-                let cube = self.texture_kind(instr.resource as usize) == TextureKind::Cube;
+                let cube = self.texture_kind(instr.resource as usize).is_cube();
                 [1, 2].map(|neighbor| {
                     let delta = |i| read_lane(neighbor, a, i) - read_lane(0, a, i);
                     [delta(0), delta(1), if cube { delta(2) } else { 0. }]
@@ -3018,6 +3045,7 @@ impl Program {
                                 offset: instr.offset,
                                 uv: coord.uv,
                                 slice: coord.slice,
+                                face: coord.face,
                                 lod: match op {
                                     71 => Lod::Explicit(0.),
                                     72 => Lod::Explicit(read(b, 0)),

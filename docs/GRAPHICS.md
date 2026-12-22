@@ -179,7 +179,9 @@ Gen6 tiles.
    cover negative values and switching between typed views.
    The [cube map checks](audits/d3d11.md#cube-map-textures) cover six faces,
    direction-based sampling, mip selection and filtering across seams.
-   Extend this to arrays of cube maps at feature level 10.1 next.
+   The [cube map array checks](audits/d3d11.md#cube-map-arrays) cover
+   feature level 10.1 views, cube selection and filtering within one cube.
+   Add Texture3D storage, transfers and volume sampling next.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)

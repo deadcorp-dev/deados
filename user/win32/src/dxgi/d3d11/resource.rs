@@ -235,7 +235,7 @@ impl Desc {
             back: 1,
         }
     }
-    fn validate(self, initial: Option<&Data>) -> Result<(), i32> {
+    fn validate(self, initial: Option<&Data>, feature_level: u32) -> Result<(), i32> {
         let (usage, bind, cpu) = self.access();
         match self {
             Self::Buffer(b) => {
@@ -303,11 +303,11 @@ impl Desc {
                     return Err(UNSUPPORTED);
                 }
                 if t.cube() {
-                    if t.width != t.height || t.samples != 1 || t.slices % 6 != 0 || cpu != 0 {
+                    if t.width != t.height || t.samples != 1 || t.slices < 6 || cpu != 0 {
                         return Err(ARG);
                     }
-                    if t.slices != 6 {
-                        return Err(UNSUPPORTED);
+                    if t.slices != 6 && feature_level < 0xa100 {
+                        return Err(ARG);
                     }
                 }
                 let misc = t.misc & !TEXTURE_CUBE;
@@ -467,7 +467,7 @@ unsafe fn create(d: *mut Device, desc: Desc, initial: *const Data, out: *mut *mu
         if !out.is_null() {
             out.write(ptr::null_mut());
         }
-        if let Err(hr) = desc.validate(initial.as_ref()) {
+        if let Err(hr) = desc.validate(initial.as_ref(), (*d).level) {
             return hr;
         }
         if !initial.is_null() {

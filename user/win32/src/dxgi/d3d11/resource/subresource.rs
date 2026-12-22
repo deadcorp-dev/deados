@@ -10,6 +10,14 @@ pub(super) fn slices([first, requested]: [u32; 2], total: u32) -> Option<[u32; 2
     (count > 0 && count <= remaining).then_some([first, count])
 }
 
+// First2DArrayFace is in faces and need not be a multiple of six.
+// NumCubes counts whole groups, including when -1 requests the remainder.
+pub(super) fn cube_faces([first, requested]: [u32; 2], total: u32) -> Option<[u32; 2]> {
+    let available = total.checked_sub(first)? / 6;
+    let [_, cubes] = slices([0, requested], available)?;
+    Some([first, cubes * 6])
+}
+
 // Logical region bounds are checked before this alignment test.
 pub(super) fn block_bounds([l, t, r, b]: [u32; 4], [w, h]: [u32; 2]) -> bool {
     (l | t) & 3 == 0 && (r == w || r & 3 == 0) && (b == h || b & 3 == 0)

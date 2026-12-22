@@ -1,5 +1,5 @@
 //! 2D texel access, filtering and output merger for the software draw lab.
-use super::super::program::{Lod, TextureRead, Vector, cube};
+use super::super::program::{Lod, TextureKind, TextureRead, Vector, cube};
 use super::address::{CLAMP, coordinate};
 use super::*;
 
@@ -83,10 +83,10 @@ pub(super) fn read_texture(
             // desc already describes the visible mip range. An out-of-range
             // request loses the extents but retains the view's level count.
             let levels = desc.mips as f32;
-            let layers = if source.stride == 0 || desc.cube() {
-                0.
-            } else {
-                desc.slices as f32
+            let layers = match source.kind {
+                TextureKind::Array => desc.slices as f32,
+                TextureKind::CubeArray => (desc.slices / 6) as f32,
+                _ => 0.,
             };
             if mip >= desc.mips {
                 return [0., 0., 0., levels];
@@ -111,13 +111,15 @@ pub(super) fn read_texture(
             reference,
             uv: [u, v],
             slice,
+            face,
             lod,
             offset,
         } => {
-            let slice = if source.stride == 0 {
-                0
-            } else {
-                filter::array_slice(slice, desc.slices)
+            let slice = match source.kind {
+                TextureKind::Flat => 0,
+                TextureKind::Array => filter::array_slice(slice, desc.slices),
+                TextureKind::Cube => face,
+                TextureKind::CubeArray => 6 * filter::array_slice(slice, desc.slices / 6) + face,
             };
             let t = Texture {
                 desc,
@@ -144,7 +146,7 @@ pub(super) fn read_texture(
                 bits,
                 level,
                 offset,
-                desc.cube().then_some((source, slice)),
+                source.kind.is_cube().then_some((source, slice)),
             )
         }
     }
