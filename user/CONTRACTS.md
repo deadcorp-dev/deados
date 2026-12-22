@@ -4944,7 +4944,7 @@ rasterizer state, viewports, scissor rectangles, render targets,
 clears, draws, uploads and copies.
 The resources implement their own 10.x Map, Unmap and GetDesc methods.
 Keep resources and shaders alive while bound. The 10.x interfaces
-support 2D shader-resource views, vertex, geometry and pixel samplers, depth
+support 2D, array and cube shader-resource views, vertex, geometry and pixel samplers, depth
 targets, depth/stencil state and additive blending. The 10.1 methods
 also accept extended shader-resource and blend descriptors. Unsupported
 void commands latch a failure visible through GetDeviceRemovedReason.
@@ -4984,7 +4984,7 @@ Direct3D 10, 10.1 and 11 accept BC1, BC2 and BC3 UNORM and UNORM_SRGB,
 [BC5_UNORM](../docs/audits/d3d11.md#bc5-unorm-textures) and
 [BC4_SNORM and BC5_SNORM](../docs/audits/d3d11.md#signed-bc4-and-bc5-textures) for
 single-sample shader inputs and transfers. CheckFormatSupport exposes
-the implemented 2D texture, sampling, shader load, mip and CPU access
+the implemented 2D texture, cube, sampling, shader load, mip and CPU access
 flags for these formats. It also covers RGBA8 and BGRA8 UNORM and
 UNORM_SRGB color targets, the other color targets described below,
 their typeless storage formats and the depth families. It reports BUFFER
@@ -5508,7 +5508,25 @@ and immutable shader inputs and staging transfers. Each slice contains
 a complete mip chain. Initial data, mapping, updates and region copies
 use subresource index mip + slice * resource mip count. Whole-resource
 copies require matching mip counts and array sizes. Multi-slice dynamic
-textures and cubes remain unsupported.
+textures remain unsupported.
+
+Direct3D 10, 10.1 and 11 support a single [cube map](../docs/audits/d3d11.md#cube-map-textures)
+per texture. TEXTURECUBE storage requires six square, single-sample
+faces in +X, -X, +Y, -Y, +Z, -Z order. The default shader view of a
+typed cube covers every face and mip. An explicit TextureCube view
+selects one mip range across all six faces. Texture2DArray views can
+select subsets for reading or rendering. Binding a face for output
+evicts a cube input only when their mip ranges overlap.
+
+Cube samples project a direction onto the face with the largest
+absolute component, resolving ties in Z, Y, X order. Point sampling
+stays on that face. Linear filtering reaches adjacent faces regardless
+of sampler address modes and shares the missing corner tap equally
+among the three meeting faces. Implicit and explicit gradients project
+onto the selected face before mip selection. GetDimensions reports
+the visible width, height and mip count, with zero in the array lane.
+Cube views reject LD and static texel offsets. Cube arrays remain
+unsupported.
 
 Default-usage arrays accept render-target or depth-stencil views selecting
 one mip and a contiguous range of slices. The default view of a typed
@@ -5800,12 +5818,13 @@ boundaries. Reads beyond a view or from a null input return zero. Stores
 beyond a view have no effect. Binding u0 removes every input from the
 same buffer. A conflicting input binding leaves that slot null.
 
-The same compute input slots accept Texture2D and Texture2DArray
+The same compute input slots accept Texture2D, Texture2DArray and TextureCube
 views of RGBA8, BGRA8, BC1, BC2 and BC3 UNORM or UNORM_SRGB textures
 as well as BC4 and BC5 UNORM and SNORM textures. CSSetSamplers and
 CSGetSamplers manage s0 through s15 independently of graphics bindings.
-LD, RESINFO, SAMPLE_L and SAMPLE_D use view-relative levels and
-slices. Signed texel offsets apply along X and Y.
+RESINFO, SAMPLE_L and SAMPLE_D use view-relative levels. Texture2D
+and Texture2DArray also support LD and signed X and Y texel offsets.
+Array slices are relative to the view. Cube samples take a direction.
 Out-of-range loads preserve missing component defaults. Unbound
 textures return four zeros. Explicit LOD and gradient samples use
 the graphics sampler's addressing and filtering rules. A render

@@ -107,7 +107,7 @@ impl<'a> StageInputs<'a> {
                         return None;
                     }
                     let desc = view.texture()?;
-                    if !program.accepts_texture(slot, view.is_array(), desc.samples)
+                    if !program.accepts_texture(slot, view.texture_kind(), desc.samples)
                         || program.comparison_textures & (1 << slot) != 0
                             && !depth_read(desc.format)
                     {
@@ -305,7 +305,7 @@ pub(super) unsafe fn draw(
                         return None;
                     }
                     let source = view.source()?;
-                    if !ps?.accepts_texture(slot, view.is_array(), source.desc.samples)
+                    if !ps?.accepts_texture(slot, view.texture_kind(), source.desc.samples)
                         || ps?.comparison_textures & (1 << slot) != 0
                             && !depth_read(source.desc.format)
                     {

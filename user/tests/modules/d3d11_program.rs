@@ -19,7 +19,7 @@ use program::vertex::{self, BufferKind, TypedBuffer};
 mod program;
 #[path = "../../win32/src/dxgi/d3d11/resource/subresource.rs"]
 mod subresource;
-use program::{Compute, Lod, Program, TextureRead, ZERO};
+use program::{Compute, Lod, Program, TextureKind, TextureRead, ZERO};
 const GS: &[u8] = include_bytes!(env!("DEADOS_GS"));
 const LAYER_STRIP: &[u8] = include_bytes!(env!("DEADOS_LAYER_STRIP"));
 const LAYER_COLOR: &[u8] = include_bytes!(env!("DEADOS_LAYER_COLOR"));
@@ -3474,8 +3474,8 @@ fn geometry_resource_declarations_and_stage_limits() {
     let gs = Program::parse_for_level(GT_BUFFER, 2, 0xa000).unwrap();
     assert_eq!((gs.textures, gs.buffers), (0, 1 << 127));
     let gs = Program::parse(GT_ARRAY, 2).unwrap();
-    assert!(gs.accepts_texture(13, true, 1));
-    assert!(!gs.accepts_texture(13, false, 1));
+    assert!(gs.accepts_texture(13, TextureKind::Array, 1));
+    assert!(!gs.accepts_texture(13, TextureKind::Flat, 1));
     let gs = Program::parse(GT_SHADOW, 2).unwrap();
     assert_eq!(
         (gs.comparison_textures, gs.comparison_samplers),
@@ -3483,8 +3483,8 @@ fn geometry_resource_declarations_and_stage_limits() {
     );
     assert!(Program::parse_for_level(GT_MS, 2, 0xa000).is_none());
     let gs = Program::parse(GT_MS, 2).unwrap();
-    assert!(!gs.accepts_texture(5, false, 1));
-    assert!(gs.accepts_texture(5, false, 4));
+    assert!(!gs.accepts_texture(5, TextureKind::Flat, 1));
+    assert!(gs.accepts_texture(5, TextureKind::Flat, 4));
 }
 
 fn float4_bytes(values: &[[f32; 4]]) -> Vec<u8> {
@@ -5497,9 +5497,9 @@ fn reject_inconsistent_coverage_signatures_and_writes() {
 #[test]
 fn multisample_addresses_and_counts() {
     let ps = Program::parse_for_level(MS_READ, 0, 0xa000).unwrap();
-    assert!(ps.accepts_texture(3, false, 4));
-    assert!(!ps.accepts_texture(3, false, 2));
-    assert!(!ps.accepts_texture(3, true, 4));
+    assert!(ps.accepts_texture(3, TextureKind::Flat, 4));
+    assert!(!ps.accepts_texture(3, TextureKind::Flat, 2));
+    assert!(!ps.accepts_texture(3, TextureKind::Array, 4));
     let outputs = ps.run_quad(&[ZERO; 4], &ZERO, |slot, read| {
         assert_eq!(slot, 3);
         assert!(matches!(read, TextureRead::LoadSample([11, 11, 0], 1)));
@@ -5508,8 +5508,8 @@ fn multisample_addresses_and_counts() {
     assert_eq!(outputs[0][0], [3., 2., 1., 4.]);
 
     let ps = Program::parse(MS_OFFSET, 0).unwrap();
-    assert!(!ps.accepts_texture(5, false, 1));
-    assert!(ps.accepts_texture(5, false, 16));
+    assert!(!ps.accepts_texture(5, TextureKind::Flat, 1));
+    assert!(ps.accepts_texture(5, TextureKind::Flat, 16));
     let mut cb = ZERO;
     cb[0] = [u32::MAX, 0, 7, 0].map(f32::from_bits);
     ps.run_quad(&[ZERO; 4], &cb, |slot, read| {
@@ -5540,9 +5540,9 @@ fn depth_array_coordinates_keep_layer_separate_from_mip_sample_and_reference() {
         [0.; 4]
     });
     let ms = Program::parse(CASCADE_MS, 0).unwrap();
-    assert!(ms.accepts_texture(8, true, 4));
-    assert!(!ms.accepts_texture(8, false, 4));
-    assert!(!ms.accepts_texture(8, true, 1));
+    assert!(ms.accepts_texture(8, TextureKind::Array, 4));
+    assert!(!ms.accepts_texture(8, TextureKind::Flat, 4));
+    assert!(!ms.accepts_texture(8, TextureKind::Array, 1));
     ms.run_quad(&[ZERO; 4], &cb, |slot, read| {
         assert_eq!(slot, 8);
         assert!(matches!(read, TextureRead::LoadSample([8, 7, 5], 1)));
@@ -6818,14 +6818,131 @@ fn compute_threads_ranges_and_wrapping() {
 }
 
 #[test]
+fn cube_graphics_declarations_and_direction_gradients() {
+    use TextureKind::*;
+    let vs = Program::parse_for_level(RGB_UV, 1, 0xa000).unwrap();
+    let quad = [0, 1, 2, 3].map(|id| vs.run(&vs.vertex_inputs(id, 0), &ZERO));
+    for (index, code) in [
+        include_bytes!(env!("DEADOS_CUBE_LEVEL")).as_slice(),
+        include_bytes!(env!("DEADOS_CUBE_GRAD")).as_slice(),
+        include_bytes!(env!("DEADOS_CUBE_AUTO")).as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ps = Program::parse_for_level(code, 0, 0xa000).unwrap();
+        assert!(ps.inputs.links(&vs.outputs, false));
+        assert!(ps.accepts_texture(2, Cube, 1));
+        assert!(!ps.accepts_texture(2, Array, 1));
+        assert!(!ps.accepts_texture(2, Flat, 1));
+        assert!(!ps.accepts_texture(2, Cube, 4));
+        if index == 0 {
+            continue;
+        }
+        let calls = core::cell::Cell::new(0);
+        ps.run_quad(&quad, &ZERO, |slot, read| {
+            let TextureRead::Sample {
+                slice,
+                uv,
+                lod: Lod::Gradients { dx, dy, bias },
+                ..
+            } = read
+            else {
+                panic!()
+            };
+            assert_eq!((slot, bias), (2, 0.));
+            if index == 1 {
+                assert_eq!(
+                    (slice, uv, dx, dy),
+                    (0., [0.75, 0.25], [0.5, 0.], [0., 0.5])
+                );
+            } else {
+                // All four corners tie on Z. Each lane projects the same
+                // differences onto its own face before selecting a mip.
+                assert_eq!(slice, if calls.get() % 2 == 0 { 4. } else { 5. });
+                assert_eq!(dy, [0., 1.]);
+                assert_eq!(dx[0], 1.);
+            }
+            calls.set(calls.get() + 1);
+            [1.; 4]
+        });
+        assert_eq!(calls.get(), 4);
+    }
+}
+
+#[test]
+fn cube_rejects_loads_offsets_and_missing_z() {
+    // Keep the instruction stream and change just the resource dimension.
+    let cube = 0x04003058;
+    for bad in [
+        change_word(RGB_READ, &[0x04001858, 0x107000, 0], 0, cube),
+        change_word(OFFSETSAMPLE, &[0x04001858, 0x107000, 127], 0, cube),
+        change_word(OFFSETGRAD, &[0x04001858, 0x107000, 127], 0, cube),
+    ] {
+        assert!(Program::parse(&bad, 0).is_none());
+    }
+    let valid = change_word(ARRAY_UV, &[0x04004058, 0x107000, 13], 0, cube);
+    assert!(Program::parse(&valid, 0).is_some());
+    let missing = change_word(&valid, &[0x0b000032, 0x100042], 1, 0x100012);
+    assert!(Program::parse(&missing, 0).is_none());
+
+    let images = include_bytes!(env!("DEADOS_IMAGES40"));
+    let load = change_word(images, &[0x04004058, 0x107000, 127], 0, cube);
+    assert!(Compute::parse(&load).is_err());
+}
+
+#[test]
+fn cube_compute_dimensions_and_gradients() {
+    let cs = Compute::parse(include_bytes!(env!("DEADOS_CUBE_READ"))).unwrap();
+    assert_eq!(cs.textures[2], Some(TextureKind::Cube));
+    let mut result = [0; 12];
+    cs.dispatch_images(
+        [1, 1],
+        &[],
+        [&[]; program::INPUTS],
+        &mut result,
+        |slot, op| {
+            assert_eq!(slot, 2);
+            match op {
+                TextureRead::Dimensions(1) => [2., 2., 0., 3.],
+                TextureRead::Sample {
+                    uv,
+                    slice,
+                    lod: Lod::Explicit(level),
+                    ..
+                } => {
+                    assert_eq!((uv, slice, level), ([0.75, 0.75], 5., 1.));
+                    [1.; 4]
+                }
+                TextureRead::Sample {
+                    uv,
+                    slice,
+                    lod: Lod::Gradients { dx, dy, .. },
+                    ..
+                } => {
+                    assert_eq!(
+                        (slice, uv, dx, dy),
+                        (0., [0.75, 0.25], [0.5, 0.], [0., 0.5])
+                    );
+                    [0., 1., 0., 1.]
+                }
+                _ => panic!(),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(result, [2, 2, 3, 0, 255, 255, 255, 255, 0, 255, 0, 255]);
+}
+
+#[test]
 fn compute_texture_instructions() {
     for blob in [
         include_bytes!(env!("DEADOS_IMAGES40")).as_slice(),
         include_bytes!(env!("DEADOS_IMAGES")).as_slice(),
     ] {
         let cs = Compute::parse(blob).unwrap();
-        assert_eq!(cs.textures[0], Some(false));
-        assert_eq!(cs.textures[127], Some(true));
+        assert_eq!(cs.textures[0], Some(TextureKind::Flat));
+        assert_eq!(cs.textures[127], Some(TextureKind::Array));
         assert!(cs.textures[1..127].iter().all(Option::is_none));
         let mut data = [u32::MAX; 4 * 2560];
         let mut calls = [0; 5];

@@ -115,7 +115,11 @@ enum Desc {
     Texture(TextureDesc),
 }
 
+const TEXTURE_CUBE: u32 = 4;
 impl TextureDesc {
+    pub(super) fn cube(self) -> bool {
+        self.misc & TEXTURE_CUBE != 0
+    }
     // Samples of a pixel are contiguous. Row pitch, views and copies all
     // use this same storage order, with padding only between subresources.
     fn sample_count(self) -> usize {
@@ -298,16 +302,25 @@ impl Desc {
                 {
                     return Err(UNSUPPORTED);
                 }
+                if t.cube() {
+                    if t.width != t.height || t.samples != 1 || t.slices % 6 != 0 || cpu != 0 {
+                        return Err(ARG);
+                    }
+                    if t.slices != 6 {
+                        return Err(UNSUPPORTED);
+                    }
+                }
+                let misc = t.misc & !TEXTURE_CUBE;
                 multisample::validate(t, initial.is_some())?;
                 let compressed = t.compressed();
-                if compressed && ((t.width | t.height) & 3 != 0 || bind & !8 != 0 || t.misc != 0) {
+                if compressed && ((t.width | t.height) & 3 != 0 || bind & !8 != 0 || misc != 0) {
                     return Err(ARG);
                 }
                 if !compressed && !renderable(t.format)
                     || (t.mips > 1 || t.slices > 1) && usage == DYNAMIC
                     || self.bytes() > 512 << 20
-                    || t.misc != 0
-                        && (t.misc != 1
+                    || misc != 0
+                        && (misc != 1
                             || bind != 0x28
                             || usage != DEFAULT
                             || !t.width.is_power_of_two()

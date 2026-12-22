@@ -5,6 +5,8 @@
 mod arithmetic;
 #[path = "program/compute.rs"]
 mod compute;
+#[path = "program/cube.rs"]
+pub(super) mod cube;
 #[path = "program/loops.rs"]
 mod loops;
 #[path = "program/transcendental.rs"]
@@ -25,6 +27,14 @@ pub(super) enum ShaderError {
 }
 use vertex::{BufferKind, TypedBuffer};
 pub(super) type Vector = [f32; 4];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TextureKind {
+    Flat,
+    Array,
+    Cube,
+}
+
 pub(super) const GRAPHICS_SLOTS: usize = u128::BITS as usize;
 pub(super) const SAMPLERS: usize = u16::BITS as usize;
 pub(super) const CBUFFERS: usize = 14;
@@ -610,6 +620,7 @@ pub(super) struct Program {
     pub samplers: u16,
     pub comparison_samplers: u16,
     arrays: u128,
+    cubes: u128,
     counts: SampleCounts,
     temps: usize,
     // The immediate constant buffer precedes ordinary instruction literals.
@@ -878,7 +889,7 @@ impl<'a> Tokens<'a> {
         if *count != 0 || size > CONSTANT_VECTORS {
             return None;
         }
-        // A declared size of zero means unknown length (D3D11.3 §22.3.3).
+        // A declared size of zero means unknown length (D3D11.3 Â§22.3.3).
         // Validate indices against the shader limit and reads against the binding.
         *count = if size == 0 { CONSTANT_VECTORS } else { size };
         Some(slot)
@@ -1125,6 +1136,16 @@ impl Program {
         self.arrays & (1u128 << slot) != 0
     }
 
+    fn texture_kind(&self, slot: usize) -> TextureKind {
+        if self.cubes & (1u128 << slot) != 0 {
+            TextureKind::Cube
+        } else if self.is_array(slot) {
+            TextureKind::Array
+        } else {
+            TextureKind::Flat
+        }
+    }
+
     pub fn accepts_buffer(&self, slot: usize, kind: BufferKind) -> bool {
         let bit = 1u128 << slot;
         self.buffers & bit != 0
@@ -1138,9 +1159,9 @@ impl Program {
                 }
     }
 
-    pub fn accepts_texture(&self, slot: usize, array: bool, samples: u32) -> bool {
+    pub fn accepts_texture(&self, slot: usize, kind: TextureKind, samples: u32) -> bool {
         let count = u32::from(self.counts.0[slot]);
-        self.is_array(slot) == array && (count == samples || count == 0 && samples > 1)
+        self.texture_kind(slot) == kind && (count == samples || count == 0 && samples > 1)
     }
 
     #[cfg(test)]
@@ -1246,7 +1267,10 @@ impl Program {
                 && !(opcode == 100 && (matches!(flags, 4 | 5) || model == 0x41 && flags == 7))
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
                 && !(geometry && matches!((opcode, flags), (93, 1..=3 | 6 | 7) | (92, 1 | 3 | 5)))
-                && !matches!((opcode, flags), (106, 1) | (98, 2..=5) | (88, 1 | 3 | 8))
+                && !matches!(
+                    (opcode, flags),
+                    (106, 1) | (98, 2..=5) | (88, 1 | 3 | 6 | 8)
+                )
             {
                 return None;
             }
@@ -1308,6 +1332,10 @@ impl Program {
                         }
                         _ if returns != 0x5555 => return None,
                         3 => program.textures |= bit,
+                        6 => {
+                            program.textures |= bit;
+                            program.cubes |= bit;
+                        }
                         8 => {
                             program.textures |= bit;
                             program.arrays |= bit;
@@ -1871,7 +1899,7 @@ impl Program {
                         35 | 50 | 55 | 73 | 82 => 3,
                         _ => 2,
                     };
-                    let read_mask = match opcode {
+                    let mut read_mask = match opcode {
                         111 => {
                             // SAMPLE_INFO returns (sample count,0,0,0).
                             // The rasterizer operand is not a texture view.
@@ -1902,7 +1930,9 @@ impl Program {
                             if operand & !0xff0 != 0x107006
                                 || (program.buffers | program.textures) & bit == 0
                                 || (extended || opcode == 61) && program.buffers & bit != 0
-                                || opcode == 45 && program.counts.0[slot as usize] != 1
+                                || opcode == 45
+                                    && (program.counts.0[slot as usize] != 1
+                                        || program.cubes & bit != 0)
                             {
                                 return None;
                             }
@@ -2084,8 +2114,15 @@ impl Program {
                             }
                             // The resource follows the address, so only now
                             // do we know whether the third component is read.
-                            // Explicit gradients always have just two axes.
-                            if program.arrays & (1u128 << slot) != 0 {
+                            // Cube gradients also consume a third component.
+                            let bit = 1u128 << slot;
+                            if program.cubes & bit != 0 {
+                                if extended {
+                                    return None;
+                                }
+                                read_mask |= 4;
+                            }
+                            if (program.arrays | program.cubes) & bit != 0 {
                                 let z = compute::components(4, s.swizzle);
                                 let idx = s.index as usize;
                                 if s.kind == 0 && writes.temps[idx] & z != z
@@ -2241,7 +2278,7 @@ impl Program {
                 if instr.op != 69
                     || uv.kind != 1
                     || uv.modifier != Modifier::None
-                    || self.is_array(slot)
+                    || self.texture_kind(slot) != TextureKind::Flat
                 {
                     return None;
                 }
@@ -2923,10 +2960,13 @@ impl Program {
             // Capture both differences before overwriting a source temp.
             // A previous texture read can itself supply the coordinates.
             let gradients = if matches!(op, 69 | 70 | 74) && N == 4 {
-                [1, 2]
-                    .map(|neighbor| [0, 1].map(|i| read_lane(neighbor, a, i) - read_lane(0, a, i)))
+                let cube = self.texture_kind(instr.resource as usize) == TextureKind::Cube;
+                [1, 2].map(|neighbor| {
+                    let delta = |i| read_lane(neighbor, a, i) - read_lane(0, a, i);
+                    [delta(0), delta(1), if cube { delta(2) } else { 0. }]
+                })
             } else {
-                [[0.; 2]; 2]
+                [[0.; 3]; 2]
             };
             let values: [Vector; N] = core::array::from_fn(|pixel| {
                 if !active[pixel] {
@@ -2968,29 +3008,27 @@ impl Program {
                     apply_swizzle(v, instr.resource_swizzle)
                 } else {
                     let value = sampled(pc, pixel).unwrap_or_else(|| {
+                        let slot = instr.resource as usize;
+                        let coord = cube::Location::new(self.texture_kind(slot), |i| read(a, i));
                         texture(
-                            instr.resource as usize,
+                            slot,
                             TextureRead::Sample {
                                 sampler: instr.sampler as usize,
                                 reference: matches!(op, 70 | 71).then(|| read(b, 0)),
                                 offset: instr.offset,
-                                uv: [read(a, 0), read(a, 1)],
-                                slice: if self.is_array(instr.resource as usize) {
-                                    read(a, 2)
-                                } else {
-                                    0.
-                                },
+                                uv: coord.uv,
+                                slice: coord.slice,
                                 lod: match op {
                                     71 => Lod::Explicit(0.),
                                     72 => Lod::Explicit(read(b, 0)),
                                     73 => Lod::Gradients {
-                                        dx: [read(b, 0), read(b, 1)],
-                                        dy: [read(c, 0), read(c, 1)],
+                                        dx: coord.gradient(|i| read(b, i)),
+                                        dy: coord.gradient(|i| read(c, i)),
                                         bias: 0.,
                                     },
                                     _ => Lod::Gradients {
-                                        dx: gradients[0],
-                                        dy: gradients[1],
+                                        dx: coord.gradient(|i| gradients[0][i]),
+                                        dy: coord.gradient(|i| gradients[1][i]),
                                         bias: if op == 74 { read(b, 0) } else { 0. },
                                     },
                                 },

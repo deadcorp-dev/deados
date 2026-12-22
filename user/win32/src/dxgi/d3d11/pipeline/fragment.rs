@@ -1,5 +1,5 @@
 //! 2D texel access, filtering and output merger for the software draw lab.
-use super::super::program::{Lod, TextureRead, Vector};
+use super::super::program::{Lod, TextureRead, Vector, cube};
 use super::address::{CLAMP, coordinate};
 use super::*;
 
@@ -83,7 +83,7 @@ pub(super) fn read_texture(
             // desc already describes the visible mip range. An out-of-range
             // request loses the extents but retains the view's level count.
             let levels = desc.mips as f32;
-            let layers = if source.stride == 0 {
+            let layers = if source.stride == 0 || desc.cube() {
                 0.
             } else {
                 desc.slices as f32
@@ -139,7 +139,13 @@ pub(super) fn read_texture(
                 }
                 Lod::Gradients { .. } => 0.,
             };
-            t.sample(u, v, bits, level, offset)
+            t.sample(
+                [u, v],
+                bits,
+                level,
+                offset,
+                desc.cube().then_some((source, slice)),
+            )
         }
     }
 }
@@ -252,7 +258,14 @@ impl Texture<'_> {
         read_color(words, at, level.format)
     }
 
-    fn sample(&self, u: f32, v: f32, bits: u32, lod: f32, texel_offset: [i8; 2]) -> Vector {
+    fn sample(
+        &self,
+        [u, v]: [f32; 2],
+        bits: u32,
+        lod: f32,
+        texel_offset: [i8; 2],
+        cube: Option<(TextureSource<'_>, usize)>,
+    ) -> Vector {
         if !lod.is_finite() {
             return [0.; 4];
         }
@@ -263,8 +276,20 @@ impl Texture<'_> {
         } = selection(self.desc, self.sampler, bits, lod);
         let sample = |i| {
             let offset = self.desc.offset_words(i);
+            let desc = self.desc.level(i);
+            if let Some((source, face)) = cube {
+                return cube::filter(face, desc.width, [u, v], linear, |side, at| {
+                    Texture {
+                        desc,
+                        pixels: &source.pixels(side)[offset..],
+                        sampler: self.sampler,
+                        reference: self.reference,
+                    }
+                    .tap(Some(at), [0.; 4])
+                });
+            }
             Self {
-                desc: self.desc.level(i),
+                desc,
                 pixels: &self.pixels[offset..],
                 sampler: self.sampler,
                 reference: self.reference,
@@ -288,31 +313,9 @@ impl Texture<'_> {
         });
         let (left, right, fx) = coordinate(u, self.desc.width, s, linear, offset[0]);
         let (top, bottom, fy) = coordinate(v, self.desc.height, t, linear, offset[1]);
-        // Compare before spatial or mip interpolation. UNORM views quantize
-        // the reference exactly like the output merger. Never include
-        // the stencil byte in a depth comparison.
-        let function = self.sampler.map_or(1, |s| s.comparison);
         let read = |x: Option<usize>, y: Option<usize>| {
             let pixel = x.zip(y).map(|(x, y)| y * self.desc.width as usize + x);
-            let value = || pixel.map_or(border, |at| read_color(self.pixels, at, self.desc.format));
-            let Some(reference) = self.reference else {
-                return value();
-            };
-            let passes = if matches!(self.desc.format, R16_UNORM | R24_UNORM_X8_TYPELESS) {
-                let max = if self.desc.format == R16_UNORM {
-                    unorm::MAX16
-                } else {
-                    unorm::MAX24
-                };
-                let z = pixel.map_or_else(
-                    || unorm::quantize(border[0], max),
-                    |at| read_word(self.pixels, at, self.desc.format) & max,
-                );
-                compare(function, unorm::quantize(reference, max), z)
-            } else {
-                compare(function, reference, value()[0])
-            };
-            [if passes { 1. } else { 0. }; 4]
+            self.tap(pixel, border)
         };
         if !linear {
             return read(left, top);
@@ -323,6 +326,32 @@ impl Texture<'_> {
             mix(read(left, bottom), read(right, bottom), fx),
             fy,
         )
+    }
+
+    fn tap(&self, pixel: Option<usize>, border: Vector) -> Vector {
+        // Compare before spatial or mip interpolation. UNORM views quantize
+        // the reference exactly like the output merger. Never include
+        // the stencil byte in a depth comparison.
+        let function = self.sampler.map_or(1, |s| s.comparison);
+        let value = || pixel.map_or(border, |at| read_color(self.pixels, at, self.desc.format));
+        let Some(reference) = self.reference else {
+            return value();
+        };
+        let passes = if matches!(self.desc.format, R16_UNORM | R24_UNORM_X8_TYPELESS) {
+            let max = if self.desc.format == R16_UNORM {
+                unorm::MAX16
+            } else {
+                unorm::MAX24
+            };
+            let z = pixel.map_or_else(
+                || unorm::quantize(border[0], max),
+                |at| read_word(self.pixels, at, self.desc.format) & max,
+            );
+            compare(function, unorm::quantize(reference, max), z)
+        } else {
+            compare(function, reference, value()[0])
+        };
+        [if passes { 1. } else { 0. }; 4]
     }
 }
 

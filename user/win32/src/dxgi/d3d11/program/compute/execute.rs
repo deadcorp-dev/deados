@@ -4,7 +4,7 @@
 use super::super::arithmetic::{
     compare, dot, flush, integer, integer_mad, integer_pair, min_max, root, rounding, saturate,
 };
-use super::super::{Lod, TextureRead, Vector, transcendental};
+use super::super::{Lod, TextureKind, TextureRead, Vector, cube, transcendental};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
 
@@ -51,36 +51,39 @@ impl Lane {
 
     fn image(&self, p: &Compute, step: &Step, work: &mut Dispatch) -> Option<[u32; 4]> {
         let read = |arg: usize, i| self.read(step.args[arg], i, p, work.constants);
-        let array = p.textures[step.slot]?;
-        let uv = |arg| [0, 1].map(|i| f32::from_bits(read(arg, i)));
+        let kind = p.textures[step.slot]?;
+        let float = |arg, i| f32::from_bits(read(arg, i));
         let query = match step.opcode {
             45 => TextureRead::Load([
                 read(0, 0).wrapping_add_signed(i32::from(step.texel_offset[0])),
                 read(0, 1).wrapping_add_signed(i32::from(step.texel_offset[1])),
-                if array { read(0, 2) } else { 0 },
+                if kind == TextureKind::Array {
+                    read(0, 2)
+                } else {
+                    0
+                },
                 read(0, 3),
             ]),
             61 => TextureRead::Dimensions(read(0, 0)),
-            72 | 73 => TextureRead::Sample {
-                sampler: step.sampler,
-                reference: None,
-                uv: uv(0),
-                slice: if array {
-                    f32::from_bits(read(0, 2))
-                } else {
-                    0.
-                },
-                offset: step.texel_offset,
-                lod: if step.opcode == 72 {
-                    Lod::Explicit(f32::from_bits(read(1, 0)))
-                } else {
-                    Lod::Gradients {
-                        dx: uv(1),
-                        dy: uv(2),
-                        bias: 0.,
-                    }
-                },
-            },
+            72 | 73 => {
+                let coord = cube::Location::new(kind, |i| float(0, i));
+                TextureRead::Sample {
+                    sampler: step.sampler,
+                    reference: None,
+                    uv: coord.uv,
+                    slice: coord.slice,
+                    offset: step.texel_offset,
+                    lod: if step.opcode == 72 {
+                        Lod::Explicit(f32::from_bits(read(1, 0)))
+                    } else {
+                        Lod::Gradients {
+                            dx: coord.gradient(|i| float(1, i)),
+                            dy: coord.gradient(|i| float(2, i)),
+                            bias: 0.,
+                        }
+                    },
+                }
+            }
             _ => return None,
         };
         let mut v = (work.texture)(step.slot, query);

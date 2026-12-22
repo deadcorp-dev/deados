@@ -1,4 +1,5 @@
 //! Buffer and texture views pin their resource across binding and presentation.
+use super::super::program::TextureKind;
 use super::super::program::vertex::{Format, TypedBuffer};
 use super::*;
 
@@ -7,6 +8,7 @@ const SRV: Guid = guid(0xb0e06fe0_8192_4e1a_b1ca_36d7414710b2);
 const DSV: Guid = guid(0x9fdac92a_1876_48c3_afad_25b94f84a9b6);
 const UAV: Guid = guid(0x28acf509_7f5c_48f6_8611_f316010a6380);
 const RTV: Guid = guid(0xdfdba067_0b8d_4865_875b_d7b4516cc164);
+const SRV_CUBE: u32 = 9;
 
 #[repr(C)]
 pub(in crate::dxgi::d3d11) struct ViewDesc {
@@ -60,7 +62,7 @@ unsafe fn texture_range(
     kind: u32,
     eleven: bool,
     t: TextureDesc,
-) -> Option<(u32, u32, Option<[u32; 2]>)> {
+) -> Option<(u32, u32, Option<[u32; 2]>, bool)> {
     let multi = t.samples > 1;
     unsafe {
         // D3D10 DSVs share the RTV header. Only D3D11 DSVs insert Flags.
@@ -77,6 +79,10 @@ unsafe fn texture_range(
             let v = desc.cast::<ViewDesc>();
             ((*v).dimension, (&raw const (*v).range).cast::<u32>())
         };
+        if kind == 8 && dimension == SRV_CUBE && t.cube() {
+            let [first, count] = subresource::slices(data.cast::<[u32; 2]>().read(), t.mips)?;
+            return Some((first, count, Some([0, 6]), true));
+        }
         let array = dimension == texture_dimension(kind, multi, true);
         if !array && dimension != texture_dimension(kind, multi, false) {
             return None;
@@ -101,7 +107,7 @@ unsafe fn texture_range(
         } else {
             None
         };
-        Some((first, count, slices))
+        Some((first, count, slices, false))
     }
 }
 
@@ -135,6 +141,7 @@ pub(in crate::dxgi::d3d11) struct View {
     format: u32,
     // Preserve the array dimension even when a view exposes one slice.
     slices: Option<[u32; 2]>,
+    cube: bool,
 }
 
 impl Interface for View {
@@ -191,6 +198,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
             return ARG;
         }
         let mut slices = None;
+        let mut cube = false;
         let (first, count, format) = match (*r).desc {
             Desc::Buffer(b)
                 if KIND == 8
@@ -272,9 +280,14 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                 {
                     return ARG;
                 }
-                let (first, count, layers) = if desc.is_null() {
+                let (first, count, layers, is_cube) = if desc.is_null() {
                     let layers = (t.slices > 1).then_some([0, t.slices]);
-                    (0, if KIND == 8 { t.mips } else { 1 }, layers)
+                    (
+                        0,
+                        if KIND == 8 { t.mips } else { 1 },
+                        layers,
+                        KIND == 8 && t.cube(),
+                    )
                 } else {
                     let Some(range) = texture_range(desc, KIND, (*d).api == Api::Eleven, t) else {
                         return ARG;
@@ -282,6 +295,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                     range
                 };
                 slices = layers;
+                cube = is_cube;
                 (first, count, format)
             }
         };
@@ -297,6 +311,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
             count,
             format,
             slices,
+            cube,
         });
         if view.is_null() {
             return MEMORY;
@@ -341,7 +356,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn view_desc(v: *mut View, out
             }
             let multi = (*(*v).resource).desc.sampling().0 > 1;
             let kind = (*v).kind;
-            let dimension = texture_dimension(kind, multi, (*v).is_array());
+            let dimension = texture_dimension(kind, multi, (*v).slices.is_some());
             let [slice, size] = (*v).slices.unwrap_or([0; 2]);
             if kind == 8 {
                 return out.cast::<ShaderDesc>().write(ShaderDesc {
@@ -350,12 +365,14 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn view_desc(v: *mut View, out
                         11
                     } else if (*v).is_buffer() {
                         1
+                    } else if (*v).cube {
+                        SRV_CUBE
                     } else {
                         dimension
                     },
                     first: if multi { slice } else { (*v).first },
                     levels: if multi { size } else { (*v).count },
-                    reserved: if multi {
+                    reserved: if multi || (*v).cube {
                         [0; 2]
                     } else {
                         (*v).slices.unwrap_or([u32::from((*v).raw()), 0])
@@ -579,9 +596,13 @@ impl View {
             let mut sub = t.level(self.first);
             sub.mips = self.count;
             sub.format = self.format;
+            // Cube storage can also be viewed as an ordinary array of faces.
+            if !self.cube {
+                sub.misc &= !TEXTURE_CUBE;
+            }
             let [first_slice, slices] = self.slices.unwrap_or([0, 1]);
             sub.slices = slices;
-            let stride = if self.is_array() {
+            let stride = if self.slices.is_some() {
                 t.offset_words(t.mips)
             } else {
                 0
@@ -600,8 +621,14 @@ impl View {
     pub(in crate::dxgi::d3d11) fn texture(&self) -> Option<TextureDesc> {
         Some(self.range()?.0)
     }
-    pub(in crate::dxgi::d3d11) fn is_array(&self) -> bool {
-        self.slices.is_some()
+    pub(in crate::dxgi::d3d11) fn texture_kind(&self) -> TextureKind {
+        if self.cube {
+            TextureKind::Cube
+        } else if self.slices.is_some() {
+            TextureKind::Array
+        } else {
+            TextureKind::Flat
+        }
     }
     pub(in crate::dxgi::d3d11) unsafe fn source(&self) -> Option<TextureSource<'_>> {
         let (desc, data, len, stride) = self.range()?;

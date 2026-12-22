@@ -250,6 +250,7 @@ static bool unorm16_pixels(const Map &map,UINT width,UINT height,Expected expect
 #include "d3d11_d16.h"
 #include "d3d11_r16.h"
 #include "d3d11_blocks.h"
+#include "d3d11_cubemap.h"
 #include "d3d11_srgb.h"
 #include "d3d11_images.h"
 #include "d3d11_ids.h"
@@ -973,6 +974,7 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     for (const auto &f:unorm_target::formats) unorm_target::run(d,c,f);
     bc::precision(d,c,DXGI_FORMAT_BC4_UNORM);
     bc::precision(d,c,DXGI_FORMAT_BC5_UNORM);
+    cubemap::run(d,c);
     if (old) old->Release();
 }
 

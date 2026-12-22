@@ -66,6 +66,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     const IA_VERTEX_BUFFER: u32 = 2;
     const IA_INDEX_BUFFER: u32 = 4;
     const TEXTURE2D: u32 = 0x20;
+    const TEXTURECUBE: u32 = 0x80;
     const LOAD: u32 = 0x100;
     const SAMPLE: u32 = 0x200;
     const COMPARE: u32 = 0x400;
@@ -78,7 +79,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     const RESOLVE: u32 = 0x40000;
     const MULTISAMPLE_TARGET: u32 = 0x200000;
     const MULTISAMPLE_LOAD: u32 = 0x400000;
-    let texture = TEXTURE2D | LOAD | SAMPLE | MIP | LOCK;
+    let texture = TEXTURE2D | TEXTURECUBE | LOAD | SAMPLE | MIP | LOCK;
     let color = texture | TARGET | BLEND | MULTISAMPLE_TARGET | MULTISAMPLE_LOAD | RESOLVE;
     let mut buffer = 0;
     if supports_vertex_format(format) {
@@ -88,11 +89,11 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
         buffer |= BUFFER | IA_INDEX_BUFFER;
     }
     let flags = match format {
-        _ if typeless(format) => TEXTURE2D | MIP | LOCK,
+        _ if typeless(format) => TEXTURE2D | TEXTURECUBE | MIP | LOCK,
         28 | 29 | BGRA | 91 => color,
         A8_UNORM | R8_UNORM | RG8_UNORM | R16_FLOAT | RG16_FLOAT | RG16_UNORM | RGBA16_FLOAT
         | RGBA16_UNORM | RGB10A2 | RG11B10_FLOAT => color | MIP_AUTOGEN,
-        D16 | D32 | D24S8 => TEXTURE2D | DEPTH | MULTISAMPLE_TARGET,
+        D16 | D32 | D24S8 => TEXTURE2D | TEXTURECUBE | DEPTH | MULTISAMPLE_TARGET,
         R16_UNORM | R32_FLOAT => color | COMPARE | MIP_AUTOGEN,
         R24_UNORM_X8_TYPELESS => texture | COMPARE | MULTISAMPLE_LOAD,
         _ if compression(format).is_some() => texture,

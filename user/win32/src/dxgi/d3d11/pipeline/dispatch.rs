@@ -224,10 +224,10 @@ unsafe fn run(
             if let (Some(v), Some(stride)) = (slot.0.as_ref(), program.inputs[i]) {
                 let (words, len) = v.words(stride)?;
                 inputs[i] = core::slice::from_raw_parts(words, len);
-            } else if let (Some(v), Some(array)) = (slot.0.as_ref(), program.textures[i]) {
+            } else if let (Some(v), Some(kind)) = (slot.0.as_ref(), program.textures[i]) {
                 // Both binding orders exclude overlapping render targets.
                 // The only writable CS view is a disjoint buffer.
-                if v.is_array() != array
+                if v.texture_kind() != kind
                     || v.texture()?.samples != 1
                     || state.output_overlaps(slot.0)
                 {

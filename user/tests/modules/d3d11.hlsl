@@ -1950,6 +1950,22 @@ float4 rgbRead(Varyings v) : SV_Target {
     return image.Load(int3(v.position.xy,0));
 }
 
+TextureCube<float4> environment : register(t2);
+cbuffer CubeDirections : register(b1) { float4 directions[24]; };
+
+float4 cubeLevel(Varyings v) : SV_Target {
+    float4 d = directions[uint(v.position.x)];
+    return environment.SampleLevel(filtering, d.xyz, d.w);
+}
+
+float4 cubeGrad(Varyings v) : SV_Target {
+    return environment.SampleGrad(filtering, float3(2, 1, -1), float3(0, 0, -2), float3(0, -2, 0));
+}
+
+float4 cubeAuto(Varyings v) : SV_Target {
+    return environment.Sample(filtering, float3(1, 1 - 2*v.color.y, 1 - 2*v.color.x));
+}
+
 // The two views share the same compressed bytes. Map both ranges into
 // UNORM16 so a negative value survives the render-target write.
 float4 bcSigned(Varyings v) : SV_Target {

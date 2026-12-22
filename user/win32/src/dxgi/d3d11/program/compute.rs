@@ -1,7 +1,7 @@
 //! CS 4.x compute interpreter. Decode structured control flow and all
 //! register, resource and component indices before accepting a shader.
 use super::arithmetic::{Modifier, dot_mask};
-use super::{CBUFFERS, IMMEDIATE_BUFFER, ShaderError, Tokens, Vector, container};
+use super::{CBUFFERS, IMMEDIATE_BUFFER, ShaderError, TextureKind, Tokens, Vector, container};
 use alloc::vec::Vec;
 
 #[path = "compute/execute.rs"]
@@ -76,7 +76,7 @@ pub(in super::super) struct Compute {
     // Strides in words, zero for byte-addressed raw views.
     pub inputs: [Option<u8>; INPUTS],
     // A texture occupies the same t register as a buffer. True for arrays.
-    pub textures: [Option<bool>; INPUTS],
+    pub textures: [Option<TextureKind>; INPUTS],
     pub samplers: u16,
     pub output: Option<u8>,
     shared_stride: u8,
@@ -214,13 +214,19 @@ impl Declarations {
             106 => {}
             88 => {
                 let dimension = (token >> 11) & 0x1fff;
-                if !matches!(dimension, 3 | 8) || args.next()? != 0x107000 {
+                let kind = match dimension {
+                    3 => TextureKind::Flat,
+                    6 => TextureKind::Cube,
+                    8 => TextureKind::Array,
+                    _ => return None,
+                };
+                if args.next()? != 0x107000 {
                     return None;
                 }
                 let slot = args.next()? as usize;
                 if args.next()? != 0x5555
                     || p.inputs.get(slot)?.is_some()
-                    || p.textures[slot].replace(dimension == 8).is_some()
+                    || p.textures[slot].replace(kind).is_some()
                 {
                     return None;
                 }
@@ -315,8 +321,7 @@ impl Declarations {
     }
 
     fn texture(&self, p: &Compute, step: &mut Step, args: &mut Tokens) -> Option<()> {
-        // The resource follows the address. Recheck the slice component
-        // when the declaration requires an array index.
+        // The resource follows the address. Recheck Z for arrays and cubes.
         let mut address = Tokens(args.0);
         let (mask, kind) = match step.opcode {
             45 => (0xb, SourceKind::Bits),
@@ -330,7 +335,8 @@ impl Declarations {
         }
         step.swizzle = (resource >> 4) as u8;
         step.slot = args.next()? as usize;
-        if (*p.textures.get(step.slot)?)? && step.opcode != 61 {
+        let texture = (*p.textures.get(step.slot)?)?;
+        if texture != TextureKind::Flat && step.opcode != 61 {
             self.operand(&mut address, p, mask | 4, false, kind)?;
         }
         if matches!(step.opcode, 72 | 73) {
@@ -346,7 +352,8 @@ impl Declarations {
                 step.args[1] = self.operand(args, p, 1, true, SourceKind::Float)?;
             } else {
                 for grad in &mut step.args[1..] {
-                    *grad = self.operand(args, p, 3, false, SourceKind::Float)?;
+                    let mask = if texture == TextureKind::Cube { 7 } else { 3 };
+                    *grad = self.operand(args, p, mask, false, SourceKind::Float)?;
                 }
             }
         }
@@ -521,7 +528,7 @@ impl Compute {
             let opcode = token & 0x7ff;
             let texel_offset = args.texel_offset(token)?;
             match (opcode, token & 0xfff800) {
-                (88, 0x1800 | 0x4000) | (61, 0x800 | 0x1000) => {}
+                (88, 0x1800 | 0x3000 | 0x4000) | (61, 0x800 | 0x1000) => {}
                 (190, 0x1800) | (106, 0x800) | (3 | 31, 0x40000) => {}
                 (0 | 14..=17 | 25 | 26 | 47 | 50..=52 | 54..=56 | 64..=68 | 75 | 77, 0x2000) => {}
                 (190, _) => return None,
@@ -558,6 +565,12 @@ impl Compute {
                             control.decode(&mut p, &mut d, &mut step, &mut args)?
                         }
                         _ => d.instruction(&p, &mut step, &mut args)?,
+                    }
+                    if matches!(opcode, 45 | 72 | 73)
+                        && (opcode == 45 || token >> 31 != 0)
+                        && p.textures[step.slot] == Some(TextureKind::Cube)
+                    {
+                        return None;
                     }
                     if p.steps.len() == MAX_STEPS {
                         return None;
