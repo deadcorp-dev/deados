@@ -15,6 +15,17 @@ pub(crate) fn rgb10_unorm(word: u32) -> [f32; 4] {
     [r / 1023., g / 1023., b / 1023., a / 3.]
 }
 
+// Both unsigned encodings share the binary16 exponent. Left-align their
+// shorter fractions and leave the sign clear for buffer and texture reads.
+pub(crate) fn rg11b10_float(word: u32) -> [f32; 4] {
+    [
+        half(((word & 2047) << 4) as u16),
+        half((((word >> 11) & 2047) << 4) as u16),
+        half(((word >> 22) << 5) as u16),
+        1.,
+    ]
+}
+
 #[derive(Clone, Copy)]
 enum Encoding {
     Float,
@@ -172,14 +183,7 @@ impl Format {
                     rgb10_unorm(word)
                 };
             }
-            Rg11B10 => {
-                // Both unsigned encodings share the binary16 exponent.
-                // Left-align their shorter fractions and leave the sign clear.
-                let word = u32::from_le_bytes(data.try_into().unwrap());
-                v[0] = half(((word & 2047) << 4) as u16);
-                v[1] = half((((word >> 11) & 2047) << 4) as u16);
-                v[2] = half(((word >> 22) << 5) as u16);
-            }
+            Rg11B10 => v = rg11b10_float(u32::from_le_bytes(data.try_into().unwrap())),
         }
         v
     }

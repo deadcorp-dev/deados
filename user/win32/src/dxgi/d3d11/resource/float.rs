@@ -1,7 +1,7 @@
 //! Float color samples. Arithmetic uses f32 even for a binary16 target.
 //! Quantize only when storing a result.
 use super::packed::{read16, write16};
-use super::program::vertex::half;
+use super::program::vertex::{half, rg11b10_float};
 
 // D3D11 sections 3.1.5 and 3.2.2 require round-toward-zero on narrowing.
 // Retain the sign on underflow and distinguish finite overflow from infinity.
@@ -21,6 +21,36 @@ pub(super) fn half_bits(value: f32) -> u16 {
         _ => 0x7bff,
     };
     sign | magnitude
+}
+
+// The exponent range is identical to binary16. Both conversions truncate
+// toward zero, so discarding more fraction bits needs no second rounding.
+// Keep a nonzero NaN payload even if all its bits would be discarded.
+fn unsigned_bits(value: f32, drop: u32) -> u32 {
+    let bits = u32::from(half_bits(value));
+    let magnitude = bits & 0x7fff;
+    if magnitude > 0x7c00 {
+        (magnitude >> drop).max((0x7c00 >> drop) + 1)
+    } else if bits & 0x8000 != 0 {
+        0
+    } else {
+        bits >> drop
+    }
+}
+
+pub(super) fn pack_rg11b10([r, g, b, _]: [f32; 4]) -> u32 {
+    unsigned_bits(r, 4) | (unsigned_bits(g, 4) << 11) | (unsigned_bits(b, 5) << 22)
+}
+
+pub(super) fn average_rg11b10(samples: &[u32]) -> u32 {
+    let mut sum = [0.; 3];
+    for &pixel in samples {
+        for (total, value) in sum.iter_mut().zip(rg11b10_float(pixel)) {
+            *total += value;
+        }
+    }
+    let [r, g, b] = sum.map(|v| v / samples.len() as f32);
+    pack_rg11b10([r, g, b, 1.])
 }
 
 // R16G16_FLOAT uses one word per sample, with red in the low half.
@@ -106,6 +136,70 @@ pub(super) fn average(samples: &[u32]) -> u32 {
 mod tests {
     use super::super::subresource::{reduce, resolve};
     use super::*;
+
+    #[test]
+    fn rg11b10_round_trips_every_field_and_supplies_alpha() {
+        for r in 0..2048 {
+            let pixel = r | ((2047 - r) << 11) | ((r & 1023) << 22);
+            let value = rg11b10_float(pixel);
+            assert_eq!(value[3], 1.);
+            assert_eq!(pack_rg11b10(value), pixel);
+        }
+        assert_eq!(
+            rg11b10_float(0x3c0 | (0x400 << 11) | (0x1c0 << 22)),
+            [1., 2., 0.5, 1.]
+        );
+    }
+
+    #[test]
+    fn rg11b10_narrows_subnormals_and_special_values() {
+        let small = 1. / 1048576.;
+        assert_eq!(pack_rg11b10([small, small / 2., small, -1.]), 1);
+        assert_eq!(pack_rg11b10([-0., -1., f32::NEG_INFINITY, 1.]), 0);
+        assert_eq!(
+            pack_rg11b10([f32::MAX, f32::INFINITY, f32::MAX, 0.]),
+            0x7bf | (0x7c0 << 11) | (0x3df << 22)
+        );
+        let nan = f32::from_bits(0xff80_0001);
+        let result = rg11b10_float(pack_rg11b10([nan, f32::NAN, nan, 0.]));
+        assert!(result[..3].iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn rg11b10_mips_average_values_after_clamping_negative_inputs() {
+        let src: [_; 8] = core::array::from_fn(|i| {
+            let (x, y) = ((i % 4) as f32, (i / 4) as f32);
+            pack_rg11b10([
+                2. * x + 4. * y - 2.125,
+                3.75 - x - 4. * y,
+                1.375 + 0.5 * x - 2. * y,
+                0.5,
+            ])
+        });
+        let mut row = [0; 2];
+        reduce([4, 2], &src, &mut row, average_rg11b10);
+        assert_eq!(rg11b10_float(row[0]), [1.4375, 1.625, 0.8125, 1.]);
+        assert_eq!(rg11b10_float(row[1]), [4.875, 0.625, 1.625, 1.]);
+        for size in [[1, 2], [2, 1]] {
+            let mut last = [0];
+            reduce(size, &row, &mut last, average_rg11b10);
+            assert_eq!(rg11b10_float(last[0]), [3.15625, 1.125, 1.21875, 1.]);
+        }
+    }
+
+    #[test]
+    fn rg11b10_resolve_truncates_each_average_once() {
+        let max = pack_rg11b10([65024., 65024., 64512., 1.]);
+        for n in [2, 4, 8, 16] {
+            let mut src = [max; 32];
+            src[..n / 2].fill(pack_rg11b10([1., 0.5, 1., 1.]));
+            src[n / 2..n].fill(pack_rg11b10([1.046875, 3.5, 1.09375, 1.]));
+            let mut dst = [0; 2];
+            resolve(&src[..2 * n], &mut dst, n, average_rg11b10);
+            assert_eq!(rg11b10_float(dst[0]), [1.015625, 2., 1.03125, 1.]);
+            assert_eq!(dst[1], max);
+        }
+    }
 
     #[test]
     fn every_binary16_encoding_round_trips() {

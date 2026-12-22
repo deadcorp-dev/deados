@@ -1,14 +1,15 @@
 // The full-screen strip spans a 4 by 2 viewport. Binary fractions keep
-// the expected values exactly representable through filtering and blending.
+// the reference arithmetic exact before conversion to the target format.
 namespace float_target {
 struct Format {
     DXGI_FORMAT type, storage;
-    UINT halfChannels; // Zero denotes the single 32-bit component.
+    UINT channels;
     const char *prefix, *tenPrefix;
 };
 
 static constexpr Format formats[]={
-    {DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R32_TYPELESS,0,"r32_","ten_r32_"},
+    {DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R32_TYPELESS,1,"r32_","ten_r32_"},
+    {DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,3,"r11_","ten_r11_"},
     {DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R16_TYPELESS,1,"f16_","ten_f16_"},
     {DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R16G16_TYPELESS,2,"rg16_","ten_rg16_"},
     {DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R16G16B16A16_TYPELESS,4,"rgba16_","ten_rgba16_"}
@@ -29,21 +30,47 @@ static bool matchesHalf(UINT16 bits,float expected) {
     return (bits&0x8000 ? -value : value)==expected;
 }
 
+// Negative ramp components clamp on store. The remaining values are
+// exactly representable even in the narrower blue channel.
+static Color stored(DXGI_FORMAT format,UINT x,UINT y) {
+    auto p=ramp(x,y);
+    if (format==DXGI_FORMAT_R11G11B10_FLOAT)
+        return {p.r>0 ? p.r : 0,p.g>0 ? p.g : 0,p.b>0 ? p.b : 0,1};
+    return p;
+}
+
+// Check that the expected positive result falls between the stored value
+// and its successor. Conversion to a smaller float truncates toward zero.
+static bool matchesUnsigned(UINT code,UINT fraction,float value) {
+    if (value==0) return code==0;
+    UINT e=code>>fraction;
+    if (!e || e==31) return false;
+    UINT unit=1u<<fraction;
+    float step=float(1u<<e)/(32768.f*unit);
+    float low=(unit+(code&(unit-1)))*step;
+    return low<=value && value<low+step;
+}
+
 template<class Map,class Expected>
-static bool pixels(const Map &map,UINT mip,UINT channels,Expected expected) {
-    const UINT stride=channels ? channels*sizeof(UINT16) : sizeof(float);
+static bool pixels(const Map &map,UINT mip,const Format &f,Expected expected) {
+    const UINT stride=f.type==DXGI_FORMAT_R16_FLOAT ? 2 : f.channels==4 ? 8 : 4;
     if (!map.pData || map.RowPitch<(4u>>mip)*stride) return false;
     for (UINT y=0;y<(mip ? 1u : 2u);++y) {
         auto row=(const BYTE *)map.pData+y*map.RowPitch;
         for (UINT x=0;x<(4u>>mip);++x) {
             auto color=expected(x,y);
-            if (!channels) {
+            if (f.type==DXGI_FORMAT_R32_FLOAT) {
                 if (((const float *)row)[x]!=color.r) return false;
+            } else if (f.type==DXGI_FORMAT_R11G11B10_FLOAT) {
+                UINT word=((const UINT *)row)[x];
+                if (!matchesUnsigned(word&2047,6,color.r) ||
+                    !matchesUnsigned((word>>11)&2047,6,color.g) ||
+                    !matchesUnsigned(word>>22,5,color.b)) return false;
             } else {
                 auto pixel=(const UINT16 *)(row+x*stride);
                 if (!matchesHalf(pixel[0],color.r)) return false;
-                if (channels>=2 && !matchesHalf(pixel[1],color.g)) return false;
-                if (channels==4 && (!matchesHalf(pixel[2],color.b) || !matchesHalf(pixel[3],color.a))) return false;
+                if (f.channels>=2 && !matchesHalf(pixel[1],color.g)) return false;
+                if (f.channels==4 && (!matchesHalf(pixel[2],color.b) || !matchesHalf(pixel[3],color.a))) return false;
             }
         }
     }
@@ -81,7 +108,9 @@ static void ten(ID3D10Device *d,const Format &f) {
         d->CopyResource(read,image);
         D3D10_MAPPED_TEXTURE2D map={};
         bool mapped=read->Map(0,D3D10_MAP_READ,0,&map)==S_OK;
-        check("pixels",mapped && pixels(map,0,f.halfChannels,ramp));
+        check("pixels",mapped && pixels(map,0,f,[&](UINT x,UINT y) {
+            return stored(format,x,y);
+        }));
         if (mapped) read->Unmap(0);
     }
     if (ps) ps->Release();
@@ -124,6 +153,43 @@ static void clearCases(ID3D11DeviceContext *c,ID3D11RenderTargetView *rt,
                 UINT code=test.code^((lane==1 || lane==2) ? 0x8000 : 0);
                 // NaN payloads need not be identical across devices.
                 ok &= test.code==0x7e00 ? (row[i]&0x7fff)>0x7c00 : row[i]==code;
+            }
+        }
+        check(test.name,ok);
+        if (mapped) c->Unmap(read,0);
+    }
+}
+
+// R and G have six fraction bits, B has five. Check raw fields to
+// distinguish truncation, underflow, finite saturation and infinity.
+static void packedClears(ID3D11DeviceContext *c,ID3D11RenderTargetView *rt,
+                         ID3D11Texture2D *image,ID3D11Texture2D *read,TargetChecks check) {
+    static const struct { const char *name; UINT bits[3],codes[3]; } cases[]={
+        {"round",{0x3f818000,0x3f838000,0x3f870000},{0x3c0,0x3c1,0x1e1}},
+        {"negative",{0xbf800000,0x80000000,0xff800000},{0,0,0}},
+        {"min_normal",{0x38800000,0x387fffff,0x38800000},{0x40,0x3f,0x20}},
+        {"subnormal",{0x35800000,0x36000000,0x36000000},{1,2,1}},
+        {"underflow",{0x357fffff,0x33000000,0x35ffffff},{0,0,0}},
+        {"overflow",{0x4788b800,0x7f7fffff,0x4788b800},{0x7bf,0x7bf,0x3df}},
+        {"infinity",{0x7f800000,0x7f800000,0x7f800000},{0x7c0,0x7c0,0x3e0}},
+        {"nan",{0x7fc00000,0xffc00000,0x7fc00000},{0x7c1,0x7c1,0x3e1}}
+    };
+    for (const auto &test:cases) {
+        float color[4]={};
+        CopyMemory(color,test.bits,sizeof(test.bits));
+        c->ClearRenderTargetView(rt,color);
+        c->CopySubresourceRegion(read,0,0,0,0,image,0,nullptr);
+        D3D11_MAPPED_SUBRESOURCE map={};
+        bool mapped=c->Map(read,0,D3D11_MAP_READ,0,&map)==S_OK;
+        bool ok=mapped && map.pData && map.RowPitch>=4*sizeof(UINT);
+        for (UINT y=0;y<2 && ok;++y) {
+            auto row=(const UINT *)((const BYTE *)map.pData+y*map.RowPitch);
+            for (UINT x=0;x<4;++x) {
+                UINT fields[]={row[x]&2047,(row[x]>>11)&2047,row[x]>>22};
+                for (UINT i=0;i<3;++i) {
+                    UINT inf=i==2 ? 0x3e0 : 0x7c0;
+                    ok &= test.codes[i]>inf ? fields[i]>inf : fields[i]==test.codes[i];
+                }
             }
         }
         check(test.name,ok);
@@ -183,9 +249,11 @@ static void arrayTransfers(ID3D11Device *d,ID3D11DeviceContext *c,TargetChecks c
 
 static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
     const auto format=f.type;
-    const bool half=f.halfChannels!=0;
-    const bool rgba=f.halfChannels==4;
-    const bool multiChannel=f.halfChannels>=2;
+    const bool packed=format==DXGI_FORMAT_R11G11B10_FLOAT;
+    const bool half=!packed && format!=DXGI_FORMAT_R32_FLOAT;
+    const bool rgba=f.channels==4;
+    const bool multiChannel=f.channels>=2;
+    auto texel=[&](UINT x,UINT y) { return stored(format,x,y); };
     const TargetChecks check{f.prefix};
     if (rgba) arrayTransfers(d,c,check);
     const UINT required=D3D11_FORMAT_SUPPORT_RENDER_TARGET|D3D11_FORMAT_SUPPORT_BLENDABLE|
@@ -195,7 +263,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
     UINT flags=0;
     check("caps",d->CheckFormatSupport(format,&flags)==S_OK && (flags&required)==required &&
         !(flags&D3D11_FORMAT_SUPPORT_DEPTH_STENCIL) &&
-        bool(flags&D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON)==!half);
+        bool(flags&D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON)==(format==DXGI_FORMAT_R32_FLOAT));
     UINT quality=0;
     check("quality",d->CheckMultisampleQualityLevels(format,4,&quality)==S_OK && quality>0);
     D3D11_TEXTURE2D_DESC t={4,2,1,1,f.storage,{1,0},D3D11_USAGE_DEFAULT,
@@ -203,16 +271,16 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
     auto invalid=t;
     invalid.BindFlags|=D3D11_BIND_DEPTH_STENCIL;
     check("conflict",d->CreateTexture2D(&invalid,nullptr,nullptr)==E_INVALIDARG);
-    if (multiChannel) {
+    if (multiChannel && !packed) {
         invalid.BindFlags=D3D11_BIND_DEPTH_STENCIL;
         check("typeless_depth",d->CreateTexture2D(&invalid,nullptr,nullptr)==E_INVALIDARG);
-    } else {
+    } else if (!multiChannel) {
         invalid.Format=half ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_D32_FLOAT;
         invalid.BindFlags=D3D11_BIND_RENDER_TARGET;
         check("depth_as_color",d->CreateTexture2D(&invalid,nullptr,nullptr)==E_INVALIDARG);
     }
 
-    if (half) {
+    if (half || packed) {
         invalid.Format=format;
         invalid.BindFlags=D3D11_BIND_DEPTH_STENCIL;
         check("invalid_depth",d->CreateTexture2D(&invalid,nullptr,nullptr)==E_INVALIDARG);
@@ -223,9 +291,9 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
     ID3D11VertexShader *vs=nullptr;
     ID3D11PixelShader *ps=nullptr,*load=nullptr;
     D3D11_RENDER_TARGET_VIEW_DESC v={format,D3D11_RTV_DIMENSION_TEXTURE2D};
-    bool ok=check("typeless",d->CreateTexture2D(&t,nullptr,&other)==S_OK && other);
+    bool ok=check(packed ? "typed" : "typeless",d->CreateTexture2D(&t,nullptr,&other)==S_OK && other);
     if (ok) {
-        check("no_infer",d->CreateRenderTargetView(other,nullptr,nullptr)==E_INVALIDARG);
+        if (!packed) check("no_infer",d->CreateRenderTargetView(other,nullptr,nullptr)==E_INVALIDARG);
         auto bad=v;
         bad.Format=multiChannel ? DXGI_FORMAT_R32_FLOAT : half ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_D32_FLOAT;
         check("wrong_view",d->CreateRenderTargetView(other,&bad,nullptr)==E_INVALIDARG);
@@ -262,7 +330,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
             c->CopySubresourceRegion(read,mip,0,0,0,source,mip,nullptr);
             D3D11_MAPPED_SUBRESOURCE map={};
             bool mapped=c->Map(read,mip,D3D11_MAP_READ,0,&map)==S_OK;
-            check(name,mapped && pixels(map,mip,f.halfChannels,expected));
+            check(name,mapped && pixels(map,mip,f,expected));
             if (mapped) c->Unmap(read,mip);
         };
         D3D11_VIEWPORT vp={0,0,4,2,0,1};
@@ -275,28 +343,35 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
             c->Draw(4,0);
             c->OMSetRenderTargets(0,nullptr,nullptr);
         };
-        if (half) clearCases(c,rt,image,read,check,f.halfChannels);
+        if (half) clearCases(c,rt,image,read,check,f.channels);
+        if (packed) packedClears(c,rt,image,read,check);
+        const Color cleared={packed ? 0.f : -4.25f,1,2,3};
         const float clear[]={-4.25f,1,2,3};
         c->ClearRenderTargetView(alt,clear);
-        checkLevel("clear",other,0,[](UINT,UINT) { return Color{-4.25f,1,2,3}; });
+        checkLevel("clear",other,0,[&](UINT,UINT) { return cleared; });
         draw(rt,ps);
-        checkLevel("pixels",image,0,ramp);
+        checkLevel("pixels",image,0,texel);
         c->GenerateMips(srv);
-        checkLevel("mip1",image,1,[](UINT x,UINT) { return Color{0.875f+4*x,1.25f-2*x,0.625f+x,0.5f}; });
-        checkLevel("mip2",image,2,[](UINT,UINT) { return Color{2.875f,0.25f,1.125f,0.5f}; });
+        checkLevel("mip1",image,1,[&](UINT x,UINT) {
+            if (packed) return x ? Color{4.875f,0.625f,1.625f,1} : Color{1.4375f,1.625f,0.8125f,1};
+            return Color{0.875f+4*x,1.25f-2*x,0.625f+x,0.5f};
+        });
+        checkLevel("mip2",image,2,[&](UINT,UINT) {
+            return packed ? Color{3.15625f,1.125f,1.21875f,1} : Color{2.875f,0.25f,1.125f,0.5f};
+        });
 
         D3D11_BOX area={1,0,0,3,1,1};
         c->CopySubresourceRegion(other,0,2,1,0,image,0,&area);
-        checkLevel("region",other,0,[](UINT x,UINT y) {
-            return y==1 && x>=2 ? ramp(x-1,0) : Color{-4.25f,1,2,3};
+        checkLevel("region",other,0,[&](UINT x,UINT y) {
+            return y==1 && x>=2 ? texel(x-1,0) : cleared;
         });
         c->PSSetShaderResources(0,1,&srv);
-        if (half) {
+        if (half || packed) {
             sampleHalfTexel(d,c,vs,check,[&](ID3D11PixelShader *sample) {
                 c->ClearRenderTargetView(alt,clear);
                 draw(alt,sample);
-                checkLevel("linear",other,0,[](UINT x,UINT y) {
-                    auto a=ramp(x,y), b=ramp(x==3 ? x : x+1,y);
+                checkLevel("linear",other,0,[&](UINT x,UINT y) {
+                    auto a=texel(x,y), b=texel(x==3 ? x : x+1,y);
                     return Color{(a.r+b.r)*0.5f,(a.g+b.g)*0.5f,(a.b+b.b)*0.5f,0.5f};
                 });
             });
@@ -305,8 +380,8 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         draw(alt,load);
         // The shader broadcasts the sum of all four components.
         auto loaded=[&](UINT x,UINT y) {
-            auto p=ramp(x,y);
-            float sum=p.r+(multiChannel ? p.g : 0)+(rgba ? p.b+p.a : 1);
+            auto p=texel(x,y);
+            float sum=p.r+(multiChannel ? p.g : 0)+(f.channels>=3 ? p.b : 0)+(rgba ? p.a : 1);
             return Color{sum,sum,sum,sum};
         };
         checkLevel("load",other,0,loaded);
@@ -350,7 +425,7 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
                 return p;
             };
             checkLevel("green_blended",other,0,greenBlend);
-            if (rgba) {
+            if (f.channels>=3) {
                 blend("blue_add",D3D11_COLOR_WRITE_ENABLE_BLUE);
                 checkLevel("blue_blended",other,0,[&](UINT x,UINT y) {
                     auto p=greenBlend(x,y);
@@ -364,15 +439,16 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c,const Format &f) {
         c->OMSetBlendState(nullptr,nullptr,5);
         draw(ms,ps);
         c->ResolveSubresource(other,0,multi,0,format);
-        checkLevel("resolve",other,0,[](UINT x,UINT y) {
-            auto p=ramp(x,y);
-            return Color{(p.r-4.25f)*0.5f,(p.g+1)*0.5f,(p.b+2)*0.5f,1.75f};
+        checkLevel("resolve",other,0,[&](UINT x,UINT y) {
+            auto p=texel(x,y);
+            return Color{(p.r+cleared.r)*0.5f,(p.g+1)*0.5f,(p.b+2)*0.5f,1.75f};
         });
         if (multiChannel) {
-            msaa::maskedSamples(d,c,multi,rgba ? "rgba16_ms_view" : "rg16_ms_view",[&](ID3D11PixelShader *fetch,bool drawn) {
+            const char *name=packed ? "r11_ms_view" : rgba ? "rgba16_ms_view" : "rg16_ms_view";
+            msaa::maskedSamples(d,c,multi,name,[&](ID3D11PixelShader *fetch,bool drawn) {
                 draw(rt,fetch);
                 checkLevel(drawn ? "ms_drawn" : "ms_clear",image,0,[&](UINT,UINT) {
-                    return drawn ? ramp(2,1) : Color{-4.25f,1,2,3};
+                    return drawn ? texel(2,1) : cleared;
                 });
             });
         }

@@ -11,6 +11,7 @@ pub(super) fn unpack(pixel: u32, format: u32) -> Vector {
         R16_FLOAT => return [vertex::half(pixel as u16), 0., 0., 1.],
         R16_UNORM => return [pixel as f32 / unorm::MAX16 as f32, 0., 0., 1.],
         RGB10A2 => return vertex::rgb10_unorm(pixel),
+        RG11B10_FLOAT => return vertex::rg11b10_float(pixel),
         R32_FLOAT => return [f32::from_bits(pixel), 0., 0., 1.],
         R24_UNORM_X8_TYPELESS => {
             return [
@@ -440,7 +441,10 @@ fn blend(
         return src;
     }
     let dst = read_color(words, index, format);
-    let src = if matches!(format, R16_FLOAT | RG16_FLOAT | RGBA16_FLOAT | R32_FLOAT) {
+    let src = if matches!(
+        format,
+        R16_FLOAT | RG16_FLOAT | RGBA16_FLOAT | R32_FLOAT | RG11B10_FLOAT
+    ) {
         src
     } else {
         src.map(|v| v.clamp(0., 1.))

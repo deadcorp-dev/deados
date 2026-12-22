@@ -436,6 +436,9 @@ pub(in crate::dxgi::d3d11) fn pack(color: [f32; 4], format: u32) -> u32 {
     if format == RGB10A2 {
         return packed::pack(color);
     }
+    if format == RG11B10_FLOAT {
+        return float::pack_rg11b10(color);
+    }
     let mut bytes = color.map(|value| packed::unorm(value, 255) as u8);
     if srgb(format) {
         for i in 0..3 {
@@ -699,6 +702,10 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
                 }
                 if t.format == RGB10A2 {
                     subresource::reduce(size, src, dst, packed::average);
+                    continue;
+                }
+                if t.format == RG11B10_FLOAT {
+                    subresource::reduce(size, src, dst, float::average_rg11b10);
                     continue;
                 }
                 if (*ctx)

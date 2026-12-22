@@ -25,6 +25,7 @@ pub(super) const RGBA16_FLOAT: u32 = 10;
 const RGBA16_UNORM: u32 = 11;
 const RGB10A2_TYPELESS: u32 = 23;
 pub(super) const RGB10A2: u32 = 24;
+pub(super) const RG11B10_FLOAT: u32 = 26;
 pub(super) const BGRA: u32 = 87;
 const RG16_TYPELESS: u32 = 33;
 pub(super) const RG16_FLOAT: u32 = 34;
@@ -271,7 +272,7 @@ impl Desc {
                 if depth_format(t.format) && bind & 0x28 != 0
                     || depth
                         && (scalar_view(t.format)
-                            || matches!(family, RG16_FLOAT | RGBA16_FLOAT)
+                            || matches!(family, RG11B10_FLOAT | RG16_FLOAT | RGBA16_FLOAT)
                             || bind & 0x20 != 0)
                 {
                     return Err(ARG);

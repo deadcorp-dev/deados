@@ -66,6 +66,9 @@ fn average(samples: &[u32], format: u32) -> u32 {
     if format == RGB10A2 {
         return packed::average(samples);
     }
+    if format == RG11B10_FLOAT {
+        return float::average_rg11b10(samples);
+    }
     let n = samples.len() as u32;
     if srgb(format) {
         // Decode in storage order, including for BGRA. Alpha stays linear.
@@ -128,6 +131,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn resolve_subresource(
                     | RGBA16_UNORM
                     | R32_FLOAT
                     | RGB10A2
+                    | RG11B10_FLOAT
             )
             || view_format(from.format, format) != Some(format)
             || view_format(to.format, format) != Some(format)
