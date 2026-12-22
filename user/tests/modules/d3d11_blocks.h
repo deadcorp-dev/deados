@@ -2,7 +2,11 @@
 // one block each, including the 4x2, 2x1 and 1x1 levels.
 namespace bc {
 static const DXGI_FORMAT formats[]={DXGI_FORMAT_BC1_UNORM,DXGI_FORMAT_BC2_UNORM,
-                                    DXGI_FORMAT_BC3_UNORM,DXGI_FORMAT_BC4_UNORM};
+                                    DXGI_FORMAT_BC3_UNORM,DXGI_FORMAT_BC4_UNORM,
+                                    DXGI_FORMAT_BC5_UNORM};
+static bool hasImplicitAlpha(DXGI_FORMAT f) {
+    return f==DXGI_FORMAT_BC4_UNORM || f==DXGI_FORMAT_BC5_UNORM;
+}
 static UINT pitch(DXGI_FORMAT f) {
     return f==DXGI_FORMAT_BC1_UNORM || f==DXGI_FORMAT_BC4_UNORM ? 8 : 16;
 }
@@ -11,7 +15,10 @@ static UINT alpha(DXGI_FORMAT f) {
 }
 static UINT channel(DXGI_FORMAT f,UINT color,UINT lane) {
     if (lane==3) return alpha(f);
-    if (f==DXGI_FORMAT_BC4_UNORM) return lane==0 ? 32+64*color : 0;
+    if (hasImplicitAlpha(f)) {
+        if (lane==0) return 32+64*color;
+        return f==DXGI_FORMAT_BC5_UNORM && lane==1 ? 222-46*color : 0;
+    }
     return color==3 || lane==color ? 255 : 0;
 }
 static UINT pixel(DXGI_FORMAT f,UINT color,bool bgra,bool tint=false) {
@@ -20,9 +27,13 @@ static UINT pixel(DXGI_FORMAT f,UINT color,bool bgra,bool tint=false) {
     return (bgra?b:r) | (channel(f,color,1)<<8) | ((bgra?r:b)<<16) | (alpha(f)<<24);
 }
 static void fill(UINT *p,DXGI_FORMAT f,UINT color) {
-    if (f==DXGI_FORMAT_BC4_UNORM) {
+    if (hasImplicitAlpha(f)) {
         p[0]=32+64*color;
         p[1]=0;
+        if (f==DXGI_FORMAT_BC5_UNORM) {
+            p[2]=222-46*color;
+            p[3]=0;
+        }
         return;
     }
     if (f!=DXGI_FORMAT_BC1_UNORM) {
@@ -116,7 +127,7 @@ static bool verify(ID3D11DeviceContext *c,ID3D11Buffer *read,ID3D11Buffer *dst,D
         for (UINT j=0;j<4;j++) {
             UINT color=((x?x-1:0)/4+2*(y/4)+pass)%4;
             // An out-of-bounds load zeros stored channels. Missing alpha still defaults to one.
-            UINT outside=f==DXGI_FORMAT_BC4_UNORM && j==3 ? 255 : 0;
+            UINT outside=hasImplicitAlpha(f) && j==3 ? 255 : 0;
             UINT want=(!x || x>8 || y>=8) ? outside : channel(f,color,j==3?3:2-j);
             ok &= values[1+i].v[j]==want;
             const UINT dims[]={mip<3?8u>>mip:0,mip<3?4u>>mip:0,mip<3?1u:0,3};
@@ -183,25 +194,28 @@ static void draw(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11DepthStencilView *
     }
 }
 
-// Selectors 0..7 followed by 7..0 cross byte boundaries in both halves.
-// Check the palette before and after filtering at UNORM16 precision.
-static void red(ID3D11Device *d,ID3D11DeviceContext *c) {
-    const TargetChecks check{"bc4_"};
+// Red uses selectors 0..7 followed by 7..0. Green uses the opposite order
+// and the other interpolation mode. Check each lane at UNORM16 precision.
+static void precision(ID3D11Device *d,ID3D11DeviceContext *c,DXGI_FORMAT format) {
+    const bool dual=format==DXGI_FORMAT_BC5_UNORM;
+    const TargetChecks check{dual?"bc5_":"bc4_"};
     ID3D11Texture2D *src=nullptr,*dst=nullptr,*read=nullptr;
     ID3D11ShaderResourceView *srv=nullptr;
     ID3D11RenderTargetView *rt=nullptr;
     ID3D11VertexShader *vs=nullptr;
     ID3D11PixelShader *load=nullptr;
-    D3D11_TEXTURE2D_DESC t={4,4,1,1,DXGI_FORMAT_BC4_TYPELESS,{1,0},D3D11_USAGE_DEFAULT,
+    auto storageFormat=dual?DXGI_FORMAT_BC5_TYPELESS:DXGI_FORMAT_BC4_TYPELESS;
+    D3D11_TEXTURE2D_DESC t={4,4,1,1,storageFormat,{1,0},D3D11_USAGE_DEFAULT,
                             D3D11_BIND_SHADER_RESOURCE};
     UINT quality=1;
-    check("no_msaa",d->CheckMultisampleQualityLevels(DXGI_FORMAT_BC4_UNORM,4,&quality)==S_OK && !quality);
+    check("no_msaa",d->CheckMultisampleQualityLevels(format,4,&quality)==S_OK && !quality);
     bool ok=check("typeless",d->CreateTexture2D(&t,nullptr,&src)==S_OK && src);
     if (ok) {
-        D3D11_SHADER_RESOURCE_VIEW_DESC v={DXGI_FORMAT_BC1_UNORM,D3D11_SRV_DIMENSION_TEXTURE2D};
+        auto wrong=dual?DXGI_FORMAT_BC3_UNORM:DXGI_FORMAT_BC1_UNORM;
+        D3D11_SHADER_RESOURCE_VIEW_DESC v={wrong,D3D11_SRV_DIMENSION_TEXTURE2D};
         v.Texture2D.MipLevels=1;
         check("mismatch",d->CreateShaderResourceView(src,&v,nullptr)==E_INVALIDARG);
-        v.Format=DXGI_FORMAT_BC4_UNORM;
+        v.Format=format;
         ok=check("view",d->CreateShaderResourceView(src,&v,&srv)==S_OK && srv);
     }
     t.Format=DXGI_FORMAT_R16G16B16A16_UNORM;
@@ -221,13 +235,18 @@ static void red(ID3D11Device *d,ID3D11DeviceContext *c) {
         c->VSSetShader(vs,nullptr,0);
         c->PSSetShaderResources(0,1,&srv);
         c->OMSetRenderTargets(1,&rt,nullptr);
-        const BYTE blocks[][8]={{255,0,0x88,0xc6,0xfa,0x77,0x39,0x05},
-                                {10,254,0x88,0xc6,0xfa,0x77,0x39,0x05}};
+        const BYTE blocks[][16]={
+            {255,0,0x88,0xc6,0xfa,0x77,0x39,0x05, 10,254,0x77,0x39,0x05,0x88,0xc6,0xfa},
+            {10,254,0x88,0xc6,0xfa,0x77,0x39,0x05, 255,0,0x77,0x39,0x05,0x88,0xc6,0xfa}
+        };
         const int codes[][8]={{65535,0,56173,46811,37449,28086,18724,9362},
                               {2570,65278,15112,27653,40195,52736,0,65535}};
         for (UINT pass=0;pass<2;++pass) {
-            c->UpdateSubresource(src,0,nullptr,blocks[pass],8,0);
-            auto redAt=[&](UINT i) {return codes[pass][i<8?i:15-i];};
+            c->UpdateSubresource(src,0,nullptr,blocks[pass],pitch(format),0);
+            auto code=[&](UINT i,UINT lane) {
+                UINT selector=i<8?i:15-i;
+                return lane==0 ? codes[pass][selector] : codes[1-pass][7-selector];
+            };
             auto draw=[&](ID3D11PixelShader *ps) {
                 c->PSSetShader(ps,nullptr,0);
                 c->Draw(4,0);
@@ -237,11 +256,14 @@ static void red(ID3D11Device *d,ID3D11DeviceContext *c) {
                 bool exact=m.pData && m.RowPitch>=32;
                 for (UINT i=0;exact && i<16;++i) {
                     auto p=(const UINT16*)((const BYTE*)m.pData+(i/4)*m.RowPitch)+4*(i%4);
-                    int want=redAt(i);
-                    if (ps!=load && i%4!=3) want=(want+redAt(i+1)+1)/2;
-                    // Allow one code for interpolation and another for filtering.
-                    int tolerance=ps==load?1:2;
-                    exact=p[0]>=want-tolerance && p[0]<=want+tolerance && !p[1] && !p[2] && p[3]==65535;
+                    exact=(dual || !p[1]) && !p[2] && p[3]==65535;
+                    for (UINT lane=0;lane<(dual?2u:1u);++lane) {
+                        int want=code(i,lane);
+                        if (ps!=load && i%4!=3) want=(want+code(i+1,lane)+1)/2;
+                        // Allow one code for interpolation and another for filtering.
+                        int tolerance=ps==load?1:2;
+                        exact &= p[lane]>=want-tolerance && p[lane]<=want+tolerance;
+                    }
                 }
                 c->Unmap(read,0);
                 check(ps==load?"load":"linear",exact);

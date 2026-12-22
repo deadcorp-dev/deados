@@ -9,6 +9,7 @@ use deados_softgl::BlockFormat;
 pub(super) enum Compression {
     Rgba8(BlockFormat),
     Bc4,
+    Bc5,
 }
 
 impl Compression {
@@ -16,6 +17,7 @@ impl Compression {
         match self {
             Self::Rgba8(fmt) => fmt.bytes(),
             Self::Bc4 => 8,
+            Self::Bc5 => 16,
         }
     }
 
@@ -24,6 +26,7 @@ impl Compression {
         match self {
             Self::Rgba8(fmt) => fmt.decode(bytes).unwrap().map(u32::from_le_bytes),
             Self::Bc4 => unorm::bc4(bytes.try_into().unwrap()),
+            Self::Bc5 => unorm::bc5(bytes.try_into().unwrap()),
         }
     }
 }
@@ -34,6 +37,7 @@ pub(super) fn compression(format: u32) -> Option<Compression> {
         74 => Some(Compression::Rgba8(BlockFormat::Bc2)),
         77 => Some(Compression::Rgba8(BlockFormat::Bc3)),
         BC4_UNORM => Some(Compression::Bc4),
+        BC5_UNORM => Some(Compression::Bc5),
         _ => None,
     }
 }

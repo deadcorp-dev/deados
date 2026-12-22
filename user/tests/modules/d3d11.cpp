@@ -970,7 +970,8 @@ static void triangle(ID3D11Device *d, ID3D11DeviceContext *c, IDXGISwapChain *ch
     rgb10::run(d,c);
     depth16::run(d,c);
     for (const auto &f:unorm_target::formats) unorm_target::run(d,c,f);
-    bc::red(d,c);
+    bc::precision(d,c,DXGI_FORMAT_BC4_UNORM);
+    bc::precision(d,c,DXGI_FORMAT_BC5_UNORM);
     if (old) old->Release();
 }
 

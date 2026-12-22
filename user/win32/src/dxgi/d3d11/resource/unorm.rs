@@ -19,6 +19,15 @@ pub(super) fn bc4(bytes: [u8; 8]) -> [u32; 16] {
     core::array::from_fn(|i| table[((indices >> (3 * i)) & 7) as usize])
 }
 
+// BC5 stores two independent BC4 blocks, red first. Keep both UNORM16
+// codes in one word so decoded mip offsets stay identical to BC4.
+pub(super) fn bc5(bytes: [u8; 16]) -> [u32; 16] {
+    let (channels, _) = bytes.as_chunks::<8>();
+    let red = bc4(channels[0]);
+    let green = bc4(channels[1]);
+    core::array::from_fn(|i| pair(red[i], green[i]))
+}
+
 // Use the same conversion for clears, raster depth and comparison samples.
 // With 24 bits in each input significand, f64 preserves the full product.
 pub(crate) fn quantize(z: f32, max: u32) -> u32 {
@@ -166,6 +175,20 @@ pub(super) fn resolve16(src: &[u32], dst: &mut [u32], samples: usize) {
 mod tests {
     use super::super::subresource::{reduce, resolve};
     use super::*;
+
+    #[test]
+    fn bc5_uses_independent_palettes_and_selectors() {
+        let block = bc5([
+            255, 0, 0x88, 0xc6, 0xfa, 0x77, 0x39, 0x05, 10, 254, 0x77, 0x39, 0x05, 0x88, 0xc6, 0xfa,
+        ]);
+        let red = [65535, 0, 56173, 46811, 37449, 28086, 18724, 9362];
+        let green = [65535, 0, 52736, 40195, 27653, 15112, 65278, 2570];
+        for (i, pixel) in block.into_iter().enumerate() {
+            let j = i.min(15 - i);
+            assert_eq!(pixel & MAX16, red[j]);
+            assert_eq!(pixel >> 16, green[j]);
+        }
+    }
 
     #[test]
     fn bc4_decodes_all_selectors_before_filtering() {
